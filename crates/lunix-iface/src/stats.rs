@@ -59,6 +59,13 @@ pub struct EngineStats {
     pub read_stale_age_min_ms: u64,
     /// Greatest such age in milliseconds; 0 when there is no sample.
     pub read_stale_age_max_ms: u64,
+    /// The most retries one read part needed (C7), since the engine started;
+    /// 0 when no part retried. Not a checkpoint slot: a restart clears it.
+    pub read_retry_max: u64,
+    /// Read parts that retried, by how many retries they needed: 1, 2, 3-4,
+    /// 5-8, 9-16 (the last also holds the parts that gave up). Since the
+    /// engine started; not a checkpoint slot.
+    pub read_retry_hist: [u64; 5],
     /// Nanoseconds spent per destage stage: hash, dedup, compress, seal, append.
     pub stage_ns: [u64; 5],
 }
@@ -140,6 +147,8 @@ impl EngineStats {
             stage_ns: [g(21), g(22), g(23), g(24), g(25)],
             read_stale_age_min_ms: 0,
             read_stale_age_max_ms: 0,
+            read_retry_max: 0,
+            read_retry_hist: [0; 5],
         })
     }
 }

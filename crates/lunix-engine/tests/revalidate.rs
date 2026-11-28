@@ -161,7 +161,54 @@ fn a_segment_deleted_between_lookup_and_read_is_read_through_the_new_entry() {
         assert_eq!(data, fresh[..4096], "{id_len:?}");
         assert_eq!(auth_failures(&r), before);
         assert_eq!(revalidated(&r), 1, "{id_len:?}");
+        let s = r.engine.stats();
+        assert_eq!(s.read_retry_max, 1, "{id_len:?}");
+        assert_eq!(s.read_retry_hist, [1, 0, 0, 0, 0], "{id_len:?}");
     }
+}
+
+#[test]
+fn a_read_that_never_retries_leaves_the_retry_figures_at_zero() {
+    let (codec, id_len) = (PlainCodec::new(), IdLen::Sixteen);
+    let (_v, mut r) = setup(codec, id_len);
+    let (st, data) = r.read(0, 4096, 4096);
+    assert!(st.is_ok(), "{st:?}");
+    assert_eq!(data.len(), 4096, "the read returned data");
+    let s = r.engine.stats();
+    assert_eq!(s.read_revalidated, 0);
+    assert_eq!(s.read_retry_max, 0);
+    assert_eq!(s.read_retry_hist, [0; 5]);
+}
+
+#[test]
+fn a_part_that_retries_three_times_is_counted_in_the_3_to_4_bucket() {
+    let (codec, id_len) = (PlainCodec::new(), IdLen::Sixteen);
+    let (v, mut r) = setup(codec, id_len);
+    let mut cur = entry_hint(&entry(&r, codec, id_len, 1));
+    let (t, mut held) = park(&v, &mut r, cur, u64::from(CS), 4096);
+    const N: u32 = 3;
+    // Every attempt but the last reads a copy that was overwritten, and
+    // damaged, before the helper got to it.
+    for i in 0..N {
+        overwrite(&mut r, 1, 4000 + u64::from(i));
+        let next = entry_hint(&entry(&r, codec, id_len, 1));
+        assert_ne!(cur, next);
+        lock(&v.read_faults.flip).insert(cur);
+        let next_hold = (i + 1 < N).then(|| arm(&v, next));
+        held.release.send(()).unwrap();
+        if let Some(n) = next_hold {
+            n.reached();
+            held = n;
+        }
+        cur = next;
+    }
+    let (st, data) = r.wait(&[t]).remove(0);
+    assert!(st.is_ok(), "{st:?}");
+    assert_eq!(data.len(), 4096);
+    let s = r.engine.stats();
+    assert_eq!(s.read_revalidated, u64::from(N));
+    assert_eq!(s.read_retry_max, u64::from(N));
+    assert_eq!(s.read_retry_hist, [0, 0, 1, 0, 0]);
 }
 
 #[test]
@@ -340,6 +387,12 @@ fn a_part_whose_entry_keeps_changing_gives_up_after_the_bound() {
     let s = r.engine.stats();
     assert_eq!(s.read_revalidated, u64::from(RETRY_BOUND));
     assert_eq!(s.read_revalidate_exhausted, 1);
+    assert_eq!(s.read_retry_max, u64::from(RETRY_BOUND));
+    assert_eq!(
+        s.read_retry_hist,
+        [0, 0, 0, 0, 1],
+        "a part that gave up counts too"
+    );
     assert_eq!(s.extent_auth_failures, 0, "every failed entry was stale");
 }
 
