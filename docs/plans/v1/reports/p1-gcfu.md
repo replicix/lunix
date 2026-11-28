@@ -28,3 +28,15 @@ Baseline (origin/main plus the print change): 1 of 12 runs had a bounded stop (1
 
 * The `[gcfu]` block grew as files were needed (`socket.rs`, `space.rs`, `engine.rs`, `full.rs`, `lunix-space/src/lib.rs`, `orphandeps.rs`), each as a pure addition.
 * Comments in `space.rs`, `engine.rs`, `full.rs` and `lunix-space` now say C6 for the journal release.
+
+## Review fixes (Opus review of f0d95914)
+
+* S1: the ledger-invariant checks the design called for were first missing (a deviation, now closed). `commit_space.rs` compares the live
+  `JournalReserved` with the charge a restart would compute from a crash image taken between C6 and C9, after every cut with an uncut
+  write, and after a restart; `EngineConfig::legacy_journal_release_at_c9` (hidden, tests only) restores the old order and the
+  between-C6-and-C9 check must then fail (negative control). `stack_kill` asserts the ledger equals the engine's journal charge after the
+  kill, before the close, and zero after a clean close.
+* S2: a comment at C9 and a test that a write parked for a full ring runs once the cut ends (approximates the ring with the fake journal's
+  no-space switch).
+* N1: `held_for_full` is cleared wherever a listed object leaves the list. N2: the last retry bucket reads "9 or more" everywhere.
+* These were written without a build (the host was busy); the gate for them runs in phase B.
