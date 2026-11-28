@@ -922,6 +922,7 @@ paths = [
   "crates/lunix-engine/tests/revalidate.rs",
   "crates/lunix-engine/tests/commit_space.rs",
   "crates/lunix-gc/src/collector.rs",
+  "crates/lunix-gc/src/tests/orphandeps.rs",
   "crates/lunix-iface/src/gc.rs",
   "crates/lunix-iface/src/space.rs",
   "crates/lunix-iface/src/stats.rs",
