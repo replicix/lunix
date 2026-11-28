@@ -727,6 +727,10 @@ pub struct Gc {
     list_dirty: bool,
     /// Compaction sources with an extent that does not open.
     bad_sources: BTreeSet<SegId>,
+    /// Listed segments whose last delete verdict was a deferral until a FULL
+    /// names live copies (they wait for a commit, not for time). Rewritten by
+    /// every verdict; entries no longer listed are not reported.
+    held_for_full: BTreeSet<SegId>,
     outbox: Vec<Moved>,
     /// A pass was asked for (`request_pass`): the next idle step starts one
     /// whether or not it is due.
@@ -883,6 +887,7 @@ impl Gc {
             uncondemned: Vec::new(),
             list_dirty: false,
             bad_sources: BTreeSet::new(),
+            held_for_full: BTreeSet::new(),
             outbox: Vec::new(),
             forced: false,
             phase: Phase::Idle,
@@ -942,6 +947,11 @@ impl Gc {
                 .entries
                 .keys()
                 .filter(|o| matches!(o, ObjectRef::Segment(_)))
+                .count() as u64,
+            condemned_segments_held: self
+                .held_for_full
+                .iter()
+                .filter(|s| self.list.entries.contains_key(&ObjectRef::Segment(**s)))
                 .count() as u64,
             moved_pending: self.outputs.len() as u64,
             last_pass: self.last_pass.clone(),
@@ -2083,6 +2093,11 @@ impl Gc {
 
     /// Applies one verdict; returns the bytes freed.
     fn apply_verdict(&mut self, view: &GcView<'_>, obj: ObjectRef, v: Verdict) -> Result<u64> {
+        if let ObjectRef::Segment(s) = obj {
+            // Each verdict replaces the last one; a deferral for a FULL sets
+            // it again below.
+            self.held_for_full.remove(&s);
+        }
         if matches!(obj, ObjectRef::Segment(_))
             && match &v {
                 Verdict::Delete => true,
@@ -2104,6 +2119,9 @@ impl Gc {
                     self.cut_wanted = true;
                     self.cut_asked_at = Some(view.tip.commit_seq);
                     self.reclaim.cuts_requested += 1;
+                }
+                if let (ObjectRef::Segment(s), Deferral::ForFull) = (obj, kind) {
+                    self.held_for_full.insert(s);
                 }
                 self.defer(view, obj, why, kind);
                 Ok(0)

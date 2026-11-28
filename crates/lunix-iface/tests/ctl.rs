@@ -290,6 +290,7 @@ fn gc_status() -> impl Strategy<Value = GcStatusSnapshot> {
                     state,
                     condemned_pending,
                     condemned_segments: moved_pending,
+                    condemned_segments_held: condemned_pending,
                     moved_pending,
                     last_pass,
                     stats: GcStats {

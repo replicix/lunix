@@ -321,7 +321,9 @@ impl Inner {
     fn next_backoff(&self, co: &Coord, cur: Duration, freed: u64) -> Duration {
         let st = co.collector.as_ref().map(|c| c.status());
         let condemned = st.as_ref().is_some_and(|s| s.condemned_pending > 0);
-        let segments = st.as_ref().is_some_and(|s| s.condemned_segments > 0);
+        // Only a segment that time can free: one held for a FULL waits for a
+        // commit, so it does not shorten the pause.
+        let segments = st.as_ref().is_some_and(time_frees_a_segment);
         let doubled = cur.saturating_mul(2).min(SPACE_URGENT_MAX);
         if freed > 0 {
             SPACE_URGENT_MIN
@@ -381,6 +383,12 @@ impl Inner {
             Duration::from_secs(10).saturating_add(p.read_timeout.saturating_mul(2))
         })
     }
+}
+
+/// True when a listed segment waits only for its grace: more are listed than
+/// are held for a FULL.
+fn time_frees_a_segment(s: &lunix_iface::gc::GcStatusSnapshot) -> bool {
+    s.condemned_segments > s.condemned_segments_held
 }
 
 /// How long what a pass condemned waits before it can go: the floor grace,
@@ -506,6 +514,26 @@ mod backoff_tests {
         // Never above the floor.
         let long = Some(Duration::from_secs(60));
         assert_eq!(condemn_wait(FLOOR, long, true), FLOOR);
+    }
+
+    fn status(listed: u64, held: u64) -> lunix_iface::gc::GcStatusSnapshot {
+        lunix_iface::gc::GcStatusSnapshot {
+            condemned_segments: listed,
+            condemned_segments_held: held,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn segments_held_for_a_full_do_not_count_as_waiting_for_time() {
+        assert!(
+            time_frees_a_segment(&status(3, 2)),
+            "one waits on its grace"
+        );
+        assert!(!time_frees_a_segment(&status(3, 3)), "all wait for a FULL");
+        assert!(!time_frees_a_segment(&status(0, 0)), "none listed");
+        // Control: the old test (listed at all) would say yes for 3/3.
+        assert!(status(3, 3).condemned_segments > 0);
     }
 
     #[test]

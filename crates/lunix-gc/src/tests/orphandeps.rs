@@ -56,6 +56,9 @@ struct Run {
     /// `orphan_holds` of a real mark (with the collector's durability facts)
     /// taken once `N` exists and before any further cut.
     holds: BTreeMap<SegId, BTreeSet<SegId>>,
+    /// The collector's status after the delete passes: segments listed and
+    /// segments held for a FULL.
+    listed_held: (u64, u64),
 }
 
 /// `--truncate-tip` on the simulated volume: drop the tip FULL, delete every
@@ -235,6 +238,8 @@ fn run_script_with(lose_move: bool, ending: Ending, unrelated: bool, encrypted: 
             }
         }
     }
+    let st = s.gc.status();
+    let listed_held = (st.condemned_segments, st.condemned_segments_held);
     let s_alive = segs(&s).contains(&s_seg);
     let u_alive = u_seg.is_some_and(|u| segs(&s).contains(&u));
     let truncated = match ending {
@@ -254,6 +259,7 @@ fn run_script_with(lose_move: bool, ending: Ending, unrelated: bool, encrypted: 
         u_seg,
         u_alive,
         holds,
+        listed_held,
     }
 }
 
@@ -381,4 +387,28 @@ fn the_hold_works_with_encrypted_extents() {
         .unwrap_or_else(|e| panic!("predecessor unreadable after truncate-tip: {e}"));
     assert!(r.s_alive && !r.u_alive);
     assert_eq!(r.holds.keys().copied().collect::<Vec<_>>(), vec![r.s_seg]);
+}
+
+/// The segment the orphan rule holds stays listed but waits for a commit, not
+/// for time: the status counts it as held, so it does not shorten the
+/// engine's urgent pause (S2 leftover).
+#[test]
+fn a_segment_held_for_a_full_is_reported_held() {
+    for ending in [Ending::TruncateTip, Ending::Crash] {
+        let r = run_script(true, ending, true);
+        assert!(r.s_alive, "S is held");
+        let (listed, held) = r.listed_held;
+        assert!(listed >= 1, "S is still listed: {listed}");
+        assert_eq!(held, 1, "exactly S is held, not the deleted unrelated one");
+        assert!(listed >= held);
+    }
+}
+
+/// Control: with the hold off nothing is held for a FULL (so the count
+/// above is the rule's, not a constant).
+#[test]
+fn control_with_the_hold_off_nothing_is_reported_held() {
+    let _off = crate::collector::HoldOff::on();
+    let r = run_script(true, Ending::TruncateTip, true);
+    assert_eq!(r.listed_held.1, 0, "{:?}", r.listed_held);
 }
