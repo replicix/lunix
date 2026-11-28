@@ -110,6 +110,7 @@ fn recovery_charge(v: &mut Vol, r: &Running) -> u64 {
     charge
 }
 
+#[cfg(feature = "testsupport")]
 fn legacy_tweak(c: &mut lunix_engine::EngineConfig) {
     c.legacy_journal_release_at_c9 = true;
 }
@@ -119,9 +120,12 @@ fn legacy_tweak(c: &mut lunix_engine::EngineConfig) {
 /// charge of a kill at that point.
 fn charges_between_c6_and_c9(legacy: bool) -> (u64, u64) {
     let mut v = Vol::create(16 << 10, 16, 2, JournalMode::Mixed(7));
+    #[cfg(feature = "testsupport")]
     if legacy {
         v.tweak = legacy_tweak;
     }
+    #[cfg(not(feature = "testsupport"))]
+    assert!(!legacy, "the old order needs the testsupport feature");
     let mut r = v.open().map_err(|e| e.0).expect("open");
     for i in 0..4u64 {
         assert!(r.write(0, i * 16384, &pattern(i + 1, 16384), true).is_ok());
@@ -149,6 +153,7 @@ fn the_live_journal_charge_equals_the_recovery_charge_between_c6_and_c9() {
     assert_eq!(live, 0, "the cut covered every record");
 }
 
+#[cfg(feature = "testsupport")]
 #[test]
 fn control_the_old_release_at_c9_breaks_the_invariant_between_c6_and_c9() {
     let (live, recovered) = charges_between_c6_and_c9(true);
@@ -208,6 +213,12 @@ fn a_write_parked_for_a_full_ring_runs_once_the_cut_ends() {
             .is_ok());
     }
     r.engine.commit_now(false).expect("seed");
+    // Dirty blocks for the next cut.
+    for i in 8..16u64 {
+        assert!(r
+            .write((i % 4) as usize, i * 4096, &pattern(i + 1, 4096), false)
+            .is_ok());
+    }
     r.journal.set_nospace(true);
     let data = pattern(7, 4096);
     let t = r.submit(0, IoOp::Write, false, 4096, 4096, &data);

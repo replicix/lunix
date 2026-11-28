@@ -80,6 +80,7 @@ pub struct EngineConfig {
     /// order before milestone gcfu), as the negative control of the ledger
     /// invariant. The daemon never sets it.
     #[doc(hidden)]
+    #[cfg(feature = "testsupport")]
     pub legacy_journal_release_at_c9: bool,
     /// FULL commits retained (`last:N`), at least 1.
     pub retain_last: u32,
@@ -154,6 +155,7 @@ impl EngineConfig {
             journal_fill_trigger: 0.5,
             cut_target: Duration::from_secs(1),
             cut_min_bytes: None,
+            #[cfg(feature = "testsupport")]
             legacy_journal_release_at_c9: false,
             retain_last: json.retain_last.max(1),
             verify_reads: json.verify_reads,

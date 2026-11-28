@@ -935,5 +935,6 @@ paths = [
   "crates/lunixd/tests/stack_pgrace.rs",
   "crates/lunixd/tests/stack_throttle.rs",
   "docs/reference/gc.md",
+  "tools/ci.sh",
   "tools/ownership.toml",
 ]

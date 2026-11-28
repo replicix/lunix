@@ -1087,7 +1087,7 @@ impl Inner {
                 .saturating_add(u64::try_from(sealed.bytes.len()).unwrap_or(u64::MAX))
         });
         let mut charge = None;
-        if !self.cfg.legacy_journal_release_at_c9 {
+        if !self.legacy_release() {
             charge = Some(self.release_journal_charge(co, c, store_bytes));
         }
         // C7: the checkpoint hint, then the rollback floor (D19: only after
@@ -1191,6 +1191,19 @@ impl Inner {
             commit_seq,
             cut_seq: WriteSeq(c),
         })
+    }
+
+    /// Tests only: the journal charge is released at C9 (the order before
+    /// milestone gcfu), the negative control of the ledger invariant.
+    fn legacy_release(&self) -> bool {
+        #[cfg(feature = "testsupport")]
+        {
+            self.cfg.legacy_journal_release_at_c9
+        }
+        #[cfg(not(feature = "testsupport"))]
+        {
+            false
+        }
     }
 
     /// Releases the journal charge of every record at or below the cut `c`
