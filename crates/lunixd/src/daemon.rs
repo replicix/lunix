@@ -44,7 +44,7 @@ use crate::device::{
 use crate::registry::Registry;
 use crate::stack::{
     create_volume, effective_space, lock_volume, open_volume, read_pins_unlocked, unlock,
-    AttachCredential, CreateParams, OpenParams, StackError, VolumeStack,
+    AttachCredential, CreateParams, FastRecheck, OpenParams, StackError, VolumeStack,
 };
 use crate::{fsio, lock};
 
@@ -962,11 +962,11 @@ impl Daemon {
         op.gc_pressure_rate_factor = self.cfg.gc_pressure_rate_factor;
         op.gc_condemn_on_cut = self.cfg.gc_condemn_on_cut;
         op.gc_pressure_grace = self.cfg.gc_pressure_grace;
-        op.gc_fast_recheck = Some(
-            self.cfg
-                .gc_fast_recheck
-                .then_some(self.cfg.gc_fast_recheck_delay),
-        );
+        op.gc_fast_recheck = if self.cfg.gc_fast_recheck {
+            FastRecheck::On(self.cfg.gc_fast_recheck_delay)
+        } else {
+            FastRecheck::Off
+        };
         if self.cfg.gc_pressure_grace.is_some() && !self.cfg.gc_fast_recheck {
             tracing::warn!(
                 volume = name,
