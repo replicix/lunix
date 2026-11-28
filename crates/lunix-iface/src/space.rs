@@ -13,7 +13,7 @@
 //!
 //! The ledger is `used = JournalReserved + Segments + Cache + Map + Index +
 //! Commits`; `Headroom` is a pseudo-kind holding the *bounds* charged ahead of
-//! time for commit-time objects. It is conservative between C2 and C9 (journal
+//! time for commit-time objects. It is conservative between C2 and C6 (journal
 //! bytes and segment bytes are both counted) and exact outside that window.
 //! M8, M9, M11 and M17 cite these steps and test them:
 //!
@@ -28,14 +28,15 @@
 //!    `reserve_headroom(Headroom, map_bound + commit_bound + index_bound)` for
 //!    the objects C5, C6 and C8 will create. Neither parks or consults the free
 //!    space limit; they draw on the reserved headroom region.
-//! 3. *C4* (segments sealed): `transfer(Segments, Segments, bound, actual)`.
+//! 3. *C4* (segments sealed; done as soon as the destager returns):
+//!    `transfer(Segments, Segments, bound, actual)`.
 //! 4. *C5, C6, C8* (map pack, commit, index run durable):
 //!    `transfer(Headroom, Map, bound, actual)`, `transfer(Headroom, Commits,
 //!    bound, actual)`, `transfer(Headroom, Index, bound, actual)`.
-//! 5. *C9* (the cut is durable): `release(JournalReserved, charged)` with the
+//! 5. *C6* (the commit is durable): `release(JournalReserved, charged)` with the
 //!    sum of the charges of every record at or below the cut (the same unit,
 //!    encoded record length), whichever ring files the journal recycled
-//!    (ADR-32; `ReclaimReport::bytes` is not the amount), and
+//!    (ADR-32; `ReclaimReport::bytes` is not the amount). C9 does
 //!    `release(Headroom, remainder)` for any bound left unused.
 //! 6. *GC delete*: `release(kind, bytes)` for each file removed, after the
 //!    delete is durable.

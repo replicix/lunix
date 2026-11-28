@@ -919,6 +919,20 @@ impl Inner {
         add(&self.cuts.chunks_sum, outcome.chunks_total);
         let index_inserts = outcome.index_inserts;
         let segments = outcome.segments;
+        // C4 true-up of the ledger, as soon as the destager has returned: the
+        // segments are sealed, so their real sizes replace the uncompressed
+        // bound (it over-counts by about the compression ratio) before the
+        // re-hints and the other steps below, not after them.
+        let seg_actual: u64 = segments.iter().map(|s| s.size_bytes).sum();
+        if let Err(e) = self.space.transfer(
+            SpaceKind::Segments,
+            SpaceKind::Segments,
+            acct.seg_bound,
+            seg_actual,
+        ) {
+            tracing::warn!(error = %e, "ledger transfer failed");
+        }
+        acct.seg_bound = 0;
         // C3, second: compaction re-hints, in their own transaction, only
         // after the destage succeeded (M12c review B-1): a destage that fails
         // (for space, typically) then leaves the map at the tip, so GC (the
@@ -952,16 +966,6 @@ impl Inner {
         // map entry ever names an unsealed segment; here `new_segments` is
         // fixed and the ledger trued up.
         let mut new_segments: Vec<SegId> = segments.iter().map(|s| s.seg).collect();
-        let seg_actual: u64 = segments.iter().map(|s| s.size_bytes).sum();
-        if let Err(e) = self.space.transfer(
-            SpaceKind::Segments,
-            SpaceKind::Segments,
-            acct.seg_bound,
-            seg_actual,
-        ) {
-            tracing::warn!(error = %e, "ledger transfer failed");
-        }
-        acct.seg_bound = 0;
         // Compaction output is named by the first cut after its seal (M17
         // rule 4, N10): the outputs of re-hints applied now or earlier
         // (`pending_named`) and of those deferred by a failed `apply_moved`
@@ -1070,6 +1074,29 @@ impl Inner {
         add(&self.stats.commits, 1);
         self.full.cut_alive(self.clock.monotonic());
         point!(self.points, "engine.c6.committed");
+        // The cut is durable: its journal records no longer count, whichever
+        // ring files the reclaim at C9 recycles (the ledger equals what a
+        // restart would charge, ADR-32 review M4). The store bytes of the cut
+        // are charged already (C4, C5, C6), so from here on they are counted
+        // once, not with the records they came from.
+        let held = self.journal_charged.load(Ordering::Acquire);
+        let (released, left) = self.jcharges.take_upto(c);
+        co.cut_bytes = released;
+        // Hole-only cuts (no segment) say nothing of the factor. Not counted:
+        // the index run of C8 and what superseded map packs free.
+        co.cut_store_bytes = (!segments.is_empty()).then(|| {
+            seg_actual
+                .saturating_add(map_actual)
+                .saturating_add(u64::try_from(sealed.bytes.len()).unwrap_or(u64::MAX))
+        });
+        self.note_store_factor(co);
+        let give = released.min(held);
+        self.journal_charged.fetch_sub(give, Ordering::AcqRel);
+        // The new factor, and nothing in flight, before the release: the
+        // release re-judges the parked requests, and they must read the `J`
+        // that holds the new writes and the factor this cut measured.
+        self.update_store_pace(co, 0);
+        self.space.release(SpaceKind::JournalReserved, give);
         // C7: the checkpoint hint, then the rollback floor (D19: only after
         // C6 is durable, so the floor never exceeds the durable tip).
         let tail = self.journal.tail_after(WriteSeq(c));
@@ -1150,27 +1177,10 @@ impl Inner {
         // The files the reclaim freed, by lane, are the ring's progress (a
         // failed reclaim may have freed some of them); the cut is alive.
         self.note_freed_files();
-        let held = self.journal_charged.load(Ordering::Acquire);
-        let (released, left) = self.jcharges.take_upto(c);
+        // The lanes' backlog is the ring's progress: it follows the reclaim.
         if released > 0 {
             self.note_lane_backlog(&left);
         }
-        co.cut_bytes = released;
-        // Hole-only cuts (no segment) say nothing of the factor. Not counted:
-        // the index run of C8 and what superseded map packs free.
-        co.cut_store_bytes = (!segments.is_empty()).then(|| {
-            seg_actual
-                .saturating_add(map_actual)
-                .saturating_add(u64::try_from(sealed.bytes.len()).unwrap_or(u64::MAX))
-        });
-        self.note_store_factor(co);
-        let give = released.min(held);
-        self.journal_charged.fetch_sub(give, Ordering::AcqRel);
-        // The new factor, and nothing in flight, before the release: the
-        // release re-judges the parked requests, and they must read the `J`
-        // that holds the new writes and the factor this cut measured.
-        self.update_store_pace(co, 0);
-        self.space.release(SpaceKind::JournalReserved, give);
         self.overlay.release(&cut);
         self.abandon(acct);
         co.cut_end = self.clock.monotonic();
