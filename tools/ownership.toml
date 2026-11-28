@@ -912,6 +912,7 @@ paths = [
   "crates/lunix-cli/src/render.rs",
   "crates/lunix-cli/tests/socket.rs",
   "crates/lunix-destage/tests/base_revalidate.rs",
+  "crates/lunix-engine/src/config.rs",
   "crates/lunix-engine/src/coord.rs",
   "crates/lunix-engine/src/engine.rs",
   "crates/lunix-engine/src/full.rs",

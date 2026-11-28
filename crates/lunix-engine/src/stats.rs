@@ -86,7 +86,7 @@ counters!(
 );
 
 /// The bucket of a read part that needed `retries` (at least 1) retries:
-/// 1, 2, 3-4, 5-8, 9 or more.
+/// 1, 2, 3-4, 5-8, 9 or more (the bound, `REVALIDATE_MAX`, caps the last).
 fn retry_bucket(retries: u32) -> usize {
     match retries {
         0 | 1 => 0,

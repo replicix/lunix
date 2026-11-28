@@ -1079,24 +1079,17 @@ impl Inner {
         // restart would charge, ADR-32 review M4). The store bytes of the cut
         // are charged already (C4, C5, C6), so from here on they are counted
         // once, not with the records they came from.
-        let held = self.journal_charged.load(Ordering::Acquire);
-        let (released, left) = self.jcharges.take_upto(c);
-        co.cut_bytes = released;
         // Hole-only cuts (no segment) say nothing of the factor. Not counted:
         // the index run of C8 and what superseded map packs free.
-        co.cut_store_bytes = (!segments.is_empty()).then(|| {
+        let store_bytes = (!segments.is_empty()).then(|| {
             seg_actual
                 .saturating_add(map_actual)
                 .saturating_add(u64::try_from(sealed.bytes.len()).unwrap_or(u64::MAX))
         });
-        self.note_store_factor(co);
-        let give = released.min(held);
-        self.journal_charged.fetch_sub(give, Ordering::AcqRel);
-        // The new factor, and nothing in flight, before the release: the
-        // release re-judges the parked requests, and they must read the `J`
-        // that holds the new writes and the factor this cut measured.
-        self.update_store_pace(co, 0);
-        self.space.release(SpaceKind::JournalReserved, give);
+        let mut charge = None;
+        if !self.cfg.legacy_journal_release_at_c9 {
+            charge = Some(self.release_journal_charge(co, c, store_bytes));
+        }
         // C7: the checkpoint hint, then the rollback floor (D19: only after
         // C6 is durable, so the floor never exceeds the durable tip).
         let tail = self.journal.tail_after(WriteSeq(c));
@@ -1160,11 +1153,14 @@ impl Inner {
         self.full.cut_alive(self.clock.monotonic());
         point!(self.points, "engine.c8.index");
         // C9: reclaim the journal below the cut, release the overlay.
-        // The ring files are the journal's to recycle; the charge of every
-        // record at or below the cut goes now, whichever files were reused
-        // (ADR-32 review M4): the ledger then equals what a restart charges.
-        // Cleared before the reclaim: a write that parks again while the
-        // reclaim goes on (it wakes lane by lane) keeps the flag.
+        // The ring files are the journal's to recycle; the charge of the
+        // records went at C6 (`release_journal_charge`), which woke the
+        // writers parked on the ledger before the ring is reclaimed. One of
+        // them can find the ring still full, give its charge back and set
+        // `journal_full`; the flag is cleared here, before the reclaim, and
+        // `signal_queues` below runs every queue again, so such a write is
+        // re-judged against the reclaimed ring. A write that parks again
+        // while the reclaim goes on (it wakes lane by lane) keeps the flag.
         self.journal_full.store(false, Ordering::Release);
         match &tail {
             Ok(t) => {
@@ -1177,6 +1173,9 @@ impl Inner {
         // The files the reclaim freed, by lane, are the ring's progress (a
         // failed reclaim may have freed some of them); the cut is alive.
         self.note_freed_files();
+        // Test-only legacy order: the release at C9, after the reclaim.
+        let (released, left) =
+            charge.unwrap_or_else(|| self.release_journal_charge(co, c, store_bytes));
         // The lanes' backlog is the ring's progress: it follows the reclaim.
         if released > 0 {
             self.note_lane_backlog(&left);
@@ -1192,6 +1191,32 @@ impl Inner {
             commit_seq,
             cut_seq: WriteSeq(c),
         })
+    }
+
+    /// Releases the journal charge of every record at or below the cut `c`
+    /// (ADR-32 review M4: the ledger then equals what a restart charges) and
+    /// notes the cut's drain figures. Called once per cut, at C6 once the
+    /// commit is durable. Returns the bytes released and the lanes that still
+    /// hold records above the cut.
+    fn release_journal_charge(
+        &self,
+        co: &mut Coord,
+        c: u64,
+        store_bytes: Option<u64>,
+    ) -> (u64, Vec<bool>) {
+        let held = self.journal_charged.load(Ordering::Acquire);
+        let (released, left) = self.jcharges.take_upto(c);
+        co.cut_bytes = released;
+        co.cut_store_bytes = store_bytes;
+        self.note_store_factor(co);
+        let give = released.min(held);
+        self.journal_charged.fetch_sub(give, Ordering::AcqRel);
+        // The new factor, and nothing in flight, before the release: the
+        // release re-judges the parked requests, and they must read the `J`
+        // that holds the new writes and the factor this cut measured.
+        self.update_store_pace(co, 0);
+        self.space.release(SpaceKind::JournalReserved, give);
+        (released, left)
     }
 
     /// C5. Returns the root and the sealed packs with their sizes.

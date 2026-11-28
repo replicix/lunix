@@ -76,6 +76,11 @@ pub struct EngineConfig {
     /// of the journal, the default). Tests that want cuts of a record or two
     /// set it small; the daemon never does.
     pub cut_min_bytes: Option<u64>,
+    /// Tests only: release the journal charge at C9, after the reclaim (the
+    /// order before milestone gcfu), as the negative control of the ledger
+    /// invariant. The daemon never sets it.
+    #[doc(hidden)]
+    pub legacy_journal_release_at_c9: bool,
     /// FULL commits retained (`last:N`), at least 1.
     pub retain_last: u32,
     /// Recompute chunk ids on every store read.
@@ -149,6 +154,7 @@ impl EngineConfig {
             journal_fill_trigger: 0.5,
             cut_target: Duration::from_secs(1),
             cut_min_bytes: None,
+            legacy_journal_release_at_c9: false,
             retain_last: json.retain_last.max(1),
             verify_reads: json.verify_reads,
             read_cache_max: json.read_cache_max,

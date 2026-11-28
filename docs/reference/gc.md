@@ -402,7 +402,7 @@ lets it run recheck-only passes (above).
     recheck that un-condemned). The log line `gc: the grace in force
     changed` carries `segment_from_ms` and `segment_to_ms` too. The engine's
     status adds `read_retry_max` and `read_retry_hist` (read parts by the
-    retries they needed: 1, 2, 3-4, 5-8, 9-16; not checkpoint slots, like
+    retries they needed: 1, 2, 3-4, 5-8, 9 or more (at most 16); not checkpoint slots, like
     the ages) and `read_stale_age_min_ms` and `read_stale_age_max_ms`: how long
     a read part held its hint (the engine's monotonic clock, since the part
     took the entry from the map) when its extent was gone and the block's

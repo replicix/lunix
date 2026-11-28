@@ -2149,6 +2149,9 @@ impl Gc {
                         );
                     }
                 }
+                if let ObjectRef::Segment(s) = obj {
+                    self.held_for_full.remove(&s);
+                }
                 self.list.entries.remove(&obj);
                 self.grace.remove(&obj);
                 self.list_dirty = true;
@@ -2201,6 +2204,9 @@ impl Gc {
         if let ObjectRef::Segment(s) = obj {
             self.retire(view, s)?;
             self.proposed.remove(&s);
+        }
+        if let ObjectRef::Segment(s) = obj {
+            self.held_for_full.remove(&s);
         }
         self.list.entries.remove(&obj);
         self.grace.remove(&obj);
@@ -2411,6 +2417,9 @@ impl Gc {
         }
         if !matches!(obj, ObjectRef::Commit(_)) {
             point!(self.points, "gc.delete.after_dirsync");
+        }
+        if let ObjectRef::Segment(s) = obj {
+            self.held_for_full.remove(&s);
         }
         self.list.entries.remove(&obj);
         self.grace.remove(&obj);

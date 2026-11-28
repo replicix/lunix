@@ -63,7 +63,7 @@ pub struct EngineStats {
     /// 0 when no part retried. Not a checkpoint slot: a restart clears it.
     pub read_retry_max: u64,
     /// Read parts that retried, by how many retries they needed: 1, 2, 3-4,
-    /// 5-8, 9-16 (the last also holds the parts that gave up). Since the
+    /// 5-8, 9 or more (at most `REVALIDATE_MAX`; the last also holds the parts that gave up). Since the
     /// engine started; not a checkpoint slot.
     pub read_retry_hist: [u64; 5],
     /// Nanoseconds spent per destage stage: hash, dedup, compress, seal, append.
