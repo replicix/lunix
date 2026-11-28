@@ -199,6 +199,12 @@ pub enum LogLine {
     },
     /// INFO `write throttle off`.
     Off {
+        /// The gate's figures at the observation that saw `open`, so a line
+        /// logged while the headroom was short can be explained.
+        headroom: u64,
+        soft: u64,
+        limit: u64,
+        used: u64,
         throttled_ms: u64,
         delayed_writes: u64,
         delayed_ms: u64,
@@ -294,6 +300,10 @@ impl ThrottleWatch {
                     out.push(self.not_full(snap, now));
                 }
                 out.push(LogLine::Off {
+                    headroom: t.headroom,
+                    soft: t.soft,
+                    limit: snap.limit,
+                    used: snap.used(),
                     throttled_ms: t.throttled_ms,
                     delayed_writes: t.delayed_writes,
                     delayed_ms: t.delayed_ms,
@@ -498,11 +508,19 @@ impl Inner {
                 "write throttle"
             ),
             LogLine::Off {
+                headroom,
+                soft,
+                limit,
+                used,
                 throttled_ms,
                 delayed_writes,
                 delayed_ms,
                 delay_max_ms,
             } => tracing::info!(
+                headroom,
+                soft,
+                limit,
+                used,
                 throttled_ms,
                 delayed_writes,
                 delayed_ms,
@@ -569,7 +587,7 @@ impl Inner {
 mod tests {
     use super::*;
     use lunix_format::IdLen;
-    use lunix_iface::space::ThrottleFigures;
+    use lunix_iface::space::{SpaceKind, ThrottleFigures};
 
     fn secs(s: u64) -> Duration {
         Duration::from_secs(s)
@@ -790,6 +808,32 @@ mod tests {
             "{off:?}"
         );
         assert!(lines(ThrottleState::Open, 200).is_empty());
+    }
+
+    #[test]
+    fn the_off_line_carries_the_headroom_figures_it_saw() {
+        let mut w = ThrottleWatch::default();
+        let mut on = snap(ThrottleState::Slowdown);
+        on.throttle.headroom = 100;
+        on.throttle.soft = 400;
+        assert_eq!(w.observe(&on, Pressure::Raised, secs(1)).len(), 1);
+        // The gate saw `open` because the headroom jumped over the soft mark.
+        let mut open = snap(ThrottleState::Open);
+        open.throttle.headroom = 450;
+        open.throttle.soft = 400;
+        open.by_kind[SpaceKind::Segments.index()] = 300;
+        let off = w.observe(&open, Pressure::Raised, secs(10));
+        let [LogLine::Off {
+            headroom,
+            soft,
+            limit,
+            used,
+            ..
+        }] = off.as_slice()
+        else {
+            panic!("one Off line expected: {off:?}");
+        };
+        assert_eq!((*headroom, *soft, *limit, *used), (450, 400, 1000, 300));
     }
 
     #[test]
