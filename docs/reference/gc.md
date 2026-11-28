@@ -401,12 +401,40 @@ lets it run recheck-only passes (above).
     those, never below the key), `pgrace_uncondemned` (the same test for a
     recheck that un-condemned). The log line `gc: the grace in force
     changed` carries `segment_from_ms` and `segment_to_ms` too. The engine's
-    status adds `read_stale_age_min_ms` and `read_stale_age_max_ms`: how long
+    status adds `read_retry_max` and `read_retry_hist` (read parts by the
+    retries they needed: 1, 2, 3-4, 5-8, 9-16; not checkpoint slots, like
+    the ages) and `read_stale_age_min_ms` and `read_stale_age_max_ms`: how long
     a read part held its hint (the engine's monotonic clock, since the part
     took the entry from the map) when its extent was gone and the block's
     entry had changed; they are not checkpoint slots (a restart clears
     them), and the minimum must not be below the short grace in force when
     the segment went (0 and 0 without a sample).
+  - *The destage base read (`read_base`) and its errors.* A partial overwrite
+    reads its base chunk from the map entry it took at the start of the cut
+    and does not look the block up again; its only recovery is the index
+    (candidates by id prefix, each confirmed by full id and tag). Which
+    error means what, and what the cut does:
+
+    | error of the base read | meaning | today | if the entry could change under the cut |
+    |---|---|---|---|
+    | `NotFound`, `Corrupt` (hint outside the segment) | segment gone or moved, or damaged | index fallback, else the cut fails `Permanent` (nothing applied, no auth count) | retry through the map only if the entry changed, once |
+    | `Auth` | wrong tag or id at the hint | index fallback, else `Permanent`; counted in `extent_auth_failures` at once | retry only if the entry changed, and count only for the entry the map still names (as C7) |
+    | `Io`, `Busy` and the rest | host failure | propagate (`Transient` or `Stop`) | unchanged, never retried |
+
+    The retry is **not implemented, because it cannot be reached**: a base
+    entry comes from the map at the tip, a segment the tip names is live in
+    every mark, and no collector call overlaps a cut (the coordinator mutex;
+    `precheck` needs the map at the tip). It becomes reachable only if GC (a
+    delete, a compaction re-hint or a punch) may run during a cut (the second
+    collector thread of candidate G4, or deletes off the coordinator). That
+    change must then add the retry above with these conditions: only on an
+    observed change of the map entry (an unchanged entry is tamper and stays
+    fatal and counted), the retried bytes verified in full against the new
+    entry's prefix and tag, a hole or a failed lookup keeps the original error
+    (never zeros), and a test pair that flips an extent under an unchanged entry
+    and must fail. The ignored test
+    `a_move_racing_the_base_read_is_found_through_the_map_when_the_index_lags`
+    (`lunix-destage/tests/base_revalidate.rs`) is the case to turn on then.
   - *Alarms:* `read_revalidate_exhausted > 0`; `extent_auth_failures > 0`
     with no injected damage; `read_stale_age_min_ms` below the grace;
     `pgrace_min_wait_ms` below the key; any guest `EIO`.
