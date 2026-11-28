@@ -906,3 +906,27 @@ paths = [
   "crates/lunix-ublk/src/queue.rs",
   "tools/ownership.toml",
 ]
+
+[gcfu]
+paths = [
+  "crates/lunix-cli/src/render.rs",
+  "crates/lunix-destage/tests/base_revalidate.rs",
+  "crates/lunix-engine/src/coord.rs",
+  "crates/lunix-engine/src/gc.rs",
+  "crates/lunix-engine/src/pressure.rs",
+  "crates/lunix-engine/src/read.rs",
+  "crates/lunix-engine/src/stats.rs",
+  "crates/lunix-engine/tests/revalidate.rs",
+  "crates/lunix-engine/tests/commit_space.rs",
+  "crates/lunix-gc/src/collector.rs",
+  "crates/lunix-iface/src/gc.rs",
+  "crates/lunix-iface/src/stats.rs",
+  "crates/lunix-iface/tests/ctl.rs",
+  "crates/lunixd/src/daemon.rs",
+  "crates/lunixd/src/stack/mod.rs",
+  "crates/lunixd/tests/stack_gc_kill.rs",
+  "crates/lunixd/tests/stack_pgrace.rs",
+  "crates/lunixd/tests/stack_throttle.rs",
+  "docs/reference/gc.md",
+  "tools/ownership.toml",
+]
