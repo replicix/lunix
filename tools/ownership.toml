@@ -955,3 +955,10 @@ paths = [
   "tests/perf/seqprof-analyze.py",
   "tools/ownership.toml",
 ]
+
+[readceil]
+paths = [
+  "docs/plans/v1/reports/p1-readceil.md",
+  "tests/perf/readceil.sh",
+  "tools/ownership.toml",
+]
