@@ -946,3 +946,12 @@ paths = [
   "docs/plans/v1/reports/p1-gates.md",
   "tools/ownership.toml",
 ]
+
+[seqprof]
+paths = [
+  "docs/plans/v1/reports/p1-seqprof.md",
+  "tests/perf/seqprof.sh",
+  "tests/perf/seqprof-side.sh",
+  "tests/perf/seqprof-analyze.py",
+  "tools/ownership.toml",
+]
