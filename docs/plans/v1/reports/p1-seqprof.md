@@ -175,7 +175,7 @@ repository.
   start; the second start refused on its leftovers check and nothing was touched. Both runs were discarded and repeated.
 - The first block-trace attributed bytes without the device, so it counted the ublk device's requests too; fixed in the
   sidecar and repeated (the reported split is from the repeated traces).
-- No gdb, no signals to the daemon; no EC2 actions. Remote build tree, scratch and the RAM device were removed; no ublk
+- No gdb, no signals to the daemon; no machine start or stop. Remote build tree, scratch and the RAM device were removed; no ublk
   device, `lunixd`, `fio`, `perf`, `brd` or `null_blk` left on the host (`ublk_drv` stays loaded, as before).
 - Reclaim zero rewrite share is an upper bound (all `lunix-coord` device writes: 1.4-1.6 % of guest bytes), because the
   trace does not separate it from map and commit writes.
