@@ -939,3 +939,10 @@ paths = [
   "tools/ci.sh",
   "tools/ownership.toml",
 ]
+
+[gates]
+paths = [
+  "bench/phase1/exit/crashpoints-table.md",
+  "docs/plans/v1/reports/p1-gates.md",
+  "tools/ownership.toml",
+]
