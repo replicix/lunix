@@ -513,10 +513,9 @@ pub struct OpenParams {
     /// The compaction rate's multiple while writes are slowed (the daemon's
     /// `gc_pressure_rate_factor`).
     pub gc_pressure_rate_factor: u64,
-    /// Recheck-only GC passes under pressure, with their delay (the daemon's
-    /// `gc_fast_recheck` and `gc_fast_recheck_delay_ms`; `None`: whatever
-    /// `gc` says; `Some(None)`: off; the default is on, 1 s).
-    pub gc_fast_recheck: Option<Option<std::time::Duration>>,
+    /// Recheck-only GC passes under pressure (the daemon's `gc_fast_recheck`
+    /// and `gc_fast_recheck_delay_ms`; the default is on, 1 s).
+    pub gc_fast_recheck: FastRecheck,
     /// The engine's per-segment reference table (the daemon's
     /// `gc_condemn_on_cut`); `Shadow` also makes the engine switch the
     /// collector's counting of the tip root's entries on.
@@ -534,6 +533,25 @@ pub struct OpenParams {
     /// `max(gc_rate, 16 MiB/s)` (`None`). Tests only: a slow band lets a
     /// small volume hold writes for seconds; the daemon never sets it.
     pub throttle_mid_rate: Option<u64>,
+}
+
+/// Recheck-only GC passes under pressure, as `OpenParams` asks for them.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum FastRecheck {
+    /// Whatever `OpenParams::gc` says.
+    UseConfig,
+    /// Off.
+    Off,
+    /// On, with this delay after the end of the previous pass.
+    On(std::time::Duration),
+}
+
+fn apply_fast_recheck(gc: &mut lunix_gc::GcConfig, f: FastRecheck) {
+    match f {
+        FastRecheck::UseConfig => {}
+        FastRecheck::Off => gc.fast_recheck = None,
+        FastRecheck::On(d) => gc.fast_recheck = Some(d),
+    }
 }
 
 impl OpenParams {
@@ -558,7 +576,7 @@ impl OpenParams {
             full_timeout: lunix_space::DEFAULT_FULL_TIMEOUT,
             throttle: lunix_space::ThrottleConfig::default(),
             gc_pressure_rate_factor: 4,
-            gc_fast_recheck: Some(Some(std::time::Duration::from_secs(1))),
+            gc_fast_recheck: FastRecheck::On(std::time::Duration::from_secs(1)),
             gc_condemn_on_cut: lunix_engine::CondemnOnCut::On,
             gc_pressure_grace: Some(std::time::Duration::from_millis(2_000)),
             #[cfg(feature = "crashpoints")]
@@ -913,9 +931,7 @@ pub fn open_volume(p: OpenParams) -> Result<VolumeStack, StackError> {
     }
     let dir: Arc<dyn VolumeDir> = Arc::new(store.clone());
     let mut gc_config = p.gc.unwrap_or_else(lunix_gc::GcConfig::daemon);
-    if let Some(fast) = p.gc_fast_recheck {
-        gc_config.fast_recheck = fast;
-    }
+    apply_fast_recheck(&mut gc_config, p.gc_fast_recheck);
     let deps = EngineDeps {
         dir: Arc::clone(&dir),
         segments: Arc::new(store.clone()),
@@ -978,4 +994,33 @@ pub fn open_volume(p: OpenParams) -> Result<VolumeStack, StackError> {
         compact_runs,
         borrows,
     })
+}
+
+#[cfg(test)]
+mod fast_recheck_tests {
+    use super::*;
+    use std::time::Duration;
+
+    fn base() -> lunix_gc::GcConfig {
+        let mut g = lunix_gc::GcConfig::daemon();
+        g.fast_recheck = Some(Duration::from_secs(7));
+        g
+    }
+
+    #[test]
+    fn each_variant_sets_the_collector_as_named() {
+        let mut g = base();
+        apply_fast_recheck(&mut g, FastRecheck::UseConfig);
+        assert_eq!(g.fast_recheck, Some(Duration::from_secs(7)), "kept");
+        apply_fast_recheck(&mut g, FastRecheck::On(Duration::from_secs(1)));
+        assert_eq!(g.fast_recheck, Some(Duration::from_secs(1)));
+        apply_fast_recheck(&mut g, FastRecheck::Off);
+        assert_eq!(g.fast_recheck, None, "off must clear a configured delay");
+    }
+
+    #[test]
+    fn the_default_is_on_for_one_second() {
+        let p = OpenParams::new(PathBuf::new(), 1);
+        assert_eq!(p.gc_fast_recheck, FastRecheck::On(Duration::from_secs(1)));
+    }
 }

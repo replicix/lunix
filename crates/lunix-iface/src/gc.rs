@@ -547,6 +547,10 @@ pub struct GcStatusSnapshot {
     /// Of those, the segments (a segment may use the short grace under
     /// pressure; packs, runs and commit objects may not).
     pub condemned_segments: u64,
+    /// Of those, the segments whose delete waits for a FULL that names the
+    /// live copies of their ids (a commit, not time): they cannot be deleted
+    /// by waiting out a grace.
+    pub condemned_segments_held: u64,
     /// Segments with pending `moved` records.
     pub moved_pending: u64,
     /// The last completed pass.

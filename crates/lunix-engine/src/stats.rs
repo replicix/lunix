@@ -17,6 +17,10 @@ macro_rules! counters {
             stale_age_min_p1: AtomicU64,
             /// Greatest age (ms) of such a hint. Not a checkpoint slot.
             stale_age_max: AtomicU64,
+            /// Most retries of one read part. Not a checkpoint slot.
+            retry_max: AtomicU64,
+            /// Read parts by retries needed (see `EngineStats::read_retry_hist`).
+            retry_hist: [AtomicU64; 5],
         }
 
         impl Counters {
@@ -35,6 +39,14 @@ macro_rules! counters {
                         .load(Ordering::Relaxed)
                         .saturating_sub(1),
                     read_stale_age_max_ms: self.stale_age_max.load(Ordering::Relaxed),
+                    read_retry_max: self.retry_max.load(Ordering::Relaxed),
+                    read_retry_hist: [
+                        self.retry_hist[0].load(Ordering::Relaxed),
+                        self.retry_hist[1].load(Ordering::Relaxed),
+                        self.retry_hist[2].load(Ordering::Relaxed),
+                        self.retry_hist[3].load(Ordering::Relaxed),
+                        self.retry_hist[4].load(Ordering::Relaxed),
+                    ],
                 }
             }
 
@@ -73,7 +85,32 @@ counters!(
     read_revalidate_exhausted,
 );
 
+/// The bucket of a read part that needed `retries` (at least 1) retries:
+/// 1, 2, 3-4, 5-8, 9 or more (the bound, `REVALIDATE_MAX`, caps the last).
+fn retry_bucket(retries: u32) -> usize {
+    match retries {
+        0 | 1 => 0,
+        2 => 1,
+        3..=4 => 2,
+        5..=8 => 3,
+        _ => 4,
+    }
+}
+
 impl Counters {
+    /// Records a read part that ended after `retries` retries; nothing for
+    /// one that never retried. Cold path.
+    pub(crate) fn note_read_retries(&self, retries: u32) {
+        if retries == 0 {
+            return;
+        }
+        self.retry_max
+            .fetch_max(u64::from(retries), Ordering::Relaxed);
+        if let Some(b) = self.retry_hist.get(retry_bucket(retries)) {
+            b.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
     /// Records the age, in milliseconds, of a hint that went stale under a
     /// read (a `NotFound` after the block's entry changed). Cold path.
     pub(crate) fn note_stale_age(&self, ms: u64) {

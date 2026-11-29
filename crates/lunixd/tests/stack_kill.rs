@@ -67,6 +67,7 @@ use lunix_engine::{CommitOutcome, EngineConfig, OnJournalDamage};
 use lunix_format::{CryptoMode, WriteSeq};
 use lunix_gc::GcConfig;
 use lunix_iface::block::BlockEngine;
+use lunix_iface::space::{SpaceGate, SpaceKind};
 use lunixd::testsupport::{
     assert_no_gc_work, close, damage_journal, fsck, fsck_binary, payload, DeviceModel, Driver,
     ModelOp, Scratch, TestRng, TestVolume, VolumeBuilder,
@@ -75,6 +76,18 @@ use lunixd::testsupport::{
 const BLOCK: u64 = 4096;
 const SIZE0: u64 = 64 << 20;
 const QUEUES: u16 = 2;
+
+/// `JournalReserved` against the engine's own journal charge (what a restart
+/// computes from the records above the tip, then kept per cut).
+fn assert_journal_ledger(stack: &lunixd::stack::VolumeStack, what: &str, when: &str) {
+    let ledger = stack.space.snapshot().by_kind[SpaceKind::JournalReserved.index()];
+    assert_eq!(
+        ledger,
+        stack.engine.journal_charged(),
+        "{what}: the journal ledger differs from the engine's charge {when}"
+    );
+}
+
 /// The prep child's kill: inside its first commit, after the first segment
 /// is sealed.
 const PREP_KILL: &str = "destage.after_segment_seal:1";
@@ -713,6 +726,8 @@ fn verify(cfg: &Config, p: &Prepared, what: &str, tally: &mut Tally) {
             o.on_journal_damage = OnJournalDamage::Refuse;
         })
         .unwrap_or_else(|e| panic!("{what}: open after the kill (refuse): {e}"));
+    // The ledger equals what the restart charged (the records above the tip).
+    assert_journal_ledger(&stack, what, "after the kill");
     let size = stack.engine.size_bytes();
     let mut d = Driver::new(&stack).expect("driver");
     let mut actual = d
@@ -748,6 +763,9 @@ fn verify(cfg: &Config, p: &Prepared, what: &str, tally: &mut Tally) {
         .unwrap_or_else(|s| panic!("{what}: read-back: {s:?}"));
     assert!(back == actual, "{what}: read-back after recovery differs");
     settle_gc(&stack, &mut d, &actual, what);
+    // Live ledger against the engine's own charge list, after the writes and
+    // their cuts: the release at C6 left neither a leak nor a double release.
+    assert_journal_ledger(&stack, what, "before the close");
     drop(d);
     close(stack).unwrap_or_else(|e| panic!("{what}: close: {e}"));
     let stack = p
@@ -757,6 +775,14 @@ fn verify(cfg: &Config, p: &Prepared, what: &str, tally: &mut Tally) {
             o.on_journal_damage = OnJournalDamage::Refuse;
         })
         .unwrap_or_else(|e| panic!("{what}: second open: {e}"));
+    // The close cut every record: a restart charges nothing, and so does the
+    // ledger.
+    assert_journal_ledger(&stack, what, "after the clean close");
+    assert_eq!(
+        stack.space.snapshot().by_kind[SpaceKind::JournalReserved.index()],
+        0,
+        "{what}: records left charged after a clean close"
+    );
     let mut d = Driver::new(&stack).expect("driver");
     let again = d
         .read_all(size)

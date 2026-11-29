@@ -236,6 +236,17 @@ pub fn status(out: &mut dyn Write, s: &VolumeStatusBody) -> io::Result<()> {
             ),
         )?;
     }
+    if st.read_retry_max > 0 {
+        let h = st.read_retry_hist;
+        kv(
+            out,
+            "read retries",
+            &format!(
+                "at most {} per part; parts by retries 1: {}, 2: {}, 3-4: {}, 5-8: {}, 9+: {}",
+                st.read_retry_max, h[0], h[1], h[2], h[3], h[4]
+            ),
+        )?;
+    }
     if st.read_stale_age_max_ms > 0 {
         kv(
             out,

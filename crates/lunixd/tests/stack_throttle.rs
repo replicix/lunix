@@ -1095,7 +1095,8 @@ fn with_the_band_off_the_volume_is_never_paced() {
     }
     q.wait_all(Duration::from_secs(20));
     assert_eq!(stack.space.fulls(), 0, "the volume latched full");
-    eprintln!("pace-off: {stopped} polls in the bounded stop");
+    let stops = stack.space.snapshot().throttle.stops;
+    eprintln!("pace-off: {stopped} polls in the bounded stop, {stops} stops");
     assert_eq!(stack.engine.gc_pressure(), lunix_engine::Pressure::Normal);
     drop(q);
     close(stack).expect("close");

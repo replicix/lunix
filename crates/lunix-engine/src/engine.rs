@@ -172,7 +172,7 @@ pub(crate) struct Inner {
     /// A write found the journal ring full (a cut is wanted).
     pub(crate) journal_full: AtomicBool,
     /// `JournalReserved` bytes the engine holds: the records admitted and not
-    /// yet at or below a durable cut (C9 releases per cut, `jcharges`).
+    /// yet at or below a durable cut (C6 releases per cut, `jcharges`).
     pub(crate) journal_charged: AtomicU64,
     pub(crate) coord: Mutex<Coord>,
     /// The tip's figures as the coordinator last published them (ADR-33 T5):
@@ -212,7 +212,7 @@ pub(crate) struct Inner {
     /// The bounded full volume (ADR-32): ring-full deadlines, the discard cut.
     pub(crate) full: FullState,
     /// The `JournalReserved` charge of every record above the last cut,
-    /// released per cut at C9 (ADR-32 review M4).
+    /// released per cut at C6, once the commit is durable (ADR-32 review M4).
     pub(crate) jcharges: JournalCharges,
     /// Ring waits and the last cut (ADR-33), read without the coordinator.
     pub(crate) cuts: crate::cut::CutCounters,

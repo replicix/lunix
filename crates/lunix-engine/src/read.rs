@@ -274,6 +274,7 @@ impl ReadCtx {
         let mut retries = 0;
         loop {
             let Some(e) = entry else {
+                self.reader.stats.note_read_retries(retries);
                 return Ok(vec![0; job.len]);
             };
             let mut auth = 0;
@@ -282,6 +283,7 @@ impl ReadCtx {
                     if auth > 0 {
                         self.settle_auth(job.ci, &e, auth);
                     }
+                    self.reader.stats.note_read_retries(retries);
                     return data
                         .get(job.chunk_off..job.chunk_off + job.len)
                         .map(<[u8]>::to_vec)
@@ -298,7 +300,10 @@ impl ReadCtx {
                     held_since = self.clock.monotonic();
                     retries += 1;
                 }
-                None => return Err(err),
+                None => {
+                    self.reader.stats.note_read_retries(retries);
+                    return Err(err);
+                }
             }
         }
     }

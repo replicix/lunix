@@ -7,7 +7,9 @@
 //!
 //! `read_base` does not look the chunk up in the map again; it falls back to
 //! the chunk index by id prefix. The tests below pin what that gives today.
-//! The one that needs the map re-lookup is `#[ignore]`d.
+//! The one that needs the map re-lookup is `#[ignore]`d: it is unreachable
+//! while no collector call overlaps a cut (docs/reference/gc.md, "The destage
+//! base read").
 
 mod common;
 
@@ -230,7 +232,7 @@ fn a_move_racing_the_base_read_is_found_through_the_index() {
 /// the short-grace design; the daemon avoids it only by never running a GC
 /// step during a cut.
 #[test]
-#[ignore = "read_base does not re-resolve through the map: fails by design today (short-grace finding)"]
+#[ignore = "unreachable while no GC call overlaps a cut; see docs/reference/gc.md, the destage base read (G4 makes it reachable)"]
 fn a_move_racing_the_base_read_is_found_through_the_map_when_the_index_lags() {
     for (name, codec) in codecs(CS) {
         let r = rig_with(codec);

@@ -44,7 +44,7 @@
 //!   holds after a normal commit took the holes, after `commit_now`, and
 //!   after a restart (the last such commit is then taken to be the tip).
 //! * **`JournalReserved` is released per cut** (review M4): every record's
-//!   charge is kept by `write_seq` and released at C9 for every record at or
+//!   charge is kept by `write_seq` and released at C6 for every record at or
 //!   below the cut, whichever ring files the journal recycled. The ledger
 //!   then equals what a restart charges (the records above the cut).
 //!
@@ -371,7 +371,7 @@ impl JournalCharges {
     /// order, at which the charges since the last cut reach `budget` and
     /// `write_seq >= floor`; `c` when they do not reach it by `c`. Every
     /// record at or below the answer is in the cut, whichever lane holds it.
-    /// Reads only: the charges go at C9 (`take_upto`).
+    /// Reads only: the charges go at C6 (`take_upto`).
     pub(crate) fn cut_for(&self, budget: u64, floor: u64, c: u64) -> u64 {
         // The coordinator holds every stream at once, in a fixed order; a
         // queue thread holds one lane's at a time, so this cannot deadlock.
