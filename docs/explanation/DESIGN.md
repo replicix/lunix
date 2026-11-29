@@ -1912,7 +1912,8 @@ journal and the store
 |---|---|---|
 | 4K random write | ≥ 100 % of raw 4 KiB random write | 134-670 % |
 | sequential write | ≥ 90 % of the device ceiling, raw sequential write / measured device write amplification (journal + store + other bytes per guest byte), so the bar holds for any data compressibility | 98-100 % (amplification 1.55 at 50 % compressible data) |
-| cache-hit reads | to be set against the ublk null-target ceiling | pending |
+| 4K random read, cache hits | ≥ 60 % of the same-session ublk null target, with 3 or more loaded queues and the null rate the median of 6 or more runs ([p1-readceil](../plans/v1/reports/p1-readceil.md)) | 79 % (715 K against 904 K IOPS) |
+| sequential read, cache hits | ≥ 40 % of the same-session ublk null target | 48-50 % (9.6-9.8 against 20 GB/s) |
 
 The measured baseline is in [bench/BASELINE.md](../../bench/BASELINE.md),
 with the §20 target table and a "ceiling measured / target / status"
