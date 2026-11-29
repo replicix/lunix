@@ -1902,6 +1902,18 @@ write cell is valid only if it was not throttled (`throttled_ms` and
 | cold sequential read, same region | ≥ 1 GB/s with readahead and parallel ranged GETs |
 | sync-mode fsync latency | ≈ 2 PUT RTT for an ext4/xfs fsync (FLUSH, then FUA; ADR-28), 1 RTT for a data-only fdatasync, plus `sync_dirty_max / goodput` under a bulk writer. S3 Standard, measured in phase 0 from the same region: 4 KiB PUT p50 30 ms, 1 MiB p50 70-78 ms, two serial 4 KiB create-only PUTs p50 54 ms / p99 94 ms ([s3probe](../../bench/s3probe/RESULTS.md)). Express One Zone: PUT p99 ~7 ms at 4 KB, same AZ ([fact-check §C](research/2026-11-11-fact-check.md)) |
 
+**Required ratios (ADR-33 W9, set 2026-11-29 by the maintainer).** The
+NVMe rows above are an illustration. The phase-1 bars are relative to the
+host's raw rates, measured back to back on the device that holds the
+journal and the store
+([p1-seqprof](../plans/v1/reports/p1-seqprof.md)):
+
+| workload | bar | measured 2026-11-29 |
+|---|---|---|
+| 4K random write | ≥ 100 % of raw 4 KiB random write | 134-670 % |
+| sequential write | ≥ 90 % of the device ceiling, raw sequential write / measured device write amplification (journal + store + other bytes per guest byte), so the bar holds for any data compressibility | 98-100 % (amplification 1.55 at 50 % compressible data) |
+| cache-hit reads | to be set against the ublk null-target ceiling | pending |
+
 The measured baseline is in [bench/BASELINE.md](../../bench/BASELINE.md),
 with the §20 target table and a "ceiling measured / target / status"
 column. The framework ceiling of libublk's null target at 4 KiB random
