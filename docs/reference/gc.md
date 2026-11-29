@@ -25,9 +25,11 @@ collector steps on for up to a third of that cut's time, at most 1 s
 (`gc_share`): under writes that keep the coordinator cutting it gets about a
 quarter of it, and the next cut waits that long. Under writes, pending
 compaction moves cut at most once a second while a pass is busy (on an idle
-volume at once). The urgent pass
-and a dry run are one call each and hold the coordinator for a whole mark
-(and the urgent pass's compaction).
+volume at once). A dry run is one call
+and holds the coordinator for a whole mark. The space ladder's urgent pass is
+**stepped** (below, "The space ladder"): budgeted calls with the coordinator
+released between them; only the synchronous urgent pass of a commit that failed
+for space (`space_short`) still holds it for a whole mark.
 
 A pass runs when the
 previous one ended at least 30 s ago and something may have changed: a new
@@ -70,7 +72,7 @@ While the engine reports pressure (the gate paces or holds writes; the engine
 tells the collector before every call, `Collector::set_pressure`) and a listed
 object's grace has ended, a third kind of pass does not wait for the regular
 schedule: `gc_fast_recheck_delay_ms` (1 s) after the end of that grace, and
-not before three times the previous pass's mark time has passed since the end
+not before one times the previous pass's mark time has passed since the end
 of the previous pass (the duty cap), it runs mark, condemn, delete and ends.
 **This counts the delay from the end of the grace only, not from the end of the
 previous pass; the design note (c5-recheck-design 1.2) and the simulator count
@@ -88,9 +90,11 @@ recheck-only one. When pressure shortens the grace (the floor), the objects
 whose shorter grace has ended count at once, whatever the time of the last mark
 (which judged them with the longer one). After an abandoned pass recheck-only
 passes wait for a regular one. A requested pass is always the whole sequence.
-With a mark of 1.67 s or more, `3 x mark` is at least the regular gap
-(`min(busy_interval, pass_interval)`, 5 s), so the regular pass is always due
-first and no recheck-only pass runs: the lag floor is then `3 x mark`. `lunix gc
+The duty cap of the recheck-only pass is **one times** the last mark (B2, 2026-11-29: it
+was three times, which with a mark of 1.67 s or more made it as slow as the regular
+gap and left condemned segments past their 2 s grace idle for 169 s at the limit while
+the mark took 50 s); the regular pass keeps three times. One times still caps the
+marking at about half of the coordinator while writes are paced. `lunix gc
 --status` shows the pass kinds, the segments and bytes the recheck-only passes
 freed, and the recheck lag (time from the end of the grace the verdict used,
 and not before the grace last changed, to the delete), for all passes and for
@@ -273,8 +277,9 @@ calling thread runs the collector under the coordinator mutex):
   quiesce and the ladder get in. It returns once a pass that started after
   the call ended: when the collector was idle, the next pass to end (the
   requested one, or an urgent pass); when a pass was in progress (its view
-  predates the call), the one after it (an urgent pass that aborts the pass
-  in progress counts as that pass). The answer covers **every pass that ended
+  predates the call), the one after it (a fresh pass the ladder starts, which clears the
+  request as an urgent pass did, or the ladder's abort of a whole pass in its grace, counts as that pass; the
+  ladder finishing a pass in progress does not clear the request: the requested pass follows it). The answer covers **every pass that ended
   while the call waited**: the counts summed, `bytes_freed` and
   `segments_compacted` from the collector's counters, `pass` the newest
   evidence number. A call that finds a pass waiting out its grace therefore
@@ -297,7 +302,8 @@ calling thread runs the collector under the coordinator mutex):
 - **`lunix gc NAME --status`** (`GcStatus`) reads the status the collector
   published after its last call, without waiting for the coordinator or the
   engine. A volume that is not attached is idle, with empty counters.
-- **The space ladder's compact step** is the urgent pass (below): the gate
+- **The space ladder's compact step** is the stepped urgent pass (below,
+  "The space ladder"): the gate
   runs it on its ladder thread when a reservation does not fit, and asks
   again each second while requests wait for space (ADR-32). That path has a
   back-off of its own: not sooner than 2 s after the end of the last urgent
@@ -321,6 +327,55 @@ calling thread runs the collector under the coordinator mutex):
   as many leaves as fit (at most `max_leaves_per_cut`, halved on `MapFull`),
   and the rest wait; moves that wait for want of room trigger a cut on their
   own only once per commit interval.
+
+## The space ladder: the stepped urgent pass (ADR-32, ADR-33 W8)
+
+The ladder's compact step used to be one synchronous urgent pass: a fresh mark under
+the coordinator mutex for its whole length. At 48 GiB with 16 KiB chunks that mark took
+50 s, and a write parked in the gate waited exactly that long (B2, 2026-11-29: 50.6 s of a
+60 s `full_timeout`), with no cut, tick or discard handling meanwhile.
+`Collector::expedite` (`Inner::run_urgent`) replaces it: the engine calls the collector in
+budgeted slices (the step budget in force, 200 ms under pressure) and releases the coordinator
+between them (5 ms), until the call is over. Per pass in progress:
+
+| pass in progress | `expedite` does |
+|---|---|
+| none | starts a recheck-only pass (mark, condemn, delete, end; no compaction) now, whatever the duty gap |
+| pipelined or recheck-only, marking or rechecking | keeps it when the objects whose grace ended before its mark began cover `want` (decided from memory: grace starts, the mark's start, the listed sizes); else aborts it and starts the fresh pass (one mark instead of two) |
+| pipelined or recheck-only, condemning or deleting | finishes it; a pending `run_pass` request is not cleared (its mark predates the request) |
+| whole (a request, or `pipeline` off in the library), marking, condemning, grace | aborts it and starts the fresh pass: a whole pass in its grace frees nothing for up to the grace |
+| whole, rechecking or deleting | as for a pipelined pass |
+| compacting or finishing | no delete is left in it: left to the background steps; the next ladder run starts the fresh pass |
+| `pipeline` off | the synchronous urgent pass, one call |
+
+A call stops where the pass leaves its delete phase (no compaction bytes are moved by the ladder), at the pass's end,
+or when the bytes asked for are freed; it never chains the end of an old mark with a fresh one. **The urgent path deletes with the mark in
+progress only the objects whose grace ended before that mark began; the others wait**: it is the pipelined pass, stepped
+by another caller, with the same `recheck_verdict` against the mark's start, never the time of the verdict. The ladder's back-off
+(2 s, doubling to 60 s while ladder passes free nothing) applies between calls that ran a pass; a call that found the pass
+in its compaction does nothing and does not count.
+
+**The bound.** With M the mark time and g the short segment grace: the old urgent pass cost M when something was past its
+grace, else 2M + g. The stepped call costs the rest of the mark in progress (at most M) when that mark can delete enough,
+else M for a fresh pass, and 2M + g + the ladder pause when nothing is past its grace yet (the first pass only condemns).
+It does not bound a stop under `full_timeout` by itself: that rests on M, which is why the footer cache is sized from the mark's
+listing and the recheck-only pass's duty cap is one times the mark. `space_short` (a commit that failed for space and needs
+an answer) keeps the synchronous urgent pass, which now deletes **everything eligible** once its mark is paid for (it used
+to stop at `want`).
+
+### The mark's cost and its counters
+
+`lunix gc --status` prints `marks` (and the JSON `mark` object): per mark and cumulative, the units and the time in each stage
+(init, nodes, leaves, finish, hold), the footers read from the store, the cache hits and the time in the loads, the cache's
+cap and peak, `index.get` calls and time, `get_by_prefix` calls (stale hints) and time. The daemon log carries the same per
+mark (`gc mark cost`) and the ladder's own run (`gc: the space ladder ran an urgent pass`: want, freed, calls, time taken, pause).
+**The footer cache** is sized at the start of each mark from its listing: the sum over the segments of
+`(size / chunk size + 1)` extents of 40 bytes, between `footer_cache_bytes` (32 MiB) and `footer_cache_cap_bytes`
+(32 MiB in the library, 256 MiB in `GcConfig::daemon`). The bound on the mark's footer memory is therefore
+**per attached volume, during a mark, up to the cap** (256 MiB in the daemon; the compactor's own cache of
+`footer_cache_bytes` is not held at the same time, `Mark::finish` clears the mark's). A store of 16 KiB chunks needs
+about 41 KiB per 16 MiB segment, so 256 MiB covers about 6 000 segments (100 GiB); beyond the cap the cache reloads
+the oldest again, and the counters show it (`footer_loads` above the segment count).
 
 ## GC under write pressure (ADR-32)
 
@@ -631,7 +686,7 @@ their map roots are not roots, so their data may go.
    entries of the segments only that tip names; a rebuild that fails refuses
    the truncation.
 
-The **urgent pass** (the space ladder's compact step) marks, deletes the
+The **synchronous urgent pass** (`Collector::urgent`; `space_short`, a commit that failed for space, and the ladder when `pipeline` is off) marks, deletes the
 condemned objects whose grace has run for the floor (10 s plus twice
 `read_timeout`; for a segment the short grace under pressure unless
 `gc_pressure_grace_ms` is 0), with that mark as their recheck, condemns what is newly dead,
@@ -713,7 +768,7 @@ Not in `volume.json` (`GcConfig` in the code): the segment grace under
 pressure (`gc_pressure_grace_ms`, a `lunixd.toml` key, 2 000 ms by default), the pipelined schedule (the
 daemon's), 30 s between passes and 5 s after a pass that did reclaim work, 1 GiB of
 live bytes compacted per pass (256 MiB for the daemon), a root walked in at most 64 leaf batches of at
-least 16 leaves, 32 MiB of decoded footers cached (`footer_cache_bytes`; the mark and the compactor each hold a cache of that size, so a compaction loads each source's footer about once).
+least 16 leaves, 32 MiB of decoded footers cached (`footer_cache_bytes`; the compactor holds a cache of that size, so a compaction loads each source's footer about once; the mark sizes its own from its listing up to `footer_cache_cap_bytes`, 256 MiB in the daemon).
 
 ## `state/gc/condemned`, body version 1
 

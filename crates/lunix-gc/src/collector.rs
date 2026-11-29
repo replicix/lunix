@@ -287,6 +287,20 @@ impl PassProfile {
     }
 }
 
+/// What `Collector::expedite` does with the pass in progress.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ExpeditePlan {
+    /// No pass: start a recheck-only pass now.
+    Start,
+    /// Finish the pass in progress up to the end of its delete phase.
+    Keep,
+    /// Abort the pass in progress and start the fresh one.
+    Restart,
+    /// Leave the pass (compaction or finishing: no delete is left in it); the
+    /// next pass starts at once when it ends.
+    Leave,
+}
+
 /// What one unit asks of the step loop.
 enum Flow {
     Continue,
@@ -413,6 +427,11 @@ fn is_orphan_deferral(why: &str) -> bool {
 /// own work (time inside units): see [`Gc::min_gap`].
 const DUTY_FACTOR: u32 = 3;
 
+/// A recheck-only pass under pressure follows the last pass at the earliest
+/// after this many times its mark time (the residual cap of the duty cycle;
+/// the regular pass keeps [`DUTY_FACTOR`]).
+const FAST_DUTY_FACTOR: u32 = 1;
+
 /// Bytes freed by a pass that make it busy without a segment (commit objects
 /// and map packs alone do not hurry the next pass).
 const BUSY_FREED: u64 = 64 << 20;
@@ -463,6 +482,9 @@ pub(crate) enum PgraceMutant {
     /// A segment's clock starts at the onset of the pressure (when the short
     /// grace came into force) instead of at its own flag.
     OnsetClock,
+    /// A grace is compared with the time of the verdict instead of the start
+    /// of the mark that judges (the B2 expedite tests must fail under it).
+    GraceAgainstNow,
 }
 
 /// Test-only: sets a [`PgraceMutant`] on this thread while alive.
@@ -829,6 +851,13 @@ pub struct Gc {
     /// The lag figures of the pass in progress: sum, max and count of
     /// milliseconds, and the same total of the recheck-only passes.
     pass_lag: (u64, u64, u64),
+    /// The space ladder asked for a pass now (`Collector::expedite`): the next
+    /// idle `due` starts a recheck-only pass regardless of the duty gap, once.
+    expedite: bool,
+    /// The pass in progress was started by `expedite`: later calls keep it.
+    expedited: bool,
+    /// What the marks cost (`GcStatusSnapshot::mark`).
+    mark_stats: lunix_iface::gc::GcMarkStats,
 }
 
 impl std::fmt::Debug for Gc {
@@ -931,6 +960,9 @@ impl Gc {
             #[cfg(test)]
             seg_onset: Duration::ZERO,
             pass_lag: (0, 0, 0),
+            expedite: false,
+            expedited: false,
+            mark_stats: lunix_iface::gc::GcMarkStats::default(),
         }
     }
 
@@ -966,6 +998,7 @@ impl Gc {
                 .map_or(0, |g| u64::try_from(g.as_millis()).unwrap_or(u64::MAX)),
             reclaim: Box::new(self.reclaim),
             refs: None,
+            mark: Box::new(self.mark_stats),
         }
     }
 
@@ -1302,6 +1335,12 @@ impl Gc {
 
     /// The kind of pass to start now, if one is due.
     fn due(&mut self, view: &GcView<'_>) -> Result<Option<PassKind>> {
+        // The space ladder asked for a pass now (`Collector::expedite`): a
+        // recheck-only pass (mark, condemn, delete, end; no compaction),
+        // whatever the duty gap.
+        if self.expedite {
+            return Ok(Some(PassKind::Recheck));
+        }
         if self.forced {
             return Ok(Some(PassKind::Whole));
         }
@@ -1391,7 +1430,11 @@ impl Gc {
         // from the end of the grace (it batches grace ends, which a pass in
         // progress has done already). This departs from the design text and
         // the simulator, which count the delay from the end of the pass too.
-        let duty = self.last_mark.saturating_mul(DUTY_FACTOR);
+        // Residual cap (B2, S1): one mark's time, not three. With a mark of 50 s
+        // three times it left condemned segments past their 2 s grace idle for
+        // 169 s at the limit; one times still caps the marking at about half
+        // of the coordinator while writes are paced.
+        let duty = self.last_mark.saturating_mul(FAST_DUTY_FACTOR);
         if !self.last_end.is_none_or(|e| now >= e.saturating_add(duty)) {
             return false;
         }
@@ -1471,6 +1514,7 @@ impl Gc {
         self.retired.clear();
         self.uncondemned.clear();
         self.phase = Phase::Idle;
+        self.expedited = false;
         let now = view.clock.monotonic();
         self.last_end = Some(now);
         self.last_full_end = Some(now);
@@ -1650,6 +1694,7 @@ impl Gc {
                 self.kind = kind;
                 self.pass_lag = (0, 0, 0);
                 self.forced = false;
+                self.expedited = std::mem::take(&mut self.expedite);
                 self.reconcile(view)?;
                 self.ctx = Some(self.new_ctx());
                 self.last_compacted.clear();
@@ -1990,6 +2035,49 @@ impl Gc {
     }
 
     fn after_mark(&mut self, l: &Liveness) {
+        {
+            let (t, c) = (&mut self.mark_stats.total, &l.costs);
+            t.units += c.units;
+            t.unit_us += c.unit_us;
+            t.init_us += c.init_us;
+            t.nodes_us += c.nodes_us;
+            t.leaves_us += c.leaves_us;
+            t.finish_us += c.finish_us;
+            t.hold_us += c.hold_us;
+            t.footer_loads += c.footer_loads;
+            t.footer_hits += c.footer_hits;
+            t.footer_load_us += c.footer_load_us;
+            t.index_gets += c.index_gets;
+            t.index_get_us += c.index_get_us;
+            t.prefix_lookups += c.prefix_lookups;
+            t.prefix_us += c.prefix_us;
+            t.entries += c.entries;
+            t.segments += c.segments;
+            t.footer_cap_bytes = t.footer_cap_bytes.max(c.footer_cap_bytes);
+            t.footer_peak_bytes = t.footer_peak_bytes.max(c.footer_peak_bytes);
+            self.mark_stats.last = *c;
+            self.mark_stats.marks += 1;
+            tracing::info!(
+                units = c.units,
+                segments = c.segments,
+                entries = c.entries,
+                unit_ms = c.unit_us / 1000,
+                nodes_ms = c.nodes_us / 1000,
+                leaves_ms = c.leaves_us / 1000,
+                finish_ms = c.finish_us / 1000,
+                hold_ms = c.hold_us / 1000,
+                footer_loads = c.footer_loads,
+                footer_hits = c.footer_hits,
+                footer_load_ms = c.footer_load_us / 1000,
+                footer_cap_mib = c.footer_cap_bytes >> 20,
+                footer_peak_mib = c.footer_peak_bytes >> 20,
+                index_gets = c.index_gets,
+                index_get_ms = c.index_get_us / 1000,
+                prefix_lookups = c.prefix_lookups,
+                prefix_ms = c.prefix_us / 1000,
+                "gc mark cost"
+            );
+        }
         if l.hold_ran {
             self.reclaim.hold_marks += 1;
             self.reclaim.hold_footers += l.hold_footers;
@@ -2077,8 +2165,16 @@ impl Gc {
         };
         #[cfg(not(test))]
         let onset = Duration::ZERO;
+        #[cfg(test)]
+        let started = if PGRACE_MUTANT.with(std::cell::Cell::get) == PgraceMutant::GraceAgainstNow {
+            view.clock.monotonic()
+        } else {
+            l.started
+        };
+        #[cfg(not(test))]
+        let started = l.started;
         let elapsed = self.grace.get(&obj).is_some_and(|&t| {
-            t != Duration::MAX && t.max(onset).saturating_add(grace) <= l.started
+            t != Duration::MAX && t.max(onset).saturating_add(grace) <= started
         });
         if !elapsed {
             return Ok(Verdict::Defer("grace not over", Deferral::Grace));
@@ -2642,6 +2738,7 @@ impl Gc {
             self.reclaim.regular_passes += 1;
         }
         self.last_aborted = false;
+        self.expedited = false;
         self.stats.passes += 1;
         self.add_totals(&ctx.summary);
         self.last_pass = Some(ctx.summary);
@@ -2798,6 +2895,85 @@ impl Gc {
         Ok(())
     }
 
+    // ------------------------------------------------------------ expedite
+
+    /// Bytes of the listed objects whose grace ended before a mark that began
+    /// at `started` (the ones its recheck can delete); from memory only.
+    fn eligible_by(&self, view: &GcView<'_>, started: Duration) -> u64 {
+        self.list
+            .entries
+            .iter()
+            .filter(|(obj, _)| {
+                self.grace.get(*obj).is_some_and(|&t| {
+                    t != Duration::MAX && t.saturating_add(self.grace_of(view, **obj)) <= started
+                })
+            })
+            .fold(0u64, |a, (_, e)| a.saturating_add(e.bytes))
+    }
+
+    /// What `expedite` does with the pass in progress (the table of
+    /// `docs/reference/gc.md`, "The space ladder").
+    fn expedite_plan(&self, view: &GcView<'_>, want: u64) -> ExpeditePlan {
+        // A pass the ladder started is kept: re-deciding it at every call
+        // would restart it for ever when `want` is out of reach.
+        if self.expedited {
+            return ExpeditePlan::Keep;
+        }
+        let whole = self.kind == PassKind::Whole;
+        // A mark in progress is kept when what its recheck can delete covers
+        // `want`; else a fresh mark (one mark) beats finishing this one and
+        // then marking again (two). Before its first unit the mark has no
+        // start: it is as good as fresh.
+        let by_mark = |m: &Mark| match m.started() {
+            None => ExpeditePlan::Keep,
+            Some(st) if self.eligible_by(view, st) >= want => ExpeditePlan::Keep,
+            Some(_) => ExpeditePlan::Restart,
+        };
+        match &self.phase {
+            Phase::Idle => ExpeditePlan::Start,
+            // The condemn mark of a whole pass is followed by a grace: it
+            // frees nothing for up to the grace.
+            Phase::Marking(_) | Phase::Condemning { .. } | Phase::Grace { .. } if whole => {
+                ExpeditePlan::Restart
+            }
+            Phase::Marking(m) | Phase::Rechecking(m) => by_mark(&**m),
+            Phase::Condemning { .. } | Phase::Deleting { .. } => ExpeditePlan::Keep,
+            Phase::Grace { .. } => ExpeditePlan::Restart,
+            // No delete is left in this pass.
+            Phase::Compacting(_) | Phase::Finishing => ExpeditePlan::Leave,
+        }
+    }
+
+    /// The units of an expedite call: as `run_units`, but it stops where the
+    /// pass leaves its delete phase (compaction is the background steps' work,
+    /// never the ladder's) and when the pass ends. Returns `true` then.
+    fn expedite_run(
+        &mut self,
+        view: &GcView<'_>,
+        budget: &GcBudget,
+        freed: &mut u64,
+    ) -> Result<bool> {
+        let deadline = view.clock.monotonic().saturating_add(budget.max_duration);
+        let mut step_bytes = 0u64;
+        self.load(view)?;
+        self.observe_named(view)?;
+        self.note_grace(view);
+        self.prof.step_counted = false;
+        loop {
+            match self.unit(view, budget, freed, &mut step_bytes)? {
+                Flow::Continue => {}
+                Flow::Yield => return self.end_step(view, false),
+                Flow::PassDone => return Ok(true),
+            }
+            if matches!(self.phase, Phase::Compacting(_)) {
+                return self.end_step(view, true);
+            }
+            if view.clock.monotonic() >= deadline {
+                return self.end_step(view, false);
+            }
+        }
+    }
+
     // ------------------------------------------------------------ urgent
 
     fn urgent_inner(&mut self, view: &GcView<'_>, want: u64, freed: &mut u64) -> Result<()> {
@@ -2820,6 +2996,7 @@ impl Gc {
         let t = m.take_init_tip();
         self.note_started(t);
         let mark_time = view.clock.monotonic().saturating_sub(m0);
+        self.prof.mark_view = mark_time;
         point!(self.points, "gc.urgent.after_mark");
         let l = m.into_liveness();
         self.note_mark(&l);
@@ -2849,9 +3026,9 @@ impl Gc {
         for obj in self.list.entries.keys().copied().collect::<Vec<_>>() {
             let grace = self.urgent_grace_of(view, obj);
             let v = self.recheck_verdict(view, obj, grace)?;
-            if *freed >= want && v == Verdict::Delete {
-                continue;
-            }
+            // Everything eligible goes, whatever `want` was: the mark has been
+            // paid for (B2 S2: a mark of 50 s deleted 31 of 46 ready segments
+            // and no pack, run or commit because `want` was met).
             *freed += self.apply_verdict(view, obj, v)?;
         }
         self.flush_index(view)?;
@@ -2957,6 +3134,56 @@ impl Collector for Gc {
                 }
                 tracing::warn!(error = %e, freed, "gc urgent pass stopped early");
                 self.abort_pass(view);
+                if freed > 0 {
+                    // The ladder needs to know what was freed.
+                    Ok(self.take_progress(freed, true))
+                } else {
+                    Err(e)
+                }
+            }
+        }
+    }
+
+    fn expedite(
+        &mut self,
+        view: &GcView<'_>,
+        want_bytes: u64,
+        budget: GcBudget,
+    ) -> Result<GcProgress> {
+        // Without `pipeline` a pass waits out its grace in the middle: the
+        // synchronous urgent pass is the only one that frees at once.
+        if !self.cfg.pipeline {
+            return self.urgent(view, want_bytes);
+        }
+        self.precheck(view)?;
+        self.facts = None;
+        let plan = self.expedite_plan(view, want_bytes);
+        match plan {
+            ExpeditePlan::Start | ExpeditePlan::Restart => {
+                if plan == ExpeditePlan::Restart {
+                    self.abort_pass(view);
+                }
+                self.expedite = true;
+            }
+            // The pass in progress is not answered for a request that
+            // predates its mark: `forced` stays (a requested pass runs whole).
+            ExpeditePlan::Keep => {}
+            ExpeditePlan::Leave => {
+                self.expedite = true;
+                return Ok(self.take_progress(0, true));
+            }
+        }
+        let mut freed = 0u64;
+        let res = self.expedite_run(view, &budget, &mut freed);
+        self.facts = None;
+        match res {
+            Ok(done) => Ok(self.take_progress(freed, done)),
+            Err(e) => {
+                if self.points.alive().is_ok() {
+                    tracing::warn!(error = %e, freed, "gc: the ladder's expedited pass was abandoned; the next pass starts over");
+                    self.abort_pass(view);
+                    self.expedite = false;
+                }
                 if freed > 0 {
                     // The ladder needs to know what was freed.
                     Ok(self.take_progress(freed, true))

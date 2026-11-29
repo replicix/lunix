@@ -2719,13 +2719,27 @@ Implemented: T1 and T2 (`p1/jwin`), T5 (`p1/tipstat`), T3 and T4 (`p1/jcut`,
 2026-11-20); T6 measured (`p1/m16`); the stall fixes it led to, with T9 as
 `FALLOC_FL_ZERO_RANGE` (`p1/jstall`, 2026-11-20); the T6 re-run after them
 (`p1/m16`); T8, segment seals off the packer thread (`p1/seal`, 2026-11-21).
-T7 not needed. Open: a T6 measurement with T8 on a real device, a
+T7 not needed (see the 2026-11-29 note below). Open: a T6 measurement with T8 on a real device, a
 dm-log-writes check of the zeroing order before the FREEZE sign-off, and T10.**
 It amends ADR-4 (what the journal keeps in memory, how a cut is sized) and
 DESIGN §4.1, §5, §8.1, §8.2 and §20. The root-cause analysis with the code
 references, the options in full, the throughput model and the test list are in
 [research/2026-11-19-write-throughput.md](research/2026-11-19-write-throughput.md)
 (cited below as "the note").
+
+**Note, 2026-11-29 (W8 decided: the urgent mark is stepped).** W8's condition, "measure first;
+step the urgent mark only if it still limits", is met: in the B2 gate run (`newF16` xfs, profile 5) one
+write waited 50.6 s in the space gate, and 50.5 s of it was the ladder's urgent pass, a fresh mark of
+the 48 GiB store run synchronously under the coordinator mutex (no cut, tick, forced FULL or discard
+handling meanwhile; daemon log and 1 Hz status of the run). The status line "T7 not needed" above was
+true when written and is stale. `Collector::expedite` / `Inner::run_urgent` now step the pass in budgeted
+slices with the coordinator released between them (`docs/reference/gc.md`, "The space ladder"); the mark
+stays under the mutex, one slice at a time (not off it: the short segment grace and the destage base read rely
+on "no collector call overlaps a cut"). The stepped call finishes a mark in progress when what it can delete covers
+the bytes wanted, else replaces it with one fresh mark; it deletes only objects whose grace ended before its
+mark began, never compacts, and never chains two marks. It bounds a stop by M (the mark time), at most 2M plus the
+short grace, not by itself under `full_timeout`: the mark time is reduced separately (footer cache sized from the
+mark's listing, the recheck-only pass's duty cap of one times the last mark). No on-disk format change.
 
 **Context:**
 - The M16 re-measurement on `main` at `cda79fb` (2026-11-19) reaches 2.4-3.2 K

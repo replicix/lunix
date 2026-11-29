@@ -4,6 +4,7 @@
 mod batch;
 mod crash;
 mod equivalence;
+mod expedite;
 mod footercache;
 mod liveness;
 mod oracle;

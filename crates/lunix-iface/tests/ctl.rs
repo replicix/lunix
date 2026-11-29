@@ -387,6 +387,22 @@ fn gc_status() -> impl Strategy<Value = GcStatusSnapshot> {
                         proposals_taken: s[7],
                         pin_blocked: s[0],
                     })),
+                    mark: Box::new(lunix_iface::gc::GcMarkStats {
+                        marks: s[1],
+                        total: lunix_iface::gc::MarkCosts {
+                            units: s[2],
+                            footer_loads: s[3],
+                            footer_hits: s[4],
+                            index_gets: s[5],
+                            ..Default::default()
+                        },
+                        last: lunix_iface::gc::MarkCosts {
+                            leaves_us: s[6],
+                            prefix_lookups: s[7],
+                            footer_cap_bytes: s[0],
+                            ..Default::default()
+                        },
+                    }),
                 }
             },
         )

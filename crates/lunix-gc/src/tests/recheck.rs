@@ -240,7 +240,8 @@ fn no_recheck_pass_without_pressure_or_with_the_option_off() {
 }
 
 /// The delay: a grace that ended less than `delay` ago waits; and a pass
-/// follows the last one at the earliest after three times its mark.
+/// follows the last one at the earliest after one times its mark (the
+/// residual cap of the duty cycle; the regular pass keeps three times).
 #[test]
 fn a_recheck_pass_waits_for_its_delay_and_for_the_duty_cap() {
     let mut sc = scene(Some(Duration::from_secs(1)), false, 0);
@@ -253,13 +254,28 @@ fn a_recheck_pass_waits_for_its_delay_and_for_the_duty_cap() {
     pass_now(&mut sc.s);
     assert_eq!(sc.s.gc.stats().passes, 3);
 
-    // The pass at 55 took 2 s of mark: its end (57) plus three times that.
-    let mut sc = scene(Some(Duration::from_secs(1)), false, 2);
+    // The residual cap (B2, S1): one times the last mark from the end of the
+    // last pass, not three. A mark of 3 s ended the pass at 55 at 58; three
+    // times would have held the recheck pass until 67.
+    let mut sc = scene(Some(Duration::from_secs(1)), false, 3);
     sc.s.gc.set_pressure(true);
     at(&mut sc.s, sc.base, 62_900);
     pass_now(&mut sc.s);
-    assert_eq!(sc.s.gc.stats().passes, 2, "within 3 x the last mark");
-    at(&mut sc.s, sc.base, 63_000);
+    assert_eq!(sc.s.gc.stats().passes, 3, "not held for 3 x the last mark");
+    assert_eq!(reclaim(&sc.s).fast_passes, 1);
+
+    // The cap itself, with a last mark of 10 s that ended the pass at 55: the
+    // delay (62) is over at 62.9, the cap (55 + 10) is not until 65.
+    let mut sc = scene(Some(Duration::from_secs(1)), false, 0);
+    sc.s.gc.set_pressure(true);
+    sc.s.gc.last_mark = Duration::from_secs(10);
+    at(&mut sc.s, sc.base, 62_900);
+    pass_now(&mut sc.s);
+    assert_eq!(sc.s.gc.stats().passes, 2, "within 1 x the last mark");
+    at(&mut sc.s, sc.base, 64_900);
+    pass_now(&mut sc.s);
+    assert_eq!(sc.s.gc.stats().passes, 2, "1 ms to go");
+    at(&mut sc.s, sc.base, 65_000);
     pass_now(&mut sc.s);
     assert_eq!(sc.s.gc.stats().passes, 3);
     assert_eq!(reclaim(&sc.s).fast_passes, 1);

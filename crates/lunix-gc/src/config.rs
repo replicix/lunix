@@ -72,6 +72,15 @@ pub struct GcConfig {
     /// hundred segments of 16 KiB chunks and thousands of 64 KiB ones; a
     /// mark that touches more segments than fit reloads the oldest.
     pub footer_cache_bytes: usize,
+    /// The most the mark sizes its footer cache to (default 32 MiB: the cache
+    /// stays at `footer_cache_bytes`; [`GcConfig::daemon`] 256 MiB). A mark
+    /// sizes the cache at its start from its own listing of segments (one
+    /// footer each, 40 bytes per extent of a chunk) between
+    /// `footer_cache_bytes` and this, so a store of many 16 KiB-chunk
+    /// segments reads each footer once per mark instead of once per leaf
+    /// batch (B2: a 50 s mark at 48 GiB). It is a per-volume bound on the
+    /// mark's footer memory.
+    pub footer_cache_cap_bytes: usize,
 
     /// Overlap the grace with the next passes (default off; the daemon turns
     /// it on, [`GcConfig::daemon`]). Off, a pass marks, condemns, waits out
@@ -137,6 +146,7 @@ impl Default for GcConfig {
             leaves_per_unit: 32,
             finish_per_unit: 1 << 18,
             footer_cache_bytes: 32 << 20,
+            footer_cache_cap_bytes: 32 << 20,
             pipeline: false,
             busy_interval: Duration::from_secs(5),
             fast_recheck: None,
@@ -160,6 +170,7 @@ impl GcConfig {
         Self {
             pipeline: true,
             compact_per_pass: 256 << 20,
+            footer_cache_cap_bytes: 256 << 20,
             ..Self::default()
         }
     }

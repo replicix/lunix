@@ -457,6 +457,19 @@ impl Sim {
         Ok(p)
     }
 
+    /// One `Collector::expedite` call (the ladder's stepped urgent pass).
+    pub(crate) fn expedite(&mut self, want: u64, budget: GcBudget) -> Result<GcProgress> {
+        let mut gc = std::mem::replace(
+            &mut self.gc,
+            Gc::new(Arc::new(self.store.clone()), self.cfg.gc),
+        );
+        let r = self.with_view(|v| gc.expedite(v, want, budget));
+        self.gc = gc;
+        let p = r?;
+        self.moved.extend(p.moved.iter().copied());
+        Ok(p)
+    }
+
     /// Steps until a pass finishes, advancing the clock past graces. Cuts
     /// happen only when `cut_between` says so.
     pub(crate) fn run_pass(
