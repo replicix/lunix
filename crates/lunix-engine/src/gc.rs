@@ -355,8 +355,7 @@ impl Inner {
     /// coordinator mutex, the mutex released between slices (the cuts, the
     /// forced FULLs of a full volume, discards, FLUSH and a detach get in; a
     /// synchronous mark held it for 50 s). The call returns when the pass
-    /// has deleted what it could (it never compacts here), when it ended, or
-    /// when the bytes asked for were freed. A collector that cannot step
+    /// has deleted what it could (it never compacts here) or ended. A collector that cannot step
     /// answers with its synchronous urgent pass in the first slice.
     ///
     /// The ladder asks for it again while writes stay parked; it has a
@@ -385,17 +384,14 @@ impl Inner {
         let mut failed: Option<Error> = None;
         loop {
             // Slices after the first only while the pass is in its mark or
-            // delete phases and the bytes asked for are not yet freed (the
-            // background steps run the same pass between our slices).
+            // delete phases (the background steps run the same pass between
+            // our slices): everything eligible goes once the mark is paid for.
             if calls > 0 {
                 let Some(c) = co.collector.as_ref() else {
                     break;
                 };
-                let by_all = c.stats().bytes_freed.saturating_sub(freed_before);
-                if by_all >= want_bytes
-                    || matches!(c.status().state, None | Some(GcState::Compacting))
-                {
-                    freed = freed.max(by_all);
+                if matches!(c.status().state, None | Some(GcState::Compacting)) {
+                    freed = freed.max(c.stats().bytes_freed.saturating_sub(freed_before));
                     break;
                 }
             }
@@ -450,10 +446,8 @@ impl Inner {
                 freed,
                 failed = failed.is_some(),
                 calls,
-                took_ms = u64::try_from(
-                    self.clock.monotonic().saturating_sub(started).as_millis()
-                )
-                .unwrap_or(u64::MAX),
+                took_ms = u64::try_from(self.clock.monotonic().saturating_sub(started).as_millis())
+                    .unwrap_or(u64::MAX),
                 pause_ms = u64::try_from(pause.as_millis()).unwrap_or(u64::MAX),
                 next_ms = u64::try_from(next.as_millis()).unwrap_or(u64::MAX),
                 condemned_pending = st.as_ref().map_or(0, |s| s.condemned_pending),

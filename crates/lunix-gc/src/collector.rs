@@ -2173,9 +2173,10 @@ impl Gc {
         };
         #[cfg(not(test))]
         let started = l.started;
-        let elapsed = self.grace.get(&obj).is_some_and(|&t| {
-            t != Duration::MAX && t.max(onset).saturating_add(grace) <= started
-        });
+        let elapsed = self
+            .grace
+            .get(&obj)
+            .is_some_and(|&t| t != Duration::MAX && t.max(onset).saturating_add(grace) <= started);
         if !elapsed {
             return Ok(Verdict::Defer("grace not over", Deferral::Grace));
         }
@@ -2936,7 +2937,7 @@ impl Gc {
             Phase::Marking(_) | Phase::Condemning { .. } | Phase::Grace { .. } if whole => {
                 ExpeditePlan::Restart
             }
-            Phase::Marking(m) | Phase::Rechecking(m) => by_mark(&**m),
+            Phase::Marking(m) | Phase::Rechecking(m) => by_mark(m),
             Phase::Condemning { .. } | Phase::Deleting { .. } => ExpeditePlan::Keep,
             Phase::Grace { .. } => ExpeditePlan::Restart,
             // No delete is left in this pass.

@@ -216,14 +216,18 @@ fn the_urgent_pass_deletes_only_after_the_floor_grace_and_reports_bytes() {
     assert!(p.freed > 0);
     s.check_roots().unwrap();
     s.check_ledger().unwrap();
-    // A small want stops deleting once it is met.
+    // A small want no longer stops the deletes once it is met (B2 S2: a mark
+    // that was paid for deletes everything whose grace ended before it).
     churn(&mut s, 6);
     s.urgent(u64::MAX).unwrap();
     s.clock.advance(Duration::from_secs(31));
-    let n = s.gc.condemned().len();
+    let before = s.gc.condemned().len();
     let p = s.urgent(1).unwrap();
     assert!(p.freed > 0);
-    assert!(!s.gc.condemned().is_empty() || n <= 1);
+    assert!(
+        s.gc.condemned().len() < before.max(1),
+        "more than the first eligible object went"
+    );
     s.check_roots().unwrap();
 }
 

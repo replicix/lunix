@@ -348,8 +348,8 @@ between them (5 ms), until the call is over. Per pass in progress:
 | compacting or finishing | no delete is left in it: left to the background steps; the next ladder run starts the fresh pass |
 | `pipeline` off | the synchronous urgent pass, one call |
 
-A call stops where the pass leaves its delete phase (no compaction bytes are moved by the ladder), at the pass's end,
-or when the bytes asked for are freed; it never chains the end of an old mark with a fresh one. **The urgent path deletes with the mark in
+A call stops where the pass leaves its delete phase (no compaction bytes are moved by the ladder) or at the pass's end;
+it deletes everything eligible, not only `want`; it never chains the end of an old mark with a fresh one. **The urgent path deletes with the mark in
 progress only the objects whose grace ended before that mark began; the others wait**: it is the pipelined pass, stepped
 by another caller, with the same `recheck_verdict` against the mark's start, never the time of the verdict. The ladder's back-off
 (2 s, doubling to 60 s while ladder passes free nothing) applies between calls that ran a pass; a call that found the pass

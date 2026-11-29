@@ -264,7 +264,11 @@ fn a_whole_pass_in_its_recheck_finishes_and_does_not_compact() {
     let (freed, _) = to_end(&mut sc.s, 1);
     assert!(freed > 0);
     assert!(deleted(&sc.s, &sc.x) && deleted(&sc.s, &sc.z));
-    assert_eq!(sc.s.gc.state(), GcState::Compacting, "left before compaction");
+    assert_eq!(
+        sc.s.gc.state(),
+        GcState::Compacting,
+        "left before compaction"
+    );
     assert_eq!(sc.s.gc.stats().compaction_read, 0);
     assert!(sc.s.moved.is_empty());
     // A pass in its compaction is left to the background steps: nothing to do.
@@ -298,14 +302,16 @@ fn a_short_grace_that_began_after_the_mark_deletes_only_what_it_covers() {
     at(&mut s, base, 1_000);
     pass_now(&mut s);
     let segs_old = listed_segments(&s);
-    let others: Vec<ObjectRef> = s
-        .gc
-        .condemned()
-        .into_iter()
-        .filter(|o| !matches!(o, ObjectRef::Segment(_)))
-        .collect();
+    let others: Vec<ObjectRef> =
+        s.gc.condemned()
+            .into_iter()
+            .filter(|o| !matches!(o, ObjectRef::Segment(_)))
+            .collect();
     assert!(!segs_old.is_empty(), "segments condemned at 1 s");
-    assert!(!others.is_empty(), "a pack or a commit object was condemned");
+    assert!(
+        !others.is_empty(),
+        "a pack or a commit object was condemned"
+    );
     // 3 s later more segments are flagged: 1 s before the mark below.
     at(&mut s, base, 10_000);
     make_dead(&mut s, 20, 3, 2_000);
@@ -328,10 +334,16 @@ fn a_short_grace_that_began_after_the_mark_deletes_only_what_it_covers() {
     pressure(&mut s, Some(G));
     to_end(&mut s, 1);
     for o in &segs_old {
-        assert!(!s.gc.condemned().contains(o), "{o} (flagged 10 s before the mark) goes");
+        assert!(
+            !s.gc.condemned().contains(o),
+            "{o} (flagged 10 s before the mark) goes"
+        );
     }
     for o in &segs_young {
-        assert!(s.gc.condemned().contains(o), "{o} (flagged 1 s before the mark) stays");
+        assert!(
+            s.gc.condemned().contains(o),
+            "{o} (flagged 1 s before the mark) stays"
+        );
     }
     for o in &others {
         assert!(s.gc.condemned().contains(o), "{o} keeps the grace in force");
@@ -359,7 +371,11 @@ fn a_reference_made_after_the_mark_began_is_condemned_not_deleted_and_then_kept(
     s.write(0, 77);
     s.commit().unwrap();
     let x_seg: SegId = {
-        let e = s.map.get(lunix_iface::map::ChunkNo(0)).unwrap().expect("populated");
+        let e = s
+            .map
+            .get(lunix_iface::map::ChunkNo(0))
+            .unwrap()
+            .expect("populated");
         lunix_iface::map::entry_hint(&e).seg
     };
     s.write(0, 78);
@@ -380,8 +396,16 @@ fn a_reference_made_after_the_mark_began_is_condemned_not_deleted_and_then_kept(
     s.write(5, 77);
     s.commit().unwrap();
     {
-        let e = s.map.get(lunix_iface::map::ChunkNo(5)).unwrap().expect("populated");
-        assert_eq!(lunix_iface::map::entry_hint(&e).seg, x_seg, "the write deduplicated");
+        let e = s
+            .map
+            .get(lunix_iface::map::ChunkNo(5))
+            .unwrap()
+            .expect("populated");
+        assert_eq!(
+            lunix_iface::map::entry_hint(&e).seg,
+            x_seg,
+            "the write deduplicated"
+        );
     }
     to_end(&mut s, 1);
     assert!(
@@ -389,7 +413,10 @@ fn a_reference_made_after_the_mark_began_is_condemned_not_deleted_and_then_kept(
         "condemned by the stale mark"
     );
     assert!(
-        SegmentStore::list(&s.store).unwrap().iter().any(|i| i.seg == x_seg),
+        SegmentStore::list(&s.store)
+            .unwrap()
+            .iter()
+            .any(|i| i.seg == x_seg),
         "not deleted"
     );
     // The next mark (after its grace) un-condemns it.
@@ -397,9 +424,15 @@ fn a_reference_made_after_the_mark_began_is_condemned_not_deleted_and_then_kept(
     s.write(30, 4_242);
     s.commit().unwrap();
     s.pass().unwrap();
-    assert!(!s.gc.condemned().contains(&ObjectRef::Segment(x_seg)), "un-condemned");
     assert!(
-        SegmentStore::list(&s.store).unwrap().iter().any(|i| i.seg == x_seg),
+        !s.gc.condemned().contains(&ObjectRef::Segment(x_seg)),
+        "un-condemned"
+    );
+    assert!(
+        SegmentStore::list(&s.store)
+            .unwrap()
+            .iter()
+            .any(|i| i.seg == x_seg),
         "still there"
     );
     s.check_roots().unwrap();
@@ -454,7 +487,10 @@ fn without_pipeline_expedite_is_the_synchronous_urgent_pass() {
     s.clock.advance(Duration::from_secs(31));
     let p = s.expedite(1, ONE_UNIT).unwrap();
     assert!(p.done, "one call");
-    assert!(p.freed > 0, "the urgent pass deleted what its grace allowed");
+    assert!(
+        p.freed > 0,
+        "the urgent pass deleted what its grace allowed"
+    );
     s.check_roots().unwrap();
 }
 
@@ -507,7 +543,6 @@ fn a_kill_in_the_ladders_pass_leaves_a_volume_that_recovers() {
             .unwrap_or_else(|e| panic!("after the pass that follows {point}: {e}"));
         s.check_ledger()
             .unwrap_or_else(|e| panic!("after the pass that follows {point}: {e}"));
-        check_quiescent(s)
-            .unwrap_or_else(|e| panic!("convergence after {point}: {e}"));
+        check_quiescent(s).unwrap_or_else(|e| panic!("convergence after {point}: {e}"));
     }
 }

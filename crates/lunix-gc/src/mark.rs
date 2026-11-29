@@ -573,7 +573,9 @@ impl Mark {
                 });
                 let floor = self.cfg.footer_cache_bytes;
                 let cap = self.cfg.footer_cache_cap_bytes.max(floor);
-                let sized = usize::try_from(need).unwrap_or(usize::MAX).clamp(floor, cap);
+                let sized = usize::try_from(need)
+                    .unwrap_or(usize::MAX)
+                    .clamp(floor, cap);
                 self.footers.set_cap(CacheBytes::new(sized));
                 self.init_tip = Some(view.tip.commit_seq);
                 self.stage = Stage::Nodes;

@@ -30,7 +30,11 @@ fn progress(done: bool) -> GcProgress {
     GcProgress {
         moved: Vec::new(),
         freed: 0,
-        state: if done { GcState::Idle } else { GcState::Marking },
+        state: if done {
+            GcState::Idle
+        } else {
+            GcState::Marking
+        },
         done,
         cut_wanted: false,
     }
@@ -102,8 +106,9 @@ fn the_ladders_urgent_pass_releases_the_coordinator_between_slices() {
             std::thread::sleep(Duration::from_millis(5));
         }
         let (tx, rx) = mpsc::channel();
-        let tick = sc.spawn(|| {
-            let ok = r.engine.tick().is_ok();
+        let engine = &r.engine;
+        let tick = sc.spawn(move || {
+            let ok = engine.tick().is_ok();
             let _ = tx.send(ok);
         });
         let ok = rx
