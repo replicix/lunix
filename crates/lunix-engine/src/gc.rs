@@ -369,6 +369,21 @@ impl Inner {
                 Err(_) => pause.saturating_mul(2).min(SPACE_URGENT_MAX),
             };
             self.full.set_ladder_backoff(next);
+            // The ladder's own run (B2 measurement): the pause it ran after,
+            // what it freed, the pause it sets, what is still listed.
+            let st = co.collector.as_ref().map(|c| c.status());
+            tracing::info!(
+                want = want_bytes,
+                freed = res.as_ref().map_or(0, |p| p.freed),
+                failed = res.is_err(),
+                pause_ms = u64::try_from(pause.as_millis()).unwrap_or(u64::MAX),
+                next_ms = u64::try_from(next.as_millis()).unwrap_or(u64::MAX),
+                condemned_pending = st.as_ref().map_or(0, |s| s.condemned_pending),
+                condemned_segments = st.as_ref().map_or(0, |s| s.condemned_segments),
+                condemned_segments_held = st.as_ref().map_or(0, |s| s.condemned_segments_held),
+                commit = co.tip.common.commit_seq.0,
+                "gc: the space ladder ran an urgent pass"
+            );
         }
         let p = res?;
         let freed = p.freed;

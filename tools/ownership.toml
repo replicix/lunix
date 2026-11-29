@@ -962,3 +962,11 @@ paths = [
   "tests/perf/readceil.sh",
   "tools/ownership.toml",
 ]
+
+[b2park]
+paths = [
+  "crates/lunix-engine/src/gc.rs",
+  "tests/exit/fio-verify.sh",
+  "docs/plans/v1/reports/p1-b2park.md",
+  "tools/ownership.toml",
+]

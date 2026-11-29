@@ -134,13 +134,25 @@ run_cell() { # target chunk mode
   # return ENOSPC; fio's longest completion must be under full_timeout; the kernel log must have no hung-task line.
   lx space "$vol" --cache-max "$CACHE_MAX" --json > "$d/space-set.json" 2>&1
   local cmax hdr fto vdir; cmax=$(jq -r '.settings.cache_max // empty' "$d/space-set.json" 2>/dev/null); hdr=$(jq -r '.settings.headroom // 268435456' "$d/space-set.json" 2>/dev/null)
-  fto=$(jq -r '.settings.full_timeout_ms // 60000' "$d/space-set.json" 2>/dev/null)   # null = the daemon's full_timeout_ms, 60000 by default; vdir=$(vol_dir "$vol")
+  fto=$(jq -r '.settings.full_timeout_ms // 60000' "$d/space-set.json" 2>/dev/null)   # null = the daemon's full_timeout_ms, 60000 by default
+  vdir=$(vol_dir "$vol")
   [ -n "$fto" ] || fto=60000
   [ -n "$cmax" ] || cmax=$(numfmt --from=iec "$CACHE_MAX")
   local hung0; hung0=$(dmesg | grep -ciE 'hung task|blocked for more than')
   : > "$d/store-samples.txt"
   ( while :; do du -s --block-size=1 "$vdir" 2>/dev/null | cut -f1 >> "$d/store-samples.txt"; sleep "$SAMPLE_S"; done ) </dev/null >/dev/null 2>&1 &
   SAMPLER_PID=$!
+  # B2 measurement (SAMPLE_1HZ=1): the whole status and gc status JSON of the volume once a second, one JSON object per line (t = epoch s)
+  S1HZ_PID=""
+  if [ "${SAMPLE_1HZ:-0}" = 1 ]; then
+    ( while :; do
+        t=$(date +%s)
+        status_json "$vol" 2>/dev/null | jq -c --arg t "$t" '{t:($t|tonumber),status:.}' >> "$d/status-1hz.jsonl" 2>/dev/null
+        lx gc "$vol" --status --json 2>/dev/null | jq -c --arg t "$t" '{t:($t|tonumber),gc:.}' >> "$d/gc-status-1hz.jsonl" 2>/dev/null
+        sleep 1
+      done ) </dev/null >/dev/null 2>&1 &
+    S1HZ_PID=$!
+  fi
   if [ "$tgt" != raw ]; then
     mkfs_fs "$tgt" "$CUR_DEV" || { fail "$cell: mkfs"; rec "$cell" fail why=mkfs; return; }
     mount_fs "$tgt" "$CUR_DEV" "$MNT" || { fail "$cell: mount"; rec "$cell" fail why=mount; return; }
@@ -272,8 +284,11 @@ run_cell() { # target chunk mode
   local sb2; sb2=$(store_bytes "$vol")
   [ "$badpre" = 0 ] || bad=1
   kill "$SAMPLER_PID" 2>/dev/null; wait "$SAMPLER_PID" 2>/dev/null
+  [ -z "${S1HZ_PID:-}" ] || { kill "$S1HZ_PID" 2>/dev/null; wait "$S1HZ_PID" 2>/dev/null; }
   local smax bound lat_ms hung1 enospc
   smax=$(sort -n "$d/store-samples.txt" | tail -1); smax=${smax:-0}
+  # the sampler must have measured something: an empty directory name or no sample made this check vacuous (store_max_sampled 0, 2026-11-29)
+  [ -n "$vdir" ] && [ -s "$d/store-samples.txt" ] && [ "$smax" -gt 0 ]; expect "$cell: the store sampler measured the store ($(wc -l < "$d/store-samples.txt") samples, max $((smax >> 20)) MiB, dir ${vdir:+set})" $? || bad=1
   # the dirty commit bytes are not in the status; the commit interval's worth of map dirt is small, 1 GiB is allowed for it and the journal ring
   bound=$((cmax + hdr + JOURNAL_MAX + (1 << 30)))
   [ "$smax" -le "$bound" ]; expect "$cell: the store directory stayed under cache_max + reserve + journal ring + 1 GiB ($((smax >> 20)) MiB of $((bound >> 20)) MiB)" $? || bad=1
