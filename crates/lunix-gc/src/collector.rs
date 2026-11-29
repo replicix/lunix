@@ -1365,8 +1365,14 @@ impl Gc {
                 .is_none_or(|end| now >= end.saturating_add(d))
         };
         let gap = self.min_gap();
+        // The duty gap of the regular pass counts from the end of the last
+        // **regular** pass: recheck-only passes under pressure follow each
+        // other at one times their mark, and counting from their end would
+        // keep the regular pass (and its compaction) from ever being due (B2
+        // run of 2026-11-29: from pass 57 on only recheck-only passes ran, no
+        // compaction, ENOSPC at 29 GB live of 48 GiB).
         if !self
-            .last_end
+            .last_full_end
             .is_none_or(|e| now >= e.saturating_add(self.last_mark.saturating_mul(DUTY_FACTOR)))
         {
             return Ok(false);

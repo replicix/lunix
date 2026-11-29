@@ -84,8 +84,10 @@ this pass's mark began are deleted (`recheck_verdict`), and it still condemns
 what its mark finds dead. It does no compaction. It does not move the regular
 schedule: the regular triggers (new tip, changed pins, grace end) are measured
 from the end of the last regular pass and from the last regular mark, a
-recheck-only pass leaves them alone, and a regular pass never follows any pass
-closer than three times its mark. A regular pass that is due wins over a
+recheck-only pass leaves them alone, and a regular pass never follows the last
+**regular** pass closer than three times its mark (recheck-only passes do not count: counted from
+their end, with their own cap of one times the mark, they starved the regular pass and its compaction in
+the B2 run of 2026-11-29 and the volume filled). A regular pass that is due wins over a
 recheck-only one. When pressure shortens the grace (the floor), the objects
 whose shorter grace has ended count at once, whatever the time of the last mark
 (which judged them with the longer one). After an abandoned pass recheck-only

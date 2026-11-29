@@ -281,6 +281,30 @@ fn a_recheck_pass_waits_for_its_delay_and_for_the_duty_cap() {
     assert_eq!(reclaim(&sc.s).fast_passes, 1);
 }
 
+/// A recheck-only pass does not delay the regular pass: its duty gap counts
+/// from the end of the last regular pass (B2: recheck-only passes one after
+/// the other starved the regular pass and its compaction).
+#[test]
+fn a_recheck_pass_does_not_delay_the_regular_pass() {
+    let mut sc = scene(Some(Duration::from_secs(1)), false, 0);
+    sc.s.gc.set_pressure(true);
+    sc.s.gc.last_mark = Duration::from_secs(10);
+    // The recheck-only pass at 65 (the cap, 55 + 10), which deletes X.
+    at(&mut sc.s, sc.base, 65_000);
+    pass_now(&mut sc.s);
+    assert_eq!(reclaim(&sc.s).fast_passes, 1);
+    assert_eq!(reclaim(&sc.s).regular_passes, 2);
+    // Its own mark was 0 s on the manual clock; the mark time is what the
+    // schedule's cap reads, so put the large one back.
+    sc.s.gc.last_mark = Duration::from_secs(10);
+    // The regular gap from the regular pass at 55 is 3 x 10 s = 30 s: due at
+    // 85, not at 65 + 30.
+    at(&mut sc.s, sc.base, 90_000);
+    pass_now(&mut sc.s);
+    assert_eq!(reclaim(&sc.s).regular_passes, 3, "the regular pass ran");
+    sc.s.check_roots().unwrap();
+}
+
 /// When both are due, the regular pass runs (it contains the recheck).
 #[test]
 fn a_regular_pass_wins_when_both_are_due() {
