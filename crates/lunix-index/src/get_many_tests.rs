@@ -369,3 +369,86 @@ fn a_damaged_block_fails_only_when_it_holds_a_needed_id() {
     // Blocks 5 and 20 are 15 apart: one window over block 10, never judged.
     same(&idx, &bridged).expect("the bridged block is not judged");
 }
+
+/// Runs that hold none of the ids: equal to `get`, and the filter keeps the
+/// blocks unread (a group of up to four ids per block is probed first).
+#[test]
+fn runs_with_no_matching_ids_read_next_to_no_blocks() {
+    let dir = tempfile::tempdir().expect("dir");
+    let idx = open(dir.path(), 100);
+    for r in 0..4u64 {
+        for i in 0..2_000u64 {
+            idx.insert(cid(r * 10_000 + i), hint(r + 1, i as u32))
+                .expect("insert");
+        }
+        idx.persist(seg(r * 10 + 9)).expect("persist");
+    }
+    assert!(idx.rd().runs.len() >= 4);
+    let mut absent: Vec<ChunkId> = (0..20u64).map(|n| cid(900_000 + n)).collect();
+    absent.sort_unstable();
+    let before = idx.read_stats();
+    same(&idx, &absent).expect("equal");
+    let blocks = idx.read_stats().blocks - before.blocks;
+    // 20 ids over 24 blocks of each of 4 runs (at most four to a block), each filter's false-positive rate about 0.05 %.
+    assert!(blocks <= 3, "{blocks} blocks read for ids no run holds");
+}
+
+/// Ids outside a run's fence range (below its first id, above its last) and
+/// groups of more than four ids in one block, which skip the filter.
+#[test]
+fn ids_outside_the_fence_range_and_dense_groups_equal_get() {
+    let dir = tempfile::tempdir().expect("dir");
+    let idx = open(dir.path(), 100);
+    for i in 0..1_000u64 {
+        idx.insert(cid(i), hint(1, i as u32)).expect("insert");
+    }
+    idx.persist(seg(1)).expect("persist");
+    let mut all: Vec<ChunkId> = (0..1_000u64).map(cid).collect();
+    all.sort_unstable();
+    let (lo, hi) = (all[0], all[all.len() - 1]);
+    // Below the first, above the last, and both ends' neighbours.
+    let outside = [
+        ChunkId([0; 32]),
+        step(&lo, false),
+        lo,
+        hi,
+        step(&hi, true),
+        ChunkId([0xff; 32]),
+    ];
+    let mut v = outside.to_vec();
+    v.sort_unstable();
+    v.dedup();
+    same(&idx, &v).expect("outside the fence range");
+    let before = idx.read_stats();
+    same(&idx, &[ChunkId([0; 32])]).expect("below");
+    assert_eq!(
+        idx.read_stats().bytes,
+        before.bytes,
+        "nothing below the first id is read"
+    );
+    // A dense group: 40 consecutive entries (one or two blocks), present and
+    // their neighbours, more than four per block.
+    let mut dense: Vec<ChunkId> = all[100..140].to_vec();
+    dense.extend(all[100..140].iter().map(|id| step(id, true)));
+    dense.sort_unstable();
+    dense.dedup();
+    same(&idx, &dense).expect("dense groups");
+}
+
+/// Many runs, ids shadowed across them: equal to `get`, newest first.
+#[test]
+fn many_runs_equal_get() {
+    let dir = tempfile::tempdir().expect("dir");
+    let idx = open(dir.path(), 1000);
+    let pool = history(&idx, 77, 40, 300, 700);
+    assert!(
+        idx.rd().runs.len() >= 20,
+        "many runs: {}",
+        idx.rd().runs.len()
+    );
+    let ids = probes(&idx, &pool);
+    same(&idx, &ids).expect("many runs");
+    for w in [&ids[..7], &ids[ids.len() / 3..ids.len() / 3 + 50]] {
+        same(&idx, w).expect("slice");
+    }
+}

@@ -55,6 +55,12 @@ pub(crate) const WINDOW_BLOCKS: usize = 256;
 /// bridges (128 KiB of blocks read and not judged).
 pub(crate) const WINDOW_GAP: usize = 32;
 
+/// Ids of one block `lookup_many` probes in the filter before it reads the
+/// block regardless: a probe costs about a quarter of what reading, checking
+/// and searching a 4 KiB block does, so past four ids the probes cost more
+/// than the read they could save.
+pub(crate) const BLOOM_PROBES_PER_BLOCK: usize = 4;
+
 /// What a `lookup_many` call read.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Reads {
@@ -272,22 +278,45 @@ impl Run {
         reads: &mut Reads,
         buf: &mut Vec<u8>,
     ) -> Result<()> {
+        // The ids ascend, so their blocks do: one monotone walk over `firsts`
+        // groups the ids by block. The filter is a hint (no false negatives:
+        // the block's binary search is exact), so it is probed only where it
+        // can save a block read: a block is skipped when its first
+        // `BLOOM_PROBES_PER_BLOCK` ids are all filtered out and it holds no
+        // more; once one id passes, or the group is larger than that (the
+        // probes would cost more than the read), the block is read and every
+        // id of the group is searched without a probe. The answers are those
+        // of `lookup`, id by id.
         let mut need: Vec<(usize, usize)> = Vec::new();
-        for &i in want {
-            let id = &ids[i];
-            if !self.bloom.maybe_contains(id) {
-                continue;
-            }
-            let b = self.firsts.partition_point(|f| {
+        let mut from = 0usize;
+        let mut at = 0usize;
+        while at < want.len() {
+            let id = &ids[want[at]];
+            let n = self.firsts[from..].partition_point(|f| {
                 #[cfg(test)]
                 if crate::MUTANT.with(std::cell::Cell::get) == crate::IndexMutant::BoundaryLt {
                     return f < id;
                 }
                 f <= id
             });
-            if let Some(block) = b.checked_sub(1) {
-                need.push((block, i));
+            let Some(block) = (from + n).checked_sub(1) else {
+                // Below the run's first id: nothing here.
+                at += 1;
+                continue;
+            };
+            from = block;
+            let limit = self.firsts.get(block + 1);
+            let mut end = at + 1;
+            while end < want.len() && limit.is_none_or(|l| ids[want[end]] < *l) {
+                end += 1;
             }
+            let group = &want[at..end];
+            let read = group.len() > BLOOM_PROBES_PER_BLOCK
+                || group.iter().any(|&i| self.bloom.maybe_contains(&ids[i]));
+            if read {
+                need.extend(group.iter().map(|&i| (block, i)));
+            }
+            at = end;
         }
         let nblocks_run = self.firsts.len();
         let mut k = 0;
