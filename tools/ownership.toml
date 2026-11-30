@@ -999,6 +999,7 @@ paths = [
   "crates/lunixd/src/config.rs",
   "crates/lunixd/src/daemon.rs",
   "crates/lunixd/src/stack/mod.rs",
+  "crates/lunixd/tests/stack_gc_kill.rs",
   "crates/lunixd/tests/stack_gc_ladder.rs",
   "tools/ownership.toml",
 ]

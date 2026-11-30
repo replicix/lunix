@@ -1449,11 +1449,15 @@ fn settle_gc(stack: &lunixd::stack::VolumeStack, d: &mut Driver, actual: &[u8], 
     );
 }
 
-/// Registered GC points the workload does not reach. The urgent pass's own
-/// (`gc.urgent.after_mark`) is reached through the space ladder
-/// (`Step::Ladder`, M12c). Any unreached point fails the loop. The recheck-only
-/// point is reached by the recheck arm only.
-const EXPECTED_UNREACHED: &[&str] = &["gc.recheck.before_delete"];
+/// Registered GC points the workload does not reach. Any unreached point
+/// fails the loop. The recheck-only point is reached by the recheck arm only.
+/// The synchronous urgent pass's own point (`gc.urgent.after_mark`) was reached
+/// through the space ladder (`Step::Ladder`, M12c); since the ladder steps the
+/// pipelined pass (`Collector::expedite`, B2) only a commit that failed for
+/// space (`space_short`) runs that pass, and this workload has none. The point
+/// is still killed in the collector's own crash sweeps (`lunix-gc` `crash.rs`,
+/// the urgent pass through the simulator).
+const EXPECTED_UNREACHED: &[&str] = &["gc.recheck.before_delete", "gc.urgent.after_mark"];
 /// What the recheck-only arm kills at: its own point and the deletes (which a
 /// recheck-only pass runs too).
 const RECHECK_ARM_POINTS: [&str; 3] = ["gc.recheck.", "gc.delete.", "gc.commit_delete."];
