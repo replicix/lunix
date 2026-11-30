@@ -97,6 +97,15 @@ fn check_block(buf: &Block, last: bool) -> Result<usize> {
     Ok(count)
 }
 
+/// The first eight bytes of an id as a number: ids compare by it first.
+fn id_head(id: &[u8]) -> u64 {
+    let mut h = [0u8; 8];
+    for (d, s) in h.iter_mut().zip(id) {
+        *d = *s;
+    }
+    u64::from_be_bytes(h)
+}
+
 fn entry_id(buf: &Block, j: usize) -> &[u8] {
     let o = ENTRIES_OFF + j * ENTRY_LEN;
     &buf[o..o + 32]
@@ -345,7 +354,11 @@ impl Run {
             self.file
                 .read_exact_at(&mut buf[..read_len], (start as u64) * BLOCK_LEN as u64)?;
             reads.bytes += len as u64;
+            // The block last checked, its entry count and where the next
+            // merge starts: the ids ascend, so an id's entry is at or after
+            // the one before it.
             let mut checked: Option<(usize, usize)> = None;
+            let mut floor = 0usize;
             for &(b, i) in &need[k..j] {
                 let off = (b - start) * BLOCK_LEN;
                 let blk: &Block = (&buf[off..off + BLOCK_LEN])
@@ -357,22 +370,29 @@ impl Run {
                         let c = check_block(blk, b + 1 == nblocks_run)?;
                         reads.blocks += 1;
                         checked = Some((b, c));
+                        floor = 0;
                         c
                     }
                 };
                 let id = &ids[i];
-                let (mut lo, mut hi) = (0usize, count);
-                while lo < hi {
-                    let mid = lo + (hi - lo) / 2;
-                    match entry_id(blk, mid).cmp(&id.0[..]) {
-                        std::cmp::Ordering::Less => lo = mid + 1,
-                        std::cmp::Ordering::Greater => hi = mid,
+                let head = id_head(&id.0);
+                // A merge, not a binary search: the ids of a block ascend like
+                // its entries, so one pass over the entries serves them all
+                // (an eight-byte compare per step).
+                let mut pos = floor;
+                while pos < count {
+                    let e = entry_id(blk, pos);
+                    match id_head(e).cmp(&head).then_with(|| e.cmp(&id.0[..])) {
+                        std::cmp::Ordering::Less => pos += 1,
+                        std::cmp::Ordering::Greater => break,
                         std::cmp::Ordering::Equal => {
-                            found.push((i, entry_at(blk, mid)?));
+                            found.push((i, entry_at(blk, pos)?));
+                            pos += 1;
                             break;
                         }
                     }
                 }
+                floor = pos;
             }
             k = j;
         }
