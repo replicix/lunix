@@ -60,6 +60,9 @@ pub(crate) struct SimCfg {
     pub map: MapKind,
     pub retain_last: u32,
     pub gc: GcConfig,
+    /// The ledger's reserved headroom region: compaction output is charged
+    /// from it, past the limit (0: none, as the other tests).
+    pub space_headroom: u64,
 }
 
 impl SimCfg {
@@ -76,6 +79,7 @@ impl SimCfg {
                 pass_interval: Duration::from_secs(1),
                 ..GcConfig::default()
             },
+            space_headroom: 0,
         }
     }
 }
@@ -456,7 +460,10 @@ impl Sim {
         let index = Arc::new(MemIndex::new(store.mem_ids()));
         let map = open_map(&cfg, &codec, &store, None).expect("map");
         let clock = Arc::new(ManualClock::new(TimeMs(1_700_000_000_000)));
-        let space = MemSpace::new(MemSpaceConfig::new(1 << 40), clock.clone());
+        let space = MemSpace::new(
+            MemSpaceConfig::new(1 << 40).headroom(cfg.space_headroom),
+            clock.clone(),
+        );
         let hooks = Arc::new(Hooks::default());
         let genesis = Full::genesis(
             [0x11; 32],
@@ -1007,7 +1014,10 @@ impl Sim {
         let segs: Vec<SegId> = named_segments.iter().copied().collect();
         index.catch_up(&segs, &store)?;
         let map = open_map(&self.cfg, &self.codec, &store, Some(&tip.map_root))?;
-        let space = MemSpace::new(MemSpaceConfig::new(1 << 40), self.clock.clone());
+        let space = MemSpace::new(
+            MemSpaceConfig::new(1 << 40).headroom(self.cfg.space_headroom),
+            self.clock.clone(),
+        );
         let seg_bytes: u64 = SegmentStore::list(&store)?
             .iter()
             .map(|s| s.size_bytes)

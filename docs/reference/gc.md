@@ -744,7 +744,8 @@ not condemned, not an unnamed output, and not introduced by the tip FULL
 (younger than one commit interval). With `u = live / file size` they are
 ranked by LFS cost-benefit `(1 - u) · age / (1 + u)`, where `age` is the tip's high-water
 mark minus the segment id, best first; up to 1 GiB of live bytes per pass
-(256 MiB under the daemon's schedule).
+(256 MiB under the daemon's schedule), **and never more than the store's
+headroom allows** (below).
 
 Live extents are copied in chunk-number order (LBA locality). Each is read,
 opened with its full chunk id and re-sealed through the extent codec, which
@@ -764,6 +765,32 @@ of 0 compacts nothing.
 
 The source segments become dead once the index's current copies are in the
 output; the next pass condemns them.
+
+**The headroom cap (B2).** The output of a compaction is charged with
+`reserve_headroom`, which never waits, so a pass that starts more compaction than
+the store has room for takes `used` over the limit; the sources free that space only
+after two marks (the first condemns them, the second, which must begin after their
+grace, deletes them), and with a mark of 30 s that is longer than `full_timeout`:
+the writers that park meanwhile get `ENOSPC` (the newF16 xfs cell: a pass moved
+269 MB with 190-230 MiB of headroom). Compaction therefore starts at most
+`min(compact_per_pass, headroom - reserve)` live bytes, where `headroom = limit -
+used` at the moment the compaction starts (after the pass's deletes) and
+
+    reserve = ingest_rate x 2 x last_mark + one segment
+
+(`ingest_rate`: the gate's 10 s average of admitted bytes per second; `last_mark`:
+the longer of the last finished and the running pass's mark; one segment: the
+largest segment of the mark's listing; bounded by the throttle's soft mark when
+the band is on, so a burst's rate cannot stop compaction for ever). A source that
+would take the total over the cap is skipped (a smaller one after it may still fit);
+when the cap is under one segment no compaction starts in that pass (an `info` line
+`gc: compaction skipped` or `gc: compaction limited by the headroom` says so). The
+sources stay candidates: they move when a delete frees space. The urgent pass's
+compaction branch uses the same cap. A gate that knows no limit (the offline dry
+run of `lunix-fsck`) caps nothing. **Delete eligibility is untouched**: the condemn
+rule, the grace, the recheck's "the mark began after the grace ended" and
+`segment_deletable` do not read the cap; only how much compaction a pass starts
+changes. `full_timeout` is not raised.
 
 Only the index's current copy of an id is moved, and a segment holding a live
 extent that no confirmed index entry names is no candidate (it could not be

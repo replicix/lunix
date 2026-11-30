@@ -6,6 +6,7 @@ mod crash;
 mod equivalence;
 mod expedite;
 mod footercache;
+mod headroom;
 mod liveness;
 mod oracle;
 mod orphandeps;

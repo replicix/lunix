@@ -2571,7 +2571,45 @@ impl Gc {
             view.tip.high_water_mark,
             &exclude,
         );
-        compact::pick(&cands, budget)
+        let seg = l.segments.iter().map(|s| s.size_bytes).max().unwrap_or(0);
+        let mut hard = u64::MAX;
+        let snap = view.space.snapshot();
+        // A gate that knows no limit (the offline dry run) caps nothing.
+        #[cfg(test)]
+        let capped = snap.limit != 0 && !self.cfg.compact_headroom_cap_off;
+        #[cfg(not(test))]
+        let capped = snap.limit != 0;
+        if capped {
+            let headroom = snap.limit.saturating_sub(snap.used());
+            let mark = self.last_mark.max(self.prof.mark_view);
+            match compact::headroom_cap(
+                headroom,
+                seg,
+                snap.throttle.ingest_rate,
+                mark,
+                snap.throttle.soft,
+            ) {
+                Some(cap) => hard = cap,
+                None => {
+                    tracing::info!(
+                        headroom,
+                        segment = seg,
+                        candidates = cands.len(),
+                        "gc: compaction skipped, the headroom is under one segment beyond the reserve"
+                    );
+                    return Vec::new();
+                }
+            }
+            if hard < budget && !cands.is_empty() {
+                tracing::info!(
+                    headroom,
+                    cap = hard,
+                    budget,
+                    "gc: compaction limited by the headroom"
+                );
+            }
+        }
+        compact::pick(&cands, budget.min(hard), hard)
     }
 
     /// Moves the compactor's skipped sources into `bad_sources`.

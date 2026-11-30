@@ -582,6 +582,7 @@ paths = [
 paths = [
   "crates/lunix-engine/tests/common/mod.rs",
   "crates/lunix-gc/src/collector.rs",
+  "crates/lunix-gc/src/compact.rs",
   "crates/lunix-gc/src/config.rs",
   "crates/lunix-gc/src/footers.rs",
   "crates/lunix-gc/src/mark.rs",
@@ -683,6 +684,7 @@ paths = [
   "crates/lunix-gc/src/footers.rs",
   "crates/lunix-gc/src/mark.rs",
   "crates/lunix-gc/src/tests/footercache.rs",
+  "crates/lunix-gc/src/tests/headroom.rs",
   "crates/lunix-gc/src/tests/mod.rs",
   "docs/plans/v1/reports/p1-footerfix.md",
   "docs/reference/gc.md",

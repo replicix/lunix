@@ -126,18 +126,59 @@ pub fn candidates(
     out
 }
 
-/// Picks candidates in rank order until `budget` live bytes are taken.
-pub(crate) fn pick(cands: &[Candidate], budget: u64) -> Vec<Candidate> {
+/// Picks candidates in rank order until `budget` live bytes are taken. A
+/// candidate that would take the total above `hard` is skipped (`hard` is the
+/// headroom cap: a source that does not fit is left for a later pass, a
+/// smaller one after it may still fit); `u64::MAX` is no cap.
+pub(crate) fn pick(cands: &[Candidate], budget: u64, hard: u64) -> Vec<Candidate> {
     let mut taken = 0u64;
     let mut out = Vec::new();
     for c in cands {
         if taken >= budget {
             break;
         }
-        taken = taken.saturating_add(c.live);
+        let next = taken.saturating_add(c.live);
+        if next > hard {
+            continue;
+        }
+        taken = next;
         out.push(*c);
     }
     out
+}
+
+/// The most live bytes a compaction may start while the store has `headroom`
+/// bytes below its limit, or `None` when that is less than one segment (no
+/// compaction then). The output of a compaction is charged without waiting
+/// (`reserve_headroom` never parks), so what it takes is not available to the
+/// writers: sources compacted past the headroom push `used` over the limit,
+/// and the space comes back only after two marks (the sources are condemned
+/// by one and deleted by the next), longer than `full_timeout` when a mark is
+/// long (B2).
+///
+/// `reserve` is what paced writes consume while those two marks run
+/// (`ingest x 2 x last_mark`) plus one segment (`seg`, the largest segment of
+/// the listing: the output's rounding and the cut's own segment), bounded by
+/// the throttle's soft mark `soft` (0: band off, no bound), so that a burst's
+/// ingest rate cannot stop compaction for ever.
+pub(crate) fn headroom_cap(
+    headroom: u64,
+    seg: u64,
+    ingest: u64,
+    last_mark: Duration,
+    soft: u64,
+) -> Option<u64> {
+    let window = u128::from(ingest).saturating_mul(last_mark.as_millis().saturating_mul(2)) / 1000;
+    let reserve = u64::try_from(window)
+        .unwrap_or(u64::MAX)
+        .saturating_add(seg);
+    let reserve = if soft > 0 {
+        reserve.min(soft.max(seg))
+    } else {
+        reserve
+    };
+    let cap = headroom.saturating_sub(reserve);
+    (cap >= seg).then_some(cap)
 }
 
 /// A compaction in progress.

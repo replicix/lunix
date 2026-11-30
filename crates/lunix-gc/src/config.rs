@@ -58,7 +58,9 @@ pub struct GcConfig {
     /// non-empty condemned list or changed pins.
     pub pass_interval: Duration,
     /// Live bytes compaction may rewrite in one pass (default 1 GiB; 256 MiB
-    /// in [`GcConfig::daemon`]).
+    /// in [`GcConfig::daemon`]), and never more than the store's headroom
+    /// less a reserve allows (see `compact::headroom_cap`; no compaction
+    /// when that is under one segment).
     pub compact_per_pass: u64,
     /// New leaves one mark unit walks and resolves (default 32: 16 384
     /// entries at fanout 512).
@@ -145,6 +147,9 @@ pub struct GcConfig {
     /// unfiltered configuration).
     #[cfg(test)]
     pub propose_unfiltered: bool,
+    /// Tests only: no headroom cap on compaction (the negative control).
+    #[cfg(test)]
+    pub compact_headroom_cap_off: bool,
 }
 
 impl Default for GcConfig {
@@ -167,6 +172,8 @@ impl Default for GcConfig {
             segment_grace_min: Duration::from_secs(2),
             #[cfg(test)]
             propose_unfiltered: false,
+            #[cfg(test)]
+            compact_headroom_cap_off: false,
         }
     }
 }
