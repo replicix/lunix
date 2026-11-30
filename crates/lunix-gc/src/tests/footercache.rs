@@ -158,6 +158,6 @@ fn a_mark_sizes_its_footer_cache_from_its_listing() {
     assert!(cz.footer_cap_bytes > 8 && cz.footer_cap_bytes <= 1 << 20);
     assert_eq!(cs.footer_cap_bytes, 8, "the floor is the cap when both are");
     assert_eq!(cz.entries, 600);
-    assert!(cz.index_gets > 0 && cz.units > 0 && cz.unit_us >= cz.leaves_us);
+    assert!(cz.index_batches > 0 && cz.units > 0 && cz.unit_us >= cz.leaves_us);
     assert!(small.live == sized.live && small.seg_live == sized.seg_live);
 }

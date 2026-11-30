@@ -962,6 +962,8 @@ impl Daemon {
         op.gc_pressure_rate_factor = self.cfg.gc_pressure_rate_factor;
         op.gc_condemn_on_cut = self.cfg.gc_condemn_on_cut;
         op.gc_pressure_grace = self.cfg.gc_pressure_grace;
+        op.gc_resolve_batch = self.cfg.gc_resolve_batch;
+        op.gc_index_cross_check = self.cfg.gc_index_cross_check;
         op.gc_fast_recheck = if self.cfg.gc_fast_recheck {
             FastRecheck::On(self.cfg.gc_fast_recheck_delay)
         } else {

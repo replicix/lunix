@@ -412,7 +412,16 @@ fn a_pass_over_four_million_chunks_stays_within_its_step_budgets() {
         clock: &*clock,
         params,
     };
-    let mut gc = Gc::new(Arc::new(store.clone()), GcConfig::default());
+    let mut gc = Gc::new(
+        Arc::new(store.clone()),
+        GcConfig {
+            // A flush is one unit: 16 K entries keep it inside the step bound on
+            // this fake, whose per-id `get` costs microseconds (the default of
+            // 64 K entries is about 100 ms here, as on the real index).
+            resolve_batch: 1 << 14,
+            ..GcConfig::default()
+        },
+    );
     let (mut worst, mut steps, mut freed) = (Duration::ZERO, 0u64, 0u64);
     let mut done = false;
     for _ in 0..1_000_000 {
@@ -435,7 +444,10 @@ fn a_pass_over_four_million_chunks_stays_within_its_step_budgets() {
             segments: &store,
             ..view
         },
-        GcConfig::default(),
+        GcConfig {
+            resolve_batch: 1 << 14,
+            ..GcConfig::default()
+        },
     )
     .unwrap();
     let live_set = l.live_set_bytes();

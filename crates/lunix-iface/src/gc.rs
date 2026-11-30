@@ -616,10 +616,21 @@ pub struct MarkCosts {
     pub footer_hits: u64,
     /// Microseconds in the footer loads.
     pub footer_load_us: u64,
-    /// `index.get` calls.
+    /// `index.get` calls (the per-entry path: 0 with batched lookups).
     pub index_gets: u64,
-    /// Microseconds in them.
+    /// Microseconds in them and in the batched lookups.
     pub index_get_us: u64,
+    /// `index.get_many` calls (one per flush of the mark's pending entries).
+    pub index_batches: u64,
+    /// Ids asked of them.
+    pub index_ids: u64,
+    /// Run blocks the batched lookups searched.
+    pub index_blocks: u64,
+    /// Bytes they read from run files.
+    pub index_bytes: u64,
+    /// Answers of `get_many` that differed from `get` in the cross-check
+    /// mode (`GcConfig::index_cross_check`); any is a bug and fails the mark.
+    pub index_mismatch: u64,
     /// `index.get_by_prefix` calls (stale hints).
     pub prefix_lookups: u64,
     /// Microseconds in them.

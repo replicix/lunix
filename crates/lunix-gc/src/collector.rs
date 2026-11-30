@@ -2055,6 +2055,11 @@ impl Gc {
             t.footer_load_us += c.footer_load_us;
             t.index_gets += c.index_gets;
             t.index_get_us += c.index_get_us;
+            t.index_batches += c.index_batches;
+            t.index_ids += c.index_ids;
+            t.index_blocks += c.index_blocks;
+            t.index_bytes += c.index_bytes;
+            t.index_mismatch += c.index_mismatch;
             t.prefix_lookups += c.prefix_lookups;
             t.prefix_us += c.prefix_us;
             t.entries += c.entries;
@@ -2079,6 +2084,11 @@ impl Gc {
                 footer_peak_mib = c.footer_peak_bytes >> 20,
                 index_gets = c.index_gets,
                 index_get_ms = c.index_get_us / 1000,
+                index_batches = c.index_batches,
+                index_ids = c.index_ids,
+                index_blocks = c.index_blocks,
+                index_mib = c.index_bytes >> 20,
+                index_mismatch = c.index_mismatch,
                 prefix_lookups = c.prefix_lookups,
                 prefix_ms = c.prefix_us / 1000,
                 "gc mark cost"

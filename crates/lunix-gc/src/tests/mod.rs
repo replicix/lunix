@@ -14,6 +14,7 @@ mod pipeline;
 mod propose;
 mod recheck;
 mod refs;
+mod resolve_batch;
 mod review;
 mod scale;
 mod scenarios;

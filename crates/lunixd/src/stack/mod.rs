@@ -523,6 +523,13 @@ pub struct OpenParams {
     /// The short grace of condemned segments under pressure (the daemon's
     /// `gc_pressure_grace_ms`; `None`: off; default 2 s).
     pub gc_pressure_grace: Option<std::time::Duration>,
+    /// Map entries per batched index lookup of the mark (the daemon's
+    /// `gc_resolve_batch`; `None`: the collector's default).
+    pub gc_resolve_batch: Option<usize>,
+    /// Compare every batched index answer with `get` (the daemon's
+    /// `gc_index_cross_check`; the `LUNIX_GC_INDEX_CROSS_CHECK` environment
+    /// variable turns it on in a `testsupport` build).
+    pub gc_index_cross_check: bool,
     /// A hook that runs inside every segment `read_extent` (before the open
     /// and after it) and may block, so that a read part outlives the
     /// collector's grace and a delete falls between its lookup, its open and
@@ -579,6 +586,8 @@ impl OpenParams {
             gc_fast_recheck: FastRecheck::On(std::time::Duration::from_secs(1)),
             gc_condemn_on_cut: lunix_engine::CondemnOnCut::On,
             gc_pressure_grace: Some(std::time::Duration::from_millis(2_000)),
+            gc_resolve_batch: None,
+            gc_index_cross_check: false,
             #[cfg(feature = "crashpoints")]
             segment_read_hook: None,
             throttle_mid_rate: None,
@@ -932,6 +941,14 @@ pub fn open_volume(p: OpenParams) -> Result<VolumeStack, StackError> {
     let dir: Arc<dyn VolumeDir> = Arc::new(store.clone());
     let mut gc_config = p.gc.unwrap_or_else(lunix_gc::GcConfig::daemon);
     apply_fast_recheck(&mut gc_config, p.gc_fast_recheck);
+    if let Some(n) = p.gc_resolve_batch {
+        gc_config.resolve_batch = n;
+    }
+    gc_config.index_cross_check = p.gc_index_cross_check;
+    #[cfg(feature = "testsupport")]
+    if std::env::var_os("LUNIX_GC_INDEX_CROSS_CHECK").is_some() {
+        gc_config.index_cross_check = true;
+    }
     let deps = EngineDeps {
         dir: Arc::clone(&dir),
         segments: Arc::new(store.clone()),

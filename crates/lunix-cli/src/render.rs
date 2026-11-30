@@ -530,7 +530,8 @@ pub fn gc_status(out: &mut dyn Write, name: &str, g: &GcStatusSnapshot) -> io::R
             &format!(
                 "{} marks, {} ms in all; the last: {} units in {} ms over {} segments and {} entries \
                  (init {} ms, nodes {} ms, leaves {} ms, finish {} ms, hold {} ms); footers {} loads in {} ms, \
-                 {} hits, cache {} of {} ({} cap); index {} gets in {} ms, {} prefix lookups in {} ms",
+                 {} hits, cache {} of {} ({} cap); index {} gets and {} batches ({} ids, {} blocks, {}) in {} ms, \
+                 {} mismatches (must be 0), {} prefix lookups in {} ms",
                 m.marks,
                 t.unit_us / 1000,
                 l.units,
@@ -549,7 +550,12 @@ pub fn gc_status(out: &mut dyn Write, name: &str, g: &GcStatusSnapshot) -> io::R
                 format_bytes(l.footer_cap_bytes),
                 format_bytes(t.footer_cap_bytes),
                 l.index_gets,
+                l.index_batches,
+                l.index_ids,
+                l.index_blocks,
+                format_bytes(l.index_bytes),
                 l.index_get_us / 1000,
+                t.index_mismatch,
                 l.prefix_lookups,
                 l.prefix_us / 1000
             ),

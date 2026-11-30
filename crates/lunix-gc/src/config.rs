@@ -81,6 +81,15 @@ pub struct GcConfig {
     /// batch (B2: a 50 s mark at 48 GiB). It is a per-volume bound on the
     /// mark's footer memory.
     pub footer_cache_cap_bytes: usize,
+    /// Map entries the mark collects before it resolves them against the
+    /// index in one sorted batch (`ChunkIndex::get_many`): default 65 536
+    /// (about 10 MiB of the mark's memory beyond the footer cache). 0 resolves
+    /// every entry with `get`, as before B2.
+    pub resolve_batch: usize,
+    /// Cross-check mode: every answer of `get_many` is compared with `get`
+    /// for the same id in the same unit (they must be equal); a difference is
+    /// counted in `index_mismatch` and fails the mark. Costs one `get` per id.
+    pub index_cross_check: bool,
 
     /// Overlap the grace with the next passes (default off; the daemon turns
     /// it on, [`GcConfig::daemon`]). Off, a pass marks, condemns, waits out
@@ -147,6 +156,8 @@ impl Default for GcConfig {
             finish_per_unit: 1 << 18,
             footer_cache_bytes: 32 << 20,
             footer_cache_cap_bytes: 32 << 20,
+            resolve_batch: 1 << 16,
+            index_cross_check: false,
             pipeline: false,
             busy_interval: Duration::from_secs(5),
             fast_recheck: None,

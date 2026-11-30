@@ -381,6 +381,25 @@ enum Stage {
     Done,
 }
 
+/// A map entry whose footer id is known and whose index copy is not yet: the
+/// mark resolves these in sorted batches (`ChunkIndex::get_many`).
+///
+/// **Cross-step invariant (B2 review M4):** while a mark holds pending
+/// entries no segment is deleted, no index entry is retired or relocated: the
+/// deletes and the compaction are later phases of the same pass, a proposal is
+/// refused during a pass, and an abort drops the `Mark` with its pending
+/// entries. What may change between filling and flushing is what a cut does
+/// (new ids, a new copy of an id), which a per-entry `get` can meet as well.
+/// The flush is part of the mark's own unit (at the batch bound and before the
+/// `Nodes -> Finish` transition), so `Mark::run`, the synchronous urgent pass,
+/// a dry run and fsck's `liveness` flush too.
+#[derive(Clone, Copy, Debug)]
+struct Pending {
+    id: ChunkId,
+    hint: Hint,
+    ci: u64,
+}
+
 /// A resumable mark.
 #[derive(Debug)]
 pub(crate) struct Mark {
@@ -392,6 +411,8 @@ pub(crate) struct Mark {
     /// `seen` plus the not-yet-walked leaves of the current root.
     skip: HashSet<NodeHash>,
     refs: Vec<(u64, DataEntry)>,
+    /// Entries waiting for the batched index lookup (see [`Pending`]).
+    pending: Vec<Pending>,
     footers: FooterCache,
     existing: BTreeSet<SegId>,
     out: Liveness,
@@ -438,6 +459,7 @@ impl Mark {
             seen: HashSet::new(),
             skip: HashSet::new(),
             refs: Vec::new(),
+            pending: Vec::new(),
             existing: BTreeSet::new(),
             out: Liveness::default(),
             init_tip: None,
@@ -466,6 +488,7 @@ impl Mark {
         };
         (self.seen.capacity() + self.skip.capacity()) * 40
             + self.refs.capacity() * std::mem::size_of::<(u64, DataEntry)>()
+            + self.pending.capacity() * std::mem::size_of::<Pending>()
             + self.footers.heap_bytes()
             + self.existing.len() * 24
             + (self.orphan_ids.len() + self.orphan_overflow.len()) * 100
@@ -503,6 +526,12 @@ impl Mark {
                 last = Some(e.seg);
             }
         }
+    }
+
+    /// Entries waiting for the batched lookup (tests).
+    #[cfg(test)]
+    pub(crate) fn pending_len(&self) -> usize {
+        self.pending.len()
     }
 
     /// When the mark began on the view's clock, once its first unit ran
@@ -582,6 +611,9 @@ impl Mark {
             }
             Stage::Nodes => {
                 let Some(root) = self.out.roots.get(self.root_idx).copied() else {
+                    // Every entry of every root is resolved before the extents
+                    // are finished (M4).
+                    self.flush_pending(view)?;
                     let segs: Vec<SegId> = self.out.live.keys().copied().collect();
                     self.stage = Stage::Finish { segs, next: 0 };
                     return Ok(false);
@@ -790,24 +822,115 @@ impl Mark {
                 None => None,
             };
             match at_hint {
-                Some(id) => match self.index_get(view, &id)? {
-                    Some(c) if c.hint == hint => self.live(hint, ci),
-                    Some(c) if self.confirm(view, &id, &c.hint)? => {
-                        self.live(c.hint, ci);
-                        self.dep(hint.seg, c.hint.seg, id);
+                Some(id) => {
+                    if self.cfg.resolve_batch == 0 {
+                        let got = self.index_get(view, &id)?;
+                        self.decide(view, &id, hint, ci, got.as_ref())?;
+                    } else {
+                        self.pending.push(Pending { id, hint, ci });
                     }
-                    // No usable index entry: the hinted copy is the one, and
-                    // compaction could not relocate it.
-                    _ => {
-                        self.live(hint, ci);
-                        self.out.unindexed.insert(hint.seg);
-                    }
-                },
+                }
                 None => self.stale(view, &e.prefix, hint, ci)?,
             }
         }
         refs.clear();
         self.refs = refs;
+        if self.cfg.resolve_batch != 0 && self.pending.len() >= self.cfg.resolve_batch {
+            self.flush_pending(view)?;
+        }
+        Ok(())
+    }
+
+    /// The per-entry decision once the index's current copy of `id` is known
+    /// (`got`): the hinted extent when it is the copy; the copy (and a
+    /// dependency of the hinted segment on its segment) when the footer of
+    /// its segment confirms it; else the hinted extent, which compaction must
+    /// leave alone (`unindexed`). `IndexedChunk::condemned` is not read: the
+    /// mark does not care, the equality with `get` does.
+    fn decide(
+        &mut self,
+        view: &GcView<'_>,
+        id: &ChunkId,
+        hint: Hint,
+        ci: u64,
+        got: Option<&lunix_iface::index::IndexedChunk>,
+    ) -> Result<()> {
+        match got {
+            Some(c) if c.hint == hint => self.live(hint, ci),
+            Some(c) if self.confirm(view, id, &c.hint)? => {
+                self.live(c.hint, ci);
+                self.dep(hint.seg, c.hint.seg, *id);
+            }
+            // No usable index entry: the hinted copy is the one, and
+            // compaction could not relocate it.
+            _ => {
+                self.live(hint, ci);
+                self.out.unindexed.insert(hint.seg);
+            }
+        }
+        Ok(())
+    }
+
+    /// Resolves the pending entries against the index in one sorted batch.
+    /// In the cross-check mode every answer is compared with `get` (same
+    /// unit, nothing mutates the index in between): any difference fails the
+    /// mark.
+    fn flush_pending(&mut self, view: &GcView<'_>) -> Result<()> {
+        if self.pending.is_empty() {
+            return Ok(());
+        }
+        let mut pend = std::mem::take(&mut self.pending);
+        pend.sort_unstable_by(|a, b| a.id.cmp(&b.id).then(a.ci.cmp(&b.ci)));
+        let mut uniq: Vec<ChunkId> = pend.iter().map(|p| p.id).collect();
+        uniq.dedup();
+        let before = view.index.read_stats();
+        let t0 = std::time::Instant::now();
+        let answers = view.index.get_many(&uniq)?;
+        let us = micros(t0);
+        let after = view.index.read_stats();
+        let c = &mut self.out.costs;
+        c.index_batches += 1;
+        c.index_ids += uniq.len() as u64;
+        c.index_get_us = c.index_get_us.saturating_add(us);
+        c.index_blocks += after.blocks.saturating_sub(before.blocks);
+        c.index_bytes += after.bytes.saturating_sub(before.bytes);
+        if answers.len() != uniq.len() {
+            return Err(Error::Corrupt {
+                what: "index",
+                detail: "get_many answered a different number of ids",
+            });
+        }
+        if self.cfg.index_cross_check {
+            let mut bad = 0u64;
+            for (id, a) in uniq.iter().zip(&answers) {
+                if view.index.get(id)? != *a {
+                    bad += 1;
+                }
+            }
+            if bad > 0 {
+                self.out.costs.index_mismatch += bad;
+                tracing::error!(bad, "gc mark: get_many differs from get");
+                return Err(Error::Corrupt {
+                    what: "index",
+                    detail: "get_many differs from get",
+                });
+            }
+        }
+        let mut u = 0usize;
+        for p in &pend {
+            while uniq.get(u) != Some(&p.id) {
+                u += 1;
+                if u >= uniq.len() {
+                    return Err(Error::Corrupt {
+                        what: "index",
+                        detail: "pending entry without an answer",
+                    });
+                }
+            }
+            self.decide(view, &p.id, p.hint, p.ci, answers[u].as_ref())?;
+        }
+        pend.clear();
+        self.pending = pend;
         Ok(())
     }
 

@@ -51,23 +51,30 @@ mod manifest;
 mod merge;
 mod run;
 
+#[cfg(test)]
+mod get_many_tests;
+
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::hash::{BuildHasherDefault, Hasher};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use lunix_format::index_run::IndexEntry;
 use lunix_format::{ChunkId, Hint, IdLen, IdPrefix, ObjId, RunId, SegId};
 use lunix_iface::crashpoint;
-use lunix_iface::index::{CatchUpReport, ChunkIndex, Confirm, DedupHit, IndexedChunk, RunRef};
+use lunix_iface::index::{
+    ensure_ascending, CatchUpReport, ChunkIndex, Confirm, DedupHit, IndexReadStats, IndexedChunk,
+    RunRef,
+};
 use lunix_iface::store::{IdAllocator, SegmentFooters};
 use lunix_iface::{Error, ErrorKind, Result};
 
 use manifest::{Manifest, RunMeta};
 use merge::{Merge, Source};
-use run::{run_path, sync_dir, Run, RunWriter};
+use run::{run_path, sync_dir, Reads, Run, RunWriter};
 
 /// Tuning that tests lower; the defaults are the documented ones.
 #[derive(Clone, Copy, Debug)]
@@ -141,6 +148,76 @@ pub struct LsmIndex {
     committed: Mutex<Manifest>,
     inner: RwLock<Inner>,
     report: OpenReport,
+    /// What `get_many` read (`ChunkIndex::read_stats`).
+    stats: ReadCounters,
+}
+
+/// The cumulative counters behind `ChunkIndex::read_stats`.
+#[derive(Default)]
+struct ReadCounters {
+    batches: AtomicU64,
+    ids: AtomicU64,
+    blocks: AtomicU64,
+    bytes: AtomicU64,
+}
+
+/// The ways a batched lookup could be wrong (tests only): every one of them
+/// must make the equality tests against `get` fail (B2 review M2).
+#[cfg(test)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum IndexMutant {
+    None,
+    /// The newest run is not searched.
+    SkipNewestRun,
+    /// A run in the middle is not searched.
+    SkipMiddleRun,
+    /// An id answered by a newer run is searched in the older ones too and
+    /// the older answer wins.
+    OlderAfterNewer,
+    /// A hit in a dropped segment falls through to an older run.
+    FallThroughDropped,
+    /// The memtable is not consulted.
+    IgnoreMem,
+    /// The block of an id is chosen with `<` instead of `<=` (an id equal to
+    /// a block's first id is looked up in the block before).
+    BoundaryLt,
+    /// A coalesced read stops one block early.
+    ShortWindow,
+    /// The runs are cloned under one guard and the memtable probed under a
+    /// second one (the torn snapshot): `TEAR` runs in between.
+    Torn,
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static MUTANT: std::cell::Cell<IndexMutant> =
+        const { std::cell::Cell::new(IndexMutant::None) };
+    /// Called between the two guards of the `Torn` mutant.
+    pub(crate) static TEAR: std::cell::RefCell<Option<Box<dyn Fn()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// A consistent copy of what a batched lookup needs besides the memtable.
+struct Snap {
+    runs: Vec<Arc<Run>>,
+    dropped: BTreeSet<SegId>,
+    condemned: BTreeSet<SegId>,
+}
+
+fn probe_mem(g: &Inner, ids: &[ChunkId]) -> Vec<Option<Hint>> {
+    #[cfg(test)]
+    if MUTANT.with(std::cell::Cell::get) == IndexMutant::IgnoreMem {
+        return vec![None; ids.len()];
+    }
+    ids.iter().map(|id| g.mem.get(id).copied()).collect()
+}
+
+fn snapshot(g: &Inner) -> Snap {
+    Snap {
+        runs: g.runs.clone(),
+        dropped: g.dropped.clone(),
+        condemned: g.condemned.clone(),
+    }
 }
 
 impl std::fmt::Debug for LsmIndex {
@@ -414,6 +491,7 @@ impl LsmIndex {
             committed: Mutex::new(committed),
             inner: RwLock::new(inner),
             report,
+            stats: ReadCounters::default(),
         })
     }
 
@@ -579,6 +657,113 @@ impl ChunkIndex for LsmIndex {
     fn get(&self, id: &ChunkId) -> Result<Option<IndexedChunk>> {
         let g = self.rd();
         Ok(resolve(&g, id)?.map(|(h, _)| Self::chunk(&g, *id, h)))
+    }
+
+    fn get_many(&self, ids: &[ChunkId]) -> Result<Vec<Option<IndexedChunk>>> {
+        ensure_ascending(ids)?;
+        let n = ids.len();
+        // One read guard for the whole snapshot (B2 review M1): the memtable
+        // probes, the runs, `dropped` and `condemned` are one instant of the
+        // index, so every answer is one `get` could have given then.
+        #[cfg(test)]
+        let torn = MUTANT.with(std::cell::Cell::get) == IndexMutant::Torn;
+        #[cfg(not(test))]
+        let torn = false;
+        let (mem_hits, snap) = if torn {
+            // The mutant: the runs first, the memtable under a second guard
+            // later (a `persist` in between moves an id out of both).
+            let snap = snapshot(&self.rd());
+            #[cfg(test)]
+            TEAR.with(|t| {
+                if let Some(f) = t.borrow().as_ref() {
+                    f();
+                }
+            });
+            (probe_mem(&self.rd(), ids), snap)
+        } else {
+            let g = self.rd();
+            (probe_mem(&g, ids), snapshot(&g))
+        };
+        let mut hints: Vec<Option<Hint>> = vec![None; n];
+        let mut unresolved: Vec<usize> = Vec::with_capacity(n);
+        for (i, m) in mem_hits.iter().enumerate() {
+            match m {
+                Some(h) => hints[i] = Some(*h),
+                None => unresolved.push(i),
+            }
+        }
+        let mut reads = Reads::default();
+        let mut buf: Vec<u8> = Vec::new();
+        let nruns = snap.runs.len();
+        // Newest run first; the first run that holds an id decides, and a
+        // hit in a dropped segment answers `None` without going older: the
+        // order of `resolve`, exactly.
+        for (ri, run) in snap.runs.iter().enumerate().rev() {
+            if unresolved.is_empty() {
+                break;
+            }
+            #[cfg(test)]
+            {
+                let m = MUTANT.with(std::cell::Cell::get);
+                if (m == IndexMutant::SkipNewestRun && ri + 1 == nruns)
+                    || (m == IndexMutant::SkipMiddleRun && nruns >= 3 && ri == nruns / 2)
+                {
+                    continue;
+                }
+            }
+            let _ = (ri, nruns);
+            let mut found: Vec<(usize, IndexEntry)> = Vec::new();
+            run.lookup_many(ids, &unresolved, &mut found, &mut reads, &mut buf)?;
+            #[cfg(test)]
+            let m = MUTANT.with(std::cell::Cell::get);
+            let mut settled: Vec<usize> = Vec::with_capacity(found.len());
+            for (i, e) in &found {
+                let dropped = snap.dropped.contains(&e.seg);
+                #[cfg(test)]
+                if m == IndexMutant::FallThroughDropped && dropped {
+                    continue;
+                }
+                hints[*i] = if dropped { None } else { Some(hint_of(e)) };
+                #[cfg(test)]
+                if m == IndexMutant::OlderAfterNewer {
+                    continue;
+                }
+                settled.push(*i);
+            }
+            if !settled.is_empty() {
+                let mut s = 0;
+                unresolved.retain(|u| {
+                    while s < settled.len() && settled[s] < *u {
+                        s += 1;
+                    }
+                    !(s < settled.len() && settled[s] == *u)
+                });
+            }
+        }
+        self.stats.batches.fetch_add(1, Ordering::Relaxed);
+        self.stats.ids.fetch_add(n as u64, Ordering::Relaxed);
+        self.stats.blocks.fetch_add(reads.blocks, Ordering::Relaxed);
+        self.stats.bytes.fetch_add(reads.bytes, Ordering::Relaxed);
+        Ok(hints
+            .iter()
+            .zip(ids)
+            .map(|(h, id)| {
+                h.map(|hint| IndexedChunk {
+                    id: *id,
+                    hint,
+                    condemned: snap.condemned.contains(&hint.seg),
+                })
+            })
+            .collect())
+    }
+
+    fn read_stats(&self) -> IndexReadStats {
+        IndexReadStats {
+            batches: self.stats.batches.load(Ordering::Relaxed),
+            ids: self.stats.ids.load(Ordering::Relaxed),
+            blocks: self.stats.blocks.load(Ordering::Relaxed),
+            bytes: self.stats.bytes.load(Ordering::Relaxed),
+        }
     }
 
     fn get_by_prefix(&self, prefix: &IdPrefix) -> Result<Vec<IndexedChunk>> {

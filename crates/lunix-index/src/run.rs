@@ -48,6 +48,22 @@ pub(crate) fn sync_dir(dir: &Path) -> Result<()> {
 
 type Block = [u8; BLOCK_LEN];
 
+/// Blocks one coalesced read of `lookup_many` may span (1 MiB).
+pub(crate) const WINDOW_BLOCKS: usize = 256;
+
+/// The largest gap, in blocks, between two needed blocks that one window
+/// bridges (128 KiB of blocks read and not judged).
+pub(crate) const WINDOW_GAP: usize = 32;
+
+/// What a `lookup_many` call read.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Reads {
+    /// Blocks searched.
+    pub blocks: u64,
+    /// Bytes read from the file.
+    pub bytes: u64,
+}
+
 /// Checks one block's framing and checksum; returns its entry count.
 fn check_block(buf: &Block, last: bool) -> Result<usize> {
     let stored = u32::from_le_bytes([
@@ -236,6 +252,126 @@ impl Run {
         let off = (i as u64) * BLOCK_LEN as u64;
         self.file.read_exact_at(buf, off)?;
         check_block(buf, i + 1 == self.firsts.len())
+    }
+
+    /// The entries of the run for `ids[i]`, `i` in `want` (ascending, so
+    /// the ids ascend and so do their blocks), appended to `found` as
+    /// `(i, entry)` in the same order. The answer for each id is the one
+    /// [`lookup`](Self::lookup) gives; the blocks are read in coalesced
+    /// windows: a needed block within [`WINDOW_GAP`] blocks of the previous
+    /// one joins its window, which spans at most [`WINDOW_BLOCKS`] blocks (one
+    /// `pread`, `buf` is its scratch). Only blocks that hold a needed id are
+    /// checked (CRC, entry count); a damaged block inside a window that holds
+    /// none is read but never judged, as `lookup` never reads it. A damaged
+    /// block that holds a needed id fails the call.
+    pub(crate) fn lookup_many(
+        &self,
+        ids: &[ChunkId],
+        want: &[usize],
+        found: &mut Vec<(usize, IndexEntry)>,
+        reads: &mut Reads,
+        buf: &mut Vec<u8>,
+    ) -> Result<()> {
+        let mut need: Vec<(usize, usize)> = Vec::new();
+        for &i in want {
+            let id = &ids[i];
+            if !self.bloom.maybe_contains(id) {
+                continue;
+            }
+            let b = self.firsts.partition_point(|f| {
+                #[cfg(test)]
+                if crate::MUTANT.with(std::cell::Cell::get) == crate::IndexMutant::BoundaryLt {
+                    return f < id;
+                }
+                f <= id
+            });
+            if let Some(block) = b.checked_sub(1) {
+                need.push((block, i));
+            }
+        }
+        let nblocks_run = self.firsts.len();
+        let mut k = 0;
+        while k < need.len() {
+            let start = need[k].0;
+            let mut end = start;
+            let mut j = k + 1;
+            while j < need.len()
+                && need[j].0 - end <= WINDOW_GAP
+                && need[j].0 - start < WINDOW_BLOCKS
+            {
+                end = need[j].0;
+                j += 1;
+            }
+            let len = (end - start + 1) * BLOCK_LEN;
+            buf.resize(len, 0);
+            #[allow(unused_mut)]
+            let mut read_len = len;
+            #[cfg(test)]
+            if crate::MUTANT.with(std::cell::Cell::get) == crate::IndexMutant::ShortWindow
+                && end > start
+            {
+                read_len = len - BLOCK_LEN;
+                buf[read_len..].fill(0);
+            }
+            self.file
+                .read_exact_at(&mut buf[..read_len], (start as u64) * BLOCK_LEN as u64)?;
+            reads.bytes += len as u64;
+            let mut checked: Option<(usize, usize)> = None;
+            for &(b, i) in &need[k..j] {
+                let off = (b - start) * BLOCK_LEN;
+                let blk: &Block = (&buf[off..off + BLOCK_LEN])
+                    .try_into()
+                    .map_err(|_| corrupt("window slice"))?;
+                let count = match checked {
+                    Some((cb, c)) if cb == b => c,
+                    _ => {
+                        let c = check_block(blk, b + 1 == nblocks_run)?;
+                        reads.blocks += 1;
+                        checked = Some((b, c));
+                        c
+                    }
+                };
+                let id = &ids[i];
+                let (mut lo, mut hi) = (0usize, count);
+                while lo < hi {
+                    let mid = lo + (hi - lo) / 2;
+                    match entry_id(blk, mid).cmp(&id.0[..]) {
+                        std::cmp::Ordering::Less => lo = mid + 1,
+                        std::cmp::Ordering::Greater => hi = mid,
+                        std::cmp::Ordering::Equal => {
+                            found.push((i, entry_at(blk, mid)?));
+                            break;
+                        }
+                    }
+                }
+            }
+            k = j;
+        }
+        Ok(())
+    }
+
+    /// Blocks in the run (tests).
+    #[cfg(test)]
+    pub(crate) fn nblocks(&self) -> usize {
+        self.firsts.len()
+    }
+
+    /// The first id of every block and the last, and the run's last id
+    /// (tests).
+    #[cfg(test)]
+    pub(crate) fn edge_ids(self: &std::sync::Arc<Self>) -> Vec<ChunkId> {
+        let mut out = Vec::new();
+        let mut last = None;
+        for (i, e) in self.iter_from(None).enumerate() {
+            let id = e.expect("entry").chunk_id;
+            let at = i % ENTRIES_PER_BLOCK;
+            if at == 0 || at == ENTRIES_PER_BLOCK - 1 {
+                out.push(id);
+            }
+            last = Some(id);
+        }
+        out.extend(last);
+        out
     }
 
     /// The entry for `id`, if the run has one. A damaged block is an error.

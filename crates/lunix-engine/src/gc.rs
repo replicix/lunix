@@ -377,6 +377,7 @@ impl Inner {
         }
         let started = now;
         let freed_before = co.collector.as_ref().map_or(0, |c| c.stats().bytes_freed);
+        let passes_before = co.collector.as_ref().map_or(0, |c| c.stats().passes);
         let mut calls = 0u32;
         let mut busy = 0u32;
         let mut freed = 0u64;
@@ -390,7 +391,12 @@ impl Inner {
                 let Some(c) = co.collector.as_ref() else {
                     break;
                 };
-                if matches!(c.status().state, None | Some(GcState::Compacting)) {
+                // Idle with no pass ended since we began is the pass in its
+                // finishing step (the state has no name for it), not its end.
+                let st = c.status().state;
+                if st == Some(GcState::Compacting)
+                    || (st.is_none() && c.stats().passes > passes_before)
+                {
                     freed = freed.max(c.stats().bytes_freed.saturating_sub(freed_before));
                     break;
                 }

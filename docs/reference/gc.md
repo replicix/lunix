@@ -365,6 +365,25 @@ listing and the recheck-only pass's duty cap is one times the mark. `space_short
 an answer) keeps the synchronous urgent pass, which now deletes **everything eligible** once its mark is paid for (it used
 to stop at `want`).
 
+### The batched index lookup (B2, `ChunkIndex::get_many`)
+
+A mark resolves each map entry against the chunk index: the footer of the hinted segment gives the entry's chunk id, the index gives its **current copy**.
+Measured at 1.9 M entries that was 28-35 s of a 33-47 s mark (one 4 KiB `pread` per entry, random ids). The mark now collects the entries that have a footer id
+(`pending`), and when `resolve_batch` of them are waiting (default 65 536, `gc_resolve_batch` in `lunixd.toml`; 0 = per entry as before) and before the mark
+leaves its leaf stage, sorts them by id, removes duplicate ids and asks the index once: `get_many(ids)` with **strictly ascending** ids (any other input is `Invalid`).
+`LsmIndex::get_many` takes **one read guard** (the memtable probe, the runs, `dropped` and `condemned` are one instant of the index), then searches the runs newest to oldest
+over the ids still unresolved, with the order of `get` exactly (the first run that holds an id decides; a hit in a dropped segment answers `None` and does not go older),
+reading each run in coalesced windows (blocks within 32 of each other, at most 256 blocks, one `pread`; only blocks that hold a needed id are checked, a damaged block fails the call).
+**The contract is equality with `get`, in both directions**: a missing answer is conservative for the mark (`live(hint)`, `unindexed`), but a wrong **older** answer is not (the extent a
+map entry hints would not be marked live), so the tests aim at that (mutants: skip the newest or a middle run, an older run overriding a newer answer, a dropped hit falling through,
+the memtable ignored, a block boundary off by one, a short window, a torn snapshot).
+**Cross-step invariant:** while a mark holds pending entries no segment is deleted, no index entry is retired or relocated (deletes and compaction are later phases of the same
+pass, a proposal is refused during a pass, an abort drops the mark with its pending entries); what a cut does meanwhile (new ids, a new copy of an id) is what a per-entry `get`
+can meet as well. The flush is part of the mark's own unit, so `Mark::run` (the synchronous urgent pass, a dry run, fsck's `liveness`) flushes too.
+**Memory:** `pending` 56 bytes per entry, the unique ids 32, the answers about 64: about 10 MiB per marking volume at the default batch, beyond the footer cache.
+`gc_index_cross_check` (default off) compares every batched answer with `get` for the same id in the same unit and fails the mark on a difference (`index_mismatch`); it is on in
+the tests (over a real `LsmIndex` built from the oracle's entries, with stale older copies in the oldest run) and was on in the measurement cells.
+
 ### The mark's cost and its counters
 
 `lunix gc --status` prints `marks` (and the JSON `mark` object): per mark and cumulative, the units and the time in each stage
