@@ -795,6 +795,16 @@ rule, the grace, the recheck's "the mark began after the grace ended" and
 `segment_deletable` do not read the cap; only how much compaction a pass starts
 changes. `full_timeout` is not raised.
 
+**What the cap does not solve.** It keeps a pass from starting compaction the
+store cannot hold, but a store that sits at its limit with its garbage in
+partly-live segments gets no compaction from a regular pass until deletes of dead
+segments free the room, and the stepped ladder never compacts: such a store
+depends on the marks (condemn, then delete) being short. Measured on the newF16
+xfs cell (marks of 28-42 s): the cap held the first compaction to 164 MB of
+a 490 MB headroom, later passes skipped it (headroom under the reserve, 682
+candidates), and one of two runs with the recheck cap 1 x still had a 60 s wait
+and ENOSPC (B2 design, section 12).
+
 Only the index's current copy of an id is moved, and a segment holding a live
 extent that no confirmed index entry names is no candidate (it could not be
 relocated and would be picked every pass). An extent that does not open
