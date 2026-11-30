@@ -181,3 +181,30 @@ fn the_cross_check_fails_the_mark_on_a_missing_or_a_wrong_answer() {
         "a missing answer changes the liveness (`unindexed`): why the check exists"
     );
 }
+
+/// The mismatches of a mark that fails on them reach `gc --status`: the mark
+/// is dropped with its costs, so the totals are fed where it fails (B2 review
+/// M1: the counter could never be non-zero).
+#[test]
+fn a_failed_cross_check_reaches_the_status_totals() {
+    let mut s = volume();
+    assert_eq!(s.gc.status().mark.total.index_mismatch, 0);
+    s.tamper.set(Tamper::Missing);
+    let mut failed = false;
+    for _ in 0..100_000 {
+        match s.step() {
+            Err(_) => {
+                failed = true;
+                break;
+            }
+            Ok(p) if p.done => break,
+            Ok(_) => {}
+        }
+    }
+    assert!(failed, "the tampered mark failed");
+    assert!(
+        s.gc.status().mark.total.index_mismatch > 0,
+        "the failed mark's mismatches are in the status: {:?}",
+        s.gc.status().mark.total
+    );
+}

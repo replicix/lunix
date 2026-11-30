@@ -476,6 +476,12 @@ impl Mark {
         self.out
     }
 
+    /// Cross-check mismatches counted so far: read when the mark fails, so
+    /// the status still shows them (`after_mark` never runs for it).
+    pub(crate) fn index_mismatch(&self) -> u64 {
+        self.out.costs.index_mismatch
+    }
+
     pub(crate) fn heap_bytes(&self) -> usize {
         let batch = match &self.stage {
             Stage::Leaves {

@@ -373,6 +373,7 @@ Measured at 1.9 M entries that was 28-35 s of a 33-47 s mark (one 4 KiB `pread` 
 leaves its leaf stage, sorts them by id, removes duplicate ids and asks the index once: `get_many(ids)` with **strictly ascending** ids (any other input is `Invalid`).
 `LsmIndex::get_many` takes **one read guard** (the memtable probe, the runs, `dropped` and `condemned` are one instant of the index), then searches the runs newest to oldest
 over the ids still unresolved, with the order of `get` exactly (the first run that holds an id decides; a hit in a dropped segment answers `None` and does not go older),
+**Bloom grouping and the merge (B2):** the ids of one block (they ascend) are probed in the run's bloom filter only while the group is at most 4 ids (`BLOOM_PROBES_PER_BLOCK`: a probe costs about a quarter of reading, checking and searching a block; the constant was set from the perf profile of the r1x1 mark, not tuned further, so provisional); a block whose ids the filter all rejects is not read, a larger group is read without a probe, and the block is searched by one merge pass with an eight-byte compare. The answers equal `get`'s, with one stated difference: a damaged block that holds an id the filter would reject fails `get_many` (fail closed) where `get` answers `None`.
 reading each run in coalesced windows (blocks within 32 of each other, at most 256 blocks, one `pread`; only blocks that hold a needed id are checked, a damaged block fails the call).
 **The contract is equality with `get`, in both directions**: a missing answer is conservative for the mark (`live(hint)`, `unindexed`), but a wrong **older** answer is not (the extent a
 map entry hints would not be marked live), so the tests aim at that (mutants: skip the newest or a middle run, an older run overriding a newer answer, a dropped hit falling through,
@@ -795,11 +796,14 @@ rule, the grace, the recheck's "the mark began after the grace ended" and
 `segment_deletable` do not read the cap; only how much compaction a pass starts
 changes. `full_timeout` is not raised.
 
+**A stopped store compacts anyway.** When the cap would skip but the gate has a write parked, is stopped or is latched full, nothing is left to protect: only compaction frees what partly-live segments hold. The pass then compacts, bounded by what is free in the reserved region (limit + region - used, less one segment), as the urgent pass's output is. Delete eligibility is untouched (test `a_store_at_its_limit_with_only_partly_live_garbage_gets_room_back`).
+
 **What the cap does not solve.** It keeps a pass from starting compaction the
 store cannot hold, but a store that sits at its limit with its garbage in
 partly-live segments gets no compaction from a regular pass until deletes of dead
-segments free the room, and the stepped ladder never compacts: such a store
-depends on the marks (condemn, then delete) being short. Measured on the newF16
+segments free the room, and the stepped ladder never compacts: while the gate
+is open such a store depends on the marks (condemn, then delete) being short;
+once a write is parked the regular pass compacts (above). Measured on the newF16
 xfs cell (marks of 28-42 s): the cap held the first compaction to 164 MB of
 a 490 MB headroom, later passes skipped it (headroom under the reserve, 682
 candidates), and one of two runs with the recheck cap 1 x still had a 60 s wait

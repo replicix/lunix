@@ -307,8 +307,9 @@ run_cell() { # target chunk mode
   # attach) must be within full_timeout. fio's own longest completion adds the wait for a free ublk tag when fio has more writes outstanding than the device
   # has tags (4 queues x 128 depth, reached by the queues of fio's CPUs only): reported, not judged (diagnosis 2026-11-21: 74 % of fio's 1024 writes waited for a tag).
   local gmax gstops
-  gmax=$(jq -s '[.[] | .throttle.delay_max_ms // 0] | max // 0' "$d"/status-p[0-9].json "$d/status-1.json" 2>/dev/null); gmax=${gmax:-0}
-  gstops=$(jq -s '[.[] | .throttle.stops // 0] | max // 0' "$d"/status-p[0-9].json "$d/status-1.json" 2>/dev/null); gstops=${gstops:-0}
+  gmax=$(jq -s '[.[] | .throttle.delay_max_ms // 0] | max // 0' "$d"/status-p[0-9].json "$d/status-1.json" 2>/dev/null); gmax_raw=$gmax; gmax=${gmax:-0}
+  gstops=$(jq -s '[.[] | .throttle.stops // 0] | max // 0' "$d"/status-p[0-9].json "$d/status-1.json" 2>/dev/null); gstops_raw=$gstops; gstops=${gstops:-0}
+  [ "$gmax_raw" != "" ] && [ "$gstops_raw" != "" ]; expect "$cell: the gate counters were read from the snapshots (a malformed file would read as 0)" $? || bad=1
   [ "$gmax" -le $((fto + 5000)) ]; expect "$cell: the longest wait in the space gate $gmax ms is within full_timeout ($fto ms) + 5 s (gate stops $gstops)" $? || bad=1
   say "- $cell: fio's longest completion $lat_ms ms (not judged: includes the wait for a ublk tag)"
   enospc=$(grep -l 'No space left' "$OUT"/raw/fio-"${cell//\//_}"-p[0-9].stdout "$OUT"/raw/fio-"${cell//\//_}"-p[0-9].json 2>/dev/null | wc -l)
@@ -322,6 +323,7 @@ run_cell() { # target chunk mode
   dmx=$gmax
   # status-1 is the end of the runs (the counters restart at the attach, so status-2 alone would miss a refusal during the runs)
   local ens; ens=$(jq -s -r '[.[] | (.throttle.enospc // ([.. | .enospc? // empty] | first) // 0)] | max // 0' "$d/status-1.json" "$d/status-2.json" 2>/dev/null)
+  [ -n "$ens" ]; expect "$cell: the enospc counter was read from the snapshots" $? || bad=1
   [ "${ens:-0}" = 0 ]; expect "$cell: the gate refused no reservation for space (enospc counter $ens)" $? || bad=1
   say "- $cell: throttled_ms $thr, delayed_writes $dly, delay_max_ms $dmx, cache_max $CACHE_MAX"
   local st=pass; [ "$bad" = 0 ] || st=fail

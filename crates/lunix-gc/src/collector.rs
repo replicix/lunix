@@ -76,7 +76,7 @@ use lunix_iface::gc::{
     Collector, DeadSince, GcBudget, GcPassSummary, GcProgress, GcReclaimStats, GcState, GcStats,
     GcStatusSnapshot, GcView, MarkCondemned, MarkFinished, MarkReport, Moved, TipRefs,
 };
-use lunix_iface::space::SpaceKind;
+use lunix_iface::space::{SpaceKind, ThrottleState};
 use lunix_iface::{Error, ErrorKind, Result};
 
 use crate::compact::{self, Compactor};
@@ -789,7 +789,7 @@ pub struct Gc {
     /// When the last pass that was not recheck-only ended: the regular
     /// schedule is measured from it, so recheck-only passes cannot starve
     /// compaction.
-    last_full_end: Option<Duration>,
+    pub(crate) last_full_end: Option<Duration>,
     /// Reclaim counters ([`GcReclaimStats`]).
     reclaim: GcReclaimStats,
     /// The tip a mark pinned its roots at in this call and that has not
@@ -820,7 +820,7 @@ pub struct Gc {
     /// (the duty-cycle cap, [`Gc::min_gap`]). Tests set it directly.
     pub(crate) last_mark: Duration,
     /// The last pass was abandoned: the grace trigger waits `pass_interval`.
-    last_aborted: bool,
+    pub(crate) last_aborted: bool,
     /// When the last mark of a scheduled pass began: a listed object whose
     /// grace ends after it waits for the next mark.
     last_mark_start: Option<Duration>,
@@ -1357,8 +1357,8 @@ impl Gc {
     }
 
     /// A regular pass (with compaction) is due. Measured from the end of the
-    /// last regular pass; a regular pass never follows any pass closer than
-    /// the duty cap.
+    /// last regular pass (a recheck-only pass or a ladder restart does not
+    /// move it), at least the duty cap after it.
     fn regular_due(&mut self, view: &GcView<'_>, now: Duration) -> Result<bool> {
         let waited = |d: Duration| {
             self.last_full_end
@@ -1416,7 +1416,7 @@ impl Gc {
     }
 
     /// A recheck-only pass is due: under pressure (or `fast_recheck_always`),
-    /// at least three times the last mark (the duty cap) has passed since the
+    /// at least `FAST_DUTY_FACTOR` times the last mark (the duty cap) has passed since the
     /// end of the last pass, and a listed object's grace ended at least the
     /// delay ago, after the last mark began (so its delete is waiting for a
     /// mark; a grace that shrank at the onset of pressure counts at once).
@@ -1717,7 +1717,7 @@ impl Gc {
                 Flow::Continue
             }
             Phase::Marking(mut m) => {
-                let done = m.unit(view)?;
+                let done = self.mark_unit(&mut m, view)?;
                 let t = m.take_init_tip();
                 self.note_started(t);
                 if done {
@@ -1836,7 +1836,7 @@ impl Gc {
                 }
             }
             Phase::Rechecking(mut m) => {
-                let done = m.unit(view)?;
+                let done = self.mark_unit(&mut m, view)?;
                 let t = m.take_init_tip();
                 self.note_started(t);
                 if done {
@@ -2037,6 +2037,22 @@ impl Gc {
         });
         if let Some(f) = self.mark_finished.last_mut() {
             f.condemned = condemned;
+        }
+    }
+
+    /// One mark unit. A failed mark is dropped with its costs, so what the
+    /// cross-check counted before it failed is added to the totals here.
+    fn mark_unit(&mut self, m: &mut Mark, view: &GcView<'_>) -> Result<bool> {
+        match m.unit(view) {
+            Ok(done) => Ok(done),
+            Err(e) => {
+                self.mark_stats.total.index_mismatch = self
+                    .mark_stats
+                    .total
+                    .index_mismatch
+                    .saturating_add(m.index_mismatch());
+                Err(e)
+            }
         }
     }
 
@@ -2599,13 +2615,39 @@ impl Gc {
             ) {
                 Some(cap) => hard = cap,
                 None => {
+                    // A store whose writes are parked or latched full has
+                    // nothing left to protect: only compaction can free what
+                    // partly-live segments hold (B2 review M1, liveness).
+                    // It is bounded by what is free in the reserved region,
+                    // as the urgent pass's output is.
+                    let stuck = snap.full
+                        || snap.throttle.space_waiters > 0
+                        || matches!(
+                            snap.throttle.state,
+                            ThrottleState::Stop | ThrottleState::Full
+                        );
+                    let region = snap
+                        .limit
+                        .saturating_add(snap.headroom_total)
+                        .saturating_sub(snap.used())
+                        .saturating_sub(seg);
+                    if !stuck || region < seg {
+                        tracing::info!(
+                            headroom,
+                            segment = seg,
+                            stuck,
+                            candidates = cands.len(),
+                            "gc: compaction skipped, the headroom is under one segment beyond the reserve"
+                        );
+                        return Vec::new();
+                    }
                     tracing::info!(
                         headroom,
-                        segment = seg,
+                        region,
                         candidates = cands.len(),
-                        "gc: compaction skipped, the headroom is under one segment beyond the reserve"
+                        "gc: compaction of a stopped store, from the reserved region"
                     );
-                    return Vec::new();
+                    hard = region;
                 }
             }
             if hard < budget && !cands.is_empty() {
@@ -3224,7 +3266,13 @@ impl Collector for Gc {
         match plan {
             ExpeditePlan::Start | ExpeditePlan::Restart => {
                 if plan == ExpeditePlan::Restart {
+                    // The ladder's restart is not an error abort: the regular
+                    // pass's duty gap counts from the last regular pass that
+                    // completed, so repeated ladder runs cannot keep the only
+                    // pass that compacts from becoming due (B2 review M2).
+                    let kept = (self.last_full_end, self.last_aborted);
                     self.abort_pass(view);
+                    (self.last_full_end, self.last_aborted) = kept;
                 }
                 self.expedite = true;
             }

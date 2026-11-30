@@ -272,7 +272,9 @@ impl Run {
     /// The entries of the run for `ids[i]`, `i` in `want` (ascending, so
     /// the ids ascend and so do their blocks), appended to `found` as
     /// `(i, entry)` in the same order. The answer for each id is the one
-    /// [`lookup`](Self::lookup) gives; the blocks are read in coalesced
+    /// [`lookup`](Self::lookup) gives (or an error `lookup` would not have
+    /// met: a block it never reads, because its filter rejects the id, is read
+    /// here when it holds more than [`BLOOM_PROBES_PER_BLOCK`] ids); the blocks are read in coalesced
     /// windows: a needed block within [`WINDOW_GAP`] blocks of the previous
     /// one joins its window, which spans at most [`WINDOW_BLOCKS`] blocks (one
     /// `pread`, `buf` is its scratch). Only blocks that hold a needed id are

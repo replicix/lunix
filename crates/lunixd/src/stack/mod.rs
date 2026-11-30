@@ -944,7 +944,8 @@ pub fn open_volume(p: OpenParams) -> Result<VolumeStack, StackError> {
     if let Some(n) = p.gc_resolve_batch {
         gc_config.resolve_batch = n;
     }
-    gc_config.index_cross_check = p.gc_index_cross_check;
+    // `|=`: a check a test switched on in `p.gc` stays on.
+    gc_config.index_cross_check |= p.gc_index_cross_check;
     #[cfg(feature = "testsupport")]
     if std::env::var_os("LUNIX_GC_INDEX_CROSS_CHECK").is_some() {
         gc_config.index_cross_check = true;

@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use lunix_format::IdLen;
 use lunix_iface::gc::{Collector, GcPassSummary};
-use lunix_iface::space::{SpaceGate, SpaceKind};
+use lunix_iface::space::{SpaceGate, SpaceKind, ThrottleState};
 use lunix_iface::store::SegmentStore;
 
 use super::sim::{Sim, SimCfg};
@@ -22,15 +22,19 @@ const GROUPS: u64 = 16;
 /// segments and the window rolled: each is a compaction source with one live
 /// chunk.
 fn scene(cap_off: bool) -> Sim {
+    scene_with(GcConfig {
+        compact_headroom_cap_off: cap_off,
+        ..GcConfig::default()
+    })
+}
+
+fn scene_with(gc: GcConfig) -> Sim {
     let mut cfg = SimCfg::new(CS, IdLen::Sixteen);
     cfg.chunk_count = 4 * GROUPS;
     // The region compaction output is charged from, past the limit (as the
     // engine's ledger): without it the fake refuses the charge at the limit.
     cfg.space_headroom = 1 << 30;
-    cfg.gc = GcConfig {
-        compact_headroom_cap_off: cap_off,
-        ..GcConfig::default()
-    };
+    cfg.gc = gc;
     let mut s = Sim::new(cfg);
     for g in 0..GROUPS {
         for i in 0..4 {
@@ -291,4 +295,56 @@ fn the_reserve_is_bounded_by_the_soft_mark_and_never_overflows() {
         None
     );
     assert_eq!(headroom_cap(0, 0, 0, Duration::ZERO, 0), Some(0));
+}
+
+/// B2 review M1 (liveness): a store at its limit whose garbage is only in
+/// partly-live segments (nothing is dead) must get its room back through the
+/// ladder and the background passes, as it did when the ladder's urgent pass
+/// compacted. The daemon's schedule (pipelined, recheck-only passes under
+/// pressure), the ladder asked repeatedly with cuts and a grace in between.
+#[test]
+fn a_store_at_its_limit_with_only_partly_live_garbage_gets_room_back() {
+    use lunix_iface::gc::GcBudget;
+    let mut s = scene_with(GcConfig {
+        pass_interval: Duration::from_secs(1),
+        busy_interval: Duration::from_secs(1),
+        fast_recheck: Some(Duration::from_secs(1)),
+        ..GcConfig::daemon()
+    });
+    s.gc.set_pressure(true);
+    let seg = segment_size(&s);
+    fill_to(&s, 0);
+    // The gate's state at the limit: a write is parked.
+    s.space.set_throttle_state(ThrottleState::Stop);
+    let room = |s: &Sim| {
+        let snap = s.space.snapshot();
+        snap.limit.saturating_sub(snap.used())
+    };
+    assert_eq!(room(&s), 0, "the store sits at its limit");
+    let one_unit = GcBudget {
+        max_duration: Duration::ZERO,
+        max_bytes: 4 << 20,
+    };
+    let mut got_back = None;
+    for round in 0..40 {
+        for _ in 0..10_000 {
+            if s.expedite(2 * seg, one_unit).unwrap().done {
+                break;
+            }
+        }
+        s.pass().unwrap();
+        s.commit().unwrap();
+        s.clock.advance(Duration::from_secs(70));
+        if room(&s) >= 2 * seg {
+            got_back = Some(round);
+            break;
+        }
+    }
+    assert!(
+        got_back.is_some(),
+        "the store never got room back: room {} of {} wanted; compacted {}",
+        room(&s),
+        2 * seg,
+        s.gc.stats().segments_compacted
+    );
 }

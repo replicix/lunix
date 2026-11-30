@@ -546,3 +546,35 @@ fn a_kill_in_the_ladders_pass_leaves_a_volume_that_recovers() {
         check_quiescent(s).unwrap_or_else(|e| panic!("convergence after {point}: {e}"));
     }
 }
+
+/// A ladder restart (the mark in progress cannot cover `want`) aborts the pass
+/// without moving the regular pass's clock: its duty gap still counts from the
+/// last regular pass that completed, and the abort does not make the next
+/// regular pass wait `pass_interval` (B2 review M2). Repeated restarts change
+/// nothing.
+#[test]
+fn repeated_ladder_restarts_do_not_delay_the_regular_pass() {
+    let mut sc = scene();
+    let clock = (sc.s.gc.last_full_end, sc.s.gc.last_aborted);
+    assert!(clock.0.is_some(), "a regular pass completed");
+    assert!(!clock.1);
+    for round in 0..3u64 {
+        at(&mut sc.s, sc.base, 62_000 + round * 20_000);
+        units_until_marking(&mut sc.s, 4);
+        let marks = sc.s.gc.status().mark.marks;
+        // The first call restarts the pass (nothing eligible covers `want`).
+        sc.s.expedite(u64::MAX, ONE_UNIT).unwrap();
+        assert_eq!(
+            (sc.s.gc.last_full_end, sc.s.gc.last_aborted),
+            clock,
+            "round {round}: the restart moved the regular pass's clock"
+        );
+        to_end(&mut sc.s, u64::MAX);
+        assert!(sc.s.gc.status().mark.marks > marks, "a fresh mark ran");
+        assert_eq!(
+            (sc.s.gc.last_full_end, sc.s.gc.last_aborted),
+            clock,
+            "round {round}: the expedited pass moved it"
+        );
+    }
+}
