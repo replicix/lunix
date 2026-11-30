@@ -2547,11 +2547,19 @@ impl Gc {
         Ok(n)
     }
 
+    /// The candidates one compaction takes: ranked, within `budget` live
+    /// bytes and, with `headroom_capped`, within the headroom cap of
+    /// [`compact::headroom_cap`]. The urgent pass (`urgent_inner`) is not
+    /// capped: it runs only when a write or a commit is already stuck for
+    /// space, its output comes from the reserved region by design, and a store
+    /// at its limit whose garbage is in partly-live segments can free space
+    /// in no other way.
     fn compaction_sources(
         &self,
         view: &GcView<'_>,
         l: &Liveness,
         budget: u64,
+        headroom_capped: bool,
     ) -> Vec<compact::Candidate> {
         // No compaction without an id prefix, nor at a rate of 0 (it would
         // read one step's bytes and wait for ever; M17.B stack review M-1).
@@ -2576,9 +2584,9 @@ impl Gc {
         let snap = view.space.snapshot();
         // A gate that knows no limit (the offline dry run) caps nothing.
         #[cfg(test)]
-        let capped = snap.limit != 0 && !self.cfg.compact_headroom_cap_off;
+        let capped = headroom_capped && snap.limit != 0 && !self.cfg.compact_headroom_cap_off;
         #[cfg(not(test))]
-        let capped = snap.limit != 0;
+        let capped = headroom_capped && snap.limit != 0;
         if capped {
             let headroom = snap.limit.saturating_sub(snap.used());
             let mark = self.last_mark.max(self.prof.mark_view);
@@ -2641,7 +2649,7 @@ impl Gc {
             None => {
                 let sources = match self.ctx.as_ref().and_then(|x| x.liveness.as_ref()) {
                     Some(l) => {
-                        let s = self.compaction_sources(view, l, self.cfg.compact_per_pass);
+                        let s = self.compaction_sources(view, l, self.cfg.compact_per_pass, true);
                         (!s.is_empty()).then(|| {
                             Compactor::new(
                                 s,
@@ -3101,7 +3109,7 @@ impl Gc {
                     .as_ref()
                     .and_then(|c| c.liveness.as_ref())
                     .ok_or(Error::invalid("urgent pass without a mark"))?;
-                let s = self.compaction_sources(view, l, want - *freed);
+                let s = self.compaction_sources(view, l, want - *freed, false);
                 (!s.is_empty()).then(|| {
                     Compactor::new(
                         s,
@@ -3290,7 +3298,7 @@ impl Collector for Gc {
             .count() as u64;
         let dead_set: BTreeSet<ObjectRef> = dead.iter().map(|(o, _)| *o).collect();
         let sources: Vec<_> = self
-            .compaction_sources(view, &l, self.cfg.compact_per_pass)
+            .compaction_sources(view, &l, self.cfg.compact_per_pass, true)
             .into_iter()
             .filter(|c| !dead_set.contains(&ObjectRef::Segment(c.seg)))
             .collect();

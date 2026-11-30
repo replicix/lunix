@@ -165,6 +165,17 @@ fn compaction_is_skipped_when_the_headroom_is_under_a_segment_beyond_the_reserve
     assert!(dry(&mut s2).segments_compacted > 0);
 }
 
+/// The urgent pass runs because something is stuck for space: it compacts at
+/// a headroom of 0 (its output comes from the reserved region).
+#[test]
+fn the_urgent_pass_is_not_capped() {
+    let mut s = scene(false);
+    fill_to(&s, 0);
+    let p = s.urgent(u64::MAX / 2).unwrap();
+    assert!(!p.moved.is_empty(), "the urgent pass compacted");
+    assert!(s.gc.stats().compaction_read > 0);
+}
+
 /// The negative control: the same store without the cap compacts the full
 /// size and the output takes `used` over the limit. The pass deletes first
 /// (commit objects and packs below the chain floor), so the headroom is set

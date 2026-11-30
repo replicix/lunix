@@ -785,8 +785,11 @@ the band is on, so a burst's rate cannot stop compaction for ever). A source tha
 would take the total over the cap is skipped (a smaller one after it may still fit);
 when the cap is under one segment no compaction starts in that pass (an `info` line
 `gc: compaction skipped` or `gc: compaction limited by the headroom` says so). The
-sources stay candidates: they move when a delete frees space. The urgent pass's
-compaction branch uses the same cap. A gate that knows no limit (the offline dry
+sources stay candidates: they move when a delete frees space. The synchronous
+urgent pass (`space_short`: a commit failed for space) is **not** capped: something
+is already stuck, its output is what the reserved region is for, and a store at its
+limit whose garbage sits in partly-live segments can free space in no other way
+(the ladder's stepped pass never compacts). A gate that knows no limit (the offline dry
 run of `lunix-fsck`) caps nothing. **Delete eligibility is untouched**: the condemn
 rule, the grace, the recheck's "the mark began after the grace ended" and
 `segment_deletable` do not read the cap; only how much compaction a pass starts
