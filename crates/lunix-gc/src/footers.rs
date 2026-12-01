@@ -10,6 +10,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
+use lunix_format::segment::FooterBody;
 use lunix_format::{ChunkId, Hint, SegId};
 use lunix_iface::store::SegmentStore;
 use lunix_iface::{ErrorKind, Result};
@@ -28,6 +29,9 @@ impl CacheBytes {
         self.0
     }
 }
+
+/// Footers one `prefetch` reads at once.
+pub(crate) const PREFETCH_THREADS: usize = 32;
 
 /// What the cache did (B2 measurement): reads from the store, answers from
 /// the cache, the real time of the reads and the most bytes held.
@@ -83,6 +87,10 @@ pub(crate) struct FooterCache {
     /// Bytes held now (the sum of `cost_of` over `map`).
     bytes: usize,
     map: HashMap<SegId, Option<Arc<FooterIndex>>>,
+    /// Footers read ahead by `prefetch`, taken by the `get` of their segment
+    /// (at most [`PREFETCH_THREADS`]; not counted in the bound: they are
+    /// consumed within the next few calls).
+    ready: HashMap<SegId, Result<FooterBody>>,
     order: VecDeque<SegId>,
     stats: FooterStats,
 }
@@ -95,6 +103,7 @@ impl FooterCache {
             cap_bytes: cap.0,
             bytes: 0,
             map: HashMap::new(),
+            ready: HashMap::new(),
             order: VecDeque::new(),
             stats: FooterStats::default(),
         }
@@ -109,6 +118,11 @@ impl FooterCache {
     /// footer is read; a smaller bound evicts at the next load).
     pub(crate) fn set_cap(&mut self, cap: CacheBytes) {
         self.cap_bytes = cap.0;
+    }
+
+    /// Whether the footer of `seg` is cached.
+    pub(crate) fn contains(&self, seg: SegId) -> bool {
+        self.map.contains_key(&seg) || self.ready.contains_key(&seg)
     }
 
     /// The figures so far.
@@ -130,13 +144,60 @@ impl FooterCache {
             self.stats.hits += 1;
             return Ok(f.clone());
         }
+        if let Some(read) = self.ready.remove(&seg) {
+            return self.insert_read(seg, read);
+        }
         let t0 = std::time::Instant::now();
         let read = store.footer(seg);
-        self.stats.loads += 1;
         self.stats.load_us = self
             .stats
             .load_us
             .saturating_add(u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX));
+        self.insert_read(seg, read)
+    }
+
+    /// Reads the footers of those of `segs` the cache lacks, concurrently
+    /// (at most [`PREFETCH_THREADS`]): the mark's footer pass walks the
+    /// segments in order, and on a disk each cold read is a round trip of
+    /// about half a millisecond that overlaps well. The store is only read
+    /// (`SegmentStore` is `Sync`); nothing else changes.
+    ///
+    /// # Errors
+    /// As [`get`](Self::get), for the first footer that fails.
+    pub(crate) fn prefetch(&mut self, store: &dyn SegmentStore, segs: &[SegId]) -> Result<()> {
+        let missing: Vec<SegId> = segs
+            .iter()
+            .filter(|s| !self.map.contains_key(s) && !self.ready.contains_key(s))
+            .take(PREFETCH_THREADS)
+            .copied()
+            .collect();
+        if missing.len() < 2 {
+            return Ok(());
+        }
+        let t0 = std::time::Instant::now();
+        let reads: Vec<(SegId, Result<FooterBody>)> = std::thread::scope(|sc| {
+            let hs: Vec<_> = missing
+                .iter()
+                .map(|&seg| sc.spawn(move || (seg, store.footer(seg))))
+                .collect();
+            // A thread that panicked is simply absent: `get` reads it.
+            hs.into_iter().filter_map(|h| h.join().ok()).collect()
+        });
+        self.stats.load_us = self
+            .stats
+            .load_us
+            .saturating_add(u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX));
+        self.ready.extend(reads);
+        Ok(())
+    }
+
+    /// Caches the outcome of a footer read.
+    fn insert_read(
+        &mut self,
+        seg: SegId,
+        read: Result<FooterBody>,
+    ) -> Result<Option<Arc<FooterIndex>>> {
+        self.stats.loads += 1;
         let loaded = match read {
             Ok(body) => {
                 let mut entries: Vec<(u32, u32, ChunkId)> = body
@@ -169,6 +230,7 @@ impl FooterCache {
     /// Forgets everything (a segment may have been deleted since).
     pub(crate) fn clear(&mut self) {
         self.map.clear();
+        self.ready.clear();
         self.order.clear();
         self.bytes = 0;
     }

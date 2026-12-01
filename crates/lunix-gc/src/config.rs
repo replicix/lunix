@@ -62,8 +62,10 @@ pub struct GcConfig {
     /// less a reserve allows (see `compact::headroom_cap`; no compaction
     /// when that is under one segment).
     pub compact_per_pass: u64,
-    /// New leaves one mark unit walks and resolves (default 32: 16 384
-    /// entries at fanout 512).
+    /// New leaves one mark unit walks and buffers (default 256: 131 072
+    /// entries at fanout 512, a few milliseconds; the walk of a unit also
+    /// looks every leaf hash of the root up in the skip set, so a larger unit
+    /// divides that quadratic term).
     pub leaves_per_unit: usize,
     /// Live extents one finishing unit of a mark sorts (default 262 144).
     pub finish_per_unit: usize,
@@ -83,11 +85,22 @@ pub struct GcConfig {
     /// batch (B2: a 50 s mark at 48 GiB). It is a per-volume bound on the
     /// mark's footer memory.
     pub footer_cache_cap_bytes: usize,
-    /// Map entries the mark collects before it resolves them against the
-    /// index in one sorted batch (`ChunkIndex::get_many`): default 65 536
-    /// (about 10 MiB of the mark's memory beyond the footer cache). 0 resolves
-    /// every entry with `get`, as before B2.
+    /// Entries of one index lookup slice (`ChunkIndex::get_many` over this
+    /// many ids, contiguous in id order; default 16 384, a unit of a few
+    /// milliseconds warm). 0 resolves every entry in leaf order with `get`
+    /// (the oracle path of the tests and of the bench).
     pub resolve_batch: usize,
+    /// Bytes the entry buffers of all marks of the process may hold (default
+    /// 1 GiB; `usize::MAX`: unbounded, an explicit choice). The mark buffers
+    /// its map entries by segment, then by id (56 bytes each, plus 72 for an
+    /// entry whose index copy is elsewhere) so that the footers are read once
+    /// per segment and the index once per pass; at the bound it resolves what
+    /// it holds and goes on. A 70 M entry mark holds about 4 GiB unbounded.
+    /// The bound is shared by the marks of the process; a mark that holds
+    /// nothing always makes progress, and a unit may pass it by what it
+    /// produces (about 8 MiB). Not counted: the live set the mark returns,
+    /// the footer cache, and about 20 MiB of working set per marking volume.
+    pub mark_mem_bytes: usize,
     /// Cross-check mode: every answer of `get_many` is compared with `get`
     /// for the same id in the same unit (they must be equal); a difference is
     /// counted in `index_mismatch` and fails the mark. Costs one `get` per id.
@@ -157,11 +170,12 @@ impl Default for GcConfig {
         Self {
             pass_interval: Duration::from_secs(30),
             compact_per_pass: 1 << 30,
-            leaves_per_unit: 32,
+            leaves_per_unit: 256,
             finish_per_unit: 1 << 18,
             footer_cache_bytes: 32 << 20,
             footer_cache_cap_bytes: 32 << 20,
-            resolve_batch: 1 << 16,
+            resolve_batch: 1 << 14,
+            mark_mem_bytes: 1 << 30,
             index_cross_check: false,
             pipeline: false,
             busy_interval: Duration::from_secs(5),

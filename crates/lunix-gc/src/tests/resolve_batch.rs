@@ -13,12 +13,12 @@ use lunix_iface::store::SegmentStore;
 
 use super::sim::{Sim, SimCfg, Tamper};
 use crate::config::GcConfig;
-use crate::mark::{Liveness, Mark};
+use crate::mark::{FinishMutant, Liveness, Mark, FINISH_MUTANT};
 
 const CS: u32 = 16 << 10;
 
 /// A volume with dead, live, duplicated (deduplicated) and overwritten chunks.
-fn volume() -> Sim {
+pub(super) fn volume() -> Sim {
     let mut cfg = SimCfg::new(CS, IdLen::Sixteen);
     cfg.chunk_count = 64;
     let mut s = Sim::new(cfg);
@@ -58,8 +58,13 @@ fn essence(l: &Liveness) -> String {
 }
 
 fn mark_with(s: &Sim, batch: usize) -> Liveness {
+    mark_with_mem(s, batch, GcConfig::default().mark_mem_bytes)
+}
+
+fn mark_with_mem(s: &Sim, batch: usize, mem: usize) -> Liveness {
     let mut cfg: GcConfig = s.cfg.gc;
     cfg.resolve_batch = batch;
+    cfg.mark_mem_bytes = mem;
     cfg.index_cross_check = true;
     s.with_view(|v| crate::liveness(v, cfg)).expect("mark")
 }
@@ -207,4 +212,107 @@ fn a_failed_cross_check_reaches_the_status_totals() {
         "the failed mark's mismatches are in the status: {:?}",
         s.gc.status().mark.total
     );
+}
+
+/// The memory bound changes how often the buffers are drained, never what the
+/// mark finds (P2: the bound is a trigger; every drain order resolves every
+/// entry once).
+#[test]
+fn every_memory_bound_finds_what_the_per_entry_path_finds() {
+    let s = volume();
+    let base = mark_with(&s, 0);
+    for mem in [1usize, 4096, 1 << 16, 1 << 30, usize::MAX] {
+        for batch in [1usize, 7, 64, 1 << 16] {
+            let l = mark_with_mem(&s, batch, mem);
+            assert_eq!(essence(&l), essence(&base), "mem {mem} batch {batch}");
+            assert_eq!(l.costs.index_mismatch, 0);
+            assert!(l.costs.drain_passes >= 1);
+        }
+    }
+    // At a bound of one byte the walk drains before every unit that finds
+    // something buffered, and the footer pass hands over to the lookups
+    // after every unit: more units, same answer.
+    let tight = mark_with_mem(&s, 7, 1);
+    let loose = mark_with_mem(&s, 7, usize::MAX);
+    assert!(tight.costs.units >= loose.costs.units);
+}
+
+/// Entries whose index copy is not the hint (a relocation the map has not seen
+/// yet: every entry of an older retained FULL or pin after a compaction) are
+/// confirmed in segment order, and give the per-entry answer.
+#[test]
+fn relocated_copies_are_confirmed_in_segment_order_and_equal_the_per_entry_path() {
+    let s = volume();
+    let mut moved = 0;
+    for ci in 0..24u64 {
+        let Some(e) = s.map.get(lunix_iface::map::ChunkNo(ci)).unwrap() else {
+            continue;
+        };
+        let old = lunix_iface::map::entry_hint(&e);
+        let Some(id) = s
+            .index
+            .get_by_prefix(&e.prefix)
+            .unwrap()
+            .into_iter()
+            .find(|c| c.hint == old)
+            .map(|c| c.id)
+        else {
+            continue;
+        };
+        let mut bytes = Vec::new();
+        s.store.read_extent(&old, &mut bytes).unwrap();
+        // Every third one moves to its own new segment, the others share one.
+        let mut w = s.store.open_segment().unwrap();
+        let new = w.append_extent(&id, None, &bytes).unwrap();
+        w.seal(None).unwrap();
+        if ci % 3 == 0 && s.index.relocate(&id, &old, &new).unwrap() {
+            moved += 1;
+        }
+    }
+    assert!(moved >= 5, "{moved} relocated copies");
+    let base = mark_with(&s, 0);
+    assert!(base.live_count > 20, "a volume with live extents");
+    // Mutants: a slice border off by one, a confirm pass that drops its
+    // records: both must change what the mark finds (or fail it).
+    for m in [FinishMutant::SliceBorder, FinishMutant::ConfirmDropped] {
+        FINISH_MUTANT.with(|c| c.set(m));
+        let l = {
+            let mut cfg: GcConfig = s.cfg.gc;
+            cfg.resolve_batch = 7;
+            cfg.index_cross_check = true;
+            s.with_view(|v| crate::liveness(v, cfg))
+        };
+        FINISH_MUTANT.with(|c| c.set(FinishMutant::None));
+        assert!(
+            l.is_err() || essence(&l.unwrap()) != essence(&base),
+            "{m:?} went unseen"
+        );
+    }
+    for mem in [1usize, 1 << 20, usize::MAX] {
+        for batch in [1usize, 7, 1 << 16] {
+            let l = mark_with_mem(&s, batch, mem);
+            assert_eq!(essence(&l), essence(&base), "mem {mem} batch {batch}");
+            assert!(l.costs.confirm_records >= moved, "{:?}", l.costs);
+            assert!(l.costs.footer_loads <= l.costs.segments * l.costs.drain_passes);
+        }
+    }
+}
+
+/// P2 review M1: the snapshot of `Finish` is taken after the last lookup, and
+/// the mark refuses (fails closed) when it is not.
+#[test]
+fn a_finish_before_the_last_lookup_fails_the_mark() {
+    let s = volume();
+    let mut cfg = s.cfg.gc;
+    cfg.resolve_batch = 7;
+    for m in [
+        FinishMutant::SkipFinalDrain,
+        FinishMutant::DrainAfterSnapshot,
+    ] {
+        FINISH_MUTANT.with(|c| c.set(m));
+        let r = s.with_view(|v| crate::liveness(v, cfg));
+        FINISH_MUTANT.with(|c| c.set(FinishMutant::None));
+        assert!(r.is_err(), "{m:?} passed");
+    }
+    assert!(s.with_view(|v| crate::liveness(v, cfg)).is_ok());
 }

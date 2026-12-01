@@ -8,6 +8,7 @@ mod expedite;
 mod footercache;
 mod headroom;
 mod liveness;
+mod mutate;
 mod oracle;
 mod orphandeps;
 mod pgrace;

@@ -12,6 +12,9 @@ use crate::config::GcHooks;
 /// Every crash point of the collector (plan M17 rule 10), in pass order.
 pub const CRASH_POINTS: &[&str] = &[
     "gc.mark.end",
+    // After a unit of the buffered resolve (footer, lookup or confirm pass):
+    // nothing is durable in a mark.
+    "gc.mark.drain",
     "gc.condemn.after_list_write",
     // A proposal of the engine's reference table (`propose_dead`): before the
     // list is written and after the index flags are durable. A proposal also

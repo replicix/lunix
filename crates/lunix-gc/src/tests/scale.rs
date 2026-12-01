@@ -419,6 +419,7 @@ fn a_pass_over_four_million_chunks_stays_within_its_step_budgets() {
             // this fake, whose per-id `get` costs microseconds (the default of
             // 64 K entries is about 100 ms here, as on the real index).
             resolve_batch: 1 << 14,
+            mark_mem_bytes: 16 << 20,
             ..GcConfig::default()
         },
     );
@@ -446,6 +447,7 @@ fn a_pass_over_four_million_chunks_stays_within_its_step_budgets() {
         },
         GcConfig {
             resolve_batch: 1 << 14,
+            mark_mem_bytes: 16 << 20,
             ..GcConfig::default()
         },
     )

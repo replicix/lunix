@@ -134,8 +134,11 @@ fn a_mark_sizes_its_footer_cache_from_its_listing() {
         let mut cfg = s.cfg.gc;
         cfg.footer_cache_bytes = floor;
         cfg.footer_cache_cap_bytes = cap;
-        // One leaf per unit: two batches, each touching every segment.
+        // One leaf per unit: two batches, each touching every segment. The
+        // cache sizing belongs to the per-entry path (`resolve_batch` 0); the
+        // batched path reads each footer once whatever the cache is.
         cfg.leaves_per_unit = 1;
+        cfg.resolve_batch = 0;
         s.with_view(|v| crate::liveness(v, cfg)).expect("mark")
     };
     let small = run(8, 8);
@@ -158,6 +161,26 @@ fn a_mark_sizes_its_footer_cache_from_its_listing() {
     assert!(cz.footer_cap_bytes > 8 && cz.footer_cap_bytes <= 1 << 20);
     assert_eq!(cs.footer_cap_bytes, 8, "the floor is the cap when both are");
     assert_eq!(cz.entries, 600);
-    assert!(cz.index_batches > 0 && cz.units > 0 && cz.unit_us >= cz.leaves_us);
+    assert!(cz.index_gets > 0 && cz.units > 0 && cz.unit_us >= cz.leaves_us);
     assert!(small.live == sized.live && small.seg_live == sized.seg_live);
+}
+
+/// The batched mark reads the footer of each segment once, in segment order,
+/// with a footer cache of one footer: it needs no cache sized from the listing.
+#[test]
+fn the_batched_mark_reads_each_footer_once_without_a_cache() {
+    let s = interleaved(6, 100);
+    let mut cfg = s.cfg.gc;
+    cfg.footer_cache_bytes = 8;
+    cfg.footer_cache_cap_bytes = 8;
+    cfg.leaves_per_unit = 1;
+    let l = s.with_view(|v| crate::liveness(v, cfg)).expect("mark");
+    assert!(l.costs.segments >= 6);
+    assert!(
+        l.costs.footer_loads <= l.costs.segments,
+        "{} loads for {} segments",
+        l.costs.footer_loads,
+        l.costs.segments
+    );
+    assert_eq!(l.costs.entries, 600);
 }

@@ -23,13 +23,23 @@
 //! - `LUNIX_MS_FOOTER_MIB`: the footer cache the mark gets (default 256, the
 //!   daemon's cap; the segments here are too small for the mark's own sizing
 //!   from the listing, so the bench states it).
+//! - `LUNIX_MS_STORE`: `mem` (default) or `file`: with `file` the segments, map
+//!   packs and commits are real files of a `lunix-store` volume under
+//!   `LUNIX_MS_DIR` (plain mode), so footers and map nodes are read from the
+//!   disk with the store's own checks (P2 review M6).
+//! - `LUNIX_MS_RELOC`: percent of the segments whose extents get a second,
+//!   newer copy in other segments (as a compaction writes them) after the
+//!   map entries were written (the map still hints
+//!   the old copy): the entries of older retained FULLs after a compaction
+//!   and the duplicate copies (P2 review M2).
+//! - `LUNIX_MS_MEM_MIB`: `GcConfig::mark_mem_bytes` in MiB (default 1024;
+//!   `unbounded`).
 //! - `LUNIX_MS_LAYOUT`: `seq` (extents in chunk order) or `rand` (a fixed
 //!   permutation: random writes), default `seq`.
 //! - `LUNIX_MS_PERF`: a directory; each mark is sampled with
 //!   `sudo -n perf record -g -F 199` (sampling only) into `<dir>/<phase>.data`.
 //! - `LUNIX_MS_PHASES`: comma list, `cold,warm` by default. A mark phase is
-//!   `cold`, `warm`, or either with `@<resolve_batch>` (`all` = one batch for
-//!   the whole mark); `cold` drops the page cache of the run files first
+//!   `cold`, `warm`, or either with `@<resolve_batch>[@<mem MiB>]`; `cold` drops the page cache of the run files first
 //!   (`sync`, then `dd iflag=nocache`, which is `posix_fadvise(DONTNEED)`).
 //!   `drop` drops the cache. Index-only phases (no map walk): `scan` (one merged pass over every run
 //!   through `iter_entries`), `join` (the same pass joined with all ids
@@ -179,31 +189,20 @@ fn sh(cmd: &str, args: &[&str]) {
     assert!(st.success(), "{cmd} {args:?} failed");
 }
 
-fn run_files(dir: &Path) -> Vec<PathBuf> {
-    std::fs::read_dir(dir.join("index"))
-        .expect("index dir")
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| p.is_file())
-        .collect()
-}
-
-/// Drops the page cache of every file of the index (no root: `dd` with
-/// `iflag=nocache` and `count=0` calls `posix_fadvise(DONTNEED)`).
+/// Drops the page cache of every file under `dir` (the index runs, and with
+/// the file store the segments and packs). No root: one `python3` process
+/// calls `posix_fadvise(DONTNEED)` on each file, after a `sync`.
 fn drop_index_cache(dir: &Path) {
     sh("sync", &[]);
-    for f in run_files(dir) {
-        let arg = format!("if={}", f.display());
-        sh(
-            "dd",
-            &[
-                &arg,
-                "iflag=nocache",
-                "count=0",
-                "status=none",
-                "of=/dev/null",
-            ],
-        );
-    }
+    sh(
+        "python3",
+        &[
+            "-I",
+            "-c",
+            "import os,sys\nfor r,_,fs in os.walk(sys.argv[1]):\n for f in fs:\n  try:\n   fd=os.open(os.path.join(r,f),os.O_RDONLY)\n   os.posix_fadvise(fd,0,0,os.POSIX_FADV_DONTNEED)\n   os.close(fd)\n  except OSError:\n   pass\n",
+            dir.to_str().expect("utf-8 dir"),
+        ],
+    );
 }
 
 /// `perf record -g` of this process (sampling only), stopped through its
@@ -244,37 +243,151 @@ impl Perf {
     }
 }
 
+/// What a run needs, from the environment.
+struct Params {
+    n: u64,
+    cut: u64,
+    stale: u64,
+    eps: u64,
+    rand: bool,
+    reloc: u64,
+    root: PathBuf,
+    perf_dir: Option<PathBuf>,
+    perf_only: Option<String>,
+    phases: String,
+    mem: usize,
+    file: bool,
+}
+
+/// What the bench needs of a store: the testkit's memory store and a real
+/// `lunix-store` volume both are.
+trait Store:
+    SegmentStore
+    + PackStore
+    + CommitStore
+    + lunix_iface::store::PinSource
+    + lunix_iface::store::GcStateStore
+    + lunix_iface::store::VolumeDir
+    + Clone
+    + Send
+    + Sync
+    + 'static
+{
+}
+
+impl<T> Store for T where
+    T: SegmentStore
+        + PackStore
+        + CommitStore
+        + lunix_iface::store::PinSource
+        + lunix_iface::store::GcStateStore
+        + lunix_iface::store::VolumeDir
+        + Clone
+        + Send
+        + Sync
+        + 'static
+{
+}
+
+/// A plain-mode volume of `lunix-store` under `dir`.
+fn file_volume(dir: &Path) -> lunix_store::LocalVolume {
+    use lunix_format::local::VolumeJson;
+    use lunix_format::volume::{CodecPolicy, VolumeDescriptor};
+    use lunix_format::{CryptoMode, FamilyId, Profile, TimeMs, VolumeUuid};
+    let d = VolumeDescriptor {
+        crypto_mode: CryptoMode::Plain,
+        profile: Profile::Default,
+        block_size: 4096,
+        chunk_size: CS,
+        map_fanout: 512,
+        id_len: IdLen::new(16).expect("id len"),
+        codec_policy: CodecPolicy::Auto,
+        codec_level: 3,
+        volume_uuid: VolumeUuid([7; 16]),
+        family_id: FamilyId([9; 16]),
+        kmk_fingerprint: [0; 16],
+        created_at: TimeMs(1_700_000_000_000),
+        lineage: Vec::new(),
+        mac: [0; 32],
+    };
+    let mut bytes = Vec::new();
+    d.encode(&mut bytes).expect("descriptor");
+    let json = VolumeJson::new("markscale", dir.to_str().expect("utf-8 dir"));
+    lunix_store::LocalVolume::create(
+        dir,
+        &bytes,
+        &json,
+        Arc::new(PlainCodec::unkeyed()),
+        lunix_store::StoreOptions {
+            segment_target: u64::MAX,
+            max_open_files: 4096,
+            ..lunix_store::StoreOptions::default()
+        },
+    )
+    .expect("create volume")
+}
+
 #[test]
 #[ignore = "a benchmark: bench/phase1/gc/markscale.sh"]
-#[allow(clippy::too_many_lines)]
 fn mark_scale() {
-    let n = env_u64("LUNIX_MS_IDS", 1_000_000);
-    let cut = env_u64("LUNIX_MS_CUT", 262_144);
-    let stale = env_u64("LUNIX_MS_STALE", 0);
-    let eps = env_u64("LUNIX_MS_EXT_PER_SEG", 1024);
-    let rand = std::env::var("LUNIX_MS_LAYOUT").is_ok_and(|v| v == "rand");
     let root = PathBuf::from(std::env::var("LUNIX_MS_DIR").expect("LUNIX_MS_DIR"));
-    let perf_dir = std::env::var("LUNIX_MS_PERF").ok().map(PathBuf::from);
-    // Phases to sample (all when unset), e.g. `cold,lookupc@65536@1`.
-    let perf_only = std::env::var("LUNIX_MS_PERF_ONLY").ok();
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).expect("dir");
+    let mem = match std::env::var("LUNIX_MS_MEM_MIB").as_deref() {
+        Ok("unbounded") => usize::MAX,
+        _ => usize::try_from(env_u64("LUNIX_MS_MEM_MIB", 1024)).expect("mib") << 20,
+    };
+    let p = Params {
+        n: env_u64("LUNIX_MS_IDS", 1_000_000),
+        cut: env_u64("LUNIX_MS_CUT", 262_144),
+        stale: env_u64("LUNIX_MS_STALE", 0),
+        eps: env_u64("LUNIX_MS_EXT_PER_SEG", 1024),
+        rand: std::env::var("LUNIX_MS_LAYOUT").is_ok_and(|v| v == "rand"),
+        reloc: env_u64("LUNIX_MS_RELOC", 0),
+        perf_dir: std::env::var("LUNIX_MS_PERF").ok().map(PathBuf::from),
+        perf_only: std::env::var("LUNIX_MS_PERF_ONLY").ok(),
+        phases: std::env::var("LUNIX_MS_PHASES").unwrap_or_else(|_| "cold,warm".into()),
+        file: std::env::var("LUNIX_MS_STORE").is_ok_and(|v| v == "file"),
+        mem,
+        root,
+    };
+    if p.file {
+        let vol = file_volume(&p.root.join("vol"));
+        bench(vol, Arc::new(PlainCodec::unkeyed()), &p);
+    } else {
+        let store = MemStore::with_config(MemStoreConfig {
+            segment_target: u64::MAX,
+            ..MemStoreConfig::default()
+        });
+        bench(store, Arc::new(PlainCodec::new()), &p);
+    }
+    let _ = std::fs::remove_dir_all(&p.root);
+}
+
+#[allow(clippy::too_many_lines)]
+fn bench<S: Store>(store: S, codec: Arc<PlainCodec>, p: &Params) {
+    let Params {
+        n,
+        cut,
+        stale,
+        eps,
+        rand,
+        reloc,
+        ref root,
+        ref perf_dir,
+        ref perf_only,
+        ref phases,
+        ..
+    } = *p;
     let sampled = |ph: &str| {
         perf_only
             .as_deref()
             .is_none_or(|l| l.split(',').any(|x| x == ph))
     };
-    let phases = std::env::var("LUNIX_MS_PHASES").unwrap_or_else(|_| "cold,warm".into());
-    let _ = std::fs::remove_dir_all(&root);
-    std::fs::create_dir_all(&root).expect("dir");
-
     let built = Instant::now();
-    let store = MemStore::with_config(MemStoreConfig {
-        segment_target: u64::MAX,
-        ..MemStoreConfig::default()
-    });
-    let codec = Arc::new(PlainCodec::new());
     let index = LsmIndex::open_with(
-        &root,
-        store.mem_ids(),
+        root,
+        store.ids(),
         IdLen::Sixteen,
         lunix_index::IndexOptions {
             max_runs_per_level: usize::try_from(env_u64("LUNIX_MS_MAXRUNS", 8)).expect("maxruns"),
@@ -354,6 +467,60 @@ fn mark_scale() {
         }
     }
     segs.push(w.seal(None).expect("seal").seg);
+    if reloc > 0 {
+        // A second, newer copy of `reloc` percent of the ids in other
+        // segments, in chunk order as a compaction writes them; the map
+        // keeps hinting the old copy.
+        let mut w = store.open_segment().expect("segment");
+        let mut in_seg = 0u64;
+        for k in 0..n {
+            // Whole segments move, as a compaction moves them (a copy per
+            // id scattered over all segments would give every old segment
+            // a dependency on every new one).
+            if ((k / eps).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 33) % 100 >= reloc {
+                continue;
+            }
+            let ci = if rand { perm(k, step, n) } else { k };
+            let cid = id(ci, 0);
+            ext.clear();
+            codec
+                .seal(
+                    ExtentKind::Data,
+                    &cid,
+                    &EncodingDesc {
+                        codec: Codec::Lz4,
+                        level: Level(0),
+                        ulen: CS,
+                        dict_id: None,
+                    },
+                    &ci.to_le_bytes(),
+                    &mut ext,
+                )
+                .expect("extent");
+            if in_seg == eps {
+                segs.push(w.seal(None).expect("seal").seg);
+                w = store.open_segment().expect("segment");
+                in_seg = 0;
+            }
+            let h = w.append_extent(&cid, None, &ext).expect("append");
+            in_seg += 1;
+            index.insert(cid, h).expect("insert copy");
+            in_mem += 1;
+            if in_mem >= cut {
+                if let Some(&upto) = segs.last() {
+                    index.persist(upto).expect("persist");
+                    in_mem = 0;
+                    let live: Vec<_> = index.runs().expect("runs").iter().map(|r| r.id).collect();
+                    for r in index.all_runs().expect("all runs") {
+                        if !live.contains(&r.id) {
+                            index.delete_run(r).expect("delete run");
+                        }
+                    }
+                }
+            }
+        }
+        segs.push(w.seal(None).expect("seal").seg);
+    }
     let index_build = built.elapsed();
 
     // Pass B: the map, in chunk order, in cuts of `BATCH` chunks.
@@ -504,10 +671,11 @@ fn mark_scale() {
     // The daemon's settings; the footer cache floor is the daemon's cap
     // because the 8 byte extents here make the mark's size estimate (from the
     // segment sizes) far too small.
-    let fcap = usize::try_from(env_u64("LUNIX_MS_FOOTER_MIB", 256)).expect("mib") << 20;
+    let fcap = usize::try_from(env_u64("LUNIX_MS_FOOTER_MIB", 32)).expect("mib") << 20;
     let cfg = GcConfig {
         footer_cache_bytes: fcap,
         footer_cache_cap_bytes: fcap,
+        mark_mem_bytes: p.mem,
         ..GcConfig::daemon()
     };
     let runs = index.runs().expect("runs");
@@ -582,19 +750,22 @@ fn mark_scale() {
             continue;
         }
         if kind == "drop" {
-            drop_index_cache(&root);
+            drop_index_cache(root);
             continue;
         }
         let mut cfg = cfg;
         if let Some(b) = arg1 {
-            cfg.resolve_batch = if b == "all" {
+            cfg.resolve_batch = b.parse().expect("batch");
+        }
+        if let Some(m) = arg2 {
+            cfg.mark_mem_bytes = if m == "unbounded" {
                 usize::MAX
             } else {
-                b.parse().expect("batch")
+                usize::try_from(m.parse::<u64>().expect("mem MiB")).expect("mib") << 20
             };
         }
         if kind == "cold" {
-            drop_index_cache(&root);
+            drop_index_cache(root);
         }
         let perf = perf_dir
             .as_deref()
@@ -618,12 +789,14 @@ fn mark_scale() {
         assert!(l.unindexed.is_empty(), "every id found in the index");
         let ms = |us: u64| us as f64 / 1000.0;
         eprintln!(
-            "MARK ids={n} phase={phase} batch={} mark_ms={:.0} init_ms={:.0} nodes_ms={:.0} leaves_ms={:.0} \
+            "MARK ids={n} phase={phase} batch={} mem_mib={} mark_ms={:.0} init_ms={:.0} nodes_ms={:.0} leaves_ms={:.0} \
              finish_ms={:.0} index_get_ms={:.0} us_per_id={:.2} footer_load_ms={:.0} footer_loads={} \
              footer_hits={} footer_cap_mib={} footer_peak_mib={} entries={} batches={} ids={} blocks={} \
              index_bytes={} device_read_bytes={io} runs={} peak_heap_mib={} live_set_mib={} \
-             stats_ids={}",
+             stats_ids={} drains={} confirms={} max_unit_ms={:.1} max_unit_stage={} buffer_peak_mib={} \
+             footers_ms={:.0} resolve_ms={:.0} confirm_ms={:.0} units={} store={}",
             cfg.resolve_batch,
+            cfg.mark_mem_bytes >> 20,
             t0_ms(mark),
             ms(c.init_us),
             ms(c.nodes_us),
@@ -645,10 +818,20 @@ fn mark_scale() {
             peak >> 20,
             l.live_set_bytes() >> 20,
             st.ids - st0.ids,
+            c.drain_passes,
+            c.confirm_records,
+            c.max_unit_us as f64 / 1000.0,
+            c.max_unit_stage,
+            c.buffer_peak_bytes >> 20,
+            ms(c.footers_us),
+            ms(c.resolve_us),
+            ms(c.confirm_us),
+            c.units,
+            if p.file { "file" } else { "mem" },
         );
+        sample_check(&l, &index, n);
         drop(l);
     }
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 /// The index-only phases (see the module docs).
@@ -750,6 +933,27 @@ fn micro(
         io_read_bytes() - io0,
         PEAK.load(Ordering::Relaxed).saturating_sub(heap0) >> 20,
     );
+}
+
+/// The sampled equality with per-id `get` at scale: for every 1 024th chunk
+/// the index's current copy (`get`) is a live extent of the mark.
+fn sample_check(l: &lunix_gc::Liveness, index: &LsmIndex, n: u64) {
+    let mut checked = 0u64;
+    for ci in (0..n).step_by(1024) {
+        let got = index.get(&id(ci, 0)).expect("get").expect("indexed");
+        let live = l.live_in(got.hint.seg);
+        assert!(
+            live.binary_search_by_key(&(got.hint.off, got.hint.clen), |x| (
+                x.hint.off,
+                x.hint.clen
+            ))
+            .is_ok(),
+            "chunk {ci}: the index copy {:?} is not live",
+            got.hint
+        );
+        checked += 1;
+    }
+    eprintln!("SAMPLE ids={n} checked={checked} ok");
 }
 
 fn t0_ms(d: Duration) -> f64 {

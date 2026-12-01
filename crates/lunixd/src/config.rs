@@ -46,7 +46,8 @@
 //! | `gc_fast_recheck_delay_ms` | 1000 | with `gc_fast_recheck`: the delay after the end of the previous pass and after a grace end; 100 ..= 10000 |
 //! | `gc_condemn_on_cut` | `on` (since 2026-11-28) | `on`, `shadow` or `off`. `shadow`: the engine keeps a memory-only count of the map entries per segment (fed by the map transactions of every cut), compares it with every mark and records what it would offer for condemnation next to what the marks condemn (`lunix gc --status`: `refs`); nothing is condemned, listed or deleted because of it. `on`: as `shadow`, and a segment the table finds dead (no entry since a cut, and the retained FULLs have rolled past it) is offered to the collector at the first step that finds it between passes; the collector lists, flags and starts the grace of what its own rules accept (never while a pin exists), and the recheck mark that began after the grace ended is still the only judge of a delete. `off`: no table, no extra work (the default until 2026-11-28) |
 //! | `gc_pressure_grace_ms` | 2000 | `0` (off) or `2000` ..= `10000` (on by default, ADR-32 amendment of 2026-11-27): while writes are paced or held (and for 5 s after the gate opens), the grace of a condemned **segment** is this many milliseconds, counted from its own flag, instead of the floor (10 s plus twice `read_timeout`, 30 s by default). Map packs, index runs and commit objects keep the floor, as does every delete while writes are not slowed. A segment that was condemned before the pressure began is covered at once if its flag is old enough; a restart starts every grace again. The recheck mark that began after the grace ended is still the only judge of a delete. Without `gc_fast_recheck` the effective delay is still `busy_interval` or three marks, so the two are on together by default (the daemon logs a warning at attach if fast recheck is turned off by hand) |
-//! | `gc_resolve_batch` | 65536 | map entries the GC mark collects before it resolves them against the chunk index in one sorted batch (`get_many`); 0 asks the index per entry, as before B2; the mark's memory beyond the footer cache is about 160 bytes per entry of the batch (10 MiB at the default) |
+//! | `gc_resolve_batch` | 16384 | ids per index lookup slice of the GC mark (`get_many` over contiguous sorted ids; about 180 bytes per id of working set); 0 asks the index per entry in leaf order (the oracle path) |
+//! | `gc_mark_mem_mb` | 1024 | MiB the entry buffers of all marks of the process may hold (56 bytes per map entry, 72 more for an entry whose index copy is elsewhere); at the bound the mark resolves what it holds and goes on, so a 70 M entry mark (4 GiB unbounded) takes a few passes over the index more; 0 is refused, `unbounded` is the explicit no-bound setting |
 //! | `gc_index_cross_check` | `false` | compare every batched index answer with `get` for the same id and fail the mark on a difference (`index_mismatch` in `lunix gc --status`); costs one `get` per id of the batch; for measurement runs and tests |
 //! | `gc_pressure_rate_factor` | 4 | the compaction rate's multiple while writes are slowed (the budget is always 4 times, the grace the floor); 1 ..= 64 |
 //!
@@ -153,10 +154,14 @@ pub struct DaemonConfig {
     /// The short grace of condemned segments while writes are paced or held
     /// (`gc_pressure_grace_ms`; `None`: off; default 2 s).
     pub gc_pressure_grace: Option<Duration>,
-    /// Map entries the mark resolves per batched index lookup
-    /// (`gc_resolve_batch`; `None`: the collector's default, 65 536; 0: one
+    /// Ids per index lookup slice of the mark
+    /// (`gc_resolve_batch`; `None`: the collector's default, 16 384; 0: one
     /// `get` per entry).
     pub gc_resolve_batch: Option<usize>,
+    /// Bytes the entry buffers of the marks of the process may hold
+    /// (`gc_mark_mem_mb`; `None`: the collector's default, 1 GiB;
+    /// `Some(usize::MAX)`: `unbounded`).
+    pub gc_mark_mem: Option<usize>,
     /// Compare every batched index answer with `get` (`gc_index_cross_check`,
     /// default off; costs one `get` per id and fails the mark on a difference).
     pub gc_index_cross_check: bool,
@@ -202,6 +207,7 @@ impl Default for DaemonConfig {
             gc_condemn_on_cut: CondemnOnCut::On,
             gc_pressure_grace: Some(Duration::from_millis(2_000)),
             gc_resolve_batch: None,
+            gc_mark_mem: None,
             gc_index_cross_check: false,
         }
     }
@@ -496,6 +502,22 @@ impl DaemonConfig {
                     usize::try_from(n(v)?)
                         .map_err(|_| "gc_resolve_batch does not fit".to_string())?,
                 );
+            }
+            "gc_mark_mem_mb" => {
+                self.gc_mark_mem = Some(match v {
+                    Value::Str(ref t) if t == "unbounded" => usize::MAX,
+                    other => {
+                        let mb = usize::try_from(n(other)?)
+                            .map_err(|_| "gc_mark_mem_mb does not fit".to_string())?;
+                        if mb == 0 {
+                            return Err(
+                                "gc_mark_mem_mb must be above 0 (or \"unbounded\")".to_string()
+                            );
+                        }
+                        mb.checked_mul(1 << 20)
+                            .ok_or_else(|| "gc_mark_mem_mb does not fit".to_string())?
+                    }
+                });
             }
             "gc_index_cross_check" => self.gc_index_cross_check = b(v)?,
             "gc_fast_recheck_delay_ms" => {

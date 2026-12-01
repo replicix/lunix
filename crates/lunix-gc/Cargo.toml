@@ -27,3 +27,4 @@ lunix-testkit.workspace = true
 lunix-map.workspace = true
 lunix-index.workspace = true
 tempfile.workspace = true
+lunix-store.workspace = true

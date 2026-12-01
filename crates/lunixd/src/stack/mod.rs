@@ -526,6 +526,9 @@ pub struct OpenParams {
     /// Map entries per batched index lookup of the mark (the daemon's
     /// `gc_resolve_batch`; `None`: the collector's default).
     pub gc_resolve_batch: Option<usize>,
+    /// Bytes of the mark's entry buffers (the daemon's `gc_mark_mem_mb`;
+    /// `None`: the collector's default).
+    pub gc_mark_mem: Option<usize>,
     /// Compare every batched index answer with `get` (the daemon's
     /// `gc_index_cross_check`; the `LUNIX_GC_INDEX_CROSS_CHECK` environment
     /// variable turns it on in a `testsupport` build).
@@ -587,6 +590,7 @@ impl OpenParams {
             gc_condemn_on_cut: lunix_engine::CondemnOnCut::On,
             gc_pressure_grace: Some(std::time::Duration::from_millis(2_000)),
             gc_resolve_batch: None,
+            gc_mark_mem: None,
             gc_index_cross_check: false,
             #[cfg(feature = "crashpoints")]
             segment_read_hook: None,
@@ -943,6 +947,9 @@ pub fn open_volume(p: OpenParams) -> Result<VolumeStack, StackError> {
     apply_fast_recheck(&mut gc_config, p.gc_fast_recheck);
     if let Some(n) = p.gc_resolve_batch {
         gc_config.resolve_batch = n;
+    }
+    if let Some(n) = p.gc_mark_mem {
+        gc_config.mark_mem_bytes = n;
     }
     // `|=`: a check a test switched on in `p.gc` stays on.
     gc_config.index_cross_check |= p.gc_index_cross_check;

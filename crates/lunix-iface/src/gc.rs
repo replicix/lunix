@@ -643,6 +643,27 @@ pub struct MarkCosts {
     pub footer_cap_bytes: u64,
     /// The most bytes the footer cache held (the largest, in the cumulative figure).
     pub footer_peak_bytes: u64,
+    /// Microseconds in the segment-ordered footer pass (a drain stage).
+    pub footers_us: u64,
+    /// Microseconds in the id-ordered lookup pass.
+    pub resolve_us: u64,
+    /// Microseconds in the segment-ordered confirm pass.
+    pub confirm_us: u64,
+    /// Times the buffers were drained before the walk ended (the memory
+    /// bound was reached) plus the final one.
+    pub drain_passes: u64,
+    /// Entries whose index copy was elsewhere than the hint (confirmed against
+    /// the footer of the copy's segment, in segment order).
+    pub confirm_records: u64,
+    /// The longest unit, microseconds (the largest, in the cumulative figure):
+    /// the longest time the coordinator was held.
+    pub max_unit_us: u64,
+    /// The stage of that unit (0 init, 1 nodes, 2 leaves, 3 finish, 4 hold,
+    /// 6 footer pass, 7 lookup pass, 8 confirm pass).
+    pub max_unit_stage: u64,
+    /// The most bytes the processes' mark buffers held at the end of a unit
+    /// (the largest, in the cumulative figure).
+    pub buffer_peak_bytes: u64,
 }
 
 /// The marks since the process started and the last one.
