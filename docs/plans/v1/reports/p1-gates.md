@@ -9,16 +9,31 @@ Host: 16 vCPU AMD EPYC, 31 GiB, kernel 7.0.0, Ubuntu 26.04, fio 3.41, e2fsprogs 
 Quiet host (no other lunix work). The M16 numbers quoted for comparison were measured on another host class (kernel 7.3.0, network volume, btrfs under the
 journal and store), so the comparisons are against the same cells, not the same device.
 
-## Verdicts
+## Status on main 3dccefcb (2026-12-01)
+
+The tables and sections below are the first measurement (d88ad1a4) and stay as history; where this section differs, this section holds.
+
+| gate | status now |
+|---|---|
+| B2 fio-verify, ADR-32 latency | **PASS.** Judged against ADR-32's `full_timeout` of 60 s; the 30 s figure was a misread. On main 3dccefcb (merge of p1/b2park4), xfs: worst gate wait 4.2 s, 0 stops, 0 ENOSPC/EIO; verify, audit and fscks clean; store check 49 359 of 50 944 MiB. Earlier on that branch: xfs e1 3.7 s, e2 4.4 s; raw 1.8 s; ext4 2.0 s, all with 0 ENOSPC |
+| B3 M16 stall gate | PASS (unchanged) |
+| B4 write throughput | **Settled** by the ADR-33 W9 bars, now in DESIGN section 20; evidence in `p1-seqprof.md` (sequential write is device-bound) and `p1-readceil.md` (read ceiling) |
+| B5 crash points | PASS (unchanged); `stack_gc_kill` 13 of 13 and `stack_kill` 7 of 7 after the B2 change |
+
+The B2 fix (milestone b2park): a stepped urgent ladder; `get_many`, a sorted index lookup for the mark, with fewer bloom-filter checks; a compaction headroom cap; and compaction from the reserved region when writes are stopped.
+
+Superseded rows below: the B2 verdict (30 s FAIL; xfs 59.3 s with 2 stops), the B2 section and its 30 s comparison, and the B4 "no hard gate" row.
+
+## Verdicts (first measurement, d88ad1a4; B2 and B4 rows superseded)
 
 | gate | verdict | key numbers |
 |---|---|---|
-| B2 fio-verify, ADR-32 latency (30 s) | **FAIL** on the 30 s check; integrity PASS | fio longest completion 81.5 s raw, 56.0 s ext4, 69.2 s xfs (all profile 5); the daemon's own gate wait is 3.1 s raw, 7.0 s ext4, **59.3 s xfs** (2 stops). 0 verify errors, audit and fscks clean |
+| B2 fio-verify, ADR-32 latency (30 s) | *superseded:* **FAIL** on the 30 s check; integrity PASS | fio longest completion 81.5 s raw, 56.0 s ext4, 69.2 s xfs (all profile 5); the daemon's own gate wait is 3.1 s raw, 7.0 s ext4, **59.3 s xfs** (2 stops). 0 verify errors, audit and fscks clean |
 | B3 M16 stall gate (<= 25 s) | **PASS** | largest completion 17.1 s over 12 write cells (3 repetitions each, 2 chunk sizes, w4k and seqw); 0 EIO, 0 non-zero fio exit; no throttling |
-| B4 write throughput | **no hard gate defined**; DESIGN section 20 targets not met | 4 KiB random write 12.4 K (64 KiB chunks) and 29.1 K (16 KiB chunks) IOPS against 300 K; sequential 1 MiB write 0.34 GB/s against 3 GB/s |
+| B4 write throughput | *superseded:* **no hard gate defined**; DESIGN section 20 targets not met | 4 KiB random write 12.4 K (64 KiB chunks) and 29.1 K (16 KiB chunks) IOPS against 300 K; sequential 1 MiB write 0.34 GB/s against 3 GB/s |
 | B5 crash points | **PASS** | all 9 missing points reached and run at hit 1 / middle / last: 32 runs, 0 failures; 2 of the 9 need a capped volume to be reached |
 
-## B2: fio verify against the ADR-32 latency bound
+## B2: fio verify against the ADR-32 latency bound (superseded: measured against 30 s, the bound is 60 s; see the status above)
 
 Cells: the three M15 `newF16` cells (raw, ext4, xfs; 16 KiB chunks, integrity mode, 32 GiB volume, `cache_max` 48G, all six profiles, so that the store reaches the
 cap exactly as in M15), run with the harness on main (loop-bounded write run, audit, gate-side check). Daemon on CPUs 0-3, fio on 4-7, 4 queues, as in
@@ -63,7 +78,7 @@ All fio exit codes 0. Space gate not involved (`throttled_ms`, `delayed_writes`,
 probe (1 Hz) maximum 178 ms (first sample of the first cell), otherwise 5-31 ms. **PASS.** Caveat: one session, one device class, and the two long w4k maxima (13.4 and 17.1 s) come from single
 repetitions whose p99 is 2.2 s and 0.2 s, i.e. a few completions, not a sustained stall; not investigated further.
 
-## B4: write throughput
+## B4: write throughput (superseded by the ADR-33 W9 bars)
 
 Gate/bar search: the phase-1 plan (`docs/plans/v1/wip/01-p1-local-volume.md`, M16 Part A) and DESIGN section 20 list targets (4 KiB random write >= 300 K IOPS bounded by the journal device;
 sequential write ingest >= 3 GB/s with `auto` on 8 workers). The M16 gate is "meet the target or explain the shortfall with evidence"; no number is set as a phase-1 exit bar for write

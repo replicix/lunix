@@ -1003,3 +1003,13 @@ paths = [
   "crates/lunixd/tests/stack_gc_ladder.rs",
   "tools/ownership.toml",
 ]
+
+[close]
+paths = [
+  "docs/plans/v1/reports/p1-gates.md",
+  "crates/lunixd/tests/stack_kill.rs",
+  "crates/lunixd/tests/stack_gc_kill.rs",
+  "crates/lunixd/tests/stack_pgrace.rs",
+  "crates/lunixd/tests/stack_throttle.rs",
+  "tools/ownership.toml",
+]
