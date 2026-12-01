@@ -513,6 +513,11 @@ struct Drain {
 /// stay under 30 ms with a disk at 0.5 ms a read.
 const UNIT_POINTS: u64 = 16_384;
 const LOAD_POINTS: u64 = 400;
+/// A round of footer reads (up to 32 at once).
+const ROUND_POINTS: u64 = 8_192;
+/// Index bytes one lookup slice aims to read, and its fewest ids.
+const SLICE_BYTES: u64 = 4 << 20;
+const SLICE_MIN: usize = 256;
 /// Entries of a walk one unit buffers (about 8 ms with random segments).
 /// (7 in the tests, so that every test crosses chunk borders).
 const DIST_CHUNK: usize = if cfg!(test) { 7 } else { 16_384 };
@@ -1236,18 +1241,21 @@ impl Mark {
                 let Some((seg, list)) = self.seg_refs.pop_first() else {
                     return Ok(true);
                 };
-                let loads = self.footers.stats().loads;
                 // This segment is the first the cache lacks: read it and the
-                // next ones together.
+                // next ones together (a round of reads costs a unit's worth
+                // of work points: on a busy disk it takes tens of ms).
                 if !self.footers.contains(seg) {
                     let ahead: Vec<SegId> = std::iter::once(seg)
                         .chain(self.seg_refs.keys().copied())
                         .take(crate::footers::PREFETCH_THREADS)
                         .collect();
-                    self.footers.prefetch(view.segments, &ahead)?;
+                    if self.footers.prefetch(view.segments, &ahead)? > 0 {
+                        points += ROUND_POINTS;
+                    }
                 }
+                let cached = self.footers.contains(seg);
                 let footer = self.footers.get(view.segments, seg)?;
-                if self.footers.stats().loads != loads {
+                if !cached {
                     points += LOAD_POINTS;
                 }
                 cur = Some(FootCur { seg, list, footer });
@@ -1305,7 +1313,22 @@ impl Mark {
     /// (contiguous in id order), one `get_many`. Returns true when no pending
     /// entry is left.
     fn resolve_unit(&mut self, view: &GcView<'_>) -> Result<bool> {
-        let want = self.cfg.resolve_batch.max(1);
+        // A slice reads the index ranges of its ids: with an index that holds
+        // many dead entries per live id (a churned volume: 1 000 bytes per id
+        // in the B2 cell) 16 384 ids are 17 MB, hundreds of ms on a busy disk.
+        // The slice is cut to read about `SLICE_BYTES` at the rate the earlier
+        // slices of this mark read (never above `resolve_batch`).
+        let c = &self.out.costs;
+        let per_id = (c.index_bytes / c.index_ids.max(1)).max(1);
+        let want = if c.index_ids == 0 {
+            self.cfg.resolve_batch
+        } else {
+            usize::try_from(SLICE_BYTES / per_id)
+                .unwrap_or(usize::MAX)
+                .max(SLICE_MIN)
+                .min(self.cfg.resolve_batch)
+        }
+        .max(1);
         let mut bucket = self.drain.as_ref().map_or(0, |d| d.bucket);
         let mut slice: Vec<Pending> = Vec::new();
         while slice.len() < want && bucket < self.id_buckets.len() {

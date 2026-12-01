@@ -397,7 +397,7 @@ used by `Hold`, stale hints and the confirm pass; no longer sized from the listi
 the tests (over a real `LsmIndex` built from the oracle's entries, with stale older copies in the oldest run) and was on in the measurement cells.
 **Order and the orphan cap.** The entries are decided in id order, not leaf order. `finish_segment` sorts by `(off, clen, ci)` and keeps the lowest `ci`, so the live set does not depend on the order. Which ids land in `orphan_ids` and which copies in `orphan_overflow`
 when the cap of 65 536 is exceeded does depend on arrival order, so `orphan_holds` of a pass over the cap can differ between the two paths; both hold every dead segment for the overflow, both are safe (the tests compare those cases by that predicate).
-**Units.** Every unit is bounded by work done: a lookup slice is `resolve_batch` ids, a footer or confirm unit 16 384 work points (a record 1, a footer read 400, a stale hint 1 000), a walk unit `leaves_per_unit` (256) leaves; `max_unit_ms` in the mark's cost line is the longest.
+**Units.** Every unit is bounded by work done: a lookup slice is at most `resolve_batch` ids and is cut to read about 4 MiB of index at the bytes per id the mark's earlier slices read (at least 256 ids; a churned index of 1 000 bytes per live id gives slices of about 4 000 ids), a footer or confirm unit 16 384 work points (a record 1, a round of 32 footer reads 8 192, a single footer read 400, a stale hint 1 000), a walk unit `leaves_per_unit` (256) leaves; `max_unit_ms` in the mark's cost line is the longest.
 
 ### The mark's cost and its counters
 

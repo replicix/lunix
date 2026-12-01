@@ -1,4 +1,4 @@
-# Phase 2: GC mark scaling (`crates/lunix-gc/tests/mark_scale.rs`, `markscale.sh`)
+# Phase 2: GC mark scaling (before: fd218ff6 numbers; after: the implementation of this branch, last section) (`crates/lunix-gc/tests/mark_scale.rs`, `markscale.sh`)
 
 One real mark (`lunix_gc::liveness`, daemon settings: pipeline on, 256 MiB footer cache, `resolve_batch` 65 536) over
 a real `LsmIndex` on disk (persist and size-tiered compaction as the daemon leaves it: a persist every 262 144
@@ -9,6 +9,38 @@ are cheaper here than from a disk. Host: 16 vCPU, 30 GiB, NVMe, kernel 7.0.0, on
 cache of the index run files dropped first (`sync` and `dd iflag=nocache`, i.e. `posix_fadvise(DONTNEED)`; no root);
 warm = the same mark again. Single runs; the cold/warm gap is real, run to run noise is a few percent
 (70 M cold: 189.2 s and 194.5 s in two runs, the second sampled by perf).
+
+
+## After the implementation (id-ordered slices, footers once, confirms in segment order, 1 GiB buffer budget)
+
+Default settings: `resolve_batch` 16 384, `mark_mem_bytes` 1 GiB, `leaves_per_unit` 256, 32 footer reads at once, 32 MiB footer cache.
+Same host, same cells as above (seq layout, no stale entries, in-memory segments and map nodes unless a row says `file`). "Max unit" is
+the longest unit of the mark (the coordinator hold); the footer and index files are cold = dropped from the page cache first.
+
+| ids | cache | mark before | **mark after** | walk | footer pass | lookup pass | index_get | index bytes read | drains | peak heap | buffer peak | max unit |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| 10 M | cold | 8.4 s | **4.4 s** | 0.5 | 1.0 | 2.7 | 1.3 | 0.5 GB | 1 | 601 MiB | 559 MiB | 7 ms |
+| 10 M | warm | 7.1 s | **3.6 s** | 0.5 | 1.0 | 2.0 | 0.7 | | 1 | | | 6 ms |
+| 30 M | cold | 58.1 s | **15.7 s** | 1.9 | 2.9 | 10.4 | 6.0 | 3.2 GB | 2 | 1 144 MiB | 984 MiB | 11 ms |
+| 30 M | warm | 53.6 s | **12.5 s** | 1.8 | 2.9 | 7.2 | 2.9 | | 2 | | | 11 ms |
+| 70 M | cold | 189.2 s | **39.5 s** | 5.9 | 6.7 | 25.8 | 15.4 | 11.6 GB | 4 | 2 194 MiB | 984 MiB | 19 ms |
+| 70 M | warm | 164.9 s | **31.4 s** | 5.9 | 6.7 | 17.6 | 7.3 | 11.6 GB | 4 | | | 17 ms |
+
+70 M ids, warm, by buffer budget (`mark_mem_bytes`): 512 MiB 32.0 s (8 drains, 21.0 GB read, heap 1 922 MiB), 1 GiB 31.8 s (4, 11.6 GB, 2 194 MiB),
+2 GiB 32.3 s (2, 6.4 GB, 2 787 MiB), 4 GiB 35.4 s (1, 3.8 GB, 3 905 MiB; the budget does not bind here and the single big pass costs more cache misses).
+Heap = live set (1.6 GiB) + buffers (<= the budget) + about 0.1 GiB. Slice size 65 536 instead of 16 384: same time, max unit 55 ms cold / 22 ms warm (against 17 / 19 ms).
+
+Other cells (30 M ids, cold / warm): `rand` layout 22.1 / 18.6 s (before 375.6 / 371.5; 58 594 footer loads = 2 drains x 29 297 segments);
+`stale=3` (5.83 GB index, 15 runs) 26.5 / 14.4 s (before 137.5 / 86.8; max unit 17 / 10 ms after the slice is cut to 4 MiB of index reads, 24 / 25 ms before); 10 % of the segments relocated (seq; 3.0 M confirm records, confirm pass 0.4 s) 16.6 / 13.5 s;
+50 % of the segments relocated (rand; 15.1 M confirm records, confirm pass 2.0 s, loads 2 x 43 997) 26.7 / 21.2 s, max unit 26 / 26 ms.
+Real files (`LUNIX_MS_STORE=file`: segments, map packs and commits of a `lunix-store` volume; footers authenticated and read from the disk):
+70 M ids seq, cold **51.3 s** (footer pass 14.2 s, 7.08 GB read: the index 3.37 GB and the footers 3.7 GB; index build 526 s) and warm 32.1 s;
+30 M ids rand + 10 % relocated, cold 33.0 s, warm 20.5 s. Max unit of the file cells is the `Init` listing of the segments (94 ms at 68 360 segments, pre-existing; every other unit under 30 ms).
+Without the parallel footer reads (8 at once) the same cell was 59.1 s cold; per footer a cold read costs about 1.4 ms (open, trailer, footer, authentication), 0.2 ms effective at 8 in flight.
+The 70 M cap rows and the 70 M file row were measured before the last two changes (slice cut by index bytes; 8 192 work points per round of footer reads); the 70 M default row, `stale=3`, 50 % relocated and the 30 M file row after.
+The sampled equality check (every 1 024th chunk: the index's current copy, `get`, is a live extent of the mark) passed in every cell.
+
+## Before (fd218ff6, the batch-per-64K lookup)
 
 ## The mark at 10, 30 and 70 M ids (seq layout, no stale entries)
 
@@ -62,3 +94,10 @@ random read).
 | stale 3, 1 per level | 4 | 5.83 GB | 137.6 / 108.1 s | 127.1 / 98.1 s | `lookupc` 0.073 us warm, `scan` 7.0 s warm; index build 500 s against 163 s |
 | rand layout, footer cache 256 MiB | 10 | 1.45 GB | 375.6 / 371.5 s | 49.6 / 45.4 s | 15.1 M footer loads |
 | rand layout, footer cache 3 GiB | 10 | 1.45 GB | 97.8 s cold; 49.2 s warm at batch 8 M | 5.7 s at batch 8 M | 29 297 footer loads; non-index 43 s |
+
+## The B2 xfs cell (real stack: ublk, xfs on the volume, fio verify, 16 KiB chunks, integrity mode, cache max 48 GiB, recheck cap 1 x)
+
+Build before the two last changes above. Result: **PASS, 49 checks, 0 FAIL**: longest wait in the space gate **1 945 ms** (bar 30 s; the phase-1 cell on main had 5 to 60 s), gate stops 0, ENOSPC 0, fio verify clean in all six profiles and
+after detach/attach, guest fsck and `lunix fsck --deep` clean, store 47 GiB at the end. The daemon's `gc mark cost` lines (197 marks, up to 2.6 M entries): a mark takes about 11.8 s at 2.5 M entries (30-42 s before), the longest 37.0 s (index 34.8 s while fio
+saturated the device); the lookup reads the whole index once, **2.2 GB for 2.07 M live ids: the index of this churned cell holds about 1 000 bytes per live id** (dead entries of overwritten chunks: 20 times the 48 bytes of a fresh index), so the mark is bound by
+index bytes / device rate here (about 200 MB/s). Max unit over the 197 marks: median 35 ms, p90 92 ms, max 837 ms (footer pass, 32 reads in flight, with a saturated disk). Both are the effect of fio on the device, not of CPU.

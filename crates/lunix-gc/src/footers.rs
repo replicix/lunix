@@ -162,9 +162,11 @@ impl FooterCache {
     /// about half a millisecond that overlaps well. The store is only read
     /// (`SegmentStore` is `Sync`); nothing else changes.
     ///
+    /// Returns how many footers it read.
+    ///
     /// # Errors
     /// As [`get`](Self::get), for the first footer that fails.
-    pub(crate) fn prefetch(&mut self, store: &dyn SegmentStore, segs: &[SegId]) -> Result<()> {
+    pub(crate) fn prefetch(&mut self, store: &dyn SegmentStore, segs: &[SegId]) -> Result<usize> {
         let missing: Vec<SegId> = segs
             .iter()
             .filter(|s| !self.map.contains_key(s) && !self.ready.contains_key(s))
@@ -172,7 +174,7 @@ impl FooterCache {
             .copied()
             .collect();
         if missing.len() < 2 {
-            return Ok(());
+            return Ok(0);
         }
         let t0 = std::time::Instant::now();
         let reads: Vec<(SegId, Result<FooterBody>)> = std::thread::scope(|sc| {
@@ -187,8 +189,9 @@ impl FooterCache {
             .stats
             .load_us
             .saturating_add(u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX));
+        let n = reads.len();
         self.ready.extend(reads);
-        Ok(())
+        Ok(n)
     }
 
     /// Caches the outcome of a footer read.
