@@ -134,13 +134,25 @@ run_cell() { # target chunk mode
   # return ENOSPC; fio's longest completion must be under full_timeout; the kernel log must have no hung-task line.
   lx space "$vol" --cache-max "$CACHE_MAX" --json > "$d/space-set.json" 2>&1
   local cmax hdr fto vdir; cmax=$(jq -r '.settings.cache_max // empty' "$d/space-set.json" 2>/dev/null); hdr=$(jq -r '.settings.headroom // 268435456' "$d/space-set.json" 2>/dev/null)
-  fto=$(jq -r '.settings.full_timeout_ms // 60000' "$d/space-set.json" 2>/dev/null)   # null = the daemon's full_timeout_ms, 60000 by default; vdir=$(vol_dir "$vol")
+  fto=$(jq -r '.settings.full_timeout_ms // 60000' "$d/space-set.json" 2>/dev/null)   # null = the daemon's full_timeout_ms, 60000 by default
+  vdir=$(vol_dir "$vol")
   [ -n "$fto" ] || fto=60000
   [ -n "$cmax" ] || cmax=$(numfmt --from=iec "$CACHE_MAX")
   local hung0; hung0=$(dmesg | grep -ciE 'hung task|blocked for more than')
   : > "$d/store-samples.txt"
   ( while :; do du -s --block-size=1 "$vdir" 2>/dev/null | cut -f1 >> "$d/store-samples.txt"; sleep "$SAMPLE_S"; done ) </dev/null >/dev/null 2>&1 &
   SAMPLER_PID=$!
+  # B2 measurement (SAMPLE_1HZ=1): the whole status and gc status JSON of the volume once a second, one JSON object per line (t = epoch s)
+  S1HZ_PID=""
+  if [ "${SAMPLE_1HZ:-0}" = 1 ]; then
+    ( while :; do
+        t=$(date +%s)
+        status_json "$vol" 2>/dev/null | jq -c --arg t "$t" '{t:($t|tonumber),status:.}' >> "$d/status-1hz.jsonl" 2>/dev/null
+        lx gc "$vol" --status --json 2>/dev/null | jq -c --arg t "$t" '{t:($t|tonumber),gc:.}' >> "$d/gc-status-1hz.jsonl" 2>/dev/null
+        sleep 1
+      done ) </dev/null >/dev/null 2>&1 &
+    S1HZ_PID=$!
+  fi
   if [ "$tgt" != raw ]; then
     mkfs_fs "$tgt" "$CUR_DEV" || { fail "$cell: mkfs"; rec "$cell" fail why=mkfs; return; }
     mount_fs "$tgt" "$CUR_DEV" "$MNT" || { fail "$cell: mount"; rec "$cell" fail why=mount; return; }
@@ -169,10 +181,12 @@ run_cell() { # target chunk mode
     [ "$frc" = 0 ] && [ "$errs" = 0 ]; expect "$cell p$i: fio rc $frc, job errors $errs (zero verify failures)" $? || bad=1
     [ "$trc" = 0 ]; expect "$cell p$i: trimcheck (discard, write-zeroes) rc $trc" $? || bad=1
     [ "$frc" = 0 ] && [ "$errs" = 0 ] && [ "$trc" = 0 ] || bad=1
+    # the snapshot of the profile is written before the verdict is acted on: a profile that failed (ENOSPC, a verify error) still leaves its
+    # gate counters (B2 2026-11-30: a failed p5 left no status-p5.json and the report read the stop-free p4 snapshot)
+    status_json "$vol" > "$d/status-p$i.json" 2>/dev/null; lx gc "$vol" --status --json > "$d/gc-status-p$i.json" 2>&1
     if [ "$bad" != 0 ]; then notes="$notes;p$i"; break; fi
     # GC runs on its own (M17.B, M12c): record the collector state and the space ledger after every profile; the store of a
     # cell must stay below STORE_CAP_GIB (the plan's 100 GiB for the whole of M15) or the cell stops and fails
-    status_json "$vol" > "$d/status-p$i.json" 2>/dev/null; lx gc "$vol" --status --json > "$d/gc-status-p$i.json" 2>&1
     local sbx; sbx=$(store_bytes "$vol")
     say "- p$i: store $((sbx >> 30)) GiB, space used $(jq -r '(.space.used // 0) / 1073741824 | floor' "$d/status-p$i.json" 2>/dev/null) GiB, gc $(jq -c '{state,condemned_pending,last_pass}' "$d/gc-status-p$i.json" 2>/dev/null | cut -c1-160)"
     if [ $((sbx >> 30)) -gt "${STORE_CAP_GIB:-80}" ]; then fail "$cell p$i: the store is above ${STORE_CAP_GIB:-80} GiB (GC is not keeping up)"; bad=1; notes="$notes;store-cap p$i"; break; fi
@@ -272,8 +286,11 @@ run_cell() { # target chunk mode
   local sb2; sb2=$(store_bytes "$vol")
   [ "$badpre" = 0 ] || bad=1
   kill "$SAMPLER_PID" 2>/dev/null; wait "$SAMPLER_PID" 2>/dev/null
+  [ -z "${S1HZ_PID:-}" ] || { kill "$S1HZ_PID" 2>/dev/null; wait "$S1HZ_PID" 2>/dev/null; }
   local smax bound lat_ms hung1 enospc
   smax=$(sort -n "$d/store-samples.txt" | tail -1); smax=${smax:-0}
+  # the sampler must have measured something: an empty directory name or no sample made this check vacuous (store_max_sampled 0, 2026-11-29)
+  [ -n "$vdir" ] && [ -s "$d/store-samples.txt" ] && [ "$smax" -gt 0 ]; expect "$cell: the store sampler measured the store ($(wc -l < "$d/store-samples.txt") samples, max $((smax >> 20)) MiB, dir ${vdir:+set})" $? || bad=1
   # the dirty commit bytes are not in the status; the commit interval's worth of map dirt is small, 1 GiB is allowed for it and the journal ring
   bound=$((cmax + hdr + JOURNAL_MAX + (1 << 30)))
   [ "$smax" -le "$bound" ]; expect "$cell: the store directory stayed under cache_max + reserve + journal ring + 1 GiB ($((smax >> 20)) MiB of $((bound >> 20)) MiB)" $? || bad=1
@@ -290,8 +307,9 @@ run_cell() { # target chunk mode
   # attach) must be within full_timeout. fio's own longest completion adds the wait for a free ublk tag when fio has more writes outstanding than the device
   # has tags (4 queues x 128 depth, reached by the queues of fio's CPUs only): reported, not judged (diagnosis 2026-11-21: 74 % of fio's 1024 writes waited for a tag).
   local gmax gstops
-  gmax=$(jq -s '[.[] | .throttle.delay_max_ms // 0] | max // 0' "$d"/status-p[0-9].json 2>/dev/null); gmax=${gmax:-0}
-  gstops=$(jq -s '[.[] | .throttle.stops // 0] | max // 0' "$d"/status-p[0-9].json 2>/dev/null); gstops=${gstops:-0}
+  gmax=$(jq -s '[.[] | .throttle.delay_max_ms // 0] | max // 0' "$d"/status-p[0-9].json "$d/status-1.json" 2>/dev/null); gmax_raw=$gmax; gmax=${gmax:-0}
+  gstops=$(jq -s '[.[] | .throttle.stops // 0] | max // 0' "$d"/status-p[0-9].json "$d/status-1.json" 2>/dev/null); gstops_raw=$gstops; gstops=${gstops:-0}
+  [ "$gmax_raw" != "" ] && [ "$gstops_raw" != "" ]; expect "$cell: the gate counters were read from the snapshots (a malformed file would read as 0)" $? || bad=1
   [ "$gmax" -le $((fto + 5000)) ]; expect "$cell: the longest wait in the space gate $gmax ms is within full_timeout ($fto ms) + 5 s (gate stops $gstops)" $? || bad=1
   say "- $cell: fio's longest completion $lat_ms ms (not judged: includes the wait for a ublk tag)"
   enospc=$(grep -l 'No space left' "$OUT"/raw/fio-"${cell//\//_}"-p[0-9].stdout "$OUT"/raw/fio-"${cell//\//_}"-p[0-9].json 2>/dev/null | wc -l)
@@ -303,7 +321,9 @@ run_cell() { # target chunk mode
   thr=$(jq -s '[.[] | .throttle.throttled_ms // 0] | max // 0' "$d"/status-p[0-9].json 2>/dev/null); dly=$(jq -s '[.[] | .throttle.delayed_writes // 0] | max // 0' "$d"/status-p[0-9].json 2>/dev/null)
   thr=${thr:-n/a}; dly=${dly:-n/a}   # the largest of the per-profile statuses: the counters of status-2 restart at the attach
   dmx=$gmax
-  local ens; ens=$(jq -r '.throttle.enospc // ([.. | .enospc? // empty] | first) // 0' "$d/status-2.json" 2>/dev/null)
+  # status-1 is the end of the runs (the counters restart at the attach, so status-2 alone would miss a refusal during the runs)
+  local ens; ens=$(jq -s -r '[.[] | (.throttle.enospc // ([.. | .enospc? // empty] | first) // 0)] | max // 0' "$d/status-1.json" "$d/status-2.json" 2>/dev/null)
+  [ -n "$ens" ]; expect "$cell: the enospc counter was read from the snapshots" $? || bad=1
   [ "${ens:-0}" = 0 ]; expect "$cell: the gate refused no reservation for space (enospc counter $ens)" $? || bad=1
   say "- $cell: throttled_ms $thr, delayed_writes $dly, delay_max_ms $dmx, cache_max $CACHE_MAX"
   local st=pass; [ "$bad" = 0 ] || st=fail

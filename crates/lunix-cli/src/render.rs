@@ -521,6 +521,46 @@ pub fn gc_status(out: &mut dyn Write, name: &str, g: &GcStatusSnapshot) -> io::R
     if g.segment_grace_ms > 0 {
         kv(out, "segment grace", &human_ms(g.segment_grace_ms))?;
     }
+    let m = &g.mark;
+    if m.marks > 0 {
+        let (l, t) = (&m.last, &m.total);
+        kv(
+            out,
+            "marks",
+            &format!(
+                "{} marks, {} ms in all; the last: {} units in {} ms over {} segments and {} entries \
+                 (init {} ms, nodes {} ms, leaves {} ms, finish {} ms, hold {} ms); footers {} loads in {} ms, \
+                 {} hits, cache {} of {} ({} cap); index {} gets and {} batches ({} ids, {} blocks, {}) in {} ms, \
+                 {} mismatches (must be 0), {} prefix lookups in {} ms",
+                m.marks,
+                t.unit_us / 1000,
+                l.units,
+                l.unit_us / 1000,
+                l.segments,
+                l.entries,
+                l.init_us / 1000,
+                l.nodes_us / 1000,
+                l.leaves_us / 1000,
+                l.finish_us / 1000,
+                l.hold_us / 1000,
+                l.footer_loads,
+                l.footer_load_us / 1000,
+                l.footer_hits,
+                format_bytes(l.footer_peak_bytes),
+                format_bytes(l.footer_cap_bytes),
+                format_bytes(t.footer_cap_bytes),
+                l.index_gets,
+                l.index_batches,
+                l.index_ids,
+                l.index_blocks,
+                format_bytes(l.index_bytes),
+                l.index_get_us / 1000,
+                t.index_mismatch,
+                l.prefix_lookups,
+                l.prefix_us / 1000
+            ),
+        )?;
+    }
     if r.pgrace_deletes + r.pgrace_uncondemned > 0 {
         kv(
             out,

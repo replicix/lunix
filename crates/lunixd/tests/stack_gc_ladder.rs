@@ -101,6 +101,22 @@ fn segment_bytes(stack: &VolumeStack) -> (usize, u64) {
     (n, b)
 }
 
+/// The ladder's call stops where the pass it found in progress leaves its
+/// delete phase (a pass the schedule started is finished by the background
+/// steps; this engine is manual): ticks until no pass is in progress.
+fn settle(stack: &VolumeStack) {
+    let start = Instant::now();
+    while stack.engine.status().state.is_some() {
+        assert!(
+            start.elapsed() < Duration::from_secs(60),
+            "the pass did not finish: {:?}",
+            stack.engine.status()
+        );
+        stack.engine.tick().expect("tick");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 /// Refuses one reservation (a `cache_max` at what is charged, `on_full =
 /// error`), which starts the ladder on the gate's thread, and waits for the
 /// compact step (the urgent pass) to end. Restores the settings.
@@ -205,6 +221,7 @@ fn ladder_compact_step(tag: &str, gc: fn(&mut OpenParams), scheduled: bool) {
     // the commits above started may have condemned only part of them), and
     // they start their floor grace.
     run_ladder(&stack);
+    settle(&stack);
     let s = stack.engine.status();
     assert!(s.condemned_pending > 0, "nothing condemned: {s:?}");
     // No GC step for longer than the floor grace (the engine is manual).
@@ -215,6 +232,7 @@ fn ladder_compact_step(tag: &str, gc: fn(&mut OpenParams), scheduled: bool) {
     let runs = stack.space.ladder_runs();
 
     run_ladder(&stack);
+    settle(&stack);
 
     let s = stack.engine.status();
     let urgent = s.last_pass.clone().expect("the urgent pass summary");

@@ -58,7 +58,9 @@ pub struct GcConfig {
     /// non-empty condemned list or changed pins.
     pub pass_interval: Duration,
     /// Live bytes compaction may rewrite in one pass (default 1 GiB; 256 MiB
-    /// in [`GcConfig::daemon`]).
+    /// in [`GcConfig::daemon`]), and never more than the store's headroom
+    /// less a reserve allows (see `compact::headroom_cap`; no compaction
+    /// when that is under one segment).
     pub compact_per_pass: u64,
     /// New leaves one mark unit walks and resolves (default 32: 16 384
     /// entries at fanout 512).
@@ -72,6 +74,24 @@ pub struct GcConfig {
     /// hundred segments of 16 KiB chunks and thousands of 64 KiB ones; a
     /// mark that touches more segments than fit reloads the oldest.
     pub footer_cache_bytes: usize,
+    /// The most the mark sizes its footer cache to (default 32 MiB: the cache
+    /// stays at `footer_cache_bytes`; [`GcConfig::daemon`] 256 MiB). A mark
+    /// sizes the cache at its start from its own listing of segments (one
+    /// footer each, 40 bytes per extent of a chunk) between
+    /// `footer_cache_bytes` and this, so a store of many 16 KiB-chunk
+    /// segments reads each footer once per mark instead of once per leaf
+    /// batch (B2: a 50 s mark at 48 GiB). It is a per-volume bound on the
+    /// mark's footer memory.
+    pub footer_cache_cap_bytes: usize,
+    /// Map entries the mark collects before it resolves them against the
+    /// index in one sorted batch (`ChunkIndex::get_many`): default 65 536
+    /// (about 10 MiB of the mark's memory beyond the footer cache). 0 resolves
+    /// every entry with `get`, as before B2.
+    pub resolve_batch: usize,
+    /// Cross-check mode: every answer of `get_many` is compared with `get`
+    /// for the same id in the same unit (they must be equal); a difference is
+    /// counted in `index_mismatch` and fails the mark. Costs one `get` per id.
+    pub index_cross_check: bool,
 
     /// Overlap the grace with the next passes (default off; the daemon turns
     /// it on, [`GcConfig::daemon`]). Off, a pass marks, condemns, waits out
@@ -127,6 +147,9 @@ pub struct GcConfig {
     /// unfiltered configuration).
     #[cfg(test)]
     pub propose_unfiltered: bool,
+    /// Tests only: no headroom cap on compaction (the negative control).
+    #[cfg(test)]
+    pub compact_headroom_cap_off: bool,
 }
 
 impl Default for GcConfig {
@@ -137,6 +160,9 @@ impl Default for GcConfig {
             leaves_per_unit: 32,
             finish_per_unit: 1 << 18,
             footer_cache_bytes: 32 << 20,
+            footer_cache_cap_bytes: 32 << 20,
+            resolve_batch: 1 << 16,
+            index_cross_check: false,
             pipeline: false,
             busy_interval: Duration::from_secs(5),
             fast_recheck: None,
@@ -146,6 +172,8 @@ impl Default for GcConfig {
             segment_grace_min: Duration::from_secs(2),
             #[cfg(test)]
             propose_unfiltered: false,
+            #[cfg(test)]
+            compact_headroom_cap_off: false,
         }
     }
 }
@@ -160,6 +188,7 @@ impl GcConfig {
         Self {
             pipeline: true,
             compact_per_pass: 256 << 20,
+            footer_cache_cap_bytes: 256 << 20,
             ..Self::default()
         }
     }

@@ -792,6 +792,7 @@ fn gc_pass_dry_run_and_status() {
         segment_grace_ms: 0,
         reclaim: Box::default(),
         refs: None,
+        mark: Box::default(),
     };
     env.ok("GcStatus", Response::GcStatus(status.clone()));
     let o = env.run(&["gc", "vol1", "--status"]);

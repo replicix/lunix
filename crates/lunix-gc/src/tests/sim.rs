@@ -60,6 +60,9 @@ pub(crate) struct SimCfg {
     pub map: MapKind,
     pub retain_last: u32,
     pub gc: GcConfig,
+    /// The ledger's reserved headroom region: compaction output is charged
+    /// from it, past the limit (0: none, as the other tests).
+    pub space_headroom: u64,
 }
 
 impl SimCfg {
@@ -76,6 +79,7 @@ impl SimCfg {
                 pass_interval: Duration::from_secs(1),
                 ..GcConfig::default()
             },
+            space_headroom: 0,
         }
     }
 }
@@ -178,6 +182,8 @@ pub(crate) struct Sim {
     /// The grace the view hands the collector (the engine changes it under
     /// write pressure).
     pub grace: Duration,
+    /// What `get_many` gets wrong (a test of the cross-check).
+    pub tamper: std::cell::Cell<Tamper>,
 }
 
 fn new_codec(cfg: &SimCfg) -> Arc<dyn ExtentCodec> {
@@ -263,15 +269,201 @@ pub(crate) fn high_water(commits: &[Commit]) -> u64 {
         .unwrap_or(0)
 }
 
+/// The index the mark sees in the tests (B2 review M3): the in-memory oracle
+/// answers every call except `get_many`, which is answered by a real
+/// `LsmIndex` built from the oracle's entries (several runs, newer copies over
+/// stale older ones, a memtable) and compared by the mark with the oracle's
+/// `get` (`GcConfig::index_cross_check`): the merge-join runs over the volumes
+/// of every oracle, liveness and crash test.
+pub(crate) struct Shadowed<'a> {
+    pub inner: &'a MemIndex,
+    pub id_len: IdLen,
+    pub tamper: Tamper,
+}
+
+/// What a test makes `get_many` get wrong (the cross-check must fail the
+/// mark).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub(crate) enum Tamper {
+    #[default]
+    None,
+    /// The first answer is `None`.
+    Missing,
+    /// The first answer names another copy (an older one: other offset).
+    Older,
+}
+
+#[derive(Debug)]
+struct RunIds(std::sync::atomic::AtomicU64);
+
+impl lunix_iface::store::IdAllocator for RunIds {
+    fn allocate(&self) -> Result<ObjId> {
+        let n = self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        Ok(ObjId::new(0, n)?)
+    }
+    fn high_water(&self) -> u64 {
+        self.0.load(std::sync::atomic::Ordering::SeqCst)
+    }
+    fn observe(&self, raw: u64) {
+        self.0.fetch_max(
+            raw & ObjId::MAX_COUNTER,
+            std::sync::atomic::Ordering::SeqCst,
+        );
+    }
+}
+
+impl Shadowed<'_> {
+    fn lsm(&self) -> Result<(tempfile::TempDir, lunix_index::LsmIndex)> {
+        let dir = tempfile::tempdir()?;
+        let lsm = lunix_index::LsmIndex::open(
+            dir.path(),
+            Arc::new(RunIds(std::sync::atomic::AtomicU64::new(1 << 39))),
+            self.id_len,
+        )?;
+        let mut all = Vec::new();
+        self.inner.iter_entries(&mut |e| all.push(*e))?;
+        all.sort_unstable_by_key(|e| e.id);
+        let upto = all.iter().map(|e| e.hint.seg).max();
+        if let Some(upto) = upto {
+            // Four groups: three persisted into runs (oldest first), the last
+            // left in the memtable. Every fifth id of a later group also has a
+            // stale older copy in the first run (a wrong older answer if
+            // newest-wins fails).
+            for group in 0..4usize {
+                for (i, e) in all.iter().enumerate() {
+                    if i % 4 == group {
+                        lsm.insert(e.id, e.hint)?;
+                    }
+                }
+                if group == 0 {
+                    for (i, e) in all.iter().enumerate() {
+                        if i % 4 != 0 && i % 5 == 0 {
+                            let mut stale = e.hint;
+                            stale.off ^= 1;
+                            lsm.insert(e.id, stale)?;
+                        }
+                    }
+                }
+                if group < 3 {
+                    lsm.persist(upto)?;
+                }
+            }
+        }
+        let flagged: std::collections::BTreeSet<SegId> = all
+            .iter()
+            .filter(|e| e.condemned)
+            .map(|e| e.hint.seg)
+            .collect();
+        for seg in flagged {
+            lsm.mark_condemned(seg)?;
+        }
+        Ok((dir, lsm))
+    }
+}
+
+impl ChunkIndex for Shadowed<'_> {
+    fn get_for_dedup(&self, id: &ChunkId) -> Result<Option<lunix_iface::index::DedupHit>> {
+        self.inner.get_for_dedup(id)
+    }
+    fn get(&self, id: &ChunkId) -> Result<Option<lunix_iface::index::IndexedChunk>> {
+        self.inner.get(id)
+    }
+    fn get_many(&self, ids: &[ChunkId]) -> Result<Vec<Option<lunix_iface::index::IndexedChunk>>> {
+        let (_dir, lsm) = self.lsm()?;
+        let mut out = lsm.get_many(ids)?;
+        match (self.tamper, out.first_mut()) {
+            (Tamper::Missing, Some(a)) => *a = None,
+            (Tamper::Older, Some(Some(c))) => c.hint.off ^= 1,
+            _ => {}
+        }
+        Ok(out)
+    }
+    fn get_by_prefix(
+        &self,
+        p: &lunix_format::IdPrefix,
+    ) -> Result<Vec<lunix_iface::index::IndexedChunk>> {
+        self.inner.get_by_prefix(p)
+    }
+    fn insert(&self, id: ChunkId, hint: Hint) -> Result<()> {
+        self.inner.insert(id, hint)
+    }
+    fn relocate(&self, id: &ChunkId, old: &Hint, new: &Hint) -> Result<bool> {
+        self.inner.relocate(id, old, new)
+    }
+    fn mark_condemned(&self, seg: SegId) -> Result<()> {
+        self.inner.mark_condemned(seg)
+    }
+    fn unmark_condemned(&self, seg: SegId) -> Result<()> {
+        self.inner.unmark_condemned(seg)
+    }
+    fn mark_condemned_all(&self, segs: &[SegId]) -> Result<()> {
+        self.inner.mark_condemned_all(segs)
+    }
+    fn unmark_condemned_all(&self, segs: &[SegId]) -> Result<()> {
+        self.inner.unmark_condemned_all(segs)
+    }
+    fn retire_segments(&self, segs: &[SegId]) -> Result<()> {
+        self.inner.retire_segments(segs)
+    }
+    fn condemned(&self) -> Result<Vec<SegId>> {
+        self.inner.condemned()
+    }
+    fn drop_segment(&self, seg: SegId) -> Result<()> {
+        self.inner.drop_segment(seg)
+    }
+    fn persist(&self, upto: SegId) -> Result<Vec<lunix_iface::index::RunRef>> {
+        self.inner.persist(upto)
+    }
+    fn runs(&self) -> Result<Vec<lunix_iface::index::RunRef>> {
+        self.inner.runs()
+    }
+    fn all_runs(&self) -> Result<Vec<lunix_iface::index::RunRef>> {
+        self.inner.all_runs()
+    }
+    fn catch_up(
+        &self,
+        segs: &[SegId],
+        footers: &dyn lunix_iface::store::SegmentFooters,
+    ) -> Result<lunix_iface::index::CatchUpReport> {
+        self.inner.catch_up(segs, footers)
+    }
+    fn rebuild(
+        &self,
+        segs: &[SegId],
+        footers: &dyn lunix_iface::store::SegmentFooters,
+    ) -> Result<()> {
+        self.inner.rebuild(segs, footers)
+    }
+    fn delete_run(&self, run: lunix_iface::index::RunRef) -> Result<u64> {
+        self.inner.delete_run(run)
+    }
+    fn iter_entries(&self, f: &mut dyn FnMut(&lunix_iface::index::IndexedChunk)) -> Result<()> {
+        self.inner.iter_entries(f)
+    }
+}
+
 impl Sim {
-    pub(crate) fn new(cfg: SimCfg) -> Self {
+    pub(crate) fn new(mut cfg: SimCfg) -> Self {
+        // The mark's cross-check against `get` is always on in the tests, with
+        // the batch size of `LUNIX_GC_TEST_RESOLVE_BATCH` when set (CI runs 1,
+        // 7 and the default).
+        cfg.gc.index_cross_check = true;
+        if let Some(n) = std::env::var("LUNIX_GC_TEST_RESOLVE_BATCH")
+            .ok()
+            .and_then(|v| v.parse().ok())
+        {
+            cfg.gc.resolve_batch = n;
+        }
         let store = MemStore::with_config(store_cfg(&cfg));
         let codec = new_codec(&cfg);
         let commit_codec = Arc::new(PlainCodec::new());
         let index = Arc::new(MemIndex::new(store.mem_ids()));
         let map = open_map(&cfg, &codec, &store, None).expect("map");
         let clock = Arc::new(ManualClock::new(TimeMs(1_700_000_000_000)));
-        let space = MemSpace::new(MemSpaceConfig::new(1 << 40), clock.clone());
+        let space = MemSpace::new(
+            MemSpaceConfig::new(1 << 40).headroom(cfg.space_headroom),
+            clock.clone(),
+        );
         let hooks = Arc::new(Hooks::default());
         let genesis = Full::genesis(
             [0x11; 32],
@@ -319,6 +511,7 @@ impl Sim {
             raise_floor: true,
             pins: Vec::new(),
             grace: GRACE,
+            tamper: std::cell::Cell::new(Tamper::None),
         }
     }
 
@@ -345,12 +538,17 @@ impl Sim {
 
     /// The view the coordinator would pass.
     pub(crate) fn with_view<R>(&self, f: impl FnOnce(&GcView<'_>) -> R) -> R {
+        let shadow = Shadowed {
+            inner: &self.index,
+            id_len: self.cfg.id_len,
+            tamper: self.tamper.get(),
+        };
         let view = GcView {
             retained: &self.retained,
             tip: self.tip_info(),
             pins: &self.store,
             map: &*self.map,
-            index: &*self.index,
+            index: &shadow,
             segments: &self.store,
             packs: &self.store,
             commits: &self.store,
@@ -451,6 +649,19 @@ impl Sim {
             Gc::new(Arc::new(self.store.clone()), self.cfg.gc),
         );
         let r = self.with_view(|v| gc.urgent(v, want));
+        self.gc = gc;
+        let p = r?;
+        self.moved.extend(p.moved.iter().copied());
+        Ok(p)
+    }
+
+    /// One `Collector::expedite` call (the ladder's stepped urgent pass).
+    pub(crate) fn expedite(&mut self, want: u64, budget: GcBudget) -> Result<GcProgress> {
+        let mut gc = std::mem::replace(
+            &mut self.gc,
+            Gc::new(Arc::new(self.store.clone()), self.cfg.gc),
+        );
+        let r = self.with_view(|v| gc.expedite(v, want, budget));
         self.gc = gc;
         let p = r?;
         self.moved.extend(p.moved.iter().copied());
@@ -803,7 +1014,10 @@ impl Sim {
         let segs: Vec<SegId> = named_segments.iter().copied().collect();
         index.catch_up(&segs, &store)?;
         let map = open_map(&self.cfg, &self.codec, &store, Some(&tip.map_root))?;
-        let space = MemSpace::new(MemSpaceConfig::new(1 << 40), self.clock.clone());
+        let space = MemSpace::new(
+            MemSpaceConfig::new(1 << 40).headroom(self.cfg.space_headroom),
+            self.clock.clone(),
+        );
         let seg_bytes: u64 = SegmentStore::list(&store)?
             .iter()
             .map(|s| s.size_bytes)

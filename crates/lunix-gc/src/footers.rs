@@ -23,6 +23,20 @@ impl CacheBytes {
     pub(crate) const fn new(bytes: usize) -> Self {
         Self(bytes)
     }
+
+    pub(crate) const fn get(self) -> usize {
+        self.0
+    }
+}
+
+/// What the cache did (B2 measurement): reads from the store, answers from
+/// the cache, the real time of the reads and the most bytes held.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct FooterStats {
+    pub(crate) loads: u64,
+    pub(crate) hits: u64,
+    pub(crate) load_us: u64,
+    pub(crate) peak_bytes: usize,
 }
 
 /// One footer: `(off, clen, chunk_id)` sorted by `off`.
@@ -51,7 +65,10 @@ impl FooterIndex {
 
 /// What every cache slot is charged besides its footer's bytes (its map slot
 /// and queue entry), and all a cached "no such segment" costs.
-const SLOT_COST: usize = 64;
+pub(crate) const SLOT_COST: usize = 64;
+
+/// Heap bytes of one footer entry.
+pub(crate) const EXTENT_BYTES: usize = std::mem::size_of::<(u32, u32, ChunkId)>();
 
 /// The charge of one cache slot: the footer's heap bytes plus the slot.
 fn cost_of(f: Option<&Arc<FooterIndex>>) -> usize {
@@ -67,6 +84,7 @@ pub(crate) struct FooterCache {
     bytes: usize,
     map: HashMap<SegId, Option<Arc<FooterIndex>>>,
     order: VecDeque<SegId>,
+    stats: FooterStats,
 }
 
 impl FooterCache {
@@ -78,7 +96,24 @@ impl FooterCache {
             bytes: 0,
             map: HashMap::new(),
             order: VecDeque::new(),
+            stats: FooterStats::default(),
         }
+    }
+
+    /// The bound now.
+    pub(crate) fn cap(&self) -> CacheBytes {
+        CacheBytes(self.cap_bytes)
+    }
+
+    /// Sets the bound (the mark sizes it from its listing before the first
+    /// footer is read; a smaller bound evicts at the next load).
+    pub(crate) fn set_cap(&mut self, cap: CacheBytes) {
+        self.cap_bytes = cap.0;
+    }
+
+    /// The figures so far.
+    pub(crate) fn stats(&self) -> FooterStats {
+        self.stats
     }
 
     /// The footer of `seg`, `None` when the segment does not exist.
@@ -92,9 +127,17 @@ impl FooterCache {
         seg: SegId,
     ) -> Result<Option<Arc<FooterIndex>>> {
         if let Some(f) = self.map.get(&seg) {
+            self.stats.hits += 1;
             return Ok(f.clone());
         }
-        let loaded = match store.footer(seg) {
+        let t0 = std::time::Instant::now();
+        let read = store.footer(seg);
+        self.stats.loads += 1;
+        self.stats.load_us = self
+            .stats
+            .load_us
+            .saturating_add(u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX));
+        let loaded = match read {
             Ok(body) => {
                 let mut entries: Vec<(u32, u32, ChunkId)> = body
                     .entries
@@ -117,6 +160,7 @@ impl FooterCache {
             }
         }
         self.bytes = self.bytes.saturating_add(cost);
+        self.stats.peak_bytes = self.stats.peak_bytes.max(self.bytes);
         self.order.push_back(seg);
         self.map.insert(seg, loaded.clone());
         Ok(loaded)

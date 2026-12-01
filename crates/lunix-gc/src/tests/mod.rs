@@ -4,7 +4,9 @@
 mod batch;
 mod crash;
 mod equivalence;
+mod expedite;
 mod footercache;
+mod headroom;
 mod liveness;
 mod oracle;
 mod orphandeps;
@@ -13,6 +15,7 @@ mod pipeline;
 mod propose;
 mod recheck;
 mod refs;
+mod resolve_batch;
 mod review;
 mod scale;
 mod scenarios;

@@ -1449,11 +1449,18 @@ fn settle_gc(stack: &lunixd::stack::VolumeStack, d: &mut Driver, actual: &[u8], 
     );
 }
 
-/// Registered GC points the workload does not reach. The urgent pass's own
-/// (`gc.urgent.after_mark`) is reached through the space ladder
-/// (`Step::Ladder`, M12c). Any unreached point fails the loop. The recheck-only
-/// point is reached by the recheck arm only.
+/// Registered GC points the workload does not reach. Any unreached point
+/// fails the loop. The recheck-only point is reached by the recheck arm only.
+/// The synchronous urgent pass's own point (`gc.urgent.after_mark`) is reached
+/// through the space ladder (`Step::Ladder`, M12c) only without the pipelined
+/// schedule (`LUNIX_GC_PIPELINE=0`): the stepped ladder (`Collector::expedite`,
+/// B2) runs the pipelined pass, and only a commit that failed for space
+/// (`space_short`) runs the synchronous one, which this workload has none of.
+/// The point is also killed in the collector's own sweeps (`lunix-gc`
+/// `crash.rs`, the urgent pass through the simulator).
 const EXPECTED_UNREACHED: &[&str] = &["gc.recheck.before_delete"];
+/// The point the pipelined schedule does not reach.
+const UNREACHED_PIPELINED: &str = "gc.urgent.after_mark";
 /// What the recheck-only arm kills at: its own point and the deletes (which a
 /// recheck-only pass runs too).
 const RECHECK_ARM_POINTS: [&str; 3] = ["gc.recheck.", "gc.delete.", "gc.commit_delete."];
@@ -1670,7 +1677,10 @@ fn kill_loop_with(mode: CryptoMode, cs: u32, arm: Arm) {
     if only.is_empty() {
         let unexpected: Vec<&&str> = unreached
             .iter()
-            .filter(|p| !EXPECTED_UNREACHED.contains(p))
+            .filter(|p| {
+                !EXPECTED_UNREACHED.contains(p)
+                    && !(**p == UNREACHED_PIPELINED && env_or("LUNIX_GC_PIPELINE", 1) != 0)
+            })
             .collect();
         assert!(
             unexpected.is_empty(),

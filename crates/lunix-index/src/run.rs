@@ -48,6 +48,28 @@ pub(crate) fn sync_dir(dir: &Path) -> Result<()> {
 
 type Block = [u8; BLOCK_LEN];
 
+/// Blocks one coalesced read of `lookup_many` may span (1 MiB).
+pub(crate) const WINDOW_BLOCKS: usize = 256;
+
+/// The largest gap, in blocks, between two needed blocks that one window
+/// bridges (128 KiB of blocks read and not judged).
+pub(crate) const WINDOW_GAP: usize = 32;
+
+/// Ids of one block `lookup_many` probes in the filter before it reads the
+/// block regardless: a probe costs about a quarter of what reading, checking
+/// and searching a 4 KiB block does, so past four ids the probes cost more
+/// than the read they could save.
+pub(crate) const BLOOM_PROBES_PER_BLOCK: usize = 4;
+
+/// What a `lookup_many` call read.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Reads {
+    /// Blocks searched.
+    pub blocks: u64,
+    /// Bytes read from the file.
+    pub bytes: u64,
+}
+
 /// Checks one block's framing and checksum; returns its entry count.
 fn check_block(buf: &Block, last: bool) -> Result<usize> {
     let stored = u32::from_le_bytes([
@@ -73,6 +95,15 @@ fn check_block(buf: &Block, last: bool) -> Result<usize> {
     }
     debug_assert!(used <= PAD_OFF);
     Ok(count)
+}
+
+/// The first eight bytes of an id as a number: ids compare by it first.
+fn id_head(id: &[u8]) -> u64 {
+    let mut h = [0u8; 8];
+    for (d, s) in h.iter_mut().zip(id) {
+        *d = *s;
+    }
+    u64::from_be_bytes(h)
 }
 
 fn entry_id(buf: &Block, j: usize) -> &[u8] {
@@ -236,6 +267,162 @@ impl Run {
         let off = (i as u64) * BLOCK_LEN as u64;
         self.file.read_exact_at(buf, off)?;
         check_block(buf, i + 1 == self.firsts.len())
+    }
+
+    /// The entries of the run for `ids[i]`, `i` in `want` (ascending, so
+    /// the ids ascend and so do their blocks), appended to `found` as
+    /// `(i, entry)` in the same order. The answer for each id is the one
+    /// [`lookup`](Self::lookup) gives (or an error `lookup` would not have
+    /// met: a block it never reads, because its filter rejects the id, is read
+    /// here when it holds more than [`BLOOM_PROBES_PER_BLOCK`] ids); the blocks are read in coalesced
+    /// windows: a needed block within [`WINDOW_GAP`] blocks of the previous
+    /// one joins its window, which spans at most [`WINDOW_BLOCKS`] blocks (one
+    /// `pread`, `buf` is its scratch). Only blocks that hold a needed id are
+    /// checked (CRC, entry count); a damaged block inside a window that holds
+    /// none is read but never judged, as `lookup` never reads it. A damaged
+    /// block that holds a needed id fails the call.
+    pub(crate) fn lookup_many(
+        &self,
+        ids: &[ChunkId],
+        want: &[usize],
+        found: &mut Vec<(usize, IndexEntry)>,
+        reads: &mut Reads,
+        buf: &mut Vec<u8>,
+    ) -> Result<()> {
+        // The ids ascend, so their blocks do: one monotone walk over `firsts`
+        // groups the ids by block. The filter is a hint (no false negatives:
+        // the block's binary search is exact), so it is probed only where it
+        // can save a block read: a block is skipped when its first
+        // `BLOOM_PROBES_PER_BLOCK` ids are all filtered out and it holds no
+        // more; once one id passes, or the group is larger than that (the
+        // probes would cost more than the read), the block is read and every
+        // id of the group is searched without a probe. The answers are those
+        // of `lookup`, id by id.
+        let mut need: Vec<(usize, usize)> = Vec::new();
+        let mut from = 0usize;
+        let mut at = 0usize;
+        while at < want.len() {
+            let id = &ids[want[at]];
+            let n = self.firsts[from..].partition_point(|f| {
+                #[cfg(test)]
+                if crate::MUTANT.with(std::cell::Cell::get) == crate::IndexMutant::BoundaryLt {
+                    return f < id;
+                }
+                f <= id
+            });
+            let Some(block) = (from + n).checked_sub(1) else {
+                // Below the run's first id: nothing here.
+                at += 1;
+                continue;
+            };
+            from = block;
+            let limit = self.firsts.get(block + 1);
+            let mut end = at + 1;
+            while end < want.len() && limit.is_none_or(|l| ids[want[end]] < *l) {
+                end += 1;
+            }
+            let group = &want[at..end];
+            let read = group.len() > BLOOM_PROBES_PER_BLOCK
+                || group.iter().any(|&i| self.bloom.maybe_contains(&ids[i]));
+            if read {
+                need.extend(group.iter().map(|&i| (block, i)));
+            }
+            at = end;
+        }
+        let nblocks_run = self.firsts.len();
+        let mut k = 0;
+        while k < need.len() {
+            let start = need[k].0;
+            let mut end = start;
+            let mut j = k + 1;
+            while j < need.len()
+                && need[j].0 - end <= WINDOW_GAP
+                && need[j].0 - start < WINDOW_BLOCKS
+            {
+                end = need[j].0;
+                j += 1;
+            }
+            let len = (end - start + 1) * BLOCK_LEN;
+            buf.resize(len, 0);
+            #[allow(unused_mut)]
+            let mut read_len = len;
+            #[cfg(test)]
+            if crate::MUTANT.with(std::cell::Cell::get) == crate::IndexMutant::ShortWindow
+                && end > start
+            {
+                read_len = len - BLOCK_LEN;
+                buf[read_len..].fill(0);
+            }
+            self.file
+                .read_exact_at(&mut buf[..read_len], (start as u64) * BLOCK_LEN as u64)?;
+            reads.bytes += len as u64;
+            // The block last checked, its entry count and where the next
+            // merge starts: the ids ascend, so an id's entry is at or after
+            // the one before it.
+            let mut checked: Option<(usize, usize)> = None;
+            let mut floor = 0usize;
+            for &(b, i) in &need[k..j] {
+                let off = (b - start) * BLOCK_LEN;
+                let blk: &Block = (&buf[off..off + BLOCK_LEN])
+                    .try_into()
+                    .map_err(|_| corrupt("window slice"))?;
+                let count = match checked {
+                    Some((cb, c)) if cb == b => c,
+                    _ => {
+                        let c = check_block(blk, b + 1 == nblocks_run)?;
+                        reads.blocks += 1;
+                        checked = Some((b, c));
+                        floor = 0;
+                        c
+                    }
+                };
+                let id = &ids[i];
+                let head = id_head(&id.0);
+                // A merge, not a binary search: the ids of a block ascend like
+                // its entries, so one pass over the entries serves them all
+                // (an eight-byte compare per step).
+                let mut pos = floor;
+                while pos < count {
+                    let e = entry_id(blk, pos);
+                    match id_head(e).cmp(&head).then_with(|| e.cmp(&id.0[..])) {
+                        std::cmp::Ordering::Less => pos += 1,
+                        std::cmp::Ordering::Greater => break,
+                        std::cmp::Ordering::Equal => {
+                            found.push((i, entry_at(blk, pos)?));
+                            pos += 1;
+                            break;
+                        }
+                    }
+                }
+                floor = pos;
+            }
+            k = j;
+        }
+        Ok(())
+    }
+
+    /// Blocks in the run (tests).
+    #[cfg(test)]
+    pub(crate) fn nblocks(&self) -> usize {
+        self.firsts.len()
+    }
+
+    /// The first id of every block and the last, and the run's last id
+    /// (tests).
+    #[cfg(test)]
+    pub(crate) fn edge_ids(self: &std::sync::Arc<Self>) -> Vec<ChunkId> {
+        let mut out = Vec::new();
+        let mut last = None;
+        for (i, e) in self.iter_from(None).enumerate() {
+            let id = e.expect("entry").chunk_id;
+            let at = i % ENTRIES_PER_BLOCK;
+            if at == 0 || at == ENTRIES_PER_BLOCK - 1 {
+                out.push(id);
+            }
+            last = Some(id);
+        }
+        out.extend(last);
+        out
     }
 
     /// The entry for `id`, if the run has one. A damaged block is an error.

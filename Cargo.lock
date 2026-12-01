@@ -1112,9 +1112,11 @@ version = "0.1.0"
 dependencies = [
  "lunix-format",
  "lunix-iface",
+ "lunix-index",
  "lunix-map",
  "lunix-testkit",
  "proptest",
+ "tempfile",
  "thiserror 2.0.21",
  "tracing",
 ]

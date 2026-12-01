@@ -22,7 +22,9 @@
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use lunix_iface::gc::{Collector, GcPassSummary, GcProgress, GcState, GcStats, GcView, TipInfo};
+use lunix_iface::gc::{
+    Collector, GcBudget, GcPassSummary, GcProgress, GcState, GcStats, GcView, TipInfo,
+};
 use lunix_iface::{Error, ErrorKind, Result};
 
 use crate::coord::Coord;
@@ -33,6 +35,9 @@ use crate::recover::high_water;
 /// The pause of a requested pass between two steps that did work: the other
 /// users of the coordinator mutex get it in between.
 const STEP_PAUSE: Duration = Duration::from_millis(5);
+
+/// The slice of an expedited urgent pass when no budget is configured.
+const STEP_SLICE: Duration = Duration::from_millis(200);
 
 /// The pause while the pass waits out its grace, or after a step that could
 /// do nothing yet (compaction at its rate cap).
@@ -193,8 +198,9 @@ impl Inner {
     /// call returns once a pass that started after it ended: the next pass
     /// to end when the collector was idle (the requested one, or an urgent
     /// pass, whose mark began after the call), else the one after the pass in
-    /// progress (its view predates the call; an urgent pass that aborts it
-    /// counts as that pass). The answer covers every pass that ended while
+    /// progress (its view predates the call; the ladder's fresh pass, which
+    /// clears the request, counts as that pass; finishing the pass in
+    /// progress does not). The answer covers every pass that ended while
     /// the call waited: counts summed, `bytes_freed` and
     /// `segments_compacted` from the collector's counters, `pass` the newest
     /// evidence number. So a call that found a pass in its grace reports what
@@ -340,15 +346,24 @@ impl Inner {
         }
     }
 
-    /// `GcControl::run_urgent`: the urgent pass on the coordinator; its moves
-    /// go to the next cut. Returns the bytes freed. Counts as the last urgent
-    /// pass for `space_short`.
+    /// `GcControl::run_urgent`: the ladder's urgent pass; its moves go to the
+    /// next cut. Returns the bytes freed. Counts as the last urgent pass for
+    /// `space_short`.
+    ///
+    /// **Stepped (ADR-33 W8, B2 measurement of 2026-11-29):** the collector
+    /// is called in budgeted slices (`Collector::expedite`), each under the
+    /// coordinator mutex, the mutex released between slices (the cuts, the
+    /// forced FULLs of a full volume, discards, FLUSH and a detach get in; a
+    /// synchronous mark held it for 50 s). The call returns when the pass
+    /// has deleted what it could (it never compacts here) or ended. A collector that cannot step
+    /// answers with its synchronous urgent pass in the first slice.
     ///
     /// The ladder asks for it again while writes stay parked; it has a
     /// back-off of its own (ADR-32, P5): not within the pause after the last
     /// urgent pass of either path (2 s, doubling to 60 s while ladder passes
     /// free nothing; unlike `space_short`'s, a successful commit does not
-    /// reset it), in which case it frees nothing and returns at once.
+    /// reset it), in which case it frees nothing and returns at once. A call
+    /// that found the pass in its compaction does nothing and does not count.
     pub(crate) fn run_urgent(&self, want_bytes: u64) -> Result<u64> {
         let mut co = self.lock_coord();
         self.check_open()?;
@@ -360,20 +375,98 @@ impl Inner {
         {
             return Ok(0);
         }
-        let res = self.with_collector(&mut co, |c, v| c.urgent(v, want_bytes));
+        let started = now;
+        let freed_before = co.collector.as_ref().map_or(0, |c| c.stats().bytes_freed);
+        let passes_before = co.collector.as_ref().map_or(0, |c| c.stats().passes);
+        let mut calls = 0u32;
+        let mut busy = 0u32;
+        let mut freed = 0u64;
+        let mut left = false;
+        let mut failed: Option<Error> = None;
+        loop {
+            // Slices after the first only while the pass is in its mark or
+            // delete phases (the background steps run the same pass between
+            // our slices): everything eligible goes once the mark is paid for.
+            if calls > 0 {
+                let Some(c) = co.collector.as_ref() else {
+                    break;
+                };
+                // Idle with no pass ended since we began is the pass in its
+                // finishing step (the state has no name for it), not its end.
+                let st = c.status().state;
+                if st == Some(GcState::Compacting)
+                    || (st.is_none() && c.stats().passes > passes_before)
+                {
+                    freed = freed.max(c.stats().bytes_freed.saturating_sub(freed_before));
+                    break;
+                }
+            }
+            let budget = self.gc_budget_now().unwrap_or(GcBudget {
+                max_duration: STEP_SLICE,
+                max_bytes: 0,
+            });
+            let state_before = co.collector.as_ref().and_then(|c| c.status().state);
+            match self.with_collector(&mut co, |c, v| c.expedite(v, want_bytes, budget)) {
+                Ok(p) => {
+                    calls += 1;
+                    freed = freed.saturating_add(p.freed);
+                    let done = p.done;
+                    co.absorb(p);
+                    if calls == 1 && done && freed == 0 && state_before == Some(GcState::Compacting)
+                    {
+                        left = true;
+                    }
+                    if done {
+                        break;
+                    }
+                }
+                Err(e) if e.kind() == ErrorKind::Busy && busy < MAX_BUSY => {
+                    busy += 1;
+                }
+                Err(e) => {
+                    failed = Some(e);
+                    break;
+                }
+            }
+            drop(co);
+            self.pause(STEP_PAUSE);
+            co = self.lock_coord();
+            self.check_open()?;
+        }
         // Only a pass that ran counts for the pause.
-        if !matches!(&res, Err(e) if matches!(e.kind(), ErrorKind::Busy | ErrorKind::Unsupported)) {
+        let counts = !left
+            && !matches!(&failed, Some(e) if matches!(e.kind(), ErrorKind::Busy | ErrorKind::Unsupported));
+        if counts {
             co.last_space_urgent = Some(self.clock.monotonic());
-            let next = match &res {
-                Ok(p) => self.next_backoff(&co, pause, p.freed),
-                Err(_) => pause.saturating_mul(2).min(SPACE_URGENT_MAX),
+            let next = if failed.is_some() {
+                pause.saturating_mul(2).min(SPACE_URGENT_MAX)
+            } else {
+                self.next_backoff(&co, pause, freed)
             };
             self.full.set_ladder_backoff(next);
+            // The ladder's own run (B2 measurement): what it asked, freed and
+            // took, the pause it ran after and sets, what is still listed.
+            let st = co.collector.as_ref().map(|c| c.status());
+            tracing::info!(
+                want = want_bytes,
+                freed,
+                failed = failed.is_some(),
+                calls,
+                took_ms = u64::try_from(self.clock.monotonic().saturating_sub(started).as_millis())
+                    .unwrap_or(u64::MAX),
+                pause_ms = u64::try_from(pause.as_millis()).unwrap_or(u64::MAX),
+                next_ms = u64::try_from(next.as_millis()).unwrap_or(u64::MAX),
+                condemned_pending = st.as_ref().map_or(0, |s| s.condemned_pending),
+                condemned_segments = st.as_ref().map_or(0, |s| s.condemned_segments),
+                condemned_segments_held = st.as_ref().map_or(0, |s| s.condemned_segments_held),
+                commit = co.tip.common.commit_seq.0,
+                "gc: the space ladder ran an urgent pass"
+            );
         }
-        let p = res?;
-        let freed = p.freed;
-        co.absorb(p);
-        Ok(freed)
+        match failed {
+            Some(e) => Err(e),
+            None => Ok(freed),
+        }
     }
 
     /// The urgent pass's grace: 10 s plus twice `read_timeout` (the

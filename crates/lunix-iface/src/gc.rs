@@ -218,6 +218,22 @@ pub trait Collector: Send {
     /// or exhaustion; coordinator thread only.
     fn urgent(&mut self, view: &GcView<'_>, want_bytes: u64) -> Result<GcProgress>;
 
+    /// The space ladder's stepped urgent pass (ADR-33 W8): one budgeted slice
+    /// of the work that frees the space a stop waits for. The caller calls it
+    /// again, releasing the coordinator between calls, until the returned
+    /// `GcProgress::done` is true (here `done` means: the expedite is over, not
+    /// that a pass ended). A collector that cannot step answers with its
+    /// `urgent` pass (the default), which is over in one call.
+    fn expedite(
+        &mut self,
+        view: &GcView<'_>,
+        want_bytes: u64,
+        budget: GcBudget,
+    ) -> Result<GcProgress> {
+        let _ = budget;
+        self.urgent(view, want_bytes)
+    }
+
     /// What a pass would condemn and compact, changing nothing
     /// (`lunix gc --dry-run`).
     fn dry_run(&mut self, view: &GcView<'_>) -> Result<GcPassSummary>;
@@ -571,6 +587,73 @@ pub struct GcStatusSnapshot {
     /// The engine's reference table (set by the engine wiring; `None` from a
     /// collector and when the mode is off).
     pub refs: Option<Box<RefsStats>>,
+    /// What the marks cost and where (B2 measurement, `docs/reference/gc.md`).
+    pub mark: Box<GcMarkStats>,
+}
+
+/// What one mark cost, in real time (not the view's clock) and in calls. All
+/// microseconds are wall time of the calls, the `*_us` figures of the stages
+/// partition the mark's unit time.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+pub struct MarkCosts {
+    /// Mark units run.
+    pub units: u64,
+    /// Microseconds in the units (all stages).
+    pub unit_us: u64,
+    /// Microseconds in the root set and listings (the first unit).
+    pub init_us: u64,
+    /// Microseconds walking the nodes of the roots.
+    pub nodes_us: u64,
+    /// Microseconds in the leaf units (walk and resolve).
+    pub leaves_us: u64,
+    /// Microseconds sorting the live extents.
+    pub finish_us: u64,
+    /// Microseconds in the `Hold` stage.
+    pub hold_us: u64,
+    /// Segment footers read from the store (cache misses).
+    pub footer_loads: u64,
+    /// Footer lookups answered by the cache.
+    pub footer_hits: u64,
+    /// Microseconds in the footer loads.
+    pub footer_load_us: u64,
+    /// `index.get` calls (the per-entry path: 0 with batched lookups).
+    pub index_gets: u64,
+    /// Microseconds in them and in the batched lookups.
+    pub index_get_us: u64,
+    /// `index.get_many` calls (one per flush of the mark's pending entries).
+    pub index_batches: u64,
+    /// Ids asked of them.
+    pub index_ids: u64,
+    /// Run blocks the batched lookups searched.
+    pub index_blocks: u64,
+    /// Bytes they read from run files.
+    pub index_bytes: u64,
+    /// Answers of `get_many` that differed from `get` in the cross-check
+    /// mode (`GcConfig::index_cross_check`); any is a bug and fails the mark.
+    pub index_mismatch: u64,
+    /// `index.get_by_prefix` calls (stale hints).
+    pub prefix_lookups: u64,
+    /// Microseconds in them.
+    pub prefix_us: u64,
+    /// Map entries resolved.
+    pub entries: u64,
+    /// Sealed segments the mark listed.
+    pub segments: u64,
+    /// The footer cache's bound for this mark, bytes (the largest, in the cumulative figure).
+    pub footer_cap_bytes: u64,
+    /// The most bytes the footer cache held (the largest, in the cumulative figure).
+    pub footer_peak_bytes: u64,
+}
+
+/// The marks since the process started and the last one.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+pub struct GcMarkStats {
+    /// Marks completed.
+    pub marks: u64,
+    /// The sums over every mark.
+    pub total: MarkCosts,
+    /// The last completed mark.
+    pub last: MarkCosts,
 }
 
 /// How fast reclaim is and which passes did it (since the process started).

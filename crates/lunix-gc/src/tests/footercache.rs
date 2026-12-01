@@ -122,3 +122,42 @@ fn a_cache_below_one_footer_reloads_per_extent() {
     let (n, loads) = footer_loads(&s, CacheBytes::new(8));
     assert!(loads > 4 * n, "{loads} loads for {n} sources");
 }
+
+/// A mark's own footer cache (B2): sized from its listing between the floor
+/// and the cap, so that it reads each footer once however many leaf batches
+/// touch the segment; the liveness it finds does not depend on the size (the
+/// cache is not a judge), and its counters say what it did.
+#[test]
+fn a_mark_sizes_its_footer_cache_from_its_listing() {
+    let s = interleaved(6, 100);
+    let run = |floor: usize, cap: usize| {
+        let mut cfg = s.cfg.gc;
+        cfg.footer_cache_bytes = floor;
+        cfg.footer_cache_cap_bytes = cap;
+        // One leaf per unit: two batches, each touching every segment.
+        cfg.leaves_per_unit = 1;
+        s.with_view(|v| crate::liveness(v, cfg)).expect("mark")
+    };
+    let small = run(8, 8);
+    let sized = run(8, 1 << 20);
+    let (cs, cz) = (small.costs, sized.costs);
+    assert!(cz.segments >= 6, "{} segments", cz.segments);
+    assert!(
+        cs.footer_loads > cz.footer_loads,
+        "a cache of 8 bytes reloads per batch: {} loads against {}",
+        cs.footer_loads,
+        cz.footer_loads
+    );
+    assert!(
+        cz.footer_loads <= cz.segments,
+        "{} loads for {} segments",
+        cz.footer_loads,
+        cz.segments
+    );
+    assert!(cz.footer_hits > 0);
+    assert!(cz.footer_cap_bytes > 8 && cz.footer_cap_bytes <= 1 << 20);
+    assert_eq!(cs.footer_cap_bytes, 8, "the floor is the cap when both are");
+    assert_eq!(cz.entries, 600);
+    assert!(cz.index_batches > 0 && cz.units > 0 && cz.unit_us >= cz.leaves_us);
+    assert!(small.live == sized.live && small.seg_live == sized.seg_live);
+}

@@ -71,6 +71,33 @@ pub struct CatchUpReport {
     pub dropped: u64,
 }
 
+/// What the batched lookups of an index did (cumulative).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct IndexReadStats {
+    /// `get_many` calls.
+    pub batches: u64,
+    /// Ids asked for.
+    pub ids: u64,
+    /// Run blocks searched.
+    pub blocks: u64,
+    /// Bytes read from run files (coalesced windows included).
+    pub bytes: u64,
+}
+
+/// `Invalid` unless `ids` is strictly ascending (the `get_many` contract).
+///
+/// # Errors
+/// `Invalid`.
+pub fn ensure_ascending(ids: &[ChunkId]) -> Result<()> {
+    if ids.windows(2).all(|w| w[0] < w[1]) {
+        Ok(())
+    } else {
+        Err(crate::Error::invalid(
+            "get_many: ids must be strictly ascending",
+        ))
+    }
+}
+
 /// The chunk index. `Send + Sync`.
 pub trait ChunkIndex: Send + Sync {
     /// The dedup lookup. **Never** returns an entry of a condemned segment, from
@@ -79,6 +106,29 @@ pub trait ChunkIndex: Send + Sync {
 
     /// The current copy of `id`, condemned or not (read fallback, GC liveness).
     fn get(&self, id: &ChunkId) -> Result<Option<IndexedChunk>>;
+
+    /// The current copies of `ids` in one call (the mark's batched lookup,
+    /// B2): `ids` must be **strictly ascending** (`Invalid` otherwise), and the
+    /// answer for `ids[i]` must equal `get(&ids[i])` **exactly**, answered
+    /// from one instant of the index for each id: a wrong older `Some` where
+    /// `get` says another copy or `None` is the dangerous error (the mark
+    /// would not mark the extent a map entry hints as live). The default is
+    /// the per-id loop (the oracle of the tests); an index that overrides it
+    /// answers from a single snapshot.
+    ///
+    /// # Errors
+    /// `Invalid` for an input that is not strictly ascending; whatever `get`
+    /// would return for the first id that fails.
+    fn get_many(&self, ids: &[ChunkId]) -> Result<Vec<Option<IndexedChunk>>> {
+        ensure_ascending(ids)?;
+        ids.iter().map(|id| self.get(id)).collect()
+    }
+
+    /// What `get_many` read since the index was opened (the mark's cost
+    /// counters); zero for an index that keeps none.
+    fn read_stats(&self) -> IndexReadStats {
+        IndexReadStats::default()
+    }
 
     /// Candidates whose id starts with `prefix`, condemned or not (stale-hint
     /// fallback, DESIGN section 7). The caller confirms each against the full
