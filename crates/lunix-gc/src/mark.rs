@@ -143,6 +143,9 @@ pub(crate) enum FinishMutant {
     SliceBorder,
     /// The confirm pass drops its records.
     ConfirmDropped,
+    /// The confirm pass keeps the live copy and forgets the dependency of the
+    /// hinted segment on it.
+    DepDropped,
 }
 
 #[cfg(test)]
@@ -489,6 +492,8 @@ struct FootCur {
     seg: SegId,
     list: Blocks<RefRec>,
     footer: Option<Arc<FooterIndex>>,
+    /// Records taken from `list` and not yet judged (a unit ended early).
+    carry: Vec<RefRec>,
 }
 
 /// The segment whose confirms the confirm pass is in the middle of.
@@ -512,6 +517,8 @@ struct Drain {
 /// per-entry stale lookup 1 000. 16 384 points are about 2-10 ms warm and
 /// stay under 30 ms with a disk at 0.5 ms a read.
 const UNIT_POINTS: u64 = 16_384;
+/// A drain unit also stops after this long (a busy disk makes a point dear).
+const UNIT_TIME: std::time::Duration = std::time::Duration::from_millis(30);
 const LOAD_POINTS: u64 = 400;
 /// A round of footer reads (up to 32 at once).
 const ROUND_POINTS: u64 = 8_192;
@@ -549,6 +556,10 @@ pub(crate) struct Mark {
     confs: BTreeMap<SegId, Blocks<ConfRec>>,
     confs_n: usize,
     drain: Option<Drain>,
+    /// Bytes of this mark's buffers (the sum over its lists, kept running).
+    own_bytes: usize,
+    /// An error ended the mark: it stays ended.
+    failed: bool,
     footers: FooterCache,
     existing: BTreeSet<SegId>,
     out: Liveness,
@@ -576,12 +587,19 @@ const MAX_ORPHAN_IDS: usize = 1 << 16;
 /// Footers read per unit of the `Hold` stage.
 const HOLD_FOOTERS_PER_UNIT: usize = 32;
 
+impl Drop for Mark {
+    fn drop(&mut self) {
+        buffer::mark_registered(false);
+    }
+}
+
 impl Mark {
     /// A mark. `named_high` and `outputs` are the collector's durability
     /// facts: an orphan copy in a segment above `named_high` or in `outputs`
     /// is pending and makes the segments holding its id wait. Pass
     /// `u64::MAX` and an empty set when no delete is judged.
     pub(crate) fn new(cfg: GcConfig, named_high: u64, outputs: BTreeSet<SegId>) -> Self {
+        buffer::mark_registered(true);
         Self {
             named_high,
             outputs,
@@ -604,6 +622,8 @@ impl Mark {
             confs: BTreeMap::new(),
             confs_n: 0,
             drain: None,
+            own_bytes: 0,
+            failed: false,
             existing: BTreeSet::new(),
             out: Liveness::default(),
             init_tip: None,
@@ -616,8 +636,8 @@ impl Mark {
     }
 
     /// The result, once the mark is done.
-    pub(crate) fn into_liveness(self) -> Liveness {
-        self.out
+    pub(crate) fn into_liveness(mut self) -> Liveness {
+        std::mem::take(&mut self.out)
     }
 
     /// Cross-check mismatches counted so far: read when the mark fails, so
@@ -628,10 +648,8 @@ impl Mark {
 
     /// Bytes of the entry buffers (blocks held, counted against the process
     /// budget `GcConfig::mark_mem_bytes`).
-    fn buffer_bytes(&self) -> usize {
-        self.seg_refs.values().map(Blocks::bytes).sum::<usize>()
-            + self.id_buckets.iter().map(Blocks::bytes).sum::<usize>()
-            + self.confs.values().map(Blocks::bytes).sum::<usize>()
+    pub(crate) fn buffer_bytes(&self) -> usize {
+        self.own_bytes
     }
 
     /// Entries held in the buffers.
@@ -696,6 +714,12 @@ impl Mark {
         self.drain.is_some()
     }
 
+    /// Segments that hold buffered refs (tests).
+    #[cfg(test)]
+    pub(crate) fn segments_buffered(&self) -> usize {
+        self.seg_refs.len()
+    }
+
     /// Entries held in the buffers (tests).
     #[cfg(test)]
     pub(crate) fn pending_len(&self) -> usize {
@@ -710,6 +734,12 @@ impl Mark {
 
     /// Does one unit of work. Returns `true` when the mark is complete.
     pub(crate) fn unit(&mut self, view: &GcView<'_>) -> Result<bool> {
+        if self.failed {
+            return Err(Error::Corrupt {
+                what: "gc mark",
+                detail: "the mark already failed",
+            });
+        }
         let which = match (&self.drain, &self.stage) {
             (Some(d), _) => match d.modes.last() {
                 Some(DrainMode::Footers) => 6,
@@ -725,6 +755,7 @@ impl Mark {
         };
         let t0 = std::time::Instant::now();
         let r = self.unit_inner(view);
+        self.failed = r.is_err();
         let us = micros(t0);
         let fs = self.footers.stats();
         let c = &mut self.out.costs;
@@ -862,19 +893,20 @@ impl Mark {
                 // The walk of a unit adds about `per x fanout` records: when
                 // the process is at its budget, drain first (a mark that holds
                 // nothing walks on, so a tiny budget cannot stop it).
-                // The walk stops a sixteenth short of the bound: what the footer
-                // pass adds (half-filled id blocks, at most a thirty-second)
-                // must not trigger a lookup pass over a part of the entries,
-                // which would read the index for a sparse slice.
-                let walk_limit = self
-                    .cfg
-                    .mark_mem_bytes
-                    .saturating_sub(self.cfg.mark_mem_bytes / 16);
-                if self.buffered_len() > 0
-                    && buffer::over(
-                        walk_limit,
-                        per.saturating_mul(512 * std::mem::size_of::<RefRec>()),
-                    )
+                // The walk stops a sixteenth short of this mark's share of the
+                // bound: what the footer pass adds (half-filled id blocks, at
+                // most a thirty-second) must not trigger a lookup pass over a
+                // part of the entries, which would read the index for a
+                // sparse slice. A unit adds its records and, on a random
+                // layout, a first block for each segment it touches.
+                let share = buffer::share(self.cfg.mark_mem_bytes);
+                let walk_limit = share.saturating_sub(share / 16);
+                let entries = per.saturating_mul(512);
+                let new_lists = entries.min(usize::try_from(self.out.costs.segments).unwrap_or(0));
+                let unit_bytes = entries
+                    .saturating_mul(std::mem::size_of::<RefRec>())
+                    .saturating_add(new_lists.saturating_mul(2 * std::mem::size_of::<RefRec>()));
+                if self.buffered_len() > 0 && self.own_bytes.saturating_add(unit_bytes) > walk_limit
                 {
                     self.begin_drain();
                     self.stage = Stage::Leaves {
@@ -1075,9 +1107,18 @@ impl Mark {
                 off: hint.off,
                 clen: hint.clen,
             };
-            match self.seg_refs.entry(hint.seg).or_default().push(rec) {
-                Ok(()) => self.seg_refs_n += 1,
-                Err(_) => self.resolve_now(view, e.prefix, hint, ci)?,
+            let list = self.seg_refs.entry(hint.seg).or_default();
+            match list.push(rec) {
+                Ok(added) => {
+                    self.own_bytes += added;
+                    self.seg_refs_n += 1;
+                }
+                Err(_) => {
+                    if list.is_empty() {
+                        self.seg_refs.remove(&hint.seg);
+                    }
+                    self.resolve_now(view, e.prefix, hint, ci)?;
+                }
             }
         }
         if end >= refs.len() {
@@ -1157,12 +1198,19 @@ impl Mark {
         let after = mutant == FinishMutant::DrainAfterSnapshot;
         #[cfg(not(test))]
         let after = false;
-        if self.buffered_len() > 0 && !mutant_skip && !after {
+        // The containers, not only the counters (a counter at 0 over a list
+        // that holds entries would pass).
+        let held = self.buffered_len() > 0
+            || !self.seg_refs.is_empty()
+            || !self.confs.is_empty()
+            || self.id_buckets.iter().any(|b| !b.is_empty())
+            || !self.refs.is_empty();
+        if held && !mutant_skip && !after {
             self.begin_drain();
             self.stage = Stage::Nodes;
             return Ok(false);
         }
-        if self.buffered_len() > 0 && !after {
+        if held && !after {
             return Err(Error::Corrupt {
                 what: "gc mark",
                 detail: "finish with buffered entries",
@@ -1217,7 +1265,7 @@ impl Mark {
         } else {
             // What this unit produced must not outgrow the budget: run the
             // stage after it first.
-            let over = buffer::over(self.cfg.mark_mem_bytes, 0);
+            let over = self.own_bytes > buffer::share(self.cfg.mark_mem_bytes);
             match mode {
                 Some(DrainMode::Footers) if over => self.drain_push(DrainMode::Resolve),
                 Some(DrainMode::Resolve) if over => self.drain_push(DrainMode::Confirm),
@@ -1233,10 +1281,11 @@ impl Mark {
     /// Footer pass: each segment's footer once, its refs joined with it.
     /// Returns true when no ref is left.
     fn footers_unit(&mut self, view: &GcView<'_>) -> Result<bool> {
+        let started = std::time::Instant::now();
         let mut points = 0u64;
         let mut cur = self.drain.as_mut().and_then(|d| d.foot.take());
         let mut buf: Vec<RefRec> = Vec::new();
-        while points < UNIT_POINTS {
+        while points < UNIT_POINTS && started.elapsed() < UNIT_TIME {
             if cur.is_none() {
                 let Some((seg, list)) = self.seg_refs.pop_first() else {
                     return Ok(true);
@@ -1249,7 +1298,7 @@ impl Mark {
                         .chain(self.seg_refs.keys().copied())
                         .take(crate::footers::PREFETCH_THREADS)
                         .collect();
-                    if self.footers.prefetch(view.segments, &ahead)? > 0 {
+                    if self.footers.prefetch(view.segments, &ahead) > 0 {
                         points += ROUND_POINTS;
                     }
                 }
@@ -1258,15 +1307,28 @@ impl Mark {
                 if !cached {
                     points += LOAD_POINTS;
                 }
-                cur = Some(FootCur { seg, list, footer });
+                cur = Some(FootCur {
+                    seg,
+                    list,
+                    footer,
+                    carry: Vec::new(),
+                });
             }
             let Some(c) = cur.as_mut() else { break };
             buf.clear();
-            let got = c.list.take_front(256, &mut buf);
-            self.seg_refs_n = self.seg_refs_n.saturating_sub(got);
+            if c.carry.is_empty() {
+                let (got, freed) = c.list.take_front(256, &mut buf);
+                self.own_bytes = self.own_bytes.saturating_sub(freed);
+                self.seg_refs_n = self.seg_refs_n.checked_sub(got).ok_or(Error::Corrupt {
+                    what: "gc mark",
+                    detail: "footer pass took more refs than were buffered",
+                })?;
+            } else {
+                std::mem::swap(&mut buf, &mut c.carry);
+            }
             let seg = c.seg;
             let footer = c.footer.clone();
-            for rec in &buf {
+            for (i, rec) in buf.iter().enumerate() {
                 points += 1;
                 let hint = Hint {
                     seg,
@@ -1286,8 +1348,15 @@ impl Mark {
                             ci: rec.ci,
                         };
                         match self.id_buckets[idx].push(p) {
-                            Ok(()) => self.pending_n += 1,
+                            Ok(added) => {
+                                self.own_bytes += added;
+                                self.pending_n += 1;
+                            }
                             Err(_) => {
+                                // Not buffered: resolved now, in id order of
+                                // nothing; a lookup and a confirm cost like a
+                                // stale hint.
+                                points += STALE_POINTS;
                                 let got = self.index_get(view, &id)?;
                                 self.decide(view, &id, hint, rec.ci, got.as_ref())?;
                             }
@@ -1298,8 +1367,14 @@ impl Mark {
                         self.stale(view, &rec.prefix, hint, rec.ci)?;
                     }
                 }
+                // Work is bounded by points, stale hints and fallbacks
+                // included: the rest of the chunk waits for the next unit.
+                if points >= UNIT_POINTS && i + 1 < buf.len() {
+                    c.carry = buf.split_off(i + 1);
+                    break;
+                }
             }
-            if c.list.is_empty() {
+            if c.list.is_empty() && c.carry.is_empty() {
                 cur = None;
             }
         }
@@ -1320,8 +1395,10 @@ impl Mark {
         // slices of this mark read (never above `resolve_batch`).
         let c = &self.out.costs;
         let per_id = (c.index_bytes / c.index_ids.max(1)).max(1);
+        // The first slice has no rate yet: it is the smallest, so that a mark
+        // on a churned index does not start with one slice of 17 MB.
         let want = if c.index_ids == 0 {
-            self.cfg.resolve_batch
+            SLICE_MIN.min(self.cfg.resolve_batch)
         } else {
             usize::try_from(SLICE_BYTES / per_id)
                 .unwrap_or(usize::MAX)
@@ -1332,7 +1409,8 @@ impl Mark {
         let mut bucket = self.drain.as_ref().map_or(0, |d| d.bucket);
         let mut slice: Vec<Pending> = Vec::new();
         while slice.len() < want && bucket < self.id_buckets.len() {
-            self.id_buckets[bucket].take_front(want - slice.len(), &mut slice);
+            let (_, freed) = self.id_buckets[bucket].take_front(want - slice.len(), &mut slice);
+            self.own_bytes = self.own_bytes.saturating_sub(freed);
             if self.id_buckets[bucket].is_empty() {
                 bucket += 1;
             }
@@ -1340,7 +1418,13 @@ impl Mark {
         if let Some(d) = self.drain.as_mut() {
             d.bucket = bucket;
         }
-        self.pending_n = self.pending_n.saturating_sub(slice.len());
+        self.pending_n = self
+            .pending_n
+            .checked_sub(slice.len())
+            .ok_or(Error::Corrupt {
+                what: "gc mark",
+                detail: "lookup pass took more entries than were buffered",
+            })?;
         #[cfg(test)]
         if FINISH_MUTANT.with(std::cell::Cell::get) == FinishMutant::SliceBorder {
             slice.pop();
@@ -1428,12 +1512,19 @@ impl Mark {
                         hint: p.hint,
                         ci: p.ci,
                     };
-                    match self.confs.entry(c.hint.seg).or_default().push(rec) {
-                        Ok(()) => {
+                    let list = self.confs.entry(c.hint.seg).or_default();
+                    match list.push(rec) {
+                        Ok(added) => {
+                            self.own_bytes += added;
                             self.confs_n += 1;
                             self.out.costs.confirm_records += 1;
                         }
-                        Err(_) => self.decide(view, &p.id, p.hint, p.ci, answers[u].as_ref())?,
+                        Err(_) => {
+                            if list.is_empty() {
+                                self.confs.remove(&c.hint.seg);
+                            }
+                            self.decide(view, &p.id, p.hint, p.ci, answers[u].as_ref())?;
+                        }
                     }
                 }
                 None => self.decide(view, &p.id, p.hint, p.ci, None)?,
@@ -1448,22 +1539,36 @@ impl Mark {
         let mut points = 0u64;
         let mut cur = self.drain.as_mut().and_then(|d| d.conf.take());
         let mut buf: Vec<ConfRec> = Vec::new();
-        while points < UNIT_POINTS {
+        let started = std::time::Instant::now();
+        while points < UNIT_POINTS && started.elapsed() < UNIT_TIME {
             if cur.is_none() {
                 let Some((seg, list)) = self.confs.pop_first() else {
                     return Ok(true);
                 };
-                let loads = self.footers.stats().loads;
+                if !self.footers.contains(seg) {
+                    let ahead: Vec<SegId> = std::iter::once(seg)
+                        .chain(self.confs.keys().copied())
+                        .take(crate::footers::PREFETCH_THREADS)
+                        .collect();
+                    if self.footers.prefetch(view.segments, &ahead) > 0 {
+                        points += ROUND_POINTS;
+                    }
+                }
+                let cached = self.footers.contains(seg);
                 let footer = self.footers.get(view.segments, seg)?;
-                if self.footers.stats().loads != loads {
+                if !cached {
                     points += LOAD_POINTS;
                 }
                 cur = Some(ConfCur { list, footer });
             }
             let Some(c) = cur.as_mut() else { break };
             buf.clear();
-            let got = c.list.take_front(256, &mut buf);
-            self.confs_n = self.confs_n.saturating_sub(got);
+            let (got, freed) = c.list.take_front(256, &mut buf);
+            self.own_bytes = self.own_bytes.saturating_sub(freed);
+            self.confs_n = self.confs_n.checked_sub(got).ok_or(Error::Corrupt {
+                what: "gc mark",
+                detail: "confirm pass took more records than were buffered",
+            })?;
             let footer = c.footer.clone();
             #[cfg(test)]
             if FINISH_MUTANT.with(std::cell::Cell::get) == FinishMutant::ConfirmDropped {
@@ -1476,6 +1581,10 @@ impl Mark {
                     .is_some_and(|f| f.id_at(&r.copy).as_ref() == Some(&r.id));
                 if confirmed {
                     self.live(r.copy, r.ci);
+                    #[cfg(test)]
+                    if FINISH_MUTANT.with(std::cell::Cell::get) == FinishMutant::DepDropped {
+                        continue;
+                    }
                     self.dep(r.hint.seg, r.copy.seg, r.id);
                 } else {
                     self.live(r.hint, r.ci);

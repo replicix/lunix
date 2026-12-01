@@ -96,9 +96,10 @@ pub struct GcConfig {
     /// entry whose index copy is elsewhere) so that the footers are read once
     /// per segment and the index once per pass; at the bound it resolves what
     /// it holds and goes on. A 70 M entry mark holds about 4 GiB unbounded.
-    /// The bound is shared by the marks of the process; a mark that holds
-    /// nothing always makes progress, and a unit may pass it by what it
-    /// produces (about 8 MiB). Not counted: the live set the mark returns,
+    /// The bound is divided by the marks that exist (each may hold its share; a
+    /// mark that holds nothing always makes progress; 0 acts as 1: a drain at
+    /// every opportunity), and a unit may pass it by what it produces (about
+    /// 8 MiB). Not counted: the live set the mark returns,
     /// the footer cache, and about 20 MiB of working set per marking volume.
     pub mark_mem_bytes: usize,
     /// Cross-check mode: every answer of `get_many` is compared with `get`

@@ -2,6 +2,7 @@
 //! M17.B's; these live in the library so they can drive the private state.
 
 mod batch;
+mod budget;
 mod crash;
 mod equivalence;
 mod expedite;

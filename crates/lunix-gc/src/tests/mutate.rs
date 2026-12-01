@@ -18,7 +18,7 @@ use lunix_index::{IndexOptions, LsmIndex};
 use super::resolve_batch::volume;
 use super::sim::Sim;
 use crate::config::GcConfig;
-use crate::mark::Mark;
+use crate::mark::{FinishMutant, Mark, FINISH_MUTANT};
 
 #[derive(Debug)]
 struct RunIds(std::sync::atomic::AtomicU64);
@@ -91,9 +91,12 @@ fn entries(s: &Sim, lsm: &LsmIndex) -> Vec<(u64, ChunkId, Hint)> {
     v
 }
 
-/// The ids that have a live extent in `l`, read from the footers.
-fn live_ids(s: &Sim, l: &crate::mark::Liveness) -> BTreeSet<ChunkId> {
-    let mut out = BTreeSet::new();
+/// The segments of the live copies of each id, read from the footers.
+fn live_copies(
+    s: &Sim,
+    l: &crate::mark::Liveness,
+) -> std::collections::BTreeMap<ChunkId, BTreeSet<SegId>> {
+    let mut out: std::collections::BTreeMap<ChunkId, BTreeSet<SegId>> = Default::default();
     for (seg, ext) in &l.live {
         let f = s.store.footer(*seg).expect("footer");
         for x in ext {
@@ -102,18 +105,33 @@ fn live_ids(s: &Sim, l: &crate::mark::Liveness) -> BTreeSet<ChunkId> {
                 .iter()
                 .find(|e| e.off == x.hint.off && e.clen == x.hint.clen)
             {
-                out.insert(e.chunk_id);
+                out.entry(e.chunk_id).or_default().insert(*seg);
             }
         }
     }
     out
 }
 
-fn run(batch: usize, mem: usize) {
+/// Drives a mark over a changing index and judges it; `Err` says what is
+/// unprotected.
+fn run(batch: usize, mem: usize) -> Result<(), String> {
     let s = volume();
     let (_dir, lsm) = lsm_of(&s);
     let ents = entries(&s, &lsm);
     assert!(ents.len() > 20, "{} entries", ents.len());
+    // Every id of the segment that holds chunk 30 gets a new copy before the
+    // mark starts: that segment ends with no live extent, so only a recorded
+    // dependency (`deps`) keeps it from being deleted before the copies are
+    // durable.
+    let victim = ents.iter().find(|e| e.0 == 30).expect("chunk 30").2.seg;
+    for (_, id, old) in ents.iter().filter(|e| e.2.seg == victim) {
+        let mut bytes = Vec::new();
+        s.store.read_extent(old, &mut bytes).expect("read");
+        let mut w = s.store.open_segment().expect("segment");
+        let new = w.append_extent(id, None, &bytes).expect("append");
+        w.seal(None).expect("seal");
+        lsm.insert(*id, new).expect("insert");
+    }
     let mut cfg: GcConfig = s.cfg.gc;
     cfg.resolve_batch = batch;
     cfg.mark_mem_bytes = mem;
@@ -122,18 +140,20 @@ fn run(batch: usize, mem: usize) {
     let mut unsealed: Vec<Box<dyn SegmentWriter>> = Vec::new();
     let mut step = 0usize;
     let mut units = 0u64;
+    let mut flags = 0usize;
     loop {
         let done = s.with_view(|v| {
             let v = lunix_iface::gc::GcView { index: &lsm, ..*v };
             m.unit(&v)
         });
         units += 1;
-        if done.expect("unit") {
+        if done.map_err(|e| format!("unit: {e}"))? {
             break;
         }
         // One event between every two units, rotating through the kinds and
         // the ids.
         let (_, id, old) = ents[(step * 7) % ents.len()];
+        let upto = ents.iter().map(|e| e.2.seg).max().expect("seg");
         match step % 5 {
             0 | 1 => {
                 // A new copy in a new segment: sealed or left open.
@@ -149,43 +169,61 @@ fn run(batch: usize, mem: usize) {
                 lsm.insert(id, new).expect("insert");
             }
             2 => {
-                let _ = lsm.mark_condemned(old.seg);
+                lsm.mark_condemned(old.seg).expect("condemn");
+                flags += 1;
             }
             3 => {
-                let upto = ents.iter().map(|e| e.2.seg).max().expect("seg");
                 lsm.persist(upto).expect("persist");
             }
             _ => {
-                let _ = lsm.unmark_condemned(old.seg);
-                let upto = ents.iter().map(|e| e.2.seg).max().expect("seg");
+                lsm.unmark_condemned(old.seg).expect("uncondemn");
                 lsm.persist(upto).expect("persist");
+                flags += 1;
             }
         }
         step += 1;
     }
-    assert!(units > 3 && step > 0, "{units} units, {step} events");
+    assert!(
+        units > 3 && step > 0 && flags > 0,
+        "{units} units, {step} events, {flags} flags"
+    );
     let l = m.into_liveness();
-    let ids = live_ids(&s, &l);
+    let copies = live_copies(&s, &l);
     for (ci, id, h) in &ents {
-        assert!(
-            ids.contains(id),
+        let segs = copies.get(id).ok_or(format!(
             "ci {ci}: no live copy of its id (batch {batch}, mem {mem})"
-        );
+        ))?;
         let live_here = l.live_in(h.seg).iter().any(|x| x.hint == *h);
+        // A hinted segment with no live extent at all is a delete candidate:
+        // it must wait for the copy (`deps`) or be left alone (`unindexed`).
         let protected = live_here
             || l.seg_live.contains_key(&h.seg)
-            || l.deps.contains_key(&h.seg)
-            || l.unindexed.contains(&h.seg);
-        assert!(protected, "ci {ci}: segment {:?} unprotected", h.seg);
+            || l.unindexed.contains(&h.seg)
+            || l.deps
+                .get(&h.seg)
+                .is_some_and(|d| d.iter().any(|x| segs.contains(x)));
+        if !protected {
+            return Err(format!("ci {ci}: segment {:?} unprotected", h.seg));
+        }
     }
-    let _: Option<SegId> = None;
+    Ok(())
 }
 
 #[test]
 fn index_changes_between_units_never_leave_an_entry_unprotected() {
     for batch in [1usize, 7, 64, 1 << 16] {
         for mem in [1usize, 1 << 20, usize::MAX] {
-            run(batch, mem);
+            run(batch, mem).expect("protected");
         }
     }
+}
+
+/// The predicate is not vacuous: a confirm pass that forgets the dependency
+/// leaves the emptied segment unprotected.
+#[test]
+fn a_forgotten_dependency_is_seen() {
+    FINISH_MUTANT.with(|c| c.set(FinishMutant::DepDropped));
+    let r = run(7, usize::MAX);
+    FINISH_MUTANT.with(|c| c.set(FinishMutant::None));
+    assert!(r.is_err(), "DepDropped went unseen");
 }

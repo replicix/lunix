@@ -20,8 +20,8 @@
 //!   names: overwritten chunks whose segments are not yet dropped), default 0.
 //! - `LUNIX_MS_MAXRUNS`: runs of one size level the index tolerates before it
 //!   merges them (default 8, the documented value; 1 keeps few runs).
-//! - `LUNIX_MS_FOOTER_MIB`: the footer cache the mark gets (default 256, the
-//!   daemon's cap; the segments here are too small for the mark's own sizing
+//! - `LUNIX_MS_FOOTER_MIB`: the footer cache the mark gets (default 32, the
+//!   mark's floor; the segments here are too small for the mark's own sizing
 //!   from the listing, so the bench states it).
 //! - `LUNIX_MS_STORE`: `mem` (default) or `file`: with `file` the segments, map
 //!   packs and commits are real files of a `lunix-store` volume under
@@ -32,6 +32,9 @@
 //!   map entries were written (the map still hints
 //!   the old copy): the entries of older retained FULLs after a compaction
 //!   and the duplicate copies (P2 review M2).
+//! - `LUNIX_MS_RELOC_DELETE`: `1` deletes the segments the relocation moved
+//!   away from once the map is written, so their entries are stale hints
+//!   (resolved through `get_by_prefix`, one lookup each).
 //! - `LUNIX_MS_MEM_MIB`: `GcConfig::mark_mem_bytes` in MiB (default 1024;
 //!   `unbounded`).
 //! - `LUNIX_MS_LAYOUT`: `seq` (extents in chunk order) or `rand` (a fixed
@@ -113,7 +116,8 @@ unsafe impl GlobalAlloc for Counting {
     }
 
     unsafe fn realloc(&self, p: *mut u8, l: Layout, new: usize) -> *mut u8 {
-        // SAFETY: `p` and `l` come from a matching `alloc` of this allocator.
+        // SAFETY: `p` and `l` come from a matching `alloc` of this allocator,
+        // and `new` is the caller's own non-zero, non-overflowing size.
         let q = unsafe { System.realloc(p, l, new) };
         if !q.is_null() {
             CUR.fetch_sub(l.size(), Ordering::Relaxed);
@@ -229,11 +233,17 @@ impl Perf {
             .stderr(Stdio::null())
             .spawn()
             .expect("perf");
+        std::thread::sleep(Duration::from_secs(2));
+        // `open` of a fifo for writing blocks until a reader exists: a perf
+        // that failed to start must not hang the run.
+        let mut child = child;
+        if let Ok(Some(st)) = child.try_wait() {
+            panic!("perf record exited at once: {st}");
+        }
         let ctl = std::fs::OpenOptions::new()
             .write(true)
             .open(&ctl)
             .expect("ctl fifo");
-        std::thread::sleep(Duration::from_secs(2));
         Self { child, ctl }
     }
 
@@ -251,6 +261,9 @@ struct Params {
     eps: u64,
     rand: bool,
     reloc: u64,
+    /// Delete the segments the relocation moved away from, after the map
+    /// was written: their entries are stale hints.
+    reloc_delete: bool,
     root: PathBuf,
     perf_dir: Option<PathBuf>,
     perf_only: Option<String>,
@@ -330,7 +343,10 @@ fn file_volume(dir: &Path) -> lunix_store::LocalVolume {
 #[test]
 #[ignore = "a benchmark: bench/phase1/gc/markscale.sh"]
 fn mark_scale() {
-    let root = PathBuf::from(std::env::var("LUNIX_MS_DIR").expect("LUNIX_MS_DIR"));
+    // Everything lives in a directory of its own below `LUNIX_MS_DIR`: only
+    // that one is ever removed.
+    let root = PathBuf::from(std::env::var("LUNIX_MS_DIR").expect("LUNIX_MS_DIR"))
+        .join(format!("markscale-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).expect("dir");
     let mem = match std::env::var("LUNIX_MS_MEM_MIB").as_deref() {
@@ -344,6 +360,7 @@ fn mark_scale() {
         eps: env_u64("LUNIX_MS_EXT_PER_SEG", 1024),
         rand: std::env::var("LUNIX_MS_LAYOUT").is_ok_and(|v| v == "rand"),
         reloc: env_u64("LUNIX_MS_RELOC", 0),
+        reloc_delete: std::env::var("LUNIX_MS_RELOC_DELETE").is_ok_and(|v| v == "1"),
         perf_dir: std::env::var("LUNIX_MS_PERF").ok().map(PathBuf::from),
         perf_only: std::env::var("LUNIX_MS_PERF_ONLY").ok(),
         phases: std::env::var("LUNIX_MS_PHASES").unwrap_or_else(|_| "cold,warm".into()),
@@ -373,6 +390,7 @@ fn bench<S: Store>(store: S, codec: Arc<PlainCodec>, p: &Params) {
         eps,
         rand,
         reloc,
+        reloc_delete,
         ref root,
         ref perf_dir,
         ref perf_only,
@@ -467,6 +485,8 @@ fn bench<S: Store>(store: S, codec: Arc<PlainCodec>, p: &Params) {
         }
     }
     segs.push(w.seal(None).expect("seal").seg);
+    let orig_segs = segs.len();
+    let mut moved: std::collections::BTreeSet<usize> = std::collections::BTreeSet::new();
     if reloc > 0 {
         // A second, newer copy of `reloc` percent of the ids in other
         // segments, in chunk order as a compaction writes them; the map
@@ -481,6 +501,7 @@ fn bench<S: Store>(store: S, codec: Arc<PlainCodec>, p: &Params) {
                 continue;
             }
             let ci = if rand { perm(k, step, n) } else { k };
+            moved.insert(usize::try_from(k / eps).expect("seg"));
             let cid = id(ci, 0);
             ext.clear();
             codec
@@ -616,6 +637,11 @@ fn bench<S: Store>(store: S, codec: Arc<PlainCodec>, p: &Params) {
         tip = full.clone();
         retained.push(Commit::Full(full));
         retained.retain(|c| c.common().commit_seq.0 + 1 >= seq.0);
+    }
+    if reloc_delete {
+        for &i in moved.iter().filter(|&&i| i < orig_segs) {
+            store.delete(segs[i]).expect("delete moved segment");
+        }
     }
     let build = built.elapsed();
     let space = MemSpace::new(
