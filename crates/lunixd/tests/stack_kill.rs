@@ -1025,6 +1025,15 @@ fn kill_loop(mode: CryptoMode, cs: u32) {
         if varied.contains(point) {
             want = want.saturating_sub(1).max(1);
         }
+        // The journal marks fire from the idle timer, so the counting run's
+        // hit count is only a sample: under load the runs reach different
+        // counts and two of the three planned hits can end on the same one.
+        // Two distinct kills (the first hit and a later one) still cover the
+        // point, and a run that exits with an unchanged count is not retried
+        // by the rule above.
+        if point.starts_with("journal.mark.") {
+            want = want.min(2);
+        }
         assert!(
             hits.len() as u64 >= want.min(c),
             "{point}: killed at {hits:?} of {c} hits"
