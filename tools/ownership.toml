@@ -1013,3 +1013,11 @@ paths = [
   "crates/lunixd/tests/stack_throttle.rs",
   "tools/ownership.toml",
 ]
+
+[markscale]
+paths = [
+  "crates/lunix-gc/tests/mark_scale.rs",
+  "bench/phase1/gc/markscale.sh",
+  "bench/phase1/gc/MARKSCALE.md",
+  "tools/ownership.toml",
+]
