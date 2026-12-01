@@ -1145,6 +1145,7 @@ dependencies = [
  "lunix-iface",
  "lunix-testkit",
  "proptest",
+ "rustix 1.1.4",
  "tempfile",
  "thiserror 2.0.21",
  "xxhash-rust",
