@@ -106,6 +106,21 @@ The index of this cell holds about 1 000 bytes per live id (dead entries of over
 Cold 1 443 s, warm 1 426 s, **all in the footer pass: 1.6 ms per `get_by_prefix`** (the lookup scans the memtable and every run for the prefix); units bounded to 16 lookups: max unit 90 / 55 ms (stage 6).
 Nothing else in the mark is slow (lookup pass 0.4 s). Batching the stale lookups (one prefix scan per unit) is the follow-up; the bound on the unit is what this cell shows.
 
+## Stale hints, after the stale pass (branch p2/stalehint; cell `sh3`: 3 M ids, 30 % of the segments relocated and deleted, 903 K stale hints, mem store)
+
+| | cold | warm | max unit | prefix lookups | note |
+|---|---|---|---|---|---|
+| before (8e8e9dd8) | 1 472 s | 1 779 s (perf-sampled, CI running beside; 1 426 s unperturbed) | 89 / 100 ms (stage 6) | 903 168, 1 470 s | 1.6 ms per `get_by_prefix` |
+| after, confirms inline in prefix order (first version) | 5.9 s | 5.5 s | 14 ms | 903 168 prefixes, 1.1 s | 70 177 footer loads for 3 812 segments (cache thrash) |
+| **after** (final) | **2.7 s** | **2.2 s** | 12 ms (stage 7) | 903 168 prefixes, 0.9 s | 3 812 footer loads, 903 168 confirm records |
+| after, `mark_mem_bytes` 16 MiB | | 3.1 s | 4.7 ms | | 12 drains, buffer peak 15 MiB |
+| after, file store (real footers) | 4.1 s | 2.3 s | 14 ms | | |
+
+perf of the before cell (warm): 98.5 % in `get_by_prefix`'s filter over the memtable's hash table (`memcmp` 67.5 %, key iteration 31.0 %); the run reads and CRCs are under 0.3 %.
+The sampled equality with `get` passed in every cell. B2 xfs cell (1x recheck cap), this tree: **PASS, FAIL=0**, 49 checks, longest wait in the space gate 1 372 ms, gate stops 0, no ENOSPC, fio verify clean in six profiles and after detach/attach, guest fsck and `lunix fsck --deep` clean; 195 marks with entries (up to 2.6 M),
+max unit median 22 ms, p90 60 ms, max 273 ms (a lookup slice on the saturated disk, stage 7; 182 ms in the markscale cell), longest mark 39 s.
+Kill loops on this tree (release, crashpoints): `stack_gc_kill` 13 of 13 (10 660 s), `stack_kill` 7 of 7 (2 043 s). `ci.sh` rc 0 (fmt, clippy -D warnings, 2 663 tests, ownership). 70 M ids seq, default settings, same tree: cold 41.3 s, warm 32.4 s (before 40.6 / 32.3), max unit 18 / 17 ms.
+
 ## Final-tree cells (default settings, mem store)
 
 | cell | cold | warm | max unit | note |
