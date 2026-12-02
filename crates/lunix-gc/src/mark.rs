@@ -511,6 +511,8 @@ struct Drain {
     conf: Option<ConfCur>,
     /// First id bucket not yet empty.
     bucket: usize,
+    /// Entries the current lookup pass started with (0: not started).
+    pass_ids: usize,
 }
 
 /// Work points a drain unit may do: a record is 1, a footer load 400, a
@@ -1243,6 +1245,7 @@ impl Mark {
             if d.modes.last() != Some(&mode) {
                 if mode == DrainMode::Resolve {
                     d.bucket = 0;
+                    d.pass_ids = 0;
                 }
                 d.modes.push(mode);
             }
@@ -1391,21 +1394,31 @@ impl Mark {
         // A slice reads the index ranges of its ids: with an index that holds
         // many dead entries per live id (a churned volume: 1 000 bytes per id
         // in the B2 cell) 16 384 ids are 17 MB, hundreds of ms on a busy disk.
-        // The slice is cut to read about `SLICE_BYTES` at the rate the earlier
-        // slices of this mark read (never above `resolve_batch`).
-        let c = &self.out.costs;
-        let per_id = (c.index_bytes / c.index_ids.max(1)).max(1);
-        // The first slice has no rate yet: it is the smallest, so that a mark
-        // on a churned index does not start with one slice of 17 MB.
-        let want = if c.index_ids == 0 {
-            SLICE_MIN.min(self.cfg.resolve_batch)
-        } else {
-            usize::try_from(SLICE_BYTES / per_id)
+        // The pass covers `pass_ids` ids over the whole index, so a slice of
+        // `w` ids reads about `index_bytes * w / pass_ids`: cut `w` to read
+        // `SLICE_BYTES` (never above `resolve_batch`, never below `SLICE_MIN`:
+        // a smaller slice reads a window of every run for nothing). The
+        // figure comes from the sizes, not from what earlier slices read: that
+        // would shrink the slices as their overhead grows.
+        let pass_ids = {
+            let pending = self.pending_n;
+            match self.drain.as_mut() {
+                Some(d) => {
+                    if d.pass_ids == 0 {
+                        d.pass_ids = pending;
+                    }
+                    d.pass_ids
+                }
+                None => pending,
+            }
+        };
+        let index_bytes: u64 = self.out.runs.iter().map(|r| r.size_bytes).sum();
+        let want =
+            usize::try_from(SLICE_BYTES.saturating_mul(pass_ids as u64) / index_bytes.max(1))
                 .unwrap_or(usize::MAX)
                 .max(SLICE_MIN)
                 .min(self.cfg.resolve_batch)
-        }
-        .max(1);
+                .max(1);
         let mut bucket = self.drain.as_ref().map_or(0, |d| d.bucket);
         let mut slice: Vec<Pending> = Vec::new();
         while slice.len() < want && bucket < self.id_buckets.len() {
@@ -1431,7 +1444,12 @@ impl Mark {
         }
         if slice.is_empty() {
             return match (self.pending_n, bucket) {
-                (0, _) => Ok(true),
+                (0, _) => {
+                    if let Some(d) = self.drain.as_mut() {
+                        d.pass_ids = 0;
+                    }
+                    Ok(true)
+                }
                 (_, b) if b > 0 => {
                     // Entries arrived behind the cursor: look again from 0.
                     if let Some(d) = self.drain.as_mut() {

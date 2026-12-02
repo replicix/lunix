@@ -640,7 +640,7 @@ fn bench<S: Store>(store: S, codec: Arc<PlainCodec>, p: &Params) {
     }
     if reloc_delete {
         for &i in moved.iter().filter(|&&i| i < orig_segs) {
-            store.delete(segs[i]).expect("delete moved segment");
+            SegmentStore::delete(&store, segs[i]).expect("delete moved segment");
         }
     }
     let build = built.elapsed();
