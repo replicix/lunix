@@ -820,7 +820,7 @@ fn bench<S: Store>(store: S, codec: Arc<PlainCodec>, p: &Params) {
              footer_hits={} footer_cap_mib={} footer_peak_mib={} entries={} batches={} ids={} blocks={} \
              index_bytes={} device_read_bytes={io} runs={} peak_heap_mib={} live_set_mib={} \
              stats_ids={} drains={} confirms={} max_unit_ms={:.1} max_unit_stage={} buffer_peak_mib={} \
-             footers_ms={:.0} resolve_ms={:.0} confirm_ms={:.0} units={} store={}",
+             footers_ms={:.0} resolve_ms={:.0} confirm_ms={:.0} units={} prefix_lookups={} prefix_ms={:.0} store={}",
             cfg.resolve_batch,
             cfg.mark_mem_bytes >> 20,
             t0_ms(mark),
@@ -853,6 +853,8 @@ fn bench<S: Store>(store: S, codec: Arc<PlainCodec>, p: &Params) {
             ms(c.resolve_us),
             ms(c.confirm_us),
             c.units,
+            c.prefix_lookups,
+            ms(c.prefix_us),
             if p.file { "file" } else { "mem" },
         );
         sample_check(&l, &index, n);
