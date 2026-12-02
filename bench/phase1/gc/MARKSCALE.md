@@ -95,9 +95,21 @@ random read).
 | rand layout, footer cache 256 MiB | 10 | 1.45 GB | 375.6 / 371.5 s | 49.6 / 45.4 s | 15.1 M footer loads |
 | rand layout, footer cache 3 GiB | 10 | 1.45 GB | 97.8 s cold; 49.2 s warm at batch 8 M | 5.7 s at batch 8 M | 29 297 footer loads; non-index 43 s |
 
-## The B2 xfs cell (real stack: ublk, xfs on the volume, fio verify, 16 KiB chunks, integrity mode, cache max 48 GiB, recheck cap 1 x)
+## The B2 xfs cell (real stack: ublk, xfs on the volume, fio verify, 16 KiB chunks, integrity mode, cache max 48 GiB, recheck cap 1 x), final tree
 
-Build before the two last changes above. Result: **PASS, 49 checks, 0 FAIL**: longest wait in the space gate **1 945 ms** (bar 30 s; the phase-1 cell on main had 5 to 60 s), gate stops 0, ENOSPC 0, fio verify clean in all six profiles and
-after detach/attach, guest fsck and `lunix fsck --deep` clean, store 47 GiB at the end. The daemon's `gc mark cost` lines (197 marks, up to 2.6 M entries): a mark takes about 11.8 s at 2.5 M entries (30-42 s before), the longest 37.0 s (index 34.8 s while fio
-saturated the device); the lookup reads the whole index once, **2.2 GB for 2.07 M live ids: the index of this churned cell holds about 1 000 bytes per live id** (dead entries of overwritten chunks: 20 times the 48 bytes of a fresh index), so the mark is bound by
-index bytes / device rate here (about 200 MB/s). Max unit over the 197 marks: median 35 ms, p90 92 ms, max 837 ms (footer pass, 32 reads in flight, with a saturated disk). Both are the effect of fio on the device, not of CPU.
+**PASS, FAIL=0**: longest wait in the space gate **1 811 ms** (bar 30 s), gate stops 0, no ENOSPC, fio verify clean in all six profiles and after detach/attach, guest fsck and `lunix fsck --deep` clean.
+193 marks of up to 2.6 M entries; max unit over the marks: median 21 ms, p90 61 ms, **max 182 ms** (837 ms in the earlier build); the longest mark 41 s (3.5 GB of a churned index read while fio saturated the device), the others about 10 s.
+The index of this cell holds about 1 000 bytes per live id (dead entries of overwritten chunks), so a mark follows index bytes over device rate.
+
+## Stale hints (3 M ids, 30 % of the segments relocated and then deleted: 903 K entries hint a deleted segment; mem store)
+
+Cold 1 443 s, warm 1 426 s, **all in the footer pass: 1.6 ms per `get_by_prefix`** (the lookup scans the memtable and every run for the prefix); units bounded to 16 lookups: max unit 90 / 55 ms (stage 6).
+Nothing else in the mark is slow (lookup pass 0.4 s). Batching the stale lookups (one prefix scan per unit) is the follow-up; the bound on the unit is what this cell shows.
+
+## Final-tree cells (default settings, mem store)
+
+| cell | cold | warm | max unit | note |
+|---|---|---|---|---|
+| 70 M seq | 40.6 s | 32.3 s | 20 / 18 ms | 5 drains, buffer peak 968 MiB, heap 2 216 MiB |
+| 30 M, 3 dead per live id | 27.0 s | 14.8 s | 17 / 10 ms | |
+| 30 M rand, 50 % of segments relocated | 27.4 s | 21.8 s | 26 / 24 ms | 15.1 M confirm records |
