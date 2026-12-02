@@ -628,7 +628,7 @@ fn prefixes_in_one_block_read_it_once() {
     assert!(got.iter().all(|c| c.len() == 1), "one id per prefix");
     let blocks = after.blocks - before.blocks;
     assert!(
-        blocks <= 2 * nblocks && blocks < n / 4,
+        blocks >= nblocks && blocks <= 2 * nblocks && blocks < n / 4,
         "{blocks} blocks read for {n} prefixes of a {nblocks}-block run"
     );
     same_prefixes(&idx, &ps).expect("equal");

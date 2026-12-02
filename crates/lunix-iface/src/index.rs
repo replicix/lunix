@@ -157,14 +157,14 @@ pub trait ChunkIndex: Send + Sync {
     /// stale-hint lookup): `prefixes` must be of one length and **strictly
     /// ascending** by their bytes (`Invalid` otherwise), and the answer for
     /// `prefixes[i]` must equal `get_by_prefix(&prefixes[i])` **exactly** (the
-    /// same candidates in the same order), answered from one instant of the
-    /// index. The default is the per-prefix loop (the oracle of the tests);
-    /// an index that overrides it reads each memtable entry and each run
+    /// same candidates in the same order). An override answers from one
+    /// instant of the index; the default is the per-prefix loop (the oracle of
+    /// the tests), one instant per prefix. An index that overrides it reads each memtable entry and each run
     /// block once for the whole list.
     ///
     /// # Errors
-    /// `Invalid` for an input that is not strictly ascending; whatever
-    /// `get_by_prefix` would return for the first prefix that fails.
+    /// `Invalid` for an input that is not strictly ascending; an error
+    /// `get_by_prefix` would return (an override may report a different one).
     fn get_by_prefixes(&self, prefixes: &[IdPrefix]) -> Result<Vec<Vec<IndexedChunk>>> {
         ensure_prefixes_ascending(prefixes)?;
         prefixes.iter().map(|p| self.get_by_prefix(p)).collect()

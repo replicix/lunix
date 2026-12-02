@@ -212,7 +212,7 @@ struct Snap {
 /// (`prefixes` ascend and have one length). One pass over the table: a bit
 /// filter on the id's first 24 bits (about 1 id in 1 000 passes with 16 K
 /// prefixes) saves the binary search for the rest.
-fn probe_mem_prefixes(mem: &Mem, prefixes: &[IdPrefix], found: &mut Vec<(usize, ChunkId)>) {
+fn probe_mem_prefixes(mem: &Mem, prefixes: &[IdPrefix], found: &mut Vec<(usize, ChunkId, Hint)>) {
     const FILTER_BITS: usize = 24;
     let key = |b: &[u8]| {
         (usize::from(b[0]) << 16 | usize::from(b[1]) << 8 | usize::from(b[2]))
@@ -223,14 +223,14 @@ fn probe_mem_prefixes(mem: &Mem, prefixes: &[IdPrefix], found: &mut Vec<(usize, 
         let k = key(p.as_bytes());
         filter[k / 64] |= 1 << (k % 64);
     }
-    for id in mem.keys() {
+    for (id, hint) in mem {
         let k = key(&id.0);
         if filter[k / 64] & (1 << (k % 64)) == 0 {
             continue;
         }
         if let Ok(i) = prefixes.binary_search_by(|p| p.as_bytes().cmp(&id.0[..p.as_bytes().len()]))
         {
-            found.push((i, *id));
+            found.push((i, *id, *hint));
         }
     }
 }
@@ -863,29 +863,40 @@ impl ChunkIndex for LsmIndex {
                 what: "prefix lookup on a volume with id_len = 0",
             });
         }
-        // One guard for the whole call: the ids, their newest copies and the
-        // flags are one instant of the index (`get_by_prefix` holds its guard
-        // the same way).
-        let g = self.rd();
-        let mut found: Vec<(usize, ChunkId)> = Vec::new();
+        // One instant, as `get_many`: under the guard the memtable's matching
+        // entries (with their hints) and the snapshot of the runs and flags;
+        // the guard is dropped before any run is read. An id a run holds that
+        // is also in the memtable starts with one of the prefixes, so it is
+        // already in `mem_found`: the memtable answers it, as at the instant.
         #[cfg(test)]
         let skip_mem = MUTANT.with(std::cell::Cell::get) == IndexMutant::PrefixIgnoreMem;
         #[cfg(not(test))]
         let skip_mem = false;
-        if !skip_mem {
-            probe_mem_prefixes(&g.mem, prefixes, &mut found);
-        }
+        let (mut mem_found, snap) = {
+            let g = self.rd();
+            let mut mf: Vec<(usize, ChunkId, Hint)> = Vec::new();
+            if !skip_mem {
+                probe_mem_prefixes(&g.mem, prefixes, &mut mf);
+            }
+            (mf, snapshot(&g))
+        };
+        mem_found.sort_unstable_by_key(|(i, id, _)| (*i, *id));
+        let mut found: Vec<(usize, ChunkId)> =
+            mem_found.iter().map(|(i, id, _)| (*i, *id)).collect();
         let mut reads = Reads::default();
-        let nruns = g.runs.len();
-        for (ri, run) in g.runs.iter().enumerate() {
+        let nruns = snap.runs.len();
+        if let (Some(a), Some(b)) = (prefixes.first(), prefixes.last()) {
+            // Every run's range is asked for before the first is waited for.
+            for run in &snap.runs {
+                run.prefetch(&prefix_bounds(a).0, &prefix_bounds(b).1);
+            }
+        }
+        for (ri, run) in snap.runs.iter().enumerate() {
             #[cfg(test)]
             if MUTANT.with(std::cell::Cell::get) == IndexMutant::PrefixSkipRun && ri + 1 == nruns {
                 continue;
             }
             let _ = (ri, nruns);
-            if let (Some(a), Some(b)) = (prefixes.first(), prefixes.last()) {
-                run.prefetch(&prefix_bounds(a).0, &prefix_bounds(b).1);
-            }
             run.prefix_ids(prefixes, &mut found, &mut reads)?;
         }
         // Ascending by prefix, then id; the same id from the memtable and
@@ -894,8 +905,17 @@ impl ChunkIndex for LsmIndex {
         found.sort_unstable();
         found.dedup();
         let ids: Vec<ChunkId> = found.iter().map(|(_, id)| *id).collect();
-        let mem_hits = probe_mem(&g, &ids);
-        let answers = self.answer_many(&ids, &mem_hits, &snapshot(&g))?;
+        let mem_hits: Vec<Option<Hint>> = ids
+            .iter()
+            .map(|id| {
+                mem_found
+                    .binary_search_by(|(_, m, _)| m.cmp(id))
+                    .ok()
+                    .and_then(|k| mem_found.get(k))
+                    .map(|(_, _, h)| *h)
+            })
+            .collect();
+        let answers = self.answer_many(&ids, &mem_hits, &snap)?;
         self.stats.blocks.fetch_add(reads.blocks, Ordering::Relaxed);
         self.stats.bytes.fetch_add(reads.bytes, Ordering::Relaxed);
         let mut out: Vec<Vec<IndexedChunk>> = vec![Vec::new(); prefixes.len()];

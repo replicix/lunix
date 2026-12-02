@@ -6,6 +6,7 @@
 //! cross-check of `get_by_prefixes` against `get_by_prefix`.
 
 use std::collections::BTreeSet;
+use std::sync::atomic::Ordering;
 
 use lunix_format::{ChunkId, Hint, SegId};
 use lunix_iface::index::ChunkIndex;
@@ -220,4 +221,37 @@ fn stale_hints_are_buffered_in_counted_blocks_and_drained() {
     assert_eq!(crate::buffer::held_bytes(), 0);
     let base = mark(&s, 0, usize::MAX).expect("per-entry mark");
     assert_eq!(essence(&m.into_liveness()), essence(&base));
+}
+
+/// The stale hints go through `get_by_prefixes`, one call per slice: the
+/// batched mark asks the index by prefix **no** time (the cross-check, which
+/// does, is off), the per-entry mark once per hint. A mark that silently fell
+/// back to the per-entry lookup would keep every other test green.
+#[test]
+fn the_batched_mark_asks_the_index_by_slice_not_by_hint() {
+    let (s, st) = stale_volume();
+    let mut cfg: GcConfig = s.cfg.gc;
+    cfg.index_cross_check = false;
+    cfg.resolve_batch = 0;
+    s.by_prefix_calls.store(0, Ordering::Relaxed);
+    s.with_view(|v| crate::liveness(v, cfg))
+        .expect("per-entry mark");
+    let per_entry = s.by_prefix_calls.load(Ordering::Relaxed);
+    assert!(per_entry as usize >= st.entries, "{per_entry} calls");
+    for batch in [7usize, 1 << 16] {
+        cfg.resolve_batch = batch;
+        s.by_prefix_calls.store(0, Ordering::Relaxed);
+        let l = s
+            .with_view(|v| crate::liveness(v, cfg))
+            .expect("batched mark");
+        assert_eq!(
+            s.by_prefix_calls.load(Ordering::Relaxed),
+            0,
+            "batch {batch}: per-hint calls"
+        );
+        assert!(
+            l.costs.prefix_lookups as usize >= st.entries,
+            "batch {batch}"
+        );
+    }
 }

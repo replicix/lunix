@@ -1451,9 +1451,17 @@ impl Mark {
                             ci: rec.ci,
                         };
                         let idx = self.prefix_bucket(&sr.prefix);
+                        // A bucket that does not exist is a bug, not an
+                        // allocation failure: fail rather than take the slow
+                        // path unseen.
                         let pushed = match self.stale_buckets.get_mut(idx) {
                             Some(b) => b.push(sr),
-                            None => Err(sr),
+                            None => {
+                                return Err(Error::Corrupt {
+                                    what: "gc mark",
+                                    detail: "stale bucket out of range",
+                                })
+                            }
                         };
                         match pushed {
                             Ok(added) => {
@@ -1739,6 +1747,7 @@ impl Mark {
             match cands.as_slice() {
                 [] => self.stale_unresolved(rec.hint, rec.ci),
                 [c] => {
+                    let seg = c.hint.seg;
                     let conf = ConfRec {
                         id: c.id,
                         copy: c.hint,
@@ -1746,7 +1755,7 @@ impl Mark {
                         ci: rec.ci,
                         stale: true,
                     };
-                    let list = self.confs.entry(c.hint.seg).or_default();
+                    let list = self.confs.entry(seg).or_default();
                     match list.push(conf) {
                         Ok(added) => {
                             self.own_bytes += added;
@@ -1755,9 +1764,10 @@ impl Mark {
                         }
                         Err(_) => {
                             if list.is_empty() {
-                                self.confs.remove(&c.hint.seg);
+                                self.confs.remove(&seg);
                             }
-                            self.stale_decide(view, rec.hint, rec.ci, &cands)?;
+                            // Decided in the stale pass, within its points.
+                            rest.work.push((rec, cands));
                         }
                     }
                 }
@@ -1765,9 +1775,7 @@ impl Mark {
             }
         }
         if !rest.work.is_empty() {
-            if let Some(d) = self.drain.as_mut() {
-                d.stale_cur = Some(rest);
-            }
+            self.keep_stale_cur(rest)?;
         }
         Ok(false)
     }
@@ -1860,7 +1868,7 @@ impl Mark {
             };
             if cands.iter().any(|c| !self.footers.contains(c.hint.seg)) {
                 let mut ahead: Vec<SegId> = Vec::new();
-                for (_, cs) in cur.work[cur.pos..].iter().take(256) {
+                for (_, cs) in cur.work.get(cur.pos..).unwrap_or_default().iter().take(256) {
                     for c in cs {
                         if !self.footers.contains(c.hint.seg) && !ahead.contains(&c.hint.seg) {
                             ahead.push(c.hint.seg);
@@ -1884,11 +1892,20 @@ impl Mark {
             cur.pos += 1;
         }
         if cur.pos < cur.work.len() {
-            if let Some(d) = self.drain.as_mut() {
-                d.stale_cur = Some(cur);
-            }
+            self.keep_stale_cur(cur)?;
         }
         Ok(false)
+    }
+
+    /// Hands the rest of a stale slice to the drain. Fails when there is no
+    /// drain: the records would be dropped and `finish` would pass.
+    fn keep_stale_cur(&mut self, cur: StaleCur) -> Result<()> {
+        let d = self.drain.as_mut().ok_or(Error::Corrupt {
+            what: "gc mark",
+            detail: "stale hints decided outside a drain",
+        })?;
+        d.stale_cur = Some(cur);
+        Ok(())
     }
 
     /// Confirm pass: each copy segment's footer once; the outcome of
@@ -2092,6 +2109,10 @@ impl Mark {
         // after the snapshot of `Finish` has no `seg_live` entry and would be
         // judged dead.
         if self.buffered_len() > 0
+            || !self.seg_refs.is_empty()
+            || !self.confs.is_empty()
+            || self.id_buckets.iter().any(|b| !b.is_empty())
+            || self.stale_buckets.iter().any(|b| !b.is_empty())
             || self.drain.is_some()
             || self.out.live.len() != self.out.seg_live.len()
             || !self.out.live.keys().eq(self.out.seg_live.keys())
