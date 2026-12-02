@@ -1039,3 +1039,24 @@ paths = [
   "Cargo.lock",
   "tools/ownership.toml",
 ]
+
+[stalehint]
+paths = [
+  "crates/lunix-gc/src/mark.rs",
+  "crates/lunix-gc/src/buffer.rs",
+  "crates/lunix-gc/src/points.rs",
+  "crates/lunix-gc/src/config.rs",
+  "crates/lunix-gc/src/collector.rs",
+  "crates/lunix-gc/src/tests/**",
+  "crates/lunix-gc/tests/mark_scale.rs",
+  "crates/lunix-index/src/lib.rs",
+  "crates/lunix-index/src/run.rs",
+  "crates/lunix-index/src/get_many_tests.rs",
+  "crates/lunix-index/tests/**",
+  "crates/lunix-iface/src/index.rs",
+  "crates/lunix-testkit/src/**",
+  "bench/phase1/gc/markscale.sh",
+  "bench/phase1/gc/MARKSCALE.md",
+  "docs/reference/gc.md",
+  "tools/ownership.toml",
+]

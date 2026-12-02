@@ -384,6 +384,15 @@ impl ChunkIndex for Shadowed<'_> {
     ) -> Result<Vec<lunix_iface::index::IndexedChunk>> {
         self.inner.get_by_prefix(p)
     }
+    /// Answered by the real `LsmIndex` too, and compared by the mark with the
+    /// oracle's `get_by_prefix` (the stale pass's cross-check).
+    fn get_by_prefixes(
+        &self,
+        prefixes: &[lunix_format::IdPrefix],
+    ) -> Result<Vec<Vec<lunix_iface::index::IndexedChunk>>> {
+        let (_dir, lsm) = self.lsm()?;
+        lsm.get_by_prefixes(prefixes)
+    }
     fn insert(&self, id: ChunkId, hint: Hint) -> Result<()> {
         self.inner.insert(id, hint)
     }

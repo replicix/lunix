@@ -48,8 +48,9 @@
 //! | init | the root set, the pins, four listings (sorted) |
 //! | nodes | one full `walk_nodes` of one root: one callback per stored node (interior nodes are resident in the map) |
 //! | leaves | at most `leaves_per_unit` new leaves (`× fanout` entries) walked and buffered by segment, plus one skip-set lookup per leaf of the root during the traversal |
-//! | footers (drain) | `UNIT_POINTS` of work: the footers of the next segments (read together, [`crate::footers::PREFETCH_THREADS`] at a time) and their buffered entries joined with them, each stale hint 1 000 points |
+//! | footers (drain) | `UNIT_POINTS` of work: the footers of the next segments (read together, [`crate::footers::PREFETCH_THREADS`] at a time) and their buffered entries joined with them; a stale hint is buffered by prefix (1 point), 1 000 when it cannot be |
 //! | resolve (drain) | one slice of `resolve_batch` ids in id order: one `get_many`, the decisions |
+//! | stale (drain) | one slice of stale hints (at most 8 192) in prefix order: one `get_by_prefixes`; a hint with one candidate becomes a confirm record, the rest are decided at once |
 //! | confirm (drain) | `UNIT_POINTS` of work: the footers of the copies' segments and the confirm records |
 //! | finish | sort and deduplicate the live extents of segments until `finish_per_unit` extents are done (a segment is at most 16 MiB of extents) |
 //!
@@ -66,7 +67,7 @@
 //! copy's segment is read once, in segment order, not per entry in random id
 //! order). The buffers are blocks counted against `GcConfig::mark_mem_bytes`
 //! (one budget for the process, see `buffer.rs`); at the bound the mark drains
-//! (footers, lookups, confirms) what it holds and goes on, so memory is bounded
+//! (footers, lookups, stale lookups, confirms) what it holds and goes on, so memory is bounded
 //! and time grows by one more pass over the index per bound's worth of entries.
 //! The decision per entry is the one of the per-entry path (`resolve_batch`
 //! 0): only the order of the calls, and the instant each index read happens,
@@ -90,7 +91,7 @@ use lunix_format::commit::{Commit, Full, MapRoot};
 use lunix_format::node::DataEntry;
 use lunix_format::{ChunkId, CommitSeq, Hint, IdLen, IdPrefix, PackId, SegId};
 use lunix_iface::gc::GcView;
-use lunix_iface::index::RunRef;
+use lunix_iface::index::{IndexedChunk, RunRef};
 use lunix_iface::map::{entry_hint, NodeHash};
 use lunix_iface::store::{CommitInfo, PackInfo, SegmentInfo};
 use lunix_iface::{Error, ErrorKind, Result};
@@ -146,6 +147,11 @@ pub(crate) enum FinishMutant {
     /// The confirm pass keeps the live copy and forgets the dependency of the
     /// hinted segment on it.
     DepDropped,
+    /// The last record of every stale-hint slice is dropped.
+    StaleSliceBorder,
+    /// The stale pass keeps the candidates' extents and forgets the records
+    /// that found none (the fallback that keeps the hinted segment).
+    StaleFallbackDropped,
 }
 
 #[cfg(test)]
@@ -465,15 +471,37 @@ struct RefRec {
     clen: u32,
 }
 
+/// A stale hint (the footer of its segment does not hold its id at the hint,
+/// or the segment is gone): resolved by prefix in the stale pass, in prefix
+/// order, by one `get_by_prefixes` per slice: 64 bytes.
+#[derive(Clone, Copy, Debug)]
+struct StaleRec {
+    prefix: IdPrefix,
+    hint: Hint,
+    ci: u64,
+}
+
+/// A slice of stale hints with the candidates the index gave for each, being
+/// confirmed against footers.
+#[derive(Debug, Default)]
+struct StaleCur {
+    work: Vec<(StaleRec, Vec<IndexedChunk>)>,
+    pos: usize,
+}
+
 /// An entry whose index copy differs from its hint: the copy is confirmed
 /// against the footer of its segment (the key of the list it sits in), in
-/// segment order (P2 review M2): 72 bytes.
+/// segment order (P2 review M2): 80 bytes. `stale`: the entry's hint is a
+/// stale one (the footer of its segment does not hold the id, or the segment
+/// is gone) and `copy` is the only candidate the prefix lookup gave; the
+/// outcome is that of `stale_decide`, not of `decide`.
 #[derive(Clone, Copy, Debug)]
 struct ConfRec {
     id: ChunkId,
     copy: Hint,
     hint: Hint,
     ci: u64,
+    stale: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -482,6 +510,9 @@ enum DrainMode {
     Footers,
     /// Lookups in id order: id buckets -> live, or confirm records.
     Resolve,
+    /// Stale hints in prefix order: one `get_by_prefixes` per slice, then the
+    /// candidates confirmed (the per-entry `stale` decision for each record).
+    Stale,
     /// Segment-ordered confirm pass: confirm records -> live.
     Confirm,
 }
@@ -513,6 +544,12 @@ struct Drain {
     bucket: usize,
     /// Entries the current lookup pass started with (0: not started).
     pass_ids: usize,
+    /// First stale bucket not yet empty, and the stale hints the current stale
+    /// pass started with (0: not started).
+    stale_bucket: usize,
+    stale_pass: usize,
+    /// The slice of stale hints whose candidates are being confirmed.
+    stale_cur: Option<StaleCur>,
 }
 
 /// Work points a drain unit may do: a record is 1, a footer load 400, a
@@ -531,6 +568,9 @@ const SLICE_MIN: usize = 256;
 /// (7 in the tests, so that every test crosses chunk borders).
 const DIST_CHUNK: usize = if cfg!(test) { 7 } else { 16_384 };
 const STALE_POINTS: u64 = 1_000;
+/// A stale hint of the stale pass: its share of the slice's index reads and of
+/// the decision (a per-entry lookup, `STALE_POINTS`, is the unbatched cost).
+const STALE_BATCHED_POINTS: u64 = 2;
 
 /// A resumable mark.
 #[derive(Debug)]
@@ -557,6 +597,9 @@ pub(crate) struct Mark {
     /// Entries whose index copy differs from the hint, by the copy's segment.
     confs: BTreeMap<SegId, Blocks<ConfRec>>,
     confs_n: usize,
+    /// Stale hints by the first bits of their prefix (as `id_buckets`).
+    stale_buckets: Vec<Blocks<StaleRec>>,
+    stale_n: usize,
     drain: Option<Drain>,
     /// Bytes of this mark's buffers (the sum over its lists, kept running).
     own_bytes: usize,
@@ -623,6 +666,8 @@ impl Mark {
             pending_n: 0,
             confs: BTreeMap::new(),
             confs_n: 0,
+            stale_buckets: Vec::new(),
+            stale_n: 0,
             drain: None,
             own_bytes: 0,
             failed: false,
@@ -656,7 +701,7 @@ impl Mark {
 
     /// Entries held in the buffers.
     fn buffered_len(&self) -> usize {
-        self.seg_refs_n + self.pending_n + self.confs_n
+        self.seg_refs_n + self.pending_n + self.confs_n + self.stale_n
     }
 
     pub(crate) fn heap_bytes(&self) -> usize {
@@ -672,6 +717,17 @@ impl Mark {
         (self.seen.capacity() + self.skip.capacity()) * 40
             + self.refs.capacity() * std::mem::size_of::<(u64, DataEntry)>()
             + self.buffer_bytes()
+            + self
+                .drain
+                .as_ref()
+                .and_then(|d| d.stale_cur.as_ref())
+                .map_or(0, |c| {
+                    c.work.capacity() * std::mem::size_of::<(StaleRec, Vec<IndexedChunk>)>()
+                        + c.work
+                            .iter()
+                            .map(|(_, v)| v.capacity() * std::mem::size_of::<IndexedChunk>())
+                            .sum::<usize>()
+                })
             + self.footers.heap_bytes()
             + self.existing.len() * 24
             + (self.orphan_ids.len() + self.orphan_overflow.len()) * 100
@@ -745,7 +801,7 @@ impl Mark {
         let which = match (&self.drain, &self.stage) {
             (Some(d), _) => match d.modes.last() {
                 Some(DrainMode::Footers) => 6,
-                Some(DrainMode::Resolve) => 7,
+                Some(DrainMode::Resolve | DrainMode::Stale) => 7,
                 _ => 8,
             },
             (None, Stage::Init) => 0,
@@ -831,6 +887,9 @@ impl Mark {
                 };
                 self.id_bits = id_bucket_bits(self.cfg.mark_mem_bytes);
                 self.id_buckets = (0..(1usize << self.id_bits))
+                    .map(|_| Blocks::default())
+                    .collect();
+                self.stale_buckets = (0..(1usize << self.id_bits))
                     .map(|_| Blocks::default())
                     .collect();
                 let sized = usize::try_from(need)
@@ -1206,6 +1265,7 @@ impl Mark {
             || !self.seg_refs.is_empty()
             || !self.confs.is_empty()
             || self.id_buckets.iter().any(|b| !b.is_empty())
+            || self.stale_buckets.iter().any(|b| !b.is_empty())
             || !self.refs.is_empty();
         if held && !mutant_skip && !after {
             self.begin_drain();
@@ -1229,7 +1289,12 @@ impl Mark {
     fn begin_drain(&mut self) {
         self.out.costs.drain_passes += 1;
         self.drain = Some(Drain {
-            modes: vec![DrainMode::Confirm, DrainMode::Resolve, DrainMode::Footers],
+            modes: vec![
+                DrainMode::Confirm,
+                DrainMode::Stale,
+                DrainMode::Resolve,
+                DrainMode::Footers,
+            ],
             ..Drain::default()
         });
     }
@@ -1239,6 +1304,7 @@ impl Mark {
         let has_work = match mode {
             DrainMode::Footers => self.seg_refs_n > 0,
             DrainMode::Resolve => self.pending_n > 0,
+            DrainMode::Stale => self.stale_n > 0,
             DrainMode::Confirm => self.confs_n > 0,
         };
         if let (true, Some(d)) = (has_work, self.drain.as_mut()) {
@@ -1246,6 +1312,10 @@ impl Mark {
                 if mode == DrainMode::Resolve {
                     d.bucket = 0;
                     d.pass_ids = 0;
+                }
+                if mode == DrainMode::Stale {
+                    d.stale_bucket = 0;
+                    d.stale_pass = 0;
                 }
                 d.modes.push(mode);
             }
@@ -1258,6 +1328,7 @@ impl Mark {
         let done = match mode {
             Some(DrainMode::Footers) => self.footers_unit(view)?,
             Some(DrainMode::Resolve) => self.resolve_unit(view)?,
+            Some(DrainMode::Stale) => self.stale_unit(view)?,
             Some(DrainMode::Confirm) => self.confirm_unit(view)?,
             None => true,
         };
@@ -1270,8 +1341,13 @@ impl Mark {
             // stage after it first.
             let over = self.own_bytes > buffer::share(self.cfg.mark_mem_bytes);
             match mode {
-                Some(DrainMode::Footers) if over => self.drain_push(DrainMode::Resolve),
-                Some(DrainMode::Resolve) if over => self.drain_push(DrainMode::Confirm),
+                Some(DrainMode::Footers) if over => {
+                    self.drain_push(DrainMode::Resolve);
+                    self.drain_push(DrainMode::Stale);
+                }
+                Some(DrainMode::Resolve | DrainMode::Stale) if over => {
+                    self.drain_push(DrainMode::Confirm);
+                }
                 _ => {}
             }
         }
@@ -1366,8 +1442,29 @@ impl Mark {
                         }
                     }
                     None => {
-                        points += STALE_POINTS;
-                        self.stale(view, &rec.prefix, hint, rec.ci)?;
+                        // Buffered by prefix for the stale pass; a block that
+                        // cannot be allocated resolves the hint now, per
+                        // entry (the same decision, slower).
+                        let sr = StaleRec {
+                            prefix: rec.prefix,
+                            hint,
+                            ci: rec.ci,
+                        };
+                        let idx = self.prefix_bucket(&sr.prefix);
+                        let pushed = match self.stale_buckets.get_mut(idx) {
+                            Some(b) => b.push(sr),
+                            None => Err(sr),
+                        };
+                        match pushed {
+                            Ok(added) => {
+                                self.own_bytes += added;
+                                self.stale_n += 1;
+                            }
+                            Err(_) => {
+                                points += STALE_POINTS;
+                                self.stale(view, &rec.prefix, hint, rec.ci)?;
+                            }
+                        }
                     }
                 }
                 // Work is bounded by points, stale hints and fallbacks
@@ -1529,6 +1626,7 @@ impl Mark {
                         copy: c.hint,
                         hint: p.hint,
                         ci: p.ci,
+                        stale: false,
                     };
                     let list = self.confs.entry(c.hint.seg).or_default();
                     match list.push(rec) {
@@ -1549,6 +1647,248 @@ impl Mark {
             }
         }
         Ok(())
+    }
+
+    /// Stale pass: the stale hints in prefix order, `want` of them per slice,
+    /// one `get_by_prefixes` for the slice (each memtable entry and run block
+    /// once, not once per hint), then the candidates confirmed against their
+    /// segments' footers within the unit's points. Returns true when no stale
+    /// hint is left.
+    fn stale_unit(&mut self, view: &GcView<'_>) -> Result<bool> {
+        if let Some(cur) = self.drain.as_mut().and_then(|d| d.stale_cur.take()) {
+            return self.stale_confirm(view, cur);
+        }
+        // A slice reads the index ranges of its prefixes, as a lookup slice
+        // does: the same size rule, and at most what a unit's points allow.
+        let pass = {
+            let pending = self.stale_n;
+            match self.drain.as_mut() {
+                Some(d) => {
+                    if d.stale_pass == 0 {
+                        d.stale_pass = pending;
+                    }
+                    d.stale_pass
+                }
+                None => pending,
+            }
+        };
+        let index_bytes: u64 = self.out.runs.iter().map(|r| r.size_bytes).sum();
+        let want = usize::try_from(SLICE_BYTES.saturating_mul(pass as u64) / index_bytes.max(1))
+            .unwrap_or(usize::MAX)
+            .max(SLICE_MIN)
+            .min(self.cfg.resolve_batch)
+            .min(usize::try_from(UNIT_POINTS / STALE_BATCHED_POINTS).unwrap_or(usize::MAX))
+            .max(1);
+        let mut bucket = self.drain.as_ref().map_or(0, |d| d.stale_bucket);
+        let mut slice: Vec<StaleRec> = Vec::new();
+        while slice.len() < want && bucket < self.stale_buckets.len() {
+            let Some(b) = self.stale_buckets.get_mut(bucket) else {
+                break;
+            };
+            let (_, freed) = b.take_front(want - slice.len(), &mut slice);
+            let empty = b.is_empty();
+            self.own_bytes = self.own_bytes.saturating_sub(freed);
+            if empty {
+                bucket += 1;
+            }
+        }
+        if let Some(d) = self.drain.as_mut() {
+            d.stale_bucket = bucket;
+        }
+        self.stale_n = self
+            .stale_n
+            .checked_sub(slice.len())
+            .ok_or(Error::Corrupt {
+                what: "gc mark",
+                detail: "stale pass took more hints than were buffered",
+            })?;
+        #[cfg(test)]
+        if FINISH_MUTANT.with(std::cell::Cell::get) == FinishMutant::StaleSliceBorder {
+            slice.pop();
+        }
+        if slice.is_empty() {
+            return match (self.stale_n, bucket) {
+                (0, _) => {
+                    if let Some(d) = self.drain.as_mut() {
+                        d.stale_pass = 0;
+                    }
+                    Ok(true)
+                }
+                (_, b) if b > 0 => {
+                    // Hints arrived behind the cursor: look again from 0.
+                    if let Some(d) = self.drain.as_mut() {
+                        d.stale_bucket = 0;
+                    }
+                    Ok(false)
+                }
+                _ => Err(Error::Corrupt {
+                    what: "gc mark",
+                    detail: "stale hints without a bucket",
+                }),
+            };
+        }
+        let looked = self.stale_lookup(view, slice)?;
+        // A hint with one candidate (the id's current copy: nearly every
+        // stale hint) is confirmed in the segment-ordered confirm pass, where
+        // each footer is read once, not at random in prefix order (a footer
+        // cache smaller than the volume would read one per hint). A hint with
+        // none is decided now (no footer to read); one with several is
+        // decided in this pass, within the unit's points.
+        let mut rest = StaleCur::default();
+        for (rec, cands) in looked.work {
+            match cands.as_slice() {
+                [] => self.stale_unresolved(rec.hint, rec.ci),
+                [c] => {
+                    let conf = ConfRec {
+                        id: c.id,
+                        copy: c.hint,
+                        hint: rec.hint,
+                        ci: rec.ci,
+                        stale: true,
+                    };
+                    let list = self.confs.entry(c.hint.seg).or_default();
+                    match list.push(conf) {
+                        Ok(added) => {
+                            self.own_bytes += added;
+                            self.confs_n += 1;
+                            self.out.costs.confirm_records += 1;
+                        }
+                        Err(_) => {
+                            if list.is_empty() {
+                                self.confs.remove(&c.hint.seg);
+                            }
+                            self.stale_decide(view, rec.hint, rec.ci, &cands)?;
+                        }
+                    }
+                }
+                _ => rest.work.push((rec, cands)),
+            }
+        }
+        if !rest.work.is_empty() {
+            if let Some(d) = self.drain.as_mut() {
+                d.stale_cur = Some(rest);
+            }
+        }
+        Ok(false)
+    }
+
+    /// The candidates of the slice's prefixes, from one `get_by_prefixes`
+    /// (equal to `get_by_prefix` per prefix; compared with it in the
+    /// cross-check mode, in the same unit, where nothing mutates the index).
+    fn stale_lookup(&mut self, view: &GcView<'_>, mut slice: Vec<StaleRec>) -> Result<StaleCur> {
+        slice.sort_unstable_by(|a, b| {
+            a.prefix
+                .as_bytes()
+                .cmp(b.prefix.as_bytes())
+                .then(a.ci.cmp(&b.ci))
+        });
+        let mut uniq: Vec<IdPrefix> = slice.iter().map(|r| r.prefix).collect();
+        uniq.dedup();
+        let before = view.index.read_stats();
+        let t0 = std::time::Instant::now();
+        let got = view.index.get_by_prefixes(&uniq);
+        let us = micros(t0);
+        let after = view.index.read_stats();
+        let c = &mut self.out.costs;
+        c.prefix_lookups += uniq.len() as u64;
+        c.prefix_us = c.prefix_us.saturating_add(us);
+        c.index_blocks += after.blocks.saturating_sub(before.blocks);
+        c.index_bytes += after.bytes.saturating_sub(before.bytes);
+        let answers = match got {
+            Ok(a) => a,
+            Err(e) if e.kind() == ErrorKind::Unsupported => vec![Vec::new(); uniq.len()],
+            Err(e) => return Err(e),
+        };
+        if answers.len() != uniq.len() {
+            return Err(Error::Corrupt {
+                what: "index",
+                detail: "get_by_prefixes answered a different number of prefixes",
+            });
+        }
+        if self.cfg.index_cross_check {
+            let mut bad = 0u64;
+            for (p, a) in uniq.iter().zip(&answers) {
+                let want = match view.index.get_by_prefix(p) {
+                    Ok(w) => w,
+                    Err(e) if e.kind() == ErrorKind::Unsupported => Vec::new(),
+                    Err(e) => return Err(e),
+                };
+                if want != *a {
+                    bad += 1;
+                }
+            }
+            if bad > 0 {
+                self.out.costs.index_mismatch += bad;
+                tracing::error!(bad, "gc mark: get_by_prefixes differs from get_by_prefix");
+                return Err(Error::Corrupt {
+                    what: "index",
+                    detail: "get_by_prefixes differs from get_by_prefix",
+                });
+            }
+        }
+        let mut work = Vec::with_capacity(slice.len());
+        let mut u = 0usize;
+        for r in slice {
+            while uniq.get(u) != Some(&r.prefix) {
+                u += 1;
+                if u >= uniq.len() {
+                    return Err(Error::Corrupt {
+                        what: "index",
+                        detail: "stale hint without an answer",
+                    });
+                }
+            }
+            let cands = answers.get(u).cloned().ok_or(Error::Corrupt {
+                what: "index",
+                detail: "stale hint without an answer",
+            })?;
+            work.push((r, cands));
+        }
+        Ok(StaleCur { work, pos: 0 })
+    }
+
+    /// Decides the records of a stale slice, in order, within a unit's
+    /// points: a record is [`STALE_BATCHED_POINTS`], a footer load
+    /// [`LOAD_POINTS`], and the footers the next records need are read
+    /// together. The rest waits in the drain for the next unit.
+    fn stale_confirm(&mut self, view: &GcView<'_>, mut cur: StaleCur) -> Result<bool> {
+        let started = std::time::Instant::now();
+        let mut points = 0u64;
+        while cur.pos < cur.work.len() && points < UNIT_POINTS && started.elapsed() < UNIT_TIME {
+            let Some((rec, cands)) = cur.work.get(cur.pos) else {
+                break;
+            };
+            if cands.iter().any(|c| !self.footers.contains(c.hint.seg)) {
+                let mut ahead: Vec<SegId> = Vec::new();
+                for (_, cs) in cur.work[cur.pos..].iter().take(256) {
+                    for c in cs {
+                        if !self.footers.contains(c.hint.seg) && !ahead.contains(&c.hint.seg) {
+                            ahead.push(c.hint.seg);
+                        }
+                    }
+                    if ahead.len() >= crate::footers::PREFETCH_THREADS {
+                        break;
+                    }
+                }
+                if self.footers.prefetch(view.segments, &ahead) > 0 {
+                    points += ROUND_POINTS;
+                }
+            }
+            for c in cands {
+                if !self.footers.contains(c.hint.seg) {
+                    points += LOAD_POINTS;
+                }
+            }
+            points += STALE_BATCHED_POINTS;
+            self.stale_decide(view, rec.hint, rec.ci, cands)?;
+            cur.pos += 1;
+        }
+        if cur.pos < cur.work.len() {
+            if let Some(d) = self.drain.as_mut() {
+                d.stale_cur = Some(cur);
+            }
+        }
+        Ok(false)
     }
 
     /// Confirm pass: each copy segment's footer once; the outcome of
@@ -1597,7 +1937,13 @@ impl Mark {
                 let confirmed = footer
                     .as_ref()
                     .is_some_and(|f| f.id_at(&r.copy).as_ref() == Some(&r.id));
-                if confirmed {
+                if r.stale {
+                    if confirmed {
+                        self.stale_copy(r.hint, r.ci, &r.copy, &r.id);
+                    } else {
+                        self.stale_unresolved(r.hint, r.ci);
+                    }
+                } else if confirmed {
                     self.live(r.copy, r.ci);
                     #[cfg(test)]
                     if FINISH_MUTANT.with(std::cell::Cell::get) == FinishMutant::DepDropped {
@@ -1625,7 +1971,19 @@ impl Mark {
         top >> (16 - self.id_bits)
     }
 
-    /// A hint that does not land on its id: resolve through the index.
+    /// The first bits of the prefix: the stale bucket (`id_bucket` for a
+    /// prefix; a prefix has at least two bytes unless the volume is lean, and
+    /// a lean volume never gets here).
+    fn prefix_bucket(&self, prefix: &IdPrefix) -> usize {
+        let b = prefix.as_bytes();
+        let hi = usize::from(b.first().copied().unwrap_or(0));
+        let lo = usize::from(b.get(1).copied().unwrap_or(0));
+        ((hi << 8) | lo) >> (16 - self.id_bits)
+    }
+
+    /// A hint that does not land on its id: resolve through the index, one
+    /// prefix lookup (the per-entry path: `resolve_batch = 0`, a block that
+    /// could not be allocated; the batched path is the stale pass).
     fn stale(&mut self, view: &GcView<'_>, prefix: &IdPrefix, hint: Hint, ci: u64) -> Result<()> {
         let t0 = std::time::Instant::now();
         let got = view.index.get_by_prefix(prefix);
@@ -1636,28 +1994,56 @@ impl Mark {
             Err(e) if e.kind() == ErrorKind::Unsupported => Vec::new(),
             Err(e) => return Err(e),
         };
+        self.stale_decide(view, hint, ci, &cands)
+    }
+
+    /// The decision for a stale hint once the index's candidates for its
+    /// prefix are known: every candidate the footer of its segment confirms is
+    /// live (with an orphan dependency when it is not in the hinted segment);
+    /// none confirmed keeps the hinted segment, when it exists.
+    fn stale_decide(
+        &mut self,
+        view: &GcView<'_>,
+        hint: Hint,
+        ci: u64,
+        cands: &[IndexedChunk],
+    ) -> Result<()> {
         let mut found = false;
         for c in cands {
             if self.confirm(view, &c.id, &c.hint)? {
                 found = true;
-                self.live(c.hint, ci);
-                // The hinted segment does not hold the id at the hint (it is
-                // gone, or its footer lacks it): it cannot carry a
-                // dependency, whether it exists or not.
-                if c.hint.seg != hint.seg {
-                    self.orphan_dep(c.hint.seg, c.id);
-                }
+                self.stale_copy(hint, ci, &c.hint, &c.id);
             }
         }
         if !found {
-            self.out.unresolved += 1;
-            if self.existing.contains(&hint.seg) {
-                // Unresolvable but its segment exists: keep that segment.
-                self.live(hint, ci);
-                self.out.unindexed.insert(hint.seg);
-            }
+            self.stale_unresolved(hint, ci);
         }
         Ok(())
+    }
+
+    /// A stale hint's candidate the footer of its segment confirmed: live.
+    fn stale_copy(&mut self, hint: Hint, ci: u64, copy: &Hint, id: &ChunkId) {
+        self.live(*copy, ci);
+        // The hinted segment does not hold the id at the hint (it is gone, or
+        // its footer lacks it): it cannot carry a dependency, whether it
+        // exists or not.
+        if copy.seg != hint.seg {
+            self.orphan_dep(copy.seg, *id);
+        }
+    }
+
+    /// A stale hint no candidate confirmed.
+    fn stale_unresolved(&mut self, hint: Hint, ci: u64) {
+        #[cfg(test)]
+        if FINISH_MUTANT.with(std::cell::Cell::get) == FinishMutant::StaleFallbackDropped {
+            return;
+        }
+        self.out.unresolved += 1;
+        if self.existing.contains(&hint.seg) {
+            // Unresolvable but its segment exists: keep that segment.
+            self.live(hint, ci);
+            self.out.unindexed.insert(hint.seg);
+        }
     }
 
     /// Records the pending orphan copies whose ids `seg` holds. A footer that
@@ -1768,7 +2154,7 @@ pub(crate) fn liveness_with(
 
 #[cfg(test)]
 mod tests {
-    use lunix_format::ExtentKind;
+    use lunix_format::{ExtentKind, ObjId};
     use lunix_iface::map::ChunkNo;
 
     use super::*;
@@ -1809,6 +2195,124 @@ mod tests {
         assert!(m.out.deps.is_empty(), "z cannot carry the dependency");
         assert!(m.out.orphan_deps.contains(&y), "{:?}", m.out.orphan_deps);
         assert_eq!(m.orphan_ids.get(&id), Some(&y), "y is above named_high 0");
+    }
+
+    /// What the delete rule reads of a mark's stale-hint decisions, sorted.
+    fn decided(m: &Mark) -> String {
+        let live: BTreeSet<(SegId, u32, u32, u64)> = m
+            .out
+            .live
+            .iter()
+            .flat_map(|(seg, v)| v.iter().map(|x| (*seg, x.hint.off, x.hint.clen, x.ci)))
+            .collect();
+        format!(
+            "{live:?}\n{:?}\n{:?}\n{:?}\n{} {}\n{:?}",
+            m.out.deps,
+            m.out.orphan_deps,
+            m.out.unindexed,
+            m.out.unresolved,
+            m.out.live_count,
+            m.orphan_ids
+        )
+    }
+
+    /// The stale pass over `recs` (prefix, hint; the record's `ci` is its
+    /// position): buffered by prefix and drained, as the footer pass does.
+    fn stale_pass(s: &Sim, existing: &[SegId], recs: &[(IdPrefix, Hint)], batch: usize) -> Mark {
+        let mut cfg = s.cfg.gc;
+        cfg.resolve_batch = batch;
+        cfg.index_cross_check = true;
+        let mut m = Mark::new(cfg, 0, BTreeSet::new());
+        m.existing = existing.iter().copied().collect();
+        m.id_bits = 0;
+        m.stale_buckets = vec![Blocks::default()];
+        for (i, (prefix, hint)) in recs.iter().enumerate() {
+            let rec = StaleRec {
+                prefix: *prefix,
+                hint: *hint,
+                ci: i as u64,
+            };
+            m.own_bytes += m.stale_buckets[0].push(rec).expect("block");
+            m.stale_n += 1;
+        }
+        s.with_view(|v| {
+            m.out.runs = v.index.all_runs().expect("runs");
+            m.begin_drain();
+            while m.drain.is_some() {
+                m.drain_unit(v).expect("drain unit");
+            }
+        });
+        assert_eq!(m.buffered_len(), 0, "every stale hint was decided");
+        m
+    }
+
+    /// The four outcomes of a stale hint (a copy confirmed whether the hinted
+    /// segment exists or not; none confirmed, the segment kept or not), the
+    /// same prefix twice, over every slice size: the decisions of the
+    /// per-entry `stale`, and the two mutants of the stale pass change them.
+    #[test]
+    fn the_stale_pass_decides_each_outcome_as_the_per_entry_lookup_does() {
+        const CS: u32 = 16 << 10;
+        let mut cfg = SimCfg::new(CS, IdLen::Sixteen);
+        cfg.segment_target = u64::from(CS) * 8;
+        let mut s = Sim::new(cfg);
+        for i in 0..16 {
+            s.write(i, 200 + i);
+        }
+        s.commit().expect("commit");
+        let hint_of = |ci: u64| {
+            let e = s.map.get(ChunkNo(ci)).expect("get").expect("populated");
+            lunix_iface::map::entry_hint(&e)
+        };
+        let (y, z) = (hint_of(1).seg, hint_of(12).seg);
+        assert_ne!(y, z, "two segments");
+        let gone = ObjId::new(0, 999_999).expect("id");
+        let known = IdPrefix::of(
+            &s.codec.chunk_id(ExtentKind::Data, &data_of(201, CS)),
+            IdLen::Sixteen,
+        );
+        let known2 = IdPrefix::of(
+            &s.codec.chunk_id(ExtentKind::Data, &data_of(205, CS)),
+            IdLen::Sixteen,
+        );
+        let unknown = IdPrefix::of(&ChunkId([0x5a; 32]), IdLen::Sixteen);
+        let unknown2 = IdPrefix::of(&ChunkId([0xa5; 32]), IdLen::Sixteen);
+        let bogus = |seg| Hint {
+            seg,
+            off: 1,
+            clen: 1,
+        };
+        let recs = [
+            (known, bogus(z)),
+            (known, bogus(gone)),
+            (known2, bogus(gone)),
+            (unknown, bogus(z)),
+            (unknown2, bogus(gone)),
+            (unknown, bogus(y)),
+        ];
+        let mut oracle = Mark::new(s.cfg.gc, 0, BTreeSet::new());
+        oracle.existing = [y, z].into_iter().collect();
+        for (i, (p, h)) in recs.iter().enumerate() {
+            s.with_view(|v| oracle.stale(v, p, *h, i as u64))
+                .expect("stale");
+        }
+        assert_eq!(oracle.out.unresolved, 3, "three hints resolve to nothing");
+        assert!(oracle.out.unindexed.contains(&z) && oracle.out.unindexed.contains(&y));
+        assert!(!oracle.out.orphan_deps.is_empty());
+        let want = decided(&oracle);
+        for batch in [1usize, 2, 3, 1 << 16] {
+            let m = stale_pass(&s, &[y, z], &recs, batch);
+            assert_eq!(decided(&m), want, "batch {batch}");
+        }
+        for mutant in [
+            FinishMutant::StaleSliceBorder,
+            FinishMutant::StaleFallbackDropped,
+        ] {
+            FINISH_MUTANT.with(|c| c.set(mutant));
+            let m = stale_pass(&s, &[y, z], &recs, 3);
+            FINISH_MUTANT.with(|c| c.set(FinishMutant::None));
+            assert_ne!(decided(&m), want, "{mutant:?} went unseen");
+        }
     }
 
     // ----------------------------------------------------- the Hold stage

@@ -114,7 +114,7 @@ fn live_copies(
 
 /// Drives a mark over a changing index and judges it; `Err` says what is
 /// unprotected.
-fn run(batch: usize, mem: usize) -> Result<(), String> {
+fn run(batch: usize, mem: usize, stale: bool) -> Result<(), String> {
     let s = volume();
     let (_dir, lsm) = lsm_of(&s);
     let ents = entries(&s, &lsm);
@@ -131,6 +131,38 @@ fn run(batch: usize, mem: usize) -> Result<(), String> {
         let new = w.append_extent(id, None, &bytes).expect("append");
         w.seal(None).expect("seal");
         lsm.insert(*id, new).expect("insert");
+    }
+    // The extents of every entry, read while their segments exist: the events
+    // below copy from these.
+    let mut payload: Vec<Vec<u8>> = Vec::new();
+    for (_, _, h) in &ents {
+        let mut b = Vec::new();
+        s.store.read_extent(h, &mut b).expect("read");
+        payload.push(b);
+    }
+    // Stale hints: every id of two more segments gets a new, sealed copy and
+    // the segments are deleted, so the map entries that hint them resolve by
+    // prefix (the stale pass), and the mutations below land between its units.
+    let mut doomed: BTreeSet<SegId> = BTreeSet::new();
+    if stale {
+        let pick: BTreeSet<SegId> = ents
+            .iter()
+            .filter(|e| e.0 == 3 || e.0 == 17)
+            .map(|e| e.2.seg)
+            .collect();
+        for (i, (_, id, old)) in ents.iter().enumerate() {
+            if pick.contains(&old.seg) {
+                let mut w = s.store.open_segment().expect("segment");
+                let new = w.append_extent(id, None, &payload[i]).expect("append");
+                w.seal(None).expect("seal");
+                lsm.insert(*id, new).expect("insert");
+            }
+        }
+        for seg in &pick {
+            lunix_iface::store::SegmentStore::delete(&s.store, *seg).expect("delete");
+        }
+        doomed = pick;
+        assert!(!doomed.is_empty());
     }
     let mut cfg: GcConfig = s.cfg.gc;
     cfg.resolve_batch = batch;
@@ -152,16 +184,18 @@ fn run(batch: usize, mem: usize) -> Result<(), String> {
         }
         // One event between every two units, rotating through the kinds and
         // the ids.
-        let (_, id, old) = ents[(step * 7) % ents.len()];
+        let which = (step * 7) % ents.len();
+        let (_, id, old) = ents[which];
         let upto = ents.iter().map(|e| e.2.seg).max().expect("seg");
         match step % 5 {
             0 | 1 => {
                 // A new copy in a new segment: sealed or left open.
-                let mut bytes = Vec::new();
-                s.store.read_extent(&old, &mut bytes).expect("read");
                 let mut w = s.store.open_segment().expect("segment");
-                let new = w.append_extent(&id, None, &bytes).expect("append");
-                if step.is_multiple_of(5) {
+                let new = w.append_extent(&id, None, &payload[which]).expect("append");
+                // The index only holds sealed segments' copies (`insert`'s
+                // contract): an id whose hinted segment is gone has no
+                // other copy to fall back on, so its new copies are sealed.
+                if step.is_multiple_of(5) || doomed.contains(&old.seg) {
                     w.seal(None).expect("seal");
                 } else {
                     unsealed.push(w);
@@ -188,11 +222,26 @@ fn run(batch: usize, mem: usize) -> Result<(), String> {
         "{units} units, {step} events, {flags} flags"
     );
     let l = m.into_liveness();
+    if stale {
+        assert!(
+            l.costs.prefix_lookups >= 1 && l.costs.index_mismatch == 0,
+            "the stale pass ran and its answers equal `get_by_prefix`: {:?}",
+            l.costs
+        );
+    }
     let copies = live_copies(&s, &l);
     for (ci, id, h) in &ents {
         let segs = copies.get(id).ok_or(format!(
             "ci {ci}: no live copy of its id (batch {batch}, mem {mem})"
         ))?;
+        if doomed.contains(&h.seg) {
+            // A stale hint: the hinted segment is gone, so the copy's segment
+            // must be an orphan dependency (and live).
+            if !segs.iter().any(|x| l.orphan_deps.contains(x)) {
+                return Err(format!("ci {ci}: stale hint without an orphan dependency"));
+            }
+            continue;
+        }
         let live_here = l.live_in(h.seg).iter().any(|x| x.hint == *h);
         // A hinted segment with no live extent at all is a delete candidate:
         // it must wait for the copy (`deps`) or be left alone (`unindexed`).
@@ -213,7 +262,19 @@ fn run(batch: usize, mem: usize) -> Result<(), String> {
 fn index_changes_between_units_never_leave_an_entry_unprotected() {
     for batch in [1usize, 7, 64, 1 << 16] {
         for mem in [1usize, 1 << 20, usize::MAX] {
-            run(batch, mem).expect("protected");
+            run(batch, mem, false).expect("protected");
+        }
+    }
+}
+
+/// The same with stale hints: the stale pass looks the prefixes up between
+/// the same events (new copies, flags, persists and merges), and its answers
+/// are compared with `get_by_prefix` at the instant of each slice.
+#[test]
+fn index_changes_between_units_never_leave_a_stale_hint_unprotected() {
+    for batch in [1usize, 7, 64, 1 << 16] {
+        for mem in [1usize, 1 << 20, usize::MAX] {
+            run(batch, mem, true).expect("protected");
         }
     }
 }
@@ -223,7 +284,17 @@ fn index_changes_between_units_never_leave_an_entry_unprotected() {
 #[test]
 fn a_forgotten_dependency_is_seen() {
     FINISH_MUTANT.with(|c| c.set(FinishMutant::DepDropped));
-    let r = run(7, usize::MAX);
+    let r = run(7, usize::MAX, false);
     FINISH_MUTANT.with(|c| c.set(FinishMutant::None));
     assert!(r.is_err(), "DepDropped went unseen");
+}
+
+/// A stale pass that drops the last hint of every slice leaves an entry with
+/// no live copy.
+#[test]
+fn a_dropped_stale_hint_is_seen() {
+    FINISH_MUTANT.with(|c| c.set(FinishMutant::StaleSliceBorder));
+    let r = run(7, usize::MAX, true);
+    FINISH_MUTANT.with(|c| c.set(FinishMutant::None));
+    assert!(r.is_err(), "StaleSliceBorder went unseen");
 }

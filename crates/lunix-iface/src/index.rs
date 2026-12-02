@@ -98,6 +98,24 @@ pub fn ensure_ascending(ids: &[ChunkId]) -> Result<()> {
     }
 }
 
+/// Checks the input of `get_by_prefixes`: prefixes of one length, strictly
+/// ascending by their bytes.
+///
+/// # Errors
+/// `Invalid` for a list that is not.
+pub fn ensure_prefixes_ascending(prefixes: &[IdPrefix]) -> Result<()> {
+    let ok = prefixes
+        .windows(2)
+        .all(|w| w[0].id_len() == w[1].id_len() && w[0].as_bytes() < w[1].as_bytes());
+    if ok {
+        Ok(())
+    } else {
+        Err(crate::Error::invalid(
+            "get_by_prefixes: prefixes must be of one length and strictly ascending",
+        ))
+    }
+}
+
 /// The chunk index. `Send + Sync`.
 pub trait ChunkIndex: Send + Sync {
     /// The dedup lookup. **Never** returns an entry of a condemned segment, from
@@ -134,6 +152,23 @@ pub trait ChunkIndex: Send + Sync {
     /// fallback, DESIGN section 7). The caller confirms each against the full
     /// id. Volumes with `id_len = 0` have no prefix: `Unsupported`.
     fn get_by_prefix(&self, prefix: &IdPrefix) -> Result<Vec<IndexedChunk>>;
+
+    /// `get_by_prefix` for many prefixes in one call (the mark's batched
+    /// stale-hint lookup): `prefixes` must be of one length and **strictly
+    /// ascending** by their bytes (`Invalid` otherwise), and the answer for
+    /// `prefixes[i]` must equal `get_by_prefix(&prefixes[i])` **exactly** (the
+    /// same candidates in the same order), answered from one instant of the
+    /// index. The default is the per-prefix loop (the oracle of the tests);
+    /// an index that overrides it reads each memtable entry and each run
+    /// block once for the whole list.
+    ///
+    /// # Errors
+    /// `Invalid` for an input that is not strictly ascending; whatever
+    /// `get_by_prefix` would return for the first prefix that fails.
+    fn get_by_prefixes(&self, prefixes: &[IdPrefix]) -> Result<Vec<Vec<IndexedChunk>>> {
+        ensure_prefixes_ascending(prefixes)?;
+        prefixes.iter().map(|p| self.get_by_prefix(p)).collect()
+    }
 
     /// Records `id` at `hint`. The caller guarantees the segment is **sealed**;
     /// the entry stays in the memtable until `persist` covers its segment.

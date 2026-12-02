@@ -22,7 +22,7 @@ use lunix_format::index_run::{
     IndexEntry, BLOCK_LEN, ENTRIES_PER_BLOCK, ENTRY_LEN, MAGIC, MAX_BLOCKS, MAX_COVERED,
     TRAILER_LEN,
 };
-use lunix_format::{ChunkId, ObjId, RunId, SegId};
+use lunix_format::{ChunkId, IdPrefix, ObjId, RunId, SegId};
 use lunix_iface::{Error, Result};
 
 use crate::bloom::Bloom;
@@ -107,6 +107,15 @@ fn id_head(id: &[u8]) -> u64 {
         *d = *s;
     }
     u64::from_be_bytes(h)
+}
+
+/// The lowest and the highest id that start with `p`.
+pub(crate) fn prefix_bounds(p: &IdPrefix) -> (ChunkId, ChunkId) {
+    let bytes = p.as_bytes();
+    let (mut lo, mut hi) = ([0u8; 32], [0xffu8; 32]);
+    lo[..bytes.len()].copy_from_slice(bytes);
+    hi[..bytes.len()].copy_from_slice(bytes);
+    (ChunkId(lo), ChunkId(hi))
 }
 
 fn entry_id(buf: &Block, j: usize) -> &[u8] {
@@ -400,6 +409,67 @@ impl Run {
                 floor = pos;
             }
             k = j;
+        }
+        Ok(())
+    }
+
+    /// The ids that start with `prefixes[i]`, for every `i`, appended to
+    /// `found` as `(i, id)` in ascending order of `i` and then of the id (the
+    /// ids [`iter_from`](Self::iter_from) from the prefix's lowest id yields
+    /// up to its highest). `prefixes` ascend and have one length, so their
+    /// ranges ascend and so do their blocks: a block is read once however
+    /// many prefixes land in it (a sorted slice of stale hints shares
+    /// blocks), and the first block of a range is the one `iter_from` starts
+    /// in. A damaged block that holds a range fails the call.
+    pub(crate) fn prefix_ids(
+        &self,
+        prefixes: &[IdPrefix],
+        found: &mut Vec<(usize, ChunkId)>,
+        reads: &mut Reads,
+    ) -> Result<()> {
+        let nblocks = self.firsts.len();
+        let mut buf: Box<Block> = Box::new([0; BLOCK_LEN]);
+        // The block in `buf` and its entry count.
+        let mut loaded: Option<(usize, usize)> = None;
+        for (pi, p) in prefixes.iter().enumerate() {
+            let (lo, hi) = prefix_bounds(p);
+            let mut block = self.firsts.partition_point(|f| f <= &lo).saturating_sub(1);
+            while block < nblocks {
+                let count = match loaded {
+                    Some((b, c)) if b == block => c,
+                    _ => {
+                        let c = self.read_block(block, &mut buf)?;
+                        reads.blocks += 1;
+                        reads.bytes += BLOCK_LEN as u64;
+                        loaded = Some((block, c));
+                        c
+                    }
+                };
+                // The first entry >= lo, then every entry up to hi.
+                let (mut a, mut z) = (0usize, count);
+                while a < z {
+                    let mid = a + (z - a) / 2;
+                    if entry_id(&buf, mid) < &lo.0[..] {
+                        a = mid + 1;
+                    } else {
+                        z = mid;
+                    }
+                }
+                let mut past = false;
+                for j in a..count {
+                    let e = entry_id(&buf, j);
+                    if e > &hi.0[..] {
+                        past = true;
+                        break;
+                    }
+                    found.push((pi, entry_at(&buf, j)?.chunk_id));
+                }
+                // The next block starts above hi: nothing more of this range.
+                if past || self.firsts.get(block + 1).is_none_or(|f| f > &hi) {
+                    break;
+                }
+                block += 1;
+            }
         }
         Ok(())
     }
