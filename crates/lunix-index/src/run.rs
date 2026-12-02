@@ -55,6 +55,9 @@ pub(crate) const WINDOW_BLOCKS: usize = 256;
 /// bridges (128 KiB of blocks read and not judged).
 pub(crate) const WINDOW_GAP: usize = 32;
 
+/// The most bytes of one run a `prefetch` asks for (4 MiB).
+pub(crate) const PREFETCH_BYTES: u64 = 4 << 20;
+
 /// Ids of one block `lookup_many` probes in the filter before it reads the
 /// block regardless: a probe costs about a quarter of what reading, checking
 /// and searching a 4 KiB block does, so past four ids the probes cost more
@@ -399,6 +402,31 @@ impl Run {
             k = j;
         }
         Ok(())
+    }
+
+    /// Asks the kernel to read the blocks that `first..=last` can touch, in
+    /// the background (`posix_fadvise(WILLNEED)`), so that the runs of one
+    /// lookup are read in parallel and in order instead of one synchronous
+    /// window after the other. Only for a range that fits [`PREFETCH_BYTES`]
+    /// (a contiguous slice of sorted ids does; a batch spread over the whole id
+    /// space is read in full anyway). Advice only: a failure changes nothing.
+    pub(crate) fn prefetch(&self, first: &ChunkId, last: &ChunkId) {
+        let b0 = self
+            .firsts
+            .partition_point(|f| f <= first)
+            .saturating_sub(1);
+        let b1 = self.firsts.partition_point(|f| f <= last).saturating_sub(1);
+        let blocks = b1.saturating_sub(b0) + 1;
+        let len = (blocks as u64) * BLOCK_LEN as u64;
+        if len > PREFETCH_BYTES {
+            return;
+        }
+        let _ = rustix::fs::fadvise(
+            &self.file,
+            (b0 as u64) * BLOCK_LEN as u64,
+            std::num::NonZeroU64::new(len),
+            rustix::fs::Advice::WillNeed,
+        );
     }
 
     /// Blocks in the run (tests).

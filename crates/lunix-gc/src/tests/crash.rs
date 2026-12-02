@@ -209,6 +209,9 @@ fn check_pg(
         let needed = if id_len == IdLen::Zero && p.starts_with("gc.compact.") {
             // Lean volumes never compact.
             0
+        } else if id_len == IdLen::Zero && *p == "gc.mark.drain" {
+            // A lean volume resolves by hint: nothing is buffered.
+            0
         } else if p.starts_with("gc.recheck.") && !fast {
             // Only a recheck-only pass reaches it.
             0

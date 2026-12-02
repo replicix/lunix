@@ -692,6 +692,13 @@ impl ChunkIndex for LsmIndex {
                 None => unresolved.push(i),
             }
         }
+        if let (Some(first), Some(last)) = (ids.first(), ids.last()) {
+            // Start the reads of every run before the first one is waited
+            // for: with cold page cache the runs are read in parallel.
+            for run in &snap.runs {
+                run.prefetch(first, last);
+            }
+        }
         let mut reads = Reads::default();
         let mut buf: Vec<u8> = Vec::new();
         let nruns = snap.runs.len();

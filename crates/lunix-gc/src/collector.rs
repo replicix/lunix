@@ -2044,7 +2044,14 @@ impl Gc {
     /// cross-check counted before it failed is added to the totals here.
     fn mark_unit(&mut self, m: &mut Mark, view: &GcView<'_>) -> Result<bool> {
         match m.unit(view) {
-            Ok(done) => Ok(done),
+            Ok(done) => {
+                // Between two units of the buffered resolve (P2 review S7): a
+                // kill here loses only memory.
+                if m.drain_active() {
+                    point!(self.points, "gc.mark.drain");
+                }
+                Ok(done)
+            }
             Err(e) => {
                 self.mark_stats.total.index_mismatch = self
                     .mark_stats
@@ -2082,6 +2089,16 @@ impl Gc {
             t.segments += c.segments;
             t.footer_cap_bytes = t.footer_cap_bytes.max(c.footer_cap_bytes);
             t.footer_peak_bytes = t.footer_peak_bytes.max(c.footer_peak_bytes);
+            t.footers_us += c.footers_us;
+            t.resolve_us += c.resolve_us;
+            t.confirm_us += c.confirm_us;
+            t.drain_passes += c.drain_passes;
+            t.confirm_records += c.confirm_records;
+            if c.max_unit_us > t.max_unit_us {
+                t.max_unit_us = c.max_unit_us;
+                t.max_unit_stage = c.max_unit_stage;
+            }
+            t.buffer_peak_bytes = t.buffer_peak_bytes.max(c.buffer_peak_bytes);
             self.mark_stats.last = *c;
             self.mark_stats.marks += 1;
             tracing::info!(
@@ -2093,6 +2110,14 @@ impl Gc {
                 leaves_ms = c.leaves_us / 1000,
                 finish_ms = c.finish_us / 1000,
                 hold_ms = c.hold_us / 1000,
+                footers_ms = c.footers_us / 1000,
+                resolve_ms = c.resolve_us / 1000,
+                confirm_ms = c.confirm_us / 1000,
+                drain_passes = c.drain_passes,
+                confirm_records = c.confirm_records,
+                max_unit_ms = c.max_unit_us / 1000,
+                max_unit_stage = c.max_unit_stage,
+                buffer_peak_mib = c.buffer_peak_bytes >> 20,
                 footer_loads = c.footer_loads,
                 footer_hits = c.footer_hits,
                 footer_load_ms = c.footer_load_us / 1000,

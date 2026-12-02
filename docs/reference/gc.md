@@ -360,17 +360,21 @@ in its compaction does nothing and does not count.
 **The bound.** With M the mark time and g the short segment grace: the old urgent pass cost M when something was past its
 grace, else 2M + g. The stepped call costs the rest of the mark in progress (at most M) when that mark can delete enough,
 else M for a fresh pass, and 2M + g + the ladder pause when nothing is past its grace yet (the first pass only condemns).
-It does not bound a stop under `full_timeout` by itself: that rests on M, which is why the footer cache is sized from the mark's
-listing and the recheck-only pass's duty cap is one times the mark. `space_short` (a commit that failed for space and needs
+It does not bound a stop under `full_timeout` by itself: that rests on M, which is why the mark reads each footer once and the index once per pass
+and the recheck-only pass's duty cap is one times the mark. `space_short` (a commit that failed for space and needs
 an answer) keeps the synchronous urgent pass, which now deletes **everything eligible** once its mark is paid for (it used
 to stop at `want`).
 
 ### The batched index lookup (B2, `ChunkIndex::get_many`)
 
 A mark resolves each map entry against the chunk index: the footer of the hinted segment gives the entry's chunk id, the index gives its **current copy**.
-Measured at 1.9 M entries that was 28-35 s of a 33-47 s mark (one 4 KiB `pread` per entry, random ids). The mark now collects the entries that have a footer id
-(`pending`), and when `resolve_batch` of them are waiting (default 65 536, `gc_resolve_batch` in `lunixd.toml`; 0 = per entry as before) and before the mark
-leaves its leaf stage, sorts them by id, removes duplicate ids and asks the index once: `get_many(ids)` with **strictly ascending** ids (any other input is `Invalid`).
+Measured at 70 M entries (1 TiB of 16 KiB chunks, `bench/phase1/gc/MARKSCALE.md`) the per-batch lookup cost 165-189 s: each batch of 64 K ids spread over the whole id space read about a third of the index
+(1.2 TB moved for a 3.4 GB index), and a random layout read the footers about once per entry (a footer cache of 256 MiB covers a tenth of 68 000 segments). **The mark now resolves in id order** (P2):
+the walk buffers the entries **by segment**; a **footer pass** reads each segment's footer once, in segment order (the next 32 together, in parallel), gets the id at `(off, clen)` (unchanged: the id must match the entry's prefix, else the stale path
+`get_by_prefix`) and moves the entry to an **id bucket** (first bits of the id); a **lookup pass** takes `resolve_batch` entries at a time (default 16 384) from the buckets in id order, sorts them, removes duplicate ids and asks the index
+once: `get_many(ids)` with **strictly ascending** ids (any other input is `Invalid`). A slice is contiguous in the id space, so each run is read once per pass front to back (3.4 GB for 70 M ids, not 1.2 TB); `LsmIndex::get_many` asks the kernel to read the
+slice's range of every run ahead (`posix_fadvise(WILLNEED)`, at most 4 MiB per run) before it searches them. An entry whose index copy is not its hint (a relocation the map has not seen: older retained FULLs and pins, an older duplicate) is **confirmed
+against the footer of the copy's segment in a confirm pass in segment order**, with the outcome of the per-entry `decide`; it is never skipped. `resolve_batch` 0 keeps the per-entry path (footer cache, `get` per id, leaf order): the oracle of the tests.
 `LsmIndex::get_many` takes **one read guard** (the memtable probe, the runs, `dropped` and `condemned` are one instant of the index), then searches the runs newest to oldest
 over the ids still unresolved, with the order of `get` exactly (the first run that holds an id decides; a hit in a dropped segment answers `None` and does not go older),
 **Bloom grouping and the merge (B2):** the ids of one block (they ascend) are probed in the run's bloom filter only while the group is at most 4 ids (`BLOOM_PROBES_PER_BLOCK`: a probe costs about a quarter of reading, checking and searching a block; the constant was set from the perf profile of the r1x1 mark, not tuned further, so provisional); a block whose ids the filter all rejects is not read, a larger group is read without a probe, and the block is searched by one merge pass with an eight-byte compare. The answers equal `get`'s, with one stated difference: a damaged block that holds an id the filter would reject fails `get_many` (fail closed) where `get` answers `None`.
@@ -378,12 +382,23 @@ reading each run in coalesced windows (blocks within 32 of each other, at most 2
 **The contract is equality with `get`, in both directions**: a missing answer is conservative for the mark (`live(hint)`, `unindexed`), but a wrong **older** answer is not (the extent a
 map entry hints would not be marked live), so the tests aim at that (mutants: skip the newest or a middle run, an older run overriding a newer answer, a dropped hit falling through,
 the memtable ignored, a block boundary off by one, a short window, a torn snapshot).
-**Cross-step invariant:** while a mark holds pending entries no segment is deleted, no index entry is retired or relocated (deletes and compaction are later phases of the same
-pass, a proposal is refused during a pass, an abort drops the mark with its pending entries); what a cut does meanwhile (new ids, a new copy of an id) is what a per-entry `get`
-can meet as well. The flush is part of the mark's own unit, so `Mark::run` (the synchronous urgent pass, a dry run, fsck's `liveness`) flushes too.
-**Memory:** `pending` 56 bytes per entry, the unique ids 32, the answers about 64: about 10 MiB per marking volume at the default batch, beyond the footer cache.
+**Cross-step invariant:** while a mark holds buffered entries no segment is deleted, no index entry is retired or relocated (deletes and compaction are later phases of the same
+pass, a proposal is refused during a pass, an abort drops the mark with its buffers); what a cut does meanwhile (new ids, a new copy of an id, runs persisted and merged) is what a per-entry `get`
+can meet as well: each slice is one `get_many` snapshot. The index is now read after the walk, up to a mark's length after the entry was buffered; a newer copy of an id can only make the answer a newer copy, which is
+confirmed against its footer (an unsealed copy fails the confirm: `live(hint)` and `unindexed`), as before. **The snapshot of the `Finish` stage is taken after the last buffered entry is resolved** (`begin_finish`
+refuses, and `finish` fails the mark, when entries are still buffered or a segment got its first live extent after the snapshot: that segment would be judged dead); `Hold` runs after it. Tests: `tests/mutate.rs` changes the
+index between every two units (new copies sealed and unsealed, condemned flags, persists with merges), and mutants of the finish order, of a slice border and of the confirm pass must fail the tests.
+**Memory.** The entry buffers (refs by segment 56 bytes, id buckets 56 bytes, confirm records 72 bytes) are lists of blocks that grow from 2 to 64 records, so a list that holds one record costs 112 bytes (a random layout puts a few entries of a walk unit into each of 68 000 segments),
+counted in one process counter against `mark_mem_bytes` (`gc_mark_mem_mb`, default **1024 MiB**, at least 16, `unbounded` an explicit choice). **The bound is divided by the marks that exist** (volumes marking at the same time): a mark holds at most its share, walks on while it is under it whatever the others hold, and drains when it is over,
+so one volume's buffers never make another drain after every unit. At its share the mark drains what it holds (footer pass, lookup pass, confirm pass) and walks on; each drain costs one more pass over the index (about 1 s warm at 70 M ids), so a 70 M entry
+mark (4.2 GiB unbounded) takes 5 drains at the default. The bound is a trigger, not a refusal: a mark that holds nothing always walks on, and a unit may pass it by what it produces
+(a walk unit: its records, 56 bytes each, and a first block of 112 bytes per segment it touches, so about 7 MiB plus up to 7 MiB on a random layout; a lookup slice about 1 MiB of confirm records). Beyond the bound a marking volume also holds its working set (the unit's entries, one slice: about 20 MiB), the footer cache (32 MiB floor,
+used by `Hold`, stale hints and the confirm pass; no longer sized from the listing) and the live set the mark returns (24 bytes per live extent: 1.6 GiB at 70 M). `Mark::heap_bytes` counts the buffers. A block that cannot be allocated is not buffered: that entry is resolved at once on the per-entry path (best effort: the lists and maps around the block still abort on exhaustion).
 `gc_index_cross_check` (default off) compares every batched answer with `get` for the same id in the same unit and fails the mark on a difference (`index_mismatch`); it is on in
 the tests (over a real `LsmIndex` built from the oracle's entries, with stale older copies in the oldest run) and was on in the measurement cells.
+**Order and the orphan cap.** The entries are decided in id order, not leaf order. `finish_segment` sorts by `(off, clen, ci)` and keeps the lowest `ci`, so the live set does not depend on the order. Which ids land in `orphan_ids` and which copies in `orphan_overflow`
+when the cap of 65 536 is exceeded does depend on arrival order, so `orphan_holds` of a pass over the cap can differ between the two paths; both hold every dead segment for the overflow, both are safe (the tests compare those cases by that predicate).
+**Units.** Every unit is bounded by work done: a lookup slice is at most `resolve_batch` ids and is cut to read about 4 MiB of index at the bytes per id the mark's earlier slices read (at least 256 ids; a churned index of 1 000 bytes per live id gives slices of about 4 000 ids), a footer or confirm unit 16 384 work points or 30 ms (a record 1, a round of 32 footer reads 8 192, a single footer read 400, a stale hint or an unbuffered entry 1 000, so a segment whose footer is gone costs about 16 lookups per unit; the first lookup slice is 256 ids), a walk unit `leaves_per_unit` (256) leaves; `max_unit_ms` in the mark's cost line is the longest.
 
 ### The mark's cost and its counters
 
@@ -391,9 +406,9 @@ the tests (over a real `LsmIndex` built from the oracle's entries, with stale ol
 (init, nodes, leaves, finish, hold), the footers read from the store, the cache hits and the time in the loads, the cache's
 cap and peak, `index.get` calls and time, `get_by_prefix` calls (stale hints) and time. The daemon log carries the same per
 mark (`gc mark cost`) and the ladder's own run (`gc: the space ladder ran an urgent pass`: want, freed, calls, time taken, pause).
-**The footer cache** is sized at the start of each mark from its listing: the sum over the segments of
+**The footer cache** of the per-entry path (`resolve_batch` 0) is sized at the start of each mark from its listing: the sum over the segments of
 `(size / chunk size + 1)` extents of 40 bytes, between `footer_cache_bytes` (32 MiB) and `footer_cache_cap_bytes`
-(32 MiB in the library, 256 MiB in `GcConfig::daemon`). The bound on the mark's footer memory is therefore
+(32 MiB in the library, 256 MiB in `GcConfig::daemon`); the batched mark keeps it at `footer_cache_bytes`. The bound on the mark's footer memory is therefore
 **per attached volume, during a mark, up to the cap** (256 MiB in the daemon; the compactor's own cache of
 `footer_cache_bytes` is not held at the same time, `Mark::finish` clears the mark's). A store of 16 KiB chunks needs
 about 41 KiB per 16 MiB segment, so 256 MiB covers about 6 000 segments (100 GiB); beyond the cap the cache reloads

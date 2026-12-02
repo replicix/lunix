@@ -2,12 +2,14 @@
 //! M17.B's; these live in the library so they can drive the private state.
 
 mod batch;
+mod budget;
 mod crash;
 mod equivalence;
 mod expedite;
 mod footercache;
 mod headroom;
 mod liveness;
+mod mutate;
 mod oracle;
 mod orphandeps;
 mod pgrace;

@@ -10,6 +10,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
+use lunix_format::segment::FooterBody;
 use lunix_format::{ChunkId, Hint, SegId};
 use lunix_iface::store::SegmentStore;
 use lunix_iface::{ErrorKind, Result};
@@ -28,6 +29,15 @@ impl CacheBytes {
         self.0
     }
 }
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: every thread start fails.
+    pub(crate) static FAIL_SPAWN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Footers one `prefetch` reads at once.
+pub(crate) const PREFETCH_THREADS: usize = 32;
 
 /// What the cache did (B2 measurement): reads from the store, answers from
 /// the cache, the real time of the reads and the most bytes held.
@@ -83,6 +93,10 @@ pub(crate) struct FooterCache {
     /// Bytes held now (the sum of `cost_of` over `map`).
     bytes: usize,
     map: HashMap<SegId, Option<Arc<FooterIndex>>>,
+    /// Footers read ahead by `prefetch`, taken by the `get` of their segment
+    /// (at most [`PREFETCH_THREADS`]; not counted in the bound: they are
+    /// consumed within the next few calls).
+    ready: HashMap<SegId, Result<FooterBody>>,
     order: VecDeque<SegId>,
     stats: FooterStats,
 }
@@ -95,6 +109,7 @@ impl FooterCache {
             cap_bytes: cap.0,
             bytes: 0,
             map: HashMap::new(),
+            ready: HashMap::new(),
             order: VecDeque::new(),
             stats: FooterStats::default(),
         }
@@ -109,6 +124,11 @@ impl FooterCache {
     /// footer is read; a smaller bound evicts at the next load).
     pub(crate) fn set_cap(&mut self, cap: CacheBytes) {
         self.cap_bytes = cap.0;
+    }
+
+    /// Whether the footer of `seg` is cached.
+    pub(crate) fn contains(&self, seg: SegId) -> bool {
+        self.map.contains_key(&seg) || self.ready.contains_key(&seg)
     }
 
     /// The figures so far.
@@ -130,13 +150,76 @@ impl FooterCache {
             self.stats.hits += 1;
             return Ok(f.clone());
         }
+        if let Some(read) = self.ready.remove(&seg) {
+            return self.insert_read(seg, read);
+        }
         let t0 = std::time::Instant::now();
         let read = store.footer(seg);
-        self.stats.loads += 1;
         self.stats.load_us = self
             .stats
             .load_us
             .saturating_add(u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX));
+        self.insert_read(seg, read)
+    }
+
+    /// Reads the footers of those of `segs` the cache lacks, concurrently
+    /// (at most [`PREFETCH_THREADS`]): the mark's footer pass walks the
+    /// segments in order, and on a disk each cold read is a round trip of
+    /// about half a millisecond that overlaps well. The store is only read
+    /// (`SegmentStore` is `Sync`); nothing else changes.
+    ///
+    /// Only a read that succeeded is kept: a failed read, a thread that could
+    /// not be started (the OS refused it) and a thread that panicked leave the
+    /// segment to [`get`](Self::get), which reads it serially and reports its
+    /// error. Returns how many footers it read.
+    pub(crate) fn prefetch(&mut self, store: &dyn SegmentStore, segs: &[SegId]) -> usize {
+        let missing: Vec<SegId> = segs
+            .iter()
+            .filter(|s| !self.map.contains_key(s) && !self.ready.contains_key(s))
+            .take(PREFETCH_THREADS)
+            .copied()
+            .collect();
+        if missing.len() < 2 {
+            return 0;
+        }
+        let t0 = std::time::Instant::now();
+        let reads: Vec<(SegId, Result<FooterBody>)> = std::thread::scope(|sc| {
+            let mut hs = Vec::with_capacity(missing.len());
+            for &seg in &missing {
+                #[cfg(test)]
+                if FAIL_SPAWN.with(std::cell::Cell::get) {
+                    break;
+                }
+                match std::thread::Builder::new().spawn_scoped(sc, move || (seg, store.footer(seg)))
+                {
+                    Ok(h) => hs.push(h),
+                    // No more threads: the rest is read serially by `get`.
+                    Err(_) => break,
+                }
+            }
+            hs.into_iter().filter_map(|h| h.join().ok()).collect()
+        });
+        self.stats.load_us = self
+            .stats
+            .load_us
+            .saturating_add(u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX));
+        let mut n = 0;
+        for (seg, read) in reads {
+            if read.is_ok() {
+                self.ready.insert(seg, read);
+                n += 1;
+            }
+        }
+        n
+    }
+
+    /// Caches the outcome of a footer read.
+    fn insert_read(
+        &mut self,
+        seg: SegId,
+        read: Result<FooterBody>,
+    ) -> Result<Option<Arc<FooterIndex>>> {
+        self.stats.loads += 1;
         let loaded = match read {
             Ok(body) => {
                 let mut entries: Vec<(u32, u32, ChunkId)> = body
@@ -169,6 +252,7 @@ impl FooterCache {
     /// Forgets everything (a segment may have been deleted since).
     pub(crate) fn clear(&mut self) {
         self.map.clear();
+        self.ready.clear();
         self.order.clear();
         self.bytes = 0;
     }
@@ -249,5 +333,32 @@ mod tests {
         assert!(Arc::ptr_eq(&t, &get(&mut tiny, segs[0])));
         let _ = get(&mut tiny, segs[1]);
         assert!(tiny.map.len() == 1 && tiny.bytes <= one + SLOT_COST);
+    }
+
+    /// A thread that cannot be started is not a panic: the footers are read
+    /// serially by `get`, with the same answers.
+    #[test]
+    fn prefetch_without_threads_falls_back_to_serial_reads() {
+        let (s, segs) = volume_segments(6);
+        assert!(segs.len() >= 4);
+        let mut c = FooterCache::new(CacheBytes::new(1 << 20));
+        FAIL_SPAWN.with(|f| f.set(true));
+        let n = c.prefetch(&s.store, &segs);
+        FAIL_SPAWN.with(|f| f.set(false));
+        assert_eq!(n, 0, "nothing was read ahead");
+        for &g in &segs {
+            assert!(c.get(&s.store, g).expect("serial read").is_some());
+        }
+        assert_eq!(c.stats().loads, segs.len() as u64);
+        // With threads the same cache reads ahead and gives the same footers.
+        let mut d = FooterCache::new(CacheBytes::new(1 << 20));
+        assert!(d.prefetch(&s.store, &segs) >= 2);
+        for &g in &segs {
+            let (a, b) = (
+                c.get(&s.store, g).expect("a").expect("exists"),
+                d.get(&s.store, g).expect("b").expect("exists"),
+            );
+            assert_eq!(a.entries, b.entries);
+        }
     }
 }
