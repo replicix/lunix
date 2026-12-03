@@ -414,7 +414,23 @@ fn runs_that_straddle_a_level_border_are_merged() {
             expect.insert(id, h);
         }
         ix.persist(seg(round + 1)).expect("persist");
-        worst = worst.max(ix.runs().expect("runs").len());
+        let runs = ix.runs().expect("runs");
+        worst = worst.max(runs.len());
+        // The FULL commit lists the runs by id, oldest first, ascending.
+        assert!(
+            runs.windows(2).all(|w| w[0].id < w[1].id),
+            "round {round}: the runs are not in ascending id order"
+        );
+        if round == 29 {
+            // A large run in the middle: smaller runs follow it.
+            for k in 0..40_000u64 {
+                next += 1;
+                let h = hint(round + 1, k as u32);
+                ix.insert(cid(next), h).expect("insert");
+                expect.insert(cid(next), h);
+            }
+            ix.persist(seg(round + 1)).expect("persist");
+        }
     }
     assert!(worst >= 2, "runs were made: {worst}");
     assert!(worst <= 4 * 8, "{worst} runs at the most (60 persists)");
