@@ -1642,7 +1642,24 @@ impl Mark {
         {
             let read = after.bytes.saturating_sub(before.bytes);
             if read > 2 * SLICE_BYTES || us > 100_000 {
+                let at_init: u64 = self.out.runs.iter().map(|r| r.size_bytes).sum();
+                let now: u64 = view
+                    .index
+                    .runs()
+                    .map_or(0, |r| r.iter().map(|x| x.size_bytes).sum());
+                let span_ppm = match (uniq.first(), uniq.last()) {
+                    (Some(a), Some(b)) => {
+                        u64::try_from(
+                            u128::from(id_head(b).saturating_sub(id_head(a))) * 1_000_000 >> 64,
+                        )
+                        .unwrap_or(u64::MAX)
+                    }
+                    _ => 0,
+                };
                 tracing::info!(
+                    span_ppm,
+                    index_at_init = at_init,
+                    index_now = now,
                     ids = uniq.len(),
                     pending = self.pending_n,
                     read_bytes = read,

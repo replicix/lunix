@@ -386,6 +386,43 @@ fn size_tiered_compaction_bounds_the_runs_per_level_and_keeps_newest() {
     assert_eq!(all_entries(&ix).len(), expect.len());
 }
 
+/// Runs whose sizes straddle a level border (persists of about 3 000 and 5 000
+/// entries in turn: level 0 and level 1) are merged too: the number of runs
+/// stays bounded, so a lookup does not read a block of thousands of runs (P2
+/// slicecap: 2 256 runs in the B2 cell, every unit of the mark read a block of
+/// each). Every id keeps its newest copy.
+#[test]
+fn runs_that_straddle_a_level_border_are_merged() {
+    let dir = tempfile::tempdir().expect("tmp");
+    let ids = Ids::new();
+    let ix = open_with(dir.path(), &ids, 8);
+    let mut expect = BTreeMap::new();
+    let mut next = 0u64;
+    let mut worst = 0usize;
+    for round in 0..60u64 {
+        let n = if round % 2 == 0 { 3_000 } else { 5_200 };
+        for k in 0..n {
+            // New ids, and a rewrite of an older one: the newest copy wins.
+            let id = if k % 10 == 0 && next > 100 {
+                cid(1 + (k * 7) % next)
+            } else {
+                next += 1;
+                cid(next)
+            };
+            let h = hint(round + 1, k as u32);
+            ix.insert(id, h).expect("insert");
+            expect.insert(id, h);
+        }
+        ix.persist(seg(round + 1)).expect("persist");
+        worst = worst.max(ix.runs().expect("runs").len());
+    }
+    assert!(worst >= 2, "runs were made: {worst}");
+    assert!(worst <= 4 * 8, "{worst} runs at the most (60 persists)");
+    for (id, h) in expect.iter().step_by(97) {
+        assert_eq!(ix.get(id).expect("get").expect("entry").hint, *h);
+    }
+}
+
 #[test]
 fn prefix_lookup_spans_memtable_and_runs_and_returns_the_newest_copy() {
     let dir = tempfile::tempdir().expect("tmp");

@@ -386,19 +386,30 @@ fn level(entries: u64) -> u32 {
     }
 }
 
-/// The oldest window of more than `max` adjacent runs of one level.
+/// The oldest window of more than `max` adjacent runs of level at most `l`,
+/// for the lowest `l` that has one. Runs whose sizes straddle a level border
+/// (a persist of 3 000 entries, then one of 5 000, and so on) never make a
+/// window of exactly one level, so a window of one level alone left their
+/// number unbounded: every lookup reads a block of every run.
 fn find_window(runs: &[Arc<Run>], max: usize) -> Option<(usize, usize)> {
-    let mut i = 0;
-    while i < runs.len() {
-        let l = level(runs[i].entries);
-        let mut j = i + 1;
-        while j < runs.len() && level(runs[j].entries) == l {
-            j += 1;
+    let levels: Vec<u32> = runs.iter().map(|r| level(r.entries)).collect();
+    let top = levels.iter().copied().max()?;
+    for l in 0..=top {
+        let mut i = 0;
+        while i < levels.len() {
+            if levels[i] > l {
+                i += 1;
+                continue;
+            }
+            let mut j = i + 1;
+            while j < levels.len() && levels[j] <= l {
+                j += 1;
+            }
+            if j - i > max.max(1) {
+                return Some((i, j));
+            }
+            i = j;
         }
-        if j - i > max.max(1) {
-            return Some((i, j));
-        }
-        i = j;
     }
     None
 }
