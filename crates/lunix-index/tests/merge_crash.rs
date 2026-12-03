@@ -28,7 +28,7 @@ const MAX_RUNS: usize = 2;
 fn round(ix: &lunix_index::LsmIndex, r: u64) {
     // Three persists of level 0 (a same-level window is due with `max` 2),
     // then one of level 1.
-    let n = if r % 4 == 0 { 5_200 } else { 3_000 };
+    let n = if r.is_multiple_of(4) { 5_200 } else { 3_000 };
     for k in 0..REWRITTEN {
         ix.insert(cid(k), hint(r, k as u32)).expect("insert");
     }
