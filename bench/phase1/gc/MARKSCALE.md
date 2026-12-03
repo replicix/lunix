@@ -128,3 +128,5 @@ Kill loops on this tree (release, crashpoints): `stack_gc_kill` 13 of 13 (10 660
 | 70 M seq | 40.6 s | 32.3 s | 20 / 18 ms | 5 drains, buffer peak 968 MiB, heap 2 216 MiB |
 | 30 M, 3 dead per live id | 27.0 s | 14.8 s | 17 / 10 ms | |
 | 30 M rand, 50 % of segments relocated | 27.4 s | 21.8 s | 26 / 24 ms | 15.1 M confirm records |
+
+After the review SHOULDs (no read guard across run reads, fail-closed gaps, batched-path test): `ci.sh` rc 0 (2 664 tests); sh3 warm 2.3 s, max unit 12 ms, 3 812 footer loads; `stack_gc_kill` 13 of 13 (10 799 s); B2 xfs cell PASS, FAIL=0, 49 checks, gate wait 1 589 ms, 0 ENOSPC; 152 marks with entries, max unit median 28 ms, p90 62 ms, max 1 556 ms (one lookup slice, stage 7, `get_many`, no stale hints in that mark: a saturated disk reading 3.1 GB of index; the stale pass is stage 7 too but its marks show `prefix_lookups` 0 there).
