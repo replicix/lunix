@@ -1064,6 +1064,7 @@ paths = [
 [slicecap]
 paths = [
   "crates/lunix-gc/src/mark.rs",
+  "crates/lunix-gc/src/buffer.rs",
   "crates/lunix-gc/src/config.rs",
   "crates/lunix-gc/src/tests/**",
   "crates/lunix-gc/tests/mark_scale.rs",

@@ -1648,10 +1648,10 @@ impl Mark {
                     .runs()
                     .map_or((0, 0), |r| (r.len(), r.iter().map(|x| x.size_bytes).sum()));
                 let span_ppm = match (uniq.first(), uniq.last()) {
-                    (Some(a), Some(b)) => u64::try_from(
-                        u128::from(id_head(b).saturating_sub(id_head(a))) * 1_000_000 >> 64,
-                    )
-                    .unwrap_or(u64::MAX),
+                    (Some(a), Some(b)) => {
+                        let diff = u128::from(id_head(b).saturating_sub(id_head(a)));
+                        u64::try_from((diff * 1_000_000) >> 64).unwrap_or(u64::MAX)
+                    }
                     _ => 0,
                 };
                 tracing::info!(
