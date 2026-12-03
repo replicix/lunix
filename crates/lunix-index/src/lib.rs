@@ -386,14 +386,34 @@ fn level(entries: u64) -> u32 {
     }
 }
 
-/// The oldest window of more than `max` adjacent runs of level at most `l`,
-/// for the lowest `l` that has one. Runs whose sizes straddle a level border
-/// (a persist of 3 000 entries, then one of 5 000, and so on) never make a
-/// window of exactly one level, so a window of one level alone left their
-/// number unbounded: every lookup reads a block of every run.
+/// The oldest window of more than `max` adjacent runs of one level, if there
+/// is one. Runs whose sizes straddle a level border (a persist of 3 000
+/// entries, then one of 5 000, and so on) never make such a window and left
+/// the number of runs unbounded (2 256 in the B2 cell: every lookup unit reads
+/// a block of every run): when the runs outnumber what `max` per level allows
+/// over the levels in use, the window is the oldest of more than `max`
+/// adjacent runs of level at most `l`, for the lowest `l` that has one (the
+/// larger runs of a well-formed index are never rewritten for it: that is the
+/// write amplification of a window that takes them in).
 fn find_window(runs: &[Arc<Run>], max: usize) -> Option<(usize, usize)> {
+    let max = max.max(1);
     let levels: Vec<u32> = runs.iter().map(|r| level(r.entries)).collect();
+    let mut i = 0;
+    while i < levels.len() {
+        let mut j = i + 1;
+        while j < levels.len() && levels[j] == levels[i] {
+            j += 1;
+        }
+        if j - i > max {
+            return Some((i, j));
+        }
+        i = j;
+    }
     let top = levels.iter().copied().max()?;
+    let tiers = usize::try_from(top).map_or(usize::MAX, |t| t.saturating_add(1));
+    if runs.len() <= max.saturating_mul(tiers) {
+        return None;
+    }
     for l in 0..=top {
         let mut i = 0;
         while i < levels.len() {
@@ -405,7 +425,7 @@ fn find_window(runs: &[Arc<Run>], max: usize) -> Option<(usize, usize)> {
             while j < levels.len() && levels[j] <= l {
                 j += 1;
             }
-            if j - i > max.max(1) {
+            if j - i > max {
                 return Some((i, j));
             }
             i = j;
