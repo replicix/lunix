@@ -1503,7 +1503,7 @@ impl Mark {
     /// most `resolve_batch` entries, at most `SLICE_BYTES` of planned index
     /// reads), one `get_many`. Returns true when no pending entry is left.
     fn resolve_unit(&mut self, view: &GcView<'_>) -> Result<bool> {
-        let index_bytes: u64 = self.out.runs.iter().map(|r| r.size_bytes).sum();
+        let index_bytes = live_index_bytes(view)?;
         let (slice, bucket) = self.take_slice(index_bytes);
         if let Some(d) = self.drain.as_mut() {
             d.bucket = bucket;
@@ -1642,24 +1642,23 @@ impl Mark {
         {
             let read = after.bytes.saturating_sub(before.bytes);
             if read > 2 * SLICE_BYTES || us > 100_000 {
-                let at_init: u64 = self.out.runs.iter().map(|r| r.size_bytes).sum();
-                let now: u64 = view
+                let files: u64 = self.out.runs.iter().map(|r| r.size_bytes).sum();
+                let (live_runs, live): (usize, u64) = view
                     .index
                     .runs()
-                    .map_or(0, |r| r.iter().map(|x| x.size_bytes).sum());
+                    .map_or((0, 0), |r| (r.len(), r.iter().map(|x| x.size_bytes).sum()));
                 let span_ppm = match (uniq.first(), uniq.last()) {
-                    (Some(a), Some(b)) => {
-                        u64::try_from(
-                            u128::from(id_head(b).saturating_sub(id_head(a))) * 1_000_000 >> 64,
-                        )
-                        .unwrap_or(u64::MAX)
-                    }
+                    (Some(a), Some(b)) => u64::try_from(
+                        u128::from(id_head(b).saturating_sub(id_head(a))) * 1_000_000 >> 64,
+                    )
+                    .unwrap_or(u64::MAX),
                     _ => 0,
                 };
                 tracing::info!(
                     span_ppm,
-                    index_at_init = at_init,
-                    index_now = now,
+                    index_files = files,
+                    index_live = live,
+                    live_runs,
                     ids = uniq.len(),
                     pending = self.pending_n,
                     read_bytes = read,
@@ -1759,7 +1758,7 @@ impl Mark {
                 None => pending,
             }
         };
-        let index_bytes: u64 = self.out.runs.iter().map(|r| r.size_bytes).sum();
+        let index_bytes = live_index_bytes(view)?;
         let want = usize::try_from(SLICE_BYTES.saturating_mul(pass as u64) / index_bytes.max(1))
             .unwrap_or(usize::MAX)
             .max(SLICE_MIN)
@@ -2216,6 +2215,18 @@ impl Mark {
         }
         Ok(())
     }
+}
+
+/// What the live runs of the index hold now, bytes: the manifest's runs, not
+/// the files in the directory (runs a merge replaced stay there until the
+/// delete phase removes them, so the listing of the mark's `Init` can be many
+/// times the index a lookup reads).
+fn live_index_bytes(view: &GcView<'_>) -> Result<u64> {
+    Ok(view
+        .index
+        .runs()?
+        .iter()
+        .fold(0u64, |a, r| a.saturating_add(r.size_bytes)))
 }
 
 /// Index bytes a lookup of `ids` ids over `span / whole` of the key space
@@ -2676,6 +2687,7 @@ mod tests {
         pool: u64,
         runs: u64,
         per_run: u64,
+        max_runs: usize,
     ) -> (lunix_index::LsmIndex, Vec<(ChunkId, Hint)>) {
         use lunix_index::{IndexOptions, LsmIndex};
         let mix = |mut x: u64| {
@@ -2698,7 +2710,7 @@ mod tests {
             )),
             IdLen::Sixteen,
             IndexOptions {
-                max_runs_per_level: 1000,
+                max_runs_per_level: max_runs,
             },
         )
         .expect("open");
@@ -2773,6 +2785,10 @@ mod tests {
     }
 
     fn index_len(lsm: &lunix_index::LsmIndex) -> u64 {
+        lsm.runs().expect("runs").iter().map(|r| r.size_bytes).sum()
+    }
+
+    fn files_len(lsm: &lunix_index::LsmIndex) -> u64 {
         lsm.all_runs()
             .expect("runs")
             .iter()
@@ -2790,7 +2806,7 @@ mod tests {
     fn a_lookup_unit_reads_about_its_byte_budget() {
         let s = Sim::new(SimCfg::new(16 << 10, IdLen::Sixteen));
         let dir = tempfile::tempdir().expect("dir");
-        let (lsm, all) = churned(dir.path(), 100_000, 12, 30_000);
+        let (lsm, all) = churned(dir.path(), 100_000, 12, 30_000, 1000);
         let total = index_len(&lsm);
         assert!(total > 3 * SLICE_BYTES, "an index of many budgets: {total}");
         let sparse: Vec<(ChunkId, Hint)> = all.iter().step_by(150).copied().collect();
@@ -2835,7 +2851,7 @@ mod tests {
     fn the_byte_bound_changes_no_decision_and_its_mutants_are_seen() {
         let s = Sim::new(SimCfg::new(16 << 10, IdLen::Sixteen));
         let dir = tempfile::tempdir().expect("dir");
-        let (lsm, all) = churned(dir.path(), 60_000, 8, 50_000);
+        let (lsm, all) = churned(dir.path(), 60_000, 8, 50_000, 1000);
         let total = index_len(&lsm);
         assert!(total > 2 * SLICE_BYTES, "{total}");
         let want = |m: &Mark| {
@@ -2870,5 +2886,33 @@ mod tests {
         let (m, _) = resolve_pass(&s, &lsm, &all, 0, 1_000);
         FINISH_MUTANT.with(|c| c.set(FinishMutant::None));
         assert_ne!(want(&m), expect, "a lost tail changes the decisions");
+    }
+
+    /// The slice is sized from the runs the index serves, not from the files
+    /// in its directory: the runs a merge replaced stay there until the delete
+    /// phase removes them, and counting them cut the slices to a tenth of
+    /// their budget (found in the B2 cell once the merges ran).
+    #[test]
+    fn the_slice_is_sized_from_the_live_runs_not_the_files() {
+        let s = Sim::new(SimCfg::new(16 << 10, IdLen::Sixteen));
+        let dir = tempfile::tempdir().expect("dir");
+        let (lsm, all) = churned(dir.path(), 400_000, 24, 40_000, 3);
+        let (live, files) = (index_len(&lsm), files_len(&lsm));
+        assert!(live > 3 * SLICE_BYTES, "{live}");
+        assert!(
+            files > 2 * live,
+            "merged-away files stay: {files} files, {live} live"
+        );
+        let (m, per_unit) = resolve_pass(&s, &lsm, &all, 13, 1 << 20);
+        assert_eq!(m.out.live_count, all.len() as u64);
+        let worst = per_unit.iter().copied().max().unwrap_or(0);
+        assert!(worst <= 2 * SLICE_BYTES, "one unit read {worst} bytes");
+        // About one unit per budget of the live index (a unit is a slice of
+        // the lookup pass, plus the few units of the other stages).
+        let units = per_unit.iter().filter(|b| **b > 0).count() as u64;
+        assert!(
+            units <= 2 * (live / SLICE_BYTES + 1),
+            "{units} lookup units for {live} live bytes ({files} bytes of files)"
+        );
     }
 }
