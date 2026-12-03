@@ -611,6 +611,10 @@ pub(crate) struct Mark {
     drain: Option<Drain>,
     /// Bytes of this mark's buffers (the sum over its lists, kept running).
     own_bytes: usize,
+    /// The most index bytes one lookup slice read, and its longest `get_many`
+    /// (microseconds): logged once when the mark finishes.
+    slice_max_bytes: u64,
+    slice_max_us: u64,
     /// An error ended the mark: it stays ended.
     failed: bool,
     footers: FooterCache,
@@ -678,6 +682,8 @@ impl Mark {
             stale_n: 0,
             drain: None,
             own_bytes: 0,
+            slice_max_bytes: 0,
+            slice_max_us: 0,
             failed: false,
             existing: BTreeSet::new(),
             out: Liveness::default(),
@@ -1639,6 +1645,10 @@ impl Mark {
         c.index_get_us = c.index_get_us.saturating_add(us);
         c.index_blocks += after.blocks.saturating_sub(before.blocks);
         c.index_bytes += after.bytes.saturating_sub(before.bytes);
+        self.slice_max_bytes = self
+            .slice_max_bytes
+            .max(after.bytes.saturating_sub(before.bytes));
+        self.slice_max_us = self.slice_max_us.max(us);
         {
             let read = after.bytes.saturating_sub(before.bytes);
             if read > 2 * SLICE_BYTES || us > 100_000 {
@@ -2183,6 +2193,12 @@ impl Mark {
     }
 
     fn finish(&mut self) -> Result<()> {
+        tracing::info!(
+            slices = self.out.costs.index_batches,
+            max_slice_read_bytes = self.slice_max_bytes,
+            max_slice_get_ms = self.slice_max_us / 1000,
+            "gc mark: lookup slices"
+        );
         // Fail closed (P2 review M1): a segment that got its first live extent
         // after the snapshot of `Finish` has no `seg_live` entry and would be
         // judged dead.
