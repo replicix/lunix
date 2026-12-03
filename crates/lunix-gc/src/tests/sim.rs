@@ -184,6 +184,8 @@ pub(crate) struct Sim {
     pub grace: Duration,
     /// What `get_many` gets wrong (a test of the cross-check).
     pub tamper: std::cell::Cell<Tamper>,
+    /// `get_by_prefix` calls the mark made (a batched mark makes none).
+    pub by_prefix_calls: std::sync::atomic::AtomicU64,
 }
 
 fn new_codec(cfg: &SimCfg) -> Arc<dyn ExtentCodec> {
@@ -279,6 +281,7 @@ pub(crate) struct Shadowed<'a> {
     pub inner: &'a MemIndex,
     pub id_len: IdLen,
     pub tamper: Tamper,
+    pub by_prefix_calls: &'a std::sync::atomic::AtomicU64,
 }
 
 /// What a test makes `get_many` get wrong (the cross-check must fail the
@@ -382,7 +385,18 @@ impl ChunkIndex for Shadowed<'_> {
         &self,
         p: &lunix_format::IdPrefix,
     ) -> Result<Vec<lunix_iface::index::IndexedChunk>> {
+        self.by_prefix_calls
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.inner.get_by_prefix(p)
+    }
+    /// Answered by the real `LsmIndex` too, and compared by the mark with the
+    /// oracle's `get_by_prefix` (the stale pass's cross-check).
+    fn get_by_prefixes(
+        &self,
+        prefixes: &[lunix_format::IdPrefix],
+    ) -> Result<Vec<Vec<lunix_iface::index::IndexedChunk>>> {
+        let (_dir, lsm) = self.lsm()?;
+        lsm.get_by_prefixes(prefixes)
     }
     fn insert(&self, id: ChunkId, hint: Hint) -> Result<()> {
         self.inner.insert(id, hint)
@@ -512,6 +526,7 @@ impl Sim {
             pins: Vec::new(),
             grace: GRACE,
             tamper: std::cell::Cell::new(Tamper::None),
+            by_prefix_calls: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
@@ -542,6 +557,7 @@ impl Sim {
             inner: &self.index,
             id_len: self.cfg.id_len,
             tamper: self.tamper.get(),
+            by_prefix_calls: &self.by_prefix_calls,
         };
         let view = GcView {
             retained: &self.retained,

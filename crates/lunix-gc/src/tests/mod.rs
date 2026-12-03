@@ -22,5 +22,6 @@ mod review;
 mod scale;
 mod scenarios;
 pub(crate) mod sim;
+mod stale_batch;
 mod toy;
 mod units;

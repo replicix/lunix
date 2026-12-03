@@ -452,3 +452,184 @@ fn many_runs_equal_get() {
         same(&idx, w).expect("slice");
     }
 }
+
+// ----------------------------------------------------------------------
+// `get_by_prefixes` against `get_by_prefix` (the stale pass of the mark).
+
+use lunix_format::IdPrefix;
+
+fn pref(id: &ChunkId) -> IdPrefix {
+    IdPrefix::of(id, IdLen::Sixteen)
+}
+
+/// Another id with the same 16-byte prefix.
+fn sibling(id: &ChunkId, k: u8) -> ChunkId {
+    let mut b = id.0;
+    b[31] ^= k;
+    ChunkId(b)
+}
+
+/// `history` with siblings: every seventh insert also inserts an id of the
+/// same prefix (at another hint), so prefixes hold two or three candidates in
+/// different runs and the memtable.
+fn history_with_siblings(idx: &LsmIndex, seed: u64, rounds: u64, pool_n: u64) -> Vec<ChunkId> {
+    let mut rng = Rng(seed);
+    let pool: Vec<ChunkId> = (0..pool_n).map(cid).collect();
+    for round in 1..=rounds {
+        for j in 0..600u64 {
+            let id = pool[(rng.next() % pool_n) as usize];
+            idx.insert(id, hint(round * 10 + j % 3, (j * 700) as u32))
+                .expect("insert");
+            if j % 7 == 0 {
+                idx.insert(
+                    sibling(&id, 1 + (j % 3) as u8),
+                    hint(round * 10 + 5, j as u32),
+                )
+                .expect("insert");
+            }
+        }
+        if round < rounds {
+            idx.persist(seg(round * 10 + 9)).expect("persist");
+        }
+    }
+    idx.drop_segment(seg((rounds - 1) * 10 + 1)).expect("drop");
+    idx.mark_condemned(seg(10 + 2)).expect("condemn");
+    pool
+}
+
+/// Prefixes to probe: those of the pool, the edges of every block and run and
+/// their neighbours, and ones nothing holds; strictly ascending.
+fn prefix_probes(idx: &LsmIndex, pool: &[ChunkId]) -> Vec<IdPrefix> {
+    let mut v: Vec<IdPrefix> = probes(idx, pool).iter().map(pref).collect();
+    v.sort_unstable_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
+    v.dedup();
+    v
+}
+
+/// `get_by_prefixes == map(get_by_prefix)`, or what differs.
+fn same_prefixes(idx: &LsmIndex, ps: &[IdPrefix]) -> std::result::Result<(), String> {
+    let got = idx
+        .get_by_prefixes(ps)
+        .map_err(|e| format!("get_by_prefixes: {e}"))?;
+    if got.len() != ps.len() {
+        return Err(format!("{} answers for {} prefixes", got.len(), ps.len()));
+    }
+    for (p, g) in ps.iter().zip(&got) {
+        let want = idx
+            .get_by_prefix(p)
+            .map_err(|e| format!("get_by_prefix: {e}"))?;
+        if *g != want {
+            return Err(format!("{p:?}: batched {g:?}, per prefix {want:?}"));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn get_by_prefixes_equals_get_by_prefix_on_random_histories() {
+    for (seed, max_runs) in [(1u64, 100usize), (2, 100), (3, 2), (4, 3)] {
+        let dir = tempfile::tempdir().expect("dir");
+        let idx = open(dir.path(), max_runs);
+        let pool = history_with_siblings(&idx, seed, 6, 900);
+        let ps = prefix_probes(&idx, &pool);
+        if max_runs == 100 {
+            assert!(idx.rd().runs.len() >= 2, "several runs");
+        }
+        assert!(idx.memtable_len() > 0, "a memtable");
+        same_prefixes(&idx, &ps).unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        let got = idx.get_by_prefixes(&ps).expect("batched");
+        assert!(
+            got.iter().any(|c| c.is_empty()),
+            "prefixes with no candidate"
+        );
+        assert!(got.iter().any(|c| c.len() == 1), "prefixes with one");
+        assert!(got.iter().any(|c| c.len() >= 2), "prefixes that collide");
+        for w in [&ps[..1], &ps[3..40], &ps[ps.len() / 2..], &ps[..0]] {
+            same_prefixes(&idx, w).unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+        }
+        // One prefix at a time too.
+        for p in ps.iter().step_by(37) {
+            same_prefixes(&idx, std::slice::from_ref(p)).unwrap_or_else(|e| panic!("{e}"));
+        }
+    }
+}
+
+#[test]
+fn every_mutant_of_the_prefix_lookup_is_caught() {
+    let dir = tempfile::tempdir().expect("dir");
+    let idx = open(dir.path(), 100);
+    let pool = history_with_siblings(&idx, 7, 6, 900);
+    let ps = prefix_probes(&idx, &pool);
+    same_prefixes(&idx, &ps).expect("the real lookup equals get_by_prefix");
+    for m in [IndexMutant::PrefixSkipRun, IndexMutant::PrefixIgnoreMem] {
+        MUTANT.with(|c| c.set(m));
+        let r = same_prefixes(&idx, &ps);
+        MUTANT.with(|c| c.set(IndexMutant::None));
+        assert!(r.is_err(), "the mutant {m:?} was not caught");
+    }
+}
+
+#[test]
+fn prefixes_that_are_not_ascending_or_not_of_one_length_are_refused() {
+    let dir = tempfile::tempdir().expect("dir");
+    let idx = open(dir.path(), 100);
+    let (a, b) = (pref(&cid(1)), pref(&cid(2)));
+    let (lo, hi) = if a.as_bytes() < b.as_bytes() {
+        (a, b)
+    } else {
+        (b, a)
+    };
+    for bad in [vec![hi, lo], vec![lo, lo]] {
+        let e = idx.get_by_prefixes(&bad).expect_err("refused");
+        assert_eq!(e.kind(), ErrorKind::Invalid);
+    }
+    let long = IdPrefix::of(&cid(3), IdLen::ThirtyTwo);
+    let e = idx.get_by_prefixes(&[lo, long]).expect_err("mixed lengths");
+    assert_eq!(e.kind(), ErrorKind::Invalid);
+    assert!(idx.get_by_prefixes(&[]).expect("empty").is_empty());
+    assert!(idx.get_by_prefixes(&[lo, hi]).is_ok());
+}
+
+/// A lean index (no prefix) refuses, as `get_by_prefix` does.
+#[test]
+fn a_lean_index_has_no_prefix_lookup() {
+    let dir = tempfile::tempdir().expect("dir");
+    let idx = LsmIndex::open_with(
+        dir.path(),
+        Arc::new(Ids(AtomicU64::new(1_000_000))),
+        IdLen::Zero,
+        IndexOptions::default(),
+    )
+    .expect("open");
+    let p = IdPrefix::of(&cid(1), IdLen::Zero);
+    let e = idx.get_by_prefixes(&[p]).expect_err("unsupported");
+    assert_eq!(e.kind(), ErrorKind::Unsupported);
+}
+
+/// A block is read once for every prefix that lands in it: the prefixes of
+/// every id of a run read about as many blocks as the run has, where one
+/// `get_by_prefix` per prefix reads one per prefix and run.
+#[test]
+fn prefixes_in_one_block_read_it_once() {
+    let dir = tempfile::tempdir().expect("dir");
+    let idx = open(dir.path(), 100);
+    let n = 4000u64;
+    let ids: Vec<ChunkId> = (0..n).map(cid).collect();
+    for (i, id) in ids.iter().enumerate() {
+        idx.insert(*id, hint(1, i as u32)).expect("insert");
+    }
+    idx.persist(seg(1)).expect("persist");
+    let nblocks = idx.rd().runs[0].nblocks() as u64;
+    let mut ps: Vec<IdPrefix> = ids.iter().map(pref).collect();
+    ps.sort_unstable_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
+    let before = idx.read_stats();
+    let got = idx.get_by_prefixes(&ps).expect("batched");
+    let after = idx.read_stats();
+    assert!(got.iter().all(|c| c.len() == 1), "one id per prefix");
+    let blocks = after.blocks - before.blocks;
+    assert!(
+        blocks >= nblocks && blocks <= 2 * nblocks && blocks < n / 4,
+        "{blocks} blocks read for {n} prefixes of a {nblocks}-block run"
+    );
+    same_prefixes(&idx, &ps).expect("equal");
+}
