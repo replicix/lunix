@@ -127,7 +127,6 @@ fn cap_bytes<T>(v: &Vec<T>) -> usize {
 }
 
 impl<T> Blocks<T> {
-    #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         self.len
     }

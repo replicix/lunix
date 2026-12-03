@@ -297,7 +297,7 @@ pub(crate) enum Tamper {
 }
 
 #[derive(Debug)]
-struct RunIds(std::sync::atomic::AtomicU64);
+pub(crate) struct RunIds(pub std::sync::atomic::AtomicU64);
 
 impl lunix_iface::store::IdAllocator for RunIds {
     fn allocate(&self) -> Result<ObjId> {
@@ -559,12 +559,22 @@ impl Sim {
             tamper: self.tamper.get(),
             by_prefix_calls: &self.by_prefix_calls,
         };
+        self.with_index_view(&shadow, f)
+    }
+
+    /// The view the coordinator would pass, over `index` instead of the
+    /// volume's.
+    pub(crate) fn with_index_view<R>(
+        &self,
+        index: &dyn ChunkIndex,
+        f: impl FnOnce(&GcView<'_>) -> R,
+    ) -> R {
         let view = GcView {
             retained: &self.retained,
             tip: self.tip_info(),
             pins: &self.store,
             map: &*self.map,
-            index: &shadow,
+            index,
             segments: &self.store,
             packs: &self.store,
             commits: &self.store,
