@@ -79,8 +79,9 @@ use run::{prefix_bounds, run_path, sync_dir, Reads, Run, RunWriter};
 /// Tuning that tests lower; the defaults are the documented ones.
 #[derive(Clone, Copy, Debug)]
 pub struct IndexOptions {
-    /// Runs of one size level that are tolerated before the adjacent ones are
-    /// merged into one (size-tiered compaction). Documented value: 8.
+    /// Runs of one size level that are tolerated before the newest ones are
+    /// merged into one (size-tiered compaction); the total is bounded by this
+    /// times the number of levels in use (`find_window`). Documented value: 8.
     pub max_runs_per_level: usize,
 }
 
@@ -386,40 +387,56 @@ fn level(entries: u64) -> u32 {
     }
 }
 
-/// The oldest window of more than `max` adjacent runs of one level, if there
-/// is one. Runs whose sizes straddle a level border (a persist of 3 000
-/// entries, then one of 5 000, and so on) never make such a window and left
-/// the number of runs unbounded (2 256 in the B2 cell: every lookup unit reads
-/// a block of every run): when the runs outnumber what `max` per level allows
-/// over the levels in use, the window is the newest suffix of more than `max`
-/// runs of level at most `l`, for the lowest `l` that has one (the larger runs
-/// of a well-formed index are not rewritten for it: that is the write
-/// amplification of a window that takes them in). It ends at the newest run:
-/// the merged run has the newest id, and the ids of the runs, oldest first,
-/// must ascend (the FULL commit lists them so).
+/// The window of runs the next merge takes, if one is due: **always a newest
+/// suffix** `(i, runs.len())`. The merged run has the newest id, and the FULL
+/// commit lists the ids of the runs, oldest first, strictly ascending
+/// (`index_packs`): a window in the middle would put a larger id before the
+/// newer runs after it, and every cut would then fail at C6, durably (the
+/// order is in the manifest).
+///
+/// 1. The ids of `runs` do not ascend (an index an earlier build left so): the
+///    whole list, which puts them right.
+/// 2. More than `max` adjacent runs of one level: the oldest such run and
+///    everything after it (a window followed by newer runs of another level is
+///    what a kill between a persist's swap and its merge leaves).
+/// 3. Runs whose sizes straddle a level border (a persist of 3 000 entries,
+///    then one of 5 000, and so on) never make such a window, and the number
+///    of runs was unbounded (2 256 in the B2 cell: every lookup unit reads a
+///    block of every run). When the runs outnumber `max` per level over the
+///    levels in use, the window is the newest suffix of more than `max` runs
+///    of level at most `l`, for the lowest `l` that has one. Below that count
+///    nothing is merged here: a window that takes the larger runs in rewrites
+///    them at every persist (the index build of the 70 M bench took 478 s
+///    instead of 109 s).
 fn find_window(runs: &[Arc<Run>], max: usize) -> Option<(usize, usize)> {
     let max = max.max(1);
+    let n = runs.len();
+    if runs.windows(2).any(|w| w[0].id >= w[1].id) {
+        return Some((0, n));
+    }
     let levels: Vec<u32> = runs.iter().map(|r| level(r.entries)).collect();
     let mut i = 0;
-    while i < levels.len() {
+    while i < n {
         let mut j = i + 1;
-        while j < levels.len() && levels[j] == levels[i] {
+        while j < n && levels[j] == levels[i] {
             j += 1;
         }
         if j - i > max {
-            return Some((i, j));
+            return Some((i, n));
         }
         i = j;
     }
     let top = levels.iter().copied().max()?;
-    let tiers = usize::try_from(top).map_or(usize::MAX, |t| t.saturating_add(1));
-    if runs.len() <= max.saturating_mul(tiers) {
+    let mut distinct = levels.clone();
+    distinct.sort_unstable();
+    distinct.dedup();
+    if n <= max.saturating_mul(distinct.len()) {
         return None;
     }
     for l in 0..=top {
         let start = levels.iter().rposition(|&v| v > l).map_or(0, |p| p + 1);
-        if levels.len() - start > max {
-            return Some((start, levels.len()));
+        if n - start > max {
+            return Some((start, n));
         }
     }
     None
@@ -674,7 +691,7 @@ impl LsmIndex {
         }
     }
 
-    /// Merges the oldest window of too many same-level runs, repeatedly.
+    /// Merges the window `find_window` names (a newest suffix), repeatedly.
     /// Returns the ids of the runs it created.
     fn compact_locked(&self, committed: &mut Manifest) -> Result<Vec<RunId>> {
         let mut made = Vec::new();
@@ -689,6 +706,14 @@ impl LsmIndex {
             let Some((i, j)) = window else {
                 return Ok(made);
             };
+            // Fail closed: a merge that is not a newest suffix, or whose run
+            // would not carry the newest id, is a failed persist (it retries),
+            // not a manifest the commit path cannot list.
+            if j != runs.len() {
+                return Err(Error::Refused {
+                    why: "index merge window is not the newest suffix",
+                });
+            }
             let all = i == 0 && j == runs.len();
             // Dropped entries are purged only when no older run can hold an
             // older copy of the same id that the purge would resurrect.
@@ -708,6 +733,14 @@ impl LsmIndex {
                 .map(|r| Box::new(r.iter_from(None)) as Source)
                 .collect();
             let id = self.ids.allocate()?;
+            if i.checked_sub(1)
+                .and_then(|p| runs.get(p))
+                .is_some_and(|r| r.id >= id)
+            {
+                return Err(Error::Refused {
+                    why: "index merged run id does not ascend",
+                });
+            }
             let mut w = RunWriter::create(&self.dir, id, expected)?;
             for e in Merge::new(sources)? {
                 let e = e?;

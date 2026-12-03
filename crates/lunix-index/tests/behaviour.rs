@@ -601,3 +601,42 @@ fn rebuild_replaces_runs_and_the_old_ones_stay_for_gc() {
     assert_eq!(m.len(), 3);
     assert_eq!(m[&cid(2)].0, hint(2, 0));
 }
+
+/// The merges write each entry about once per level: building a tiered index
+/// of persists that all sit in one level must not rewrite the larger runs at
+/// every persist (the first form of the wider window did: 478 s for the index
+/// of the 70 M bench against 109 s). The bytes of every run file ever written
+/// (merged-away files stay until the delete phase) stay within the entries
+/// times the levels, and the run count within `max` per level.
+#[test]
+fn merges_of_a_tiered_index_write_each_entry_about_once_per_level() {
+    let dir = tempfile::tempdir().expect("tmp");
+    let ids = Ids::new();
+    let max = 4usize;
+    let ix = open_with(dir.path(), &ids, max);
+    let mut entries = 0u64;
+    let mut worst = 0usize;
+    for round in 0..120u64 {
+        for k in 0..5_000u64 {
+            ix.insert(cid(round * 10_000 + k), hint(round + 1, k as u32))
+                .expect("insert");
+        }
+        entries += 5_000;
+        ix.persist(seg(round + 1)).expect("persist");
+        worst = worst.max(ix.runs().expect("runs").len());
+    }
+    // 5 000 entries: level 1; merges of 5 give level 2 (25 000), then level 3.
+    let written: u64 = ix
+        .all_runs()
+        .expect("all")
+        .iter()
+        .map(|r| r.size_bytes)
+        .sum();
+    let per_entry = 4096 / 85 + 1;
+    assert!(worst <= max * 4, "{worst} runs");
+    assert!(
+        written <= entries * per_entry * 4,
+        "{written} bytes written for {entries} entries ({} per entry, levels 1 to 3)",
+        written / entries
+    );
+}

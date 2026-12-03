@@ -1076,4 +1076,5 @@ paths = [
   "bench/phase1/gc/MARKSCALE.md",
   "docs/reference/gc.md",
   "tools/ownership.toml",
+  "tools/ci.sh",
 ]

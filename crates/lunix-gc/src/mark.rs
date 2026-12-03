@@ -547,10 +547,8 @@ struct Drain {
     conf: Option<ConfCur>,
     /// First id bucket not yet empty.
     bucket: usize,
-    /// First stale bucket not yet empty, and the stale hints the current stale
-    /// pass started with (0: not started).
+    /// First stale bucket not yet empty.
     stale_bucket: usize,
-    stale_pass: usize,
     /// The slice of stale hints whose candidates are being confirmed.
     stale_cur: Option<StaleCur>,
 }
@@ -566,12 +564,12 @@ const LOAD_POINTS: u64 = 400;
 const ROUND_POINTS: u64 = 8_192;
 /// Index bytes one lookup slice may plan to read (see `plan_bytes`).
 const SLICE_BYTES: u64 = 4 << 20;
-/// The fewest stale hints a stale slice takes (`stale_unit`).
-const SLICE_MIN: usize = 256;
+// A lossless widening (`From` is not const).
+const BLOCK_LEN_U64: u64 = BLOCK_LEN as u64;
 /// What one id may cost when it is alone in its index blocks: a read window of
 /// the index bridges up to 32 blocks between two needed ones (`WINDOW_GAP`),
 /// so an id can pull 33 blocks of one run.
-const SPARSE_ID_BYTES: u64 = 33 * BLOCK_LEN as u64;
+const SPARSE_ID_BYTES: u64 = 33 * BLOCK_LEN_U64;
 /// Entries of a walk one unit buffers (about 8 ms with random segments).
 /// (7 in the tests, so that every test crosses chunk borders).
 const DIST_CHUNK: usize = if cfg!(test) { 7 } else { 16_384 };
@@ -1328,7 +1326,6 @@ impl Mark {
                 }
                 if mode == DrainMode::Stale {
                     d.stale_bucket = 0;
-                    d.stale_pass = 0;
                 }
                 d.modes.push(mode);
             }
@@ -1549,81 +1546,36 @@ impl Mark {
         Ok(false)
     }
 
-    /// The next lookup slice: whole id buckets from the cursor (each covers
-    /// one equal part of the key space, so the slice's reads are bounded by
-    /// its key range, whatever the ids in it or the pass they belong to), as
-    /// many as keep `plan_bytes` within `SLICE_BYTES` and the ids within
-    /// `resolve_batch`. One bucket that alone is over either bound is cut by
-    /// key range (sorted, the tail goes back into its bucket). Returns the
-    /// entries and the first bucket that may still hold some.
+    /// The next lookup slice: whole id buckets from the cursor, cut by planned
+    /// index bytes (`take_bucketed`). Returns the entries and the first bucket
+    /// that may still hold some.
     fn take_slice(&mut self, index_bytes: u64) -> (Vec<Pending>, usize) {
-        let cap = self.cfg.resolve_batch.max(1);
-        let nb = self.id_buckets.len() as u128;
-        let mut slice: Vec<Pending> = Vec::new();
-        let mut bucket = self.drain.as_ref().map_or(0, |d| d.bucket);
-        let mut first: Option<usize> = None;
-        let mut taken = 0usize;
         #[cfg(test)]
-        let unbounded = FINISH_MUTANT.with(std::cell::Cell::get) == FinishMutant::SliceUnbounded;
-        #[cfg(not(test))]
-        let unbounded = false;
-        while bucket < self.id_buckets.len() {
-            let len = self.id_buckets[bucket].len();
-            if len == 0 {
-                bucket += 1;
-                continue;
-            }
-            let from = *first.get_or_insert(bucket);
-            if !slice.is_empty() {
-                let ids = slice.len() + len;
-                let plan = plan_bytes(index_bytes, (bucket - from + 1) as u128, nb, ids);
-                if !unbounded && (plan > SLICE_BYTES || ids > cap) {
-                    break;
-                }
-                if unbounded && ids > cap {
-                    break;
-                }
-            }
-            let (_, freed) = self.id_buckets[bucket].take_front(len, &mut slice);
-            self.own_bytes = self.own_bytes.saturating_sub(freed);
-            taken += 1;
-            bucket += 1;
-        }
-        let Some(from) = first else {
-            return (slice, bucket);
-        };
-        if taken != 1 {
-            return (slice, bucket);
-        }
-        // One bucket: cut it by key range when it is over a bound.
-        let alone = plan_bytes(index_bytes, 1, nb, slice.len());
-        if slice.len() <= cap && (alone <= SLICE_BYTES || unbounded) {
-            return (slice, bucket);
-        }
-        slice.sort_unstable_by(|a, b| a.id.cmp(&b.id).then(a.ci.cmp(&b.ci)));
-        let keep = cut_by_range(&slice, index_bytes, cap);
-        let rest = slice.split_off(keep);
+        let mutant = FINISH_MUTANT.with(std::cell::Cell::get);
         #[cfg(test)]
-        let lose = FINISH_MUTANT.with(std::cell::Cell::get) == FinishMutant::CutTailDropped;
+        let (unbounded, lose) = (
+            mutant == FinishMutant::SliceUnbounded,
+            mutant == FinishMutant::CutTailDropped,
+        );
         #[cfg(not(test))]
-        let lose = false;
-        if lose {
-            self.pending_n = self.pending_n.saturating_sub(rest.len());
-            return (slice, bucket);
-        }
-        for p in rest {
-            match self.id_buckets[from].push(p) {
-                Ok(added) => self.own_bytes += added,
-                // No block for it: it is resolved in this slice (a larger
-                // slice, the same decision).
-                Err(p) => slice.push(p),
-            }
-        }
-        let back = if self.id_buckets[from].is_empty() {
-            bucket
-        } else {
-            from
-        };
+        let (unbounded, lose) = (false, false);
+        let cursor = self.drain.as_ref().map_or(0, |d| d.bucket);
+        let (slice, back, lost) = take_bucketed(
+            &mut self.id_buckets,
+            cursor,
+            &mut self.own_bytes,
+            Take {
+                index_bytes,
+                per_item: SPARSE_ID_BYTES,
+                cap: self.cfg.resolve_batch.max(1),
+                unbounded,
+                lose,
+            },
+            |p| id_head(&p.id),
+            |a, b| a.id.cmp(&b.id).then(a.ci.cmp(&b.ci)),
+            |a, b| a.id == b.id,
+        );
+        self.pending_n = self.pending_n.saturating_sub(lost);
         (slice, back)
     }
 
@@ -1649,35 +1601,14 @@ impl Mark {
             .slice_max_bytes
             .max(after.bytes.saturating_sub(before.bytes));
         self.slice_max_us = self.slice_max_us.max(us);
-        {
-            let read = after.bytes.saturating_sub(before.bytes);
-            if read > 2 * SLICE_BYTES || us > 100_000 {
-                let files: u64 = self.out.runs.iter().map(|r| r.size_bytes).sum();
-                let (live_runs, live): (usize, u64) = view
-                    .index
-                    .runs()
-                    .map_or((0, 0), |r| (r.len(), r.iter().map(|x| x.size_bytes).sum()));
-                let span_ppm = match (uniq.first(), uniq.last()) {
-                    (Some(a), Some(b)) => {
-                        let diff = u128::from(id_head(b).saturating_sub(id_head(a)));
-                        u64::try_from((diff * 1_000_000) >> 64).unwrap_or(u64::MAX)
-                    }
-                    _ => 0,
-                };
-                tracing::info!(
-                    span_ppm,
-                    index_files = files,
-                    index_live = live,
-                    live_runs,
-                    ids = uniq.len(),
-                    pending = self.pending_n,
-                    read_bytes = read,
-                    read_blocks = after.blocks.saturating_sub(before.blocks),
-                    get_ms = us / 1000,
-                    "gc mark: a lookup slice read more than its budget or took long"
-                );
-            }
-        }
+        // Every slice at debug (the mark's maxima are logged once, by `finish`).
+        tracing::debug!(
+            ids = uniq.len(),
+            read_bytes = after.bytes.saturating_sub(before.bytes),
+            read_blocks = after.blocks.saturating_sub(before.blocks),
+            get_ms = us / 1000,
+            "gc mark: lookup slice"
+        );
         if answers.len() != uniq.len() {
             return Err(Error::Corrupt {
                 what: "index",
@@ -1755,39 +1686,35 @@ impl Mark {
             return self.stale_confirm(view, cur);
         }
         // A slice reads the index ranges of its prefixes, as a lookup slice
-        // does: the same size rule, and at most what a unit's points allow.
-        let pass = {
-            let pending = self.stale_n;
-            match self.drain.as_mut() {
-                Some(d) => {
-                    if d.stale_pass == 0 {
-                        d.stale_pass = pending;
-                    }
-                    d.stale_pass
-                }
-                None => pending,
-            }
-        };
-        let index_bytes = live_index_bytes(view)?;
-        let want = usize::try_from(SLICE_BYTES.saturating_mul(pass as u64) / index_bytes.max(1))
-            .unwrap_or(usize::MAX)
-            .max(SLICE_MIN)
-            .min(self.cfg.resolve_batch)
-            .min(usize::try_from(UNIT_POINTS / STALE_BATCHED_POINTS).unwrap_or(usize::MAX))
-            .max(1);
-        let mut bucket = self.drain.as_ref().map_or(0, |d| d.stale_bucket);
-        let mut slice: Vec<StaleRec> = Vec::new();
-        while slice.len() < want && bucket < self.stale_buckets.len() {
-            let Some(b) = self.stale_buckets.get_mut(bucket) else {
-                break;
-            };
-            let (_, freed) = b.take_front(want - slice.len(), &mut slice);
-            let empty = b.is_empty();
-            self.own_bytes = self.own_bytes.saturating_sub(freed);
-            if empty {
-                bucket += 1;
-            }
-        }
+        // does (whole buckets cut by planned bytes), and at most what a unit's
+        // points allow. A prefix lookup cannot use the filters: every hint
+        // reads a block of every live run, which is what the sparse term of the
+        // plan counts.
+        let (index_bytes, runs) = live_index(view)?;
+        let (slice, bucket, _) = take_bucketed(
+            &mut self.stale_buckets,
+            self.drain.as_ref().map_or(0, |d| d.stale_bucket),
+            &mut self.own_bytes,
+            Take {
+                index_bytes,
+                per_item: runs.max(1).saturating_mul(BLOCK_LEN_U64),
+                cap: self
+                    .cfg
+                    .resolve_batch
+                    .min(usize::try_from(UNIT_POINTS / STALE_BATCHED_POINTS).unwrap_or(usize::MAX))
+                    .max(1),
+                unbounded: false,
+                lose: false,
+            },
+            |r| prefix_head(&r.prefix),
+            |a, b| {
+                a.prefix
+                    .as_bytes()
+                    .cmp(b.prefix.as_bytes())
+                    .then(a.ci.cmp(&b.ci))
+            },
+            |a, b| a.prefix == b.prefix,
+        );
         if let Some(d) = self.drain.as_mut() {
             d.stale_bucket = bucket;
         }
@@ -1799,17 +1726,16 @@ impl Mark {
                 detail: "stale pass took more hints than were buffered",
             })?;
         #[cfg(test)]
-        if FINISH_MUTANT.with(std::cell::Cell::get) == FinishMutant::StaleSliceBorder {
-            slice.pop();
-        }
+        let slice = {
+            let mut slice = slice;
+            if FINISH_MUTANT.with(std::cell::Cell::get) == FinishMutant::StaleSliceBorder {
+                slice.pop();
+            }
+            slice
+        };
         if slice.is_empty() {
             return match (self.stale_n, bucket) {
-                (0, _) => {
-                    if let Some(d) = self.drain.as_mut() {
-                        d.stale_pass = 0;
-                    }
-                    Ok(true)
-                }
+                (0, _) => Ok(true),
                 (_, b) if b > 0 => {
                     // Hints arrived behind the cursor: look again from 0.
                     if let Some(d) = self.drain.as_mut() {
@@ -2233,51 +2159,154 @@ impl Mark {
     }
 }
 
-/// What the live runs of the index hold now, bytes: the manifest's runs, not
-/// the files in the directory (runs a merge replaced stay there until the
-/// delete phase removes them, so the listing of the mark's `Init` can be many
-/// times the index a lookup reads).
-fn live_index_bytes(view: &GcView<'_>) -> Result<u64> {
-    Ok(view
-        .index
-        .runs()?
-        .iter()
-        .fold(0u64, |a, r| a.saturating_add(r.size_bytes)))
+/// What the live runs of the index hold now, bytes, and how many they are: the
+/// manifest's runs, not the files in the directory (runs a merge replaced stay
+/// there until the delete phase removes them, so the listing of the mark's
+/// `Init` can be many times the index a lookup reads).
+fn live_index(view: &GcView<'_>) -> Result<(u64, u64)> {
+    Ok(view.index.runs()?.iter().fold((0u64, 0u64), |(b, n), r| {
+        (b.saturating_add(r.size_bytes), n.saturating_add(1))
+    }))
 }
 
-/// Index bytes a lookup of `ids` ids over `span / whole` of the key space
-/// plans to read: the runs hold about `index_bytes * span / whole` there (ids
-/// are hashes), and no id costs more than `SPARSE_ID_BYTES` however far apart
-/// the ids are.
-fn plan_bytes(index_bytes: u64, span: u128, whole: u128, ids: usize) -> u64 {
+fn live_index_bytes(view: &GcView<'_>) -> Result<u64> {
+    live_index(view).map(|(b, _)| b)
+}
+
+/// Index bytes a lookup of `items` entries over `span / whole` of the key
+/// space plans to read: the runs hold about `index_bytes * span / whole` there
+/// (ids are hashes), and no entry costs more than `per_item` however far apart
+/// they are.
+fn plan_bytes(index_bytes: u64, span: u128, whole: u128, items: usize, per_item: u64) -> u64 {
     let dense = u128::from(index_bytes).saturating_mul(span) / whole.max(1);
-    let sparse = (ids as u128).saturating_mul(u128::from(SPARSE_ID_BYTES));
+    let items = u128::try_from(items).unwrap_or(u128::MAX);
+    let sparse = items.saturating_mul(u128::from(per_item));
     u64::try_from(dense.min(sparse)).unwrap_or(u64::MAX)
 }
 
 /// The first eight bytes of an id as a number (its place in the key space).
 fn id_head(id: &ChunkId) -> u64 {
+    head8(&id.0)
+}
+
+fn prefix_head(p: &IdPrefix) -> u64 {
+    head8(p.as_bytes())
+}
+
+fn head8(bytes: &[u8]) -> u64 {
     let mut h = [0u8; 8];
-    for (d, s) in h.iter_mut().zip(id.0.iter()) {
+    for (d, s) in h.iter_mut().zip(bytes) {
         *d = *s;
     }
     u64::from_be_bytes(h)
 }
 
-/// How many of the sorted `ids` (at least one, at most `cap` and the entries
-/// of the id that ends them) the next slice takes: the longest prefix whose
+/// The bounds of one slice taken from buckets.
+struct Take {
+    index_bytes: u64,
+    /// What one entry may cost when it is alone in its blocks.
+    per_item: u64,
+    /// The most entries.
+    cap: usize,
+    /// Test mutants: no byte bound; the tail of a cut bucket is lost.
+    unbounded: bool,
+    lose: bool,
+}
+
+/// A slice taken from `buckets` (equal parts of the key space, by the first
+/// bits of the key) from `cursor`: whole buckets, as many as keep
+/// `plan_bytes` within `SLICE_BYTES` and the entries within `cap`, so the
+/// reads are bounded by the slice's key range whatever the order the entries
+/// arrived in or how sparse the pass is. One bucket that alone is over either
+/// bound is sorted and cut by key range; the tail goes back into it (or into
+/// the slice when no block can be had). Returns the entries, the first bucket
+/// that may still hold some, and the entries a mutant lost.
+fn take_bucketed<T>(
+    buckets: &mut [Blocks<T>],
+    cursor: usize,
+    own_bytes: &mut usize,
+    t: Take,
+    head: impl Fn(&T) -> u64,
+    order: impl Fn(&T, &T) -> std::cmp::Ordering,
+    same_key: impl Fn(&T, &T) -> bool,
+) -> (Vec<T>, usize, usize) {
+    let nb = u128::try_from(buckets.len()).unwrap_or(u128::MAX);
+    let mut slice: Vec<T> = Vec::new();
+    let mut bucket = cursor;
+    let mut first: Option<usize> = None;
+    let mut taken = 0usize;
+    while bucket < buckets.len() {
+        let len = buckets[bucket].len();
+        if len == 0 {
+            bucket += 1;
+            continue;
+        }
+        let from = *first.get_or_insert(bucket);
+        if !slice.is_empty() {
+            let items = slice.len() + len;
+            let span = u128::try_from(bucket - from + 1).unwrap_or(u128::MAX);
+            let plan = plan_bytes(t.index_bytes, span, nb, items, t.per_item);
+            if (!t.unbounded && plan > SLICE_BYTES) || items > t.cap {
+                break;
+            }
+        }
+        let (_, freed) = buckets[bucket].take_front(len, &mut slice);
+        *own_bytes = own_bytes.saturating_sub(freed);
+        taken += 1;
+        bucket += 1;
+    }
+    let Some(from) = first else {
+        return (slice, bucket, 0);
+    };
+    if taken != 1 {
+        return (slice, bucket, 0);
+    }
+    // One bucket: cut it by key range when it is over a bound.
+    let alone = plan_bytes(t.index_bytes, 1, nb, slice.len(), t.per_item);
+    if slice.len() <= t.cap && (alone <= SLICE_BYTES || t.unbounded) {
+        return (slice, bucket, 0);
+    }
+    slice.sort_unstable_by(&order);
+    let keep = cut_by_range(&slice, t.index_bytes, t.per_item, t.cap, &head, &same_key);
+    let rest = slice.split_off(keep);
+    if t.lose {
+        let lost = rest.len();
+        return (slice, bucket, lost);
+    }
+    for p in rest {
+        match buckets[from].push(p) {
+            Ok(added) => *own_bytes += added,
+            Err(p) => slice.push(p),
+        }
+    }
+    let back = if buckets[from].is_empty() {
+        bucket
+    } else {
+        from
+    };
+    (slice, back, 0)
+}
+
+/// How many of the sorted `items` (at least one, at most `cap` and the entries
+/// of the key that ends them) the next slice takes: the longest prefix whose
 /// planned reads stay within `SLICE_BYTES`.
-fn cut_by_range(ids: &[Pending], index_bytes: u64, cap: usize) -> usize {
-    let Some(first) = ids.first().map(|p| id_head(&p.id)) else {
+fn cut_by_range<T>(
+    items: &[T],
+    index_bytes: u64,
+    per_item: u64,
+    cap: usize,
+    head: &impl Fn(&T) -> u64,
+    same_key: &impl Fn(&T, &T) -> bool,
+) -> usize {
+    let Some(first) = items.first().map(head) else {
         return 0;
     };
     let mut keep = 1usize;
-    while keep < ids.len() {
-        let (prev, next) = (&ids[keep - 1], &ids[keep]);
-        let same_id = prev.id == next.id;
-        if !same_id {
-            let span = u128::from(id_head(&next.id).saturating_sub(first));
-            let plan = plan_bytes(index_bytes, span, 1u128 << 64, keep + 1);
+    while keep < items.len() {
+        let (prev, next) = (&items[keep - 1], &items[keep]);
+        if !same_key(prev, next) {
+            let span = u128::from(head(next).saturating_sub(first));
+            let plan = plan_bytes(index_bytes, span, 1u128 << 64, keep + 1, per_item);
             if keep >= cap || plan > SLICE_BYTES {
                 break;
             }
@@ -2889,6 +2918,12 @@ mod tests {
         for (bits, batch) in [(0u32, 16_384usize), (0, 7), (2, 1), (8, 100), (13, 1 << 20)] {
             let (m, _) = resolve_pass(&s, &lsm, &all, bits, batch);
             assert_eq!(want(&m), expect, "bits {bits} batch {batch}");
+            // No slice is over `resolve_batch` ids.
+            assert!(
+                m.out.costs.index_batches >= all.len().div_ceil(batch) as u64,
+                "bits {bits} batch {batch}: {} slices",
+                m.out.costs.index_batches
+            );
         }
         FINISH_MUTANT.with(|c| c.set(FinishMutant::SliceUnbounded));
         let (_, per_unit) = resolve_pass(&s, &lsm, &all, 8, 1 << 20);
@@ -2930,5 +2965,65 @@ mod tests {
             units <= 2 * (live / SLICE_BYTES + 1),
             "{units} lookup units for {live} live bytes ({files} bytes of files)"
         );
+    }
+
+    /// A stale slice is cut by planned bytes too: a prefix lookup cannot use
+    /// the filters, so each hint reads a block of every live run, and a pass of
+    /// a few hundred hints over an index of many runs read ten times its budget
+    /// in one unit (256 hints x 12 runs x 4 KiB, with `SLICE_MIN`).
+    #[test]
+    fn a_stale_unit_reads_about_its_byte_budget() {
+        let s = Sim::new(SimCfg::new(16 << 10, IdLen::Sixteen));
+        let dir = tempfile::tempdir().expect("dir");
+        let (lsm, all) = churned(dir.path(), 100_000, 12, 30_000, 1000);
+        let runs = lsm.runs().expect("runs").len() as u64;
+        assert!(runs >= 12);
+        let recs: Vec<StaleRec> = all
+            .iter()
+            .step_by(170)
+            .enumerate()
+            .map(|(ci, (id, _))| StaleRec {
+                prefix: IdPrefix::of(id, IdLen::Sixteen),
+                hint: Hint {
+                    seg: ObjId::new(0, 999_999).expect("seg"),
+                    off: 1,
+                    clen: 1,
+                },
+                ci: ci as u64,
+            })
+            .collect();
+        assert!(recs.len() > 500);
+        for bits in [0u32, 13] {
+            let mut cfg = s.cfg.gc;
+            cfg.resolve_batch = 16_384;
+            cfg.index_cross_check = true;
+            let mut m = Mark::new(cfg, 0, BTreeSet::new());
+            m.id_bits = bits;
+            m.stale_buckets = (0..1usize << bits).map(|_| Blocks::default()).collect();
+            for r in &recs {
+                let b = m.prefix_bucket(&r.prefix);
+                m.own_bytes += m.stale_buckets[b].push(*r).expect("block");
+                m.stale_n += 1;
+            }
+            let mut per_unit = Vec::new();
+            s.with_index_view(&lsm, |v| {
+                m.begin_drain();
+                while m.stale_n > 0 {
+                    let before = v.index.read_stats().bytes;
+                    m.drain_unit(v).expect("drain unit");
+                    per_unit.push(v.index.read_stats().bytes - before);
+                }
+            });
+            let worst = per_unit.iter().copied().max().unwrap_or(0);
+            assert!(
+                m.out.costs.prefix_lookups >= recs.len() as u64,
+                "bits {bits}"
+            );
+            assert!(
+                worst <= 2 * SLICE_BYTES,
+                "bits {bits}: one stale unit read {worst} bytes ({} hints, {runs} runs)",
+                recs.len()
+            );
+        }
     }
 }

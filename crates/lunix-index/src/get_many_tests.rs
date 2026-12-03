@@ -633,3 +633,62 @@ fn prefixes_in_one_block_read_it_once() {
     );
     same_prefixes(&idx, &ps).expect("equal");
 }
+
+/// An index whose manifest lists runs out of id order (an earlier build's
+/// merge in the middle of the list) is put right by the next persist: the
+/// FULL commit lists the run ids strictly ascending and cannot encode these.
+#[test]
+fn an_index_with_runs_out_of_id_order_is_repaired_by_the_next_persist() {
+    let dir = tempfile::tempdir().expect("dir");
+    let ids = Arc::new(Ids(AtomicU64::new(1_000_000)));
+    {
+        let idx = LsmIndex::open_with(
+            dir.path(),
+            ids.clone(),
+            IdLen::Sixteen,
+            IndexOptions {
+                max_runs_per_level: 100,
+            },
+        )
+        .expect("open");
+        for r in 1..=3u64 {
+            for k in 0..20u64 {
+                idx.insert(cid(r * 100 + k), hint(r, k as u32))
+                    .expect("insert");
+            }
+            idx.persist(seg(r)).expect("persist");
+        }
+    }
+    let path = dir.path().join("index").join("manifest");
+    let mut m =
+        crate::manifest::Manifest::decode(&std::fs::read(&path).expect("read")).expect("decode");
+    m.runs.reverse();
+    std::fs::write(&path, m.encode()).expect("write");
+    let idx = LsmIndex::open_with(
+        dir.path(),
+        ids,
+        IdLen::Sixteen,
+        IndexOptions {
+            max_runs_per_level: 100,
+        },
+    )
+    .expect("reopen");
+    let order =
+        |idx: &LsmIndex| -> Vec<ObjId> { idx.runs().expect("runs").iter().map(|r| r.id).collect() };
+    let before = order(&idx);
+    assert_eq!(before.len(), 3);
+    assert!(
+        before.windows(2).all(|w| w[0] > w[1]),
+        "out of order: {before:?}"
+    );
+    idx.insert(cid(9_000), hint(9, 0)).expect("insert");
+    idx.persist(seg(9)).expect("persist");
+    let after = order(&idx);
+    assert!(after.windows(2).all(|w| w[0] < w[1]), "repaired: {after:?}");
+    for r in 1..=3u64 {
+        for k in 0..20u64 {
+            let c = idx.get(&cid(r * 100 + k)).expect("get").expect("entry");
+            assert_eq!(c.hint, hint(r, k as u32));
+        }
+    }
+}
