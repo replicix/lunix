@@ -386,6 +386,59 @@ fn size_tiered_compaction_bounds_the_runs_per_level_and_keeps_newest() {
     assert_eq!(all_entries(&ix).len(), expect.len());
 }
 
+/// Runs whose sizes straddle a level border (persists of about 3 000 and 5 000
+/// entries in turn: level 0 and level 1) are merged too: the number of runs
+/// stays bounded, so a lookup does not read a block of thousands of runs (P2
+/// slicecap: 2 256 runs in the B2 cell, every unit of the mark read a block of
+/// each). Every id keeps its newest copy.
+#[test]
+fn runs_that_straddle_a_level_border_are_merged() {
+    let dir = tempfile::tempdir().expect("tmp");
+    let ids = Ids::new();
+    let ix = open_with(dir.path(), &ids, 8);
+    let mut expect = BTreeMap::new();
+    let mut next = 0u64;
+    let mut worst = 0usize;
+    for round in 0..60u64 {
+        let n = if round % 2 == 0 { 3_000 } else { 5_200 };
+        for k in 0..n {
+            // New ids, and a rewrite of an older one: the newest copy wins.
+            let id = if k % 10 == 0 && next > 100 {
+                cid(1 + (k * 7) % next)
+            } else {
+                next += 1;
+                cid(next)
+            };
+            let h = hint(round + 1, k as u32);
+            ix.insert(id, h).expect("insert");
+            expect.insert(id, h);
+        }
+        ix.persist(seg(round + 1)).expect("persist");
+        let runs = ix.runs().expect("runs");
+        worst = worst.max(runs.len());
+        // The FULL commit lists the runs by id, oldest first, ascending.
+        assert!(
+            runs.windows(2).all(|w| w[0].id < w[1].id),
+            "round {round}: the runs are not in ascending id order"
+        );
+        if round == 29 {
+            // A large run in the middle: smaller runs follow it.
+            for k in 0..40_000u64 {
+                next += 1;
+                let h = hint(round + 1, k as u32);
+                ix.insert(cid(next), h).expect("insert");
+                expect.insert(cid(next), h);
+            }
+            ix.persist(seg(round + 1)).expect("persist");
+        }
+    }
+    assert!(worst >= 2, "runs were made: {worst}");
+    assert!(worst <= 4 * 8, "{worst} runs at the most (60 persists)");
+    for (id, h) in expect.iter().step_by(97) {
+        assert_eq!(ix.get(id).expect("get").expect("entry").hint, *h);
+    }
+}
+
 #[test]
 fn prefix_lookup_spans_memtable_and_runs_and_returns_the_newest_copy() {
     let dir = tempfile::tempdir().expect("tmp");
@@ -547,4 +600,43 @@ fn rebuild_replaces_runs_and_the_old_ones_stay_for_gc() {
     let m = all_entries(&ix);
     assert_eq!(m.len(), 3);
     assert_eq!(m[&cid(2)].0, hint(2, 0));
+}
+
+/// The merges write each entry about once per level: building a tiered index
+/// of persists that all sit in one level must not rewrite the larger runs at
+/// every persist (the first form of the wider window did: 478 s for the index
+/// of the 70 M bench against 109 s). The bytes of every run file ever written
+/// (merged-away files stay until the delete phase) stay within the entries
+/// times the levels, and the run count within `max` per level.
+#[test]
+fn merges_of_a_tiered_index_write_each_entry_about_once_per_level() {
+    let dir = tempfile::tempdir().expect("tmp");
+    let ids = Ids::new();
+    let max = 4usize;
+    let ix = open_with(dir.path(), &ids, max);
+    let mut entries = 0u64;
+    let mut worst = 0usize;
+    for round in 0..120u64 {
+        for k in 0..5_000u64 {
+            ix.insert(cid(round * 10_000 + k), hint(round + 1, k as u32))
+                .expect("insert");
+        }
+        entries += 5_000;
+        ix.persist(seg(round + 1)).expect("persist");
+        worst = worst.max(ix.runs().expect("runs").len());
+    }
+    // 5 000 entries: level 1; merges of 5 give level 2 (25 000), then level 3.
+    let written: u64 = ix
+        .all_runs()
+        .expect("all")
+        .iter()
+        .map(|r| r.size_bytes)
+        .sum();
+    let per_entry = 4096 / 85 + 1;
+    assert!(worst <= max * 4, "{worst} runs");
+    assert!(
+        written <= entries * per_entry * 4,
+        "{written} bytes written for {entries} entries ({} per entry, levels 1 to 3)",
+        written / entries
+    );
 }

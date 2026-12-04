@@ -130,3 +130,14 @@ Kill loops on this tree (release, crashpoints): `stack_gc_kill` 13 of 13 (10 660
 | 30 M rand, 50 % of segments relocated | 27.4 s | 21.8 s | 26 / 24 ms | 15.1 M confirm records |
 
 After the review SHOULDs (no read guard across run reads, fail-closed gaps, batched-path test): `ci.sh` rc 0 (2 664 tests); sh3 warm 2.3 s, max unit 12 ms, 3 812 footer loads; `stack_gc_kill` 13 of 13 (10 799 s); B2 xfs cell PASS, FAIL=0, 49 checks, gate wait 1 589 ms, 0 ENOSPC; 152 marks with entries, max unit median 28 ms, p90 62 ms, max 1 556 ms (one lookup slice, stage 7, `get_many`, no stale hints in that mark: a saturated disk reading 3.1 GB of index; the stale pass is stage 7 too but its marks show `prefix_lookups` 0 there).
+
+## Slice cap (P2 slicecap): the B2 cell's index and the lookup units
+
+The B2 xfs cell (16 KiB chunks, integrity, cache_max 48G, fio saturating the disk) before and after. Before (main 602191be, one cell run with the
+slice diagnostics): the index held **2 256 live runs** at 0.74 GB (persists of 3 000 and 5 000 entries alternate between level 0 and level 1 and never made a window of
+more than 8 runs of one level), and a lookup slice reads at least one block of every run: 13.5 MiB per slice for 4 MiB planned, **3.3 GB per mark** for an index of 0.75 GB (the
+"3.1 GB" of the longest-unit report is a mark's `index_mib`, not one slice), units of 170 ms and 258 ms (stage 7, the saturated profiles); max unit p90 56 ms, p50 22 ms.
+After (two cells, final tree): the index keeps its runs bounded (a merge window of the newest runs of level at most `l` when the runs outnumber `max` per level over the levels in use;
+the planned bytes come from the live runs, and a slice is whole id buckets cut to 4 MiB, one bucket cut by key range), the largest slice read 4.1 MB, the longest lookup `get_many` 4 ms, mean 4.0-4.3 MiB per slice,
+largest mark 1 070-1 088 MiB (index grown to 1 GB), max unit p50 9 ms, p90 10 ms, longest unit 120 and 130 ms (stage 2, a leaves unit: the map walk, unchanged by this work). Both cells PASS (FAIL=0, 49 checks),
+longest wait in the space gate 0.8 s and 0.7 s, no ENOSPC. 70 M ids seq (11 runs, the same index as before): cold 40.6 s, warm 32.3 s (41.3 / 32.4 before); sh3 warm 2.27 s (2.3).

@@ -40,15 +40,16 @@ impl lunix_iface::store::IdAllocator for RunIds {
 }
 
 /// A real index holding what the oracle holds, in two runs and a memtable,
-/// merging at every persist (`max_runs_per_level` 1).
-fn lsm_of(s: &Sim) -> (tempfile::TempDir, LsmIndex) {
+/// merging at every persist (`max_runs_per_level` 1), or tolerating
+/// `max_runs` runs per level.
+fn lsm_of(s: &Sim, max_runs: usize) -> (tempfile::TempDir, LsmIndex) {
     let dir = tempfile::tempdir().expect("dir");
     let lsm = LsmIndex::open_with(
         dir.path(),
         Arc::new(RunIds(std::sync::atomic::AtomicU64::new(1 << 39))),
         IdLen::Sixteen,
         IndexOptions {
-            max_runs_per_level: 1,
+            max_runs_per_level: max_runs,
         },
     )
     .expect("open");
@@ -69,6 +70,35 @@ fn lsm_of(s: &Sim) -> (tempfile::TempDir, LsmIndex) {
         }
     }
     (dir, lsm)
+}
+
+/// 3 000 or 5 200 entries of ids nothing refers to, in the memtable.
+fn pad_entries(lsm: &LsmIndex, step: usize, seg: SegId) {
+    let n = if (step / 5).is_multiple_of(2) {
+        3_000u64
+    } else {
+        5_200
+    };
+    for k in 0..n {
+        let mut b = [0u8; 32];
+        let mut x = (step as u64) << 32 | k;
+        for w in b.chunks_mut(8) {
+            x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = x;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            w.copy_from_slice(&(z ^ (z >> 31)).to_be_bytes());
+        }
+        lsm.insert(
+            ChunkId(b),
+            Hint {
+                seg,
+                off: u32::try_from(k).unwrap_or(0),
+                clen: 100,
+            },
+        )
+        .expect("insert pad");
+    }
 }
 
 /// (ci, id, hint) of every populated entry of the first chunks.
@@ -114,9 +144,14 @@ fn live_copies(
 
 /// Drives a mark over a changing index and judges it; `Err` says what is
 /// unprotected.
-fn run(batch: usize, mem: usize, stale: bool) -> Result<(), String> {
+///
+/// With `pad` every persist is preceded by 3 000 or 5 200 entries of ids no
+/// map entry uses (level 0 and level 1 in turn) and the index tolerates two
+/// runs per level: the merges are cross-level newest suffixes, with older
+/// runs, and the entries of the real ids in them, below the window.
+fn run(batch: usize, mem: usize, stale: bool, pad: bool) -> Result<(), String> {
     let s = volume();
-    let (_dir, lsm) = lsm_of(&s);
+    let (_dir, lsm) = lsm_of(&s, if pad { 2 } else { 1 });
     let ents = entries(&s, &lsm);
     assert!(ents.len() > 20, "{} entries", ents.len());
     // Every id of the segment that holds chunk 30 gets a new copy before the
@@ -207,10 +242,16 @@ fn run(batch: usize, mem: usize, stale: bool) -> Result<(), String> {
                 flags += 1;
             }
             3 => {
+                if pad {
+                    pad_entries(&lsm, step, upto);
+                }
                 lsm.persist(upto).expect("persist");
             }
             _ => {
                 lsm.unmark_condemned(old.seg).expect("uncondemn");
+                if pad {
+                    pad_entries(&lsm, step, upto);
+                }
                 lsm.persist(upto).expect("persist");
                 flags += 1;
             }
@@ -221,6 +262,18 @@ fn run(batch: usize, mem: usize, stale: bool) -> Result<(), String> {
         units > 3 && step > 0 && flags > 0,
         "{units} units, {step} events, {flags} flags"
     );
+    if pad {
+        let runs = lsm.runs().expect("runs");
+        assert!(
+            runs.windows(2).all(|w| w[0].id < w[1].id),
+            "the run ids do not ascend"
+        );
+        assert!(
+            lsm.all_runs().expect("all").len() > runs.len(),
+            "merges happened ({} runs)",
+            runs.len()
+        );
+    }
     let l = m.into_liveness();
     if stale {
         assert!(
@@ -262,7 +315,7 @@ fn run(batch: usize, mem: usize, stale: bool) -> Result<(), String> {
 fn index_changes_between_units_never_leave_an_entry_unprotected() {
     for batch in [1usize, 7, 64, 1 << 16] {
         for mem in [1usize, 1 << 20, usize::MAX] {
-            run(batch, mem, false).expect("protected");
+            run(batch, mem, false, false).expect("protected");
         }
     }
 }
@@ -274,7 +327,7 @@ fn index_changes_between_units_never_leave_an_entry_unprotected() {
 fn index_changes_between_units_never_leave_a_stale_hint_unprotected() {
     for batch in [1usize, 7, 64, 1 << 16] {
         for mem in [1usize, 1 << 20, usize::MAX] {
-            run(batch, mem, true).expect("protected");
+            run(batch, mem, true, false).expect("protected");
         }
     }
 }
@@ -284,7 +337,7 @@ fn index_changes_between_units_never_leave_a_stale_hint_unprotected() {
 #[test]
 fn a_forgotten_dependency_is_seen() {
     FINISH_MUTANT.with(|c| c.set(FinishMutant::DepDropped));
-    let r = run(7, usize::MAX, false);
+    let r = run(7, usize::MAX, false, false);
     FINISH_MUTANT.with(|c| c.set(FinishMutant::None));
     assert!(r.is_err(), "DepDropped went unseen");
 }
@@ -294,7 +347,20 @@ fn a_forgotten_dependency_is_seen() {
 #[test]
 fn a_dropped_stale_hint_is_seen() {
     FINISH_MUTANT.with(|c| c.set(FinishMutant::StaleSliceBorder));
-    let r = run(7, usize::MAX, true);
+    let r = run(7, usize::MAX, true, false);
     FINISH_MUTANT.with(|c| c.set(FinishMutant::None));
     assert!(r.is_err(), "StaleSliceBorder went unseen");
+}
+
+/// The same over an index that merges cross-level newest suffixes between the
+/// units (P2 slicecap review M2): the cap 1 of the first tests merges the
+/// whole list at every persist, never a window with older runs below it.
+#[test]
+fn cross_level_suffix_merges_between_units_never_leave_an_entry_unprotected() {
+    for batch in [7usize, 64, 1 << 16] {
+        for mem in [1usize, 1 << 20, usize::MAX] {
+            run(batch, mem, false, true).expect("protected");
+            run(batch, mem, true, true).expect("protected (stale)");
+        }
+    }
 }
