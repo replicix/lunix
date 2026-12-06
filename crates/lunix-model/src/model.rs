@@ -42,11 +42,13 @@ pub enum Mutant {
     EvictBeforePublish,
     /// The `Unpublished` pin drops when the commit PUT is sent.
     PinDroppedBeforeConfirm,
+    /// A claimant publishes or uploads from its pre-reconcile chain.
+    UseChainBeforeReconcile,
 }
 
 impl Mutant {
-    /// All thirteen mutants.
-    pub const ALL: [Mutant; 13] = [
+    /// The thirteen mutants of the plan and the one the lead added.
+    pub const ALL: [Mutant; 14] = [
         Mutant::SkipSlotCheck,
         Mutant::EpochMayDrop,
         Mutant::PublishBeforeUpload,
@@ -60,6 +62,7 @@ impl Mutant {
         Mutant::OrphanGcBeforeEpoch,
         Mutant::EvictBeforePublish,
         Mutant::PinDroppedBeforeConfirm,
+        Mutant::UseChainBeforeReconcile,
     ];
 
     /// The plan's name of the mutant.
@@ -78,6 +81,7 @@ impl Mutant {
             Mutant::OrphanGcBeforeEpoch => "m_orphan_gc_before_epoch",
             Mutant::EvictBeforePublish => "m_evict_before_publish",
             Mutant::PinDroppedBeforeConfirm => "m_pin_dropped_before_confirm",
+            Mutant::UseChainBeforeReconcile => "m_use_chain_before_reconcile",
         }
     }
 
@@ -97,6 +101,7 @@ impl Mutant {
             Mutant::RenewWithoutIfMatch | Mutant::NoSkewAllowance => props::I5,
             Mutant::EpochAtBucketTipWithBacklog => props::L3,
             Mutant::EvictBeforePublish => props::I10,
+            Mutant::UseChainBeforeReconcile => props::I12,
         }
     }
 }
@@ -174,6 +179,42 @@ impl Params {
         Self {
             owners: 3,
             slots: 5,
+            advisory: true,
+            ..Self::normal()
+        }
+    }
+
+    /// Bound A (lead decision 2026-12-06): two owners, three epochs, two
+    /// segments per epoch, budgets per tenure, tick 3. Complete under
+    /// owner symmetry within the gate's time and memory.
+    pub fn gate_two() -> Self {
+        Self {
+            owners: 2,
+            slots: 5,
+            tmax: 2,
+            emax: 3,
+            obj: 2,
+            backlog: 2,
+            renew_max: 1,
+            cut_max: 2,
+            crash_max: 1,
+            ..Self::normal()
+        }
+    }
+
+    /// Bound C: three owners, the smallest bounds in which the third owner
+    /// takes the lease after two other tenures.
+    pub fn gate_steal() -> Self {
+        Self {
+            owners: 3,
+            slots: 4,
+            tmax: 2,
+            emax: 3,
+            obj: 2,
+            backlog: 1,
+            renew_max: 1,
+            cut_max: 1,
+            crash_max: 1,
             advisory: true,
             ..Self::normal()
         }
@@ -306,6 +347,11 @@ impl LunixModel {
         }
     }
 
+    /// True while the owner's chain is stale by design (I12).
+    fn pre_reconcile(w: &Owner) -> bool {
+        w.phase == Phase::Claiming && !w.reconciled
+    }
+
     fn is(&self, m: Mutant) -> bool {
         self.p.mutant == Some(m)
     }
@@ -361,10 +407,6 @@ impl LunixModel {
     /// The segments an owner's index knows: local copies and the evicted one.
     fn known(w: &Owner) -> u16 {
         w.local | if w.ev > 0 { bit(w.ev - 1) } else { 0 }
-    }
-
-    fn depth_ok(&self, s: &State, w: &Owner) -> bool {
-        w.phase == Phase::Live && s.t + self.p.del_margin <= w.vu
     }
 
     fn new_commit(w: &Owner, o: u8, names: u16) -> Commit {
@@ -782,7 +824,7 @@ impl LunixModel {
         if self.roots(&w) & bit(id) != 0 {
             return None;
         }
-        let late = !self.depth_ok(s, &w);
+        let late = !(phase_ok && s.t + self.p.del_margin <= w.vu);
         if late && !self.is(Mutant::DeleteWithoutValidUntil) {
             return None;
         }
@@ -865,6 +907,10 @@ impl LunixModel {
         if !w.runs() || s.owners.iter().any(|x| x.pinf.is_some()) {
             return None; // one publisher request in flight at a time
         }
+        let stale = Self::pre_reconcile(&w);
+        if stale && !self.is(Mutant::UseChainBeforeReconcile) {
+            return None;
+        }
         let sl = w.pubtip;
         let c = slot(&w.lchain, sl).filter(|c| c.kind == Kind::Full)?;
         if sl >= self.p.slots {
@@ -878,6 +924,7 @@ impl LunixModel {
             w.pin = sl + 1;
         }
         let mut n = *s;
+        n.ghost.i12_viol |= stale;
         n.owners[usize::from(o)] = w;
         Some(n)
     }
@@ -1059,7 +1106,7 @@ impl Model for LunixModel {
     }
 
     fn properties(&self) -> Vec<Property<Self>> {
-        props::all(self.p.track)
+        props::all(self.p.track, self.p.owners)
     }
 }
 
@@ -1154,6 +1201,12 @@ impl LunixModel {
                 let need = Self::unpublished_names(w) & w.local & !s.bucket.objs;
                 if !w.runs() || need & bit(id) == 0 {
                     return None;
+                }
+                if Self::pre_reconcile(w) {
+                    if !self.is(Mutant::UseChainBeforeReconcile) {
+                        return None;
+                    }
+                    n.ghost.i12_viol = true;
                 }
                 n.bucket.objs |= bit(id);
             }

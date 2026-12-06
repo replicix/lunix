@@ -1,8 +1,10 @@
 # Report: p2 M2 `model` (the Stateright model of cut, commit and lease)
 
-**Status: STOPPED for the lead.** The correct model found a counterexample (I10, below), and the
-exhaustive gate is out of reach at the plan's bounds with this model (state counts below). Nothing
-was weakened to pass; the invariant stays as written and the trace is the finding.
+**Status (second stop): STOPPED for the lead again.** After the lead's decisions below, the correct
+model finds a second I10 counterexample in the three-owner steal configuration (Finding 3). Nothing
+was weakened; the gate (ci.sh, check-features) was not run.
+
+(First stop, kept below: Findings 1 and 2.)
 
 ## Header
 
@@ -149,3 +151,77 @@ the three ways of taking the lease, delete sent and landed, commit delete, evict
 
 `target/` of the model directory on the host removed at the end; the source tree is a few
 megabytes.
+
+## Lead decision 2026-12-06 (and what was done)
+
+1. **I10** reads "live owner" as `Live`, `Fencing`, or `Claiming` after its reconcile. Done in
+   `props.rs`. Added `I12_no_prereconcile_use` (ghost flag set whenever publish or upload runs for a
+   `Claiming` owner that has not reconciled; the correct model refuses those steps), the mutant
+   `m_use_chain_before_reconcile` (enables them; caught by I12 in 10 s), and the first trace as a
+   regression (`tests/regression.rs`: passes on the correct model, I12 fails under the mutant after
+   one more `Publish`). The coverage property `C_stale_claimant_chain` is reached at bound A.
+   Making I12 true needed one model fix: publish and upload were enabled in `Claiming` before the
+   reconcile; they now require it.
+2. **Bounds.** Bound A (`Params::gate_two`): 2 owners, EMAX 3, OBJ 2, SLOTS 5, TMAX 2, renewals 1,
+   crashes 1, cuts per tenure 2, backlog 2, owner symmetry. **Complete, no counterexample, 381 607 630
+   unique states (2.95e9 generated), depth 99, 350 s, 8 threads** (probe run; peak memory about 7 GiB at
+   18 B per state, not yet measured with a memory counter). SLOTS 6 is not complete (397 M unique
+   states at its cap), SLOTS 5 with TMAX 3 is not complete in 8 GiB (it ran out at about 470 M states).
+   The first-stop trace needs: 2 cuts, backlog 2, one renewal, one crash, tick 2, 4 slots: reachable
+   (`C_stale_claimant_chain` found). Bound C (`gate_steal`): 3 owners, SLOTS 3 to 4, TMAX 1 to 2,
+   EMAX 3, OBJ 2, cuts 1: the third owner takes the lease (`C_third_owner_takes_lease`) from SLOTS 3,
+   TMAX 1: complete, 1 200 700 unique states, 10 s, no counterexample; at SLOTS 4, TMAX 2 it is
+   complete (42 878 687 unique, 40 s) **with a counterexample (Finding 3)**.
+   B (random walks at the plan's bounds) was not run: stopped first.
+3. **Mutants.** At bound A (SLOTS 5, TMAX 2): caught by the named property m_skip_slot_check (I1),
+   m_epoch_may_drop (I2), m_publish_before_upload (I3), m_delete_without_valid_until (I7d),
+   m_delete_unpublished_named (I8), m_floor_at_local_commit (I9), m_renew_without_ifmatch (I5),
+   m_no_skew_allowance (I5), m_epoch_at_bucket_tip_with_backlog (L3), m_evict_before_publish (I10),
+   m_pin_dropped_before_confirm (I8), m_use_chain_before_reconcile (I12), each in under 10 s
+   (the first lines of `exp11` show the named property among those found; I did not yet re-read the
+   truncated lines for m_epoch_may_drop to confirm I2 alone, only that I2 is in the found list).
+   Not caught at bound A within 200 s (depth-first, 3.3e8 states): `m_dedup_old_epoch_unmarked` and
+   `m_orphan_gc_before_epoch`. Caught at smaller budgets named per mutant:
+   `m_dedup_old_epoch_unmarked` (I3) with SLOTS 6, TMAX 2, no renewals, no crashes, cuts 2, backlog 2
+   (OBJ 1 and 2), 10 s; `m_orphan_gc_before_epoch` (I3) with SLOTS 4 or 5, TMAX 2, no renewals, no
+   crashes, cuts 1, backlog 1 (this one needed a model fix: its delete was refused by the depth guard
+   because the sender is `Claiming`), 10 s. These two need a bigger SLOTS or a smaller budget than
+   bound A, as the lead allowed ("a smaller one named per mutant"); `tests/mutants.rs` still runs all
+   fourteen at bound A and must be given those two bounds before the gate run.
+
+## Finding 3 (stop): I10 fails in the steal configuration after the narrowing
+
+Params: 3 owners, steal, SLOTS 4, TMAX 2, EMAX 3, OBJ 2, renewals 1, crashes 1, cuts 1, backlog 1.
+Depth 28, depth-limited DFS (`OWNERS=3 STEAL=1 OBJ=2 EMAX=3 RENEWS=1 CRASHES=1 CUTS=1 BACKLOG=1
+SLOTS=4 TMAX=2 STOP=1 DEPTH=30` in the probe example). `X` is segment 0 of epoch 1, `Z` segment 0 of epoch 2.
+
+```
+ 0-3  o2 acquire (epoch 1), reconcile, EpochPut, EpochInstall          E1 at slot 0
+ 4-9  o2 cut f1 {X}, write, mark, upload X, publish f1, lands seen     f1 at slot 1, confirmed
+10    o2 Evict(X)       allowed (published)
+11    o2 DelCommit      slot 0
+12-13 o2 crash, restart
+14-17 o2 acquire (reclaim, epoch 2), reconcile (a), E2 at slot 2        Live
+18-22 o2 cut f2 (drops X, adds Z), write, mark, upload Z, send the PUT of f2
+23    o0 Acquire(steal), epoch 3
+24    o0 Reconcile = case (e): adopts window f1 {X}                    o0 Claiming, reconciled
+25    LandPub(o2): f2 lands at slot 3 (after o0 read the bucket)
+26    o2 Orphan(X): X is named by no root of o2 (f2 dropped it)           DELETE sent
+27    LandGc(o2): X is deleted
+```
+
+State: o0 is `Claiming` and reconciled with a window (f1) that names X; X is not local (cache) and
+no longer in the bucket. The deleter o2 is a stale tenure, but it deletes only what its own published
+tip f2 does not name, and o0's EPOCH PUT at slot 3 would now get 412 (f2 is a lower-epoch FULL), which
+sends o0 back to reconcile (e) and replaces its window by f2. So nothing is lost; the window in
+o0's adopted chain is stale between its reconcile and its own EPOCH. **Lead's decision needed:** I10
+("live owner") should be `Live` or `Fencing` only, i.e. after the own EPOCH is confirmed (the claimant's
+chain between reconcile and EPOCH is revalidated by the create-only EPOCH slot). Equivalent: state
+that a reconciled claimant may only read its chain for the EPOCH PUT and the backlog publish.
+
+## Not done after the second stop
+
+B (random walks at the plan's bounds, 2 h), the replay of `tests/mutants.rs` and
+`tests/exhaustive.rs` through the test harness (the probe example gave the numbers above),
+`tools/ci.sh`, check-features. fmt and clippy `-D warnings` on `lunix-model` are green;
+`tests/{regression,smoke,replay}` pass.

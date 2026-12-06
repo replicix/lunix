@@ -43,7 +43,7 @@ fn sample(model: &LunixModel, seed: u64, len: usize) -> Vec<Action> {
 
 #[test]
 fn trace_roundtrip_sampled_paths() {
-    for p in [Params::normal(), Params::steal()] {
+    for p in [Params::gate_two(), Params::steal()] {
         let model = LunixModel::new(p);
         let mut longest = 0;
         for seed in 1..=200u64 {
@@ -62,7 +62,7 @@ fn trace_roundtrip_sampled_paths() {
 #[ignore = "runs every mutant to its counterexample; run with --release -- --ignored"]
 fn trace_roundtrip_counterexamples() {
     for m in Mutant::ALL {
-        let p = Params::normal().with_mutant(m);
+        let p = Params::gate_two().with_mutant(m);
         let run = until(p, m.invariant(), Duration::from_secs(30 * 60));
         let (_, path) = run
             .paths

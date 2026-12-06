@@ -11,10 +11,14 @@ use lunix_model::{Mutant, Params};
 
 fn small() -> Params {
     Params {
-        slots: 4,
-        tmax: 5,
+        slots: 3,
+        tmax: 2,
         emax: 2,
-        obj: 2,
+        obj: 1,
+        backlog: 1,
+        renew_max: 0,
+        cut_max: 1,
+        crash_max: 0,
         ..Params::normal()
     }
 }

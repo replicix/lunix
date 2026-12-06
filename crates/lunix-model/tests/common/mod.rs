@@ -33,13 +33,14 @@ pub fn exhaustive(p: Params, cap: Duration) -> Run {
     let c = LunixModel::new(p)
         .checker()
         .threads(threads())
+        .symmetry_fn(lunix_model::symmetry::representative)
         .timeout(cap)
         .spawn_dfs()
         .join();
     summarise(&c, started)
 }
 
-/// Runs breadth-first until `name` is discovered (the shortest trace), within
+/// Runs depth-first until `name` is discovered (a counterexample), within
 /// `cap`.
 pub fn until(p: Params, name: &'static str, cap: Duration) -> Run {
     let started = Instant::now();
@@ -48,7 +49,7 @@ pub fn until(p: Params, name: &'static str, cap: Duration) -> Run {
         .threads(threads())
         .finish_when(HasDiscoveries::AllOf(BTreeSet::from([name])))
         .timeout(cap)
-        .spawn_bfs()
+        .spawn_dfs()
         .join();
     summarise(&c, started)
 }
@@ -114,7 +115,7 @@ pub fn report(label: &str, run: &Run) {
     );
 }
 
-pub fn every_mutant() -> [Mutant; 13] {
+pub fn every_mutant() -> [Mutant; 14] {
     Mutant::ALL
 }
 

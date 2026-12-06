@@ -53,7 +53,13 @@ fn main() {
     if depth > 0 {
         b = b.target_max_depth(depth);
     }
-    if knob("STOP", 0) != 0 {
+    if knob("NAMED", 0) != 0 {
+        if let Some(m) = p.mutant {
+            b = b.finish_when(HasDiscoveries::AllOf(std::collections::BTreeSet::from([
+                m.invariant(),
+            ])));
+        }
+    } else if knob("STOP", 0) != 0 {
         b = b.finish_when(HasDiscoveries::AnyFailures);
     }
     if knob("SYM", 0) != 0 {
@@ -63,6 +69,10 @@ fn main() {
         b = b.target_state_count(cap);
     }
     let started = Instant::now();
+    if knob("WALK", 0) != 0 {
+        walk(p, threads, secs, usize::try_from(knob("LEN", 300)).expect("positive"));
+        return;
+    }
     if bfs {
         watch(b.spawn_bfs(), started);
     } else {
@@ -104,4 +114,71 @@ fn watch(c: impl Checker<LunixModel>, started: Instant) {
         c.max_depth(),
         started.elapsed().as_secs_f64()
     );
+}
+
+/// Random walks with fixed seeds (thread `k` uses the xorshift seeds
+/// derived from `k + 1`), checking every always-property on every state.
+fn walk(p: Params, threads: usize, secs: u64, len: usize) {
+    use stateright::Expectation;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    let model = LunixModel::new(p);
+    let props: Vec<_> = model
+        .properties()
+        .into_iter()
+        .filter(|q| q.expectation == Expectation::Always)
+        .collect();
+    let visited = AtomicU64::new(0);
+    let walks = AtomicU64::new(0);
+    let bad = std::sync::Mutex::new(Vec::new());
+    let deadline = Instant::now() + Duration::from_secs(secs);
+    std::thread::scope(|sc| {
+        for k in 0..threads {
+            let (model, props, visited, walks, bad) = (&model, &props, &visited, &walks, &bad);
+            sc.spawn(move || {
+                let mut x: u64 = 0x9E37_79B9_7F4A_7C15u64.wrapping_mul(k as u64 + 1) | 1;
+                let mut next = || {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    x
+                };
+                while Instant::now() < deadline && bad.lock().expect("lock").is_empty() {
+                    let mut s = model.init_states()[0];
+                    let mut trail = Vec::new();
+                    for _ in 0..len {
+                        let mut acts = Vec::new();
+                        model.actions(&s, &mut acts);
+                        let steps: Vec<_> = acts
+                            .into_iter()
+                            .filter_map(|a| model.next_state(&s, a).map(|n| (a, n)))
+                            .collect();
+                        if steps.is_empty() {
+                            break;
+                        }
+                        let i = usize::try_from(next() % steps.len() as u64).expect("small");
+                        let (a, n) = steps[i];
+                        trail.push(a);
+                        s = n;
+                        visited.fetch_add(1, Ordering::Relaxed);
+                        for q in props {
+                            if !(q.condition)(model, &s) {
+                                bad.lock().expect("lock").push((q.name, trail.clone()));
+                            }
+                        }
+                    }
+                    walks.fetch_add(1, Ordering::Relaxed);
+                }
+            });
+        }
+    });
+    let bad = bad.into_inner().expect("lock");
+    println!(
+        "done walks {} states visited {} violations {}",
+        walks.load(Ordering::Relaxed),
+        visited.load(Ordering::Relaxed),
+        bad.len()
+    );
+    for (name, trail) in bad.iter().take(3) {
+        println!("violation {name}: {trail:?}");
+    }
 }

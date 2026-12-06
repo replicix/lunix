@@ -18,7 +18,7 @@ const MIN_STATES: usize = 1_000_000;
 #[test]
 #[ignore = "the M2 gate: up to 30 minutes; run with --release -- --ignored"]
 fn two_owners() {
-    let p = Params::normal();
+    let p = Params::gate_two();
     let run = exhaustive(p, CAP);
     report("two_owners", &run);
     assert_gate(p, &run);
@@ -32,7 +32,7 @@ fn two_owners() {
 #[test]
 #[ignore = "the M2 gate: up to 30 minutes; run with --release -- --ignored"]
 fn steal_three_owners() {
-    let p = Params::steal();
+    let p = Params::gate_steal();
     let run = exhaustive(p, CAP);
     report("steal_three_owners", &run);
     assert_gate(p, &run);
@@ -50,7 +50,7 @@ fn steal_three_owners() {
 fn coverage_two_owners() {
     let p = Params {
         track: true,
-        ..Params::normal()
+        ..Params::gate_two()
     };
     let run = exhaustive(p, CAP);
     report("coverage_two_owners", &run);
@@ -62,7 +62,7 @@ fn coverage_two_owners() {
 fn coverage_steal_three_owners() {
     let p = Params {
         track: true,
-        ..Params::steal()
+        ..Params::gate_steal()
     };
     let run = exhaustive(p, CAP);
     report("coverage_steal", &run);

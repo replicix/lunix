@@ -33,6 +33,13 @@ pub const I9: &str = "I9_floor";
 pub const I10: &str = "I10_named_object_exists";
 /// After a reconcile the local chain and the bucket's are prefix-related.
 pub const I11: &str = "I11_reconciled_prefix";
+/// No action but `Reconcile` reads an unreconciled owner's chain.
+pub const I12: &str = "I12_no_prereconcile_use";
+/// Coverage: a claimant whose pre-reconcile chain names an object that is
+/// neither local nor in the bucket (the I10 stale-claimant state).
+pub const C_STALE: &str = "C_stale_claimant_chain";
+/// Coverage: the third owner takes the lease after another tenure.
+pub const C_THIRD: &str = "C_third_owner_takes_lease";
 /// An attach after another tenure is reachable.
 pub const L1: &str = "L1_attach_possible";
 /// A live owner publishes its newest local FULL.
@@ -61,7 +68,7 @@ pub const COVERAGE: [&str; 13] = [
 ];
 
 /// All properties; the coverage ones only when `track` is set.
-pub fn all(track: bool) -> Vec<Property<LunixModel>> {
+pub fn all(track: bool, owners: u8) -> Vec<Property<LunixModel>> {
     let mut v = vec![
         Property::always(I1, |_: &LunixModel, s: &State| i1(s)),
         Property::always(I2, |_: &LunixModel, s: &State| i2(s)),
@@ -76,10 +83,25 @@ pub fn all(track: bool) -> Vec<Property<LunixModel>> {
         Property::always(I10, |_: &LunixModel, s: &State| i10(s)),
         Property::always(I11, |_: &LunixModel, s: &State| !s.ghost.rec_viol),
         Property::always(L3, |_: &LunixModel, s: &State| !s.ghost.honest_loss),
+        Property::always(I12, |_: &LunixModel, s: &State| !s.ghost.i12_viol),
+        Property::sometimes(C_STALE, |_: &LunixModel, s: &State| {
+            s.owners.iter().any(|w| {
+                w.phase == Phase::Claiming
+                    && !w.reconciled
+                    && LunixModel::roots_of(w, false) & !(w.local | s.bucket.objs) != 0
+            })
+        }),
         Property::sometimes(L1, |_: &LunixModel, s: &State| l1(s)),
         Property::sometimes(L2, |_: &LunixModel, s: &State| l2(s)),
         Property::sometimes(L3R, |_: &LunixModel, s: &State| l3r(s)),
     ];
+    if owners >= 3 {
+        v.push(Property::sometimes(C_THIRD, |_: &LunixModel, s: &State| {
+            s.owners.get(2).is_some_and(|w| {
+                matches!(w.phase, Phase::Claiming | Phase::Live) && w.epoch >= 2
+            })
+        }));
+    }
     if track {
         v.extend(coverage());
     }
@@ -241,7 +263,11 @@ fn i9(s: &State) -> bool {
 
 fn i10(s: &State) -> bool {
     s.owners.iter().all(|w| {
-        let live = matches!(w.phase, Phase::Claiming | Phase::Live | Phase::Fencing);
+        // Lead decision 2026-12-06: a live owner has completed its attach
+        // reconcile; its earlier chain is stale by design (I12 checks that
+        // nothing else reads it).
+        let live = matches!(w.phase, Phase::Live | Phase::Fencing)
+            || (w.phase == Phase::Claiming && w.reconciled);
         let superseded = s.bucket.commits.iter().flatten().any(|c| c.epoch > w.epoch);
         !live || superseded || LunixModel::roots_of(w, false) & !(w.local | s.bucket.objs) == 0
     })

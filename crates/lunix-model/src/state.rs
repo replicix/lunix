@@ -226,6 +226,9 @@ pub struct Ghost {
     /// A backlog commit of an earlier epoch was published under the new
     /// lease (non-vacuity of L3).
     pub backlog_pub: bool,
+    /// An action other than `Reconcile` used the chain, index or roots of an
+    /// owner that has not reconciled (I12).
+    pub i12_viol: bool,
     /// Crashes so far (bounded by `Params::crash_max`).
     pub crashes: u8,
     /// Coverage bits (only with `Params::track`).
@@ -334,6 +337,7 @@ impl State {
                 honest_loss: false,
                 rec_viol: false,
                 backlog_pub: false,
+                i12_viol: false,
                 crashes: 0,
                 cases: 0,
             },
