@@ -371,6 +371,42 @@ pub trait PinSource: Send + Sync {
     fn roots(&self) -> Result<Vec<PinRoot>>;
 }
 
+/// The union of several [`PinSource`]s: a commit pinned by any source is
+/// pinned. GC takes one source, so a volume with a backend wires the local
+/// pins and the `Unpublished` roots of `lunix-sync::publish` through this
+/// (M8 does the wiring).
+#[derive(Clone, Default)]
+pub struct PinUnion {
+    sources: Vec<Arc<dyn PinSource>>,
+}
+
+impl PinUnion {
+    /// A union of `sources`; empty means no pins.
+    pub fn new(sources: Vec<Arc<dyn PinSource>>) -> Self {
+        Self { sources }
+    }
+}
+
+impl std::fmt::Debug for PinUnion {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PinUnion")
+            .field("sources", &self.sources.len())
+            .finish()
+    }
+}
+
+impl PinSource for PinUnion {
+    /// Every root of every source, in source order. One source failing fails
+    /// the union: GC must not run past a pin it cannot read.
+    fn roots(&self) -> Result<Vec<PinRoot>> {
+        let mut all = Vec::new();
+        for s in &self.sources {
+            all.extend(s.roots()?);
+        }
+        Ok(all)
+    }
+}
+
 /// Local GC state (`state/gc/`, `gc/`).
 pub trait GcStateStore: Send + Sync {
     /// The condemned list; `Ok(None)` when absent or undecodable (it is a hint:

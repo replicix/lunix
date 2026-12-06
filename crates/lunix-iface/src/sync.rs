@@ -10,7 +10,7 @@
 //! |---|---|---|---|
 //! | [`CommitObserver`] | `lunix-engine::coord`, right after C6 and before C7 | `lunix-sync::publish` | coordinator; must not block |
 //! | [`AuthorityState`] | the write path (park), status, GC, eviction | `lunix-sync` | any thread, including queue threads; non-blocking |
-//! | [`ControlCommits`] | `lunix-sync::backendadd` and attach | `lunix-engine` | control; blocks |
+//! | [`ControlCommits`] (`seal`, then `install`) | `lunix-sync::backendadd` and attach | `lunix-engine` | control; blocks |
 //!
 //! The additions that live next to older traits are
 //! [`PinKind::Unpublished`](crate::store::PinKind::Unpublished) (store),
@@ -192,19 +192,60 @@ impl ControlKind {
     }
 }
 
-/// Appends EPOCH and CONFIG commits to the local chain.
+/// A control commit sealed but not yet installed locally: its slot and the
+/// exact bytes that go to the bucket and then to the local commit store.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct SealedControl {
+    seq: CommitSeq,
+    bytes: Vec<u8>,
+}
+
+impl SealedControl {
+    /// Wraps sealed commit `bytes` for slot `seq`. Only an implementation of
+    /// [`ControlCommits`] has meaningful bytes to give it; `install` refuses
+    /// any it did not seal.
+    pub fn new(seq: CommitSeq, bytes: Vec<u8>) -> Self {
+        Self { seq, bytes }
+    }
+
+    /// The slot (`commit_seq`) of the commit.
+    pub fn seq(&self) -> CommitSeq {
+        self.seq
+    }
+
+    /// The sealed commit object, as stored.
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+/// Seals and installs EPOCH and CONFIG commits on the local chain, in two
+/// steps so that **the EPOCH is on the bucket before the local write** (the
+/// bucket is the arbiter; plan 02, "Attach reconcile"): the caller seals,
+/// puts the bytes on the bucket, and only then installs the same bytes
+/// locally.
 ///
-/// **Thread:** control. **Blocks:** yes: it takes the coordinator mutex
-/// between cuts, so no cut is in flight, and writes durably to the commit
-/// store. It changes neither the map nor the journal. The engine's tip and
-/// `chain_floor` bookkeeping treat the commit as part of the chain.
+/// **Thread:** control. **Blocks:** yes: both steps take the coordinator mutex
+/// between cuts, so no cut is in flight. Neither changes the map or the
+/// journal. After `install` the engine's tip and `chain_floor` bookkeeping
+/// treat the commit as part of the chain.
 pub trait ControlCommits: Send + Sync {
     /// Builds and seals the commit at `kind.slot()` with the epoch of the
-    /// authority, writes it durably, and returns its `commit_seq`.
+    /// authority and returns it. **No local effect:** nothing is written, the
+    /// tip does not move, and a sealed commit that is never installed leaves
+    /// no trace.
     ///
     /// # Errors
-    /// `Invalid` when the slot is not the engine's tip plus 1 (nothing is
-    /// written), `ReadOnly` when the volume is read-only or `Fenced`,
-    /// `Closed` after shutdown, `Io` and `NoSpace` from the store.
-    fn append(&self, kind: ControlKind) -> Result<CommitSeq>;
+    /// `Invalid` when the slot is not the engine's tip plus 1, `ReadOnly` when
+    /// the volume is read-only or `Fenced`, `Closed` after shutdown.
+    fn seal(&self, kind: ControlKind) -> Result<SealedControl>;
+
+    /// Writes exactly the bytes of `sealed` durably to the commit store, after
+    /// the caller has put them on the bucket, and returns its `commit_seq`.
+    ///
+    /// # Errors
+    /// `Refused` when the bytes are not a commit this engine sealed for that
+    /// slot (nothing is written), `Invalid` when the slot is no longer the
+    /// tip plus 1, `ReadOnly`, `Closed`, `Io` and `NoSpace` from the store.
+    fn install(&self, sealed: &SealedControl) -> Result<CommitSeq>;
 }

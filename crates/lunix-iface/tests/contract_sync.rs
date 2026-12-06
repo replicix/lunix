@@ -1,12 +1,13 @@
 //! Contract tests for the phase 2 seams (plan 02, M0): the defaults a volume
 //! with no backend runs with, and the rules of the small value types.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use lunix_format::{CommitSeq, Epoch, TimeMs, WriteSeq};
 use lunix_iface::gc::{DeleteFence, DeleteReport, RemoteKey};
 use lunix_iface::space::{NoPressure, PressureLevel, SpacePressure};
-use lunix_iface::store::{PinKind, PinRoot};
+use lunix_iface::store::{PinKind, PinRoot, PinSource, PinUnion};
 use lunix_iface::sync::{
     AuthorityState, CommitObserver, CommitPublished, ConfigSpec, ControlKind, FenceState,
     NoAuthority, NoObserver,
@@ -194,4 +195,62 @@ fn delete_report_default_accounts_for_nothing() {
         ..DeleteReport::default()
     };
     assert_eq!(r.total(), 3);
+}
+
+struct FixedPins(Vec<PinRoot>);
+
+impl PinSource for FixedPins {
+    fn roots(&self) -> lunix_iface::Result<Vec<PinRoot>> {
+        Ok(self.0.clone())
+    }
+}
+
+struct Broken;
+
+impl PinSource for Broken {
+    fn roots(&self) -> lunix_iface::Result<Vec<PinRoot>> {
+        Err(lunix_iface::Error::Corrupt {
+            what: "pin",
+            detail: "undecodable",
+        })
+    }
+}
+
+fn pin(kind: PinKind, seq: u64) -> PinRoot {
+    PinRoot {
+        kind,
+        name: CommitSeq(seq).to_string(),
+        commit_seq: CommitSeq(seq),
+        deadline: None,
+    }
+}
+
+#[test]
+fn pin_union_holds_a_pin_from_either_source() {
+    let local: Arc<dyn PinSource> = Arc::new(FixedPins(vec![pin(PinKind::Snapshot, 3)]));
+    let unpublished: Arc<dyn PinSource> = Arc::new(FixedPins(vec![pin(PinKind::Unpublished, 9)]));
+    let union = PinUnion::new(vec![local, unpublished]);
+    let roots = union.roots().expect("roots");
+    assert!(
+        roots.contains(&pin(PinKind::Snapshot, 3)),
+        "pin of the first source"
+    );
+    assert!(
+        roots.contains(&pin(PinKind::Unpublished, 9)),
+        "pin of the second source"
+    );
+    assert_eq!(roots.len(), 2);
+}
+
+#[test]
+fn pin_union_of_nothing_has_no_pins_and_a_broken_source_fails_it() {
+    assert!(PinUnion::default().roots().expect("roots").is_empty());
+    let ok: Arc<dyn PinSource> = Arc::new(FixedPins(vec![pin(PinKind::Hold, 1)]));
+    let bad: Arc<dyn PinSource> = Arc::new(Broken);
+    let err = PinUnion::new(vec![ok, bad]).roots().expect_err("must fail");
+    assert_eq!(
+        err.kind(),
+        ErrorKind::Corrupt,
+        "GC must not run past an unreadable pin"
+    );
 }

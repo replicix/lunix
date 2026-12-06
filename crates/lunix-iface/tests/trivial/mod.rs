@@ -10,6 +10,7 @@ pub mod map;
 pub mod overlay;
 pub mod space;
 pub mod store;
+pub mod sync;
 
 use std::sync::{Mutex, MutexGuard};
 

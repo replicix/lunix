@@ -1094,6 +1094,8 @@ paths = [
   ".github/**",
   "tools/**",
   "crates/lunix-iface/**",
+  "crates/lunix-gc/src/lib.rs",
+  "crates/lunix-gc/src/remote.rs",
   "crates/lunix-s3fault/**",
   "crates/lunix-s3/**",
   "crates/lunix-sync/**",
@@ -1154,6 +1156,7 @@ paths = ["crates/lunix-sync/src/import/**", "crates/lunix-sync/tests/import_*.rs
 
 [remotegc]
 paths = [
+  "crates/lunix-gc/src/remote.rs",
   "crates/lunix-gc/src/remote/**",
   "crates/lunix-gc/tests/remote_*.rs",
   "crates/lunix-sync/src/reap/**",

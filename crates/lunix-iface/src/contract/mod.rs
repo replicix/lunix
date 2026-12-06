@@ -28,6 +28,7 @@ pub mod map;
 pub mod overlay;
 pub mod space;
 pub mod store;
+pub mod sync;
 
 use std::time::{Duration, Instant};
 
@@ -331,3 +332,31 @@ pub use crate::contract_map_suite as map;
 pub use crate::contract_overlay_suite as overlay;
 pub use crate::contract_space_suite as space;
 pub use crate::contract_store_suite as store;
+
+/// Runs the control-commit contract suite: `control_commits!([name,] || fixture)`
+/// where the fixture implements [`sync::ControlFixture`].
+#[macro_export]
+#[doc(hidden)]
+macro_rules! contract_control_commits_suite {
+    ($make:expr) => {
+        $crate::contract_control_commits_suite!(contract_control_commits, $make);
+    };
+    ($m:ident, $make:expr) => {
+        mod $m {
+            use super::*;
+            #[test]
+            fn seal_has_no_local_effect() {
+                $crate::contract::sync::seal_has_no_local_effect(&($make)());
+            }
+            #[test]
+            fn install_writes_the_sealed_bytes() {
+                $crate::contract::sync::install_writes_the_sealed_bytes(&($make)());
+            }
+            #[test]
+            fn install_of_foreign_bytes_is_refused() {
+                $crate::contract::sync::install_of_foreign_bytes_is_refused(&($make)());
+            }
+        }
+    };
+}
+pub use crate::contract_control_commits_suite as control_commits;
