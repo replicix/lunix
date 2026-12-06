@@ -17,12 +17,12 @@
 use std::time::Duration;
 
 use lunix_format::commit::{Commit, MapRoot};
-use lunix_format::{ChunkId, CommitSeq, Hint, IdLen, SegId};
+use lunix_format::{ChunkId, CommitSeq, Epoch, Hint, IdLen, SegId};
 use serde::{Deserialize, Serialize};
 
 use crate::clock::Clock;
 use crate::crypto::{CommitCodec, ExtentCodec};
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::index::ChunkIndex;
 use crate::map::BlockMap;
 use crate::space::SpaceGate;
@@ -812,4 +812,103 @@ pub trait GcControl: Send + Sync {
 
     /// The collector's state. Non-blocking.
     fn status(&self) -> GcStatusSnapshot;
+}
+
+/// The longest S3 object key, in bytes.
+const REMOTE_KEY_MAX: usize = 1024;
+
+/// An object key in a backend bucket, such as `segments/<id>`.
+///
+/// A key is relative and normalised: it is non-empty, at most 1024 bytes,
+/// has no leading `/`, no NUL, and no empty, `.` or `..` path segment. A
+/// delete built from a key that fails these rules is refused before any
+/// request exists.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub struct RemoteKey(String);
+
+impl RemoteKey {
+    /// Validates and wraps `key`.
+    ///
+    /// # Errors
+    /// `Invalid` when `key` breaks a rule above.
+    pub fn new(key: impl Into<String>) -> Result<Self> {
+        let key = key.into();
+        let bad = key.is_empty()
+            || key.len() > REMOTE_KEY_MAX
+            || key.contains('\0')
+            || key.split('/').any(|seg| matches!(seg, "" | "." | ".."));
+        if bad {
+            return Err(Error::Invalid {
+                why: "remote key is empty, too long, absolute or not normalised",
+            });
+        }
+        Ok(Self(key))
+    }
+
+    /// The key.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// The right to send remote deletes, as the lease grants it (plan 02, M14).
+///
+/// A token, not a closure: the owner's epoch and the end of its validity on
+/// its own monotonic clock. It is **depth only**: safety of a remote delete
+/// never rests on it, because a process can stall between the check and the
+/// send.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct DeleteFence {
+    /// The owner epoch that issued the fence.
+    pub epoch: Epoch,
+    /// `Clock::monotonic` of the owner's clock after which no delete request
+    /// and no retry may be sent.
+    pub valid_until: Duration,
+}
+
+impl DeleteFence {
+    /// True while a request may still be sent at monotonic time `now`.
+    pub fn permits(&self, now: Duration) -> bool {
+        now < self.valid_until
+    }
+}
+
+/// What a [`RemoteDeleter::delete_batch`] did with each key.
+///
+/// Every key of the batch is in **exactly one** list.
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub struct DeleteReport {
+    /// The backend confirmed the delete.
+    pub deleted: Vec<RemoteKey>,
+    /// The object was already gone (a 404): a success for GC.
+    pub already_gone: Vec<RemoteKey>,
+    /// No request was sent for these (the fence expired, or the lease was not
+    /// `Live`); GC keeps them condemned.
+    pub unsent: Vec<RemoteKey>,
+    /// A request was sent and its outcome is unknown. Never resent once the
+    /// fence has expired; GC treats the object as possibly deleted.
+    pub ambiguous: Vec<RemoteKey>,
+}
+
+impl DeleteReport {
+    /// The number of keys the report accounts for.
+    pub fn total(&self) -> usize {
+        self.deleted.len() + self.already_gone.len() + self.unsent.len() + self.ambiguous.len()
+    }
+}
+
+/// Deletes objects from a backend bucket on behalf of GC (plan 02, M14).
+///
+/// **Thread:** worker (the GC pass). **Blocks:** yes, network round trips,
+/// bounded by the implementation's request timeouts.
+pub trait RemoteDeleter: Send + Sync {
+    /// Deletes `keys`. The fence is checked immediately before each request
+    /// and again before each retry; keys whose request was not sent land in
+    /// [`DeleteReport::unsent`].
+    ///
+    /// # Errors
+    /// `Closed` after shutdown. A failure of one key is reported in the
+    /// [`DeleteReport`], not as an error: a batch is never abandoned half
+    /// accounted for.
+    fn delete_batch(&self, fence: &DeleteFence, keys: &[RemoteKey]) -> Result<DeleteReport>;
 }

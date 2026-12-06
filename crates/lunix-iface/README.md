@@ -7,6 +7,9 @@ worker / control).
 
 - `block`, `journal`, `overlay`, `map`, `index`, `store`, `space`, `crypto`,
   `gc`: the seams (see the table in `lib.rs`).
+- `sync` (phase 2): `CommitObserver`, `AuthorityState`, `ControlCommits` and the
+  defaults of a volume with no backend (`NoObserver`, `NoAuthority`); next to
+  them `PinKind::Unpublished`, `gc::RemoteDeleter` and `space::SpacePressure`.
 - `ctl`: control protocol, `u32` big-endian length then one JSON object
   `{"v":1,"id":N,"method":..,"params":..}`, 1 MiB cap, `Secret` redacted.
 - `crashpoint!("crate.step")`: nothing unless feature `crashpoints`; then

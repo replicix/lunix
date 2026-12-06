@@ -340,6 +340,13 @@ pub enum PinKind {
     Reader,
     /// `holds/<child-uuid>`.
     Hold,
+    /// A local commit above the authority tip that is not yet confirmed
+    /// published (phase 2). Not a directory: `lunix-sync::publish` derives one
+    /// root per such commit, `name` is the commit's `commit_seq` as
+    /// `CommitSeq`'s `Display` form, `commit_seq` the same commit and
+    /// `deadline` is `None`. GC keeps everything the commit names, and the
+    /// commit object itself, alive.
+    Unpublished,
 }
 
 /// A commit that a pin keeps alive.
@@ -355,8 +362,9 @@ pub struct PinRoot {
     pub deadline: Option<TimeMs>,
 }
 
-/// The local `snapshots/`, `readers/` and `holds/` directories. All empty in
-/// phase 1, but GC reads them so no version can delete a future pin's base.
+/// The local `snapshots/`, `readers/` and `holds/` directories (all empty in
+/// phase 1, but GC reads them so no version can delete a future pin's base),
+/// plus, with a backend, the [`PinKind::Unpublished`] roots.
 pub trait PinSource: Send + Sync {
     /// Every pin, authenticated. An undecodable pin is an error, not a skip:
     /// GC must not run past a pin it cannot read.
