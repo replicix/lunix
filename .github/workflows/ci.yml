@@ -2,7 +2,7 @@ name: ci
 
 on:
   push:
-    branches: [main, "p1/**"]
+    branches: [main, "p1/**", "p2/**"]
   pull_request:
 
 # Unprivileged tests only: nothing here loads ublk_drv or runs as root.
@@ -34,12 +34,12 @@ jobs:
           key: cargo-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
       - name: Gate (fmt, clippy, tests, feature edges, ownership)
         env:
-          # Milestone branches are named p1/<milestone>; main has no milestone.
+          # Milestone branches are named p1/<milestone> or p2/<milestone>; main has no milestone.
           LUNIX_BRANCH: ${{ github.head_ref || github.ref_name }}
         run: |
           set -euo pipefail
           # check-ownership needs a milestone id; skip it off milestone branches.
-          if [[ "$LUNIX_BRANCH" != p1/* ]]; then
+          if [[ "$LUNIX_BRANCH" != p1/* && "$LUNIX_BRANCH" != p2/* ]]; then
             export LUNIX_SKIP_OWNERSHIP=1
           fi
           git fetch origin main:refs/remotes/origin/main || true

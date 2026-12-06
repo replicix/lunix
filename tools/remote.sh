@@ -5,7 +5,9 @@
 #
 #   sync                  rsync the worktree (minus .git and target) to the host
 #   cargo <args>          sync, then run cargo there (-j and CPU pinning applied)
-#   run <cmd...>          sync, then run a command in the synced tree
+#                         under the host build lock
+#   run <cmd...>          sync, then run a command in the synced tree, under the
+#                         host build lock
 #   fmt                   run `cargo fmt --all` there and pull back the *.rs
 #                         files the milestone owns
 #   pull <path>...        copy files or directories back from the synced tree
@@ -20,7 +22,7 @@
 #
 # Environment (the host is never named in a file or in output):
 #   LUNIX_HOST         ssh destination                            (required)
-#   LUNIX_HOST_BASE    directory on the host, e.g. lunix-p1       (required)
+#   LUNIX_HOST_BASE    directory on the host, e.g. lunix-p2       (required)
 #   LUNIX_M or -m      milestone id, e.g. m1a                     (required)
 #   LUNIX_HOST_SRC     override of <base>/<m>/src
 #   LUNIX_HOST_TARGET  override of <base>/<m>/target (CARGO_TARGET_DIR)
@@ -30,6 +32,8 @@
 #   LUNIX_CPUS         if set, run commands under `taskset -c $LUNIX_CPUS`
 #   LUNIX_MIN_FREE_GIB                                            (default 120)
 #   LUNIX_ROOT_TIMEOUT seconds before TERM is sent to a root script (default 3600)
+#   LUNIX_BUILD_LOCK_WAIT seconds to wait for the host build lock (default 7200;
+#                      exit 75 when it stays busy)
 # Signing and ssh agent variables (SSH_AUTH_SOCK) come from the caller. A
 # `.env.host` file in the repository root (git-ignored) is sourced if present.
 set -euo pipefail
@@ -67,6 +71,21 @@ jobs="${LUNIX_JOBS:-4}"
 min_free="${LUNIX_MIN_FREE_GIB:-120}"
 
 ssh_() { ssh -o BatchMode=yes "$LUNIX_HOST" "$@"; }
+
+# One builder on the host at a time (plan 02, execution rule 2): `cargo` and
+# `run` hold a flock on $base/build.lock for the whole command. `-o` closes the
+# lock descriptor in the command, so a daemon it leaves behind does not keep
+# the lock. A job started detached (setsid, nohup) is therefore not covered
+# after this script returns; start the whole remote.sh call in the background
+# instead, and read the log it writes.
+build_lock_wait="${LUNIX_BUILD_LOCK_WAIT:-7200}"
+[[ "$build_lock_wait" =~ ^[0-9]+$ ]] || die "LUNIX_BUILD_LOCK_WAIT must be whole seconds"
+locked() { # <shell script>: run it on the host under the build lock
+  local rc=0
+  ssh_ "mkdir -p $(printf '%q' "$base") && flock -o -E 75 -w $build_lock_wait $(printf '%q' "$base/build.lock") bash -c $(printf '%q' "$1")" || rc=$?
+  if [ "$rc" = 75 ]; then echo "remote.sh: host build lock busy for ${build_lock_wait}s" >&2; fi
+  return "$rc"
+}
 
 # Quote a word list for the remote shell.
 q() { local out="" a; for a in "$@"; do out+=" $(printf '%q' "$a")"; done; printf '%s' "${out# }"; }
@@ -119,13 +138,13 @@ case "$sub" in
       build|test|clippy|check|run|bench|doc|b|t|r) jflag="-j $jobs" ;;
       *) jflag="" ;;
     esac
-    ssh_ "$(remote_env) cd $(printf '%q' "$src") && $(wrap)cargo $c $jflag $(q "$@")"
+    locked "$(remote_env) cd $(printf '%q' "$src") && $(wrap)cargo $c $jflag $(q "$@")"
     ;;
 
   run)
     [ $# -ge 1 ] || die "run: missing command"
     do_sync
-    ssh_ "$(remote_env) cd $(printf '%q' "$src") && $(wrap)$(q "$@")"
+    locked "$(remote_env) cd $(printf '%q' "$src") && $(wrap)$(q "$@")"
     ;;
 
   fmt)

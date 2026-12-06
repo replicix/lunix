@@ -8,7 +8,7 @@
 # cannot see commits, so make the GitHub job required for merges.
 #
 # <milestone> defaults to $LUNIX_M, then to a guess from the branch name
-# (p1/m1-a -> m1a; $LUNIX_BRANCH overrides the git branch). The changed files are `git diff --name-only` against
+# (p1/m1-a -> m1a, p2/s3fault -> s3fault; $LUNIX_BRANCH overrides the git branch). The changed files are `git diff --name-only` against
 # the merge base of HEAD and `origin/main` (`main` only when there is no
 # `origin/main`: a local `main` behind the remote would count paths merged
 # from it as the branch's), plus untracked files, or the lines of
@@ -56,7 +56,7 @@ flat="$(awk '
 # m1b2a), then <first> alone (p1/m5-map -> m5); the first with an entry wins.
 has_entry() { printf '%s\n' "$flat" | awk -F'\t' -v m="$1" '$1 == m { f = 1 } END { exit !f }'; }
 from_branch() {
-  local br="${1#p1/}" first rest
+  local br="${1#p[12]/}" first rest
   first="${br%%-*}"
   rest="${br#*-}"
   rest="${rest%%-*}"
@@ -99,7 +99,7 @@ while IFS=$'\t' read -r id key glob; do
 done <<< "$flat"
 
 # Always allowed: the report and the owned crates' README (<= 40 lines).
-always=("^docs/plans/v1/reports/p1-${m}\\.md$" '^Cargo\.toml$' '^Cargo\.lock$')
+always=("^docs/plans/v1/reports/p[12]-${m}\\.md$" '^Cargo\.toml$' '^Cargo\.lock$')
 while IFS=$'\t' read -r id key glob; do
   [ "$id" = "$m" ] || continue
   case "$glob" in
@@ -147,9 +147,10 @@ for f in "${changed[@]}"; do
   fi
 done
 
-# Cargo.toml/Cargo.lock outside m1a: only in commits titled
+# Cargo.toml/Cargo.lock outside m1a and m0 (the lead's phase 2 prerequisites,
+# which add the dependency pins and the crate skeletons): only in commits titled
 # `deps: add <crate> =<version> for <m>` that touch nothing else.
-if [ "$m" != "m1a" ] && [ -z "$list" ] && has_git; then
+if [ "$m" != "m1a" ] && [ "$m" != "m0" ] && [ -z "$list" ] && has_git; then
   for c in $(git -C "$root" rev-list "$base"..HEAD 2>/dev/null || true); do
     files="$(git -C "$root" show --name-only --format= "$c")"
     if printf '%s\n' "$files" | grep -Eq '^Cargo\.(toml|lock)$'; then
