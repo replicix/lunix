@@ -1,0 +1,3 @@
+src/s3_error.rs, src/script.rs (OpKind, Calls, Fault, the rule matcher) and src/scripted_http.rs
+are copied from and extend replicix-core crates/objcas/src/faulty.rs and scripted_http.rs
+at rev 6fb59d2a8b2c9a0a627453d43689000ac488a27c (MPL-2.0, headers kept). replicix-core is unchanged.
