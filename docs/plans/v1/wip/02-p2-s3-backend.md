@@ -287,7 +287,7 @@ joins them through new traits, never through a new dependency:
 |---|---|---|---|
 | `CommitObserver { fn committed(&self, info: &CommitPublished) }` (called by the coordinator right after C6, before C7) | `lunix-iface::sync` | `lunix-sync::publish` | `lunix-engine::coord` |
 | `AuthorityState` (epoch, `FenceState::{Live, Fencing{since}, Fenced}`, `authority_tip`, `published_cut_seq`) read non-blockingly | `lunix-iface::sync` | `lunix-sync` | engine write path (park), status, GC, eviction |
-| `ControlCommits { fn seal(&self, kind: ControlKind) -> Result<SealedControl>; fn install(&self, &SealedControl) -> Result<CommitSeq>; fn adopt(&self, seq: CommitSeq, bytes: &[u8]) -> Result<CommitSeq> }` (EPOCH, CONFIG under the coordinator mutex; bucket first) | `lunix-iface::sync` | `lunix-engine` | `lunix-sync::backendadd`, attach |
+| `ControlCommits { fn hold(&self) -> Result<ControlHold>; fn seal(&self, &ControlHold, kind: ControlKind) -> Result<SealedControl>; fn install(&self, &ControlHold, &SealedControl) -> Result<CommitSeq>; fn adopt(&self, &ControlHold, seq: CommitSeq, bytes: &[u8]) -> Result<CommitSeq> }` (EPOCH, CONFIG under the coordinator mutex; bucket first) | `lunix-iface::sync` | `lunix-engine` | `lunix-sync::backendadd`, attach |
 | `PinKind::Unpublished` (one `PinRoot` per local commit above the authority tip) | `lunix-iface::store` | `lunix-sync::publish` as a `PinSource` | `lunix-gc` (already reads every `PinSource`) |
 | `RemoteDeleter { fn delete_batch(&self, fence: &DeleteFence, keys: &[RemoteKey]) -> Result<DeleteReport> }` | `lunix-iface::gc` | `lunix-sync::reap` | `lunix-gc::remote` |
 | `ExtentSource` chain: `TieredSegments: SegmentStore`, `TieredPacks: PackRead` (local, then slab, then bucket) | `lunix-cache` (implements existing traits) | `lunix-cache` | wiring only |
@@ -940,7 +940,7 @@ and `01-p1-m14-m13a-review.md` item 8 (`pins.max_epoch` against the chain).
   builds an EPOCH commit at `slot` (= reconciled `tip + 1`) (`parent_seq = tip`, `parent_hash`, `epoch = lease_epoch`,
   `created_at = max(now, parent.created_at)`, optional `authority` field
   unused in phase 2) through `ControlCommits::seal`, `put_create` on the flush lane;
-  the local write is `ControlCommits::install` (or `adopt` for an occupant). Outcomes:
+  the local write is `ControlCommits::install` (created, or a byte-equal occupant), `adopt` for a lower-epoch EPOCH or CONFIG occupant, and for a lower-epoch **FULL** occupant a return to attach reconcile (d) or (e) before the retry; an occupant of an equal or higher epoch that is not byte-equal is `Fenced`. Never re-seal a slot inside one attach: keep the first bytes and retry the PUT with them. Outcomes:
   - created: success; the caller writes the same bytes to `state/commits/` and
     raises the floor **after both are durable** (the deferred item "the
     floor after an attach-time EPOCH commit", p1 M12a review).
@@ -949,7 +949,8 @@ and `01-p1-m14-m13a-review.md` item 8 (`pins.max_epoch` against the chain).
   - 412 whose occupant is another owner's commit of a **lower epoch**
     (a zombie of the previous tenure published between our lease CAS and our
     EPOCH write): re-read, verify the occupant (it is a valid continuation),
-    advance `tip`, retry at the next slot. Bounded: at most 16 rounds, then
+    advance `tip` (`adopt` for EPOCH or CONFIG; reconcile (d) or (e) for a
+    FULL), retry at the next slot. Bounded: at most 16 rounds, then
     `ClaimStarved`.
   - 412 whose occupant has an epoch **equal or higher** than ours but is not
     ours: we lost; `Fenced{observed_epoch}`; the caller stops.
@@ -1333,19 +1334,22 @@ and `chain_floor` with non-FULL commits are phase 2), `01-p1-m12a-review.md`;
    already-journalled data, and `detach` keep working. A FLUSH in `Fenced` state
    completes with the **local** journal sync as in async (FLUSH is local); the
    status says `fenced`.
-6. **Control commits.** `ControlCommits::seal(kind)` takes the coordinator
-   mutex between cuts and builds and seals an EPOCH or CONFIG commit at
+6. **Control commits.** `ControlCommits::hold()` takes the coordinator mutex
+   (no cut starts while the hold lives; writes still enter the journal), and
+   `seal(&hold, kind)` builds and seals an EPOCH or CONFIG commit at
    the **slot the caller names** (the reconciled tip + 1 of the "Attach
    reconcile" section, never a bare `local_tip + 1`) with the lease epoch the
    caller passes in `kind`, without any local effect; `install` writes exactly
    those bytes durably to `state/commits/` **only after** the caller has put
    them on the bucket (order: bucket first for EPOCH, it is the arbiter; see
-   M9), and `adopt` writes a verified EPOCH or CONFIG that another owner put
-   on the bucket (reconcile (c), the occupant after a 412). "Ours" is decided
-   by the bytes (codec open, kind, parent hash, lease epoch), never by memory
-   of a seal; the rule is in the trait docs. None changes the map or the
-   journal. The engine's tip and `chain_floor` bookkeeping treat the commit as
-   part of the chain.
+   M9), and only bytes this instance sealed; `adopt` writes a verified EPOCH
+   or CONFIG of a **strictly lower** epoch that an earlier tenure put on the
+   bucket (restart resume, reconcile (c), the occupant after a 412). A restart
+   always has a higher epoch (every M6 acquire raises it), so it adopts and
+   never installs. The rules and the call per path are in the trait docs. None
+   changes the map or the journal. An engine opened with a pending intent
+   starts held. The engine's tip and `chain_floor` bookkeeping treat the
+   commit as part of the chain.
 7. **`B_max` and `T`/`B`.** `T` (`commit.interval_ms`) and `B`
    (`commit.dirty_bytes`) keep cutting local FULLs exactly as in phase 1.
    `B_max` is the unsynced cap of M7; the engine registers the `SpacePressure`
@@ -1562,8 +1566,10 @@ bytes accepted). After `after_lease`: the lease is the host's own and
 unexpired: the same host re-acquires (G6b). During the copy: uploaded objects
 are found by HEAD (size equal), the rest uploaded. At the barrier: if some
 commits `[..n]` are in the bucket and no EPOCH commit: continue; if the EPOCH
-commit exists: accept its bytes, finish CONFIG; if CONFIG exists: finish the
-mode switch. **A crash at no point leaves a bucket another host would treat as
+commit exists: the resumed lease has a higher epoch (every acquire raises it, G6b), so
+`adopt` the bucket's EPOCH at `n+1`, `claim_epoch` this tenure's own EPOCH at
+`n+2`, then CONFIG at `n+3` (the slot of the CONFIG is re-derived, not read back
+from the intent); if CONFIG exists: finish the mode switch. **A crash at no point leaves a bucket another host would treat as
 a valid volume until CONFIG is durable**: decided **on the chain alone**: no
 CONFIG at or below the tip means the initial sync is unfinished, and `volume
 import` refuses with `NoConfig`. The lease is **not** compared (a lease with no

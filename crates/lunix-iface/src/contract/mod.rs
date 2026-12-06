@@ -349,12 +349,16 @@ macro_rules! contract_control_commits_suite {
                 [
                     seal_has_no_local_effect,
                     seal_refuses_a_wrong_slot_or_epoch,
+                    seal_config_needs_an_epoch_of_the_lease_below_it,
                     install_stores_the_sealed_bytes,
-                    install_works_after_a_restart,
+                    install_survives_a_restart,
                     install_refuses_what_is_not_ours,
                     install_of_an_overtaken_slot_is_invalid,
-                    adopt_takes_an_earlier_tenures_control_commit,
-                    adopt_refuses_what_is_not_a_verified_control_commit,
+                    a_wrong_slot_is_invalid_not_refused,
+                    a_restart_adopts_the_predecessors_epoch_then_claims_its_own,
+                    adopt_takes_earlier_tenures_control_commits,
+                    adopt_refuses_what_is_not_a_lower_tenures_control_commit,
+                    a_hold_keeps_cuts_out,
                 ]
             );
         }

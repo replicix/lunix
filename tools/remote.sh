@@ -226,7 +226,7 @@ case "$sub" in
     [[ "$logn" =~ ^[A-Za-z0-9._-]+$ ]] || die "run-detached: bad log name"
     do_sync
     script="$(remote_env) cd $(printf '%q' "$src") && $(wrap)$(q "$@")"
-    ssh_ "mkdir -p $(printf '%q' "$scratch") && setsid nohup $(lock_prog "$script") > $(printf '%q' "$scratch/$logn") 2>&1 < /dev/null & echo started \$!"
+    ssh_ "mkdir -p $(printf '%q' "$scratch") && { setsid nohup $(lock_prog "$script") > $(printf '%q' "$scratch/$logn") 2>&1 < /dev/null & } ; echo started"
     ;;
 
   root)

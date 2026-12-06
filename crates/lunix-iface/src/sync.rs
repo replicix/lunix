@@ -10,7 +10,7 @@
 //! |---|---|---|---|
 //! | [`CommitObserver`] | `lunix-engine::coord`, right after C6 and before C7 | `lunix-sync::publish` | coordinator; must not block |
 //! | [`AuthorityState`] | the write path (park), status, GC, eviction | `lunix-sync` | any thread, including queue threads; non-blocking |
-//! | [`ControlCommits`] (`seal`, then `install`) | `lunix-sync::backendadd` and attach | `lunix-engine` | control; blocks |
+//! | [`ControlCommits`] (`hold`, `seal`, `install`, `adopt`) | `lunix-sync::backendadd` and attach | `lunix-engine` | control; blocks |
 //!
 //! The additions that live next to older traits are
 //! [`PinKind::Unpublished`](crate::store::PinKind::Unpublished) (store),
@@ -231,8 +231,7 @@ pub struct SealedControl {
 
 impl SealedControl {
     /// Wraps commit `bytes` for slot `seq`. Constructing one proves nothing:
-    /// [`ControlCommits::install`] decides from the bytes and the local chain,
-    /// never from what this value claims.
+    /// [`ControlCommits::install`] accepts only what its own `seal` returned.
     pub fn new(seq: CommitSeq, bytes: Vec<u8>) -> Self {
         Self { seq, bytes }
     }
@@ -248,84 +247,160 @@ impl SealedControl {
     }
 }
 
+/// Proof that no cut can start: returned by [`ControlCommits::hold`], dropped
+/// to let cuts resume. Writes still enter the journal while it lives (and park
+/// when the journal is full, as under any cut backlog).
+#[must_use = "a dropped hold lets cuts resume"]
+pub struct ControlHold {
+    _guard: Box<dyn std::any::Any + Send>,
+}
+
+impl ControlHold {
+    /// Wraps the implementation's guard; dropping the hold drops it.
+    pub fn new<G: Send + 'static>(guard: G) -> Self {
+        Self {
+            _guard: Box::new(guard),
+        }
+    }
+}
+
+impl std::fmt::Debug for ControlHold {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ControlHold")
+    }
+}
+
 /// Seals, installs and adopts EPOCH and CONFIG commits on the local chain.
 ///
 /// The order is **bucket first** (the bucket is the arbiter; plan 02, "Attach
-/// reconcile" and M9): the caller `seal`s, puts the bytes on the bucket, and
-/// only then `install`s the same bytes locally. `adopt` writes a control
-/// commit that someone else put on the bucket. A write to `state/commits/`
-/// of a control commit goes through this trait and no other path.
+/// reconcile" and M9): under a [`hold`](Self::hold), the caller `seal`s, puts
+/// the bytes on the bucket, and only then `install`s the same bytes locally.
+/// `adopt` writes a control commit that **another tenure** put on the bucket.
+/// A write of a control commit to `state/commits/` goes through this trait and
+/// no other path.
 ///
-/// **Thread:** control. **Blocks:** yes: every method takes the coordinator
-/// mutex between cuts, so no cut is in flight. None changes the map or the
-/// journal. After `install` or `adopt` the engine's tip and `chain_floor`
-/// bookkeeping treat the commit as part of the chain.
+/// **Thread:** control. **Blocks:** `hold` waits for a cut in flight; the
+/// other methods do local work only. None changes the map or the journal.
+/// After `install` or `adopt` the engine's tip and `chain_floor` bookkeeping
+/// treat the commit as part of the chain.
 ///
-/// # What "ours" means (`install`)
+/// # The hold
 ///
-/// `install` never consults memory of what this process sealed; a restarted
-/// process installs the bytes its predecessor put on the bucket (M9 resume
-/// after `backendadd.after_epoch`, M5 `claim_epoch` retry, reconcile (b)).
-/// Bytes are ours when **all** of these hold, checked in this order:
+/// No cut may take the slot between `seal`, the bucket PUT and `install`: a
+/// FULL cut at that slot in the window would leave the local chain divergent
+/// from the bucket on a healthy run (the next attach would set it aside and
+/// lose acknowledged writes). So every method but `hold` takes `&ControlHold`.
+/// `hold` is `Busy` while another hold lives. An engine opened with a pending
+/// intent (M9) starts held. `Invalid` from `install` after a successful PUT
+/// is a caller bug, never a normal outcome.
 ///
-/// 1. `sealed.seq()` is the local tip plus 1; otherwise `Invalid`, nothing is
-///    written (the slot was overtaken, or the caller is out of date).
-/// 2. The bytes open through `CommitCodec::open_commit(seq, bytes)`: the MAC,
-///    AEAD or checksum verifies under this volume's keys and the body's
-///    `commit_seq` is `seq`.
-/// 3. The kind is EPOCH or CONFIG.
-/// 4. `parent_seq` is the local tip and `parent_hash` equals
-///    `CommitCodec::object_hash` of the **stored bytes** of the tip.
-/// 5. `epoch` equals the lease epoch of this attach, [`AuthorityState::epoch`].
-///    Epochs are unique per tenure, so bytes of this epoch at this slot can
-///    only be this owner's, including those of an earlier process.
+/// # Which call, per path
 ///
-/// A failure of 2 to 5 is `Refused`, nothing is written. The stored bytes are
-/// exactly `sealed.bytes()`; an implementation never re-seals.
+/// Epochs never repeat across tenures: every lease acquire (M6) raises the
+/// epoch above the lease, the chain and the pin, so a restart always has a
+/// **higher** epoch than its predecessor's commits.
+///
+/// | path | bytes | call |
+/// |---|---|---|
+/// | PUT created, or 412 with a byte-equal occupant (same process) | own seal | `install` |
+/// | restart after `backendadd.after_epoch` or `epoch.after_put`; reconcile (c) | predecessor's, lower epoch | `adopt` |
+/// | 412, lower-epoch EPOCH or CONFIG occupant (M5 `claim_epoch`) | zombie's | `adopt`, then `seal` at the next slot |
+/// | 412, lower-epoch FULL occupant | zombie's | neither: attach reconcile (d) or (e), then `seal` |
+/// | 412, equal or higher epoch, not byte-equal | a rival's | neither: `Fenced` |
+///
+/// After an `adopt` the resumed tenure has no EPOCH of its own: M9 resume
+/// seals its own EPOCH at the slot after the adopted one, and only then its
+/// CONFIG.
+///
+/// # What `install` accepts
+///
+/// `install` is the same-process second half of `seal`; **a restart never
+/// calls it**, and the caller never passes it bytes read from the bucket. It
+/// accepts exactly the bytes a `seal` of this instance returned for the slot
+/// (the instance remembers the `object_hash` of each seal; nothing survives a
+/// restart), and still checks them like `adopt` does, with step 5 below
+/// replaced by `epoch` equal to the lease epoch:
+///
+/// 1. `seq` is the local tip plus 1; otherwise `Invalid`, nothing is written.
+/// 2. The bytes were sealed by this instance for this slot; otherwise
+///    `Refused`. This is what tells this owner's EPOCH from a rival's of the
+///    same epoch (two claimants can compute one epoch when the lease object
+///    was lost, M6).
+/// 3. Steps 2 to 4 of `adopt` below hold; otherwise `Refused`.
+///
+/// The stored bytes are exactly `sealed.bytes()`. An implementation never
+/// re-seals. A caller never re-seals a slot inside one attach either: bytes
+/// are not deterministic, so after an ambiguous PUT it keeps its first bytes
+/// and retries the PUT with them (a re-seal would meet its own first seal as
+/// "equal epoch, not byte-equal").
 ///
 /// # What `adopt` accepts
 ///
-/// `adopt(seq, bytes)` is for a control commit **another owner** put on the
-/// bucket at the next slot: reconcile (c) (the bucket holds only EPOCH and
-/// CONFIG commits above `k`), the occupant of a slot after a 412 in M5
-/// `claim_epoch`. The caller has already verified the bytes as a chain link
-/// through the remote commit store; `adopt` does not trust that and repeats
-/// 1 to 4 above, then requires, instead of 5, that `parent.epoch <= epoch <=
-/// lease epoch` (the epoch never decreases, and no commit of an epoch this
-/// owner has not reached is taken). A FULL, TRANSFER or DELTA is `Refused`:
-/// a foreign commit that names objects goes through attach reconcile (d) or
-/// (e), not through here. `adopt` may be called repeatedly with consecutive
-/// slots.
+/// `adopt(seq, bytes)` takes a control commit another tenure put on the
+/// bucket at the next slot. The caller has already verified the bytes as a
+/// chain link through the remote commit store; `adopt` does not trust that
+/// and checks, in this order:
+///
+/// 1. `seq` is the local tip plus 1; otherwise `Invalid`.
+/// 2. The bytes open through `CommitCodec::open_commit(seq, bytes)` (MAC,
+///    AEAD or checksum under this volume's keys, body `commit_seq` = `seq`);
+///    otherwise `Refused`.
+/// 3. The kind is EPOCH or CONFIG; FULL, TRANSFER and DELTA are `Refused`
+///    (a commit that names objects goes through attach reconcile (d) or (e)).
+/// 4. `parent_seq` is the local tip and `parent_hash` equals
+///    `CommitCodec::object_hash` of the stored bytes of the tip.
+/// 5. `parent.epoch <= epoch < lease epoch` (the epoch never decreases, and
+///    **strictly** below this tenure's). An equal epoch is `Refused`: it is a
+///    rival with the same epoch, and the caller maps it to `Fenced` and
+///    acquires again.
+///
+/// # Other rules
+///
+/// - `seal(Config)` is `Invalid` until an EPOCH of the lease epoch is in the
+///   local chain (every commit of epoch `e` has an EPOCH of `e` below it), and
+///   `config_version` is the newest local CONFIG's plus 1, an adopted one
+///   counted.
+/// - `AuthorityState::epoch` changes from 0 to the lease epoch when backend
+///   add takes the lease, under the hold at the barrier; FULLs cut before that
+///   carry epoch 0.
+/// - `install` after a successful PUT may return `ReadOnly` when the tenure
+///   has been fenced meanwhile; nothing is lost, the next attach repairs it
+///   through reconcile (c).
 pub trait ControlCommits: Send + Sync {
+    /// Stops cuts until the returned hold is dropped.
+    ///
+    /// # Errors
+    /// `Busy` while another hold lives, `ReadOnly` when the volume is
+    /// read-only or `Fenced`, `Closed` after shutdown.
+    fn hold(&self) -> Result<ControlHold>;
+
     /// Builds and seals the commit at `kind.slot()` with `kind.epoch()` and
     /// returns it. **No local effect:** nothing is written, the tip does not
-    /// move, and a sealed commit that is never installed leaves no trace. The
-    /// bytes are not deterministic (`created_at` is
-    /// `max(now, parent.created_at)`), so sealing twice may give different
-    /// bytes.
+    /// move, and a sealed commit that is never installed leaves no trace.
     ///
     /// # Errors
     /// `Invalid` when the slot is not the local tip plus 1, when
-    /// `kind.epoch()` is not [`AuthorityState::epoch`], or when a CONFIG body
-    /// breaks the format's invariants; `ReadOnly` when the volume is
-    /// read-only or `Fenced`; `Closed` after shutdown.
-    fn seal(&self, kind: ControlKind) -> Result<SealedControl>;
+    /// `kind.epoch()` is not [`AuthorityState::epoch`], when a CONFIG has no
+    /// EPOCH of the lease epoch below it, or when a CONFIG body breaks the
+    /// format's invariants; `ReadOnly` when the volume is read-only or
+    /// `Fenced`; `Closed` after shutdown.
+    fn seal(&self, hold: &ControlHold, kind: ControlKind) -> Result<SealedControl>;
 
     /// Writes exactly the bytes of `sealed` durably to the commit store, after
     /// the caller has put them on the bucket, and returns its `commit_seq`.
-    /// See "What ours means" in the trait docs for the rule.
+    /// See "What `install` accepts".
     ///
     /// # Errors
     /// `Invalid` when `sealed.seq()` is not the tip plus 1, `Refused` when the
-    /// bytes are not ours, `ReadOnly`, `Closed`, `Io` and `NoSpace` from the
+    /// bytes fail the rule, `ReadOnly`, `Closed`, `Io` and `NoSpace` from the
     /// store.
-    fn install(&self, sealed: &SealedControl) -> Result<CommitSeq>;
+    fn install(&self, hold: &ControlHold, sealed: &SealedControl) -> Result<CommitSeq>;
 
-    /// Writes the control commit `bytes` that another owner put on the bucket
-    /// at slot `seq`. See "What `adopt` accepts" in the trait docs.
+    /// Writes the control commit `bytes` that another tenure put on the bucket
+    /// at slot `seq`. See "What `adopt` accepts".
     ///
     /// # Errors
     /// `Invalid` when `seq` is not the tip plus 1, `Refused` when the bytes
     /// fail the rule, `ReadOnly`, `Closed`, `Io` and `NoSpace` from the store.
-    fn adopt(&self, seq: CommitSeq, bytes: &[u8]) -> Result<CommitSeq>;
+    fn adopt(&self, hold: &ControlHold, seq: CommitSeq, bytes: &[u8]) -> Result<CommitSeq>;
 }
