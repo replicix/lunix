@@ -79,6 +79,11 @@ lunix-ublk = { path = "crates/lunix-ublk" }
 lunix-engine = { path = "crates/lunix-engine" }
 lunix-gc = { path = "crates/lunix-gc" }
 lunix-fsck = { path = "crates/lunix-fsck" }
+lunix-s3fault = { path = "crates/lunix-s3fault" }
+lunix-s3 = { path = "crates/lunix-s3" }
+lunix-sync = { path = "crates/lunix-sync" }
+lunix-cache = { path = "crates/lunix-cache" }
+lunix-model = { path = "crates/lunix-model" }
 
 [profile.release]
 debug = 1
