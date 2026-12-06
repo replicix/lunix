@@ -340,6 +340,17 @@ pub enum PinKind {
     Reader,
     /// `holds/<child-uuid>`.
     Hold,
+    /// A local **FULL** commit above the authority tip that is not yet
+    /// confirmed published (phase 2). Not a directory: `lunix-sync::publish`
+    /// derives one root per such FULL commit; `name` is the commit's
+    /// `commit_seq` as `CommitSeq`'s `Display` form, `commit_seq` the same
+    /// commit and `deadline` is `None`. GC keeps everything the commit names,
+    /// and the commit object itself, alive. A pin on a commit that is not a
+    /// FULL is refused by GC (`Unsupported`), so EPOCH and CONFIG commits get
+    /// no root: they name no objects, and their objects stay because
+    /// `CommitStore::delete` only removes commits below `chain_floor`
+    /// (and never the newest CONFIG).
+    Unpublished,
 }
 
 /// A commit that a pin keeps alive.
@@ -355,12 +366,49 @@ pub struct PinRoot {
     pub deadline: Option<TimeMs>,
 }
 
-/// The local `snapshots/`, `readers/` and `holds/` directories. All empty in
-/// phase 1, but GC reads them so no version can delete a future pin's base.
+/// The local `snapshots/`, `readers/` and `holds/` directories (all empty in
+/// phase 1, but GC reads them so no version can delete a future pin's base),
+/// plus, with a backend, the [`PinKind::Unpublished`] roots.
 pub trait PinSource: Send + Sync {
     /// Every pin, authenticated. An undecodable pin is an error, not a skip:
     /// GC must not run past a pin it cannot read.
     fn roots(&self) -> Result<Vec<PinRoot>>;
+}
+
+/// The union of several [`PinSource`]s: a commit pinned by any source is
+/// pinned. GC takes one source, so a volume with a backend wires the local
+/// pins and the `Unpublished` roots of `lunix-sync::publish` through this
+/// (M8 does the wiring).
+#[derive(Clone, Default)]
+pub struct PinUnion {
+    sources: Vec<Arc<dyn PinSource>>,
+}
+
+impl PinUnion {
+    /// A union of `sources`; empty means no pins.
+    pub fn new(sources: Vec<Arc<dyn PinSource>>) -> Self {
+        Self { sources }
+    }
+}
+
+impl std::fmt::Debug for PinUnion {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PinUnion")
+            .field("sources", &self.sources.len())
+            .finish()
+    }
+}
+
+impl PinSource for PinUnion {
+    /// Every root of every source, in source order. One source failing fails
+    /// the union: GC must not run past a pin it cannot read.
+    fn roots(&self) -> Result<Vec<PinRoot>> {
+        let mut all = Vec::new();
+        for s in &self.sources {
+            all.extend(s.roots()?);
+        }
+        Ok(all)
+    }
 }
 
 /// Local GC state (`state/gc/`, `gc/`).

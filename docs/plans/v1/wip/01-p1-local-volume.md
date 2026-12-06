@@ -160,6 +160,12 @@ independent review; no milestone has run.
    - root runs are serialised, so one at a time, each ≤ 100 GiB peak:
      M10 ≤ 40, M12a smoke ≤ 8, M15 ≤ 100, M16 ≤ 100, M18b ≤ 80 (one file
      system at a time);
+   - phase 2 rows (plan 02, M0; the cap and `LUNIX_MIN_FREE_GIB` above still
+     apply): unprivileged scratch ≤ 10 GiB per milestone with cargo target
+     directories ≤ 8 GiB each; the MinIO data directory ≤ 10 GiB, and ≤ 40 GiB
+     for M17's X4 cell only, with `df-guard` before every bulk cell; M17's root
+     runs ≤ 100 GiB peak, one at a time; one cargo builder on the host at a
+     time (`tools/remote.sh` holds the host build lock);
    - every root script (a) calls `tools/remote.sh df-guard <path> <GiB>`
      before **every** `mkfs`, which refuses unless the file system keeps at
      least `LUNIX_MIN_FREE_GIB` (default 120) free afterwards; (b) deletes

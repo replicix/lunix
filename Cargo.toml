@@ -49,8 +49,20 @@ hdrhistogram = "=7.6.0"
 tempfile = "=3.27.0"
 hex = "=0.4.3"
 
+# Phase 2 (plan 02, M0), resolved 2026-12-06. object_store, bytes, futures and
+# async-trait are the versions replicix-core resolves at the pinned rev, so
+# one copy of each is built. stateright 0.31.0 (2025-07-27) is the newest
+# release at least two weeks old.
+object_store = { version = "=0.14.1", features = ["aws"] }
+bytes = "=1.12.1"
+futures = "=0.3.34"
+async-trait = "=0.1.92"
+stateright = "=0.31.0"
+
 replicix-chunkfmt = { git = "https://github.com/replicix/replicix-core", rev = "6fb59d2", features = ["lz4"] }
 replicix-platform-lite = { git = "https://github.com/replicix/replicix-core", rev = "6fb59d2" }
+replicix-objcas = { git = "https://github.com/replicix/replicix-core", rev = "6fb59d2" }
+replicix-upload-concurrency = { git = "https://github.com/replicix/replicix-core", rev = "6fb59d2" }
 
 lunix-format = { path = "crates/lunix-format" }
 lunix-iface = { path = "crates/lunix-iface" }
@@ -67,6 +79,11 @@ lunix-ublk = { path = "crates/lunix-ublk" }
 lunix-engine = { path = "crates/lunix-engine" }
 lunix-gc = { path = "crates/lunix-gc" }
 lunix-fsck = { path = "crates/lunix-fsck" }
+lunix-s3fault = { path = "crates/lunix-s3fault" }
+lunix-s3 = { path = "crates/lunix-s3" }
+lunix-sync = { path = "crates/lunix-sync" }
+lunix-cache = { path = "crates/lunix-cache" }
+lunix-model = { path = "crates/lunix-model" }
 
 [profile.release]
 debug = 1

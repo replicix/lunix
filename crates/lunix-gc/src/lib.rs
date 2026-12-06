@@ -37,6 +37,7 @@ mod evidence;
 mod footers;
 pub mod mark;
 mod points;
+pub mod remote;
 
 pub use collector::Gc;
 /// The most segments one index follow-up update covers (tests size their

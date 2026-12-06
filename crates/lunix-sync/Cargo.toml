@@ -1,0 +1,37 @@
+[package]
+name = "lunix-sync"
+description = "Everything that talks to the authority: chain, lease, publish, backend add, import and reap."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+# Compiled out unless on (see lunix_iface::crashpoint); only lunixd's
+# crashpoints build enables it.
+crashpoints = ["lunix-iface/crashpoints"]
+
+[dependencies]
+lunix-format.workspace = true
+lunix-iface.workspace = true
+lunix-crypto.workspace = true
+lunix-s3.workspace = true
+bytes.workspace = true
+futures.workspace = true
+tokio.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+blake3.workspace = true
+
+[dev-dependencies]
+lunix-s3fault.workspace = true
+lunix-testkit.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
+proptest.workspace = true
+tempfile.workspace = true

@@ -28,6 +28,7 @@ pub mod map;
 pub mod overlay;
 pub mod space;
 pub mod store;
+pub mod sync;
 
 use std::time::{Duration, Instant};
 
@@ -331,3 +332,52 @@ pub use crate::contract_map_suite as map;
 pub use crate::contract_overlay_suite as overlay;
 pub use crate::contract_space_suite as space;
 pub use crate::contract_store_suite as store;
+
+/// Runs the control-commit contract suite: `control_commits!([name,] || fixture)`
+/// where the fixture implements [`sync::ControlFixture`].
+#[macro_export]
+#[doc(hidden)]
+macro_rules! contract_control_commits_suite {
+    ($make:expr) => {
+        $crate::contract_control_commits_suite!(contract_control_commits, $make);
+    };
+    ($m:ident, $make:expr) => {
+        mod $m {
+            use super::*;
+            $crate::__contract_control_tests!(
+                $make,
+                [
+                    seal_has_no_local_effect,
+                    seal_refuses_a_wrong_slot_or_epoch,
+                    seal_config_needs_an_epoch_of_the_lease_below_it,
+                    install_stores_the_sealed_bytes,
+                    install_survives_a_restart,
+                    install_refuses_what_is_not_ours,
+                    install_of_an_overtaken_slot_is_invalid,
+                    a_wrong_slot_is_invalid_not_refused,
+                    a_restart_adopts_the_predecessors_epoch_then_claims_its_own,
+                    adopt_takes_earlier_tenures_control_commits,
+                    adopt_refuses_what_is_not_a_lower_tenures_control_commit,
+                    a_hold_keeps_cuts_out,
+                ]
+            );
+        }
+    };
+}
+
+#[macro_export]
+#[doc(hidden)]
+macro_rules! __contract_control_tests {
+    ($make:expr, [$($name:ident),* $(,)?]) => {
+        $(
+            #[test]
+            fn $name() {
+                #[allow(clippy::redundant_closure_call)]
+                let mut fixture = ($make)();
+                $crate::contract::sync::$name(&mut fixture);
+            }
+        )*
+    };
+}
+
+pub use crate::contract_control_commits_suite as control_commits;

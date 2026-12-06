@@ -1,0 +1,21 @@
+[package]
+name = "lunix-model"
+description = "Stateright model of cut, commit and lease, with mutants and trace conformance."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+stateright.workspace = true
+thiserror.workspace = true
+
+# Only the M17 conformance tests use the implementation crates.
+[dev-dependencies]
+lunix-sync.workspace = true
+lunix-s3fault.workspace = true
+proptest.workspace = true

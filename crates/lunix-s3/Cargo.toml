@@ -1,0 +1,32 @@
+[package]
+name = "lunix-s3"
+description = "The S3 client: lanes, AIMD, hedged ranged reads, a blocking facade and the doctor."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+lunix-format.workspace = true
+lunix-iface.workspace = true
+object_store.workspace = true
+replicix-objcas.workspace = true
+replicix-upload-concurrency.workspace = true
+bytes.workspace = true
+futures.workspace = true
+async-trait.workspace = true
+tokio.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+lunix-s3fault.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
+proptest.workspace = true
+tempfile.workspace = true

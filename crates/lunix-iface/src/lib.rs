@@ -15,7 +15,8 @@
 //! | [`store`] | segments, packs, commits, checkpoint, pins, GC state, volume dir, ids | `lunix-store` |
 //! | [`space`] | `SpaceGate`, `Ladder`, `Waiter` (with the accounting walk-through) | `lunix-space` |
 //! | [`crypto`] | `ExtentCodec`, `MetaCodec`, `CommitCodec`, `Keys` | `lunix-crypto` |
-//! | [`gc`] | `Collector`, `GcView`, `GcControl` | `lunix-gc` (and engine wiring) |
+//! | [`gc`] | `Collector`, `GcView`, `GcControl`, `RemoteDeleter` | `lunix-gc` (and engine wiring); `RemoteDeleter` by `lunix-sync` |
+//! | [`sync`] | `CommitObserver`, `AuthorityState`, `ControlCommits` (phase 2) | `lunix-sync`, `lunix-engine` |
 //! | [`ctl`] | control-protocol frames and messages | `lunixd`, `lunix-cli` |
 //! | [`crashpoint`] | the `crashpoint!` macro and registry | every crate |
 //! | [`contract`] | contract-test macros each implementation runs | tests |
@@ -49,6 +50,7 @@ pub mod overlay;
 pub mod space;
 pub mod stats;
 pub mod store;
+pub mod sync;
 pub mod wake;
 
 pub use error::{Error, ErrorKind, Result};

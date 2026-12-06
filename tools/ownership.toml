@@ -1078,3 +1078,91 @@ paths = [
   "tools/ownership.toml",
   "tools/ci.sh",
 ]
+
+# Phase 2 (plan 02-p2-s3-backend.md). Ids are the names of the Status table;
+# branches are p2/<id>, reports docs/plans/v1/reports/p2-<id>.md. Each
+# milestone adds or extends only its own block. Stubs for the milestones that
+# own a crate or module tree M0 created are below; the others add their block
+# when they start.
+
+# m0 is the lead's prerequisites: pins, tools, the iface seams, the crate
+# skeletons (Cargo.toml and Cargo.lock are free for it, see check-ownership.sh).
+[m0]
+paths = [
+  "Cargo.toml",
+  "Cargo.lock",
+  ".github/**",
+  "tools/**",
+  "crates/lunix-iface/**",
+  "crates/lunix-gc/src/lib.rs",
+  "crates/lunix-gc/src/remote.rs",
+  "crates/lunix-s3fault/**",
+  "crates/lunix-s3/**",
+  "crates/lunix-sync/**",
+  "crates/lunix-cache/**",
+  "crates/lunix-model/**",
+  "docs/plans/v1/wip/01-p1-local-volume.md",
+  "docs/plans/v1/wip/02-p2-s3-backend.md",
+]
+
+[s3fault]
+paths = ["crates/lunix-s3fault/**", "tools/ownership.toml"]
+
+[model]
+paths = ["crates/lunix-model/**", "tools/ownership.toml"]
+
+[s3]
+paths = ["crates/lunix-s3/**", "tools/minio.sh", "tools/ownership.toml"]
+exclude = ["crates/lunix-s3/src/doctor/**"]
+
+[doctor]
+paths = ["crates/lunix-s3/src/doctor/**", "crates/lunix-cli/src/doctor.rs", "tools/ownership.toml"]
+
+# crates/lunix-sync/src/lib.rs, its Cargo.toml and tests/common/ are owned by
+# no milestone: a dependency or a shared type goes through the lead.
+[chain]
+paths = ["crates/lunix-sync/src/chain/**", "crates/lunix-sync/tests/chain_*.rs", "tools/ownership.toml"]
+
+[lease]
+paths = ["crates/lunix-sync/src/lease/**", "crates/lunix-sync/tests/lease_*.rs", "tools/ownership.toml"]
+
+[publish]
+paths = ["crates/lunix-sync/src/publish/**", "crates/lunix-sync/tests/publish_*.rs", "tools/ownership.toml"]
+
+[backendadd]
+paths = ["crates/lunix-sync/src/backendadd/**", "crates/lunix-sync/tests/backendadd_*.rs", "tools/ownership.toml"]
+
+[miss]
+paths = [
+  "crates/lunix-cache/src/slab/**",
+  "crates/lunix-cache/src/tier/**",
+  "crates/lunix-cache/src/inventory/**",
+  "crates/lunix-cache/tests/miss_*.rs",
+  "crates/lunix-cache/Cargo.toml",
+  "tools/ownership.toml",
+]
+
+[readahead]
+paths = ["crates/lunix-cache/src/readahead/**", "crates/lunix-cache/tests/readahead_*.rs", "tools/ownership.toml"]
+
+[evict]
+paths = [
+  "crates/lunix-cache/src/evict/**",
+  "crates/lunix-cache/tests/evict_*.rs",
+  "crates/lunix-space/src/policy.rs",
+  "bench/phase2/evict/**",
+  "tools/ownership.toml",
+]
+
+[import]
+paths = ["crates/lunix-sync/src/import/**", "crates/lunix-sync/src/reconcile/**", "crates/lunix-sync/tests/import_*.rs", "crates/lunix-engine/src/recover.rs", "tools/ownership.toml"]
+
+[remotegc]
+paths = [
+  "crates/lunix-gc/src/remote.rs",
+  "crates/lunix-gc/src/remote/**",
+  "crates/lunix-gc/tests/remote_*.rs",
+  "crates/lunix-sync/src/reap/**",
+  "docs/reference/gc.md",
+  "tools/ownership.toml",
+]

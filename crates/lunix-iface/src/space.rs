@@ -444,6 +444,70 @@ pub trait SpaceEvents {
     fn is_read_only(&self) -> bool;
 }
 
+/// How hard the unsynced bytes press on admission (ADR-32, plan 02 G2).
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub enum PressureLevel {
+    /// Below 0.75 of the cap: nothing.
+    Clear,
+    /// From 0.75 of the cap to the cap: admission is paced at the drain rate.
+    Paced,
+    /// At or above the cap: writes stall (no `ENOSPC`, no timeout).
+    Stalled,
+}
+
+/// A source of pressure on the same gate as the free-space limit: the bytes
+/// admitted locally but not yet confirmed on the authority ("unsynced",
+/// plan 02 G2; the cache tier is the other source).
+///
+/// **Thread:** any, including queue threads. **Blocks:** never.
+pub trait SpacePressure: Send + Sync {
+    /// Journal bytes admitted after the authority tip's cut.
+    fn unsynced_bytes(&self) -> u64;
+
+    /// The cap `B_max` in bytes; 0 means no cap (a volume with no backend).
+    fn unsynced_max(&self) -> u64;
+
+    /// Bytes per second the last publications drained; `None` until known.
+    fn drain_rate(&self) -> Option<u64>;
+
+    /// The level the figures above give: `Clear` below 3/4 of the cap,
+    /// `Paced` from 3/4 up to the cap, `Stalled` at or above it; always
+    /// `Clear` without a cap.
+    fn level(&self) -> PressureLevel {
+        let max = self.unsynced_max();
+        if max == 0 {
+            return PressureLevel::Clear;
+        }
+        let used = u128::from(self.unsynced_bytes());
+        let max = u128::from(max);
+        if used >= max {
+            PressureLevel::Stalled
+        } else if used * 4 >= max * 3 {
+            PressureLevel::Paced
+        } else {
+            PressureLevel::Clear
+        }
+    }
+}
+
+/// The pressure of a volume with no backend: none.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct NoPressure;
+
+impl SpacePressure for NoPressure {
+    fn unsynced_bytes(&self) -> u64 {
+        0
+    }
+
+    fn unsynced_max(&self) -> u64 {
+        0
+    }
+
+    fn drain_rate(&self) -> Option<u64> {
+        None
+    }
+}
+
 /// The ledger. `Send + Sync`; see the module docs for the walk-through.
 pub trait SpaceGate: Ladder + SpaceEvents + Send + Sync {
     /// Charges `bytes` to `kind` if the ledger allows, else parks or refuses

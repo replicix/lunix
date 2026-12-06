@@ -5,15 +5,33 @@
 #   test-rng, tripwire  -> lunix-crypto
 #   crashpoints         -> lunix-iface
 #
+# Dependency rule (phase 2, ADR-18): the crates the engine's queue threads run
+# through depend on neither lunix-s3 nor tokio, on a normal or build edge, so
+# the bucket reaches them only through the lunix-iface traits. fsck and lunixd
+# may depend on both.
+#
 # Reads the output of
 #   cargo tree --workspace --prefix none -e normal,build -f '{p} {f}'
 # from --input FILE (tests) or runs it. Dev-dependency edges are not in that
 # output; the explicit `cargo build -p lunixd --features crashpoints` build is
-# checked separately by ci.sh and is not an input here.
+# checked separately by ci.sh and is not an input here. The dependency rule
+# reads, per crate, `cargo tree -p CRATE --all-features --prefix none -e normal,build` as
+# blocks `== CRATE` followed by the tree, from --deps-input FILE (tests) or
+# runs it; with --input alone the dependency rule is skipped.
 set -euo pipefail
 
 input=""
-if [ "${1:-}" = "--input" ]; then input="$2"; fi
+deps_input=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --input) input="$2"; shift 2 ;;
+    --deps-input) deps_input="$2"; shift 2 ;;
+    *) echo "check-features: unknown argument $1" >&2; exit 2 ;;
+  esac
+done
+
+# Crates that stay free of lunix-s3 and tokio.
+no_async=(lunix-engine lunix-ublk lunix-journal lunix-overlay lunix-map lunix-index lunix-store lunix-destage lunix-gc lunix-space)
 
 if [ -n "$input" ]; then
   tree="$(cat "$input")"
@@ -41,4 +59,35 @@ printf '%s\n' "$tree" | awk '
   }
   END { exit bad }
 '
+
+if [ -n "$deps_input" ] || [ -z "$input" ]; then
+  if [ -n "$deps_input" ]; then
+    deps="$(cat "$deps_input")"
+  else
+    deps=""
+    for c in "${no_async[@]}"; do
+      deps+="== $c"$'\n'"$(cargo tree -p "$c" --all-features --prefix none -e normal,build -f '{p}')"$'\n'
+    done
+  fi
+  printf '%s\n' "$deps" | awk -v want="${no_async[*]}" '
+    /^== / { crate = $2; seen[crate] = 1; next }
+    {
+      name = $1
+      if (name == "lunix-s3" || name == "tokio") {
+        print "check-features: " crate " depends on " name " on a normal or build edge (the engine side is free of lunix-s3 and tokio, ADR-18)" > "/dev/stderr"
+        bad = 1
+      }
+    }
+    END {
+      n = split(want, w, " ")
+      for (i = 1; i <= n; i++) {
+        if (!(w[i] in seen)) {
+          print "check-features: no dependency tree for " w[i] > "/dev/stderr"
+          bad = 1
+        }
+      }
+      exit bad
+    }
+  '
+fi
 echo "check-features: ok"
