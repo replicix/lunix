@@ -14,6 +14,13 @@
 //! provider with no conditional writes, a non-atomic versioned bucket or B2.
 //! The op log ([`OpRecord`]) is one total order across handles.
 //!
+//! A mutation that was sent lands even if its caller drops the future (a client
+//! timeout, a cancelled hedge), as on S3: requests run in tasks the bucket owns
+//! and [`Bucket::settle`] waits for them. [`Fault::LandsLater`] and
+//! [`FaultyStore::hold_all`] make that late landing a scripted case;
+//! [`FaultyStore::hold_all_not_sent`] is the opt-in for "never sent".
+//! ETags are the content MD5 as on S3, so they survive an image restore.
+//!
 //! Time: latency, partitions and timestamps follow the bucket's [`Clock`]
 //! (default [`TokioClock`]); run tests under `tokio::time::pause` (or
 //! `start_paused`) so latency costs no wall time and logs replay byte for byte.
@@ -25,6 +32,7 @@
 
 pub mod bucket;
 pub mod clock;
+pub mod etag;
 pub mod multipart;
 pub mod oplog;
 pub mod s3_error;
@@ -32,7 +40,7 @@ pub mod script;
 pub mod scripted_http;
 pub mod store;
 
-pub use bucket::{Bucket, BucketBuilder, BucketImage, Preset, UNDO_DEPTH};
+pub use bucket::{Bucket, BucketBuilder, BucketImage, OpenUpload, Preset, UNDO_DEPTH};
 pub use clock::TokioClock;
 pub use multipart::{CompleteMode, FaultyUpload};
 pub use oplog::{Counters, HeldOp, OpRecord, Outcome};

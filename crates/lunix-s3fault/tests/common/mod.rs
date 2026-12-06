@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 
 use bytes::Bytes;
 use futures::TryStreamExt;
-use lunix_s3fault::{Bucket, FaultyStore, OpKind, Outcome};
+use lunix_s3fault::{Bucket, FaultyStore, OpKind};
 use object_store::path::Path;
 use object_store::{
     ObjectStore, ObjectStoreExt, PutMode, PutOptions, PutPayload, PutResult, UpdateVersion,
@@ -87,42 +87,45 @@ pub fn chain_text(e: &(dyn std::error::Error + 'static)) -> String {
 }
 
 /// The op log of `bucket` is one total order: `n` is 0..len with no gap,
-/// the applied ops carry 0..k with no gap, the mutations replayed by
-/// `applied_seq` leave exactly the objects the bucket holds, the counters add
-/// up, and (with no clock offsets) start times never go back.
-pub async fn assert_total_order(bucket: &Bucket) {
+/// the applied ops carry 0..k with no gap (a batch DELETE one run), the
+/// mutations replayed by `applied_seq` leave exactly the objects the bucket
+/// holds, the counters add up, and (with `monotone`, one thread and no clock
+/// offsets) start times never go back. Settles the bucket first.
+pub async fn assert_total_order_with(bucket: &Bucket, monotone: bool) {
+    bucket.settle().await;
     let ops = bucket.ops();
     for (i, r) in ops.iter().enumerate() {
         assert_eq!(r.n, u64::try_from(i).unwrap(), "op numbers have a gap");
         assert_eq!(r.applied, r.applied_seq.is_some());
+        assert_eq!(r.applied, r.t_applied.is_some());
         assert!(r.t_start <= r.t_end, "an op ended before it began: {r}");
-        if i > 0 {
+        if monotone && i > 0 {
             assert!(
                 ops[i - 1].t_start <= r.t_start,
                 "start times went back: {r}"
             );
         }
-        if matches!(r.outcome, Outcome::Dropped) {
-            assert!(!r.applied);
-        }
     }
     let mut applied: Vec<_> = ops.iter().filter(|r| r.applied).collect();
     applied.sort_by_key(|r| r.applied_seq);
-    for (i, r) in applied.iter().enumerate() {
-        assert_eq!(
-            r.applied_seq,
-            Some(u64::try_from(i).unwrap()),
-            "applied sequence has a gap"
-        );
-        assert!(r.kind.is_mutation(), "a read applied: {r}");
-    }
+    let mut next = 0u64;
     let mut present = BTreeSet::new();
     for r in &applied {
+        assert!(r.kind.is_mutation(), "a read applied: {r}");
+        assert_eq!(r.applied_seq, Some(next), "applied sequence has a gap");
         match r.kind {
+            OpKind::DeleteBatch => {
+                next += u64::try_from(r.applied_keys.len()).unwrap();
+                for k in &r.applied_keys {
+                    present.remove(k);
+                }
+            }
             OpKind::Delete => {
+                next += 1;
                 present.remove(&r.key);
             }
             _ => {
+                next += 1;
                 present.insert(r.key.clone());
             }
         }
@@ -140,6 +143,7 @@ pub async fn assert_total_order(bucket: &Bucket) {
         OpKind::Head,
         OpKind::List,
         OpKind::Delete,
+        OpKind::DeleteBatch,
         OpKind::Copy,
         OpKind::MultipartCreate,
         OpKind::MultipartPart,
@@ -153,4 +157,8 @@ pub async fn assert_total_order(bucket: &Bucket) {
             "{kind:?}"
         );
     }
+}
+
+pub async fn assert_total_order(bucket: &Bucket) {
+    assert_total_order_with(bucket, true).await;
 }

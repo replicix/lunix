@@ -11,6 +11,7 @@ use lunix_iface::clock::Rng;
 /// The kind of one request to the bucket. `Get` is a whole-object GET,
 /// `GetRange` a ranged one; a `HEAD` is counted apart from both.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[non_exhaustive]
 pub enum OpKind {
     Put,
     Get,
@@ -18,6 +19,8 @@ pub enum OpKind {
     Head,
     List,
     Delete,
+    /// One `DeleteObjects` request: up to 1000 keys, one request, per-key results.
+    DeleteBatch,
     Copy,
     MultipartCreate,
     MultipartPart,
@@ -29,7 +32,11 @@ impl OpKind {
     /// Whether a successful op of this kind changes the bucket.
     pub fn is_mutation(self) -> bool {
         match self {
-            OpKind::Put | OpKind::Delete | OpKind::Copy | OpKind::MultipartComplete => true,
+            OpKind::Put
+            | OpKind::Delete
+            | OpKind::DeleteBatch
+            | OpKind::Copy
+            | OpKind::MultipartComplete => true,
             OpKind::Get
             | OpKind::GetRange
             | OpKind::Head
@@ -49,6 +56,7 @@ impl OpKind {
             OpKind::Head => "head",
             OpKind::List => "list",
             OpKind::Delete => "delete",
+            OpKind::DeleteBatch => "delete_batch",
             OpKind::Copy => "copy",
             OpKind::MultipartCreate => "mp_create",
             OpKind::MultipartPart => "mp_part",
@@ -161,6 +169,7 @@ impl Latency {
 /// that fires on the same call; every other fault is exclusive (the first
 /// firing rule wins, later rules still count the call).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Fault {
     /// Answer with this HTTP status (409, 412, 500, 503, 403, 404, ...); the
     /// operation does not take effect.
@@ -174,6 +183,14 @@ pub enum Fault {
     AppliedThen(u16),
     /// The operation takes effect, then the caller sees a timeout.
     AppliedThenTimeout,
+    /// A mutation whose caller gave up: the caller sees a timeout at once, the
+    /// request is still in flight at the server (parked in the hold gate) and
+    /// lands on `release`. The timeout, read-back absent, late landing sequence.
+    /// On a read it is a timeout.
+    LandsLater,
+    /// A batch DELETE: the first `k` keys are deleted, then the caller sees a
+    /// timeout. On any other request it is `AppliedThenTimeout`.
+    AppliedPartial(usize),
     /// GET only: the first `n` bytes as a complete response, the torn read an
     /// emulator serving a file mid-overwrite produces (real S3 GETs are atomic).
     Truncated(usize),
@@ -197,6 +214,7 @@ pub enum Fault {
 /// The named crash points on the bucket side. `CrashAt` marks the handle dead:
 /// the daemon died, the bucket keeps its state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[non_exhaustive]
 pub enum CrashPoint {
     /// `s3.put.before_apply`: a PUT, multipart complete or copy that never landed.
     PutBeforeApply,

@@ -85,3 +85,84 @@ async fn kill_loop_restarts_keep_every_landed_write() {
         assert_eq!(stored(&bucket, &key).await.as_deref(), Some(key.as_bytes()));
     }
 }
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn restore_keeps_preset() {
+    use lunix_s3fault::Preset;
+    let bucket = Bucket::builder().preset(Preset::AwsLike).seed(9).build();
+    let a = bucket.handle("a");
+    let etag = put(&a, "tip", b"v0").await.unwrap().e_tag.unwrap();
+    let restored = Bucket::from_image(&bucket.image().await.unwrap())
+        .await
+        .unwrap();
+    assert_eq!(restored.preset(), Preset::AwsLike);
+    // ETags are content hashes: the one held from before the restore still works.
+    let hs: Vec<_> = (0..3).map(|i| restored.handle(&format!("h{i}"))).collect();
+    let results = futures::future::join_all(hs.iter().enumerate().map(|(i, h)| {
+        let etag = etag.clone();
+        async move { swap(h, "tip", format!("v{i}").as_bytes(), &etag).await }
+    }))
+    .await;
+    assert_eq!(results.iter().filter(|r| r.is_ok()).count(), 1);
+    for loser in results.iter().filter_map(|r| r.as_ref().err()) {
+        assert!(
+            chain_text(loser).contains("409"),
+            "an overlapping swap is still a 409: {loser}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn etags_are_content_md5_and_survive_a_restore() {
+    let bucket = Bucket::new();
+    let a = bucket.handle("a");
+    let e1 = put(&a, "k", b"abc").await.unwrap().e_tag.unwrap();
+    assert_eq!(e1, "\"900150983cd24fb0d6963f7d28e17f72\"");
+    // The ETag a GET and a LIST report is the same.
+    use futures::TryStreamExt;
+    use object_store::ObjectStore;
+    assert_eq!(
+        a.get(&path("k")).await.unwrap().meta.e_tag,
+        Some(e1.clone())
+    );
+    let listed: Vec<_> = a.list(None).try_collect().await.unwrap();
+    assert_eq!(listed[0].e_tag, Some(e1.clone()));
+    // A -> B -> A: S3 lets the stale If-Match succeed, the counter ETags of a naive fake would not.
+    put(&a, "k", b"other").await.unwrap();
+    put(&a, "k", b"abc").await.unwrap();
+    swap(&a, "k", b"next", &e1)
+        .await
+        .expect("same content, same ETag");
+    // A conditional GET is judged on the same ETag.
+    let e2 = a.head(&path("k")).await.unwrap().e_tag.unwrap();
+    let opts = object_store::GetOptions {
+        if_match: Some(e2.clone()),
+        ..Default::default()
+    };
+    a.get_opts(&path("k"), opts)
+        .await
+        .expect("If-Match with the current ETag");
+    let opts = object_store::GetOptions {
+        if_none_match: Some(e2.clone()),
+        ..Default::default()
+    };
+    let e = a.get_opts(&path("k"), opts).await.expect_err("304");
+    assert!(matches!(e, object_store::Error::NotModified { .. }), "{e}");
+    let opts = object_store::GetOptions {
+        if_match: Some(e1),
+        ..Default::default()
+    };
+    assert!(matches!(
+        a.get_opts(&path("k"), opts).await.expect_err("412"),
+        object_store::Error::Precondition { .. }
+    ));
+    let restored = Bucket::from_image(&bucket.image().await.unwrap())
+        .await
+        .unwrap();
+    let b = restored.handle("b");
+    assert_eq!(b.head(&path("k")).await.unwrap().e_tag, Some(e2.clone()));
+    swap(&b, "k", b"after", &e2)
+        .await
+        .expect("the ETag survived the restore");
+    assert!(swap(&b, "k", b"again", &e2).await.is_err());
+}

@@ -27,6 +27,7 @@ enum Act {
     Delete(usize),
     Copy(usize, usize),
     Multi(usize, bool),
+    Batch(usize, usize),
 }
 
 #[derive(Debug, Clone)]
@@ -55,6 +56,8 @@ fn fault() -> impl Strategy<Value = Fault> {
         (1usize..6).prop_map(|ops| Fault::StaleList { ops }),
         Just(Fault::Reject412OnRetry),
         (1u32..4).prop_map(|rps| Fault::Throttle { rps }),
+        Just(Fault::LandsLater),
+        (0usize..4).prop_map(Fault::AppliedPartial),
     ]
 }
 
@@ -87,7 +90,8 @@ fn act() -> impl Strategy<Value = (usize, Act)> {
             key.clone().prop_map(Act::List),
             key.clone().prop_map(Act::Delete),
             (key.clone(), key.clone()).prop_map(|(a, b)| Act::Copy(a, b)),
-            (key, any::<bool>()).prop_map(|(k, c)| Act::Multi(k, c)),
+            (key.clone(), any::<bool>()).prop_map(|(k, c)| Act::Multi(k, c)),
+            (key.clone(), key).prop_map(|(a, b)| Act::Batch(a, b)),
         ],
     )
 }
@@ -142,6 +146,14 @@ async fn exec(h: Arc<FaultyStore>, act: Act) {
         Act::Copy(a, b) => {
             let _ = h.copy(&path(&key(a)), &path(&key(b))).await;
         }
+        Act::Batch(a, b) => {
+            use futures::StreamExt;
+            let paths = vec![Ok(path(&key(a))), Ok(path(&key(b)))];
+            let _ = h
+                .delete_stream(futures::stream::iter(paths).boxed())
+                .collect::<Vec<_>>()
+                .await;
+        }
         Act::Multi(k, conditional) => {
             let mode = if conditional {
                 lunix_s3fault::CompleteMode::IfNoneMatch
@@ -165,7 +177,11 @@ async fn case(
     parts: Vec<Option<(u64, u64, bool)>>,
     acts: Vec<(usize, Act)>,
 ) {
-    let bucket = Bucket::builder().preset(preset).seed(seed).build();
+    let bucket = Bucket::builder()
+        .preset(preset)
+        .seed(seed)
+        .min_part_size(0)
+        .build();
     let hs: Vec<_> = (0..HANDLES)
         .map(|i| bucket.handle(&format!("h{i}")))
         .collect();
@@ -207,6 +223,9 @@ async fn case(
         join_all(batch.iter().map(|(h, a)| exec(hs[*h].clone(), a.clone()))).await;
         tokio::time::sleep(Duration::from_millis(7)).await;
     }
+    // Whatever is parked (a hold, a LandsLater) lands now.
+    bucket.release_all();
+    bucket.settle().await;
     assert_eq!(bucket.held().len(), 0);
     assert_total_order(&bucket).await;
 }

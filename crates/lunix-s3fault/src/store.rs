@@ -28,9 +28,10 @@ use object_store::{
     MultipartUpload, ObjectMeta, ObjectStore, ObjectStoreExt, PutMode, PutMultipartOptions,
     PutOptions, PutPayload, PutResult,
 };
-use tokio::sync::OwnedMutexGuard;
+use tokio::sync::{oneshot, watch, OwnedMutexGuard};
 
 use crate::bucket::{lock, Bucket, Preset};
+use crate::etag::etag_of_content;
 use crate::multipart::{CompleteMode, FaultyUpload};
 use crate::oplog::{Counters, HeldOp, OpRecord, Outcome};
 use crate::s3_error::{dead_error, status_error, timeout_error, Shape};
@@ -48,7 +49,17 @@ struct HandleState {
     hits: BTreeMap<CrashPoint, u64>,
     partitions: Vec<(Duration, Duration, PartitionMode)>,
     offset: Option<ClockOffset>,
-    hold_all: bool,
+    hold_all: HoldAll,
+}
+
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+enum HoldAll {
+    #[default]
+    Off,
+    /// Requests are parked once sent: they land on release even if the caller left.
+    Sent,
+    /// Requests are parked before they leave the host: a dropped caller cancels them.
+    NotSent,
 }
 
 pub(crate) struct Core {
@@ -166,7 +177,14 @@ impl FaultyStore {
     /// Parks every request this handle starts, like a SIGSTOP'd process; they
     /// proceed on `release`. Turning it off does not release what is parked.
     pub fn hold_all(&self, on: bool) {
-        lock(&self.core.hs).hold_all = on;
+        lock(&self.core.hs).hold_all = if on { HoldAll::Sent } else { HoldAll::Off };
+    }
+
+    /// Like [`FaultyStore::hold_all`], but the parked requests were never sent:
+    /// a caller that drops its future cancels the request (SIGSTOP before the
+    /// write syscall). Sent requests (the default) outlive their caller.
+    pub fn hold_all_not_sent(&self, on: bool) {
+        lock(&self.core.hs).hold_all = if on { HoldAll::NotSent } else { HoldAll::Off };
     }
 
     /// Stops holding and releases this handle's parked requests; the count.
@@ -199,6 +217,7 @@ fn method_of(kind: OpKind) -> &'static str {
         OpKind::Get | OpKind::GetRange | OpKind::List => "GET",
         OpKind::Head => "HEAD",
         OpKind::Delete | OpKind::MultipartAbort => "DELETE",
+        OpKind::DeleteBatch => "POST",
         OpKind::MultipartCreate | OpKind::MultipartComplete => "POST",
     }
 }
@@ -216,8 +235,52 @@ fn variant(e: &object_store::Error) -> &'static str {
     }
 }
 
+tokio::task_local! {
+    /// Set inside a request running at the "server": turns true when its
+    /// caller has dropped the future waiting for the answer.
+    static ABANDONED: watch::Receiver<bool>;
+}
+
+fn abandoned() -> bool {
+    ABANDONED.try_with(|rx| *rx.borrow()).unwrap_or(false)
+}
+
+/// Tells the in-flight request that nobody waits for its answer any more.
+struct AbandonGuard {
+    tx: watch::Sender<bool>,
+    armed: bool,
+}
+
+impl Drop for AbandonGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.tx.send_replace(true);
+        }
+    }
+}
+
+/// The answer channel of an in-flight request; the first `send` wins (a
+/// `LandsLater` request answers early, the final result then goes nowhere).
+struct Reply<T>(Arc<Mutex<Option<oneshot::Sender<object_store::Result<T>>>>>);
+
+impl<T> Clone for Reply<T> {
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
+}
+
+impl<T> Reply<T> {
+    fn send(&self, result: object_store::Result<T>) {
+        if let Some(tx) = lock(&self.0).take() {
+            // The caller may have gone: the request already landed or failed.
+            let _ = tx.send(result);
+        }
+    }
+}
+
 /// A request in flight. Finishing it writes its op record; dropping it
-/// unfinished (a cancelled caller) records `Dropped`.
+/// unfinished (a cancelled caller of a read, a runtime shutdown) records
+/// `Dropped`.
 pub(crate) struct Op {
     core: Arc<Core>,
     n: u64,
@@ -230,6 +293,12 @@ pub(crate) struct Op {
     bytes: u64,
     down: u64,
     applied_seq: Option<u64>,
+    t_applied: Option<Duration>,
+    applied_keys: Vec<String>,
+    pending_hold: bool,
+    hold_unsent: bool,
+    delay: Duration,
+    lands_later: bool,
     done: bool,
 }
 
@@ -239,6 +308,13 @@ impl Op {
             return;
         }
         self.done = true;
+        // The caller left before the answer: the log says so, `applied` says
+        // what the request did anyway.
+        let outcome = if abandoned() {
+            Outcome::Dropped
+        } else {
+            outcome
+        };
         let record = OpRecord {
             n: self.n,
             handle: self.core.name.clone(),
@@ -248,6 +324,8 @@ impl Op {
             outcome,
             applied: self.applied_seq.is_some(),
             applied_seq: self.applied_seq,
+            t_applied: self.t_applied,
+            applied_keys: std::mem::take(&mut self.applied_keys),
             t_start: self.t_start,
             t_end: self.core.local_now(),
             bytes: self.bytes.saturating_add(self.down),
@@ -260,6 +338,46 @@ impl Op {
     fn fail<T>(&mut self, outcome: Outcome, err: object_store::Error) -> object_store::Result<T> {
         self.finish(outcome);
         Err(err)
+    }
+
+    /// The hold gate and the latency. A request that was never sent (`hold_unsent`)
+    /// vanishes when its caller drops it; a sent one stays parked.
+    async fn gate(&mut self) -> object_store::Result<()> {
+        if self.pending_hold {
+            let bucket = &self.core.bucket;
+            let (guard, released) = bucket.park(HeldOp {
+                id: self.n,
+                handle: self.core.name.clone(),
+                kind: self.kind,
+                key: self.key.clone(),
+            });
+            if self.hold_unsent {
+                let mut gone = ABANDONED.try_with(|rx| rx.clone()).ok();
+                let vanished = async {
+                    match gone.as_mut() {
+                        Some(rx) => {
+                            let _ = rx.wait_for(|g| *g).await;
+                        }
+                        None => std::future::pending::<()>().await,
+                    }
+                };
+                tokio::select! {
+                    // A dropped sender means the bucket is gone: proceed.
+                    _ = released => {}
+                    () = vanished => return Err(dead_error()),
+                }
+            } else {
+                let _ = released.await;
+            }
+            drop(guard);
+            // A parked conditional write is not concurrent with what landed
+            // while it waited: it was sent long before and is judged now.
+            self.seen_seq = self.core.bucket.applied_seq();
+        }
+        if !self.delay.is_zero() {
+            tokio::time::sleep(self.delay).await;
+        }
+        Ok(())
     }
 }
 
@@ -274,6 +392,7 @@ struct Section {
     _guard: OwnedMutexGuard<()>,
     overlapped: bool,
     prev: Option<ObjectMeta>,
+    prev_etag: Option<String>,
 }
 
 /// The error and outcome of an injected failure.
@@ -314,10 +433,14 @@ fn write_plan(fault: Option<Fault>, kind: OpKind, path: &Path, mode: &PutMode) -
         Some(Fault::Timeout) => plan.reject = Some((timeout_error(), Outcome::Timeout)),
         Some(Fault::AppliedThen(s)) => plan.after = Some(injected(kind, path, s, false, mode)),
         Some(Fault::Reject412OnRetry) => plan.after = Some(injected(kind, path, 412, false, mode)),
-        Some(Fault::AppliedThenTimeout) => plan.after = Some((timeout_error(), Outcome::Timeout)),
-        // Read-side and scheduling faults leave a write alone.
+        Some(Fault::AppliedThenTimeout | Fault::AppliedPartial(_)) => {
+            plan.after = Some((timeout_error(), Outcome::Timeout));
+        }
+        // `LandsLater` is the request's own business (`Op::lands_later`);
+        // read-side and scheduling faults leave a write alone.
         Some(
-            Fault::Truncated(_)
+            Fault::LandsLater
+            | Fault::Truncated(_)
             | Fault::Corrupt { .. }
             | Fault::Latency(_)
             | Fault::Hold
@@ -329,11 +452,37 @@ fn write_plan(fault: Option<Fault>, kind: OpKind, path: &Path, mode: &PutMode) -
     plan
 }
 
-/// The failure a fault gives a request that has no durable effect (or whose
-/// effect is not modelled): the caller sees the error either way.
+/// A read has nothing to undo, so an `Applied*` fault is the failure the
+/// caller sees.
+fn read_fault(fault: Option<Fault>) -> Option<Fault> {
+    match fault {
+        Some(Fault::AppliedThen(s)) => Some(Fault::Status(s)),
+        Some(Fault::Reject412OnRetry) => Some(Fault::Status(412)),
+        Some(Fault::AppliedThenTimeout | Fault::AppliedPartial(_) | Fault::LandsLater) => {
+            Some(Fault::Timeout)
+        }
+        other => other,
+    }
+}
+
+/// The failure a fault gives a request that has no durable effect.
 fn plain_failure(fault: Option<Fault>, kind: OpKind, path: &Path) -> Option<Injected> {
-    let plan = write_plan(fault, kind, path, &PutMode::Overwrite);
+    let plan = write_plan(read_fault(fault), kind, path, &PutMode::Overwrite);
     plan.reject.or(plan.after)
+}
+
+/// A multipart complete's own verdict and ETag.
+pub(crate) struct Multi {
+    pub(crate) etag: String,
+    pub(crate) reject: Option<Injected>,
+}
+
+/// Matches an `If-Match`/`If-None-Match` header value against an ETag.
+fn etag_listed(header: &str, etag: &str) -> bool {
+    header
+        .split(',')
+        .map(str::trim)
+        .any(|candidate| candidate == "*" || candidate == etag)
 }
 
 impl Core {
@@ -362,7 +511,36 @@ impl Core {
         fires
     }
 
-    /// Starts a request: ticket, rules, overlap, then hold and latency.
+    /// Runs a request at the "server", owned by the bucket: when its caller
+    /// drops the future that waits for the answer, the request still runs to
+    /// its end (a sent mutation lands, as on S3 after a client timeout).
+    async fn detach<T, F, Fut>(self: &Arc<Self>, task: F) -> object_store::Result<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(Arc<Core>, Reply<T>) -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = object_store::Result<T>> + Send + 'static,
+    {
+        let (tx, rx) = oneshot::channel();
+        let reply = Reply(Arc::new(Mutex::new(Some(tx))));
+        let (gone_tx, gone_rx) = watch::channel(false);
+        let core = self.clone();
+        let task_reply = reply.clone();
+        self.bucket.spawn(ABANDONED.scope(gone_rx, async move {
+            let result = task(core, task_reply.clone()).await;
+            task_reply.send(result);
+        }));
+        let mut guard = AbandonGuard {
+            tx: gone_tx,
+            armed: true,
+        };
+        let answer = rx.await;
+        guard.armed = false;
+        // No answer: the runtime dropped the request (a shutdown).
+        answer.unwrap_or_else(|_| Err(dead_error()))
+    }
+
+    /// Starts a request: ticket, rules, then (unless it lands later) the hold
+    /// and the latency.
     pub(crate) async fn begin(
         self: &Arc<Self>,
         kind: OpKind,
@@ -371,7 +549,7 @@ impl Core {
         up: u64,
     ) -> object_store::Result<Op> {
         let now = self.bucket.clock_now();
-        let (plan, t_start, partition) = {
+        let (plan, t_start, partition, hold_all) = {
             let mut hs = lock(&self.hs);
             if hs.dead {
                 return Err(dead_error());
@@ -389,11 +567,8 @@ impl Core {
                 .iter()
                 .find(|(from, to, _)| *from <= local && local < *to)
                 .map(|(_, _, mode)| *mode);
-            let mut plan = plan_rules(&mut hs.rules, kind, &key, local, &self.rng);
-            if hs.hold_all {
-                plan.hold = true;
-            }
-            (plan, local, partition)
+            let plan = plan_rules(&mut hs.rules, kind, &key, local, &self.rng);
+            (plan, local, partition, hs.hold_all)
         };
         let Plan {
             mut fault,
@@ -407,8 +582,12 @@ impl Core {
                 Fault::Timeout
             });
         }
+        if fault == Some(Fault::LandsLater) && !kind.is_mutation() {
+            fault = Some(Fault::Timeout);
+        }
+        let lands_later = fault == Some(Fault::LandsLater);
         let (n, seen_seq) = self.bucket.ticket(kind, up);
-        let op = Op {
+        let mut op = Op {
             core: self.clone(),
             n,
             kind,
@@ -420,23 +599,18 @@ impl Core {
             bytes: up,
             down: 0,
             applied_seq: None,
+            t_applied: None,
+            applied_keys: Vec::new(),
+            pending_hold: hold || lands_later || hold_all != HoldAll::Off,
+            hold_unsent: hold_all == HoldAll::NotSent,
+            delay,
+            lands_later,
             done: false,
         };
         // Let the requests of one batch all start before any lands.
         tokio::task::yield_now().await;
-        if hold {
-            let (guard, released) = self.bucket.park(HeldOp {
-                id: n,
-                handle: self.name.clone(),
-                kind,
-                key: op.key.clone(),
-            });
-            // A dropped sender means the bucket is gone: proceed.
-            let _ = released.await;
-            drop(guard);
-        }
-        if !delay.is_zero() {
-            tokio::time::sleep(delay).await;
+        if !lands_later {
+            op.gate().await?;
         }
         Ok(op)
     }
@@ -444,24 +618,35 @@ impl Core {
     async fn enter(&self, op: &Op, key: &Path) -> Section {
         let guard = self.bucket.mutation.clone().lock_owned().await;
         let overlapped = self.bucket.overlapped(&op.key, op.seen_seq);
-        let prev = match self.bucket.inner.head(key).await {
-            Ok(meta) => Some(meta),
-            Err(object_store::Error::NotFound { .. }) => None,
-            Err(e) => {
-                tracing::warn!(key = %key, error = %e, "s3fault: cannot read the replaced object; a stale LIST will miss it");
-                None
-            }
-        };
+        let (prev, prev_etag) = self.replaced(key).await;
         Section {
             _guard: guard,
             overlapped,
             prev,
+            prev_etag,
+        }
+    }
+
+    /// The object a mutation of `key` replaces: its meta (with the ETag) and the ETag.
+    async fn replaced(&self, key: &Path) -> (Option<ObjectMeta>, Option<String>) {
+        match self.bucket.inner.head(key).await {
+            Ok(mut meta) => {
+                let etag = self.bucket.etag_of(key).await;
+                meta.e_tag = etag.clone();
+                (Some(meta), etag)
+            }
+            Err(object_store::Error::NotFound { .. }) => (None, None),
+            Err(e) => {
+                tracing::warn!(key = %key, error = %e, "s3fault: cannot read the replaced object; a stale LIST will miss it");
+                (None, None)
+            }
         }
     }
 
     fn commit(&self, op: &mut Op, section: Section) {
         let seq = self.bucket.commit_mutation(&op.key, section.prev);
         op.applied_seq = Some(seq);
+        op.t_applied = Some(self.bucket.clock_now());
     }
 
     /// PUT, and the complete of a multipart upload (`kind`).
@@ -471,25 +656,60 @@ impl Core {
         location: &Path,
         payload: PutPayload,
         opts: PutOptions,
+        multi: Option<Multi>,
+    ) -> object_store::Result<PutResult> {
+        let location = location.clone();
+        self.detach(move |core, reply| async move {
+            core.put_task(kind, location, payload, opts, multi, reply)
+                .await
+        })
+        .await
+    }
+
+    async fn put_task(
+        self: &Arc<Self>,
+        kind: OpKind,
+        location: Path,
+        payload: PutPayload,
+        opts: PutOptions,
+        multi: Option<Multi>,
+        reply: Reply<PutResult>,
     ) -> object_store::Result<PutResult> {
         let mode = opts.mode.clone();
         let len = u64::try_from(payload.content_length()).unwrap_or(u64::MAX);
         let mut op = self.begin(kind, location.to_string(), None, len).await?;
-        let plan = write_plan(op.fault, kind, location, &mode);
+        let plan = write_plan(op.fault, kind, &location, &mode);
         if let Some((err, outcome)) = plan.reject {
             return op.fail(outcome, err);
+        }
+        let etag = match multi {
+            Some(Multi {
+                reject: Some((err, outcome)),
+                ..
+            }) => return op.fail(outcome, err),
+            Some(Multi { etag, .. }) => Some(etag),
+            None => None,
+        };
+        if op.lands_later {
+            reply.send(Err(timeout_error()));
+            op.gate().await?;
         }
         if self.hit(CrashPoint::PutBeforeApply) {
             return op.fail(Outcome::Dead, dead_error());
         }
-        let section = self.enter(&op, location).await;
-        let landed = self.apply_put(&section, location, payload, opts).await;
-        match landed {
+        let section = self.enter(&op, &location).await;
+        match self
+            .apply_put(&section, kind, &location, payload, opts, etag)
+            .await
+        {
             Err((err, outcome)) => op.fail(outcome, err),
             Ok(result) => {
                 self.commit(&mut op, section);
                 if self.hit(CrashPoint::PutAfterApply) {
                     return op.fail(Outcome::Dead, dead_error());
+                }
+                if op.lands_later {
+                    return op.fail(Outcome::Timeout, timeout_error());
                 }
                 if let Some((err, outcome)) = plan.after {
                     return op.fail(outcome, err);
@@ -500,81 +720,88 @@ impl Core {
         }
     }
 
-    /// The inner PUT, through the provider preset.
+    /// The conditional write of S3 under the provider preset: the condition is
+    /// judged on the content ETags, then the bytes land.
     async fn apply_put(
         &self,
         section: &Section,
+        kind: OpKind,
         location: &Path,
         payload: PutPayload,
         opts: PutOptions,
+        etag: Option<String>,
     ) -> Result<PutResult, Injected> {
-        let inner = &self.bucket.inner;
         let mode = opts.mode.clone();
-        let conditional = !matches!(mode, PutMode::Overwrite);
         let preset = self.bucket.preset;
-        let overwrite = |opts: &PutOptions| PutOptions {
-            mode: PutMode::Overwrite,
-            ..opts.clone()
+        if preset == Preset::B2Like && matches!(mode, PutMode::Create) {
+            return Err(injected(kind, location, 501, false, &mode));
+        }
+        let lost: Option<u16> = match &mode {
+            PutMode::Overwrite => None,
+            PutMode::Create => section.prev_etag.as_ref().map(|_| 412),
+            PutMode::Update(want) => match (&section.prev_etag, &want.e_tag) {
+                (None, _) => Some(404),
+                (Some(cur), Some(want)) if cur == want => None,
+                (Some(_), _) => Some(412),
+            },
         };
-        let result = match preset {
-            Preset::NoConditional => inner.put_opts(location, payload, overwrite(&opts)).await,
-            Preset::B2Like if matches!(mode, PutMode::Create) => {
-                return Err(injected(OpKind::Put, location, 501, false, &mode));
-            }
-            Preset::VersionedNonAtomic if conditional && section.overlapped => {
-                match inner
-                    .put_opts(location, payload.clone(), opts.clone())
-                    .await
-                {
-                    Err(
-                        object_store::Error::AlreadyExists { .. }
-                        | object_store::Error::Precondition { .. },
-                    ) => inner.put_opts(location, payload, overwrite(&opts)).await,
-                    other => other,
-                }
-            }
-            Preset::MinioLike
-            | Preset::AwsLike
-            | Preset::OvhLike
-            | Preset::VersionedNonAtomic
-            | Preset::B2Like => inner.put_opts(location, payload, opts).await,
+        let lands = match (preset, lost) {
+            (_, None) | (Preset::NoConditional, _) => true,
+            (Preset::VersionedNonAtomic, Some(_)) => section.overlapped,
+            _ => false,
         };
-        match result {
-            Ok(r) => Ok(r),
-            Err(object_store::Error::Precondition { .. })
-                if matches!(mode, PutMode::Update(_))
-                    && section.overlapped
-                    && matches!(preset, Preset::AwsLike | Preset::OvhLike) =>
+        if let (false, Some(status)) = (lands, lost) {
+            if status == 412
+                && matches!(mode, PutMode::Update(_))
+                && section.overlapped
+                && matches!(preset, Preset::AwsLike | Preset::OvhLike)
             {
-                let mut shape = Shape::new("PUT", 409);
+                let mut shape = Shape::new(method_of(kind), 409);
                 if preset == Preset::OvhLike {
                     shape.code = Some("OperationAborted");
                 }
-                Err((
+                return Err((
                     status_error(location.as_ref(), shape, &mode),
                     Outcome::Status(409),
-                ))
+                ));
             }
-            // The inner store words a lost conditional write in its own way;
-            // a provider answers 412 (404 for an `If-Match` on a missing key).
-            Err(
-                object_store::Error::Precondition { .. }
-                | object_store::Error::AlreadyExists { .. },
-            ) => Err(shaped(location, 412, &mode)),
-            Err(object_store::Error::NotFound { .. }) if matches!(mode, PutMode::Update(_)) => {
-                Err(shaped(location, 404, &mode))
-            }
-            Err(e) => {
-                let outcome = Outcome::Rejected(variant(&e));
-                Err((e, outcome))
-            }
+            return Err(shaped(location, status, &mode));
         }
+        let etag = match etag {
+            Some(e) => e,
+            None => {
+                let mut bytes = Vec::new();
+                for chunk in payload.iter() {
+                    bytes.extend_from_slice(chunk);
+                }
+                etag_of_content(&bytes)
+            }
+        };
+        let overwrite = PutOptions {
+            mode: PutMode::Overwrite,
+            ..opts
+        };
+        if let Err(e) = self
+            .bucket
+            .inner
+            .put_opts(location, payload, overwrite)
+            .await
+        {
+            let outcome = Outcome::Rejected(variant(&e));
+            return Err((e, outcome));
+        }
+        self.bucket.set_etag(location.as_ref(), etag.clone());
+        Ok(PutResult {
+            e_tag: Some(etag),
+            version: None,
+            extensions: Default::default(),
+        })
     }
 
     pub(crate) async fn get(
         self: &Arc<Self>,
         location: &Path,
-        options: GetOptions,
+        mut options: GetOptions,
     ) -> object_store::Result<GetResult> {
         let kind = if options.head {
             OpKind::Head
@@ -586,9 +813,7 @@ impl Core {
         let mut op = self
             .begin(kind, location.to_string(), options.range.clone(), 0)
             .await?;
-        let fault = op.fault;
-        // A refused read has no effect to undo, so the `Applied*` faults leave
-        // reads alone.
+        let fault = read_fault(op.fault);
         if matches!(
             fault,
             Some(Fault::Status(_) | Fault::Bodiless(_) | Fault::Timeout)
@@ -597,15 +822,41 @@ impl Core {
                 return op.fail(outcome, err);
             }
         }
-        let found = match self.bucket.inner.get_opts(location, options).await {
+        // The inner store compares its own version counters, so the
+        // conditional headers are judged here, on the content ETags.
+        let current = self.bucket.etag_of(location).await;
+        if let Some(cur) = &current {
+            let precondition = options
+                .if_match
+                .take()
+                .is_some_and(|want| !etag_listed(&want, cur));
+            let not_modified = options
+                .if_none_match
+                .take()
+                .is_some_and(|have| etag_listed(&have, cur));
+            if precondition || not_modified {
+                let status = if precondition { 412 } else { 304 };
+                let err = status_error(
+                    location.as_ref(),
+                    Shape::new(method_of(kind), status),
+                    &PutMode::Overwrite,
+                );
+                let outcome = Outcome::Rejected(variant(&err));
+                return op.fail(outcome, err);
+            }
+        }
+        options.if_match = None;
+        options.if_none_match = None;
+        let mut found = match self.bucket.inner.get_opts(location, options).await {
             Ok(found) => found,
             Err(e) => {
                 let outcome = Outcome::Rejected(variant(&e));
                 return op.fail(outcome, e);
             }
         };
+        found.meta.e_tag = current;
         let tamper = match fault {
-            Some(f @ (Fault::Truncated(_) | Fault::Corrupt { .. })) if !op.kind.is_head() => {
+            Some(f @ (Fault::Truncated(_) | Fault::Corrupt { .. })) if kind != OpKind::Head => {
                 Some(f)
             }
             _ => None,
@@ -620,7 +871,7 @@ impl Core {
             },
             None => found,
         };
-        if !op.kind.is_head() {
+        if kind != OpKind::Head {
             op.down = out.range.end.saturating_sub(out.range.start);
         }
         op.finish(Outcome::Ok);
@@ -628,30 +879,139 @@ impl Core {
     }
 
     pub(crate) async fn delete(self: &Arc<Self>, location: &Path) -> object_store::Result<()> {
+        let location = location.clone();
+        self.detach(move |core, reply| async move { core.delete_task(location, reply).await })
+            .await
+    }
+
+    async fn delete_task(
+        self: &Arc<Self>,
+        location: Path,
+        reply: Reply<()>,
+    ) -> object_store::Result<()> {
         let mut op = self
             .begin(OpKind::Delete, location.to_string(), None, 0)
             .await?;
-        let plan = write_plan(op.fault, OpKind::Delete, location, &PutMode::Overwrite);
+        let plan = write_plan(op.fault, OpKind::Delete, &location, &PutMode::Overwrite);
         if let Some((err, outcome)) = plan.reject {
             return op.fail(outcome, err);
+        }
+        if op.lands_later {
+            reply.send(Err(timeout_error()));
+            op.gate().await?;
         }
         if self.hit(CrashPoint::DeleteBeforeApply) {
             return op.fail(Outcome::Dead, dead_error());
         }
-        let section = self.enter(&op, location).await;
-        if let Err(e) = self.bucket.inner.delete(location).await {
+        let section = self.enter(&op, &location).await;
+        if let Err(e) = self.bucket.inner.delete(&location).await {
             let outcome = Outcome::Rejected(variant(&e));
             return op.fail(outcome, e);
         }
+        self.bucket.forget_etag(location.as_ref());
         self.commit(&mut op, section);
         if self.hit(CrashPoint::DeleteAfterApply) {
             return op.fail(Outcome::Dead, dead_error());
+        }
+        if op.lands_later {
+            return op.fail(Outcome::Timeout, timeout_error());
         }
         if let Some((err, outcome)) = plan.after {
             return op.fail(outcome, err);
         }
         op.finish(Outcome::Ok);
         Ok(())
+    }
+
+    /// One `DeleteObjects` request: per-key results, the fault vocabulary on
+    /// the whole batch (a hold parks all of it, `AppliedPartial(k)` deletes the
+    /// first `k` keys and then times out).
+    pub(crate) async fn delete_batch(
+        self: &Arc<Self>,
+        paths: Vec<Path>,
+    ) -> Vec<object_store::Result<Path>> {
+        if paths.is_empty() {
+            return Vec::new();
+        }
+        let keys = paths.clone();
+        let outcome = self
+            .detach(move |core, reply| async move { core.batch_task(paths, reply).await })
+            .await;
+        match outcome {
+            Ok(results) => results,
+            Err(e) => {
+                // The request as a whole failed: every key carries the failure.
+                let text = e.to_string();
+                keys.into_iter()
+                    .map(|_| {
+                        Err(object_store::Error::Generic {
+                            store: "S3",
+                            source: text.clone().into(),
+                        })
+                    })
+                    .collect()
+            }
+        }
+    }
+
+    async fn batch_task(
+        self: &Arc<Self>,
+        paths: Vec<Path>,
+        reply: Reply<Vec<object_store::Result<Path>>>,
+    ) -> object_store::Result<Vec<object_store::Result<Path>>> {
+        let first = paths.first().cloned().unwrap_or_default();
+        let mut op = self
+            .begin(OpKind::DeleteBatch, first.to_string(), None, 0)
+            .await?;
+        let plan = write_plan(op.fault, OpKind::DeleteBatch, &first, &PutMode::Overwrite);
+        if let Some((err, outcome)) = plan.reject {
+            return op.fail(outcome, err);
+        }
+        if op.lands_later {
+            reply.send(Err(timeout_error()));
+            op.gate().await?;
+        }
+        if self.hit(CrashPoint::DeleteBeforeApply) {
+            return op.fail(Outcome::Dead, dead_error());
+        }
+        let limit = match op.fault {
+            Some(Fault::AppliedPartial(k)) => k.min(paths.len()),
+            _ => paths.len(),
+        };
+        let guard = self.bucket.mutation.clone().lock_owned().await;
+        let mut deleted = Vec::new();
+        let mut first_seq = None;
+        for path in paths.iter().take(limit) {
+            let (prev, _) = self.replaced(path).await;
+            if let Err(e) = self.bucket.inner.delete(path).await {
+                drop(guard);
+                op.applied_seq = first_seq;
+                op.applied_keys = deleted;
+                let outcome = Outcome::Rejected(variant(&e));
+                return op.fail(outcome, e);
+            }
+            self.bucket.forget_etag(path.as_ref());
+            let seq = self.bucket.commit_mutation(path.as_ref(), prev);
+            first_seq.get_or_insert(seq);
+            deleted.push(path.to_string());
+        }
+        drop(guard);
+        if !deleted.is_empty() {
+            op.applied_seq = first_seq;
+            op.t_applied = Some(self.bucket.clock_now());
+            op.applied_keys = deleted;
+        }
+        if self.hit(CrashPoint::DeleteAfterApply) {
+            return op.fail(Outcome::Dead, dead_error());
+        }
+        if op.lands_later {
+            return op.fail(Outcome::Timeout, timeout_error());
+        }
+        if let Some((err, outcome)) = plan.after {
+            return op.fail(outcome, err);
+        }
+        op.finish(Outcome::Ok);
+        Ok(paths.into_iter().map(Ok).collect())
     }
 
     async fn copy(
@@ -660,15 +1020,33 @@ impl Core {
         to: &Path,
         options: CopyOptions,
     ) -> object_store::Result<()> {
+        let (from, to) = (from.clone(), to.clone());
+        self.detach(
+            move |core, reply| async move { core.copy_task(from, to, options, reply).await },
+        )
+        .await
+    }
+
+    async fn copy_task(
+        self: &Arc<Self>,
+        from: Path,
+        to: Path,
+        options: CopyOptions,
+        reply: Reply<()>,
+    ) -> object_store::Result<()> {
         let mut op = self.begin(OpKind::Copy, to.to_string(), None, 0).await?;
-        let plan = write_plan(op.fault, OpKind::Copy, to, &PutMode::Overwrite);
+        let plan = write_plan(op.fault, OpKind::Copy, &to, &PutMode::Overwrite);
         if let Some((err, outcome)) = plan.reject {
             return op.fail(outcome, err);
+        }
+        if op.lands_later {
+            reply.send(Err(timeout_error()));
+            op.gate().await?;
         }
         if self.hit(CrashPoint::PutBeforeApply) {
             return op.fail(Outcome::Dead, dead_error());
         }
-        let section = self.enter(&op, to).await;
+        let section = self.enter(&op, &to).await;
         let options = if self.bucket.preset == Preset::NoConditional {
             CopyOptions {
                 mode: CopyMode::Overwrite,
@@ -677,13 +1055,30 @@ impl Core {
         } else {
             options
         };
-        if let Err(e) = self.bucket.inner.copy_opts(from, to, options).await {
-            let outcome = Outcome::Rejected(variant(&e));
-            return op.fail(outcome, e);
+        let source_etag = self.bucket.etag_of(&from).await;
+        match self.bucket.inner.copy_opts(&from, &to, options).await {
+            Ok(()) => {}
+            Err(
+                object_store::Error::AlreadyExists { .. }
+                | object_store::Error::Precondition { .. },
+            ) => {
+                let (err, outcome) = shaped(&to, 412, &PutMode::Create);
+                return op.fail(outcome, err);
+            }
+            Err(e) => {
+                let outcome = Outcome::Rejected(variant(&e));
+                return op.fail(outcome, e);
+            }
+        }
+        if let Some(etag) = source_etag {
+            self.bucket.set_etag(to.as_ref(), etag);
         }
         self.commit(&mut op, section);
         if self.hit(CrashPoint::PutAfterApply) {
             return op.fail(Outcome::Dead, dead_error());
+        }
+        if op.lands_later {
+            return op.fail(Outcome::Timeout, timeout_error());
         }
         if let Some((err, outcome)) = plan.after {
             return op.fail(outcome, err);
@@ -692,11 +1087,16 @@ impl Core {
         Ok(())
     }
 
-    /// All objects under `prefix`, in key order, possibly stale or cut short.
-    async fn list_items(self: &Arc<Self>, prefix: Option<Path>) -> object_store::Result<ListOut> {
+    /// One LIST page: the objects under `prefix` after the key `after`, in key
+    /// order, possibly stale or cut short.
+    async fn list_items(
+        self: &Arc<Self>,
+        prefix: Option<Path>,
+        after: Option<String>,
+    ) -> object_store::Result<ListOut> {
         let key = prefix.as_ref().map(|p| p.to_string()).unwrap_or_default();
         let mut op = self.begin(OpKind::List, key.clone(), None, 0).await?;
-        let fault = op.fault;
+        let fault = read_fault(op.fault);
         if matches!(
             fault,
             Some(Fault::Status(_) | Fault::Bodiless(_) | Fault::Timeout)
@@ -715,6 +1115,11 @@ impl Core {
                     return op.fail(outcome, e);
                 }
             };
+        for meta in &mut items {
+            if let Some(etag) = self.bucket.etag_of(&meta.location).await {
+                meta.e_tag = Some(etag);
+            }
+        }
         if let Some(Fault::StaleList { ops }) = fault {
             items = self.bucket.rewind(items, ops);
             if let Some(p) = prefix.as_ref() {
@@ -722,6 +1127,12 @@ impl Core {
             }
         }
         items.sort_by(|a, b| a.location.cmp(&b.location));
+        if let Some(after) = &after {
+            items.retain(|m| m.location.as_ref() > after.as_str());
+        }
+        let page = self.bucket.list_page;
+        let more = items.len() > page;
+        items.truncate(page);
         let mut tail = None;
         if self.hit(CrashPoint::ListMidPage) {
             items.truncate(items.len() / 2);
@@ -730,7 +1141,7 @@ impl Core {
         } else {
             op.finish(Outcome::Ok);
         }
-        Ok(ListOut { items, tail })
+        Ok(ListOut { items, more, tail })
     }
 
     pub(crate) async fn multipart_create(
@@ -744,8 +1155,11 @@ impl Core {
         if let Some((err, outcome)) = plain_failure(op.fault, OpKind::MultipartCreate, location) {
             return op.fail(outcome, err);
         }
+        let id = self
+            .bucket
+            .open_upload(self.name.clone(), location.to_string());
         op.finish(Outcome::Ok);
-        Ok(FaultyUpload::new(self.clone(), location.clone(), mode))
+        Ok(FaultyUpload::new(self.clone(), location.clone(), mode, id))
     }
 
     /// Stages one part; the error faults of `MultipartPart` apply.
@@ -791,14 +1205,10 @@ impl Core {
     }
 }
 
-impl OpKind {
-    fn is_head(self) -> bool {
-        self == OpKind::Head
-    }
-}
-
 struct ListOut {
     items: Vec<ObjectMeta>,
+    /// Another page follows.
+    more: bool,
     /// The error a listing that died mid-page ends with.
     tail: Option<object_store::Error>,
 }
@@ -819,9 +1229,17 @@ async fn tampered(full: GetResult, fault: Fault) -> object_store::Result<GetResu
         }
         Fault::Corrupt { offset, mask } => {
             let mut v = bytes.to_vec();
-            if let Some(b) = v.get_mut(offset) {
-                *b ^= mask;
-            }
+            let Some(b) = v.get_mut(offset) else {
+                // A script that corrupts nothing would pass vacuously.
+                return Err(object_store::Error::Generic {
+                    store: "S3",
+                    source: Box::new(std::io::Error::other(format!(
+                        "injected Corrupt offset {offset} is beyond the {} returned bytes",
+                        v.len()
+                    ))),
+                });
+            };
+            *b ^= mask;
             bytes = Bytes::from(v);
         }
         _ => {}
@@ -867,6 +1285,13 @@ fn delimit(prefix: Option<&Path>, items: Vec<ObjectMeta>) -> ListResult {
     }
 }
 
+/// Where a paged listing stands.
+enum Page {
+    First,
+    After(String),
+    Done,
+}
+
 #[async_trait::async_trait]
 impl ObjectStore for FaultyStore {
     async fn put_opts(
@@ -875,7 +1300,9 @@ impl ObjectStore for FaultyStore {
         payload: PutPayload,
         opts: PutOptions,
     ) -> object_store::Result<PutResult> {
-        self.core.put(OpKind::Put, location, payload, opts).await
+        self.core
+            .put(OpKind::Put, location, payload, opts, None)
+            .await
     }
 
     async fn put_multipart_opts(
@@ -883,6 +1310,8 @@ impl ObjectStore for FaultyStore {
         location: &Path,
         opts: PutMultipartOptions,
     ) -> object_store::Result<Box<dyn MultipartUpload>> {
+        // Fake-only: the real `AmazonS3` ignores extensions, so production code
+        // must send its own conditional Complete.
         let mode = opts
             .extensions
             .get::<CompleteMode>()
@@ -905,37 +1334,78 @@ impl ObjectStore for FaultyStore {
     ) -> BoxStream<'static, object_store::Result<Path>> {
         let core = self.core.clone();
         locations
-            .then(move |location| {
+            .chunks(1000)
+            .then(move |chunk| {
                 let core = core.clone();
                 async move {
-                    let path = location?;
-                    core.delete(&path).await?;
-                    Ok(path)
+                    let mut out = Vec::new();
+                    let mut paths = Vec::new();
+                    for location in chunk {
+                        match location {
+                            Ok(path) => paths.push(path),
+                            Err(e) => out.push(Err(e)),
+                        }
+                    }
+                    // One key is a plain DELETE request; several are one
+                    // `DeleteObjects` request.
+                    if let [only] = paths.as_slice() {
+                        let result = core.delete(only).await.map(|()| only.clone());
+                        out.push(result);
+                    } else {
+                        out.extend(core.delete_batch(paths).await);
+                    }
+                    futures::stream::iter(out)
                 }
             })
+            .flatten()
             .boxed()
     }
 
     fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
         let core = self.core.clone();
         let prefix = prefix.cloned();
-        futures::stream::once(async move { core.list_items(prefix).await })
-            .flat_map(|listed| match listed {
-                Err(e) => futures::stream::iter(vec![Err(e)]).boxed(),
-                Ok(out) => {
-                    futures::stream::iter(out.items.into_iter().map(Ok).chain(out.tail.map(Err)))
-                        .boxed()
+        futures::stream::unfold(Page::First, move |page| {
+            let core = core.clone();
+            let prefix = prefix.clone();
+            async move {
+                let after = match page {
+                    Page::Done => return None,
+                    Page::First => None,
+                    Page::After(key) => Some(key),
+                };
+                match core.list_items(prefix, after).await {
+                    Err(e) => Some((vec![Err(e)], Page::Done)),
+                    Ok(out) => {
+                        let next = match (&out.tail, out.more, out.items.last()) {
+                            (None, true, Some(last)) => Page::After(last.location.to_string()),
+                            _ => Page::Done,
+                        };
+                        let mut batch: Vec<_> = out.items.into_iter().map(Ok).collect();
+                        batch.extend(out.tail.map(Err));
+                        Some((batch, next))
+                    }
                 }
-            })
-            .boxed()
+            }
+        })
+        .flat_map(futures::stream::iter)
+        .boxed()
     }
 
     async fn list_with_delimiter(&self, prefix: Option<&Path>) -> object_store::Result<ListResult> {
-        let out = self.core.list_items(prefix.cloned()).await?;
-        if let Some(e) = out.tail {
-            return Err(e);
+        let mut all = Vec::new();
+        let mut after = None;
+        loop {
+            let out = self.core.list_items(prefix.cloned(), after).await?;
+            if let Some(e) = out.tail {
+                return Err(e);
+            }
+            after = out.items.last().map(|m| m.location.to_string());
+            all.extend(out.items);
+            if !out.more {
+                break;
+            }
         }
-        Ok(delimit(prefix, out.items))
+        Ok(delimit(prefix, all))
     }
 
     async fn copy_opts(

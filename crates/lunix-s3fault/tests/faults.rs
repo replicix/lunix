@@ -260,7 +260,44 @@ async fn hold_then_release_delete_lands_late() {
 }
 
 #[tokio::test(flavor = "current_thread", start_paused = true)]
-async fn hold_all_models_a_stopped_process_and_cancel_is_clean() {
+async fn hold_all_not_sent_vanishes_when_the_caller_drops_it() {
+    let bucket = Bucket::new();
+    let a = bucket.handle("a");
+    a.hold_all_not_sent(true);
+    let a1 = a.clone();
+    let t1 = tokio::spawn(async move { put(&a1, "p1", b"1").await });
+    let a2 = a.clone();
+    let t2 = tokio::spawn(async move { put(&a2, "p2", b"2").await });
+    bucket.wait_held(2).await;
+    t2.abort();
+    let _ = t2.await;
+    for _ in 0..4 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        bucket.held().len(),
+        1,
+        "a cancelled unsent op leaves the gate"
+    );
+    assert_eq!(a.release_all(), 1);
+    t1.await.unwrap().unwrap();
+    bucket.settle().await;
+    assert!(stored(&bucket, "p1").await.is_some());
+    assert!(
+        stored(&bucket, "p2").await.is_none(),
+        "never sent: it never lands"
+    );
+    let dropped: Vec<_> = bucket
+        .ops()
+        .into_iter()
+        .filter(|r| r.outcome == Outcome::Dropped)
+        .collect();
+    assert_eq!(dropped.len(), 1);
+    assert!(!dropped[0].applied);
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn hold_all_sent_lands_on_release_even_if_the_caller_left() {
     let bucket = Bucket::new();
     let a = bucket.handle("a");
     a.hold_all(true);
@@ -269,25 +306,27 @@ async fn hold_all_models_a_stopped_process_and_cancel_is_clean() {
     let a2 = a.clone();
     let t2 = tokio::spawn(async move { put(&a2, "p2", b"2").await });
     bucket.wait_held(2).await;
-    assert_eq!(bucket.held().len(), 2);
     t2.abort();
     let _ = t2.await;
     assert_eq!(
         bucket.held().len(),
-        1,
-        "a cancelled parked op leaves the gate"
+        2,
+        "a sent request stays parked at the server"
     );
-    assert_eq!(a.release_all(), 1);
+    assert_eq!(a.release_all(), 2);
     t1.await.unwrap().unwrap();
-    assert!(stored(&bucket, "p1").await.is_some());
-    assert!(stored(&bucket, "p2").await.is_none());
-    let dropped = bucket
+    bucket.settle().await;
+    assert!(
+        stored(&bucket, "p2").await.is_some(),
+        "it landed with nobody waiting"
+    );
+    let dropped: Vec<_> = bucket
         .ops()
-        .iter()
+        .into_iter()
         .filter(|r| r.outcome == Outcome::Dropped)
-        .count();
-    assert_eq!(dropped, 1);
-    // Held ops proceed in the order the test releases them.
+        .collect();
+    assert_eq!(dropped.len(), 1);
+    assert!(dropped[0].applied, "dropped caller, applied request");
     a.hold_all(true);
     let a3 = a.clone();
     let t3 = tokio::spawn(async move { put(&a3, "p3", b"3").await });
@@ -295,6 +334,158 @@ async fn hold_all_models_a_stopped_process_and_cancel_is_clean() {
     assert_eq!(bucket.release_all(), 1);
     t3.await.unwrap().unwrap();
     assert_total_order(&bucket).await;
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn client_timeout_put_still_lands() {
+    let bucket = Bucket::new();
+    let a = bucket.handle("a");
+    a.script(
+        OpKind::Put,
+        "obj",
+        Calls::Nth(1),
+        Fault::Latency(Latency::Fixed(Duration::from_secs(2))),
+    );
+    let waited = tokio::time::timeout(Duration::from_secs(1), put(&a, "obj", b"late")).await;
+    assert!(waited.is_err(), "the client gave up");
+    assert!(
+        stored(&bucket, "obj").await.is_none(),
+        "not yet: the request is still in flight"
+    );
+    bucket.settle().await;
+    assert_eq!(stored(&bucket, "obj").await.as_deref(), Some(&b"late"[..]));
+    let ops = bucket.ops();
+    assert_eq!(ops.len(), 1);
+    assert!(
+        ops[0].applied && ops[0].outcome == Outcome::Dropped,
+        "{}",
+        ops[0]
+    );
+    assert_eq!(ops[0].t_applied, Some(Duration::from_secs(2)));
+    assert_total_order(&bucket).await;
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn timed_out_put_lands_after_a_newer_write() {
+    let bucket = Bucket::new();
+    let slow = bucket.handle("slow");
+    let live = bucket.handle("live");
+    slow.script(
+        OpKind::Put,
+        "k",
+        Calls::Nth(1),
+        Fault::Latency(Latency::Fixed(Duration::from_secs(5))),
+    );
+    let s = slow.clone();
+    let waiter = tokio::spawn(async move {
+        tokio::time::timeout(Duration::from_secs(1), put(&s, "k", b"old")).await
+    });
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(waiter.await.unwrap().is_err(), "the caller timed out");
+    put(&live, "k", b"new").await.unwrap();
+    assert_eq!(read(&live, "k").await.unwrap().as_ref(), b"new");
+    bucket.settle().await;
+    assert_eq!(
+        stored(&bucket, "k").await.as_deref(),
+        Some(&b"old"[..]),
+        "the timed-out PUT landed last and won"
+    );
+    assert_total_order(&bucket).await;
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn lands_later_readback_absent_then_present() {
+    let bucket = Bucket::new();
+    let a = bucket.handle("a");
+    a.script(OpKind::Put, "commit/7", Calls::Nth(1), Fault::LandsLater);
+    let err = create(&a, "commit/7", b"mine")
+        .await
+        .expect_err("the client times out");
+    assert!(chain_text(&err).contains("timed out"), "{err}");
+    // The read-back (rule 11) finds nothing: the request is still in flight.
+    let reader = bucket.handle("reader");
+    assert!(read(&reader, "commit/7").await.is_err());
+    bucket.wait_held(1).await;
+    let held = bucket.held();
+    assert_eq!(
+        (held[0].kind, held[0].key.as_str()),
+        (OpKind::Put, "commit/7")
+    );
+    assert!(bucket.release(held[0].id));
+    bucket.settle().await;
+    assert_eq!(read(&reader, "commit/7").await.unwrap().as_ref(), b"mine");
+    let ops = bucket.ops();
+    let put = ops.iter().find(|r| r.kind == OpKind::Put).unwrap();
+    assert!(put.applied && put.outcome == Outcome::Timeout);
+    assert!(a.counters().count(OpKind::Put) == 1);
+    // A read under LandsLater is a plain timeout.
+    a.script(OpKind::Get, "commit/7", Calls::Nth(1), Fault::LandsLater);
+    assert!(read(&a, "commit/7").await.is_err());
+    assert_total_order(&bucket).await;
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn dropped_held_delete_lands_on_release() {
+    let bucket = Bucket::new();
+    let zombie = bucket.handle("zombie");
+    let live = bucket.handle("live");
+    put(&live, "seg/9", b"v1").await.unwrap();
+    zombie.script(OpKind::Delete, "seg/9", Calls::Nth(1), Fault::Hold);
+    let z = zombie.clone();
+    let caller = tokio::spawn(async move {
+        tokio::time::timeout(Duration::from_secs(3), z.delete(&path("seg/9"))).await
+    });
+    bucket.wait_held(1).await;
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    assert!(caller.await.unwrap().is_err(), "the client's timeout fired");
+    assert_eq!(
+        bucket.held().len(),
+        1,
+        "the DELETE is still parked at the server"
+    );
+    put(&live, "seg/9", b"v2").await.unwrap();
+    bucket.release_all();
+    bucket.settle().await;
+    assert!(
+        stored(&bucket, "seg/9").await.is_none(),
+        "the zombie DELETE removed v2"
+    );
+    let del = bucket
+        .ops()
+        .into_iter()
+        .find(|r| r.kind == OpKind::Delete)
+        .unwrap();
+    assert!(del.applied && del.outcome == Outcome::Dropped);
+    assert_total_order(&bucket).await;
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn applied_faults_are_failures_on_reads_and_corrupt_past_the_end_fails() {
+    let bucket = Bucket::new();
+    let a = bucket.handle("a");
+    put(&a, "o", b"abc").await.unwrap();
+    a.script(Select::Any, "", Calls::Every, Fault::AppliedThenTimeout);
+    assert!(read(&a, "o").await.is_err());
+    assert!(a.head(&path("o")).await.is_err());
+    assert!(a.list_with_delimiter(None).await.is_err());
+    a.clear();
+    a.script(Select::Any, "", Calls::Every, Fault::AppliedThen(503));
+    let e = read(&a, "o").await.expect_err("a 503 for the caller");
+    assert!(chain_text(&e).contains("503"), "{e}");
+    a.clear();
+    a.script(
+        OpKind::Get,
+        "o",
+        Calls::Every,
+        Fault::Corrupt {
+            offset: 99,
+            mask: 1,
+        },
+    );
+    let e = read(&a, "o")
+        .await
+        .expect_err("nothing to corrupt: the script is wrong");
+    assert!(chain_text(&e).contains("beyond"), "{e}");
 }
 
 #[tokio::test(flavor = "current_thread", start_paused = true)]

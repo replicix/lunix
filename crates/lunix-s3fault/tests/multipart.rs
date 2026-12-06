@@ -21,7 +21,7 @@ async fn upload(
 
 #[tokio::test(flavor = "current_thread", start_paused = true)]
 async fn create_complete_and_if_none_match() {
-    let bucket = Bucket::new();
+    let bucket = Bucket::builder().min_part_size(0).build();
     let a = bucket.handle("a");
     upload(
         &a,
@@ -60,7 +60,7 @@ async fn create_complete_and_if_none_match() {
 
 #[tokio::test(flavor = "current_thread", start_paused = true)]
 async fn through_the_trait_with_the_mode_in_the_extensions() {
-    let bucket = Bucket::new();
+    let bucket = Bucket::builder().min_part_size(0).build();
     let a = bucket.handle("a");
     let mut extensions = Extensions::new();
     extensions.insert(CompleteMode::IfNoneMatch);
@@ -85,7 +85,7 @@ async fn through_the_trait_with_the_mode_in_the_extensions() {
 
 #[tokio::test(flavor = "current_thread", start_paused = true)]
 async fn faults_on_each_multipart_request() {
-    let bucket = Bucket::new();
+    let bucket = Bucket::builder().min_part_size(0).build();
     let a = bucket.handle("a");
     // The complete lands, the caller times out (the ambiguous conditional Complete).
     a.script(
@@ -154,13 +154,19 @@ async fn faults_on_each_multipart_request() {
 
 #[tokio::test(flavor = "current_thread", start_paused = true)]
 async fn conditional_complete_follows_the_preset() {
-    let b2 = Bucket::builder().preset(Preset::B2Like).build();
+    let b2 = Bucket::builder()
+        .preset(Preset::B2Like)
+        .min_part_size(0)
+        .build();
     let a = b2.handle("a");
     let e = upload(&a, "k", CompleteMode::IfNoneMatch, &[b"x"])
         .await
         .expect_err("501");
     assert!(chain_text(&e).contains("501"), "{e}");
-    let none = Bucket::builder().preset(Preset::NoConditional).build();
+    let none = Bucket::builder()
+        .preset(Preset::NoConditional)
+        .min_part_size(0)
+        .build();
     let a = none.handle("a");
     upload(&a, "k", CompleteMode::IfNoneMatch, &[b"x"])
         .await
@@ -169,4 +175,64 @@ async fn conditional_complete_follows_the_preset() {
         .await
         .expect("ignored");
     assert_eq!(stored(&none, "k").await.as_deref(), Some(&b"y"[..]));
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn open_uploads_are_visible_and_limits_apply_at_complete() {
+    let bucket = Bucket::new();
+    let a = bucket.handle("a");
+    assert!(bucket.open_uploads().is_empty());
+    let mut up = a
+        .begin_multipart(&path("big"), CompleteMode::Overwrite)
+        .await
+        .unwrap();
+    up.put_part(payload(&[1u8; 1024])).await.unwrap();
+    up.put_part(payload(&[2u8; 10])).await.unwrap();
+    let open = bucket.open_uploads();
+    assert_eq!(
+        (
+            open.len(),
+            &*open[0].handle,
+            open[0].key.as_str(),
+            open[0].parts
+        ),
+        (1, "a", "big", 2)
+    );
+    // 1 KiB is under S3's 5 MiB minimum for a part that is not the last.
+    let e = up.complete().await.expect_err("EntityTooSmall");
+    assert!(chain_text(&e).contains("EntityTooSmall"), "{e}");
+    assert!(stored(&bucket, "big").await.is_none());
+    assert_eq!(
+        bucket.open_uploads().len(),
+        1,
+        "a refused complete leaves the upload open"
+    );
+    up.abort().await.unwrap();
+    assert!(bucket.open_uploads().is_empty());
+    let e = up.complete().await.expect_err("the upload is gone");
+    assert!(chain_text(&e).contains("NoSuchUpload"), "{e}");
+
+    // Big enough parts pass, and the ETag is S3's md5-of-md5s with the part count.
+    let mut up = a
+        .begin_multipart(&path("ok"), CompleteMode::Overwrite)
+        .await
+        .unwrap();
+    up.put_part(payload(&vec![7u8; 5 * 1024 * 1024]))
+        .await
+        .unwrap();
+    up.put_part(payload(b"tail")).await.unwrap();
+    let done = up.complete().await.unwrap();
+    assert!(done.e_tag.unwrap().ends_with("-2\""));
+    assert!(bucket.open_uploads().is_empty());
+
+    // A crashed daemon leaves its orphan upload visible.
+    let b = bucket.handle("b");
+    let mut orphan = b
+        .begin_multipart(&path("orphan"), CompleteMode::Overwrite)
+        .await
+        .unwrap();
+    orphan.put_part(payload(b"x")).await.unwrap();
+    b.kill();
+    assert_eq!(bucket.open_uploads().len(), 1);
+    assert_total_order(&bucket).await;
 }

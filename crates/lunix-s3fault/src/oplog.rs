@@ -11,6 +11,7 @@ use crate::script::OpKind;
 
 /// How an operation ended, as the caller saw it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Outcome {
     /// Success.
     Ok,
@@ -24,7 +25,8 @@ pub enum Outcome {
     /// The inner store refused it (a lost conditional write, a missing key);
     /// the `object_store` error variant.
     Rejected(&'static str),
-    /// The caller's future was dropped (for example a parked op cancelled).
+    /// The caller's future was dropped before the answer. A mutation that was
+    /// already sent still lands (`applied` says whether it did).
     Dropped,
 }
 
@@ -57,6 +59,11 @@ pub struct OpRecord {
     /// The operation took effect on the bucket (even if the caller saw an error).
     pub applied: bool,
     pub applied_seq: Option<u64>,
+    /// Bucket clock at the landing (not shifted by the handle's offset).
+    pub t_applied: Option<Duration>,
+    /// A batch DELETE: the keys it deleted, in order; their sequence numbers
+    /// are `applied_seq..applied_seq + len`. Empty for every other kind.
+    pub applied_keys: Vec<String>,
     /// Handle clock (bucket clock plus the handle's offset).
     pub t_start: Duration,
     pub t_end: Duration,
@@ -69,7 +76,7 @@ impl fmt::Display for OpRecord {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "{} {} {} {:?} {:?} {} applied={} seq={:?} t={}..{}ns bytes={}",
+            "{} {} {} {:?} {:?} {} applied={} seq={:?} at={:?} keys={} t={}..{}ns bytes={}",
             self.n,
             self.handle,
             self.kind.as_str(),
@@ -78,6 +85,8 @@ impl fmt::Display for OpRecord {
             self.outcome,
             self.applied,
             self.applied_seq,
+            self.t_applied.map(|t| t.as_nanos()),
+            self.applied_keys.len(),
             self.t_start.as_nanos(),
             self.t_end.as_nanos(),
             self.bytes

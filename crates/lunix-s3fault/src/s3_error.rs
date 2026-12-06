@@ -199,15 +199,3 @@ pub(crate) fn dead_error() -> object_store::Error {
         source: Box::new(std::io::Error::other("injected crash: the handle is dead")),
     }
 }
-
-/// The error of a multipart that cannot complete (a part never arrived).
-pub(crate) fn invalid_part() -> object_store::Error {
-    object_store::Error::Generic {
-        store: "S3",
-        source: Box::new(HttpStatus {
-            status: 400,
-            method: "POST",
-            code: Some("InvalidPart"),
-        }),
-    }
-}

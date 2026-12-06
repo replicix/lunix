@@ -80,6 +80,8 @@ pub async fn scenario(seed: u64) -> String {
     hs[2].crash_at(lunix_s3fault::CrashPoint::PutAfterApply, 1);
     let _ = put(&hs[2], "last", b"x").await;
     let _ = put(&hs[2], "after-death", b"x").await;
+    bucket.release_all();
+    bucket.settle().await;
     bucket.ops_text()
 }
 
