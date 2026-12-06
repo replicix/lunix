@@ -1,0 +1,123 @@
+//! The PUT window finds the knee of a bandwidth-limited link (plan M3 gate).
+
+mod common;
+
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use bytes::Bytes;
+use common::*;
+use lunix_s3::{AsyncBackend, BackendConfig, Lane};
+use tokio::time::Instant;
+
+const BW: f64 = 64.0 * 1024.0 * 1024.0;
+const LAT: Duration = Duration::from_millis(100);
+const BODY: usize = 1 << 20;
+
+/// A link of 64 MiB/s shared by every upload, plus 100 ms of latency each.
+fn link() -> Tweak {
+    let bucket = lunix_s3fault::Bucket::new();
+    let mut tw = Tweak::new(bucket.inner());
+    let free_at = Arc::new(Mutex::new(Instant::now()));
+    tw.before_put = Some(Box::new(move |len| {
+        let free_at = free_at.clone();
+        Box::pin(async move {
+            tokio::time::sleep(LAT).await;
+            #[allow(clippy::cast_precision_loss)] // test sizes
+            let tx = Duration::from_secs_f64(len as f64 / BW);
+            let end = {
+                let mut g = free_at.lock().expect("link lock");
+                let start = (*g).max(Instant::now());
+                *g = start + tx;
+                *g
+            };
+            tokio::time::sleep_until(end).await;
+        })
+    }));
+    tw
+}
+
+async fn run(share: f64, secs: u64) -> Vec<usize> {
+    let cfg = BackendConfig {
+        upload_share: share,
+        ..BackendConfig::default()
+    };
+    let be = AsyncBackend::from_store(
+        "aimd",
+        PREFIX,
+        Arc::new(link()),
+        tokio::runtime::Handle::current(),
+        cfg,
+    )
+    .expect("backend")
+    .for_volume(&volume());
+    let stop = Arc::new(AtomicBool::new(false));
+    let counter = Arc::new(AtomicU64::new(1));
+    let body = Bytes::from(vec![3u8; BODY]);
+    let mut workers = Vec::new();
+    for _ in 0..64 {
+        let (be, stop, counter, body) = (be.clone(), stop.clone(), counter.clone(), body.clone());
+        workers.push(tokio::spawn(async move {
+            while !stop.load(Ordering::Relaxed) {
+                let n = counter.fetch_add(1, Ordering::Relaxed);
+                let key = be.volume_key(&segment_rel(n)).expect("key");
+                be.put_create(&key, body.clone(), Lane::Bulk)
+                    .await
+                    .expect("put");
+            }
+        }));
+    }
+    let mut samples = Vec::new();
+    for _ in 0..secs {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        samples.push(be.stats().put_window());
+    }
+    stop.store(true, Ordering::Relaxed);
+    for w in workers {
+        w.await.expect("worker");
+    }
+    println!(
+        "aimd share={share}: windows per second {samples:?}; {}",
+        be.stats().summary()
+    );
+    samples
+}
+
+/// Window at which `BODY`-byte uploads fill the link: the latency-bandwidth
+/// product in uploads, plus the one being transmitted.
+fn knee() -> f64 {
+    #[allow(clippy::cast_precision_loss)] // test sizes
+    let tx = BODY as f64 / BW;
+    LAT.as_secs_f64() / tx + 1.0
+}
+
+#[tokio::test(start_paused = true)]
+async fn window_finds_knee() {
+    let samples = run(1.0, 120).await;
+    let last = *samples.last().expect("samples");
+    let k = knee();
+    #[allow(clippy::cast_precision_loss)]
+    let w = last as f64;
+    assert!(
+        w >= k * 0.75 && w <= k * 1.25,
+        "window {last} outside 75-125% of the knee {k:.1}"
+    );
+    let tail = &samples[samples.len() - 60..];
+    let mut worst = 0usize;
+    for pair in tail.windows(2) {
+        worst = worst.max(pair[0].abs_diff(pair[1]));
+    }
+    assert!(
+        worst <= 2,
+        "window moved by {worst} steps in the last 60 s: {tail:?}"
+    );
+}
+
+/// Recorded, not gated: with the share limiter at its default the window
+/// settles above the knee (the limiter keeps the link from saturating).
+#[tokio::test(start_paused = true)]
+async fn window_with_share_limiter_recorded() {
+    let samples = run(0.8, 120).await;
+    assert!(!samples.is_empty());
+}

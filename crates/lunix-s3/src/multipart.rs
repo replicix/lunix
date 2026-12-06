@@ -1,0 +1,320 @@
+//! `put_large`: one PUT up to `multipart_threshold`, multipart above.
+//!
+//! Parts of one upload run `part_concurrency` at a time, each admitted through
+//! the bulk lane like any other upload. A failed part fails the upload (a part
+//! index cannot be re-sent through `object_store`'s `MultipartUpload`); the
+//! upload is aborted and, when the failure is transient, started again until
+//! the call cap. Names are unique by the epoch rule, so a restarted upload
+//! that overwrites its own earlier attempt is harmless.
+
+use bytes::Bytes;
+use futures::stream::FuturesUnordered;
+use futures::StreamExt;
+use lunix_iface::{Error, Result};
+use object_store::{MultipartUpload, PutMode, PutMultipartOptions, PutPayload};
+use replicix_objcas::cas::{classify, CasCode};
+use tokio::io::AsyncReadExt;
+use tokio::runtime::Handle;
+use tokio::time::Instant;
+
+use crate::backend::AsyncBackend;
+use crate::error::{is_transient, map_store_error, timed_out, transient};
+use crate::exec::Pool;
+use crate::types::{Created, Lane, LargeBody, ObjectKey};
+
+/// Aborts an unfinished upload when dropped, so a cancelled `put_large` does
+/// not leave an open multipart upload behind. The abort of a dropped guard is
+/// a detached best-effort task (a destructor cannot await); its failure is
+/// logged and a lifecycle rule has the final word on orphans.
+struct AbortGuard {
+    upload: Option<Box<dyn MultipartUpload>>,
+    handle: Handle,
+    key: String,
+}
+
+impl AbortGuard {
+    fn up(&mut self) -> Result<&mut dyn MultipartUpload> {
+        match self.upload.as_deref_mut() {
+            Some(u) => Ok(u),
+            None => Err(Error::Closed),
+        }
+    }
+
+    async fn abort_now(&mut self) {
+        if let Some(mut u) = self.upload.take() {
+            if u.abort().await.is_err() {
+                tracing::warn!(key = %self.key, "abort of a multipart upload failed");
+            }
+        }
+    }
+
+    fn finished(&mut self) {
+        self.upload = None;
+    }
+}
+
+impl Drop for AbortGuard {
+    fn drop(&mut self) {
+        if let Some(mut u) = self.upload.take() {
+            let key = std::mem::take(&mut self.key);
+            self.handle.spawn(async move {
+                if u.abort().await.is_err() {
+                    tracing::warn!(%key, "abort of a dropped multipart upload failed");
+                }
+            });
+        }
+    }
+}
+
+enum CompleteErr {
+    /// 412: the key exists.
+    Lost,
+    /// 409 after every retry.
+    Busy,
+    Store(object_store::Error),
+}
+
+enum Source {
+    Bytes(Bytes),
+    File(tokio::fs::File),
+}
+
+impl Source {
+    async fn open(body: &LargeBody, len: u64) -> Result<Self> {
+        match body {
+            LargeBody::Bytes(b) => {
+                if u64::try_from(b.len()).ok() != Some(len) {
+                    return Err(Error::Invalid {
+                        why: "body length differs from len",
+                    });
+                }
+                Ok(Source::Bytes(b.clone()))
+            }
+            LargeBody::File(p) => {
+                let f = tokio::fs::File::open(p).await?;
+                if f.metadata().await?.len() != len {
+                    return Err(Error::Invalid {
+                        why: "file length differs from len",
+                    });
+                }
+                Ok(Source::File(f))
+            }
+        }
+    }
+
+    /// The next `n` bytes at `offset` (files are read in order).
+    async fn take(&mut self, offset: u64, n: u64) -> Result<Bytes> {
+        let n_usize = usize::try_from(n).map_err(|_| Error::Invalid {
+            why: "part does not fit memory",
+        })?;
+        match self {
+            Source::Bytes(b) => {
+                let start = usize::try_from(offset).map_err(|_| Error::Invalid {
+                    why: "offset does not fit memory",
+                })?;
+                let end = start.checked_add(n_usize).ok_or(Error::Invalid {
+                    why: "part end overflows",
+                })?;
+                b.get(start..end)
+                    .map(|_| b.slice(start..end))
+                    .ok_or(Error::Invalid {
+                        why: "part outside the body",
+                    })
+            }
+            Source::File(f) => {
+                let mut buf = vec![0u8; n_usize];
+                f.read_exact(&mut buf).await?;
+                Ok(Bytes::from(buf))
+            }
+        }
+    }
+}
+
+impl AsyncBackend {
+    pub(crate) async fn put_large_impl(
+        &self,
+        key: &ObjectKey,
+        body: LargeBody,
+        len: u64,
+    ) -> Result<Created> {
+        let cfg = &self.core.cfg;
+        if len <= cfg.multipart_threshold {
+            let mut src = Source::open(&body, len).await?;
+            let bytes = src.take(0, len).await?;
+            return self.put_create(key, bytes, Lane::Bulk).await;
+        }
+        let started = Instant::now();
+        let mut backoff = cfg.backoff_base;
+        loop {
+            match self.upload_once(key, &body, len).await {
+                Ok(c) => return Ok(c),
+                Err(e) if is_transient(&e) => {
+                    if started.elapsed().saturating_add(backoff) > cfg.call_cap {
+                        return Err(e);
+                    }
+                    self.core.stats.add(&self.core.stats.retries, 1);
+                    tokio::time::sleep(self.core.jittered(backoff)).await;
+                    backoff = backoff.saturating_mul(2).min(cfg.backoff_max);
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    async fn upload_once(&self, key: &ObjectKey, body: &LargeBody, len: u64) -> Result<Created> {
+        let core = &self.core;
+        let cfg = &core.cfg;
+        let mut opts = PutMultipartOptions::default();
+        if let (true, Some(hook)) = (cfg.conditional_complete, &cfg.multipart_hook) {
+            hook(&mut opts);
+        }
+        let path = key.path();
+        let store = core.store(Pool::Bulk);
+        let upload = store
+            .put_multipart_opts(&path, opts)
+            .await
+            .map_err(|e| map_store_error("put_large", key.full(), &e))?;
+        let mut guard = AbortGuard {
+            upload: Some(upload),
+            handle: core.handle.clone(),
+            key: key.full().to_string(),
+        };
+        let mut src = Source::open(body, len).await?;
+        let outcome = self.send_parts(&mut guard, &mut src, key, len).await;
+        match outcome {
+            Ok(()) => {
+                let done = self.complete_with_retries(&mut guard).await;
+                match done {
+                    Ok(()) => {
+                        guard.finished();
+                        Ok(Created::Created)
+                    }
+                    Err(CompleteErr::Lost) => {
+                        guard.abort_now().await;
+                        match self.head(key).await {
+                            Ok(info) => Ok(Created::Exists { size: info.size }),
+                            Err(Error::NotFound { .. }) => Err(transient(
+                                "put_large",
+                                key.full(),
+                                "create raced with a delete",
+                            )),
+                            Err(e) => Err(e),
+                        }
+                    }
+                    Err(CompleteErr::Busy) => {
+                        guard.abort_now().await;
+                        Err(transient(
+                            "put_large",
+                            key.full(),
+                            "conditional complete conflict outlasted its retries",
+                        ))
+                    }
+                    Err(CompleteErr::Store(e)) => {
+                        guard.abort_now().await;
+                        Err(map_store_error("put_large", key.full(), &e))
+                    }
+                }
+            }
+            Err(e) => {
+                guard.abort_now().await;
+                Err(e)
+            }
+        }
+    }
+
+    /// `complete()`, repeated while the provider answers 409 (a conditional
+    /// complete racing another write of the key).
+    async fn complete_with_retries(
+        &self,
+        guard: &mut AbortGuard,
+    ) -> std::result::Result<(), CompleteErr> {
+        let cfg = &self.core.cfg;
+        let mut backoff = std::time::Duration::from_millis(50);
+        let mut tries = 0u32;
+        loop {
+            let up = guard.up().map_err(|_| {
+                CompleteErr::Store(object_store::Error::Generic {
+                    store: "S3",
+                    source: "upload already closed".into(),
+                })
+            })?;
+            let err = match up.complete().await {
+                Ok(_) => return Ok(()),
+                Err(e) => e,
+            };
+            match classify(&err, &PutMode::Create) {
+                Some(CasCode::Lost) => return Err(CompleteErr::Lost),
+                Some(CasCode::Busy) if tries < cfg.busy_retries => {
+                    tries += 1;
+                    tokio::time::sleep(backoff).await;
+                    backoff = (backoff * 2).min(std::time::Duration::from_secs(1));
+                }
+                Some(CasCode::Busy) => return Err(CompleteErr::Busy),
+                Some(CasCode::Missing) | None => return Err(CompleteErr::Store(err)),
+            }
+        }
+    }
+
+    async fn send_parts(
+        &self,
+        guard: &mut AbortGuard,
+        src: &mut Source,
+        key: &ObjectKey,
+        len: u64,
+    ) -> Result<()> {
+        let core = &self.core;
+        let cfg = &core.cfg;
+        let mut inflight = FuturesUnordered::new();
+        let mut offset = 0u64;
+        while offset < len {
+            while inflight.len() >= cfg.part_concurrency {
+                match inflight.next().await {
+                    Some(r) => r?,
+                    None => break,
+                }
+            }
+            let n = cfg.part_size.min(len - offset);
+            let chunk = src.take(offset, n).await?;
+            // Parts already in flight only progress while this task polls them,
+            // and they hold the window and byte budget this part waits for:
+            // keep polling them while waiting for admission.
+            let admit = {
+                let mut adm = std::pin::pin!(core.admit(Pool::Bulk, n));
+                loop {
+                    tokio::select! {
+                        a = &mut adm => break a,
+                        Some(r) = inflight.next(), if !inflight.is_empty() => r?,
+                    }
+                }
+            };
+            let part = guard.up()?.put_part(PutPayload::from(chunk));
+            let limit = core.attempt_limit(n);
+            let name = key.full();
+            inflight.push(async move {
+                let t0 = Instant::now();
+                let res = tokio::time::timeout(limit, part).await;
+                let took = t0.elapsed();
+                drop(admit);
+                match res {
+                    Ok(Ok(())) => {
+                        core.feed(Pool::Bulk, n, took);
+                        Ok(())
+                    }
+                    Ok(Err(e)) => {
+                        core.congestion(Pool::Bulk);
+                        Err(map_store_error("put_large", name, &e))
+                    }
+                    Err(_) => {
+                        core.congestion(Pool::Bulk);
+                        Err(timed_out("put_large", name))
+                    }
+                }
+            });
+            offset += n;
+        }
+        while let Some(r) = inflight.next().await {
+            r?;
+        }
+        Ok(())
+    }
+}
