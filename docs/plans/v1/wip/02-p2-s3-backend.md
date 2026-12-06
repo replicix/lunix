@@ -287,7 +287,7 @@ joins them through new traits, never through a new dependency:
 |---|---|---|---|
 | `CommitObserver { fn committed(&self, info: &CommitPublished) }` (called by the coordinator right after C6, before C7) | `lunix-iface::sync` | `lunix-sync::publish` | `lunix-engine::coord` |
 | `AuthorityState` (epoch, `FenceState::{Live, Fencing{since}, Fenced}`, `authority_tip`, `published_cut_seq`) read non-blockingly | `lunix-iface::sync` | `lunix-sync` | engine write path (park), status, GC, eviction |
-| `ControlCommits { fn append(&self, kind: ControlKind) -> Result<CommitSeq> }` (EPOCH, CONFIG under the coordinator mutex) | `lunix-iface::sync` | `lunix-engine` | `lunix-sync::backendadd`, attach |
+| `ControlCommits { fn seal(&self, kind: ControlKind) -> Result<SealedControl>; fn install(&self, &SealedControl) -> Result<CommitSeq>; fn adopt(&self, seq: CommitSeq, bytes: &[u8]) -> Result<CommitSeq> }` (EPOCH, CONFIG under the coordinator mutex; bucket first) | `lunix-iface::sync` | `lunix-engine` | `lunix-sync::backendadd`, attach |
 | `PinKind::Unpublished` (one `PinRoot` per local commit above the authority tip) | `lunix-iface::store` | `lunix-sync::publish` as a `PinSource` | `lunix-gc` (already reads every `PinSource`) |
 | `RemoteDeleter { fn delete_batch(&self, fence: &DeleteFence, keys: &[RemoteKey]) -> Result<DeleteReport> }` | `lunix-iface::gc` | `lunix-sync::reap` | `lunix-gc::remote` |
 | `ExtentSource` chain: `TieredSegments: SegmentStore`, `TieredPacks: PackRead` (local, then slab, then bucket) | `lunix-cache` (implements existing traits) | `lunix-cache` | wiring only |
@@ -939,7 +939,8 @@ and `01-p1-m14-m13a-review.md` item 8 (`pins.max_epoch` against the chain).
   any backlog was published, Fable MUST 1), never from the bucket tip alone. It
   builds an EPOCH commit at `slot` (= reconciled `tip + 1`) (`parent_seq = tip`, `parent_hash`, `epoch = lease_epoch`,
   `created_at = max(now, parent.created_at)`, optional `authority` field
-  unused in phase 2), seals it, `put_create` on the flush lane. Outcomes:
+  unused in phase 2) through `ControlCommits::seal`, `put_create` on the flush lane;
+  the local write is `ControlCommits::install` (or `adopt` for an occupant). Outcomes:
   - created: success; the caller writes the same bytes to `state/commits/` and
     raises the floor **after both are durable** (the deferred item "the
     floor after an attach-time EPOCH commit", p1 M12a review).
@@ -1332,12 +1333,17 @@ and `chain_floor` with non-FULL commits are phase 2), `01-p1-m12a-review.md`;
    already-journalled data, and `detach` keep working. A FLUSH in `Fenced` state
    completes with the **local** journal sync as in async (FLUSH is local); the
    status says `fenced`.
-6. **Control commits.** `ControlCommits::append(kind)` takes the coordinator
-   mutex between cuts, builds and seals an EPOCH or CONFIG commit at
+6. **Control commits.** `ControlCommits::seal(kind)` takes the coordinator
+   mutex between cuts and builds and seals an EPOCH or CONFIG commit at
    the **slot the caller names** (the reconciled tip + 1 of the "Attach
-   reconcile" section, never a bare `local_tip + 1`) with the lease epoch,
-   writes it durably to `state/commits/` **only after** the caller reports the
-   bucket write (order: bucket first for EPOCH, it is the arbiter; see M9), and does **not** change the map or the
+   reconcile" section, never a bare `local_tip + 1`) with the lease epoch the
+   caller passes in `kind`, without any local effect; `install` writes exactly
+   those bytes durably to `state/commits/` **only after** the caller has put
+   them on the bucket (order: bucket first for EPOCH, it is the arbiter; see
+   M9), and `adopt` writes a verified EPOCH or CONFIG that another owner put
+   on the bucket (reconcile (c), the occupant after a 412). "Ours" is decided
+   by the bytes (codec open, kind, parent hash, lease epoch), never by memory
+   of a seal; the rule is in the trait docs. None changes the map or the
    journal. The engine's tip and `chain_floor` bookkeeping treat the commit as
    part of the chain.
 7. **`B_max` and `T`/`B`.** `T` (`commit.interval_ms`) and `B`

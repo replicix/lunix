@@ -340,12 +340,16 @@ pub enum PinKind {
     Reader,
     /// `holds/<child-uuid>`.
     Hold,
-    /// A local commit above the authority tip that is not yet confirmed
-    /// published (phase 2). Not a directory: `lunix-sync::publish` derives one
-    /// root per such commit, `name` is the commit's `commit_seq` as
-    /// `CommitSeq`'s `Display` form, `commit_seq` the same commit and
-    /// `deadline` is `None`. GC keeps everything the commit names, and the
-    /// commit object itself, alive.
+    /// A local **FULL** commit above the authority tip that is not yet
+    /// confirmed published (phase 2). Not a directory: `lunix-sync::publish`
+    /// derives one root per such FULL commit; `name` is the commit's
+    /// `commit_seq` as `CommitSeq`'s `Display` form, `commit_seq` the same
+    /// commit and `deadline` is `None`. GC keeps everything the commit names,
+    /// and the commit object itself, alive. A pin on a commit that is not a
+    /// FULL is refused by GC (`Unsupported`), so EPOCH and CONFIG commits get
+    /// no root: they name no objects, and their objects stay because
+    /// `CommitStore::delete` only removes commits below `chain_floor`
+    /// (and never the newest CONFIG).
     Unpublished,
 }
 

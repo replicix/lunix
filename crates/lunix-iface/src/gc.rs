@@ -820,7 +820,8 @@ const REMOTE_KEY_MAX: usize = 1024;
 /// An object key in a backend bucket, such as `segments/<id>`.
 ///
 /// A key is relative and normalised: it is non-empty, at most 1024 bytes,
-/// has no leading `/`, no NUL, and no empty, `.` or `..` path segment. A
+/// has no leading `/`, no control character (NUL included), no backslash, and
+/// no empty, `.` or `..` path segment. A
 /// delete built from a key that fails these rules is refused before any
 /// request exists.
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
@@ -835,7 +836,7 @@ impl RemoteKey {
         let key = key.into();
         let bad = key.is_empty()
             || key.len() > REMOTE_KEY_MAX
-            || key.contains('\0')
+            || key.chars().any(|c| c.is_control() || c == '\\')
             || key.split('/').any(|seg| matches!(seg, "" | "." | ".."));
         if bad {
             return Err(Error::Invalid {
@@ -867,9 +868,13 @@ pub struct DeleteFence {
 }
 
 impl DeleteFence {
-    /// True while a request may still be sent at monotonic time `now`.
-    pub fn permits(&self, now: Duration) -> bool {
-        now < self.valid_until
+    /// True while a request may still be sent at monotonic time `now`, with
+    /// `margin` (`delete_batch_max`) kept before `valid_until`: no request and
+    /// no retry is sent from `valid_until - margin` on. The deleter also
+    /// checks, before each request, that `epoch` equals
+    /// `AuthorityState::epoch()` and that the fence state is `Live`.
+    pub fn permits(&self, now: Duration, margin: Duration) -> bool {
+        now < self.valid_until.saturating_sub(margin)
     }
 }
 
@@ -891,6 +896,22 @@ pub struct DeleteReport {
 }
 
 impl DeleteReport {
+    /// True when every key of `keys` is in exactly one list and the report
+    /// holds nothing else (the order of the lists is not compared).
+    pub fn accounts_for(&self, keys: &[RemoteKey]) -> bool {
+        let mut listed: Vec<&RemoteKey> = self
+            .deleted
+            .iter()
+            .chain(&self.already_gone)
+            .chain(&self.unsent)
+            .chain(&self.ambiguous)
+            .collect();
+        let mut wanted: Vec<&RemoteKey> = keys.iter().collect();
+        listed.sort();
+        wanted.sort();
+        listed == wanted
+    }
+
     /// The number of keys the report accounts for.
     pub fn total(&self) -> usize {
         self.deleted.len() + self.already_gone.len() + self.unsent.len() + self.ambiguous.len()

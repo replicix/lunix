@@ -344,19 +344,36 @@ macro_rules! contract_control_commits_suite {
     ($m:ident, $make:expr) => {
         mod $m {
             use super::*;
-            #[test]
-            fn seal_has_no_local_effect() {
-                $crate::contract::sync::seal_has_no_local_effect(&($make)());
-            }
-            #[test]
-            fn install_writes_the_sealed_bytes() {
-                $crate::contract::sync::install_writes_the_sealed_bytes(&($make)());
-            }
-            #[test]
-            fn install_of_foreign_bytes_is_refused() {
-                $crate::contract::sync::install_of_foreign_bytes_is_refused(&($make)());
-            }
+            $crate::__contract_control_tests!(
+                $make,
+                [
+                    seal_has_no_local_effect,
+                    seal_refuses_a_wrong_slot_or_epoch,
+                    install_stores_the_sealed_bytes,
+                    install_works_after_a_restart,
+                    install_refuses_what_is_not_ours,
+                    install_of_an_overtaken_slot_is_invalid,
+                    adopt_takes_an_earlier_tenures_control_commit,
+                    adopt_refuses_what_is_not_a_verified_control_commit,
+                ]
+            );
         }
     };
 }
+
+#[macro_export]
+#[doc(hidden)]
+macro_rules! __contract_control_tests {
+    ($make:expr, [$($name:ident),* $(,)?]) => {
+        $(
+            #[test]
+            fn $name() {
+                #[allow(clippy::redundant_closure_call)]
+                let mut fixture = ($make)();
+                $crate::contract::sync::$name(&mut fixture);
+            }
+        )*
+    };
+}
+
 pub use crate::contract_control_commits_suite as control_commits;

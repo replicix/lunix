@@ -36,6 +36,7 @@ fn no_authority_is_a_live_volume_with_nothing_published() {
     assert_eq!(a.fence(), FenceState::Live);
     assert!(a.fence().admits_writes());
     assert!(!a.fence().is_fenced());
+    assert_eq!(a.valid_until(), None);
     assert_eq!(a.authority_tip(), None);
     assert_eq!(a.published_cut_seq(), None);
 }
@@ -68,10 +69,12 @@ fn no_observer_accepts_commits_and_is_a_trait_object() {
 fn control_kind_reports_its_slot() {
     let epoch = ControlKind::Epoch {
         slot: CommitSeq(9),
+        epoch: Epoch(2),
         authority: Some("main".to_owned()),
     };
     let config = ControlKind::Config {
         slot: CommitSeq(11),
+        epoch: Epoch(2),
         config: ConfigSpec {
             config_version: 1,
             detached: false,
@@ -83,6 +86,8 @@ fn control_kind_reports_its_slot() {
     };
     assert_eq!(epoch.slot(), CommitSeq(9));
     assert_eq!(config.slot(), CommitSeq(11));
+    assert_eq!(epoch.epoch(), Epoch(2));
+    assert_eq!(config.epoch(), Epoch(2));
 }
 
 #[test]
@@ -161,6 +166,8 @@ fn remote_keys_are_normalised_or_refused() {
         "segments/../x",
         "./x",
         "a\0b",
+        "a\nb",
+        "a\\b",
         too_long.as_str(),
     ] {
         let err = RemoteKey::new(bad).expect_err("must be refused");
@@ -175,13 +182,24 @@ fn delete_fence_expires_at_valid_until() {
         epoch: Epoch(2),
         valid_until: Duration::from_secs(10),
     };
-    assert!(f.permits(Duration::ZERO));
-    assert!(f.permits(Duration::from_millis(9_999)));
+    let none = Duration::ZERO;
+    assert!(f.permits(Duration::ZERO, none));
+    assert!(f.permits(Duration::from_millis(9_999), none));
     assert!(
-        !f.permits(Duration::from_secs(10)),
+        !f.permits(Duration::from_secs(10), none),
         "valid_until itself is expired"
     );
-    assert!(!f.permits(Duration::from_secs(11)));
+    assert!(!f.permits(Duration::from_secs(11), none));
+    let margin = Duration::from_secs(5);
+    assert!(f.permits(Duration::from_millis(4_999), margin));
+    assert!(
+        !f.permits(Duration::from_secs(5), margin),
+        "the margin is kept"
+    );
+    assert!(
+        !f.permits(Duration::ZERO, Duration::from_secs(60)),
+        "a margin beyond the fence"
+    );
 }
 
 #[test]
@@ -195,6 +213,22 @@ fn delete_report_default_accounts_for_nothing() {
         ..DeleteReport::default()
     };
     assert_eq!(r.total(), 3);
+    let k2 = RemoteKey::new("segments/2").expect("valid key");
+    let all = vec![RemoteKey::new("segments/1").expect("valid key"), k2.clone()];
+    let ok = DeleteReport {
+        deleted: vec![k2],
+        ambiguous: vec![all[0].clone()],
+        ..DeleteReport::default()
+    };
+    assert!(ok.accounts_for(&all));
+    assert!(!ok.accounts_for(&all[..1]), "an extra key in the report");
+    assert!(!DeleteReport::default().accounts_for(&all), "a missing key");
+    let twice = DeleteReport {
+        deleted: all.clone(),
+        unsent: all.clone(),
+        ..DeleteReport::default()
+    };
+    assert!(!twice.accounts_for(&all), "a key in two lists");
 }
 
 struct FixedPins(Vec<PinRoot>);

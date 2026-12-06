@@ -15,7 +15,7 @@
 # from --input FILE (tests) or runs it. Dev-dependency edges are not in that
 # output; the explicit `cargo build -p lunixd --features crashpoints` build is
 # checked separately by ci.sh and is not an input here. The dependency rule
-# reads, per crate, `cargo tree -p CRATE --prefix none -e normal,build` as
+# reads, per crate, `cargo tree -p CRATE --all-features --prefix none -e normal,build` as
 # blocks `== CRATE` followed by the tree, from --deps-input FILE (tests) or
 # runs it; with --input alone the dependency rule is skipped.
 set -euo pipefail
@@ -66,7 +66,7 @@ if [ -n "$deps_input" ] || [ -z "$input" ]; then
   else
     deps=""
     for c in "${no_async[@]}"; do
-      deps+="== $c"$'\n'"$(cargo tree -p "$c" --prefix none -e normal,build -f '{p}')"$'\n'
+      deps+="== $c"$'\n'"$(cargo tree -p "$c" --all-features --prefix none -e normal,build -f '{p}')"$'\n'
     done
   fi
   printf '%s\n' "$deps" | awk -v want="${no_async[*]}" '
