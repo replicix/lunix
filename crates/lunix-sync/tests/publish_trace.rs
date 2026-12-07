@@ -429,6 +429,11 @@ fn the_backlog_row_replays_on_the_full_model() {
                 let theirs = a.rig.env.stored(c_seq).expect("the occupant");
                 a.eng.push_local(c_seq, &theirs);
                 a.begin(c_seq).expect("begin again");
+                // The set-aside commit's pin is gone with it; nothing is unpublished.
+                assert!(
+                    a.publisher().pins().roots().expect("roots").is_empty(),
+                    "the pins after the second begin"
+                );
             }
             A::EpochPut(0) => claimed_a = Some(a.claim().expect("A's EPOCH")),
             A::EpochInstall(0) => {

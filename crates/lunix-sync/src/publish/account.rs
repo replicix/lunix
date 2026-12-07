@@ -58,7 +58,15 @@ impl Main {
         sh.write_hint();
         point!(sh, "sync.account.after_hint")?;
 
-        // 4. The pin.
+        // 4. The notes (before the tip rises: `drain` must not say Done early).
+        if e.kind == lunix_format::commit::CommitKind::Full {
+            sh.d.auth.note_published(e.cut_seq);
+            sh.pub_created_at
+                .store(e.created_at.0.saturating_add(1), Ordering::SeqCst);
+        }
+        sh.d.auth.note_tip(seq);
+        sh.pub_admitted.store(e.admitted, Ordering::SeqCst);
+        // 5. The pin and the tip, together under the pins lock.
         {
             let mut pins = lock(&sh.pins);
             pins.remove(&seq.0);
@@ -67,14 +75,6 @@ impl Main {
         }
         lock(&sh.core).edges.retain(|&k, _| k > seq.0);
 
-        // 5. The notes.
-        if e.kind == lunix_format::commit::CommitKind::Full {
-            sh.d.auth.note_published(e.cut_seq);
-            sh.pub_created_at
-                .store(e.created_at.0.saturating_add(1), Ordering::SeqCst);
-        }
-        sh.d.auth.note_tip(seq);
-        sh.pub_admitted.store(e.admitted, Ordering::SeqCst);
         self.sample(e.admitted);
         sh.head_target
             .fetch_max(seq.0.saturating_add(1), Ordering::SeqCst);

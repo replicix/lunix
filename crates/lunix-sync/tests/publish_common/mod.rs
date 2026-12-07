@@ -180,12 +180,17 @@ pub struct Points {
     pub hits: Mutex<BTreeMap<String, u64>>,
     kill: Mutex<Option<(String, u64)>>,
     pub killed: AtomicBool,
+    panic_at: Mutex<Option<String>>,
     probe: Mutex<Option<Probe>>,
 }
 
 impl Points {
     pub fn new() -> Arc<Self> {
         Arc::new(Self::default())
+    }
+    /// The thread that reaches `name` panics (the panic guard's test).
+    pub fn panic_at(&self, name: &str) {
+        *lock(&self.panic_at) = Some(name.to_owned());
     }
     pub fn kill_at(&self, name: &str, nth: u64) {
         *lock(&self.kill) = Some((name.to_owned(), nth));
@@ -206,6 +211,9 @@ impl PublishPoints for Points {
             *e += 1;
             *e
         };
+        if lock(&self.panic_at).as_deref() == Some(name) {
+            panic!("the test makes this thread panic at {name}");
+        }
         let probe = lock(&self.probe).clone();
         if let Some(p) = probe {
             p(name);
@@ -332,6 +340,9 @@ pub struct World {
     pub unsynced_max: u64,
     /// No pump thread: the test moves the clock itself.
     pub manual_time: bool,
+    /// Bytes of objects the workers may hold (default 32 MiB) and their number.
+    pub budget: u64,
+    pub workers: usize,
     /// Lease constants (default: the real ones).
     pub lease_cfg: LeaseConfig,
     /// This daemon's clock (default: the rig's, shared).
@@ -396,6 +407,8 @@ impl World {
             pump: None,
             unsynced_max: 0,
             manual_time: false,
+            budget: 32 << 20,
+            workers: 4,
             lease_cfg: LeaseConfig::default(),
             clock: rig.clock.clone(),
             restart_gap: true,
@@ -508,8 +521,8 @@ impl World {
         };
         let cfg = PublishConfig {
             unsynced_max: self.unsynced_max,
-            inflight_budget: 32 << 20,
-            workers: 4,
+            inflight_budget: self.budget,
+            workers: self.workers,
         };
         self.publisher = Some(Publisher::open(deps, cfg).expect("open the publisher"));
     }

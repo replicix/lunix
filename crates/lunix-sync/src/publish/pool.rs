@@ -23,6 +23,7 @@ pub(crate) fn run(sh: Arc<Shared>) {
             match if fits { core.tasks.pop_front() } else { None } {
                 Some(t) => {
                     core.reading = core.reading.saturating_add(t.len);
+                    sh.c.reading_max.fetch_max(core.reading, Ordering::SeqCst);
                     Some(t)
                 }
                 None => {

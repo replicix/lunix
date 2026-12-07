@@ -35,6 +35,8 @@ pub(crate) struct Entry {
     pub(crate) kind: CommitKind,
     pub(crate) epoch: Epoch,
     pub(crate) parent_hash: [u8; 32],
+    /// Hash of the commit bytes `fill` read; P3 sends only bytes with this hash.
+    pub(crate) hash: [u8; 32],
     pub(crate) cut_seq: WriteSeq,
     pub(crate) created_at: TimeMs,
     pub(crate) admitted: u64,
@@ -211,6 +213,7 @@ impl Main {
                 kind: common.kind,
                 epoch: common.epoch,
                 parent_hash: common.parent_hash,
+                hash: self.sh.d.codec.object_hash(&bytes),
                 cut_seq,
                 created_at: common.created_at,
                 admitted,
@@ -324,6 +327,12 @@ impl Main {
             Ok(b) => b,
             Err(e) => return Err(self.local_err(e, "read a local commit")),
         };
+        if self.sh.d.codec.object_hash(&bytes) != self.entries[0].hash {
+            return Err(self.sh.stop_with(StopReason::ChainDiverged {
+                slot: seq.0,
+                why: "the local commit changed between the scan and the PUT",
+            }));
+        }
         // The commit PUT is the one `fill` read: it must still link to the
         // published tip (a store that changed under us stops here).
         if self.entries[0].parent_hash != self.tip_hash {
@@ -401,22 +410,30 @@ impl Main {
                     // the gate re-checks the lease on the next turn.
                     self.sh.backoff(attempt);
                     attempt = attempt.saturating_add(1);
-                    let permit = self.sh.permit(Class::Commit)?;
-                    match self
-                        .sh
-                        .net
-                        .commit_exists(permit, CommitSeq(seq.0.saturating_add(1)))
-                    {
-                        Ok(true) => return Err(self.sh.stop_with(StopReason::ChainDiverged {
-                            slot: seq.0,
-                            why:
-                                "the slot is empty below a later commit (deleted by another owner)",
-                        })),
-                        Ok(false) => {}
-                        Err(e) if Self::retryable(&e) => {
-                            self.count_retry(&e);
+                    // The look is retried in place until it answers: a failed
+                    // look must never fall through to the PUT.
+                    let mut look = 0u32;
+                    loop {
+                        let permit = self.sh.permit(Class::Commit)?;
+                        match self
+                            .sh
+                            .net
+                            .commit_exists(permit, CommitSeq(seq.0.saturating_add(1)))
+                        {
+                            Ok(true) => {
+                                return Err(self.sh.stop_with(StopReason::ChainDiverged {
+                                    slot: seq.0,
+                                    why: "the slot is empty below a later commit (deleted by another owner)",
+                                }))
+                            }
+                            Ok(false) => break,
+                            Err(e) if Self::retryable(&e) => {
+                                self.count_retry(&e);
+                                self.sh.backoff(look);
+                                look = look.saturating_add(1);
+                            }
+                            Err(e) => return Err(self.local_err(e, "look above a vanished slot")),
                         }
-                        Err(e) => return Err(self.local_err(e, "look above a vanished slot")),
                     }
                 }
                 Err(e) if Self::retryable(&e) => {
