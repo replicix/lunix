@@ -236,6 +236,7 @@ fn sample_epoch(authority: Option<&str>) -> Commit {
     h.epoch = Epoch(2);
     Commit::Epoch(EpochCommit {
         common: h,
+        claim_nonce: *b"claim-nonce-0123",
         authority: authority.map(str::to_owned),
     })
 }
@@ -306,6 +307,30 @@ fn goldens_of_every_kind() {
     check_golden("06-commit-config.bin", &sample_config());
     check_golden("06-commit-config-detached.bin", &sample_config_detached());
     check_golden("06-commit-transfer.bin", &sample_transfer());
+}
+
+/// FREEZE: signed off 2026-12-07 (EPOCH claim nonce): the 16 bytes sit at
+/// offset 80, before `authority`, and round-trip.
+#[test]
+fn epoch_claim_nonce_is_at_offset_80_and_round_trips() {
+    for authority in [None, Some("s3-main")] {
+        let Commit::Epoch(e) = sample_epoch(authority) else {
+            panic!("an EPOCH")
+        };
+        let mut body = Vec::new();
+        e.encode(&mut body).expect("encode");
+        assert_eq!(&body[80..96], b"claim-nonce-0123");
+        assert_eq!(body.len(), 96 + authority.map_or(0, str::len));
+        assert_eq!(EpochCommit::decode(&body).expect("decode"), e);
+        // Two nonces are two different bodies.
+        let mut other = e.clone();
+        other.claim_nonce[0] ^= 1;
+        let mut body2 = Vec::new();
+        other.encode(&mut body2).expect("encode");
+        assert_ne!(body, body2);
+        // A body cut inside the nonce is refused.
+        assert!(EpochCommit::decode(&body[..90]).is_err());
+    }
 }
 
 #[test]
@@ -676,8 +701,8 @@ fn epoch_rejections() {
         "length mismatch leaves a byte"
     );
     assert!(!ok(patched(e.clone(), &[(74, &[1])])), "reserved");
-    assert!(!ok(patched(e.clone(), &[(80, b"S")])), "uppercase");
-    assert!(!ok(patched(e.clone(), &[(80, &[0xff])])), "not utf-8");
+    assert!(!ok(patched(e.clone(), &[(96, b"S")])), "uppercase");
+    assert!(!ok(patched(e.clone(), &[(96, &[0xff])])), "not utf-8");
     let mut c = Vec::new();
     let Commit::Epoch(mut x) = sample_epoch(Some("x")) else {
         panic!()
@@ -989,8 +1014,16 @@ fn arb_bid() -> impl Strategy<Value = String> {
 }
 
 fn arb_epoch() -> impl Strategy<Value = EpochCommit> {
-    (arb_common(CommitKind::Epoch), prop::option::of(arb_bid()))
-        .prop_map(|(common, authority)| EpochCommit { common, authority })
+    (
+        arb_common(CommitKind::Epoch),
+        any::<[u8; 16]>(),
+        prop::option::of(arb_bid()),
+    )
+        .prop_map(|(common, claim_nonce, authority)| EpochCommit {
+            common,
+            claim_nonce,
+            authority,
+        })
 }
 
 fn arb_config() -> impl Strategy<Value = ConfigCommit> {

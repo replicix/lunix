@@ -638,6 +638,11 @@ fn read_id(r: &mut Reader<'_>, field: &'static str, len: usize) -> Result<String
 pub struct EpochCommit {
     /// Common header; `epoch` is the new epoch.
     pub common: CommonHeader,
+    /// Random per claim attempt (FREEZE: signed off 2026-12-07, EPOCH claim
+    /// nonce). It makes the bytes of one claimant's EPOCH unique, so a
+    /// byte-equal occupant of the slot proves the write was this instance's
+    /// own even in the modes whose seal is deterministic.
+    pub claim_nonce: [u8; 16],
     /// The backend that holds authority, if named.
     pub authority: Option<String>,
 }
@@ -652,6 +657,7 @@ impl EpochCommit {
         let res = (|| {
             out.put_u16(a.len() as u16);
             out.put_zeros(6);
+            out.extend_from_slice(&self.claim_nonce);
             if self.authority.is_some() {
                 put_id(out, "authority", a, 1, MAX_ID_LEN)?;
             }
@@ -673,13 +679,18 @@ impl EpochCommit {
             return Err(FormatError::range(WHAT, "authority_len", n as u64));
         }
         r.reserved(6)?;
+        let claim_nonce = r.array::<16>()?;
         let authority = if n == 0 {
             None
         } else {
             Some(read_id(&mut r, "authority", n)?)
         };
         r.finish()?;
-        Ok(Self { common, authority })
+        Ok(Self {
+            common,
+            claim_nonce,
+            authority,
+        })
     }
 }
 

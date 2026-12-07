@@ -1135,6 +1135,15 @@ paths = [
   "crates/lunix-store/src/volume.rs", "crates/lunix-testkit/src/store.rs",
   "crates/lunix-engine/src/recover.rs", "crates/lunix-fsck/src/chain.rs",
 ]
+# Added at M5 (additions only), FREEZE signed off 2026-12-07 (EPOCH claim nonce): the body
+# field, its golden files and test, the format reference, the fsck R4 cause tests, and the
+# iface note on seal bytes.
+paths = [
+  "crates/lunix-format/src/commit.rs", "crates/lunix-format/tests/f06_commit.rs",
+  "crates/lunix-format/tests/golden/06-commit-epoch.bin", "crates/lunix-format/tests/golden/06-commit-epoch.hex",
+  "crates/lunix-format/tests/golden/06-commit-epoch-authority.bin", "crates/lunix-format/tests/golden/06-commit-epoch-authority.hex",
+  "docs/reference/on-disk-formats.md", "crates/lunix-iface/src/sync.rs", "crates/lunix-fsck/tests/r4_causes.rs",
+]
 
 [lease]
 paths = ["crates/lunix-sync/src/lease/**", "crates/lunix-sync/tests/lease_*.rs", "tools/ownership.toml"]
