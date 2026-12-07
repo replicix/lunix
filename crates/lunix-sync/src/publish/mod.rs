@@ -81,6 +81,7 @@ use lunix_s3::Backend;
 use crate::chain::{EpochConfirmed, ReconciledTip, RemoteCommitStore, TokenError};
 use crate::lease::Authority;
 
+pub use aux::bucket_gc_high;
 pub use commit::{decide_occupant, Occupant};
 pub use deps::{AdmittedBytes, Local, LocalObjects, NoPoints, ObjRef, PublishPoints, SyncHint};
 pub use hint::{FsSyncHint, MemSyncHint, SyncHintStore};

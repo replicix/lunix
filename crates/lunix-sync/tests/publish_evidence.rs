@@ -167,3 +167,29 @@ fn the_hint_follows_publication_and_damage_is_ignored() {
     std::fs::write(&p, b).expect("write");
     assert_eq!(fs.load().expect("no error"), None);
 }
+
+#[test]
+fn the_pass_floor_seeded_from_the_bucket_avoids_the_collision() {
+    // A previous owner left gc/5 and gc/9; this host's local directory is empty.
+    let w = World::new(lunix_format::CryptoMode::Integrity, 16_384);
+    assert_eq!(
+        lunix_sync::publish::bucket_gc_high(&w.rig.env.backend).expect("list"),
+        0
+    );
+    for p in [5u64, 9] {
+        w.rig
+            .env
+            .backend
+            .put_create(&gc_key(&w, p), Bytes::from(vec![1u8; 4]), Lane::Bulk)
+            .expect("plant");
+    }
+    let high = lunix_sync::publish::bucket_gc_high(&w.rig.env.backend).expect("list");
+    assert_eq!(high, 9);
+    assert_eq!(
+        w.store.next_pass().expect("next"),
+        1,
+        "unseeded: the collision"
+    );
+    w.store.seed_pass_floor(high);
+    assert_eq!(w.store.next_pass().expect("next"), 10);
+}

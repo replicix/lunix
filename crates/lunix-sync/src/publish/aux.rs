@@ -132,3 +132,40 @@ pub(crate) fn evidence_loop(sh: Arc<Shared>) {
         sh.d.clock.sleep(gap);
     }
 }
+
+/// The highest `gc/<pass>` object the bucket holds (0 for none): one LIST of
+/// `gc/` at attach. The attach hands it to
+/// [`GcStateStore::seed_pass_floor`](lunix_iface::store::GcStateStore::seed_pass_floor)
+/// so the local collector never numbers a pass the bucket already holds
+/// (G12, FZ5); without it every upload collides with the earlier owner's
+/// objects and `evidence_collided` counts it.
+///
+/// # Errors
+/// The client's error for any page.
+pub fn bucket_gc_high(backend: &lunix_s3::Backend) -> lunix_iface::Result<u64> {
+    let page_max = backend.asynch().config().list_max;
+    let mut high = 0u64;
+    let mut cursor: Option<String> = None;
+    loop {
+        let page = backend.list("gc/", cursor.as_deref(), page_max)?;
+        for e in &page.entries {
+            let Some(hex) = e.key.strip_prefix("gc/") else {
+                continue;
+            };
+            if hex.len() == 16 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                if let Ok(p) = u64::from_str_radix(hex, 16) {
+                    high = high.max(p);
+                }
+            }
+        }
+        match page.next {
+            Some(n) if cursor.as_deref().is_none_or(|c| n.as_str() > c) => cursor = Some(n),
+            Some(_) => {
+                return Err(lunix_iface::Error::Refused {
+                    why: "the LIST cursor did not advance",
+                })
+            }
+            None => return Ok(high),
+        }
+    }
+}
