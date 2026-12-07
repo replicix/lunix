@@ -290,6 +290,35 @@ fn lease_deleted_two_claimants_same_epoch() {
     }
 }
 
+/// R1: a same-named twin that recreates our epoch with a clock behind ours is a
+/// twin, not a lagging read of our own body: fenced at the first renewal.
+#[test]
+fn lease_deleted_same_host_twin_with_a_slow_clock_fences_at_the_first_renewal() {
+    for mode in MODES {
+        let rig = Rig::new(mode);
+        let (a, t) = (rig.host("a"), rig.host("a"));
+        let first = rig
+            .acquire(&a, floor(0, 0), AcquireMode::Normal)
+            .expect("a");
+        rig.delete_lease();
+        // The twin's wall clock is 5 s behind: its body has an older deadline.
+        let slow: Arc<dyn lunix_iface::clock::Clock> = Arc::new(
+            lunix_iface::clock::ManualClock::new(TimeMs(BASE_WALL - 5_000)),
+        );
+        let twin = rig
+            .acquirer_on(&t, lunix_sync::lease::LeaseConfig::default(), slow)
+            .acquire(floor(0, 0), AcquireMode::Normal, t.own.clone(), &t.audit)
+            .expect("the twin creates the deleted lease");
+        assert_eq!(first.epoch(), twin.epoch(), "{mode:?}");
+        rig.clock.advance(secs(30));
+        assert_eq!(
+            first.renew_once(),
+            lunix_sync::lease::RenewOutcome::Fenced,
+            "{mode:?}: a body that is not in our record is not a lagging read"
+        );
+    }
+}
+
 /// Fable M-1: a lease of another node with the same epoch is not ours.
 #[test]
 fn reclaim_after_failed_attempt_does_not_take_a_twins_lease() {

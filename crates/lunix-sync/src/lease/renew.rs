@@ -183,16 +183,13 @@ impl Authority {
                     return self.failed();
                 }
                 let observed = s.codec.open_lease(&g.body).ok();
-                let last_deadline = lock(&s.writer).last_deadline;
-                if observed.as_ref().is_some_and(|l| {
-                    l.epoch < s.epoch
-                        || (l.epoch == s.epoch
-                            && l.host == s.me.host
-                            && l.cluster == s.me.cluster
-                            && l.deadline <= last_deadline)
-                }) {
-                    // An older body than the one we confirmed (a lagging read,
-                    // two versions back): no evidence, and nothing extends.
+                // An older body than the one we confirmed (a lagging read, two
+                // versions back) is no evidence, and nothing extends: a lease
+                // epoch below ours (epochs only rise), or bytes this node
+                // recorded before sending (identity is bytes, never fields: a
+                // twin of the same host name may hold our epoch).
+                let older_own = lock(&s.writer).record.holds(&g.body);
+                if older_own || observed.as_ref().is_some_and(|l| l.epoch < s.epoch) {
                     return self.failed();
                 }
                 let observed = observed.map(|l| l.epoch.0);
