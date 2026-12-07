@@ -1165,7 +1165,26 @@ paths = [
 ]
 
 [publish]
-paths = ["crates/lunix-sync/src/publish/**", "crates/lunix-sync/tests/publish_*.rs", "tools/ownership.toml"]
+paths = [
+  "crates/lunix-sync/src/publish/**",
+  "crates/lunix-sync/tests/publish_*.rs",
+  # M7 stage 2 (lead ruling M-2): the token names the claimed slot.
+  "crates/lunix-sync/src/chain/claim.rs",
+  "crates/lunix-sync/tests/chain_claim.rs",
+  # S-5 / Q4: GcStateStore::seed_pass_floor and next_pass (no default body).
+  "crates/lunix-iface/src/store.rs",
+  "crates/lunix-iface/src/contract/mod.rs",
+  "crates/lunix-iface/src/contract/store.rs",
+  "crates/lunix-iface/tests/trivial/store.rs",
+  "crates/lunix-store/src/volume.rs",
+  "crates/lunix-store/src/gcstate.rs",
+  "crates/lunix-testkit/src/store.rs",
+  "crates/lunix-gc/src/collector.rs",
+  # dev-dependency of lunix-sync for the real-collector pin test (Q8).
+  "crates/lunix-sync/Cargo.toml",
+  "Cargo.lock",
+  "tools/ownership.toml",
+]
 
 [backendadd]
 paths = ["crates/lunix-sync/src/backendadd/**", "crates/lunix-sync/tests/backendadd_*.rs", "tools/ownership.toml"]
