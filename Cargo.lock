@@ -2138,6 +2138,7 @@ dependencies = [
  "lunix-format",
  "lunix-gc",
  "lunix-iface",
+ "lunix-s3",
  "lunix-testkit",
  "proptest",
  "thiserror 2.0.21",
