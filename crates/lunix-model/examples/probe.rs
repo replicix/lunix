@@ -25,6 +25,19 @@ fn main() {
     } else {
         Params::normal()
     };
+    // Switches: NARROW=1 starts with every M2b switch off; each of OWN,
+    // DEDUPEV, PROCS, LOST, CDEL, FDET, GONE, STALE then sets its switch.
+    if knob("NARROW", 0) != 0 {
+        p = p.narrow();
+    }
+    p.own_record = knob("OWN", i64::from(p.own_record)) != 0;
+    p.dedup_evicted = knob("DEDUPEV", i64::from(p.dedup_evicted)) != 0;
+    p.procs = knob("PROCS", i64::from(p.procs)) != 0;
+    p.lost_resp = knob("LOST", i64::from(p.lost_resp)) != 0;
+    p.cdel_flight = knob("CDEL", i64::from(p.cdel_flight)) != 0;
+    p.fenced_detach = knob("FDET", i64::from(p.fenced_detach)) != 0;
+    p.lease_gone = knob("GONE", i64::from(p.lease_gone)) != 0;
+    p.stale_reads = knob("STALE", i64::from(p.stale_reads)) != 0;
     p.owners = small("OWNERS", i64::from(p.owners));
     p.slots = small("SLOTS", i64::from(p.slots));
     p.tmax = i8::try_from(knob("TMAX", i64::from(p.tmax))).expect("small");

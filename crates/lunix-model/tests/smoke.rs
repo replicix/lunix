@@ -35,6 +35,19 @@ fn small_bounds_hold() {
     }
 }
 
+/// The same bounds with every M2b switch off (the M2 model).
+#[test]
+fn small_bounds_hold_narrow() {
+    let p = small().narrow();
+    let run = exhaustive(p, Duration::from_secs(300));
+    eprintln!("smoke narrow: {} unique states", run.unique);
+    assert!(run.done);
+    let (always, _) = common::expectations(p);
+    for name in always {
+        assert!(!run.found.contains(&name), "counterexample for {name}");
+    }
+}
+
 #[test]
 fn small_bounds_catch_skip_slot_check() {
     let p = small().with_mutant(Mutant::SkipSlotCheck);

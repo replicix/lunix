@@ -29,6 +29,9 @@ fn commit(perm: &[u8; MAXO], c: &mut Option<Commit>) {
 
 fn owner(perm: &[u8; MAXO], w: &mut Owner) {
     w.lchain.iter_mut().for_each(|c| commit(perm, c));
+    if let Some((_, c)) = w.zp.as_mut() {
+        c.owner = map(perm, c.owner);
+    }
     if w.etag != 0 {
         w.etag = map(perm, w.etag - 1) + 1;
     }

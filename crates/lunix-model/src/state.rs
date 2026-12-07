@@ -127,6 +127,17 @@ pub struct Owner {
     pub renews: u8,
     /// Local FULLs cut so far in this tenure.
     pub cuts: u8,
+    /// The commit PUT of a dead process or a past attach, still in flight:
+    /// its slot and bytes (`Params::procs`). It lands unseen.
+    pub zp: Option<(u8, Commit)>,
+    /// The DELETE of a dead process or a past attach, still in flight.
+    pub zginf: Option<u8>,
+    /// The epoch of the tenure that sent that DELETE.
+    pub zginf_ep: u8,
+    /// A commit-object DELETE in flight (the slot; `Params::cdel_flight`).
+    pub cinf: Option<u8>,
+    /// Per-owner coverage bits (`COVO_*`, only with `Params::track`).
+    pub cov: u8,
 }
 
 impl Owner {
@@ -159,7 +170,28 @@ impl Owner {
             ginf_ep: 0,
             renews: 0,
             cuts: 0,
+            zp: None,
+            zginf: None,
+            zginf_ep: 0,
+            cinf: None,
+            cov: 0,
         }
+    }
+
+    /// The attach ends and its process goes on (a restart, a detach, a
+    /// release): the requests it sent become requests of a past process, which
+    /// land unseen. A request of an older past process still in flight is
+    /// dropped (a request that never applies is one of the behaviours of the
+    /// network).
+    pub fn retire_requests(&mut self) {
+        if let Some(sl) = self.pinf.take() {
+            self.zp = slot(&self.lchain, sl).map(|c| (sl, c));
+        }
+        if let Some(id) = self.ginf.take() {
+            self.zginf = Some(id);
+            self.zginf_ep = self.ginf_ep;
+        }
+        self.ginf_ep = 0;
     }
 
     /// True while the process runs and is not paused.
@@ -229,12 +261,19 @@ pub struct Ghost {
     /// An action other than `Reconcile` used the chain, index or roots of an
     /// owner that has not reconciled (I12).
     pub i12_viol: bool,
+    /// A reconcile completed against a bucket tip below the owner's
+    /// rollback floor (I9, the rollback half).
+    pub rollback_att: bool,
     /// Crashes so far (bounded by `Params::crash_max`).
     pub crashes: u8,
+    /// Times the lease object was deleted (`Params::lease_gone`).
+    pub lease_dels: u8,
     /// Coverage bits (only with `Params::track`).
     pub cases: u8,
     /// More coverage bits (`COV_*`, only with `Params::track`).
     pub cov2: u8,
+    /// More coverage bits (`COV3_*`, only with `Params::track`).
+    pub cov3: u8,
     /// Owners whose own EPOCH was confirmed (only with `Params::track`).
     pub epoch_owners: u8,
 }
@@ -260,6 +299,48 @@ pub const COV_LATE_LANDING: u8 = 1;
 /// Coverage bit of `cov2`: a request of a crashed process landed after its
 /// restart.
 pub const COV_CRASH_PINF_LANDED: u8 = 2;
+
+/// Coverage bit of `cov2`: a request of a dead process (a past attach) landed
+/// after the restarted owner's own EPOCH is on the bucket (`Params::procs`).
+pub const COV_ZOMBIE_PUT_AFTER_EPOCH: u8 = 4;
+/// Coverage bit of `cov2`: a DELETE of a dead process landed after the
+/// restarted owner's own EPOCH is on the bucket.
+pub const COV_ZOMBIE_GC_AFTER_EPOCH: u8 = 8;
+/// Coverage bit of `cov2`: two owners had a commit PUT in flight at once.
+pub const COV_TWO_PUTS: u8 = 16;
+/// Coverage bit of `cov2`: a DELETE sent while another owner's was in flight.
+pub const COV_TWO_DELETES: u8 = 32;
+/// Coverage bit of `cov2`: an eviction of a segment the bucket no longer has.
+pub const COV_EVICT_ABSENT: u8 = 64;
+/// Coverage bit of `cov2`: a dedup hit on an evicted segment.
+pub const COV_DEDUP_EVICTED: u8 = 128;
+
+/// Coverage bit of `cov3`: an EPOCH response was lost.
+pub const COV3_EPOCH_LOST: u8 = 1;
+/// Coverage bit of `cov3`: a lost EPOCH response was resolved by a 412 whose
+/// occupant is byte-equal.
+pub const COV3_EPOCH_EQUAL: u8 = 2;
+/// Coverage bit of `cov3`: an acquire response was lost.
+pub const COV3_ACQ_LOST: u8 = 4;
+/// Coverage bit of `cov3`: a lost acquire was followed by a reclaim.
+pub const COV3_ACQ_RECLAIM: u8 = 8;
+/// Coverage bit of `cov3`: a renewal response was lost.
+pub const COV3_RENEW_LOST: u8 = 16;
+/// Coverage bit of `cov3`: a commit delete landed after its sender's validity
+/// ended.
+pub const COV3_CDEL_LATE: u8 = 32;
+/// Coverage bit of `cov3`: a commit delete skipped the newest EPOCH (G13).
+pub const COV3_CDEL_KEEPS_EPOCH: u8 = 64;
+/// Coverage bit of `cov3`: a reconcile ran against a stale bucket tip and
+/// attached.
+pub const COV3_STALE_ATTACH: u8 = 128;
+
+/// Per-owner coverage bit: the acquire response was lost.
+pub const COVO_ACQ_LOST: u8 = 1;
+/// Per-owner coverage bit: the owner detached from `Fenced`.
+pub const COVO_FENCED_DETACH: u8 = 2;
+/// Per-owner coverage bit: a lease was deleted, then this owner acquired.
+pub const COVO_AFTER_LEASE_GONE: u8 = 4;
 
 /// Coverage bit: reconcile case (a).
 pub const CASE_A: u8 = 1;
@@ -310,6 +391,9 @@ impl State {
             if w.ginf.is_none() {
                 w.ginf_ep = 0;
             }
+            if w.zginf.is_none() {
+                w.zginf_ep = 0;
+            }
             // A flag on a segment that is neither known nor in the bucket can
             // never be read again (a segment id is never allocated twice).
             let known = w.local
@@ -348,9 +432,12 @@ impl State {
                 rec_viol: false,
                 backlog_pub: false,
                 i12_viol: false,
+                rollback_att: false,
                 crashes: 0,
+                lease_dels: 0,
                 cases: 0,
                 cov2: 0,
+                cov3: 0,
                 epoch_owners: 0,
             },
         }
@@ -386,6 +473,19 @@ impl State {
     /// tip with `retain_last = 1`); 0 when there is none.
     pub fn bf(&self) -> u8 {
         newest_full(&self.bucket.commits, MAXS_U8).map_or(0, |(i, _)| i)
+    }
+
+    /// The slot of the newest EPOCH commit on the bucket (the model's
+    /// stand-in for the newest CONFIG, G13).
+    pub fn newest_epoch(&self) -> Option<u8> {
+        (0..MAXS_U8).rev().find(|&i| {
+            self.bucket
+                .commits
+                .get(usize::from(i))
+                .copied()
+                .flatten()
+                .is_some_and(|c| c.kind == Kind::Epoch)
+        })
     }
 
     /// Epoch of the highest commit on the bucket (0 when empty).
