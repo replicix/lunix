@@ -48,13 +48,21 @@ fn coverage_only(p: Params, name: &'static str) {
     let c = lunix_model::LunixModel::new(p)
         .checker()
         .threads(common::threads())
-        .finish_when(HasDiscoveries::AllOf(std::collections::BTreeSet::from([name])))
+        .finish_when(HasDiscoveries::AllOf(std::collections::BTreeSet::from([
+            name,
+        ])))
         .timeout(CAP)
         .spawn_dfs()
         .join();
     let found = c.discoveries();
-    eprintln!("dedup_on_evicted: generated {} unique {}", c.state_count(), c.unique_state_count());
-    let path = found.get(name).unwrap_or_else(|| panic!("{name} is not reached"));
+    eprintln!(
+        "dedup_on_evicted: generated {} unique {}",
+        c.state_count(),
+        c.unique_state_count()
+    );
+    let path = found
+        .get(name)
+        .unwrap_or_else(|| panic!("{name} is not reached"));
     let model = lunix_model::LunixModel::new(p);
     let trace = lunix_model::Trace::from_path(&model, path).expect("replays");
     trace.verify(&model).expect("verifies");

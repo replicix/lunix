@@ -12,10 +12,11 @@ use crate::state::{newest_full, slot, Kind, Owner, Phase, State};
 /// A `sometimes` property on a coverage bit of one of the ghost fields.
 macro_rules! cov_bit {
     ($field:ident, $name:expr, $bit:expr) => {
-        Property::sometimes($name, |_: &LunixModel, s: &State| s.ghost.$field & $bit != 0)
+        Property::sometimes($name, |_: &LunixModel, s: &State| {
+            s.ghost.$field & $bit != 0
+        })
     };
 }
-
 
 /// A slot is written at most once.
 pub const I1: &str = "I1_single_commit_per_slot";
@@ -185,11 +186,10 @@ pub fn all(track: bool) -> Vec<Property<LunixModel>> {
 fn coverage() -> Vec<Property<LunixModel>> {
     use crate::state::{
         CASE_A, CASE_B, CASE_C, CASE_D, CASE_E, COV3_ACQ_LOST, COV3_ACQ_RECLAIM,
-        COV3_CDEL_KEEPS_EPOCH, COV3_CDEL_LATE, COV3_EPOCH_EQUAL, COV3_EPOCH_LOST,
-        COV3_RENEW_LOST, COV3_STALE_ATTACH, COVO_AFTER_LEASE_GONE, COVO_FENCED_DETACH,
-        COV_DEDUP_EVICTED, COV_EVICT_ABSENT, COV_TWO_DELETES, COV_TWO_PUTS,
-        COV_ZOMBIE_GC_AFTER_EPOCH, COV_ZOMBIE_PUT_AFTER_EPOCH, TOOK_EXPIRED, TOOK_RELEASED,
-        TOOK_STOLEN,
+        COV3_CDEL_KEEPS_EPOCH, COV3_CDEL_LATE, COV3_EPOCH_EQUAL, COV3_EPOCH_LOST, COV3_RENEW_LOST,
+        COV3_STALE_ATTACH, COVO_AFTER_LEASE_GONE, COVO_FENCED_DETACH, COV_DEDUP_EVICTED,
+        COV_EVICT_ABSENT, COV_TWO_DELETES, COV_TWO_PUTS, COV_ZOMBIE_GC_AFTER_EPOCH,
+        COV_ZOMBIE_PUT_AFTER_EPOCH, TOOK_EXPIRED, TOOK_RELEASED, TOOK_STOLEN,
     };
     vec![
         Property::sometimes(COVERAGE[0], |_: &LunixModel, s: &State| {
@@ -254,13 +254,14 @@ fn coverage() -> Vec<Property<LunixModel>> {
             s.owners.iter().any(|w| w.cov & COVO_FENCED_DETACH != 0)
         }),
         Property::sometimes(COVERAGE[31], |_: &LunixModel, s: &State| {
-            s.owners.iter().any(|w| {
-                w.cov & COVO_FENCED_DETACH != 0 && w.phase == Phase::Live && w.epoch >= 2
-            })
+            s.owners
+                .iter()
+                .any(|w| w.cov & COVO_FENCED_DETACH != 0 && w.phase == Phase::Live && w.epoch >= 2)
         }),
         Property::sometimes(COVERAGE[32], |_: &LunixModel, s: &State| {
             s.owners.iter().any(|w| {
-                w.cov & COVO_AFTER_LEASE_GONE != 0 && matches!(w.phase, Phase::Claiming | Phase::Live)
+                w.cov & COVO_AFTER_LEASE_GONE != 0
+                    && matches!(w.phase, Phase::Claiming | Phase::Live)
             })
         }),
     ]

@@ -249,15 +249,14 @@ fn lost_epoch_response_then_byte_equal_412_is_success() {
         track: true,
         ..Params::family(lunix_model::Family::LostResponses)
     });
-    let actions = [
-        A::Acquire(0, false, 1),
-        A::Reconcile(0),
-        A::EpochPutLost(0),
-    ];
+    let actions = [A::Acquire(0, false, 1), A::Reconcile(0), A::EpochPutLost(0)];
     let mut states = replay(&m, &actions);
     let lost = *states.last().expect("states");
     assert_ne!(lost.ghost.cov3 & COV3_EPOCH_LOST, 0);
-    assert!(lost.bucket.commits[0].is_some(), "the EPOCH is on the bucket");
+    assert!(
+        lost.bucket.commits[0].is_some(),
+        "the EPOCH is on the bucket"
+    );
     assert!(lost.ow(0).ep_slot.is_none(), "the owner does not know");
     let retry = m.next_state(&lost, A::EpochPut(0)).expect("the retry");
     assert_ne!(retry.ghost.cov3 & COV3_EPOCH_EQUAL, 0);

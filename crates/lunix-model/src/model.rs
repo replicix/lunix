@@ -10,12 +10,11 @@ use stateright::{Model, Property};
 use crate::props;
 use crate::state::{
     bit, names_in, newest_full, slot, Commit, Kind, Lease, Owner, Phase, State, CASE_A, CASE_B,
-    CASE_C, CASE_D, CASE_E, COV3_ACQ_LOST, COV3_ACQ_RECLAIM, COV3_CDEL_KEEPS_EPOCH,
-    COV3_CDEL_LATE, COV3_EPOCH_EQUAL, COV3_EPOCH_LOST, COV3_RENEW_LOST, COV3_STALE_ATTACH,
-    COVO_ACQ_LOST, COVO_AFTER_LEASE_GONE, COVO_FENCED_DETACH, COV_CRASH_PINF_LANDED,
-    COV_DEDUP_EVICTED, COV_EVICT_ABSENT, COV_LATE_LANDING, COV_TWO_DELETES, COV_TWO_PUTS,
-    COV_ZOMBIE_GC_AFTER_EPOCH, COV_ZOMBIE_PUT_AFTER_EPOCH, TOOK_EXPIRED, TOOK_RELEASED,
-    TOOK_STOLEN,
+    CASE_C, CASE_D, CASE_E, COV3_ACQ_LOST, COV3_ACQ_RECLAIM, COV3_CDEL_KEEPS_EPOCH, COV3_CDEL_LATE,
+    COV3_EPOCH_EQUAL, COV3_EPOCH_LOST, COV3_RENEW_LOST, COV3_STALE_ATTACH, COVO_ACQ_LOST,
+    COVO_AFTER_LEASE_GONE, COVO_FENCED_DETACH, COV_CRASH_PINF_LANDED, COV_DEDUP_EVICTED,
+    COV_EVICT_ABSENT, COV_LATE_LANDING, COV_TWO_DELETES, COV_TWO_PUTS, COV_ZOMBIE_GC_AFTER_EPOCH,
+    COV_ZOMBIE_PUT_AFTER_EPOCH, TOOK_EXPIRED, TOOK_RELEASED, TOOK_STOLEN,
 };
 
 /// A rule the checker must notice missing (plan 02, M2 "Mutants").
@@ -716,9 +715,7 @@ impl LunixModel {
             n.owners[usize::from(o)] = w;
             return Some(n);
         }
-        let tip_epoch = |upto: u8| {
-            (0..upto).rev().find_map(seen).map_or(0, |c| c.epoch)
-        };
+        let tip_epoch = |upto: u8| (0..upto).rev().find_map(seen).map_or(0, |c| c.epoch);
         let ahead = w.ltip > k;
         let case;
         if k == bt {
@@ -1591,6 +1588,8 @@ impl Model for LunixModel {
                 if w.local & b != 0 {
                     out.push(Action::Reference(o, id));
                     out.push(Action::Evict(o, id));
+                } else if p.dedup_evicted && Self::known(w) & b != 0 {
+                    out.push(Action::Reference(o, id));
                 }
                 if w.condemned & b != 0 && w.ginf.is_none() {
                     out.push(Action::Delete(o, id));
@@ -1688,8 +1687,7 @@ impl LunixModel {
             }
             Action::LeaseDelete => {
                 let valid = |w: &Owner| {
-                    matches!(w.phase, Phase::Claiming | Phase::Live | Phase::Fencing)
-                        && s.t < w.vu
+                    matches!(w.phase, Phase::Claiming | Phase::Live | Phase::Fencing) && s.t < w.vu
                 };
                 if !self.p.lease_gone
                     || s.bucket.lease.is_none()
