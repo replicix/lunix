@@ -2134,6 +2134,7 @@ dependencies = [
 name = "lunix-engine"
 version = "0.1.0"
 dependencies = [
+ "lunix-crypto",
  "lunix-format",
  "lunix-gc",
  "lunix-iface",
