@@ -111,7 +111,11 @@ fn commit_412_higher_and_equal_epoch_fence() {
         let n = w.rig.env.bucket.ops().len();
         assert!(n > ops_before);
         w.publisher.take(); // joins every thread
-        assert_eq!(w.rig.env.bucket.ops().len(), n, "{mode:?}: nothing leaves after the latch");
+        assert_eq!(
+            w.rig.env.bucket.ops().len(),
+            n,
+            "{mode:?}: nothing leaves after the latch"
+        );
         let _ = started;
         // The rival's commit is untouched.
         assert_ne!(w.rig.env.stored(5), w.eng.local_get(5));
@@ -298,7 +302,10 @@ fn a_local_control_commit_the_bucket_lacks_stops_without_a_put() {
     let (slot, _, _) = local_only_epoch(&w);
     assert_eq!(slot, 5);
     w.wait_state("diverged", |st| {
-        matches!(st, PublishState::Stopped(StopReason::ChainDiverged { slot: 5, .. }))
+        matches!(
+            st,
+            PublishState::Stopped(StopReason::ChainDiverged { slot: 5, .. })
+        )
     });
     assert_eq!(
         w.host.handle.calls(OpKind::Put, "commits/0000000000000005"),
@@ -315,9 +322,16 @@ fn a_local_control_commit_that_differs_from_the_bucket_stops() {
     let (slot, _local, other) = local_only_epoch(&w);
     plant(&w, slot, &other);
     w.wait_state("diverged", |st| {
-        matches!(st, PublishState::Stopped(StopReason::ChainDiverged { slot: 5, .. }))
+        matches!(
+            st,
+            PublishState::Stopped(StopReason::ChainDiverged { slot: 5, .. })
+        )
     });
-    assert_eq!(w.rig.env.stored(5).as_deref(), Some(other.as_slice()), "untouched");
+    assert_eq!(
+        w.rig.env.stored(5).as_deref(),
+        Some(other.as_slice()),
+        "untouched"
+    );
 }
 
 #[test]
@@ -333,7 +347,9 @@ fn a_config_commit_in_live_is_confirmed_by_get() {
         )))
         .expect("golden config")
         .commit;
-        let Commit::Config(mut c) = golden else { panic!("config") };
+        let Commit::Config(mut c) = golden else {
+            panic!("config")
+        };
         c.common = CommonHeader {
             kind: CommitKind::Config,
             commit_seq: CommitSeq(tip + 1),
@@ -341,7 +357,11 @@ fn a_config_commit_in_live_is_confirmed_by_get() {
             parent_hash: w.codec().object_hash(&parent),
             created_at: TimeMs(2_000_000),
         };
-        let bytes = w.codec().seal_commit(&Commit::Config(c)).expect("seal").bytes;
+        let bytes = w
+            .codec()
+            .seal_commit(&Commit::Config(c))
+            .expect("seal")
+            .bytes;
         plant(&w, tip + 1, &bytes); // bucket first
         w.eng.push_local(tip + 1, &bytes);
         w.wait_published(tip + 1);
@@ -388,12 +408,21 @@ fn a_slot_that_vanishes_below_a_later_commit_is_not_sent_blind() {
     );
     w.feed(Feed::default());
     w.wait_state("diverged", |st| {
-        matches!(st, PublishState::Stopped(StopReason::ChainDiverged { slot: 5, .. }))
+        matches!(
+            st,
+            PublishState::Stopped(StopReason::ChainDiverged { slot: 5, .. })
+        )
     });
     assert_eq!(
         w.host.handle.calls(OpKind::Put, "commits/0000000000000005"),
         1,
         "no second PUT"
     );
-    assert!(w.host.handle.calls(OpKind::Head, "commits/0000000000000006") >= 1, "the slot above was looked at");
+    assert!(
+        w.host
+            .handle
+            .calls(OpKind::Head, "commits/0000000000000006")
+            >= 1,
+        "the slot above was looked at"
+    );
 }

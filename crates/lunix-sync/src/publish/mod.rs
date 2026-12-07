@@ -19,8 +19,10 @@
 //!
 //! `main` (one: owns the queue, the only sender of commit PUTs), `workers`
 //! (blocking object uploads), `head`, `evidence`. All are owned by the
-//! [`Publisher`], stop on `Drop` and are joined. Lock order: `pins` and
-//! `core` are never held together with anything else or across I/O.
+//! [`Publisher`], stop on `Drop` and are joined; a thread that panics stops
+//! publication with a reason. Lock order: `state_lock` -> `reason`;
+//! `core` -> `raced`/`reason` (only in `drain`); `pins` and `core` are never
+//! held together, and none is held across I/O.
 //! `Handle::committed` takes `pins` then `core`, each briefly, with no I/O.
 //!
 //! # The fence gate
@@ -536,7 +538,9 @@ impl Shared {
         let _g = lock(&self.state_lock);
         let cur = self.state_u8();
         let cur_fatal = cur == S_STOPPED
-            && lock(&self.reason).as_ref().is_some_and(StopReason::is_fatal);
+            && lock(&self.reason)
+                .as_ref()
+                .is_some_and(StopReason::is_fatal);
         let new_fatal = reason.as_ref().is_some_and(StopReason::is_fatal);
         let (cr, nr) = (Self::rank(cur, cur_fatal), Self::rank(to, new_fatal));
         if nr <= cr {
@@ -1005,7 +1009,8 @@ impl Publisher {
             let old = std::mem::take(&mut *pins);
             *pins = floor_pins;
             pins.extend(old.range(highest.saturating_add(1)..).copied());
-            sh.tip_plus1.store(seq.0.saturating_add(1), Ordering::SeqCst);
+            sh.tip_plus1
+                .store(seq.0.saturating_add(1), Ordering::SeqCst);
         }
         *lock(&sh.raced) = None;
         {

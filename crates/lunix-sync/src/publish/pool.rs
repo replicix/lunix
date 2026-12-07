@@ -17,10 +17,9 @@ pub(crate) fn run(sh: Arc<Shared>) {
         }
         let task = {
             let mut core = lock(&sh.core);
-            let fits = core
-                .tasks
-                .front()
-                .is_some_and(|t| core.reading == 0 || core.reading.saturating_add(t.len) <= sh.cfg.inflight_budget);
+            let fits = core.tasks.front().is_some_and(|t| {
+                core.reading == 0 || core.reading.saturating_add(t.len) <= sh.cfg.inflight_budget
+            });
             match if fits { core.tasks.pop_front() } else { None } {
                 Some(t) => {
                     core.reading = core.reading.saturating_add(t.len);

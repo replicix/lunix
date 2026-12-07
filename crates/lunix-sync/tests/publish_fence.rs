@@ -21,7 +21,10 @@ use publish_common::*;
 fn park(w: &World) {
     let start = std::time::Instant::now();
     while w.rig.clock.sleepers() == 0 {
-        assert!(start.elapsed() < Duration::from_secs(30), "no thread parked");
+        assert!(
+            start.elapsed() < Duration::from_secs(30),
+            "no thread parked"
+        );
         std::thread::yield_now();
     }
 }
@@ -176,6 +179,15 @@ fn permit_is_the_only_door() {
             continue;
         }
         let text = std::fs::read_to_string(&p).expect("read");
+        if p.file_name().is_some_and(|n| n != "mod.rs") {
+            for line in text.lines().filter(|l| !l.trim_start().starts_with("//")) {
+                assert!(
+                    !line.contains("Permit::mint"),
+                    "{}: Permit::mint outside net.rs and mod.rs",
+                    p.display()
+                );
+            }
+        }
         for bad in [
             ".put_create(",
             ".put_large(",

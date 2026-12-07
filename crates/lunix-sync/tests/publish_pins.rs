@@ -61,9 +61,16 @@ fn pin_dropped_only_after_confirm() {
                 // Sequential commits after the EPOCH at 4: the k-th hit is the
                 // publication of commit 5 + k, whose root is the lowest.
                 let seq = 5 + u64::try_from(k).expect("small");
-                assert_eq!(roots.first(), Some(&seq), "{mode:?}: {name}: the root of the commit in flight");
+                assert_eq!(
+                    roots.first(),
+                    Some(&seq),
+                    "{mode:?}: {name}: the root of the commit in flight"
+                );
                 if name == "sync.commit.before_put" {
-                    assert!(on_bucket.is_none(), "{mode:?}: {name}: not on the bucket yet");
+                    assert!(
+                        on_bucket.is_none(),
+                        "{mode:?}: {name}: not on the bucket yet"
+                    );
                 } else {
                     assert_eq!(
                         on_bucket.as_deref(),

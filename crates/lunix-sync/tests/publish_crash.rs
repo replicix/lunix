@@ -123,11 +123,7 @@ fn drive(w: &mut World) -> Run {
 }
 
 /// After a kill: a new tenure on the same local state and the same bucket.
-fn restart_and_converge(
-    w: &mut World,
-    pre: &std::collections::HashSet<String>,
-    label: &str,
-) {
+fn restart_and_converge(w: &mut World, pre: &std::collections::HashSet<String>, label: &str) {
     w.crash();
     w.open();
     let inv = w.invariant_probe(w.bucket_tip());
@@ -180,7 +176,10 @@ fn cell(mode: CryptoMode, chunk: u32, label: &str, arm: &dyn Fn(&World), by_put:
     let inv = w.invariant_probe(3);
     arm(&w);
     let r = drive(&mut w);
-    assert!(matches!(r, Run::Died), "{label}: the workload ended {r:?}, not by the kill");
+    assert!(
+        matches!(r, Run::Died),
+        "{label}: the workload ended {r:?}, not by the kill"
+    );
     let killed = if by_put {
         w.host.handle.is_dead()
     } else {
@@ -209,12 +208,20 @@ fn counting_run(mode: CryptoMode, chunk: u32) -> Counted {
     let base = w.host.handle.counters().count(OpKind::Put);
     let inv = w.invariant_probe(3);
     let r = drive(&mut w);
-    assert!(matches!(r, Run::Done), "{mode:?}: the workload completes: {r:?}");
+    assert!(
+        matches!(r, Run::Done),
+        "{mode:?}: the workload completes: {r:?}"
+    );
     inv.assert_clean("counting run");
     let probe_evals = inv.evals.load(Ordering::SeqCst);
     let heads = w.host.handle.calls(OpKind::Put, "head") as u64;
     let puts = w.host.handle.counters().count(OpKind::Put) - base - heads;
-    let hits = w.points.hits.lock().unwrap_or_else(|p| p.into_inner()).clone();
+    let hits = w
+        .points
+        .hits
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone();
     Counted {
         hits,
         puts,
@@ -238,7 +245,11 @@ fn every_crash_point_is_hit_by_the_workload_and_listed() {
         "a point is hit that POINTS does not list: {:?}",
         c.hits
     );
-    assert!(c.probe_evals >= 10, "the probe looked {} times", c.probe_evals);
+    assert!(
+        c.probe_evals >= 10,
+        "the probe looked {} times",
+        c.probe_evals
+    );
     assert!(c.puts >= 10, "the workload made {} PUTs", c.puts);
 }
 
@@ -303,7 +314,11 @@ fn crash_matrix(mode: CryptoMode) {
             );
             put_cells += 1;
         }
-        assert_eq!(u64::from(put_cells), c.puts, "{mode:?}/{chunk}: every counted PUT is a cell");
+        assert_eq!(
+            u64::from(put_cells),
+            c.puts,
+            "{mode:?}/{chunk}: every counted PUT is a cell"
+        );
         eprintln!(
             "crash matrix {mode:?}/{chunk}: {point_cells} point cells, {put_cells} after_apply cells ({} PUTs counted, {} probe evaluations in the counting run)",
             c.puts, c.probe_evals

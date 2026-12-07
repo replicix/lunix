@@ -402,13 +402,16 @@ impl Main {
                     self.sh.backoff(attempt);
                     attempt = attempt.saturating_add(1);
                     let permit = self.sh.permit(Class::Commit)?;
-                    match self.sh.net.commit_exists(permit, CommitSeq(seq.0.saturating_add(1))) {
-                        Ok(true) => {
-                            return Err(self.sh.stop_with(StopReason::ChainDiverged {
-                                slot: seq.0,
-                                why: "the slot is empty below a later commit (deleted by another owner)",
-                            }))
-                        }
+                    match self
+                        .sh
+                        .net
+                        .commit_exists(permit, CommitSeq(seq.0.saturating_add(1)))
+                    {
+                        Ok(true) => return Err(self.sh.stop_with(StopReason::ChainDiverged {
+                            slot: seq.0,
+                            why:
+                                "the slot is empty below a later commit (deleted by another owner)",
+                        })),
                         Ok(false) => {}
                         Err(e) if Self::retryable(&e) => {
                             self.count_retry(&e);

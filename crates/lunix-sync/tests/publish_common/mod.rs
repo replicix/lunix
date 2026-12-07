@@ -280,7 +280,10 @@ impl Inv {
     pub fn assert_clean(&self, what: &str) {
         let bad = lock(&self.bad).clone();
         assert!(bad.is_empty(), "{what}: {bad:?}");
-        assert!(self.evals.load(Ordering::SeqCst) > 0, "{what}: the probe never evaluated");
+        assert!(
+            self.evals.load(Ordering::SeqCst) > 0,
+            "{what}: the probe never evaluated"
+        );
     }
 }
 
@@ -331,6 +334,10 @@ pub struct World {
     pub manual_time: bool,
     /// Lease constants (default: the real ones).
     pub lease_cfg: LeaseConfig,
+    /// This daemon's clock (default: the rig's, shared).
+    pub clock: Arc<ManualClock>,
+    /// A restart (`open` after the first) moves the clock past the old lease.
+    pub restart_gap: bool,
     /// How the lease is taken (`Steal` for the F6 scenario).
     pub acquire_mode: AcquireMode,
     /// Held while a commit is in the local store but not yet reported (the
@@ -390,6 +397,8 @@ impl World {
             unsynced_max: 0,
             manual_time: false,
             lease_cfg: LeaseConfig::default(),
+            clock: rig.clock.clone(),
+            restart_gap: true,
             acquire_mode: AcquireMode::Normal,
             feeding: Arc::new(Mutex::new(())),
         }
@@ -451,7 +460,7 @@ impl World {
     pub fn open(&mut self) {
         if !self.manual_time {
             self.pump
-                .get_or_insert_with(|| Pump::start(self.rig.clock.clone()));
+                .get_or_insert_with(|| Pump::start(self.clock.clone()));
         }
         let tip_epoch = {
             let bucket_tip = self.bucket_tip();
@@ -464,13 +473,15 @@ impl World {
                 .0
         };
         if self.gen > 0 {
-            self.rig.clock.advance(Duration::from_secs(200));
+            if self.restart_gap {
+                self.clock.advance(Duration::from_secs(200));
+            }
             self.host = self.rig.host(&format!("h{}", self.gen));
         }
         self.gen += 1;
         let auth = self
             .rig
-            .acquirer_with(&self.host, self.lease_cfg)
+            .acquirer_on(&self.host, self.lease_cfg, self.clock.clone())
             .acquire(
                 floor(tip_epoch, 0),
                 self.acquire_mode,
@@ -485,7 +496,7 @@ impl World {
         let deps = PublishDeps {
             backend: self.host.backend.clone(),
             auth,
-            clock: self.rig.clock.clone(),
+            clock: self.clock.clone(),
             commits: Arc::new(FeedCommits(self.eng.clone())),
             codec: self.rig.vol.crypto.meta().clone(),
             dir: Arc::new(self.store.clone()),
@@ -807,7 +818,8 @@ impl World {
             }
             if let Some(h) = hint.load().expect("hint") {
                 if h.tip.0 > base {
-                    let ok = on_bucket(h.tip.0).is_some_and(|b| codec.object_hash(&b) == h.tip_hash);
+                    let ok =
+                        on_bucket(h.tip.0).is_some_and(|b| codec.object_hash(&b) == h.tip_hash);
                     if !ok {
                         lock(&bad2).push(format!(
                             "at {at}: the hint tip {} is not a commit the bucket holds",
@@ -1062,10 +1074,4 @@ pub fn script_faults(h: &lunix_s3fault::FaultyStore, seed: u64) {
 /// Reads a path of the lunix-sync sources for the scans.
 pub fn src_dir(rel: &str) -> std::path::PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join(rel)
-}
-
-pub fn fake_unused(_: &dyn PinSource, _: &dyn AuthorityState, _: &dyn Clock, _: ErrorKind) {}
-pub const _V: [u8; 32] = VOLUME_HASH;
-pub fn fc() -> lunix_s3::BackendConfig {
-    fast_config()
 }

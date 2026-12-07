@@ -71,5 +71,4 @@ fn throughput_vs_goodput() {
         goodput >= 0.8 * f64::from(cap_per_s),
         "{goodput:.2} segments/s of {cap_per_s} ({secs:.1} s)"
     );
-    let _ = Duration::ZERO;
 }

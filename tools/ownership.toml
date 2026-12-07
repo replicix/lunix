@@ -1165,25 +1165,20 @@ paths = [
 ]
 
 [publish]
+paths = ["crates/lunix-sync/src/publish/**", "crates/lunix-sync/tests/publish_*.rs", "tools/ownership.toml"]
+# Added at M7 (additions only): the test fixtures directory; the EPOCH slot on the
+# token (claim.rs and its test); GcStateStore::seed_pass_floor and next_pass with
+# their implementations, the contract test and the collector's one line; the
+# doc of CommitPublished.index_runs; the dev-dependencies of the real-collector
+# pin test (lunix-gc, lunix-map) and the model replay.
 paths = [
-  "crates/lunix-sync/src/publish/**",
-  "crates/lunix-sync/tests/publish_*.rs",
-  "crates/lunix-sync/tests/publish_common/**",
-  # M7 stage 2 (lead ruling M-2): the token names the claimed slot.
-  "crates/lunix-sync/src/chain/claim.rs",
-  "crates/lunix-sync/tests/chain_claim.rs",
-  # S-5 / Q4: GcStateStore::seed_pass_floor and next_pass (no default body).
-  "crates/lunix-iface/src/store.rs",
-  # M7 D2: the doc of CommitPublished.index_runs (Q1).
-  "crates/lunix-iface/src/sync.rs",
-  "crates/lunix-iface/src/contract/mod.rs",
-  "crates/lunix-iface/src/contract/store.rs",
+  "crates/lunix-sync/tests/publish_common/**", "crates/lunix-sync/Cargo.toml",
+  "crates/lunix-sync/src/chain/claim.rs", "crates/lunix-sync/tests/chain_claim.rs",
+  "crates/lunix-iface/src/store.rs", "crates/lunix-iface/src/sync.rs",
+  "crates/lunix-iface/src/contract/mod.rs", "crates/lunix-iface/src/contract/store.rs",
   "crates/lunix-iface/tests/trivial/store.rs",
-  "crates/lunix-store/src/volume.rs",
-  "crates/lunix-store/src/gcstate.rs",
-  "crates/lunix-testkit/src/store.rs",
-  "crates/lunix-gc/src/collector.rs",
-  "tools/ownership.toml",
+  "crates/lunix-store/src/volume.rs", "crates/lunix-store/src/gcstate.rs",
+  "crates/lunix-testkit/src/store.rs", "crates/lunix-gc/src/collector.rs",
 ]
 
 [backendadd]

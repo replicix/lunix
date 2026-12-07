@@ -62,7 +62,8 @@ impl Main {
         {
             let mut pins = lock(&sh.pins);
             pins.remove(&seq.0);
-            sh.tip_plus1.store(seq.0.saturating_add(1), Ordering::SeqCst);
+            sh.tip_plus1
+                .store(seq.0.saturating_add(1), Ordering::SeqCst);
         }
         lock(&sh.core).edges.retain(|&k, _| k > seq.0);
 

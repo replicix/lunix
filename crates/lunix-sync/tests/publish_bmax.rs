@@ -40,7 +40,11 @@ fn s3_down_unsynced_grows_then_throttles_at_bmax() {
         let mut cuts = 0u64;
         for i in 1..=70u64 {
             w.adm.0.fetch_add(MIB, Ordering::SeqCst);
-            assert_eq!(p.unsynced_bytes(), i * MIB, "{mode:?}: nothing is published, all of it is unsynced");
+            assert_eq!(
+                p.unsynced_bytes(),
+                i * MIB,
+                "{mode:?}: nothing is published, all of it is unsynced"
+            );
             let want = if i * MIB >= 64 * MIB {
                 PressureLevel::Stalled
             } else if i * MIB >= 48 * MIB {
@@ -58,14 +62,25 @@ fn s3_down_unsynced_grows_then_throttles_at_bmax() {
             }
         }
         assert_eq!(p.unsynced_max(), 64 * MIB);
-        assert!(w.publisher().status().authority_tip.is_some_and(|t| t.0 == 4), "nothing was published");
+        assert!(
+            w.publisher()
+                .status()
+                .authority_tip
+                .is_some_and(|t| t.0 == 4),
+            "nothing was published"
+        );
         // Heal: it drains in order; the stall ends with the first success.
         h.heal();
         let last = w.eng.local_tip();
         let start = Instant::now();
         let mut first: Option<Duration> = None;
         let mut resumed: Option<Duration> = None;
-        while !w.publisher().status().authority_tip.is_some_and(|t| t.0 >= last) {
+        while !w
+            .publisher()
+            .status()
+            .authority_tip
+            .is_some_and(|t| t.0 >= last)
+        {
             let tip = w.publisher().status().authority_tip.map_or(0, |t| t.0);
             if first.is_none() && tip > 4 {
                 first = Some(w.rig.clock.monotonic());
@@ -86,7 +101,11 @@ fn s3_down_unsynced_grows_then_throttles_at_bmax() {
         w.assert_chains_equal();
         w.check_order_n(&pre, usize::try_from(cuts).expect("small"));
         assert_eq!(cuts, 8);
-        assert_eq!(p.unsynced_bytes(), 6 * MIB, "the writes after the last cut stay unsynced");
+        assert_eq!(
+            p.unsynced_bytes(),
+            6 * MIB,
+            "the writes after the last cut stay unsynced"
+        );
         assert_eq!(p.level(), PressureLevel::Clear);
     }
 }
