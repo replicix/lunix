@@ -26,10 +26,11 @@ pub(crate) struct Listing {
     pub(crate) stray: usize,
 }
 
-/// Parses `commits/<commit_seq:016x>` (relative or not); anything else is
-/// `None`. Uppercase hex and other widths are not commit slots.
+/// Parses the volume-relative key `commits/<commit_seq:016x>`; anything else
+/// is `None`: another width, uppercase hex, a suffix, and a nested key such as
+/// `commits/tmp/0000000000000040` (LIST is recursive).
 pub(crate) fn parse_commit_key(key: &str) -> Option<CommitSeq> {
-    let name = key.rsplit('/').next()?;
+    let name = key.strip_prefix("commits/")?;
     if name.len() != 16 || !name.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
         return None;
     }
@@ -39,10 +40,12 @@ pub(crate) fn parse_commit_key(key: &str) -> Option<CommitSeq> {
 /// The bucket's commit chain, read only. `put`, `delete` and `set_aside` are
 /// `Refused`: nothing outside the claim and the publisher writes `commits/`.
 ///
-/// Reads are cached for the life of the value, **positive bytes only**: a
-/// commit object never changes once created, so a hit is always right, and a
-/// 404 is never remembered (a retry or a refresh sees the object that has
-/// landed since).
+/// Commits that were read and authenticated by `verify` are cached for the life
+/// of the value: a commit object never changes once created, so a hit is
+/// always right. A 404 is never remembered (a retry or a refresh sees the
+/// object that has landed since) and neither are bytes that failed
+/// authentication. `CommitStore::get` itself reads through the cache but does
+/// not fill it.
 #[derive(Debug)]
 pub struct RemoteCommitStore {
     backend: Backend,
@@ -110,6 +113,12 @@ impl RemoteCommitStore {
                 }
             }
             match res.next {
+                // A cursor that does not move would loop for ever.
+                Some(next) if cursor.as_deref().is_some_and(|c| next.as_str() <= c) => {
+                    return Err(Error::Refused {
+                        why: "the LIST cursor did not advance",
+                    })
+                }
                 Some(next) => cursor = Some(next),
                 None => break,
             }
@@ -129,6 +138,9 @@ impl RemoteCommitStore {
         lock(&self.cache).get(&seq.0).cloned()
     }
 
+    /// Remembers commit bytes that opened through the volume's codec. Bytes
+    /// that failed authentication are never cached: a damaged read must not
+    /// poison every later read of the same slot.
     pub(crate) fn remember(&self, seq: CommitSeq, bytes: &[u8]) {
         lock(&self.cache).insert(seq.0, bytes.to_vec());
     }
@@ -150,9 +162,7 @@ impl CommitStore for RemoteCommitStore {
         if let Some(b) = self.cached(seq) {
             return Ok(b);
         }
-        let bytes = self.fetch(seq)?;
-        self.remember(seq, &bytes);
-        Ok(bytes)
+        self.fetch(seq)
     }
 
     fn list(&self) -> Result<Vec<CommitInfo>> {
@@ -166,11 +176,22 @@ impl CommitStore for RemoteCommitStore {
             Ok(t) => Ok(Some(t.seq)),
             Err(super::ChainError::NoCommits) => Ok(None),
             Err(super::ChainError::Store { source, .. }) => Err(source),
-            Err(other) => Err(Error::Refused {
-                why: match other {
-                    super::ChainError::TipProbeExceeded { .. } => "tip probe exceeded",
-                    _ => "tip discovery failed",
-                },
+            Err(super::ChainError::TipProbeExceeded { .. }) => Err(Error::Refused {
+                why: "tip probe exceeded",
+            }),
+            Err(
+                super::ChainError::TipVanished { .. }
+                | super::ChainError::ChainGap { .. }
+                | super::ChainError::Unauthenticated { .. }
+                | super::ChainError::ChainBroken { .. }
+                | super::ChainError::AuthorityMoved { .. }
+                | super::ChainError::Unsupported { .. }
+                | super::ChainError::Rollback { .. }
+                | super::ChainError::Fork { .. }
+                | super::ChainError::ForkUnverifiable { .. }
+                | super::ChainError::EpochBelowPin { .. },
+            ) => Err(Error::Refused {
+                why: "tip discovery failed",
             }),
         }
     }
@@ -198,7 +219,6 @@ mod tests {
             parse_commit_key("commits/00000000000000ab"),
             Some(CommitSeq(0xab))
         );
-        assert_eq!(parse_commit_key("00000000000000ab"), Some(CommitSeq(0xab)));
         for bad in [
             "commits/00000000000000AB",
             "commits/0000000000000ab",
@@ -206,6 +226,10 @@ mod tests {
             "commits/",
             "commits/zzzzzzzzzzzzzzzz",
             "commits/00000000000000ab.tmp",
+            "00000000000000ab",
+            "commits/tmp/00000000000000ab",
+            "commits/00000000000000ab/",
+            "other/00000000000000ab",
         ] {
             assert_eq!(parse_commit_key(bad), None, "{bad}");
         }

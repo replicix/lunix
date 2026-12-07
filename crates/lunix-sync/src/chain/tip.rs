@@ -1,7 +1,8 @@
 //! Tip discovery (DESIGN 8.4 step 2): the `head` object is an advisory hint,
 //! LIST is a starting point, and the forward HEAD probe finds the true tip.
 //!
-//! 1. Read `head`; an absent, unreadable or unparsable body is no hint.
+//! 1. Read `head`; an absent or unparsable body is no hint, an unreadable one
+//!    (after the client's retries) is [`ChainError::Store`].
 //! 2. With a hint `h`, LIST `commits/` after `commit(h - 1)` (so slot `h` is
 //!    included). If the listing does not return slot `h`, HEAD `commit(h)`:
 //!    found, the hint is good and the listing is stale or short; 404, the hint
@@ -57,7 +58,7 @@ fn io(e: lunix_iface::Error) -> ChainError {
 /// [`ChainError::Store`] for any failed request (the client has already
 /// retried what it retries).
 pub fn find_tip(store: &RemoteCommitStore) -> Result<TipFound, ChainError> {
-    let hint = read_head(store.backend());
+    let hint = read_head(store.backend()).map_err(io)?;
     let mut hint_use = HintUse::None;
     let mut cand: Option<CommitSeq> = None;
 

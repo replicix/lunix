@@ -209,6 +209,8 @@ fn find_tip_pages_through_a_long_listing_and_ignores_stray_keys() {
         "commits/00000000000000FF",
         "commits/00000000000000fff",
         "commits/zz",
+        "commits/tmp/0000000000000040",
+        "commits/tmp/ffffffffffffffff",
     ] {
         let key = env.backend.volume_key(stray).expect("key");
         env.backend
@@ -276,4 +278,23 @@ fn remote_commit_store_is_read_only() {
         ErrorKind::Refused
     );
     assert!(env.stored(1).is_none(), "nothing was written");
+}
+
+#[test]
+fn find_tip_with_an_unreadable_head_is_a_store_error_not_no_hint() {
+    // Review (Fable S4): a head that cannot be read after the client's retries
+    // must not send discovery to a lagging LIST.
+    let vol = Vol::new(lunix_format::CryptoMode::Plain, 1);
+    let mut b = Builder::new(vol.codec());
+    b.fulls(4, 0);
+    let env = Env::new();
+    env.seed_all(&b);
+    env.handle.script(
+        Select::Kind(OpKind::Get),
+        "head",
+        Calls::Every,
+        Fault::Status(503),
+    );
+    let err = find_tip(&env.store).expect_err("unreadable head");
+    assert!(matches!(err, ChainError::Store { .. }), "{err:?}");
 }

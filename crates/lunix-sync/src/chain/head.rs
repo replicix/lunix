@@ -1,12 +1,12 @@
 //! The advisory `head` object (FZ1): `<commit_seq:016x>\n`, UTF-8, written
 //! with a plain PUT on the bulk lane after a commit's publication, best
-//! effort. A reader parses it tolerantly and treats every failure as "no
-//! hint": tip discovery never depends on it.
+//! effort. A reader parses it tolerantly: a missing or unparsable body is "no
+//! hint", and tip discovery never depends on it for correctness.
 
 use bytes::Bytes;
 use lunix_format::paths;
 use lunix_format::CommitSeq;
-use lunix_iface::{Error, Result};
+use lunix_iface::{ErrorKind, Result};
 use lunix_s3::{Backend, Lane};
 
 /// Reads the hint out of a `head` body: ASCII whitespace around 1 to 16 hex
@@ -38,23 +38,16 @@ pub fn publish_head(backend: &Backend, seq: CommitSeq) -> Result<()> {
         .map(|_| ())
 }
 
-/// Reads and parses `head`. Every failure, including a 403 or a 5xx after the
-/// client's retries, is `None` (one warning for a failure that is not a 404).
-pub(crate) fn read_head(backend: &Backend) -> Option<CommitSeq> {
-    let key = match backend.volume_key(&paths::head()) {
-        Ok(k) => k,
-        Err(e) => {
-            tracing::warn!(error = %e, "head key");
-            return None;
-        }
-    };
+/// Reads and parses `head`. A 404 and a body that does not parse are "no
+/// hint"; a failure to read it at all (a timeout or a refusal after the
+/// client's retries) is an error, not "no hint": discovery without a readable
+/// hint can take a lagging LIST at its word, and the attach retries instead.
+pub(crate) fn read_head(backend: &Backend) -> Result<Option<CommitSeq>> {
+    let key = backend.volume_key(&paths::head())?;
     match backend.get(&key, 64) {
-        Ok(got) => parse_head(&got.body),
-        Err(Error::NotFound { .. }) => None,
-        Err(e) => {
-            tracing::warn!(error = %e, "head unreadable; discovering the tip without a hint");
-            None
-        }
+        Ok(got) => Ok(parse_head(&got.body)),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
     }
 }
 
