@@ -80,7 +80,13 @@ impl CommitObserver for NoObserver {
 /// Whether this host may still write, as the lease decides (DESIGN 8.5).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum FenceState {
-    /// The lease is held and was renewed in time.
+    /// The lease is held but the EPOCH commit of this attach is not confirmed
+    /// yet (reconcile and backlog publish may take minutes). Writes park,
+    /// reads continue, and no destructive step runs (I12). Leaves only for
+    /// [`Live`](Self::Live), through the claim's confirmation, or for
+    /// [`Fenced`](Self::Fenced).
+    Claiming,
+    /// The lease is held, the EPOCH is confirmed and it was renewed in time.
     Live,
     /// No successful renewal by `valid_until`: writes park, reads continue,
     /// and a successful renewal returns to [`Live`](Self::Live).

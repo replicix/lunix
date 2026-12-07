@@ -43,4 +43,11 @@ impl Clock for TokioClock {
     fn monotonic(&self) -> Duration {
         Instant::now().saturating_duration_since(self.origin)
     }
+
+    /// Refused: a thread cannot sleep on a (possibly paused) tokio clock, and
+    /// a real sleep would not move [`monotonic`](Clock::monotonic). This clock
+    /// cannot drive a lease timer; use `ManualClock` and `tokio::time::sleep`.
+    fn sleep(&self, _d: Duration) {
+        panic!("TokioClock::sleep: a tokio clock cannot be slept on from a thread");
+    }
 }
