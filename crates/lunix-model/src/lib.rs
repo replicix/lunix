@@ -14,6 +14,16 @@
 //! are in [`Action`] and [`props`]; the bounds and the mutants in [`Params`]
 //! and [`Mutant`].
 //!
+//! M2b widening (each behind a [`Params`] switch, on in `Params::normal()`, off
+//! in the gate bounds A and C; the families of [`Family`] switch groups on):
+//! guards read the owner's own record (S1), dedup may hit an evicted segment
+//! (S2), requests in flight are per owner and per process and a dead process's
+//! request lands unseen (S3), responses of the EPOCH PUT and of lease acquire
+//! and renewal may be lost and a commit-object DELETE is in flight under the
+//! depth fence and keeps the newest EPOCH (S4), a `Fenced` owner may detach
+//! (S6), the lease object may be deleted (S9) and an attach may read a stale
+//! tip (S10).
+//!
 //! Abstractions (each stated where it is used): the map is a set of segment
 //! ids named by a FULL; `retain_last` is 1 (the retained window of a FULL is
 //! the FULL itself and what follows), which only narrows the roots without
@@ -30,6 +40,6 @@ pub mod state;
 pub mod symmetry;
 pub mod trace;
 
-pub use model::{Action, LunixModel, Mutant, Params};
+pub use model::{Action, Family, LunixModel, Mutant, Params};
 pub use state::State;
 pub use trace::{Trace, TraceError};

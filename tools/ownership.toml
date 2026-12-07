@@ -1190,3 +1190,7 @@ paths = [
   "docs/reference/gc.md",
   "tools/ownership.toml",
 ]
+
+# M2b: the widening of the model (same crate as `model`, plus its report).
+[model2]
+paths = ["crates/lunix-model/**", "docs/plans/v1/reports/p2-model.md", "tools/ownership.toml"]

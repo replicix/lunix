@@ -93,11 +93,10 @@ a depth-first search does not reach them within 200 s, and they are caught withi
   I12 mutants stay. Finding 3's regression now appends `LandGc` and asserts I3 and, at the send, I7.
 - SHOULD done: S5 (a released lease has ETag 0, so it matches no owner), S8 (`i7_is_falsifiable`: the
   dedup mutant breaks I7), N1 (the vacuous asserts removed), S7 and N5 stated below.
-  SHOULD left, with the reason: S1 (guards by the owner's record instead of the bucket), S2 (dedup onto
-  evicted segments), S3 (per-process in-flight slots), S4 (lost EPOCH/lease responses, depth fence on
-  commit delete), S6 (detach from `Fenced`), S9 (epoch rule mutant), S10 (stale reads): each adds
-  nondeterminism and the space at bound A is already at 4.6 GiB; they are the next steps if the gate is
-  widened. N2-N4 and N6 are doc or trace-format points left for M17.
+  SHOULD left at M2, done in M2b (section "M2b widening" below): S1 (guards by the owner's record
+  instead of the bucket), S2 (dedup onto evicted segments), S3 (per-process in-flight slots), S4 (lost
+  EPOCH/lease responses, depth fence on commit delete), S6 (detach from `Fenced`), S9 (epoch rule
+  mutant), S10 (stale reads). N2-N4 and N6 are doc or trace-format points left for M17.
 - S7: I10 exempts an owner superseded by a higher epoch (a Fencing reader's safety rests on the remote
   grace, which the model does not have). N5: `retain_last = 1`, so the roots are the newest FULL only;
   the M8 item 3 window is not exercised.
@@ -166,3 +165,122 @@ absence, only that no violation was met.
 Coverage properties with `Params::track` exist but are not part of the gate. No rust-skills (digest)
 conflicts. Crash points added: none (a model). Remote disk: the model directory was well under the
 40 GiB budget; `target/` removed at the end.
+
+## M2b widening (Opus S1, S2, S3, S4, S6, S9, S10)
+
+Branch `p2/model2`, milestone id `model2` (`tools/ownership.toml`: an addition, the crate plus this
+report). The model matches the plan in the seven places the M2 review found it stricter. Each
+widening is a `Params` switch, **on in `Params::normal()` and `steal()`** (so the B walks run with all
+of them), **off in `gate_two()` and `gate_steal()`** (`Params::narrow()`): bounds A and C are the M2
+model, and a rerun gives exactly the M2 numbers (A: 380 579 450 unique, 2 952 742 337 generated;
+C: 42 822 315 unique, 311 066 546 generated). Nothing else changed in the narrow model; the
+correct model with every switch on is counterexample-free in every family below.
+
+### Switches
+
+| switch | Opus | what the model now does |
+|---|---|---|
+| `own_record` | S1 | `evict` needs the commit that names the segment to be published (own chain below `pubtip`), not the segment in the true bucket (M12 rules 1-2); `publish` HEADs only names outside the tip's own set (M7 P2) |
+| `dedup_evicted` | S2 | `Reference` may target a known, evicted segment; the cross-epoch rule (earlier epoch needs a mark of this tenure, not condemned) is unchanged |
+| `procs` | S3 | in flight per owner and per process: the PUT and DELETE of a dead process or of a past attach (restart, detach, release) move to `zp`/`zginf` and land unseen (`LandOldPub`, `LandOldGc`), also after the restarted owner's EPOCH; no system-wide limit of one PUT and one DELETE; a restarted owner reconciles while the old PUT is in flight. A third request of an older process replaces the older (a request that never applies) |
+| `lost_resp` | S4 | `EpochPutLost` (created, response lost) and the retry's 412 with a byte-equal occupant taken as success (an equal-epoch occupant that is not byte-equal stays `Fenced`); `AcquireLost` (applied, `lease_own` written) then either `AcquireReadBack` (rule 11: the read-back finds the process's own body, the attach goes on at the **same epoch** with the validity of the first send; no epoch is spent, so no dead end at EMAX) or, after a crash, the G6b reclaim at epoch + 1; and `RenewLost` (applied, owner's validity unchanged) |
+| `cdel_flight` | S4 | commit-object DELETE sent under the depth fence (`t + del_margin <= valid_until`, `Live`), in flight (`cinf`), lands later (`LandCDel`, also after the sender's validity or death); keeps the newest EPOCH (the model's CONFIG, G13) |
+| `fenced_detach` | S6 | `Detach` from `Fenced` (a restart without the crash, so `crash_max` is not spent), then `Acquire` again |
+| `lease_gone` | S9 | `LeaseDelete` (once, at any time): `Missing`, the lease epoch is gone and `max(lease, chain, pins.max_epoch) + 1` matters; deleted under a valid tenure it voids I5's premise, so a ghost (`lease_gone_live`) exempts I5 and the owner's next renewal is `Missing` (Fenced) |
+| `stale_reads` | S10 | `ReconcileStale(o, v)`: the attach reads a bucket tip of only `v` slots (an older version); `fl > v` is `Rollback` |
+
+New properties: **I13** (no commit at or above the bucket's chain floor is deleted; with `cdel_flight`
+the newest EPOCH stays, G13), and I9 now also asserts that no attach completed against a tip below the
+floor (`rollback_att` ghost). I7 also judges the DELETEs of past processes.
+Trace format: the new actions `LandOldPub`, `LandOldGc`, `LandCDel`, `EpochPutLost`, `AcquireLost`,
+`RenewLost`, `Detach`, `ReconcileStale(v)`, `LeaseDelete` (env).
+
+### Bounds and results (all families: 8 threads, owner symmetry, `--release`)
+
+Common to every row: 2 owners, TMAX 2, EMAX 3, OBJ 2, backlog 2, renewals 1, cuts 2, crashes 1 unless
+stated (bound A's values). Complete, no counterexample, every `sometimes` property reached.
+| family (switches) | bounds beyond A | unique | generated | depth | time | peak RSS |
+|---|---|---|---|---|---|---|
+| OwnRecord (`own_record`, `dedup_evicted`) | A (SLOTS 5) | 381 413 374 | 2 979 883 287 | 98 | 516 s | 4.55 GiB |
+| Procs (`procs`) | SLOTS 4, crashes 2 | 59 637 652 | 466 319 044 | 75 | 77 s | 1.14 GiB |
+| LostResponses (`lost_resp`, `cdel_flight`) | SLOTS 4, renewals 2 | 99 967 516 | 888 450 345 | 86 | 149 s | 1.14 GiB |
+| FencedDetach (`fenced_detach`) | A (SLOTS 5) | 408 104 829 | 3 096 289 362 | 101 | 543 s | 4.55 GiB |
+| LeaseAndTip (`lease_gone`, `stale_reads`) | SLOTS 4, OBJ 1 | 97 131 192 | 675 040 550 | 73 | 122 s | 1.14 GiB |
+| Wide (all eight switches) | SLOTS 4, OBJ 1, cuts 1 | 270 407 440 | 2 074 361 751 | 88 | 371 s | 4.55 GiB |
+
+Procs, FencedDetach and OwnRecord use switches the re-check did not touch; their numbers are the
+first measurements (the dedup enumeration fix moved OwnRecord from 380 701 754 to 381 413 374).
+
+Sizing facts that fixed the bounds: Procs, LostResponses and LeaseAndTip at SLOTS 5 did not complete
+(517 M, 553 M and 601 M unique at the 4.5e9-generated cap, 12.6 bytes per state). After the Opus
+re-check made `LeaseDelete` possible under a valid tenure and added the acquire read-back, LeaseAndTip
+at SLOTS 4, OBJ 2 grew to 532 M unique (9.5 GiB, over the 8 GiB gate) and Wide at SLOTS 4, OBJ 2 passed
+9.4 GiB; segments do not matter for the lease and tip rules, so both use OBJ 1, and Wide also one cut per
+tenure (456 M unique at cuts 2 did not complete under the cap). Bound A with every switch on is not
+tractable either; the families are the replacement the brief allows.
+
+### Coverage per family (`tests/families.rs`, depth-first, `Params::track`, every witness replays, holds every always-property and round-trips as a trace)
+
+| family | properties reached |
+|---|---|
+| OwnRecord | `C_evict_of_absent_segment` (an evict of a segment the bucket lost, by the owner's record) |
+| Dedup on an evicted segment | `C_dedup_on_evicted_segment`, now only for a segment of an **earlier tenure** (the cross-epoch rule): `dedup_on_evicted_earlier_epoch_coverage` (bound A with OBJ 1 and no renewal: 534 502 unique, 1 s) and `..._with_zombie_coverage` (the same with `procs` and one crash: `C_zombie_delete_after_successor_epoch`, `C_zombie_put_after_successor_epoch` and the dedup hit in one run, 10.9 M unique, 22 s). The earlier "three cuts" reason was wrong (the cross-epoch hit needs two); at the full bound A (OBJ 2, one renewal) the depth-first search does not reach the hit within 1.5e9 generated states (218 M unique), so it is asserted at the smaller bound, where the same guards and the same actions are in force. No guard was found over-strict |
+| Procs | `C_zombie_put_after_successor_epoch` (a dead process's PUT lands after the restarted owner's own EPOCH; "successor" means the same owner's later tenure, a different owner's later EPOCH is `C_late_landing_after_higher_epoch`), `C_zombie_delete_after_successor_epoch`, `C_two_puts_in_flight`, `C_two_deletes_in_flight` |
+| LostResponses | `C_epoch_response_lost`, `C_epoch_412_byte_equal_success`, `C_acquire_response_lost`, `C_acquire_reclaim_after_lost`, `C_acquire_readback_after_lost`, `C_renew_response_lost`, `C_commit_delete_late_landing`, `C_commit_delete_keeps_newest_epoch` |
+| FencedDetach | `C_fenced_detach`, `C_fenced_reacquire_live` (a Fenced owner detaches, acquires again and is Live at epoch >= 2) |
+| LeaseAndTip | `C_stale_tip_attach`, `C_acquire_after_lease_gone` |
+| Wide | all of the above except the dedup hit, two DELETEs at once and the kept newest EPOCH (they need OBJ 2 or two cuts; proved in their families) |
+
+Directed regressions (`tests/regression.rs`, replayed on the correct model, every always-property
+holds along them): `zombie_put_lands_after_the_successors_epoch`,
+`lost_epoch_response_then_byte_equal_412_is_success`, `fenced_owner_detaches_and_reacquires`.
+A directed `zombie_delete_then_dedup_on_evicted_earlier_epoch` was not written by hand: the
+`..._with_zombie_coverage` run finds such a path (zombie DELETE in flight, takeover, dedup hit) and
+`coverage()` replays it asserting every always-property (I3 and I7 among them) along the path.
+
+### Mutants (three new; each caught by its named property)
+
+| mutant | named property | bound | states to the counterexample | replay with `mutant: None` |
+|---|---|---|---|---|
+| m_epoch_from_lease_only (S9: epoch = lease epoch + 1, chain and pins left out) | I2 | LeaseAndTip with EMAX 4 | 8 390 332 | every step is enabled on the correct model (it takes the higher epoch, which is below EMAX) and I2 holds along the whole path |
+| m_rollback_unchecked (S10: an attach below the floor is not refused) | I9 | LeaseAndTip | 1 618 | the correct model refuses `ReconcileStale(0, 1)` (Rollback) |
+| m_commit_delete_newest_config (S4/G13: the delete does not keep the newest EPOCH) | I13 | LostResponses | 1 621 | the correct model refuses `DelCommit(1)` at the step where the mutant takes slot 0 |
+
+N1: `m_rollback_unchecked` is caught by a ghost (`rollback_att`) set on the step the mutant opens, and
+`m_commit_delete_newest_config` by I13's clause that restates the keep rule: both prove the guard
+exists, not what breaks without it, because the model has no mount that needs CONFIG and no bucket
+that really rolls back. N3: the G13 keep uses the bucket's true newest EPOCH, looser than the code
+(a zombie may delete its own EPOCH once a newer one exists); safe for checking.
+
+The 18 older mutants are caught as before (`all_mutants`, each in under 10 s) and
+`counterexamples_need_their_mutant` shows a refused step for 18 of 21 (`m_floor_at_local_commit`,
+`m_renew_without_ifmatch` and `m_epoch_from_lease_only` change an effect or take another path: every
+step is enabled and the named property holds along the replay). `depth_mutant_is_not_required_for_i7` at A:
+401 394 676 unique, 540 s, I7 holds. `i7_is_falsifiable`, `trace_roundtrip_counterexamples` and the
+sampled-path round trips (A, C, normal, every family) pass.
+
+### Opus re-check (R1-R5, N1-N4)
+
+- **R1 (MUST)** done: see the dedup row above. The coverage bit now means an evicted segment of an
+  earlier tenure; two asserted runs, one with a takeover, a crash and a past process's DELETE.
+- **R2** left, with the reason: `retire_requests` keeps one request of a past process per kind; a
+  third process's reconcile therefore cannot see an older PUT land. Keeping a queue of two adds a
+  `(slot, commit)` pair to every owner; the case needs two crashes and a diverging reconcile between
+  them, and Procs has `crash_max` 2 for the one-older-PUT part only.
+- **R3** done: `AcquireReadBack` (same epoch, validity from the first send, so no dead end at EMAX);
+  the reclaim at epoch + 1 stays for the crash case. Coverage `C_acquire_readback_after_lost`.
+- **R4** left: S10 models a shorter tip only. A stale lease (`LeaseStale`) cannot change an acquire in
+  this model (the CAS would fail on the real ETag), and a stale view that still shows a deleted commit
+  is the same as the current `cdel` for every check the reconcile makes. Both are abstractions, named.
+- **R5** done: `LeaseDelete` at any time, once; under a valid tenure it sets `lease_gone_live`, which
+  exempts I5 only; the owner's renewal on the missing lease is Fenced (explored).
+- **N2** done: the mutant's bound has EMAX 4 and its replay is accepted by the correct model. **N4**
+  noted in the coverage table.
+
+### Gate
+
+- exhaustive A and C (switches off), rerun after the re-check changes: 380 579 450 unique, 514 s, 4.55 GiB; 42 822 315 unique, 59 s. Coverage runs A and C: all reached.
+- Families, mutants, regression, replay, smoke: green (above).
+- B random walks, all switches on, at the plan's bounds (`Params::normal()`: SLOTS 6, OBJ 3, TMAX 8, EMAX 3, budgets 2/2/2/2; and `steal()`: 3 owners, SLOTS 5), run concurrently, 1 h each, 4 threads each, fixed seeds, 300 steps per walk: after the re-check changes: 2 owners 525 998 065 walks, 17 597 443 963 states visited, 0 violations; 3 owners (steal) 484 132 934 walks, 14 516 677 782 states, 0 violations (before them: 706 824 273 / 18.85 billion and 656 607 716 / 16.04 billion, 0 violations). The checker runs and walks ran detached outside the host build lock (builds under it).
+- `tools/ci.sh` on the final tree: `ci: all green` (fmt, clippy, workspace tests, check-features, `check-ownership: model2 ok`). One earlier run failed `lunix-cli` `fsck_key` while the walks loaded the host; the test passes alone and in the rerun (unrelated to this crate).
+- Remote `target/` removed at the end.

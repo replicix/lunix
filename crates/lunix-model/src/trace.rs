@@ -176,6 +176,18 @@ pub fn action_parts(a: &Action) -> (Option<u8>, &'static str, Vec<i64>) {
         Action::Orphan(o, id) => (Some(o), "Orphan", vec![n(id)]),
         Action::DelCommit(o) => (Some(o), "DelCommit", vec![]),
         Action::Evict(o, id) => (Some(o), "Evict", vec![n(id)]),
+        Action::LandOldPub(o) => (Some(o), "LandOldPub", vec![]),
+        Action::LandOldGc(o) => (Some(o), "LandOldGc", vec![]),
+        Action::LandCDel(o) => (Some(o), "LandCDel", vec![]),
+        Action::EpochPutLost(o) => (Some(o), "EpochPutLost", vec![]),
+        Action::AcquireLost(o, steal, off) => {
+            (Some(o), "AcquireLost", vec![b2i(steal), i64::from(off)])
+        }
+        Action::RenewLost(o, off) => (Some(o), "RenewLost", vec![i64::from(off)]),
+        Action::Detach(o) => (Some(o), "Detach", vec![]),
+        Action::ReconcileStale(o, v) => (Some(o), "ReconcileStale", vec![n(v)]),
+        Action::LeaseDelete => (None, "LeaseDelete", vec![]),
+        Action::AcquireReadBack(o) => (Some(o), "AcquireReadBack", vec![]),
     }
 }
 
@@ -183,8 +195,10 @@ pub fn action_parts(a: &Action) -> (Option<u8>, &'static str, Vec<i64>) {
 pub fn action_from_parts(actor: Option<u8>, name: &str, args: &[i64]) -> Option<Action> {
     let u = |i: usize| args.get(i).and_then(|v| u8::try_from(*v).ok());
     let flag = |i: usize| args.get(i).map(|v| *v != 0);
-    if name == "Tick" {
-        return Some(Action::Tick);
+    match name {
+        "Tick" => return Some(Action::Tick),
+        "LeaseDelete" => return Some(Action::LeaseDelete),
+        _ => {}
     }
     let o = actor?;
     Some(match name {
@@ -212,6 +226,15 @@ pub fn action_from_parts(actor: Option<u8>, name: &str, args: &[i64]) -> Option<
         "Orphan" => Action::Orphan(o, u(0)?),
         "DelCommit" => Action::DelCommit(o),
         "Evict" => Action::Evict(o, u(0)?),
+        "LandOldPub" => Action::LandOldPub(o),
+        "LandOldGc" => Action::LandOldGc(o),
+        "LandCDel" => Action::LandCDel(o),
+        "EpochPutLost" => Action::EpochPutLost(o),
+        "AcquireLost" => Action::AcquireLost(o, flag(0)?, i8::try_from(*args.get(1)?).ok()?),
+        "RenewLost" => Action::RenewLost(o, i8::try_from(*args.first()?).ok()?),
+        "Detach" => Action::Detach(o),
+        "AcquireReadBack" => Action::AcquireReadBack(o),
+        "ReconcileStale" => Action::ReconcileStale(o, u(0)?),
         _ => return None,
     })
 }

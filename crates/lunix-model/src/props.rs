@@ -6,8 +6,17 @@
 
 use stateright::Property;
 
-use crate::model::LunixModel;
+use crate::model::{LunixModel, Params};
 use crate::state::{newest_full, slot, Kind, Owner, Phase, State};
+
+/// A `sometimes` property on a coverage bit of one of the ghost fields.
+macro_rules! cov_bit {
+    ($field:ident, $name:expr, $bit:expr) => {
+        Property::sometimes($name, |_: &LunixModel, s: &State| {
+            s.ghost.$field & $bit != 0
+        })
+    };
+}
 
 /// A slot is written at most once.
 pub const I1: &str = "I1_single_commit_per_slot";
@@ -29,6 +38,9 @@ pub const I7D: &str = "I7d_delete_depth";
 pub const I8: &str = "I8_no_named_unpublished_loss";
 /// The rollback floor never exceeds what the owner verified on the bucket.
 pub const I9: &str = "I9_floor";
+/// The remote commit delete leaves the window above the bucket's chain floor
+/// and the newest EPOCH/CONFIG (G13) in place.
+pub const I13: &str = "I13_window_and_config_kept";
 /// What a live owner's chain names exists locally or in the bucket.
 pub const I10: &str = "I10_named_object_exists";
 /// After a reconcile the local chain and the bucket's are prefix-related.
@@ -50,7 +62,7 @@ pub const L3: &str = "L3_backlog_recovers";
 pub const L3R: &str = "L3r_backlog_published";
 
 /// Names of the coverage properties (registered with `Params::track`).
-pub const COVERAGE: [&str; 16] = [
+pub const COVERAGE: [&str; 34] = [
     "C_reconcile_a",
     "C_reconcile_b",
     "C_reconcile_c",
@@ -67,24 +79,76 @@ pub const COVERAGE: [&str; 16] = [
     "C_late_landing_after_higher_epoch",
     "C_crash_pinf_landed_after_restart",
     "C_three_owners_confirmed_epochs",
+    "C_zombie_put_after_successor_epoch",
+    "C_zombie_delete_after_successor_epoch",
+    "C_two_puts_in_flight",
+    "C_two_deletes_in_flight",
+    "C_evict_of_absent_segment",
+    "C_dedup_on_evicted_segment",
+    "C_epoch_response_lost",
+    "C_epoch_412_byte_equal_success",
+    "C_acquire_response_lost",
+    "C_acquire_reclaim_after_lost",
+    "C_renew_response_lost",
+    "C_commit_delete_late_landing",
+    "C_commit_delete_keeps_newest_epoch",
+    "C_stale_tip_attach",
+    "C_fenced_detach",
+    "C_fenced_reacquire_live",
+    "C_acquire_after_lease_gone",
+    "C_acquire_readback_after_lost",
 ];
 
 /// The coverage properties a configuration can reach: a steal and three
-/// owners with confirmed EPOCHs need the steal configuration.
-pub fn coverage_names(owners: u8, advisory: bool) -> Vec<&'static str> {
+/// owners with confirmed EPOCHs need the steal configuration; the M2b ones need
+/// their switch. `only_new` keeps just the properties of the switches that are
+/// on (a family run asserts its own new states).
+pub fn coverage_names(p: &Params, only_new: bool) -> Vec<&'static str> {
     COVERAGE
         .iter()
         .copied()
-        .filter(|n| match *n {
-            "C_took_stolen" => advisory,
-            // Taking a lease by expiry needs a tick past the deadline plus the
-            // allowance; the steal configuration's tick bound is too small.
-            "C_took_expired" => !advisory,
-            "C_three_owners_confirmed_epochs" => owners >= 3,
-            _ => true,
+        .enumerate()
+        .filter(|&(i, n)| {
+            if i < OLD_COVERAGE {
+                return !only_new
+                    && match n {
+                        "C_took_stolen" => p.advisory,
+                        // Taking a lease by expiry needs a tick past the
+                        // deadline plus the allowance; the steal configuration's
+                        // tick bound is too small.
+                        "C_took_expired" => !p.advisory,
+                        "C_three_owners_confirmed_epochs" => p.owners >= 3,
+                        _ => true,
+                    };
+            }
+            match n {
+                "C_zombie_put_after_successor_epoch"
+                | "C_zombie_delete_after_successor_epoch"
+                | "C_two_puts_in_flight"
+                | "C_two_deletes_in_flight" => p.procs,
+                "C_evict_of_absent_segment" => p.own_record,
+                "C_dedup_on_evicted_segment" => p.dedup_evicted,
+                "C_epoch_response_lost"
+                | "C_epoch_412_byte_equal_success"
+                | "C_acquire_response_lost"
+                | "C_acquire_reclaim_after_lost"
+                | "C_renew_response_lost" => p.lost_resp,
+                "C_commit_delete_late_landing" | "C_commit_delete_keeps_newest_epoch" => {
+                    p.cdel_flight
+                }
+                "C_stale_tip_attach" => p.stale_reads,
+                "C_fenced_detach" | "C_fenced_reacquire_live" => p.fenced_detach,
+                "C_acquire_after_lease_gone" => p.lease_gone,
+                "C_acquire_readback_after_lost" => p.lost_resp,
+                _ => false,
+            }
         })
+        .map(|(_, n)| n)
         .collect()
 }
+
+/// How many of [`COVERAGE`] are the M2 ones.
+const OLD_COVERAGE: usize = 16;
 
 /// All properties; the coverage ones only when `track` is set.
 pub fn all(track: bool) -> Vec<Property<LunixModel>> {
@@ -103,6 +167,7 @@ pub fn all(track: bool) -> Vec<Property<LunixModel>> {
         Property::always(I11, |_: &LunixModel, s: &State| !s.ghost.rec_viol),
         Property::always(L3, |_: &LunixModel, s: &State| !s.ghost.honest_loss),
         Property::always(I12, |_: &LunixModel, s: &State| !s.ghost.i12_viol),
+        Property::always(I13, i13),
         Property::sometimes(C_STALE, |_: &LunixModel, s: &State| {
             s.owners.iter().any(|w| {
                 w.phase == Phase::Claiming
@@ -122,7 +187,12 @@ pub fn all(track: bool) -> Vec<Property<LunixModel>> {
 
 fn coverage() -> Vec<Property<LunixModel>> {
     use crate::state::{
-        CASE_A, CASE_B, CASE_C, CASE_D, CASE_E, TOOK_EXPIRED, TOOK_RELEASED, TOOK_STOLEN,
+        CASE_A, CASE_B, CASE_C, CASE_D, CASE_E, COV3_ACQ_LOST, COV3_ACQ_RECLAIM,
+        COV3_CDEL_KEEPS_EPOCH, COV3_CDEL_LATE, COV3_EPOCH_EQUAL, COV3_EPOCH_LOST, COV3_RENEW_LOST,
+        COV3_STALE_ATTACH, COVO_AFTER_LEASE_GONE, COVO_FENCED_DETACH, COVO_READBACK,
+        COV_DEDUP_EVICTED, COV_EVICT_ABSENT, COV_TWO_DELETES, COV_TWO_PUTS,
+        COV_ZOMBIE_GC_AFTER_EPOCH, COV_ZOMBIE_PUT_AFTER_EPOCH, TOOK_EXPIRED, TOOK_RELEASED,
+        TOOK_STOLEN,
     };
     vec![
         Property::sometimes(COVERAGE[0], |_: &LunixModel, s: &State| {
@@ -168,6 +238,37 @@ fn coverage() -> Vec<Property<LunixModel>> {
         }),
         Property::sometimes(COVERAGE[15], |_: &LunixModel, s: &State| {
             s.ghost.epoch_owners.count_ones() >= 3
+        }),
+        cov_bit!(cov2, COVERAGE[16], COV_ZOMBIE_PUT_AFTER_EPOCH),
+        cov_bit!(cov2, COVERAGE[17], COV_ZOMBIE_GC_AFTER_EPOCH),
+        cov_bit!(cov2, COVERAGE[18], COV_TWO_PUTS),
+        cov_bit!(cov2, COVERAGE[19], COV_TWO_DELETES),
+        cov_bit!(cov2, COVERAGE[20], COV_EVICT_ABSENT),
+        cov_bit!(cov2, COVERAGE[21], COV_DEDUP_EVICTED),
+        cov_bit!(cov3, COVERAGE[22], COV3_EPOCH_LOST),
+        cov_bit!(cov3, COVERAGE[23], COV3_EPOCH_EQUAL),
+        cov_bit!(cov3, COVERAGE[24], COV3_ACQ_LOST),
+        cov_bit!(cov3, COVERAGE[25], COV3_ACQ_RECLAIM),
+        cov_bit!(cov3, COVERAGE[26], COV3_RENEW_LOST),
+        cov_bit!(cov3, COVERAGE[27], COV3_CDEL_LATE),
+        cov_bit!(cov3, COVERAGE[28], COV3_CDEL_KEEPS_EPOCH),
+        cov_bit!(cov3, COVERAGE[29], COV3_STALE_ATTACH),
+        Property::sometimes(COVERAGE[30], |_: &LunixModel, s: &State| {
+            s.owners.iter().any(|w| w.cov & COVO_FENCED_DETACH != 0)
+        }),
+        Property::sometimes(COVERAGE[31], |_: &LunixModel, s: &State| {
+            s.owners
+                .iter()
+                .any(|w| w.cov & COVO_FENCED_DETACH != 0 && w.phase == Phase::Live && w.epoch >= 2)
+        }),
+        Property::sometimes(COVERAGE[33], |_: &LunixModel, s: &State| {
+            s.owners.iter().any(|w| w.cov & COVO_READBACK != 0)
+        }),
+        Property::sometimes(COVERAGE[32], |_: &LunixModel, s: &State| {
+            s.owners.iter().any(|w| {
+                w.cov & COVO_AFTER_LEASE_GONE != 0
+                    && matches!(w.phase, Phase::Claiming | Phase::Live)
+            })
         }),
     ]
 }
@@ -217,7 +318,8 @@ fn i4(s: &State) -> bool {
 }
 
 fn i5(m: &LunixModel, s: &State) -> bool {
-    if m.p.advisory {
+    // A lease deleted under a valid tenure voids the premise (R5).
+    if m.p.advisory || s.ghost.lease_gone_live {
         return true;
     }
     let valid =
@@ -257,18 +359,22 @@ fn i6(s: &State) -> bool {
 /// remove nothing a later chain names). A DELETE that has landed shows as I3.
 fn i7(s: &State) -> bool {
     let newest = newest_full(&s.bucket.commits, crate::state::MAXS_U8).map_or(0, |(_, f)| f.names);
-    s.owners.iter().all(|d| match d.ginf {
-        None => true,
-        Some(x) => {
-            let b = crate::state::bit(x);
-            newest & b == 0
-                && s.owners.iter().all(|o| {
-                    o.lchain
-                        .iter()
-                        .flatten()
-                        .all(|c| c.kind != Kind::Full || c.epoch <= d.ginf_ep || c.names & b == 0)
-                })
-        }
+    s.owners.iter().all(|d| {
+        [(d.ginf, d.ginf_ep), (d.zginf, d.zginf_ep)]
+            .iter()
+            .all(|&(x, ep)| match x {
+                None => true,
+                Some(x) => {
+                    let b = crate::state::bit(x);
+                    newest & b == 0
+                        && s.owners.iter().all(|o| {
+                            o.lchain
+                                .iter()
+                                .flatten()
+                                .all(|c| c.kind != Kind::Full || c.epoch <= ep || c.names & b == 0)
+                        })
+                }
+            })
     })
 }
 
@@ -276,10 +382,24 @@ fn i8(s: &State) -> bool {
     !s.ghost.i8_viol
 }
 
+/// The floor never exceeds what the owner verified, and an attach never
+/// completes against a tip below the floor (Rollback).
 fn i9(s: &State) -> bool {
-    s.owners
-        .iter()
-        .all(|w| w.floor <= w.pubtip && w.floor <= s.agree_len(w))
+    !s.ghost.rollback_att
+        && s.owners
+            .iter()
+            .all(|w| w.floor <= w.pubtip && w.floor <= s.agree_len(w))
+}
+
+/// No commit at or above the chain floor of the bucket is deleted, and (with
+/// the M2b commit delete, `Params::cdel_flight`) the newest EPOCH stays (G13).
+fn i13(m: &LunixModel, s: &State) -> bool {
+    let bf = s.bf();
+    let tip = s.btip();
+    (bf..tip).all(|i| s.bucket.cdel & (1u8 << i) == 0)
+        && (!m.p.cdel_flight
+            || s.newest_epoch()
+                .is_none_or(|i| s.bucket.cdel & (1u8 << i) == 0))
 }
 
 fn i10(s: &State) -> bool {

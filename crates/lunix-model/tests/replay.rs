@@ -6,7 +6,7 @@ mod common;
 use std::time::Duration;
 
 use common::{mutant_bounds, until, Rng};
-use lunix_model::{Action, LunixModel, Mutant, Params, Trace};
+use lunix_model::{Action, Family, LunixModel, Mutant, Params, Trace};
 use stateright::Model;
 
 fn roundtrip(model: &LunixModel, actions: &[Action]) {
@@ -43,7 +43,9 @@ fn sample(model: &LunixModel, seed: u64, len: usize) -> Vec<Action> {
 
 #[test]
 fn trace_roundtrip_sampled_paths() {
-    for p in [Params::gate_two(), Params::steal()] {
+    let mut configs = vec![Params::gate_two(), Params::steal(), Params::normal()];
+    configs.extend(Family::ALL.iter().map(|f| Params::family(*f)));
+    for p in configs {
         let model = LunixModel::new(p);
         let mut longest = 0;
         for seed in 1..=200u64 {

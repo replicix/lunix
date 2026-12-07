@@ -5,7 +5,7 @@
 use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
-use lunix_model::{Action, LunixModel, Mutant, Params, State};
+use lunix_model::{Action, Family, LunixModel, Mutant, Params, State};
 use stateright::{Checker, HasDiscoveries, Model, Path};
 
 /// Checker threads: `LUNIX_MODEL_THREADS`, default 8 (the gate's setting).
@@ -115,7 +115,7 @@ pub fn report(label: &str, run: &Run) {
     );
 }
 
-pub fn every_mutant() -> [Mutant; 18] {
+pub fn every_mutant() -> [Mutant; 21] {
     Mutant::ALL
 }
 
@@ -153,7 +153,93 @@ pub fn mutant_bounds(m: Mutant) -> Params {
             backlog: 1,
             ..a
         },
+        // M2b mutants need the switch that shows them (a deleted lease, a stale
+        // tip, the commit delete in flight): the bounds of their family.
+        // EMAX 4: the correct model's epoch is below the bound, so the replay
+        // without the mutant is not refused by the bound.
+        Mutant::EpochFromLeaseOnly => Params {
+            emax: 4,
+            ..Params::family(Family::LeaseAndTip)
+        },
+        Mutant::RollbackUnchecked => Params::family(Family::LeaseAndTip),
+        Mutant::CommitDeleteNewestConfig => Params::family(Family::LostResponses),
         _ => a,
     }
     .with_mutant(m)
+}
+
+/// The plan's cap: 30 minutes.
+pub const CAP: Duration = Duration::from_secs(30 * 60);
+
+/// Coverage at a bound (lead decision, Opus M2): with the coverage ghosts on,
+/// depth-first search stops once every coverage property that the
+/// configuration can reach has an example. `only_new` asks for the M2b
+/// properties of the switches that are on and nothing else.
+pub fn coverage(p: Params, label: &str, only_new: bool, skip: &[&str]) {
+    use lunix_model::props::coverage_names;
+    let p = Params { track: true, ..p };
+    let mut want = coverage_names(&p, only_new);
+    want.retain(|n| !skip.contains(n));
+    assert!(!want.is_empty(), "{label}: no coverage property to prove");
+    let c = LunixModel::new(p)
+        .checker()
+        .threads(threads())
+        .finish_when(HasDiscoveries::AllOf(BTreeSet::from_iter(
+            want.iter().copied(),
+        )))
+        .target_state_count(1_500_000_000)
+        .timeout(CAP)
+        .spawn_dfs()
+        .join();
+    let found = c.discoveries();
+    for n in &want {
+        eprintln!(
+            "{label} {n}: {}",
+            if found.contains_key(n) {
+                "reached"
+            } else {
+                "NOT REACHED"
+            }
+        );
+    }
+    eprintln!(
+        "{label}: generated {} unique {} done {}",
+        c.state_count(),
+        c.unique_state_count(),
+        c.is_done()
+    );
+    for n in &want {
+        assert!(found.contains_key(n), "{label}: {n} is not reached");
+    }
+    // Every witness is a real path: it replays through `next_state`, every
+    // always-property holds along it, and its trace survives the JSON round
+    // trip (M17 replays it).
+    let model = LunixModel::new(p);
+    let always: Vec<_> = model
+        .properties()
+        .into_iter()
+        .filter(|q| q.expectation == stateright::Expectation::Always)
+        .collect();
+    for n in &want {
+        let path = found.get(n).expect("checked above");
+        let actions = path.clone().into_actions();
+        let mut s = model.init_states()[0];
+        for a in &actions {
+            s = model
+                .next_state(&s, *a)
+                .unwrap_or_else(|| panic!("{label} {n}: {a:?} is not enabled on replay"));
+            for q in &always {
+                assert!(
+                    (q.condition)(&model, &s),
+                    "{label} {n}: {} fails along the witness after {a:?}",
+                    q.name
+                );
+            }
+        }
+        let trace = lunix_model::Trace::from_actions(&model, &actions).expect("replays");
+        let back = lunix_model::Trace::from_json(&trace.to_json()).expect("reads back");
+        assert_eq!(trace, back, "{label} {n}: round trip");
+        back.verify(&model).expect("verifies");
+        eprintln!("{label} {n}: witness of {} steps replays", actions.len());
+    }
 }
