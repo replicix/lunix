@@ -220,6 +220,11 @@ pub enum TokenError {
     /// The authority is fenced: nothing destructive may run.
     #[error("the attach is fenced")]
     NotLive,
+    /// The authority is still `Claiming`: the claim minted the token but the
+    /// caller has not confirmed it to the authority yet (`confirm`), so no
+    /// destructive step may run (fail closed between `claim` and `confirm`).
+    #[error("the attach has not confirmed its EPOCH to the authority")]
+    NotConfirmed,
 }
 
 /// Proof that this attach's own EPOCH is confirmed (I12).
@@ -272,7 +277,7 @@ impl EpochConfirmed {
     }
 
     /// The token must belong to `volume` and to the epoch `auth` is at, and
-    /// the authority must be `Live` or `Fencing`.
+    /// the authority must be `Live` or `Fencing` (not `Claiming`).
     ///
     /// # Errors
     /// [`TokenError`].
@@ -288,6 +293,7 @@ impl EpochConfirmed {
         }
         match auth.fence() {
             FenceState::Live | FenceState::Fencing { .. } => Ok(()),
+            FenceState::Claiming => Err(TokenError::NotConfirmed),
             FenceState::Fenced => Err(TokenError::NotLive),
         }
     }

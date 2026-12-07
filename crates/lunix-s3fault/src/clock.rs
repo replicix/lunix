@@ -43,4 +43,10 @@ impl Clock for TokioClock {
     fn monotonic(&self) -> Duration {
         Instant::now().saturating_duration_since(self.origin)
     }
+
+    /// A blocking sleep on the thread's real time; async code uses tokio's own
+    /// timers and never calls this.
+    fn sleep(&self, d: Duration) {
+        std::thread::sleep(d);
+    }
 }

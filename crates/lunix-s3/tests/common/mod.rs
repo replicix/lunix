@@ -204,4 +204,8 @@ impl lunix_iface::clock::Clock for TokioMono {
     fn monotonic(&self) -> Duration {
         self.0.elapsed()
     }
+
+    fn sleep(&self, d: Duration) {
+        std::thread::sleep(d);
+    }
 }
