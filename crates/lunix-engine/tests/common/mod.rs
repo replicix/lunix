@@ -1046,6 +1046,51 @@ impl Vol {
         }
     }
 
+    /// Appends an EPOCH (or, with `config`, a detached CONFIG) commit at
+    /// `epoch` above the durable chain tip, as an attach's `install` does:
+    /// the volume must be stopped. Returns its `commit_seq`.
+    pub fn put_control(&mut self, config: bool, epoch: u64) -> CommitSeq {
+        use lunix_format::commit::{CommitKind, CommonHeader, ConfigCommit, EpochCommit};
+        use lunix_format::Epoch;
+        let store = MemStore::from_image(&self.store);
+        let tip = CommitStore::tip(&store).expect("tip").expect("a commit");
+        let bytes = CommitStore::get(&store, tip).expect("tip bytes");
+        let parent = self.codec.open_commit(tip, &bytes).expect("open tip");
+        let seq = tip.next().expect("next seq");
+        let common = CommonHeader {
+            kind: if config {
+                CommitKind::Config
+            } else {
+                CommitKind::Epoch
+            },
+            commit_seq: seq,
+            epoch: Epoch(epoch),
+            parent_hash: self.codec.object_hash(&bytes),
+            created_at: TimeMs(self.clock.now().0.max(parent.common().created_at.0)),
+        };
+        let commit = if config {
+            Commit::Config(ConfigCommit {
+                common,
+                config_version: 1,
+                detached: true,
+                authority: String::new(),
+                policy_ver: 0,
+                backends: Vec::new(),
+                policy: Vec::new(),
+            })
+        } else {
+            Commit::Epoch(EpochCommit {
+                common,
+                claim_nonce: [7; 16],
+                authority: None,
+            })
+        };
+        let sealed = self.codec.seal_commit(&commit).expect("seal control");
+        CommitStore::put(&store, seq, &sealed.bytes).expect("put control");
+        self.store = store.close();
+        seq
+    }
+
     /// Takes the durable images of a stopped or crashed volume.
     pub fn absorb(&mut self, p: Pieces, seed: u64) {
         self.store = p.store.crash(seed);

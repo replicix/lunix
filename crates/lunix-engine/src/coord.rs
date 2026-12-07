@@ -37,6 +37,7 @@ use lunix_format::commit::{Commit, CommitKind, CommonHeader, Full};
 use lunix_format::local::{CheckpointSlot, RollbackFloor};
 use lunix_format::segment::FooterBody;
 use lunix_format::{CommitSeq, Epoch, Hint, SegId, TimeMs, WriteSeq};
+use lunix_iface::chain::expected_chain_floor;
 use lunix_iface::clock::Clock;
 use lunix_iface::gc::{Collector, DeadSince, GcProgress, GcState, GcView, Moved};
 use lunix_iface::journal::WriteSeqRange;
@@ -72,13 +73,31 @@ const GC_SHARE_STALLS: u32 = 8;
 /// jstall): the collector gets this much after each cut, never nothing.
 pub(crate) const GC_YIELD_STEPS: u32 = 1;
 
+/// The newest commit of the local chain, whatever its kind: what the next
+/// commit links to. It is the newest FULL's commit until an EPOCH or CONFIG
+/// commit is installed above it.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ChainTip {
+    /// Its `commit_seq`.
+    pub(crate) seq: CommitSeq,
+    /// BLAKE3 of its stored bytes (the next `parent_hash`).
+    pub(crate) hash: [u8; 32],
+    /// Its epoch (the next commit's epoch may not be lower).
+    pub(crate) epoch: Epoch,
+    /// Its `created_at` (the writer clamp of the next commit, D17).
+    pub(crate) created_at: TimeMs,
+}
+
 /// The coordinator's state, under the engine's coordinator mutex.
 pub(crate) struct Coord {
-    /// The durable tip.
+    /// The newest FULL: the map root, the cut and the size the engine runs
+    /// on. Not the newest commit once a control commit sits above it
+    /// (`chain_tip`).
     pub(crate) tip: Full,
-    /// BLAKE3 of the tip's stored bytes (the next `parent_hash`).
-    pub(crate) tip_hash: [u8; 32],
-    /// The retained FULL commits, `chain_floor ..= tip`, authenticated.
+    /// The newest commit of any kind.
+    pub(crate) chain_tip: ChainTip,
+    /// The retained commits of every kind, `chain_floor ..= chain_tip`,
+    /// authenticated.
     pub(crate) retained: Vec<Commit>,
     /// Monotonic time of the last commit (the `T` trigger).
     pub(crate) last_commit_at: Duration,
@@ -161,7 +180,7 @@ impl Coord {
     ) -> Self {
         Self {
             tip: rec.tip.clone(),
-            tip_hash: rec.tip_hash,
+            chain_tip: rec.chain_tip,
             retained: rec.retained.clone(),
             last_commit_at: now,
             moved: Vec::new(),
@@ -853,6 +872,24 @@ impl Inner {
         c
     }
 
+    /// The `chain_floor` of the FULL about to be written at `commit_seq`: the
+    /// older of the last `retain_last` FULLs (this one counts), with EPOCH and
+    /// CONFIG commits in between not counted, never below the newest FULL's
+    /// floor. The rule is `lunix_iface::chain::expected_chain_floor`, which
+    /// fsck applies to what is stored.
+    fn chain_floor_for(&self, co: &Coord, commit_seq: CommitSeq) -> Result<CommitSeq> {
+        let history = co
+            .retained
+            .iter()
+            .rev()
+            .map(|c| (c.common().commit_seq, c.kind()));
+        let kinds = std::iter::once((commit_seq, CommitKind::Full)).chain(history);
+        let expected = expected_chain_floor(kinds, self.cfg.retain_last).ok_or(Error::Invalid {
+            why: "the history of a FULL holds no FULL",
+        })?;
+        Ok(expected.max(co.tip.chain_floor))
+    }
+
     fn cut_and_commit(
         &self,
         co: &mut Coord,
@@ -865,10 +902,10 @@ impl Inner {
         // authority changes only under a control hold, never mid-cut). Judged
         // before anything is written.
         let epoch = self.authority.epoch();
-        if epoch < co.tip.common.epoch {
+        if epoch < co.chain_tip.epoch {
             return Err(CutFail::EpochRegressed {
                 authority: epoch,
-                parent: co.tip.common.epoch,
+                parent: co.chain_tip.epoch,
             });
         }
         // C2: the MVCC cut and the ledger bounds.
@@ -1035,10 +1072,10 @@ impl Inner {
         self.full.cut_alive(self.clock.monotonic());
         point!(self.points, "engine.c5.map_sealed");
         // C6: the FULL commit, the durability point of the cut.
-        let parent = &co.tip;
-        let commit_seq = parent.common.commit_seq.next().map_err(Error::from)?;
-        let keep = u64::from(self.cfg.retain_last.max(1)) - 1;
-        let chain_floor = CommitSeq(commit_seq.0.saturating_sub(keep)).max(parent.chain_floor);
+        // The next commit follows the chain tip, which a control commit may
+        // have moved above the newest FULL.
+        let commit_seq = co.chain_tip.seq.next().map_err(Error::from)?;
+        let chain_floor = self.chain_floor_for(co, commit_seq)?;
         let index_packs = match self.index.runs() {
             Ok(r) => r.into_iter().map(|r| r.id).collect(),
             Err(e) => {
@@ -1051,9 +1088,9 @@ impl Inner {
                 kind: CommitKind::Full,
                 commit_seq,
                 epoch,
-                parent_hash: co.tip_hash,
+                parent_hash: co.chain_tip.hash,
                 // D17 writer clamp: never before the parent.
-                created_at: TimeMs(self.clock.now().0.max(parent.common.created_at.0)),
+                created_at: TimeMs(self.clock.now().0.max(co.chain_tip.created_at.0)),
             },
             cut_seq: WriteSeq(c),
             size,
@@ -1082,11 +1119,16 @@ impl Inner {
             64 << 10,
             sealed.bytes.len() as u64,
         );
+        co.chain_tip = ChainTip {
+            seq: commit_seq,
+            hash: sealed.hash,
+            epoch,
+            created_at: full.common.created_at,
+        };
         co.tip = full;
         if let Some(refs) = &self.refs {
             lock(refs).seal_cut(commit_seq, self.clock.monotonic());
         }
-        co.tip_hash = sealed.hash;
         self.full.note_cut(prev, c, commit_seq.0);
         self.publish_tip(co);
         co.retained.push(commit);

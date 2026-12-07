@@ -29,6 +29,7 @@ use lunix_iface::store::{SegmentFooters, SegmentStore, SweepReport, SweepRequest
 use lunix_iface::Result;
 
 use crate::config::{EngineConfig, OnJournalDamage};
+use crate::coord::ChainTip;
 use crate::deps::EngineDeps;
 use crate::error::OpenError;
 use crate::points::Points;
@@ -36,11 +37,15 @@ use crate::points::Points;
 /// What `open` found and did.
 #[derive(Clone, Debug, Default)]
 pub struct RecoveryReport {
-    /// The verified tip.
+    /// The newest FULL at or below the chain tip (the commit the map, the
+    /// journal replay and `chain_floor` come from).
     pub tip: CommitSeq,
+    /// The newest commit of any kind: `tip`, or an EPOCH or CONFIG commit
+    /// above it.
+    pub chain_tip: CommitSeq,
     /// Its cut (the journal recovery floor).
     pub cut_seq: WriteSeq,
-    /// The tip's `chain_floor`.
+    /// The newest FULL's `chain_floor`.
     pub chain_floor: CommitSeq,
     /// Journal records replayed into the overlay.
     pub replayed: usize,
@@ -71,8 +76,10 @@ pub struct RecoveryReport {
 
 /// What recovery hands to the engine.
 pub(crate) struct Recovered {
+    /// The newest FULL at or below the chain tip.
     pub(crate) tip: Full,
-    pub(crate) tip_hash: [u8; 32],
+    /// The newest commit of any kind.
+    pub(crate) chain_tip: ChainTip,
     pub(crate) retained: Vec<Commit>,
     pub(crate) map: Arc<dyn BlockMap>,
     pub(crate) stats: Option<EngineStats>,
@@ -245,26 +252,71 @@ fn refuse_worthy(rec: &lunix_iface::journal::Recovered) -> bool {
     rec.duplicate.is_some() || rec.gap_at.is_some_and(|g| g <= rec.flushed)
 }
 
+/// The newest FULL at or below the chain tip `commit` (at `seq`): the tip
+/// itself, or the first FULL below the EPOCH and CONFIG commits that sit above
+/// it. Those two kinds change neither the map nor the journal's cut; any other
+/// kind between the tip and the FULL is refused.
+fn newest_full(
+    d: &EngineDeps,
+    tip: Commit,
+    tip_seq: CommitSeq,
+) -> std::result::Result<Full, OpenError> {
+    let mut commit = tip;
+    let mut seq = tip_seq;
+    loop {
+        match commit {
+            Commit::Full(f) => return Ok(f),
+            Commit::Epoch(_) | Commit::Config(_) => {}
+            Commit::Delta(_) | Commit::Transfer(_) => {
+                return Err(OpenError::UnsupportedCommit {
+                    seq,
+                    kind: commit.kind(),
+                })
+            }
+        }
+        let Some(below) = seq.0.checked_sub(1) else {
+            return Err(OpenError::NoFullInWindow { tip: tip_seq });
+        };
+        seq = CommitSeq(below);
+        let broken = |source| OpenError::BrokenChain {
+            tip: tip_seq,
+            source,
+        };
+        let bytes = d.commits.get(seq).map_err(broken)?;
+        commit = d.commit_codec.open_commit(seq, &bytes).map_err(broken)?;
+    }
+}
+
 pub(crate) fn recover(
     cfg: &EngineConfig,
     d: &EngineDeps,
     points: &Points,
 ) -> std::result::Result<Recovered, OpenError> {
     let cs = u64::from(cfg.chunk_size);
-    // 1. The tip and the retained chain, authenticated; no fallback.
+    // 1. The chain tip and the retained chain, authenticated; no fallback.
+    // The chain tip is the newest commit of any kind (an EPOCH or CONFIG
+    // commit may sit above the newest FULL); `tip` is that FULL.
     let volume_hash = d.commit_codec.object_hash(&d.dir.volume_bytes()?);
     let tip_seq = d.commits.tip()?.ok_or(OpenError::NoCommit)?;
     let tip_bytes = d.commits.get(tip_seq)?;
-    let tip = d
+    let chain_commit = d
         .commit_codec
         .open_commit(tip_seq, &tip_bytes)
         .map_err(|source| OpenError::TipUnauthenticated {
             tip: tip_seq,
             source,
         })?;
-    let Commit::Full(tip) = tip else {
-        return Err(OpenError::TipNotFull { tip: tip_seq });
-    };
+    let chain_common = *chain_commit.common();
+    let tip = newest_full(d, chain_commit, tip_seq)?;
+    let authority = d.authority.epoch();
+    if authority < chain_common.epoch
+        || (authority != lunix_format::Epoch(0) && authority == chain_common.epoch)
+    {
+        return Err(OpenError::StaleEpoch {
+            authority,
+            chain_tip: chain_common.epoch,
+        });
+    }
     if !tip.size.is_multiple_of(cs) {
         return Err(OpenError::Config(
             "volume size is not a multiple of the chunk size",
@@ -295,7 +347,7 @@ pub(crate) fn recover(
         if tip_seq > f.max_commit_seq {
             let link = lunix_iface::chain::Link {
                 seq: tip_seq,
-                common: tip.common,
+                common: chain_common,
                 hash: tip_hash,
             };
             check_floor_on_path(cfg, d, &link, f, &volume_hash)?;
@@ -468,7 +520,8 @@ pub(crate) fn recover(
         }
     }
     let report = RecoveryReport {
-        tip: tip_seq,
+        tip: tip.common.commit_seq,
+        chain_tip: tip_seq,
         cut_seq: tip.cut_seq,
         chain_floor: tip.chain_floor,
         replayed: rec.records.len(),
@@ -485,7 +538,12 @@ pub(crate) fn recover(
     };
     Ok(Recovered {
         tip,
-        tip_hash,
+        chain_tip: ChainTip {
+            seq: tip_seq,
+            hash: tip_hash,
+            epoch: chain_common.epoch,
+            created_at: chain_common.created_at,
+        },
         retained,
         map,
         stats,
