@@ -251,6 +251,9 @@ fn params(pause: bool) -> Params {
         pause,
         ..Params::normal()
     }
+    // The M2 model: every M2b widening off. F4 and F5 use none of them (lost
+    // responses, a deleted lease, stale tips, per-process slots).
+    .narrow()
 }
 
 /// F4: a partition. Live, no renewal by `valid_until` -> Fencing, healed in
