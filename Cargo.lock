@@ -2357,6 +2357,7 @@ dependencies = [
  "futures",
  "lunix-crypto",
  "lunix-format",
+ "lunix-gc",
  "lunix-iface",
  "lunix-model",
  "lunix-s3",
