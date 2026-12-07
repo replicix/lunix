@@ -164,7 +164,7 @@ Added to the M8 list: with C7 no longer raising the floor, a floor **above** a c
 
 ## Follow-up (Fable re-check of 797654ad: R-1, R-3 and NITs)
 
-Branch `p2/publish-r1` on main `04ea9e94`. Additions only; no format, iface or ownership change (the new test file matches `publish_*.rs`).
+Branch `p2/publish-r1` on main `04ea9e94`. `tools/ci.sh` green: workspace step 2 340 passed, 0 failed, 52 ignored; `check-features` ok; `check-ownership: publish ok (10 changed paths)` in host and git mode, 0 lines removed from `tools/ownership.toml`; fmt and clippy `-D warnings` clean. Additions only; no format, iface or ownership change (the new test file matches `publish_*.rs`).
 
 | item | resolution |
 |---|---|
