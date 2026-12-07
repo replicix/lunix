@@ -55,6 +55,12 @@ proptest! {
         probes in prop::collection::vec(0u64..30_000, 3..8),
     ) {
         let n = CASES.fetch_add(1, Ordering::SeqCst);
+        if n % 2500 == 0 {
+            eprintln!(
+                "owner_validity_ends_before_any_takeover: case {n}, validity checks so far {}",
+                VALID_CHECKS.load(Ordering::SeqCst)
+            );
+        }
         let mode = MODES[usize::try_from(n % 3).expect("small")];
         let rig = rig_for(mode);
         let wall = |skew: i64| TimeMs(u64::try_from(i64::try_from(BASE_WALL).expect("fits") + skew).expect("positive"));

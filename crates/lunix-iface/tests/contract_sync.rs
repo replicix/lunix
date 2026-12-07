@@ -54,7 +54,10 @@ fn fence_states_admit_writes_only_when_live() {
     };
     assert!(FenceState::Live.admits_writes());
     assert!(!fencing.admits_writes(), "Fencing parks writes");
-    assert!(!FenceState::Claiming.admits_writes(), "Claiming parks writes");
+    assert!(
+        !FenceState::Claiming.admits_writes(),
+        "Claiming parks writes"
+    );
     assert!(
         !FenceState::Claiming.is_fenced(),
         "Claiming is not terminal: it leaves for Live"

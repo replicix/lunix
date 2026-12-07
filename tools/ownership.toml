@@ -1149,6 +1149,19 @@ paths = ["crates/lunix-iface/src/contract/sync.rs"]
 
 [lease]
 paths = ["crates/lunix-sync/src/lease/**", "crates/lunix-sync/tests/lease_*.rs", "tools/ownership.toml"]
+# Added at M6 (additions only): the test fixtures directory; the Clock::sleep seam, CLOCK_BOOTTIME and
+# FenceState::Claiming in the iface (with EpochConfirmed::check refusing Claiming, and the contract test);
+# the two other Clock implementations; StaleGet in the fault store; the chain_race path assertions;
+# the model dev-dependency for the F4 and F5 replay.
+paths = [
+  "crates/lunix-sync/tests/lease_common/**", "crates/lunix-sync/Cargo.toml",
+  "crates/lunix-iface/src/clock.rs", "crates/lunix-iface/src/sync.rs", "crates/lunix-iface/tests/contract_sync.rs",
+  "crates/lunix-sync/src/chain/claim.rs", "crates/lunix-sync/tests/chain_claim.rs", "crates/lunix-sync/tests/chain_race.rs",
+  "crates/lunix-s3/tests/common/mod.rs",
+  "crates/lunix-s3fault/README.md", "crates/lunix-s3fault/src/bucket.rs", "crates/lunix-s3fault/src/clock.rs",
+  "crates/lunix-s3fault/src/lib.rs", "crates/lunix-s3fault/src/script.rs", "crates/lunix-s3fault/src/store.rs",
+  "crates/lunix-s3fault/tests/faults.rs", "crates/lunix-s3fault/tests/script_gen.rs",
+]
 
 [publish]
 paths = ["crates/lunix-sync/src/publish/**", "crates/lunix-sync/tests/publish_*.rs", "tools/ownership.toml"]

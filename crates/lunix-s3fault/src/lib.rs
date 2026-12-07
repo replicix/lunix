@@ -40,7 +40,10 @@ pub mod script;
 pub mod scripted_http;
 pub mod store;
 
-pub use bucket::{Bucket, BucketBuilder, BucketImage, OpenUpload, Preset, STALE_GET_DEPTH, STALE_GET_MAX, UNDO_DEPTH};
+pub use bucket::{
+    Bucket, BucketBuilder, BucketImage, OpenUpload, Preset, STALE_GET_DEPTH, STALE_GET_MAX,
+    UNDO_DEPTH,
+};
 pub use clock::TokioClock;
 pub use multipart::{CompleteMode, FaultyUpload};
 pub use oplog::{Counters, HeldOp, OpRecord, Outcome};

@@ -311,7 +311,10 @@ fn run(weak: &Weak<Shared>, clock: &dyn lunix_iface::clock::Clock, stop: &Atomic
         if dw > dm.saturating_add(JUMP_SLACK) {
             // The wall clock ran ahead: a paused guest, or a clock step.
             let ahead = dw.saturating_sub(dm);
-            tracing::warn!(?ahead, "wall clock ran ahead of the monotonic clock: renewing now");
+            tracing::warn!(
+                ?ahead,
+                "wall clock ran ahead of the monotonic clock: renewing now"
+            );
             if ahead > a.0.cfg.skew_allowance {
                 a.0.curtail(mono);
             }

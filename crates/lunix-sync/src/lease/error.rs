@@ -15,7 +15,9 @@ pub enum ConfigError {
     #[error("the skew allowance is not below the ttl")]
     SkewNotBelowTtl,
     /// A renewal could not finish before the validity ends.
-    #[error("renew + retry spacing + call cap ({need:?}) is not below ttl - allowance ({validity:?})")]
+    #[error(
+        "renew + retry spacing + call cap ({need:?}) is not below ttl - allowance ({validity:?})"
+    )]
     RenewTooSlow {
         /// `renew + poll + call_cap`.
         need: Duration,

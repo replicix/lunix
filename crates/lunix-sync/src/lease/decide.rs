@@ -52,12 +52,7 @@ pub fn expired(deadline: TimeMs, now: TimeMs, allowance: Duration) -> bool {
 }
 
 /// Decides per the table of the module docs of [`acquire`](super::acquire).
-pub fn decide(
-    seen: &Observed<'_>,
-    me: &Owner,
-    mode: AcquireMode,
-    allowance: Duration,
-) -> Decision {
+pub fn decide(seen: &Observed<'_>, me: &Owner, mode: AcquireMode, allowance: Duration) -> Decision {
     let next = |prev: u64| -> Result<u64, u64> {
         match prev.max(seen.mint_base).checked_add(1) {
             Some(e) if e < ObjId::EPOCH_LIMIT - 1 => Ok(e),

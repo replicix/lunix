@@ -40,7 +40,10 @@ impl Authority {
                     if w.pending.iter().any(|r| r.bytes == g.body) {
                         w.version = g.version;
                     } else if g.version != w.version {
-                        tracing::warn!(epoch = s.epoch.0, "release: the lease is not ours any more");
+                        tracing::warn!(
+                            epoch = s.epoch.0,
+                            "release: the lease is not ours any more"
+                        );
                         return Released::NotConfirmed;
                     }
                 }

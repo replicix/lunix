@@ -41,10 +41,19 @@ impl ControlCommits for CountingEngine<'_, '_> {
     fn seal(&self, hold: &ControlHold, kind: ControlKind) -> lunix_iface::Result<SealedControl> {
         self.inner.seal(hold, kind)
     }
-    fn install(&self, hold: &ControlHold, sealed: &SealedControl) -> lunix_iface::Result<CommitSeq> {
+    fn install(
+        &self,
+        hold: &ControlHold,
+        sealed: &SealedControl,
+    ) -> lunix_iface::Result<CommitSeq> {
         self.inner.install(hold, sealed)
     }
-    fn adopt(&self, hold: &ControlHold, seq: CommitSeq, bytes: &[u8]) -> lunix_iface::Result<CommitSeq> {
+    fn adopt(
+        &self,
+        hold: &ControlHold,
+        seq: CommitSeq,
+        bytes: &[u8],
+    ) -> lunix_iface::Result<CommitSeq> {
         let out = self.inner.adopt(hold, seq, bytes);
         if out.is_ok() {
             self.adopts.fetch_add(1, Ordering::SeqCst);
@@ -198,7 +207,8 @@ fn race_round(vols: &[Vol; 3], round: u64, adopts: &AtomicU64) -> usize {
         });
         barrier.wait();
         spin(claimant_delay);
-        let claimed = claim_with_reconcile(&env, vol, &eng, adopts).expect("the lease holder claims");
+        let claimed =
+            claim_with_reconcile(&env, vol, &eng, adopts).expect("the lease holder claims");
         zombie_landed = z.join().expect("zombie thread");
         claimed
     });
@@ -379,7 +389,9 @@ fn claim_race_same_epoch_rivals() {
         own_retry_won.load(Ordering::SeqCst),
         rival_fenced.load(Ordering::SeqCst),
     );
-    eprintln!("claim_race_same_epoch_rivals: byte-equal own retry won {retry}, rivals fenced {fenced}");
+    eprintln!(
+        "claim_race_same_epoch_rivals: byte-equal own retry won {retry}, rivals fenced {fenced}"
+    );
     assert!(retry > 0, "the byte-equal own-retry path was never taken");
     assert!(fenced > 0, "the same-epoch rival path was never taken");
 }

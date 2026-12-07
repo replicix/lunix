@@ -143,7 +143,10 @@ impl Rig {
         };
         let out = self.env.backend.delete(&key, &fence).expect("delete");
         assert!(
-            matches!(out, lunix_s3::DeleteOutcome::Deleted | lunix_s3::DeleteOutcome::AlreadyGone),
+            matches!(
+                out,
+                lunix_s3::DeleteOutcome::Deleted | lunix_s3::DeleteOutcome::AlreadyGone
+            ),
             "{out:?}"
         );
     }
@@ -159,7 +162,12 @@ impl Rig {
         if self.env.stored(0).is_none() {
             self.env.seed_all(&b);
         }
-        let eng = FakeEngine::with_local(self.vol.codec(), &b, 3, lunix_iface::sync::AuthorityState::epoch(a).0);
+        let eng = FakeEngine::with_local(
+            self.vol.codec(),
+            &b,
+            3,
+            lunix_iface::sync::AuthorityState::epoch(a).0,
+        );
         // The local chain is the bucket's (sealing is not deterministic in every mode).
         for seq in 0..=3 {
             eng.push_local(seq, &self.env.stored(seq).expect("seeded commit"));
@@ -214,8 +222,7 @@ pub fn drive(
         // Wait until the thread has made `gets` reads and sleeps again, or is done.
         let mut spins = 0u64;
         while !done.load(Ordering::SeqCst)
-            && !(handle.calls(lunix_s3fault::OpKind::Get, "lease") >= gets
-                && clock.sleepers() == 1)
+            && !(handle.calls(lunix_s3fault::OpKind::Get, "lease") >= gets && clock.sleepers() == 1)
         {
             spins += 1;
             assert!(spins < 200_000_000, "the thread never slept");

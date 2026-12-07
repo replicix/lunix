@@ -199,10 +199,7 @@ impl Acquirer {
                 seen_epoch = seen_epoch.max(l.epoch.0);
             }
             let own_epoch = own.load().map_err(AcquireError::Own)?;
-            let mint_base = fresh
-                .0
-                .max(own_epoch.unwrap_or(0))
-                .max(seen_epoch);
+            let mint_base = fresh.0.max(own_epoch.unwrap_or(0)).max(seen_epoch);
             let now = self.clock.now();
             let decision = decide(
                 &Observed {
@@ -278,11 +275,7 @@ impl Acquirer {
                 cluster: self.owner.cluster.clone(),
                 transferred_to: None,
             };
-            let bytes = Bytes::from(
-                self.codec
-                    .seal_lease(&body)
-                    .map_err(AcquireError::Store)?,
-            );
+            let bytes = Bytes::from(self.codec.seal_lease(&body).map_err(AcquireError::Store)?);
             tries.push(Try {
                 epoch,
                 sent: Sent {
