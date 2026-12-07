@@ -73,8 +73,8 @@ Outside the module (the `lease` block of `tools/ownership.toml`, additions only,
 
 ## Gates
 
-`tools/ci.sh` on the final tree: **`ci: all green`**, 3 004 tests passed, 0 failed, 51 ignored (the ignored are phase 1 and provider
-cells, none in M6); `check-features: ok`; `check-ownership: lease ok (35 changed paths)`; fmt and clippy `-D warnings` clean
+`tools/ci.sh` on the final tree: **`ci: all green`** on `p2/lease-m` after the fix round, 3 020 tests passed, 0 failed, 65 ignored (the ignored are phase 1, provider and
+M2b model cells, none in M6); `check-features: ok`; `check-ownership: lease ok (38 changed paths)` (host mode and git mode against `origin/main..p2/lease-m`); fmt and clippy `-D warnings` clean
 (workspace, all targets). Phase 1 engine and fsck suites ran unchanged and green. (An earlier ci attempt stopped at `cargo fmt --check`
 on test files; fixed.)
 
