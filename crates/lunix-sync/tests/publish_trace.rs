@@ -77,8 +77,16 @@ fn compare_bucket(i: usize, a: A, s: &State, w: &World, strict: bool) {
                     }
                     _ => (false, 0),
                 };
-                assert!(kind_ok, "step {i} {a:?}: slot {slot}: model {:?}, real {c:?}", m.kind);
-                assert_eq!(epoch, u64::from(m.epoch), "step {i} {a:?}: slot {slot} epoch");
+                assert!(
+                    kind_ok,
+                    "step {i} {a:?}: slot {slot}: model {:?}, real {c:?}",
+                    m.kind
+                );
+                assert_eq!(
+                    epoch,
+                    u64::from(m.epoch),
+                    "step {i} {a:?}: slot {slot} epoch"
+                );
             }
             (m, r) => panic!(
                 "step {i} {a:?}: slot {slot}: model {:?}, real {}",
@@ -166,7 +174,9 @@ fn publish_with_the_old_owner_fenced_mid_way_replays() {
                 }
                 A::Publish(0) => {
                     if second != 0 {
-                        wait("the commit PUT is in flight", || !a.rig.env.bucket.held().is_empty());
+                        wait("the commit PUT is in flight", || {
+                            !a.rig.env.bucket.held().is_empty()
+                        });
                     }
                 }
                 A::LandPub(0, true) if second == 0 => {
@@ -175,7 +185,9 @@ fn publish_with_the_old_owner_fenced_mid_way_replays() {
                 }
                 A::LandPub(0, true) => {
                     a.rig.env.bucket.release_all();
-                    wait("A is fenced", || a.publisher().state() == PublishState::Fenced);
+                    wait("A is fenced", || {
+                        a.publisher().state() == PublishState::Fenced
+                    });
                     assert_eq!(a.auth().fence(), FenceState::Fenced);
                 }
                 A::Acquire(1, true, _) => {
@@ -193,7 +205,9 @@ fn publish_with_the_old_owner_fenced_mid_way_replays() {
                     let k = w.bucket_tip();
                     w.begin(k).expect("begin");
                 }
-                A::EpochPut(1) => claimed_b = Some(b.as_ref().expect("B").claim().expect("B's EPOCH")),
+                A::EpochPut(1) => {
+                    claimed_b = Some(b.as_ref().expect("B").claim().expect("B's EPOCH"))
+                }
                 A::EpochInstall(1) => {
                     let w = b.as_ref().expect("B");
                     let c = claimed_b.as_ref().expect("claimed");
@@ -211,7 +225,10 @@ fn publish_with_the_old_owner_fenced_mid_way_replays() {
             match wa.phase {
                 Phase::Fenced => assert_eq!(a.auth().fence(), FenceState::Fenced, "step {i}"),
                 Phase::Live => assert!(
-                    matches!(a.auth().fence(), FenceState::Live | FenceState::Fencing { .. }),
+                    matches!(
+                        a.auth().fence(),
+                        FenceState::Live | FenceState::Fencing { .. }
+                    ),
                     "step {i}: {:?}",
                     a.auth().fence()
                 ),
@@ -230,8 +247,16 @@ fn publish_with_the_old_owner_fenced_mid_way_replays() {
             .iter()
             .map(|r| r.commit_seq.0)
             .collect();
-        assert_eq!(roots, vec![second], "{mode:?}: the unpublished commit stays pinned");
+        assert_eq!(
+            roots,
+            vec![second],
+            "{mode:?}: the unpublished commit stays pinned"
+        );
         assert!(s.bucket.commits[2].is_some_and(|c| c.kind == Kind::Epoch && c.epoch == 2));
-        assert_ne!(a.rig.env.stored(second), a.eng.local_get(second), "A's commit never landed");
+        assert_ne!(
+            a.rig.env.stored(second),
+            a.eng.local_get(second),
+            "A's commit never landed"
+        );
     }
 }

@@ -22,7 +22,14 @@ const EVIDENCE: &[u8] = b"{\"time\":1,\"action\":\"delete\"}\n";
 /// until everything is published, or the publisher dies.
 fn scenario(w: &mut World, kill: Option<(&str, u64)>) -> bool {
     w.feed_as(1, Feed::default(), false);
-    w.feed_as(1, Feed { segs: 2, ..Feed::default() }, false);
+    w.feed_as(
+        1,
+        Feed {
+            segs: 2,
+            ..Feed::default()
+        },
+        false,
+    );
     w.feed_as(1, Feed::default(), false);
     w.store.put_evidence(1, EVIDENCE).expect("evidence");
     w.objs.put(ObjRef::Evidence(1), EVIDENCE.to_vec());
@@ -42,8 +49,18 @@ fn scenario(w: &mut World, kill: Option<(&str, u64)>) -> bool {
     let tip = w.eng.local_tip();
     let start = Instant::now();
     loop {
-        match w.publisher().drain(lunix_format::CommitSeq(tip), Duration::from_millis(100)) {
-            Ok(_) if w.publisher().status().authority_tip.is_some_and(|t| t.0 >= tip) => break,
+        match w
+            .publisher()
+            .drain(lunix_format::CommitSeq(tip), Duration::from_millis(100))
+        {
+            Ok(_)
+                if w.publisher()
+                    .status()
+                    .authority_tip
+                    .is_some_and(|t| t.0 >= tip) =>
+            {
+                break
+            }
             Ok(_) => {}
             Err(_) => return false,
         }
@@ -89,14 +106,19 @@ fn restart_and_converge(w: &mut World, pre: &std::collections::HashSet<String>, 
     if k > w.eng.local_tip() {
         w.eng.adopt_from(&w.rig.env, k);
     }
-    w.begin(k).unwrap_or_else(|e| panic!("{label}: begin({k}): {e}"));
+    w.begin(k)
+        .unwrap_or_else(|e| panic!("{label}: begin({k}): {e}"));
     let tip = w.eng.local_tip();
     let d = w
         .drain(tip)
         .unwrap_or_else(|e| panic!("{label}: drain: {e}"));
     assert_eq!(d, lunix_sync::publish::Drained::Done, "{label}");
     let claimed = w.go_live();
-    assert_eq!(claimed.seq().0, tip + 1, "{label}: the EPOCH follows the backlog");
+    assert_eq!(
+        claimed.seq().0,
+        tip + 1,
+        "{label}: the EPOCH follows the backlog"
+    );
     w.assert_chains_equal();
     let ops = w.rig.env.bucket.ops();
     let mut per: BTreeMap<String, usize> = BTreeMap::new();
@@ -119,7 +141,12 @@ fn restart_and_converge(w: &mut World, pre: &std::collections::HashSet<String>, 
 fn counting_run(mode: CryptoMode, chunk: u32) -> (BTreeMap<String, u64>, u64) {
     let mut w = World::new(mode, chunk);
     assert!(scenario(&mut w, None), "{mode:?}: the workload completes");
-    let hits = w.points.hits.lock().unwrap_or_else(|p| p.into_inner()).clone();
+    let hits = w
+        .points
+        .hits
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone();
     let puts = w.rig.env.bucket.counters().count(OpKind::Put);
     (hits, puts)
 }
@@ -128,9 +155,16 @@ fn counting_run(mode: CryptoMode, chunk: u32) -> (BTreeMap<String, u64>, u64) {
 fn every_crash_point_is_hit_by_the_workload_and_listed() {
     let (hits, _) = counting_run(CryptoMode::Integrity, 16_384);
     for p in POINTS {
-        assert!(hits.get(*p).copied().unwrap_or(0) >= 1, "{p} has no hit: {hits:?}");
+        assert!(
+            hits.get(*p).copied().unwrap_or(0) >= 1,
+            "{p} has no hit: {hits:?}"
+        );
     }
-    assert_eq!(hits.len(), POINTS.len(), "a point is hit that POINTS does not list: {hits:?}");
+    assert_eq!(
+        hits.len(),
+        POINTS.len(),
+        "a point is hit that POINTS does not list: {hits:?}"
+    );
 }
 
 #[test]
@@ -151,7 +185,8 @@ fn points_is_the_list_of_the_sources() {
             }
         }
     }
-    let listed: std::collections::BTreeSet<String> = POINTS.iter().map(|s| (*s).to_owned()).collect();
+    let listed: std::collections::BTreeSet<String> =
+        POINTS.iter().map(|s| (*s).to_owned()).collect();
     assert_eq!(found, listed, "POINTS and the point! sites differ");
 }
 
@@ -169,7 +204,10 @@ fn crash_matrix(mode: CryptoMode) {
                 let mut w = World::new(mode, chunk);
                 let pre = w.bucket_keys();
                 let finished = scenario(&mut w, Some((name, nth)));
-                assert!(!finished || w.points.killed.load(std::sync::atomic::Ordering::SeqCst), "{label}: the kill never happened");
+                assert!(
+                    !finished || w.points.killed.load(std::sync::atomic::Ordering::SeqCst),
+                    "{label}: the kill never happened"
+                );
                 restart_and_converge(&mut w, &pre, &label);
                 eprintln!("cell {label}: {:?}", t0.elapsed());
             }
@@ -184,7 +222,14 @@ fn crash_matrix(mode: CryptoMode) {
             // first publisher PUT only for the objects; arm after `open`.
             // `scenario` opens inside, so arm through a hook on first use.
             w.feed_as(1, Feed::default(), false);
-            w.feed_as(1, Feed { segs: 2, ..Feed::default() }, false);
+            w.feed_as(
+                1,
+                Feed {
+                    segs: 2,
+                    ..Feed::default()
+                },
+                false,
+            );
             w.feed_as(1, Feed::default(), false);
             w.store.put_evidence(1, EVIDENCE).expect("evidence");
             w.objs.put(ObjRef::Evidence(1), EVIDENCE.to_vec());
@@ -216,7 +261,10 @@ fn drive_after_open(w: &mut World) {
         if w.host.handle.is_dead() || start.elapsed() > Duration::from_secs(10) {
             return;
         }
-        match w.publisher().drain(lunix_format::CommitSeq(tip), Duration::from_millis(100)) {
+        match w
+            .publisher()
+            .drain(lunix_format::CommitSeq(tip), Duration::from_millis(100))
+        {
             Ok(lunix_sync::publish::Drained::Done) => break,
             Ok(_) => {}
             Err(_) => return,
@@ -232,7 +280,11 @@ fn drive_after_open(w: &mut World) {
     }
     let last = w.eng.local_tip();
     while !w.host.handle.is_dead()
-        && !w.publisher().status().authority_tip.is_some_and(|t| t.0 >= last)
+        && !w
+            .publisher()
+            .status()
+            .authority_tip
+            .is_some_and(|t| t.0 >= last)
         && start.elapsed() < Duration::from_secs(20)
     {
         std::thread::sleep(Duration::from_millis(2));

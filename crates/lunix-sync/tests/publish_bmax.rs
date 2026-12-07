@@ -37,14 +37,20 @@ fn s3_down_unsynced_grows_then_throttles_at_bmax() {
             w.adm.0.fetch_add(unit, Ordering::SeqCst);
             max_unsynced = max_unsynced.max(p.unsynced_bytes());
             if (i + 1) % (cut / unit) == 0 {
-                w.feed(Feed { admit: 0, ..Feed::default() });
+                w.feed(Feed {
+                    admit: 0,
+                    ..Feed::default()
+                });
                 cuts += 1;
             }
         }
         assert!(stalled, "{mode:?}: the gate reaches B_max");
         assert!(cuts >= 7);
         let bound = 64 * MIB + cut + MIB;
-        assert!(p.unsynced_bytes() <= bound && max_unsynced <= bound, "{mode:?}: {max_unsynced} > {bound}");
+        assert!(
+            p.unsynced_bytes() <= bound && max_unsynced <= bound,
+            "{mode:?}: {max_unsynced} > {bound}"
+        );
         assert_eq!(p.unsynced_max(), 64 * MIB);
         // Heal: it drains in order and the stall ends with the first success.
         h.heal();
@@ -52,7 +58,12 @@ fn s3_down_unsynced_grows_then_throttles_at_bmax() {
         let mut resumed: Option<Duration> = None;
         let start = Instant::now();
         let last = w.eng.local_tip();
-        while !w.publisher().status().authority_tip.is_some_and(|t| t.0 >= last) {
+        while !w
+            .publisher()
+            .status()
+            .authority_tip
+            .is_some_and(|t| t.0 >= last)
+        {
             if resumed.is_none() && p.level() != PressureLevel::Stalled {
                 resumed = Some(healed.elapsed());
             }
@@ -65,7 +76,10 @@ fn s3_down_unsynced_grows_then_throttles_at_bmax() {
         // brought the figure under B_max (no latch, no timer).
         let resumed = resumed.unwrap_or_else(|| healed.elapsed());
         assert_eq!(p.level(), PressureLevel::Clear);
-        assert!(resumed < Duration::from_secs(30), "{mode:?}: resumed after {resumed:?}");
+        assert!(
+            resumed < Duration::from_secs(30),
+            "{mode:?}: resumed after {resumed:?}"
+        );
         let _ = Calls::Every;
     }
 }
@@ -96,7 +110,11 @@ fn bmax_paced_band_rate() {
             lvl => {
                 if lvl == PressureLevel::Paced {
                     if in_band_since.is_none() {
-                        in_band_since = Some((Instant::now(), w.adm.0.load(Ordering::SeqCst), w.adm.0.load(Ordering::SeqCst) - p.unsynced_bytes()));
+                        in_band_since = Some((
+                            Instant::now(),
+                            w.adm.0.load(Ordering::SeqCst),
+                            w.adm.0.load(Ordering::SeqCst) - p.unsynced_bytes(),
+                        ));
                     }
                     if let Some(rate) = p.drain_rate() {
                         let d = Duration::from_secs_f64(unit as f64 / rate as f64);
@@ -115,12 +133,18 @@ fn bmax_paced_band_rate() {
                 w.adm.0.fetch_add(unit, Ordering::SeqCst);
                 writes += 1;
                 if writes % (cut / unit) == 0 {
-                    w.feed(Feed { admit: 0, ..Feed::default() });
+                    w.feed(Feed {
+                        admit: 0,
+                        ..Feed::default()
+                    });
                 }
             }
         }
     }
     let (admitted_rate, drained_rate) = result.expect("the band was entered and measured");
     let ratio = admitted_rate / drained_rate;
-    assert!((0.8..=1.2).contains(&ratio), "admitted {admitted_rate:.0} B/s vs drained {drained_rate:.0} B/s");
+    assert!(
+        (0.8..=1.2).contains(&ratio),
+        "admitted {admitted_rate:.0} B/s vs drained {drained_rate:.0} B/s"
+    );
 }

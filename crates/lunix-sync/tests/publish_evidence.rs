@@ -39,8 +39,15 @@ fn evidence_uploaded_verbatim() {
         let bytes = b"{\"time\":1,\"action\":\"condemn\"}\n".to_vec();
         w.store.put_evidence(1, &bytes).expect("local evidence");
         w.objs.put(ObjRef::Evidence(1), bytes.clone());
-        wait_for("evidence uploaded", || w.publisher().status().counters.evidence_put >= 1);
-        let got = w.rig.env.backend.get(&gc_key(&w, 1), 1 << 20).expect("on the bucket");
+        wait_for("evidence uploaded", || {
+            w.publisher().status().counters.evidence_put >= 1
+        });
+        let got = w
+            .rig
+            .env
+            .backend
+            .get(&gc_key(&w, 1), 1 << 20)
+            .expect("on the bucket");
         assert_eq!(got.body.to_vec(), bytes, "{mode:?}: byte for byte");
         // A 412 with the same size is the same object; another size is a
         // collision (a missing G12 seed), counted, and the pass still advances.
@@ -58,8 +65,15 @@ fn evidence_uploaded_verbatim() {
             w.store.put_evidence(p, &bytes).expect("local");
             w.objs.put(ObjRef::Evidence(p), bytes.clone());
         }
-        wait_for("collision counted", || w.publisher().status().counters.evidence_collided >= 1);
-        wait_for("hint", || w.hint.load().expect("hint").is_some_and(|h| h.evidence_high >= 3));
+        wait_for("collision counted", || {
+            w.publisher().status().counters.evidence_collided >= 1
+        });
+        wait_for("hint", || {
+            w.hint
+                .load()
+                .expect("hint")
+                .is_some_and(|h| h.evidence_high >= 3)
+        });
         let c = w.publisher().status().counters;
         assert_eq!((c.evidence_put, c.evidence_collided), (1, 1), "{mode:?}");
     }
@@ -69,30 +83,48 @@ fn evidence_uploaded_verbatim() {
 fn evidence_lost_is_tolerated() {
     let mut w = World::new(lunix_format::CryptoMode::Integrity, 16_384);
     let _ = w.attach_live();
-    w.host.handle.script(OpKind::Put, "gc/", Calls::Every, Fault::Status(500));
+    w.host
+        .handle
+        .script(OpKind::Put, "gc/", Calls::Every, Fault::Status(500));
     w.store.put_evidence(1, b"{}\n").expect("local");
     w.objs.put(ObjRef::Evidence(1), b"{}\n".to_vec());
     let s = w.feed(Feed::default());
     w.wait_published(s.0);
     w.assert_chains_equal();
-    assert_eq!(w.publisher().status().counters.evidence_put, 0, "never uploaded, publication unaffected");
+    assert_eq!(
+        w.publisher().status().counters.evidence_put,
+        0,
+        "never uploaded, publication unaffected"
+    );
 }
 
 #[test]
 fn head_best_effort() {
     let mut w = World::new(lunix_format::CryptoMode::Plain, 16_384);
     let _ = w.attach_live();
-    w.host.handle.script(OpKind::Put, "head", Calls::Every, Fault::Status(500));
+    w.host
+        .handle
+        .script(OpKind::Put, "head", Calls::Every, Fault::Status(500));
     let mut last = 0;
     for _ in 0..50 {
-        last = w.feed(Feed { admit: 1, ..Feed::default() }).0;
+        last = w
+            .feed(Feed {
+                admit: 1,
+                ..Feed::default()
+            })
+            .0;
     }
     w.wait_published(last);
     w.assert_chains_equal();
-    wait_for("a failed head was counted", || w.publisher().status().counters.head_failed >= 1);
+    wait_for("a failed head was counted", || {
+        w.publisher().status().counters.head_failed >= 1
+    });
     // The clock stands still: at most one attempt per virtual second.
     let c = w.publisher().status().counters;
-    assert!(c.head_failed + c.head_put <= 2, "{c:?}: head attempts in no virtual time");
+    assert!(
+        c.head_failed + c.head_put <= 2,
+        "{c:?}: head attempts in no virtual time"
+    );
     // Two virtual seconds later one more is allowed, and with a healthy head
     // it lands.
     w.host.handle.clear();
@@ -121,7 +153,10 @@ fn the_hint_follows_publication_and_damage_is_ignored() {
     let h = w.hint.load().expect("hint").expect("written");
     assert_eq!(h.tip, s);
     assert_eq!(h.epoch.0, w.epoch());
-    assert_eq!(h.tip_hash, w.codec().object_hash(&w.eng.local_get(s.0).expect("c")));
+    assert_eq!(
+        h.tip_hash,
+        w.codec().object_hash(&w.eng.local_get(s.0).expect("c"))
+    );
     // A damaged file is no hint, never an error.
     let dir = tempfile::tempdir().expect("dir");
     let fs = FsSyncHint::new(dir.path());

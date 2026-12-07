@@ -22,15 +22,25 @@ fn pin_dropped_only_after_confirm() {
         let (s2, p2) = (snaps.clone(), pins.clone());
         let probe_backend = w.rig.env.other_backend("probe2").1;
         w.points.probe(Arc::new(move |at: &str| {
-            let roots: Vec<u64> = p2.roots().expect("roots").iter().map(|r| r.commit_seq.0).collect();
+            let roots: Vec<u64> = p2
+                .roots()
+                .expect("roots")
+                .iter()
+                .map(|r| r.commit_seq.0)
+                .collect();
             // Which commit is being published: the lowest pinned one.
             let on_bucket = roots.first().and_then(|&s| {
                 let key = probe_backend
                     .volume_key(&lunix_format::paths::commit(lunix_format::CommitSeq(s)))
                     .ok()?;
-                probe_backend.get(&key, 1 << 22).ok().map(|g| g.body.to_vec())
+                probe_backend
+                    .get(&key, 1 << 22)
+                    .ok()
+                    .map(|g| g.body.to_vec())
             });
-            s2.lock().unwrap_or_else(|p| p.into_inner()).push((at.to_owned(), roots, on_bucket));
+            s2.lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .push((at.to_owned(), roots, on_bucket));
         }));
         let mut last = 0;
         for _ in 0..3 {
@@ -44,16 +54,28 @@ fn pin_dropped_only_after_confirm() {
             // still a root; the pin goes after.
             if matches!(
                 at.as_str(),
-                "sync.commit.before_put" | "sync.commit.after_put" | "sync.account.after_floor" | "sync.account.after_hint"
+                "sync.commit.before_put"
+                    | "sync.commit.after_put"
+                    | "sync.account.after_floor"
+                    | "sync.account.after_hint"
             ) {
-                assert!(!roots.is_empty(), "{mode:?}: {at}: the pin of the commit in flight is gone");
+                assert!(
+                    !roots.is_empty(),
+                    "{mode:?}: {at}: the pin of the commit in flight is gone"
+                );
                 checked += 1;
             }
             if at == "sync.account.after_hint" || at == "sync.commit.after_put" {
-                assert!(on_bucket.is_some(), "{mode:?}: {at}: the bucket must hold the commit by now");
+                assert!(
+                    on_bucket.is_some(),
+                    "{mode:?}: {at}: the bucket must hold the commit by now"
+                );
             }
         }
-        assert!(checked >= 12, "{mode:?}: the probe saw the four points of three commits ({checked})");
+        assert!(
+            checked >= 12,
+            "{mode:?}: the probe saw the four points of three commits ({checked})"
+        );
         assert!(pins.roots().expect("roots").is_empty());
         let _ = CryptoMode::Plain;
     }
