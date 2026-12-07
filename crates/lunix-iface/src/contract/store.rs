@@ -322,9 +322,16 @@ pub fn seeded_pass_floor_raises_the_next_pass<F: StoreFixture>(f: &mut F) {
     g.seed_pass_floor(40);
     assert!(g.next_pass().expect("next") > 40);
     g.seed_pass_floor(7);
-    assert!(g.next_pass().expect("next") > 40, "a lower seed never lowers");
+    assert!(
+        g.next_pass().expect("next") > 40,
+        "a lower seed never lowers"
+    );
     g.put_evidence(60, b"{}\n").expect("put");
-    assert_eq!(g.next_pass().expect("next"), 61, "local above the seed wins");
+    assert_eq!(
+        g.next_pass().expect("next"),
+        61,
+        "local above the seed wins"
+    );
 }
 
 /// Evidence objects are deleted one by one: the listing shrinks, a missing

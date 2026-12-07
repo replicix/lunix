@@ -9,7 +9,7 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use lunix_format::CryptoMode;
-use lunix_iface::space::{PressureLevel, SpacePressure};
+use lunix_iface::space::PressureLevel;
 use lunix_s3fault::{Calls, Fault, Latency, OpKind, PartitionMode};
 use publish_common::*;
 

@@ -47,7 +47,11 @@ pub(crate) fn run(sh: Arc<Shared>) {
 }
 
 fn retryable(e: &Error) -> bool {
-    is_transient(e) || matches!(e.kind(), ErrorKind::Refused | ErrorKind::Io | ErrorKind::Busy)
+    is_transient(e)
+        || matches!(
+            e.kind(),
+            ErrorKind::Refused | ErrorKind::Io | ErrorKind::Busy
+        )
 }
 
 fn count_retry(sh: &Shared, e: &Error) {

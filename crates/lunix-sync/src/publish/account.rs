@@ -85,7 +85,8 @@ impl Main {
             }
             core.present.retain(|o| keep.contains(o));
         }
-        sh.tip_plus1.store(seq.0.saturating_add(1), Ordering::SeqCst);
+        sh.tip_plus1
+            .store(seq.0.saturating_add(1), Ordering::SeqCst);
         sh.bell.notify_all();
         sh.done.notify_all();
         Ok(())

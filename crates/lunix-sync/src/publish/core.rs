@@ -353,11 +353,16 @@ impl Main {
         // Unreachable in phase 2. Writes after a TRANSFER are lost by
         // definition, so admission stops like a fence.
         self.sh.d.auth.note_commit_lost(Epoch(u64::MAX));
-        self.sh.stop_with(StopReason::AuthorityMoved { slot: seq.0 })
+        self.sh
+            .stop_with(StopReason::AuthorityMoved { slot: seq.0 })
     }
 
     fn retryable(e: &Error) -> bool {
-        is_transient(e) || matches!(e.kind(), ErrorKind::Refused | ErrorKind::Io | ErrorKind::Busy)
+        is_transient(e)
+            || matches!(
+                e.kind(),
+                ErrorKind::Refused | ErrorKind::Io | ErrorKind::Busy
+            )
     }
 
     fn count_retry(&self, e: &Error) {
@@ -438,7 +443,11 @@ impl Main {
                 Err(self.sh.latch_fenced())
             }
             Occupant::Raced { epoch } => {
-                tracing::warn!(slot = seq.0, epoch = epoch.0, "backlog met a lower-epoch occupant: reconcile again");
+                tracing::warn!(
+                    slot = seq.0,
+                    epoch = epoch.0,
+                    "backlog met a lower-epoch occupant: reconcile again"
+                );
                 self.sh.go_idle_raced(seq.0, epoch.0);
                 Err(Halt::Idle)
             }
@@ -449,7 +458,9 @@ impl Main {
                 .sh
                 .stop_with(StopReason::OccupantUnauthenticated { slot: seq.0 })),
             Occupant::Moved => Err(self.moved(seq)),
-            Occupant::Unsupported => Err(self.sh.stop_with(StopReason::Unsupported("a DELTA commit"))),
+            Occupant::Unsupported => {
+                Err(self.sh.stop_with(StopReason::Unsupported("a DELTA commit")))
+            }
         }
     }
 

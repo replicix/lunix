@@ -388,7 +388,12 @@ impl GcStateStore for TStore {
         self.pass_floor.fetch_max(high, Ordering::SeqCst);
     }
     fn next_pass(&self) -> Result<u64> {
-        let local = lock(&self.st).evidence.keys().next_back().copied().unwrap_or(0);
+        let local = lock(&self.st)
+            .evidence
+            .keys()
+            .next_back()
+            .copied()
+            .unwrap_or(0);
         Ok(local.max(self.pass_floor.load(Ordering::SeqCst)) + 1)
     }
     fn load_condemned(&self) -> Result<Option<Condemned>> {

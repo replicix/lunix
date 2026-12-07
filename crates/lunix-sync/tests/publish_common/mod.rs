@@ -23,11 +23,13 @@ use lunix_format::{
 };
 use lunix_iface::clock::{Clock, ManualClock};
 use lunix_iface::store::{CommitInfo, CommitStore, PinSource};
-use lunix_iface::sync::{AuthorityState, CommitObserver, CommitPublished, ControlCommits};
+use lunix_iface::sync::{AuthorityState, CommitPublished, ControlCommits};
 use lunix_iface::{Error, ErrorKind, Result};
 use lunix_s3fault::{Calls, Fault, Latency, OpKind, OpRecord, PartitionMode, Select};
-use lunix_sync::chain::{ClaimError, Claimed, EpochClaim, NoPoints as NoClaimPoints, ReconciledTip};
-use lunix_sync::lease::{AcquireMode, Authority};
+use lunix_sync::chain::{
+    ClaimError, Claimed, EpochClaim, NoPoints as NoClaimPoints, ReconciledTip,
+};
+use lunix_sync::lease::{AcquireMode, Authority, LeaseConfig};
 use lunix_sync::publish::{
     AdmittedBytes, Drained, Local, LocalObjects, MemSyncHint, ObjRef, PublishConfig, PublishDeps,
     PublishError, PublishPoints, Publisher,
@@ -37,6 +39,7 @@ use lunix_testkit::{MemStore, MemStoreConfig};
 use crate::chain_common::{fast_config, volume_uuid, Builder, Env, FakeEngine, Vol, VOLUME_HASH};
 use crate::lease_common::{floor, Host, Rig, BASE_WALL};
 
+#[allow(unused_imports)]
 pub use crate::chain_common::MODES;
 
 pub const CHUNKS: [u32; 2] = [16_384, 65_536];
@@ -105,14 +108,18 @@ impl LocalObjects for MemObjects {
         lock(&self.objs)
             .get(&obj)
             .map(|b| b.len() as u64)
-            .ok_or(Error::NotFound { what: "local object" })
+            .ok_or(Error::NotFound {
+                what: "local object",
+            })
     }
     fn open(&self, obj: ObjRef) -> Result<Local> {
         self.opens.fetch_add(1, Ordering::SeqCst);
         lock(&self.objs)
             .get(&obj)
             .map(|b| Local::Bytes(bytes::Bytes::copy_from_slice(b)))
-            .ok_or(Error::NotFound { what: "local object" })
+            .ok_or(Error::NotFound {
+                what: "local object",
+            })
     }
 }
 
@@ -154,12 +161,16 @@ impl CommitStore for FeedCommits {
         Ok(Some(CommitSeq(self.0.local_tip())))
     }
     fn delete(&self, _seq: CommitSeq, _chain_floor: CommitSeq) -> Result<u64> {
-        Err(Error::Refused { why: "the feed never deletes" })
+        Err(Error::Refused {
+            why: "the feed never deletes",
+        })
     }
     fn set_aside(&self, _seq: CommitSeq) -> Result<()> {
         Err(Error::Unsupported { what: "set_aside" })
     }
 }
+
+type Probe = Arc<dyn Fn(&str) + Send + Sync>;
 
 /// The hook: counts every point, can kill at the Nth hit of one name, and
 /// runs an invariant probe at every hit.
@@ -168,7 +179,7 @@ pub struct Points {
     pub hits: Mutex<BTreeMap<String, u64>>,
     kill: Mutex<Option<(String, u64)>>,
     pub killed: AtomicBool,
-    probe: Mutex<Option<Arc<dyn Fn(&str) + Send + Sync>>>,
+    probe: Mutex<Option<Probe>>,
 }
 
 impl Points {
@@ -178,7 +189,7 @@ impl Points {
     pub fn kill_at(&self, name: &str, nth: u64) {
         *lock(&self.kill) = Some((name.to_owned(), nth));
     }
-    pub fn probe(&self, f: Arc<dyn Fn(&str) + Send + Sync>) {
+    pub fn probe(&self, f: Probe) {
         *lock(&self.probe) = Some(f);
     }
     pub fn count(&self, name: &str) -> u64 {
@@ -298,6 +309,10 @@ pub struct World {
     pub unsynced_max: u64,
     /// No pump thread: the test moves the clock itself.
     pub manual_time: bool,
+    /// Lease constants (default: the real ones).
+    pub lease_cfg: LeaseConfig,
+    /// How the lease is taken (`Steal` for the F6 scenario).
+    pub acquire_mode: AcquireMode,
     /// Held while a commit is in the local store but not yet reported (the
     /// window C6 leaves under the coordinator mutex); the invariant probe skips it.
     pub feeding: Arc<Mutex<()>>,
@@ -325,7 +340,16 @@ impl World {
             uuid: volume_uuid(),
             ..MemStoreConfig::default()
         });
-        let host = rig.host("h0");
+        Self::with_rig_parts(rig, chunk, eng, store, rig.host("h0"))
+    }
+
+    fn with_rig_parts(
+        rig: &'static Rig,
+        chunk: u32,
+        eng: Arc<FakeEngine<'static>>,
+        store: MemStore,
+        host: Host,
+    ) -> Self {
         Self {
             rig,
             chunk,
@@ -345,8 +369,48 @@ impl World {
             pump: None,
             unsynced_max: 0,
             manual_time: false,
+            lease_cfg: LeaseConfig::default(),
+            acquire_mode: AcquireMode::Normal,
             feeding: Arc::new(Mutex::new(())),
         }
+    }
+
+    /// A bucket holding only genesis (the model's slot `i` is real slot `i + 1`),
+    /// a local chain equal to it.
+    pub fn genesis_only(mode: CryptoMode, chunk: u32) -> Self {
+        let vol = vol_with_chunk(mode, 31, chunk);
+        let rig: &'static Rig = Box::leak(Box::new(Rig {
+            vol,
+            env: Env::new(),
+            clock: Arc::new(ManualClock::new(TimeMs(BASE_WALL))),
+        }));
+        let b = Builder::new(rig.vol.codec());
+        rig.env.seed_all(&b);
+        Self::around(rig, chunk, &b, "h0")
+    }
+
+    /// Another daemon on the same bucket: its local chain is a copy of the
+    /// bucket's (as reconcile (e) leaves a stale host).
+    pub fn joined(other: &World, name: &str) -> Self {
+        let b = Builder::new(other.rig.vol.codec());
+        let mut w = Self::around(other.rig, other.chunk, &b, name);
+        for s in 0..=other.bucket_tip() {
+            w.eng
+                .push_local(s, &other.rig.env.stored(s).expect("bucket commit"));
+        }
+        w.gen = 0;
+        w
+    }
+
+    fn around(rig: &'static Rig, chunk: u32, b: &Builder<'_>, host: &str) -> Self {
+        let eng = Arc::new(FakeEngine::with_local(rig.vol.codec(), b, 0, 0));
+        let store = MemStore::with_config(MemStoreConfig {
+            uuid: volume_uuid(),
+            ..MemStoreConfig::default()
+        });
+        let mut w = Self::with_rig_parts(rig, chunk, eng, store, rig.host(host));
+        w.cur_epoch = 0;
+        w
     }
 
     pub fn codec(&self) -> &'static dyn lunix_iface::crypto::CommitCodec {
@@ -366,7 +430,8 @@ impl World {
     /// this attach and opens the publisher. Nothing is sent yet.
     pub fn open(&mut self) {
         if !self.manual_time {
-            self.pump.get_or_insert_with(|| Pump::start(self.rig.clock.clone()));
+            self.pump
+                .get_or_insert_with(|| Pump::start(self.rig.clock.clone()));
         }
         let tip_epoch = {
             let bucket_tip = self.bucket_tip();
@@ -385,7 +450,13 @@ impl World {
         self.gen += 1;
         let auth = self
             .rig
-            .acquire(&self.host, floor(tip_epoch, 0), AcquireMode::Normal)
+            .acquirer_with(&self.host, self.lease_cfg)
+            .acquire(
+                floor(tip_epoch, 0),
+                self.acquire_mode,
+                self.host.own.clone(),
+                &self.host.audit,
+            )
             .expect("acquire");
         self.eng = Arc::new(self.eng.restart(auth.epoch().0));
         self.adm = Arc::new(Admitted::default());
@@ -431,7 +502,11 @@ impl World {
             .codec()
             .open_commit(CommitSeq(seq), &bytes)
             .expect("opens");
-        ReconciledTip::new(CommitSeq(seq), *c.common(), self.codec().object_hash(&bytes))
+        ReconciledTip::new(
+            CommitSeq(seq),
+            *c.common(),
+            self.codec().object_hash(&bytes),
+        )
     }
 
     pub fn begin(&self, base: u64) -> std::result::Result<(), PublishError> {
@@ -461,7 +536,9 @@ impl World {
     pub fn go_live(&self) -> Claimed {
         let claimed = self.claim().expect("claim");
         self.auth().confirm(claimed.token()).expect("confirm");
-        self.publisher().confirm(claimed.token()).expect("publisher confirm");
+        self.publisher()
+            .confirm(claimed.token())
+            .expect("publisher confirm");
         claimed
     }
 
@@ -667,7 +744,9 @@ impl World {
                 .map(|r| r.commit_seq.0)
                 .collect();
             for s in base + 1..=eng.local_tip() {
-                let Some(local) = eng.local_get(s) else { continue };
+                let Some(local) = eng.local_get(s) else {
+                    continue;
+                };
                 // Only FULLs are pinned; a control commit is not a root.
                 if roots.contains(&s) {
                     continue;
@@ -693,12 +772,23 @@ impl World {
     pub fn wait_published(&self, seq: u64) {
         let start = std::time::Instant::now();
         loop {
-            if self.publisher().status().authority_tip.is_some_and(|t| t.0 >= seq) {
+            if self
+                .publisher()
+                .status()
+                .authority_tip
+                .is_some_and(|t| t.0 >= seq)
+            {
                 return;
             }
             let st = self.publisher().state();
             assert!(
-                start.elapsed() < Duration::from_secs(60) && !matches!(st, lunix_sync::publish::PublishState::Stopped(_) | lunix_sync::publish::PublishState::Fenced | lunix_sync::publish::PublishState::Dead),
+                start.elapsed() < Duration::from_secs(60)
+                    && !matches!(
+                        st,
+                        lunix_sync::publish::PublishState::Stopped(_)
+                            | lunix_sync::publish::PublishState::Fenced
+                            | lunix_sync::publish::PublishState::Dead
+                    ),
                 "publication of {seq} stuck: {st:?}, {:?}",
                 self.publisher().status()
             );
@@ -714,7 +804,10 @@ impl World {
             if f(&st) {
                 return;
             }
-            assert!(start.elapsed() < Duration::from_secs(60), "{what}: still {st:?}");
+            assert!(
+                start.elapsed() < Duration::from_secs(60),
+                "{what}: still {st:?}"
+            );
             std::thread::sleep(Duration::from_millis(2));
         }
     }
@@ -755,8 +848,16 @@ impl World {
                 .new_segments
                 .iter()
                 .map(|&s| lunix_format::paths::segment(s))
-                .chain(f.map_packs.iter().map(|&p| lunix_format::paths::map_pack(p)))
-                .chain(f.index_packs.iter().map(|&r| lunix_format::paths::index_run(r)))
+                .chain(
+                    f.map_packs
+                        .iter()
+                        .map(|&p| lunix_format::paths::map_pack(p)),
+                )
+                .chain(
+                    f.index_packs
+                        .iter()
+                        .map(|&r| lunix_format::paths::index_run(r)),
+                )
                 .collect(),
             _ => Vec::new(),
         }
@@ -830,14 +931,18 @@ pub fn check_order(
     for (n, seq, rel) in &commits {
         if let Some(l) = last {
             if *n <= l {
-                return Err(format!("{rel} applied after commit {l}: slots must ascend, once each"));
+                return Err(format!(
+                    "{rel} applied after commit {l}: slots must ascend, once each"
+                ));
             }
         }
         last = Some(*n);
         for obj in names(*n) {
             let ok = pre.contains(&obj) || applied.get(&obj).is_some_and(|a| a < seq);
             if !ok {
-                return Err(format!("{rel} (applied {seq}) names {obj}, which was not applied before it"));
+                return Err(format!(
+                    "{rel} (applied {seq}) names {obj}, which was not applied before it"
+                ));
             }
         }
     }

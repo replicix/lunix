@@ -8,10 +8,10 @@
 use bytes::Bytes;
 use lunix_format::CommitSeq;
 use lunix_iface::{ErrorKind, Result};
-use lunix_s3::{Backend, Created, LargeBody, Lane};
+use lunix_s3::{Backend, Created, Lane, LargeBody};
 
-use lunix_format::paths as chain_paths;
 use super::deps::{Local, ObjRef};
+use lunix_format::paths as chain_paths;
 
 /// Permission for one call, minted by the gate immediately before it.
 #[must_use = "a permit is for exactly one call"]
@@ -64,9 +64,7 @@ impl Net {
                 self.backend.put_create(&key, b, Lane::Bulk)
             }
             Local::Bytes(b) => self.backend.put_large(&key, LargeBody::Bytes(b), len),
-            Local::File { path, len } => {
-                self.backend.put_large(&key, LargeBody::File(path), len)
-            }
+            Local::File { path, len } => self.backend.put_large(&key, LargeBody::File(path), len),
         }
     }
 

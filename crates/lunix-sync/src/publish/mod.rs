@@ -82,9 +82,7 @@ use crate::chain::{EpochConfirmed, ReconciledTip, RemoteCommitStore, TokenError}
 use crate::lease::Authority;
 
 pub use commit::{decide_occupant, Occupant};
-pub use deps::{
-    AdmittedBytes, Local, LocalObjects, NoPoints, ObjRef, PublishPoints, SyncHint,
-};
+pub use deps::{AdmittedBytes, Local, LocalObjects, NoPoints, ObjRef, PublishPoints, SyncHint};
 pub use hint::{FsSyncHint, MemSyncHint, SyncHintStore};
 pub use local::FsLocalObjects;
 pub use points::POINTS;
@@ -792,7 +790,10 @@ impl Publisher {
         }
         {
             let s = sh.clone();
-            threads.push(spawn("pub-head".into(), Box::new(move || aux::head_loop(s)))?);
+            threads.push(spawn(
+                "pub-head".into(),
+                Box::new(move || aux::head_loop(s)),
+            )?);
         }
         {
             let s = sh.clone();
@@ -842,11 +843,10 @@ impl Publisher {
         let link = *base.link();
         let seq = link.seq;
         let local_err = |op| move |source| PublishError::Local { op, source };
-        let local_bytes = sh
-            .d
-            .commits
-            .get(seq)
-            .map_err(local_err("read the local base commit"))?;
+        let local_bytes =
+            sh.d.commits
+                .get(seq)
+                .map_err(local_err("read the local base commit"))?;
         let local_hash = sh.d.codec.object_hash(&local_bytes);
         if local_hash != link.hash {
             return Err(PublishError::BaseMismatch {
@@ -869,14 +869,13 @@ impl Publisher {
                 }
             }
         })?;
-        let base_commit = sh
-            .d
-            .codec
-            .open_commit(seq, &remote_bytes)
-            .map_err(|source| PublishError::Store {
-                op: "authenticate the base commit from the bucket",
-                source,
-            })?;
+        let base_commit =
+            sh.d.codec
+                .open_commit(seq, &remote_bytes)
+                .map_err(|source| PublishError::Store {
+                    op: "authenticate the base commit from the bucket",
+                    source,
+                })?;
         if sh.d.codec.object_hash(&remote_bytes) != local_hash {
             return Err(PublishError::BaseMismatch {
                 slot: seq.0,
@@ -891,7 +890,11 @@ impl Publisher {
         // lost PUT; only the floor check (R4) judges rollback.
         if let Ok(Some(h)) = sh.d.hint.load() {
             if h.tip > seq {
-                tracing::warn!(hint = h.tip.0, base = seq.0, "state/sync is above the bucket tip: ignored");
+                tracing::warn!(
+                    hint = h.tip.0,
+                    base = seq.0,
+                    "state/sync is above the bucket tip: ignored"
+                );
             }
         }
         *lock(&sh.pins) = floor_pins;
@@ -913,7 +916,8 @@ impl Publisher {
                 prev_runs,
             });
         }
-        sh.tip_plus1.store(seq.0.saturating_add(1), Ordering::SeqCst);
+        sh.tip_plus1
+            .store(seq.0.saturating_add(1), Ordering::SeqCst);
         sh.pub_admitted.store(0, Ordering::SeqCst);
         sh.drain_rate.store(0, Ordering::SeqCst);
         *lock(&sh.tip_info) = (seq, local_hash);
@@ -931,14 +935,13 @@ impl Publisher {
         loop {
             match sh.d.commits.get(CommitSeq(s)) {
                 Ok(bytes) => {
-                    let c = sh
-                        .d
-                        .codec
-                        .open_commit(CommitSeq(s), &bytes)
-                        .map_err(|source| PublishError::Local {
-                            op: "open a local commit",
-                            source,
-                        })?;
+                    let c =
+                        sh.d.codec
+                            .open_commit(CommitSeq(s), &bytes)
+                            .map_err(|source| PublishError::Local {
+                                op: "open a local commit",
+                                source,
+                            })?;
                     if let Commit::Full(f) = c {
                         let lists = core::full_lists(&f);
                         let runs = f.index_packs.iter().copied().collect();
@@ -967,32 +970,26 @@ impl Publisher {
         base: CommitSeq,
     ) -> std::result::Result<BTreeSet<u64>, PublishError> {
         let sh = &self.sh;
-        let infos = sh
-            .d
-            .commits
-            .list()
-            .map_err(|source| PublishError::Local {
-                op: "list local commits",
-                source,
-            })?;
+        let infos = sh.d.commits.list().map_err(|source| PublishError::Local {
+            op: "list local commits",
+            source,
+        })?;
         let mut out = BTreeSet::new();
         for info in infos.into_iter().filter(|i| i.seq > base) {
-            let bytes = sh
-                .d
-                .commits
-                .get(info.seq)
-                .map_err(|source| PublishError::Local {
-                    op: "read a local commit",
-                    source,
-                })?;
-            let c = sh
-                .d
-                .codec
-                .open_commit(info.seq, &bytes)
-                .map_err(|source| PublishError::Local {
-                    op: "open a local commit",
-                    source,
-                })?;
+            let bytes =
+                sh.d.commits
+                    .get(info.seq)
+                    .map_err(|source| PublishError::Local {
+                        op: "read a local commit",
+                        source,
+                    })?;
+            let c =
+                sh.d.codec
+                    .open_commit(info.seq, &bytes)
+                    .map_err(|source| PublishError::Local {
+                        op: "open a local commit",
+                        source,
+                    })?;
             if matches!(c, Commit::Full(_)) {
                 out.insert(info.seq.0);
             }
@@ -1021,7 +1018,9 @@ impl Publisher {
             }
             match sh.state_u8() {
                 S_STOPPED => {
-                    let r = lock(&sh.reason).clone().unwrap_or(StopReason::Local("unknown".into()));
+                    let r = lock(&sh.reason)
+                        .clone()
+                        .unwrap_or(StopReason::Local("unknown".into()));
                     return Err(PublishError::Stopped(r));
                 }
                 S_FENCED => return Err(PublishError::Fenced),

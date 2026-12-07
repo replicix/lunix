@@ -78,7 +78,7 @@ fn puts_park_while_fencing_and_resume_after_the_lease_heals() {
     assert_eq!(a.renew_once(), RenewOutcome::Renewed);
     assert_eq!(a.fence(), FenceState::Live);
     let start = std::time::Instant::now();
-    while w.publisher().status().authority_tip.map_or(true, |t| t.0 < s.0) {
+    while w.publisher().status().authority_tip.is_none_or(|t| t.0 < s.0) {
         w.rig.clock.advance(Duration::from_millis(500));
         assert!(start.elapsed() < Duration::from_secs(30), "resume");
         std::thread::sleep(Duration::from_millis(5));

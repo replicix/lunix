@@ -28,8 +28,9 @@ impl FsLocalObjects {
             ObjRef::Segment(id) => lpath::segment_sealed(id),
             ObjRef::MapPack(id) => lpath::map_pack_sealed(id),
             ObjRef::IndexRun(id) => lpath::index_run(id),
-            ObjRef::Evidence(p) => lpath::gc_pass(p)
-                .map_err(|_| Error::invalid("gc pass numbers start at 1"))?,
+            ObjRef::Evidence(p) => {
+                lpath::gc_pass(p).map_err(|_| Error::invalid("gc pass numbers start at 1"))?
+            }
         };
         Ok(self.dir.join(rel))
     }

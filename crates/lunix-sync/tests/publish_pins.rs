@@ -9,6 +9,8 @@ use std::sync::{Arc, Mutex};
 use lunix_format::CryptoMode;
 use publish_common::*;
 
+type Snaps = Arc<Mutex<Vec<(String, Vec<u64>, Option<Vec<u8>>)>>>;
+
 #[test]
 fn pin_dropped_only_after_confirm() {
     for mode in MODES {
@@ -16,7 +18,7 @@ fn pin_dropped_only_after_confirm() {
         let _ = w.attach_live();
         w.wait_published(4); // the EPOCH is confirmed (a control commit has no pin)
         let pins = w.publisher().pins();
-        let snaps: Arc<Mutex<Vec<(String, Vec<u64>, Option<Vec<u8>>)>>> = Arc::default();
+        let snaps: Snaps = Arc::default();
         let (s2, p2) = (snaps.clone(), pins.clone());
         let probe_backend = w.rig.env.other_backend("probe2").1;
         w.points.probe(Arc::new(move |at: &str| {

@@ -1074,7 +1074,14 @@ impl GcStateStore for MemStore {
     }
 
     fn next_pass(&self) -> Result<u64> {
-        let local = self.st()?.d.evidence.keys().next_back().copied().unwrap_or(0);
+        let local = self
+            .st()?
+            .d
+            .evidence
+            .keys()
+            .next_back()
+            .copied()
+            .unwrap_or(0);
         Ok(local
             .max(self.0.pass_floor.load(Ordering::SeqCst))
             .saturating_add(1))

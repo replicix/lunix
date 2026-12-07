@@ -116,7 +116,10 @@ impl GcStateStore for LocalVolume {
 
     fn next_pass(&self) -> Result<u64> {
         let local = self.evidence_passes()?.last().copied().unwrap_or(0);
-        let floor = self.inner.pass_floor.load(std::sync::atomic::Ordering::SeqCst);
+        let floor = self
+            .inner
+            .pass_floor
+            .load(std::sync::atomic::Ordering::SeqCst);
         Ok(local.max(floor).saturating_add(1))
     }
 

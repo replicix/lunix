@@ -97,30 +97,69 @@ mod tests {
     const P: [u8; 32] = [4; 32];
 
     fn d(c: &Commit, parent_epoch: u64, lease: u64, above: bool) -> Occupant {
-        decide_occupant(b"ours", b"theirs", Ok(c), &P, Epoch(parent_epoch), Epoch(lease), above)
+        decide_occupant(
+            b"ours",
+            b"theirs",
+            Ok(c),
+            &P,
+            Epoch(parent_epoch),
+            Epoch(lease),
+            above,
+        )
     }
 
     #[test]
     fn the_table() {
         assert_eq!(
-            decide_occupant(b"x", b"x", Err(ErrorKind::Auth), &P, Epoch(1), Epoch(5), false),
+            decide_occupant(
+                b"x",
+                b"x",
+                Err(ErrorKind::Auth),
+                &P,
+                Epoch(1),
+                Epoch(5),
+                false
+            ),
             Occupant::Equal
         );
         assert_eq!(
-            decide_occupant(b"a", b"b", Err(ErrorKind::Auth), &P, Epoch(1), Epoch(5), false),
+            decide_occupant(
+                b"a",
+                b"b",
+                Err(ErrorKind::Auth),
+                &P,
+                Epoch(1),
+                Epoch(5),
+                false
+            ),
             Occupant::Unauthenticated
         );
         let full = |e| commit(e, P, CommitKind::Full);
-        assert_eq!(d(&full(5), 1, 5, false), Occupant::Fenced { epoch: Epoch(5) });
-        assert_eq!(d(&full(9), 1, 5, true), Occupant::Fenced { epoch: Epoch(9) });
-        assert_eq!(d(&full(3), 1, 5, false), Occupant::Raced { epoch: Epoch(3) });
+        assert_eq!(
+            d(&full(5), 1, 5, false),
+            Occupant::Fenced { epoch: Epoch(5) }
+        );
+        assert_eq!(
+            d(&full(9), 1, 5, true),
+            Occupant::Fenced { epoch: Epoch(9) }
+        );
+        assert_eq!(
+            d(&full(3), 1, 5, false),
+            Occupant::Raced { epoch: Epoch(3) }
+        );
         assert!(matches!(d(&full(3), 1, 5, true), Occupant::Diverged(_)));
         assert!(matches!(d(&full(2), 3, 5, false), Occupant::Diverged(_)));
         assert!(matches!(
             d(&commit(3, [9; 32], CommitKind::Full), 1, 5, false),
             Occupant::Diverged(_)
         ));
-        assert_eq!(d(&commit(3, P, CommitKind::Transfer), 1, 5, false), Occupant::Moved);
-        assert_eq!(d(&commit(3, P, CommitKind::Delta), 1, 5, false), Occupant::Unsupported);
+        assert_eq!(
+            d(&commit(3, P, CommitKind::Transfer), 1, 5, false),
+            Occupant::Moved
+        );
+        assert_eq!(
+            d(&commit(3, P, CommitKind::Delta), 1, 5, false),
+            Occupant::Unsupported
+        );
     }
 }
