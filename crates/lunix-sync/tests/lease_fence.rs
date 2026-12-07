@@ -15,7 +15,9 @@ use lunix_sync::chain::TokenError;
 use lunix_sync::lease::{AcquireMode, FenceDenied, RenewOutcome, STOP_SLICE};
 
 fn live(rig: &Rig, h: &Host) -> (lunix_sync::lease::Authority, lunix_sync::chain::Claimed) {
-    let a = rig.acquire(h, floor(1, 0), AcquireMode::Normal).expect("acquire");
+    let a = rig
+        .acquire(h, floor(1, 0), AcquireMode::Normal)
+        .expect("acquire");
     let c = rig.claim_and_confirm(h, &a);
     (a, c)
 }
@@ -29,16 +31,31 @@ fn partition_exact_boundaries() {
         let (a, _c) = live(&rig, &h);
         assert_eq!(a.fence(), FenceState::Live);
         rig.clock.advance(Duration::from_millis(79_999));
-        assert_eq!(a.fence(), FenceState::Live, "{mode:?}: ttl - allowance - 1 ms");
+        assert_eq!(
+            a.fence(),
+            FenceState::Live,
+            "{mode:?}: ttl - allowance - 1 ms"
+        );
         rig.clock.advance(Duration::from_millis(1));
-        assert_eq!(a.fence(), FenceState::Fencing { since: secs(80) }, "{mode:?}: at 80 s");
+        assert_eq!(
+            a.fence(),
+            FenceState::Fencing { since: secs(80) },
+            "{mode:?}: at 80 s"
+        );
         assert!(!a.fence().admits_writes());
         rig.clock.advance(Duration::from_millis(29_999));
-        assert_eq!(a.fence(), FenceState::Fencing { since: secs(80) }, "one ms before the grace ends");
+        assert_eq!(
+            a.fence(),
+            FenceState::Fencing { since: secs(80) },
+            "one ms before the grace ends"
+        );
         // Heal during Fencing: Live again, validity from the send time of the renewal.
         assert_eq!(a.renew_once(), RenewOutcome::Renewed);
         assert_eq!(a.fence(), FenceState::Live);
-        assert_eq!(a.valid_until(), Some(Duration::from_millis(109_999 + 80_000)));
+        assert_eq!(
+            a.valid_until(),
+            Some(Duration::from_millis(109_999 + 80_000))
+        );
         // A second partition runs out: Fenced at + fence_grace, and heal does not help.
         rig.clock.advance(secs(80));
         assert!(matches!(a.fence(), FenceState::Fencing { .. }));
@@ -56,7 +73,9 @@ fn claiming_is_not_live_until_confirmed() {
     for mode in MODES {
         let rig = Rig::new(mode);
         let h = rig.host("a");
-        let a = rig.acquire(&h, floor(1, 0), AcquireMode::Normal).expect("a");
+        let a = rig
+            .acquire(&h, floor(1, 0), AcquireMode::Normal)
+            .expect("a");
         assert_eq!(a.fence(), FenceState::Claiming);
         assert!(!a.fence().admits_writes());
         let claimed = rig.claim(&h, &a);
@@ -65,7 +84,10 @@ fn claiming_is_not_live_until_confirmed() {
             claimed.token().check(&chain_common::volume_uuid(), &a),
             Err(TokenError::NotConfirmed)
         );
-        assert_eq!(a.delete_fence(claimed.token()), Err(FenceDenied::Token(TokenError::NotConfirmed)));
+        assert_eq!(
+            a.delete_fence(claimed.token()),
+            Err(FenceDenied::Token(TokenError::NotConfirmed))
+        );
         a.confirm(claimed.token()).expect("confirm");
         assert_eq!(a.fence(), FenceState::Live);
         // Fencing keeps its Claiming flag off after a renewal.
@@ -80,11 +102,17 @@ fn claiming_is_not_live_until_confirmed() {
 fn a_claiming_owner_returns_to_claiming_not_live_after_fencing() {
     let rig = Rig::new(lunix_format::CryptoMode::Plain);
     let h = rig.host("a");
-    let a = rig.acquire(&h, floor(1, 0), AcquireMode::Normal).expect("a");
+    let a = rig
+        .acquire(&h, floor(1, 0), AcquireMode::Normal)
+        .expect("a");
     rig.clock.advance(secs(85));
     assert!(matches!(a.fence(), FenceState::Fencing { .. }));
     assert_eq!(a.renew_once(), RenewOutcome::Renewed);
-    assert_eq!(a.fence(), FenceState::Claiming, "the model's Fencing -> Claiming");
+    assert_eq!(
+        a.fence(),
+        FenceState::Claiming,
+        "the model's Fencing -> Claiming"
+    );
 }
 
 #[test]
@@ -95,7 +123,9 @@ fn confirm_and_delete_fence_check_the_token() {
         let (a, claimed) = live(&rig, &h);
         // A token of another epoch confirms nothing.
         rig.clock.advance(secs(101));
-        let second = rig.acquire(&b, floor(2, 0), AcquireMode::Normal).expect("b takes over");
+        let second = rig
+            .acquire(&b, floor(2, 0), AcquireMode::Normal)
+            .expect("b takes over");
         assert_eq!(
             second.confirm(claimed.token()),
             Err(FenceDenied::Token(TokenError::EpochMismatch {
@@ -120,7 +150,10 @@ fn confirm_and_delete_fence_check_the_token() {
             "Fencing: no new delete fence"
         );
         rig.clock.advance(secs(30));
-        assert_eq!(a.delete_fence(claimed.token()), Err(FenceDenied::Token(TokenError::NotLive)));
+        assert_eq!(
+            a.delete_fence(claimed.token()),
+            Err(FenceDenied::Token(TokenError::NotLive))
+        );
         // Fenced cannot be confirmed.
         assert_eq!(a.confirm(claimed.token()), Err(FenceDenied::NotLive));
     }
@@ -133,7 +166,11 @@ fn note_commit_lost_fences_on_equal_or_higher_only() {
     let (a, _c) = live(&rig, &h);
     let own = a.epoch();
     a.note_commit_lost(Epoch(own.0 - 1));
-    assert_eq!(a.fence(), FenceState::Live, "a lower-epoch occupant is not fencing");
+    assert_eq!(
+        a.fence(),
+        FenceState::Live,
+        "a lower-epoch occupant is not fencing"
+    );
     a.note_commit_lost(own);
     assert_eq!(a.fence(), FenceState::Fenced, "a same-epoch rival");
     let rig = Rig::new(lunix_format::CryptoMode::Plain);
@@ -195,7 +232,9 @@ fn fence_readers_never_see_fenced_revive_or_live_before_confirm() {
     for mode in MODES {
         let rig = Rig::new(mode);
         let h = rig.host("a");
-        let a = rig.acquire(&h, floor(1, 0), AcquireMode::Normal).expect("a");
+        let a = rig
+            .acquire(&h, floor(1, 0), AcquireMode::Normal)
+            .expect("a");
         let stop = AtomicBool::new(false);
         let reads = AtomicU64::new(0);
         std::thread::scope(|s| {
@@ -230,7 +269,10 @@ fn fence_readers_never_see_fenced_revive_or_live_before_confirm() {
         assert!(reads.load(Ordering::SeqCst) > 0);
         let fenced_after = a.fence();
         assert!(
-            matches!(fenced_after, FenceState::Fenced | FenceState::Claiming | FenceState::Fencing { .. }),
+            matches!(
+                fenced_after,
+                FenceState::Fenced | FenceState::Claiming | FenceState::Fencing { .. }
+            ),
             "{mode:?}: {fenced_after:?}"
         );
     }
@@ -240,7 +282,9 @@ fn fence_readers_never_see_fenced_revive_or_live_before_confirm() {
 fn the_waker_hears_confirm_and_fenced() {
     let rig = Rig::new(lunix_format::CryptoMode::Plain);
     let h = rig.host("a");
-    let a = rig.acquire(&h, floor(1, 0), AcquireMode::Normal).expect("a");
+    let a = rig
+        .acquire(&h, floor(1, 0), AcquireMode::Normal)
+        .expect("a");
     let n = Arc::new(AtomicU64::new(0));
     let n2 = n.clone();
     assert!(a.set_waker(Arc::new(move || {
@@ -322,7 +366,11 @@ fn the_renewer_renews_at_once_when_the_wall_clock_runs_ahead() {
     rig.clock.set_wall(TimeMs(wall.0 + 25_000));
     rig.clock.advance(STOP_SLICE);
     wait_asleep(&rig, &a, 2);
-    assert_eq!(a.fence(), FenceState::Live, "renewed at once, long before it was due");
+    assert_eq!(
+        a.fence(),
+        FenceState::Live,
+        "renewed at once, long before it was due"
+    );
     assert!(a.stats().renewals >= 2);
     stop_renewer(&rig, &a);
 }

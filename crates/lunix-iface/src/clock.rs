@@ -219,9 +219,9 @@ mod tests {
         let order = Arc::new(Mutex::new(Vec::new()));
         let mut threads = Vec::new();
         for secs in [30u64, 10, 20] {
-            let (clock, order) = (clock.clone(), order.clone());
+            let (sleeper, order) = (clock.clone(), order.clone());
             threads.push(std::thread::spawn(move || {
-                clock.sleep(Duration::from_secs(secs));
+                sleeper.sleep(Duration::from_secs(secs));
                 order.lock().unwrap_or_else(|p| p.into_inner()).push(secs);
             }));
             wait_for_sleepers(&clock, threads.len());

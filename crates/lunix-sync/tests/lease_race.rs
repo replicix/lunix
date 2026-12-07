@@ -45,13 +45,25 @@ fn acquire_race_8_way_1000_rounds() {
                         })
                     })
                     .collect();
-                handles.into_iter().map(|t| t.join().expect("host")).collect()
+                handles
+                    .into_iter()
+                    .map(|t| t.join().expect("host"))
+                    .collect()
             });
             let winners: Vec<usize> = (0..hosts.len()).filter(|i| results[*i].is_ok()).collect();
-            assert_eq!(winners.len(), 1, "{mode:?} round {round}: exactly one winner");
+            assert_eq!(
+                winners.len(),
+                1,
+                "{mode:?} round {round}: exactly one winner"
+            );
             let w = winners[0];
-            let epoch = lunix_iface::sync::AuthorityState::epoch(results[w].as_ref().expect("won")).0;
-            assert_eq!(epoch, last + 1, "{mode:?} round {round}: strictly increasing");
+            let epoch =
+                lunix_iface::sync::AuthorityState::epoch(results[w].as_ref().expect("won")).0;
+            assert_eq!(
+                epoch,
+                last + 1,
+                "{mode:?} round {round}: strictly increasing"
+            );
             last = epoch;
             for (i, r) in results.iter().enumerate() {
                 if i == w {
@@ -68,12 +80,18 @@ fn acquire_race_8_way_1000_rounds() {
                             immediate.fetch_add(1, Ordering::SeqCst);
                         }
                     }
-                    other => panic!("{mode:?} round {round}: loser {i}: {:?}", other.as_ref().err()),
+                    other => panic!(
+                        "{mode:?} round {round}: loser {i}: {:?}",
+                        other.as_ref().err()
+                    ),
                 }
             }
             assert_eq!(rig.read_lease().expect("object").0.epoch.0, last);
         }
-        let (lost, imm) = (lost_cas.load(Ordering::SeqCst), immediate.load(Ordering::SeqCst));
+        let (lost, imm) = (
+            lost_cas.load(Ordering::SeqCst),
+            immediate.load(Ordering::SeqCst),
+        );
         eprintln!("acquire_race_8_way_1000_rounds {mode:?}: losers that lost the CAS {lost}, that read the winner {imm}");
         assert_eq!(lost + imm, 7000, "1000 of 1000 rounds, 7 losers each");
         assert!(lost > 0, "{mode:?}: the lost-CAS path was never raced");

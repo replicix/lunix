@@ -216,9 +216,8 @@ pub fn drive(
     done: &AtomicBool,
     max_steps: u64,
 ) -> u64 {
-    let mut gets = 1usize;
     let mut total = 0u64;
-    for _ in 0..max_steps {
+    for gets in (1usize..).take(usize::try_from(max_steps).unwrap_or(usize::MAX)) {
         // Wait until the thread has made `gets` reads and sleeps again, or is done.
         let mut spins = 0u64;
         while !done.load(Ordering::SeqCst)
@@ -233,7 +232,6 @@ pub fn drive(
         }
         clock.advance(poll);
         total += poll.as_secs();
-        gets += 1;
     }
     panic!("not done after {max_steps} steps");
 }

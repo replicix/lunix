@@ -55,7 +55,7 @@ proptest! {
         probes in prop::collection::vec(0u64..30_000, 3..8),
     ) {
         let n = CASES.fetch_add(1, Ordering::SeqCst);
-        if n % 2500 == 0 {
+        if n.is_multiple_of(2500) {
             eprintln!(
                 "owner_validity_ends_before_any_takeover: case {n}, validity checks so far {}",
                 VALID_CHECKS.load(Ordering::SeqCst)

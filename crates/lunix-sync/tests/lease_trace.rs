@@ -62,17 +62,24 @@ impl Real {
     }
 
     fn set_wall(&self, o: usize, ticks: i64, bias_ms: u64) {
-        let ms = i64::try_from(BASE_WALL).expect("fits") + ticks * i64::try_from(TICK_MS).expect("fits");
+        let ms =
+            i64::try_from(BASE_WALL).expect("fits") + ticks * i64::try_from(TICK_MS).expect("fits");
         self.clocks[o].set_wall(TimeMs(u64::try_from(ms).expect("positive") + bias_ms));
     }
 
     fn step(&mut self, before: &State, a: A) {
         let t = i64::from(before.t);
         match a {
-            A::Tick => self.clocks.iter().for_each(|c| c.advance(Duration::from_millis(TICK_MS))),
+            A::Tick => self
+                .clocks
+                .iter()
+                .for_each(|c| c.advance(Duration::from_millis(TICK_MS))),
             A::Acquire(o, steal, off) => {
                 let o = usize::from(o);
-                let takeover = before.bucket.lease.is_some_and(|l| usize::from(l.owner) != o);
+                let takeover = before
+                    .bucket
+                    .lease
+                    .is_some_and(|l| usize::from(l.owner) != o);
                 self.set_wall(o, t + i64::from(off), u64::from(takeover));
                 let clock: Arc<dyn Clock> = self.clocks[o].clone();
                 let acq = lunix_sync::lease::Acquirer::new(
@@ -87,7 +94,11 @@ impl Real {
                     Self::cfg(),
                 );
                 let w = before.ow(u8::try_from(o).expect("small"));
-                let mode = if steal { AcquireMode::Steal } else { AcquireMode::Normal };
+                let mode = if steal {
+                    AcquireMode::Steal
+                } else {
+                    AcquireMode::Normal
+                };
                 let got = acq
                     .acquire(
                         floor(u64::from(before.chain_epoch()), u64::from(w.pin_epoch)),
@@ -95,13 +106,18 @@ impl Real {
                         &self.hosts[o].own,
                         &self.hosts[o].audit,
                     )
-                    .unwrap_or_else(|e| panic!("step {a:?}: the model takes the lease, the code does not: {e}"));
+                    .unwrap_or_else(|e| {
+                        panic!("step {a:?}: the model takes the lease, the code does not: {e}")
+                    });
                 self.auth[o] = Some(got);
             }
             A::Renew(o, off) => {
                 let o = usize::from(o);
                 self.set_wall(o, t + i64::from(off), 0);
-                let r = self.auth[o].as_ref().expect("an attached owner").renew_once();
+                let r = self.auth[o]
+                    .as_ref()
+                    .expect("an attached owner")
+                    .renew_once();
                 eprintln!("renew by {o}: {r:?}");
             }
             A::EpochPut(o) => {
@@ -112,7 +128,8 @@ impl Real {
             A::EpochInstall(o) => {
                 let o = usize::from(o);
                 let a = self.auth[o].as_ref().expect("attached");
-                a.confirm(self.claimed[o].as_ref().expect("claimed").token()).expect("confirm");
+                a.confirm(self.claimed[o].as_ref().expect("claimed").token())
+                    .expect("confirm");
             }
             // The code has no step for these: reconcile is the caller's, the fence
             // is derived, a pause is time passing with no calls.
@@ -129,15 +146,28 @@ impl Real {
             let w = s.ow(u8::try_from(o).expect("small"));
             let real = auth.fence();
             let ok_ahead = match w.phase {
-                Phase::Claiming => matches!(real, FenceState::Claiming | FenceState::Fencing { .. } | FenceState::Fenced),
-                Phase::Live => matches!(real, FenceState::Live | FenceState::Fencing { .. } | FenceState::Fenced),
+                Phase::Claiming => matches!(
+                    real,
+                    FenceState::Claiming | FenceState::Fencing { .. } | FenceState::Fenced
+                ),
+                Phase::Live => matches!(
+                    real,
+                    FenceState::Live | FenceState::Fencing { .. } | FenceState::Fenced
+                ),
                 Phase::Fencing => matches!(real, FenceState::Fencing { .. } | FenceState::Fenced),
                 Phase::Fenced => matches!(real, FenceState::Fenced),
                 Phase::Idle | Phase::Dead => true,
             };
-            assert!(ok_ahead, "step {i} {a:?}: owner {o} model {:?}, code {real:?}", w.phase);
+            assert!(
+                ok_ahead,
+                "step {i} {a:?}: owner {o} model {:?}, code {real:?}",
+                w.phase
+            );
             let exact = acting == Some(o)
-                && matches!(a, A::Acquire(..) | A::Renew(..) | A::SelfFence(_) | A::EpochInstall(_));
+                && matches!(
+                    a,
+                    A::Acquire(..) | A::Renew(..) | A::SelfFence(_) | A::EpochInstall(_)
+                );
             if exact {
                 let same = matches!(
                     (w.phase, real),
@@ -146,7 +176,11 @@ impl Real {
                         | (Phase::Fencing, FenceState::Fencing { .. })
                         | (Phase::Fenced, FenceState::Fenced)
                 );
-                assert!(same, "step {i} {a:?}: owner {o} model {:?}, code {real:?}", w.phase);
+                assert!(
+                    same,
+                    "step {i} {a:?}: owner {o} model {:?}, code {real:?}",
+                    w.phase
+                );
                 if matches!(a, A::Acquire(..) | A::Renew(..)) && w.phase != Phase::Fenced {
                     assert_eq!(
                         auth.last_valid_until(),
@@ -156,19 +190,34 @@ impl Real {
                 }
             }
             if w.phase != Phase::Fenced && w.phase != Phase::Idle && w.phase != Phase::Dead {
-                assert_eq!(auth.epoch().0, u64::from(w.epoch), "step {i} {a:?}: epoch of owner {o}");
+                assert_eq!(
+                    auth.epoch().0,
+                    u64::from(w.epoch),
+                    "step {i} {a:?}: epoch of owner {o}"
+                );
             }
         }
         match (s.bucket.lease, self.rig.read_lease()) {
             (None, None) => {}
             (Some(m), Some((l, _))) => {
                 assert_eq!(l.epoch.0, u64::from(m.epoch), "step {i} {a:?}: lease epoch");
-                assert_eq!(l.host, format!("h{}", m.owner), "step {i} {a:?}: lease owner");
+                assert_eq!(
+                    l.host,
+                    format!("h{}", m.owner),
+                    "step {i} {a:?}: lease owner"
+                );
                 assert_eq!(l.released, m.released, "step {i} {a:?}: released");
                 let ticks = (l.deadline.0 - BASE_WALL) / TICK_MS;
-                assert_eq!(i64::try_from(ticks).expect("fits"), i64::from(m.deadline), "step {i} {a:?}: deadline");
+                assert_eq!(
+                    i64::try_from(ticks).expect("fits"),
+                    i64::from(m.deadline),
+                    "step {i} {a:?}: deadline"
+                );
             }
-            (m, r) => panic!("step {i} {a:?}: model lease {m:?}, bucket {:?}", r.map(|x| x.0)),
+            (m, r) => panic!(
+                "step {i} {a:?}: model lease {m:?}, bucket {:?}",
+                r.map(|x| x.0)
+            ),
         }
     }
 }
@@ -228,9 +277,20 @@ fn f4_partition_replays() {
         let real = replay(mode, params(false), 1, &trace);
         let a = real.auth[0].as_ref().expect("attached");
         assert_eq!(a.fence(), FenceState::Fenced, "{mode:?}");
-        let puts = real.hosts[0].handle.calls(lunix_s3fault::OpKind::Put, "lease");
-        assert_eq!(a.renew_once(), lunix_sync::lease::RenewOutcome::Fenced, "heal after Fenced");
-        assert_eq!(real.hosts[0].handle.calls(lunix_s3fault::OpKind::Put, "lease"), puts);
+        let puts = real.hosts[0]
+            .handle
+            .calls(lunix_s3fault::OpKind::Put, "lease");
+        assert_eq!(
+            a.renew_once(),
+            lunix_sync::lease::RenewOutcome::Fenced,
+            "heal after Fenced"
+        );
+        assert_eq!(
+            real.hosts[0]
+                .handle
+                .calls(lunix_s3fault::OpKind::Put, "lease"),
+            puts
+        );
     }
 }
 
@@ -257,7 +317,10 @@ fn f5_pause_replays() {
             A::Renew(0, 0),
         ];
         let real = replay(mode, params(true), 2, &trace);
-        let (o0, o1) = (real.auth[0].as_ref().expect("o0"), real.auth[1].as_ref().expect("o1"));
+        let (o0, o1) = (
+            real.auth[0].as_ref().expect("o0"),
+            real.auth[1].as_ref().expect("o1"),
+        );
         assert_eq!(o0.fence(), FenceState::Fenced, "{mode:?}");
         assert_eq!(o1.fence(), FenceState::Live);
         assert!(o1.epoch() > o0.epoch());
