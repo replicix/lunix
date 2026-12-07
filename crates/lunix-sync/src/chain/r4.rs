@@ -62,10 +62,33 @@ pub enum FloorOutcome {
 /// The values to raise after a verified chain passed R4 and the epoch check.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct PinRaise {
-    /// The floor: the verified tip.
-    pub floor: RollbackFloor,
-    /// `max_epoch`: the chain's newest epoch.
-    pub max_epoch: u64,
+    floor: RollbackFloor,
+    max_epoch: u64,
+}
+
+impl PinRaise {
+    /// The values for a verified chain: the floor is its tip, `max_epoch` its
+    /// newest epoch. The only constructor, so a caller cannot raise the pin
+    /// above the chain (every attach would then be `EpochBelowPin`).
+    pub fn for_chain(v: &Verified) -> Self {
+        Self {
+            floor: RollbackFloor {
+                max_commit_seq: v.tip.seq,
+                tip_hash: v.tip.hash,
+            },
+            max_epoch: v.tip_epoch().0,
+        }
+    }
+
+    /// The floor to raise to: the verified tip.
+    pub fn floor(&self) -> &RollbackFloor {
+        &self.floor
+    }
+
+    /// The `max_epoch` to raise to: the chain's newest epoch.
+    pub fn max_epoch(&self) -> u64 {
+        self.max_epoch
+    }
 }
 
 /// Both checks passed.
@@ -110,19 +133,40 @@ pub fn check_floor(
     };
     match cause {
         FloorCause::Missing { seq, .. } => below_retained(reader, codec, v, f, pin_epoch, seq),
-        cause if cause.is_evidence() => {
+        // A reader that failed, whatever kind its client gave the fault, says
+        // nothing about the history: the remote reader's `Corrupt` is a
+        // response fault (over the cap, a body of another length than
+        // announced), never authenticated bytes. Only the codec and the chain
+        // rule below produce evidence.
+        FloorCause::Unreadable { source, .. } => {
+            Err(ChainError::from_get("walk to the rollback floor", source))
+        }
+        FloorCause::BadCommit { seq, source } => {
+            if matches!(source.kind(), ErrorKind::Auth | ErrorKind::Corrupt) {
+                tracing::warn!(
+                    floor = f.max_commit_seq.0,
+                    tip = v.tip.seq.0,
+                    seq = seq.0,
+                    "a commit between the tip and the rollback floor does not authenticate"
+                );
+                Err(fork())
+            } else {
+                Err(ChainError::from_open(
+                    "walk to the rollback floor",
+                    seq,
+                    source,
+                ))
+            }
+        }
+        FloorCause::BadLink { .. } | FloorCause::BadGenesis => {
             tracing::warn!(
                 floor = f.max_commit_seq.0,
                 tip = v.tip.seq.0,
                 cause = ?cause,
-                "a commit between the tip and the rollback floor does not authenticate or link"
+                "a commit between the tip and the rollback floor does not link"
             );
             Err(fork())
         }
-        FloorCause::Unreadable { seq, source } | FloorCause::BadCommit { seq, source } => Err(
-            ChainError::from_read("walk to the rollback floor", seq, source),
-        ),
-        FloorCause::BadLink { .. } | FloorCause::BadGenesis => Err(fork()),
     }
 }
 
@@ -146,9 +190,22 @@ fn below_retained(
     // The floor's own slot, if it survives, must be the recorded commit.
     match reader.get(f.max_commit_seq) {
         Ok(bytes) => {
-            codec.open_commit(f.max_commit_seq, &bytes).map_err(|e| {
-                ChainError::from_read("open the floor's commit", f.max_commit_seq, e)
-            })?;
+            match codec.open_commit(f.max_commit_seq, &bytes) {
+                Ok(_) => {}
+                // Present and not authentic: the same evidence as on the walk.
+                Err(e) if matches!(e.kind(), ErrorKind::Auth | ErrorKind::Corrupt) => {
+                    return Err(ChainError::Fork {
+                        height: f.max_commit_seq,
+                    })
+                }
+                Err(e) => {
+                    return Err(ChainError::from_open(
+                        "open the floor's commit",
+                        f.max_commit_seq,
+                        e,
+                    ))
+                }
+            }
             if codec.object_hash(&bytes) != f.tip_hash {
                 return Err(ChainError::Fork {
                     height: f.max_commit_seq,
@@ -156,13 +213,7 @@ fn below_retained(
             }
         }
         Err(e) if e.kind() == ErrorKind::NotFound => {}
-        Err(e) => {
-            return Err(ChainError::from_read(
-                "read the floor's commit",
-                f.max_commit_seq,
-                e,
-            ))
-        }
+        Err(e) => return Err(ChainError::from_get("read the floor's commit", e)),
     }
     if v.chain_floor_common.epoch.0 > pin_epoch {
         Ok(FloorOutcome::FloorBelowRetained {
@@ -204,13 +255,7 @@ pub fn attach_checks(
     check_epoch_pin(v, pin_epoch)?;
     Ok(AttachChecks {
         outcome,
-        raise: PinRaise {
-            floor: RollbackFloor {
-                max_commit_seq: v.tip.seq,
-                tip_hash: v.tip.hash,
-            },
-            max_epoch: v.tip_epoch().0,
-        },
+        raise: PinRaise::for_chain(v),
     })
 }
 
@@ -220,6 +265,6 @@ pub fn attach_checks(
 /// # Errors
 /// [`ChainError::Store`] with the volume directory's error.
 pub fn raise_pins(dir: &dyn VolumeDir, raise: &PinRaise) -> Result<(), ChainError> {
-    dir.raise_floor_and_epoch(&raise.floor, raise.max_epoch)
+    dir.raise_floor_and_epoch(raise.floor(), raise.max_epoch())
         .map_err(|e| ChainError::store("raise the rollback floor and max_epoch", e))
 }

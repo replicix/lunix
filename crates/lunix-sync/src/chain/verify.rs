@@ -74,19 +74,21 @@ fn read_window_commit(
     let bytes = match store.get(seq) {
         Ok(b) => b,
         Err(e) if e.kind() == ErrorKind::NotFound => return Err(ChainError::ChainGap { seq }),
-        Err(e) => return Err(ChainError::from_read("read a commit", seq, e)),
+        Err(e) => return Err(ChainError::from_get("read a commit", e)),
     };
     let commit = codec
         .open_commit(seq, &bytes)
-        .map_err(|e| ChainError::from_read("open a commit", seq, e))?;
+        .map_err(|e| ChainError::from_open("open a commit", seq, e))?;
+    store.remember(seq, &bytes);
     Ok((commit, bytes))
 }
 
 fn map_cause(cause: FloorCause) -> ChainError {
     match cause {
         FloorCause::Missing { seq, .. } => ChainError::ChainGap { seq },
-        FloorCause::Unreadable { seq, source } | FloorCause::BadCommit { seq, source } => {
-            ChainError::from_read("read a commit", seq, source)
+        FloorCause::Unreadable { source, .. } => ChainError::from_get("read a commit", source),
+        FloorCause::BadCommit { seq, source } => {
+            ChainError::from_open("open a commit", seq, source)
         }
         FloorCause::BadLink { seq } => ChainError::ChainBroken {
             seq,
@@ -117,11 +119,12 @@ pub fn verify_tip(
         Err(e) if e.kind() == ErrorKind::NotFound => {
             return Err(ChainError::TipVanished { seq: tip })
         }
-        Err(e) => return Err(ChainError::from_read("read the tip", tip, e)),
+        Err(e) => return Err(ChainError::from_get("read the tip", e)),
     };
     let tip_commit = codec
         .open_commit(tip, &tip_bytes)
-        .map_err(|e| ChainError::from_read("open the tip", tip, e))?;
+        .map_err(|e| ChainError::from_open("open the tip", tip, e))?;
+    store.remember(tip, &tip_bytes);
     let tip_link = Link {
         seq: tip,
         common: *tip_commit.common(),

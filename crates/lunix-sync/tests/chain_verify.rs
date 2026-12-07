@@ -6,7 +6,7 @@ mod chain_common;
 use chain_common::*;
 use lunix_format::{CommitSeq, CryptoMode};
 use lunix_s3fault::{Calls, Fault, OpKind, Select};
-use lunix_sync::chain::{discover_and_verify, verify_tip, ChainError};
+use lunix_sync::chain::{discover_and_verify, refresh, verify_tip, ChainError};
 
 fn verify(env: &Env, vol: &Vol) -> Result<lunix_sync::chain::Verified, ChainError> {
     discover_and_verify(&env.fresh_store(), vol.codec(), &VOLUME_HASH).map(|(_, v)| v)
@@ -305,4 +305,67 @@ fn verify_refused_get_is_store_not_evidence() {
     );
     let err = verify(&env, &vol).expect_err("403");
     assert!(matches!(err, ChainError::Store { .. }), "{err:?}");
+}
+
+#[test]
+fn refresh_follows_a_grown_chain_and_refuses_a_replaced_tip() {
+    for mode in MODES {
+        let vol = Vol::new(mode, 4);
+        let mut b = Builder::new(vol.codec());
+        b.fulls(3, 0);
+        let env = Env::new();
+        env.seed_all(&b);
+        let store = env.fresh_store();
+        let (_, old) = discover_and_verify(&store, vol.codec(), &VOLUME_HASH).expect("verifies");
+        // Nothing new: the same chain.
+        assert_eq!(
+            refresh(&store, vol.codec(), &VOLUME_HASH, &old).expect("same"),
+            old
+        );
+        // A zombie FULL lands above: the new tip, the old one still in the window.
+        b.full(0, 0);
+        env.put(4, &b.get(4).bytes);
+        let grown = refresh(&store, vol.codec(), &VOLUME_HASH, &old).expect("grown");
+        assert_eq!(grown.tip.seq, CommitSeq(4), "{mode:?}");
+        assert!(grown.window.contains_key(&old.tip.seq));
+    }
+}
+
+#[test]
+fn refresh_refuses_a_chain_that_no_longer_passes_through_the_old_tip() {
+    let vol = Vol::new(CryptoMode::Plain, 4);
+    let mut b = Builder::new(vol.codec());
+    b.fulls(3, 0);
+    let env = Env::new();
+    env.seed_all(&b);
+    let store = env.fresh_store();
+    let (_, old) = discover_and_verify(&store, vol.codec(), &VOLUME_HASH).expect("verifies");
+    // Another history from commit 3 on: its commit 4 names another commit 3.
+    let mut other = Builder::new(vol.codec());
+    other.fulls(2, 0);
+    other.full_salted(0, 0, 9);
+    other.full(0, 0);
+    env.put(4, &other.get(4).bytes);
+    let err = refresh(&store, vol.codec(), &VOLUME_HASH, &old).expect_err("replaced");
+    assert!(matches!(err, ChainError::ChainBroken { .. }), "{err:?}");
+}
+
+#[test]
+fn refresh_with_the_old_tip_below_the_new_chain_floor_leaves_r4_to_the_caller() {
+    let vol = Vol::new(CryptoMode::Integrity, 4);
+    let mut b = Builder::new(vol.codec());
+    b.fulls(3, 0);
+    let env = Env::new();
+    env.seed_all(&b);
+    let store = env.fresh_store();
+    let (_, old) = discover_and_verify(&store, vol.codec(), &VOLUME_HASH).expect("verifies");
+    // Retention moved on: a FULL at 4 whose chain_floor is 4.
+    b.full(0, 4);
+    env.put(4, &b.get(4).bytes);
+    let v = refresh(&store, vol.codec(), &VOLUME_HASH, &old).expect("verifies");
+    assert_eq!((v.tip.seq, v.chain_floor), (CommitSeq(4), CommitSeq(4)));
+    assert!(
+        !v.window.contains_key(&old.tip.seq),
+        "nothing to compare here"
+    );
 }

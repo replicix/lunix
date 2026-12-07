@@ -180,13 +180,20 @@ impl ChainError {
         Self::Store { op, source }
     }
 
-    /// Classifies a failed GET or open of commit `seq`: `Auth` and `Corrupt`
-    /// are bad bytes, every other kind (NotFound handled by the caller) is a
-    /// reader failure.
-    pub(crate) fn from_read(op: &'static str, seq: CommitSeq, source: Error) -> Self {
+    /// A failed open of commit `seq` through the codec: `Auth` and `Corrupt`
+    /// are bad bytes, every other kind is a reader failure.
+    pub(crate) fn from_open(op: &'static str, seq: CommitSeq, source: Error) -> Self {
         match source.kind() {
             ErrorKind::Auth | ErrorKind::Corrupt => Self::Unauthenticated { seq, source },
             _ => Self::store(op, source),
         }
+    }
+
+    /// A failed GET (404 handled by the caller). Whatever the kind, it says
+    /// nothing about the history: the remote reader's `Corrupt` means "larger
+    /// than the cap" or "a body of another length than announced", a fault of
+    /// the response, not authenticated bytes.
+    pub(crate) fn from_get(op: &'static str, source: Error) -> Self {
+        Self::store(op, source)
     }
 }

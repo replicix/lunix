@@ -57,8 +57,8 @@ fn r4_no_floor_is_first_attach() {
             FloorOutcome::NoFloor
         );
         let c = attach_checks(&store, vol.codec(), &VOLUME_HASH, &v, None, 0).expect("checks");
-        assert_eq!(c.raise.floor, floor(7, b.get(7).hash));
-        assert_eq!(c.raise.max_epoch, 1);
+        assert_eq!(*c.raise.floor(), floor(7, b.get(7).hash));
+        assert_eq!(c.raise.max_epoch(), 1);
     }
 }
 
@@ -205,11 +205,11 @@ fn r4_floor_below_chain_floor_epoch_condition() {
                 chain_floor: CommitSeq(6)
             }
         );
-        assert_eq!(c.raise.floor, floor(10, b.get(10).hash));
-        assert_eq!(c.raise.max_epoch, 3);
+        assert_eq!(*c.raise.floor(), floor(10, b.get(10).hash));
+        assert_eq!(c.raise.max_epoch(), 3);
         dir.raise_rollback_floor(&f).expect("old floor");
         raise_pins(&dir, &c.raise).expect("raise");
-        assert_eq!(dir.rollback_floor().expect("floor"), Some(c.raise.floor));
+        assert_eq!(dir.rollback_floor().expect("floor"), Some(*c.raise.floor()));
         assert_eq!(dir.local_pins().expect("pins").expect("some").max_epoch, 3);
 
         // Epoch not above the pin: ForkUnverifiable, nothing to raise.
@@ -299,11 +299,16 @@ fn pins_max_epoch_above_chain() {
 fn pins_crash_between_floor_and_epoch() {
     // Review S2: one durable write; a crash leaves both raised or neither.
     let f1 = floor(4, [1; 32]);
-    let f2 = floor(9, [2; 32]);
-    let raise = lunix_sync::chain::PinRaise {
-        floor: f2,
-        max_epoch: 6,
-    };
+    // The only way to a `PinRaise` is a verified chain: tip 9 at epoch 6.
+    let vol = Vol::new(CryptoMode::Plain, 5);
+    let mut chain = Builder::new(vol.codec());
+    chain.fulls(9, 6);
+    let env = Env::new();
+    env.seed_all(&chain);
+    let (_store, v) = verified(&env, &vol);
+    let f2 = floor(9, chain.get(9).hash);
+    let raise = lunix_sync::chain::PinRaise::for_chain(&v);
+    assert_eq!((*raise.floor(), raise.max_epoch()), (f2, 6));
     for point in ["pins.floor_epoch.before", "pins.floor_epoch.after"] {
         let dir = MemStore::new();
         dir.raise_floor_and_epoch(&f1, 2).expect("first");
@@ -326,4 +331,66 @@ fn pins_crash_between_floor_and_epoch() {
             6
         );
     }
+}
+
+#[test]
+fn r4_oversize_get_below_chain_floor_is_store_not_fork() {
+    // Review (Fable M1): the remote reader's `Corrupt` for an object over the
+    // GET cap describes the response, not authenticated bytes.
+    for mode in MODES {
+        let vol = Vol::new(mode, 5);
+        let b = windowed(&vol, 1);
+        let env = Env::new();
+        env.seed(&b, 0, 3);
+        env.put(4, &vec![7u8; (4 << 20) + 1000]);
+        env.seed(&b, 5, 10);
+        let (store, v) = verified(&env, &vol);
+        let err = r4(&store, &vol, &v, Some(&floor(2, b.get(2).hash)), 9).expect_err("oversize");
+        assert!(matches!(err, ChainError::Store { .. }), "{mode:?} {err:?}");
+    }
+}
+
+#[test]
+fn r4_floor_slot_that_is_present_and_not_authentic_is_fork() {
+    // Review (Opus S5): the same evidence as on the walk gives the same verdict.
+    for mode in MODES {
+        let vol = Vol::new(mode, 5);
+        let b = windowed(&vol, 3);
+        let env = Env::new();
+        env.seed(&b, 0, 2);
+        env.put(3, b"junk that is no commit");
+        env.seed(&b, 6, 10);
+        let (store, v) = verified(&env, &vol);
+        let err = r4(&store, &vol, &v, Some(&floor(3, [1; 32])), 0).expect_err("fork");
+        assert!(
+            matches!(err, ChainError::Fork { height } if height == CommitSeq(3)),
+            "{mode:?} {err:?}"
+        );
+    }
+}
+
+#[test]
+fn a_damaged_read_is_not_cached() {
+    // Review (Opus S1): one damaged GET must not poison later reads of the slot.
+    let vol = Vol::new(CryptoMode::Integrity, 5);
+    let b = simple(&vol);
+    let env = Env::new();
+    env.seed_all(&b);
+    env.handle.script(
+        Select::Kind(OpKind::Get),
+        "commits/0000000000000003",
+        Calls::Nth(1),
+        S3Fault::Corrupt {
+            offset: 30,
+            mask: 1,
+        },
+    );
+    let store = env.fresh_store();
+    let first = discover_and_verify(&store, vol.codec(), &VOLUME_HASH);
+    assert!(
+        matches!(first, Err(ChainError::Unauthenticated { .. })),
+        "{first:?}"
+    );
+    let second = discover_and_verify(&store, vol.codec(), &VOLUME_HASH);
+    assert!(second.is_ok(), "{second:?}");
 }
