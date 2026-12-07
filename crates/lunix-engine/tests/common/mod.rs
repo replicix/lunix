@@ -1054,7 +1054,15 @@ impl Vol {
     /// `epoch` above the durable chain tip, as an attach's `install` does:
     /// the volume must be stopped. Returns its `commit_seq`.
     pub fn put_control(&mut self, config: bool, epoch: u64) -> CommitSeq {
-        use lunix_format::commit::{CommitKind, CommonHeader, ConfigCommit, EpochCommit};
+        self.put_control_with(config, epoch, false)
+    }
+
+    /// As `put_control`; with `backend` the CONFIG names one authority backend
+    /// and does not detach the volume.
+    pub fn put_control_with(&mut self, config: bool, epoch: u64, backend: bool) -> CommitSeq {
+        use lunix_format::commit::{
+            Backend, BackendRole, BackendState, CommitKind, CommonHeader, ConfigCommit, EpochCommit,
+        };
         use lunix_format::Epoch;
         let store = MemStore::from_image(&self.store);
         let tip = CommitStore::tip(&store).expect("tip").expect("a commit");
@@ -1076,10 +1084,20 @@ impl Vol {
             Commit::Config(ConfigCommit {
                 common,
                 config_version: 1,
-                detached: true,
-                authority: String::new(),
+                detached: !backend,
+                authority: if backend { "b1".into() } else { String::new() },
                 policy_ver: 0,
-                backends: Vec::new(),
+                backends: if backend {
+                    vec![Backend {
+                        id: "b1".into(),
+                        url: "s3://test/bucket".into(),
+                        role: BackendRole::Authority,
+                        state: BackendState::InSync,
+                        since_seq: seq,
+                    }]
+                } else {
+                    Vec::new()
+                },
                 policy: Vec::new(),
             })
         } else {

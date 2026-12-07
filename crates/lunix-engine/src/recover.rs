@@ -29,7 +29,7 @@ use lunix_iface::store::{SegmentFooters, SegmentStore, SweepReport, SweepRequest
 use lunix_iface::Result;
 
 use crate::config::{EngineConfig, OnJournalDamage};
-use crate::coord::ChainTip;
+use crate::coord::{ChainTip, FloorMode};
 use crate::deps::EngineDeps;
 use crate::error::OpenError;
 use crate::points::Points;
@@ -287,6 +287,42 @@ fn newest_full(
     }
 }
 
+/// The `commit_seq` of the newest CONFIG commit when it names a backend
+/// (`!detached` with at least one backend), `None` when the newest CONFIG
+/// detaches the volume or no CONFIG exists. The retained window is looked at
+/// first; a CONFIG below `chain_floor` is found by listing the store and
+/// opening downwards (holes are legal there: GC deletes below the floor, and
+/// keeps the newest CONFIG). A commit that does not open ends the open: a
+/// CONFIG that cannot be read must not read as "no backend".
+fn newest_backend_config(
+    d: &EngineDeps,
+    retained: &[Commit],
+    chain_floor: CommitSeq,
+) -> std::result::Result<Option<CommitSeq>, OpenError> {
+    let names_backend = |c: &lunix_format::commit::ConfigCommit| {
+        (!c.detached && !c.backends.is_empty()).then_some(c.common.commit_seq)
+    };
+    if let Some(c) = retained.iter().rev().find_map(|c| match c {
+        Commit::Config(c) => Some(c),
+        _ => None,
+    }) {
+        return Ok(names_backend(c));
+    }
+    let below: Vec<_> = d
+        .commits
+        .list()?
+        .into_iter()
+        .filter(|i| i.seq < chain_floor)
+        .collect();
+    for info in below.iter().rev() {
+        let bytes = d.commits.get(info.seq)?;
+        if let Commit::Config(c) = d.commit_codec.open_commit(info.seq, &bytes)? {
+            return Ok(names_backend(&c));
+        }
+    }
+    Ok(None)
+}
+
 pub(crate) fn recover(
     cfg: &EngineConfig,
     d: &EngineDeps,
@@ -360,6 +396,13 @@ pub(crate) fn recover(
         let seq = CommitSeq(s);
         let bytes = d.commits.get(seq)?;
         retained.push(d.commit_codec.open_commit(seq, &bytes)?);
+    }
+    // FZ6, before anything is swept or written: a volume whose newest CONFIG
+    // names a backend is opened with a lease or not at all.
+    if d.authority.epoch() == lunix_format::Epoch(0) {
+        if let Some(config) = newest_backend_config(d, &retained, tip.chain_floor)? {
+            return Err(OpenError::BackendWithoutAuthority { config });
+        }
     }
     let mut named_segments: HashSet<SegId> = HashSet::new();
     let mut named_packs = HashSet::new();
@@ -494,7 +537,12 @@ pub(crate) fn recover(
     if first_attach {
         tracing::info!("no rollback floor on this host: rollback of earlier history cannot be detected; recording one now");
     }
-    if floor.is_none_or(|f| f.max_commit_seq < tip_seq) {
+    // With a backend (FZ6) the floor is the publisher's and the attach's: it
+    // lags the local tip by the unpublished commits, and raising it here would
+    // make the next restart a `Rollback`.
+    if FloorMode::of(&*d.authority) == FloorMode::AtCommit
+        && floor.is_none_or(|f| f.max_commit_seq < tip_seq)
+    {
         d.floor.raise(&RollbackFloor {
             max_commit_seq: tip_seq,
             tip_hash,

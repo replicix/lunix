@@ -98,6 +98,15 @@ pub enum OpenError {
         /// The chain tip's epoch.
         chain_tip: Epoch,
     },
+    /// FZ6: the newest local CONFIG commit names a backend, but the authority
+    /// is the epoch-0 one of a local volume. Opened that way the engine would
+    /// raise the rollback floor at every commit and recreate the state no
+    /// restart can leave (the floor above the commits the bucket holds).
+    #[error("CONFIG commit {config} names a backend but the volume was opened without a lease")]
+    BackendWithoutAuthority {
+        /// The CONFIG commit's `commit_seq`.
+        config: CommitSeq,
+    },
     /// A configuration value does not fit the volume.
     #[error("invalid engine configuration: {0}")]
     Config(&'static str),

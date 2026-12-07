@@ -32,7 +32,14 @@ impl Main {
             tip_hash: hash,
         };
         match sh.d.dir.rollback_floor() {
-            Ok(Some(f)) if f.max_commit_seq > seq => {}
+            // N-7: the engine raises no floor with a backend, so a floor above
+            // the commit the bucket just confirmed was not raised by this chain.
+            Ok(Some(f)) if f.max_commit_seq > seq => {
+                return Err(sh.stop_with(StopReason::FloorAbovePublished {
+                    slot: seq.0,
+                    floor: f.max_commit_seq.0,
+                }));
+            }
             Ok(Some(f)) if f.max_commit_seq == seq && f.tip_hash != hash => {
                 return Err(sh.stop_with(StopReason::FloorFork { slot: seq.0 }));
             }

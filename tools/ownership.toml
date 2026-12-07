@@ -1237,6 +1237,13 @@ paths = ["crates/lunix-model/**", "docs/plans/v1/reports/p2-model.md", "tools/ow
 #        crates/lunix-engine/src/{deps.rs,error.rs},
 #        crates/lunix-engine/tests/common/mod.rs
 #   crates/lunixd/src/stack/mod.rs (the one EngineDeps literal of the daemon)
+#   Run B: crates/lunix-engine/src/lib.rs (the crash point list) and, Q5 (Fable
+#        N-7), crates/lunix-sync/src/publish/{mod,account}.rs with
+#        crates/lunix-sync/tests/publish_floor.rs (P5 meets a floor above the
+#        commit it confirmed)
+#   Run B, the floor: crates/lunix-gc/tests/common/mod.rs and
+#        crates/lunix-sync/tests/publish_gc.rs (the test volume no longer
+#        raises the floor at commit when it models a volume with a backend)
 [asyncmode]
 paths = [
   "crates/lunix-engine/src/coord.rs",
@@ -1259,4 +1266,9 @@ paths = [
   "crates/lunixd/src/stack/mod.rs",
   "crates/lunix-space/src/gate.rs",
   "crates/lunix-engine/src/lib.rs",
+  "crates/lunix-sync/src/publish/mod.rs",
+  "crates/lunix-sync/src/publish/account.rs",
+  "crates/lunix-sync/tests/publish_floor.rs",
+  "crates/lunix-gc/tests/common/mod.rs",
+  "crates/lunix-sync/tests/publish_gc.rs",
 ]

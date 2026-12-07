@@ -45,7 +45,7 @@ use lunix_iface::map::{entry_hint, ChunkNo};
 use lunix_iface::overlay::OverlayCut;
 use lunix_iface::space::SpaceKind;
 use lunix_iface::store::{ExtentLocation, SealedSegment, SegmentInfo, SegmentStore, SegmentWriter};
-use lunix_iface::sync::CommitPublished;
+use lunix_iface::sync::{AuthorityState, CommitPublished};
 use lunix_iface::{Error, ErrorKind, Result};
 
 use crate::config::CondemnOnCut;
@@ -73,6 +73,34 @@ const GC_SHARE_STALLS: u32 = 8;
 /// Steps of a share while writes wait for the journal ring (milestone
 /// jstall): the collector gets this much after each cut, never nothing.
 pub(crate) const GC_YIELD_STEPS: u32 = 1;
+
+/// Who raises the rollback floor (plan 02 M8, FZ6, G3).
+///
+/// Derived from the authority's epoch, read where it is used, never
+/// configured: a volume with no backend (epoch 0) raises it at C7 and at
+/// recovery step 7 as in phase 1; a volume with a backend (epoch above 0)
+/// never raises it from the engine, because a floor above the newest commit
+/// the bucket holds would make the host's own restart a `Rollback`. There
+/// the publisher raises it at P5 (the commit it just confirmed) and the
+/// attach raises it at its own steps.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum FloorMode {
+    /// The floor follows the local tip (phase 1).
+    AtCommit,
+    /// The floor follows the published tip, raised by the publisher.
+    AtPublication,
+}
+
+impl FloorMode {
+    /// The mode `authority` puts the volume in right now.
+    pub(crate) fn of(authority: &dyn AuthorityState) -> Self {
+        if authority.epoch() == Epoch(0) {
+            Self::AtCommit
+        } else {
+            Self::AtPublication
+        }
+    }
+}
 
 /// The newest commit of the local chain, whatever its kind: what the next
 /// commit links to. It is the newest FULL's commit until an EPOCH or CONFIG
@@ -1210,11 +1238,15 @@ impl Inner {
             }
         }
         point!(self.points, "engine.c7.checkpoint");
-        if let Err(e) = self.floor.raise(&RollbackFloor {
-            max_commit_seq: commit_seq,
-            tip_hash: sealed.hash,
-        }) {
-            tracing::warn!(error = %e, "rollback floor not raised (it stays lower, which is safe)");
+        // FZ6: with a backend the floor is the publisher's (P5), never the
+        // local tip's; the point is still passed so the protocol has one shape.
+        if FloorMode::of(&*self.authority) == FloorMode::AtCommit {
+            if let Err(e) = self.floor.raise(&RollbackFloor {
+                max_commit_seq: commit_seq,
+                tip_hash: sealed.hash,
+            }) {
+                tracing::warn!(error = %e, "rollback floor not raised (it stays lower, which is safe)");
+            }
         }
         point!(self.points, "engine.c7.floor");
         // C8: index entries for the sealed segments, then their run (named
