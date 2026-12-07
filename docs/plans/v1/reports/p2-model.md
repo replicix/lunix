@@ -1,0 +1,168 @@
+# Report: p2 M2 `model` (the Stateright model of cut, commit and lease)
+
+## Header
+
+- Milestone M2 `model`, branch `p2/model`, base `f737adae` (main at the rebase), final commit: the
+  one that adds this report. Date 2026-12-07 (Opus review fixes 12). Kernel 7.0.0, 16 CPUs on the host (checker runs 8
+  threads, builds `-j 4`), rustc 1.98.1. No fio, no MinIO, no root. Backend: none (a model).
+- stateright `=0.31.0` as pinned. No dependency added (no serde: `json.rs` is a small reader and
+  writer, so `Cargo.lock` is untouched). Only `crates/lunix-model/**` and this report changed.
+
+## What is built
+
+`crates/lunix-model`: `state.rs` (bucket, owners, ghosts, `normalise`), `model.rs` (actions,
+guards, effects, `Params`, the 15 `Mutant`s), `props.rs` (I1-I12, I7d, L1-L3, coverage
+properties), `symmetry.rs` (owner renaming for `symmetry_fn`), `trace.rs` + `json.rs` (a `Trace` of
+`{actor, action, args}` steps with the bucket after each, JSON round trip, replay),
+`examples/probe.rs` (sizing, counterexample printing and the random-walk runner),
+`tests/{exhaustive,mutants,replay,regression,smoke}.rs`.
+Modelled as the plan and both Fable reviews state them: lease with ETag CAS, create-only commit
+slots, EPOCH and FULL commits, attach reconcile (a)-(e), publish with the 412 outcomes, mark and
+recheck, orphan delete only after the own EPOCH, the depth guard, the cross-epoch dedup rule,
+evict, commit delete, restart (persisted condemned flags, chain, floor), the G4 floor rule,
+strict `adopt` (lower epochs only), restarts adopt and claim at the next slot.
+
+## Gates (command: `cargo test -p lunix-model --release --test <t> -- --ignored`, through `tools/remote.sh`)
+
+| gate item | bounds | result |
+|---|---|---|
+| A `two_owners`, exhaustive, complete, no counterexample, >= 1e6 states | `Params::gate_two`: 2 owners, EMAX 3, OBJ 2, SLOTS 5, TMAX 2, TTL 3, SKEW 1, renewals 1, crashes 1, cuts per tenure 2, backlog 2, owner symmetry | **pass** (after the Opus M1 fix): 380 579 450 unique (2 952 742 337 generated), depth 97, 370 s, 8 threads, **peak RSS 4 803 852 kB (4.6 GiB)** |
+| C `steal_three_owners`, exhaustive, complete | `Params::gate_steal`: 3 owners, steal, EMAX 3, OBJ 2, SLOTS 4, TMAX 2, cuts 1, backlog 1, renewals 1, crashes 1, symmetry | **pass**: 42 822 315 unique (311 066 546 generated), depth 100, 72 s (shared the host with a second test), no counterexample |
+| C larger: same, SLOTS 5 | probe run before the Opus fixes (symmetry, 8 threads) | 268 237 443 unique, 450 s, no counterexample; **not rerun after M1** (the claim is withdrawn) |
+| 18 mutants, each caught by its named property | per mutant, below | **pass** (`tests/mutants.rs::all_mutants`), each in under 7 s |
+| every counterexample needs its mutant (Opus M3) | `counterexamples_need_their_mutant` | **pass**: the correct model refuses the enabling step for 17 mutants; `m_floor_at_local_commit` changes an effect, so every step is enabled and I9 holds along the replay |
+| coverage at A (`coverage_two_owners`) | track ghosts, DFS stops when all are found | **pass**: reconcile (a)-(e), lease taken after release and after expiry, delete sent and landed, commit deleted, evicted, fenced, late landing after a higher EPOCH, crash with a PUT in flight that lands after the restart |
+| coverage at C (`coverage_steal_three_owners`) | SLOTS 3 (the ghosts multiply states; SLOTS 4 ran out of memory at 8.4 GiB) | **pass**: the same list plus lease taken by steal and three distinct owners with confirmed EPOCHs. Lease taken after expiry is **not reachable at C** (offset 0, tick 2: the deadline plus the allowance is tick 4); it is reached at A |
+| `m_delete_without_valid_until` does not need I7 | A, full run | **pass**: 401 394 676 unique, 391 s; I7d violated, I7 holds |
+| `trace_roundtrip` (sampled paths and every counterexample) | | **pass** |
+| regression: stale-claimant trace and Finding 3 trace | | **pass** on the correct model, fail under the mutants |
+| B: random walks at the plan's bounds, fixed seeds | `Params::normal` and `Params::steal` (SLOTS 6/5, OBJ 3, TMAX 8, EMAX 3, budgets 2/2/2/2) | **pass, no violation** (rerun after the Opus fixes): 2 owners 866 358 958 walks, 27 353 812 280 states visited (1 h, 4 threads); 3 owners (steal) 943 361 744 walks, 23 949 555 973 states (1 h); 300 steps per walk, per-thread xorshift seeds fixed in the probe (`WALK=1`) |
+| fmt, clippy `-D warnings` | | green |
+| `tools/ci.sh` (includes check-features, check-ownership) | | **green** on the final tree (`ci: all green`: fmt, clippy, workspace tests, check-features, check-ownership `model ok`) |
+
+### Mutants (bound A unless named)
+
+| mutant | named property | bound | states to the counterexample |
+|---|---|---|---|
+| m_skip_slot_check | I1 | A | 1 628 |
+| m_epoch_may_drop | I2 | A | 6 108 640 |
+| m_publish_before_upload | I3 | A | 1 614 |
+| m_delete_without_valid_until | I7d | A | 1 614 |
+| m_delete_unpublished_named | I8 | A | 1 646 |
+| m_floor_at_local_commit | I9 | A | 1 617 |
+| m_renew_without_ifmatch | I5 | A | 28 163 |
+| m_no_skew_allowance | I5 | A | 1 639 |
+| m_dedup_old_epoch_unmarked | I3 | A with SLOTS 6, no renewals, no crashes | 5 153 032 |
+| m_epoch_at_bucket_tip_with_backlog | L3 | A | 12 559 |
+| m_orphan_gc_before_epoch | I3 | A with SLOTS 4, no renewals, no crashes, cuts 1, backlog 1 | 9 399 |
+| m_evict_before_publish | I10 | A | 1 591 |
+| m_pin_dropped_before_confirm | I8 | A | 1 639 |
+| m_use_chain_before_reconcile (lead) | I12 | A | 12 586 |
+| m_destructive_while_claiming (lead) | I12 | A | 1 621 |
+| m_mark_while_claiming (Opus M4) | I12 | A | 12 497 |
+| m_dedup_while_claiming (Opus M4) | I12 | A | 4 730 |
+| m_commit_delete_while_claiming (Opus M4) | I12 | A | 1 607 |
+
+The two with their own bound need a sixth slot (two more tenures after a FULL that dropped the
+object) or a smaller budget (the zombie's commit has to land in a run with no renewal); at bound A
+a depth-first search does not reach them within 200 s, and they are caught within 2 s at the named bound.
+
+## Opus review 12 (4 MUST closed)
+
+- **M1** The reconcile floor check now follows the plan's R4: it refuses (`ForkUnverifiable`) only when a
+  link on the walk from the tip down to the floor was deleted (`cdel`) and the window's epoch is not
+  above `pins.max_epoch`; otherwise it walks and continues (a mismatch at the floor is `Fork`). This
+  reopened the crash-mid-publish states; A and C were rerun from scratch (numbers above).
+- **M2** The gate asserts coverage (`tests/exhaustive.rs::coverage_*`): reconcile (a)-(e), lease taken
+  after release, after expiry and by steal, delete sent and landed, commit deleted, evicted, fenced,
+  and the new ghosts: late landing after a higher EPOCH, a crash with a PUT in flight landing after the
+  restart, and three distinct owners with confirmed EPOCHs (a bitmask that the owner symmetry relabels).
+  The old `C_THIRD` property (it named owner index 2) is gone. Where a property needs another bound it
+  is named in the gate table (steal and three owners: steal config only; expiry: A only; the steal
+  coverage run uses SLOTS 3).
+- **M3** `counterexamples_need_their_mutant` replays each counterexample on the same bounds without the
+  mutant: 17 mutants hit a step the correct model refuses; `m_floor_at_local_commit` changes an
+  effect, so every step is enabled and I9 holds along the replay. (Running the correct model to
+  completion at the SLOTS 6 bound of `m_dedup_old_epoch_unmarked` ran out of memory, 8.4 GiB; the
+  replay is the alternative the review allows.) `m_epoch_may_drop` needed a guard: `PublishAhead` is
+  refused unless the mutant is on.
+- **M4** The I12 ghost is set by mark, commit delete, dedup (`Reference`) and a persisted-condemned
+  `Delete` as well as evict, orphan delete, publish and upload, whenever the owner is `Claiming`. New
+  mutants open them one at a time (`m_mark_while_claiming` for mark and ordinary delete,
+  `m_dedup_while_claiming`, `m_commit_delete_while_claiming`), each caught by I12; the three existing
+  I12 mutants stay. Finding 3's regression now appends `LandGc` and asserts I3 and, at the send, I7.
+- SHOULD done: S5 (a released lease has ETag 0, so it matches no owner), S8 (`i7_is_falsifiable`: the
+  dedup mutant breaks I7), N1 (the vacuous asserts removed), S7 and N5 stated below.
+  SHOULD left, with the reason: S1 (guards by the owner's record instead of the bucket), S2 (dedup onto
+  evicted segments), S3 (per-process in-flight slots), S4 (lost EPOCH/lease responses, depth fence on
+  commit delete), S6 (detach from `Fenced`), S9 (epoch rule mutant), S10 (stale reads): each adds
+  nondeterminism and the space at bound A is already at 4.6 GiB; they are the next steps if the gate is
+  widened. N2-N4 and N6 are doc or trace-format points left for M17.
+- S7: I10 exempts an owner superseded by a higher epoch (a Fencing reader's safety rests on the remote
+  grace, which the model does not have). N5: `retain_last = 1`, so the roots are the newest FULL only;
+  the M8 item 3 window is not exercised.
+
+## Decisions and findings
+
+**Lead decision 2026-12-06 (I10).** "Live owner" means `Live` or `Fencing`, i.e. the owner's own
+EPOCH is confirmed. A reconciled claimant's window is revalidated by the create-only EPOCH slot, so
+it may be stale until then. Two counterexamples led here, both traces kept as regressions
+(`tests/regression.rs`):
+
+1. *Stale claimant* (first stop): a returning owner whose pre-reconcile chain names an object it
+   evicted and another tenure legitimately orphan-deleted.
+2. *Finding 3* (second stop, 3 owners, steal): o2 (a stale tenure) cuts f2 dropping X while o0 steals
+   and reconciles to a window f1 that still names X; f2 lands, o2 orphan-deletes X; o0 is `Claiming`
+   and reconciled with a window that names a deleted object, and its EPOCH PUT at the next slot gets
+   412 (f2) and sends it back to reconcile (e). **Resolved** by the decision above.
+
+**Lead decision 2026-12-06 (I12).** The narrowing is sound only if nothing destructive runs before
+the own EPOCH. I12, "no pre-EPOCH use": from the acquire until the own EPOCH is confirmed an owner
+may only reconcile, upload new segments, publish backlog commits and PUT its EPOCH. The correct model
+refuses mark, evict, commit delete, orphan and ordinary delete, and dedup for a `Claiming` owner
+(publish and upload also need the reconcile first: that needed a model fix, they were enabled before
+it). A ghost flag records any such step; the mutants `m_use_chain_before_reconcile` (publish and
+upload before the reconcile) and `m_destructive_while_claiming` (evict or orphan delete for a
+reconciled claimant) set it and are caught by I12.
+
+**Bounds (lead decision 2026-12-06) and why they suffice.** The plan's bounds (OBJ 3, SLOTS 6,
+TMAX 8) are not tractable for this model: depth-first with owner symmetry still exceeded 5e8 unique
+states unfinished (and one owner alone 1.1e8). Bound A keeps what the rules interact through:
+OBJ 2 (evict, dedup and orphan delete interact across two objects), EMAX 3 (a returning owner after
+another tenure: A, B, A), two cuts per tenure and backlog 2 (a backlog with a FULL that drops an
+object), one renewal and one crash (restart, takeover by expiry with skew at both extremes), SLOTS 5
+(three EPOCHs and two FULLs), TMAX 2 (a lease written at tick 0 with offset -1 is takeable at tick 2
+by an offset +1 owner: the worst skew pair, and one tick of `valid_until` margin). SLOTS 6, and TMAX 3
+with SLOTS 5, did not complete in 8 GiB (about 4e8 states at the cap). Offsets are the two extremes
+of the allowance (an offset inside them only delays a takeover); configuration 2 uses offset 0
+because a steal covers every takeover time. Where a mutant needs a sixth slot it is run at a smaller
+budget (table). B covers the plan's own constants by random walks, which prove nothing about
+absence, only that no violation was met.
+
+**Abstractions and deviations** (each also in the module docs).
+- `retain_last = 1`; CONFIG folded into EPOCH; a late create below the retained floor not modelled.
+- `Pause` is subsumed by interleaving plus `LandPub/LandGc(.., seen = false)` (a request that lands
+  unseen); `Params::pause` can turn it on.
+- Segment PUTs are atomic; one commit PUT and one DELETE in flight system-wide; one evicted segment
+  tracked per owner; `known` = local plus that one.
+- `m_delete_without_valid_until` is caught by the depth property `I7d`; I7 holds under it (the plan
+  names I7 and also says the mutant is not required for I7). L3 is an always-property ("no honest
+  set-aside") plus the reachability `L3r`, because the reachability form alone cannot tell the mutant
+  apart. I7 is checked on DELETEs in flight (a landed one shows as I3); I8 is a flag set at the send.
+- `normalise` merges states no step can tell apart (expired times, dead volatile fields); sound
+  because time is only compared with a fixed reference.
+- ETags are one value per writer (only equality with the owner's own ETag is asked).
+
+## Spec gaps for the lead (evidence from the model)
+
+- The plan's I10 needs the "own EPOCH confirmed" reading, and the claimant restriction (I12) is a
+  rule M5/M8/M9 must state: no mark, evict, dedup, GC delete or commit delete between the lease and
+  the confirmed own EPOCH. Publish of a backlog is allowed only after the reconcile.
+- The plan's list of constants (OBJ 3, SLOTS 6, TMAX 8) cannot be explored exhaustively with the
+  per-owner state the rules need; the bounds above are the replacement.
+
+## Skipped, deferred, disk
+
+Coverage properties with `Params::track` exist but are not part of the gate. No rust-skills (digest)
+conflicts. Crash points added: none (a model). Remote disk: the model directory was well under the
+40 GiB budget; `target/` removed at the end.
