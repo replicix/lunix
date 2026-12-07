@@ -69,7 +69,7 @@ add, so the intermediate commits do not build alone; the last one does.) The rep
 `tools/ci.sh` on the final tree: **`ci: all green`**, 2 938 tests passed, 0 failed, 51 ignored (the ignored are phase 1 and
 provider cells, none in M5); `check-features: ok`; `check-ownership: chain ok (35 changed paths)`; fmt and clippy
 `-D warnings` clean (workspace, all targets). Phase 1 engine and fsck suites ran unchanged and green.
-Two earlier ci attempts stopped in `lunix-cli/tests/fsck_key.rs` ("busy: another process holds the volume lock", two different
+Two ci attempts of the first push stopped in `lunix-cli/tests/fsck_key.rs` ("busy: another process holds the volume lock", two different
 tests); the file passed 10 of 10 alone and the third full ci run passed. Not caused by M5 as far as I can tell (no M5 code is
 on that path); recorded as a flake of the shared host.
 
@@ -80,18 +80,53 @@ on that path); recorded as a flake of the shared host.
 | R4 and pins | `chain_r4` (11): `r4_rollback`, `r4_fork_at_height`, `r4_fork_above_floor_walk`, `r4_forkunverifiable_when_link_deleted`, `r4_floor_below_chain_floor_epoch_condition` (notice and attach with epoch above the pin; `ForkUnverifiable` otherwise; floor and `max_epoch` raised together, nothing raised on refusal), S3 floor slot with another hash is `Fork`, M3 refused GET is `Store`, `pins_max_epoch_above_chain`, `pins_crash_between_floor_and_epoch`, no-floor | 11 of 11 | pass |
 | EPOCH write | `chain_claim` (18): `claim_epoch_clean` (+ token checks, pins raised only by `raise_pins`), `_retried_put_landed`, `_zombie_commit_in_between` (EPOCH, CONFIG), `_zombie_full_returns_needs_reconcile`, `_lost_to_equal_epoch`, `_transfer_occupant`, `_delta_occupant`, `_starved_after_16` (and the 16th round wins with one fewer), `_epoch_exhausted`, `_ambiguous_keeps_first_bytes`, `_install_failure_keeps_bytes`, occupant not a child or not authentic, transient read after 412 is `Ambiguous`, 403 PUT is `Store`, two seals differ in every mode, `claim_epoch_same_epoch_rival_identical_bytes`, own retry after a lost response is byte-equal | 18 of 18, 0 ignored | pass |
 | crash points | `chain_crash`: the four `epoch.*` points x 3 modes; the restart is a new tenure at a higher epoch, adopts the predecessor's EPOCH and writes its own at the next slot (the same slot at `epoch.before_put`); at most one EPOCH of the first epoch, exactly one per epoch, floor and pins right | 12 of 12 cells | pass |
-| race gate | `claim_race_8_way_500_rounds`: 8 worker threads, a lease holder against a late zombie publishing up to 3 FULLs at random moments, 3 crypto modes | 500 of 500 verify, exactly one EPOCH of ours, nothing else; zombie commits landed before our EPOCH (0, 1, 2, 3): 229, 49, 29, 193 (measured before the nonce commit; the logic is unchanged) | pass |
+| race gate | `claim_race_8_way_500_rounds`: 8 worker threads, a lease holder against a late zombie publishing up to 3 FULLs at random moments, 3 crypto modes | 500 of 500 verify, exactly one EPOCH of ours, nothing else; zombie commits (FULLs and lower-epoch EPOCHs, so both `NeedsReconcile` and `adopt` are raced) landed before our EPOCH (0, 1, 2, 3): 191, 72, 44, 193, measured on the final tree | pass |
+| `claim_race_same_epoch_rivals` (review) | six claimants of one epoch, one tip, a frozen clock, all 3 modes, about half of their first PUTs landing with a lost response, 150 rounds | exactly one confirmed, every other `Fenced{ours}` and nothing installed, one EPOCH on the bucket | pass |
 | F8 | `f8_zombie_commit_before_our_epoch_write` (B replays A's commit, claims the next slot, A's next PUT is 412), `_after_` (A's PUT is 412, our EPOCH stands) | both | pass |
-| proptest | `chain_verify_never_accepts_a_different_chain`, 2 000 cases, mutations {flip, drop, swap, replay, replace epoch, cut tail, none} | 1 128 verified to the oracle's own bytes, 872 rejected, 20 admitted differences (all a re-sealed tip, the one change no link pins) | pass |
+| proptest | `chain_verify_never_accepts_a_different_chain`, 2 000 cases, mutations {flip, drop, swap, replay, replace epoch, cut tail, none} | 1 128 verified to the oracle's own bytes, 872 rejected, 32 admitted differences (all a re-sealed tip, the one change no link pins) | pass |
 | M2 per cause | engine unit `each_floor_cause_keeps_its_phase_1_verdict`; fsck unit `each_walk_cause_has_its_phase_1_wording`; fsck `r4_causes` (5): mismatch, missing, bad commit, bad link, unreadable; phase 1 `basic.rs` R4 tests unchanged | all | pass |
 | format | `epoch_claim_nonce_is_at_offset_80_and_round_trips`, goldens, `epoch_rejections` (offsets moved 80 to 96), proptest round trip | | pass |
 | iface | contract `raise_floor_and_epoch_raises_both_and_never_lowers` on the store, the testkit and the trivial fixture | | pass |
+
+## Diff reviews (Fable 1 MUST 6 SHOULD; Opus 2 MUST 9 SHOULD 9 NIT), one round
+
+Each MUST has a test that fails on the tree before the fix (checked by running it against the old code).
+
+- **Fable MUST, a reader's `Corrupt` is not evidence.** `ChainError::from_get` / `from_open`; R4 maps `Unreadable` to `Store`
+  whatever its kind, `Fork` only from the codec (`BadCommit`), the chain rule and genesis; same in `verify` and in the claim's
+  occupant read. Test `r4_oversize_get_below_chain_floor_is_store_not_fork`.
+- **Opus MUST 1, nested keys.** `parse_commit_key` strips the `commits/` prefix and takes exactly 16 lowercase hex digits.
+  `find_tip_pages_through_a_long_listing_and_ignores_stray_keys` now has `commits/tmp/...` keys.
+- **Opus MUST 2, single-use claim.** A second `claim` after a success is `ClaimError::AlreadyClaimed`, with no I/O.
+  Test `claim_epoch_is_single_use`.
+- **Race (Fable S2):** the zombie writes FULLs and EPOCHs (so `adopt` is raced), and `claim_race_same_epoch_rivals` is the
+  byte-equal and rival path after the nonce (histogram above, rerun on the final tree).
+- **Other fixes:** Fable S1 (`unknown_put_at` cleared when a foreign occupant is read; `claim_epoch_ambiguous_then_zombie_full_then_reconcile`),
+  S3 and Opus S8 (iface contract test `two_seals_of_one_slot_differ`, so M9's `seal` cannot ship a constant nonce), S4 (an
+  unreadable `head` is `Store`, `find_tip_with_an_unreadable_head_is_a_store_error_not_no_hint`), S5 and Opus S9 (three `refresh`
+  tests), S6 (the vacuous assertion is gone, the reason is in the test); Opus S1 (a read is cached only after it authenticated,
+  `a_damaged_read_is_not_cached`), S2 (a LIST cursor that does not advance is refused), S3 (`EpochConfirmed` is not `Clone`
+  or `PartialEq`, doc test, and the doc says the volume comes from the entry point's own handle), S4 (`PinRaise` has private
+  fields and one constructor from a verified chain), S5 (a bad commit at the floor's own height is `Fork`,
+  `r4_floor_slot_that_is_present_and_not_authentic_is_fork`); NIT 1 (`SlotOverflow`), NIT 2 (the sealed bytes are opened
+  before `install`), NIT 7 (the duplicate test is gone, the "8-way" wording is explained), NIT 9 (`head` matches by kind, the
+  `_ =>` arm of `tip()` is explicit).
+- **Left, with the reason:** Opus S6 and S7 (collapse `CommitCodec::verify_chain` into `hash_at_floor`, share the floor-raise
+  rules between the store, the testkit and the new method): each touches phase 1 code paths and tests outside M5 for no
+  behaviour change; better in a cleanup with the M13 attach wiring. Opus NIT 3 (unreachable arms kept so a new variant must
+  be handled), NIT 4 (the cap constant stays hand-computed with its derivation in the comment), NIT 5 (`u64` epochs match
+  `LocalPins.max_epoch`), NIT 8 (proptest mutation bias: the 1 128 figure includes mutations below the floor that are
+  correctly not read, the property is unchanged), NIT 9 remainder (`FamilyId([0;16])` in the testkit's created pins,
+  `ClaimPoints` as a second hook, two copies of the window). Fable "not counted": the whole-window cache is a bound to add
+  before fsck (M15) uses it. Opus NIT 6: **phase 1 mapping is not literally unchanged**: `Refused`, `Busy` and `Unsupported`
+  from a commit read, and a `BadCommit` of those kinds, are `Store` in the engine where phase 1's catch-all said `Fork`; the
+  local store never emits them on that path, and `each_floor_cause_keeps_its_phase_1_verdict` asserts the new mapping.
 
 ## Review map (Fable design review)
 
 M1 nonce (above). M2 `lunix_iface::chain` and its per-cause tests. M3 `r4_refused_get_is_store_not_fork`,
 `verify_refused_get_is_store_not_evidence`, `claim_epoch_transient_read_after_412_is_ambiguous`. M4 the two stale-list tests.
-M5 `EpochConfirmed`. M6 `chain_crash`. S1 `refresh` (written; no test beyond compilation, it is wired by M13/M16). S2
+M5 `EpochConfirmed`. M6 `chain_crash`. S1 `refresh` (three tests; wired by M13/M16). S2
 `pins_crash_between_floor_and_epoch`. S3 `r4_floor_slot_that_survives_with_another_hash_is_fork`. S4 rounds and the debug
 assert. S5 `claim_epoch_install_failure_keeps_bytes`. S7 `verify_tip_vanished_is_rediscovered_once`. S8
 `claim_epoch_ambiguous_keeps_first_bytes`. S6 below.

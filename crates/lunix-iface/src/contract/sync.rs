@@ -138,6 +138,18 @@ pub fn seal_has_no_local_effect<F: ControlFixture>(f: &mut F) {
     assert_eq!(f.local_tip(), tip, "the tip after a restart");
 }
 
+/// Two seals of one slot are two different byte strings: the EPOCH body carries
+/// a fresh claim nonce (FREEZE, signed off 2026-12-07), which is what makes
+/// "the occupant is byte-equal" proof of one's own write in every crypto mode
+/// (M5 `claim_epoch`).
+pub fn two_seals_of_one_slot_differ<F: ControlFixture>(f: &mut F) {
+    let hold = f.commits().hold().expect("hold");
+    let a = f.commits().seal(&hold, own_epoch(f)).expect("first seal");
+    let b = f.commits().seal(&hold, own_epoch(f)).expect("second seal");
+    assert_eq!(a.seq(), b.seq());
+    assert_ne!(a.bytes(), b.bytes(), "a deterministic EPOCH body");
+}
+
 /// `seal` refuses a slot that is not the tip plus 1 and a lease epoch that is
 /// not this attach's.
 pub fn seal_refuses_a_wrong_slot_or_epoch<F: ControlFixture>(f: &mut F) {

@@ -349,6 +349,7 @@ macro_rules! contract_control_commits_suite {
                 $make,
                 [
                     seal_has_no_local_effect,
+                    two_seals_of_one_slot_differ,
                     seal_refuses_a_wrong_slot_or_epoch,
                     seal_config_needs_an_epoch_of_the_lease_below_it,
                     install_stores_the_sealed_bytes,
