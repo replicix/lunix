@@ -21,52 +21,54 @@ fn exhaustive_family(f: Family, label: &str) {
 const DEDUP: &str = "C_dedup_on_evicted_segment";
 
 fn coverage_family(f: Family, label: &str) {
-    // The dedup hit on an evicted segment needs three cuts in one tenure (add,
-    // drop, reference after the evict): it has its own bound below.
+    // The hit on an evicted segment of an earlier tenure needs five slots; at
+    // the full bound A the depth-first search does not reach it within 1.5e9
+    // generated states (it is a deep corner), and the four-slot families
+    // cannot hold it. It is asserted at the two bounds below.
     coverage(Params::family(f), label, true, &[DEDUP]);
 }
 
-/// A dedup hit on an evicted segment: one tenure, three cuts, no crash or
-/// renewal, so the depth-first search reaches it.
+/// The same hit at the smallest bound that holds it: one object per epoch and
+/// no renewal (bound A's other budgets), so the depth-first search reaches it.
 #[test]
 #[ignore = "the M2b gate; run with --release -- --ignored"]
-fn own_record_dedup_on_evicted_coverage() {
+fn dedup_on_evicted_earlier_epoch_coverage() {
     let p = Params {
-        slots: 4,
         obj: 1,
-        cut_max: 3,
         renew_max: 0,
         crash_max: 0,
         ..Params::family(Family::OwnRecord)
     };
-    coverage_only(p, DEDUP);
+    coverage(
+        p,
+        "dedup_earlier_epoch",
+        true,
+        &["C_evict_of_absent_segment"],
+    );
 }
 
-fn coverage_only(p: Params, name: &'static str) {
-    use stateright::{Checker, HasDiscoveries, Model};
-    let p = Params { track: true, ..p };
-    let c = lunix_model::LunixModel::new(p)
-        .checker()
-        .threads(common::threads())
-        .finish_when(HasDiscoveries::AllOf(std::collections::BTreeSet::from([
-            name,
-        ])))
-        .timeout(CAP)
-        .spawn_dfs()
-        .join();
-    let found = c.discoveries();
-    eprintln!(
-        "dedup_on_evicted: generated {} unique {}",
-        c.state_count(),
-        c.unique_state_count()
+/// The F5(d) shape at that bound: a crash and a DELETE of a past process may
+/// still land (`procs`), beside the dedup hit.
+#[test]
+#[ignore = "the M2b gate; run with --release -- --ignored"]
+fn dedup_on_evicted_earlier_epoch_with_zombie_coverage() {
+    let p = Params {
+        obj: 1,
+        renew_max: 0,
+        crash_max: 1,
+        procs: true,
+        ..Params::family(Family::OwnRecord)
+    };
+    coverage(
+        p,
+        "dedup_earlier_epoch+procs",
+        true,
+        &[
+            "C_evict_of_absent_segment",
+            "C_two_puts_in_flight",
+            "C_two_deletes_in_flight",
+        ],
     );
-    let path = found
-        .get(name)
-        .unwrap_or_else(|| panic!("{name} is not reached"));
-    let model = lunix_model::LunixModel::new(p);
-    let trace = lunix_model::Trace::from_path(&model, path).expect("replays");
-    trace.verify(&model).expect("verifies");
-    eprintln!("{name}: witness of {} steps replays", trace.steps.len());
 }
 
 #[test]
@@ -138,5 +140,13 @@ fn wide_exhaustive() {
 #[test]
 #[ignore = "the M2b gate; run with --release -- --ignored"]
 fn wide_coverage() {
-    coverage_family(Family::Wide, "wide");
+    // At the Wide bound (one segment per epoch, one cut per tenure) the dedup
+    // hit, two DELETEs at once and the kept newest EPOCH cannot occur: they
+    // are proved in their own families above.
+    let skip = [
+        DEDUP,
+        "C_two_deletes_in_flight",
+        "C_commit_delete_keeps_newest_epoch",
+    ];
+    coverage(Params::family(Family::Wide), "wide", true, &skip);
 }

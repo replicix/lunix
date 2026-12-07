@@ -12,9 +12,10 @@ use crate::state::{
     bit, names_in, newest_full, slot, Commit, Kind, Lease, Owner, Phase, State, CASE_A, CASE_B,
     CASE_C, CASE_D, CASE_E, COV3_ACQ_LOST, COV3_ACQ_RECLAIM, COV3_CDEL_KEEPS_EPOCH, COV3_CDEL_LATE,
     COV3_EPOCH_EQUAL, COV3_EPOCH_LOST, COV3_RENEW_LOST, COV3_STALE_ATTACH, COVO_ACQ_LOST,
-    COVO_AFTER_LEASE_GONE, COVO_FENCED_DETACH, COV_CRASH_PINF_LANDED, COV_DEDUP_EVICTED,
-    COV_EVICT_ABSENT, COV_LATE_LANDING, COV_TWO_DELETES, COV_TWO_PUTS, COV_ZOMBIE_GC_AFTER_EPOCH,
-    COV_ZOMBIE_PUT_AFTER_EPOCH, TOOK_EXPIRED, TOOK_RELEASED, TOOK_STOLEN,
+    COVO_AFTER_LEASE_GONE, COVO_FENCED_DETACH, COVO_READBACK, COV_CRASH_PINF_LANDED,
+    COV_DEDUP_EVICTED, COV_EVICT_ABSENT, COV_LATE_LANDING, COV_TWO_DELETES, COV_TWO_PUTS,
+    COV_ZOMBIE_GC_AFTER_EPOCH, COV_ZOMBIE_PUT_AFTER_EPOCH, TOOK_EXPIRED, TOOK_RELEASED,
+    TOOK_STOLEN,
 };
 
 /// A rule the checker must notice missing (plan 02, M2 "Mutants").
@@ -371,7 +372,7 @@ impl Params {
                 lease_gone: true,
                 stale_reads: true,
                 slots: 4,
-                tmax: 3,
+                obj: 1,
                 ..a
             },
             Family::Wide => Self {
@@ -384,6 +385,8 @@ impl Params {
                 lease_gone: true,
                 stale_reads: true,
                 slots: 4,
+                obj: 1,
+                cut_max: 1,
                 ..a
             },
         }
@@ -474,8 +477,10 @@ pub enum Action {
     /// Attach reconcile against a stale bucket tip: the number of commit
     /// slots the stale read shows.
     ReconcileStale(u8, u8),
-    /// The lease object is deleted (only while no tenure is valid).
+    /// The lease object is deleted.
     LeaseDelete,
+    /// The lost acquire is read back (rule 11): our own body, same epoch.
+    AcquireReadBack(u8),
 }
 
 impl Action {
@@ -514,6 +519,7 @@ impl Action {
             | Action::AcquireLost(o, _, _)
             | Action::RenewLost(o, _)
             | Action::Detach(o)
+            | Action::AcquireReadBack(o)
             | Action::ReconcileStale(o, _) => Some(o),
         }
     }
@@ -836,6 +842,8 @@ impl LunixModel {
             // holds the proof it wrote before the CAS (`lease_own`) and tries
             // again; the retry takes the reclaim path.
             w.lease_own = epoch;
+            w.acq_lost = epoch;
+            w.acq_t = s.t;
             if self.p.track {
                 w.cov |= COVO_ACQ_LOST;
                 n.ghost.cov3 |= COV3_ACQ_LOST;
@@ -844,6 +852,8 @@ impl LunixModel {
             return Some(n);
         }
         w.phase = Phase::Claiming;
+        w.acq_lost = 0;
+        w.acq_t = 0;
         w.epoch = epoch;
         w.etag = etag;
         w.vu = self.valid_end(s.t);
@@ -863,6 +873,44 @@ impl LunixModel {
             if lease.is_none() && s.ghost.lease_dels > 0 {
                 w.cov |= COVO_AFTER_LEASE_GONE;
             }
+        }
+        n.owners[usize::from(o)] = w;
+        Some(n)
+    }
+
+    /// Rule 11 after a lost acquire: the read-back finds the process's own
+    /// body, so the attach goes on at the same epoch, with the validity of
+    /// the first attempt's send time.
+    fn acquire_readback(&self, s: &State, o: u8) -> Option<State> {
+        let w0 = s.ow(o);
+        let l = s.bucket.lease?;
+        if !self.p.lost_resp
+            || w0.phase != Phase::Idle
+            || w0.acq_lost == 0
+            || l.owner != o
+            || l.released
+            || l.epoch != w0.acq_lost
+            || l.etag != Self::etag_of(o)
+        {
+            return None;
+        }
+        let mut w = *w0;
+        w.phase = Phase::Claiming;
+        w.epoch = l.epoch;
+        w.etag = l.etag;
+        w.vu = self.valid_end(w0.acq_t);
+        w.acq_lost = 0;
+        w.acq_t = 0;
+        w.alloc = 0;
+        w.renews = 0;
+        w.cuts = 0;
+        w.reconciled = false;
+        w.epoch_conf = false;
+        w.marked_live = 0;
+        w.ep_slot = None;
+        let mut n = *s;
+        if self.p.track {
+            w.cov |= COVO_READBACK;
         }
         n.owners[usize::from(o)] = w;
         Some(n)
@@ -1293,7 +1341,8 @@ impl LunixModel {
         }
         self.append_full(&mut w, o, base | b);
         let mut n = *s;
-        if self.p.track && s.ow(o).local & b == 0 {
+        if self.p.track && s.ow(o).local & b == 0 && self.id_epoch(id) < w.epoch {
+            // An evicted segment of an earlier tenure (the cross-epoch rule).
             n.ghost.cov2 |= COV_DEDUP_EVICTED;
         }
         n.ghost.i12_viol |= claimant;
@@ -1467,6 +1516,9 @@ impl Model for LunixModel {
             }
             if w.phase == Phase::Fenced && p.fenced_detach {
                 out.push(Action::Detach(o));
+            }
+            if w.phase == Phase::Idle && p.lost_resp && w.acq_lost != 0 {
+                out.push(Action::AcquireReadBack(o));
             }
             if w.phase == Phase::Idle {
                 for off in self.offsets() {
@@ -1689,17 +1741,16 @@ impl LunixModel {
                 let valid = |w: &Owner| {
                     matches!(w.phase, Phase::Claiming | Phase::Live | Phase::Fencing) && s.t < w.vu
                 };
-                if !self.p.lease_gone
-                    || s.bucket.lease.is_none()
-                    || s.ghost.lease_dels >= 1
-                    || s.owners.iter().any(valid)
-                {
+                if !self.p.lease_gone || s.bucket.lease.is_none() || s.ghost.lease_dels >= 1 {
                     return None;
                 }
+                // Missing under a valid tenure voids I5's premise (a ghost).
+                n.ghost.lease_gone_live |= s.owners.iter().any(valid);
                 n.bucket.lease = None;
                 n.ghost.lease_dels += 1;
             }
             Action::Acquire(o, steal, off) => return self.acquire(s, o, steal, off, false),
+            Action::AcquireReadBack(o) => return self.acquire_readback(s, o),
             Action::AcquireLost(o, steal, off) => {
                 if !self.p.lost_resp {
                     return None;

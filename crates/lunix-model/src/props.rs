@@ -62,7 +62,7 @@ pub const L3: &str = "L3_backlog_recovers";
 pub const L3R: &str = "L3r_backlog_published";
 
 /// Names of the coverage properties (registered with `Params::track`).
-pub const COVERAGE: [&str; 33] = [
+pub const COVERAGE: [&str; 34] = [
     "C_reconcile_a",
     "C_reconcile_b",
     "C_reconcile_c",
@@ -96,6 +96,7 @@ pub const COVERAGE: [&str; 33] = [
     "C_fenced_detach",
     "C_fenced_reacquire_live",
     "C_acquire_after_lease_gone",
+    "C_acquire_readback_after_lost",
 ];
 
 /// The coverage properties a configuration can reach: a steal and three
@@ -138,6 +139,7 @@ pub fn coverage_names(p: &Params, only_new: bool) -> Vec<&'static str> {
                 "C_stale_tip_attach" => p.stale_reads,
                 "C_fenced_detach" | "C_fenced_reacquire_live" => p.fenced_detach,
                 "C_acquire_after_lease_gone" => p.lease_gone,
+                "C_acquire_readback_after_lost" => p.lost_resp,
                 _ => false,
             }
         })
@@ -187,9 +189,10 @@ fn coverage() -> Vec<Property<LunixModel>> {
     use crate::state::{
         CASE_A, CASE_B, CASE_C, CASE_D, CASE_E, COV3_ACQ_LOST, COV3_ACQ_RECLAIM,
         COV3_CDEL_KEEPS_EPOCH, COV3_CDEL_LATE, COV3_EPOCH_EQUAL, COV3_EPOCH_LOST, COV3_RENEW_LOST,
-        COV3_STALE_ATTACH, COVO_AFTER_LEASE_GONE, COVO_FENCED_DETACH, COV_DEDUP_EVICTED,
-        COV_EVICT_ABSENT, COV_TWO_DELETES, COV_TWO_PUTS, COV_ZOMBIE_GC_AFTER_EPOCH,
-        COV_ZOMBIE_PUT_AFTER_EPOCH, TOOK_EXPIRED, TOOK_RELEASED, TOOK_STOLEN,
+        COV3_STALE_ATTACH, COVO_AFTER_LEASE_GONE, COVO_FENCED_DETACH, COVO_READBACK,
+        COV_DEDUP_EVICTED, COV_EVICT_ABSENT, COV_TWO_DELETES, COV_TWO_PUTS,
+        COV_ZOMBIE_GC_AFTER_EPOCH, COV_ZOMBIE_PUT_AFTER_EPOCH, TOOK_EXPIRED, TOOK_RELEASED,
+        TOOK_STOLEN,
     };
     vec![
         Property::sometimes(COVERAGE[0], |_: &LunixModel, s: &State| {
@@ -258,6 +261,9 @@ fn coverage() -> Vec<Property<LunixModel>> {
                 .iter()
                 .any(|w| w.cov & COVO_FENCED_DETACH != 0 && w.phase == Phase::Live && w.epoch >= 2)
         }),
+        Property::sometimes(COVERAGE[33], |_: &LunixModel, s: &State| {
+            s.owners.iter().any(|w| w.cov & COVO_READBACK != 0)
+        }),
         Property::sometimes(COVERAGE[32], |_: &LunixModel, s: &State| {
             s.owners.iter().any(|w| {
                 w.cov & COVO_AFTER_LEASE_GONE != 0
@@ -312,7 +318,8 @@ fn i4(s: &State) -> bool {
 }
 
 fn i5(m: &LunixModel, s: &State) -> bool {
-    if m.p.advisory {
+    // A lease deleted under a valid tenure voids the premise (R5).
+    if m.p.advisory || s.ghost.lease_gone_live {
         return true;
     }
     let valid =

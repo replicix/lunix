@@ -187,6 +187,7 @@ pub fn action_parts(a: &Action) -> (Option<u8>, &'static str, Vec<i64>) {
         Action::Detach(o) => (Some(o), "Detach", vec![]),
         Action::ReconcileStale(o, v) => (Some(o), "ReconcileStale", vec![n(v)]),
         Action::LeaseDelete => (None, "LeaseDelete", vec![]),
+        Action::AcquireReadBack(o) => (Some(o), "AcquireReadBack", vec![]),
     }
 }
 
@@ -232,6 +233,7 @@ pub fn action_from_parts(actor: Option<u8>, name: &str, args: &[i64]) -> Option<
         "AcquireLost" => Action::AcquireLost(o, flag(0)?, i8::try_from(*args.get(1)?).ok()?),
         "RenewLost" => Action::RenewLost(o, i8::try_from(*args.first()?).ok()?),
         "Detach" => Action::Detach(o),
+        "AcquireReadBack" => Action::AcquireReadBack(o),
         "ReconcileStale" => Action::ReconcileStale(o, u(0)?),
         _ => return None,
     })

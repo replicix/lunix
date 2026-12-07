@@ -87,6 +87,11 @@ pub struct Owner {
     /// Persisted before each lease CAS: the epoch of the last one (the local
     /// proof of the same-host reclaim).
     pub lease_own: u8,
+    /// The epoch of an acquire whose response was lost and that the process
+    /// can still read back (0 none; `Params::lost_resp`).
+    pub acq_lost: u8,
+    /// The tick that acquire was sent at.
+    pub acq_t: i8,
     /// Local commit chain by slot; `None` below an adopted window.
     pub lchain: [Option<Commit>; MAXS],
     /// Length of the local chain.
@@ -150,6 +155,8 @@ impl Owner {
             etag: 0,
             vu: 0,
             lease_own: 0,
+            acq_lost: 0,
+            acq_t: 0,
             lchain: [None; MAXS],
             ltip: 0,
             pubtip: 0,
@@ -212,6 +219,8 @@ impl Owner {
         self.reconciled = false;
         self.epoch_conf = false;
         self.ep_slot = None;
+        self.acq_lost = 0;
+        self.acq_t = 0;
     }
 }
 
@@ -268,6 +277,8 @@ pub struct Ghost {
     pub crashes: u8,
     /// Times the lease object was deleted (`Params::lease_gone`).
     pub lease_dels: u8,
+    /// The lease was deleted while a tenure was valid (I5's premise is void).
+    pub lease_gone_live: bool,
     /// Coverage bits (only with `Params::track`).
     pub cases: u8,
     /// More coverage bits (`COV_*`, only with `Params::track`).
@@ -341,6 +352,8 @@ pub const COVO_ACQ_LOST: u8 = 1;
 pub const COVO_FENCED_DETACH: u8 = 2;
 /// Per-owner coverage bit: a lease was deleted, then this owner acquired.
 pub const COVO_AFTER_LEASE_GONE: u8 = 4;
+/// Per-owner coverage bit: a lost acquire was read back (same epoch).
+pub const COVO_READBACK: u8 = 8;
 
 /// Coverage bit: reconcile case (a).
 pub const CASE_A: u8 = 1;
@@ -375,6 +388,10 @@ impl State {
         for w in &mut self.owners {
             if w.vu != EXPIRED && t > w.vu + grace && w.phase != Phase::Idle {
                 w.vu = EXPIRED;
+            }
+            if w.phase != Phase::Idle {
+                w.acq_lost = 0;
+                w.acq_t = 0;
             }
             if !matches!(w.phase, Phase::Claiming | Phase::Live | Phase::Fencing) {
                 w.vu = 0;
@@ -435,6 +452,7 @@ impl State {
                 rollback_att: false,
                 crashes: 0,
                 lease_dels: 0,
+                lease_gone_live: false,
                 cases: 0,
                 cov2: 0,
                 cov3: 0,

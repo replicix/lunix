@@ -155,9 +155,13 @@ pub fn mutant_bounds(m: Mutant) -> Params {
         },
         // M2b mutants need the switch that shows them (a deleted lease, a stale
         // tip, the commit delete in flight): the bounds of their family.
-        Mutant::EpochFromLeaseOnly | Mutant::RollbackUnchecked => {
-            Params::family(Family::LeaseAndTip)
-        }
+        // EMAX 4: the correct model's epoch is below the bound, so the replay
+        // without the mutant is not refused by the bound.
+        Mutant::EpochFromLeaseOnly => Params {
+            emax: 4,
+            ..Params::family(Family::LeaseAndTip)
+        },
+        Mutant::RollbackUnchecked => Params::family(Family::LeaseAndTip),
         Mutant::CommitDeleteNewestConfig => Params::family(Family::LostResponses),
         _ => a,
     }
