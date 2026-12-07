@@ -55,6 +55,7 @@ use lunix_iface::crypto::{CommitCodec, ExtentCodec, MetaCodec};
 use lunix_iface::map::{BlockMap, NodeSource};
 use lunix_iface::space::{Ladder, LadderStepKind, SpaceGate};
 use lunix_iface::store::{CommitStore, PackRead, VolumeDir};
+use lunix_iface::sync::NoAuthority;
 use lunix_iface::Error;
 use lunix_index::LsmIndex;
 use lunix_journal::{FileJournal, JournalConfig};
@@ -987,6 +988,7 @@ pub fn open_volume(p: OpenParams) -> Result<VolumeStack, StackError> {
             Arc::new(store.clone()) as Arc<dyn lunix_gc::FloorSource>,
             gc_config,
         ))),
+        authority: Arc::new(NoAuthority),
         hooks: Arc::new(NoHooks),
     };
     let engine = Arc::new(Engine::open(cfg, deps)?);

@@ -336,6 +336,14 @@ pub(crate) fn recover(
     if let Some(c) = &checkpoint {
         ids.observe(c.id_high);
     }
+    // G27: every id of this attach is above every id of every older epoch,
+    // whichever tip a restart adopted (the epoch is the lease's, not the
+    // tip's). The observed value counts as taken, so the first id is
+    // `(epoch << 40) | 2`; `| 1` keeps the counter part non-zero.
+    let epoch = d.authority.epoch();
+    if epoch.0 != 0 {
+        ids.observe((epoch.0 << 40) | 1);
+    }
     if !sweep.deleted_segments.is_empty() || !sweep.deleted_packs.is_empty() {
         tracing::info!(
             segments = sweep.deleted_segments.len(),

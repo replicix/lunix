@@ -19,6 +19,7 @@ use lunix_iface::space::SpaceGate;
 use lunix_iface::store::{
     CheckpointStore, CommitStore, GcStateStore, PackStore, PinSource, SegmentStore, VolumeDir,
 };
+use lunix_iface::sync::AuthorityState;
 use lunix_iface::Result;
 
 use crate::destage::Destager;
@@ -135,6 +136,10 @@ pub struct EngineDeps {
     pub destager: Arc<dyn Destager>,
     /// The garbage collector, called at C10 (M17); `None` for no GC.
     pub collector: Option<Box<dyn Collector>>,
+    /// The lease state: the epoch written into every FULL and every id, and
+    /// (later) the fence. [`NoAuthority`](lunix_iface::sync::NoAuthority) for a
+    /// volume with no backend: epoch 0, always `Live`, the phase 1 bytes.
+    pub authority: Arc<dyn AuthorityState>,
     /// Test hooks.
     pub hooks: Arc<dyn EngineHooks>,
 }

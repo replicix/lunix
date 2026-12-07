@@ -19,6 +19,7 @@ use lunix_iface::stats::EngineStats;
 use lunix_iface::store::{
     CheckpointStore, CommitStore, GcStateStore, PackStore, PinSource, SegmentStore, VolumeDir,
 };
+use lunix_iface::sync::AuthorityState;
 use lunix_iface::wake::WakeFd;
 use lunix_iface::{Error, Result};
 
@@ -142,6 +143,8 @@ pub(crate) struct Inner {
     pub(crate) commit_codec: Arc<dyn CommitCodec>,
     pub(crate) space: Arc<dyn SpaceGate>,
     pub(crate) clock: Arc<dyn Clock>,
+    /// The lease state: read once per cut for the epoch of the FULL.
+    pub(crate) authority: Arc<dyn AuthorityState>,
     pub(crate) destager: Arc<dyn Destager>,
     pub(crate) map: Arc<dyn BlockMap>,
     /// The map as the cut's transactions see it: `map` itself, or a wrapper
@@ -374,6 +377,10 @@ impl Engine {
         if !cfg.chunk_size.is_power_of_two() || !(16 << 10..=1 << 20).contains(&cfg.chunk_size) {
             return Err(OpenError::Config("chunk size"));
         }
+        let epoch = deps.authority.epoch();
+        if epoch.0 >= lunix_format::ObjId::EPOCH_LIMIT - 1 {
+            return Err(OpenError::EpochExhausted { epoch });
+        }
         let points = Points::new(Arc::clone(&deps.hooks));
         let collector = deps.collector.take();
         let rec = recover(&cfg, &deps, &points)?;
@@ -443,6 +450,7 @@ impl Engine {
             commit_codec: deps.commit_codec,
             space: deps.space,
             clock: deps.clock,
+            authority: deps.authority,
             destager: deps.destager,
             stats,
             points,

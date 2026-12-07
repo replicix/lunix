@@ -304,6 +304,15 @@ const NODE_BOUND: u64 = 66 << 10;
 enum CutFail {
     /// The cut does not fit the map's dirty-leaf cap: try a smaller one.
     Smaller(Error),
+    /// The authority's epoch is below the parent commit's: the format says an
+    /// epoch never decreases (a swapped authority would break it). Nothing
+    /// was written.
+    EpochRegressed {
+        /// The authority's epoch.
+        authority: Epoch,
+        /// The parent commit's epoch.
+        parent: Epoch,
+    },
     /// Anything else.
     Other(Error),
 }
@@ -632,6 +641,16 @@ impl Inner {
                     c = prev + (c - prev) / 2;
                     tracing::info!(cut = c, "map dirty-leaf cap reached: cutting smaller");
                 }
+                Err(CutFail::EpochRegressed { authority, parent }) => {
+                    tracing::error!(
+                        authority = authority.0,
+                        parent = parent.0,
+                        "the authority's epoch is below the chain's: no commit is cut"
+                    );
+                    return Err(Error::Refused {
+                        why: "authority epoch is below the parent commit's",
+                    });
+                }
                 Err(CutFail::Other(e)) => return Err(e),
                 Ok(o) => {
                     if matches!(o, CommitOutcome::Committed { .. }) {
@@ -842,6 +861,16 @@ impl Inner {
     ) -> std::result::Result<CommitOutcome, CutFail> {
         let prev = co.tip.cut_seq.0;
         let cs = u64::from(self.cfg.chunk_size);
+        // The epoch of this cut, read once under the coordinator mutex (the
+        // authority changes only under a control hold, never mid-cut). Judged
+        // before anything is written.
+        let epoch = self.authority.epoch();
+        if epoch < co.tip.common.epoch {
+            return Err(CutFail::EpochRegressed {
+                authority: epoch,
+                parent: co.tip.common.epoch,
+            });
+        }
         // C2: the MVCC cut and the ledger bounds.
         let cut = self.overlay.cut(WriteSeq(c));
         let mut acct = self.reserve_bounds(&cut);
@@ -1021,7 +1050,7 @@ impl Inner {
             common: CommonHeader {
                 kind: CommitKind::Full,
                 commit_seq,
-                epoch: Epoch(0),
+                epoch,
                 parent_hash: co.tip_hash,
                 // D17 writer clamp: never before the parent.
                 created_at: TimeMs(self.clock.now().0.max(parent.common.created_at.0)),

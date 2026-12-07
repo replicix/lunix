@@ -1,6 +1,6 @@
 //! Typed mount errors of [`Engine::open`](crate::Engine::open).
 
-use lunix_format::CommitSeq;
+use lunix_format::{CommitSeq, Epoch};
 use lunix_iface::Error;
 
 /// Why a volume did not open. Every variant leaves the volume untouched
@@ -69,6 +69,13 @@ pub enum OpenError {
     /// was opened with `on_journal_damage = refuse`. Nothing was wiped.
     #[error("journal damage found and on_journal_damage = refuse")]
     JournalDamage,
+    /// The authority's epoch cannot be written into an object id: ids carry
+    /// 24 epoch bits and `2^24 - 1` is never minted (M5).
+    #[error("authority epoch {epoch:?} does not fit an object id")]
+    EpochExhausted {
+        /// The authority's epoch.
+        epoch: Epoch,
+    },
     /// A configuration value does not fit the volume.
     #[error("invalid engine configuration: {0}")]
     Config(&'static str),

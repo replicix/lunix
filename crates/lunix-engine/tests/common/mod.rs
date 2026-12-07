@@ -848,6 +848,9 @@ pub struct Vol {
     /// The journal writes a mark after every group flush that raises the
     /// flushed watermark (`MemJournal::set_marks`).
     pub marks: bool,
+    /// The lease state the engine opens with (`NoAuthority` unless a test
+    /// sets one).
+    pub authority: Arc<dyn lunix_iface::sync::AuthorityState>,
 }
 
 pub fn default_tweak(_: &mut EngineConfig) {}
@@ -936,6 +939,7 @@ impl Vol {
             walk_faults: Arc::new(AtomicU64::new(0)),
             persist_faults: Arc::new(AtomicU64::new(0)),
             marks: false,
+            authority: Arc::new(lunix_iface::sync::NoAuthority),
         }
     }
 
@@ -1000,6 +1004,7 @@ impl Vol {
                 fail: Arc::clone(&self.destage_fault),
             }),
             collector: lock(&self.collector).take(),
+            authority: Arc::clone(&self.authority),
             hooks: self.hooks.clone(),
         };
         match Engine::open(self.config(), deps) {
