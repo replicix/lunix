@@ -55,7 +55,18 @@ impl Window {
     }
 
     /// A request of `bytes` finished in `latency` (service time, not queueing).
-    pub(crate) fn success(&self, bytes: u64, latency: Duration) {
+    ///
+    /// `window_bound` says whether the window itself was what limited the
+    /// uploads (work was queued behind a full window, and neither the share
+    /// limiter nor the byte cap held anything back). An app-limited
+    /// completion says nothing about whether more concurrency would help, so
+    /// it does not feed the policy and the window cannot grow on it (the rule
+    /// of TCP's congestion window validation, RFC 7661). Decreases are
+    /// unaffected: `error` always applies.
+    pub(crate) fn success(&self, bytes: u64, latency: Duration, window_bound: bool) {
+        if !window_bound {
+            return;
+        }
         // The policy takes a std `Instant`; tokio's converts and follows a
         // paused test clock.
         let now = Instant::now().into_std();
@@ -93,7 +104,9 @@ impl ByteBudget {
         }
     }
 
-    pub(crate) async fn acquire(&self, n: u64) -> BudgetGuard<'_> {
+    /// The guard, and whether the call had to wait for room.
+    pub(crate) async fn acquire(&self, n: u64) -> (BudgetGuard<'_>, bool) {
+        let mut waited = false;
         loop {
             // Register before checking so a release in between is not missed.
             let notified = self.freed.notified();
@@ -101,9 +114,10 @@ impl ByteBudget {
                 let mut used = lock(&self.used);
                 if *used == 0 || used.saturating_add(n) <= self.cap {
                     *used = used.saturating_add(n);
-                    return BudgetGuard { budget: self, n };
+                    return (BudgetGuard { budget: self, n }, waited);
                 }
             }
+            waited = true;
             notified.await;
         }
     }
@@ -182,16 +196,16 @@ impl ShareLimiter {
         };
     }
 
-    /// Waits until `bytes` may be sent.
-    pub(crate) async fn throttle(&self, bytes: u64) {
+    /// Waits until `bytes` may be sent; true when it had to wait.
+    pub(crate) async fn throttle(&self, bytes: u64) -> bool {
         if !self.enabled() {
-            return;
+            return false;
         }
         let wait = {
             let mut st = lock(&self.st);
             let cap = self.hint.unwrap_or(st.capacity);
             if cap <= 0.0 {
-                return;
+                return false;
             }
             let rate = cap * self.share;
             let now = Instant::now();
@@ -200,11 +214,12 @@ impl ShareLimiter {
             st.tokens = (st.tokens + dt * rate).min(self.burst);
             st.tokens -= to_f64(bytes);
             if st.tokens >= 0.0 {
-                return;
+                return false;
             }
             Duration::from_secs_f64((-st.tokens / rate).min(3600.0))
         };
         tokio::time::sleep(wait).await;
+        true
     }
 }
 
@@ -215,15 +230,15 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn budget_lets_one_oversized_request_run_alone() {
         let b = ByteBudget::new(10);
-        let big = b.acquire(100).await;
+        let (big, _) = b.acquire(100).await;
         let small = tokio::time::timeout(Duration::from_secs(1), b.acquire(1)).await;
         assert!(
             small.is_err(),
             "a second request waits behind the oversized one"
         );
         drop(big);
-        let g1 = b.acquire(6).await;
-        let g2 = b.acquire(4).await;
+        let (g1, _) = b.acquire(6).await;
+        let (g2, _) = b.acquire(4).await;
         let third = tokio::time::timeout(Duration::from_secs(1), b.acquire(1)).await;
         assert!(third.is_err(), "the cap holds");
         drop((g1, g2));
@@ -248,7 +263,43 @@ mod tests {
     async fn share_of_one_is_off() {
         let l = ShareLimiter::new(1.0, 1 << 20, Some(1));
         let t0 = Instant::now();
-        l.throttle(1 << 30).await;
+        assert!(!l.throttle(1 << 30).await);
         assert_eq!(t0.elapsed(), Duration::ZERO);
+    }
+
+    fn put_slot(s: &StatsCore) -> &AtomicUsize {
+        &s.put_window
+    }
+
+    fn window() -> Window {
+        let stats = StatsCore::new(std::sync::Arc::new(lunix_iface::clock::SystemClock), 4, 4);
+        Window::new(4, 1, 128, stats, put_slot)
+    }
+
+    /// Drives 40 virtual seconds of 1 MiB uploads at a fixed service time.
+    async fn drive(w: &Window, window_bound: bool) {
+        for _ in 0..40 {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            for _ in 0..8 {
+                w.success(1 << 20, Duration::from_millis(100), window_bound);
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_app_limited_completion_does_not_raise_the_window() {
+        let limited = window();
+        drive(&limited, false).await;
+        assert_eq!(limited.target(), 4, "app-limited completions never grow it");
+        let bound = window();
+        drive(&bound, true).await;
+        assert!(
+            bound.target() > 4,
+            "window-bound completions do: {}",
+            bound.target()
+        );
+        // Decreases are unchanged by the rule.
+        limited.error();
+        assert_eq!(limited.target(), 2);
     }
 }

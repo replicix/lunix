@@ -2,7 +2,7 @@
 //! windows, byte cap, share limiter), the attempt timeout, the retry loop with
 //! jittered backoff under the 30 s call cap, the AIMD feed and the hedge race.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
@@ -110,6 +110,8 @@ pub(crate) struct Call<'a> {
 pub(crate) struct Admit<'a> {
     _slot: ConcurrencyPermit<'a>,
     _bytes: Option<BudgetGuard<'a>>,
+    /// The request waited for the byte cap or the share limiter.
+    pub(crate) held_back: bool,
 }
 
 pub(crate) struct Core {
@@ -123,6 +125,8 @@ pub(crate) struct Core {
     get_win: Window,
     bytes: ByteBudget,
     share: ShareLimiter,
+    /// When a bulk request last waited for the byte cap or the share limiter.
+    last_held: Mutex<Option<Instant>>,
     hedger: Hedger,
 }
 
@@ -177,6 +181,7 @@ impl Core {
                 stats.clone(),
                 mk_get_window,
             ),
+            last_held: Mutex::new(None),
             bytes: ByteBudget::new(cfg.upload_inflight_max),
             share: ShareLimiter::new(cfg.upload_share, cfg.upload_inflight_max, cfg.goodput_hint),
             hedger: Hedger::new(cfg.hedge_min, cfg.hedge_budget, cfg.hedge_window),
@@ -207,14 +212,21 @@ impl Core {
             Pool::Flush => Admit {
                 _slot: self.flush_gate.acquire().await,
                 _bytes: None,
+                held_back: false,
             },
             Pool::Bulk => {
                 let slot = self.put_win.gate.acquire().await;
-                let guard = self.bytes.acquire(bytes).await;
-                self.share.throttle(bytes).await;
+                let (guard, waited_bytes) = self.bytes.acquire(bytes).await;
+                let waited_share = self.share.throttle(bytes).await;
+                let held_back = waited_bytes || waited_share;
+                if held_back {
+                    *self.last_held.lock().unwrap_or_else(|p| p.into_inner()) =
+                        Some(Instant::now());
+                }
                 Admit {
                     _slot: slot,
                     _bytes: Some(guard),
+                    held_back,
                 }
             }
             Pool::Read(ReadClass::Demand) => Admit {
@@ -224,10 +236,12 @@ impl Core {
                     .acquire_priority(self.cfg.demand_reserve)
                     .await,
                 _bytes: None,
+                held_back: false,
             },
             Pool::Read(ReadClass::Prefetch | ReadClass::Gc) => Admit {
                 _slot: self.get_win.gate.acquire().await,
                 _bytes: None,
+                held_back: false,
             },
         }
     }
@@ -246,16 +260,36 @@ impl Core {
         }
     }
 
-    pub(crate) fn feed(&self, pool: Pool, bytes: u64, took: Duration) {
+    /// Whether the window was what limited the pool when a request that has
+    /// not released its slot yet completed: the window was full, and nothing
+    /// else (byte cap, share limiter) has held uploads back for a second.
+    pub(crate) fn window_bound(&self, pool: Pool, held_back: bool) -> bool {
+        let recently_held = self
+            .last_held
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .is_some_and(|t| t.elapsed() < Duration::from_secs(1));
+        match pool {
+            Pool::Bulk => {
+                !held_back
+                    && !recently_held
+                    && self.put_win.gate.in_flight() >= self.put_win.target()
+            }
+            Pool::Read(_) => self.get_win.gate.in_flight() >= self.get_win.target(),
+            Pool::Flush => false,
+        }
+    }
+
+    pub(crate) fn feed(&self, pool: Pool, bytes: u64, took: Duration, window_bound: bool) {
         if bytes == 0 {
             return;
         }
         match pool {
             Pool::Bulk => {
-                self.put_win.success(bytes, took);
+                self.put_win.success(bytes, took, window_bound);
                 self.share.observe(bytes, took, self.put_win.target());
             }
-            Pool::Read(_) => self.get_win.success(bytes, took),
+            Pool::Read(_) => self.get_win.success(bytes, took, window_bound),
             Pool::Flush => {}
         }
     }
@@ -292,10 +326,11 @@ impl Core {
             let t0 = Instant::now();
             let res = tokio::time::timeout(self.attempt_limit(call.bytes), f(store)).await;
             let took = t0.elapsed();
+            let bound = self.window_bound(call.pool, slot.held_back);
             drop(slot);
             let last = match res {
                 Ok(Ok((v, moved))) => {
-                    self.feed(call.pool, moved, took);
+                    self.feed(call.pool, moved, took, bound);
                     return Ok(v);
                 }
                 Ok(Err(Fail::Final(e))) => return Err(RunErr::Failed(e)),

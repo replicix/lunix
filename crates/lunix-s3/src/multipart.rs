@@ -294,10 +294,11 @@ impl AsyncBackend {
                 let t0 = Instant::now();
                 let res = tokio::time::timeout(limit, part).await;
                 let took = t0.elapsed();
+                let bound = core.window_bound(Pool::Bulk, admit.held_back);
                 drop(admit);
                 match res {
                     Ok(Ok(())) => {
-                        core.feed(Pool::Bulk, n, took);
+                        core.feed(Pool::Bulk, n, took, bound);
                         Ok(())
                     }
                     Ok(Err(e)) => {

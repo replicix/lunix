@@ -9,8 +9,9 @@
 //! an AIMD window, an in-flight byte cap and a share limiter); reads have
 //! demand, prefetch and GC pools with one AIMD window. Only demand reads are
 //! hedged. Every key is built by `lunix_format::paths`; every error is a
-//! [`lunix_iface::Error`] whose text never echoes the bucket's reply, with a
-//! transient flag read by [`is_transient`].
+//! [`lunix_iface::Error`] whose text never echoes the bucket's reply. Whether a
+//! failure is transient is read with [`is_transient`], the one way to read it
+//! until the iface gains a flag of its own.
 //!
 //! The crate has no dependency from queue-thread crates (the M0 check).
 

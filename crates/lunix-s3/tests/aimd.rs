@@ -38,7 +38,7 @@ fn link() -> Tweak {
     tw
 }
 
-async fn run(share: f64, secs: u64) -> Vec<usize> {
+async fn run(share: f64, secs: u64) -> (Vec<usize>, Vec<u64>) {
     let cfg = BackendConfig {
         upload_share: share,
         ..BackendConfig::default()
@@ -69,9 +69,11 @@ async fn run(share: f64, secs: u64) -> Vec<usize> {
         }));
     }
     let mut samples = Vec::new();
+    let mut sent = Vec::new();
     for _ in 0..secs {
         tokio::time::sleep(Duration::from_secs(1)).await;
         samples.push(be.stats().put_window());
+        sent.push(be.stats().bytes_up());
     }
     stop.store(true, Ordering::Relaxed);
     for w in workers {
@@ -81,7 +83,7 @@ async fn run(share: f64, secs: u64) -> Vec<usize> {
         "aimd share={share}: windows per second {samples:?}; {}",
         be.stats().summary()
     );
-    samples
+    (samples, sent)
 }
 
 /// Window at which `BODY`-byte uploads fill the link: the latency-bandwidth
@@ -94,7 +96,7 @@ fn knee() -> f64 {
 
 #[tokio::test(start_paused = true)]
 async fn window_finds_knee() {
-    let samples = run(1.0, 120).await;
+    let (samples, _) = run(1.0, 120).await;
     let last = *samples.last().expect("samples");
     let k = knee();
     #[allow(clippy::cast_precision_loss)]
@@ -114,10 +116,35 @@ async fn window_finds_knee() {
     );
 }
 
-/// Recorded, not gated: with the share limiter at its default the window
-/// settles above the knee (the limiter keeps the link from saturating).
+/// With the default share (0.8) the window stays near the knee (app-limited
+/// completions do not grow it) and the limiter holds the upload rate to 0.8 of
+/// the link.
 #[tokio::test(start_paused = true)]
-async fn window_with_share_limiter_recorded() {
-    let samples = run(0.8, 120).await;
-    assert!(!samples.is_empty());
+async fn window_with_share_limiter_stays_near_knee_and_rate_holds() {
+    let (samples, sent) = run(0.8, 120).await;
+    let k = knee();
+    let tail = &samples[samples.len() - 60..];
+    let worst = *tail.iter().max().expect("samples");
+    #[allow(clippy::cast_precision_loss)]
+    let worst_f = worst as f64;
+    assert!(
+        worst_f <= k * 1.25,
+        "window reached {worst} over the last 60 s (limit {:.1}): {tail:?}",
+        k * 1.25
+    );
+    let bytes = sent[sent.len() - 1] - sent[sent.len() - 61];
+    #[allow(clippy::cast_precision_loss)]
+    let rate = bytes as f64 / 60.0;
+    let want = 0.8 * BW;
+    println!(
+        "limiter rate {:.1} MiB/s, 0.8 x link {:.1} MiB/s",
+        rate / 1048576.0,
+        want / 1048576.0
+    );
+    assert!(
+        (rate - want).abs() <= 0.1 * want,
+        "rate {:.1} MiB/s, wanted {:.1} +- 10%",
+        rate / 1048576.0,
+        want / 1048576.0
+    );
 }
