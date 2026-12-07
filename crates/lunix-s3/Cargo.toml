@@ -24,6 +24,10 @@ thiserror.workspace = true
 tracing.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+# The doctor's hand-signed requests (src/doctor/ only): the reqwest that object_store resolves.
+reqwest = { version = "=0.13.5", default-features = false, features = ["rustls"] }
+hmac.workspace = true
+sha2.workspace = true
 
 [dev-dependencies]
 lunix-s3fault.workspace = true
