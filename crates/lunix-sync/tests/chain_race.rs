@@ -12,7 +12,7 @@ use std::sync::Barrier;
 
 use chain_common::*;
 use lunix_format::{CommitSeq, Epoch};
-use lunix_iface::sync::ControlCommits;
+use lunix_iface::sync::{ControlCommits, ControlHold, ControlKind, SealedControl};
 use lunix_s3::Created;
 use lunix_sync::chain::{discover_and_verify, ClaimError, EpochClaim, NoPoints};
 
@@ -27,15 +27,43 @@ fn setup(vol: &Vol) -> (Env, Builder<'_>, FakeEngine<'_>) {
     (env, b, eng)
 }
 
+/// The fake engine, counting the occupants the claim adopted (a lower-epoch
+/// EPOCH or CONFIG that took its slot), so a race test can assert that path ran.
+struct CountingEngine<'a, 'e> {
+    inner: &'e FakeEngine<'a>,
+    adopts: &'e AtomicU64,
+}
+
+impl ControlCommits for CountingEngine<'_, '_> {
+    fn hold(&self) -> lunix_iface::Result<ControlHold> {
+        self.inner.hold()
+    }
+    fn seal(&self, hold: &ControlHold, kind: ControlKind) -> lunix_iface::Result<SealedControl> {
+        self.inner.seal(hold, kind)
+    }
+    fn install(&self, hold: &ControlHold, sealed: &SealedControl) -> lunix_iface::Result<CommitSeq> {
+        self.inner.install(hold, sealed)
+    }
+    fn adopt(&self, hold: &ControlHold, seq: CommitSeq, bytes: &[u8]) -> lunix_iface::Result<CommitSeq> {
+        let out = self.inner.adopt(hold, seq, bytes);
+        if out.is_ok() {
+            self.adopts.fetch_add(1, Ordering::SeqCst);
+        }
+        out
+    }
+}
+
 /// Claims, reconciling by copying the bucket's commits when a FULL is in the way.
 fn claim_with_reconcile(
     env: &Env,
     vol: &Vol,
     eng: &FakeEngine<'_>,
+    adopts: &AtomicU64,
 ) -> Result<lunix_sync::chain::Claimed, ClaimError> {
     let hold = eng.hold().expect("hold");
+    let counting = CountingEngine { inner: eng, adopts };
     let mut c = EpochClaim::new(
-        eng,
+        &counting,
         &env.backend,
         vol.codec(),
         &NoPoints,
@@ -64,7 +92,7 @@ fn f8_zombie_commit_before_our_epoch_write() {
         b.full(1, 0);
         let (_h, zombie) = env.other_backend("zombie");
         Env::put_with(&zombie, 4, &b.get(4).bytes);
-        let claimed = claim_with_reconcile(&env, &vol, &eng).expect("claimed");
+        let claimed = claim_with_reconcile(&env, &vol, &eng, &AtomicU64::new(0)).expect("claimed");
         assert_eq!(claimed.seq(), CommitSeq(5), "{mode:?}");
         // A then publishes its next commit: 412, and A fences.
         b.full(1, 0);
@@ -92,7 +120,7 @@ fn f8_zombie_commit_after_our_epoch_write() {
     for mode in MODES {
         let vol = Vol::new(mode, 8);
         let (env, mut b, eng) = setup(&vol);
-        let claimed = claim_with_reconcile(&env, &vol, &eng).expect("claimed");
+        let claimed = claim_with_reconcile(&env, &vol, &eng, &AtomicU64::new(0)).expect("claimed");
         assert_eq!(claimed.seq(), CommitSeq(4));
         // A's commit comes after: its PUT gets 412 and A fences.
         b.full(1, 0);
@@ -126,7 +154,7 @@ fn spin(n: u64) {
 
 /// One round: the lease holder claims while a late zombie publishes up to
 /// three FULLs at the next slots, at random moments.
-fn race_round(vols: &[Vol; 3], round: u64) -> usize {
+fn race_round(vols: &[Vol; 3], round: u64, adopts: &AtomicU64) -> usize {
     let vol = &vols[usize::try_from(round % 3).expect("small")];
     let mut seed = round.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
     let (env, mut b, eng) = setup(vol);
@@ -170,7 +198,7 @@ fn race_round(vols: &[Vol; 3], round: u64) -> usize {
         });
         barrier.wait();
         spin(claimant_delay);
-        let claimed = claim_with_reconcile(&env, vol, &eng).expect("the lease holder claims");
+        let claimed = claim_with_reconcile(&env, vol, &eng, adopts).expect("the lease holder claims");
         zombie_landed = z.join().expect("zombie thread");
         claimed
     });
@@ -217,6 +245,8 @@ fn claim_race_8_way_500_rounds() {
     let next = AtomicU64::new(0);
     // How many of the zombie's commits landed before our EPOCH, per round.
     let hist: [AtomicU64; 4] = Default::default();
+    // Rounds in which the claim adopted a lower-epoch occupant of a slot.
+    let adopts = AtomicU64::new(0);
     std::thread::scope(|s| {
         for _ in 0..8 {
             s.spawn(|| loop {
@@ -224,7 +254,7 @@ fn claim_race_8_way_500_rounds() {
                 if r >= 500 {
                     break;
                 }
-                let landed = race_round(&vols, r);
+                let landed = race_round(&vols, r, &adopts);
                 hist[landed.min(3)].fetch_add(1, Ordering::SeqCst);
             });
         }
@@ -234,6 +264,12 @@ fn claim_race_8_way_500_rounds() {
         "claim_race_8_way_500_rounds: zombie commits landed before the EPOCH (0..3): {hist:?}"
     );
     assert_eq!(hist.iter().sum::<u64>(), 500, "500 of 500 rounds verified");
+    let adopted = adopts.load(Ordering::SeqCst);
+    eprintln!("claim_race_8_way_500_rounds: lower-epoch occupants adopted: {adopted}");
+    assert!(
+        adopted > 0,
+        "the adopt path of a lower-epoch occupant was never taken"
+    );
     assert!(
         hist.iter().filter(|n| **n > 0).count() >= 2,
         "the race is real: both orders occurred: {hist:?}"
@@ -255,6 +291,9 @@ fn claim_race_same_epoch_rivals() {
         Vol::new(lunix_format::CryptoMode::Encrypted, 12),
     ];
     let next = AtomicU64::new(0);
+    // Paths the rounds must each have taken at least once.
+    let own_retry_won = AtomicU64::new(0);
+    let rival_fenced = AtomicU64::new(0);
     std::thread::scope(|s| {
         for _ in 0..4 {
             s.spawn(|| loop {
@@ -272,10 +311,12 @@ fn claim_race_same_epoch_rivals() {
                         e
                     })
                     .collect();
+                let mut scripted = [false; RIVALS];
                 let backends: Vec<_> = (0..RIVALS)
                     .map(|i| {
                         let (h, be) = env.other_backend(&format!("rival{i}"));
-                        if xorshift(&mut seed).is_multiple_of(2) {
+                        scripted[i] = xorshift(&mut seed).is_multiple_of(2);
+                        if scripted[i] {
                             h.script(
                                 lunix_s3fault::Select::Kind(lunix_s3fault::OpKind::Put),
                                 "commits/0000000000000004",
@@ -311,6 +352,11 @@ fn claim_race_same_epoch_rivals() {
                     });
                 let won: Vec<usize> = (0..RIVALS).filter(|i| results[*i].is_ok()).collect();
                 assert_eq!(won.len(), 1, "round {r}: exactly one confirmed claimant");
+                if scripted[won[0]] {
+                    // The winner's first PUT landed and answered with a
+                    // timeout: it won on the byte-equal read-back of its retry.
+                    own_retry_won.fetch_add(1, Ordering::SeqCst);
+                }
                 for (i, res) in results.iter().enumerate() {
                     if !won.contains(&i) {
                         assert!(
@@ -319,6 +365,7 @@ fn claim_race_same_epoch_rivals() {
                             res.as_ref().err()
                         );
                         assert_eq!(engines[i].local_tip(), 3, "round {r}: the loser installed nothing");
+                        rival_fenced.fetch_add(1, Ordering::SeqCst);
                     }
                 }
                 let counts = epoch_commits_per_epoch(&env, vol.codec(), 4);
@@ -328,4 +375,11 @@ fn claim_race_same_epoch_rivals() {
         }
     });
     assert!(next.load(Ordering::SeqCst) >= 150);
+    let (retry, fenced) = (
+        own_retry_won.load(Ordering::SeqCst),
+        rival_fenced.load(Ordering::SeqCst),
+    );
+    eprintln!("claim_race_same_epoch_rivals: byte-equal own retry won {retry}, rivals fenced {fenced}");
+    assert!(retry > 0, "the byte-equal own-retry path was never taken");
+    assert!(fenced > 0, "the same-epoch rival path was never taken");
 }
