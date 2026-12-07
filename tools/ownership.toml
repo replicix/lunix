@@ -1144,6 +1144,8 @@ paths = [
   "crates/lunix-format/tests/golden/06-commit-epoch-authority.bin", "crates/lunix-format/tests/golden/06-commit-epoch-authority.hex",
   "docs/reference/on-disk-formats.md", "crates/lunix-iface/src/sync.rs", "crates/lunix-fsck/tests/r4_causes.rs",
 ]
+# Added in the M5 review round: the contract test that every EPOCH seal differs.
+paths = ["crates/lunix-iface/src/contract/sync.rs"]
 
 [lease]
 paths = ["crates/lunix-sync/src/lease/**", "crates/lunix-sync/tests/lease_*.rs", "tools/ownership.toml"]
