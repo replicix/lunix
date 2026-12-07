@@ -57,6 +57,7 @@ struct State {
 pub struct TStore {
     ids: Arc<Ids>,
     st: Arc<Mutex<State>>,
+    pass_floor: Arc<AtomicU64>,
 }
 
 impl TStore {
@@ -64,6 +65,7 @@ impl TStore {
         Self {
             ids: Arc::new(Ids(AtomicU64::new(0))),
             st: Arc::new(Mutex::new(State::default())),
+            pass_floor: Arc::new(AtomicU64::new(0)),
         }
     }
 }
@@ -382,6 +384,13 @@ impl CheckpointStore for TStore {
 }
 
 impl GcStateStore for TStore {
+    fn seed_pass_floor(&self, high: u64) {
+        self.pass_floor.fetch_max(high, Ordering::SeqCst);
+    }
+    fn next_pass(&self) -> Result<u64> {
+        let local = lock(&self.st).evidence.keys().next_back().copied().unwrap_or(0);
+        Ok(local.max(self.pass_floor.load(Ordering::SeqCst)) + 1)
+    }
     fn load_condemned(&self) -> Result<Option<Condemned>> {
         Ok(lock(&self.st).condemned.clone())
     }

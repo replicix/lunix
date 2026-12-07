@@ -176,6 +176,8 @@ pub(crate) struct Inner {
     pub(crate) segment_target: u64,
     pub(crate) max_open_files: usize,
     pub(crate) allow_floor_reset: bool,
+    /// The seeded `gc/` pass floor (`GcStateStore::seed_pass_floor`).
+    pub(crate) pass_floor: AtomicU64,
     pub(crate) cache: Mutex<ContainerCache>,
     warnings: Mutex<Warnings>,
     /// Serialises replace-style writes (one shared temp name per file).
@@ -506,6 +508,7 @@ impl LocalVolume {
                 segment_target: opts.segment_target,
                 max_open_files: opts.max_open_files,
                 allow_floor_reset: opts.allow_floor_reset,
+                pass_floor: AtomicU64::new(0),
                 cache: Mutex::new(ContainerCache::default()),
                 warnings: Mutex::new(Warnings::default()),
                 replace_lock: Mutex::new(()),

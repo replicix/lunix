@@ -242,6 +242,7 @@ struct Shared {
     state: Mutex<State>,
     faults: Faults,
     ids: Arc<MemIds>,
+    pass_floor: AtomicU64,
 }
 
 /// The in-memory volume directory. Clone it to share it.
@@ -322,6 +323,7 @@ impl MemStore {
             }),
             faults: Faults::default(),
             ids,
+            pass_floor: AtomicU64::new(0),
         }))
     }
 
@@ -1067,6 +1069,17 @@ impl PinSource for MemStore {
 }
 
 impl GcStateStore for MemStore {
+    fn seed_pass_floor(&self, high: u64) {
+        self.0.pass_floor.fetch_max(high, Ordering::SeqCst);
+    }
+
+    fn next_pass(&self) -> Result<u64> {
+        let local = self.st()?.d.evidence.keys().next_back().copied().unwrap_or(0);
+        Ok(local
+            .max(self.0.pass_floor.load(Ordering::SeqCst))
+            .saturating_add(1))
+    }
+
     fn load_condemned(&self) -> Result<Option<Condemned>> {
         Ok(self.st()?.d.condemned.clone())
     }
