@@ -773,10 +773,17 @@ impl World {
         let store = self.store.clone();
         let hint = self.hint.clone();
         let codec = self.codec();
-        let run: Probe = Arc::new(move |at: &str| {
+        let eval = Arc::new(move |at: &str, blocking: bool| {
             // A commit between the local write and its report is not yet a
             // pin root: skip while the feeder is inside that window.
-            let Ok(_g) = feeding.try_lock() else { return };
+            let _g = if blocking {
+                lock(&feeding)
+            } else {
+                match feeding.try_lock() {
+                    Ok(g) => g,
+                    Err(_) => return,
+                }
+            };
             let on_bucket = |s: u64| {
                 let key = backend
                     .volume_key(&lunix_format::paths::commit(CommitSeq(s)))
@@ -830,8 +837,17 @@ impl World {
             }
             evals2.fetch_add(1, Ordering::SeqCst);
         });
-        self.points.probe(run.clone());
-        Inv { bad, evals, run }
+        let (hook, now) = (eval.clone(), eval);
+        let (hook, now): (Probe, Probe) = (
+            Arc::new(move |at: &str| hook(at, false)),
+            Arc::new(move |at: &str| now(at, true)),
+        );
+        self.points.probe(hook);
+        Inv {
+            bad,
+            evals,
+            run: now,
+        }
     }
 
     /// Waits until the publisher's authority tip reaches `seq` (bounded).
