@@ -5,7 +5,6 @@ mod chain_common;
 mod lease_common;
 mod publish_common;
 
-
 use lunix_format::commit::CommitKind;
 use lunix_format::{CommitSeq, CryptoMode};
 use lunix_iface::store::VolumeDir;

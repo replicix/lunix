@@ -515,7 +515,10 @@ fn the_backlog_row_replays_on_the_full_model() {
     assert_eq!(s.ow(0).phase, Phase::Live);
     assert_eq!(a.publisher().state(), PublishState::Live);
     assert!(b.is_some() && claimed_b.is_some());
-    assert!(a.rig.env.stored(c_seq).is_some(), "B's EPOCH holds the slot");
+    assert!(
+        a.rig.env.stored(c_seq).is_some(),
+        "B's EPOCH holds the slot"
+    );
     let e3 = a
         .codec()
         .open_commit(
