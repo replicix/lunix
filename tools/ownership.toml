@@ -185,7 +185,6 @@ paths = [
   "crates/lunix-iface/src/contract/store.rs",
   "crates/lunix-iface/src/gc.rs",
   "crates/lunix-iface/src/store.rs",
-  "crates/lunix-iface/src/sync.rs",
   "crates/lunix-iface/tests/trivial/store.rs",
   "crates/lunix-map/src/map.rs",
   "crates/lunix-map/tests/revert.rs",
