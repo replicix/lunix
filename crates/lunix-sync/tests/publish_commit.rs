@@ -424,3 +424,73 @@ fn a_slot_that_vanishes_below_a_later_commit_is_not_sent_blind() {
         "the slot above was looked at"
     );
 }
+
+#[test]
+fn a_failed_look_above_a_vanished_slot_is_retried_not_skipped() {
+    let mut w = World::new(CryptoMode::Integrity, 16_384);
+    let _ = w.attach_live();
+    let e = w.epoch();
+    plant(&w, 5, &foreign_full(&w, 4, e - 1));
+    plant(&w, 6, b"a later commit");
+    w.host.handle.script(
+        OpKind::Get,
+        "commits/0000000000000005",
+        Calls::Nth(1),
+        Fault::Status(404),
+    );
+    // The look at slot 6 fails for longer than the client retries: the
+    // publisher sees the error and must look again, not send.
+    w.host.handle.script(
+        OpKind::Head,
+        "commits/0000000000000006",
+        Calls::First(80),
+        Fault::Status(503),
+    );
+    w.feed(Feed::default());
+    w.wait_state("diverged", |st| {
+        matches!(
+            st,
+            PublishState::Stopped(StopReason::ChainDiverged { slot: 5, .. })
+        )
+    });
+    assert_eq!(
+        w.host.handle.calls(OpKind::Put, "commits/0000000000000005"),
+        1,
+        "a failed look is not a licence to send"
+    );
+    assert!(w.publisher().status().counters.retries_transient >= 1);
+}
+
+#[test]
+fn an_empty_slot_above_a_vanished_one_is_sent_again() {
+    let mut w = World::new(CryptoMode::Integrity, 16_384);
+    let _ = w.attach_live();
+    let e = w.epoch();
+    plant(&w, 5, &foreign_full(&w, 4, e - 1));
+    w.host.handle.script(
+        OpKind::Get,
+        "commits/0000000000000005",
+        Calls::Nth(1),
+        Fault::Status(404),
+    );
+    w.feed(Feed::default());
+    // 412, a 404 on the read, nothing above: the PUT goes out again, meets the
+    // occupant, and the lower-epoch occupant above our EPOCH ends it.
+    w.wait_state("diverged", |st| {
+        matches!(
+            st,
+            PublishState::Stopped(StopReason::ChainDiverged { slot: 5, .. })
+        )
+    });
+    assert_eq!(
+        w.host.handle.calls(OpKind::Put, "commits/0000000000000005"),
+        2,
+        "the empty slot above allows the second PUT"
+    );
+    assert!(
+        w.host
+            .handle
+            .calls(OpKind::Head, "commits/0000000000000006")
+            >= 1
+    );
+}

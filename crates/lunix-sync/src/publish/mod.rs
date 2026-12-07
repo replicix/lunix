@@ -307,6 +307,7 @@ pub(crate) struct Counters {
     pub(crate) floor_io: AtomicU64,
     pub(crate) hint_io: AtomicU64,
     pub(crate) permits: AtomicU64,
+    pub(crate) reading_max: AtomicU64,
 }
 
 /// A copy of the counters.
@@ -358,6 +359,10 @@ pub struct PublishStatus {
     pub drain_rate: Option<u64>,
     /// Commits still pinned as unpublished.
     pub pinned: usize,
+    /// `bytes_admitted` edges waiting for their commit (pruned at P5).
+    pub edges: usize,
+    /// The most object bytes the upload workers held in memory at once.
+    pub reading_max: u64,
     /// The counters.
     pub counters: CounterSnapshot,
 }
@@ -1036,7 +1041,15 @@ impl Publisher {
         sh.drain_rate.store(0, Ordering::SeqCst);
         *lock(&sh.tip_info) = (seq, local_hash);
         sh.d.auth.note_tip(seq);
-        sh.transition(&[S_IDLE], S_BACKLOG);
+        if !sh.transition(&[S_IDLE], S_BACKLOG) {
+            // Stopped, fenced or killed while `begin` was reading.
+            return Err(match sh.public_state() {
+                PublishState::Stopped(r) => PublishError::Stopped(r),
+                PublishState::Fenced => PublishError::Fenced,
+                PublishState::Dead => PublishError::Closed,
+                _ => PublishError::NotIdle,
+            });
+        }
         Ok(())
     }
 
@@ -1220,6 +1233,8 @@ impl Publisher {
             unsynced_max: h.unsynced_max(),
             drain_rate: h.drain_rate(),
             pinned: lock(&sh.pins).len(),
+            edges: lock(&sh.core).edges.len(),
+            reading_max: sh.c.reading_max.load(Ordering::SeqCst),
             counters: sh.snapshot(),
         }
     }
@@ -1274,5 +1289,28 @@ impl Shared {
             hint_io: g(&c.hint_io),
             permits: g(&c.permits),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The precedence of the terminal states: Dead, fatal Stopped, Fenced,
+    /// ordinary Stopped, and none of the live states outranks any of them. A
+    /// `FloorFork` after a fence must show (it needs an operator); an ordinary
+    /// stop after a fence must not hide the fence.
+    #[test]
+    fn terminal_states_have_a_fixed_precedence() {
+        let r = Shared::rank;
+        assert!(r(S_DEAD, false) > r(S_STOPPED, true));
+        assert!(r(S_STOPPED, true) > r(S_FENCED, false));
+        assert!(r(S_FENCED, false) > r(S_STOPPED, false));
+        for live in [S_IDLE, S_BACKLOG, S_LIVE] {
+            assert!(r(S_STOPPED, false) > r(live, false));
+        }
+        assert!(StopReason::FloorFork { slot: 1 }.is_fatal());
+        assert!(StopReason::LocalObjectMissing { key: "k".into() }.is_fatal());
+        assert!(!StopReason::Unsupported("x").is_fatal());
     }
 }

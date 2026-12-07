@@ -305,7 +305,11 @@ fn crash_matrix(mode: CryptoMode) {
             }
         }
         // S-7: applied in the bucket, the process dead before the answer, at
-        // every PUT of the counted workload.
+        // every PUT of the counted workload. The fault store counts every PUT
+        // of the handle, `head` included, while `c.puts` leaves `head` out (its
+        // number depends on virtual time): a cell may die in a `head` PUT, and
+        // the last `head` PUTs of a run have no cell of their own; the
+        // `sync.commit.after_put` cells cover that state.
         for nth in 1..=c.puts {
             let label = format!("{mode:?}/{chunk} s3.put.after_apply#{nth}");
             cell(
