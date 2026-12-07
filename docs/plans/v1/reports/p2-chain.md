@@ -66,10 +66,10 @@ add, so the intermediate commits do not build alone; the last one does.) The rep
 
 ## Gates
 
-`tools/ci.sh` on the final tree: **`ci: all green`**, 2 938 tests passed, 0 failed, 51 ignored (the ignored are phase 1 and
-provider cells, none in M5); `check-features: ok`; `check-ownership: chain ok (35 changed paths)`; fmt and clippy
+`tools/ci.sh` on the final tree: **`ci: all green`**, 2 950 tests passed, 0 failed, 51 ignored (the ignored are phase 1 and
+provider cells, none in M5); `check-features: ok`; `check-ownership: chain ok (37 changed paths)`; fmt and clippy
 `-D warnings` clean (workspace, all targets). Phase 1 engine and fsck suites ran unchanged and green.
-Two ci attempts of the first push stopped in `lunix-cli/tests/fsck_key.rs` ("busy: another process holds the volume lock", two different
+Several ci attempts stopped on timing-sensitive phase 1 tests while the shared host ran at a load average of 24 on 16 CPUs (`lunix-cli/tests/fsck_key.rs` "busy" twice and again in the review round, `lunix-index` `behaviour`, `lunix-engine` `jcut`); each passed alone or on the next ci run, and the final ci run is green. The first stops were in `lunix-cli/tests/fsck_key.rs` ("busy: another process holds the volume lock", two different
 tests); the file passed 10 of 10 alone and the third full ci run passed. Not caused by M5 as far as I can tell (no M5 code is
 on that path); recorded as a flake of the shared host.
 
