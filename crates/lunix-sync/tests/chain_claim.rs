@@ -85,6 +85,7 @@ fn claim_epoch_clean() {
         assert_eq!((t.seq, v.tip_epoch().0), (CommitSeq(4), LEASE));
         // The token names the volume and the epoch.
         let tok = claimed.token();
+        assert_eq!(tok.slot(), claimed.seq(), "the token names the EPOCH slot");
         let live = FakeAuth {
             epoch: Epoch(LEASE),
             fence: FenceState::Live,

@@ -257,12 +257,14 @@ pub enum TokenError {
 /// let _ = lunix_sync::chain::EpochConfirmed {
 ///     volume: VolumeUuid([0; 16]),
 ///     epoch: Epoch(1),
+///     slot: lunix_format::CommitSeq(1),
 /// };
 /// ```
 #[derive(Debug)]
 pub struct EpochConfirmed {
     volume: VolumeUuid,
     epoch: Epoch,
+    slot: CommitSeq,
 }
 
 impl EpochConfirmed {
@@ -274,6 +276,14 @@ impl EpochConfirmed {
     /// The lease epoch the EPOCH commit carries.
     pub fn epoch(&self) -> Epoch {
         self.epoch
+    }
+
+    /// The slot the EPOCH commit took. The publisher (M7) learns from it
+    /// where its own chain tip is after the claim: the EPOCH is on the bucket
+    /// and installed locally, so the publisher confirms that slot by a GET
+    /// and a byte comparison, and never PUTs it.
+    pub fn slot(&self) -> CommitSeq {
+        self.slot
     }
 
     /// The token must belong to `volume` and to the epoch `auth` is at, and
@@ -594,6 +604,7 @@ impl<'a> EpochClaim<'a> {
             token: EpochConfirmed {
                 volume: self.volume,
                 epoch: self.epoch,
+                slot: sealed.seq(),
             },
         })
     }
