@@ -275,6 +275,8 @@ pub struct Feed {
     pub new_run: bool,
     /// Journal bytes admitted by this cut.
     pub admit: u64,
+    /// Size of each segment; 0 = a few chunks.
+    pub seg_bytes: usize,
 }
 
 impl Default for Feed {
@@ -284,6 +286,7 @@ impl Default for Feed {
             packs: 1,
             new_run: true,
             admit: 1 << 20,
+            seg_bytes: 0,
         }
     }
 }
@@ -581,7 +584,10 @@ impl World {
         let mut mk = |kind: u8| -> ObjId {
             let c = self.counter.fetch_add(1, Ordering::SeqCst);
             let id = ObjId::new(epoch, c).expect("object id");
-            let len = (self.chunk as usize) * (1 + (c as usize % 3)) + 100 + kind as usize;
+            let mut len = (self.chunk as usize) * (1 + (c as usize % 3)) + 100 + kind as usize;
+            if kind == 0 && f.seg_bytes > 0 {
+                len = f.seg_bytes;
+            }
             let mut body = vec![0u8; len];
             let mut x = c.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
             for b in &mut body {

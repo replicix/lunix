@@ -32,6 +32,7 @@ fn run_seed(mode: CryptoMode, chunk: u32, seed: u64) {
                 packs: 1,
                 new_run: i % 2 == 0,
                 admit: 1 << 16,
+                ..Feed::default()
             })
             .0;
     }

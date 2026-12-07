@@ -155,6 +155,7 @@ fn publish_with_the_old_owner_fenced_mid_way_replays() {
                         packs: 0,
                         new_run: false,
                         admit: 1,
+                        ..Feed::default()
                     });
                 }
                 A::Upload(0, _) => {
