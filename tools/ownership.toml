@@ -1168,6 +1168,7 @@ paths = [
 paths = [
   "crates/lunix-sync/src/publish/**",
   "crates/lunix-sync/tests/publish_*.rs",
+  "crates/lunix-sync/tests/publish_common/**",
   # M7 stage 2 (lead ruling M-2): the token names the claimed slot.
   "crates/lunix-sync/src/chain/claim.rs",
   "crates/lunix-sync/tests/chain_claim.rs",
