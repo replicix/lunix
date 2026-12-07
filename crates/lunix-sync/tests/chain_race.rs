@@ -133,7 +133,7 @@ fn race_round(vols: &[Vol; 3], round: u64) -> usize {
     // The zombie's commits at 4, 5, 6: FULLs (reconcile) or EPOCHs of its own
     // lower epoch (adopted by the claimant).
     for _ in 0..3 {
-        if xorshift(&mut seed) % 2 == 0 {
+        if xorshift(&mut seed).is_multiple_of(2) {
             b.full(1, 0);
         } else {
             b.epoch(1);
@@ -275,7 +275,7 @@ fn claim_race_same_epoch_rivals() {
                 let backends: Vec<_> = (0..RIVALS)
                     .map(|i| {
                         let (h, be) = env.other_backend(&format!("rival{i}"));
-                        if xorshift(&mut seed) % 2 == 0 {
+                        if xorshift(&mut seed).is_multiple_of(2) {
                             h.script(
                                 lunix_s3fault::Select::Kind(lunix_s3fault::OpKind::Put),
                                 "commits/0000000000000004",
