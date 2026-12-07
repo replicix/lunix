@@ -123,9 +123,38 @@ impl AsyncBackend {
                 })?;
             Ok(Arc::new(store))
         };
+        // DELETE goes through a client with no retry layer: the call's own loop
+        // checks the fence before every request, and a resend inside
+        // `object_store` would not.
+        let build_no_retry = |conns: usize, timeout: Duration| -> Result<Arc<dyn ObjectStore>> {
+            let opts = ClientOptions::new()
+                .with_allow_http(spec.allow_http)
+                .with_pool_max_idle_per_host(conns)
+                .with_timeout(timeout);
+            let store = builder
+                .clone()
+                .with_retry(object_store::RetryConfig {
+                    max_retries: 0,
+                    ..object_store::RetryConfig::default()
+                })
+                .with_client_options(opts)
+                .build()
+                .map_err(|_| {
+                    io_failure(
+                        "open",
+                        &spec.bucket,
+                        None,
+                        None,
+                        "client setup failed",
+                        false,
+                    )
+                })?;
+            Ok(Arc::new(store))
+        };
         let stores = LaneStores {
             flush: build(cfg.flush_conns, cfg.request_timeout)?,
             bulk: build(cfg.window_max, big)?,
+            delete: build_no_retry(cfg.window_max, big)?,
             demand: build(cfg.window_max, big)?,
             prefetch: build(cfg.window_max, big)?,
             gc: build(cfg.window_max, big)?,
@@ -577,7 +606,7 @@ impl AsyncBackend {
         let call = Call {
             op: "delete",
             key: key.full(),
-            pool: Pool::Bulk,
+            pool: Pool::Delete,
             bytes: 0,
             fence: Some(fence),
         };

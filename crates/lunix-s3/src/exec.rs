@@ -31,8 +31,12 @@ use crate::window::{BudgetGuard, ByteBudget, ShareLimiter, Window};
 pub struct LaneStores {
     /// Commits, lease, keyring, head.
     pub flush: Arc<dyn ObjectStore>,
-    /// Segments, packs, runs, deletes.
+    /// Segments, packs, runs.
     pub bulk: Arc<dyn ObjectStore>,
+    /// DELETEs. The real client has no retry layer of its own here: the
+    /// caller's loop checks the fence before every request, and a hidden
+    /// resend would not.
+    pub delete: Arc<dyn ObjectStore>,
     /// Demand reads.
     pub demand: Arc<dyn ObjectStore>,
     /// Prefetch reads.
@@ -47,6 +51,7 @@ impl LaneStores {
         Self {
             flush: store.clone(),
             bulk: store.clone(),
+            delete: store.clone(),
             demand: store.clone(),
             prefetch: store.clone(),
             gc: store,
@@ -59,6 +64,8 @@ impl LaneStores {
 pub(crate) enum Pool {
     Flush,
     Bulk,
+    /// DELETEs: the bulk lane's window, a client that never retries on its own.
+    Delete,
     Read(ReadClass),
 }
 
@@ -159,6 +166,7 @@ impl Core {
         let stores = LaneStores {
             flush: wrap(raw.flush, LaneKind::Flush),
             bulk: wrap(raw.bulk, LaneKind::Bulk),
+            delete: wrap(raw.delete, LaneKind::Bulk),
             demand: wrap(raw.demand, LaneKind::Demand),
             prefetch: wrap(raw.prefetch, LaneKind::Prefetch),
             gc: wrap(raw.gc, LaneKind::Gc),
@@ -201,6 +209,7 @@ impl Core {
         match pool {
             Pool::Flush => &self.stores.flush,
             Pool::Bulk => &self.stores.bulk,
+            Pool::Delete => &self.stores.delete,
             Pool::Read(ReadClass::Demand) => &self.stores.demand,
             Pool::Read(ReadClass::Prefetch) => &self.stores.prefetch,
             Pool::Read(ReadClass::Gc) => &self.stores.gc,
@@ -214,7 +223,7 @@ impl Core {
                 _bytes: None,
                 held_back: false,
             },
-            Pool::Bulk => {
+            Pool::Bulk | Pool::Delete => {
                 let slot = self.put_win.gate.acquire().await;
                 let (guard, waited_bytes) = self.bytes.acquire(bytes).await;
                 let waited_share = self.share.throttle(bytes).await;
@@ -254,7 +263,7 @@ impl Core {
 
     pub(crate) fn congestion(&self, pool: Pool) {
         match pool {
-            Pool::Bulk => self.put_win.error(),
+            Pool::Bulk | Pool::Delete => self.put_win.error(),
             Pool::Read(_) => self.get_win.error(),
             Pool::Flush => {}
         }
@@ -270,7 +279,7 @@ impl Core {
             .unwrap_or_else(|p| p.into_inner())
             .is_some_and(|t| t.elapsed() < Duration::from_secs(1));
         match pool {
-            Pool::Bulk => {
+            Pool::Bulk | Pool::Delete => {
                 !held_back
                     && !recently_held
                     && self.put_win.gate.in_flight() >= self.put_win.target()
@@ -285,7 +294,7 @@ impl Core {
             return;
         }
         match pool {
-            Pool::Bulk => {
+            Pool::Bulk | Pool::Delete => {
                 self.put_win.success(bytes, took, window_bound);
                 self.share.observe(bytes, took, self.put_win.target());
             }
