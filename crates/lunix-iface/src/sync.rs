@@ -330,7 +330,9 @@ impl std::fmt::Debug for ControlHold {
 ///
 /// The stored bytes are exactly `sealed.bytes()`. An implementation never
 /// re-seals. A caller never re-seals a slot inside one attach either: bytes
-/// are not deterministic, so after an ambiguous PUT it keeps its first bytes
+/// are not deterministic (every EPOCH body carries a fresh 16-byte claim
+/// nonce from the OS CSPRNG, FREEZE signed off 2026-12-07, so this holds in
+/// every crypto mode), so after an ambiguous PUT it keeps its first bytes
 /// and retries the PUT with them (a re-seal would meet its own first seal as
 /// "equal epoch, not byte-equal").
 ///

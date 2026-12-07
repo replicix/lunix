@@ -566,6 +566,20 @@ pub trait VolumeDir: Send + Sync {
     /// hash (nothing changes); `Io`.
     fn raise_rollback_floor(&self, floor: &RollbackFloor) -> Result<()>;
 
+    /// Raises the rollback floor **and** `max_epoch` in one durable write of
+    /// `state/pins`, so a crash never leaves one raised without the other
+    /// (M5 attach: the floor and `max_epoch` are raised together after a
+    /// verified chain passes R4). The floor follows the rules of
+    /// [`raise_rollback_floor`](Self::raise_rollback_floor) exactly; `max_epoch`
+    /// becomes the larger of the recorded value and `max_epoch`, never lower.
+    /// When `state/pins` is absent it is created with zero monotonic floors
+    /// and no pin. A refused floor changes nothing, `max_epoch` included.
+    ///
+    /// # Errors
+    /// `Refused` for a lower `max_commit_seq` or an equal one with another
+    /// hash; `Io`; `Corrupt` for an unreadable `state/pins`.
+    fn raise_floor_and_epoch(&self, floor: &RollbackFloor, max_epoch: u64) -> Result<()>;
+
     /// Sets the rollback floor to `floor`, **lowering** it when the recorded
     /// one is higher (or has another hash at that height), and returns the
     /// floor that was recorded before (`None`: none, or a rejected file for

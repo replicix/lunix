@@ -223,6 +223,7 @@ macro_rules! contract_store_suite {
                     condemned_list_round_trips,
                     sweep_deletes_only_unnamed_orphans_above_the_mark,
                     rollback_floor_is_raise_only,
+                    raise_floor_and_epoch_raises_both_and_never_lowers,
                     reset_rollback_floor_is_refused_without_the_option,
                 ]
             );
@@ -348,6 +349,7 @@ macro_rules! contract_control_commits_suite {
                 $make,
                 [
                     seal_has_no_local_effect,
+                    two_seals_of_one_slot_differ,
                     seal_refuses_a_wrong_slot_or_epoch,
                     seal_config_needs_an_epoch_of_the_lease_below_it,
                     install_stores_the_sealed_bytes,

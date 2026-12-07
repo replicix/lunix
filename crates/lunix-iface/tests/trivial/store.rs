@@ -468,6 +468,9 @@ impl VolumeDir for TStore {
         st.floor = Some(*floor);
         Ok(())
     }
+    fn raise_floor_and_epoch(&self, floor: &RollbackFloor, _max_epoch: u64) -> Result<()> {
+        self.raise_rollback_floor(floor)
+    }
     fn ids(&self) -> Arc<dyn IdAllocator> {
         self.ids.clone()
     }

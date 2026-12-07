@@ -4,6 +4,7 @@
 use lunix_format::commit::{check_child, check_genesis, Commit};
 use lunix_format::local::RollbackFloor;
 use lunix_format::CommitSeq;
+use lunix_iface::chain::{hash_at_floor, FloorCause, Link};
 use lunix_iface::store::CommitStore;
 use lunix_iface::ErrorKind;
 
@@ -379,46 +380,19 @@ fn fork_walk(s: &Session, sink: &mut Sink, facts: &Facts, tip_seq: CommitSeq, f:
             .map(|r| r.hash)
     } else {
         // Below chain_floor: keep walking, every link authenticated.
-        let mut child = *first.commit.common();
-        let mut seq = first.seq;
-        let mut found = None;
-        while seq > f.max_commit_seq {
-            let parent_seq = CommitSeq(seq.0 - 1);
-            let bytes = match s.vol.get(parent_seq) {
-                Ok(b) => b,
-                Err(e) => {
-                    sink.push(unverifiable(format!(
-                        "commit {} is missing ({e})",
-                        parent_seq.0
-                    )));
-                    return;
-                }
-            };
-            let parent = match s.commit_codec().open_commit(parent_seq, &bytes) {
-                Ok(c) => c,
-                Err(_) => {
-                    sink.push(unverifiable(format!(
-                        "commit {} does not authenticate",
-                        parent_seq.0
-                    )));
-                    return;
-                }
-            };
-            let hash = s.commit_codec().object_hash(&bytes);
-            if check_child(parent.common(), &hash, &child).is_err() {
-                sink.push(unverifiable(format!(
-                    "the link below commit {} is wrong",
-                    seq.0
-                )));
+        let from = Link {
+            seq: first.seq,
+            common: *first.commit.common(),
+            hash: first.hash,
+        };
+        match hash_at_floor(&s.vol, s.commit_codec(), &from, f.max_commit_seq, None) {
+            Ok(hash) => Some(hash),
+            Err(cause) => {
+                // fsck reports every cause but a hash mismatch as unverifiable.
+                sink.push(unverifiable(walk_failure(cause)));
                 return;
             }
-            child = *parent.common();
-            seq = parent_seq;
-            if seq == f.max_commit_seq {
-                found = Some(hash);
-            }
         }
-        found
     };
     if hash_at_floor != Some(f.tip_hash) {
         sink.push(Finding::new(
@@ -429,5 +403,57 @@ fn fork_walk(s: &Session, sink: &mut Sink, facts: &Facts, tip_seq: CommitSeq, f:
                 f.max_commit_seq.0
             ),
         ));
+    }
+}
+
+/// fsck's wording of a walk that cannot reach the floor's commit: the cause of
+/// the pure function, in the words phase 1 used (every cause but a hash
+/// mismatch is `FORK_UNVERIFIABLE`).
+fn walk_failure(cause: FloorCause) -> String {
+    match cause {
+        FloorCause::Missing { seq, source } | FloorCause::Unreadable { seq, source } => {
+            format!("commit {} is missing ({source})", seq.0)
+        }
+        FloorCause::BadCommit { seq, .. } => format!("commit {} does not authenticate", seq.0),
+        FloorCause::BadLink { seq } => format!("the link below commit {} is wrong", seq.0 + 1),
+        FloorCause::BadGenesis => "the genesis commit does not name this volume".into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lunix_iface::Error;
+
+    /// Review M2: fsck keeps its phase 1 wording for every cause.
+    #[test]
+    fn each_walk_cause_has_its_phase_1_wording() {
+        let at = CommitSeq(4);
+        assert_eq!(
+            walk_failure(FloorCause::Missing {
+                seq: at,
+                source: Error::not_found("commit")
+            }),
+            "commit 4 is missing (not found: commit)"
+        );
+        assert_eq!(
+            walk_failure(FloorCause::Unreadable {
+                seq: at,
+                source: Error::Io(std::io::Error::other("disk"))
+            }),
+            "commit 4 is missing (i/o error: disk)"
+        );
+        assert_eq!(
+            walk_failure(FloorCause::BadCommit {
+                seq: at,
+                source: Error::Auth { what: "commit" }
+            }),
+            "commit 4 does not authenticate"
+        );
+        assert_eq!(
+            walk_failure(FloorCause::BadLink { seq: at }),
+            "the link below commit 5 is wrong"
+        );
+        assert!(walk_failure(FloorCause::BadGenesis).contains("genesis"));
     }
 }

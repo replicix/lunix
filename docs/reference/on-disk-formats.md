@@ -1016,7 +1016,14 @@ EPOCH:
 | common header | 0 | 72 | | | |
 | `authority_len` | 72 | 2 | u16 | 0 = absent, else 1 ..= 64 | `authority?` (D10) |
 | reserved | 74 | 6 | | zero | |
-| `authority` | 80 | `authority_len` | backend id | | |
+| `claim_nonce` | 80 | 16 | bytes | any | random per claim attempt from the OS CSPRNG, fixed across that attempt's retries (FREEZE: signed off 2026-12-07, EPOCH claim nonce) |
+| `authority` | 96 | `authority_len` | backend id | | |
+
+`claim_nonce` makes the bytes of one claimant's EPOCH unique in every crypto mode (the form 0 seals of
+`plain` and `integrity` are deterministic, so two claimants of one epoch at one slot, one tip and one
+millisecond would otherwise write identical bytes). A 412 on the slot whose occupant is byte-equal to the
+claimant's own bytes therefore proves the write was its own; an occupant of the same epoch with other
+bytes is a rival (`Fenced`).
 
 CONFIG:
 

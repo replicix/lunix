@@ -1125,6 +1125,27 @@ paths = ["crates/lunix-s3/tests/doctor_*.rs", "crates/lunix-s3/Cargo.toml"]
 # no milestone: a dependency or a shared type goes through the lead.
 [chain]
 paths = ["crates/lunix-sync/src/chain/**", "crates/lunix-sync/tests/chain_*.rs", "tools/ownership.toml"]
+# Added at M5 (additions only): the pure R4 walk (`lunix_iface::chain`) with the two
+# phase 1 call sites that switch to it, and the `raise_floor_and_epoch` addition to
+# `VolumeDir` with its three implementations and its contract test.
+paths = [
+  "crates/lunix-iface/src/chain.rs", "crates/lunix-iface/src/lib.rs",
+  "crates/lunix-iface/src/store.rs", "crates/lunix-iface/src/contract/mod.rs",
+  "crates/lunix-iface/src/contract/store.rs", "crates/lunix-iface/tests/trivial/store.rs",
+  "crates/lunix-store/src/volume.rs", "crates/lunix-testkit/src/store.rs",
+  "crates/lunix-engine/src/recover.rs", "crates/lunix-fsck/src/chain.rs",
+]
+# Added at M5 (additions only), FREEZE signed off 2026-12-07 (EPOCH claim nonce): the body
+# field, its golden files and test, the format reference, the fsck R4 cause tests, and the
+# iface note on seal bytes.
+paths = [
+  "crates/lunix-format/src/commit.rs", "crates/lunix-format/tests/f06_commit.rs",
+  "crates/lunix-format/tests/golden/06-commit-epoch.bin", "crates/lunix-format/tests/golden/06-commit-epoch.hex",
+  "crates/lunix-format/tests/golden/06-commit-epoch-authority.bin", "crates/lunix-format/tests/golden/06-commit-epoch-authority.hex",
+  "docs/reference/on-disk-formats.md", "crates/lunix-iface/src/sync.rs", "crates/lunix-fsck/tests/r4_causes.rs",
+]
+# Added in the M5 review round: the contract test that every EPOCH seal differs.
+paths = ["crates/lunix-iface/src/contract/sync.rs"]
 
 [lease]
 paths = ["crates/lunix-sync/src/lease/**", "crates/lunix-sync/tests/lease_*.rs", "tools/ownership.toml"]
