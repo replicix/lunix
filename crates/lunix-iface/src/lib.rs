@@ -36,6 +36,7 @@
 #![forbid(unsafe_code)]
 
 pub mod block;
+pub mod chain;
 pub mod clock;
 pub mod contract;
 pub mod crashpoint;

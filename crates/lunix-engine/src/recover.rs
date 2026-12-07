@@ -26,7 +26,7 @@ use lunix_iface::overlay::BlockRange;
 use lunix_iface::space::SpaceKind;
 use lunix_iface::stats::EngineStats;
 use lunix_iface::store::{SegmentFooters, SegmentStore, SweepReport, SweepRequest};
-use lunix_iface::{ErrorKind, Result};
+use lunix_iface::Result;
 
 use crate::config::{EngineConfig, OnJournalDamage};
 use crate::deps::EngineDeps;
@@ -133,25 +133,52 @@ impl SegmentFooters for Footers<'_> {
 fn check_floor_on_path(
     cfg: &EngineConfig,
     d: &EngineDeps,
-    tip_seq: CommitSeq,
+    tip: &lunix_iface::chain::Link,
     f: &RollbackFloor,
     volume_hash: &[u8; 32],
 ) -> std::result::Result<(), OpenError> {
-    let walked = d
-        .commit_codec
-        .verify_chain(&*d.commits, tip_seq, f.max_commit_seq, volume_hash)
-        .and_then(|_| d.commits.get(f.max_commit_seq));
+    use lunix_iface::chain::hash_at_floor;
     let fork = || OpenError::Fork {
         tip: f.max_commit_seq,
     };
-    match walked {
-        Ok(bytes) if d.commit_codec.object_hash(&bytes) != f.tip_hash => Err(fork()),
+    match hash_at_floor(
+        &*d.commits,
+        &*d.commit_codec,
+        tip,
+        f.max_commit_seq,
+        Some(volume_hash),
+    ) {
+        Ok(hash) if hash != f.tip_hash => Err(fork()),
         Ok(_) => Ok(()),
-        Err(source) if source.kind() == ErrorKind::NotFound => {
-            if cfg.allow_unverifiable_fork {
+        Err(cause) => floor_failure(cause, cfg.allow_unverifiable_fork, tip.seq, f),
+    }
+}
+
+/// What the engine makes of a walk that could not reach the floor's commit
+/// (the cause is the pure function's; the mapping is phase 1's):
+///
+/// * `Missing` is `ForkUnverifiable`, which the operator override accepts;
+/// * a commit that is present but bad (`BadCommit`, `BadLink`, `BadGenesis`,
+///   and a read that failed with `Corrupt` or `Auth`) is `Fork`, never
+///   overridable;
+/// * a reader that failed otherwise (host I/O, and the kinds only a remote
+///   reader has) is `Store`.
+fn floor_failure(
+    cause: lunix_iface::chain::FloorCause,
+    allow_unverifiable_fork: bool,
+    tip: CommitSeq,
+    f: &RollbackFloor,
+) -> std::result::Result<(), OpenError> {
+    use lunix_iface::chain::FloorCause;
+    let fork = || OpenError::Fork {
+        tip: f.max_commit_seq,
+    };
+    match cause {
+        FloorCause::Missing { source, .. } => {
+            if allow_unverifiable_fork {
                 tracing::warn!(
                     floor = f.max_commit_seq.0,
-                    tip = tip_seq.0,
+                    tip = tip.0,
                     error = %source,
                     "operator override: a commit between the tip and the rollback floor is missing; opening anyway"
                 );
@@ -159,20 +186,23 @@ fn check_floor_on_path(
             }
             Err(OpenError::ForkUnverifiable {
                 floor: f.max_commit_seq,
-                tip: tip_seq,
+                tip,
                 source,
             })
         }
-        Err(source) if source.kind() == ErrorKind::Io => Err(OpenError::Store(source)),
-        Err(source) => {
+        cause if cause.is_evidence() => {
             tracing::warn!(
                 floor = f.max_commit_seq.0,
-                tip = tip_seq.0,
-                error = %source,
+                tip = tip.0,
+                cause = ?cause,
                 "a commit between the tip and the rollback floor does not authenticate or link: fork"
             );
             Err(fork())
         }
+        FloorCause::Unreadable { source, .. } | FloorCause::BadCommit { source, .. } => {
+            Err(OpenError::Store(source))
+        }
+        FloorCause::BadLink { .. } | FloorCause::BadGenesis => Err(fork()),
     }
 }
 
@@ -263,7 +293,12 @@ pub(crate) fn recover(
             return Err(OpenError::Fork { tip: tip_seq });
         }
         if tip_seq > f.max_commit_seq {
-            check_floor_on_path(cfg, d, tip_seq, f, &volume_hash)?;
+            let link = lunix_iface::chain::Link {
+                seq: tip_seq,
+                common: tip.common,
+                hash: tip_hash,
+            };
+            check_floor_on_path(cfg, d, &link, f, &volume_hash)?;
         }
     }
 
@@ -458,7 +493,90 @@ pub(crate) fn recover(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use lunix_iface::chain::FloorCause;
     use lunix_iface::journal::{LaneId, Recovered};
+    use lunix_iface::{Error, ErrorKind};
+
+    fn floor(seq: u64) -> RollbackFloor {
+        RollbackFloor {
+            max_commit_seq: CommitSeq(seq),
+            tip_hash: [1; 32],
+        }
+    }
+
+    fn io() -> Error {
+        Error::Io(std::io::Error::other("host"))
+    }
+
+    /// Review M2: the engine's mapping of every cause the pure walk reports.
+    #[test]
+    fn each_floor_cause_keeps_its_phase_1_verdict() {
+        let at = |seq| CommitSeq(seq);
+        let f = floor(2);
+        let go = |cause, allow| floor_failure(cause, allow, at(9), &f);
+        // Missing: unverifiable, and only this one yields to the override.
+        let missing = || FloorCause::Missing {
+            seq: at(3),
+            source: Error::not_found("commit"),
+        };
+        assert!(matches!(
+            go(missing(), false),
+            Err(OpenError::ForkUnverifiable { floor, tip, .. }) if floor == at(2) && tip == at(9)
+        ));
+        assert!(go(missing(), true).is_ok());
+        // Present but bad: Fork, never overridable.
+        let bad_commit = |source| FloorCause::BadCommit { seq: at(3), source };
+        for allow in [false, true] {
+            assert!(matches!(
+                go(bad_commit(Error::Auth { what: "commit" }), allow),
+                Err(OpenError::Fork { .. })
+            ));
+            assert!(matches!(
+                go(
+                    bad_commit(Error::Corrupt {
+                        what: "commit",
+                        detail: "bad"
+                    }),
+                    allow
+                ),
+                Err(OpenError::Fork { .. })
+            ));
+            assert!(matches!(
+                go(FloorCause::BadLink { seq: at(3) }, allow),
+                Err(OpenError::Fork { .. })
+            ));
+            assert!(matches!(
+                go(FloorCause::BadGenesis, allow),
+                Err(OpenError::Fork { .. })
+            ));
+            // A read that failed with bad bytes is evidence (as in phase 1).
+            assert!(matches!(
+                go(
+                    FloorCause::Unreadable {
+                        seq: at(3),
+                        source: Error::Corrupt {
+                            what: "commit",
+                            detail: "short"
+                        }
+                    },
+                    allow
+                ),
+                Err(OpenError::Fork { .. })
+            ));
+        }
+        // A reader failure is a store error, never a fork (host I/O; and the
+        // kinds a remote reader adds).
+        for source in [
+            io(),
+            Error::Refused { why: "denied" },
+            Error::Busy { what: "x" },
+        ] {
+            let kind = source.kind();
+            let r = go(FloorCause::Unreadable { seq: at(3), source }, false);
+            assert!(matches!(r, Err(OpenError::Store(_))), "{kind:?}: {r:?}");
+        }
+        assert_eq!(io().kind(), ErrorKind::Io);
+    }
 
     fn rec(damaged: Vec<DamagedRange>, gap: bool, flushed: u64) -> Recovered {
         Recovered {
