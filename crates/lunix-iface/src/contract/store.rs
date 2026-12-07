@@ -403,6 +403,57 @@ pub fn rollback_floor_is_raise_only<F: StoreFixture>(f: &mut F) {
     }
 }
 
+/// `raise_floor_and_epoch` raises the floor and `max_epoch` together, never
+/// lowers either, and a refused floor leaves `max_epoch` alone.
+pub fn raise_floor_and_epoch_raises_both_and_never_lowers<F: StoreFixture>(f: &mut F) {
+    let floor = |seq: u64, h: u8| RollbackFloor {
+        max_commit_seq: CommitSeq(seq),
+        tip_hash: [h; 32],
+    };
+    // `None` only for a fixture that keeps no pins at all (the trivial one).
+    let epoch = |f: &mut F| f.volume().local_pins().expect("pins").map(|p| p.max_epoch);
+    let check = |f: &mut F, want: u64| {
+        if let Some(got) = epoch(f) {
+            assert_eq!(got, want, "max_epoch");
+        }
+    };
+    f.volume()
+        .raise_floor_and_epoch(&floor(5, 1), 3)
+        .expect("first");
+    assert_eq!(
+        f.volume().rollback_floor().expect("read"),
+        Some(floor(5, 1))
+    );
+    check(f, 3);
+    f.volume()
+        .raise_floor_and_epoch(&floor(5, 1), 2)
+        .expect("equal floor, lower epoch is a no-op");
+    check(f, 3);
+    let lower = f
+        .volume()
+        .raise_floor_and_epoch(&floor(4, 1), 9)
+        .expect_err("lower floor");
+    assert_eq!(lower.kind(), ErrorKind::Refused);
+    let fork = f
+        .volume()
+        .raise_floor_and_epoch(&floor(5, 2), 9)
+        .expect_err("fork");
+    assert_eq!(fork.kind(), ErrorKind::Refused);
+    check(f, 3);
+    f.volume()
+        .raise_floor_and_epoch(&floor(5, 1), 7)
+        .expect("equal floor, higher epoch");
+    f.volume()
+        .raise_floor_and_epoch(&floor(8, 4), 7)
+        .expect("raise");
+    f.reopen();
+    assert_eq!(
+        f.volume().rollback_floor().expect("read"),
+        Some(floor(8, 4))
+    );
+    check(f, 7);
+}
+
 /// A store opened without offline repair refuses every floor reset, for every
 /// reason, and changes nothing (the gate that keeps a running daemon from
 /// lowering its own floor).

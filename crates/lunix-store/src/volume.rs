@@ -798,6 +798,33 @@ impl VolumeDir for LocalVolume {
         self.write_pins_file(&file)
     }
 
+    fn raise_floor_and_epoch(&self, floor: &RollbackFloor, max_epoch: u64) -> Result<()> {
+        let _serial = lock(&self.inner.pins_lock);
+        let mut file = match self.read_pins_file()? {
+            Some(f) => f,
+            None => self.fresh_pins_file()?,
+        };
+        if let Some(cur) = file.floor {
+            if floor.max_commit_seq < cur.max_commit_seq {
+                return Err(Error::Refused {
+                    why: "the rollback floor never decreases",
+                });
+            }
+            if floor.max_commit_seq == cur.max_commit_seq && floor.tip_hash != cur.tip_hash {
+                return Err(Error::Refused {
+                    why: "the rollback floor is already recorded at this height with another hash",
+                });
+            }
+        }
+        let changed = file.floor != Some(*floor) || file.pins.max_epoch < max_epoch;
+        if !changed {
+            return Ok(());
+        }
+        file.floor = Some(*floor);
+        file.pins.max_epoch = file.pins.max_epoch.max(max_epoch);
+        self.write_pins_file(&file)
+    }
+
     fn reset_rollback_floor(
         &self,
         floor: &RollbackFloor,

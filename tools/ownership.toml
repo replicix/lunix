@@ -1125,6 +1125,16 @@ paths = ["crates/lunix-s3/tests/doctor_*.rs", "crates/lunix-s3/Cargo.toml"]
 # no milestone: a dependency or a shared type goes through the lead.
 [chain]
 paths = ["crates/lunix-sync/src/chain/**", "crates/lunix-sync/tests/chain_*.rs", "tools/ownership.toml"]
+# Added at M5 (additions only): the pure R4 walk (`lunix_iface::chain`) with the two
+# phase 1 call sites that switch to it, and the `raise_floor_and_epoch` addition to
+# `VolumeDir` with its three implementations and its contract test.
+paths = [
+  "crates/lunix-iface/src/chain.rs", "crates/lunix-iface/src/lib.rs",
+  "crates/lunix-iface/src/store.rs", "crates/lunix-iface/src/contract/mod.rs",
+  "crates/lunix-iface/src/contract/store.rs", "crates/lunix-iface/tests/trivial/store.rs",
+  "crates/lunix-store/src/volume.rs", "crates/lunix-testkit/src/store.rs",
+  "crates/lunix-engine/src/recover.rs", "crates/lunix-fsck/src/chain.rs",
+]
 
 [lease]
 paths = ["crates/lunix-sync/src/lease/**", "crates/lunix-sync/tests/lease_*.rs", "tools/ownership.toml"]

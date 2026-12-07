@@ -1183,6 +1183,36 @@ impl VolumeDir for MemStore {
         self.0.faults.point("pins.floor.after")
     }
 
+    fn raise_floor_and_epoch(&self, floor: &RollbackFloor, max_epoch: u64) -> Result<()> {
+        self.0.faults.point("pins.floor_epoch.before")?;
+        {
+            let mut st = self.st()?;
+            if let Some(cur) = st.d.floor {
+                if floor.max_commit_seq < cur.max_commit_seq {
+                    return Err(Error::Refused {
+                        why: "the rollback floor never decreases",
+                    });
+                }
+                if floor.max_commit_seq == cur.max_commit_seq && floor.tip_hash != cur.tip_hash {
+                    return Err(Error::Refused {
+                        why: "the rollback floor is already recorded at this height with another hash",
+                    });
+                }
+            }
+            st.d.floor = Some(*floor);
+            let uuid = self.0.cfg.uuid;
+            let p = st.d.local_pins.get_or_insert(LocalPins {
+                volume_uuid: uuid,
+                family_id: lunix_format::FamilyId([0; 16]),
+                max_keyring_seq: 0,
+                max_epoch: 0,
+                pin: None,
+            });
+            p.max_epoch = p.max_epoch.max(max_epoch);
+        }
+        self.0.faults.point("pins.floor_epoch.after")
+    }
+
     fn reset_rollback_floor(
         &self,
         floor: &RollbackFloor,
