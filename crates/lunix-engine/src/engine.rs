@@ -19,7 +19,7 @@ use lunix_iface::stats::EngineStats;
 use lunix_iface::store::{
     CheckpointStore, CommitStore, GcStateStore, PackStore, PinSource, SegmentStore, VolumeDir,
 };
-use lunix_iface::sync::{AuthorityState, CommitObserver};
+use lunix_iface::sync::{AuthorityState, CommitObserver, FenceState};
 use lunix_iface::wake::WakeFd;
 use lunix_iface::{Error, Result};
 
@@ -123,6 +123,26 @@ pub enum CommitOutcome {
         /// Its cut.
         cut_seq: WriteSeq,
     },
+    /// The lease is `Fenced`: no cut starts (M8 item 5). The journal keeps
+    /// what it holds, durable and local; nothing was written.
+    Fenced,
+    /// The attach is `Claiming`, the EPOCH of this attach is not confirmed:
+    /// no cut starts, held or not (M-3), because a FULL of epoch `e` must have
+    /// an EPOCH of `e` below it. Nothing was written.
+    Claiming,
+}
+
+/// What the lease lets a write do now (plan 02 M8 item 5, DESIGN 8.5).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Admission {
+    /// The write goes on.
+    Open,
+    /// The write waits, with no deadline: `Claiming`, `Fencing`, or a lease
+    /// that ran out on this host's clock before the renewer noticed. A park
+    /// is not a full volume, so `full_timeout` does not apply to it.
+    Park,
+    /// The write fails `EROFS`: the lease is `Fenced`.
+    Refuse,
 }
 
 /// State shared by the queues, the coordinator and the helpers.
@@ -250,6 +270,28 @@ impl Inner {
         self.is_failed()
             || self.space.is_read_only()
             || self.poisoned_at.load(Ordering::Acquire) != u64::MAX
+    }
+
+    /// The lease's verdict on a write now. Reads `fence()` and `valid_until()`
+    /// (atomics) and the clock, so the answer does not depend on the renewer
+    /// thread having run: a lease that ended at `v` parks the write at
+    /// `monotonic >= v`. The engine and the lease must share one clock.
+    pub(crate) fn admission(&self) -> Admission {
+        match self.authority.fence() {
+            FenceState::Fenced => Admission::Refuse,
+            FenceState::Claiming | FenceState::Fencing { .. } => Admission::Park,
+            FenceState::Live => match self.authority.valid_until() {
+                Some(end) if self.clock.monotonic() >= end => Admission::Park,
+                Some(_) | None => Admission::Open,
+            },
+        }
+    }
+
+    /// S-1: local GC (mark, local delete) runs in every state but `Claiming`:
+    /// the unpublished pins protect what the bucket does not hold yet, and
+    /// until the EPOCH is confirmed the reconcile may still change the set.
+    pub(crate) fn local_gc_ok(&self) -> bool {
+        !matches!(self.authority.fence(), FenceState::Claiming)
     }
 
     /// A fatal journal failure at `seq` (DESIGN §3.1; the journal poisons
@@ -744,6 +786,33 @@ impl Engine {
         self.inner.signal_queues();
     }
 
+    /// A callback that makes the queues look at their parked writes again.
+    /// The authority calls it when the lease state changes (`Fencing` to
+    /// `Live`, `Claiming` to `Live`, `Fenced`), so a write parked for the fence
+    /// resumes or fails at once; without it the next ring timer tick does.
+    /// It holds the engine weakly: no cycle with the authority that stores it.
+    pub fn waker(&self) -> Arc<dyn Fn() + Send + Sync> {
+        let weak = Arc::downgrade(&self.inner);
+        Arc::new(move || {
+            if let Some(inner) = weak.upgrade() {
+                inner.signal_queues();
+            }
+        })
+    }
+
+    /// S-1: whether eviction of synced data and compaction may run now: in
+    /// `Live` and `Fencing` only. An evicted local copy depends on a bucket
+    /// another owner may collect once this host is `Fenced`, and a compaction
+    /// move needs a cut to commit, which `Fenced` stops. The space ladder's
+    /// `EvictSynced` and `Compact` steps ask this and free nothing while it
+    /// is false.
+    pub fn evict_or_compact_ok(&self) -> bool {
+        matches!(
+            self.inner.authority.fence(),
+            FenceState::Live | FenceState::Fencing { .. }
+        )
+    }
+
     /// The `JournalReserved` bytes the engine believes it holds.
     pub fn journal_charged(&self) -> u64 {
         self.inner.journal_charged.load(Ordering::Acquire)
@@ -861,8 +930,20 @@ impl BlockEngine for Engine {
         }
         {
             let mut co = self.inner.lock_coord();
-            self.inner
-                .commit(&mut co, true, Some(new_size_bytes), false)?;
+            match self
+                .inner
+                .commit(&mut co, true, Some(new_size_bytes), false)?
+            {
+                CommitOutcome::Committed { .. } | CommitOutcome::Idle => {}
+                // The new size is part of a FULL, which a fenced or claiming
+                // volume does not cut.
+                CommitOutcome::Fenced => return Err(Error::ReadOnly),
+                CommitOutcome::Claiming => {
+                    return Err(Error::Busy {
+                        what: "the attach is not confirmed",
+                    })
+                }
+            }
         }
         let hook = lock(&self.inner.resize_hook).clone();
         match hook {
@@ -887,7 +968,16 @@ impl BlockEngine for Engine {
             self.inner.gc_wake.1.notify_all();
         }
         let mut co = self.inner.lock_coord();
-        self.inner.commit(&mut co, false, None, false).map(|_| ())
+        match self.inner.commit(&mut co, false, None, false)? {
+            CommitOutcome::Committed { .. } | CommitOutcome::Idle => {}
+            // No final FULL: the journal tail stays local and is replayed at
+            // the next open. The caller of a detach with a backend has
+            // `detach_async`, which says so in its outcome.
+            CommitOutcome::Fenced | CommitOutcome::Claiming => {
+                tracing::warn!("quiesce cut no final commit: the lease does not allow a cut");
+            }
+        }
+        Ok(())
     }
 
     fn stats(&self) -> EngineStats {

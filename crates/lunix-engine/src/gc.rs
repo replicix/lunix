@@ -98,6 +98,12 @@ impl Inner {
         let Some(params) = self.gc_params_now() else {
             return Err(no_collector());
         };
+        // S-1: nothing local is deleted while the attach is `Claiming`.
+        if !self.local_gc_ok() {
+            return Err(Error::Busy {
+                what: "the attach is not confirmed",
+            });
+        }
         if !self.map_at_tip(co) {
             return Err(Error::Busy {
                 what: "the map is ahead of the tip",

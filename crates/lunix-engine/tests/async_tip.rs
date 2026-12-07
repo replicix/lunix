@@ -182,7 +182,7 @@ fn an_epoch_tip_above_a_full_opens_and_the_next_cut_links_to_it() {
         CommitOutcome::Committed { commit_seq, .. } => {
             assert_eq!(commit_seq, CommitSeq(epoch_seq.0 + 1));
         }
-        CommitOutcome::Idle => panic!("a forced cut is never idle"),
+        other => panic!("a forced cut is not {other:?}"),
     }
     v.absorb(r.stop(), 2);
     authority.set_epoch(3);

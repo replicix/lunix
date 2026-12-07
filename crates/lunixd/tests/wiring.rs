@@ -145,7 +145,7 @@ fn one_commit(s: &VolumeStack, d: &mut Driver, seed: u64) -> u64 {
     assert!(d.flush().is_ok());
     match s.engine.commit_now(false).expect("commit") {
         lunix_engine::CommitOutcome::Committed { commit_seq, .. } => commit_seq.0,
-        lunix_engine::CommitOutcome::Idle => panic!("idle"),
+        other => panic!("no commit: {other:?}"),
     }
 }
 

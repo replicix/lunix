@@ -1244,6 +1244,10 @@ paths = ["crates/lunix-model/**", "docs/plans/v1/reports/p2-model.md", "tools/ow
 #   Run B, the floor: crates/lunix-gc/tests/common/mod.rs and
 #        crates/lunix-sync/tests/publish_gc.rs (the test volume no longer
 #        raises the floor at commit when it models a volume with a backend)
+#   Run B, fence on the write path: crates/lunix-engine/src/{queue,gc}.rs (the
+#        admission check, the EROFS sweep, local GC inert while Claiming) and
+#        crates/lunixd/tests/wiring.rs and crates/lunix-engine/tests/model.rs
+#        (their CommitOutcome matches gained arms)
 [asyncmode]
 paths = [
   "crates/lunix-engine/src/coord.rs",
@@ -1271,4 +1275,8 @@ paths = [
   "crates/lunix-sync/tests/publish_floor.rs",
   "crates/lunix-gc/tests/common/mod.rs",
   "crates/lunix-sync/tests/publish_gc.rs",
+  "crates/lunix-engine/src/queue.rs",
+  "crates/lunix-engine/src/gc.rs",
+  "crates/lunixd/tests/wiring.rs",
+  "crates/lunix-engine/tests/model.rs",
 ]

@@ -56,7 +56,7 @@ fn workload(r: &mut Running, cs: u32, rounds: u64, seed: u64) {
         }
         match r.engine.commit_now(true) {
             Ok(CommitOutcome::Committed { .. }) => {}
-            Ok(CommitOutcome::Idle) | Err(_) => return,
+            Ok(_) | Err(_) => return,
         }
     }
 }

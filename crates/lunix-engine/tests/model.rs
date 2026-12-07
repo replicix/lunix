@@ -577,7 +577,7 @@ fn in_flight_at_a_cut(cs: u32) {
     want[4096..12288].copy_from_slice(&a);
     match committed {
         CommitOutcome::Committed { cut_seq, .. } => assert!(cut_seq.0 >= 4, "{cut_seq:?}"),
-        CommitOutcome::Idle => panic!("idle"),
+        other => panic!("no commit: {other:?}"),
     }
     // A read inside the C2-C9 window: a partial overwrite of chunk 0, the
     // commit stopped after the destage, at the map pack and after C6.

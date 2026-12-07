@@ -8,11 +8,13 @@ use lunix_format::{CommitSeq, Epoch, WriteSeq};
 use lunix_iface::sync::{AuthorityState, FenceState};
 
 /// An authority whose figures a test sets. It starts `Live` at the epoch it
-/// is built with, with no lease end and nothing published.
+/// is built with, with no lease end (until `set_valid_until`) and nothing
+/// published.
 #[derive(Debug)]
 pub struct FakeAuthority {
     epoch: AtomicU64,
     fence: Mutex<FenceState>,
+    valid_until: Mutex<Option<Duration>>,
 }
 
 impl FakeAuthority {
@@ -21,12 +23,19 @@ impl FakeAuthority {
         Self {
             epoch: AtomicU64::new(epoch),
             fence: Mutex::new(FenceState::Live),
+            valid_until: Mutex::new(None),
         }
     }
 
     /// Sets the owner epoch.
     pub fn set_epoch(&self, epoch: u64) {
         self.epoch.store(epoch, Ordering::Release);
+    }
+
+    /// Sets the end of the lease on the engine's monotonic clock (`None`: no
+    /// end, as without a backend).
+    pub fn set_valid_until(&self, end: Option<Duration>) {
+        *self.valid_until.lock().unwrap_or_else(|p| p.into_inner()) = end;
     }
 
     /// Sets the lease state.
@@ -45,7 +54,7 @@ impl AuthorityState for FakeAuthority {
     }
 
     fn valid_until(&self) -> Option<Duration> {
-        None
+        *self.valid_until.lock().unwrap_or_else(|p| p.into_inner())
     }
 
     fn authority_tip(&self) -> Option<CommitSeq> {

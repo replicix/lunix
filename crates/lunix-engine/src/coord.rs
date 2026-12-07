@@ -8,6 +8,14 @@
 //! trues up the ledger. A failure before C6 leaves the previous commit as
 //! the tip; what C3/C5 wrote is an orphan of the open-time sweep.
 //!
+//! With a backend (plan 02 M8): the commit observer is told of the FULL after
+//! the cut's journal charge was released and before C7 (`engine.c6.after_observe`),
+//! under the coordinator mutex. Lock order: coordinator, then the publisher's
+//! short inbox and pin mutexes, never the reverse; the publisher never calls
+//! into the engine while it holds either. C7 raises no rollback floor when the
+//! authority epoch is not 0 (FZ6): the publisher's P5 does. No cut starts in
+//! `Fenced` or `Claiming` (`CommitOutcome`).
+//!
 //! Failure handling: a destage failure leaves the map untouched and is
 //! classified ([`Retry`]): `MapFull` classes cut smaller, `Later` and
 //! `AfterSpace` fail this attempt (the next trigger retries), `Never` and
@@ -45,7 +53,7 @@ use lunix_iface::map::{entry_hint, ChunkNo};
 use lunix_iface::overlay::OverlayCut;
 use lunix_iface::space::SpaceKind;
 use lunix_iface::store::{ExtentLocation, SealedSegment, SegmentInfo, SegmentStore, SegmentWriter};
-use lunix_iface::sync::{AuthorityState, CommitPublished};
+use lunix_iface::sync::{AuthorityState, CommitPublished, FenceState};
 use lunix_iface::{Error, ErrorKind, Result};
 
 use crate::config::CondemnOnCut;
@@ -643,6 +651,15 @@ impl Inner {
     ) -> Result<CommitOutcome> {
         if self.is_failed() {
             return Err(crate::engine::stopped());
+        }
+        // No cut in `Fenced` (the journal keeps what it has) and none in
+        // `Claiming`, hold or not: a FULL of this epoch needs an EPOCH of it
+        // below, and the reconcile that writes it has not finished (M-3).
+        // `Fencing` keeps cutting: local FULLs only, the publisher's gate waits.
+        match self.authority.fence() {
+            FenceState::Fenced => return Ok(CommitOutcome::Fenced),
+            FenceState::Claiming => return Ok(CommitOutcome::Claiming),
+            FenceState::Live | FenceState::Fencing { .. } => {}
         }
         // N13: no new FULL while index entries of named segments are only
         // in memory.
