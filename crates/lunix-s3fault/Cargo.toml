@@ -11,6 +11,8 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+lunix-iface.workspace = true
+lunix-format.workspace = true
 object_store.workspace = true
 bytes.workspace = true
 futures.workspace = true
@@ -22,3 +24,4 @@ tracing.workspace = true
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
 proptest.workspace = true
+replicix-objcas.workspace = true
