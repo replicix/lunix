@@ -1175,6 +1175,8 @@ paths = [
   "crates/lunix-sync/tests/chain_claim.rs",
   # S-5 / Q4: GcStateStore::seed_pass_floor and next_pass (no default body).
   "crates/lunix-iface/src/store.rs",
+  # M7 D2: the doc of CommitPublished.index_runs (Q1).
+  "crates/lunix-iface/src/sync.rs",
   "crates/lunix-iface/src/contract/mod.rs",
   "crates/lunix-iface/src/contract/store.rs",
   "crates/lunix-iface/tests/trivial/store.rs",
