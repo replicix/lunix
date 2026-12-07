@@ -112,6 +112,9 @@ pub(crate) struct Call<'a> {
     /// Bytes the request moves (the body, the range, or the caller's bound).
     pub(crate) bytes: u64,
     pub(crate) fence: Option<&'a DeleteFence>,
+    /// When the call must be over: `Core::deadline` of the operation, shared
+    /// by every request it makes (retries, read-backs, HEADs).
+    pub(crate) deadline: Instant,
 }
 
 pub(crate) struct Admit<'a> {
@@ -134,6 +137,7 @@ pub(crate) struct Core {
     share: ShareLimiter,
     /// When a bulk request last waited for the byte cap or the share limiter.
     last_held: Mutex<Option<Instant>>,
+    bulk_turn: tokio::sync::Mutex<()>,
     hedger: Hedger,
 }
 
@@ -190,6 +194,7 @@ impl Core {
                 mk_get_window,
             ),
             last_held: Mutex::new(None),
+            bulk_turn: tokio::sync::Mutex::new(()),
             bytes: ByteBudget::new(cfg.upload_inflight_max),
             share: ShareLimiter::new(cfg.upload_share, cfg.upload_inflight_max, cfg.goodput_hint),
             hedger: Hedger::new(cfg.hedge_min, cfg.hedge_budget, cfg.hedge_window),
@@ -224,6 +229,11 @@ impl Core {
                 held_back: false,
             },
             Pool::Bulk | Pool::Delete => {
+                // First come, first served: the gate wakes every waiter and a
+                // task that just released a slot can take it again before any
+                // of them runs, which starves the queue. One turn at a time
+                // through slot, byte cap and limiter makes the order fair.
+                let _turn = self.bulk_turn.lock().await;
                 let slot = self.put_win.gate.acquire().await;
                 let (guard, waited_bytes) = self.bytes.acquire(bytes).await;
                 let waited_share = self.share.throttle(bytes).await;
@@ -255,6 +265,17 @@ impl Core {
         }
     }
 
+    /// The end of a call that moves `bytes`: the call cap plus the time the
+    /// bytes need at `min_rate` (a 16 MiB body cannot move in 30 s on a slow
+    /// link; bodies of a few KiB get the plain cap).
+    pub(crate) fn deadline(&self, bytes: u64) -> Instant {
+        Instant::now()
+            + self
+                .cfg
+                .call_cap
+                .saturating_add(Duration::from_secs(bytes / self.cfg.min_rate.max(1)))
+    }
+
     pub(crate) fn attempt_limit(&self, bytes: u64) -> Duration {
         self.cfg
             .request_timeout
@@ -263,7 +284,10 @@ impl Core {
 
     pub(crate) fn congestion(&self, pool: Pool) {
         match pool {
-            Pool::Bulk | Pool::Delete => self.put_win.error(),
+            Pool::Bulk | Pool::Delete => {
+                self.put_win.error();
+                self.share.congestion();
+            }
             Pool::Read(_) => self.get_win.error(),
             Pool::Flush => {}
         }
@@ -289,14 +313,22 @@ impl Core {
         }
     }
 
-    pub(crate) fn feed(&self, pool: Pool, bytes: u64, took: Duration, window_bound: bool) {
+    pub(crate) fn feed(
+        &self,
+        pool: Pool,
+        bytes: u64,
+        took: Duration,
+        window_bound: bool,
+        held_back: bool,
+    ) {
         if bytes == 0 {
             return;
         }
         match pool {
             Pool::Bulk | Pool::Delete => {
                 self.put_win.success(bytes, took, window_bound);
-                self.share.observe(bytes, took, self.put_win.target());
+                self.share
+                    .observe(bytes, window_bound || held_back, self.put_win.target());
             }
             Pool::Read(_) => self.get_win.success(bytes, took, window_bound),
             Pool::Flush => {}
@@ -320,12 +352,22 @@ impl Core {
     where
         F: FnMut(&'a Arc<dyn ObjectStore>) -> BoxFuture<'a, std::result::Result<(T, u64), Fail>>,
     {
-        let started = Instant::now();
         let mut backoff = self.cfg.backoff_base;
         let mut sent = false;
+        let mut last: Option<Error> = None;
         let store = self.store(call.pool);
         loop {
-            let slot = self.admit(call.pool, call.bytes).await;
+            let slot =
+                match tokio::time::timeout_at(call.deadline, self.admit(call.pool, call.bytes))
+                    .await
+                {
+                    Ok(slot) => slot,
+                    Err(_) => {
+                        return Err(RunErr::Failed(
+                            last.unwrap_or_else(|| timed_out(call.op, call.key)),
+                        ))
+                    }
+                };
             if let Some(fence) = call.fence {
                 if !fence.permits(self.cfg.clock.monotonic(), self.cfg.delete_margin) {
                     return Err(RunErr::Fenced { sent });
@@ -333,13 +375,22 @@ impl Core {
             }
             sent = true;
             let t0 = Instant::now();
-            let res = tokio::time::timeout(self.attempt_limit(call.bytes), f(store)).await;
+            let limit = self
+                .attempt_limit(call.bytes)
+                .min(call.deadline.saturating_duration_since(t0));
+            if limit.is_zero() {
+                return Err(RunErr::Failed(
+                    last.unwrap_or_else(|| timed_out(call.op, call.key)),
+                ));
+            }
+            let res = tokio::time::timeout(limit, f(store)).await;
             let took = t0.elapsed();
-            let bound = self.window_bound(call.pool, slot.held_back);
+            let slot_held = slot.held_back;
+            let bound = self.window_bound(call.pool, slot_held);
             drop(slot);
-            let last = match res {
+            let err = match res {
                 Ok(Ok((v, moved))) => {
-                    self.feed(call.pool, moved, took, bound);
+                    self.feed(call.pool, moved, took, bound, slot_held);
                     return Ok(v);
                 }
                 Ok(Err(Fail::Final(e))) => return Err(RunErr::Failed(e)),
@@ -356,10 +407,11 @@ impl Core {
                     timed_out(call.op, call.key)
                 }
             };
-            if started.elapsed().saturating_add(backoff) > self.cfg.call_cap {
+            if (Instant::now() + backoff) >= call.deadline {
                 tracing::warn!(backend = %self.id, op = call.op, "call cap reached; giving up for now");
-                return Err(RunErr::Failed(last));
+                return Err(RunErr::Failed(err));
             }
+            last = Some(err);
             self.stats.add(&self.stats.retries, 1);
             tokio::time::sleep(self.jittered(backoff)).await;
             backoff = backoff.saturating_mul(2).min(self.cfg.backoff_max);

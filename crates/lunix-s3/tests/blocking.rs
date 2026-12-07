@@ -38,6 +38,18 @@ fn blocking_call_from_runtime_thread_is_refused_not_deadlocked() {
                 .build()
         }
         .expect("runtime");
+        if !multi {
+            // `block_on` from another thread cannot drive a current-thread runtime's IO and timers.
+            let r = Backend::from_store(
+                "blk",
+                PREFIX,
+                Bucket::new().handle("d"),
+                rt.handle().clone(),
+                BackendConfig::default(),
+            );
+            assert!(matches!(r, Err(Error::Refused { .. })), "{r:?}");
+            continue;
+        }
         let (be, _bucket) = backend(&rt);
         let key = be.volume_key(&commit_rel(1)).expect("key");
         let out = rt.block_on(async {

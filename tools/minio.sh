@@ -22,7 +22,8 @@ port=$((19200 + $(printf '%s' "$m" | cksum | cut -d' ' -f1) % 700))
 dir="${LUNIX_SPIKE_DIR:-$HOME/lunix-minio-$m}"
 data="$dir/minio-data"
 envf="$dir/minio.env"
-image="${MINIO_IMAGE:-cgr.dev/chainguard/minio:latest}"
+# Pinned to the release the reports quote (RELEASE.2026-11-23T00-10-37Z); override with MINIO_IMAGE.
+image="${MINIO_IMAGE:-cgr.dev/chainguard/minio@sha256:3afa53f93cbc0f3301d3d0fb455a66462b0195f0010d587c2f589dcec0a6627e}"
 bucket=lunix-s3-test
 vbucket=lunix-s3-test-ver
 
@@ -41,7 +42,10 @@ case "$cmd" in
     ak="$(head -c 12 /dev/urandom | od -An -tx1 | tr -d ' \n')"
     sk="$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')"
     cenv="$(mktemp "$dir/.minio-container.XXXXXX")"
-    trap 'rm -f "$cenv"' EXIT
+    # Until start succeeds, any failure removes the credential files and the container.
+    started=0
+    cleanup_failed_start() { [ "$started" = 1 ] || { rm -f "$cenv" "$envf"; docker rm -f "$name" >/dev/null 2>&1 || true; }; }
+    trap cleanup_failed_start EXIT
     printf 'MINIO_ROOT_USER=%s\nMINIO_ROOT_PASSWORD=%s\n' "$ak" "$sk" > "$cenv"
     {
       printf 'LUNIX_S3_TEST_ENDPOINT=http://127.0.0.1:%s\n' "$port"
@@ -52,7 +56,7 @@ case "$cmd" in
     chmod 600 "$envf"
     docker run -d --name "$name" --user "$(id -u):$(id -g)" --cpus 4 --memory 2g \
       -p "127.0.0.1:$port:9000" --env-file "$cenv" -v "$data:/data" "$image" server /data --address :9000 >/dev/null
-    rm -f "$cenv"; trap - EXIT
+    rm -f "$cenv"
     i=0
     until [ "$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$port/minio/health/live" || true)" = 200 ]; do
       i=$((i + 1))
@@ -61,6 +65,7 @@ case "$cmd" in
     done
     ENDPOINT="http://127.0.0.1:$port" BUCKET="$vbucket" AK="$ak" SK="$sk" \
       python3 -I "$here/../spikes/s3probe/tools/enable_versioning.py" >/dev/null
+    started=1
     echo "minio.sh: $name is up on 127.0.0.1:$port; env file $envf"
     ;;
   env)

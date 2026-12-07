@@ -7,6 +7,8 @@
 //! the call cap. Names are unique by the epoch rule, so a restarted upload
 //! that overwrites its own earlier attempt is harmless.
 
+use std::time::Duration;
+
 use bytes::Bytes;
 use futures::stream::FuturesUnordered;
 use futures::StreamExt;
@@ -30,6 +32,8 @@ struct AbortGuard {
     upload: Option<Box<dyn MultipartUpload>>,
     handle: Handle,
     key: String,
+    /// Longest an abort may take (`backoff_max`): cleanup must not hang a call.
+    abort_limit: Duration,
 }
 
 impl AbortGuard {
@@ -42,8 +46,11 @@ impl AbortGuard {
 
     async fn abort_now(&mut self) {
         if let Some(mut u) = self.upload.take() {
-            if u.abort().await.is_err() {
-                tracing::warn!(key = %self.key, "abort of a multipart upload failed");
+            if !matches!(
+                tokio::time::timeout(self.abort_limit, u.abort()).await,
+                Ok(Ok(()))
+            ) {
+                tracing::warn!(key = %self.key, "abort of a multipart upload failed or timed out");
             }
         }
     }
@@ -57,8 +64,9 @@ impl Drop for AbortGuard {
     fn drop(&mut self) {
         if let Some(mut u) = self.upload.take() {
             let key = std::mem::take(&mut self.key);
+            let limit = self.abort_limit;
             self.handle.spawn(async move {
-                if u.abort().await.is_err() {
+                if !matches!(tokio::time::timeout(limit, u.abort()).await, Ok(Ok(()))) {
                     tracing::warn!(%key, "abort of a dropped multipart upload failed");
                 }
             });
@@ -71,6 +79,8 @@ enum CompleteErr {
     Lost,
     /// 409 after every retry.
     Busy,
+    /// No answer within the call's time.
+    TimedOut,
     Store(object_store::Error),
 }
 
@@ -143,13 +153,13 @@ impl AsyncBackend {
             let bytes = src.take(0, len).await?;
             return self.put_create(key, bytes, Lane::Bulk).await;
         }
-        let started = Instant::now();
+        let deadline = self.core.deadline(len);
         let mut backoff = cfg.backoff_base;
         loop {
-            match self.upload_once(key, &body, len).await {
+            match self.upload_once(key, &body, len, deadline).await {
                 Ok(c) => return Ok(c),
                 Err(e) if is_transient(&e) => {
-                    if started.elapsed().saturating_add(backoff) > cfg.call_cap {
+                    if (Instant::now() + backoff) >= deadline {
                         return Err(e);
                     }
                     self.core.stats.add(&self.core.stats.retries, 1);
@@ -161,7 +171,13 @@ impl AsyncBackend {
         }
     }
 
-    async fn upload_once(&self, key: &ObjectKey, body: &LargeBody, len: u64) -> Result<Created> {
+    async fn upload_once(
+        &self,
+        key: &ObjectKey,
+        body: &LargeBody,
+        len: u64,
+        deadline: Instant,
+    ) -> Result<Created> {
         let core = &self.core;
         let cfg = &core.cfg;
         let mut opts = PutMultipartOptions::default();
@@ -170,20 +186,26 @@ impl AsyncBackend {
         }
         let path = key.path();
         let store = core.store(Pool::Bulk);
-        let upload = store
-            .put_multipart_opts(&path, opts)
-            .await
-            .map_err(|e| map_store_error("put_large", key.full(), &e))?;
+        let upload = tokio::time::timeout_at(
+            deadline.min(Instant::now() + cfg.request_timeout),
+            store.put_multipart_opts(&path, opts),
+        )
+        .await
+        .map_err(|_| timed_out("put_large", key.full()))?
+        .map_err(|e| map_store_error("put_large", key.full(), &e))?;
         let mut guard = AbortGuard {
             upload: Some(upload),
             handle: core.handle.clone(),
             key: key.full().to_string(),
+            abort_limit: cfg.backoff_max,
         };
         let mut src = Source::open(body, len).await?;
-        let outcome = self.send_parts(&mut guard, &mut src, key, len).await;
+        let outcome = self
+            .send_parts(&mut guard, &mut src, key, len, deadline)
+            .await;
         match outcome {
             Ok(()) => {
-                let done = self.complete_with_retries(&mut guard).await;
+                let done = self.complete_with_retries(&mut guard, deadline).await;
                 match done {
                     Ok(()) => {
                         guard.finished();
@@ -209,6 +231,10 @@ impl AsyncBackend {
                             "conditional complete conflict outlasted its retries",
                         ))
                     }
+                    Err(CompleteErr::TimedOut) => {
+                        guard.abort_now().await;
+                        Err(timed_out("put_large", key.full()))
+                    }
                     Err(CompleteErr::Store(e)) => {
                         guard.abort_now().await;
                         Err(map_store_error("put_large", key.full(), &e))
@@ -227,6 +253,7 @@ impl AsyncBackend {
     async fn complete_with_retries(
         &self,
         guard: &mut AbortGuard,
+        deadline: Instant,
     ) -> std::result::Result<(), CompleteErr> {
         let cfg = &self.core.cfg;
         let mut backoff = std::time::Duration::from_millis(50);
@@ -238,9 +265,13 @@ impl AsyncBackend {
                     source: "upload already closed".into(),
                 })
             })?;
-            let err = match up.complete().await {
-                Ok(_) => return Ok(()),
-                Err(e) => e,
+            let limit = cfg
+                .request_timeout
+                .min(deadline.saturating_duration_since(Instant::now()));
+            let err = match tokio::time::timeout(limit, up.complete()).await {
+                Ok(Ok(_)) => return Ok(()),
+                Ok(Err(e)) => e,
+                Err(_) => return Err(CompleteErr::TimedOut),
             };
             match classify(&err, &PutMode::Create) {
                 Some(CasCode::Lost) => return Err(CompleteErr::Lost),
@@ -261,6 +292,7 @@ impl AsyncBackend {
         src: &mut Source,
         key: &ObjectKey,
         len: u64,
+        deadline: Instant,
     ) -> Result<()> {
         let core = &self.core;
         let cfg = &core.cfg;
@@ -284,21 +316,27 @@ impl AsyncBackend {
                     tokio::select! {
                         a = &mut adm => break a,
                         Some(r) = inflight.next(), if !inflight.is_empty() => r?,
+                        () = tokio::time::sleep_until(deadline) => {
+                            return Err(timed_out("put_large", key.full()));
+                        }
                     }
                 }
             };
             let part = guard.up()?.put_part(PutPayload::from(chunk));
-            let limit = core.attempt_limit(n);
+            let limit = core
+                .attempt_limit(n)
+                .min(deadline.saturating_duration_since(Instant::now()));
             let name = key.full();
             inflight.push(async move {
                 let t0 = Instant::now();
                 let res = tokio::time::timeout(limit, part).await;
                 let took = t0.elapsed();
-                let bound = core.window_bound(Pool::Bulk, admit.held_back);
+                let held = admit.held_back;
+                let bound = core.window_bound(Pool::Bulk, held);
                 drop(admit);
                 match res {
                     Ok(Ok(())) => {
-                        core.feed(Pool::Bulk, n, took, bound);
+                        core.feed(Pool::Bulk, n, took, bound, held);
                         Ok(())
                     }
                     Ok(Err(e)) => {

@@ -33,6 +33,9 @@ use crate::types::{
 /// answers (a delete in between) are retried this often.
 const CREATE_RACE_TRIES: u32 = 3;
 
+/// Largest whole-object GET that may be hedged.
+const HEDGE_GET_MAX: u64 = 1 << 20;
+
 /// The S3 client of one backend, async. Cheap to clone; clones share the
 /// lanes, windows and counters.
 #[derive(Clone, Debug)]
@@ -53,8 +56,7 @@ fn len_u64(b: &Bytes) -> u64 {
 }
 
 impl AsyncBackend {
-    /// Opens `spec` with real S3 clients: one `object_store` client (one
-    /// connection pool) per lane. `creds` of `None` leaves the credentials to
+    /// Opens `spec` with real S3 clients: one `object_store` client per lane. `creds` of `None` leaves the credentials to
     /// the AWS chain.
     pub async fn open(
         id: &str,
@@ -234,6 +236,7 @@ impl AsyncBackend {
             pool: Pool::Read(class),
             bytes: max_len,
             fence: None,
+            deadline: self.core.deadline(max_len),
         };
         let (body, version) = self
             .core
@@ -241,7 +244,15 @@ impl AsyncBackend {
                 let (core, path) = (&self.core, &path);
                 Box::pin(async move {
                     let mk = || boxed_all(store, path, max_len);
-                    let got = core.hedged(class, 0, &mk).await?;
+                    // Whole objects are hedged only when small (control objects
+                    // such as commits and the lease): a duplicate of a large
+                    // download cannot win and its size is unknown here.
+                    let hedge_class = if max_len <= HEDGE_GET_MAX {
+                        class
+                    } else {
+                        ReadClass::Prefetch
+                    };
+                    let got = core.hedged(hedge_class, 0, &mk).await?;
                     let moved = len_u64(&got.0);
                     Ok::<_, Fail>((got, moved))
                 })
@@ -260,7 +271,12 @@ impl AsyncBackend {
         range: Range<u64>,
         class: ReadClass,
     ) -> Result<Bytes> {
-        if range.end <= range.start {
+        if range.end < range.start {
+            return Err(Error::Invalid {
+                why: "reversed byte range",
+            });
+        }
+        if range.end == range.start {
             return Ok(Bytes::new());
         }
         let len = range.end - range.start;
@@ -276,6 +292,7 @@ impl AsyncBackend {
             pool: Pool::Read(class),
             bytes: len,
             fence: None,
+            deadline: self.core.deadline(len),
         };
         self.core
             .run(call, |store| {
@@ -292,6 +309,14 @@ impl AsyncBackend {
 
     /// Size and version of an object (never hedged).
     pub async fn head(&self, key: &ObjectKey) -> Result<ObjectInfo> {
+        self.head_until(key, self.core.deadline(0)).await
+    }
+
+    async fn head_until(
+        &self,
+        key: &ObjectKey,
+        deadline: tokio::time::Instant,
+    ) -> Result<ObjectInfo> {
         let path = key.path();
         let call = Call {
             op: "head",
@@ -299,6 +324,7 @@ impl AsyncBackend {
             pool: Pool::Read(ReadClass::Demand),
             bytes: 0,
             fence: None,
+            deadline,
         };
         self.core
             .run(call, |store| {
@@ -327,8 +353,12 @@ impl AsyncBackend {
         Ok(())
     }
 
-    async fn size_of(&self, key: &ObjectKey) -> Result<Option<u64>> {
-        match self.head(key).await {
+    async fn size_of(
+        &self,
+        key: &ObjectKey,
+        deadline: tokio::time::Instant,
+    ) -> Result<Option<u64>> {
+        match self.head_until(key, deadline).await {
             Ok(info) => Ok(Some(info.size)),
             Err(Error::NotFound { .. }) => Ok(None),
             Err(e) => Err(e),
@@ -343,6 +373,7 @@ impl AsyncBackend {
         let path = key.path();
         let len = len_u64(&body);
         let busy = self.core.cfg.busy_retries;
+        let deadline = self.core.deadline(len);
         for _ in 0..CREATE_RACE_TRIES {
             let call = Call {
                 op: "put_create",
@@ -350,6 +381,7 @@ impl AsyncBackend {
                 pool: pool_of(lane),
                 bytes: len,
                 fence: None,
+                deadline,
             };
             let r = self
                 .core
@@ -373,12 +405,12 @@ impl AsyncBackend {
             match r {
                 Ok(CasPut::Won(_)) => return Ok(Created::Created),
                 Ok(CasPut::Lost | CasPut::Missing) => {
-                    if let Some(size) = self.size_of(key).await? {
+                    if let Some(size) = self.size_of(key, deadline).await? {
                         return Ok(Created::Exists { size });
                     }
                 }
                 Err(RunErr::Busy) => {
-                    return match self.size_of(key).await? {
+                    return match self.size_of(key, deadline).await? {
                         Some(size) => Ok(Created::Exists { size }),
                         None => Err(transient(
                             "put_create",
@@ -410,6 +442,7 @@ impl AsyncBackend {
         let path = key.path();
         let len = len_u64(&body);
         let busy = self.core.cfg.busy_retries;
+        let deadline = self.core.deadline(len);
         let mode = match &expect {
             Expect::Absent => PutMode::Create,
             Expect::Version(v) => PutMode::Update(v.to_update()),
@@ -420,6 +453,7 @@ impl AsyncBackend {
             pool: Pool::Flush,
             bytes: len,
             fence: None,
+            deadline,
         };
         let r = self
             .core
@@ -444,7 +478,7 @@ impl AsyncBackend {
             Ok(CasPut::Won(v)) => Ok(CasOutcome::Won(v.into())),
             Ok(CasPut::Lost) => Ok(CasOutcome::Lost),
             Ok(CasPut::Missing) => Ok(CasOutcome::Missing),
-            Err(RunErr::Busy) => self.settle_after_busy(key, &body, &expect).await,
+            Err(RunErr::Busy) => self.settle_after_busy(key, &body, &expect, deadline).await,
             Err(e) => Err(e.into_error("put_cas", key.full())),
         }
     }
@@ -456,6 +490,7 @@ impl AsyncBackend {
         key: &ObjectKey,
         body: &Bytes,
         expect: &Expect,
+        deadline: tokio::time::Instant,
     ) -> Result<CasOutcome> {
         let path = key.path();
         let cap = self.core.cfg.range_max;
@@ -465,6 +500,7 @@ impl AsyncBackend {
             pool: Pool::Flush,
             bytes: cap,
             fence: None,
+            deadline,
         };
         let read = self
             .core
@@ -485,7 +521,12 @@ impl AsyncBackend {
             )
         };
         match (read, expect) {
-            (Ok((current, version)), _) if current == *body => Ok(CasOutcome::Won(version)),
+            (Ok((current, version)), expect_now)
+                if current == *body
+                    && !matches!(expect_now, Expect::Version(v) if v.e_tag == version.e_tag && v.version_id == version.version_id) =>
+            {
+                Ok(CasOutcome::Won(version))
+            }
             (Ok(_), Expect::Absent) => Ok(CasOutcome::Lost),
             (Ok((_, version)), Expect::Version(v)) => {
                 if version.e_tag == v.e_tag && version.version_id == v.version_id {
@@ -513,6 +554,7 @@ impl AsyncBackend {
             pool: pool_of(lane),
             bytes: len,
             fence: None,
+            deadline: self.core.deadline(len),
         };
         self.core
             .run(call, |store| {
@@ -557,6 +599,7 @@ impl AsyncBackend {
             pool: Pool::Read(ReadClass::Demand),
             bytes: 0,
             fence: None,
+            deadline: self.core.deadline(0),
         };
         let (entries, more) = self
             .core
@@ -609,6 +652,7 @@ impl AsyncBackend {
             pool: Pool::Delete,
             bytes: 0,
             fence: Some(fence),
+            deadline: self.core.deadline(0),
         };
         let r = self
             .core
@@ -652,6 +696,17 @@ pub struct Backend {
 }
 
 impl Backend {
+    /// `Handle::block_on` from another thread does not drive the IO and timer
+    /// drivers of a current-thread runtime, so a real client would hang there.
+    fn check_runtime(runtime: &Handle) -> Result<()> {
+        if runtime.runtime_flavor() == tokio::runtime::RuntimeFlavor::CurrentThread {
+            return Err(Error::Refused {
+                why: "the blocking facade needs a multi-thread runtime",
+            });
+        }
+        Ok(())
+    }
+
     fn block<T>(&self, fut: impl Future<Output = Result<T>>) -> Result<T> {
         if Handle::try_current().is_ok() {
             return Err(Error::Refused {
@@ -674,6 +729,7 @@ impl Backend {
                 why: "blocking call on a runtime thread",
             });
         }
+        Self::check_runtime(&runtime)?;
         let inner = runtime.block_on(AsyncBackend::open(id, spec, creds, runtime.clone(), cfg))?;
         Ok(Self { inner })
     }
@@ -686,6 +742,7 @@ impl Backend {
         runtime: Handle,
         cfg: BackendConfig,
     ) -> Result<Self> {
+        Self::check_runtime(&runtime)?;
         Ok(Self {
             inner: AsyncBackend::from_store(id, prefix, store, runtime, cfg)?,
         })

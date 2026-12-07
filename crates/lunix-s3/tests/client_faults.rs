@@ -135,7 +135,20 @@ fn cfg() -> BackendConfig {
 }
 
 async fn cell(m: Method, s: Scenario) -> Out {
-    let f = fx(cfg());
+    cell_with(m, s, cfg()).await
+}
+
+/// The same `cfg()` without the conditional complete: what phase 2 ships.
+fn plain_cfg() -> BackendConfig {
+    BackendConfig {
+        conditional_complete: false,
+        multipart_hook: None,
+        ..cfg()
+    }
+}
+
+async fn cell_with(m: Method, s: Scenario, cfg: BackendConfig) -> Out {
+    let f = fx(cfg);
     let rel = commit_rel(1);
     let key = f.key(&rel);
     let existing = b"foreign body that is not ours".to_vec();
@@ -660,4 +673,240 @@ async fn lands_later_then_retry_wins_and_the_late_write_is_harmless() {
     f.bucket.release_all();
     f.bucket.settle().await;
     assert_eq!(f.stored(&commit_rel(8)).await.as_deref(), Some(&body[..]));
+}
+
+/// The `put_large` row with the plain complete the client really sends: an
+/// object that is already there is overwritten, so a landed-then-lost
+/// complete ends in `Created` where the conditional one says `Exists`.
+#[tokio::test(start_paused = true)]
+async fn put_large_row_with_the_plain_complete() {
+    use Scenario::*;
+    let mut bad = Vec::new();
+    for s in [
+        Plain,
+        S404,
+        S412,
+        S409Then,
+        S409x6,
+        S500Then,
+        TimeoutThen,
+        AppliedTimeout,
+    ] {
+        let want = match s {
+            S404 => Out::NotFound,
+            S412 => Out::Exists,
+            _ => Out::Created,
+        };
+        let got = cell_with(Method::PutLarge, s, plain_cfg()).await;
+        if got != want {
+            bad.push(format!(
+                "PutLarge(plain) x {s:?}: got {got:?}, want {want:?}"
+            ));
+        }
+    }
+    assert!(bad.is_empty(), "\n{}", bad.join("\n"));
+}
+
+fn big() -> (Bytes, u64) {
+    (
+        Bytes::from(pattern(LARGE)),
+        u64::try_from(LARGE).expect("fits"),
+    )
+}
+
+/// A part that fails aborts its upload (one abort request, nothing left open)
+/// and the restarted upload completes.
+#[tokio::test(start_paused = true)]
+async fn failed_part_aborts_the_upload_and_the_restart_completes() {
+    let f = fx(plain_cfg());
+    let key = f.key(&segment_rel(1));
+    f.store.script(
+        Select::Kind(OpKind::MultipartPart),
+        "",
+        Calls::Nth(2),
+        Fault::Status(500),
+    );
+    let (body, len) = big();
+    let out =
+        f.be.put_large(&key, LargeBody::Bytes(body.clone()), len)
+            .await
+            .expect("restart completes");
+    assert_eq!(out, Created::Created);
+    f.bucket.settle().await;
+    let st = f.be.stats();
+    assert_eq!(st.requests_of(ReqKind::MpAbort), 1, "{}", st.summary());
+    assert_eq!(st.requests_of(ReqKind::MpCreate), 2);
+    assert_eq!(st.requests_of(ReqKind::MpComplete), 1);
+    assert!(
+        f.bucket.open_uploads().is_empty(),
+        "an upload was left open"
+    );
+    assert_eq!(f.stored(&segment_rel(1)).await.as_deref(), Some(&body[..]));
+}
+
+/// Dropping the `put_large` future while parts are in flight aborts the upload.
+#[tokio::test(start_paused = true)]
+async fn dropping_put_large_aborts_the_upload() {
+    let f = fx(plain_cfg());
+    let key = f.key(&segment_rel(2));
+    f.store.script(
+        Select::Kind(OpKind::MultipartPart),
+        "",
+        Calls::Every,
+        Fault::Hold,
+    );
+    let (body, len) = big();
+    let be = f.be.clone();
+    let task = tokio::spawn(async move { be.put_large(&key, LargeBody::Bytes(body), len).await });
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(
+        f.bucket.open_uploads().len(),
+        1,
+        "the upload is open while parts are held"
+    );
+    task.abort();
+    let _ = task.await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    f.bucket.settle().await;
+    assert_eq!(f.be.stats().requests_of(ReqKind::MpAbort), 1);
+    assert!(
+        f.bucket.open_uploads().is_empty(),
+        "the dropped upload was left open"
+    );
+}
+
+async fn within_cap<T>(f: impl std::future::Future<Output = T>, limit: Duration) -> (T, Duration) {
+    let t0 = tokio::time::Instant::now();
+    let out = tokio::time::timeout(Duration::from_secs(3600), f)
+        .await
+        .expect("the call never returned");
+    let took = t0.elapsed();
+    assert!(
+        took <= limit + Duration::from_millis(10),
+        "took {took:?}, limit {limit:?}"
+    );
+    (out, took)
+}
+
+/// The call cap bounds a call end to end at the default config
+/// (`request_timeout` equals `call_cap`): after a fast 5xx the retry hangs.
+#[tokio::test(start_paused = true)]
+async fn call_cap_bounds_a_retry_that_hangs() {
+    let f = fx(BackendConfig::default());
+    let key = f.key(&commit_rel(1));
+    f.store.script(
+        Select::Kind(OpKind::Put),
+        "",
+        Calls::Nth(1),
+        Fault::Status(500),
+    );
+    f.store
+        .script(Select::Kind(OpKind::Put), "", Calls::Nth(2), Fault::Hold);
+    let cap = f.be.config().call_cap;
+    let (r, _) = within_cap(
+        f.be.put_create(&key, Bytes::from(vec![1u8; 4096]), Lane::Flush),
+        cap,
+    )
+    .await;
+    assert!(is_transient(&r.expect_err("never answered")));
+}
+
+/// A 409 storm and a slow read-back stay inside one cap, not two.
+#[tokio::test(start_paused = true)]
+async fn call_cap_bounds_the_read_back_after_a_409_storm() {
+    let f = fx(BackendConfig::default());
+    let key = f.key(&commit_rel(2));
+    f.store.script(
+        Select::Kind(OpKind::Put),
+        "",
+        Calls::Every,
+        Fault::Status(409),
+    );
+    f.store.script(
+        Select::Kind(OpKind::Get),
+        "",
+        Calls::Every,
+        Fault::Latency(lunix_s3fault::Latency::Fixed(Duration::from_secs(40))),
+    );
+    let cap = f.be.config().call_cap;
+    let (r, _) = within_cap(
+        f.be.put_cas(&key, Bytes::from_static(b"x"), Expect::Absent),
+        cap,
+    )
+    .await;
+    assert!(is_transient(&r.expect_err("unsettled")));
+}
+
+/// `put_create`'s HEAD after a 412 shares the call's deadline.
+#[tokio::test(start_paused = true)]
+async fn call_cap_bounds_the_head_after_a_412() {
+    let f = fx(BackendConfig::default());
+    f.seed(&segment_rel(5), b"there").await;
+    let key = f.key(&segment_rel(5));
+    f.store
+        .script(Select::Kind(OpKind::Head), "", Calls::Every, Fault::Hold);
+    let cap = f.be.config().call_cap;
+    let (r, _) = within_cap(
+        f.be.put_create(&key, Bytes::from_static(b"mine"), Lane::Bulk),
+        cap,
+    )
+    .await;
+    assert!(is_transient(&r.expect_err("the HEAD never answers")));
+}
+
+/// A complete that never answers is cut off, its upload aborted, within the
+/// call's time (cap plus the transfer allowance) and the abort bound.
+#[tokio::test(start_paused = true)]
+async fn call_cap_bounds_a_held_complete() {
+    let f = fx(plain_cfg());
+    let key = f.key(&segment_rel(6));
+    f.store.script(
+        Select::Kind(OpKind::MultipartComplete),
+        "",
+        Calls::Every,
+        Fault::Hold,
+    );
+    let (body, len) = big();
+    let cfgd = f.be.config();
+    let limit = cfgd.call_cap + Duration::from_secs(len / cfgd.min_rate) + cfgd.backoff_max;
+    let (r, _) = within_cap(f.be.put_large(&key, LargeBody::Bytes(body), len), limit).await;
+    assert!(is_transient(&r.expect_err("never completes")));
+    assert!(f.be.stats().requests_of(ReqKind::MpAbort) >= 1);
+}
+
+/// Aborts are bounded too: an abort that never answers does not hang the call.
+#[tokio::test(start_paused = true)]
+async fn a_held_abort_does_not_hang_the_call() {
+    let f = fx(plain_cfg());
+    let key = f.key(&segment_rel(7));
+    f.store.script(
+        Select::Kind(OpKind::MultipartPart),
+        "",
+        Calls::Every,
+        Fault::Status(500),
+    );
+    f.store.script(
+        Select::Kind(OpKind::MultipartAbort),
+        "",
+        Calls::Every,
+        Fault::Hold,
+    );
+    let (body, len) = big();
+    let cfgd = f.be.config();
+    let limit = cfgd.call_cap + Duration::from_secs(len / cfgd.min_rate) + 4 * cfgd.backoff_max;
+    let (r, _) = within_cap(f.be.put_large(&key, LargeBody::Bytes(body), len), limit).await;
+    assert!(r.is_err());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_reversed_range_is_invalid_not_empty() {
+    let f = fx(cfg());
+    f.seed(&segment_rel(8), &pattern(100)).await;
+    let key = f.key(&segment_rel(8));
+    let (start, end) = (20u64, 10u64);
+    let e =
+        f.be.get_range(&key, start..end, ReadClass::Demand)
+            .await
+            .expect_err("reversed");
+    assert!(matches!(e, Error::Invalid { .. }), "{e:?}");
 }

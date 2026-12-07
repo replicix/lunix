@@ -38,7 +38,7 @@ fn link() -> Tweak {
     tw
 }
 
-async fn run(share: f64, secs: u64) -> (Vec<usize>, Vec<u64>) {
+async fn run(share: f64, secs: u64, body_len: usize) -> (Vec<usize>, Vec<u64>) {
     let cfg = BackendConfig {
         upload_share: share,
         ..BackendConfig::default()
@@ -54,7 +54,7 @@ async fn run(share: f64, secs: u64) -> (Vec<usize>, Vec<u64>) {
     .for_volume(&volume());
     let stop = Arc::new(AtomicBool::new(false));
     let counter = Arc::new(AtomicU64::new(1));
-    let body = Bytes::from(vec![3u8; BODY]);
+    let body = Bytes::from(vec![3u8; body_len]);
     let mut workers = Vec::new();
     for _ in 0..64 {
         let (be, stop, counter, body) = (be.clone(), stop.clone(), counter.clone(), body.clone());
@@ -96,7 +96,7 @@ fn knee() -> f64 {
 
 #[tokio::test(start_paused = true)]
 async fn window_finds_knee() {
-    let (samples, _) = run(1.0, 120).await;
+    let (samples, _) = run(1.0, 120, BODY).await;
     let last = *samples.last().expect("samples");
     let k = knee();
     #[allow(clippy::cast_precision_loss)]
@@ -121,7 +121,7 @@ async fn window_finds_knee() {
 /// the link.
 #[tokio::test(start_paused = true)]
 async fn window_with_share_limiter_stays_near_knee_and_rate_holds() {
-    let (samples, sent) = run(0.8, 120).await;
+    let (samples, sent) = run(0.8, 120, BODY).await;
     let k = knee();
     let tail = &samples[samples.len() - 60..];
     let worst = *tail.iter().max().expect("samples");
@@ -138,6 +138,29 @@ async fn window_with_share_limiter_stays_near_knee_and_rate_holds() {
     let want = 0.8 * BW;
     println!(
         "limiter rate {:.1} MiB/s, 0.8 x link {:.1} MiB/s",
+        rate / 1048576.0,
+        want / 1048576.0
+    );
+    assert!(
+        (rate - want).abs() <= 0.1 * want,
+        "rate {:.1} MiB/s, wanted {:.1} +- 10%",
+        rate / 1048576.0,
+        want / 1048576.0
+    );
+}
+
+/// The default config uploads segment-sized bodies: 16 MiB under a 32 MiB cap,
+/// so two uploads are in flight while the window target stays at 4. The limiter
+/// must still hold the rate to 0.8 of the link.
+#[tokio::test(start_paused = true)]
+async fn limiter_holds_the_rate_at_segment_size_under_the_default_cap() {
+    let (_, sent) = run(0.8, 120, 16 << 20).await;
+    let bytes = sent[sent.len() - 1] - sent[sent.len() - 61];
+    #[allow(clippy::cast_precision_loss)]
+    let rate = bytes as f64 / 60.0;
+    let want = 0.8 * BW;
+    println!(
+        "segments: limiter rate {:.1} MiB/s, 0.8 x link {:.1} MiB/s",
         rate / 1048576.0,
         want / 1048576.0
     );
