@@ -143,8 +143,8 @@ fn fencing_past_the_grace_stops_for_good() {
 fn backlog_has_no_head_or_evidence_until_confirmed() {
     let mut w = World::new(CryptoMode::Integrity, 16_384);
     w.feed_as(1, Feed::default(), false);
-    w.store.put_evidence(1, b"{}\n").expect("evidence");
     w.objs.put(ObjRef::Evidence(1), b"{}\n".to_vec());
+    w.store.put_evidence(1, b"{}\n").expect("evidence");
     w.open();
     w.begin(3).expect("begin");
     assert_eq!(

@@ -37,8 +37,8 @@ fn evidence_uploaded_verbatim() {
         let mut w = World::new(mode, 16_384);
         let _ = w.attach_live();
         let bytes = b"{\"time\":1,\"action\":\"condemn\"}\n".to_vec();
-        w.store.put_evidence(1, &bytes).expect("local evidence");
         w.objs.put(ObjRef::Evidence(1), bytes.clone());
+        w.store.put_evidence(1, &bytes).expect("local evidence");
         wait_for("evidence uploaded", || {
             w.publisher().status().counters.evidence_put >= 1
         });
@@ -62,8 +62,8 @@ fn evidence_uploaded_verbatim() {
             .put_create(&gc_key(&w, 3), Bytes::from(vec![1u8; 3]), Lane::Bulk)
             .expect("plant 3");
         for p in [2u64, 3] {
-            w.store.put_evidence(p, &bytes).expect("local");
             w.objs.put(ObjRef::Evidence(p), bytes.clone());
+            w.store.put_evidence(p, &bytes).expect("local");
         }
         wait_for("collision counted", || {
             w.publisher().status().counters.evidence_collided >= 1
@@ -86,8 +86,8 @@ fn evidence_lost_is_tolerated() {
     w.host
         .handle
         .script(OpKind::Put, "gc/", Calls::Every, Fault::Status(500));
-    w.store.put_evidence(1, b"{}\n").expect("local");
     w.objs.put(ObjRef::Evidence(1), b"{}\n".to_vec());
+    w.store.put_evidence(1, b"{}\n").expect("local");
     let s = w.feed(Feed::default());
     w.wait_published(s.0);
     w.assert_chains_equal();

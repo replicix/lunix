@@ -131,6 +131,7 @@ pub(crate) fn evidence_loop(sh: Arc<Shared>) {
             }
             Err(e) if e.kind() == ErrorKind::NotFound => {
                 // Pruned locally beyond the bound: nothing to upload.
+                tracing::warn!(pass, "gc evidence is gone locally: skipped");
             }
             Err(e) => {
                 tracing::warn!(pass, error = %e, "gc evidence could not be read; retrying");

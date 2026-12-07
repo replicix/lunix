@@ -46,8 +46,8 @@ fn prepare(w: &mut World) {
         false,
     );
     w.feed_as(1, Feed::default(), false);
-    w.store.put_evidence(1, EVIDENCE).expect("evidence");
     w.objs.put(ObjRef::Evidence(1), EVIDENCE.to_vec());
+    w.store.put_evidence(1, EVIDENCE).expect("evidence");
     w.open();
 }
 
