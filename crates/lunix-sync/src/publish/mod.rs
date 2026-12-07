@@ -1,1 +1,1153 @@
-//! The upload pipeline and the order of publication (M7).
+//! The upload pipeline and the order of publication (plan 02, M7).
+//!
+//! After C6 a FULL commit is durable locally; the [`Publisher`] copies it and
+//! everything it names to the authority, in an order that keeps the bucket's
+//! chain valid at every instant (ADR-9, DESIGN 8.2 "Upload order").
+//!
+//! # P1-P6
+//!
+//! | step | where | what |
+//! |---|---|---|
+//! | P1 observe | [`Handle`] as `CommitObserver` | pin the commit (`Unpublished`), note its accounting, ring the bell |
+//! | P2 objects | `pool.rs` workers | `put_create` of each named object not known present; recovered objects and every `put_large` are HEAD-checked first; an equal-id object of another size stops publication |
+//! | P3 commit | `core.rs` | `put_create(commits/<n>)` of the exact local bytes, only for the queue head, only when all its objects are present and `n-1` is published; the 412 occupant decision is `commit::decide_occupant` |
+//! | P4 head | `aux.rs` | best effort, at most one per second, on its own thread |
+//! | P5 account | `account.rs` | rollback floor and `max_epoch`, the `state/sync` hint, the pin drop, `note_tip`, `note_published`, the unsynced figures |
+//! | P6 evidence | `aux.rs` | `gc/<pass>` objects verbatim, create-only, at most 16 per second |
+//!
+//! # Threads and locks
+//!
+//! `main` (one: owns the queue, the only sender of commit PUTs), `workers`
+//! (blocking object uploads), `head`, `evidence`. All are owned by the
+//! [`Publisher`], stop on `Drop` and are joined. Lock order: `pins` and
+//! `core` are never held together with anything else or across I/O.
+//! `Handle::committed` takes `pins` then `core`, each briefly, with no I/O.
+//!
+//! # The fence gate
+//!
+//! Every request goes through `net::Net` and needs a `Permit` from
+//! `Shared::permit`, which is minted only while `Authority::fence()` allows:
+//!
+//! | fence | objects, commits | head, evidence |
+//! |---|---|---|
+//! | `Claiming` (backlog) | send | wait (I12) |
+//! | `Live` | send | send, once [`Publisher::confirm`] ran |
+//! | `Fencing` | wait | wait |
+//! | `Fenced` | stop everything | stop |
+//!
+//! No new call starts after the latch. A call already inside the client may
+//! finish and re-send for up to the client's `call_cap` (create-only, safe).
+//!
+//! # `AuthorityMoved`
+//!
+//! A TRANSFER occupant is unreachable in phase 2; it stops admission like a
+//! fence (writes after a TRANSFER are lost by definition) by latching the
+//! authority `Fenced`.
+
+macro_rules! point {
+    ($sh:expr, $name:literal) => {{
+        lunix_iface::crashpoint!($name);
+        $sh.hit($name)
+    }};
+}
+
+mod account;
+mod aux;
+mod commit;
+mod core;
+mod deps;
+mod hint;
+mod local;
+mod net;
+mod points;
+mod pool;
+
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+use lunix_format::commit::Commit;
+use lunix_format::{CommitSeq, Epoch, ObjId, TimeMs};
+use lunix_iface::clock::Clock;
+use lunix_iface::crypto::CommitCodec;
+use lunix_iface::space::SpacePressure;
+use lunix_iface::store::{CommitStore, GcStateStore, PinKind, PinRoot, PinSource, VolumeDir};
+use lunix_iface::sync::{AuthorityState, CommitObserver, CommitPublished, FenceState};
+use lunix_iface::{Error, Result};
+use lunix_s3::Backend;
+
+use crate::chain::{EpochConfirmed, ReconciledTip, RemoteCommitStore, TokenError};
+use crate::lease::Authority;
+
+pub use commit::{decide_occupant, Occupant};
+pub use deps::{
+    AdmittedBytes, Local, LocalObjects, NoPoints, ObjRef, PublishPoints, SyncHint,
+};
+pub use hint::{FsSyncHint, MemSyncHint, SyncHintStore};
+pub use local::FsLocalObjects;
+pub use points::POINTS;
+
+use net::{Net, Permit};
+
+/// The longest one wait on the clock lasts (a sleeping thread must notice a
+/// stop within this long). The one new constant of M7 besides the worker cap.
+pub(crate) const WAIT_SLICE: Duration = Duration::from_secs(1);
+
+/// Evidence uploads per second (plan: at most 16).
+pub(crate) const EVIDENCE_PER_SEC: u32 = 16;
+
+/// Smallest gap between two `head` PUTs (plan: at most one per second).
+pub(crate) const HEAD_MIN_GAP: Duration = Duration::from_secs(1);
+
+/// The most upload worker threads. Threads are blocked on I/O; the client's
+/// AIMD window and byte cap govern the real concurrency.
+pub const MAX_UPLOAD_WORKERS: usize = 32;
+
+/// How long the idle threads wait for the bell before they look again
+/// (level-triggered: the bell is only a wake-up).
+pub(crate) const BELL_TIMEOUT: Duration = Duration::from_millis(100);
+
+pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// Why publication stopped. Every reason except [`Self::LocalObjectMissing`]
+/// and [`Self::FloorFork`] is operator-repairable and leaves the local chain
+/// publishable; the volume then stalls at `B_max` (no ENOSPC) and the status
+/// names the reason.
+#[derive(Clone, PartialEq, Eq, Debug, thiserror::Error)]
+pub enum StopReason {
+    /// An object with this id exists in the bucket with another size.
+    #[error("{key} exists in the bucket with {remote} bytes, the local file has {local}")]
+    SizeMismatch {
+        /// The bucket key.
+        key: String,
+        /// Local size.
+        local: u64,
+        /// Bucket size.
+        remote: u64,
+    },
+    /// A local sealed file that a commit names is gone.
+    #[error("the local file for {key} is gone")]
+    LocalObjectMissing {
+        /// The bucket key.
+        key: String,
+    },
+    /// The occupant of a slot cannot belong to this chain.
+    #[error("commit {slot}: {why}")]
+    ChainDiverged {
+        /// The slot.
+        slot: u64,
+        /// Which rule.
+        why: &'static str,
+    },
+    /// The occupant of a slot does not authenticate.
+    #[error("the occupant of commit {slot} does not authenticate")]
+    OccupantUnauthenticated {
+        /// The slot.
+        slot: u64,
+    },
+    /// A TRANSFER commit: authority moved (unreachable in phase 2).
+    #[error("authority moved at commit {slot}")]
+    AuthorityMoved {
+        /// The slot.
+        slot: u64,
+    },
+    /// A commit kind or field this version does not publish.
+    #[error("unsupported: {0}")]
+    Unsupported(&'static str),
+    /// The floor of `state/pins` records another hash at a published height.
+    #[error("the rollback floor holds another hash at commit {slot}")]
+    FloorFork {
+        /// The height.
+        slot: u64,
+    },
+    /// A local read failed in a way that is not "gone".
+    #[error("local store: {0}")]
+    Local(String),
+}
+
+impl StopReason {
+    /// True for the reasons M8 turns into a read-only volume.
+    pub fn is_fatal(&self) -> bool {
+        matches!(
+            self,
+            Self::LocalObjectMissing { .. } | Self::FloorFork { .. }
+        )
+    }
+}
+
+/// What the publisher is doing.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum PublishState {
+    /// Built or raced; nothing is sent until [`Publisher::begin`].
+    Idle,
+    /// Publishing the backlog before the EPOCH (no head, no evidence).
+    Backlog,
+    /// The EPOCH is confirmed; publishing as the commits come.
+    Live,
+    /// Stopped for a reason; the pins stay.
+    Stopped(StopReason),
+    /// The lease or a commit slot says another owner has the volume.
+    Fenced,
+    /// A test hook killed it: no request leaves.
+    Dead,
+}
+
+impl PublishState {
+    /// True when M8 should make the volume read-only.
+    pub fn is_fatal(&self) -> bool {
+        matches!(self, Self::Stopped(r) if r.is_fatal())
+    }
+}
+
+const S_IDLE: u8 = 0;
+const S_BACKLOG: u8 = 1;
+const S_LIVE: u8 = 2;
+const S_STOPPED: u8 = 3;
+const S_FENCED: u8 = 4;
+const S_DEAD: u8 = 5;
+
+/// Why a call of the publisher failed.
+#[derive(Debug, thiserror::Error)]
+pub enum PublishError {
+    /// `begin` while the publisher is not `Idle`.
+    #[error("the publisher is not idle")]
+    NotIdle,
+    /// The base of `begin` is not what the bucket holds at that slot.
+    #[error("the bucket does not hold the reconciled tip {slot} byte for byte: {why}")]
+    BaseMismatch {
+        /// The slot.
+        slot: u64,
+        /// What differs.
+        why: &'static str,
+    },
+    /// A bucket read failed (retry the attach step).
+    #[error("{op}: {source}")]
+    Store {
+        /// The step.
+        op: &'static str,
+        /// The client's error.
+        #[source]
+        source: Error,
+    },
+    /// A local read or write failed.
+    #[error("{op}: {source}")]
+    Local {
+        /// The step.
+        op: &'static str,
+        /// The error.
+        #[source]
+        source: Error,
+    },
+    /// Publication stopped.
+    #[error("publication stopped: {0}")]
+    Stopped(StopReason),
+    /// Another owner has the volume.
+    #[error("fenced")]
+    Fenced,
+    /// A lower-epoch commit of an earlier tenure holds `slot`: the bucket moved
+    /// after the tip was read. Reconcile again and call `begin` again.
+    #[error("the bucket moved: commit {slot} (epoch {epoch}) is not ours; reconcile again")]
+    Raced {
+        /// The slot.
+        slot: u64,
+        /// The occupant's epoch.
+        epoch: u64,
+    },
+    /// The token was refused.
+    #[error("confirmation refused: {0}")]
+    Token(#[from] TokenError),
+    /// The claimed EPOCH slot is not the one right after the published tip:
+    /// the backlog was not drained first.
+    #[error("the EPOCH took slot {slot} but the published tip is {tip}")]
+    SlotMismatch {
+        /// The EPOCH's slot.
+        slot: u64,
+        /// The publisher's tip.
+        tip: u64,
+    },
+    /// The hook or a shutdown ended the call.
+    #[error("the publisher is shut down")]
+    Closed,
+}
+
+/// The result of [`Publisher::drain`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Drained {
+    /// The authority tip reached the target.
+    Done,
+    /// The bound ran out first; the tip is where publication stands.
+    TimedOut {
+        /// The authority tip now.
+        tip: CommitSeq,
+    },
+}
+
+/// Counters, one per distinct cause, incremented after the effect.
+#[derive(Debug, Default)]
+pub(crate) struct Counters {
+    pub(crate) objects_put: AtomicU64,
+    pub(crate) objects_exists_ok: AtomicU64,
+    pub(crate) head_checks: AtomicU64,
+    pub(crate) commits_put: AtomicU64,
+    pub(crate) commit_412_equal: AtomicU64,
+    pub(crate) retries_transient: AtomicU64,
+    pub(crate) retries_refused: AtomicU64,
+    pub(crate) head_put: AtomicU64,
+    pub(crate) head_failed: AtomicU64,
+    pub(crate) evidence_put: AtomicU64,
+    pub(crate) evidence_collided: AtomicU64,
+    pub(crate) floor_io: AtomicU64,
+    pub(crate) hint_io: AtomicU64,
+}
+
+/// A copy of the counters.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct CounterSnapshot {
+    /// Objects uploaded (created).
+    pub objects_put: u64,
+    /// Objects found already present with the right size.
+    pub objects_exists_ok: u64,
+    /// HEAD checks of objects.
+    pub head_checks: u64,
+    /// Commits created.
+    pub commits_put: u64,
+    /// Commit PUTs answered 412 with our own bytes.
+    pub commit_412_equal: u64,
+    /// Transient failures retried.
+    pub retries_transient: u64,
+    /// Refused (403 and the like) calls retried.
+    pub retries_refused: u64,
+    /// `head` PUTs that succeeded.
+    pub head_put: u64,
+    /// `head` PUTs that failed.
+    pub head_failed: u64,
+    /// Evidence objects uploaded.
+    pub evidence_put: u64,
+    /// Evidence 412s with another size (a missing G12 seed).
+    pub evidence_collided: u64,
+    /// Floor raises that failed with `Io`.
+    pub floor_io: u64,
+    /// Hint writes that failed.
+    pub hint_io: u64,
+}
+
+/// A snapshot for the status.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct PublishStatus {
+    /// The state.
+    pub state: PublishState,
+    /// The newest commit confirmed on the authority.
+    pub authority_tip: Option<CommitSeq>,
+    /// Journal bytes admitted after the authority tip's cut.
+    pub unsynced: u64,
+    /// `B_max` (0 = none).
+    pub unsynced_max: u64,
+    /// Bytes per second of the last publications.
+    pub drain_rate: Option<u64>,
+    /// Commits still pinned as unpublished.
+    pub pinned: usize,
+    /// The counters.
+    pub counters: CounterSnapshot,
+}
+
+/// What a [`Publisher`] is built from.
+pub struct PublishDeps {
+    /// Scoped to the volume (`Backend::for_volume`).
+    pub backend: Backend,
+    /// The lease (M6).
+    pub auth: Authority,
+    /// The clock the lease runs on.
+    pub clock: Arc<dyn Clock>,
+    /// The local commit store.
+    pub commits: Arc<dyn CommitStore>,
+    /// The volume's commit codec.
+    pub codec: Arc<dyn CommitCodec>,
+    /// Floor and pins.
+    pub dir: Arc<dyn VolumeDir>,
+    /// The local evidence objects.
+    pub gc: Arc<dyn GcStateStore>,
+    /// Sealed local files.
+    pub local: Arc<dyn LocalObjects>,
+    /// The admission counter.
+    pub admitted: Arc<dyn AdmittedBytes>,
+    /// `state/sync`.
+    pub hint: Arc<dyn SyncHintStore>,
+    /// The test hook.
+    pub points: Arc<dyn PublishPoints>,
+}
+
+/// Knobs of the publisher.
+#[derive(Clone, Copy, Debug)]
+pub struct PublishConfig {
+    /// `B_max` in bytes (`volume.json` `commit.unsynced_max`); 0 = no cap.
+    pub unsynced_max: u64,
+    /// Bytes of objects read and in flight at once (the client's
+    /// `upload_inflight_max`).
+    pub inflight_budget: u64,
+    /// Upload worker threads.
+    pub workers: usize,
+}
+
+impl PublishConfig {
+    /// The configuration for `backend`: its own byte cap, and at most
+    /// [`MAX_UPLOAD_WORKERS`] threads within its PUT window.
+    pub fn for_backend(unsynced_max: u64, backend: &Backend) -> Self {
+        let c = backend.asynch().config();
+        Self {
+            unsynced_max,
+            inflight_budget: c.upload_inflight_max,
+            workers: c.window_max.clamp(1, MAX_UPLOAD_WORKERS),
+        }
+    }
+}
+
+/// A command from `begin` to the main thread.
+pub(crate) struct BeginCmd {
+    pub(crate) gen: u64,
+    pub(crate) tip: CommitSeq,
+    pub(crate) tip_hash: [u8; 32],
+    pub(crate) tip_epoch: Epoch,
+    pub(crate) prev_runs: HashSet<ObjId>,
+}
+
+/// One object upload for a worker.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Task {
+    pub(crate) gen: u64,
+    pub(crate) obj: ObjRef,
+    pub(crate) len: u64,
+    /// HEAD first (recovered, retried, large, or not provably fresh).
+    pub(crate) head_first: bool,
+}
+
+/// State shared by `begin`, `committed`, the workers and `main`. Short
+/// critical sections only; never held across I/O.
+#[derive(Default)]
+pub(crate) struct Core {
+    pub(crate) gen: u64,
+    pub(crate) cmd: Option<BeginCmd>,
+    /// `seq -> bytes_admitted` of commits the coordinator reported.
+    pub(crate) edges: BTreeMap<u64, u64>,
+    pub(crate) present: HashSet<ObjRef>,
+    pub(crate) tasks: VecDeque<Task>,
+    pub(crate) inflight: HashSet<ObjRef>,
+    pub(crate) inflight_bytes: u64,
+}
+
+pub(crate) struct Shared {
+    pub(crate) d: PublishDeps,
+    pub(crate) cfg: PublishConfig,
+    pub(crate) net: Net,
+    pub(crate) pins: Mutex<BTreeSet<u64>>,
+    pub(crate) core: Mutex<Core>,
+    /// Wakes `main`, the workers and the aux threads.
+    pub(crate) bell: Condvar,
+    /// Wakes `drain` (waits on `core`).
+    pub(crate) done: Condvar,
+    state: AtomicU8,
+    reason: Mutex<Option<StopReason>>,
+    raced: Mutex<Option<(u64, u64)>>,
+    pub(crate) stop: AtomicBool,
+    pub(crate) dead: AtomicBool,
+    /// Authority tip + 1 (0 = none).
+    pub(crate) tip_plus1: AtomicU64,
+    pub(crate) pub_admitted: AtomicU64,
+    pub(crate) drain_rate: AtomicU64,
+    pub(crate) pub_created_at: AtomicU64,
+    pub(crate) head_target: AtomicU64,
+    pub(crate) evidence_high: AtomicU64,
+    pub(crate) tip_info: Mutex<(CommitSeq, [u8; 32])>,
+    /// The claimed EPOCH slot + 1 (0 = none yet).
+    pub(crate) claimed_slot: AtomicU64,
+    pub(crate) c: Counters,
+}
+
+/// Why a thread must stop what it is doing.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Halt {
+    Shutdown,
+    Dead,
+    Fenced,
+    Stopped,
+    /// `Raced`: back to `Idle`, keep running.
+    Idle,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Class {
+    Object,
+    Commit,
+    Aux,
+}
+
+impl Shared {
+    pub(crate) fn state_u8(&self) -> u8 {
+        self.state.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn set_state(&self, s: u8) {
+        self.state.store(s, Ordering::SeqCst);
+        self.bell.notify_all();
+        self.done.notify_all();
+    }
+
+    pub(crate) fn public_state(&self) -> PublishState {
+        match self.state_u8() {
+            S_IDLE => PublishState::Idle,
+            S_BACKLOG => PublishState::Backlog,
+            S_LIVE => PublishState::Live,
+            S_STOPPED => PublishState::Stopped(
+                lock(&self.reason)
+                    .clone()
+                    .unwrap_or(StopReason::Local("unknown".into())),
+            ),
+            S_FENCED => PublishState::Fenced,
+            _ => PublishState::Dead,
+        }
+    }
+
+    /// Stops publication for good (until the process restarts). The first
+    /// reason wins; a fenced or dead publisher keeps that state.
+    pub(crate) fn stop_with(&self, reason: StopReason) -> Halt {
+        if self.state_u8() == S_FENCED || self.state_u8() == S_DEAD {
+            return Halt::Stopped;
+        }
+        if reason.is_fatal() {
+            tracing::error!(%reason, "publication stopped; the volume needs an operator");
+        } else {
+            tracing::error!(%reason, "publication stopped");
+        }
+        let mut r = lock(&self.reason);
+        if r.is_none() {
+            *r = Some(reason);
+        }
+        drop(r);
+        self.set_state(S_STOPPED);
+        Halt::Stopped
+    }
+
+    pub(crate) fn latch_fenced(&self) -> Halt {
+        if self.state_u8() != S_DEAD {
+            tracing::error!(epoch = self.d.auth.epoch().0, "fenced: publication stops");
+            self.set_state(S_FENCED);
+        }
+        Halt::Fenced
+    }
+
+    /// The test hook and the process-level crash point share this.
+    pub(crate) fn hit(&self, name: &'static str) -> std::result::Result<(), Halt> {
+        match self.d.points.hit(name) {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                tracing::warn!(point = name, error = %e, "publisher killed by the hook");
+                self.dead.store(true, Ordering::SeqCst);
+                self.set_state(S_DEAD);
+                Err(Halt::Dead)
+            }
+        }
+    }
+
+    pub(crate) fn halted(&self) -> Option<Halt> {
+        if self.dead.load(Ordering::SeqCst) {
+            return Some(Halt::Dead);
+        }
+        if self.stop.load(Ordering::SeqCst) {
+            return Some(Halt::Shutdown);
+        }
+        match self.state_u8() {
+            S_STOPPED => Some(Halt::Stopped),
+            S_FENCED => Some(Halt::Fenced),
+            S_DEAD => Some(Halt::Dead),
+            _ => None,
+        }
+    }
+
+    /// The gate: a permit for one call, or the reason to stop. Waits (on the
+    /// clock) while the lease says not now.
+    pub(crate) fn permit(&self, class: Class) -> std::result::Result<Permit, Halt> {
+        loop {
+            if let Some(h) = self.halted() {
+                return Err(h);
+            }
+            let st = self.state_u8();
+            let wait = match self.d.auth.fence() {
+                FenceState::Fenced => return Err(self.latch_fenced()),
+                FenceState::Fencing { .. } => true,
+                FenceState::Claiming => class == Class::Aux,
+                FenceState::Live => class == Class::Aux && st != S_LIVE,
+            };
+            if st == S_IDLE {
+                return Err(Halt::Idle);
+            }
+            if !wait {
+                return Ok(Permit::mint());
+            }
+            self.nap();
+        }
+    }
+
+    /// Sleeps on the clock for at most [`WAIT_SLICE`] and at most `ttl / 10`.
+    pub(crate) fn nap(&self) {
+        let ttl_tenth = self.d.auth.config().ttl / 10;
+        self.d.clock.sleep(ttl_tenth.min(WAIT_SLICE));
+    }
+
+    /// Backoff `attempt` (0-based) on the clock, in slices.
+    pub(crate) fn backoff(&self, attempt: u32) {
+        let c = self.d.backend.asynch().config();
+        let shift = attempt.min(16);
+        let d = c
+            .backoff_base
+            .saturating_mul(1u32 << shift)
+            .min(c.backoff_max);
+        let mut left = d;
+        while !left.is_zero() && self.halted().is_none() {
+            let s = left.min(WAIT_SLICE);
+            self.d.clock.sleep(s);
+            left = left.saturating_sub(s);
+        }
+    }
+
+    pub(crate) fn go_idle_raced(&self, slot: u64, epoch: u64) {
+        *lock(&self.raced) = Some((slot, epoch));
+        {
+            let mut core = lock(&self.core);
+            core.gen = core.gen.wrapping_add(1);
+            core.tasks.clear();
+            core.inflight.clear();
+            core.inflight_bytes = 0;
+            core.present.clear();
+            core.cmd = None;
+        }
+        self.set_state(S_IDLE);
+    }
+}
+
+/// The observer, the pin source and the pressure source of one publisher: one
+/// `Arc<Shared>`, three trait objects.
+#[derive(Clone)]
+pub struct Handle(Arc<Shared>);
+
+impl std::fmt::Debug for Handle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Handle")
+    }
+}
+
+impl CommitObserver for Handle {
+    fn committed(&self, info: &CommitPublished) {
+        let sh = &self.0;
+        // P1: the pin first, so GC and the merge retire never see the commit
+        // unpinned (the coordinator mutex orders this before C7 and C10).
+        lock(&sh.pins).insert(info.commit_seq.0);
+        if point!(sh, "sync.enqueue.after_pin").is_err() {
+            return;
+        }
+        lock(&sh.core)
+            .edges
+            .insert(info.commit_seq.0, info.bytes_admitted);
+        sh.bell.notify_all();
+    }
+}
+
+impl PinSource for Handle {
+    fn roots(&self) -> Result<Vec<PinRoot>> {
+        let set = self.0.pins.lock().map_err(|_| Error::Corrupt {
+            what: "pins",
+            detail: "the unpublished pin set is poisoned",
+        })?;
+        Ok(set
+            .iter()
+            .map(|&s| PinRoot {
+                kind: PinKind::Unpublished,
+                name: CommitSeq(s).to_string(),
+                commit_seq: CommitSeq(s),
+                deadline: None,
+            })
+            .collect())
+    }
+}
+
+impl SpacePressure for Handle {
+    fn unsynced_bytes(&self) -> u64 {
+        self.0
+            .d
+            .admitted
+            .admitted()
+            .saturating_sub(self.0.pub_admitted.load(Ordering::SeqCst))
+    }
+
+    fn unsynced_max(&self) -> u64 {
+        self.0.cfg.unsynced_max
+    }
+
+    fn drain_rate(&self) -> Option<u64> {
+        match self.0.drain_rate.load(Ordering::SeqCst) {
+            0 => None,
+            r => Some(r),
+        }
+    }
+}
+
+/// The publisher: one per engine open (the engine holds its three `Arc`s from
+/// then on). Threads are owned and joined on drop.
+pub struct Publisher {
+    sh: Arc<Shared>,
+    threads: Vec<JoinHandle<()>>,
+}
+
+impl std::fmt::Debug for Publisher {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Publisher")
+            .field("state", &self.sh.public_state())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Publisher {
+    /// Scans the local chain and pins every FULL above the rollback floor
+    /// (never from `state/sync`), starts the threads, and sends nothing until
+    /// [`begin`](Self::begin).
+    ///
+    /// # Errors
+    /// [`PublishError::Local`] for a local read that failed.
+    pub fn open(d: PublishDeps, cfg: PublishConfig) -> std::result::Result<Self, PublishError> {
+        let local_err = |op| move |source| PublishError::Local { op, source };
+        let floor = d
+            .dir
+            .rollback_floor()
+            .map_err(local_err("read the rollback floor"))?;
+        let infos = d.commits.list().map_err(local_err("list local commits"))?;
+        let mut pins = BTreeSet::new();
+        for info in infos {
+            if floor.is_some_and(|f| info.seq <= f.max_commit_seq) {
+                continue;
+            }
+            let bytes = d
+                .commits
+                .get(info.seq)
+                .map_err(local_err("read a local commit"))?;
+            let c = d
+                .codec
+                .open_commit(info.seq, &bytes)
+                .map_err(local_err("open a local commit"))?;
+            if matches!(c, Commit::Full(_)) {
+                pins.insert(info.seq.0);
+            }
+        }
+        let evidence_high = d
+            .hint
+            .load()
+            .map_err(local_err("read state/sync"))?
+            .map_or(0, |h| h.evidence_high);
+        let net = Net::new(d.backend.clone());
+        let workers = cfg.workers.clamp(1, MAX_UPLOAD_WORKERS);
+        let sh = Arc::new(Shared {
+            d,
+            cfg,
+            net,
+            pins: Mutex::new(pins),
+            core: Mutex::new(Core::default()),
+            bell: Condvar::new(),
+            done: Condvar::new(),
+            state: AtomicU8::new(S_IDLE),
+            reason: Mutex::new(None),
+            raced: Mutex::new(None),
+            stop: AtomicBool::new(false),
+            dead: AtomicBool::new(false),
+            tip_plus1: AtomicU64::new(0),
+            pub_admitted: AtomicU64::new(0),
+            drain_rate: AtomicU64::new(0),
+            pub_created_at: AtomicU64::new(0),
+            head_target: AtomicU64::new(0),
+            evidence_high: AtomicU64::new(evidence_high),
+            tip_info: Mutex::new((CommitSeq(0), [0; 32])),
+            claimed_slot: AtomicU64::new(0),
+            c: Counters::default(),
+        });
+        let mut threads = Vec::new();
+        let spawn = |name: String, f: Box<dyn FnOnce() + Send>| {
+            std::thread::Builder::new()
+                .name(name)
+                .spawn(f)
+                .map_err(|e| PublishError::Local {
+                    op: "spawn a publisher thread",
+                    source: Error::Io(e),
+                })
+        };
+        {
+            let s = sh.clone();
+            threads.push(spawn("pub-main".into(), Box::new(move || core::run(s)))?);
+        }
+        for i in 0..workers {
+            let s = sh.clone();
+            threads.push(spawn(
+                format!("pub-up-{i}"),
+                Box::new(move || pool::run(s)),
+            )?);
+        }
+        {
+            let s = sh.clone();
+            threads.push(spawn("pub-head".into(), Box::new(move || aux::head_loop(s)))?);
+        }
+        {
+            let s = sh.clone();
+            threads.push(spawn(
+                "pub-evidence".into(),
+                Box::new(move || aux::evidence_loop(s)),
+            )?);
+        }
+        Ok(Self { sh, threads })
+    }
+
+    /// The observer to hand to the coordinator.
+    pub fn observer(&self) -> Arc<dyn CommitObserver> {
+        Arc::new(Handle(self.sh.clone()))
+    }
+
+    /// The pin source to hand to GC and the index merge.
+    pub fn pins(&self) -> Arc<dyn PinSource> {
+        Arc::new(Handle(self.sh.clone()))
+    }
+
+    /// The pressure source to hand to the space gate.
+    pub fn pressure(&self) -> Arc<dyn SpacePressure> {
+        Arc::new(Handle(self.sh.clone()))
+    }
+
+    /// The state.
+    pub fn state(&self) -> PublishState {
+        self.sh.public_state()
+    }
+
+    /// Starts publication from `base`, the commit the caller's reconcile says
+    /// local and bucket share. The publisher proves it itself: one GET of
+    /// `commits/<base>`, authenticated, byte-hashed, compared with the local
+    /// commit. Only then are pins up to `base` dropped and PUTs armed
+    /// (Backlog mode). May be called again after [`PublishError::Raced`].
+    ///
+    /// # Errors
+    /// [`PublishError::NotIdle`], [`PublishError::BaseMismatch`],
+    /// [`PublishError::Store`] for a failed read (nothing changed),
+    /// [`PublishError::Local`].
+    pub fn begin(&self, base: &ReconciledTip) -> std::result::Result<(), PublishError> {
+        let sh = &self.sh;
+        if sh.state_u8() != S_IDLE {
+            return Err(PublishError::NotIdle);
+        }
+        let link = *base.link();
+        let seq = link.seq;
+        let local_err = |op| move |source| PublishError::Local { op, source };
+        let local_bytes = sh
+            .d
+            .commits
+            .get(seq)
+            .map_err(local_err("read the local base commit"))?;
+        let local_hash = sh.d.codec.object_hash(&local_bytes);
+        if local_hash != link.hash {
+            return Err(PublishError::BaseMismatch {
+                slot: seq.0,
+                why: "the local commit is not the reconciled tip",
+            });
+        }
+        let remote = RemoteCommitStore::new(sh.d.backend.clone());
+        let remote_bytes = remote.fetch(seq).map_err(|source| {
+            if source.kind() == lunix_iface::ErrorKind::NotFound {
+                // Not a read failure: the bucket does not hold the base.
+                PublishError::BaseMismatch {
+                    slot: seq.0,
+                    why: "the bucket has no such commit",
+                }
+            } else {
+                PublishError::Store {
+                    op: "read the base commit from the bucket",
+                    source,
+                }
+            }
+        })?;
+        let base_commit = sh
+            .d
+            .codec
+            .open_commit(seq, &remote_bytes)
+            .map_err(|source| PublishError::Store {
+                op: "authenticate the base commit from the bucket",
+                source,
+            })?;
+        if sh.d.codec.object_hash(&remote_bytes) != local_hash {
+            return Err(PublishError::BaseMismatch {
+                slot: seq.0,
+                why: "the bucket's commit differs from the local one",
+            });
+        }
+        // The newest FULL at or below the base: its lists are on the bucket.
+        let (present, prev_runs) = self.base_lists(seq)?;
+        // Pins: drop up to the base, re-derive the rest from the store.
+        let floor_pins = self.local_fulls_above(seq)?;
+        // A hint above the bucket is expected after a failed floor raise or a
+        // lost PUT; only the floor check (R4) judges rollback.
+        if let Ok(Some(h)) = sh.d.hint.load() {
+            if h.tip > seq {
+                tracing::warn!(hint = h.tip.0, base = seq.0, "state/sync is above the bucket tip: ignored");
+            }
+        }
+        *lock(&sh.pins) = floor_pins;
+        *lock(&sh.raced) = None;
+        {
+            let mut core = lock(&sh.core);
+            core.gen = core.gen.wrapping_add(1);
+            core.edges.clear();
+            core.tasks.clear();
+            core.inflight.clear();
+            core.inflight_bytes = 0;
+            core.present = present;
+            let gen = core.gen;
+            core.cmd = Some(BeginCmd {
+                gen,
+                tip: seq,
+                tip_hash: local_hash,
+                tip_epoch: base_commit.common().epoch,
+                prev_runs,
+            });
+        }
+        sh.tip_plus1.store(seq.0.saturating_add(1), Ordering::SeqCst);
+        sh.pub_admitted.store(0, Ordering::SeqCst);
+        sh.drain_rate.store(0, Ordering::SeqCst);
+        *lock(&sh.tip_info) = (seq, local_hash);
+        sh.d.auth.note_tip(seq);
+        sh.set_state(S_BACKLOG);
+        Ok(())
+    }
+
+    fn base_lists(
+        &self,
+        base: CommitSeq,
+    ) -> std::result::Result<(HashSet<ObjRef>, HashSet<ObjId>), PublishError> {
+        let sh = &self.sh;
+        let mut s = base.0;
+        loop {
+            match sh.d.commits.get(CommitSeq(s)) {
+                Ok(bytes) => {
+                    let c = sh
+                        .d
+                        .codec
+                        .open_commit(CommitSeq(s), &bytes)
+                        .map_err(|source| PublishError::Local {
+                            op: "open a local commit",
+                            source,
+                        })?;
+                    if let Commit::Full(f) = c {
+                        let lists = core::full_lists(&f);
+                        let runs = f.index_packs.iter().copied().collect();
+                        return Ok((lists.into_iter().collect(), runs));
+                    }
+                }
+                Err(e) if e.kind() == lunix_iface::ErrorKind::NotFound => {
+                    return Ok((HashSet::new(), HashSet::new()));
+                }
+                Err(source) => {
+                    return Err(PublishError::Local {
+                        op: "read a local commit",
+                        source,
+                    })
+                }
+            }
+            if s == 0 {
+                return Ok((HashSet::new(), HashSet::new()));
+            }
+            s -= 1;
+        }
+    }
+
+    fn local_fulls_above(
+        &self,
+        base: CommitSeq,
+    ) -> std::result::Result<BTreeSet<u64>, PublishError> {
+        let sh = &self.sh;
+        let infos = sh
+            .d
+            .commits
+            .list()
+            .map_err(|source| PublishError::Local {
+                op: "list local commits",
+                source,
+            })?;
+        let mut out = BTreeSet::new();
+        for info in infos.into_iter().filter(|i| i.seq > base) {
+            let bytes = sh
+                .d
+                .commits
+                .get(info.seq)
+                .map_err(|source| PublishError::Local {
+                    op: "read a local commit",
+                    source,
+                })?;
+            let c = sh
+                .d
+                .codec
+                .open_commit(info.seq, &bytes)
+                .map_err(|source| PublishError::Local {
+                    op: "open a local commit",
+                    source,
+                })?;
+            if matches!(c, Commit::Full(_)) {
+                out.insert(info.seq.0);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Waits until the authority tip reaches `target` (backlog at attach, the
+    /// final cut at detach) or `bound` runs out on the clock.
+    ///
+    /// # Errors
+    /// [`PublishError::Stopped`], [`PublishError::Fenced`],
+    /// [`PublishError::Raced`] (the publisher is `Idle` again; reconcile and
+    /// `begin` again), [`PublishError::Closed`].
+    pub fn drain(
+        &self,
+        target: CommitSeq,
+        bound: Duration,
+    ) -> std::result::Result<Drained, PublishError> {
+        let sh = &self.sh;
+        let start = sh.d.clock.monotonic();
+        let mut core = lock(&sh.core);
+        loop {
+            if let Some((slot, epoch)) = lock(&sh.raced).take() {
+                return Err(PublishError::Raced { slot, epoch });
+            }
+            match sh.state_u8() {
+                S_STOPPED => {
+                    let r = lock(&sh.reason).clone().unwrap_or(StopReason::Local("unknown".into()));
+                    return Err(PublishError::Stopped(r));
+                }
+                S_FENCED => return Err(PublishError::Fenced),
+                S_DEAD => return Err(PublishError::Closed),
+                _ => {}
+            }
+            let tip = sh.tip_plus1.load(Ordering::SeqCst).saturating_sub(1);
+            if sh.state_u8() != S_IDLE && sh.tip_plus1.load(Ordering::SeqCst) > 0 && tip >= target.0
+            {
+                return Ok(Drained::Done);
+            }
+            if sh.stop.load(Ordering::SeqCst) {
+                return Err(PublishError::Closed);
+            }
+            if sh.d.clock.monotonic().saturating_sub(start) >= bound {
+                return Ok(Drained::TimedOut {
+                    tip: CommitSeq(tip),
+                });
+            }
+            let (g, _) = sh
+                .done
+                .wait_timeout(core, BELL_TIMEOUT)
+                .unwrap_or_else(|p| p.into_inner());
+            core = g;
+        }
+    }
+
+    /// The EPOCH of this attach is confirmed: the publisher goes `Live` (head
+    /// and evidence start). `token.slot()` must be the slot right after the
+    /// published tip: the backlog was drained first. The EPOCH itself is never
+    /// PUT here; the main thread confirms it by GET and a byte comparison.
+    ///
+    /// # Errors
+    /// [`PublishError::Token`], [`PublishError::SlotMismatch`],
+    /// [`PublishError::NotIdle`] when not in `Backlog`.
+    pub fn confirm(&self, token: &EpochConfirmed) -> std::result::Result<(), PublishError> {
+        let sh = &self.sh;
+        token.check(&sh.d.auth_volume(), &sh.d.auth)?;
+        if sh.state_u8() != S_BACKLOG {
+            return Err(PublishError::NotIdle);
+        }
+        let tip = sh.tip_plus1.load(Ordering::SeqCst).saturating_sub(1);
+        if token.slot().0 != tip.saturating_add(1) {
+            return Err(PublishError::SlotMismatch {
+                slot: token.slot().0,
+                tip,
+            });
+        }
+        sh.claimed_slot
+            .store(token.slot().0.saturating_add(1), Ordering::SeqCst);
+        sh.set_state(S_LIVE);
+        Ok(())
+    }
+
+    /// `now - created_at` of the newest published commit (the RPO age).
+    pub fn rpo_age(&self, wall: TimeMs) -> Option<Duration> {
+        match self.sh.pub_created_at.load(Ordering::SeqCst) {
+            0 => None,
+            v => Some(Duration::from_millis(wall.0.saturating_sub(v - 1))),
+        }
+    }
+
+    /// A snapshot for the status; atomics only.
+    pub fn status(&self) -> PublishStatus {
+        let sh = &self.sh;
+        let h = Handle(sh.clone());
+        let tip = sh.tip_plus1.load(Ordering::SeqCst);
+        PublishStatus {
+            state: sh.public_state(),
+            authority_tip: tip.checked_sub(1).map(CommitSeq),
+            unsynced: h.unsynced_bytes(),
+            unsynced_max: h.unsynced_max(),
+            drain_rate: h.drain_rate(),
+            pinned: lock(&sh.pins).len(),
+            counters: sh.snapshot(),
+        }
+    }
+
+    /// Stops the threads and waits for them. A call in flight in the client
+    /// may delay this by up to the client's call cap.
+    pub fn shutdown(mut self) {
+        self.stop_and_join();
+    }
+
+    fn stop_and_join(&mut self) {
+        self.sh.stop.store(true, Ordering::SeqCst);
+        self.sh.bell.notify_all();
+        self.sh.done.notify_all();
+        for t in self.threads.drain(..) {
+            if t.join().is_err() {
+                tracing::error!("a publisher thread panicked");
+            }
+        }
+    }
+}
+
+impl Drop for Publisher {
+    fn drop(&mut self) {
+        self.stop_and_join();
+    }
+}
+
+impl PublishDeps {
+    fn auth_volume(&self) -> lunix_format::VolumeUuid {
+        self.dir.uuid()
+    }
+}
+
+impl Shared {
+    pub(crate) fn snapshot(&self) -> CounterSnapshot {
+        let g = |a: &AtomicU64| a.load(Ordering::SeqCst);
+        let c = &self.c;
+        CounterSnapshot {
+            objects_put: g(&c.objects_put),
+            objects_exists_ok: g(&c.objects_exists_ok),
+            head_checks: g(&c.head_checks),
+            commits_put: g(&c.commits_put),
+            commit_412_equal: g(&c.commit_412_equal),
+            retries_transient: g(&c.retries_transient),
+            retries_refused: g(&c.retries_refused),
+            head_put: g(&c.head_put),
+            head_failed: g(&c.head_failed),
+            evidence_put: g(&c.evidence_put),
+            evidence_collided: g(&c.evidence_collided),
+            floor_io: g(&c.floor_io),
+            hint_io: g(&c.hint_io),
+        }
+    }
+}
