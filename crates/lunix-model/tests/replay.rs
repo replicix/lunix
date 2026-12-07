@@ -5,7 +5,7 @@ mod common;
 
 use std::time::Duration;
 
-use common::{until, Rng};
+use common::{mutant_bounds, until, Rng};
 use lunix_model::{Action, LunixModel, Mutant, Params, Trace};
 use stateright::Model;
 
@@ -62,7 +62,7 @@ fn trace_roundtrip_sampled_paths() {
 #[ignore = "runs every mutant to its counterexample; run with --release -- --ignored"]
 fn trace_roundtrip_counterexamples() {
     for m in Mutant::ALL {
-        let p = Params::gate_two().with_mutant(m);
+        let p = mutant_bounds(m);
         let run = until(p, m.invariant(), Duration::from_secs(30 * 60));
         let (_, path) = run
             .paths

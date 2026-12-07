@@ -115,7 +115,7 @@ pub fn report(label: &str, run: &Run) {
     );
 }
 
-pub fn every_mutant() -> [Mutant; 14] {
+pub fn every_mutant() -> [Mutant; 15] {
     Mutant::ALL
 }
 
@@ -129,4 +129,31 @@ impl Rng {
         self.0 ^= self.0 << 17;
         self.0
     }
+}
+
+/// The bounds a mutant is checked at: bound A, except where its counterexample
+/// needs more slots than bound A can complete with, or fewer budgets (lead
+/// decision 2026-12-06: a smaller bound named per mutant).
+pub fn mutant_bounds(m: Mutant) -> Params {
+    let a = Params::gate_two();
+    match m {
+        // A tenure ends gracefully, then two more tenures: six slots.
+        Mutant::DedupOldEpochUnmarked => Params {
+            slots: 6,
+            renew_max: 0,
+            crash_max: 0,
+            ..a
+        },
+        // A zombie's commit races a claimant's delete: no renewals, crashes.
+        Mutant::OrphanGcBeforeEpoch => Params {
+            slots: 4,
+            renew_max: 0,
+            crash_max: 0,
+            cut_max: 1,
+            backlog: 1,
+            ..a
+        },
+        _ => a,
+    }
+    .with_mutant(m)
 }

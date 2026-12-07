@@ -44,11 +44,13 @@ pub enum Mutant {
     PinDroppedBeforeConfirm,
     /// A claimant publishes or uploads from its pre-reconcile chain.
     UseChainBeforeReconcile,
+    /// A reconciled claimant evicts or deletes before its EPOCH is confirmed.
+    DestructiveWhileClaiming,
 }
 
 impl Mutant {
     /// The thirteen mutants of the plan and the one the lead added.
-    pub const ALL: [Mutant; 14] = [
+    pub const ALL: [Mutant; 15] = [
         Mutant::SkipSlotCheck,
         Mutant::EpochMayDrop,
         Mutant::PublishBeforeUpload,
@@ -63,6 +65,7 @@ impl Mutant {
         Mutant::EvictBeforePublish,
         Mutant::PinDroppedBeforeConfirm,
         Mutant::UseChainBeforeReconcile,
+        Mutant::DestructiveWhileClaiming,
     ];
 
     /// The plan's name of the mutant.
@@ -82,6 +85,7 @@ impl Mutant {
             Mutant::EvictBeforePublish => "m_evict_before_publish",
             Mutant::PinDroppedBeforeConfirm => "m_pin_dropped_before_confirm",
             Mutant::UseChainBeforeReconcile => "m_use_chain_before_reconcile",
+            Mutant::DestructiveWhileClaiming => "m_destructive_while_claiming",
         }
     }
 
@@ -101,7 +105,7 @@ impl Mutant {
             Mutant::RenewWithoutIfMatch | Mutant::NoSkewAllowance => props::I5,
             Mutant::EpochAtBucketTipWithBacklog => props::L3,
             Mutant::EvictBeforePublish => props::I10,
-            Mutant::UseChainBeforeReconcile => props::I12,
+            Mutant::UseChainBeforeReconcile | Mutant::DestructiveWhileClaiming => props::I12,
         }
     }
 }
@@ -350,6 +354,13 @@ impl LunixModel {
     /// True while the owner's chain is stale by design (I12).
     fn pre_reconcile(w: &Owner) -> bool {
         w.phase == Phase::Claiming && !w.reconciled
+    }
+
+    /// True for a reconciled claimant that a mutant lets collect.
+    fn claim_gc(&self, w: &Owner) -> bool {
+        w.phase == Phase::Claiming
+            && w.reconciled
+            && (self.is(Mutant::OrphanGcBeforeEpoch) || self.is(Mutant::DestructiveWhileClaiming))
     }
 
     fn is(&self, m: Mutant) -> bool {
@@ -804,9 +815,7 @@ impl LunixModel {
 
     fn send_delete(&self, s: &State, o: u8, id: u8, orphan: bool) -> Option<State> {
         let mut w = *s.ow(o);
-        let pre_epoch = self.is(Mutant::OrphanGcBeforeEpoch);
-        let phase_ok =
-            w.phase == Phase::Live || (orphan && pre_epoch && w.phase == Phase::Claiming);
+        let phase_ok = w.phase == Phase::Live || (orphan && self.claim_gc(&w));
         if !phase_ok
             || w.paused
             || s.owners.iter().any(|x| x.ginf.is_some())
@@ -838,6 +847,7 @@ impl LunixModel {
         });
         n.ghost.i8_viol |= named_unpublished;
         n.ghost.late_del |= late;
+        n.ghost.i12_viol |= w.phase == Phase::Claiming;
         w.ginf = Some(id);
         w.ginf_ep = w.epoch;
         w.condemned |= bit(id);
@@ -960,7 +970,7 @@ impl LunixModel {
 
     fn evict(&self, s: &State, o: u8, id: u8) -> Option<State> {
         let mut w = *s.ow(o);
-        if w.phase != Phase::Live || w.paused || w.local & bit(id) == 0 {
+        if !(w.phase == Phase::Live || self.claim_gc(&w)) || w.paused || w.local & bit(id) == 0 {
             return None;
         }
         if !self.is(Mutant::EvictBeforePublish)
@@ -974,6 +984,7 @@ impl LunixModel {
         w.local &= !bit(id);
         w.ev = id + 1;
         let mut n = *s;
+        n.ghost.i12_viol |= w.phase == Phase::Claiming;
         n.owners[usize::from(o)] = w;
         Some(n)
     }
@@ -1034,6 +1045,13 @@ impl Model for LunixModel {
             if !w.runs() {
                 continue;
             }
+            if self.claim_gc(w) {
+                for id in 0..p.total_ids() {
+                    if w.local & bit(id) != 0 {
+                        out.push(Action::Evict(o, id));
+                    }
+                }
+            }
             for off in self.offsets() {
                 out.push(Action::Renew(o, off));
             }
@@ -1088,7 +1106,7 @@ impl Model for LunixModel {
         }
         for o in 0..p.owners {
             let w = s.ow(o);
-            let claiming_gc = self.is(Mutant::OrphanGcBeforeEpoch) && w.phase == Phase::Claiming;
+            let claiming_gc = self.claim_gc(w);
             if (w.phase == Phase::Live || claiming_gc) && !w.paused && w.ginf.is_none() {
                 for id in 0..p.total_ids() {
                     if s.bucket.objs & bit(id) != 0 && self.id_epoch(id) < w.epoch {

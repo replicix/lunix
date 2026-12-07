@@ -8,9 +8,9 @@ mod common;
 
 use std::time::Duration;
 
-use common::{exhaustive, report, until};
+use common::{exhaustive, mutant_bounds, report, until};
 use lunix_model::props::{I7, I7D};
-use lunix_model::{Mutant, Params};
+use lunix_model::Mutant;
 
 const CAP: Duration = Duration::from_secs(30 * 60);
 
@@ -19,7 +19,7 @@ const CAP: Duration = Duration::from_secs(30 * 60);
 fn all_mutants() {
     for m in Mutant::ALL {
         let named = m.invariant();
-        let run = until(Params::gate_two().with_mutant(m), named, CAP);
+        let run = until(mutant_bounds(m), named, CAP);
         report(m.name(), &run);
         assert!(
             run.found.contains(&named),
@@ -35,7 +35,7 @@ fn all_mutants() {
 #[test]
 #[ignore = "the M2 gate; a full run; run with --release -- --ignored"]
 fn depth_mutant_is_not_required_for_i7() {
-    let p = Params::gate_two().with_mutant(Mutant::DeleteWithoutValidUntil);
+    let p = mutant_bounds(Mutant::DeleteWithoutValidUntil);
     let run = exhaustive(p, CAP);
     report("m_delete_without_valid_until (full)", &run);
     assert!(run.done, "the run did not finish");

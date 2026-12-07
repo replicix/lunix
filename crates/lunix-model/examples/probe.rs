@@ -56,7 +56,7 @@ fn main() {
     if knob("NAMED", 0) != 0 {
         if let Some(m) = p.mutant {
             b = b.finish_when(HasDiscoveries::AllOf(std::collections::BTreeSet::from([
-                m.invariant(),
+                m.invariant()
             ])));
         }
     } else if knob("STOP", 0) != 0 {
@@ -70,7 +70,12 @@ fn main() {
     }
     let started = Instant::now();
     if knob("WALK", 0) != 0 {
-        walk(p, threads, secs, usize::try_from(knob("LEN", 300)).expect("positive"));
+        walk(
+            p,
+            threads,
+            secs,
+            usize::try_from(knob("LEN", 300)).expect("positive"),
+        );
         return;
     }
     if bfs {

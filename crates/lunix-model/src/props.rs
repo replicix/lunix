@@ -33,8 +33,9 @@ pub const I9: &str = "I9_floor";
 pub const I10: &str = "I10_named_object_exists";
 /// After a reconcile the local chain and the bucket's are prefix-related.
 pub const I11: &str = "I11_reconciled_prefix";
-/// No action but `Reconcile` reads an unreconciled owner's chain.
-pub const I12: &str = "I12_no_prereconcile_use";
+/// No pre-EPOCH use: from the acquire to the own EPOCH only reconcile, new
+/// uploads, backlog publication and the EPOCH PUT; nothing destructive.
+pub const I12: &str = "I12_no_pre_epoch_use";
 /// Coverage: a claimant whose pre-reconcile chain names an object that is
 /// neither local nor in the bucket (the I10 stale-claimant state).
 pub const C_STALE: &str = "C_stale_claimant_chain";
@@ -97,9 +98,9 @@ pub fn all(track: bool, owners: u8) -> Vec<Property<LunixModel>> {
     ];
     if owners >= 3 {
         v.push(Property::sometimes(C_THIRD, |_: &LunixModel, s: &State| {
-            s.owners.get(2).is_some_and(|w| {
-                matches!(w.phase, Phase::Claiming | Phase::Live) && w.epoch >= 2
-            })
+            s.owners
+                .get(2)
+                .is_some_and(|w| matches!(w.phase, Phase::Claiming | Phase::Live) && w.epoch >= 2)
         }));
     }
     if track {
@@ -263,11 +264,10 @@ fn i9(s: &State) -> bool {
 
 fn i10(s: &State) -> bool {
     s.owners.iter().all(|w| {
-        // Lead decision 2026-12-06: a live owner has completed its attach
-        // reconcile; its earlier chain is stale by design (I12 checks that
-        // nothing else reads it).
-        let live = matches!(w.phase, Phase::Live | Phase::Fencing)
-            || (w.phase == Phase::Claiming && w.reconciled);
+        // Lead decision 2026-12-06: a live owner has its own EPOCH
+        // confirmed; until then its window is revalidated by the
+        // create-only EPOCH slot (I12 checks nothing destructive runs).
+        let live = matches!(w.phase, Phase::Live | Phase::Fencing);
         let superseded = s.bucket.commits.iter().flatten().any(|c| c.epoch > w.epoch);
         !live || superseded || LunixModel::roots_of(w, false) & !(w.local | s.bucket.objs) == 0
     })

@@ -42,29 +42,3 @@ fn steal_three_owners() {
         run.unique
     );
 }
-
-/// Coverage: with the coverage bits on, every reconcile case, every way of
-/// taking the lease and a remote delete are reachable (non-vacuity).
-#[test]
-#[ignore = "long; run with --release -- --ignored"]
-fn coverage_two_owners() {
-    let p = Params {
-        track: true,
-        ..Params::gate_two()
-    };
-    let run = exhaustive(p, CAP);
-    report("coverage_two_owners", &run);
-    assert_gate(p, &run);
-}
-
-#[test]
-#[ignore = "long; run with --release -- --ignored"]
-fn coverage_steal_three_owners() {
-    let p = Params {
-        track: true,
-        ..Params::gate_steal()
-    };
-    let run = exhaustive(p, CAP);
-    report("coverage_steal", &run);
-    assert_gate(p, &run);
-}

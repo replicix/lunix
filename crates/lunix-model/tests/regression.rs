@@ -81,7 +81,10 @@ fn stale_claimant_trace_passes_on_the_correct_model() {
     assert!(states.iter().all(|s| holds(&m, I10, s)), "I10 narrowed");
     assert!(states.iter().all(|s| holds(&m, I12, s)), "I12");
     let last = states.last().expect("states");
-    assert!(holds(&m, C_STALE, last), "the stale-claimant state is reached");
+    assert!(
+        holds(&m, C_STALE, last),
+        "the stale-claimant state is reached"
+    );
     // The claimant may not use its chain: publishing is not enabled.
     assert!(m.next_state(last, A::Publish(1)).is_none());
     assert!(m.next_state(last, A::Upload(1, 0)).is_none());
@@ -94,5 +97,76 @@ fn stale_claimant_trace_fails_under_the_mutant() {
     actions.push(A::Publish(1));
     let states = replay(&m, &actions);
     let last = states.last().expect("states");
-    assert!(!holds(&m, I12, last), "the mutant publishes before the reconcile");
+    assert!(
+        !holds(&m, I12, last),
+        "the mutant publishes before the reconcile"
+    );
+}
+
+/// Finding 3 of the second stop: three owners, steal. A stale tenure (o2)
+/// legitimately deletes an object that a claimant's freshly adopted window
+/// still names; the claimant's EPOCH slot revalidates it. Passes with I10 on
+/// `Live`/`Fencing` owners; a claimant that is destructive before its EPOCH
+/// (the mutant) violates I12.
+fn steal_params() -> Params {
+    Params {
+        slots: 4,
+        tmax: 2,
+        ..Params::gate_steal()
+    }
+}
+
+fn steal_trace() -> Vec<A> {
+    vec![
+        A::Acquire(2, false, 0),
+        A::Reconcile(2),
+        A::EpochPut(2),
+        A::EpochInstall(2),
+        A::Full(2, 0, true),
+        A::Write(2),
+        A::Mark(2),
+        A::Upload(2, 0),
+        A::Publish(2),
+        A::LandPub(2, true),
+        A::Evict(2, 0),
+        A::DelCommit(2),
+        A::Crash(2),
+        A::Restart(2),
+        A::Acquire(2, false, 0),
+        A::Reconcile(2),
+        A::EpochPut(2),
+        A::EpochInstall(2),
+        A::Full(2, 1, true),
+        A::Write(2),
+        A::Mark(2),
+        A::Upload(2, 2),
+        A::Publish(2),
+        A::Acquire(0, true, 0),
+        A::Reconcile(0),
+        A::LandPub(2, true),
+        A::Orphan(2, 0),
+        A::LandGc(2, false),
+    ]
+}
+
+#[test]
+fn finding3_trace_passes_on_the_correct_model() {
+    let m = LunixModel::new(steal_params());
+    let states = replay(&m, &steal_trace());
+    for name in [I10, I12, "I3_commit_names_exist", "I7_delete_fence"] {
+        assert!(states.iter().all(|s| holds(&m, name, s)), "{name}");
+    }
+    let last = states.last().expect("states");
+    // The claimant may not collect before its EPOCH: nothing destructive is enabled.
+    assert!(m.next_state(last, A::Orphan(0, 2)).is_none());
+    assert!(m.next_state(last, A::Evict(0, 0)).is_none());
+}
+
+#[test]
+fn finding3_trace_fails_under_the_mutant() {
+    let m = LunixModel::new(steal_params().with_mutant(Mutant::DestructiveWhileClaiming));
+    let mut actions = steal_trace();
+    actions.push(A::Orphan(0, 2));
+    let states = replay(&m, &actions);
+    assert!(!holds(&m, I12, states.last().expect("states")));
 }
