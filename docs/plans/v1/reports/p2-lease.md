@@ -86,7 +86,7 @@ on test files; fixed.)
 | `partition_exact_boundaries` | `lease_fence`: Live at 79.999 s, `Fencing{since: 80 s}` at 80 s, still `Fencing` 1 ms before the grace ends, healed in `Fencing` -> `Live` with `valid_until` from the send time, second partition: Fenced at +30 s, heal after Fenced stays Fenced with 0 requests | exact to the millisecond on `ManualClock` | pass |
 | fence machine, tokens, thread | `lease_fence` (13): `claiming_is_not_live_until_confirmed`, a claiming owner returns to `Claiming` after `Fencing`, `confirm_and_delete_fence_check_the_token`, `note_commit_lost` (equal, higher, lower), `tip_and_published_setters_only_rise`, **`fence_state_is_lock_free_read`** (every read works while another thread holds the writer mutex), S8 reader race (4 readers across the boundary, renewals with latency: `Fenced` is never followed by another state, `Live` never shows before `confirm`; the three modes), `the_waker_hears_confirm_and_fenced`, `the_renewer_keeps_the_lease_live_and_stops`, `the_renewer_renews_at_once_when_the_wall_clock_runs_ahead` (A11 probe) | 13 of 13 | pass |
 | proptest `owner_validity_ends_before_any_takeover` | `lease_prop`: owner and acquirer wall offsets in `[-10 s, +10 s]` (independent), up to 5 events of waits to 120 s, renewals, and renewals whose first attempt lands but fails for the caller (retry later), 3 to 7 probes of up to 30 s between events, at every check "owner valid -> `decide` says `Held`" | 10 000 cases, about 74 000 validity checks, 0 counterexamples, 1.3 s release. Falsifiability: with `validity()` = `ttl` (no allowance) it fails on the first run | pass |
-| crash points | `lease_crash` (4 x 3 modes): `before_cas` (proof down, restart mints above it, bucket untouched), `after_cas` (restart waits; `Reclaim` with proof takes it at once; without proof waits; a failed reclaim CAS loses the proof, the restart waits, then takes it after the deadline), `renew.after_cas` (the next attempt reads our bytes back, validity from the first send), `release.after_cas` (landed, process "died": the next acquirer takes it at once) | 4 of 4 | pass |
+| crash points | `lease_crash` (4 x 3 modes): `before_cas` (proof down, restart mints above it, bucket untouched), `after_cas` (restart waits; `Reclaim` with proof takes it at once; without proof waits; a failed reclaim CAS keeps the proof, so the next `Reclaim` takes it at once; a deleted record waits for the deadline), `renew.after_cas` (the next attempt reads our bytes back, validity from the first send), `release.after_cas` (landed, process "died": the next acquirer takes it at once) | 4 of 4 | pass |
 | model replay | `lease_trace`: F4 (partition) and F5 (pause) as action sequences stepped through `LunixModel::next_state`; after every step the model's owner phase against `fence()` (the code may be ahead between steps, equal after the acting step), `valid_until` equal to the model's `vu` x 10 s, and the lease epoch, owner, released and deadline of the bucket object against the model's. F4: heal after Fenced sends nothing | 2 of 2, every step | pass |
 | Clock seam | `lunix-iface` unit tests: `manual_sleep_wakes_exactly_at_the_target_and_not_before`, `_sleepers_wake_in_target_order`, `_zero_sleep_returns_at_once`, `system_clock_is_monotonic_and_sleep_moves_it` | 4 of 4 | pass |
 | StaleGet | `lunix-s3fault` `stale_get_serves_an_older_version_of_one_key` (back 1, 2, "did not exist then" = 404, beyond the history = current; ETag of the served version; HEAD unaffected; the object unchanged) | 1 of 1 | pass |
@@ -179,3 +179,16 @@ are action sequences stepped through `LunixModel::next_state` with the real code
 ## Remote disk use
 
 Well under the 40 GiB budget; `target/` is removed after this report.
+
+## Follow-up (Fable re-check of f12b0790)
+
+Branch `p2/lease-r1` on main with M6 (`0b2b021c`).
+
+| item | resolution |
+|---|---|
+| R1 (field comparison back in the fence decision) | `renew.rs`: an older own body is `record.holds(&g.body)` (digest identity) or a lease epoch below ours; the host and deadline comparison is gone. Test `lease_deleted_same_host_twin_with_a_slow_clock_fences_at_the_first_renewal` (twin clock 5 s behind: Fenced at the first renewal; with the old rule it was `Retry`) |
+| N-a | `lease/mod.rs`: the residual text has the persisted, skew-shifted reclaim form, and says renewals depend on the local disk (a hung disk fences the owner) |
+| N-b | the crash row of the gate table says a failed reclaim keeps the proof; `decide.rs` doc says the highest `state/lease-own` epoch; design note section 13 "S3" marked superseded by 14 |
+| N-c | `release` copies the version, pending attempts and record out under a short writer lock and holds no writer mutex across the GET, the fsync and the PUT |
+| N-d | `validate` doc: the formula passes a `call_cap` below 22.5 s with the defaults, the recommendation is 10 s or less |
+| N-e | `FsLeaseOwn::store` fsyncs the volume directory when it creates `state/`; the disk-dependence line is in the module docs (N-a) |
