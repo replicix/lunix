@@ -1258,4 +1258,5 @@ paths = [
   "crates/lunix-engine/tests/common/mod.rs",
   "crates/lunixd/src/stack/mod.rs",
   "crates/lunix-space/src/gate.rs",
+  "crates/lunix-engine/src/lib.rs",
 ]

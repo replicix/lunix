@@ -45,6 +45,7 @@ use lunix_iface::map::{entry_hint, ChunkNo};
 use lunix_iface::overlay::OverlayCut;
 use lunix_iface::space::SpaceKind;
 use lunix_iface::store::{ExtentLocation, SealedSegment, SegmentInfo, SegmentStore, SegmentWriter};
+use lunix_iface::sync::CommitPublished;
 use lunix_iface::{Error, ErrorKind, Result};
 
 use crate::config::CondemnOnCut;
@@ -1076,8 +1077,11 @@ impl Inner {
         // have moved above the newest FULL.
         let commit_seq = co.chain_tip.seq.next().map_err(Error::from)?;
         let chain_floor = self.chain_floor_for(co, commit_seq)?;
-        let index_packs = match self.index.runs() {
-            Ok(r) => r.into_iter().map(|r| r.id).collect(),
+        let (index_packs, index_bytes): (Vec<_>, u64) = match self.index.runs() {
+            Ok(r) => {
+                let bytes = r.iter().fold(0u64, |a, r| a.saturating_add(r.size_bytes));
+                (r.into_iter().map(|r| r.id).collect(), bytes)
+            }
             Err(e) => {
                 self.fatal("c6 index runs", &e);
                 return Err(e.into());
@@ -1161,6 +1165,27 @@ impl Inner {
         if !self.legacy_release() {
             charge = Some(self.release_journal_charge(co, c, store_bytes));
         }
+        // The observer (plan 02 M8, D4): after the journal charge of the cut
+        // went to `covered_bytes` (the figure it carries needs it), before C7.
+        // It enqueues and returns; the commit is durable, so it cannot fail it.
+        let info = CommitPublished {
+            commit_seq,
+            cut_seq: WriteSeq(c),
+            epoch,
+            created_at: co.tip.common.created_at,
+            new_segments: co.tip.new_segments.clone(),
+            map_packs: co.tip.map_packs.clone(),
+            index_runs: co.tip.index_packs.clone(),
+            commit_bytes: u64::try_from(sealed.bytes.len()).unwrap_or(u64::MAX),
+            // An estimate for the status only: the sealed sizes of this cut's
+            // segments and map packs and the index runs the commit names.
+            object_bytes: seg_actual
+                .saturating_add(map_actual)
+                .saturating_add(index_bytes),
+            bytes_admitted: self.covered_bytes.load(Ordering::Acquire),
+        };
+        self.observer.committed(&info);
+        point!(self.points, "engine.c6.after_observe");
         // C7: the checkpoint hint, then the rollback floor (D19: only after
         // C6 is durable, so the floor never exceeds the durable tip).
         let tail = self.journal.tail_after(WriteSeq(c));
@@ -1294,6 +1319,10 @@ impl Inner {
         co.cut_store_bytes = store_bytes;
         self.note_store_factor(co);
         let give = released.min(held);
+        // Covered first, then the charge falls: `admitted_bytes` reads the
+        // charge before the cover, so a reader racing this release sees the
+        // bytes twice (high), never not at all (M-4: a race errs high).
+        self.covered_bytes.fetch_add(give, Ordering::AcqRel);
         self.journal_charged.fetch_sub(give, Ordering::AcqRel);
         // The new factor, and nothing in flight, before the release: the
         // release re-judges the parked requests, and they must read the `J`

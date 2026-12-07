@@ -19,7 +19,7 @@ use lunix_iface::stats::EngineStats;
 use lunix_iface::store::{
     CheckpointStore, CommitStore, GcStateStore, PackStore, PinSource, SegmentStore, VolumeDir,
 };
-use lunix_iface::sync::AuthorityState;
+use lunix_iface::sync::{AuthorityState, CommitObserver};
 use lunix_iface::wake::WakeFd;
 use lunix_iface::{Error, Result};
 
@@ -145,6 +145,8 @@ pub(crate) struct Inner {
     pub(crate) clock: Arc<dyn Clock>,
     /// The lease state: read once per cut for the epoch of the FULL.
     pub(crate) authority: Arc<dyn AuthorityState>,
+    /// Told of each commit between C6 and C7 (under the coordinator mutex).
+    pub(crate) observer: Arc<dyn CommitObserver>,
     pub(crate) destager: Arc<dyn Destager>,
     pub(crate) map: Arc<dyn BlockMap>,
     /// The map as the cut's transactions see it: `map` itself, or a wrapper
@@ -177,6 +179,10 @@ pub(crate) struct Inner {
     /// `JournalReserved` bytes the engine holds: the records admitted and not
     /// yet at or below a durable cut (C6 releases per cut, `jcharges`).
     pub(crate) journal_charged: AtomicU64,
+    /// The journal bytes of every cut released since this open (replayed
+    /// records included): `journal_charged` moved here at each C6.
+    /// `journal_charged + covered_bytes` only grows (`Engine::admitted_bytes`).
+    pub(crate) covered_bytes: AtomicU64,
     pub(crate) coord: Mutex<Coord>,
     /// The tip's figures as the coordinator last published them (ADR-33 T5):
     /// `tip`, `tip_created_at` and `window_turn_left` read this and never the
@@ -451,6 +457,7 @@ impl Engine {
             space: deps.space,
             clock: deps.clock,
             authority: deps.authority,
+            observer: deps.observer,
             destager: deps.destager,
             stats,
             points,
@@ -465,6 +472,7 @@ impl Engine {
             journal_full: AtomicBool::new(false),
             durable_cut: AtomicU64::new(rec.tip.cut_seq.0),
             journal_charged: AtomicU64::new(rec.journal_charged),
+            covered_bytes: AtomicU64::new(0),
             tip_view: RwLock::new(TipView::of(&coord.tip)),
             coord: Mutex::new(coord),
             gc_status: Arc::new(Mutex::new(gc_status)),
@@ -739,6 +747,21 @@ impl Engine {
     /// The `JournalReserved` bytes the engine believes it holds.
     pub fn journal_charged(&self) -> u64 {
         self.inner.journal_charged.load(Ordering::Acquire)
+    }
+
+    /// The journal bytes admitted since this open, counting the replayed
+    /// tail: what is held now plus what the cuts released. Derived, never
+    /// counted at the gate, so a reservation handed back (a full ring) cannot
+    /// leak into it (M8 review M-4). The publisher subtracts the figure that
+    /// `CommitPublished::bytes_admitted` carried for the commit it last
+    /// confirmed. Lock-free.
+    pub fn admitted_bytes(&self) -> u64 {
+        // The charge before the cover: a cut moves bytes from the first to the
+        // second, so a reader racing it counts them twice (too high), never
+        // not at all.
+        let held = self.inner.journal_charged.load(Ordering::Acquire);
+        let covered = self.inner.covered_bytes.load(Ordering::Acquire);
+        held.saturating_add(covered)
     }
 
     /// Empties the decoded-chunk read cache (bounded by `read_cache_max`) and

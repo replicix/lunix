@@ -989,6 +989,7 @@ pub fn open_volume(p: OpenParams) -> Result<VolumeStack, StackError> {
             gc_config,
         ))),
         authority: Arc::new(NoAuthority),
+        observer: Arc::new(lunix_iface::sync::NoObserver),
         hooks: Arc::new(NoHooks),
     };
     let engine = Arc::new(Engine::open(cfg, deps)?);

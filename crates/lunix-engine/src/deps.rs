@@ -19,7 +19,7 @@ use lunix_iface::space::SpaceGate;
 use lunix_iface::store::{
     CheckpointStore, CommitStore, GcStateStore, PackStore, PinSource, SegmentStore, VolumeDir,
 };
-use lunix_iface::sync::AuthorityState;
+use lunix_iface::sync::{AuthorityState, CommitObserver};
 use lunix_iface::Result;
 
 use crate::destage::Destager;
@@ -140,6 +140,11 @@ pub struct EngineDeps {
     /// (later) the fence. [`NoAuthority`](lunix_iface::sync::NoAuthority) for a
     /// volume with no backend: epoch 0, always `Live`, the phase 1 bytes.
     pub authority: Arc<dyn AuthorityState>,
+    /// Told of every commit right after C6 (D4: after the cut's journal
+    /// charge went to `covered_bytes`, before C7).
+    /// [`NoObserver`](lunix_iface::sync::NoObserver) for a volume with no
+    /// backend.
+    pub observer: Arc<dyn CommitObserver>,
     /// Test hooks.
     pub hooks: Arc<dyn EngineHooks>,
 }

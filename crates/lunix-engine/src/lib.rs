@@ -77,6 +77,7 @@ pub const CRASH_POINTS: &[&str] = &[
     "engine.c4.named",
     "engine.c5.map_sealed",
     "engine.c6.committed",
+    "engine.c6.after_observe",
     "engine.c7.checkpoint",
     "engine.c7.floor",
     "engine.c8.index",
