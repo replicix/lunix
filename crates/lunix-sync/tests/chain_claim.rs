@@ -355,9 +355,8 @@ fn claim_epoch_ambiguous_keeps_first_bytes() {
         );
         assert_eq!(eng.local_tip(), 3, "nothing installed");
         assert!(env.stored(4).is_none());
-        // Review S8: no pin was touched on the way.
-        let dir = MemStore::new();
-        assert!(dir.local_pins().expect("pins").is_none());
+        // S8 holds by construction: an `EpochClaim` has no `VolumeDir`, so no
+        // pin can move before `Claimed::raise_pins`.
         // The store recovers; the same tip retries with the first bytes.
         env.handle.clear();
         let claimed = c.claim(&hold, &tip).expect("retried");
@@ -522,24 +521,58 @@ fn claim_epoch_same_epoch_rival_identical_bytes() {
     }
 }
 
-/// A claimant whose own PUT landed and whose response was lost is not a rival:
-/// its retry carries the same bytes.
 #[test]
-fn claim_epoch_own_retry_after_a_lost_response_is_byte_equal() {
+fn claim_epoch_is_single_use() {
+    // Review (Opus M2): after a success a second `claim` must not write a
+    // second EPOCH of the same epoch (a retry wrapper after a failed
+    // `raise_pins` would otherwise do exactly that).
     for mode in MODES {
         let vol = Vol::new(mode, 6);
         let (env, _b, eng) = setup(&vol);
-        env.handle.script(
-            Select::Kind(OpKind::Put),
-            SLOT4,
-            Calls::Nth(1),
-            Fault::AppliedThenTimeout,
-        );
         let hold = eng.hold().expect("hold");
-        let claimed = claimer(&eng, &env, &vol, &NoPoints, LEASE)
-            .claim(&hold, &eng.tip())
-            .expect("claimed");
-        assert_eq!(claimed.seq(), CommitSeq(4), "{mode:?}");
-        assert_eq!(env.stored(4), eng.local_get(4));
+        let mut c = claimer(&eng, &env, &vol, &NoPoints, LEASE);
+        let claimed = c.claim(&hold, &eng.tip()).expect("claimed");
+        let (puts, seals, rounds) = (
+            env.handle.calls(OpKind::Put, ""),
+            eng.seals.load(std::sync::atomic::Ordering::SeqCst),
+            c.rounds(),
+        );
+        let err = c.claim(&hold, &eng.tip()).expect_err("single use");
+        assert!(
+            matches!(err, ClaimError::AlreadyClaimed { seq } if seq == claimed.seq()),
+            "{mode:?} {err:?}"
+        );
+        assert_eq!(env.handle.calls(OpKind::Put, ""), puts, "no request left");
+        assert_eq!(eng.seals.load(std::sync::atomic::Ordering::SeqCst), seals);
+        assert_eq!(c.rounds(), rounds);
+        assert_eq!(eng.local_tip(), 4, "no second EPOCH");
     }
+}
+
+#[test]
+fn claim_epoch_ambiguous_then_zombie_full_then_reconcile() {
+    // Review (Fable S1): an Ambiguous PUT that did not land, a zombie FULL that
+    // takes the slot, the retry meets it (NeedsReconcile), the caller reconciles
+    // and claims at the next slot: a legal sequence, no debug assert.
+    let vol = Vol::new(CryptoMode::Integrity, 6);
+    let (env, mut b, eng) = setup(&vol);
+    env.handle.script(
+        Select::Kind(OpKind::Put),
+        SLOT4,
+        Calls::Every,
+        Fault::Timeout,
+    );
+    let hold = eng.hold().expect("hold");
+    let mut c = claimer(&eng, &env, &vol, &NoPoints, LEASE);
+    let tip = eng.tip();
+    let err = c.claim(&hold, &tip).expect_err("ambiguous");
+    assert!(matches!(err, ClaimError::Ambiguous { .. }), "{err:?}");
+    env.handle.clear();
+    b.full(1, 0);
+    zombie_put(&env, 4, &b.get(4).bytes);
+    let err = c.claim(&hold, &tip).expect_err("a FULL took the slot");
+    assert!(matches!(err, ClaimError::NeedsReconcile { .. }), "{err:?}");
+    eng.push_local(4, &b.get(4).bytes);
+    let claimed = c.claim(&hold, &eng.tip()).expect("claims at the next slot");
+    assert_eq!(claimed.seq(), CommitSeq(5));
 }

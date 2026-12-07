@@ -134,6 +134,19 @@ pub enum ClaimError {
         /// The slot.
         slot: CommitSeq,
     },
+    /// This claim already succeeded; it is single use (a second call would write
+    /// a second EPOCH of one epoch). Retry `Claimed::raise_pins`, not `claim`.
+    #[error("the EPOCH claim already succeeded at commit {}", seq.0)]
+    AlreadyClaimed {
+        /// Its slot.
+        seq: CommitSeq,
+    },
+    /// The tip's `commit_seq` has no successor.
+    #[error("commit_seq overflows after {}", tip.0)]
+    SlotOverflow {
+        /// The tip.
+        tip: CommitSeq,
+    },
     /// A lower-epoch FULL holds the slot: run attach reconcile (d) or (e),
     /// then call `claim` again with the new reconciled tip.
     #[error("the slot {} holds a FULL of epoch {}: reconcile first", slot.0, occupant_epoch.0)]
@@ -221,7 +234,18 @@ pub enum TokenError {
 /// orphan and ordinary delete, dedup) take `&EpochConfirmed` and call
 /// `check` first.
 ///
-/// It cannot be built outside this module:
+/// `check` takes the volume from its caller, because `AuthorityState` does not
+/// name one: an entry point passes **its own** volume handle's uuid, never the
+/// token's. The token is neither `Clone` nor `PartialEq`; entry points take
+/// `&EpochConfirmed`.
+///
+/// It cannot be built or cloned outside this module:
+///
+/// ```compile_fail
+/// fn dup(t: &lunix_sync::chain::EpochConfirmed) -> lunix_sync::chain::EpochConfirmed {
+///     t.clone()
+/// }
+/// ```
 ///
 /// ```compile_fail
 /// use lunix_format::{Epoch, VolumeUuid};
@@ -230,7 +254,7 @@ pub enum TokenError {
 ///     epoch: Epoch(1),
 /// };
 /// ```
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[derive(Debug)]
 pub struct EpochConfirmed {
     volume: VolumeUuid,
     epoch: Epoch,
@@ -355,6 +379,9 @@ pub struct EpochClaim<'a> {
     sealed: Option<SealedControl>,
     adopted: Option<Link>,
     unknown_put_at: Option<CommitSeq>,
+    /// The slot of this claim's own EPOCH once `claim` has succeeded: a claim
+    /// is single use, a second call would write a second EPOCH of one epoch.
+    done: Option<CommitSeq>,
 }
 
 enum Step {
@@ -394,6 +421,7 @@ impl<'a> EpochClaim<'a> {
             sealed: None,
             adopted: None,
             unknown_put_at: None,
+            done: None,
         }
     }
 
@@ -428,6 +456,9 @@ impl<'a> EpochClaim<'a> {
         hold: &ControlHold,
         tip: &ReconciledTip,
     ) -> Result<Claimed, ClaimError> {
+        if let Some(seq) = self.done {
+            return Err(ClaimError::AlreadyClaimed { seq });
+        }
         if self.epoch.0 >= ObjId::EPOCH_LIMIT - 1 {
             return Err(ClaimError::EpochExhausted { epoch: self.epoch });
         }
@@ -444,7 +475,7 @@ impl<'a> EpochClaim<'a> {
             let slot = cur
                 .seq
                 .checked_add(1)
-                .map_err(|_| ClaimError::OccupantNotChild { slot: cur.seq })?;
+                .map_err(|_| ClaimError::SlotOverflow { tip: cur.seq })?;
             debug_assert!(
                 self.unknown_put_at.is_none_or(|s| s == slot),
                 "after an Ambiguous the next claim takes the same tip"
@@ -528,16 +559,8 @@ impl<'a> EpochClaim<'a> {
     fn land(&mut self, hold: &ControlHold, sealed: &SealedControl) -> Result<Claimed, ClaimError> {
         self.hit("epoch.after_put")?;
         lunix_iface::crashpoint!("epoch.after_put");
-        // On failure the first bytes stay in `self.sealed`: the retry meets its
-        // own commit on the bucket, byte-equal.
-        self.ctl
-            .install(hold, sealed)
-            .map_err(|source| ClaimError::Local {
-                op: "install the EPOCH commit",
-                source,
-            })?;
-        self.hit("epoch.after_local_write")?;
-        lunix_iface::crashpoint!("epoch.after_local_write");
+        // Our own bytes, opened before `install`, so that no failure can come
+        // between the local write and the token.
         let common = *self
             .codec
             .open_commit(sealed.seq(), sealed.bytes())
@@ -546,7 +569,18 @@ impl<'a> EpochClaim<'a> {
                 source,
             })?
             .common();
+        // On failure the first bytes stay in `self.sealed`: the retry meets its
+        // own commit on the bucket, byte-equal.
+        self.ctl
+            .install(hold, sealed)
+            .map_err(|source| ClaimError::Local {
+                op: "install the EPOCH commit",
+                source,
+            })?;
+        self.done = Some(sealed.seq());
         self.sealed = None;
+        self.hit("epoch.after_local_write")?;
+        lunix_iface::crashpoint!("epoch.after_local_write");
         Ok(Claimed {
             seq: sealed.seq(),
             hash: self.codec.object_hash(sealed.bytes()),
@@ -582,9 +616,8 @@ impl<'a> EpochClaim<'a> {
                 self.unknown_put_at = Some(slot);
                 return Err(ClaimError::Ambiguous { source });
             }
-            Err(source) if matches!(source.kind(), ErrorKind::Auth | ErrorKind::Corrupt) => {
-                return Err(ClaimError::OccupantUnauthenticated { slot, source })
-            }
+            // A GET that failed says nothing about the occupant (the remote
+            // reader's `Corrupt` is a response fault).
             Err(source) => {
                 return Err(ClaimError::Store {
                     op: "read the occupant",
@@ -595,6 +628,9 @@ impl<'a> EpochClaim<'a> {
         if Self::is_ours(&bytes, sealed) {
             return Ok(Step::Ours);
         }
+        // Someone else's commit holds the slot: whatever our earlier PUT did, it
+        // did not land there, so the next claim may take another tip.
+        self.unknown_put_at = None;
         let occupant = self.codec.open_commit(slot, &bytes).map_err(|source| {
             if matches!(source.kind(), ErrorKind::Auth | ErrorKind::Corrupt) {
                 ClaimError::OccupantUnauthenticated { slot, source }

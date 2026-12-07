@@ -130,8 +130,14 @@ fn race_round(vols: &[Vol; 3], round: u64) -> usize {
     let vol = &vols[usize::try_from(round % 3).expect("small")];
     let mut seed = round.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
     let (env, mut b, eng) = setup(vol);
+    // The zombie's commits at 4, 5, 6: FULLs (reconcile) or EPOCHs of its own
+    // lower epoch (adopted by the claimant).
     for _ in 0..3 {
-        b.full(1, 0); // the zombie's commits at 4, 5, 6
+        if xorshift(&mut seed) % 2 == 0 {
+            b.full(1, 0);
+        } else {
+            b.epoch(1);
+        }
     }
     let claimant_delay = xorshift(&mut seed) % 300;
     let zombie_delays: Vec<u64> = (0..3).map(|_| xorshift(&mut seed) % 300).collect();
@@ -180,10 +186,13 @@ fn race_round(vols: &[Vol; 3], round: u64) -> usize {
     );
     let counts = epoch_commits_per_epoch(&env, vol.codec(), claimed.seq().0);
     assert_eq!(counts.get(&LEASE), Some(&1), "round {round}: {counts:?}");
-    assert_eq!(
-        counts.len(),
-        1,
-        "round {round}: only our epoch has an EPOCH commit: {counts:?}"
+    assert!(
+        counts.keys().all(|e| *e == 1 || *e == LEASE),
+        "round {round}: {counts:?}"
+    );
+    assert!(
+        counts.get(&1).copied().unwrap_or(0) <= 3,
+        "round {round}: {counts:?}"
     );
     for s in 0..=claimed.seq().0 {
         assert_eq!(
@@ -195,6 +204,9 @@ fn race_round(vols: &[Vol; 3], round: u64) -> usize {
     zombie_landed
 }
 
+/// "8-way" is eight worker threads running independent rounds; each round is
+/// one claimant against one late zombie (the plan's reading of the gate). The
+/// rivals of one epoch are `claim_race_same_epoch_rivals`.
 #[test]
 fn claim_race_8_way_500_rounds() {
     let vols = [
@@ -226,4 +238,94 @@ fn claim_race_8_way_500_rounds() {
         hist.iter().filter(|n| **n > 0).count() >= 2,
         "the race is real: both orders occurred: {hist:?}"
     );
+}
+
+/// Six claimants of ONE epoch (the lease object was lost and each computed the
+/// same epoch), one reconciled tip, one frozen clock, in every crypto mode, a
+/// share of their first PUTs landing and answering with a timeout. The claim
+/// nonce is what makes the byte-equal read-back safe: exactly one claimant is
+/// confirmed, every other one is `Fenced` at its own epoch, and the bucket
+/// holds one EPOCH.
+#[test]
+fn claim_race_same_epoch_rivals() {
+    const RIVALS: usize = 6;
+    let vols = [
+        Vol::new(lunix_format::CryptoMode::Plain, 12),
+        Vol::new(lunix_format::CryptoMode::Integrity, 12),
+        Vol::new(lunix_format::CryptoMode::Encrypted, 12),
+    ];
+    let next = AtomicU64::new(0);
+    std::thread::scope(|s| {
+        for _ in 0..4 {
+            s.spawn(|| loop {
+                let r = next.fetch_add(1, Ordering::SeqCst);
+                if r >= 150 {
+                    break;
+                }
+                let vol = &vols[usize::try_from(r % 3).expect("small")];
+                let (env, _b, eng0) = setup(vol);
+                let mut seed = r.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+                let engines: Vec<FakeEngine<'_>> = (0..RIVALS)
+                    .map(|_| {
+                        let e = eng0.restart(LEASE);
+                        e.set_now(1_000_000);
+                        e
+                    })
+                    .collect();
+                let backends: Vec<_> = (0..RIVALS)
+                    .map(|i| {
+                        let (h, be) = env.other_backend(&format!("rival{i}"));
+                        if xorshift(&mut seed) % 2 == 0 {
+                            h.script(
+                                lunix_s3fault::Select::Kind(lunix_s3fault::OpKind::Put),
+                                "commits/0000000000000004",
+                                lunix_s3fault::Calls::Nth(1),
+                                lunix_s3fault::Fault::AppliedThenTimeout,
+                            );
+                        }
+                        be
+                    })
+                    .collect();
+                let barrier = Barrier::new(RIVALS);
+                let results: Vec<Result<lunix_sync::chain::Claimed, ClaimError>> =
+                    std::thread::scope(|inner| {
+                        let handles: Vec<_> = (0..RIVALS)
+                            .map(|i| {
+                                let (eng, be, barrier) = (&engines[i], &backends[i], &barrier);
+                                inner.spawn(move || {
+                                    let hold = eng.hold().expect("hold");
+                                    let mut c = EpochClaim::new(
+                                        eng,
+                                        be,
+                                        vol.codec(),
+                                        &NoPoints,
+                                        volume_uuid(),
+                                        Epoch(LEASE),
+                                    );
+                                    barrier.wait();
+                                    c.claim(&hold, &eng.tip())
+                                })
+                            })
+                            .collect();
+                        handles.into_iter().map(|h| h.join().expect("rival")).collect()
+                    });
+                let won: Vec<usize> = (0..RIVALS).filter(|i| results[*i].is_ok()).collect();
+                assert_eq!(won.len(), 1, "round {r}: exactly one confirmed claimant");
+                for (i, res) in results.iter().enumerate() {
+                    if !won.contains(&i) {
+                        assert!(
+                            matches!(res, Err(ClaimError::Fenced { observed_epoch }) if *observed_epoch == Epoch(LEASE)),
+                            "round {r}: rival {i}: {:?}",
+                            res.as_ref().err()
+                        );
+                        assert_eq!(engines[i].local_tip(), 3, "round {r}: the loser installed nothing");
+                    }
+                }
+                let counts = epoch_commits_per_epoch(&env, vol.codec(), 4);
+                assert_eq!(counts.get(&LEASE), Some(&1), "round {r}: {counts:?}");
+                assert_eq!(env.stored(4), engines[won[0]].local_get(4), "round {r}");
+            });
+        }
+    });
+    assert!(next.load(Ordering::SeqCst) >= 150);
 }
