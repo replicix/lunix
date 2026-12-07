@@ -52,6 +52,13 @@ pub fn relabel(s: &State, perm: &[u8; MAXO]) -> State {
         }
     }
     n.bucket.commits.iter_mut().for_each(|c| commit(perm, c));
+    n.ghost.epoch_owners = (0u8..).zip(perm.iter()).fold(0, |acc, (old, new)| {
+        if s.ghost.epoch_owners & (1 << old) != 0 {
+            acc | (1 << new)
+        } else {
+            acc
+        }
+    });
     if let Some(l) = n.bucket.lease.as_mut() {
         lease(perm, l);
     }

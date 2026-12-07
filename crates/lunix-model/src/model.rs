@@ -10,7 +10,8 @@ use stateright::{Model, Property};
 use crate::props;
 use crate::state::{
     bit, names_in, newest_full, slot, Commit, Kind, Lease, Owner, Phase, State, CASE_A, CASE_B,
-    CASE_C, CASE_D, CASE_E, TOOK_EXPIRED, TOOK_RELEASED, TOOK_STOLEN,
+    CASE_C, CASE_D, CASE_E, COV_CRASH_PINF_LANDED, COV_LATE_LANDING, TOOK_EXPIRED, TOOK_RELEASED,
+    TOOK_STOLEN,
 };
 
 /// A rule the checker must notice missing (plan 02, M2 "Mutants").
@@ -46,11 +47,17 @@ pub enum Mutant {
     UseChainBeforeReconcile,
     /// A reconciled claimant evicts or deletes before its EPOCH is confirmed.
     DestructiveWhileClaiming,
+    /// A reconciled claimant marks or deletes a persisted condemned segment.
+    MarkWhileClaiming,
+    /// A reconciled claimant dedups (references) a segment of its window.
+    DedupWhileClaiming,
+    /// A reconciled claimant deletes a commit object.
+    CommitDeleteWhileClaiming,
 }
 
 impl Mutant {
     /// The thirteen mutants of the plan and the one the lead added.
-    pub const ALL: [Mutant; 15] = [
+    pub const ALL: [Mutant; 18] = [
         Mutant::SkipSlotCheck,
         Mutant::EpochMayDrop,
         Mutant::PublishBeforeUpload,
@@ -66,6 +73,9 @@ impl Mutant {
         Mutant::PinDroppedBeforeConfirm,
         Mutant::UseChainBeforeReconcile,
         Mutant::DestructiveWhileClaiming,
+        Mutant::MarkWhileClaiming,
+        Mutant::DedupWhileClaiming,
+        Mutant::CommitDeleteWhileClaiming,
     ];
 
     /// The plan's name of the mutant.
@@ -86,6 +96,9 @@ impl Mutant {
             Mutant::PinDroppedBeforeConfirm => "m_pin_dropped_before_confirm",
             Mutant::UseChainBeforeReconcile => "m_use_chain_before_reconcile",
             Mutant::DestructiveWhileClaiming => "m_destructive_while_claiming",
+            Mutant::MarkWhileClaiming => "m_mark_while_claiming",
+            Mutant::DedupWhileClaiming => "m_dedup_while_claiming",
+            Mutant::CommitDeleteWhileClaiming => "m_commit_delete_while_claiming",
         }
     }
 
@@ -105,7 +118,11 @@ impl Mutant {
             Mutant::RenewWithoutIfMatch | Mutant::NoSkewAllowance => props::I5,
             Mutant::EpochAtBucketTipWithBacklog => props::L3,
             Mutant::EvictBeforePublish => props::I10,
-            Mutant::UseChainBeforeReconcile | Mutant::DestructiveWhileClaiming => props::I12,
+            Mutant::UseChainBeforeReconcile
+            | Mutant::DestructiveWhileClaiming
+            | Mutant::MarkWhileClaiming
+            | Mutant::DedupWhileClaiming
+            | Mutant::CommitDeleteWhileClaiming => props::I12,
         }
     }
 }
@@ -363,6 +380,11 @@ impl LunixModel {
             && (self.is(Mutant::OrphanGcBeforeEpoch) || self.is(Mutant::DestructiveWhileClaiming))
     }
 
+    /// True for a reconciled claimant that mutant `m` lets act.
+    fn claim_open(&self, w: &Owner, m: Mutant) -> bool {
+        w.phase == Phase::Claiming && w.reconciled && self.is(m)
+    }
+
     fn is(&self, m: Mutant) -> bool {
         self.p.mutant == Some(m)
     }
@@ -464,15 +486,22 @@ impl LunixModel {
         if fl > bt {
             return None; // Rollback: refused
         }
-        if fl > 0 && fl - 1 < bf {
-            // The floor lies below the retained window: attach only when the
-            // window's commit shows another owner has held the volume since.
-            let e = s.bucket.commits[usize::from(bf)].map(|c| c.epoch)?;
-            if e <= w.pin_epoch {
-                return None; // ForkUnverifiable
+        if fl > 0 {
+            // R4: walk from the tip down to the floor's height. It cannot
+            // complete only when another tenure's GC deleted a link on the
+            // way; then attach only if the window's commit shows another
+            // owner has held the volume since (FloorBelowRetained), else
+            // ForkUnverifiable. With every link present the local commit at
+            // the floor must be the bucket's (else Fork).
+            let walk_deleted = (fl - 1..bf).any(|i| s.bucket.cdel & (1u8 << i) != 0);
+            if walk_deleted {
+                let e = s.bucket.commits[usize::from(bf)].map(|c| c.epoch)?;
+                if e <= w.pin_epoch {
+                    return None; // ForkUnverifiable
+                }
+            } else if slot(&w.lchain, fl - 1) != s.bview(fl - 1) {
+                return None; // Fork
             }
-        } else if fl > 0 && slot(&w.lchain, fl - 1) != s.bview(fl - 1) {
-            return None; // Fork
         }
         let mut k = fl;
         while k < w.ltip.min(bt) && slot(&w.lchain, k).is_some() && slot(&w.lchain, k) == s.bview(k)
@@ -755,8 +784,20 @@ impl LunixModel {
         w.epoch_conf = true;
         w.phase = Phase::Live;
         w.ep_slot = None;
+        if self.p.track {
+            n.ghost.epoch_owners |= 1 << o;
+        }
         n.owners[usize::from(o)] = w;
         Some(n)
+    }
+
+    /// Coverage: a request lands after a higher EPOCH is on the bucket.
+    fn late_epoch(s: &State, epoch: u8) -> bool {
+        s.bucket
+            .commits
+            .iter()
+            .flatten()
+            .any(|c| c.kind == Kind::Epoch && c.epoch > epoch)
     }
 
     fn land_pub(&self, s: &State, o: u8, seen: bool) -> Option<State> {
@@ -764,6 +805,16 @@ impl LunixModel {
         let sl = w.pinf?;
         w.pinf = None;
         let mut n = *s;
+        if self.p.track {
+            if let Some(c) = slot(&w.lchain, sl) {
+                if Self::late_epoch(s, c.epoch) {
+                    n.ghost.cov2 |= COV_LATE_LANDING;
+                }
+            }
+            if w.phase == Phase::Idle {
+                n.ghost.cov2 |= COV_CRASH_PINF_LANDED;
+            }
+        }
         if let Some(c) = slot(&w.lchain, sl) {
             let idx = usize::from(sl);
             let occupant = s.bucket.commits[idx];
@@ -796,7 +847,8 @@ impl LunixModel {
 
     fn mark(&self, s: &State, o: u8) -> Option<State> {
         let mut w = *s.ow(o);
-        if w.phase != Phase::Live || w.paused {
+        let claimant = self.claim_open(&w, Mutant::MarkWhileClaiming);
+        if !(w.phase == Phase::Live || claimant) || w.paused {
             return None;
         }
         let r = self.roots(&w);
@@ -809,13 +861,16 @@ impl LunixModel {
         w.condemned = cond;
         w.marked_live = live;
         let mut n = *s;
+        n.ghost.i12_viol |= claimant;
         n.owners[usize::from(o)] = w;
         Some(n)
     }
 
     fn send_delete(&self, s: &State, o: u8, id: u8, orphan: bool) -> Option<State> {
         let mut w = *s.ow(o);
-        let phase_ok = w.phase == Phase::Live || (orphan && self.claim_gc(&w));
+        let phase_ok = w.phase == Phase::Live
+            || (orphan && self.claim_gc(&w))
+            || (!orphan && self.claim_open(&w, Mutant::MarkWhileClaiming));
         if !phase_ok
             || w.paused
             || s.owners.iter().any(|x| x.ginf.is_some())
@@ -888,7 +943,8 @@ impl LunixModel {
 
     fn reference(&self, s: &State, o: u8, id: u8) -> Option<State> {
         let mut w = *s.ow(o);
-        if w.phase != Phase::Live
+        let claimant = self.claim_open(&w, Mutant::DedupWhileClaiming);
+        if !(w.phase == Phase::Live || claimant)
             || w.paused
             || s.t >= w.vu
             || w.ltip >= self.p.slots
@@ -903,11 +959,16 @@ impl LunixModel {
             return None;
         }
         let current = self.id_epoch(id) == w.epoch;
-        if !current && w.marked_live & b == 0 && !self.is(Mutant::DedupOldEpochUnmarked) {
+        if !current
+            && w.marked_live & b == 0
+            && !self.is(Mutant::DedupOldEpochUnmarked)
+            && !claimant
+        {
             return None; // a miss until this tenure's mark found it live
         }
         self.append_full(&mut w, o, base | b);
         let mut n = *s;
+        n.ghost.i12_viol |= claimant;
         n.owners[usize::from(o)] = w;
         Some(n)
     }
@@ -940,6 +1001,9 @@ impl LunixModel {
     }
 
     fn publish_ahead(&self, s: &State, o: u8) -> Option<State> {
+        if !self.is(Mutant::EpochMayDrop) {
+            return None; // publication is strictly in slot order
+        }
         let mut w = *s.ow(o);
         if !w.runs() || s.owners.iter().any(|x| x.pinf.is_some()) {
             return None;
@@ -957,13 +1021,15 @@ impl LunixModel {
 
     fn del_commit(&self, s: &State, o: u8) -> Option<State> {
         let w = s.ow(o);
-        if w.phase != Phase::Live || w.paused || !w.epoch_conf {
+        let claimant = self.claim_open(w, Mutant::CommitDeleteWhileClaiming);
+        if !((w.phase == Phase::Live && w.epoch_conf) || claimant) || w.paused {
             return None;
         }
         let upto = w.pubtip.min(w.ltip);
         let w0 = newest_full(&w.lchain, upto).map_or(0, |(i, _)| i);
         let victim = (0..w0).find(|&i| s.bview(i).is_some())?;
         let mut n = *s;
+        n.ghost.i12_viol |= claimant;
         n.bucket.cdel |= 1u8 << victim;
         Some(n)
     }
@@ -1052,6 +1118,24 @@ impl Model for LunixModel {
                     }
                 }
             }
+            if self.claim_open(w, Mutant::MarkWhileClaiming) {
+                out.push(Action::Mark(o));
+                for id in 0..p.total_ids() {
+                    if w.condemned & bit(id) != 0 {
+                        out.push(Action::Delete(o, id));
+                    }
+                }
+            }
+            if self.claim_open(w, Mutant::CommitDeleteWhileClaiming) {
+                out.push(Action::DelCommit(o));
+            }
+            if self.claim_open(w, Mutant::DedupWhileClaiming) {
+                for id in 0..p.total_ids() {
+                    if w.local & bit(id) != 0 {
+                        out.push(Action::Reference(o, id));
+                    }
+                }
+            }
             for off in self.offsets() {
                 out.push(Action::Renew(o, off));
             }
@@ -1124,7 +1208,7 @@ impl Model for LunixModel {
     }
 
     fn properties(&self) -> Vec<Property<Self>> {
-        props::all(self.p.track, self.p.owners)
+        props::all(self.p.track)
     }
 }
 
@@ -1186,7 +1270,7 @@ impl LunixModel {
                 if let Some(l) = n.bucket.lease.as_mut() {
                     if l.etag == w.etag {
                         l.released = true;
-                        l.etag += 1;
+                        l.etag = 0; // a released lease matches no owner's ETag
                     }
                 }
                 w.reset_volatile();
@@ -1235,6 +1319,9 @@ impl LunixModel {
                 let w = &mut n.owners[usize::from(o)];
                 let id = w.ginf?;
                 w.ginf = None;
+                if self.p.track && Self::late_epoch(s, w.ginf_ep) {
+                    n.ghost.cov2 |= COV_LATE_LANDING;
+                }
                 if seen && w.runs() {
                     w.local &= !bit(id);
                     if w.ev == id + 1 {

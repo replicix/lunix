@@ -233,6 +233,10 @@ pub struct Ghost {
     pub crashes: u8,
     /// Coverage bits (only with `Params::track`).
     pub cases: u8,
+    /// More coverage bits (`COV_*`, only with `Params::track`).
+    pub cov2: u8,
+    /// Owners whose own EPOCH was confirmed (only with `Params::track`).
+    pub epoch_owners: u8,
 }
 
 /// The whole state.
@@ -250,6 +254,12 @@ pub struct State {
 
 /// A time in the past that no comparison can tell from any other.
 pub const EXPIRED: i8 = -64;
+
+/// Coverage bit of `cov2`: a request landed after a higher EPOCH.
+pub const COV_LATE_LANDING: u8 = 1;
+/// Coverage bit of `cov2`: a request of a crashed process landed after its
+/// restart.
+pub const COV_CRASH_PINF_LANDED: u8 = 2;
 
 /// Coverage bit: reconcile case (a).
 pub const CASE_A: u8 = 1;
@@ -340,6 +350,8 @@ impl State {
                 i12_viol: false,
                 crashes: 0,
                 cases: 0,
+                cov2: 0,
+                epoch_owners: 0,
             },
         }
     }

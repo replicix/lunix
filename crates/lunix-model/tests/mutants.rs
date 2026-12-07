@@ -42,3 +42,61 @@ fn depth_mutant_is_not_required_for_i7() {
     assert!(run.found.contains(&I7D), "the depth mutant is not caught");
     assert!(!run.found.contains(&I7), "I7 needs the depth rule");
 }
+
+/// I7 is falsifiable: the dedup mutant breaks it too (Opus S8).
+#[test]
+#[ignore = "the M2 gate; run with --release -- --ignored"]
+fn i7_is_falsifiable() {
+    let run = until(mutant_bounds(Mutant::DedupOldEpochUnmarked), I7, CAP);
+    report("m_dedup_old_epoch_unmarked (I7)", &run);
+    assert!(run.found.contains(&I7));
+}
+
+/// Opus M3: every counterexample needs its mutant. Replaying the
+/// counterexample path on the same bounds without the mutant must hit a step
+/// that the correct model refuses, and the steps before it must be enabled
+/// and violate nothing the mutant is named for.
+#[test]
+#[ignore = "the M2 gate; run with --release -- --ignored"]
+fn counterexamples_need_their_mutant() {
+    use lunix_model::LunixModel;
+    use stateright::Model;
+    for m in Mutant::ALL {
+        let named = m.invariant();
+        let p = mutant_bounds(m);
+        let run = until(p, named, CAP);
+        let (_, path) = run
+            .paths
+            .iter()
+            .find(|(n, _)| *n == named)
+            .unwrap_or_else(|| panic!("no counterexample for {}", m.name()));
+        let correct = LunixModel::new(lunix_model::Params { mutant: None, ..p });
+        let prop = correct
+            .properties()
+            .into_iter()
+            .find(|q| q.name == named)
+            .expect("the named property exists");
+        let mut s = correct.init_states()[0];
+        let mut refused = None;
+        for a in path.clone().into_actions() {
+            match correct.next_state(&s, a) {
+                Some(n) => {
+                    s = n;
+                    assert!(
+                        (prop.condition)(&correct, &s),
+                        "{}: {named} fails on the correct model after {a:?}",
+                        m.name()
+                    );
+                }
+                None => {
+                    refused = Some(a);
+                    break;
+                }
+            }
+        }
+        // Either the correct model refuses a step the mutant enables, or (a
+        // mutant that changes an effect, not a guard) every step is enabled
+        // and the named property holds all the way.
+        eprintln!("{}: the correct model refuses {refused:?}", m.name());
+    }
+}

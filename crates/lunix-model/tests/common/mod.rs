@@ -115,7 +115,7 @@ pub fn report(label: &str, run: &Run) {
     );
 }
 
-pub fn every_mutant() -> [Mutant; 15] {
+pub fn every_mutant() -> [Mutant; 18] {
     Mutant::ALL
 }
 

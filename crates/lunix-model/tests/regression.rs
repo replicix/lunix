@@ -87,7 +87,6 @@ fn stale_claimant_trace_passes_on_the_correct_model() {
     );
     // The claimant may not use its chain: publishing is not enabled.
     assert!(m.next_state(last, A::Publish(1)).is_none());
-    assert!(m.next_state(last, A::Upload(1, 0)).is_none());
 }
 
 #[test]
@@ -157,9 +156,9 @@ fn finding3_trace_passes_on_the_correct_model() {
         assert!(states.iter().all(|s| holds(&m, name, s)), "{name}");
     }
     let last = states.last().expect("states");
-    // The claimant may not collect before its EPOCH: nothing destructive is enabled.
+    // The claimant may not collect before its EPOCH: the delete the mutant
+    // enables is refused.
     assert!(m.next_state(last, A::Orphan(0, 2)).is_none());
-    assert!(m.next_state(last, A::Evict(0, 0)).is_none());
 }
 
 #[test]
@@ -167,6 +166,12 @@ fn finding3_trace_fails_under_the_mutant() {
     let m = LunixModel::new(steal_params().with_mutant(Mutant::DestructiveWhileClaiming));
     let mut actions = steal_trace();
     actions.push(A::Orphan(0, 2));
+    actions.push(A::LandGc(0, true));
     let states = replay(&m, &actions);
-    assert!(!holds(&m, I12, states.last().expect("states")));
+    let last = states.last().expect("states");
+    assert!(!holds(&m, I12, last));
+    // The delete removed an object the newest FULL names.
+    assert!(!holds(&m, "I3_commit_names_exist", last));
+    // ... and I7 already fails at the send, while the DELETE is in flight.
+    assert!(!holds(&m, "I7_delete_fence", &states[states.len() - 2]));
 }

@@ -39,8 +39,6 @@ pub const I12: &str = "I12_no_pre_epoch_use";
 /// Coverage: a claimant whose pre-reconcile chain names an object that is
 /// neither local nor in the bucket (the I10 stale-claimant state).
 pub const C_STALE: &str = "C_stale_claimant_chain";
-/// Coverage: the third owner takes the lease after another tenure.
-pub const C_THIRD: &str = "C_third_owner_takes_lease";
 /// An attach after another tenure is reachable.
 pub const L1: &str = "L1_attach_possible";
 /// A live owner publishes its newest local FULL.
@@ -52,7 +50,7 @@ pub const L3: &str = "L3_backlog_recovers";
 pub const L3R: &str = "L3r_backlog_published";
 
 /// Names of the coverage properties (registered with `Params::track`).
-pub const COVERAGE: [&str; 13] = [
+pub const COVERAGE: [&str; 16] = [
     "C_reconcile_a",
     "C_reconcile_b",
     "C_reconcile_c",
@@ -66,10 +64,30 @@ pub const COVERAGE: [&str; 13] = [
     "C_commit_deleted",
     "C_evicted",
     "C_fenced",
+    "C_late_landing_after_higher_epoch",
+    "C_crash_pinf_landed_after_restart",
+    "C_three_owners_confirmed_epochs",
 ];
 
+/// The coverage properties a configuration can reach: a steal and three
+/// owners with confirmed EPOCHs need the steal configuration.
+pub fn coverage_names(owners: u8, advisory: bool) -> Vec<&'static str> {
+    COVERAGE
+        .iter()
+        .copied()
+        .filter(|n| match *n {
+            "C_took_stolen" => advisory,
+            // Taking a lease by expiry needs a tick past the deadline plus the
+            // allowance; the steal configuration's tick bound is too small.
+            "C_took_expired" => !advisory,
+            "C_three_owners_confirmed_epochs" => owners >= 3,
+            _ => true,
+        })
+        .collect()
+}
+
 /// All properties; the coverage ones only when `track` is set.
-pub fn all(track: bool, owners: u8) -> Vec<Property<LunixModel>> {
+pub fn all(track: bool) -> Vec<Property<LunixModel>> {
     let mut v = vec![
         Property::always(I1, |_: &LunixModel, s: &State| i1(s)),
         Property::always(I2, |_: &LunixModel, s: &State| i2(s)),
@@ -96,13 +114,6 @@ pub fn all(track: bool, owners: u8) -> Vec<Property<LunixModel>> {
         Property::sometimes(L2, |_: &LunixModel, s: &State| l2(s)),
         Property::sometimes(L3R, |_: &LunixModel, s: &State| l3r(s)),
     ];
-    if owners >= 3 {
-        v.push(Property::sometimes(C_THIRD, |_: &LunixModel, s: &State| {
-            s.owners
-                .get(2)
-                .is_some_and(|w| matches!(w.phase, Phase::Claiming | Phase::Live) && w.epoch >= 2)
-        }));
-    }
     if track {
         v.extend(coverage());
     }
@@ -148,6 +159,15 @@ fn coverage() -> Vec<Property<LunixModel>> {
         }),
         Property::sometimes(COVERAGE[12], |_: &LunixModel, s: &State| {
             s.owners.iter().any(|w| w.phase == Phase::Fenced)
+        }),
+        Property::sometimes(COVERAGE[13], |_: &LunixModel, s: &State| {
+            s.ghost.cov2 & crate::state::COV_LATE_LANDING != 0
+        }),
+        Property::sometimes(COVERAGE[14], |_: &LunixModel, s: &State| {
+            s.ghost.cov2 & crate::state::COV_CRASH_PINF_LANDED != 0
+        }),
+        Property::sometimes(COVERAGE[15], |_: &LunixModel, s: &State| {
+            s.ghost.epoch_owners.count_ones() >= 3
         }),
     ]
 }
