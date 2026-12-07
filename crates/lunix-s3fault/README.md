@@ -11,7 +11,7 @@ a.script(OpKind::Put, "commit/", Calls::Nth(1), Fault::AppliedThenTimeout);
 ```
 
 - **Rules** (`script(sel, key_substring, Calls, Fault)`): `Status`, `Bodiless`, `Timeout`,
-  `AppliedThen`, `AppliedThenTimeout`, `Truncated`, `Corrupt`, `Latency`, `Hold`, `StaleList`,
+  `AppliedThen`, `AppliedThenTimeout`, `Truncated`, `Corrupt`, `Latency`, `Hold`, `StaleList`, `StaleGet`,
   `Reject412OnRetry`, `Throttle`, `LandsLater`, `AppliedPartial`. `Latency` and `Hold` add to the
   first other fault of a call. Reads treat `Applied*` as the failure the caller sees.
 - **Sent requests outlive their caller**: a mutation runs in a task the bucket owns, so a client

@@ -54,6 +54,7 @@ fn fault() -> impl Strategy<Value = Fault> {
             max: Duration::from_millis(b)
         })),
         (1usize..6).prop_map(|ops| Fault::StaleList { ops }),
+        (1usize..4).prop_map(|back| Fault::StaleGet { back }),
         Just(Fault::Reject412OnRetry),
         (1u32..4).prop_map(|rps| Fault::Throttle { rps }),
         Just(Fault::LandsLater),
