@@ -195,7 +195,13 @@ impl LeaseOwn for FsLeaseOwn {
         let dir = self.path.parent().ok_or(Error::Invalid {
             why: "state/lease-own has no parent",
         })?;
-        std::fs::create_dir_all(dir)?;
+        if !dir.exists() {
+            std::fs::create_dir_all(dir)?;
+            // The new directory's own entry must be durable too.
+            if let Some(volume_dir) = dir.parent() {
+                std::fs::File::open(volume_dir)?.sync_all()?;
+            }
+        }
         let tmp = dir.join("lease-own.tmp");
         {
             let mut f = std::fs::File::create(&tmp)?;
