@@ -3,7 +3,7 @@
 ## Header
 
 - Milestone M7 `publish`, branch `p2/publish`, base `fc770c47` (main with M6 and its follow-up; the work started on `0b2b021c` and was
-  re-applied on the newer main without conflicts). Final commit: the one that adds this report (id in the final message).
+  re-applied on the newer main without conflicts). Final commit: the one that adds this report (id in the final message). Fix round 2026-12-07 for Fable 21 and Opus 22 appended to the branch (no history change).
 - Date 2026-12-07. Kernel 7.0.0, 16 CPUs on the shared host, builds `-j 4`, rustc 1.98.1, no root. fio and MinIO were not used.
 - Backends the tests ran against: the fault store (`FaultyStore` over `InMemory`, default preset) through the real blocking
   `lunix_s3::Backend`; the publisher and the lease on a `ManualClock`. No MinIO and no provider cell belongs to M7; nothing was skipped for lack
@@ -44,7 +44,7 @@ Numbers are from `tools/ci.sh` on the final tree, run detached on the host. The 
 |---|---|---|---|---|
 | order, 200 seeds x 2 chunk sizes x 3 modes | `publish_order::order_no_commit_before_its_objects_{encrypted,integrity,plain}` | every applied `commits/<n>` PUT after the applied PUT of each object it names (or an object standing before the run), ascending slots, one applied PUT per slot, seeded faults (`Status` 500/503/409, `Timeout`, `AppliedThen`, `AppliedThenTimeout`, `Latency`, a partition), pins empty and chains equal at the end | 1 200 runs (400 per mode), 0 violations, 14.4 s for the three tests together (they run in parallel) | pass |
 | the checker's falsifiers | `checker_rejects_*` (commit before its object, descending and repeated slots), `checker_accepts_*`, `checker_ignores_unapplied_attempts` | S-6a: synthetic bad logs | 4 of 4 | pass |
-| restart at every crash point, hits first, middle, last | `publish_crash::restart_resumes_from_bucket_truth_{encrypted,integrity,plain}` | every name of `POINTS` x {first, middle, last hit} x 2 chunk sizes x 3 modes, then every `s3.put.after_apply` nth (the process dies after the bucket applied a PUT) until the workload has no more; restart on the same local state and the same bucket converges: bucket == local byte for byte, each `commits/n` applied exactly once across both runs, the order check over both, no pin left, the S-6c invariant (every local FULL not in `roots()` is byte-equal on the bucket) at every hook hit | 106 cells per mode (the `Plain` run counted them: 10 points x up to 3 hits x 2 chunk sizes, then the `after_apply` kills), 0 failures, 106 s for the three tests together | pass |
+| restart at every crash point, hits first, middle, last | `publish_crash::restart_resumes_from_bucket_truth_{encrypted,integrity,plain}` | every name of `POINTS` x {first, middle, last hit} (`head.after_put` first only: its count depends on virtual time) x 2 chunk sizes x 3 modes, then a kill at the fault store's `s3.put.after_apply` for **every** PUT of the counted workload (26 per run, `head` excluded); each cell must end by the kill (`Run::Died`, kill flag set), examines the dead publisher's pins, floor and hint, then restarts on the same local state and bucket: bucket == local byte for byte, each `commits/n` applied once (store check), order check over both runs, no pin left, the invariant probe (pins, floor and hint against the bucket) clean and evaluated | 312 cells, 0 failures: per (mode, chunk) 26 point cells + 26 after_apply cells = 52, six runs; 27-33 probe evaluations in each counting run; 106 s for the three tests together | pass |
 | the list of points | `every_crash_point_is_hit_by_the_workload_and_listed`, `points_is_the_list_of_the_sources` | S-7, N-5: each name hit at least once; `POINTS` equals the `point!` sites found by walking `src/publish/` | 10 of 10 points | pass |
 | 412 table | `commit_412_equal_bytes_is_success`, `commit_412_higher_and_equal_epoch_fence`, `commit_412_lower_epoch_is_diverged`, `decide_occupant` unit test | equal bytes published; epoch >= lease epoch fences (higher and same-epoch rival) with the pin kept and no request after; lower epoch is `ChainDiverged`, not a fence | 3 + 1 | pass |
 | wrong size | `object_exists_wrong_size_stops` | `SizeMismatch`, object not overwritten, no commit PUT, pin kept | 3 modes | pass |
@@ -85,7 +85,6 @@ Numbers are from `tools/ci.sh` on the final tree, run detached on the host. The 
 
 - The plan's M7 text says an occupant "with epoch > ours or equal" fences; with a backlog "ours" must be the lease epoch (D1). The text should say so.
 - `GcStateStore` had no way to number passes above the bucket's `gc/` (G12): added (above).
-- The model's `Raced` row (`reconciled = false`) cannot be reached in the narrowed M2 model (it needs per-process requests, `procs`); it has no model replay (see Skipped).
 
 ## FREEZE items found
 
@@ -97,8 +96,6 @@ None that change behaviour. Test code uses `expect`/`panic!` as the repository's
 
 ## Skipped or not run
 
-- **Real collector in `lagging_publication_pins_everything` (Q8).** The `lunix-gc` dev-dependency was granted, tried and dropped (history rewritten, no `deps:` commits remain): the test applies the iface rule (`retain_last` plus every `Unpublished` root) itself. M8's `unpublished_pin_with_real_gc` is the real-collector test.
-- **S-8 as a model replay for the Backlog row.** Not possible in the narrowed model (above); the code path is `backlog_raced_then_begin_again` and `decide_occupant`'s unit test. The gate's trace ("publish with the old owner fenced mid-way") is replayed.
 - `throughput_vs_goodput` uses the fault store's `Throttle` (requests per second) as the cap, not a byte-rate wrapper; the segments are 16 MiB.
 - MinIO and provider cells: none belong to M7. Request counts per cell were not recorded (the counters are in `Publisher::status()` and asserted where they matter).
 - NITs: all taken except N-6 in part (decision 4); the S-6 "weakened publisher" falsifier is the synthetic-log checker tests, not a weakened build of the publisher.
@@ -132,3 +129,35 @@ Well under the 40 GiB budget; `target/` is removed after this report.
 | S-8 | the live-fence trace; the Backlog row has no model replay (see Skipped) |
 | S-9 | in "For M8" |
 | N-1 to N-7 | N-1 `decide_occupant`; N-2 decision 6; N-3 `FloorFork` error-logged and fatal; N-4 pump; N-5 source walk; N-6 partial; N-7 `prev_admitted` |
+
+## Fix round (Fable 21: Go, 0 MUST, 9 SHOULD, 10 NIT; Opus 22: 0 MUST, 9 SHOULD, 10 NIT; lead rulings)
+
+Tip and counts are in the final message. New behaviour and tests, by finding:
+
+| finding | resolution |
+|---|---|
+| Fable S-1, S-2, Opus S8 (the crash gate measures what it claims) | `publish_crash.rs` rewritten: a cell must end by the kill (`Run::Died`; any other end is a failure with its reason), asserts the kill flag, evaluates the invariant probe once on the dead publisher before the restart and asserts it evaluated at least once; the `after_apply` loop runs exactly the counted number of PUTs (26) and asserts each is a cell; `check_order_n` fails when it saw fewer commit PUTs than expected or no named object. Real per-cell counts: 312 cells, in the table above |
+| Fable S-3 (FZ6 pinned) | the probe also checks that the floor and the hint name a commit the bucket holds with that hash. Falsified: raising the floor in front of the commit PUT makes `every_crash_point_is_hit_by_the_workload_and_listed` fail |
+| Fable S-4 (M-1's byte compare) | `begin_refuses_a_foreign_commit_at_the_base`; falsified: removing the remote-hash compare fails it |
+| Fable S-5 (M-2 rows) | `a_local_control_commit_the_bucket_lacks_stops_without_a_put`, `..._that_differs_from_the_bucket_stops`, `a_config_commit_in_live_is_confirmed_by_get`; falsified: confirming on a 404 or a different body fails the first two |
+| Fable S-8 | the epoch is judged before the parent in `decide_occupant`; unit row for a higher epoch with another parent |
+| Fable S-9, Opus S5 | after 412 then GET 404: back off (counted), re-check the lease through the gate, HEAD the slot above; a commit there stops with `ChainDiverged`; `a_slot_that_vanishes_below_a_later_commit_is_not_sent_blind` |
+| Opus S1, Fable N-1 | the state byte has one writer lock and a fixed precedence (Dead > fatal Stopped > Fenced > Stopped); `confirm`/`go_idle_raced` are guarded transitions; `confirm` in another state names it (`NotBacklog`, `Stopped`, `Fenced`) |
+| Fable S-6, S-7, Opus S2 | `committed()` below the published tip adds no pin or edge (P5 drops the pin and raises `tip_plus1` under the pins lock, prunes `edges`); `begin` replaces the pin set under the pins lock and keeps pins above the highest listed commit |
+| Opus S3, S4 | a drop guard in every thread body stops publication with a reason when the thread panics; a failed spawn stops and joins the threads already started |
+| Opus S6, Fable N-5 | one writer of `state/sync` at a time (snapshot and store together) |
+| Opus S7 | enforced: a worker takes its object's bytes from a budget at pop time, so resident bytes are the budget plus one object |
+| Opus S8 (rest), N10 | the 412 equal test asserts the read-back path ran; the empty seeding test is gone; the collector's pass number is tested against the real collector (`seed_pass_floor(500)`, evidence above it); `check_order` runs in the B_max test |
+| Opus S9 | `s3_down_...`: the writer ignores the level, the publisher's figures are exact (`unsynced == admitted`, level changes at 48 and 64 MiB), and the stall ends within 1 s of virtual time after the first success; **the bound "B_max + one cut + 1 MiB" belongs to the gate that holds writes (M8, `bmax_throttle_end_to_end`)**, not to the publisher; the paced band is still one fill level, measured over 4 real seconds on a pumped virtual clock (**not three levels**); the fence tests count started calls (`counters.permits`) and allow 0 after the latch (calls inside the client may finish), the lease-`Fenced` variant counts too; sleeps used as proof of absence are replaced by "a thread is asleep on the clock" except `backlog_has_no_head_or_evidence_until_confirmed` (a bounded 300 ms, three wake-ups of the aux threads, with the counters asserted) |
+| lead 6a (Backlog row on the full M2b model) | `the_backlog_row_replays_on_the_full_model`: a 24-step trace found by `explore_the_backlog_row` (ignored, breadth first, `Family::Procs`, 8 s) is replayed on the real code: A cuts an unpublished FULL and crashes, B takes the lease, A restarts at a higher epoch and sends its backlog, B's lower-epoch EPOCH lands first, A gets `Raced` (the model's `reconciled = false`), reconciles (d) and claims its own EPOCH; the bucket chain is compared after every step |
+| lead 6b (real collector) | `publish_gc.rs`: the collector's own test volume (real map, index, packs, FULLs; its harness included by path, not copied); a control run without pins frees segments; with the publisher's roots and the bucket away nothing of the six FULLs is freed and every commit object stays; after the heal the roots go and the same segments are freed; the pass after `seed_pass_floor(500)` numbers above 500. Dev-dependencies `lunix-gc` and `lunix-map`: `deps: add lunix-gc =0.1.0 for publish`, `deps: add lunix-map =0.1.0 for publish` (lock only), the manifest in its own commit |
+| lead 6c (ownership) | the original one-line `paths` of `[publish]` restored; the new paths are a second `paths =` key; the diff removes 0 lines |
+| lead 6d | `evidence_high` is dropped when above `next_pass() - 1` (the newest local pass or the seeded floor) |
+| Fable N-8 | P3 checks that the commit's parent hash is the published tip's |
+| Fable N-2 | the pin test asserts the root of the commit in flight (the lowest) and the bucket's bytes at the four points |
+| Fable N-3 | exact: started calls are counted |
+| Opus N1, N2, N3, N7, N8 | lock-order doc; `NotBacklog`; `Permit::mint` is in the grep test; the clippy allow has a reason; the import silencers and dead loops are gone |
+
+NITs not done, with the reason: Fable N-4 (a GET and byte compare on an equal-size evidence 412: evidence only, a collision is counted by size), N-6 (a status reason for a waiting control commit: needs a status field the engine does not read yet), N-7 (floor above a published commit: M8's list, below), N-9 (`local.rs` threshold: harmless, `put_large` is correct for any size); Opus N4 (a local `Io` retried silently in the worker: consistent enough, a log line is not worth a counter), N5 (`gc/` listed every 100 ms: a readdir), N6 (`StopReason::Local` carrying remote errors: wording), N9 (the replay compares pins at the end only).
+
+Added to the M8 list: with C7 no longer raising the floor, a floor **above** a commit just published means "publishing below the floor" and should stop (Fable N-7); `begin` is called under the coordinator hold (S-7 keeps late pins, but the engine should not cut during reconcile).
