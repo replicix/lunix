@@ -15,7 +15,8 @@ pub struct Observed<'a> {
     /// The acquirer's wall clock.
     pub now: TimeMs,
     /// The highest epoch minted from: `max(chain epoch, pins.max_epoch,
-    /// lease-own.epoch, the highest authentic lease epoch read in this call)`.
+    /// the highest epoch in `state/lease-own`, the highest authentic lease
+    /// epoch read in this call)`.
     pub mint_base: u64,
     /// The local proof for a reclaim: the digest of the lease body read is in
     /// `state/lease-own` (an epoch alone is not proof).
