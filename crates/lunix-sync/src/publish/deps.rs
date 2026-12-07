@@ -1,0 +1,138 @@
+//! The seams the publisher is built from. Small, publisher-owned traits: the
+//! engine (M8) and the tests implement them; none needs an iface change.
+
+use std::path::PathBuf;
+
+use bytes::Bytes;
+use lunix_format::paths;
+use lunix_format::{CommitSeq, Epoch, ObjId};
+use lunix_iface::{Error, Result};
+
+/// A bucket object the publisher uploads from a local sealed file.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, PartialOrd, Ord)]
+pub enum ObjRef {
+    /// `segments/<seg>`.
+    Segment(ObjId),
+    /// `map/<pack>`.
+    MapPack(ObjId),
+    /// `index/<run>`.
+    IndexRun(ObjId),
+    /// `gc/<pass>` evidence.
+    Evidence(u64),
+}
+
+impl ObjRef {
+    /// The bucket-relative key (the only place a key is built).
+    ///
+    /// # Errors
+    /// `Invalid` for pass 0.
+    pub fn key(self) -> Result<String> {
+        match self {
+            Self::Segment(id) => Ok(paths::segment(id)),
+            Self::MapPack(id) => Ok(paths::map_pack(id)),
+            Self::IndexRun(id) => Ok(paths::index_run(id)),
+            Self::Evidence(p) => {
+                paths::gc_pass(p).map_err(|_| Error::invalid("gc pass numbers start at 1"))
+            }
+        }
+    }
+
+    /// The epoch the object id carries (`None` for evidence).
+    pub fn id_epoch(self) -> Option<u64> {
+        match self {
+            Self::Segment(id) | Self::MapPack(id) | Self::IndexRun(id) => Some(id.epoch()),
+            Self::Evidence(_) => None,
+        }
+    }
+}
+
+/// A sealed local object, ready to upload.
+#[derive(Clone, Debug)]
+pub enum Local {
+    /// In memory.
+    Bytes(Bytes),
+    /// A file of `len` bytes (read part by part by the client).
+    File {
+        /// Where.
+        path: PathBuf,
+        /// Its length.
+        len: u64,
+    },
+}
+
+impl Local {
+    /// Length in bytes.
+    pub fn len(&self) -> u64 {
+        match self {
+            Self::Bytes(b) => u64::try_from(b.len()).unwrap_or(u64::MAX),
+            Self::File { len, .. } => *len,
+        }
+    }
+
+    /// True for an empty object.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+/// Reads sealed local files as the bytes that upload verbatim (D9).
+///
+/// A missing object is `NotFound`, which the publisher treats as fatal for
+/// the volume (never as a skip): the `Unpublished` pin and M12's rule make it
+/// impossible.
+pub trait LocalObjects: Send + Sync {
+    /// The size of the sealed file.
+    ///
+    /// # Errors
+    /// `NotFound` when it is gone, `Io` otherwise.
+    fn len(&self, obj: ObjRef) -> Result<u64>;
+
+    /// The sealed file.
+    ///
+    /// # Errors
+    /// As [`len`](Self::len).
+    fn open(&self, obj: ObjRef) -> Result<Local>;
+}
+
+/// Journal bytes admitted since this attach (monotone). M8 implements it over
+/// the journal admission counter; `CommitPublished::bytes_admitted` is taken
+/// from the same counter.
+pub trait AdmittedBytes: Send + Sync {
+    /// Bytes admitted so far.
+    fn admitted(&self) -> u64;
+}
+
+/// A test hook at each durable step, as `ClaimPoints` is for the claim: the
+/// process-level `crashpoint!` of the same name is compiled out unless the
+/// `crashpoints` feature is on. `Err` makes the publisher die at once: no
+/// further request leaves, as if the process had been killed there.
+pub trait PublishPoints: Send + Sync {
+    /// Called at the named point.
+    ///
+    /// # Errors
+    /// Whatever the injected fault is.
+    fn hit(&self, name: &'static str) -> Result<()>;
+}
+
+/// The hook of a real run: never fails.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct NoPoints;
+
+impl PublishPoints for NoPoints {
+    fn hit(&self, _name: &'static str) -> Result<()> {
+        Ok(())
+    }
+}
+
+/// `state/sync`: the publication hint (FZ4, local only, rebuildable).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct SyncHint {
+    /// The lease epoch of the attach that wrote it.
+    pub epoch: Epoch,
+    /// The newest commit confirmed on the authority.
+    pub tip: CommitSeq,
+    /// BLAKE3 of that commit's stored bytes.
+    pub tip_hash: [u8; 32],
+    /// The newest `gc/<pass>` evidence object uploaded.
+    pub evidence_high: u64,
+}

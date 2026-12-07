@@ -108,6 +108,21 @@ impl PinSource for LocalVolume {
 }
 
 impl GcStateStore for LocalVolume {
+    fn seed_pass_floor(&self, high: u64) {
+        self.inner
+            .pass_floor
+            .fetch_max(high, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn next_pass(&self) -> Result<u64> {
+        let local = self.evidence_passes()?.last().copied().unwrap_or(0);
+        let floor = self
+            .inner
+            .pass_floor
+            .load(std::sync::atomic::Ordering::SeqCst);
+        Ok(local.max(floor).saturating_add(1))
+    }
+
     fn load_condemned(&self) -> Result<Option<Condemned>> {
         let path = self.inner.path(&lpath::state_gc_condemned());
         // It is a hint: absent, oversized or undecodable all mean "re-mark".

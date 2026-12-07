@@ -1475,7 +1475,7 @@ impl Gc {
             return Ok(0);
         }
         let passes = view.state.evidence_passes()?;
-        let pass = passes.last().copied().unwrap_or(0) + 1;
+        let pass = view.state.next_pass()?;
         view.state
             .put_evidence(pass, &ctx.evidence.finish(view.clock.now()))?;
         // The local bound: the newest EVIDENCE_KEEP objects stay; at most

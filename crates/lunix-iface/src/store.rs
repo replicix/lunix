@@ -436,6 +436,23 @@ pub trait GcStateStore: Send + Sync {
     /// when there was no such object. The collector prunes the oldest objects
     /// beyond its local bound (gc.md).
     fn delete_evidence(&self, pass: u64) -> Result<bool>;
+
+    /// Tells the store the highest `gc/<pass>` object the **bucket** already
+    /// holds (phase 2, G12 and FZ5): a new owner or an import has an empty
+    /// local directory while an earlier owner's `gc/` objects exist, and a
+    /// create-only upload of a colliding number would be lost. In memory, per
+    /// attach, never lowers; the caller (the attach) seeds it before the first
+    /// pass. No default body: an implementation that forgot it must not
+    /// compile.
+    fn seed_pass_floor(&self, high: u64);
+
+    /// The number the next evidence object takes: one above the highest of the
+    /// local objects and the seeded floor. After `seed_pass_floor(h)` it is
+    /// greater than `h`.
+    ///
+    /// # Errors
+    /// `Io` from listing the local objects.
+    fn next_pass(&self) -> Result<u64>;
 }
 
 /// What the open-time orphan sweep (N2) keeps.

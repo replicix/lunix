@@ -220,6 +220,7 @@ macro_rules! contract_store_suite {
                     checkpoint_is_a_double_slot_hint,
                     evidence_is_create_only,
                     evidence_can_be_deleted,
+                    seeded_pass_floor_raises_the_next_pass,
                     condemned_list_round_trips,
                     sweep_deletes_only_unnamed_orphans_above_the_mark,
                     rollback_floor_is_raise_only,
