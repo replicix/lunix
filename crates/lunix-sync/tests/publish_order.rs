@@ -37,7 +37,7 @@ fn run_seed(mode: CryptoMode, chunk: u32, seed: u64) {
             .0;
     }
     w.wait_published(last);
-    w.check_order(&pre);
+    w.check_order_n(&pre, 12);
     w.assert_chains_equal();
     assert!(
         w.publisher().status().pinned == 0,
@@ -105,7 +105,8 @@ fn checker_accepts_a_good_log() {
         op(2, OpKind::Put, "commits/0000000000000005", Some(2)),
         op(3, OpKind::Put, "commits/0000000000000006", Some(3)),
     ];
-    check_order(&ops, &names, &HashSet::new()).expect("good");
+    let (c, n) = check_order(&ops, &names, &HashSet::new()).expect("good");
+    assert_eq!((c, n), (2, 2));
 }
 
 #[test]

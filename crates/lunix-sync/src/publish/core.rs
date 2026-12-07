@@ -324,6 +324,14 @@ impl Main {
             Ok(b) => b,
             Err(e) => return Err(self.local_err(e, "read a local commit")),
         };
+        // The commit PUT is the one `fill` read: it must still link to the
+        // published tip (a store that changed under us stops here).
+        if self.entries[0].parent_hash != self.tip_hash {
+            return Err(self.sh.stop_with(StopReason::ChainDiverged {
+                slot: seq.0,
+                why: "the local commit does not link to the published tip",
+            }));
+        }
         match kind {
             CommitKind::Full => self.put_commit(&bytes)?,
             CommitKind::Epoch | CommitKind::Config => {
@@ -387,7 +395,26 @@ impl Main {
                     if self.read_occupant(seq, bytes)? {
                         break;
                     }
-                    // The occupant vanished: send again.
+                    // The slot was taken and is empty again: another owner's GC
+                    // passed it. Do not send blind: back off, then look at the
+                    // slot above (a commit there is a hole, not a free slot);
+                    // the gate re-checks the lease on the next turn.
+                    self.sh.backoff(attempt);
+                    attempt = attempt.saturating_add(1);
+                    let permit = self.sh.permit(Class::Commit)?;
+                    match self.sh.net.commit_exists(permit, CommitSeq(seq.0.saturating_add(1))) {
+                        Ok(true) => {
+                            return Err(self.sh.stop_with(StopReason::ChainDiverged {
+                                slot: seq.0,
+                                why: "the slot is empty below a later commit (deleted by another owner)",
+                            }))
+                        }
+                        Ok(false) => {}
+                        Err(e) if Self::retryable(&e) => {
+                            self.count_retry(&e);
+                        }
+                        Err(e) => return Err(self.local_err(e, "look above a vanished slot")),
+                    }
                 }
                 Err(e) if Self::retryable(&e) => {
                     self.count_retry(&e);

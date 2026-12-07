@@ -17,8 +17,15 @@ pub(crate) fn run(sh: Arc<Shared>) {
         }
         let task = {
             let mut core = lock(&sh.core);
-            match core.tasks.pop_front() {
-                Some(t) => Some(t),
+            let fits = core
+                .tasks
+                .front()
+                .is_some_and(|t| core.reading == 0 || core.reading.saturating_add(t.len) <= sh.cfg.inflight_budget);
+            match if fits { core.tasks.pop_front() } else { None } {
+                Some(t) => {
+                    core.reading = core.reading.saturating_add(t.len);
+                    Some(t)
+                }
                 None => {
                     let _ = sh
                         .bell
@@ -31,6 +38,7 @@ pub(crate) fn run(sh: Arc<Shared>) {
         let Some(t) = task else { continue };
         let outcome = upload(&sh, t);
         let mut core = lock(&sh.core);
+        core.reading = core.reading.saturating_sub(t.len);
         if core.gen == t.gen {
             core.inflight.remove(&t.obj);
             core.inflight_bytes = core.inflight_bytes.saturating_sub(t.len);

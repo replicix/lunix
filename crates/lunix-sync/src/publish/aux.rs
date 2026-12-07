@@ -75,6 +75,14 @@ pub(crate) fn evidence_loop(sh: Arc<Shared>) {
             wait(&sh);
             continue;
         }
+        // `evidence_high` came from a hint that may outlive the local `gc/`
+        // (a wiped directory, an import): a value above everything the local
+        // store and the seeded floor can hold is not ours.
+        let bound = sh.d.gc.next_pass().map_or(u64::MAX, |n| n.saturating_sub(1));
+        if sh.evidence_high.load(Ordering::SeqCst) > bound {
+            tracing::warn!(bound, "evidence_high is above the local passes: dropped");
+            sh.evidence_high.store(0, Ordering::SeqCst);
+        }
         let high = sh.evidence_high.load(Ordering::SeqCst);
         let next = match sh.d.gc.evidence_passes() {
             Ok(p) => p.into_iter().find(|&p| p > high),

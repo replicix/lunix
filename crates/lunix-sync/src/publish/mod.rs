@@ -215,6 +215,9 @@ pub enum PublishError {
     /// `begin` while the publisher is not `Idle`.
     #[error("the publisher is not idle")]
     NotIdle,
+    /// `confirm` while the publisher is not in `Backlog`.
+    #[error("the publisher is not in the backlog state")]
+    NotBacklog,
     /// The base of `begin` is not what the bucket holds at that slot.
     #[error("the bucket does not hold the reconciled tip {slot} byte for byte: {why}")]
     BaseMismatch {
@@ -301,6 +304,7 @@ pub(crate) struct Counters {
     pub(crate) evidence_collided: AtomicU64,
     pub(crate) floor_io: AtomicU64,
     pub(crate) hint_io: AtomicU64,
+    pub(crate) permits: AtomicU64,
 }
 
 /// A copy of the counters.
@@ -332,6 +336,9 @@ pub struct CounterSnapshot {
     pub floor_io: u64,
     /// Hint writes that failed.
     pub hint_io: u64,
+    /// Permits the gate minted: calls the publisher started. Constant after a
+    /// latch (the fence tests assert that).
+    pub permits: u64,
 }
 
 /// A snapshot for the status.
@@ -435,6 +442,9 @@ pub(crate) struct Core {
     pub(crate) tasks: VecDeque<Task>,
     pub(crate) inflight: HashSet<ObjRef>,
     pub(crate) inflight_bytes: u64,
+    /// Bytes of the objects the workers hold in memory now: taken at pop time,
+    /// so resident bytes are at most the budget plus one object.
+    pub(crate) reading: u64,
 }
 
 pub(crate) struct Shared {
@@ -448,6 +458,7 @@ pub(crate) struct Shared {
     /// Wakes `drain` (waits on `core`).
     pub(crate) done: Condvar,
     state: AtomicU8,
+    state_lock: Mutex<()>,
     reason: Mutex<Option<StopReason>>,
     raced: Mutex<Option<(u64, u64)>>,
     pub(crate) stop: AtomicBool,
@@ -460,6 +471,8 @@ pub(crate) struct Shared {
     pub(crate) head_target: AtomicU64,
     pub(crate) evidence_high: AtomicU64,
     pub(crate) tip_info: Mutex<(CommitSeq, [u8; 32])>,
+    /// One writer of `state/sync` at a time, snapshot and store together.
+    pub(crate) hint_lock: Mutex<()>,
     /// The claimed EPOCH slot + 1 (0 = none yet).
     pub(crate) claimed_slot: AtomicU64,
     pub(crate) c: Counters,
@@ -488,10 +501,54 @@ impl Shared {
         self.state.load(Ordering::SeqCst)
     }
 
-    pub(crate) fn set_state(&self, s: u8) {
-        self.state.store(s, Ordering::SeqCst);
+    /// Terminal precedence: Dead > fatal Stopped > Fenced > Stopped. A fatal
+    /// stop (`LocalObjectMissing`, `FloorFork`) is never hidden by a fence, and
+    /// a fence is never overwritten by an ordinary stop.
+    fn rank(state: u8, fatal: bool) -> u8 {
+        match state {
+            S_STOPPED if fatal => 5,
+            S_STOPPED => 3,
+            S_FENCED => 4,
+            S_DEAD => 6,
+            _ => 0,
+        }
+    }
+
+    /// A transition between the non-terminal states (`Idle`, `Backlog`,
+    /// `Live`): only from `from`, never out of a terminal state. All writers
+    /// of the state byte hold `state_lock`, so the check and the store are one
+    /// step (readers stay lock-free).
+    pub(crate) fn transition(&self, from: &[u8], to: u8) -> bool {
+        let _g = lock(&self.state_lock);
+        let cur = self.state_u8();
+        if !from.contains(&cur) {
+            return false;
+        }
+        self.state.store(to, Ordering::SeqCst);
         self.bell.notify_all();
         self.done.notify_all();
+        true
+    }
+
+    /// Enters a terminal state if it outranks the current one. The first
+    /// reason of a rank wins.
+    pub(crate) fn raise(&self, to: u8, reason: Option<StopReason>) -> bool {
+        let _g = lock(&self.state_lock);
+        let cur = self.state_u8();
+        let cur_fatal = cur == S_STOPPED
+            && lock(&self.reason).as_ref().is_some_and(StopReason::is_fatal);
+        let new_fatal = reason.as_ref().is_some_and(StopReason::is_fatal);
+        let (cr, nr) = (Self::rank(cur, cur_fatal), Self::rank(to, new_fatal));
+        if nr <= cr {
+            return false;
+        }
+        if let Some(r) = reason {
+            *lock(&self.reason) = Some(r);
+        }
+        self.state.store(to, Ordering::SeqCst);
+        self.bell.notify_all();
+        self.done.notify_all();
+        true
     }
 
     pub(crate) fn public_state(&self) -> PublishState {
@@ -509,30 +566,21 @@ impl Shared {
         }
     }
 
-    /// Stops publication for good (until the process restarts). The first
-    /// reason wins; a fenced or dead publisher keeps that state.
+    /// Stops publication for good (until the process restarts). A fatal reason
+    /// outranks a fence, a fence outranks an ordinary stop (`raise`).
     pub(crate) fn stop_with(&self, reason: StopReason) -> Halt {
-        if self.state_u8() == S_FENCED || self.state_u8() == S_DEAD {
-            return Halt::Stopped;
-        }
         if reason.is_fatal() {
             tracing::error!(%reason, "publication stopped; the volume needs an operator");
         } else {
             tracing::error!(%reason, "publication stopped");
         }
-        let mut r = lock(&self.reason);
-        if r.is_none() {
-            *r = Some(reason);
-        }
-        drop(r);
-        self.set_state(S_STOPPED);
+        self.raise(S_STOPPED, Some(reason));
         Halt::Stopped
     }
 
     pub(crate) fn latch_fenced(&self) -> Halt {
-        if self.state_u8() != S_DEAD {
+        if self.raise(S_FENCED, None) {
             tracing::error!(epoch = self.d.auth.epoch().0, "fenced: publication stops");
-            self.set_state(S_FENCED);
         }
         Halt::Fenced
     }
@@ -544,7 +592,7 @@ impl Shared {
             Err(e) => {
                 tracing::warn!(point = name, error = %e, "publisher killed by the hook");
                 self.dead.store(true, Ordering::SeqCst);
-                self.set_state(S_DEAD);
+                self.raise(S_DEAD, None);
                 Err(Halt::Dead)
             }
         }
@@ -583,6 +631,7 @@ impl Shared {
                 return Err(Halt::Idle);
             }
             if !wait {
+                self.c.permits.fetch_add(1, Ordering::SeqCst);
                 return Ok(Permit::mint());
             }
             self.nap();
@@ -622,7 +671,7 @@ impl Shared {
             core.present.clear();
             core.cmd = None;
         }
-        self.set_state(S_IDLE);
+        self.transition(&[S_BACKLOG, S_LIVE], S_IDLE);
     }
 }
 
@@ -642,13 +691,25 @@ impl CommitObserver for Handle {
         let sh = &self.0;
         // P1: the pin first, so GC and the merge retire never see the commit
         // unpinned (the coordinator mutex orders this before C7 and C10).
-        lock(&sh.pins).insert(info.commit_seq.0);
+        {
+            let mut pins = lock(&sh.pins);
+            // A commit at or below the published tip was published before this
+            // late call: it takes no pin and no edge (P5 drops the pin and
+            // raises `tip_plus1` under this same lock).
+            if info.commit_seq.0 < sh.tip_plus1.load(Ordering::SeqCst) {
+                return;
+            }
+            pins.insert(info.commit_seq.0);
+        }
         if point!(sh, "sync.enqueue.after_pin").is_err() {
             return;
         }
-        lock(&sh.core)
-            .edges
-            .insert(info.commit_seq.0, info.bytes_admitted);
+        {
+            let mut core = lock(&sh.core);
+            if info.commit_seq.0 >= sh.tip_plus1.load(Ordering::SeqCst) {
+                core.edges.insert(info.commit_seq.0, info.bytes_admitted);
+            }
+        }
         sh.bell.notify_all();
     }
 }
@@ -688,6 +749,19 @@ impl SpacePressure for Handle {
         match self.0.drain_rate.load(Ordering::SeqCst) {
             0 => None,
             r => Some(r),
+        }
+    }
+}
+
+/// Stops publication with a reason when a thread dies by panic (a worker's
+/// object would otherwise stay in flight for ever, the state `Live`).
+struct ThreadGuard(Arc<Shared>, &'static str);
+
+impl Drop for ThreadGuard {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.0
+                .stop_with(StopReason::Local(format!("the {} thread panicked", self.1)));
         }
     }
 }
@@ -754,6 +828,7 @@ impl Publisher {
             bell: Condvar::new(),
             done: Condvar::new(),
             state: AtomicU8::new(S_IDLE),
+            state_lock: Mutex::new(()),
             reason: Mutex::new(None),
             raced: Mutex::new(None),
             stop: AtomicBool::new(false),
@@ -765,43 +840,68 @@ impl Publisher {
             head_target: AtomicU64::new(0),
             evidence_high: AtomicU64::new(evidence_high),
             tip_info: Mutex::new((CommitSeq(0), [0; 32])),
+            hint_lock: Mutex::new(()),
             claimed_slot: AtomicU64::new(0),
             c: Counters::default(),
         });
-        let mut threads = Vec::new();
-        let spawn = |name: String, f: Box<dyn FnOnce() + Send>| {
-            std::thread::Builder::new()
-                .name(name)
-                .spawn(f)
-                .map_err(|e| PublishError::Local {
-                    op: "spawn a publisher thread",
-                    source: Error::Io(e),
-                })
-        };
+        let mut threads: Vec<JoinHandle<()>> = Vec::new();
+        let mut plan: Vec<(String, Box<dyn FnOnce() + Send>)> = Vec::new();
         {
             let s = sh.clone();
-            threads.push(spawn("pub-main".into(), Box::new(move || core::run(s)))?);
+            plan.push((
+                "pub-main".into(),
+                Box::new(move || {
+                    let _g = ThreadGuard(s.clone(), "main");
+                    core::run(s);
+                }),
+            ));
         }
         for i in 0..workers {
             let s = sh.clone();
-            threads.push(spawn(
+            plan.push((
                 format!("pub-up-{i}"),
-                Box::new(move || pool::run(s)),
-            )?);
+                Box::new(move || {
+                    let _g = ThreadGuard(s.clone(), "upload");
+                    pool::run(s);
+                }),
+            ));
         }
         {
             let s = sh.clone();
-            threads.push(spawn(
+            plan.push((
                 "pub-head".into(),
-                Box::new(move || aux::head_loop(s)),
-            )?);
+                Box::new(move || {
+                    let _g = ThreadGuard(s.clone(), "head");
+                    aux::head_loop(s);
+                }),
+            ));
         }
         {
             let s = sh.clone();
-            threads.push(spawn(
+            plan.push((
                 "pub-evidence".into(),
-                Box::new(move || aux::evidence_loop(s)),
-            )?);
+                Box::new(move || {
+                    let _g = ThreadGuard(s.clone(), "evidence");
+                    aux::evidence_loop(s);
+                }),
+            ));
+        }
+        for (name, f) in plan {
+            match std::thread::Builder::new().name(name).spawn(f) {
+                Ok(t) => threads.push(t),
+                Err(e) => {
+                    // Stop what already runs: no thread outlives a failed open.
+                    sh.stop.store(true, Ordering::SeqCst);
+                    sh.bell.notify_all();
+                    for t in threads {
+                        let _ = t.join();
+                    }
+                    return Err(PublishError::Local {
+                        op: "spawn a publisher thread",
+                        source: Error::Io(e),
+                    });
+                }
+            }
         }
         Ok(Self { sh, threads })
     }
@@ -886,7 +986,7 @@ impl Publisher {
         // The newest FULL at or below the base: its lists are on the bucket.
         let (present, prev_runs) = self.base_lists(seq)?;
         // Pins: drop up to the base, re-derive the rest from the store.
-        let floor_pins = self.local_fulls_above(seq)?;
+        let (floor_pins, highest) = self.local_fulls_above(seq)?;
         // A hint above the bucket is expected after a failed floor raise or a
         // lost PUT; only the floor check (R4) judges rollback.
         if let Ok(Some(h)) = sh.d.hint.load() {
@@ -898,7 +998,15 @@ impl Publisher {
                 );
             }
         }
-        *lock(&sh.pins) = floor_pins;
+        {
+            // Replace under the lock; a pin `committed()` added for a commit
+            // above everything the listing saw stays.
+            let mut pins = lock(&sh.pins);
+            let old = std::mem::take(&mut *pins);
+            *pins = floor_pins;
+            pins.extend(old.range(highest.saturating_add(1)..).copied());
+            sh.tip_plus1.store(seq.0.saturating_add(1), Ordering::SeqCst);
+        }
         *lock(&sh.raced) = None;
         {
             let mut core = lock(&sh.core);
@@ -923,7 +1031,7 @@ impl Publisher {
         sh.drain_rate.store(0, Ordering::SeqCst);
         *lock(&sh.tip_info) = (seq, local_hash);
         sh.d.auth.note_tip(seq);
-        sh.set_state(S_BACKLOG);
+        sh.transition(&[S_IDLE], S_BACKLOG);
         Ok(())
     }
 
@@ -969,13 +1077,14 @@ impl Publisher {
     fn local_fulls_above(
         &self,
         base: CommitSeq,
-    ) -> std::result::Result<BTreeSet<u64>, PublishError> {
+    ) -> std::result::Result<(BTreeSet<u64>, u64), PublishError> {
         let sh = &self.sh;
         let infos = sh.d.commits.list().map_err(|source| PublishError::Local {
             op: "list local commits",
             source,
         })?;
         let mut out = BTreeSet::new();
+        let highest = infos.iter().map(|i| i.seq.0).max().unwrap_or(0);
         for info in infos.into_iter().filter(|i| i.seq > base) {
             let bytes =
                 sh.d.commits
@@ -995,7 +1104,7 @@ impl Publisher {
                 out.insert(info.seq.0);
             }
         }
-        Ok(out)
+        Ok((out, highest))
     }
 
     /// Waits until the authority tip reaches `target` (backlog at attach, the
@@ -1061,7 +1170,11 @@ impl Publisher {
         let sh = &self.sh;
         token.check(&sh.d.auth_volume(), &sh.d.auth)?;
         if sh.state_u8() != S_BACKLOG {
-            return Err(PublishError::NotIdle);
+            return Err(match sh.public_state() {
+                PublishState::Stopped(r) => PublishError::Stopped(r),
+                PublishState::Fenced => PublishError::Fenced,
+                _ => PublishError::NotBacklog,
+            });
         }
         let tip = sh.tip_plus1.load(Ordering::SeqCst).saturating_sub(1);
         if token.slot().0 != tip.saturating_add(1) {
@@ -1072,7 +1185,13 @@ impl Publisher {
         }
         sh.claimed_slot
             .store(token.slot().0.saturating_add(1), Ordering::SeqCst);
-        sh.set_state(S_LIVE);
+        if !sh.transition(&[S_BACKLOG], S_LIVE) {
+            return Err(match sh.public_state() {
+                PublishState::Stopped(r) => PublishError::Stopped(r),
+                PublishState::Fenced => PublishError::Fenced,
+                _ => PublishError::NotBacklog,
+            });
+        }
         Ok(())
     }
 
@@ -1148,6 +1267,7 @@ impl Shared {
             evidence_collided: g(&c.evidence_collided),
             floor_io: g(&c.floor_io),
             hint_io: g(&c.hint_io),
+            permits: g(&c.permits),
         }
     }
 }

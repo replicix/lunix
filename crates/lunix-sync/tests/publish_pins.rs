@@ -49,34 +49,32 @@ fn pin_dropped_only_after_confirm() {
         w.wait_published(last);
         let snaps = snaps.lock().unwrap_or_else(|p| p.into_inner()).clone();
         let mut checked = 0;
-        for (at, roots, on_bucket) in &snaps {
-            // Up to and including `account.after_hint` the published commit is
-            // still a root; the pin goes after.
-            if matches!(
-                at.as_str(),
-                "sync.commit.before_put"
-                    | "sync.commit.after_put"
-                    | "sync.account.after_floor"
-                    | "sync.account.after_hint"
-            ) {
-                assert!(
-                    !roots.is_empty(),
-                    "{mode:?}: {at}: the pin of the commit in flight is gone"
-                );
+        for name in [
+            "sync.commit.before_put",
+            "sync.commit.after_put",
+            "sync.account.after_floor",
+            "sync.account.after_hint",
+        ] {
+            let hits: Vec<_> = snaps.iter().filter(|(at, ..)| at == name).collect();
+            assert_eq!(hits.len(), 3, "{mode:?}: {name} is hit once per FULL");
+            for (k, (_, roots, on_bucket)) in hits.iter().enumerate() {
+                // Sequential commits after the EPOCH at 4: the k-th hit is the
+                // publication of commit 5 + k, whose root is the lowest.
+                let seq = 5 + u64::try_from(k).expect("small");
+                assert_eq!(roots.first(), Some(&seq), "{mode:?}: {name}: the root of the commit in flight");
+                if name == "sync.commit.before_put" {
+                    assert!(on_bucket.is_none(), "{mode:?}: {name}: not on the bucket yet");
+                } else {
+                    assert_eq!(
+                        on_bucket.as_deref(),
+                        w.eng.local_get(seq).as_deref(),
+                        "{mode:?}: {name}: the bucket holds the commit byte for byte"
+                    );
+                }
                 checked += 1;
             }
-            if at == "sync.account.after_hint" || at == "sync.commit.after_put" {
-                assert!(
-                    on_bucket.is_some(),
-                    "{mode:?}: {at}: the bucket must hold the commit by now"
-                );
-            }
         }
-        assert!(
-            checked >= 12,
-            "{mode:?}: the probe saw the four points of three commits ({checked})"
-        );
+        assert_eq!(checked, 12);
         assert!(pins.roots().expect("roots").is_empty());
-        let _ = CryptoMode::Plain;
     }
 }

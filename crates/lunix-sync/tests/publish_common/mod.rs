@@ -22,7 +22,7 @@ use lunix_format::{
     CommitSeq, CryptoMode, DekGen, Epoch, FamilyId, IdLen, ObjId, Profile, TimeMs, WriteSeq,
 };
 use lunix_iface::clock::{Clock, ManualClock};
-use lunix_iface::store::{CommitInfo, CommitStore, PinSource};
+use lunix_iface::store::{CommitInfo, CommitStore, PinSource, VolumeDir};
 use lunix_iface::sync::{AuthorityState, CommitPublished, ControlCommits};
 use lunix_iface::{Error, ErrorKind, Result};
 use lunix_s3fault::{Calls, Fault, Latency, OpKind, OpRecord, PartitionMode, Select};
@@ -30,6 +30,7 @@ use lunix_sync::chain::{
     ClaimError, Claimed, EpochClaim, NoPoints as NoClaimPoints, ReconciledTip,
 };
 use lunix_sync::lease::{AcquireMode, Authority, LeaseConfig};
+use lunix_sync::publish::SyncHintStore;
 use lunix_sync::publish::{
     AdmittedBytes, Drained, Local, LocalObjects, MemSyncHint, ObjRef, PublishConfig, PublishDeps,
     PublishError, PublishPoints, Publisher,
@@ -170,7 +171,7 @@ impl CommitStore for FeedCommits {
     }
 }
 
-type Probe = Arc<dyn Fn(&str) + Send + Sync>;
+pub type Probe = Arc<dyn Fn(&str) + Send + Sync>;
 
 /// The hook: counts every point, can kill at the Nth hit of one name, and
 /// runs an invariant probe at every hit.
@@ -264,6 +265,22 @@ impl Drop for Pump {
         if let Some(t) = self.t.take() {
             let _ = t.join();
         }
+    }
+}
+
+/// The invariant probe and what it saw.
+pub struct Inv {
+    pub bad: Arc<Mutex<Vec<String>>>,
+    pub evals: Arc<AtomicU64>,
+    pub run: Probe,
+}
+
+impl Inv {
+    /// Fails when a violation was recorded or the probe never evaluated.
+    pub fn assert_clean(&self, what: &str) {
+        let bad = lock(&self.bad).clone();
+        assert!(bad.is_empty(), "{what}: {bad:?}");
+        assert!(self.evals.load(Ordering::SeqCst) > 0, "{what}: the probe never evaluated");
     }
 }
 
@@ -730,19 +747,31 @@ impl World {
         self.feed_as(self.cur_epoch_now(), f, false)
     }
 
-    /// The S-6c invariant, for a probe: every local FULL above the bucket tip at
-    /// `base` that is not a pin root stands byte-equal on the bucket.
-    pub fn invariant_probe(&self, base: u64) -> Arc<Mutex<Vec<String>>> {
+    /// The S-6c and FZ6 invariants, installed as the probe of the hook: every
+    /// local FULL above `base` that is not a pin root stands byte-equal on the
+    /// bucket; the rollback floor and the hint name a commit the bucket holds
+    /// with that hash. `Inv::run` evaluates them once, now.
+    pub fn invariant_probe(&self, base: u64) -> Inv {
         let bad: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
-        let bad2 = bad.clone();
+        let evals = Arc::new(AtomicU64::new(0));
+        let (bad2, evals2) = (bad.clone(), evals.clone());
         let pins = self.publisher().pins();
         let eng = self.eng.clone();
         let backend = self.rig.env.other_backend("probe").1;
         let feeding = self.feeding.clone();
-        self.points.probe(Arc::new(move |at: &str| {
+        let store = self.store.clone();
+        let hint = self.hint.clone();
+        let codec = self.codec();
+        let run: Probe = Arc::new(move |at: &str| {
             // A commit between the local write and its report is not yet a
             // pin root: skip while the feeder is inside that window.
             let Ok(_g) = feeding.try_lock() else { return };
+            let on_bucket = |s: u64| {
+                let key = backend
+                    .volume_key(&lunix_format::paths::commit(CommitSeq(s)))
+                    .expect("key");
+                backend.get(&key, 1 << 22).ok().map(|g| g.body.to_vec())
+            };
             let roots: HashSet<u64> = pins
                 .roots()
                 .expect("roots")
@@ -757,21 +786,40 @@ impl World {
                 if roots.contains(&s) {
                     continue;
                 }
-                let key = backend
-                    .volume_key(&lunix_format::paths::commit(CommitSeq(s)))
-                    .expect("key");
-                let got = backend.get(&key, 1 << 22).ok().map(|g| g.body.to_vec());
-                if got.as_deref() != Some(local.as_slice()) {
-                    // A control commit above the tip that the publisher has
-                    // not looked at yet is allowed to be unpinned and present
-                    // (bucket first); anything else is a violation.
+                if on_bucket(s).as_deref() != Some(local.as_slice()) {
                     lock(&bad2).push(format!(
                         "at {at}: local commit {s} is not pinned and not on the bucket"
                     ));
                 }
             }
-        }));
-        bad
+            // FZ6: the floor is raised only for a commit the bucket holds.
+            if let Some(f) = store.rollback_floor().expect("floor") {
+                if f.max_commit_seq.0 > base {
+                    let ok = on_bucket(f.max_commit_seq.0)
+                        .is_some_and(|b| codec.object_hash(&b) == f.tip_hash);
+                    if !ok {
+                        lock(&bad2).push(format!(
+                            "at {at}: the floor {} is not a commit the bucket holds",
+                            f.max_commit_seq.0
+                        ));
+                    }
+                }
+            }
+            if let Some(h) = hint.load().expect("hint") {
+                if h.tip.0 > base {
+                    let ok = on_bucket(h.tip.0).is_some_and(|b| codec.object_hash(&b) == h.tip_hash);
+                    if !ok {
+                        lock(&bad2).push(format!(
+                            "at {at}: the hint tip {} is not a commit the bucket holds",
+                            h.tip.0
+                        ));
+                    }
+                }
+            }
+            evals2.fetch_add(1, Ordering::SeqCst);
+        });
+        self.points.probe(run.clone());
+        Inv { bad, evals, run }
     }
 
     /// Waits until the publisher's authority tip reaches `seq` (bounded).
@@ -871,9 +919,22 @@ impl World {
 
     /// The order check over the whole op log (every handle, every run).
     pub fn check_order(&self, pre: &HashSet<String>) {
+        self.check_order_n(pre, 1);
+    }
+
+    /// As `check_order`, and fails when it looked at fewer than `min_commits`
+    /// commit PUTs or at no named object (a checker that saw nothing proves
+    /// nothing).
+    pub fn check_order_n(&self, pre: &HashSet<String>, min_commits: usize) {
         let ops = self.rig.env.bucket.ops();
-        if let Err(e) = check_order(&ops, &|s| self.names(s), pre) {
-            panic!("order violated: {e}\n{}", self.rig.env.bucket.ops_text());
+        match check_order(&ops, &|s| self.names(s), pre) {
+            Err(e) => panic!("order violated: {e}\n{}", self.rig.env.bucket.ops_text()),
+            Ok((commits, objects)) => {
+                assert!(
+                    commits >= min_commits && objects > 0,
+                    "the order check saw {commits} commit PUTs and {objects} named objects (wanted >= {min_commits} and > 0)"
+                );
+            }
         }
     }
 
@@ -914,8 +975,9 @@ pub fn check_order(
     ops: &[OpRecord],
     names: &dyn Fn(u64) -> Vec<String>,
     pre: &HashSet<String>,
-) -> std::result::Result<(), String> {
+) -> std::result::Result<(usize, usize), String> {
     let mut applied: HashMap<String, u64> = HashMap::new();
+    let mut named = 0usize;
     let mut commits: Vec<(u64, u64, String)> = Vec::new();
     let mut puts: Vec<&OpRecord> = ops
         .iter()
@@ -944,6 +1006,7 @@ pub fn check_order(
         }
         last = Some(*n);
         for obj in names(*n) {
+            named += 1;
             let ok = pre.contains(&obj) || applied.get(&obj).is_some_and(|a| a < seq);
             if !ok {
                 return Err(format!(
@@ -952,7 +1015,7 @@ pub fn check_order(
             }
         }
     }
-    Ok(())
+    Ok((commits.len(), named))
 }
 
 /// A seeded generator of fault scripts on one handle.

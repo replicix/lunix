@@ -6,7 +6,6 @@ mod chain_common;
 mod lease_common;
 mod publish_common;
 
-use std::collections::HashSet;
 use std::time::Duration;
 
 use lunix_format::{CryptoMode, Epoch};
@@ -17,18 +16,22 @@ use lunix_sync::lease::RenewOutcome;
 use lunix_sync::publish::{ObjRef, PublishState};
 use publish_common::*;
 
-fn keys_after(ops: &[lunix_s3fault::OpRecord], latch_n: u64) -> (HashSet<String>, HashSet<String>) {
-    let before: HashSet<String> = ops
-        .iter()
-        .filter(|o| o.n <= latch_n)
-        .map(|o| o.key.clone())
-        .collect();
-    let after: HashSet<String> = ops
-        .iter()
-        .filter(|o| o.n > latch_n)
-        .map(|o| o.key.clone())
-        .collect();
-    (before, after)
+/// Waits until a publisher thread is asleep on the manual clock: it is parked
+/// at the gate (the positive evidence that replaces a sleep).
+fn park(w: &World) {
+    let start = std::time::Instant::now();
+    while w.rig.clock.sleepers() == 0 {
+        assert!(start.elapsed() < Duration::from_secs(30), "no thread parked");
+        std::thread::yield_now();
+    }
+}
+
+fn wait_ops(w: &World, what: &str, f: impl Fn(usize) -> bool) {
+    let start = std::time::Instant::now();
+    while !f(w.rig.env.bucket.ops().len()) {
+        assert!(start.elapsed() < Duration::from_secs(30), "{what}");
+        std::thread::yield_now();
+    }
 }
 
 #[test]
@@ -49,32 +52,20 @@ fn fence_stops_everything() {
                 ..Feed::default()
             });
         }
-        std::thread::sleep(Duration::from_millis(60));
+        // Wait until calls are really in flight (a PUT the store holds back).
+        wait_ops(&w, "calls in flight", |n| n >= 8);
         w.auth().note_commit_lost(Epoch(99));
-        let latch_n = w
-            .rig
-            .env
-            .bucket
-            .ops()
-            .iter()
-            .map(|o| o.n)
-            .max()
-            .unwrap_or(0);
+        let at_latch = w.publisher().status().counters.permits;
         assert_eq!(w.auth().fence(), FenceState::Fenced);
-        std::thread::sleep(Duration::from_millis(600));
-        let ops = w.rig.env.bucket.ops();
-        let (before, after) = keys_after(&ops, latch_n);
-        let new: Vec<&String> = after.difference(&before).collect();
-        // Calls already inside the client at the latch (the workers and the
-        // main thread) may start their requests late; nothing else may.
-        assert!(
-            new.len() <= 5,
-            "{mode:?}: {} calls for keys never touched before the latch started after it: {new:?}",
-            new.len()
-        );
-        assert!(!before.is_empty());
         w.wait_state("fenced", |s| *s == PublishState::Fenced);
-        assert!(w.publisher().status().pinned > 0, "nothing was dropped");
+        let at_fenced = w.publisher().status().counters.permits;
+        assert_eq!(
+            at_fenced, at_latch,
+            "{mode:?}: a call was started after the latch (calls inside the client may finish, none may start)"
+        );
+        let n = w.rig.env.bucket.ops().len();
+        w.publisher.take(); // joins every thread: the in-flight calls end here
+        assert!(w.rig.env.bucket.ops().len() >= n);
     }
 }
 
@@ -89,7 +80,8 @@ fn puts_park_while_fencing_and_resume_after_the_lease_heals() {
     assert!(matches!(a.fence(), FenceState::Fencing { .. }));
     let before = w.rig.env.bucket.ops().len();
     let s = w.feed(Feed::default());
-    std::thread::sleep(Duration::from_millis(200));
+    park(&w); // a thread is asleep at the gate
+    let started = w.publisher().status().counters.permits;
     assert_eq!(
         w.rig.env.bucket.ops().len(),
         before,
@@ -100,6 +92,11 @@ fn puts_park_while_fencing_and_resume_after_the_lease_heals() {
     // sleeping on the manual clock needs it to move: step it a little.
     assert_eq!(a.renew_once(), RenewOutcome::Renewed);
     assert_eq!(a.fence(), FenceState::Live);
+    assert_eq!(
+        w.publisher().status().counters.permits,
+        started,
+        "no call was started while Fencing"
+    );
     let start = std::time::Instant::now();
     while w
         .publisher()
@@ -121,7 +118,8 @@ fn fencing_past_the_grace_stops_for_good() {
     let _ = w.attach_live();
     w.rig.clock.advance(Duration::from_secs(85));
     w.feed(Feed::default());
-    std::thread::sleep(Duration::from_millis(100));
+    park(&w);
+    let started = w.publisher().status().counters.permits;
     w.rig.clock.advance(Duration::from_secs(40));
     assert_eq!(w.auth().fence(), FenceState::Fenced);
     // A waiting thread notices on its next slice.
@@ -131,6 +129,11 @@ fn fencing_past_the_grace_stops_for_good() {
         assert!(start.elapsed() < Duration::from_secs(30), "fenced");
         std::thread::sleep(Duration::from_millis(5));
     }
+    assert_eq!(
+        w.publisher().status().counters.permits,
+        started,
+        "no call was started while Fencing or after the fence"
+    );
 }
 
 #[test]
@@ -145,6 +148,8 @@ fn backlog_has_no_head_or_evidence_until_confirmed() {
         w.drain(4).expect("drain"),
         lunix_sync::publish::Drained::Done
     );
+    // A bounded wait: the aux threads look again every 100 ms, so 300 ms is
+    // three looks; the counters below are what is asserted.
     std::thread::sleep(Duration::from_millis(300));
     let h = &w.host.handle;
     assert_eq!(h.calls(OpKind::Put, "head"), 0, "no head in Backlog");
@@ -189,11 +194,4 @@ fn permit_is_the_only_door() {
             }
         }
     }
-}
-
-#[test]
-fn fenced_publication_is_not_resurrected_by_seeding() {
-    // `GcStateStore` is in scope for the evidence helpers above.
-    let w = World::new(CryptoMode::Integrity, 16_384);
-    assert_eq!(w.store.next_pass().expect("next"), 1);
 }

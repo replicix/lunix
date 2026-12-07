@@ -1,15 +1,20 @@
 //! M7: restart at every crash point converges to the bucket's truth (first,
 //! middle, last hit), at the fault store's "applied, process dead" points
 //! (S-7), and the list of points is the list the code has (N-5).
+//!
+//! The matrix measures what it claims: a cell that does not kill, a workload
+//! that fails for another reason than the kill, a probe that never evaluated
+//! and a loop that ends before the counted number of PUTs all fail the test.
 
 mod chain_common;
 mod lease_common;
 mod publish_common;
 
 use std::collections::BTreeMap;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-use lunix_format::CryptoMode;
+use lunix_format::{CommitSeq, CryptoMode};
 use lunix_iface::store::GcStateStore;
 use lunix_s3fault::{CrashPoint, OpKind};
 use lunix_sync::publish::{ObjRef, PublishState, POINTS};
@@ -17,10 +22,20 @@ use publish_common::*;
 
 const EVIDENCE: &[u8] = b"{\"time\":1,\"action\":\"delete\"}\n";
 
-/// The workload: an old tenure's backlog (4, 5, 6 at epoch 1, local only), the
-/// attach (begin, drain, claim), three live FULLs, one evidence object. Runs
-/// until everything is published, or the publisher dies.
-fn scenario(w: &mut World, kill: Option<(&str, u64)>) -> bool {
+/// Hits that depend on timing (one `head` per virtual second): only the first
+/// is a cell.
+const TIMING: &[&str] = &["sync.head.after_put"];
+
+#[derive(Debug)]
+enum Run {
+    Done,
+    Died,
+    Failed(String),
+}
+
+/// An old tenure's backlog (4, 5, 6 at epoch 1, local only), one evidence
+/// object, then the attach's `open`.
+fn prepare(w: &mut World) {
     w.feed_as(1, Feed::default(), false);
     w.feed_as(
         1,
@@ -34,44 +49,53 @@ fn scenario(w: &mut World, kill: Option<(&str, u64)>) -> bool {
     w.store.put_evidence(1, EVIDENCE).expect("evidence");
     w.objs.put(ObjRef::Evidence(1), EVIDENCE.to_vec());
     w.open();
-    if let Some((n, nth)) = kill {
-        w.points.kill_at(n, nth);
-    }
-    let bad = w.invariant_probe(3);
-    let dead = |w: &World| {
-        w.points.killed.load(std::sync::atomic::Ordering::SeqCst)
-            || matches!(w.publisher().state(), PublishState::Dead)
-            || w.host.handle.is_dead()
+}
+
+fn is_dead(w: &World) -> bool {
+    w.points.killed.load(Ordering::SeqCst)
+        || matches!(w.publisher().state(), PublishState::Dead)
+        || w.host.handle.is_dead()
+}
+
+/// The workload after `open`: begin, drain the backlog, claim, three live
+/// FULLs, until everything is published (head and evidence too), the process
+/// dies, or something else goes wrong (reported, never swallowed).
+fn drive(w: &mut World) -> Run {
+    let start = Instant::now();
+    let fail = |w: &World, what: String| {
+        if is_dead(w) {
+            Run::Died
+        } else {
+            Run::Failed(what)
+        }
     };
-    if w.begin(3).is_err() {
-        return false;
+    if let Err(e) = w.begin(3) {
+        return fail(w, format!("begin: {e}"));
     }
     let tip = w.eng.local_tip();
-    let start = Instant::now();
     loop {
         match w
             .publisher()
-            .drain(lunix_format::CommitSeq(tip), Duration::from_millis(100))
+            .drain(CommitSeq(tip), Duration::from_millis(100))
         {
-            Ok(_)
-                if w.publisher()
-                    .status()
-                    .authority_tip
-                    .is_some_and(|t| t.0 >= tip) =>
-            {
-                break
-            }
+            Ok(lunix_sync::publish::Drained::Done) => break,
             Ok(_) => {}
-            Err(_) => return false,
+            Err(e) => return fail(w, format!("drain: {e}")),
         }
-        if dead(w) || start.elapsed() > Duration::from_secs(60) {
-            return false;
+        if is_dead(w) {
+            return Run::Died;
+        }
+        if start.elapsed() > Duration::from_secs(60) {
+            return Run::Failed("drain timed out".into());
         }
     }
-    let Ok(claimed) = w.claim() else { return false };
+    let claimed = match w.claim() {
+        Ok(c) => c,
+        Err(e) => return fail(w, format!("claim: {e}")),
+    };
     w.auth().confirm(claimed.token()).expect("confirm");
-    if w.publisher().confirm(claimed.token()).is_err() {
-        return false;
+    if let Err(e) = w.publisher().confirm(claimed.token()) {
+        return fail(w, format!("confirm: {e}"));
     }
     for _ in 0..3 {
         w.feed(Feed::default());
@@ -79,27 +103,34 @@ fn scenario(w: &mut World, kill: Option<(&str, u64)>) -> bool {
     let last = w.eng.local_tip();
     loop {
         let st = w.publisher().status();
-        let done = st.authority_tip.is_some_and(|t| t.0 >= last)
+        if st.authority_tip.is_some_and(|t| t.0 >= last)
             && st.counters.head_put >= 1
-            && st.counters.evidence_put >= 1;
-        if done {
-            break;
+            && st.counters.evidence_put >= 1
+        {
+            return Run::Done;
         }
-        if dead(w) || start.elapsed() > Duration::from_secs(60) {
-            return false;
+        if is_dead(w) {
+            return Run::Died;
+        }
+        if let PublishState::Stopped(r) = w.publisher().state() {
+            return Run::Failed(format!("stopped: {r}"));
+        }
+        if start.elapsed() > Duration::from_secs(60) {
+            return Run::Failed(format!("timed out at {st:?}"));
         }
         std::thread::sleep(Duration::from_millis(2));
     }
-    let bad = bad.lock().unwrap_or_else(|p| p.into_inner()).clone();
-    assert!(bad.is_empty(), "{bad:?}");
-    true
 }
 
 /// After a kill: a new tenure on the same local state and the same bucket.
-fn restart_and_converge(w: &mut World, pre: &std::collections::HashSet<String>, label: &str) {
+fn restart_and_converge(
+    w: &mut World,
+    pre: &std::collections::HashSet<String>,
+    label: &str,
+) {
     w.crash();
     w.open();
-    let bad = w.invariant_probe(w.bucket_tip());
+    let inv = w.invariant_probe(w.bucket_tip());
     let k = w.bucket_tip();
     // Reconcile (c): the bucket holds an EPOCH the dead process never
     // installed locally (bucket first): the local chain adopts it.
@@ -120,6 +151,8 @@ fn restart_and_converge(w: &mut World, pre: &std::collections::HashSet<String>, 
         "{label}: the EPOCH follows the backlog"
     );
     w.assert_chains_equal();
+    // A store check, not a publisher check: a create-only slot is applied at
+    // most once whatever the publisher does.
     let ops = w.rig.env.bucket.ops();
     let mut per: BTreeMap<String, usize> = BTreeMap::new();
     for o in ops.iter().filter(|o| o.applied && o.kind == OpKind::Put) {
@@ -134,37 +167,79 @@ fn restart_and_converge(w: &mut World, pre: &std::collections::HashSet<String>, 
     }
     w.check_order(pre);
     assert_eq!(w.publisher().status().pinned, 0, "{label}: no pin left");
-    let bad = bad.lock().unwrap_or_else(|p| p.into_inner()).clone();
-    assert!(bad.is_empty(), "{label}: {bad:?}");
+    (inv.run)("end of the restart");
+    inv.assert_clean(label);
 }
 
-fn counting_run(mode: CryptoMode, chunk: u32) -> (BTreeMap<String, u64>, u64) {
+/// One cell: kill, examine the dead publisher's state, restart, converge.
+fn cell(mode: CryptoMode, chunk: u32, label: &str, arm: &dyn Fn(&World), by_put: bool) {
+    let t0 = Instant::now();
     let mut w = World::new(mode, chunk);
-    assert!(scenario(&mut w, None), "{mode:?}: the workload completes");
-    let hits = w
-        .points
-        .hits
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .clone();
-    let puts = w.rig.env.bucket.counters().count(OpKind::Put);
-    (hits, puts)
+    let pre = w.bucket_keys();
+    prepare(&mut w);
+    let inv = w.invariant_probe(3);
+    arm(&w);
+    let r = drive(&mut w);
+    assert!(matches!(r, Run::Died), "{label}: the workload ended {r:?}, not by the kill");
+    let killed = if by_put {
+        w.host.handle.is_dead()
+    } else {
+        w.points.killed.load(Ordering::SeqCst)
+    };
+    assert!(killed, "{label}: the kill never happened");
+    // The state the cell exists for: the dead publisher's pins, floor and
+    // hint against the bucket (commit applied, answer lost: the pin stays).
+    (inv.run)("after the kill");
+    inv.assert_clean(label);
+    restart_and_converge(&mut w, &pre, label);
+    eprintln!("cell {label}: {:?}", t0.elapsed());
+}
+
+struct Counted {
+    hits: BTreeMap<String, u64>,
+    /// PUTs of the publisher and the claim after `open`, `head` excluded
+    /// (its arrivals interleave with the rest).
+    puts: u64,
+    probe_evals: u64,
+}
+
+fn counting_run(mode: CryptoMode, chunk: u32) -> Counted {
+    let mut w = World::new(mode, chunk);
+    prepare(&mut w);
+    let base = w.host.handle.counters().count(OpKind::Put);
+    let inv = w.invariant_probe(3);
+    let r = drive(&mut w);
+    assert!(matches!(r, Run::Done), "{mode:?}: the workload completes: {r:?}");
+    inv.assert_clean("counting run");
+    let probe_evals = inv.evals.load(Ordering::SeqCst);
+    let heads = w.host.handle.calls(OpKind::Put, "head") as u64;
+    let puts = w.host.handle.counters().count(OpKind::Put) - base - heads;
+    let hits = w.points.hits.lock().unwrap_or_else(|p| p.into_inner()).clone();
+    Counted {
+        hits,
+        puts,
+        probe_evals,
+    }
 }
 
 #[test]
 fn every_crash_point_is_hit_by_the_workload_and_listed() {
-    let (hits, _) = counting_run(CryptoMode::Integrity, 16_384);
+    let c = counting_run(CryptoMode::Integrity, 16_384);
     for p in POINTS {
         assert!(
-            hits.get(*p).copied().unwrap_or(0) >= 1,
-            "{p} has no hit: {hits:?}"
+            c.hits.get(*p).copied().unwrap_or(0) >= 1,
+            "{p} has no hit: {:?}",
+            c.hits
         );
     }
     assert_eq!(
-        hits.len(),
+        c.hits.len(),
         POINTS.len(),
-        "a point is hit that POINTS does not list: {hits:?}"
+        "a point is hit that POINTS does not list: {:?}",
+        c.hits
     );
+    assert!(c.probe_evals >= 10, "the probe looked {} times", c.probe_evals);
+    assert!(c.puts >= 10, "the workload made {} PUTs", c.puts);
 }
 
 #[test]
@@ -192,105 +267,48 @@ fn points_is_the_list_of_the_sources() {
 
 fn crash_matrix(mode: CryptoMode) {
     for chunk in CHUNKS {
-        let (hits, _puts) = counting_run(mode, chunk);
+        let c = counting_run(mode, chunk);
+        let (mut point_cells, mut put_cells) = (0u32, 0u32);
         for name in POINTS {
-            let h = hits.get(*name).copied().unwrap_or(0);
+            let h = c.hits.get(*name).copied().unwrap_or(0);
             assert!(h >= 1, "{name} never hit");
-            let mut nths = vec![1, h.div_ceil(2), h];
+            let mut nths = if TIMING.contains(name) {
+                vec![1]
+            } else {
+                vec![1, h.div_ceil(2), h]
+            };
             nths.dedup();
             for nth in nths {
                 let label = format!("{mode:?}/{chunk} {name}#{nth}");
-                let t0 = Instant::now();
-                let mut w = World::new(mode, chunk);
-                let pre = w.bucket_keys();
-                let finished = scenario(&mut w, Some((name, nth)));
-                assert!(
-                    !finished || w.points.killed.load(std::sync::atomic::Ordering::SeqCst),
-                    "{label}: the kill never happened"
+                cell(
+                    mode,
+                    chunk,
+                    &label,
+                    &|w: &World| w.points.kill_at(name, nth),
+                    false,
                 );
-                restart_and_converge(&mut w, &pre, &label);
-                eprintln!("cell {label}: {:?}", t0.elapsed());
+                point_cells += 1;
             }
         }
-        // S-7: applied in the bucket, the process dead before the answer.
-        for nth in 1u64.. {
+        // S-7: applied in the bucket, the process dead before the answer, at
+        // every PUT of the counted workload.
+        for nth in 1..=c.puts {
             let label = format!("{mode:?}/{chunk} s3.put.after_apply#{nth}");
-            let t0 = Instant::now();
-            let mut w = World::new(mode, chunk);
-            let pre = w.bucket_keys();
-            // Not setup: the claim and the lease are before the scenario's
-            // first publisher PUT only for the objects; arm after `open`.
-            // `scenario` opens inside, so arm through a hook on first use.
-            w.feed_as(1, Feed::default(), false);
-            w.feed_as(
-                1,
-                Feed {
-                    segs: 2,
-                    ..Feed::default()
-                },
-                false,
+            cell(
+                mode,
+                chunk,
+                &label,
+                &|w: &World| w.host.handle.crash_at(CrashPoint::PutAfterApply, nth),
+                true,
             );
-            w.feed_as(1, Feed::default(), false);
-            w.store.put_evidence(1, EVIDENCE).expect("evidence");
-            w.objs.put(ObjRef::Evidence(1), EVIDENCE.to_vec());
-            w.open();
-            // Counted from now: the publisher's PUTs only (the lease is done).
-            w.host.handle.crash_at(CrashPoint::PutAfterApply, nth);
-            drive_after_open(&mut w);
-            if !w.host.handle.is_dead() {
-                // Past the last PUT of the workload: the matrix is complete.
-                assert!(nth > 10, "{label}: too few PUTs to be a workload");
-                w.crash();
-                break;
-            }
-            restart_and_converge(&mut w, &pre, &label);
-            eprintln!("cell {label}: {:?}", t0.elapsed());
+            put_cells += 1;
         }
+        assert_eq!(u64::from(put_cells), c.puts, "{mode:?}/{chunk}: every counted PUT is a cell");
+        eprintln!(
+            "crash matrix {mode:?}/{chunk}: {point_cells} point cells, {put_cells} after_apply cells ({} PUTs counted, {} probe evaluations in the counting run)",
+            c.puts, c.probe_evals
+        );
     }
-}
-
-/// The scenario after `open`, tolerant of a dead handle.
-fn drive_after_open(w: &mut World) {
-    let bad = w.invariant_probe(3);
-    if w.begin(3).is_err() {
-        return;
-    }
-    let tip = w.eng.local_tip();
-    let start = Instant::now();
-    loop {
-        if w.host.handle.is_dead() || start.elapsed() > Duration::from_secs(10) {
-            return;
-        }
-        match w
-            .publisher()
-            .drain(lunix_format::CommitSeq(tip), Duration::from_millis(100))
-        {
-            Ok(lunix_sync::publish::Drained::Done) => break,
-            Ok(_) => {}
-            Err(_) => return,
-        }
-    }
-    let Ok(claimed) = w.claim() else { return };
-    w.auth().confirm(claimed.token()).expect("confirm");
-    if w.publisher().confirm(claimed.token()).is_err() {
-        return;
-    }
-    for _ in 0..3 {
-        w.feed(Feed::default());
-    }
-    let last = w.eng.local_tip();
-    while !w.host.handle.is_dead()
-        && !w
-            .publisher()
-            .status()
-            .authority_tip
-            .is_some_and(|t| t.0 >= last)
-        && start.elapsed() < Duration::from_secs(20)
-    {
-        std::thread::sleep(Duration::from_millis(2));
-    }
-    let bad = bad.lock().unwrap_or_else(|p| p.into_inner()).clone();
-    assert!(bad.is_empty(), "{bad:?}");
 }
 
 #[test]

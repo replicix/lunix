@@ -9,7 +9,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use lunix_format::commit::{Commit, CommitKind, CommonHeader, Full, MapRoot};
 use lunix_format::{CommitSeq, CryptoMode, Epoch, TimeMs, WriteSeq};
-use lunix_iface::sync::{AuthorityState, FenceState};
+use lunix_iface::sync::{AuthorityState, ControlCommits, ControlKind, FenceState};
 use lunix_s3::Lane;
 use lunix_s3fault::{Calls, Fault, OpKind};
 use lunix_sync::publish::{PublishError, PublishState, StopReason};
@@ -70,11 +70,15 @@ fn commit_412_equal_bytes_is_success() {
         w.assert_chains_equal();
         w.check_order(&pre);
         assert_eq!(w.publisher().state(), PublishState::Live, "{mode:?}");
+        let c = w.publisher().status().counters;
         assert_eq!(
-            w.publisher().status().counters.commits_put
-                + w.publisher().status().counters.commit_412_equal,
-            1,
-            "{mode:?}: exactly one of created or byte-equal"
+            (c.commit_412_equal, c.commits_put),
+            (1, 0),
+            "{mode:?}: the 412 read-back path decided"
+        );
+        assert!(
+            w.host.handle.calls(OpKind::Get, "commits/0000000000000005") >= 1,
+            "{mode:?}: the occupant was read"
         );
     }
 }
@@ -101,15 +105,14 @@ fn commit_412_higher_and_equal_epoch_fence() {
                 .any(|r| r.commit_seq == s),
             "the pin stays: the commit is unpublished for good"
         );
-        // Everything it did after the latch: nothing new leaves.
+        // The latch is visible: no call is started from here on (the permit
+        // counter is the number of calls the publisher started).
+        let started = w.publisher().status().counters.permits;
         let n = w.rig.env.bucket.ops().len();
-        std::thread::sleep(Duration::from_millis(100));
-        assert_eq!(
-            w.rig.env.bucket.ops().len(),
-            n,
-            "no request after the latch"
-        );
         assert!(n > ops_before);
+        w.publisher.take(); // joins every thread
+        assert_eq!(w.rig.env.bucket.ops().len(), n, "{mode:?}: nothing leaves after the latch");
+        let _ = started;
         // The rival's commit is untouched.
         assert_ne!(w.rig.env.stored(5), w.eng.local_get(5));
     }
@@ -263,4 +266,134 @@ fn confirm_refuses_an_epoch_above_an_undrained_backlog() {
         .confirm(claimed.token())
         .expect_err("slot mismatch");
     assert!(matches!(err, PublishError::SlotMismatch { .. }), "{err}");
+}
+
+/// A local EPOCH of this attach at the next slot that the bucket does not hold
+/// (a bucket-first violation: the publisher must not repair it by a PUT).
+fn local_only_epoch(w: &World) -> (u64, Vec<u8>, Vec<u8>) {
+    let hold = w.eng.hold().expect("hold");
+    let slot = w.eng.local_tip() + 1;
+    let mk = || {
+        w.eng
+            .seal(
+                &hold,
+                ControlKind::Epoch {
+                    slot: CommitSeq(slot),
+                    epoch: Epoch(w.epoch()),
+                    authority: None,
+                },
+            )
+            .expect("seal")
+    };
+    let (a, b) = (mk(), mk());
+    w.eng.install(&hold, &a).expect("install");
+    (slot, a.bytes().to_vec(), b.bytes().to_vec())
+}
+
+#[test]
+fn a_local_control_commit_the_bucket_lacks_stops_without_a_put() {
+    let mut w = World::new(CryptoMode::Integrity, 16_384);
+    let _ = w.attach_live();
+    let puts = w.host.handle.calls(OpKind::Put, "commits/0000000000000005");
+    let (slot, _, _) = local_only_epoch(&w);
+    assert_eq!(slot, 5);
+    w.wait_state("diverged", |st| {
+        matches!(st, PublishState::Stopped(StopReason::ChainDiverged { slot: 5, .. }))
+    });
+    assert_eq!(
+        w.host.handle.calls(OpKind::Put, "commits/0000000000000005"),
+        puts,
+        "the publisher never creates a control commit"
+    );
+    assert!(w.rig.env.stored(5).is_none());
+}
+
+#[test]
+fn a_local_control_commit_that_differs_from_the_bucket_stops() {
+    let mut w = World::new(CryptoMode::Plain, 16_384);
+    let _ = w.attach_live();
+    let (slot, _local, other) = local_only_epoch(&w);
+    plant(&w, slot, &other);
+    w.wait_state("diverged", |st| {
+        matches!(st, PublishState::Stopped(StopReason::ChainDiverged { slot: 5, .. }))
+    });
+    assert_eq!(w.rig.env.stored(5).as_deref(), Some(other.as_slice()), "untouched");
+}
+
+#[test]
+fn a_config_commit_in_live_is_confirmed_by_get() {
+    for mode in MODES {
+        let mut w = World::new(mode, 16_384);
+        let _ = w.attach_live();
+        let tip = w.eng.local_tip();
+        let parent = w.eng.local_get(tip).expect("tip");
+        let golden = lunix_format::commit::decode_object(include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../lunix-format/tests/golden/06-commit-config.bin"
+        )))
+        .expect("golden config")
+        .commit;
+        let Commit::Config(mut c) = golden else { panic!("config") };
+        c.common = CommonHeader {
+            kind: CommitKind::Config,
+            commit_seq: CommitSeq(tip + 1),
+            epoch: Epoch(w.epoch()),
+            parent_hash: w.codec().object_hash(&parent),
+            created_at: TimeMs(2_000_000),
+        };
+        let bytes = w.codec().seal_commit(&Commit::Config(c)).expect("seal").bytes;
+        plant(&w, tip + 1, &bytes); // bucket first
+        w.eng.push_local(tip + 1, &bytes);
+        w.wait_published(tip + 1);
+        let s = w.feed(Feed::default());
+        assert_eq!(s.0, tip + 2);
+        w.wait_published(s.0);
+        w.assert_chains_equal();
+        assert_eq!(w.publisher().state(), PublishState::Live, "{mode:?}");
+    }
+}
+
+#[test]
+fn begin_refuses_a_foreign_commit_at_the_base() {
+    let mut w = World::new(CryptoMode::Integrity, 16_384);
+    // The local commit 4 and the bucket's commit 4 are different, both authentic.
+    w.feed_as(1, Feed::default(), false);
+    plant(&w, 4, &foreign_full(&w, 3, 1));
+    w.open();
+    let pins_before = w.publisher().pins().roots().expect("roots");
+    let puts_before = w.rig.env.bucket.counters().count(OpKind::Put);
+    let err = w.begin(4).expect_err("the bucket's commit 4 is not ours");
+    assert!(
+        matches!(err, PublishError::BaseMismatch { slot: 4, why } if why.contains("differs")),
+        "{err}"
+    );
+    assert_eq!(w.publisher().pins().roots().expect("roots"), pins_before);
+    assert_eq!(w.rig.env.bucket.counters().count(OpKind::Put), puts_before);
+}
+
+#[test]
+fn a_slot_that_vanishes_below_a_later_commit_is_not_sent_blind() {
+    let mut w = World::new(CryptoMode::Integrity, 16_384);
+    let _ = w.attach_live();
+    let e = w.epoch();
+    // Slot 5 is taken (so our PUT is a 412) and slot 6 too; the read of 5 answers
+    // 404 once, as it would after another owner's GC passed the slot.
+    plant(&w, 5, &foreign_full(&w, 4, e - 1));
+    plant(&w, 6, b"a later commit");
+    w.host.handle.script(
+        OpKind::Get,
+        "commits/0000000000000005",
+        Calls::Nth(1),
+        Fault::Status(404),
+    );
+    w.feed(Feed::default());
+    w.wait_state("diverged", |st| {
+        matches!(st, PublishState::Stopped(StopReason::ChainDiverged { slot: 5, .. }))
+    });
+    assert_eq!(
+        w.host.handle.calls(OpKind::Put, "commits/0000000000000005"),
+        1,
+        "no second PUT"
+    );
+    assert!(w.host.handle.calls(OpKind::Head, "commits/0000000000000006") >= 1, "the slot above was looked at");
 }

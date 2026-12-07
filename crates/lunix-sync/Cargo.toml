@@ -32,6 +32,8 @@ blake3.workspace = true
 [dev-dependencies]
 lunix-s3fault.workspace = true
 lunix-testkit.workspace = true
+lunix-gc.workspace = true
+lunix-map.workspace = true
 # F4 and F5 of the model replay on the real code (tests/lease_trace.rs).
 lunix-model.workspace = true
 stateright.workspace = true

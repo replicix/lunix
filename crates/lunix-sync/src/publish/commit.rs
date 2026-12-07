@@ -39,6 +39,7 @@ pub enum Occupant {
 /// is "the slot is above the EPOCH slot this attach claimed" (decided by slot,
 /// not by a state flag, so the window between `Authority::confirm` and
 /// `Publisher::confirm` cannot mislead it).
+// The table has seven independent inputs; a struct would only rename them.
 #[allow(clippy::too_many_arguments)]
 pub fn decide_occupant(
     ours: &[u8],
@@ -61,13 +62,15 @@ pub fn decide_occupant(
         CommitKind::Delta => return Occupant::Unsupported,
         CommitKind::Full | CommitKind::Epoch | CommitKind::Config => {}
     }
-    if &common.parent_hash != our_parent_hash {
-        return Occupant::Diverged("the occupant is not a child of our parent commit");
-    }
+    // An authenticated commit of an epoch at or above ours at our slot proves
+    // a successor or a rival whatever its parent: the epoch is judged first.
     if common.epoch >= lease_epoch {
         return Occupant::Fenced {
             epoch: common.epoch,
         };
+    }
+    if &common.parent_hash != our_parent_hash {
+        return Occupant::Diverged("the occupant is not a child of our parent commit");
     }
     if common.epoch < parent_epoch {
         return Occupant::Diverged("the occupant's epoch is below its parent's");
@@ -153,6 +156,11 @@ mod tests {
             d(&commit(3, [9; 32], CommitKind::Full), 1, 5, false),
             Occupant::Diverged(_)
         ));
+        // A higher epoch with another parent is still a successor.
+        assert_eq!(
+            d(&commit(9, [9; 32], CommitKind::Full), 1, 5, false),
+            Occupant::Fenced { epoch: Epoch(9) }
+        );
         assert_eq!(
             d(&commit(3, P, CommitKind::Transfer), 1, 5, false),
             Occupant::Moved

@@ -85,6 +85,16 @@ impl Net {
         }
     }
 
+    /// HEAD of `commits/<seq>`: whether the slot is taken.
+    pub(crate) fn commit_exists(&self, _p: Permit, seq: CommitSeq) -> Result<bool> {
+        let key = self.backend.volume_key(&chain_paths::commit(seq))?;
+        match self.backend.head(&key) {
+            Ok(_) => Ok(true),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
     /// The advisory `head`.
     pub(crate) fn put_head(&self, _p: Permit, seq: CommitSeq) -> Result<()> {
         crate::chain::publish_head(&self.backend, seq)

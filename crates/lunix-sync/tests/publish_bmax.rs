@@ -9,34 +9,47 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use lunix_format::CryptoMode;
+use lunix_iface::clock::Clock;
 use lunix_iface::space::PressureLevel;
 use lunix_s3fault::{Calls, Fault, Latency, OpKind, PartitionMode};
 use publish_common::*;
 
 const MIB: u64 = 1 << 20;
 
+/// The publisher's side of `B_max` (plan G2): its figures follow the
+/// admitted bytes exactly while nothing is published, `level()` changes at
+/// 3/4 and at the cap, and the stall ends with the first success on virtual
+/// time. The bound "unsynced <= `B_max` + one cut + 1 MiB" belongs to the gate
+/// that holds writes at `Stalled` (M8, `bmax_throttle_end_to_end`): the writer
+/// here deliberately ignores the level.
 #[test]
 fn s3_down_unsynced_grows_then_throttles_at_bmax() {
     for mode in [CryptoMode::Integrity, CryptoMode::Encrypted] {
         let mut w = World::new(mode, 16_384);
         w.unsynced_max = 64 * MIB;
+        w.manual_time = true;
+        w.pump = Some(Pump::realtime(w.rig.clock.clone()));
+        let pre = w.bucket_keys();
         let _ = w.attach_live();
+        w.wait_published(4); // the EPOCH is confirmed
         let p = w.publisher().pressure();
         let h = &w.host.handle;
         let now = h.now();
         h.partition(now, now + Duration::from_secs(3600), PartitionMode::Before);
-        let (cut, unit) = (8 * MIB, MIB);
-        let mut max_unsynced = 0u64;
-        let mut stalled = false;
-        let mut cuts = 0;
-        for i in 0..200u64 {
-            if p.level() == PressureLevel::Stalled {
-                stalled = true;
-                break;
-            }
-            w.adm.0.fetch_add(unit, Ordering::SeqCst);
-            max_unsynced = max_unsynced.max(p.unsynced_bytes());
-            if (i + 1) % (cut / unit) == 0 {
+        let cut = 8 * MIB;
+        let mut cuts = 0u64;
+        for i in 1..=70u64 {
+            w.adm.0.fetch_add(MIB, Ordering::SeqCst);
+            assert_eq!(p.unsynced_bytes(), i * MIB, "{mode:?}: nothing is published, all of it is unsynced");
+            let want = if i * MIB >= 64 * MIB {
+                PressureLevel::Stalled
+            } else if i * MIB >= 48 * MIB {
+                PressureLevel::Paced
+            } else {
+                PressureLevel::Clear
+            };
+            assert_eq!(p.level(), want, "{mode:?}: level at {i} MiB");
+            if i * MIB % cut == 0 {
                 w.feed(Feed {
                     admit: 0,
                     ..Feed::default()
@@ -44,43 +57,37 @@ fn s3_down_unsynced_grows_then_throttles_at_bmax() {
                 cuts += 1;
             }
         }
-        assert!(stalled, "{mode:?}: the gate reaches B_max");
-        assert!(cuts >= 7);
-        let bound = 64 * MIB + cut + MIB;
-        assert!(
-            p.unsynced_bytes() <= bound && max_unsynced <= bound,
-            "{mode:?}: {max_unsynced} > {bound}"
-        );
         assert_eq!(p.unsynced_max(), 64 * MIB);
-        // Heal: it drains in order and the stall ends with the first success.
+        assert!(w.publisher().status().authority_tip.is_some_and(|t| t.0 == 4), "nothing was published");
+        // Heal: it drains in order; the stall ends with the first success.
         h.heal();
-        let healed = Instant::now();
-        let mut resumed: Option<Duration> = None;
-        let start = Instant::now();
         let last = w.eng.local_tip();
-        while !w
-            .publisher()
-            .status()
-            .authority_tip
-            .is_some_and(|t| t.0 >= last)
-        {
-            if resumed.is_none() && p.level() != PressureLevel::Stalled {
-                resumed = Some(healed.elapsed());
+        let start = Instant::now();
+        let mut first: Option<Duration> = None;
+        let mut resumed: Option<Duration> = None;
+        while !w.publisher().status().authority_tip.is_some_and(|t| t.0 >= last) {
+            let tip = w.publisher().status().authority_tip.map_or(0, |t| t.0);
+            if first.is_none() && tip > 4 {
+                first = Some(w.rig.clock.monotonic());
+            }
+            if let (Some(f), None) = (first, resumed) {
+                if p.level() != PressureLevel::Stalled {
+                    resumed = Some(w.rig.clock.monotonic().saturating_sub(f));
+                }
             }
             assert!(start.elapsed() < Duration::from_secs(60), "drain");
-            std::thread::sleep(Duration::from_millis(2));
+            std::thread::yield_now();
         }
-        w.assert_chains_equal();
-        assert_eq!(p.unsynced_bytes(), 0);
-        // Level-triggered: the stall ends the moment the first success has
-        // brought the figure under B_max (no latch, no timer).
-        let resumed = resumed.unwrap_or_else(|| healed.elapsed());
-        assert_eq!(p.level(), PressureLevel::Clear);
+        let resumed = resumed.unwrap_or(Duration::ZERO);
         assert!(
-            resumed < Duration::from_secs(30),
-            "{mode:?}: resumed after {resumed:?}"
+            resumed <= Duration::from_secs(1),
+            "{mode:?}: writes resumed {resumed:?} (virtual) after the first success"
         );
-        let _ = Calls::Every;
+        w.assert_chains_equal();
+        w.check_order_n(&pre, usize::try_from(cuts).expect("small"));
+        assert_eq!(cuts, 8);
+        assert_eq!(p.unsynced_bytes(), 6 * MIB, "the writes after the last cut stay unsynced");
+        assert_eq!(p.level(), PressureLevel::Clear);
     }
 }
 

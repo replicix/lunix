@@ -122,7 +122,7 @@ fn head_best_effort() {
     // The clock stands still: at most one attempt per virtual second.
     let c = w.publisher().status().counters;
     assert!(
-        c.head_failed + c.head_put <= 2,
+        c.head_failed + c.head_put <= 2, // the EPOCH's head, and at most one more before a virtual second
         "{c:?}: head attempts in no virtual time"
     );
     // Two virtual seconds later one more is allowed, and with a healthy head

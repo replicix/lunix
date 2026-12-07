@@ -59,7 +59,12 @@ impl Main {
         point!(sh, "sync.account.after_hint")?;
 
         // 4. The pin.
-        lock(&sh.pins).remove(&seq.0);
+        {
+            let mut pins = lock(&sh.pins);
+            pins.remove(&seq.0);
+            sh.tip_plus1.store(seq.0.saturating_add(1), Ordering::SeqCst);
+        }
+        lock(&sh.core).edges.retain(|&k, _| k > seq.0);
 
         // 5. The notes.
         if e.kind == lunix_format::commit::CommitKind::Full {
@@ -123,6 +128,7 @@ impl super::Shared {
     /// Writes `state/sync` from the current tip and `evidence_high`. Failure
     /// is counted and logged: the hint is rebuildable.
     pub(crate) fn write_hint(&self) {
+        let _one_writer = lock(&self.hint_lock);
         let (tip, tip_hash) = *lock(&self.tip_info);
         let h = SyncHint {
             epoch: self.d.auth.epoch(),
