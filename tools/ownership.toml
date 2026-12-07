@@ -1182,9 +1182,6 @@ paths = [
   "crates/lunix-store/src/gcstate.rs",
   "crates/lunix-testkit/src/store.rs",
   "crates/lunix-gc/src/collector.rs",
-  # dev-dependency of lunix-sync for the real-collector pin test (Q8).
-  "crates/lunix-sync/Cargo.toml",
-  "Cargo.lock",
   "tools/ownership.toml",
 ]
 
