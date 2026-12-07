@@ -647,3 +647,92 @@ async fn counters_per_handle_and_kind() {
     assert_eq!(a.calls(OpKind::Put, "k"), 1);
     assert_total_order(&bucket).await;
 }
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn stale_get_serves_an_older_version_of_one_key() {
+    let bucket = Bucket::new();
+    let a = bucket.handle("a");
+    let mut etags = Vec::new();
+    for body in [&b"v1"[..], b"v2", b"v3"] {
+        put(&a, "lease", body).await.unwrap();
+        etags.push(a.head(&path("lease")).await.unwrap().e_tag.unwrap());
+    }
+    // Another key's writes are not counted.
+    put(&a, "other", b"o").await.unwrap();
+    let etag_of = |b: &[u8]| match b {
+        b"v1" => etags[0].clone(),
+        b"v2" => etags[1].clone(),
+        _ => etags[2].clone(),
+    };
+    let get = |a: &Arc<lunix_s3fault::FaultyStore>| {
+        let a = a.clone();
+        async move { a.get(&path("lease")).await }
+    };
+
+    a.script(
+        OpKind::Get,
+        "lease",
+        Calls::Nth(1),
+        Fault::StaleGet { back: 1 },
+    );
+    let r = get(&a).await.unwrap();
+    assert_eq!(r.meta.e_tag.as_deref(), Some(etag_of(b"v2").as_str()));
+    assert_eq!(r.bytes().await.unwrap().as_ref(), b"v2");
+
+    a.script(
+        OpKind::Get,
+        "lease",
+        Calls::Nth(1),
+        Fault::StaleGet { back: 2 },
+    );
+    assert_eq!(
+        get(&a).await.unwrap().bytes().await.unwrap().as_ref(),
+        b"v1"
+    );
+
+    // Before the first write the key did not exist.
+    a.script(
+        OpKind::Get,
+        "lease",
+        Calls::Nth(1),
+        Fault::StaleGet { back: 3 },
+    );
+    let e = get(&a).await.expect_err("it did not exist then");
+    assert!(matches!(e, object_store::Error::NotFound { .. }), "{e}");
+
+    // Beyond the history, and after the script is spent: the current object.
+    a.script(
+        OpKind::Get,
+        "lease",
+        Calls::Nth(1),
+        Fault::StaleGet { back: 9 },
+    );
+    assert_eq!(
+        get(&a).await.unwrap().bytes().await.unwrap().as_ref(),
+        b"v3"
+    );
+    let r = get(&a).await.unwrap();
+    assert_eq!(r.meta.e_tag.as_deref(), Some(etag_of(b"v3").as_str()));
+    assert_eq!(r.bytes().await.unwrap().as_ref(), b"v3");
+
+    // A deleted key is a 404 even for a stale GET.
+    a.delete(&path("lease")).await.unwrap();
+    a.script(
+        OpKind::Get,
+        "lease",
+        Calls::Nth(1),
+        Fault::StaleGet { back: 1 },
+    );
+    let e = get(&a).await.expect_err("deleted");
+    assert!(matches!(e, object_store::Error::NotFound { .. }), "{e}");
+    put(&a, "lease", b"v3").await.unwrap();
+    // A HEAD is not stale; the stale GET did not change the stored object.
+    a.script(
+        OpKind::Head,
+        "lease",
+        Calls::Nth(1),
+        Fault::StaleGet { back: 1 },
+    );
+    assert_eq!(a.head(&path("lease")).await.unwrap().size, 2);
+    assert_eq!(stored(&bucket, "lease").await.as_deref(), Some(&b"v3"[..]));
+}

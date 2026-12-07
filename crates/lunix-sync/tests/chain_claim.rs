@@ -110,6 +110,15 @@ fn claim_epoch_clean() {
             fence: FenceState::Fenced,
         };
         assert_eq!(tok.check(&volume_uuid(), &fenced), Err(TokenError::NotLive));
+        let claiming = FakeAuth {
+            epoch: Epoch(LEASE),
+            fence: FenceState::Claiming,
+        };
+        assert_eq!(
+            tok.check(&volume_uuid(), &claiming),
+            Err(TokenError::NotConfirmed),
+            "a token is not valid before the authority confirmed it"
+        );
         // The floor and max_epoch are raised together, only now.
         let dir = MemStore::new();
         assert!(

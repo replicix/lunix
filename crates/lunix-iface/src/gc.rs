@@ -858,6 +858,11 @@ impl RemoteKey {
 /// its own monotonic clock. It is **depth only**: safety of a remote delete
 /// never rests on it, because a process can stall between the check and the
 /// send.
+///
+/// `valid_until` is on the lease owner's clock, and the deleter compares it
+/// with the **backend's** clock (`BackendConfig::clock`): the two are the same
+/// timeline only while both are `SystemClock` (one shared origin). Any other
+/// pair must be built on one clock.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct DeleteFence {
     /// The owner epoch that issued the fence.

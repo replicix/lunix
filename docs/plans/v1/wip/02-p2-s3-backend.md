@@ -1119,8 +1119,10 @@ CAS leaves an unexpired lease held by this very host, which its restart must
 be able to take back. **decided 2026-12-06 (maintainer accepted the default) (G6b):** the recommendation is
 that the same host may re-acquire its own unexpired lease at once with
 `epoch + 1` (a restart is not a competitor; the CLI flag is `attach
---reclaim`) **only with a local proof**: a record `state/lease-own {epoch}`
-written durably *before* each lease CAS (FZ4) that matches the lease's epoch;
+--reclaim`) **only with a local proof**: a record `state/lease-own {epoch, body digest}`
+(the last entries; the BLAKE3 of the sealed lease bytes) written durably *before* each lease CAS
+(FZ4, renewals included) whose digest matches the lease body read (an epoch alone is not proof: another
+node of the same host name can hold the same epoch);
 `owner.host` + `cluster` alone is not identity (StatefulSet pods move between
 nodes). Without the proof it waits for the deadline. Every validity decision of
 the owner compares the monotonic clock with an **atomic `valid_until`** (a
@@ -2431,7 +2433,7 @@ milestone that waits.
 | G3 | **When is the rollback floor raised with a backend?** | M8, M2 (I9) | **Required, decided 2026-12-06 (maintainer, Q4):** with a backend the floor is the highest commit this host has verified **on the authority** (verified pre-EPOCH tip; own EPOCH once confirmed in bucket and local; each own commit at P5); floor and `max_epoch` raised together; no `AtCommit` mode with a backend; without a backend C7 as today (FZ6) |
 | G4 | **A returning host's floor below the bucket's `chain_floor`** (A-B-A churn makes the ADR-31 walk impossible) | M5, M13, M14 | **Decided 2026-12-06 (maintainer, Q5):** a notice only when the commit at the tip's `chain_floor` carries an epoch above `pins.max_epoch`; otherwise `ForkUnverifiable`; a missing link at or above `chain_floor` stays refused (FZ8) |
 | G5 | **Local GC against unpublished commits.** | M7, M8 | `PinKind::Unpublished` roots for every local commit above the floor at open (derived from `state/pins`, never from `state/sync`), consumed by `lunix-gc` and by `lunix-index`'s merge retire; dropped only at P5 after confirm. Bounded by `B_max` |
-| G6 | **Lease constants.** G6b: restart of the same host | M6 | `ttl` 90 s, `renew` 30 s, `skew_allowance` 10 s, `fence_grace` 30 s; validity from the **send time** of the last renewal on the monotonic clock (atomic `valid_until`). G6b needs a local proof (`state/lease-own {epoch}` written before each lease CAS), not `owner.host` |
+| G6 | **Lease constants.** G6b: restart of the same host | M6 | `ttl` 90 s, `renew` 30 s, `skew_allowance` 10 s, `fence_grace` 30 s; validity from the **send time** of the last renewal on the monotonic clock (atomic `valid_until`). G6b needs a local proof (`state/lease-own {epoch, body digest}` written before each lease CAS), not `owner.host` |
 | G7 | **Clocks.** | M6 | Others compare `deadline` with their wall clock plus the allowance; the owner uses the monotonic clock. Doctor fails at the allowance (10 s); renewals read the `Date` header and alarm above it. After the clock-free delete rule skew costs liveness only |
 | G8 | **No conditional DELETE.** | M14 | **Replaced** (Fable): safety is clock-free: delete eligibility fixed by the owner's own roots (subset argument), no resurrection across epochs (a dedup hit on an earlier-epoch segment is a miss until a mark of the current tenure finds it live), no remote delete before the own EPOCH is confirmed. The time fence stays as depth only. FZ9 |
 | G9 | **Orphans across epochs and the high-water mark.** | M14 | Earlier-epoch ids named by no root are orphans, collected by the normal path, **never before the own EPOCH is confirmed**; the age test is optional; current-epoch ids above the mark stay protected |

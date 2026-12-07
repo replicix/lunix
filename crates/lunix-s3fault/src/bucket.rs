@@ -22,6 +22,24 @@ use crate::store::FaultyStore;
 /// How many mutations back a [`crate::Fault::StaleList`] can reach.
 pub const UNDO_DEPTH: usize = 4096;
 
+/// The largest object whose replaced versions are kept for
+/// [`crate::Fault::StaleGet`] (control objects: the lease, commits, `head`).
+pub const STALE_GET_MAX: usize = 64 * 1024;
+
+/// How many replaced versions of one key [`crate::Fault::StaleGet`] can reach.
+pub const STALE_GET_DEPTH: usize = 16;
+
+/// A key as it was before a mutation.
+#[derive(Debug, Clone)]
+pub(crate) enum OldVersion {
+    /// The key did not exist.
+    Absent,
+    /// Its bytes and ETag.
+    Body(Bytes, Option<String>),
+    /// Larger than [`STALE_GET_MAX`]: not kept.
+    Large,
+}
+
 pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|p| p.into_inner())
 }
@@ -97,6 +115,8 @@ pub struct Bucket {
     /// Content ETags of the objects written through the store (objects arranged
     /// through `inner()` get theirs from their bytes on first use).
     etags: Mutex<HashMap<String, String>>,
+    /// Per key, the versions its mutations replaced (newest last).
+    history: Mutex<HashMap<String, VecDeque<OldVersion>>>,
     /// Requests in flight at the "server": a sent mutation outlives its caller.
     tasks: Mutex<JoinSet<()>>,
     uploads: Mutex<BTreeMap<u64, OpenUpload>>,
@@ -177,6 +197,7 @@ impl BucketBuilder {
             parked: Mutex::new(BTreeMap::new()),
             parked_count,
             etags: Mutex::new(HashMap::new()),
+            history: Mutex::new(HashMap::new()),
             tasks: Mutex::new(JoinSet::new()),
             uploads: Mutex::new(BTreeMap::new()),
             next_upload: std::sync::atomic::AtomicU64::new(0),
@@ -441,6 +462,25 @@ impl Bucket {
 
     pub(crate) fn set_etag(&self, key: &str, etag: String) {
         lock(&self.etags).insert(key.to_string(), etag);
+    }
+
+    /// Remembers the version a mutation of `key` replaced.
+    pub(crate) fn record_replaced(&self, key: &str, old: OldVersion) {
+        let mut h = lock(&self.history);
+        let q = h.entry(key.to_string()).or_default();
+        q.push_back(old);
+        while q.len() > STALE_GET_DEPTH {
+            q.pop_front();
+        }
+    }
+
+    /// The version `back` mutations of `key` ago; `None` when the history does
+    /// not reach.
+    pub(crate) fn replaced_back(&self, key: &str, back: usize) -> Option<OldVersion> {
+        let h = lock(&self.history);
+        let q = h.get(key)?;
+        let at = q.len().checked_sub(back)?;
+        q.get(at).cloned()
     }
 
     pub(crate) fn forget_etag(&self, key: &str) {
