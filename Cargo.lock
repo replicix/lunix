@@ -2359,6 +2359,7 @@ dependencies = [
  "lunix-format",
  "lunix-gc",
  "lunix-iface",
+ "lunix-map",
  "lunix-model",
  "lunix-s3",
  "lunix-s3fault",
