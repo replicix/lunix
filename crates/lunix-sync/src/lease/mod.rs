@@ -77,7 +77,7 @@ use lunix_format::Epoch;
 use lunix_iface::Error;
 use lunix_s3::BackendConfig;
 
-pub use acquire::{AcquireMode, Acquirer, Owner};
+pub use acquire::{AcquireMode, Acquirer, AttachFloor, Owner};
 pub use decide::{decide, Decision, Observed};
 pub use error::{AcquireError, ConfigError, FenceDenied};
 pub use own::{FsLeaseOwn, LeaseOwn, MemLeaseOwn};

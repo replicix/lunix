@@ -369,6 +369,14 @@ impl Authority {
         self.0.raw_valid_until()
     }
 
+    /// Runs `f` with the writer mutex held, for the test that the state read is
+    /// lock-free (a reader that took the lock would block until `f` returns).
+    #[doc(hidden)]
+    pub fn __hold_writer<R>(&self, f: impl FnOnce() -> R) -> R {
+        let _guard = lock(&self.0.writer);
+        f()
+    }
+
     /// The owner named in the lease.
     pub fn owner(&self) -> &Owner {
         &self.0.me
