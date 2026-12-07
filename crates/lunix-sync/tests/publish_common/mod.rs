@@ -296,6 +296,11 @@ pub struct World {
     pub manifest: Mutex<Vec<ObjId>>,
     pub pump: Option<Pump>,
     pub unsynced_max: u64,
+    /// No pump thread: the test moves the clock itself.
+    pub manual_time: bool,
+    /// Held while a commit is in the local store but not yet reported (the
+    /// window C6 leaves under the coordinator mutex); the invariant probe skips it.
+    pub feeding: Arc<Mutex<()>>,
 }
 
 impl World {
@@ -339,6 +344,8 @@ impl World {
             manifest: Mutex::new(Vec::new()),
             pump: None,
             unsynced_max: 0,
+            manual_time: false,
+            feeding: Arc::new(Mutex::new(())),
         }
     }
 
@@ -358,7 +365,9 @@ impl World {
     /// Acquires the lease (a fresh host handle), makes the local engine of
     /// this attach and opens the publisher. Nothing is sent yet.
     pub fn open(&mut self) {
-        self.pump.get_or_insert_with(|| Pump::start(self.rig.clock.clone()));
+        if !self.manual_time {
+            self.pump.get_or_insert_with(|| Pump::start(self.rig.clock.clone()));
+        }
         let tip_epoch = {
             let bucket_tip = self.bucket_tip();
             let b = self.rig.env.stored(bucket_tip).expect("bucket tip");
@@ -485,6 +494,7 @@ impl World {
     }
 
     pub fn feed_as(&self, epoch: u64, f: Feed, notify: bool) -> CommitSeq {
+        let _feeding = lock(&self.feeding);
         let tip = self.eng.local_tip();
         let seq = tip + 1;
         let parent = self.eng.local_get(tip).expect("tip");
@@ -571,7 +581,44 @@ impl World {
         CommitSeq(seq)
     }
 
-    /// Reports the local commit `seq` to the observer, as C6 would.
+    /// A FULL, child of the bucket's commit `parent`, made by nobody's local
+    /// chain: a stolen claimant's late commit or a rival's.
+    pub fn stage_foreign_full(&self, parent: u64, epoch: u64) -> Vec<u8> {
+        let pb = self.rig.env.stored(parent).expect("parent on the bucket");
+        let pc = self
+            .codec()
+            .open_commit(CommitSeq(parent), &pb)
+            .expect("opens");
+        let full = Full {
+            common: CommonHeader {
+                kind: CommitKind::Full,
+                commit_seq: CommitSeq(parent + 1),
+                epoch: Epoch(epoch),
+                parent_hash: self.codec().object_hash(&pb),
+                created_at: TimeMs(pc.common().created_at.0 + 7),
+            },
+            cut_seq: WriteSeq(999_999),
+            size: 1 << 30,
+            chain_floor: CommitSeq(0),
+            map_root: MapRoot::empty([9; 32]),
+            heat: None,
+            map_packs: Vec::new(),
+            new_segments: Vec::new(),
+            index_packs: Vec::new(),
+        };
+        self.codec()
+            .seal_commit(&Commit::Full(full))
+            .expect("seal")
+            .bytes
+    }
+
+    /// Creates commit `seq` on the bucket through another daemon.
+    pub fn plant(&self, seq: u64, bytes: &[u8]) {
+        let (_h, b) = self.rig.env.other_backend("rival");
+        Env::put_with(&b, seq, bytes);
+    }
+
+    /// Reports the local commit `seq` to the observer, as C6 does.
     pub fn report(&self, seq: u64) {
         let bytes = self.eng.local_get(seq).expect("local commit");
         let c = self
@@ -608,7 +655,11 @@ impl World {
         let pins = self.publisher().pins();
         let eng = self.eng.clone();
         let backend = self.rig.env.other_backend("probe").1;
+        let feeding = self.feeding.clone();
         self.points.probe(Arc::new(move |at: &str| {
+            // A commit between the local write and its report is not yet a
+            // pin root: skip while the feeder is inside that window.
+            let Ok(_g) = feeding.try_lock() else { return };
             let roots: HashSet<u64> = pins
                 .roots()
                 .expect("roots")
