@@ -31,6 +31,17 @@
 //! claim (its 16-byte nonce) separates them: one confirms, the other is
 //! `Fenced{observed == ours}` before it uploaded anything (I12).
 //!
+//! The same residual has a **reclaim** form that outlives the process: the
+//! reclaim proof (`state/lease-own`) is the digest of a sealed body, so a body
+//! this node sealed but never landed (`{e, D}`) is byte-equal to a twin's
+//! `{e, D}` sealed in the same millisecond of *its* clock, up to one skew
+//! later. The restart's `--reclaim` then takes the twin's live lease without
+//! an audit record; the twin is fenced by its next renewal or commit 412.
+//!
+//! Every renewal writes `state/lease-own` before its CAS, so renewals depend
+//! on the local disk: a hung or failing disk stops the renewals and the owner
+//! fences itself (fail-safe).
+//!
 //! # Time
 //!
 //! The wall clock appears only in `deadline` (and in the acquirer's expiry
@@ -130,8 +141,10 @@ impl LeaseConfig {
     /// cap. A renewal step is up to **two** calls (the CAS, then the read-back
     /// that settles it), and the step may start `poll` late after a failure:
     /// `renew + poll + 2 x call_cap` must stay below `ttl - skew_allowance`.
-    /// With the default constants that needs a `call_cap` of at most 10 s, so the
-    /// lease should use its own `Backend` (same store, `BackendConfig::call_cap`
+    /// With the default constants the formula passes a `call_cap` below 22.5 s
+    /// (`80 - 30 - 5` over two); the recommendation is **10 s or less**, which
+    /// leaves room for the connect and retry time inside a call. So the lease
+    /// should use its own `Backend` (same store, `BackendConfig::call_cap`
     /// short) rather than the 30 s one of the data lanes.
     ///
     /// # Errors
