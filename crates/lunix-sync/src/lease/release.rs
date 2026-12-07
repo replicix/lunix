@@ -34,14 +34,20 @@ impl Authority {
         if was_fenced {
             return Released::NotConfirmed;
         }
-        let mut w = lock(&s.writer);
-        if !w.pending.is_empty() {
+        // `renew_lock` is held: nobody else writes the lease or the record. Copy
+        // out what is needed, so the writer mutex is not held across a GET, an
+        // fsync or a PUT.
+        let (mut version, pending, mut record) = {
+            let w = lock(&s.writer);
+            (w.version.clone(), w.pending.clone(), w.record.clone())
+        };
+        if !pending.is_empty() {
             // The last renewal was ambiguous: settle which version holds.
             match s.backend.get(&s.key, LEASE_GET_CAP) {
                 Ok(g) => {
-                    if w.pending.iter().any(|r| r.bytes == g.body) {
-                        w.version = g.version;
-                    } else if g.version != w.version {
+                    if pending.iter().any(|r| r.bytes == g.body) {
+                        version = g.version;
+                    } else if g.version != version {
                         tracing::warn!(
                             epoch = s.epoch.0,
                             "release: the lease is not ours any more"
@@ -54,7 +60,6 @@ impl Authority {
                     return Released::NotConfirmed;
                 }
             }
-            w.pending.clear();
         }
         let body = Lease {
             released: true,
@@ -71,14 +76,12 @@ impl Authority {
                 return Released::NotConfirmed;
             }
         };
-        w.record.push(OwnEntry::of(s.epoch.0, &bytes));
-        if let Err(e) = s.own.store(&w.record) {
+        record.push(OwnEntry::of(s.epoch.0, &bytes));
+        if let Err(e) = s.own.store(&record) {
             tracing::warn!(error = %e, "release: state/lease-own could not be written; nothing sent");
             return Released::NotConfirmed;
         }
-        let r = s
-            .backend
-            .put_cas(&s.key, bytes, Expect::Version(w.version.clone()));
+        let r = s.backend.put_cas(&s.key, bytes, Expect::Version(version));
         lunix_iface::crashpoint!("lease.release.after_cas");
         if let Err(e) = s.points.hit("lease.release.after_cas") {
             tracing::warn!(error = %e, "release aborted at lease.release.after_cas");
