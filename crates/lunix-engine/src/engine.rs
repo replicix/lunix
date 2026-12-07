@@ -130,6 +130,11 @@ pub enum CommitOutcome {
     /// no cut starts, held or not (M-3), because a FULL of epoch `e` must have
     /// an EPOCH of `e` below it. Nothing was written.
     Claiming,
+    /// A control hold lives, or the engine is behind the rollback floor (M-1):
+    /// no cut starts and nothing was written. Not `Idle`: a resize, a forced
+    /// commit or a detach's final cut must not read it as "nothing to cut"
+    /// (Fable S-2).
+    Held,
 }
 
 /// What the lease lets a write do now (plan 02 M8 item 5, DESIGN 8.5).
@@ -398,7 +403,7 @@ type Background = (Arc<(Mutex<bool>, Condvar)>, Vec<JoinHandle<()>>);
 
 /// The block engine of one volume.
 pub struct Engine {
-    inner: Arc<Inner>,
+    pub(crate) inner: Arc<Inner>,
     bg: Mutex<Option<Background>>,
 }
 
@@ -456,7 +461,7 @@ impl Engine {
         );
         let lanes = usize::from(deps.journal.lanes());
         let gc_status = collector.as_ref().map(|c| c.status()).unwrap_or_default();
-        let mut coord = Coord::new(&rec, collector, deps.clock.monotonic());
+        let mut coord = Coord::new(&rec, collector, deps.clock.monotonic(), cfg.start_held);
         let refs = (cfg.gc_condemn_on_cut != crate::config::CondemnOnCut::Off
             && coord.collector.is_some())
         .then(|| {
@@ -842,7 +847,7 @@ impl Engine {
         self.inner.cache.clear()
     }
 
-    fn stop_threads(&self) {
+    pub(crate) fn stop_threads(&self) {
         if let Some((stop, handles)) = lock(&self.bg).take() {
             *lock(&stop.0) = true;
             stop.1.notify_all();
@@ -943,6 +948,11 @@ impl BlockEngine for Engine {
                         what: "the attach is not confirmed",
                     })
                 }
+                CommitOutcome::Held => {
+                    return Err(Error::Busy {
+                        what: "a control hold keeps cuts out",
+                    })
+                }
             }
         }
         let hook = lock(&self.inner.resize_hook).clone();
@@ -975,6 +985,9 @@ impl BlockEngine for Engine {
             // `detach_async`, which says so in its outcome.
             CommitOutcome::Fenced | CommitOutcome::Claiming => {
                 tracing::warn!("quiesce cut no final commit: the lease does not allow a cut");
+            }
+            CommitOutcome::Held => {
+                tracing::warn!("quiesce cut no final commit: a control hold keeps cuts out");
             }
         }
         Ok(())

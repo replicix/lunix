@@ -1248,6 +1248,10 @@ paths = ["crates/lunix-model/**", "docs/plans/v1/reports/p2-model.md", "tools/ow
 #        admission check, the EROFS sweep, local GC inert while Claiming) and
 #        crates/lunixd/tests/wiring.rs and crates/lunix-engine/tests/model.rs
 #        (their CommitOutcome matches gained arms)
+#   Run C, control commits: crates/lunix-engine/src/{control,config}.rs
+#        (ControlCommits for Engine, EngineConfig::start_held) and
+#        crates/lunix-iface/src/sync.rs (ControlHold::guard, the one accessor
+#        that lets the engine tell its own hold from another's)
 [asyncmode]
 paths = [
   "crates/lunix-engine/src/coord.rs",
@@ -1279,4 +1283,7 @@ paths = [
   "crates/lunix-engine/src/gc.rs",
   "crates/lunixd/tests/wiring.rs",
   "crates/lunix-engine/tests/model.rs",
+  "crates/lunix-engine/src/control.rs",
+  "crates/lunix-engine/src/config.rs",
+  "crates/lunix-iface/src/sync.rs",
 ]

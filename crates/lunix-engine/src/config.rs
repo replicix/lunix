@@ -122,6 +122,13 @@ pub struct EngineConfig {
     pub full_timeout: Duration,
     /// The per-segment reference table of the cut (default off).
     pub gc_condemn_on_cut: CondemnOnCut,
+    /// Open with a control hold already taken (the attach path of a volume
+    /// with a backend, and M9's pending intent): no cut starts until the
+    /// hold [`Engine::take_initial_hold`](crate::Engine::take_initial_hold)
+    /// hands out is dropped. With a backend (a non-zero authority epoch) a
+    /// local chain tip below the rollback floor opens *behind*: only `adopt`
+    /// is accepted until the chain reaches the floor (M-1).
+    pub start_held: bool,
     /// The short grace of condemned segments while the GC pressure is raised
     /// or urgent (the daemon's `gc_pressure_grace_ms`; ADR-32 amendment,
     /// rule change F3). `None`: off. Default 2 s (ADR-32 amendment, 2026-11-27). The collector holds it to
@@ -172,6 +179,7 @@ impl EngineConfig {
             allow_unverifiable_fork: false,
             full_timeout: Duration::from_secs(60),
             gc_condemn_on_cut: CondemnOnCut::On,
+            start_held: false,
             gc_pressure_grace: Some(Duration::from_millis(2_000)),
             #[cfg(feature = "testsupport")]
             gc_pressure_force: None,

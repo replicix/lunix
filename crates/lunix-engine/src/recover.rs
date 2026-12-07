@@ -81,6 +81,11 @@ pub(crate) struct Recovered {
     /// The newest commit of any kind.
     pub(crate) chain_tip: ChainTip,
     pub(crate) retained: Vec<Commit>,
+    /// M-1: the rollback floor a held open with a backend found *above* its
+    /// chain tip (the attach raised it to the bucket's tip, the local chain
+    /// is a few control commits short): the engine is behind and takes only
+    /// `adopt` until the chain reaches it.
+    pub(crate) behind: Option<RollbackFloor>,
     pub(crate) map: Arc<dyn BlockMap>,
     pub(crate) stats: Option<EngineStats>,
     pub(crate) report: RecoveryReport,
@@ -370,12 +375,22 @@ pub(crate) fn recover(
 
     // 2. R4: the rollback floor, before anything changes.
     let floor = d.floor.load()?;
+    let mut behind = None;
     if let Some(f) = &floor {
         if tip_seq < f.max_commit_seq {
-            return Err(OpenError::Rollback {
-                floor: f.max_commit_seq,
-                tip: tip_seq,
-            });
+            // M-1: the attach raised the floor to the bucket's verified tip
+            // before this open (M5 `raise_pins`), and a crash between the
+            // EPOCH's PUT and its local install left the chain a commit short.
+            // A held open with a backend takes the missing commits through
+            // `adopt`, which compares the hash at the floor's height; any
+            // other open is a rollback.
+            if !(cfg.start_held && d.authority.epoch() != lunix_format::Epoch(0)) {
+                return Err(OpenError::Rollback {
+                    floor: f.max_commit_seq,
+                    tip: tip_seq,
+                });
+            }
+            behind = Some(*f);
         }
         if tip_seq == f.max_commit_seq && f.tip_hash != tip_hash {
             return Err(OpenError::Fork { tip: tip_seq });
@@ -593,6 +608,7 @@ pub(crate) fn recover(
             created_at: chain_common.created_at,
         },
         retained,
+        behind,
         map,
         stats,
         report,

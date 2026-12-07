@@ -136,6 +136,20 @@ pub(crate) struct Coord {
     /// The retained commits of every kind, `chain_floor ..= chain_tip`,
     /// authenticated.
     pub(crate) retained: Vec<Commit>,
+    /// The control hold in force (`HoldGuard::id`): no cut starts while it is
+    /// set. The mutex is not kept for the hold's life (D1); this is.
+    pub(crate) hold: Option<u64>,
+    /// The id the next hold takes.
+    pub(crate) next_hold: u64,
+    /// The hold the open took (`EngineConfig::start_held`) and
+    /// `Engine::take_initial_hold` has not yet handed out.
+    pub(crate) initial_hold_pending: bool,
+    /// M-1: the rollback floor above the local chain tip. While set, only
+    /// `adopt` is accepted and no cut starts, hold or not.
+    pub(crate) behind: Option<RollbackFloor>,
+    /// The slot and `object_hash` of the control commit `seal` last returned
+    /// (the instance remembers one: only the tip plus 1 can be sealed).
+    pub(crate) sealed: Option<(CommitSeq, [u8; 32])>,
     /// Monotonic time of the last commit (the `T` trigger).
     pub(crate) last_commit_at: Duration,
     /// Compaction moves to apply at the next cut's C3.
@@ -214,11 +228,17 @@ impl Coord {
         rec: &Recovered,
         collector: Option<Box<dyn Collector>>,
         now: Duration,
+        held: bool,
     ) -> Self {
         Self {
             tip: rec.tip.clone(),
             chain_tip: rec.chain_tip,
             retained: rec.retained.clone(),
+            hold: held.then_some(1),
+            next_hold: u64::from(held),
+            initial_hold_pending: held,
+            behind: rec.behind,
+            sealed: None,
             last_commit_at: now,
             moved: Vec::new(),
             pending_named: Vec::new(),
@@ -651,6 +671,13 @@ impl Inner {
     ) -> Result<CommitOutcome> {
         if self.is_failed() {
             return Err(crate::engine::stopped());
+        }
+        // A control hold keeps cuts out (the slot after the tip belongs to the
+        // control commit being sealed), and so does an open behind the
+        // rollback floor, which only `adopt` can move (M-1). Judged before the
+        // lease: `Held` says why nothing was cut, whatever the fence is.
+        if co.hold.is_some() || co.behind.is_some() {
+            return Ok(CommitOutcome::Held);
         }
         // No cut in `Fenced` (the journal keeps what it has) and none in
         // `Claiming`, hold or not: a FULL of this epoch needs an EPOCH of it

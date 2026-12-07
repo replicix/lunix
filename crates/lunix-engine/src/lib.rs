@@ -39,6 +39,7 @@ mod points;
 
 mod cache;
 mod config;
+mod control;
 mod coord;
 mod cut;
 mod deps;
