@@ -1222,3 +1222,40 @@ paths = [
 # M2b: the widening of the model (same crate as `model`, plus its report).
 [model2]
 paths = ["crates/lunix-model/**", "docs/plans/v1/reports/p2-model.md", "tools/ownership.toml"]
+
+# M8 asyncmode, in runs: A (commits 0-3: deps, the iface seams, epoch in FULLs
+# and ids, the tip model with the fsck mirror). Later runs only add to this
+# block. Exceptions outside the plan's Owns list, by reason:
+#   Q1   crates/lunix-engine/Cargo.toml (the dev-dependencies of the tests)
+#   Q2   crates/lunix-iface/src/space.rs (SpaceGate::set_pressure), its
+#        implementors crates/lunix-iface/tests/trivial/space.rs and
+#        crates/lunix-fsck/src/gc.rs (the offline gate)
+#   Q3   crates/lunix-iface/src/chain.rs (expected_chain_floor), and for its
+#        second caller crates/lunix-fsck/src/{chain.rs,code.rs} with
+#        crates/lunix-fsck/tests/chain_floor.rs (the new code chain_floor_low)
+#   the engine files EngineDeps.authority, OpenError and the test bench need:
+#        crates/lunix-engine/src/{deps.rs,error.rs},
+#        crates/lunix-engine/tests/common/mod.rs
+#   crates/lunixd/src/stack/mod.rs (the one EngineDeps literal of the daemon)
+[asyncmode]
+paths = [
+  "crates/lunix-engine/src/coord.rs",
+  "crates/lunix-engine/src/engine.rs",
+  "crates/lunix-engine/src/recover.rs",
+  "crates/lunix-engine/tests/async_*.rs",
+  "crates/lunix-testkit/**",
+  "tools/ownership.toml",
+  "crates/lunix-engine/Cargo.toml",
+  "crates/lunix-iface/src/space.rs",
+  "crates/lunix-iface/tests/trivial/space.rs",
+  "crates/lunix-fsck/src/gc.rs",
+  "crates/lunix-iface/src/chain.rs",
+  "crates/lunix-fsck/src/chain.rs",
+  "crates/lunix-fsck/src/code.rs",
+  "crates/lunix-fsck/tests/chain_floor.rs",
+  "crates/lunix-engine/src/deps.rs",
+  "crates/lunix-engine/src/error.rs",
+  "crates/lunix-engine/tests/common/mod.rs",
+  "crates/lunixd/src/stack/mod.rs",
+  "crates/lunix-space/src/gate.rs",
+]
