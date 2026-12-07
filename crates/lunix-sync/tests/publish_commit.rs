@@ -487,5 +487,10 @@ fn an_empty_slot_above_a_vanished_one_is_sent_again() {
         2,
         "the empty slot above allows the second PUT"
     );
-    assert!(w.host.handle.calls(OpKind::Head, "commits/0000000000000006") >= 1);
+    assert!(
+        w.host
+            .handle
+            .calls(OpKind::Head, "commits/0000000000000006")
+            >= 1
+    );
 }

@@ -161,3 +161,22 @@ Tip and counts are in the final message. New behaviour and tests, by finding:
 NITs not done, with the reason: Fable N-4 (a GET and byte compare on an equal-size evidence 412: evidence only, a collision is counted by size), N-6 (a status reason for a waiting control commit: needs a status field the engine does not read yet), N-7 (floor above a published commit: M8's list, below), N-9 (`local.rs` threshold: harmless, `put_large` is correct for any size); Opus N4 (a local `Io` retried silently in the worker: consistent enough, a log line is not worth a counter), N5 (`gc/` listed every 100 ms: a readdir), N6 (`StopReason::Local` carrying remote errors: wording), N9 (the replay compares pins at the end only).
 
 Added to the M8 list: with C7 no longer raising the floor, a floor **above** a commit just published means "publishing below the floor" and should stop (Fable N-7); `begin` is called under the coordinator hold (S-7 keeps late pins, but the engine should not cut during reconcile).
+
+## Follow-up (Fable re-check of 797654ad: R-1, R-3 and NITs)
+
+Branch `p2/publish-r1` on main `04ea9e94`. Additions only; no format, iface or ownership change (the new test file matches `publish_*.rs`).
+
+| item | resolution |
+|---|---|
+| R-1 | a retryable error of the HEAD of the slot above is retried in place (counted, backed off); it never falls through to the PUT. `a_failed_look_above_a_vanished_slot_is_retried_not_skipped` (the HEAD fails for longer than the client retries; exactly one PUT of the slot) |
+| re-PUT branch | `an_empty_slot_above_a_vanished_one_is_sent_again` (412, 404, slot above empty: second PUT, then the lower-epoch occupant ends it) next to the existing slot-above-occupied `ChainDiverged` test |
+| R-3 | `publish_followup.rs`: `a_late_committed_below_the_published_tip_adds_no_pin_and_no_edge`, `begin_keeps_a_pin_above_everything_it_listed`, `a_thread_that_panics_stops_publication_with_a_reason`, `the_workers_hold_at_most_the_budget_plus_one_object`; unit test `terminal_states_have_a_fixed_precedence` (Dead > fatal Stopped > Fenced > ordinary Stopped, so a `FloorFork` after a fence shows). `PublishStatus` gained `edges` and `reading_max` (read-only figures) |
+| NIT begin | `begin` returns the stop, fence or kill that won the race instead of `Ok` |
+| NIT tip order | `note_published`/`note_tip` come before `tip_plus1` rises (with the pin drop, under the pins lock) |
+| NIT P3 bytes | `fill` stores the hash of the commit bytes it read; P3 re-reads and stops (`ChainDiverged`) when the hash differs, so the bytes PUT are the bytes whose parent link was compared |
+| NIT crash counting | the comment in `publish_crash.rs` states that the fault store counts `head` PUTs too and why `c.puts` leaves them out; no cell is claimed for the last `head` PUTs |
+| NIT replay | the Backlog-row replay asserts that no root is left after the second `begin` |
+
+Hand-weakened variants tried (each applied to the tree, tested, restored; no knob in shipped code), each failed its test: the HEAD error falling through (`break`) fails the R-1 test; removing the tip check in `committed()` fails the late-committed test; a plain pin replace (dropping the pins above the listing) fails the begin test; ranking a fatal stop like an ordinary one fails the precedence test; a no-op panic guard fails the panic test (60 s wait); an always-fits pop gate fails the budget test.
+
+For later (M14/M15): R-2: once a remote deleter exists, slots `n` and `n+1` can both be gone below `chain_floor` and the HEAD of the slot above says empty, so the PUT is `Created` and P5 raises the floor to a commit off the chain; M14 must keep the newest EPOCH slots, or the publisher must stop on any vanished occupant (nothing legitimate empties a slot above the owner's tip). Not changed here.

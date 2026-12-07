@@ -81,9 +81,10 @@ fn a_thread_that_panics_stops_publication_with_a_reason() {
     w.open();
     w.points.panic_at("sync.upload.after_segment");
     w.begin(3).expect("begin");
-    w.wait_state("stopped by the guard", |st| {
-        matches!(st, PublishState::Stopped(StopReason::Local(m)) if m.contains("panicked"))
-    });
+    w.wait_state(
+        "stopped by the guard",
+        |st| matches!(st, PublishState::Stopped(StopReason::Local(m)) if m.contains("panicked")),
+    );
 }
 
 #[test]
@@ -113,7 +114,10 @@ fn the_workers_hold_at_most_the_budget_plus_one_object() {
     }
     w.wait_published(last);
     let max = w.publisher().status().reading_max;
-    assert!(max >= u64::try_from(obj).expect("small"), "the workers read something: {max}");
+    assert!(
+        max >= u64::try_from(obj).expect("small"),
+        "the workers read something: {max}"
+    );
     // Two objects (1.2 MiB) do not fit a 1 MiB budget: one at a time.
     assert!(max <= 1 << 20, "resident bytes {max} above the budget");
 }
