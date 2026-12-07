@@ -1117,6 +1117,9 @@ exclude = ["crates/lunix-s3/src/doctor/**"]
 
 [doctor]
 paths = ["crates/lunix-s3/src/doctor/**", "crates/lunix-cli/src/doctor.rs", "tools/ownership.toml"]
+# Added at M4 (additions only; check-ownership reads every `paths` line of a block):
+# the doctor tests and the dependency lines of its crate (reqwest, hmac, sha2).
+paths = ["crates/lunix-s3/tests/doctor_*.rs", "crates/lunix-s3/Cargo.toml"]
 
 # crates/lunix-sync/src/lib.rs, its Cargo.toml and tests/common/ are owned by
 # no milestone: a dependency or a shared type goes through the lead.
