@@ -18,9 +18,7 @@ use lunix_s3::{is_transient, Created};
 
 use super::commit::{decide_occupant, Occupant};
 use super::deps::ObjRef;
-use super::{
-    lock, Class, Core, Halt, Shared, StopReason, Task, BELL_TIMEOUT, S_BACKLOG, S_IDLE, S_LIVE,
-};
+use super::{lock, Class, Halt, Shared, StopReason, Task, BELL_TIMEOUT, S_BACKLOG, S_IDLE, S_LIVE};
 
 /// Every object a FULL names: segments, map packs, index runs.
 pub(crate) fn full_lists(f: &Full) -> Vec<ObjRef> {
@@ -234,19 +232,18 @@ impl Main {
             let e = &self.entries[i];
             (e.lists.clone(), e.from_edge)
         };
-        let mut need: Vec<(ObjRef, bool)> = Vec::new();
+        let mut need: Vec<ObjRef> = Vec::new();
         {
             let core = lock(&self.sh.core);
             for &obj in &lists {
-                if core.present.contains(&obj) || core.inflight.contains(&obj) {
-                    continue;
+                if !core.present.contains(&obj) {
+                    need.push(obj);
                 }
-                need.push((obj, true));
             }
         }
         let prev_runs = std::mem::take(&mut self.prev_runs);
         let mut tasks = Vec::with_capacity(need.len());
-        for (obj, _) in &need {
+        for obj in &need {
             let len = match self.sh.d.local.len(*obj) {
                 Ok(l) => l,
                 Err(e) if e.kind() == ErrorKind::NotFound => {
@@ -294,7 +291,7 @@ impl Main {
             }
         }
         let e = &mut self.entries[i];
-        e.missing = need.into_iter().map(|(o, _)| o).collect();
+        e.missing = need;
         e.dispatched = true;
         self.sh.bell.notify_all();
         Ok(())
@@ -494,6 +491,3 @@ impl Main {
         }
     }
 }
-
-#[allow(dead_code)]
-fn _core_is_used(_: &Core) {}

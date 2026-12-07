@@ -55,6 +55,7 @@ fn plant(w: &World, seq: u64, bytes: &[u8]) {
 fn commit_412_equal_bytes_is_success() {
     for mode in MODES {
         let mut w = World::new(mode, 16_384);
+        let pre = w.bucket_keys();
         let _ = w.attach_live();
         // The first PUT of commit 5 lands but its caller sees a 500; the
         // client's retry meets our own bytes.
@@ -67,6 +68,7 @@ fn commit_412_equal_bytes_is_success() {
         let s = w.feed(Feed::default());
         w.wait_published(s.0);
         w.assert_chains_equal();
+        w.check_order(&pre);
         assert_eq!(w.publisher().state(), PublishState::Live, "{mode:?}");
         assert_eq!(
             w.publisher().status().counters.commits_put
@@ -224,6 +226,7 @@ fn begin_refuses_a_base_the_bucket_lacks() {
 fn control_commit_is_confirmed_not_put() {
     for mode in MODES {
         let mut w = World::new(mode, 16_384);
+        let pre = w.bucket_keys();
         let claimed = w.attach_live();
         assert_eq!(claimed.seq(), CommitSeq(4));
         let s = w.feed(Feed::default());
@@ -234,6 +237,7 @@ fn control_commit_is_confirmed_not_put() {
         );
         w.wait_published(5);
         w.assert_chains_equal();
+        w.check_order(&pre);
         let h = &w.host.handle;
         // The claim's own PUT is the only PUT of commits/4 from this handle.
         assert_eq!(h.calls(OpKind::Put, "commits/0000000000000004"), 1);

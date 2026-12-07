@@ -42,7 +42,10 @@ pub struct CommitPublished {
     pub new_segments: Vec<SegId>,
     /// Map packs the cut sealed.
     pub map_packs: Vec<PackId>,
-    /// Index runs the cut produced.
+    /// Index runs durable before this cut (the `index_packs[]` the commit
+    /// names, D3 lag rule), not the run the cut itself persists afterwards: that
+    /// one belongs to the next FULL. The publisher ignores this field and reads
+    /// the lists from the commit it uploads (M7, D2).
     pub index_runs: Vec<RunId>,
     /// Size of the commit object in bytes.
     pub commit_bytes: u64,
