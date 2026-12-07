@@ -393,6 +393,8 @@ struct Section {
     overlapped: bool,
     prev: Option<ObjectMeta>,
     prev_etag: Option<String>,
+    /// The replaced bytes, for a stale GET (small objects only).
+    prev_body: crate::bucket::OldVersion,
 }
 
 /// The error and outcome of an injected failure.
@@ -445,6 +447,7 @@ fn write_plan(fault: Option<Fault>, kind: OpKind, path: &Path, mode: &PutMode) -
             | Fault::Latency(_)
             | Fault::Hold
             | Fault::StaleList { .. }
+            | Fault::StaleGet { .. }
             | Fault::Throttle { .. },
         )
         | None => {}
@@ -619,11 +622,13 @@ impl Core {
         let guard = self.bucket.mutation.clone().lock_owned().await;
         let overlapped = self.bucket.overlapped(&op.key, op.seen_seq);
         let (prev, prev_etag) = self.replaced(key).await;
+        let prev_body = self.replaced_body(key, prev.as_ref(), &prev_etag).await;
         Section {
             _guard: guard,
             overlapped,
             prev,
             prev_etag,
+            prev_body,
         }
     }
 
@@ -643,7 +648,31 @@ impl Core {
         }
     }
 
+    /// What the mutation replaces, for a stale GET: the bytes when the object
+    /// is small enough to keep, else `Large` (a stale GET sees it current).
+    async fn replaced_body(
+        &self,
+        key: &Path,
+        prev: Option<&ObjectMeta>,
+        etag: &Option<String>,
+    ) -> crate::bucket::OldVersion {
+        use crate::bucket::OldVersion;
+        let Some(meta) = prev else {
+            return OldVersion::Absent;
+        };
+        if usize::try_from(meta.size).map_or(true, |n| n > crate::bucket::STALE_GET_MAX) {
+            return OldVersion::Large;
+        }
+        let read = async { self.bucket.inner.get(key).await?.bytes().await };
+        match read.await {
+            Ok(bytes) => OldVersion::Body(bytes, etag.clone()),
+            Err(_) => OldVersion::Large,
+        }
+    }
+
     fn commit(&self, op: &mut Op, section: Section) {
+        self.bucket
+            .record_replaced(&op.key, section.prev_body.clone());
         let seq = self.bucket.commit_mutation(&op.key, section.prev);
         op.applied_seq = Some(seq);
         op.t_applied = Some(self.bucket.clock_now());
@@ -855,6 +884,35 @@ impl Core {
             }
         };
         found.meta.e_tag = current;
+        if let (Some(Fault::StaleGet { back }), OpKind::Get) = (fault, kind) {
+            use crate::bucket::OldVersion;
+            let old = self.bucket.replaced_back(location.as_ref(), back);
+            if let Some(OldVersion::Absent) = old {
+                let err = object_store::Error::NotFound {
+                    path: location.to_string(),
+                    source: "injected StaleGet: the key did not exist then".into(),
+                };
+                let outcome = Outcome::Rejected(variant(&err));
+                return op.fail(outcome, err);
+            }
+            if let Some(OldVersion::Body(bytes, etag)) = old {
+                let mut meta = found.meta.clone();
+                meta.size = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+                meta.e_tag = etag;
+                let len = meta.size;
+                op.down = len;
+                op.finish(Outcome::Ok);
+                return Ok(GetResult {
+                    range: 0..len,
+                    payload: GetResultPayload::Stream(Box::pin(futures::stream::once(
+                        async move { Ok(bytes) },
+                    ))),
+                    meta,
+                    attributes: found.attributes.clone(),
+                    extensions: Default::default(),
+                });
+            }
+        }
         let tamper = match fault {
             Some(f @ (Fault::Truncated(_) | Fault::Corrupt { .. })) if kind != OpKind::Head => {
                 Some(f)

@@ -204,6 +204,17 @@ pub enum Fault {
     /// LIST only: the listing as of `ops` mutations ago (at most
     /// [`crate::bucket::UNDO_DEPTH`]).
     StaleList { ops: usize },
+    /// Whole-object GET only: the bytes and ETag the key held `back` mutations
+    /// of **that key** ago (`back = 1`: the version the newest write replaced;
+    /// an object that did not exist then is a 404). A key that is deleted now
+    /// is a 404 whatever the history says (the store answers before the fault
+    /// is applied).
+    /// History is kept for objects of at most
+    /// [`crate::STALE_GET_MAX`] bytes and for the last
+    /// [`crate::STALE_GET_DEPTH`] mutations of a key (a batch delete is
+    /// not recorded); a request beyond it, a ranged GET and a HEAD see the
+    /// current object.
+    StaleGet { back: usize },
     /// A create whose first response was lost: the PUT lands, the caller sees
     /// the 412 its retry would have got (`AppliedThen(412)`).
     Reject412OnRetry,

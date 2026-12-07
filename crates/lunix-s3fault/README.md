@@ -11,9 +11,11 @@ a.script(OpKind::Put, "commit/", Calls::Nth(1), Fault::AppliedThenTimeout);
 ```
 
 - **Rules** (`script(sel, key_substring, Calls, Fault)`): `Status`, `Bodiless`, `Timeout`,
-  `AppliedThen`, `AppliedThenTimeout`, `Truncated`, `Corrupt`, `Latency`, `Hold`, `StaleList`,
+  `AppliedThen`, `AppliedThenTimeout`, `Truncated`, `Corrupt`, `Latency`, `Hold`, `StaleList`, `StaleGet`,
   `Reject412OnRetry`, `Throttle`, `LandsLater`, `AppliedPartial`. `Latency` and `Hold` add to the
   first other fault of a call. Reads treat `Applied*` as the failure the caller sees.
+- `StaleGet` keeps the replaced versions of every small key (at most 16 x 64 KiB per key, never pruned): fine for tests, not for
+  long in-process runs over many keys.
 - **Sent requests outlive their caller**: a mutation runs in a task the bucket owns, so a client
   timeout or a cancelled hedge does not stop it landing (`bucket.settle().await` waits for such
   tasks; `hold_all_not_sent` is the opt-in for "never sent"). ETags are content MD5s, survive restore.
