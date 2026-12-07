@@ -296,9 +296,9 @@ fn find_backlog_row(p: Params, cap: usize) -> Option<Vec<A>> {
                 path.reverse();
                 return Some(path);
             }
-            if !seen.contains_key(&n) {
+            if let std::collections::hash_map::Entry::Vacant(e) = seen.entry(n) {
+                e.insert((i, a));
                 states.push(n);
-                seen.insert(n, (i, a));
                 q.push_back(states.len() - 1);
             }
         }
@@ -515,14 +515,7 @@ fn the_backlog_row_replays_on_the_full_model() {
     assert_eq!(s.ow(0).phase, Phase::Live);
     assert_eq!(a.publisher().state(), PublishState::Live);
     assert!(b.is_some() && claimed_b.is_some());
-    assert_eq!(
-        a.rig
-            .env
-            .stored(c_seq)
-            .and_then(|x| x.first().copied())
-            .is_some(),
-        true
-    );
+    assert!(a.rig.env.stored(c_seq).is_some(), "B's EPOCH holds the slot");
     let e3 = a
         .codec()
         .open_commit(

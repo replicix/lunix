@@ -6,7 +6,7 @@ mod lease_common;
 mod publish_common;
 
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use lunix_format::CryptoMode;
 use lunix_s3::{Backend, BackendConfig};

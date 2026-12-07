@@ -5,14 +5,11 @@ mod chain_common;
 mod lease_common;
 mod publish_common;
 
-use std::collections::HashSet;
-use std::time::Duration;
 
-use lunix_format::commit::{Commit, CommitKind};
+use lunix_format::commit::CommitKind;
 use lunix_format::{CommitSeq, CryptoMode};
 use lunix_iface::store::VolumeDir;
-use lunix_s3fault::PartitionMode;
-use lunix_sync::publish::{Drained, ObjRef, PublishError, PublishState};
+use lunix_sync::publish::{Drained, PublishError, PublishState};
 use publish_common::*;
 
 #[test]

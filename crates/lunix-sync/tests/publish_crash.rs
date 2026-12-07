@@ -176,10 +176,13 @@ fn cell(mode: CryptoMode, chunk: u32, label: &str, arm: &dyn Fn(&World), by_put:
     let inv = w.invariant_probe(3);
     arm(&w);
     let r = drive(&mut w);
-    assert!(
-        matches!(r, Run::Died),
-        "{label}: the workload ended {r:?}, not by the kill"
-    );
+    match r {
+        Run::Died => {}
+        Run::Failed(why) => {
+            panic!("{label}: the workload failed for another reason than the kill: {why}")
+        }
+        Run::Done => panic!("{label}: the workload finished, the kill never happened"),
+    }
     let killed = if by_put {
         w.host.handle.is_dead()
     } else {

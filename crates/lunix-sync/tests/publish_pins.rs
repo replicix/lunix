@@ -6,7 +6,6 @@ mod publish_common;
 
 use std::sync::{Arc, Mutex};
 
-use lunix_format::CryptoMode;
 use publish_common::*;
 
 type Snaps = Arc<Mutex<Vec<(String, Vec<u64>, Option<Vec<u8>>)>>>;

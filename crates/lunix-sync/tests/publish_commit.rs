@@ -4,8 +4,6 @@ mod chain_common;
 mod lease_common;
 mod publish_common;
 
-use std::time::Duration;
-
 use bytes::Bytes;
 use lunix_format::commit::{Commit, CommitKind, CommonHeader, Full, MapRoot};
 use lunix_format::{CommitSeq, CryptoMode, Epoch, TimeMs, WriteSeq};

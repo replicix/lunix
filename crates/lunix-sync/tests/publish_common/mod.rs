@@ -21,10 +21,10 @@ use lunix_format::volume::{CodecPolicy, VolumeDescriptor};
 use lunix_format::{
     CommitSeq, CryptoMode, DekGen, Epoch, FamilyId, IdLen, ObjId, Profile, TimeMs, WriteSeq,
 };
-use lunix_iface::clock::{Clock, ManualClock};
-use lunix_iface::store::{CommitInfo, CommitStore, PinSource, VolumeDir};
+use lunix_iface::clock::ManualClock;
+use lunix_iface::store::{CommitInfo, CommitStore, VolumeDir};
 use lunix_iface::sync::{AuthorityState, CommitPublished, ControlCommits};
-use lunix_iface::{Error, ErrorKind, Result};
+use lunix_iface::{Error, Result};
 use lunix_s3fault::{Calls, Fault, Latency, OpKind, OpRecord, PartitionMode, Select};
 use lunix_sync::chain::{
     ClaimError, Claimed, EpochClaim, NoPoints as NoClaimPoints, ReconciledTip,
@@ -37,7 +37,7 @@ use lunix_sync::publish::{
 };
 use lunix_testkit::{MemStore, MemStoreConfig};
 
-use crate::chain_common::{fast_config, volume_uuid, Builder, Env, FakeEngine, Vol, VOLUME_HASH};
+use crate::chain_common::{volume_uuid, Builder, Env, FakeEngine, Vol};
 use crate::lease_common::{floor, Host, Rig, BASE_WALL};
 
 #[allow(unused_imports)]

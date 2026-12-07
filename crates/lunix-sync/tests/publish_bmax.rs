@@ -53,7 +53,7 @@ fn s3_down_unsynced_grows_then_throttles_at_bmax() {
                 PressureLevel::Clear
             };
             assert_eq!(p.level(), want, "{mode:?}: level at {i} MiB");
-            if i * MIB % cut == 0 {
+            if (i * MIB).is_multiple_of(cut) {
                 w.feed(Feed {
                     admit: 0,
                     ..Feed::default()
