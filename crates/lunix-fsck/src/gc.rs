@@ -56,7 +56,7 @@ use lunix_iface::index::ChunkIndex;
 use lunix_iface::map::{entry_hint, NodeSource};
 use lunix_iface::space::{
     Ladder, LadderStep, LadderStepKind, ReserveOutcome, SpaceEvents, SpaceGate, SpaceKind,
-    SpaceSnapshot,
+    SpacePressure, SpaceSnapshot,
 };
 use lunix_iface::store::{CommitStore, VolumeDir};
 use lunix_iface::wake::WakeFd;
@@ -313,6 +313,10 @@ impl SpaceGate for OfflineSpace {
     fn tick(&self) -> usize {
         0
     }
+
+    /// The offline gate has no unsynced band: the source is dropped on purpose (the
+    /// trait has no default body so that a real gate cannot forget it).
+    fn set_pressure(&self, _p: Arc<dyn SpacePressure>) {}
 
     fn snapshot(&self) -> SpaceSnapshot {
         SpaceSnapshot::default()

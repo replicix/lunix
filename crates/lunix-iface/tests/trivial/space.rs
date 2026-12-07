@@ -196,6 +196,10 @@ impl SpaceGate for TSpace {
         n
     }
 
+    /// A gate with no unsynced band: the source is dropped on purpose (the
+    /// trait has no default body so that a real gate cannot forget it).
+    fn set_pressure(&self, _p: Arc<dyn SpacePressure>) {}
+
     fn snapshot(&self) -> SpaceSnapshot {
         let st = lock(&self.st);
         let used = Self::used(&st);

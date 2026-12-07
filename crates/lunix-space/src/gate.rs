@@ -10,7 +10,7 @@ use lunix_format::local::SpaceSettings;
 use lunix_iface::clock::Clock;
 use lunix_iface::space::{
     Ladder, LadderStep, LadderStepKind, ReserveClass, ReserveOutcome, SpaceEvents, SpaceGate,
-    SpaceKind, SpaceSnapshot, Urgency,
+    SpaceKind, SpacePressure, SpaceSnapshot, Urgency,
 };
 use lunix_iface::wake::WakeFd;
 use lunix_iface::{Error, Result};
@@ -554,6 +554,11 @@ impl SpaceGate for LunixSpace {
         let now = self.sh.clock.monotonic();
         lock(&self.sh.st).ledger.expire(now)
     }
+
+    /// Not wired yet: the unsynced source reaches the real gate in the M8
+    /// gate commit ("space: the unsynced source in the gate"); until then the
+    /// source is dropped and no caller registers one.
+    fn set_pressure(&self, _p: Arc<dyn SpacePressure>) {}
 
     fn snapshot(&self) -> SpaceSnapshot {
         let now = self.sh.clock.monotonic();

@@ -592,6 +592,17 @@ pub trait SpaceGate: Ladder + SpaceEvents + Send + Sync {
     /// that still carries a `cache_max_percent`.
     fn reconfigure(&self, settings: &SpaceSettings) -> Result<()>;
 
+    /// Registers the unsynced-bytes source of the volume (plan 02 M8, G2):
+    /// the gate judges `p.level()` at every grant, parks a request while the
+    /// level is [`PressureLevel::Stalled`] (no deadline: a stall is never
+    /// `ENOSPC` and never a timeout) and re-judges on `release`, `tick` and
+    /// this call. A later call replaces the source.
+    ///
+    /// Required, with no default body (M8 review M-6): a gate that ignored it
+    /// would run without any `B_max` bound and nothing would say so. A fake
+    /// that has no band writes `{}` on purpose.
+    fn set_pressure(&self, p: Arc<dyn SpacePressure>);
+
     /// Paces the admission of journal reservations to `rate` bytes per
     /// second while the journal ring is nearly full (ADR-32's band, fed by the
     /// engine with the drain rate of its last cuts; milestone jstall), or
