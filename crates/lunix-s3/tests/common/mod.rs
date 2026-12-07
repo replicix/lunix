@@ -3,6 +3,7 @@
 
 use std::ops::Range;
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -183,4 +184,24 @@ pub fn pct(sorted: &[u128], p: usize) -> u128 {
 
 pub fn range_len(r: &Range<u64>) -> u64 {
     r.end - r.start
+}
+
+/// A monotonic clock that follows tokio's (virtual under `start_paused`).
+#[derive(Debug)]
+pub struct TokioMono(tokio::time::Instant);
+
+impl TokioMono {
+    pub fn new() -> Self {
+        Self(tokio::time::Instant::now())
+    }
+}
+
+impl lunix_iface::clock::Clock for TokioMono {
+    fn now(&self) -> lunix_format::TimeMs {
+        lunix_format::TimeMs(0)
+    }
+
+    fn monotonic(&self) -> Duration {
+        self.0.elapsed()
+    }
 }

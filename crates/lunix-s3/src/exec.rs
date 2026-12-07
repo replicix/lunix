@@ -26,27 +26,31 @@ use crate::types::{ReadClass, Version};
 use crate::window::{BudgetGuard, ByteBudget, ShareLimiter, Window};
 
 /// The stores of a backend, one per pool, so that a bulk upload cannot hold a
-/// connection a commit needs. Tests give every pool the same store.
+/// connection a commit needs.
+///
+/// Outside the crate the only constructor is [`LaneStores::single`] (tests and
+/// fake stores); a real client is built by `AsyncBackend::open`, which alone
+/// builds the DELETE store: a client with no retry layer, a 5 s timeout, so
+/// that nothing but the call's own fence-checked attempt can send a DELETE.
 #[derive(Clone)]
 pub struct LaneStores {
     /// Commits, lease, keyring, head.
-    pub flush: Arc<dyn ObjectStore>,
+    pub(crate) flush: Arc<dyn ObjectStore>,
     /// Segments, packs, runs.
-    pub bulk: Arc<dyn ObjectStore>,
-    /// DELETEs. The real client has no retry layer of its own here: the
-    /// caller's loop checks the fence before every request, and a hidden
-    /// resend would not.
-    pub delete: Arc<dyn ObjectStore>,
+    pub(crate) bulk: Arc<dyn ObjectStore>,
+    /// DELETEs (see above).
+    pub(crate) delete: Arc<dyn ObjectStore>,
     /// Demand reads.
-    pub demand: Arc<dyn ObjectStore>,
+    pub(crate) demand: Arc<dyn ObjectStore>,
     /// Prefetch reads.
-    pub prefetch: Arc<dyn ObjectStore>,
+    pub(crate) prefetch: Arc<dyn ObjectStore>,
     /// GC reads.
-    pub gc: Arc<dyn ObjectStore>,
+    pub(crate) gc: Arc<dyn ObjectStore>,
 }
 
 impl LaneStores {
-    /// One store behind every pool.
+    /// One store behind every pool, DELETE included: for fake stores, which
+    /// have no retry layer of their own.
     pub fn single(store: Arc<dyn ObjectStore>) -> Self {
         Self {
             flush: store.clone(),
@@ -375,9 +379,21 @@ impl Core {
             }
             sent = true;
             let t0 = Instant::now();
-            let limit = self
-                .attempt_limit(call.bytes)
-                .min(call.deadline.saturating_duration_since(t0));
+            let base = if call.pool == Pool::Delete {
+                self.cfg.delete_timeout
+            } else {
+                self.attempt_limit(call.bytes)
+            };
+            let mut limit = base.min(call.deadline.saturating_duration_since(t0));
+            if let Some(fence) = call.fence {
+                // The request is dropped at the fence, whatever it is still
+                // doing (connecting, following a redirect, waiting for a reply).
+                let left = fence
+                    .valid_until
+                    .saturating_sub(self.cfg.delete_margin)
+                    .saturating_sub(self.cfg.clock.monotonic());
+                limit = limit.min(left);
+            }
             if limit.is_zero() {
                 return Err(RunErr::Failed(
                     last.unwrap_or_else(|| timed_out(call.op, call.key)),
@@ -407,6 +423,12 @@ impl Core {
                     timed_out(call.op, call.key)
                 }
             };
+            if call.fence.is_some() {
+                // One attempt per fenced call: whether the lease is still
+                // `Live` is the caller's to re-check before it asks again
+                // (the outcome is ambiguous: the request may have landed).
+                return Err(RunErr::Failed(err));
+            }
             if (Instant::now() + backoff) >= call.deadline {
                 tracing::warn!(backend = %self.id, op = call.op, "call cap reached; giving up for now");
                 return Err(RunErr::Failed(err));

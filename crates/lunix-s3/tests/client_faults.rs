@@ -57,6 +57,7 @@ enum Out {
     Missing,
     Deleted,
     Gone,
+    Ambiguous,
 }
 
 fn classify_err(e: &Error) -> Out {
@@ -86,7 +87,9 @@ fn expected(m: Method, s: Scenario) -> Out {
         (_, S409Then | S409x6) if reads => Out::ExistsErr,
         (_, S500Then | TimeoutThen | AppliedTimeout) if reads => Out::Ok,
 
-        (Delete, Plain | S500Then | TimeoutThen | AppliedTimeout) => Out::Deleted,
+        (Delete, Plain) => Out::Deleted,
+        // One attempt per fenced call: the outcome is for the caller to settle.
+        (Delete, S500Then | TimeoutThen | AppliedTimeout) => Out::Ambiguous,
         (Delete, S404) => Out::Gone,
         (Delete, S412) => Out::Permanent,
         (Delete, S409Then | S409x6) => Out::ExistsErr,
@@ -225,6 +228,7 @@ async fn cell_with(m: Method, s: Scenario, cfg: BackendConfig) -> Out {
             fold(f.be.delete(&key, &fence).await, |o| match o {
                 DeleteOutcome::Deleted => Out::Deleted,
                 DeleteOutcome::AlreadyGone => Out::Gone,
+                DeleteOutcome::Ambiguous => Out::Ambiguous,
                 other => panic!("unexpected {other:?}"),
             })
         }
@@ -391,19 +395,13 @@ async fn delete_fenced_before_request() {
     assert!(f.stored(&segment_rel(1)).await.is_some());
 }
 
+/// A fenced call makes one attempt: a 5xx is `Ambiguous` (the request may have
+/// landed) and the caller, which re-checks its lease, decides whether to ask again.
 #[tokio::test(start_paused = true)]
-async fn delete_fenced_before_retry() {
-    let (clock, cfg) = fence_clock();
-    let f = fx(cfg);
+async fn a_fenced_delete_is_one_attempt() {
+    let f = fx(BackendConfig::default());
     f.seed(&segment_rel(2), b"x").await;
     let key = f.key(&segment_rel(2));
-    // The first request is slow and then fails; the fence runs out meanwhile.
-    f.store.script(
-        Select::Kind(OpKind::Delete),
-        "",
-        Calls::Nth(1),
-        Fault::Latency(lunix_s3fault::Latency::Fixed(Duration::from_secs(3))),
-    );
     f.store.script(
         Select::Kind(OpKind::Delete),
         "",
@@ -412,26 +410,45 @@ async fn delete_fenced_before_retry() {
     );
     let fence = DeleteFence {
         epoch: lunix_format::ids::Epoch(1),
-        valid_until: Duration::from_secs(2),
+        valid_until: Duration::from_secs(3600),
     };
-    let c2 = clock.clone();
-    let mover = tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_secs(1)).await;
-        c2.advance(Duration::from_secs(5));
-    });
     let out = f.be.delete(&key, &fence).await.expect("outcome");
-    mover.await.expect("clock mover");
-    assert_eq!(
-        out,
-        DeleteOutcome::Ambiguous,
-        "sent once, never resent after the fence"
-    );
-    assert_eq!(f.store.counters().count(OpKind::Delete), 1);
+    assert_eq!(out, DeleteOutcome::Ambiguous);
+    assert_eq!(f.store.counters().count(OpKind::Delete), 1, "no retry");
     assert!(
         f.stored(&segment_rel(2)).await.is_some(),
         "the failed delete did nothing"
     );
-    assert!(clock.monotonic() > Duration::from_secs(2));
+}
+
+/// A request still in flight at `valid_until - margin` is dropped there.
+#[tokio::test(start_paused = true)]
+async fn a_held_delete_is_dropped_at_the_fence() {
+    let clock = Arc::new(TokioMono::new());
+    let cfg = BackendConfig {
+        clock: clock.clone(),
+        ..BackendConfig::default()
+    };
+    let margin = cfg.delete_margin;
+    let f = fx(cfg);
+    f.seed(&segment_rel(3), b"x").await;
+    let key = f.key(&segment_rel(3));
+    f.store
+        .script(Select::Kind(OpKind::Delete), "", Calls::Every, Fault::Hold);
+    let fence = DeleteFence {
+        epoch: lunix_format::ids::Epoch(1),
+        valid_until: clock.monotonic() + margin + Duration::from_secs(2),
+    };
+    let t0 = tokio::time::Instant::now();
+    let out = f.be.delete(&key, &fence).await.expect("outcome");
+    let took = t0.elapsed();
+    assert_eq!(out, DeleteOutcome::Ambiguous);
+    assert!(
+        took >= Duration::from_secs(2) && took <= Duration::from_millis(2010),
+        "returned at the fence, not at the attempt limit: {took:?}"
+    );
+    assert_eq!(f.store.counters().count(OpKind::Delete), 1);
+    assert!(f.stored(&segment_rel(3)).await.is_some());
 }
 
 #[tokio::test(start_paused = true)]

@@ -70,8 +70,13 @@ pub struct BackendConfig {
     pub conditional_complete: bool,
     /// See [`MultipartHook`].
     pub multipart_hook: Option<MultipartHook>,
-    /// `DeleteFence::permits` margin. Default zero.
+    /// `DeleteFence::permits` margin: no DELETE is sent from `valid_until` minus
+    /// this on, and a fenced attempt is dropped there. Default 5 s (the spec's depth
+    /// rule); `validate` refuses a margin below `delete_timeout`.
     pub delete_margin: Duration,
+    /// Time limit of one DELETE attempt, and the timeout of the DELETE client.
+    /// Default 5 s.
+    pub delete_timeout: Duration,
     /// Time source (fences, `last_success_at`).
     pub clock: Arc<dyn Clock>,
     /// Jitter source.
@@ -109,7 +114,8 @@ impl Default for BackendConfig {
             range_max: 64 << 20,
             conditional_complete: false,
             multipart_hook: None,
-            delete_margin: Duration::ZERO,
+            delete_margin: Duration::from_secs(5),
+            delete_timeout: Duration::from_secs(5),
             clock: Arc::new(SystemClock),
             // Jitter only: not secret, so a time-derived seed is enough.
             rng: Arc::new(SeededRng::new(
@@ -161,6 +167,9 @@ impl BackendConfig {
         }
         if self.multipart_threshold < self.part_size {
             return bad("multipart_threshold is below the part size");
+        }
+        if self.delete_timeout.is_zero() || self.delete_margin < self.delete_timeout {
+            return bad("delete_margin must be at least delete_timeout, and both above zero");
         }
         if self.conditional_complete && self.multipart_hook.is_none() {
             return bad("conditional_complete needs a multipart_hook");
