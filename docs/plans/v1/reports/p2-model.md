@@ -3,7 +3,7 @@
 ## Header
 
 - Milestone M2 `model`, branch `p2/model`, base `f737adae` (main at the rebase), final commit: the
-  one that adds this report. Date 2026-12-07. Kernel 7.0.0, 16 CPUs on the host (checker runs 8
+  one that adds this report. Date 2026-12-07 (Opus review fixes 12). Kernel 7.0.0, 16 CPUs on the host (checker runs 8
   threads, builds `-j 4`), rustc 1.98.1. No fio, no MinIO, no root. Backend: none (a model).
 - stateright `=0.31.0` as pinned. No dependency added (no serde: `json.rs` is a small reader and
   writer, so `Cargo.lock` is untouched). Only `crates/lunix-model/**` and this report changed.
@@ -26,40 +26,81 @@ strict `adopt` (lower epochs only), restarts adopt and claim at the next slot.
 
 | gate item | bounds | result |
 |---|---|---|
-| A `two_owners`, exhaustive, complete, no counterexample, >= 1e6 states | `Params::gate_two`: 2 owners, EMAX 3, OBJ 2, SLOTS 5, TMAX 2, TTL 3, SKEW 1, renewals 1, crashes 1, cuts per tenure 2, backlog 2, owner symmetry | **pass**: 381 607 630 unique (2 951 049 167 generated), depth 100, 350.5 s, 8 threads, **peak RSS 4 802 488 kB (4.6 GiB)** |
-| C `steal_three_owners`, exhaustive, complete | `Params::gate_steal`: 3 owners, steal, EMAX 3, OBJ 2, SLOTS 4, TMAX 2, cuts 1, backlog 1, renewals 1, crashes 1, symmetry | **pass**: 42 878 687 unique (309 909 851 generated), depth 103, 38.6 s, peak RSS 610 MB. The third owner takes the lease (`C_third_owner_takes_lease`) |
-| C larger: same, SLOTS 5 | probe run (symmetry, 8 threads) | **pass**: 268 237 443 unique (2 206 339 810 generated), depth 111, 450 s, no counterexample (RSS not measured, about 4.8 GiB at 18 B per state) |
-| 15 mutants, each caught by its named property | per mutant, below | **pass** (`tests/mutants.rs::all_mutants`), each in under 2 s |
-| `m_delete_without_valid_until` does not need I7 | A, full run | **pass**: 402 466 916 unique, 394.5 s; I7d violated, I7 holds |
+| A `two_owners`, exhaustive, complete, no counterexample, >= 1e6 states | `Params::gate_two`: 2 owners, EMAX 3, OBJ 2, SLOTS 5, TMAX 2, TTL 3, SKEW 1, renewals 1, crashes 1, cuts per tenure 2, backlog 2, owner symmetry | **pass** (after the Opus M1 fix): 380 579 450 unique (2 952 742 337 generated), depth 97, 370 s, 8 threads, **peak RSS 4 803 852 kB (4.6 GiB)** |
+| C `steal_three_owners`, exhaustive, complete | `Params::gate_steal`: 3 owners, steal, EMAX 3, OBJ 2, SLOTS 4, TMAX 2, cuts 1, backlog 1, renewals 1, crashes 1, symmetry | **pass**: 42 822 315 unique (311 066 546 generated), depth 100, 72 s (shared the host with a second test), no counterexample |
+| C larger: same, SLOTS 5 | probe run before the Opus fixes (symmetry, 8 threads) | 268 237 443 unique, 450 s, no counterexample; **not rerun after M1** (the claim is withdrawn) |
+| 18 mutants, each caught by its named property | per mutant, below | **pass** (`tests/mutants.rs::all_mutants`), each in under 7 s |
+| every counterexample needs its mutant (Opus M3) | `counterexamples_need_their_mutant` | **pass**: the correct model refuses the enabling step for 17 mutants; `m_floor_at_local_commit` changes an effect, so every step is enabled and I9 holds along the replay |
+| coverage at A (`coverage_two_owners`) | track ghosts, DFS stops when all are found | **pass**: reconcile (a)-(e), lease taken after release and after expiry, delete sent and landed, commit deleted, evicted, fenced, late landing after a higher EPOCH, crash with a PUT in flight that lands after the restart |
+| coverage at C (`coverage_steal_three_owners`) | SLOTS 3 (the ghosts multiply states; SLOTS 4 ran out of memory at 8.4 GiB) | **pass**: the same list plus lease taken by steal and three distinct owners with confirmed EPOCHs. Lease taken after expiry is **not reachable at C** (offset 0, tick 2: the deadline plus the allowance is tick 4); it is reached at A |
+| `m_delete_without_valid_until` does not need I7 | A, full run | **pass**: 401 394 676 unique, 391 s; I7d violated, I7 holds |
 | `trace_roundtrip` (sampled paths and every counterexample) | | **pass** |
 | regression: stale-claimant trace and Finding 3 trace | | **pass** on the correct model, fail under the mutants |
-| B: random walks at the plan's bounds, fixed seeds | `Params::normal` and `Params::steal` (SLOTS 6/5, OBJ 3, TMAX 8, EMAX 3, budgets 2/2/2/2) | **pass, no violation**: 2 owners 845 555 697 walks, 26 560 007 883 states visited (1 h, 4 threads); 3 owners (steal) 915 560 647 walks, 23 240 805 145 states (1 h); 300 steps per walk, per-thread xorshift seeds fixed in the probe (`WALK=1`) |
+| B: random walks at the plan's bounds, fixed seeds | `Params::normal` and `Params::steal` (SLOTS 6/5, OBJ 3, TMAX 8, EMAX 3, budgets 2/2/2/2) | **pass, no violation** (rerun after the Opus fixes): 2 owners 866 358 958 walks, 27 353 812 280 states visited (1 h, 4 threads); 3 owners (steal) 943 361 744 walks, 23 949 555 973 states (1 h); 300 steps per walk, per-thread xorshift seeds fixed in the probe (`WALK=1`) |
 | fmt, clippy `-D warnings` | | green |
-| `tools/ci.sh` (includes check-features, check-ownership) | | **green** (`ci: all green`: fmt, clippy, workspace tests, check-features, check-ownership `model ok`) |
+| `tools/ci.sh` (includes check-features, check-ownership) | | **green** on the final tree (`ci: all green`: fmt, clippy, workspace tests, check-features, check-ownership `model ok`) |
 
 ### Mutants (bound A unless named)
 
 | mutant | named property | bound | states to the counterexample |
 |---|---|---|---|
 | m_skip_slot_check | I1 | A | 1 628 |
-| m_epoch_may_drop | I2 | A | 33 564 |
+| m_epoch_may_drop | I2 | A | 6 108 640 |
 | m_publish_before_upload | I3 | A | 1 614 |
 | m_delete_without_valid_until | I7d | A | 1 614 |
 | m_delete_unpublished_named | I8 | A | 1 646 |
 | m_floor_at_local_commit | I9 | A | 1 617 |
-| m_renew_without_ifmatch | I5 | A | 123 656 |
+| m_renew_without_ifmatch | I5 | A | 28 163 |
 | m_no_skew_allowance | I5 | A | 1 639 |
-| m_dedup_old_epoch_unmarked | I3 | A with SLOTS 6, no renewals, no crashes | 1 585 840 |
-| m_epoch_at_bucket_tip_with_backlog | L3 | A | 15 547 |
-| m_orphan_gc_before_epoch | I3 | A with SLOTS 4, no renewals, no crashes, cuts 1, backlog 1 | 22 305 |
+| m_dedup_old_epoch_unmarked | I3 | A with SLOTS 6, no renewals, no crashes | 5 153 032 |
+| m_epoch_at_bucket_tip_with_backlog | L3 | A | 12 559 |
+| m_orphan_gc_before_epoch | I3 | A with SLOTS 4, no renewals, no crashes, cuts 1, backlog 1 | 9 399 |
 | m_evict_before_publish | I10 | A | 1 591 |
 | m_pin_dropped_before_confirm | I8 | A | 1 639 |
-| m_use_chain_before_reconcile (lead) | I12 | A | 12 538 |
-| m_destructive_while_claiming (lead) | I12 | A | 1 606 |
+| m_use_chain_before_reconcile (lead) | I12 | A | 12 586 |
+| m_destructive_while_claiming (lead) | I12 | A | 1 621 |
+| m_mark_while_claiming (Opus M4) | I12 | A | 12 497 |
+| m_dedup_while_claiming (Opus M4) | I12 | A | 4 730 |
+| m_commit_delete_while_claiming (Opus M4) | I12 | A | 1 607 |
 
 The two with their own bound need a sixth slot (two more tenures after a FULL that dropped the
 object) or a smaller budget (the zombie's commit has to land in a run with no renewal); at bound A
 a depth-first search does not reach them within 200 s, and they are caught within 2 s at the named bound.
+
+## Opus review 12 (4 MUST closed)
+
+- **M1** The reconcile floor check now follows the plan's R4: it refuses (`ForkUnverifiable`) only when a
+  link on the walk from the tip down to the floor was deleted (`cdel`) and the window's epoch is not
+  above `pins.max_epoch`; otherwise it walks and continues (a mismatch at the floor is `Fork`). This
+  reopened the crash-mid-publish states; A and C were rerun from scratch (numbers above).
+- **M2** The gate asserts coverage (`tests/exhaustive.rs::coverage_*`): reconcile (a)-(e), lease taken
+  after release, after expiry and by steal, delete sent and landed, commit deleted, evicted, fenced,
+  and the new ghosts: late landing after a higher EPOCH, a crash with a PUT in flight landing after the
+  restart, and three distinct owners with confirmed EPOCHs (a bitmask that the owner symmetry relabels).
+  The old `C_THIRD` property (it named owner index 2) is gone. Where a property needs another bound it
+  is named in the gate table (steal and three owners: steal config only; expiry: A only; the steal
+  coverage run uses SLOTS 3).
+- **M3** `counterexamples_need_their_mutant` replays each counterexample on the same bounds without the
+  mutant: 17 mutants hit a step the correct model refuses; `m_floor_at_local_commit` changes an
+  effect, so every step is enabled and I9 holds along the replay. (Running the correct model to
+  completion at the SLOTS 6 bound of `m_dedup_old_epoch_unmarked` ran out of memory, 8.4 GiB; the
+  replay is the alternative the review allows.) `m_epoch_may_drop` needed a guard: `PublishAhead` is
+  refused unless the mutant is on.
+- **M4** The I12 ghost is set by mark, commit delete, dedup (`Reference`) and a persisted-condemned
+  `Delete` as well as evict, orphan delete, publish and upload, whenever the owner is `Claiming`. New
+  mutants open them one at a time (`m_mark_while_claiming` for mark and ordinary delete,
+  `m_dedup_while_claiming`, `m_commit_delete_while_claiming`), each caught by I12; the three existing
+  I12 mutants stay. Finding 3's regression now appends `LandGc` and asserts I3 and, at the send, I7.
+- SHOULD done: S5 (a released lease has ETag 0, so it matches no owner), S8 (`i7_is_falsifiable`: the
+  dedup mutant breaks I7), N1 (the vacuous asserts removed), S7 and N5 stated below.
+  SHOULD left, with the reason: S1 (guards by the owner's record instead of the bucket), S2 (dedup onto
+  evicted segments), S3 (per-process in-flight slots), S4 (lost EPOCH/lease responses, depth fence on
+  commit delete), S6 (detach from `Fenced`), S9 (epoch rule mutant), S10 (stale reads): each adds
+  nondeterminism and the space at bound A is already at 4.6 GiB; they are the next steps if the gate is
+  widened. N2-N4 and N6 are doc or trace-format points left for M17.
+- S7: I10 exempts an owner superseded by a higher epoch (a Fencing reader's safety rests on the remote
+  grace, which the model does not have). N5: `retain_last = 1`, so the roots are the newest FULL only;
+  the M8 item 3 window is not exercised.
 
 ## Decisions and findings
 
