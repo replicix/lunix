@@ -393,6 +393,27 @@ pub fn run_copy(add: &mut BackendAdd) -> Result<Vec<Progress>, AddError> {
     panic!("the copy did not end in 64 steps: {out:?}");
 }
 
+/// Steps the session with the engine's control calls until the barrier ends
+/// 5a (`CommitsPut`); every `Progress` on the way (an abandoned barrier shows
+/// as `BarrierAborted` and the loop goes on).
+///
+/// # Errors
+/// The first error of a step.
+pub fn run_barrier(
+    add: &mut BackendAdd,
+    ctl: &dyn lunix_iface::sync::ControlCommits,
+) -> Result<Vec<Progress>, AddError> {
+    let mut out = Vec::new();
+    for _ in 0..128 {
+        let p = add.step_with(ctl)?;
+        out.push(p);
+        if matches!(p, Progress::CommitsPut { .. }) {
+            return Ok(out);
+        }
+    }
+    panic!("the barrier did not end in 128 steps: {out:?}");
+}
+
 /// The segments, map packs and index runs on the bucket, with their sizes
 /// (keys relative to the volume root).
 pub fn data_keys(backend: &S3Backend) -> BTreeMap<String, u64> {

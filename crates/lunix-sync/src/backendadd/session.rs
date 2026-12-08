@@ -30,8 +30,9 @@
 use std::sync::Arc;
 
 use lunix_iface::space::SpaceGate;
-use lunix_iface::sync::{AuthorityState, ControlHold, FenceState};
+use lunix_iface::sync::{AuthorityState, ControlCommits, ControlHold, FenceState};
 
+use super::barrier::BarrierRun;
 use super::bucket::{self, Found};
 use super::config::{AddConfig, Ports};
 use super::copy::{self, Copier, LiveSetSource, RoundEnd, RoundEnv, ROUNDS_MAX};
@@ -40,7 +41,7 @@ use super::holds::{self, HeldPeak, HoldPins};
 use super::intent::{Intent, Phase};
 use super::lease::{LeaseDeps, LeaseHolder};
 use super::preflight::{self, AuthorityProbe, Preflight, PreflightDeps};
-use super::status::{AddStatus, StatusPhase};
+use super::status::{AddStatus, BarrierAbort, StatusPhase};
 use super::switch::SwitchPins;
 use crate::lease::{Authority, Released};
 use crate::publish::LocalObjects;
@@ -99,8 +100,8 @@ pub enum Progress {
         uploaded: u64,
     },
     /// The copy is over: a round uploaded less than `barrier_bytes`, or the
-    /// eighth round ended (the barrier then carries a larger delta). Further
-    /// calls answer this again until the barrier step exists.
+    /// eighth round ended (the barrier then carries a larger delta). The next
+    /// call runs the barrier.
     CopyDone {
         /// Rounds completed.
         rounds: u32,
@@ -109,11 +110,26 @@ pub enum Progress {
         /// True when it ended at the round limit rather than by converging.
         at_limit: bool,
     },
+    /// The barrier ran to the end of 5a: the hold is held, the intent says
+    /// `Barrier`, and the local commits `[chain_floor ..= tip_n]` are on the
+    /// bucket, each confirmed.
+    CommitsPut {
+        /// The tip under the hold.
+        tip_n: u64,
+        /// Commits the bucket now holds of the chain (floor to tip).
+        commits: u32,
+    },
+    /// The barrier was abandoned before the point of no return: the intent is
+    /// `Copying` again, the hold is dropped and the copy rounds go on.
+    BarrierAborted {
+        /// Why.
+        cause: BarrierAbort,
+    },
 }
 
 /// The next step [`BackendAdd::step`] runs.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Stage {
+pub(super) enum Stage {
     Preflight,
     Bucket,
     Lease,
@@ -121,10 +137,14 @@ enum Stage {
     Leased,
     Copy,
     CopyDone,
+    /// The barrier runs (the hold is taken).
+    Barrier,
+    /// 5a is over: the commits are on the bucket, the hold is held.
+    Committed,
 }
 
 /// The lease as the session holds it.
-enum Lease {
+pub(super) enum Lease {
     /// Not acquired.
     None,
     /// Won, renewer running, replaceable before the flip.
@@ -135,18 +155,19 @@ enum Lease {
 
 /// One backend add.
 pub struct BackendAdd {
-    cfg: AddConfig,
-    deps: AddDeps,
-    stage: Stage,
-    intent: Option<Intent>,
+    pub(super) cfg: AddConfig,
+    pub(super) deps: AddDeps,
+    pub(super) stage: Stage,
+    pub(super) intent: Option<Intent>,
     pf: Option<Preflight>,
     found: Option<Found>,
-    lease: Lease,
-    hold: Option<ControlHold>,
+    pub(super) lease: Lease,
+    pub(super) hold: Option<ControlHold>,
     peak: HeldPeak,
-    copier: Copier,
+    pub(super) copier: Copier,
     aborted: bool,
-    status: AddStatus,
+    pub(super) status: AddStatus,
+    pub(super) barrier: Option<BarrierRun>,
 }
 
 impl std::fmt::Debug for BackendAdd {
@@ -187,6 +208,7 @@ impl BackendAdd {
                 peak_held_bytes: peak.bytes(),
                 ..AddStatus::default()
             },
+            barrier: None,
         })
     }
 
@@ -197,8 +219,13 @@ impl BackendAdd {
 
     /// The figures for the daemon status.
     pub fn status(&self) -> AddStatus {
+        let hold_age_ms = self.hold.as_ref().and(self.barrier.as_ref()).map(|b| {
+            let age = self.deps.lease.clock.monotonic().saturating_sub(b.since());
+            u64::try_from(age.as_millis()).unwrap_or(u64::MAX)
+        });
         AddStatus {
             held: self.hold.is_some(),
+            hold_age_ms,
             ..self.status
         }
     }
@@ -268,7 +295,27 @@ impl BackendAdd {
                 Ok(Progress::Leased)
             }
             Stage::Copy => self.copy_round(),
-            Stage::CopyDone => Ok(self.copy_done()),
+            Stage::CopyDone | Stage::Barrier | Stage::Committed => Err(AddError::NotWired {
+                what: "the engine's control calls (use `step_with`)",
+            }),
+        }
+    }
+
+    /// Runs the next step, with the engine's control calls for the steps from
+    /// the barrier on (they are borrowed for the call: the session keeps no
+    /// reference to the engine between calls, so a bench or a stack that owns
+    /// its engine by value can drive it).
+    ///
+    /// # Errors
+    /// As [`step`](Self::step) and [`barrier`](Self::barrier).
+    pub fn step_with(&mut self, ctl: &dyn ControlCommits) -> Result<Progress, AddError> {
+        self.live()?;
+        match self.stage {
+            Stage::CopyDone | Stage::Barrier => self.barrier(ctl),
+            Stage::Committed => Ok(self.commits_put()),
+            Stage::Preflight | Stage::Bucket | Stage::Lease | Stage::Leased | Stage::Copy => {
+                self.step()
+            }
         }
     }
 
@@ -294,6 +341,11 @@ impl BackendAdd {
     pub fn copy_round(&mut self) -> Result<Progress, AddError> {
         loop {
             self.live()?;
+            if self.barrier.is_some() {
+                return Err(AddError::OutOfOrder {
+                    wanted: "the barrier to end",
+                });
+            }
             match self.lease {
                 Lease::None => return Err(AddError::NotLeased),
                 Lease::Armed(_) => {
@@ -469,9 +521,11 @@ impl BackendAdd {
         let intent = self.intent.clone().ok_or(AddError::OutOfOrder {
             wanted: "preflight",
         })?;
+        // A restart in `Barrier` runs as `Copying` (S-3): the next barrier
+        // writes its own mark.
         if !matches!(
             intent.phase(),
-            Phase::Begun | Phase::Copying { .. } | Phase::Aborted
+            Phase::Begun | Phase::Copying { .. } | Phase::Barrier(_) | Phase::Aborted
         ) {
             return Err(AddError::OutOfOrder {
                 wanted: "a copy phase",
@@ -556,6 +610,7 @@ impl BackendAdd {
             self.intent = Some(next);
         }
         self.hold = None;
+        self.barrier = None;
         self.deps.pins.drop_holds();
         if let Some(a) = self.authority() {
             // Best effort: an unconfirmed release lets the lease expire.
@@ -572,7 +627,7 @@ impl BackendAdd {
         Ok(())
     }
 
-    fn live(&self) -> Result<(), AddError> {
+    pub(super) fn live(&self) -> Result<(), AddError> {
         if self.aborted {
             Err(AddError::Aborted)
         } else {

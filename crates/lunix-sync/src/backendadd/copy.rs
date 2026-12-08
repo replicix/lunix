@@ -301,6 +301,9 @@ pub(crate) struct RoundReport {
     pub(crate) end: RoundEnd,
     /// Bytes this process PUT (objects it only proved are not counted).
     pub(crate) uploaded: u64,
+    /// The first object of the mark that the local store no longer has (the
+    /// round's re-mark; at the barrier it is damage).
+    pub(crate) gone: Option<ObjRef>,
 }
 
 /// Bytes read and in flight at once (the client's `upload_inflight_max`): a
@@ -356,7 +359,8 @@ pub(crate) struct Copier {
 }
 
 impl Copier {
-    /// Rounds that completed (a fenced or failed one does not count).
+    /// Rounds that completed (a fenced or failed one does not count; the
+    /// barrier's delta is not one).
     pub(crate) fn rounds(&self) -> u32 {
         self.rounds
     }
@@ -367,6 +371,33 @@ impl Copier {
     /// The first error of any object, typed; objects completed before it stay
     /// done, so the retry continues where this stopped.
     pub(crate) fn round(
+        &mut self,
+        env: &RoundEnv<'_>,
+        live: &LiveSet,
+        named: &BTreeSet<ObjRef>,
+    ) -> Result<RoundReport, AddError> {
+        let report = self.upload(env, live, named)?;
+        if matches!(report.end, RoundEnd::Complete { .. }) {
+            self.rounds = self.rounds.saturating_add(1);
+        }
+        Ok(report)
+    }
+
+    /// The barrier's last delta: the same upload as a round, which does not
+    /// count as one (the eight-round rule is about the copy).
+    ///
+    /// # Errors
+    /// As [`round`](Self::round).
+    pub(crate) fn delta(
+        &mut self,
+        env: &RoundEnv<'_>,
+        live: &LiveSet,
+        named: &BTreeSet<ObjRef>,
+    ) -> Result<RoundReport, AddError> {
+        self.upload(env, live, named)
+    }
+
+    fn upload(
         &mut self,
         env: &RoundEnv<'_>,
         live: &LiveSet,
@@ -444,12 +475,16 @@ impl Copier {
         });
 
         let mut remark = false;
+        let mut gone = None;
         for (obj, done) in lock(&finished).drain(..) {
             match done {
                 Done::Uploaded(_) | Done::Proved => {
                     self.done.insert(obj);
                 }
-                Done::Gone => remark = true,
+                Done::Gone => {
+                    remark = true;
+                    gone = Some(gone.map_or(obj, |g: ObjRef| g.min(obj)));
+                }
             }
         }
         if let Some(e) = lock(&first_error).take() {
@@ -460,12 +495,13 @@ impl Copier {
             return Ok(RoundReport {
                 end: RoundEnd::Fenced,
                 uploaded,
+                gone,
             });
         }
-        self.rounds = self.rounds.saturating_add(1);
         Ok(RoundReport {
             end: RoundEnd::Complete { remark },
             uploaded,
+            gone,
         })
     }
 }

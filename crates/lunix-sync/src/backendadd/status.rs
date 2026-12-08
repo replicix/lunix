@@ -45,4 +45,19 @@ pub struct AddStatus {
     pub last_round_bytes: u64,
     /// The barrier's time, once it has ended.
     pub barrier_time: Option<Duration>,
+    /// Barriers abandoned so far (over the hold budget).
+    pub barrier_aborts: u32,
+    /// How long the last B2 mark and delta took, in ms (S-7).
+    pub barrier_mark_ms: Option<u64>,
+    /// How long the control hold has been held, in ms, while it is.
+    pub hold_age_ms: Option<u64>,
+}
+
+/// Why a barrier was abandoned before the point of no return.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum BarrierAbort {
+    /// The hold budget ran out.
+    Budget,
+    /// The lease latched `Fenced`: the next copy round re-acquires (N-7).
+    Fenced,
 }

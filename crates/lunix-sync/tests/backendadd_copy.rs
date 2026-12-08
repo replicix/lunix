@@ -198,8 +198,12 @@ fn add_copy_ends_after_eight_rounds() {
     );
     assert!(add.status().last_round_bytes >= 1);
     assert_eq!(add.status().copy_rounds, PLAN_ROUNDS);
-    // It stays done: no ninth round.
-    assert_eq!(add.step().expect("idempotent"), done);
+    // It stays done: the next step is the barrier, not a ninth round.
+    assert!(matches!(
+        add.step_with(&r.engine).expect("the barrier"),
+        Progress::CommitsPut { .. }
+    ));
+    assert_eq!(add.status().copy_rounds, PLAN_ROUNDS);
     assert_eq!(l.points.count("copy.after_round"), u64::from(PLAN_ROUNDS));
     drop(add);
 }

@@ -183,12 +183,18 @@ impl VolumeDir for TestDir {
     }
 }
 
+/// A callback run at every point (name, hit number).
+pub type PointHook = Arc<dyn Fn(&str, u64) + Send + Sync>;
+
 /// The hook of the tests: counts every point, and can kill (return `Err`) at
 /// the Nth hit of one name.
 #[derive(Default)]
 pub struct TestPoints {
     pub hits: Mutex<BTreeMap<String, u64>>,
     kill: Mutex<Option<(String, u64)>>,
+    /// Called with the name and the hit number before the kill is judged (a
+    /// test moves a clock or changes the volume at a point).
+    hook: Mutex<Option<PointHook>>,
     pub killed: AtomicBool,
 }
 
@@ -203,6 +209,10 @@ impl TestPoints {
     pub fn disarm(&self) {
         *lock(&self.kill) = None;
     }
+    /// Runs `f(name, nth)` at every point from now on (`None` removes it).
+    pub fn set_hook(&self, f: Option<PointHook>) {
+        *lock(&self.hook) = f;
+    }
     pub fn count(&self, name: &str) -> u64 {
         lock(&self.hits).get(name).copied().unwrap_or(0)
     }
@@ -216,6 +226,10 @@ impl AddPoints for TestPoints {
             *e += 1;
             *e
         };
+        let hook = lock(&self.hook).clone();
+        if let Some(f) = hook {
+            f(name, n);
+        }
         if let Some((kn, nth)) = lock(&self.kill).clone() {
             if kn == name && n == nth {
                 self.killed.store(true, Ordering::SeqCst);

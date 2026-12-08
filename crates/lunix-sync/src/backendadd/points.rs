@@ -6,7 +6,7 @@
 use lunix_iface::Error;
 
 /// Every crash point of the add, in protocol order. M5's `epoch.*` points ride
-/// the same hook once the barrier lands.
+/// the same hook once the flip lands.
 pub const POINTS: &[&str] = &[
     "backendadd.begin",
     "backendadd.after_volume",
@@ -14,6 +14,10 @@ pub const POINTS: &[&str] = &[
     "backendadd.after_lease",
     "copy.after_object",
     "copy.after_round",
+    "barrier.paused",
+    "barrier.after_delta",
+    "backendadd.after_intent_barrier",
+    "backendadd.after_commits",
 ];
 
 /// A test hook at each durable step, as `PublishPoints` is for the publisher:

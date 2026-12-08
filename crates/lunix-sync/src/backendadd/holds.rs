@@ -81,6 +81,16 @@ impl HoldPins {
         self.window_hi.store(tip_n, Ordering::SeqCst);
     }
 
+    /// Lifts the bound: the barrier was abandoned and the copy goes on.
+    pub fn unbound(&self) {
+        self.window_hi.store(u64::MAX, Ordering::SeqCst);
+    }
+
+    /// The highest commit pinned (`u64::MAX`: no bound yet).
+    pub fn window_hi(&self) -> u64 {
+        self.window_hi.load(Ordering::SeqCst)
+    }
+
     /// Moves the window to start at `to`: the first call lowers it from
     /// [`INERT`], every later one only raises it, and a smaller or equal value
     /// changes nothing. `persist(to)` makes the value durable (the intent) and

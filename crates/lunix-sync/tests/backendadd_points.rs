@@ -17,7 +17,10 @@ fn sites(dir: &Path, out: &mut BTreeSet<String>) {
             for part in text.split("point!(").skip(1) {
                 // `point!(self.points, "backendadd.x")`; the copy's are `copy.x`
                 if let Some(q) = part.split('"').nth(1) {
-                    if q.starts_with("backendadd.") || q.starts_with("copy.") {
+                    if q.starts_with("backendadd.")
+                        || q.starts_with("copy.")
+                        || q.starts_with("barrier.")
+                    {
                         out.insert(q.to_owned());
                     }
                 }

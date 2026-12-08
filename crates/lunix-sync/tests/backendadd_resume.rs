@@ -22,10 +22,14 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use backendadd_common::*;
-use flip::{data_keys, expected_keys, open_run, run_copy, Local, Run};
+use flip::{data_keys, expected_keys, open_run, run_barrier, Local, Run};
 use lunix_format::{CryptoMode, FamilyId};
 use lunix_iface::sync::AuthorityState;
-use lunix_sync::backendadd::{AddError, IntentStore, MemIntentStore, Phase, Progress, POINTS};
+use lunix_iface::store::CommitStore;
+use lunix_iface::sync::ControlCommits;
+use lunix_sync::backendadd::{
+    open_plan, AddError, ChainFacts, IntentStore, MemIntentStore, OpenPlan, Phase, Progress, POINTS,
+};
 use world::{Leased, W};
 
 type Failed = Box<(AddError, Option<Leased>)>;
@@ -41,7 +45,12 @@ fn drive(w: &W) -> Result<(Leased, bool), Failed> {
             Ok(Progress::Preflighted { resumed: r }) => resumed = r,
             Ok(Progress::BucketReady) => {}
             Ok(Progress::Leased) => return Ok((Leased { add }, resumed)),
-            Ok(p @ (Progress::Copied { .. } | Progress::CopyDone { .. })) => {
+            Ok(
+                p @ (Progress::Copied { .. }
+                | Progress::CopyDone { .. }
+                | Progress::CommitsPut { .. }
+                | Progress::BarrierAborted { .. }),
+            ) => {
                 panic!("the copy ran in a steps 0 to 3 cell: {p:?}")
             }
             Err(e) => {
@@ -70,11 +79,12 @@ fn stored(w: &W, rel: &str) -> Option<Vec<u8>> {
 
 #[test]
 fn add_resume_at_every_crash_point_of_steps_0_to_3() {
-    let early: Vec<&str> = POINTS
+    // The points of steps 0 to 3: the list up to and including the lease's.
+    let end = POINTS
         .iter()
-        .copied()
-        .filter(|p| p.starts_with("backendadd."))
-        .collect();
+        .position(|p| *p == "backendadd.after_lease")
+        .expect("the lease point is listed");
+    let early: Vec<&str> = POINTS[..=end].to_vec();
     assert!(!early.is_empty());
     let mut cells = 0u32;
     for mode in all_modes() {
@@ -161,6 +171,8 @@ fn process<'a>(
 fn restart(l: &mut Local, r: common::Running, intents: &MemIntentStore) -> common::Running {
     let lo = match intents.load().expect("load").map(|i| i.phase()) {
         Some(Phase::Copying { window_lo }) => window_lo,
+        // A restart in `Barrier` runs as `Copying` (S-3).
+        Some(Phase::Barrier(m)) => m.window_lo,
         _ => u64::MAX,
     };
     l.v.absorb(r.stop(), 1);
@@ -178,7 +190,7 @@ struct Cell {
 }
 
 /// A volume, a session that may be killed at `kill`, a restart if it was, and
-/// the copy to its end.
+/// the add to the end of 5a (the commits on the bucket, the hold held).
 fn cell(mode: CryptoMode, kill: Option<(&str, u64)>) -> Cell {
     let (mut l, r) = Local::with_data(mode);
     let host = l.rig.host("a");
@@ -187,7 +199,7 @@ fn cell(mode: CryptoMode, kill: Option<(&str, u64)>) -> Cell {
         l.points.kill_at(point, nth);
     }
     let mut add = process(&l, &r, &host, &intents);
-    let first = run_copy(&mut add);
+    let first = run_barrier(&mut add, &r.engine);
     let mut r = r;
     match (kill, first) {
         (None, Ok(_)) => {
@@ -205,16 +217,35 @@ fn cell(mode: CryptoMode, kill: Option<(&str, u64)>) -> Cell {
                 "{mode:?} {point}#{nth}: the kill never fired"
             );
             drop(add);
+            // The durable evidence is the intent and the chain: the plan for
+            // an open is the unheld one (the barrier is not carried, S-3).
+            let facts = ChainFacts::scan(&r.store, &*l.codec(), None)
+                .expect("scan")
+                .expect("a chain");
+            let intent = intents.load().expect("load").expect("an intent");
+            let hash = *blake3::hash(&descriptor_bytes(mode)).as_bytes();
+            let plan = open_plan(&hash, Some(&intent), &facts).expect("plan");
+            assert!(
+                matches!(plan, OpenPlan::Unheld { .. }),
+                "{mode:?} {point}#{nth}: {plan:?} from {:?}",
+                intent.phase()
+            );
             r = restart(&mut l, r, &intents);
             l.points.disarm();
         }
         (kill, other) => panic!("{mode:?} {kill:?}: the cell did not die as planned: {other:?}"),
     }
     let mut add = process(&l, &r, &host, &intents);
-    run_copy(&mut add).unwrap_or_else(|e| panic!("{mode:?} {kill:?}: the restart: {e}"));
+    run_barrier(&mut add, &r.engine)
+        .unwrap_or_else(|e| panic!("{mode:?} {kill:?}: the restart: {e}"));
     assert!(
         add.preflight_result().expect("step 0 ran").resumed,
         "{mode:?} {kill:?}: the intent is adopted"
+    );
+    // The barrier holds the restarted engine again, and 5a is on the bucket.
+    assert!(
+        matches!(r.engine.hold(), Err(ref e) if e.kind() == lunix_iface::ErrorKind::Busy),
+        "{mode:?} {kill:?}: the restart reached the barrier"
     );
     drop(add);
     Cell {
@@ -228,7 +259,9 @@ fn cell(mode: CryptoMode, kill: Option<(&str, u64)>) -> Cell {
 /// Restart at every crash point the code has converges (`POINTS` generated, at
 /// hits {first, middle, last}): the bucket holds exactly the owed objects, each
 /// PUT once (a found object is proved, never put again), `volume` and the
-/// keyring byte for byte, and the intent says `Copying`.
+/// keyring byte for byte, the commits of the chain, and the intent says
+/// `Barrier` (the cell ends at 5a, with the hold held). The rows past the flip
+/// are added by the commits that add their points.
 #[test]
 fn add_resume_at_every_crash_point() {
     assert!(!POINTS.is_empty());
@@ -277,7 +310,36 @@ fn add_resume_at_every_crash_point() {
                     );
                 }
                 let phase = c.intents.load().expect("load").expect("intent").phase();
-                assert!(matches!(phase, Phase::Copying { .. }), "{tag}: {phase:?}");
+                let Phase::Barrier(mark) = phase else {
+                    panic!("{tag}: {phase:?}");
+                };
+                // 5a: the chain from its floor to the mark is on the bucket,
+                // byte for byte, and nothing sits above it.
+                let tip = CommitStore::tip(&c.r.store).expect("tip").expect("commit");
+                assert_eq!(mark.tip_n, tip.0, "{tag}");
+                let page = c.host.backend.list("commits", None, 1000).expect("list");
+                let mut seqs: Vec<u64> = page
+                    .entries
+                    .iter()
+                    .map(|e| {
+                        u64::from_str_radix(e.key.rsplit('/').next().expect("name"), 16)
+                            .expect("a commit number")
+                    })
+                    .collect();
+                seqs.sort_unstable();
+                assert_eq!(seqs.last().copied(), Some(tip.0), "{tag}: above the tip");
+                for s in &seqs {
+                    let key = c
+                        .host
+                        .backend
+                        .volume_key(&lunix_format::paths::commit(lunix_format::CommitSeq(*s)))
+                        .expect("key");
+                    assert_eq!(
+                        c.host.backend.get(&key, 1 << 24).expect("commit").body.to_vec(),
+                        CommitStore::get(&c.r.store, lunix_format::CommitSeq(*s)).expect("local"),
+                        "{tag}: commit {s}"
+                    );
+                }
                 for p in POINTS {
                     assert!(c.l.points.count(p) >= 1, "{tag}: {p} never ran");
                 }

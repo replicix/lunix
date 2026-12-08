@@ -2,6 +2,7 @@
 //! seams itself.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use lunix_iface::crypto::CommitCodec;
 use lunix_iface::store::{CommitStore, VolumeDir};
@@ -9,6 +10,16 @@ use lunix_iface::store::{CommitStore, VolumeDir};
 use super::intent::IntentStore;
 use super::points::AddPoints;
 use crate::lease::AcquireMode;
+
+/// How long the barrier may hold the coordinator before the point of no
+/// return: half of the engine's default `full_timeout` (60 s). The caller
+/// sets half of the volume's resolved `full_timeout`; this is the figure for a
+/// caller that does not know it.
+pub const HOLD_BUDGET: Duration = Duration::from_secs(30);
+
+/// Barriers that may be abandoned (budget) before the add stops with
+/// `BarrierNeverConverges` (S-7, lead decision 2026-12-08).
+pub const BARRIER_ABORTS_MAX: u32 = 5;
 
 /// The operator's request and the knobs the add reads.
 #[derive(Clone, Debug)]
@@ -43,6 +54,14 @@ pub struct AddConfig {
     /// A copy round that uploads less than this many bytes ends the copy (the
     /// plan's 64 MiB); the barrier carries the rest.
     pub barrier_bytes: u64,
+    /// How long the barrier may hold the coordinator before the point of no
+    /// return (set to half of the engine's `full_timeout`). Past it the
+    /// barrier is abandoned: the intent goes back to `Copying`, the hold is
+    /// dropped and the copy rounds go on.
+    pub hold_budget: Duration,
+    /// How many abandoned barriers the add tolerates; the next one stops it
+    /// with `AddError::BarrierNeverConverges` (S-7).
+    pub barrier_aborts_max: u32,
 }
 
 impl AddConfig {
@@ -59,6 +78,8 @@ impl AddConfig {
             unsynced_max,
             reacquire_max: 3,
             barrier_bytes: super::copy::BARRIER_BYTES,
+            hold_budget: HOLD_BUDGET,
+            barrier_aborts_max: BARRIER_ABORTS_MAX,
         }
     }
 }

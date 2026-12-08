@@ -152,6 +152,22 @@ pub enum AddError {
         /// The step that is missing.
         wanted: &'static str,
     },
+    /// The control hold could not be taken (another hold lives, the volume is
+    /// read-only or closed).
+    #[error("the control hold: {0}")]
+    Hold(#[source] Error),
+    /// A step ran without something it needs.
+    #[error("{what} is needed by this step and was not given")]
+    NotWired {
+        /// What is missing.
+        what: &'static str,
+    },
+    /// The barrier was abandoned more often than `barrier_aborts_max`.
+    #[error("the barrier was abandoned {aborts} times (the hold budget); the add stops")]
+    BarrierNeverConverges {
+        /// How many barriers were abandoned.
+        aborts: u32,
+    },
     /// A crash point returned `Err` (tests: the process died here).
     #[error("stopped at crash point: {0}")]
     Point(#[source] Error),

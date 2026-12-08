@@ -10,6 +10,7 @@
 //! | `preflight` | step 0 |
 //! | `lease` | step 3: the lease, the floor, the re-acquire after a fence |
 //! | `bucket` | steps 1 and 2: `volume`, the keyring, the prefix rule |
+//! | `barrier` | step 5 up to 5a: the hold, the last delta, the mark, the commits (C9) |
 //! | [`switch`] | the one-way wrappers a local volume is opened with (S-3) |
 //! | [`copy`] | step 4: the live set, the rounds, the upload, the content proof (C8) |
 //! | [`holds`] | the copy's pins, the window, the held-bytes peak, the space rule (C7) |
@@ -27,6 +28,7 @@ macro_rules! point {
     }};
 }
 
+pub(crate) mod barrier;
 pub(crate) mod bucket;
 pub mod config;
 pub mod copy;
@@ -54,7 +56,7 @@ pub use plan::{open_plan, ChainFacts, HeldClass, Marker, OpenPlan};
 pub use points::{AddPoints, NoPoints, POINTS};
 pub use preflight::{AuthorityProbe, DoctorProbe, Notice, Preflight};
 pub use session::{AddDeps, BackendAdd, Progress};
-pub use status::{AddStatus, StatusPhase};
+pub use status::{AddStatus, BarrierAbort, StatusPhase};
 pub use switch::{
     EngineAdmitted, SwitchAuthority, SwitchError, SwitchObserver, SwitchPins, SwitchPressure,
 };
