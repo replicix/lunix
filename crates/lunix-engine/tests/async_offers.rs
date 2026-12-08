@@ -32,8 +32,8 @@ fn offers_follow_keep_floor_with_control_commits_between_fulls() {
     v.tweak = gc_on;
     *lock(&v.collector) = Some(Box::new(collector()));
     let mut r = v.open().map_err(|e| e.0).expect("open");
-    let mut version = 0u64;
-    for n in 0..30u64 {
+    for (version, n) in (0..30u64).enumerate() {
+        let version = u64::try_from(version).expect("small");
         // The same chunks over and over: the older segments die.
         for c in 0..4u64 {
             let d = pattern(1_000 + n * 4 + c, CS as usize);
@@ -67,7 +67,6 @@ fn offers_follow_keep_floor_with_control_commits_between_fulls() {
         let sealed = r.engine.seal(&hold, kind).expect("seal");
         r.engine.install(&hold, &sealed).expect("install");
         drop(hold);
-        version += 1;
         r.engine.tick().expect("tick");
         let rc = r.engine.gc_status_handle().get().reclaim;
         assert_eq!(

@@ -303,7 +303,10 @@ fn the_created_at_map_is_pruned_to_the_unpublished_commits() {
         "the third commit (the published age) and everything above it"
     );
     let age = r.engine.async_status().rpo_age_ms;
-    assert_eq!(age, 40_000, "the age of the third commit: four cuts of 10 s");
+    assert_eq!(
+        age, 40_000,
+        "the age of the third commit: four cuts of 10 s"
+    );
     // Everything published: only the newest commit stays.
     auth.set_published(seqs.last().copied(), None);
     seqs.push(cut(&mut r, 7));

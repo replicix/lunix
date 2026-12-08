@@ -73,7 +73,9 @@ fn two_control_commits(r: &Running) {
             },
         )
         .expect("seal the CONFIG");
-    r.engine.install(&hold, &sealed).expect("install the CONFIG");
+    r.engine
+        .install(&hold, &sealed)
+        .expect("install the CONFIG");
 }
 
 /// Ticks once a second until the window turn is over; returns the FULLs it
@@ -117,5 +119,9 @@ fn the_window_turn_counts_fulls_not_commit_seq_slots() {
     assert_eq!(r.engine.window_turn_left(), 3);
     assert_eq!(turn(&v, &mut r), 3, "three FULLs, not one");
     assert_eq!(r.engine.window_turn_left(), 0);
-    assert_eq!(tip(&r), hole_full + 2 + 3, "three FULLs above the control commits");
+    assert_eq!(
+        tip(&r),
+        hole_full + 2 + 3,
+        "three FULLs above the control commits"
+    );
 }
