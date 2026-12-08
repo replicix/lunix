@@ -268,3 +268,44 @@ fn a_reservation_given_back_is_not_admitted() {
     );
     drop(r.stop());
 }
+
+/// The `created_at` map that `rpo_age_ms` reads grows with the commits told to
+/// the observer and is cut back to the newest commit at or below the
+/// authority tip when the tip moves: it is bounded by the unpublished
+/// commits, not by the life of the volume.
+#[test]
+fn the_created_at_map_is_pruned_to_the_unpublished_commits() {
+    let mut v = Vol::create(CS, 16, 2, JournalMode::Mixed(7));
+    let auth = Arc::new(FakeAuthority::new(3));
+    v.authority = auth.clone();
+    let mut r = v.open().map_err(|e| e.0).expect("open");
+    let mut seqs = Vec::new();
+    let cut = |r: &mut Running, n: u64| {
+        write_chunks(r, 2, 100 * n);
+        v.clock.advance(std::time::Duration::from_secs(10));
+        match r.engine.commit_now(true).expect("cut") {
+            CommitOutcome::Committed { commit_seq, .. } => commit_seq,
+            other => panic!("not committed: {other:?}"),
+        }
+    };
+    for n in 0..6 {
+        seqs.push(cut(&mut r, n));
+    }
+    assert_eq!(r.engine.created_at_len(), 6, "nothing is published yet");
+    assert_eq!(r.engine.async_status().rpo_age_ms, 0, "no authority tip");
+    // The authority holds the third commit.
+    let published = seqs[2];
+    auth.set_published(Some(published), None);
+    seqs.push(cut(&mut r, 6));
+    assert_eq!(
+        r.engine.created_at_len(),
+        5,
+        "the third commit (the published age) and everything above it"
+    );
+    let age = r.engine.async_status().rpo_age_ms;
+    assert_eq!(age, 40_000, "the age of the third commit: four cuts of 10 s");
+    // Everything published: only the newest commit stays.
+    auth.set_published(seqs.last().copied(), None);
+    seqs.push(cut(&mut r, 7));
+    assert_eq!(r.engine.created_at_len(), 2);
+}

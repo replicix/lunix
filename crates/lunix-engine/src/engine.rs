@@ -988,6 +988,14 @@ impl Engine {
         }
     }
 
+    /// How many commits the status keeps a `created_at` for (`rpo_age_ms`):
+    /// bounded by the unpublished commits plus the newest published one. For
+    /// the test of the pruning.
+    #[doc(hidden)]
+    pub fn created_at_len(&self) -> usize {
+        lock(&self.inner.created_at).len()
+    }
+
     /// The journal bytes admitted since this open, counting the replayed
     /// tail: what is held now plus what the cuts released. Derived, never
     /// counted at the gate, so a reservation handed back (a full ring) cannot
