@@ -91,6 +91,8 @@ fn add_finishes_and_the_bucket_is_a_volume_in_every_mode() {
         let host = l.rig.host("a");
         let (mut add, intents) = session(&l, &r, &host);
         let config_slot = run_done(&mut add, &l, &r);
+        // The session let go of the hold itself, not by being dropped.
+        drop(r.engine.hold().expect("the hold is free before finish"));
         let f = add.finish().expect("the add is done");
         assert_eq!(f.config_slot, CommitSeq(config_slot));
         let epoch = f.authority.epoch();
@@ -231,29 +233,35 @@ fn add_idle_then_first_write_is_not_stalled() {
     let config_slot = run_done(&mut add, &l, &r);
     let f = add.finish().expect("done");
     let pressure = f.publisher.pressure();
-    assert_eq!(pressure.unsynced_max(), 1 << 20);
-    assert_ne!(
+    let (cap, level_after_add, unsynced_after_add) = (
+        pressure.unsynced_max(),
         pressure.level(),
-        PressureLevel::Stalled,
-        "unsynced {} right after the add",
-        pressure.unsynced_bytes()
+        pressure.unsynced_bytes(),
     );
     let done = stack::with_clock_kick(&l.rig.clock, || {
-        f.publisher
-            .drain(CommitSeq(config_slot), Duration::from_secs(60))
+        f.publisher.drain(CommitSeq(config_slot), Duration::from_secs(60))
     });
-    assert!(matches!(done, Ok(Drained::Done)), "{done:?}");
     // After the P5 of the EPOCH and the CONFIG: the tail only.
-    assert!(
-        pressure.unsynced_bytes() < 1 << 20,
-        "unsynced {}",
-        pressure.unsynced_bytes()
-    );
-    assert_eq!(pressure.level(), PressureLevel::Clear);
-    // And the first write after the add goes through.
-    write_and_cut(&mut r, 100, 4, 7_000);
-    assert!(pressure.level() != PressureLevel::Stalled);
+    let (level, unsynced) = (pressure.level(), pressure.unsynced_bytes());
+    // A write that would park for good is not issued: the assertions below
+    // fail first.
+    if level != PressureLevel::Stalled {
+        write_and_cut(&mut r, 100, 4, 7_000);
+    }
+    let level_after_write = pressure.level();
+    // Asserted after the end: a failed assertion with a live publisher on
+    // virtual time would hang in its join.
     end(&l, f);
+    assert_eq!(cap, 1 << 20);
+    assert_ne!(
+        level_after_add,
+        PressureLevel::Stalled,
+        "unsynced {unsynced_after_add} right after the add"
+    );
+    assert!(matches!(done, Ok(Drained::Done)), "{done:?}");
+    assert!(unsynced < 1 << 20, "unsynced {unsynced}");
+    assert_eq!(level, PressureLevel::Clear);
+    assert_ne!(level_after_write, PressureLevel::Stalled);
 }
 
 /// The CONFIG's PUT stuck: the hold, the fence and the sealed bytes stay, a

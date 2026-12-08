@@ -607,6 +607,12 @@ impl Drop for Run<'_> {
         if let Some(a) = self.add.as_ref().and_then(|s| s.authority().cloned()) {
             self.l.pumped(|| a.stop_renewer());
         }
+        // The publisher's threads sleep on virtual time: end the session while
+        // the clock is moved, so that a failed assertion fails the test
+        // instead of hanging in the join.
+        if let Some(add) = self.add.take() {
+            crate::stack::with_clock_kick(&self.l.rig.clock, || drop(add));
+        }
     }
 }
 
