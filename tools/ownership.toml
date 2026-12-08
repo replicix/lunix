@@ -1286,4 +1286,7 @@ paths = [
   "crates/lunix-engine/src/control.rs",
   "crates/lunix-engine/src/config.rs",
   "crates/lunix-iface/src/sync.rs",
+  "crates/lunix-space/src/ledger.rs",
+  "crates/lunix-space/src/lib.rs",
+  "crates/lunix-space/tests/async_*.rs",
 ]

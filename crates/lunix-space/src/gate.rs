@@ -358,7 +358,9 @@ impl LunixSpace {
         let mut st = lock(&self.sh.st);
         st.ledger.closing = true;
         st.ledger.grant_waiters(now);
-        st.ledger.fail_waiters(now, true);
+        // The grant above ended every stall (a quiesce admits what fits), so
+        // nothing is held by the unsynced source here.
+        st.ledger.fail_waiters(now, true, false);
     }
 
     /// The soft mark of the band now, bytes of headroom (0 with the band
@@ -479,7 +481,7 @@ impl SpaceGate for LunixSpace {
         if bytes == 0 {
             return Ok(ReserveOutcome::Reserved);
         }
-        if st.ledger.near_limit(bytes) {
+        if class != ReserveClass::Hole && st.ledger.near_limit(bytes) {
             // Within 5 % of the limit: read the file system before deciding.
             drop(st);
             self.sh.refresh();
@@ -555,10 +557,16 @@ impl SpaceGate for LunixSpace {
         lock(&self.sh.st).ledger.expire(now)
     }
 
-    /// Not wired yet: the unsynced source reaches the real gate in the M8
-    /// gate commit ("space: the unsynced source in the gate"); until then the
-    /// source is dropped and no caller registers one.
-    fn set_pressure(&self, _p: Arc<dyn SpacePressure>) {}
+    /// Registers the unsynced source (plan 02 M8, G2) and re-judges what is
+    /// parked: a request held back for it is granted at once if the new
+    /// source is below the cap.
+    fn set_pressure(&self, p: Arc<dyn SpacePressure>) {
+        let now = self.sh.clock.monotonic();
+        let mut st = lock(&self.sh.st);
+        st.ledger.set_pressure(p, now);
+        st.ledger.grant_waiters(now);
+        self.sh.cv.notify_all();
+    }
 
     fn snapshot(&self) -> SpaceSnapshot {
         let now = self.sh.clock.monotonic();

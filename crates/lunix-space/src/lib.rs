@@ -82,12 +82,45 @@
 //! bucket goes into debt, at most one second of the rate. A
 //! [`ReserveClass::Sync`](lunix_iface::space::ReserveClass::Sync) request (a
 //! FUA write of at most 256 KiB) is admitted at once and charged to the
-//! bucket; at the hard mark it waits like any write. Hole records are
-//! charged with `charge` and never paced. Pacing is not a refusal: it never
+//! bucket; at the hard mark it waits like any write. Hole records
+//! ([`ReserveClass::Hole`](lunix_iface::space::ReserveClass::Hole)) are
+//! charged without a limit check and never paced. Pacing is not a refusal: it never
 //! latches the volume, `on_full = error` keeps a paced request that fits,
 //! and a quiesce admits it. The gate's state (`open`, `slowdown`, `stop`,
 //! `full`), its counters and the 10 s ingest and reclaim averages are in
 //! [`SpaceSnapshot::throttle`](lunix_iface::space::SpaceSnapshot::throttle).
+//!
+//! # The unsynced source (plan 02 M8, G2)
+//!
+//! A volume with a backend registers a
+//! [`SpacePressure`](lunix_iface::space::SpacePressure) with
+//! [`set_pressure`](lunix_iface::space::SpaceGate::set_pressure): the journal
+//! bytes admitted and not yet confirmed on the authority, and the cap `B_max`.
+//! The gate reads its level once per operation, under its lock, before it
+//! grants or parks a `JournalReserved` reservation:
+//!
+//! * `Stalled` (at or above the cap): the request parks as `Paced`, **without
+//!   a deadline**. It never fails (`ENOSPC` is for a full volume, a stall is a
+//!   promise), the expiry latch does not fail it, and a FUA write waits too.
+//!   A discard or write-zeroes record
+//!   ([`ReserveClass::Hole`](lunix_iface::space::ReserveClass::Hole)) waits as
+//!   well (review S-6), but is granted ahead of every other waiter when the
+//!   stall ends.
+//! * `Paced` (from 3/4 of the cap): a third input of the band, the slowest of
+//!   the space curve, the ring pace and the source's drain rate (at least the
+//!   band's minimum rate). It applies with the band switched off. A
+//!   `Sync` request goes through at once and is charged to the bucket. Delays
+//!   it causes are counted with the space throttle's.
+//! * A stall ends at the next `release`, `tick`, `refresh` or `set_pressure`
+//!   (the timer thread refreshes every second). The requests it held are then
+//!   re-based: arrival, `full_timeout` and delay cap restart at that instant
+//!   (review M-5), so a partition of minutes does not turn the first grant
+//!   after the heal into `ENOSPC`. They are `Paced`-like, never `Parked`.
+//! * A quiesce ([`begin_close`](LunixSpace::begin_close)) ends the stall:
+//!   the queues must drain.
+//!
+//! Lock order: this gate's mutex, then the source's atomics. The source must
+//! not block and must not call the gate.
 //!
 //! # The bounded stop (ADR-32)
 //!

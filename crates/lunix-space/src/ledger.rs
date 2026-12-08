@@ -3,12 +3,13 @@
 //! every operation (and `transfer` in particular) atomic for observers.
 
 use std::collections::VecDeque;
+use std::sync::Arc;
 use std::time::Duration;
 
 use lunix_format::local::OnFull;
 use lunix_iface::space::{
-    ReserveClass, ReserveOutcome, SpaceKind, SpaceSnapshot, ThrottleState, Waiter, WaiterState,
-    FACTOR_INITIAL, FACTOR_MAX, FACTOR_ONE,
+    PressureLevel, ReserveClass, ReserveOutcome, SpaceKind, SpacePressure, SpaceSnapshot,
+    ThrottleState, Waiter, WaiterState, FACTOR_INITIAL, FACTOR_MAX, FACTOR_ONE,
 };
 use lunix_iface::wake::WakeFd;
 use lunix_iface::{Error, Result};
@@ -19,8 +20,20 @@ use crate::throttle::{Bucket, Counters, Meter, StateClock, ThrottleConfig};
 
 const HEADROOM: usize = SpaceKind::Headroom as usize;
 
+/// The unsynced-bytes source of the volume (`SpaceGate::set_pressure`).
+pub(crate) struct Source(pub Arc<dyn SpacePressure>);
+
+impl std::fmt::Debug for Source {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Source")
+    }
+}
+
 /// A parked reservation. Every one has a deadline (ADR-32): its arrival plus
-/// the policy's `full_timeout`, recomputed when the policy changes.
+/// the policy's `full_timeout`, recomputed when the policy changes. The one
+/// exception is a *stalled* request (plan 02 M8, G2): the unsynced source is
+/// at `B_max`, the wait is a promise and has no deadline; when the stall ends
+/// its clock restarts (arrival and deadline are re-based to that instant).
 #[derive(Debug)]
 pub(crate) struct Parked {
     pub waiter: Waiter,
@@ -31,6 +44,13 @@ pub(crate) struct Parked {
     /// Only the ring pace delays it (the space curve is not pacing): its
     /// wait is counted in the ring pace's figures.
     pub ring_paced: bool,
+    /// Held back by the unsynced source while its level is `Stalled`. Set and
+    /// cleared by [`Ledger::judge`]; a stalled request is neither a space
+    /// wait nor a pace wait, and holds back what stands behind it (FIFO).
+    pub stalled: bool,
+    /// A hole record (`ReserveClass::Hole`): charged without a limit check
+    /// when the stall ends, ahead of every other waiter.
+    pub hole: bool,
 }
 
 /// The last file-system reading and the ledger level it was taken at.
@@ -65,6 +85,17 @@ pub(crate) struct Ledger {
     /// nearly full (`SpaceGate::set_ring_pace`), bytes per second. A second
     /// input of the band: the space state does not follow it.
     pub ring_pace: Option<u64>,
+    /// The unsynced-bytes source (`SpaceGate::set_pressure`).
+    pub pressure: Option<Source>,
+    /// The source is `Stalled` as of the last [`judge`](Self::judge) (never
+    /// while closing): journal reservations wait. Read once per operation, so
+    /// one operation sees one reading.
+    stall: bool,
+    /// The source is `Paced` as of the last judge: the rate it asks for (the
+    /// last publications' drain rate, at least the band's minimum).
+    pressure_pace: Option<u64>,
+    /// Some waiter may carry the `stalled` mark (saves the scan when none).
+    has_stalled: bool,
     /// The engine's store factor `A_hat` (`SpaceGate::set_store_pace`),
     /// thousandths; 1000 before its first cut.
     pub store_factor: u64,
@@ -94,6 +125,10 @@ impl Ledger {
             fulls: 0,
             throttle,
             ring_pace: None,
+            pressure: None,
+            stall: false,
+            pressure_pace: None,
+            has_stalled: false,
             store_factor: FACTOR_INITIAL,
             store_in_flight: 0,
             above_soft_since: None,
@@ -163,7 +198,7 @@ impl Ledger {
         let waiting = self
             .waiters
             .iter()
-            .filter(|p| p.waiter.state() == WaiterState::Pending)
+            .filter(|p| p.waiter.state() == WaiterState::Pending && !p.stalled)
             .fold(0u64, |a, p| a.saturating_add(p.bytes));
         waiting
             .saturating_add(self.resume_mark())
@@ -205,14 +240,11 @@ impl Ledger {
 
     /// How many bytes the head waiter is short of fitting (0 if none).
     pub fn head_shortfall(&self) -> u64 {
-        self.waiters
-            .iter()
-            .find(|p| p.waiter.state() == WaiterState::Pending)
-            .map_or(0, |p| {
-                self.used()
-                    .saturating_add(p.bytes)
-                    .saturating_sub(self.limit())
-            })
+        self.head().map_or(0, |p| {
+            self.used()
+                .saturating_add(p.bytes)
+                .saturating_sub(self.limit())
+        })
     }
 
     /// The soft mark now (0 with the band off).
@@ -296,13 +328,88 @@ impl Ledger {
     /// quiesce began. The throttle state follows [`band_rate`](Self::band_rate)
     /// only.
     pub fn pace_rate(&self) -> Option<u64> {
-        if self.closing || !self.throttle.enabled {
+        if self.closing {
             return None;
         }
-        match (self.space_rate(), self.ring_pace) {
+        // The space curve and the ring pace are the band's: off with it. The
+        // unsynced source's pace (G2) is the volume's promise, not the
+        // band's, and applies with the band off.
+        let band = if self.throttle.enabled {
+            match (self.space_rate(), self.ring_pace) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            }
+        } else {
+            None
+        };
+        match (band, self.pressure_pace) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
         }
+    }
+
+    /// Registers the unsynced-bytes source and judges it (`set_pressure`).
+    pub fn set_pressure(&mut self, p: Arc<dyn SpacePressure>, now: Duration) {
+        self.pressure = Some(Source(p));
+        self.judge(now);
+    }
+
+    /// Reads the unsynced source once and applies it: the stall and the third
+    /// pace input follow its level, waiters are marked stalled while it holds
+    /// and re-based when it ends. Called at the start of every operation that
+    /// grants, so one operation works with one reading. Lock order: the
+    /// gate's mutex, then the source's atomics (the publisher's pressure
+    /// view); the source never calls the gate.
+    pub fn judge(&mut self, now: Duration) {
+        let level = match (&self.pressure, self.closing) {
+            (Some(s), false) => s.0.level(),
+            // A quiesce admits what fits so the queues can drain.
+            _ => PressureLevel::Clear,
+        };
+        self.stall = level == PressureLevel::Stalled;
+        self.pressure_pace = match (level, &self.pressure) {
+            (PressureLevel::Paced, Some(s)) => Some(
+                s.0.drain_rate()
+                    .unwrap_or(0)
+                    .max(self.throttle.min_rate)
+                    .max(1),
+            ),
+            _ => None,
+        };
+        if self.stall {
+            for p in &mut self.waiters {
+                if !p.stalled
+                    && p.kind == SpaceKind::JournalReserved
+                    && p.waiter.state() == WaiterState::Pending
+                {
+                    p.stalled = true;
+                    // No deadline while it is held (a promise, not a timeout).
+                    p.deadline = Duration::MAX;
+                    self.has_stalled = true;
+                }
+            }
+        } else if self.has_stalled {
+            self.has_stalled = false;
+            // The stall ended: what it held waits from now, not from its
+            // arrival, which may be minutes ago (review M-5). It is judged
+            // against space and the pace with a fresh deadline.
+            let deadline = now.saturating_add(self.policy.full_timeout);
+            for p in &mut self.waiters {
+                if p.stalled {
+                    p.stalled = false;
+                    p.arrived = now;
+                    p.deadline = deadline;
+                }
+            }
+        }
+    }
+
+    /// Requests held back by the unsynced source.
+    pub fn stalled_waiters(&self) -> u64 {
+        self.waiters
+            .iter()
+            .filter(|p| p.stalled && p.waiter.state() == WaiterState::Pending)
+            .count() as u64
     }
 
     /// Sets the ring pace (raised to the band's minimum rate).
@@ -310,11 +417,12 @@ impl Ledger {
         self.ring_pace = rate.map(|r| r.max(self.throttle.min_rate));
     }
 
-    /// The first request still waiting.
+    /// The first request still waiting for space or tokens: one the unsynced
+    /// source holds back waits for neither.
     fn head(&self) -> Option<&Parked> {
         self.waiters
             .iter()
-            .find(|p| p.waiter.state() == WaiterState::Pending)
+            .find(|p| p.waiter.state() == WaiterState::Pending && !p.stalled)
     }
 
     /// The gate's state from the ledger.
@@ -410,11 +518,12 @@ impl Ledger {
         }
     }
 
-    /// True when the ring pace alone paces now (the space side does not): a
-    /// store pace above the soft mark is the space side's (`delayed_*`,
-    /// `delay_capped`), not the ring's.
+    /// True when the ring pace alone paces now (the space side and the
+    /// unsynced source do not): a store pace above the soft mark is the space
+    /// side's (`delayed_*`, `delay_capped`), not the ring's; the unsynced
+    /// source's pace is counted with the space side's figures.
     fn ring_only(&self) -> bool {
-        self.space_rate().is_none() && self.pace_rate().is_some()
+        self.space_rate().is_none() && self.pressure_pace.is_none() && self.pace_rate().is_some()
     }
 
     /// The time at which the delay cap admits a request that arrived at
@@ -436,11 +545,19 @@ impl Ledger {
     /// that does not fit at once (`on_full = error`) instead of stopping.
     fn grant_inner(&mut self, now: Duration, refuse_unfit: bool) {
         self.update_latch();
+        self.judge(now);
+        self.grant_holes();
         loop {
             self.prune_front();
             let Some(front) = self.waiters.front() else {
                 break;
             };
+            if front.stalled {
+                // Held by the unsynced source, not by space or tokens: it
+                // is neither granted nor refused, and holds back what stands
+                // behind it (FIFO).
+                break;
+            }
             let bytes = front.bytes;
             let arrived = front.arrived;
             if !self.fits(bytes) {
@@ -488,6 +605,29 @@ impl Ledger {
         self.note_state(now);
     }
 
+    /// Grants the hole records that waited out a stall, ahead of every other
+    /// waiter: they free space, are charged without a limit check and are
+    /// never paced (ADR-32, P4), so no write parked for space or tokens may
+    /// stand before them.
+    fn grant_holes(&mut self) {
+        if self.stall || !self.waiters.iter().any(|p| p.hole) {
+            return;
+        }
+        let mut i = 0;
+        while let Some(p) = self.waiters.get(i) {
+            if !(p.hole && p.waiter.state() == WaiterState::Pending) {
+                i += 1;
+                continue;
+            }
+            if p.waiter.grant() {
+                let (kind, bytes) = (p.kind, p.bytes);
+                self.charge_raw(kind, bytes);
+                self.counters.admitted = self.counters.admitted.saturating_add(bytes);
+            }
+            self.waiters.remove(i);
+        }
+    }
+
     /// True when a request behind the head has waited its delay cap: the
     /// gate's queue is in order of `reserve` calls, not of arrival, so an old
     /// request can stand behind a young head. The head, and what stands
@@ -499,7 +639,7 @@ impl Ledger {
         self.waiters
             .iter()
             .skip(1)
-            .take_while(|p| self.fits(p.bytes))
+            .take_while(|p| self.fits(p.bytes) && !p.stalled)
             .any(|p| p.waiter.state() == WaiterState::Pending && now >= self.cap_at(p.arrived))
     }
 
@@ -521,11 +661,13 @@ impl Ledger {
         let due = self
             .waiters
             .iter()
-            .any(|p| p.deadline <= now && p.waiter.state() == WaiterState::Pending);
+            .any(|p| p.deadline <= now && p.waiter.state() == WaiterState::Pending && !p.stalled);
         if !due {
             return 0;
         }
-        let n = self.fail_waiters(now, true);
+        // A stalled request waits for the unsynced source, not for space: the
+        // latch does not fail it (it is judged afresh when the stall ends).
+        let n = self.fail_waiters(now, true, true);
         self.full = true;
         self.fulls += 1;
         self.grant_waiters(now);
@@ -535,10 +677,14 @@ impl Ledger {
     /// Fails every pending request with `TimedOut` (the queue answers
     /// `ENOSPC`, or `EIO` on a read-only volume); returns how many.
     /// `enospc` counts them as failed for space.
-    pub fn fail_waiters(&mut self, now: Duration, enospc: bool) -> usize {
+    pub fn fail_waiters(&mut self, now: Duration, enospc: bool, keep_stalled: bool) -> usize {
         let all: Vec<Parked> = self.waiters.drain(..).collect();
         let mut n = 0;
         for p in all {
+            if keep_stalled && p.stalled && p.waiter.state() == WaiterState::Pending {
+                self.waiters.push_back(p);
+                continue;
+            }
             if p.waiter.expire() {
                 self.note_delay(&p, now, false);
                 n += 1;
@@ -555,7 +701,7 @@ impl Ledger {
     pub fn next_deadline(&self) -> Option<Duration> {
         self.waiters
             .iter()
-            .filter(|p| p.waiter.state() == WaiterState::Pending)
+            .filter(|p| p.waiter.state() == WaiterState::Pending && !p.stalled)
             .map(|p| p.deadline)
             .min()
     }
@@ -583,7 +729,7 @@ impl Ledger {
             // does not fit, whatever its state.
             self.waiters
                 .iter()
-                .take_while(|p| self.fits(p.bytes))
+                .take_while(|p| self.fits(p.bytes) && !p.stalled)
                 .filter(|p| p.waiter.state() == WaiterState::Pending)
                 .map(|p| self.cap_at(p.arrived))
                 .min()
@@ -604,7 +750,7 @@ impl Ledger {
             self.full = false;
         }
         let t = self.policy.full_timeout;
-        for p in &mut self.waiters {
+        for p in self.waiters.iter_mut().filter(|p| !p.stalled) {
             p.deadline = p.arrived.saturating_add(t);
         }
         // The model of `on_full = error`: grant what fits, then refuse
@@ -612,7 +758,7 @@ impl Ledger {
         // go on to grant what stands behind it).
         self.grant_inner(now, false);
         if self.closing {
-            self.fail_waiters(now, true)
+            self.fail_waiters(now, true, false)
         } else if self.policy.on_full == OnFull::Error {
             self.fail_unfit(now)
         } else {
@@ -622,7 +768,8 @@ impl Ledger {
 
     /// Fails the pending requests (`on_full = error`), except those inside
     /// the band that fit: they wait for their pace, not for space, and pacing
-    /// is not a refusal (ADR-32). Returns how many failed.
+    /// is not a refusal (ADR-32); and those the unsynced source holds back,
+    /// which are judged when the stall ends. Returns how many failed.
     pub fn fail_unfit(&mut self, now: Duration) -> usize {
         let all: Vec<Parked> = self.waiters.drain(..).collect();
         let paced = self.pace_rate().is_some();
@@ -631,7 +778,7 @@ impl Ledger {
             if p.waiter.state() != WaiterState::Pending {
                 continue;
             }
-            if paced && self.fits(p.bytes) {
+            if p.stalled || (paced && self.fits(p.bytes)) {
                 self.waiters.push_back(p);
             } else if p.waiter.expire() {
                 self.note_delay(&p, now, false);
@@ -645,7 +792,7 @@ impl Ledger {
 
     /// Expires every parked request (the volume went read-only).
     pub fn expire_all(&mut self, now: Duration) {
-        self.fail_waiters(now, false);
+        self.fail_waiters(now, false, false);
     }
 
     /// Decides a reservation (ADR-32): charges it, parks it behind the head
@@ -661,6 +808,16 @@ impl Ledger {
         now: Duration,
     ) -> ReserveOutcome {
         self.update_latch();
+        self.judge(now);
+        if class == ReserveClass::Hole {
+            // Frees space: no limit, no pace, no latch (ADR-32, P4). Only the
+            // unsynced source can make it wait (review S-6).
+            if self.stall {
+                return self.park_stalled(kind, bytes, wake, arrived, now, true);
+            }
+            self.charge_raw(kind, bytes);
+            return ReserveOutcome::Reserved;
+        }
         if self.full {
             // Latched full: fail at once until the headroom recovers.
             self.counters.enospc += 1;
@@ -668,6 +825,11 @@ impl Ledger {
             return ReserveOutcome::NoSpace;
         }
         self.prune_front();
+        if self.stall && kind == SpaceKind::JournalReserved {
+            // `B_max` (G2): the unsynced bytes are at the cap. No deadline, no
+            // `ENOSPC`, whatever `on_full` says: the volume is not full.
+            return self.park_stalled(kind, bytes, wake, arrived, now, false);
+        }
         let no_wait = self.policy.on_full == OnFull::Error || self.closing;
         if !self.fits(bytes) {
             if no_wait {
@@ -734,6 +896,34 @@ impl Ledger {
         self.park(kind, bytes, wake, arrived, now, head_fits)
     }
 
+    /// Parks a request the unsynced source holds back: no deadline, no
+    /// charge. Answered `Paced`, never `Parked`: the volume is not short of
+    /// space, and the caller must not mark it blocked.
+    fn park_stalled(
+        &mut self,
+        kind: SpaceKind,
+        bytes: u64,
+        wake: Option<&WakeFd>,
+        arrived: Duration,
+        now: Duration,
+        hole: bool,
+    ) -> ReserveOutcome {
+        let waiter = Waiter::new(wake.cloned());
+        self.waiters.push_back(Parked {
+            waiter: waiter.clone(),
+            kind,
+            bytes,
+            arrived: arrived.min(now),
+            deadline: Duration::MAX,
+            ring_paced: false,
+            stalled: true,
+            hole,
+        });
+        self.has_stalled = true;
+        self.note_state(now);
+        ReserveOutcome::Paced(waiter)
+    }
+
     /// Charges an admitted reservation.
     fn admit(&mut self, kind: SpaceKind, bytes: u64) {
         self.charge_raw(kind, bytes);
@@ -765,6 +955,8 @@ impl Ledger {
             // A request that waits for space is the space throttle's, one
             // that waits for tokens is the ring pace's when only it paces.
             ring_paced,
+            stalled: false,
+            hole: false,
         });
         let fits = fits && self.fits(bytes);
         if deadline <= now {
@@ -861,11 +1053,13 @@ impl Ledger {
     pub fn snapshot(&mut self, now: Duration) -> SpaceSnapshot {
         self.note_state(now);
         let pending = self.pending_waiters();
+        let stalled = self.stalled_waiters();
+        let waiting = pending.saturating_sub(stalled);
         let head_fits = self.head().is_some_and(|p| self.fits(p.bytes));
         let (paced, space) = if head_fits {
-            (pending, 0)
+            (waiting, 0)
         } else {
-            (0, pending)
+            (0, waiting)
         };
         let mut t =
             crate::throttle::figures(&self.counters, &self.state, &self.meter, now, self.fulls);
@@ -873,7 +1067,11 @@ impl Ledger {
         t.soft = self.soft();
         t.resume = self.resume_mark();
         t.rate = self.space_rate();
-        t.ring_pace_rate = self.pace_rate().and(self.ring_pace).unwrap_or(0);
+        t.ring_pace_rate = if self.throttle.enabled {
+            self.pace_rate().and(self.ring_pace).unwrap_or(0)
+        } else {
+            0
+        };
         t.store_factor_milli = self.store_factor;
         t.store_factor_biased_milli = self.biased_factor();
         t.journal_uncut = self.pending_journal();
@@ -890,6 +1088,7 @@ impl Ledger {
         .unwrap_or(u64::MAX);
         t.paced_waiters = paced;
         t.space_waiters = space;
+        t.stalled_waiters = stalled;
         SpaceSnapshot {
             by_kind: self.held,
             limit: self.limit(),
