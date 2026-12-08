@@ -1204,6 +1204,10 @@ paths = [
 paths = [
   "crates/lunixd/Cargo.toml",
 ]
+# Added at M9 run E (additions only): the report.
+paths = [
+  "docs/plans/v1/reports/p2-backendadd.md",
+]
 
 [miss]
 paths = [
