@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::backendadd_common::{open_space, FixedProbe, Rig};
+use crate::backendadd_common::{open_space, FixedProbe, NoLive, NoLocal, Rig};
 use crate::lease_common::{self, Host, TestAudit};
 use lunix_format::CryptoMode;
 use lunix_iface::store::PinUnion;
@@ -56,6 +56,8 @@ impl W {
             lease: self.deps(),
             holds: self.local.holds(),
             pins: Arc::new(SwitchPins::new(Arc::new(PinUnion::default()))),
+            local: Arc::new(NoLocal),
+            live: Arc::new(NoLive),
         }
     }
 

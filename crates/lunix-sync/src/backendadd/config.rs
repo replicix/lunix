@@ -40,6 +40,9 @@ pub struct AddConfig {
     /// How many times a pre-flip `Fenced` (a bucket outage past validity plus
     /// grace) re-acquires the lease and goes on, before the add stops typed.
     pub reacquire_max: u32,
+    /// A copy round that uploads less than this many bytes ends the copy (the
+    /// plan's 64 MiB); the barrier carries the rest.
+    pub barrier_bytes: u64,
 }
 
 impl AddConfig {
@@ -55,6 +58,7 @@ impl AddConfig {
             acquire_mode: None,
             unsynced_max,
             reacquire_max: 3,
+            barrier_bytes: super::copy::BARRIER_BYTES,
         }
     }
 }

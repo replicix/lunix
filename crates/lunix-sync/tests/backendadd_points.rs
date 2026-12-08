@@ -15,9 +15,9 @@ fn sites(dir: &Path, out: &mut BTreeSet<String>) {
         } else if p.extension().is_some_and(|x| x == "rs") {
             let text = std::fs::read_to_string(&p).expect("read");
             for part in text.split("point!(").skip(1) {
-                // `point!(self.points, "backendadd.x")`
+                // `point!(self.points, "backendadd.x")`; the copy's are `copy.x`
                 if let Some(q) = part.split('"').nth(1) {
-                    if q.starts_with("backendadd.") {
+                    if q.starts_with("backendadd.") || q.starts_with("copy.") {
                         out.insert(q.to_owned());
                     }
                 }

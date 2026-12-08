@@ -387,11 +387,10 @@ fn an_abort_releases_the_control_hold_of_the_engine() {
     let l = Local::new(CryptoMode::Integrity, 16, 2);
     let mut r = l.open();
     flip::write_and_cut(&mut r, 0, 4, 10);
-    let store = r.store.clone();
     let host = l.rig.host("a");
     let intents = Arc::new(MemIntentStore::new());
     let space = open_space();
-    let deps = l.add_deps(&store, intents, &host, space.clone());
+    let deps = l.add_deps(&r, intents, &host, space.clone());
     let mut cfg = lunix_sync::backendadd::AddConfig::new("s3-main", "s3://bucket/vol", 1 << 20);
     cfg.ack_plain = true;
     let mut add = BackendAdd::open(cfg, deps).expect("open");

@@ -7,21 +7,24 @@
 
 use std::sync::Arc;
 
+use crate::backendadd_common::liveset::GcLiveSet;
+use crate::backendadd_common::{descriptor_bytes, keyring_bytes, TestDir, TestPoints, FAMILY_SEED};
 use crate::chain_common::{volume_uuid, Env, Vol as Keys};
 use crate::common::*;
 use crate::lease_common::Rig;
-use crate::stack::long_lease;
-use lunix_format::{CommitSeq, CryptoMode, IdLen};
-use lunix_iface::crypto::CommitCodec;
+use crate::stack::{long_lease, MemLocalObjects};
+use lunix_format::commit::{Commit, Full};
+use lunix_format::{paths, CommitSeq, CryptoMode, FamilyId, IdLen};
+use lunix_iface::crypto::{CommitCodec, ExtentCodec};
 use lunix_iface::store::{CommitStore, PinUnion};
 use lunix_iface::sync::ControlKind;
 use lunix_sync::backendadd::{
-    AddDeps, EngineAdmitted, HoldPins, LeaseDeps, MemIntentStore, NoPoints as NoAddPoints, Ports,
-    SwitchAuthority, SwitchObserver, SwitchPins, SwitchPressure,
+    AddDeps, EngineAdmitted, HoldPins, LeaseDeps, MemIntentStore, Ports, SwitchAuthority,
+    SwitchObserver, SwitchPins, SwitchPressure,
 };
 use lunix_sync::chain::ReconciledTip;
 use lunix_sync::lease::Owner;
-use lunix_testkit::{JournalMode, MemStore, PlainCodec};
+use lunix_testkit::{JournalMode, MemStore, MemStoreConfig, PlainCodec};
 
 pub const CS: u32 = 16 << 10;
 const SEGMENT_TARGET: u64 = 256 << 10;
@@ -63,6 +66,13 @@ pub struct Local {
     pub window_lo: u64,
     /// The holds of the last open, over the engine's own commit store.
     pub holds: std::sync::Mutex<Option<Arc<HoldPins>>>,
+    /// The data directory: the keyring of the family lives under it, as the
+    /// session's step 2 reads it.
+    pub tmp: tempfile::TempDir,
+    /// FULL commits the engine's collector retains.
+    pub retain: usize,
+    /// The crash hook of the add (as `Rig::points`).
+    pub points: Arc<TestPoints>,
 }
 
 impl Local {
@@ -81,8 +91,50 @@ impl Local {
             codec,
             volume_uuid(),
         );
+        // The volume descriptor is the real one (the session reads it), so the
+        // store is rebuilt with those bytes and a genesis that names them.
+        let old = MemStore::from_image(&v.store);
+        let g0 = CommitStore::get(&old, CommitSeq(0)).expect("genesis");
+        let Commit::Full(g) = keys
+            .crypto
+            .meta()
+            .open_commit(CommitSeq(0), &g0)
+            .expect("opens")
+        else {
+            panic!("genesis is a FULL");
+        };
+        let desc = descriptor_bytes(mode);
+        let store = MemStore::with_config(MemStoreConfig {
+            mode: PlainCodec::new().mode(),
+            segment_target: SEGMENT_TARGET,
+            uuid: volume_uuid(),
+            volume_bytes: desc.clone(),
+            ..MemStoreConfig::default()
+        });
+        let genesis = Full::genesis(
+            keys.crypto.meta().object_hash(&desc),
+            g.size,
+            g.map_root.hash,
+            g.common.created_at,
+        );
+        let sealed = keys
+            .crypto
+            .meta()
+            .seal_commit(&Commit::Full(genesis))
+            .expect("seal genesis");
+        CommitStore::put(&store, CommitSeq(0), &sealed.bytes).expect("put genesis");
+        v.store = store.close();
         v.store_floor = true;
         v.no_auto_epoch = true;
+        let tmp = tempfile::tempdir().expect("tmp");
+        std::fs::create_dir_all(tmp.path().join(volume_uuid().to_string())).expect("volume dir");
+        if mode != CryptoMode::Plain {
+            let kr = tmp
+                .path()
+                .join(paths::keyring(&FamilyId([FAMILY_SEED; 16])));
+            std::fs::create_dir_all(kr.parent().expect("parent")).expect("families dir");
+            std::fs::write(&kr, keyring_bytes(mode, true, 9)).expect("keyring");
+        }
         let rig = Rig {
             vol: keys,
             env: Env::new(),
@@ -95,6 +147,9 @@ impl Local {
             w: Wrappers::new(false),
             window_lo: u64::MAX,
             holds: std::sync::Mutex::new(None),
+            tmp,
+            retain: 2,
+            points: TestPoints::new(),
         };
         l.rewire(false);
         l
@@ -163,22 +218,31 @@ impl Local {
         }
     }
 
-    /// The deps of a session over the engine's own store: `intents` is the
-    /// durable record, `host` the lease host of the rig.
+    /// The deps of a session over the running engine: its own store (behind a
+    /// directory that holds the keyring), the sealed objects, the collector's
+    /// mark, the volume's pin source. `intents` is the durable record, `host`
+    /// the lease host of the rig.
     pub fn add_deps(
         &self,
-        store: &MemStore,
+        r: &Running,
         intents: Arc<MemIntentStore>,
         host: &crate::lease_common::Host,
         space: Arc<dyn lunix_iface::space::SpaceGate>,
     ) -> AddDeps {
+        let store = r.store.clone();
+        let local = Arc::new(MemLocalObjects::new(store.clone()));
+        local.bind_index(r.index.clone());
+        let dir = TestDir {
+            inner: store.clone(),
+            path: self.tmp.path().join(volume_uuid().to_string()),
+        };
         AddDeps {
             ports: Ports {
-                dir: Arc::new(store.clone()),
+                dir: Arc::new(dir),
                 commits: Arc::new(store.clone()),
                 codec: self.codec(),
                 intents,
-                points: Arc::new(NoAddPoints),
+                points: self.points.clone(),
             },
             probe: Arc::new(crate::backendadd_common::FixedProbe(Ok(
                 lunix_s3::doctor::Verdict::Authority,
@@ -199,6 +263,18 @@ impl Local {
             },
             holds: self.holds(),
             pins: self.w.pins.clone(),
+            local,
+            live: Arc::new(GcLiveSet {
+                store: store.clone(),
+                index: r.index.clone(),
+                space: r.space.clone(),
+                clock: self.v.clock.clone(),
+                codec: self.codec(),
+                cs: CS,
+                id_len: IdLen::Sixteen,
+                retain: self.retain,
+                pins: Arc::new(PinUnion::new(vec![Arc::new(store), self.w.pins.clone()])),
+            }),
         }
     }
 
@@ -207,7 +283,7 @@ impl Local {
     }
 }
 
-fn held_tweak(c: &mut lunix_engine::EngineConfig) {
+pub fn held_tweak(c: &mut lunix_engine::EngineConfig) {
     c.start_held = true;
 }
 
@@ -242,4 +318,186 @@ pub fn write_and_cut(r: &mut Running, base: u64, chunks: u64, seed: u64) {
 pub fn write_tail(r: &mut Running, chunk: u64, seed: u64) {
     let d = pattern(seed, CS as usize);
     assert!(r.write(0, chunk * u64::from(CS), &d, true).is_ok());
+}
+
+// ------------------------------------------------- the copy on the real engine
+
+use std::collections::BTreeMap;
+
+use lunix_s3::Backend as S3Backend;
+use lunix_sync::backendadd::{AddConfig, AddError, BackendAdd, Progress};
+use lunix_sync::publish::ObjRef;
+
+impl Local {
+    /// A volume with three FULLs of eight chunks each (segments, map packs and,
+    /// once the index persists, runs) and the engine open on it.
+    pub fn with_data(mode: CryptoMode) -> (Self, Running) {
+        let l = Self::new(mode, 64, 2);
+        let mut r = l.open();
+        for k in 0..3 {
+            write_and_cut(&mut r, k * 8, 8, 100 * (k + 1));
+        }
+        (l, r)
+    }
+
+    /// The request for this volume's mode.
+    pub fn add_config(&self) -> AddConfig {
+        let mut cfg = AddConfig::new("s3-main", "s3://bucket/vol", 1 << 20);
+        cfg.ack_plain = self.mode == CryptoMode::Plain;
+        cfg
+    }
+
+    /// Runs `f` while the virtual clock moves, for the calls that join a
+    /// renewer sleeping on it.
+    pub fn pumped<T>(&self, f: impl FnOnce() -> T) -> T {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let done = AtomicBool::new(false);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                let mut spins = 0u64;
+                while !done.load(Ordering::SeqCst) {
+                    self.rig.clock.advance(std::time::Duration::from_millis(50));
+                    std::thread::yield_now();
+                    spins += 1;
+                    assert!(spins < 50_000_000, "the call never returned");
+                }
+            });
+            let out = f();
+            done.store(true, Ordering::SeqCst);
+            out
+        })
+    }
+
+    /// Ends the process of a session: the renewer stops, the session goes.
+    pub fn end(&self, add: BackendAdd) {
+        if let Some(a) = add.authority().cloned() {
+            self.pumped(|| a.stop_renewer());
+        }
+        drop(add);
+    }
+}
+
+/// Steps the session to the end of the copy; every `Progress` on the way.
+///
+/// # Errors
+/// The first error of a step.
+pub fn run_copy(add: &mut BackendAdd) -> Result<Vec<Progress>, AddError> {
+    let mut out = Vec::new();
+    for _ in 0..64 {
+        let p = add.step()?;
+        out.push(p);
+        if matches!(p, Progress::CopyDone { .. }) {
+            return Ok(out);
+        }
+    }
+    panic!("the copy did not end in 64 steps: {out:?}");
+}
+
+/// The segments, map packs and index runs on the bucket, with their sizes
+/// (keys relative to the volume root).
+pub fn data_keys(backend: &S3Backend) -> BTreeMap<String, u64> {
+    let mut out = BTreeMap::new();
+    for dir in ["segments", "map", "index"] {
+        let mut after: Option<String> = None;
+        loop {
+            let page = backend
+                .list(dir, after.as_deref(), 1000)
+                .expect("list the bucket");
+            for e in page.entries {
+                out.insert(e.key, e.size);
+            }
+            match page.next {
+                Some(n) => after = Some(n),
+                None => break,
+            }
+        }
+    }
+    out
+}
+
+/// What the copy must have put on the bucket: the live set marked with the
+/// pins and every object a FULL of the window names, with the local sizes.
+pub fn expected(deps: &AddDeps) -> BTreeMap<ObjRef, u64> {
+    let live = deps.live.live_set(true).expect("mark");
+    let tip = deps.ports.commits.tip().expect("tip").expect("a commit");
+    let floor = live.chain_floor;
+    let named = lunix_sync::backendadd::copy::named_by_window(
+        &*deps.ports.commits,
+        &*deps.ports.codec,
+        floor,
+        tip,
+    )
+    .expect("named");
+    let mut out = BTreeMap::new();
+    for obj in live.objects().into_iter().chain(named) {
+        let len = deps.local.len(obj).expect("a local object");
+        out.insert(obj, len);
+    }
+    out
+}
+
+/// [`expected`] by bucket key.
+pub fn expected_keys(deps: &AddDeps) -> BTreeMap<String, u64> {
+    expected(deps)
+        .into_iter()
+        .map(|(o, n)| (o.key().expect("key"), n))
+        .collect()
+}
+
+/// The sealed bytes of a local object.
+pub fn local_bytes(deps: &AddDeps, obj: ObjRef) -> Vec<u8> {
+    match deps.local.open(obj).expect("local object") {
+        lunix_sync::publish::Local::Bytes(b) => b.to_vec(),
+        lunix_sync::publish::Local::File { path, .. } => std::fs::read(path).expect("file"),
+    }
+}
+
+/// A session whose renewer is stopped (on virtual time) when it goes, so that a
+/// failed assertion fails the test instead of hanging it in the join.
+pub struct Run<'a> {
+    pub l: &'a Local,
+    pub add: BackendAdd,
+}
+
+impl std::ops::Deref for Run<'_> {
+    type Target = BackendAdd;
+    fn deref(&self) -> &BackendAdd {
+        &self.add
+    }
+}
+
+impl std::ops::DerefMut for Run<'_> {
+    fn deref_mut(&mut self) -> &mut BackendAdd {
+        &mut self.add
+    }
+}
+
+impl Drop for Run<'_> {
+    fn drop(&mut self) {
+        if let Some(a) = self.add.authority().cloned() {
+            self.l.pumped(|| a.stop_renewer());
+        }
+    }
+}
+
+pub fn session<'a>(
+    l: &'a Local,
+    r: &Running,
+    host: &crate::lease_common::Host,
+) -> (Run<'a>, Arc<MemIntentStore>) {
+    let intents = Arc::new(MemIntentStore::new());
+    let deps = l.add_deps(
+        r,
+        intents.clone(),
+        host,
+        crate::backendadd_common::open_space(),
+    );
+    (open_run(l, l.add_config(), deps), intents)
+}
+
+pub fn open_run(l: &Local, cfg: AddConfig, deps: AddDeps) -> Run<'_> {
+    Run {
+        l,
+        add: BackendAdd::open(cfg, deps).expect("open"),
+    }
 }

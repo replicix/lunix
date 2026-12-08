@@ -105,7 +105,6 @@ fn add_session_drop_past_epoch_put_leaks_the_hold() {
         let l = Local::new(mode, 16, 2);
         let mut r = l.open();
         flip::write_and_cut(&mut r, 0, 4, 10);
-        let store = r.store.clone();
         let host = l.rig.host("a");
         let intents = Arc::new(MemIntentStore::new());
         let intent = if phase_past {
@@ -114,7 +113,7 @@ fn add_session_drop_past_epoch_put_leaks_the_hold() {
             Intent::begun("s3-main", "s3://bucket/vol", false, [0; 32]).expect("intent")
         };
         intents.store(&intent).expect("store");
-        let deps = l.add_deps(&store, intents, &host, open_space());
+        let deps = l.add_deps(&r, intents, &host, open_space());
         let mut cfg = lunix_sync::backendadd::AddConfig::new("s3-main", "s3://bucket/vol", 1 << 20);
         cfg.ack_plain = true;
         let mut add = BackendAdd::open(cfg, deps).expect("open");

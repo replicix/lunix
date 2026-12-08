@@ -29,12 +29,15 @@ use lunix_s3::doctor::Verdict;
 use lunix_s3::Backend;
 use lunix_sync::backendadd::{
     AddConfig, AddDeps, AddPoints, AuthorityProbe, BackendAdd, HoldPins, IntentStore, LeaseDeps,
-    MemIntentStore, Ports, SwitchPins,
+    LiveSet, LiveSetSource, MemIntentStore, Ports, SwitchPins,
 };
 use lunix_sync::lease::{AuditEvent, AuditSink, LeaseConfig, MemLeaseOwn, Owner};
+use lunix_sync::publish::{Local, LocalObjects, ObjRef};
 use lunix_testkit::{MemSpace, MemSpaceConfig, MemStore, MemStoreConfig};
 
 use crate::chain_common::{volume_uuid, Builder, Item, Vol, MODES};
+
+pub mod liveset;
 
 pub const FAMILY_SEED: u8 = 21;
 
@@ -367,6 +370,31 @@ pub fn obj(raw: u64) -> ObjId {
     ObjId::from_raw(raw).expect("id")
 }
 
+/// Local objects that do not exist: the tests of steps 0 to 3 copy nothing.
+pub struct NoLocal;
+
+impl LocalObjects for NoLocal {
+    fn len(&self, _obj: ObjRef) -> Result<u64> {
+        Err(Error::NotFound {
+            what: "local object",
+        })
+    }
+    fn open(&self, _obj: ObjRef) -> Result<Local> {
+        Err(Error::NotFound {
+            what: "local object",
+        })
+    }
+}
+
+/// A volume with nothing live.
+pub struct NoLive;
+
+impl LiveSetSource for NoLive {
+    fn live_set(&self, _with_pins: bool) -> Result<LiveSet> {
+        Ok(LiveSet::default())
+    }
+}
+
 /// An audit log that keeps nothing.
 pub struct NullAudit;
 
@@ -405,19 +433,23 @@ impl Rig {
             },
             holds: self.holds(),
             pins: Arc::new(SwitchPins::new(Arc::new(PinUnion::default()))),
+            local: Arc::new(NoLocal),
+            live: Arc::new(NoLive),
         }
     }
 
     /// The copy's holds over the rig's commits, from the window the intent
     /// holds (inert for none), as the stack builds them at open.
     pub fn holds(&self) -> Arc<HoldPins> {
-        let lo = match self.intents.load().expect("intent") {
-            Some(i) => match i.phase() {
+        // An unreadable intent is the session's to refuse (`open`); the holds of
+        // a bench that has none read as inert.
+        let lo = match self.intents.load() {
+            Ok(Some(i)) => match i.phase() {
                 lunix_sync::backendadd::Phase::Copying { window_lo } => window_lo,
                 lunix_sync::backendadd::Phase::Barrier(m) => m.window_lo,
                 _ => u64::MAX,
             },
-            None => u64::MAX,
+            Ok(None) | Err(_) => u64::MAX,
         };
         Arc::new(HoldPins::new(
             Arc::new(self.dir.inner.clone()),

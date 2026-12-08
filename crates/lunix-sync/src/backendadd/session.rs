@@ -30,10 +30,11 @@
 use std::sync::Arc;
 
 use lunix_iface::space::SpaceGate;
-use lunix_iface::sync::ControlHold;
+use lunix_iface::sync::{AuthorityState, ControlHold, FenceState};
 
 use super::bucket::{self, Found};
 use super::config::{AddConfig, Ports};
+use super::copy::{self, Copier, LiveSetSource, RoundEnd, RoundEnv, ROUNDS_MAX};
 use super::error::AddError;
 use super::holds::{self, HeldPeak, HoldPins};
 use super::intent::{Intent, Phase};
@@ -42,6 +43,7 @@ use super::preflight::{self, AuthorityProbe, Preflight, PreflightDeps};
 use super::status::{AddStatus, StatusPhase};
 use super::switch::SwitchPins;
 use crate::lease::{Authority, Released};
+use crate::publish::LocalObjects;
 
 /// What the caller passes in; the library builds none of it.
 #[derive(Clone)]
@@ -63,6 +65,10 @@ pub struct AddDeps {
     /// The volume's pin source: the session removes the holds from it when the
     /// add is over or aborted.
     pub pins: Arc<SwitchPins>,
+    /// The sealed local objects the copy uploads (`FsLocalObjects`).
+    pub local: Arc<dyn LocalObjects>,
+    /// What is live: the stack's mark over its own handles.
+    pub live: Arc<dyn LiveSetSource>,
 }
 
 impl std::fmt::Debug for AddDeps {
@@ -85,6 +91,24 @@ pub enum Progress {
     BucketReady,
     /// Step 3: the lease is won and renewed.
     Leased,
+    /// A copy round ended and the copy goes on.
+    Copied {
+        /// Rounds completed so far.
+        round: u32,
+        /// Bytes this round uploaded.
+        uploaded: u64,
+    },
+    /// The copy is over: a round uploaded less than `barrier_bytes`, or the
+    /// eighth round ended (the barrier then carries a larger delta). Further
+    /// calls answer this again until the barrier step exists.
+    CopyDone {
+        /// Rounds completed.
+        rounds: u32,
+        /// Bytes the last round uploaded.
+        uploaded: u64,
+        /// True when it ended at the round limit rather than by converging.
+        at_limit: bool,
+    },
 }
 
 /// The next step [`BackendAdd::step`] runs.
@@ -93,7 +117,10 @@ enum Stage {
     Preflight,
     Bucket,
     Lease,
+    /// The lease is won; `backendadd.after_lease` has not returned yet.
     Leased,
+    Copy,
+    CopyDone,
 }
 
 /// The lease as the session holds it.
@@ -117,6 +144,7 @@ pub struct BackendAdd {
     lease: Lease,
     hold: Option<ControlHold>,
     peak: HeldPeak,
+    copier: Copier,
     aborted: bool,
     status: AddStatus,
 }
@@ -153,6 +181,7 @@ impl BackendAdd {
             lease: Lease::None,
             hold: None,
             peak,
+            copier: Copier::default(),
             aborted: false,
             status: AddStatus {
                 peak_held_bytes: peak.bytes(),
@@ -227,10 +256,98 @@ impl BackendAdd {
                 self.bucket_objects()?;
                 Ok(Progress::BucketReady)
             }
-            Stage::Lease | Stage::Leased => {
+            Stage::Lease => {
                 self.acquire_lease()?;
+                self.stage = Stage::Copy;
                 Ok(Progress::Leased)
             }
+            Stage::Leased => {
+                // `backendadd.after_lease` returned an error once; the lease is
+                // won and is not acquired again.
+                self.stage = Stage::Copy;
+                Ok(Progress::Leased)
+            }
+            Stage::Copy => self.copy_round(),
+            Stage::CopyDone => Ok(self.copy_done()),
+        }
+    }
+
+    fn copy_done(&self) -> Progress {
+        Progress::CopyDone {
+            rounds: self.status.copy_rounds,
+            uploaded: self.status.last_round_bytes,
+            at_limit: self.status.copy_rounds >= ROUNDS_MAX
+                && self.status.last_round_bytes >= self.cfg.barrier_bytes,
+        }
+    }
+
+    /// Step 4, one round: the space rule, a replaced lease if the old one
+    /// latched, the window moved to the chain floor, two marks (with and
+    /// without the pins), the objects of the first uploaded or proved, and
+    /// `copy.after_round`. A round the fence cut short re-acquires and goes on
+    /// in the same call.
+    ///
+    /// # Errors
+    /// `SpaceNotOpen` (after the abort), `Lease`, `ReacquireExhausted`,
+    /// `ForeignObject`, `SizeMismatch`, `LocalObjectMissing`, `Store`, `Local`,
+    /// `Point`; every one leaves the session able to run the round again.
+    pub fn copy_round(&mut self) -> Result<Progress, AddError> {
+        loop {
+            self.live()?;
+            match self.lease {
+                Lease::None => return Err(AddError::NotLeased),
+                Lease::Armed(_) => {
+                    return Err(AddError::OutOfOrder {
+                        wanted: "a lease the flip has not taken",
+                    })
+                }
+                Lease::Held(_) => {}
+            }
+            self.check_space()?;
+            self.reacquire_if_fenced()?;
+            let (tip, floor) =
+                copy::local_window(&*self.deps.ports.commits, &*self.deps.ports.codec)?;
+            self.slide_window(floor.0)?;
+            let with = self.deps.live.live_set(true).map_err(AddError::Local)?;
+            let without = self.deps.live.live_set(false).map_err(AddError::Local)?;
+            self.record_held(with.total(), without.total())?;
+            let named = copy::named_by_window(
+                &*self.deps.ports.commits,
+                &*self.deps.ports.codec,
+                floor.min(with.chain_floor),
+                tip.max(with.tip),
+            )?;
+            let authority = self.authority().cloned().ok_or(AddError::NotLeased)?;
+            let fenced = move || authority.fence() == FenceState::Fenced;
+            let report = {
+                let env = RoundEnv {
+                    data: &self.deps.lease.data,
+                    local: &*self.deps.local,
+                    points: &*self.deps.ports.points,
+                    fenced: &fenced,
+                };
+                self.copier.round(&env, &with, &named)?
+            };
+            let remark = match report.end {
+                RoundEnd::Fenced => {
+                    self.reacquire_if_fenced()?;
+                    continue;
+                }
+                RoundEnd::Complete { remark } => remark,
+            };
+            let rounds = self.copier.rounds();
+            self.status.copy_rounds = rounds;
+            self.status.last_round_bytes = report.uploaded;
+            point!(self.deps.ports.points, "copy.after_round")?;
+            let converged = !remark && report.uploaded < self.cfg.barrier_bytes;
+            if converged || rounds >= ROUNDS_MAX {
+                self.stage = Stage::CopyDone;
+                return Ok(self.copy_done());
+            }
+            return Ok(Progress::Copied {
+                round: rounds,
+                uploaded: report.uploaded,
+            });
         }
     }
 

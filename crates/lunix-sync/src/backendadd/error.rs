@@ -93,6 +93,30 @@ pub enum AddError {
     /// A keyring object of the bucket differs from the local one.
     #[error("the bucket's keyring differs from the local keyring")]
     KeyringConflict,
+    /// An object found on the bucket has the local size but is not the local
+    /// object (content proof, M-4b).
+    #[error("the bucket's {key} is not this volume's object (same size, other content)")]
+    ForeignObject {
+        /// The key, relative to the volume root.
+        key: String,
+    },
+    /// An object found on the bucket has another size than the local one.
+    #[error("the bucket's {key} has {remote} bytes, the local object {local}")]
+    SizeMismatch {
+        /// The key, relative to the volume root.
+        key: String,
+        /// The local size.
+        local: u64,
+        /// The bucket's size.
+        remote: u64,
+    },
+    /// An object a FULL of the window names is not in the local store: the
+    /// holds make that impossible, so the local volume is damaged.
+    #[error("the local object {key}, named by a retained FULL, is missing")]
+    LocalObjectMissing {
+        /// The key, relative to the volume root.
+        key: String,
+    },
     /// The local keyring or descriptor could not be read.
     #[error("reading local state: {0}")]
     Local(#[source] Error),

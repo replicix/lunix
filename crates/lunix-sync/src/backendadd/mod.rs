@@ -11,6 +11,7 @@
 //! | `lease` | step 3: the lease, the floor, the re-acquire after a fence |
 //! | `bucket` | steps 1 and 2: `volume`, the keyring, the prefix rule |
 //! | [`switch`] | the one-way wrappers a local volume is opened with (S-3) |
+//! | [`copy`] | step 4: the live set, the rounds, the upload, the content proof (C8) |
 //! | [`holds`] | the copy's pins, the window, the held-bytes peak, the space rule (C7) |
 //! | [`error`] | [`AddError`] |
 //! | [`status`] | [`AddStatus`] |
@@ -28,6 +29,7 @@ macro_rules! point {
 
 pub(crate) mod bucket;
 pub mod config;
+pub mod copy;
 pub mod error;
 pub mod holds;
 pub mod intent;
@@ -43,6 +45,7 @@ pub mod url;
 
 pub use bucket::Found;
 pub use config::{AddConfig, Ports};
+pub use copy::{LiveSet, LiveSetSource};
 pub use error::{AddError, UrlRefused};
 pub use holds::{HeldPeak, HoldPins};
 pub use intent::{FsIntentStore, Intent, IntentError, IntentStore, Mark, MemIntentStore, Phase};

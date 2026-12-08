@@ -39,6 +39,10 @@ pub struct AddStatus {
     /// The largest figure of bytes the copy's holds keep alive beyond the
     /// retained roots.
     pub peak_held_bytes: u64,
+    /// Copy rounds that completed.
+    pub copy_rounds: u32,
+    /// Bytes of the last completed round that this process uploaded.
+    pub last_round_bytes: u64,
     /// The barrier's time, once it has ended.
     pub barrier_time: Option<Duration>,
 }
