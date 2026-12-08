@@ -26,6 +26,7 @@ use lunix_iface::store::CommitStore;
 use lunix_iface::sync::{AuthorityState, ControlCommits, FenceState};
 use lunix_iface::ErrorKind;
 use lunix_s3::Backend;
+use lunix_s3fault::{Calls, Fault, OpKind, Select};
 use lunix_sync::backendadd::{
     AddError, BarrierAbort, IntentStore, LiveSet, LiveSetSource, MemIntentStore, Phase, Progress,
 };
@@ -223,6 +224,79 @@ fn add_barrier_aborts_are_capped_at_five() {
     drop(r.engine.hold().expect("the hold is free"));
 }
 
+/// Review 28 M2: the cap counts every barrier that ends before the flip, not
+/// the budget ones only. A lease that never has the validity the flip needs
+/// (every flip declines with `Validity`) stops the add typed after five, with
+/// the hold dropped, instead of looping to the driver's step bound.
+#[test]
+fn add_barrier_aborts_for_validity_are_capped_at_five() {
+    let (l, r) = Local::with_data(CryptoMode::Integrity);
+    let host = l.rig.host("a");
+    let intents = Arc::new(MemIntentStore::new());
+    let deps = l.add_deps(&r, intents.clone(), &host, open_space());
+    let mut cfg = l.add_config();
+    // More than any lease can have left after its own renewal.
+    cfg.min_validity = Some(Duration::from_secs(1 << 30));
+    let mut add = open_run(&l, cfg, deps);
+    let mut aborted = 0u32;
+    let err = loop {
+        match add.step_with(&l.eng(&r.engine)) {
+            Ok(Progress::BarrierAborted { cause }) => {
+                assert_eq!(cause, BarrierAbort::Validity);
+                aborted += 1;
+            }
+            Ok(_) => {}
+            Err(e) => break e,
+        }
+        assert!(aborted <= 6, "the cap never fired");
+    };
+    assert_eq!(aborted, 5, "five are tolerated");
+    assert!(
+        matches!(err, AddError::BarrierNeverConverges { aborts: 6 }),
+        "{err:?}"
+    );
+    assert!(!add.status().held);
+    assert!(matches!(intent_phase(&intents), Phase::Copying { .. }));
+    drop(r.engine.hold().expect("the hold is free"));
+}
+
+/// Review 28 M2: a typed error that comes back at every barrier counts too:
+/// the bucket refuses the commits' PUTs with a status no retry lifts, each
+/// barrier ends `Store` with the hold dropped, and the sixth stops typed.
+#[test]
+fn add_barrier_typed_errors_are_capped_at_five() {
+    let (l, r) = Local::with_data(CryptoMode::Integrity);
+    let host = l.rig.host("a");
+    let intents = Arc::new(MemIntentStore::new());
+    let deps = l.add_deps(&r, intents.clone(), &host, open_space());
+    let mut add = open_run(&l, l.add_config(), deps);
+    host.handle.script(
+        Select::Kind(OpKind::Put),
+        "commits/",
+        Calls::Every,
+        Fault::Status(403),
+    );
+    let mut stores = 0u32;
+    let err = loop {
+        match add.step_with(&l.eng(&r.engine)) {
+            Ok(_) => {}
+            Err(AddError::Store(_)) => {
+                stores += 1;
+                assert!(!add.status().held, "each failed barrier let go");
+            }
+            Err(e) => break e,
+        }
+        assert!(stores <= 6, "the cap never fired");
+    };
+    assert_eq!(stores, 5, "five are tolerated");
+    assert!(
+        matches!(err, AddError::BarrierNeverConverges { aborts: 6 }),
+        "{err:?}"
+    );
+    assert!(matches!(intent_phase(&intents), Phase::Copying { .. }));
+    drop(r.engine.hold().expect("the hold is free"));
+}
+
 /// The mark under the hold fails closed (S-7): an object of the mark that the
 /// local store does not have is damage here (a re-mark only in the rounds),
 /// and the barrier is released.
@@ -271,8 +345,9 @@ fn add_barrier_mark_fails_closed_and_releases() {
     assert!(!add.status().held, "released");
     assert!(matches!(intent_phase(&intents), Phase::Copying { .. }));
     drop(r.engine.hold().expect("free"));
-    // Not a budget abort: the cap does not count it.
-    assert_eq!(add.status().barrier_aborts, 0);
+    // Every barrier that ends before the flip counts for the cap (review 28
+    // M2), a typed error as well as a budget abort.
+    assert_eq!(add.status().barrier_aborts, 1);
 }
 
 /// S-12: a commit slot that holds other bytes is `BucketNotEmpty`, the barrier

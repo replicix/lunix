@@ -27,9 +27,10 @@
 //! The hold budget (`AddConfig::hold_budget`), a latched lease, or any typed
 //! error before the `EpochPut` intent ends the barrier the same way: the
 //! intent is written `Copying` **before** the hold drops (S-3), the pins lose
-//! their bound, and the copy rounds go on. A budget abort counts in
-//! `AddStatus::barrier_aborts`; past `AddConfig::barrier_aborts_max` of them
-//! the add stops with [`AddError::BarrierNeverConverges`]. A crash point's
+//! their bound, and the copy rounds go on. **Every** such exit counts in
+//! `AddStatus::barrier_aborts` (the budget, the validity, a latched lease and
+//! a typed error alike, review 28 M2); past `AddConfig::barrier_aborts_max` of
+//! them the add stops with [`AddError::BarrierNeverConverges`]. A crash point's
 //! `Err` is the process death: nothing is written on the way out, so the
 //! durable record is what the point's row of the resume table says.
 
@@ -244,6 +245,7 @@ impl BackendAdd {
                 // Nothing is held and nothing was sent: the next round
                 // re-acquires (N-7).
                 self.stage = Stage::Copy;
+                self.count_abort()?;
                 return Ok(Progress::BarrierAborted {
                     cause: BarrierAbort::Fenced,
                 });
@@ -258,8 +260,11 @@ impl BackendAdd {
             Ok(p) => Ok(p),
             // The process death: nothing more is written.
             Err(e @ AddError::Point(_)) => Err(e),
+            // An abandon that hit the cap: released and counted already.
+            Err(e @ AddError::BarrierNeverConverges { .. }) => Err(e),
             Err(e) => {
-                self.release_barrier(false)?;
+                self.release_barrier()?;
+                self.count_abort()?;
                 Err(e)
             }
         }
@@ -439,19 +444,18 @@ impl BackendAdd {
     }
 
     pub(super) fn abandon_barrier(&mut self, cause: BarrierAbort) -> Result<Progress, AddError> {
-        self.release_barrier(cause == BarrierAbort::Budget)?;
+        self.release_barrier()?;
+        self.count_abort()?;
         Ok(Progress::BarrierAborted { cause })
     }
 
     /// Ends the barrier before the point of no return: the intent says
     /// `Copying` **before** the hold drops (S-3), the pins lose their bound,
-    /// and the copy rounds go on. `count`: a budget abort, which the cap
-    /// counts.
+    /// and the copy rounds go on.
     ///
     /// # Errors
-    /// `Intent` (nothing released: the barrier goes on at the next call),
-    /// [`AddError::BarrierNeverConverges`] past the cap (released).
-    pub(super) fn release_barrier(&mut self, count: bool) -> Result<(), AddError> {
+    /// `Intent` (nothing released: the barrier goes on at the next call).
+    pub(super) fn release_barrier(&mut self) -> Result<(), AddError> {
         if let Some(i) = &self.intent {
             if matches!(i.phase(), Phase::Barrier(_)) {
                 let next = i.with_phase(Phase::Copying {
@@ -471,13 +475,22 @@ impl BackendAdd {
         self.baseline = None;
         self.stage = Stage::Copy;
         self.status.phase = StatusPhase::Copying;
-        if count {
-            self.status.barrier_aborts = self.status.barrier_aborts.saturating_add(1);
-            if self.status.barrier_aborts > self.cfg.barrier_aborts_max {
-                return Err(AddError::BarrierNeverConverges {
-                    aborts: self.status.barrier_aborts,
-                });
-            }
+        Ok(())
+    }
+
+    /// Counts one barrier that ended before the flip, whatever the cause
+    /// (review 28 M2: a lease that never has the validity the flip needs, or a
+    /// typed error that comes back, must not loop to the driver's step bound).
+    ///
+    /// # Errors
+    /// [`AddError::BarrierNeverConverges`] past the cap; the barrier is
+    /// released already.
+    pub(super) fn count_abort(&mut self) -> Result<(), AddError> {
+        self.status.barrier_aborts = self.status.barrier_aborts.saturating_add(1);
+        if self.status.barrier_aborts > self.cfg.barrier_aborts_max {
+            return Err(AddError::BarrierNeverConverges {
+                aborts: self.status.barrier_aborts,
+            });
         }
         Ok(())
     }

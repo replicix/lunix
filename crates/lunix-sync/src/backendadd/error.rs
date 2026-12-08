@@ -179,8 +179,9 @@ pub enum AddError {
         /// What is missing.
         what: &'static str,
     },
-    /// The barrier was abandoned more often than `barrier_aborts_max`.
-    #[error("the barrier was abandoned {aborts} times (the hold budget); the add stops")]
+    /// The barrier ended before the flip more often than `barrier_aborts_max`
+    /// (the hold budget, the lease's validity, a latched lease, a typed error).
+    #[error("the barrier ended before the flip {aborts} times; the add stops")]
     BarrierNeverConverges {
         /// How many barriers were abandoned.
         aborts: u32,

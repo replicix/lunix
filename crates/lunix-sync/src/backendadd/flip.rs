@@ -191,7 +191,8 @@ impl BackendAdd {
                 Ok(None) => {}
                 Ok(Some(cause)) => return self.abandon_barrier(cause),
                 Err(e) => {
-                    self.release_barrier(false)?;
+                    self.release_barrier()?;
+                    self.count_abort()?;
                     return Err(e);
                 }
             }
