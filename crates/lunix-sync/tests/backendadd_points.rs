@@ -1,0 +1,37 @@
+//! The list of crash points of the add is the list the code has (as
+//! `publish_crash.rs` does for the publisher): a `point!` site that `POINTS`
+//! does not list, or a listed name without a site, fails.
+
+use std::collections::BTreeSet;
+use std::path::Path;
+
+use lunix_sync::backendadd::POINTS;
+
+fn sites(dir: &Path, out: &mut BTreeSet<String>) {
+    for e in std::fs::read_dir(dir).expect("dir") {
+        let p = e.expect("entry").path();
+        if p.is_dir() {
+            sites(&p, out);
+        } else if p.extension().is_some_and(|x| x == "rs") {
+            let text = std::fs::read_to_string(&p).expect("read");
+            for part in text.split("point!(").skip(1) {
+                // `point!(self.points, "backendadd.x")`
+                if let Some(q) = part.split('"').nth(1) {
+                    if q.starts_with("backendadd.") {
+                        out.insert(q.to_owned());
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn points_is_the_list_of_the_sources() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/backendadd");
+    let mut found = BTreeSet::new();
+    sites(&dir, &mut found);
+    let listed: BTreeSet<String> = POINTS.iter().map(|s| (*s).to_owned()).collect();
+    assert_eq!(found, listed, "POINTS and the point! sites differ");
+    assert_eq!(listed.len(), POINTS.len(), "a name is listed twice");
+}

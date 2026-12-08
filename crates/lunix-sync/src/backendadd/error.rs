@@ -1,0 +1,107 @@
+//! Why an add stopped. Every variant is typed so the caller (M16, the tests)
+//! decides; an error never consumes the session.
+
+use lunix_iface::space::ThrottleState;
+use lunix_iface::Error;
+use lunix_s3::doctor::Verdict;
+
+use super::intent::IntentError;
+use crate::lease::AcquireError;
+
+/// What step 0 refuses about a URL (it is written into a CONFIG commit that
+/// anyone who reads the bucket sees).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum UrlRefused {
+    /// `s3://user:secret@bucket/..`.
+    #[error("the URL carries credentials (userinfo)")]
+    Userinfo,
+    /// `s3://bucket/prefix?x=y`.
+    #[error("the URL has a query")]
+    Query,
+    /// `s3://bucket/prefix#x`.
+    #[error("the URL has a fragment")]
+    Fragment,
+    /// Not an `s3://bucket[/prefix]` URL.
+    #[error("not a valid s3 URL: {why}")]
+    Invalid {
+        /// What is wrong.
+        why: &'static str,
+    },
+}
+
+/// Why an add stopped.
+#[derive(Debug, thiserror::Error)]
+pub enum AddError {
+    /// The intent file, or the intent and the local chain.
+    #[error(transparent)]
+    Intent(#[from] IntentError),
+    /// The URL is refused.
+    #[error(transparent)]
+    Url(#[from] UrlRefused),
+    /// The local chain already has an EPOCH, a CONFIG or a commit of epoch > 0
+    /// and this is not the resume of this operation: the volume is not a
+    /// local-only volume.
+    #[error("the volume is not local-only: commit {seq} is an EPOCH, a CONFIG or has epoch > 0")]
+    NotLocalOnly {
+        /// The newest such commit.
+        seq: u64,
+    },
+    /// Another operation (another backend) holds `state/backend-add`.
+    #[error("an add of backend {backend_id} is already in progress")]
+    OtherAddInProgress {
+        /// Its id.
+        backend_id: String,
+    },
+    /// `PublishConfig.unsynced_max` is 0: the own EPOCH would not install.
+    #[error("the unsynced cap is 0: the volume would be uncapped after the attach")]
+    UnsyncedMaxZero,
+    /// A `plain` volume needs the operator's acknowledgement.
+    #[error("a plain volume needs the acknowledgement of the plain-backend warning")]
+    PlainNeedsAck,
+    /// The doctor said the bucket may not be an authority.
+    #[error("doctor verdict {verdict:?}: the bucket cannot be the authority")]
+    DoctorRefused {
+        /// The verdict.
+        verdict: Verdict,
+    },
+    /// The doctor passed with warnings and the operator did not accept them.
+    #[error("doctor passed with warnings and they were not accepted")]
+    DoctorWarnings,
+    /// The doctor could not run.
+    #[error("doctor could not run: {0}")]
+    DoctorFailed(#[source] Error),
+    /// The space gate is not `Open`: the copy's holds must not drive the
+    /// ladder.
+    #[error("the space gate is {state:?}, not open")]
+    SpaceNotOpen {
+        /// The state.
+        state: ThrottleState,
+    },
+    /// The bucket prefix holds something this operation cannot own.
+    #[error("the bucket prefix is not empty: {what}")]
+    BucketNotEmpty {
+        /// What was found (a key, never a body).
+        what: String,
+    },
+    /// A keyring object of the bucket differs from the local one.
+    #[error("the bucket's keyring differs from the local keyring")]
+    KeyringConflict,
+    /// The local keyring or descriptor could not be read.
+    #[error("reading local state: {0}")]
+    Local(#[source] Error),
+    /// A bucket call failed.
+    #[error("bucket: {0}")]
+    Store(#[source] Error),
+    /// The lease could not be acquired.
+    #[error("lease: {0}")]
+    Lease(#[from] AcquireError),
+    /// A pre-flip lease was fenced more often than `reacquire_max`.
+    #[error("the lease was fenced and re-acquired {times} times; the add stops")]
+    ReacquireExhausted {
+        /// How many times.
+        times: u32,
+    },
+    /// A crash point returned `Err` (tests: the process died here).
+    #[error("stopped at crash point: {0}")]
+    Point(#[source] Error),
+}
