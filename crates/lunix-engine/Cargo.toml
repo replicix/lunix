@@ -32,3 +32,5 @@ lunix-s3.workspace = true
 lunix-s3fault.workspace = true
 lunix-crypto.workspace = true
 lunix-space.workspace = true
+bytes.workspace = true
+tokio.workspace = true
