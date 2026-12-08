@@ -395,11 +395,9 @@ impl BackendAdd {
                 Commit::Transfer(t) => t.config_version,
                 Commit::Full(_) | Commit::Delta(_) | Commit::Epoch(_) => continue,
             };
-            return version
-                .checked_add(1)
-                .ok_or(AddError::Local(lunix_iface::Error::invalid(
-                    "config_version cannot rise",
-                )));
+            return version.checked_add(1).ok_or(AddError::Invariant {
+                what: "config_version cannot rise",
+            });
         }
         Ok(1)
     }
@@ -488,12 +486,11 @@ impl BackendAdd {
         if got.body.as_ref() == sealed.bytes() {
             return Ok(None);
         }
-        let occupant = self
-            .deps
-            .ports
-            .codec
-            .open_commit(sealed.seq(), &got.body)
-            .map_err(AddError::Store)?;
+        // A body that does not authenticate or decode is a foreign occupant,
+        // not a failed bucket call: a typed stop with the hold kept.
+        let Ok(occupant) = self.deps.ports.codec.open_commit(sealed.seq(), &got.body) else {
+            return Ok(Some(StuckReason::OccupantNotChild));
+        };
         let theirs = occupant.common().epoch;
         let authority = self.authority().ok_or(AddError::NotLeased)?;
         if theirs >= authority.epoch() {
@@ -535,9 +532,10 @@ impl BackendAdd {
         })?;
         match publisher.state() {
             PublishState::Idle => {
-                let parent = CommitSeq(claimed.seq().0.checked_sub(1).ok_or(AddError::Local(
-                    lunix_iface::Error::invalid("an EPOCH at slot 0"),
-                ))?);
+                let parent =
+                    CommitSeq(claimed.seq().0.checked_sub(1).ok_or(AddError::Invariant {
+                        what: "an EPOCH at slot 0",
+                    })?);
                 let ports = &self.deps.ports;
                 let bytes = ports.commits.get(parent).map_err(AddError::Local)?;
                 let common = *ports
@@ -553,10 +551,8 @@ impl BackendAdd {
                 Ok(())
             }
             PublishState::Backlog | PublishState::Live => Ok(()),
-            PublishState::Stopped(_) | PublishState::Fenced | PublishState::Dead => {
-                Err(AddError::OutOfOrder {
-                    wanted: "a publisher that is not stopped",
-                })
+            state @ (PublishState::Stopped(_) | PublishState::Fenced | PublishState::Dead) => {
+                Err(AddError::PublisherStopped { state })
             }
         }
     }
@@ -572,13 +568,13 @@ impl BackendAdd {
         match publisher.state() {
             PublishState::Backlog => publisher.confirm(claimed.token())?,
             PublishState::Live => {}
-            PublishState::Idle
-            | PublishState::Stopped(_)
-            | PublishState::Fenced
-            | PublishState::Dead => {
+            PublishState::Idle => {
                 return Err(AddError::OutOfOrder {
                     wanted: "a publisher that began",
                 })
+            }
+            state @ (PublishState::Stopped(_) | PublishState::Fenced | PublishState::Dead) => {
+                return Err(AddError::PublisherStopped { state })
             }
         }
         Ok(())

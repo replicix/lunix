@@ -298,6 +298,9 @@ impl BackendAdd {
             Err(source) if lunix_s3::is_transient(&source) => {
                 return Ok(Some(StuckReason::Ambiguous))
             }
+            // The occupant that made the PUT answer 412 is gone again: the
+            // next PUT decides, as `judge_occupant` reads the same answer.
+            Err(lunix_iface::Error::NotFound { .. }) => return Ok(Some(StuckReason::Ambiguous)),
             Err(source) => return Err(AddError::Store(source)),
         };
         let hold = self.hold.as_ref().ok_or(AddError::OutOfOrder {

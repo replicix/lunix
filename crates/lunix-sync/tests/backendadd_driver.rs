@@ -23,6 +23,7 @@ use lunix_format::{paths, CommitSeq, CryptoMode, Epoch};
 use lunix_iface::store::CommitStore;
 use lunix_iface::sync::{AuthorityState, ControlCommits, FenceState};
 use lunix_iface::ErrorKind;
+use lunix_s3fault::{Calls, Fault, OpKind, Select};
 use lunix_sync::backendadd::{
     AddError, Finished, HeldClass, IntentStore, MemIntentStore, OpenPlan, Phase, Progress,
     StuckReason,
@@ -300,6 +301,39 @@ fn abandon_in_a_live_session_stops_at_the_arm() {
     assert!(intents.load().expect("load").is_some());
 }
 
+/// A CONFIG of an older epoch whose parent is our EPOCH, sealed for the slot
+/// after it.
+fn lower_epoch_config(
+    l: &Local,
+    r: &common::Running,
+    epoch_slot: u64,
+    ours: Epoch,
+) -> lunix_iface::crypto::SealedCommit {
+    let codec = l.codec();
+    let parent_bytes = CommitStore::get(&r.store, CommitSeq(epoch_slot)).expect("EPOCH");
+    let parent = *codec
+        .open_commit(CommitSeq(epoch_slot), &parent_bytes)
+        .expect("opens")
+        .common();
+    let golden = decode_object(include_bytes!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../lunix-format/tests/golden/06-commit-config.bin"
+    )))
+    .expect("golden config")
+    .commit;
+    let Commit::Config(mut c) = golden else {
+        panic!("golden is a config")
+    };
+    c.common = CommonHeader {
+        kind: CommitKind::Config,
+        commit_seq: CommitSeq(epoch_slot + 1),
+        epoch: Epoch(ours.0 - 1),
+        parent_hash: codec.object_hash(&parent_bytes),
+        created_at: parent.created_at,
+    };
+    codec.seal_commit(&Commit::Config(c)).expect("seal")
+}
+
 /// A lower-epoch commit that links to our EPOCH sits at the CONFIG slot: the
 /// driver reads it, tries to `adopt` it, and the engine refuses (an epoch
 /// below the local tip's cannot extend the chain): a typed stop, the hold and
@@ -317,30 +351,7 @@ fn add_config_slot_taken_by_a_lower_epoch_commit_is_adopted_or_stops_typed() {
             }
         };
         let ours = add.authority().expect("lease").epoch();
-        // The occupant: a CONFIG of an older epoch whose parent is our EPOCH.
-        let codec = l.codec();
-        let parent_bytes = CommitStore::get(&r.store, CommitSeq(epoch_slot)).expect("EPOCH");
-        let parent = *codec
-            .open_commit(CommitSeq(epoch_slot), &parent_bytes)
-            .expect("opens")
-            .common();
-        let golden = decode_object(include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../lunix-format/tests/golden/06-commit-config.bin"
-        )))
-        .expect("golden config")
-        .commit;
-        let Commit::Config(mut c) = golden else {
-            panic!("golden is a config")
-        };
-        c.common = CommonHeader {
-            kind: CommitKind::Config,
-            commit_seq: CommitSeq(epoch_slot + 1),
-            epoch: Epoch(ours.0 - 1),
-            parent_hash: codec.object_hash(&parent_bytes),
-            created_at: parent.created_at,
-        };
-        let sealed = codec.seal_commit(&Commit::Config(c)).expect("seal");
+        let sealed = lower_epoch_config(&l, &r, epoch_slot, ours);
         l.rig.env.put(epoch_slot + 1, &sealed.bytes);
         let tip = CommitStore::tip(&r.store).expect("tip");
         for round in 0..2 {
@@ -369,6 +380,83 @@ fn add_config_slot_taken_by_a_lower_epoch_commit_is_adopted_or_stops_typed() {
             sealed.bytes
         );
     }
+}
+
+/// Review 28 S7: an occupant of the CONFIG slot that does not decode is a
+/// foreign occupant: a typed stop with the hold kept and the bytes untouched,
+/// not a bucket call that failed.
+#[test]
+fn add_config_slot_taken_by_undecodable_bytes_is_a_typed_stop() {
+    let (l, r) = Local::with_data(CryptoMode::Integrity);
+    let host = l.rig.host("a");
+    let (mut add, _) = session(&l, &r, &host);
+    let epoch_slot = loop {
+        if let Progress::EpochClaimed { seq } = add.step_with(&l.eng(&r.engine)).expect("step") {
+            break seq;
+        }
+    };
+    let junk = vec![0xAB; 96];
+    l.rig.env.put(epoch_slot + 1, &junk);
+    let p = add.step_with(&l.eng(&r.engine)).expect("a typed stop");
+    assert_eq!(
+        p,
+        Progress::Stuck {
+            reason: StuckReason::OccupantNotChild
+        }
+    );
+    assert!(add.status().held);
+    assert!(is_busy(&r.engine));
+    let key = host
+        .backend
+        .volume_key(&paths::commit(CommitSeq(epoch_slot + 1)))
+        .expect("key");
+    assert_eq!(
+        host.backend.get(&key, 1 << 24).expect("occupant").body,
+        junk
+    );
+}
+
+/// Review 28 S7: a lower-epoch occupant that is gone again when the driver
+/// reads it to adopt it reads as `Ambiguous` (as the first read of the same
+/// slot does), not as a failed bucket call; the retry decides.
+#[test]
+fn add_config_occupant_that_vanishes_before_the_adoption_is_ambiguous() {
+    let (l, r) = Local::with_data(CryptoMode::Plain);
+    let host = l.rig.host("a");
+    let (mut add, _) = session(&l, &r, &host);
+    let epoch_slot = loop {
+        if let Progress::EpochClaimed { seq } = add.step_with(&l.eng(&r.engine)).expect("step") {
+            break seq;
+        }
+    };
+    let ours = add.authority().expect("lease").epoch();
+    let sealed = lower_epoch_config(&l, &r, epoch_slot, ours);
+    l.rig.env.put(epoch_slot + 1, &sealed.bytes);
+    // The first read (the judgement) finds the occupant, the second (the
+    // adoption) finds nothing.
+    host.handle.script(
+        Select::Kind(OpKind::Get),
+        &paths::commit(CommitSeq(epoch_slot + 1)),
+        Calls::Nth(2),
+        Fault::Status(404),
+    );
+    let p = add.step_with(&l.eng(&r.engine)).expect("a typed stop");
+    assert_eq!(
+        p,
+        Progress::Stuck {
+            reason: StuckReason::Ambiguous
+        }
+    );
+    assert!(add.status().held);
+    host.handle.clear();
+    // The retry reads it again and the engine's own answer follows.
+    let err = add
+        .step_with(&l.eng(&r.engine))
+        .expect_err("the engine refuses the adoption");
+    assert!(
+        matches!(&err, AddError::Control { op, .. } if op.contains("adopt")),
+        "{err:?}"
+    );
 }
 
 /// Fable S-2: a class A resume whose lease latched between the build of its

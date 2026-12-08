@@ -93,6 +93,13 @@ pub enum AddError {
         /// What was found (a key, never a body).
         what: String,
     },
+    /// A commit slot of the bucket holds other bytes than the local commit of
+    /// that slot (S-12): not ours, nothing is overwritten.
+    #[error("the bucket's commits/{seq} holds other bytes than the local commit")]
+    CommitSlotDiffers {
+        /// The slot.
+        seq: u64,
+    },
     /// A keyring object of the bucket differs from the local one.
     #[error("the bucket's keyring differs from the local keyring")]
     KeyringConflict,
@@ -210,6 +217,20 @@ pub enum AddError {
     /// The publisher refused.
     #[error("the publisher: {0}")]
     Publish(#[from] PublishError),
+    /// The publisher is stopped, fenced or dead: the add cannot hand over a
+    /// publisher that publishes.
+    #[error("the publisher is {state:?}")]
+    PublisherStopped {
+        /// What it reads.
+        state: crate::publish::PublishState,
+    },
+    /// A value the add computed does not hold (a count that does not fit, a
+    /// counter that cannot rise): a bug or a damaged volume, never a guess.
+    #[error("an invariant does not hold: {what}")]
+    Invariant {
+        /// Which.
+        what: &'static str,
+    },
     /// The fresh authority does not read `Claiming` before its EPOCH is
     /// confirmed: something confirmed it, and the add does not guess.
     #[error("the authority reads {state:?} before the EPOCH, not Claiming")]

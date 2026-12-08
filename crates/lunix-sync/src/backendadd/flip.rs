@@ -190,11 +190,7 @@ impl BackendAdd {
             match self.prepare_flip(engine) {
                 Ok(None) => {}
                 Ok(Some(cause)) => return self.abandon_barrier(cause),
-                Err(e) => {
-                    self.release_barrier()?;
-                    self.count_abort()?;
-                    return Err(e);
-                }
+                Err(e) => return Err(self.fail_barrier(e)),
             }
             self.stage = Stage::Flip;
             self.flip_at = FlipAt::Intent;

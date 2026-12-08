@@ -115,10 +115,10 @@ pub(crate) enum PutEnd {
 /// Puts local commits `from ..= to` on the bucket (`Lane::Flush`), all in
 /// flight together up to the client's window, and confirms each: created, or
 /// `Exists` with a byte-equal GET. `Exists` with other bytes is
-/// [`AddError::BucketNotEmpty`]. A hole in the local range is damage.
+/// [`AddError::CommitSlotDiffers`]. A hole in the local range is damage.
 ///
 /// # Errors
-/// `Local` (a commit missing or unreadable), `Store`, `BucketNotEmpty`; the
+/// `Local` (a commit missing or unreadable), `Store`, `CommitSlotDiffers`; the
 /// first error stops the rest.
 pub(crate) fn put_window(
     data: &Backend,
@@ -185,9 +185,7 @@ fn put_one(data: &Backend, commits: &dyn CommitStore, seq: CommitSeq) -> Result<
             if got.body.as_ref() == bytes.as_slice() {
                 Ok(())
             } else {
-                Err(AddError::BucketNotEmpty {
-                    what: format!("commits/{} holds other bytes than the local commit", seq.0),
-                })
+                Err(AddError::CommitSlotDiffers { seq: seq.0 })
             }
         }
     }
@@ -200,7 +198,7 @@ impl BackendAdd {
     ///
     /// # Errors
     /// `NotLeased`, `Hold`, `SpaceNotOpen`,
-    /// `BarrierNeverConverges`, `LocalObjectMissing`, `BucketNotEmpty`,
+    /// `BarrierNeverConverges`, `LocalObjectMissing`, `CommitSlotDiffers`,
     /// `Store`, `Local`, `Point`.
     pub fn barrier(&mut self, ctl: &dyn ControlCommits) -> Result<Progress, AddError> {
         let out = self.barrier_inner(ctl);
@@ -262,10 +260,24 @@ impl BackendAdd {
             Err(e @ AddError::Point(_)) => Err(e),
             // An abandon that hit the cap: released and counted already.
             Err(e @ AddError::BarrierNeverConverges { .. }) => Err(e),
-            Err(e) => {
-                self.release_barrier()?;
-                self.count_abort()?;
-                Err(e)
+            Err(e) => Err(self.fail_barrier(e)),
+        }
+    }
+
+    /// A typed error ended the barrier before the flip: it is released and
+    /// counted, and **the error stays the answer** (review 28 S10). A failed
+    /// release (the `Copying` record cannot be written) keeps the barrier and
+    /// is logged; the cap's own stop replaces the error only past the cap.
+    pub(super) fn fail_barrier(&mut self, cause: AddError) -> AddError {
+        if let Err(release) = self.release_barrier() {
+            tracing::warn!(error = %release, "the barrier could not be released after an error; it goes on at the next call");
+            return cause;
+        }
+        match self.count_abort() {
+            Ok(()) => cause,
+            Err(cap) => {
+                tracing::warn!(error = %cause, "the error of the barrier that reached the abort cap");
+                cap
             }
         }
     }
@@ -352,8 +364,12 @@ impl BackendAdd {
         if self.over_budget(since) {
             return self.abandon_barrier(BarrierAbort::Budget);
         }
-        let commits = u32::try_from(mark.tip_n.saturating_sub(floor.0).saturating_add(1))
-            .map_err(|_| AddError::Local(lunix_iface::Error::invalid("too many commits")))?;
+        let commits =
+            u32::try_from(mark.tip_n.saturating_sub(floor.0).saturating_add(1)).map_err(|_| {
+                AddError::Invariant {
+                    what: "a window of more than u32::MAX commits",
+                }
+            })?;
         if let Some(b) = &mut self.barrier {
             b.commits = commits;
         }

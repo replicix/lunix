@@ -251,7 +251,8 @@ pub fn prove_existing(
             Err(differs())
         };
     }
-    let trailer_len = u64::try_from(index_run::TRAILER_LEN).unwrap_or(64);
+    let trailer_len =
+        u64::try_from(index_run::TRAILER_LEN).expect("a trailer's length is a few dozen bytes");
     let tail = match obj {
         ObjRef::IndexRun(_) => trailer_len,
         ObjRef::Segment(_) | ObjRef::MapPack(_) | ObjRef::Evidence(_) => {
@@ -576,9 +577,9 @@ fn put_or_prove(
         return Ok(Done::Gone);
     };
     if local.len() != len {
-        return Err(AddError::Local(Error::invalid(
-            "a local object changed size while it was copied",
-        )));
+        return Err(AddError::Invariant {
+            what: "a local object changed size while it was copied",
+        });
     }
     let created = match local {
         Local::Bytes(b) if len <= threshold => env.data.put_create(key, b, Lane::Bulk),

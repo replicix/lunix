@@ -243,6 +243,8 @@ impl AddPoints for TestPoints {
 /// What the next `store` of a [`FlakyIntents`] does.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum StoreFate {
+    /// Succeeds (lets one store through in a script).
+    Pass,
     /// Fails and writes nothing.
     FailBefore,
     /// Writes (the rename happened) and then fails (the directory `fsync`).
@@ -290,7 +292,7 @@ impl IntentStore for FlakyIntents {
         self.stores.fetch_add(1, Ordering::SeqCst);
         let fate = lock(&self.script).pop_front();
         match fate {
-            None => self.inner.store(intent),
+            None | Some(StoreFate::Pass) => self.inner.store(intent),
             Some(StoreFate::FailBefore) => Err(IntentError::Io(std::io::Error::other(
                 "a scripted write failure",
             ))),

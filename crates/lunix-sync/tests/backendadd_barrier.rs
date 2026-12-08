@@ -297,6 +297,43 @@ fn add_barrier_typed_errors_are_capped_at_five() {
     drop(r.engine.hold().expect("the hold is free"));
 }
 
+/// Review 28 S10: when a typed error ends the barrier and the release itself
+/// fails (the `Copying` record cannot be written), the caller gets the error
+/// that ended the barrier, not the intent's; the barrier is kept and the next
+/// call goes on.
+#[test]
+fn add_barrier_release_failure_keeps_the_original_error() {
+    let (l, r) = Local::with_data(CryptoMode::Integrity);
+    let host = l.rig.host("a");
+    let intents = Arc::new(MemIntentStore::new());
+    let flaky = FlakyIntents::new(intents.clone());
+    let mut deps = l.add_deps(&r, intents.clone(), &host, open_space());
+    deps.ports.intents = flaky.clone();
+    let mut add = open_run(&l, l.add_config(), deps);
+    run_copy(&mut add).expect("the copy");
+    host.handle.script(
+        Select::Kind(OpKind::Put),
+        "commits/",
+        Calls::Every,
+        Fault::Status(403),
+    );
+    // The mark's store goes through; the rewrite to `Copying` does not.
+    flaky.script(&[StoreFate::Pass, StoreFate::FailBefore]);
+    let err = add
+        .step_with(&l.eng(&r.engine))
+        .expect_err("the commits are refused");
+    assert!(matches!(err, AddError::Store(_)), "{err:?}");
+    assert!(add.status().held, "nothing was released");
+    assert!(matches!(intent_phase(&intents), Phase::Barrier(_)));
+    // The next call releases it, still with the commits' own error.
+    let err = add
+        .step_with(&l.eng(&r.engine))
+        .expect_err("the commits are still refused");
+    assert!(matches!(err, AddError::Store(_)), "{err:?}");
+    assert!(!add.status().held);
+    assert!(matches!(intent_phase(&intents), Phase::Copying { .. }));
+}
+
 /// The mark under the hold fails closed (S-7): an object of the mark that the
 /// local store does not have is damage here (a re-mark only in the rounds),
 /// and the barrier is released.
@@ -350,7 +387,7 @@ fn add_barrier_mark_fails_closed_and_releases() {
     assert_eq!(add.status().barrier_aborts, 1);
 }
 
-/// S-12: a commit slot that holds other bytes is `BucketNotEmpty`, the barrier
+/// S-12: a commit slot that holds other bytes is `CommitSlotDiffers`, the barrier
 /// is released and nothing is announced.
 #[test]
 fn add_barrier_refuses_a_slot_with_other_bytes() {
@@ -369,7 +406,7 @@ fn add_barrier_refuses_a_slot_with_other_bytes() {
     let err = add
         .step_with(&l.eng(&r.engine))
         .expect_err("a foreign slot");
-    assert!(matches!(err, AddError::BucketNotEmpty { .. }), "{err:?}");
+    assert!(matches!(err, AddError::CommitSlotDiffers { .. }), "{err:?}");
     assert!(!add.status().held);
     assert!(matches!(intent_phase(&intents), Phase::Copying { .. }));
     assert_eq!(

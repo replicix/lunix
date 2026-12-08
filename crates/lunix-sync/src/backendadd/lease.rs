@@ -96,9 +96,9 @@ pub(crate) fn attach_floor(ports: &Ports, data: &Backend) -> Result<AttachFloor,
     let remote = RemoteCommitStore::new(data.clone());
     let mut seq = tip;
     for _ in 0..MAX_CLAIM_ROUNDS {
-        seq = CommitSeq(seq.0.checked_add(1).ok_or(AddError::Local(
-            lunix_iface::Error::invalid("the commit sequence is exhausted"),
-        ))?);
+        seq = CommitSeq(seq.0.checked_add(1).ok_or(AddError::Invariant {
+            what: "the commit sequence is exhausted",
+        })?);
         if !remote.exists(seq).map_err(AddError::Store)? {
             return finish(ports, chain_epoch);
         }
