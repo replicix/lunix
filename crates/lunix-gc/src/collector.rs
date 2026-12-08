@@ -95,6 +95,9 @@ const COMPACT_QUEUE: usize = 1 << 16;
 enum Keep {
     /// A commit at or above the lowest `chain_floor` of a retained FULL.
     ChainFloor,
+    /// The newest CONFIG at or below the tip (FZ7, G13): a restarting daemon
+    /// learns its backend from it, so it outlives `chain_floor`.
+    NewestConfig,
     /// A commit a pin names.
     Pinned,
     /// `state/pins` could not be read: no commit is deleted.
@@ -117,6 +120,7 @@ impl Keep {
     fn reason(self) -> &'static str {
         match self {
             Self::ChainFloor => "at or above a retained chain_floor",
+            Self::NewestConfig => "the newest CONFIG commit",
             Self::Pinned => "pinned",
             Self::FloorUnreadable => "rollback floor unreadable",
             Self::RollbackFloor => "at or above the rollback floor",
@@ -360,6 +364,9 @@ struct Facts {
     /// `fsck --repair --truncate-tip` gives a complete volume (N12 (b)).
     keep_floor: CommitSeq,
     tip: CommitSeq,
+    /// The newest CONFIG at or below the tip, as the engine found it
+    /// (`TipInfo::newest_config`): GC opens no commit to look for one.
+    newest_config: Option<CommitSeq>,
     /// Segments the tip FULL names: a cut makes their names count.
     tip_named: BTreeSet<SegId>,
     /// `None` when `state/pins` could not be read.
@@ -393,6 +400,7 @@ impl Facts {
             named_high,
             keep_floor,
             tip: view.tip.commit_seq,
+            newest_config: view.tip.newest_config,
             tip_named: crate::compact::tip_segments(view),
             floor,
         })
@@ -538,6 +546,9 @@ impl Judge<'_> {
         let f = self.f;
         if seq >= f.keep_floor || seq >= f.tip || f.retained.contains(&seq) {
             return Some(Keep::ChainFloor);
+        }
+        if f.newest_config == Some(seq) {
+            return Some(Keep::NewestConfig);
         }
         if self.l.pinned.contains(&seq) {
             return Some(Keep::Pinned);
@@ -3499,6 +3510,7 @@ mod orphan_judge {
             hwm: 100,
             named_high,
             keep_floor: CommitSeq(0),
+            newest_config: None,
             tip: CommitSeq(9),
             tip_named: BTreeSet::new(),
             floor: Some(None),
@@ -3619,5 +3631,88 @@ mod orphan_judge {
         assert!(matches!(verdict(10, &[], &[], 4), Verdict::Uncondemn(_)));
         // A segment that is gone stays gone.
         assert!(matches!(verdict(10, &[11], &[], 9), Verdict::Gone));
+    }
+}
+
+#[cfg(test)]
+mod config_guard {
+    use super::*;
+    use lunix_iface::store::CommitInfo;
+
+    /// Facts of a chain at tip 9 whose lowest retained `chain_floor` is 6, with
+    /// the rollback-floor window closed (`Some(None)`): commits 0..=5 are
+    /// below everything that keeps a commit.
+    fn facts(newest_config: Option<u64>) -> Facts {
+        Facts {
+            named: BTreeSet::new(),
+            manifest: BTreeSet::new(),
+            retained: BTreeSet::new(),
+            hwm: 100,
+            named_high: 0,
+            keep_floor: CommitSeq(6),
+            newest_config: newest_config.map(CommitSeq),
+            tip: CommitSeq(9),
+            tip_named: BTreeSet::new(),
+            floor: Some(None),
+        }
+    }
+
+    fn listed(range: std::ops::Range<u64>) -> Liveness {
+        Liveness {
+            commits: range
+                .map(|s| CommitInfo {
+                    seq: CommitSeq(s),
+                    size_bytes: 10,
+                })
+                .collect(),
+            ..Liveness::default()
+        }
+    }
+
+    /// S-5 (FZ7, G13): the newest CONFIG below the retained window is never
+    /// condemned, and a recheck of it un-condemns it; its neighbours go.
+    #[test]
+    fn the_newest_config_below_the_window_is_never_condemned() {
+        let (f, l) = (facts(Some(3)), listed(0..10));
+        let outputs = BTreeSet::new();
+        let judge = Judge {
+            f: &f,
+            l: &l,
+            outputs: &outputs,
+        };
+        assert_eq!(judge.commit_kept(CommitSeq(3)), Some(Keep::NewestConfig));
+        let list = CondemnedList::default();
+        let dead: Vec<u64> = judge
+            .dead(&list, usize::MAX)
+            .into_iter()
+            .filter_map(|(o, _)| match o {
+                ObjectRef::Commit(c) => Some(c.0),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(dead, vec![0, 1, 2, 4, 5], "all but the CONFIG");
+        assert!(matches!(
+            judge.verdict(ObjectRef::Commit(CommitSeq(3))),
+            Verdict::Uncondemn(Keep::NewestConfig)
+        ));
+        assert!(matches!(
+            judge.verdict(ObjectRef::Commit(CommitSeq(2))),
+            Verdict::Delete
+        ));
+    }
+
+    /// With no CONFIG on the chain every commit below the window goes, as in
+    /// phase 1.
+    #[test]
+    fn without_a_config_the_window_alone_decides() {
+        let (f, l) = (facts(None), listed(0..10));
+        let outputs = BTreeSet::new();
+        let judge = Judge {
+            f: &f,
+            l: &l,
+            outputs: &outputs,
+        };
+        assert_eq!(judge.commit_kept(CommitSeq(3)), None);
+        assert_eq!(judge.commit_kept(CommitSeq(6)), Some(Keep::ChainFloor));
     }
 }

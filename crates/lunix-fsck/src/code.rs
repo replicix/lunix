@@ -77,8 +77,10 @@ codes! {
     CHAIN_BROKEN = "chain_broken", Error, "commit_seq, parent_hash or epoch of a link is wrong, or genesis does not name the volume";
     /// A commit below the floor is damaged.
     COMMIT_BELOW_FLOOR = "commit_below_floor", Warning, "a commit file below chain_floor does not authenticate (legal only while condemned; inside GC's retained set GC stops until the next commit moves the window)";
-    /// `chain_floor` disagrees with `retain_last`.
-    CHAIN_FLOOR = "chain_floor", Warning, "chain_floor is not the older of the retain_last retained commits";
+    /// `chain_floor` is above what `retain_last` and the FULLs give.
+    CHAIN_FLOOR = "chain_floor", Warning, "chain_floor is above the older of the last retain_last FULL commits (retain_last was raised, or another writer)";
+    /// `chain_floor` is below what `retain_last` and the FULLs give.
+    CHAIN_FLOOR_LOW = "chain_floor_low", Error, "chain_floor is below the older of the last retain_last FULL commits (the writer never writes one)";
     /// `chain_floor` is above the tip.
     CHAIN_FLOOR_ABOVE_TIP = "chain_floor_above_tip", Error, "chain_floor is above the tip";
     /// `created_at` decreases along the chain.

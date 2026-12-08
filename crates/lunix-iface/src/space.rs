@@ -198,6 +198,14 @@ pub enum ReserveClass {
     /// admitted at once when it fits and no request that waits for space
     /// stands before it; else it waits for space like any request.
     Retry,
+    /// A DISCARD or WRITE_ZEROES record (64 bytes of journal): it frees
+    /// space, so it is charged without a limit check, never paced, never
+    /// refused for space and not subject to the full latch. It waits only
+    /// while the registered [`SpacePressure`] is
+    /// [`PressureLevel::Stalled`] (plan 02 M8 review S-6: a discard trickle
+    /// would otherwise grow the unpublished chain past `B_max`). Granted
+    /// ahead of every other waiter when the stall ends.
+    Hole,
 }
 
 /// The largest FUA write (data bytes) that is a [`ReserveClass::Sync`]
@@ -215,7 +223,11 @@ pub enum ReserveOutcome {
     /// The request fits but the band paces it (ADR-32): parked FIFO behind
     /// this handle, charged when the token bucket has its bytes or the delay
     /// cap passes. Not a refusal for space: the volume is slow, not full.
-    /// A judgment at reserve time: the request can become a space waiter
+    /// Also the answer for a request the unsynced source holds back while its
+    /// level is [`PressureLevel::Stalled`]: no deadline, never `NoSpace`, not
+    /// a space wait (the caller must not mark the volume blocked for it);
+    /// charged when the stall ends. A judgment at reserve time: the request
+    /// can become a space waiter
     /// later (a commit's charge or a FUA write took the room) and the caller
     /// is not told; it reads [`ThrottleFigures::space_waiters`] for that.
     /// Under `on_full = error` such a request is refused, never latched, at
@@ -289,6 +301,9 @@ pub struct ThrottleFigures {
     pub paced_waiters: u64,
     /// Requests waiting for space.
     pub space_waiters: u64,
+    /// Requests held back by the unsynced source at `B_max` (no deadline;
+    /// not counted in `paced_waiters` or `space_waiters`).
+    pub stalled_waiters: u64,
     /// Requests that waited in the gate, for tokens or for space, or stood
     /// in their queue while the pace was active, and were admitted. Their
     /// wait counts from their arrival at the queue. A wait in a queue while
@@ -591,6 +606,26 @@ pub trait SpaceGate: Ladder + SpaceEvents + Send + Sync {
     /// `Invalid` for a setting that fails `VolumeJson` validation, or one
     /// that still carries a `cache_max_percent`.
     fn reconfigure(&self, settings: &SpaceSettings) -> Result<()>;
+
+    /// Registers the unsynced-bytes source of the volume (plan 02 M8, G2):
+    /// the gate judges `p.level()` at every grant of a `JournalReserved`
+    /// reservation, parks the request while the level is
+    /// [`PressureLevel::Stalled`] (no deadline: a stall is never `ENOSPC` and
+    /// never a timeout; a FUA write waits too) and paces it at
+    /// `p.drain_rate()` while the level is [`PressureLevel::Paced`] (a third
+    /// input of the band next to the space curve and the ring pace; a
+    /// [`ReserveClass::Sync`] request goes through at once). It re-judges on
+    /// `release`, `tick`, `refresh` and this call, so a stall ends within a
+    /// timer interval of the source dropping below the cap. A request whose
+    /// stall ends is re-based: its wait clock (arrival, `full_timeout`, delay
+    /// cap) restarts at that instant (review M-5). A later call replaces the
+    /// source. The source is read under the gate's lock: it must not block and
+    /// must not call the gate.
+    ///
+    /// Required, with no default body (M8 review M-6): a gate that ignored it
+    /// would run without any `B_max` bound and nothing would say so. A fake
+    /// that has no band writes `{}` on purpose.
+    fn set_pressure(&self, p: Arc<dyn SpacePressure>);
 
     /// Paces the admission of journal reservations to `rate` bytes per
     /// second while the journal ring is nearly full (ADR-32's band, fed by the

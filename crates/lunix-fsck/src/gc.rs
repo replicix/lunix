@@ -42,12 +42,12 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
-use lunix_format::commit::Commit;
+use lunix_format::commit::{Commit, ConfigCommit};
 use lunix_format::gcfile::Condemned;
 use lunix_format::local::SpaceSettings;
 use lunix_format::node::DataEntry;
 use lunix_format::paths::local as lpath;
-use lunix_format::{ChunkId, Hint, IdLen, ObjId};
+use lunix_format::{ChunkId, CommitSeq, Hint, IdLen, ObjId};
 use lunix_gc::mark::Root;
 use lunix_gc::{grace_floor, CondemnedList, FloorSource, Gc, GcConfig, Liveness, ObjectRef};
 use lunix_iface::clock::{Clock, ManualClock, SystemClock};
@@ -56,7 +56,7 @@ use lunix_iface::index::ChunkIndex;
 use lunix_iface::map::{entry_hint, NodeSource};
 use lunix_iface::space::{
     Ladder, LadderStep, LadderStepKind, ReserveOutcome, SpaceEvents, SpaceGate, SpaceKind,
-    SpaceSnapshot,
+    SpacePressure, SpaceSnapshot,
 };
 use lunix_iface::store::{CommitStore, VolumeDir};
 use lunix_iface::wake::WakeFd;
@@ -314,6 +314,10 @@ impl SpaceGate for OfflineSpace {
         0
     }
 
+    /// The offline gate has no unsynced band: the source is dropped on purpose (the
+    /// trait has no default body so that a real gate cannot forget it).
+    fn set_pressure(&self, _p: Arc<dyn SpacePressure>) {}
+
     fn snapshot(&self) -> SpaceSnapshot {
         SpaceSnapshot::default()
     }
@@ -321,6 +325,42 @@ impl SpaceGate for OfflineSpace {
     fn reconfigure(&self, _settings: &SpaceSettings) -> Result<()> {
         Ok(())
     }
+}
+
+/// The newest CONFIG at or below the tip, as the engine finds it (S-5): the
+/// verified window first, then the commits below it, newest first. A commit
+/// that is listed and does not open fails the pass.
+pub(crate) fn newest_config_commit(
+    s: &Session,
+    f: &Facts,
+) -> Result<Option<(CommitSeq, ConfigCommit)>> {
+    if let Some((r, c)) = f.retained.iter().rev().find_map(|r| match &r.commit {
+        Commit::Config(c) => Some((r, c)),
+        _ => None,
+    }) {
+        return Ok(Some((r.seq, c.clone())));
+    }
+    let Some(first) = f.retained.first().map(|r| r.seq) else {
+        return Ok(None);
+    };
+    let mut below: Vec<_> = s
+        .vol
+        .list()?
+        .into_iter()
+        .filter(|i| i.seq < first)
+        .collect();
+    below.sort_unstable_by_key(|i| i.seq);
+    for info in below.iter().rev() {
+        let bytes = s.vol.get(info.seq)?;
+        if let Commit::Config(c) = s.commit_codec().open_commit(info.seq, &bytes)? {
+            return Ok(Some((info.seq, c)));
+        }
+    }
+    Ok(None)
+}
+
+fn newest_config(s: &Session, f: &Facts) -> Result<Option<CommitSeq>> {
+    Ok(newest_config_commit(s, f)?.map(|(seq, _)| seq))
 }
 
 /// Everything a [`GcView`] borrows besides the session, owned for one call.
@@ -347,13 +387,15 @@ impl Parts {
             tip.full.size / u64::from(s.desc.chunk_size),
             MapConfig::new(s.desc.map_fanout, s.desc.id_len).with_cache_max(32 << 20),
         )?;
+        let newest_config = newest_config(s, f)?;
         Ok(Self {
             retained: f.retained.iter().map(|r| r.commit.clone()).collect(),
             tip: TipInfo {
-                commit_seq: tip.seq,
+                commit_seq: tip.full_seq,
                 map_root: tip.full.map_root,
                 chain_floor: tip.full.chain_floor,
                 high_water_mark: f.high_water,
+                newest_config,
             },
             map,
             clock: ManualClock::new(SystemClock.now()),

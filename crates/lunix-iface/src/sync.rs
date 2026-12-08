@@ -261,15 +261,22 @@ impl SealedControl {
 /// when the journal is full, as under any cut backlog).
 #[must_use = "a dropped hold lets cuts resume"]
 pub struct ControlHold {
-    _guard: Box<dyn std::any::Any + Send>,
+    guard: Box<dyn std::any::Any + Send>,
 }
 
 impl ControlHold {
     /// Wraps the implementation's guard; dropping the hold drops it.
     pub fn new<G: Send + 'static>(guard: G) -> Self {
         Self {
-            _guard: Box::new(guard),
+            guard: Box::new(guard),
         }
+    }
+
+    /// The implementation's guard, when it is a `G`: how an implementation
+    /// tells its own hold from another's (or from none) when a call hands one
+    /// back to it.
+    pub fn guard<G: 'static>(&self) -> Option<&G> {
+        self.guard.downcast_ref::<G>()
     }
 }
 

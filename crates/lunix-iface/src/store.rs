@@ -305,7 +305,9 @@ pub trait CommitStore: Send + Sync {
     /// `chain_floor` is the `chain_floor` of the **authenticated tip**, which
     /// the store cannot read itself (commits may be sealed). Refused
     /// (`Refused`, nothing changes) when `seq >= chain_floor` or `seq` is the
-    /// current tip.
+    /// current tip. The kind rule is the caller's: the store sees sealed
+    /// bytes and cannot tell the newest CONFIG (which is never deleted, FZ7)
+    /// from a FULL; the collector keeps it (`TipInfo::newest_config`).
     fn delete(&self, seq: CommitSeq, chain_floor: CommitSeq) -> Result<u64>;
 
     /// `fsck --repair --truncate-tip`: renames the current tip aside as

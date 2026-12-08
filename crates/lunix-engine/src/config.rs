@@ -46,9 +46,62 @@ pub enum CondemnOnCut {
     On,
 }
 
+/// The durability mode a volume is opened in (plan 02 M8 item 8). The engine
+/// supports `Local` (no backend) and `Async` (a lease and a backend); the
+/// other two are named so that asking for them fails closed, typed, instead
+/// of running as something else.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum SyncMode {
+    /// No backend: the authority is the epoch-0 one.
+    #[default]
+    Local,
+    /// A backend and a lease: FULLs are cut locally and published behind.
+    Async,
+    /// Acknowledge after the backend has the data (phase 3).
+    Sync,
+    /// Write through to the backend (phase 3).
+    WriteThrough,
+}
+
+impl SyncMode {
+    /// The mode a volume with authority epoch `epoch` runs in: the only place
+    /// the mode is derived. A non-zero epoch means a lease and so a backend.
+    pub(crate) fn of_epoch(epoch: lunix_format::Epoch) -> Self {
+        if epoch == lunix_format::Epoch(0) {
+            Self::Local
+        } else {
+            Self::Async
+        }
+    }
+
+    /// Whether the engine can be in `self` while it runs in `current`
+    /// ([`of_epoch`](Self::of_epoch) of its authority). `Ok` is a mode that
+    /// holds as it is; each other mode is refused with the reason, so an
+    /// open and a live switch answer alike. Local to async happens only
+    /// inside M9's backend add, which gives the authority its epoch: the
+    /// engine takes no call for it.
+    pub(crate) fn check(self, current: Self) -> Result<(), &'static str> {
+        match (self, current) {
+            (Self::Sync | Self::WriteThrough, _) => Err("sync and write-through modes: phase 3"),
+            (Self::Local, Self::Local) | (Self::Async, Self::Async) => Ok(()),
+            (Self::Local, Self::Async) => Err("async to local with a backend: phase 5"),
+            (Self::Async, Self::Local) => {
+                Err("local to async happens only through backend add (M9)")
+            }
+            (_, Self::Sync | Self::WriteThrough) => {
+                Err("the engine never runs in sync or write-through mode")
+            }
+        }
+    }
+}
+
 /// The settings of one engine.
 #[derive(Clone, Debug)]
 pub struct EngineConfig {
+    /// The mode the volume is opened in. `Local` (the default) and `Async`
+    /// must match the authority: a non-zero epoch is `Async`. Anything else
+    /// is refused at open (`OpenError::Unsupported`, `OpenError::Config`).
+    pub mode: SyncMode,
     /// The volume chunk size in bytes (16 KiB ..= 1 MiB, a power of two).
     pub chunk_size: u32,
     /// The map id-prefix length of the volume.
@@ -122,6 +175,13 @@ pub struct EngineConfig {
     pub full_timeout: Duration,
     /// The per-segment reference table of the cut (default off).
     pub gc_condemn_on_cut: CondemnOnCut,
+    /// Open with a control hold already taken (the attach path of a volume
+    /// with a backend, and M9's pending intent): no cut starts until the
+    /// hold [`Engine::take_initial_hold`](crate::Engine::take_initial_hold)
+    /// hands out is dropped. With a backend (a non-zero authority epoch) a
+    /// local chain tip below the rollback floor opens *behind*: only `adopt`
+    /// is accepted until the chain reaches the floor (M-1).
+    pub start_held: bool,
     /// The short grace of condemned segments while the GC pressure is raised
     /// or urgent (the daemon's `gc_pressure_grace_ms`; ADR-32 amendment,
     /// rule change F3). `None`: off. Default 2 s (ADR-32 amendment, 2026-11-27). The collector holds it to
@@ -146,6 +206,7 @@ impl EngineConfig {
     /// Settings from `volume.json` and the descriptor's chunk size and id length.
     pub fn from_volume_json(json: &VolumeJson, chunk_size: u32, id_len: IdLen) -> Self {
         Self {
+            mode: SyncMode::Local,
             chunk_size,
             id_len,
             commit_interval: Duration::from_millis(json.commit.interval_ms),
@@ -172,6 +233,7 @@ impl EngineConfig {
             allow_unverifiable_fork: false,
             full_timeout: Duration::from_secs(60),
             gc_condemn_on_cut: CondemnOnCut::On,
+            start_held: false,
             gc_pressure_grace: Some(Duration::from_millis(2_000)),
             #[cfg(feature = "testsupport")]
             gc_pressure_force: None,

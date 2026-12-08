@@ -14,11 +14,12 @@
 //! The bounded full volume (ADR-32): a write parked in the gate fails
 //! `ENOSPC` when its waiter expires (`EIO` when the volume went read-only);
 //! a write parked for a full ring fails at its `full_timeout` or at once when
-//! the engine stops (`crate::full`). DISCARD and WRITE_ZEROES take their
-//! 64-byte hole records from the reserved region (`reserve_headroom`), so
-//! they never wait for space, and queue only behind other hole requests
-//! parked for the ring, never behind parked writes (two requests in flight
-//! together have no order).
+//! the engine stops (`crate::full`). DISCARD and WRITE_ZEROES charge their
+//! 64-byte hole records as `ReserveClass::Hole`: no limit check, never paced
+//! and never refused for space, so they never wait for space. Only a stalled
+//! gate (`B_max`, review S-6) parks them. They queue only behind other hole
+//! requests parked for the ring, never behind parked writes (two requests in
+//! flight together have no order).
 
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::os::fd::{AsFd, BorrowedFd};
@@ -38,7 +39,7 @@ use lunix_iface::space::{
 };
 use lunix_iface::wake::WakeFd;
 
-use crate::engine::Inner;
+use crate::engine::{Admission, Inner};
 use crate::read::ReadJob;
 use crate::stats::add;
 
@@ -46,6 +47,8 @@ const BLOCK: u64 = 4096;
 const EIO: i32 = 5;
 const EINVAL: i32 = 22;
 const ENOSPC: i32 = 28;
+/// The lease is `Fenced`: the device is read-only until a fresh attach.
+const EROFS: i32 = 30;
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|p| p.into_inner())
@@ -96,6 +99,12 @@ impl QueueShared {
 
     pub(crate) fn signal(&self) {
         self.wake.signal();
+    }
+
+    /// Waits for a writer inside its in-flight critical section (the latch
+    /// check and the number are taken under that lock): the detach's barrier.
+    pub(crate) fn barrier(&self) {
+        drop(lock(&self.inflight));
     }
 
     pub(crate) fn has_inflight_upto(&self, c: u64) -> bool {
@@ -203,6 +212,17 @@ pub(crate) struct Queue {
     /// Requests of this queue the ring refused a slot and that still wait
     /// (the ones with `ring_since`): the scans below run only when it is not 0.
     ring_refused: u32,
+    /// A request of this queue was parked for the fence (`Claiming`,
+    /// `Fencing`, an ended lease). The park has no deadline and is not a full
+    /// volume; when it ends every parked request's wait clock restarts (M-5).
+    fence_parked: bool,
+    /// A request of this queue waits in the gate while the unsynced bytes are
+    /// at `B_max` (a stall has no deadline and is not a full volume). When the
+    /// stall ends every parked request's wait clock restarts (M-5), as it does
+    /// after a fence park: the ones queued behind the front never reached the
+    /// gate, and a request granted after minutes must not meet a full ring
+    /// with an arrival that old.
+    stall_parked: bool,
     next_token: u64,
     next_gen: u64,
     jbuf: Vec<JournalCompletion>,
@@ -230,6 +250,8 @@ impl Queue {
             ring_scratch: Vec::new(),
             ring_count: 0,
             ring_refused: 0,
+            fence_parked: false,
+            stall_parked: false,
             next_token: 1,
             next_gen: 1,
             jbuf: Vec::new(),
@@ -374,9 +396,68 @@ impl Queue {
         }
     }
 
+    /// Every parked request waits from now, not from its arrival (M-5).
+    fn rebase_parked(&mut self) {
+        let now = self.inner.clock.monotonic();
+        for tag in self.parked.iter().chain(self.parked_holes.iter()) {
+            if let Some(Req {
+                kind: Kind::Mutate(m),
+                ..
+            }) = self.reqs.get_mut(tag)
+            {
+                m.arrived = now;
+            }
+        }
+    }
+
+    /// True when `tag` waits in the gate and was granted.
+    fn front_granted(&self, tag: Tag) -> bool {
+        matches!(
+            self.reqs.get(&tag),
+            Some(Req {
+                kind: Kind::Mutate(Mutation {
+                    space: SpaceWait::Waiting(w, _),
+                    ..
+                }),
+                ..
+            }) if w.state() == WaiterState::Granted
+        )
+    }
+
     /// True when a parked request waits for the journal ring.
     fn ring_wait_parked(&self) -> bool {
         self.ring_refused > 0
+    }
+
+    /// Parks `tag` for the fence: its space and ring waits are given up (a park
+    /// holds no bytes of the ledger and runs no deadline).
+    fn park_for_fence(&mut self, tag: Tag) {
+        self.fence_parked = true;
+        if let Some(Req {
+            kind: Kind::Mutate(m),
+            ..
+        }) = self.reqs.get_mut(&tag)
+        {
+            Self::give_up_waits(&self.inner, m, &mut self.ring_refused);
+        }
+    }
+
+    /// Returns what `m` holds in the gate (a charge, or a waiter that may
+    /// already have been granted) and ends its ring wait.
+    fn give_up_waits(inner: &Inner, m: &mut Mutation, ring_refused: &mut u32) {
+        match std::mem::replace(&mut m.space, SpaceWait::None) {
+            SpaceWait::None => {}
+            SpaceWait::Charged(b) => inner.space.release(SpaceKind::JournalReserved, b),
+            SpaceWait::Waiting(w, b) => {
+                if !w.cancel() && w.state() == WaiterState::Granted {
+                    inner.space.release(SpaceKind::JournalReserved, b);
+                }
+            }
+        }
+        if let Some(since) = m.ring_since.take() {
+            inner.end_ring_wait(since);
+            *ring_refused = ring_refused.saturating_sub(1);
+        }
     }
 
     fn fail(&mut self, tag: Tag, errno: i32, done: &mut dyn Completer) {
@@ -404,6 +485,22 @@ impl Queue {
     fn advance(&mut self, tag: Tag, buf: Option<&[u8]>, done: &mut dyn Completer) -> Step {
         loop {
             let inner = Arc::clone(&self.inner);
+            if !self.reqs.contains_key(&tag) {
+                return Step::Done;
+            }
+            // The lease judges before any space is charged or a `write_seq`
+            // is taken: a write, a discard and a write-zeroes alike.
+            match inner.admission() {
+                Admission::Open => {}
+                Admission::Park => {
+                    self.park_for_fence(tag);
+                    return Step::Parked;
+                }
+                Admission::Refuse => {
+                    self.fail(tag, EROFS, done);
+                    return Step::Done;
+                }
+            }
             let Some(r) = self.reqs.get_mut(&tag) else {
                 return Step::Done;
             };
@@ -472,12 +569,30 @@ impl Queue {
                 },
                 // A hole record frees space: it is charged without a limit
                 // check (its 64 bytes go into a preallocated ring file; the
-                // ring, which has a deadline, is its bound), never parked and
-                // never refused for space (ADR-32, P4; review M5).
+                // ring, which has a deadline, is its bound), never paced and
+                // never refused for space (ADR-32, P4; review M5). It waits
+                // only while the unsynced bytes are at `B_max` (review S-6):
+                // a discard trickle would otherwise add a FULL per `T` to the
+                // unpublished chain with almost no bytes.
                 SpaceWait::None if m.record == RecordKind::Hole => {
-                    match inner.space.charge(SpaceKind::JournalReserved, charge) {
-                        Ok(()) => m.space = SpaceWait::Charged(charge),
-                        Err(_) => {
+                    match inner.space.reserve_since(
+                        SpaceKind::JournalReserved,
+                        charge,
+                        Some(&self.shared.wake),
+                        m.arrived,
+                        ReserveClass::Hole,
+                    ) {
+                        Ok(ReserveOutcome::Reserved) => m.space = SpaceWait::Charged(charge),
+                        Ok(ReserveOutcome::Paced(w) | ReserveOutcome::Parked(w)) => {
+                            if inner.unsynced_stalled() {
+                                self.stall_parked = true;
+                            }
+                            m.space = SpaceWait::Waiting(w, charge);
+                            return Step::Parked;
+                        }
+                        // The class is never refused for space: a gate that
+                        // does is broken.
+                        Ok(ReserveOutcome::NoSpace) | Err(_) => {
                             self.fail(tag, EIO, done);
                             return Step::Done;
                         }
@@ -503,8 +618,13 @@ impl Queue {
                             return Step::Parked;
                         }
                         // Paced, not refused: the volume is slow, not full
-                        // (no window turn, no refusal flag).
+                        // (no window turn, no refusal flag). Also what a
+                        // stall at `B_max` answers: no deadline, never
+                        // `ENOSPC`.
                         Ok(ReserveOutcome::Paced(w)) => {
+                            if inner.unsynced_stalled() {
+                                self.stall_parked = true;
+                            }
                             m.space = SpaceWait::Waiting(w, charge);
                             return Step::Parked;
                         }
@@ -523,20 +643,50 @@ impl Queue {
             let SpaceWait::Charged(charged) = m.space else {
                 return Step::Parked;
             };
+            // Again right before the number is taken: the lease may have
+            // moved while the gate waited. The charge goes back; a retry
+            // reserves it again.
+            match inner.admission() {
+                Admission::Open => {}
+                Admission::Park => {
+                    Self::give_up_waits(&inner, m, &mut self.ring_refused);
+                    self.fence_parked = true;
+                    return Step::Parked;
+                }
+                Admission::Refuse => {
+                    self.fail(tag, EROFS, done);
+                    return Step::Done;
+                }
+            }
             // The number and its in-flight registration in one step (C1).
+            let mut latched = false;
             let reserved = {
                 let mut infl = lock(&self.shared.inflight);
-                match self.lane.try_reserve(m.record, blocks32) {
-                    Ok(SlotOutcome::Reserved(slot)) => {
-                        infl.insert(slot.write_seq.0);
-                        Ok(Some(slot))
+                // A detach's latch is read under this lock: its barrier waits
+                // for a writer in here, so no number is taken after it.
+                if inner.write_latched() {
+                    latched = true;
+                    Ok(None)
+                } else {
+                    match self.lane.try_reserve(m.record, blocks32) {
+                        Ok(SlotOutcome::Reserved(slot)) => {
+                            infl.insert(slot.write_seq.0);
+                            Ok(Some(slot))
+                        }
+                        Ok(SlotOutcome::Full | SlotOutcome::NoSpace) => Ok(None),
+                        Err(e) => Err(e),
                     }
-                    Ok(SlotOutcome::Full | SlotOutcome::NoSpace) => Ok(None),
-                    Err(e) => Err(e),
                 }
             };
             let slot = match reserved {
                 Ok(Some(slot)) => slot,
+                Ok(None) if latched => {
+                    // The write path is latched: the charge goes back and the
+                    // write waits without a deadline, as in a fence park.
+                    Self::give_up_waits(&inner, m, &mut self.ring_refused);
+                    self.fence_parked = true;
+                    return Step::Parked;
+                }
                 Ok(None) => {
                     inner.space.release(SpaceKind::JournalReserved, charged);
                     m.space = SpaceWait::None;
@@ -1064,8 +1214,48 @@ impl Queue {
             }
             self.shared.ring_parked.store(false, Ordering::Relaxed);
             self.ring_refused = 0;
+            self.fence_parked = false;
+            self.stall_parked = false;
             self.set_ring_count(0);
             return true;
+        }
+        match self.inner.admission() {
+            Admission::Open => {
+                // The fence park or the stall ended: every request waits from
+                // now, not from its arrival, which may be minutes ago (M-5).
+                // The ones queued behind the front never reached the gate, so
+                // they are re-based here too. The gate re-based the ones it
+                // holds itself.
+                let stall_over = self.stall_parked && !self.inner.unsynced_stalled();
+                if self.fence_parked || stall_over {
+                    self.fence_parked = false;
+                    if stall_over {
+                        self.stall_parked = false;
+                    }
+                    self.rebase_parked();
+                }
+            }
+            Admission::Park => {}
+            // Fenced: what waits is refused, as the host failure refuses it
+            // (EROFS, not EIO: the lease, not the disk).
+            Admission::Refuse => {
+                if any_parked {
+                    let tags: Vec<Tag> = self
+                        .parked
+                        .drain(..)
+                        .chain(self.parked_holes.drain(..))
+                        .collect();
+                    for tag in tags {
+                        self.fail(tag, EROFS, done);
+                    }
+                    self.shared.ring_parked.store(false, Ordering::Relaxed);
+                    self.ring_refused = 0;
+                    self.fence_parked = false;
+                    self.stall_parked = false;
+                    self.set_ring_count(0);
+                    return true;
+                }
+            }
         }
         // The waits as of this wake, before anything is admitted: from the
         // start of each request's ring wait (the longest wait counters of the
@@ -1096,6 +1286,14 @@ impl Queue {
                 if !self.reqs.contains_key(&tag) {
                     q.pop_front();
                     continue;
+                }
+                // A waiter that turned `Granted` while a stall parked this
+                // queue is the edge of the stall's end for it (review S-2):
+                // re-base the whole list now, whatever the level reads again
+                // (at steady state under a slow bucket it flaps at every P5).
+                if self.stall_parked && self.front_granted(tag) {
+                    self.stall_parked = false;
+                    self.rebase_parked();
                 }
                 match self.advance(tag, None, done) {
                     Step::Parked => break,
@@ -1130,7 +1328,12 @@ impl Queue {
         } else {
             self.ring_scratch.clear();
         }
-        let ring = self.ring_refused > 0;
+        // The timer thread's tick is what notices a lease that ended or came
+        // back when no waker said so, so it also wakes a queue that holds a
+        // fence park.
+        // A stalled request is on the timer too: `Fenced` must reach it with
+        // no waker (review S-1).
+        let ring = self.ring_refused > 0 || self.fence_parked || self.stall_parked;
         if self.shared.ring_parked.load(Ordering::Relaxed) != ring {
             self.shared.ring_parked.store(ring, Ordering::Relaxed);
         }

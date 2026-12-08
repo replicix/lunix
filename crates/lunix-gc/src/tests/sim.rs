@@ -548,6 +548,7 @@ impl Sim {
             map_root: self.tip.map_root,
             chain_floor: self.tip.chain_floor,
             high_water_mark: high_water(&self.retained),
+            newest_config: None,
         }
     }
 

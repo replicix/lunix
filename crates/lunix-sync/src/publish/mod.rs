@@ -114,10 +114,10 @@ pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|p| p.into_inner())
 }
 
-/// Why publication stopped. Every reason except [`Self::LocalObjectMissing`]
-/// and [`Self::FloorFork`] is operator-repairable and leaves the local chain
-/// publishable; the volume then stalls at `B_max` (no ENOSPC) and the status
-/// names the reason.
+/// Why publication stopped. Every reason except [`Self::LocalObjectMissing`],
+/// [`Self::FloorFork`] and [`Self::FloorAbovePublished`] is
+/// operator-repairable and leaves the local chain publishable; the volume then
+/// stalls at `B_max` (no ENOSPC) and the status names the reason.
 #[derive(Clone, PartialEq, Eq, Debug, thiserror::Error)]
 pub enum StopReason {
     /// An object with this id exists in the bucket with another size.
@@ -165,6 +165,17 @@ pub enum StopReason {
         /// The height.
         slot: u64,
     },
+    /// The floor of `state/pins` is above the commit just confirmed: the
+    /// publisher is sending below the floor (Fable N-7). The floor is raised
+    /// only for a commit the bucket holds, so something raised it past this
+    /// publisher's own chain; nothing more is sent until an operator looks.
+    #[error("the rollback floor {floor} is above the published commit {slot}")]
+    FloorAbovePublished {
+        /// The commit just confirmed.
+        slot: u64,
+        /// The floor's `max_commit_seq`.
+        floor: u64,
+    },
     /// A local read failed in a way that is not "gone".
     #[error("local store: {0}")]
     Local(String),
@@ -175,7 +186,9 @@ impl StopReason {
     pub fn is_fatal(&self) -> bool {
         matches!(
             self,
-            Self::LocalObjectMissing { .. } | Self::FloorFork { .. }
+            Self::LocalObjectMissing { .. }
+                | Self::FloorFork { .. }
+                | Self::FloorAbovePublished { .. }
         )
     }
 }

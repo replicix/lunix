@@ -15,7 +15,8 @@ use lunix_format::local::{OnFull, SpaceSettings};
 use lunix_iface::clock::Clock;
 use lunix_iface::space::{
     Ladder, LadderStep, LadderStepKind, ReserveClass, ReserveOutcome, SpaceEvents, SpaceGate,
-    SpaceKind, SpaceSnapshot, ThrottleFigures, ThrottleState, Urgency, Waiter, WaiterState,
+    SpaceKind, SpacePressure, SpaceSnapshot, ThrottleFigures, ThrottleState, Urgency, Waiter,
+    WaiterState,
 };
 use lunix_iface::wake::WakeFd;
 use lunix_iface::{Error, Result};
@@ -335,6 +336,11 @@ impl SpaceGate for MemSpace {
         if st.read_only {
             return Err(Error::ReadOnly);
         }
+        if class == ReserveClass::Hole {
+            // No limit, no pace, no latch; this fake has no unsynced source.
+            st.held[kind.index()] += bytes;
+            return Ok(ReserveOutcome::Reserved);
+        }
         st.update_latch();
         if st.full {
             return Ok(ReserveOutcome::NoSpace);
@@ -444,6 +450,10 @@ impl SpaceGate for MemSpace {
         st.grant_waiters();
         failed
     }
+
+    /// A gate with no unsynced band: the source is dropped on purpose (the
+    /// trait has no default body so that a real gate cannot forget it).
+    fn set_pressure(&self, _p: Arc<dyn SpacePressure>) {}
 
     fn snapshot(&self) -> SpaceSnapshot {
         let mut st = lock(&self.st);

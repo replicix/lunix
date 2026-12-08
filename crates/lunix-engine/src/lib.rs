@@ -39,10 +39,12 @@ mod points;
 
 mod cache;
 mod config;
+mod control;
 mod coord;
 mod cut;
 mod deps;
 mod destage;
+mod detach;
 mod engine;
 mod error;
 mod flush;
@@ -55,13 +57,15 @@ mod recover;
 mod refs;
 mod stats;
 
-pub use config::{CondemnOnCut, EngineConfig, OnJournalDamage};
+pub use config::{CondemnOnCut, EngineConfig, OnJournalDamage, SyncMode};
+pub use control::{is_fork, FORK_REFUSED};
 pub use cut::{CutStats, WriteStats, LATENCY_BUCKETS};
 pub use deps::{EngineDeps, EngineHooks, MapOpener, NoHooks, RollbackFloorStore};
 pub use destage::{DestageCtx, DestageFailure, DestageOutcome, Destager, Retry, SimpleDestager};
+pub use detach::{DetachLink, DetachOptions, DetachOutcome, Drained, ExpireReason};
 #[cfg(feature = "testsupport")]
 pub use engine::CoordHold;
-pub use engine::{CommitOutcome, Engine, GcStatusHandle, TipView};
+pub use engine::{AsyncStatus, CommitOutcome, Engine, GcStatusHandle, TipView, STALL_REASON};
 pub use error::OpenError;
 pub use pressure::{Pressure, PressureTracker};
 #[doc(hidden)]
@@ -77,6 +81,7 @@ pub const CRASH_POINTS: &[&str] = &[
     "engine.c4.named",
     "engine.c5.map_sealed",
     "engine.c6.committed",
+    "engine.c6.after_observe",
     "engine.c7.checkpoint",
     "engine.c7.floor",
     "engine.c8.index",

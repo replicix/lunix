@@ -2134,12 +2134,19 @@ dependencies = [
 name = "lunix-engine"
 version = "0.1.0"
 dependencies = [
+ "bytes",
+ "lunix-crypto",
  "lunix-format",
  "lunix-gc",
  "lunix-iface",
+ "lunix-s3",
+ "lunix-s3fault",
+ "lunix-space",
+ "lunix-sync",
  "lunix-testkit",
  "proptest",
  "thiserror 2.0.21",
+ "tokio",
  "tracing",
 ]
 

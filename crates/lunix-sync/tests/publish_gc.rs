@@ -195,6 +195,10 @@ fn lagging_publication_pins_everything_against_the_real_collector() {
     // The same history, the bucket away, the publisher's roots handed to the
     // collector before every pass.
     let mut v = gcvol::Vol::new(4);
+    // A volume with a backend: the engine raises no floor at commit (FZ6), the
+    // publisher does at P5. A floor at the local tip would be "publishing
+    // below the floor" and the publisher stops (N-7).
+    v.floor_at_commit = false;
     let pb = publisher(&v);
     let h = &pb.host.handle;
     let now = h.now();

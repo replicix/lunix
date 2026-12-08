@@ -8,6 +8,24 @@
 //! trues up the ledger. A failure before C6 leaves the previous commit as
 //! the tip; what C3/C5 wrote is an orphan of the open-time sweep.
 //!
+//! With a backend (plan 02 M8): the commit observer is told of the FULL after
+//! the cut's journal charge was released and before C7 (`engine.c6.after_observe`),
+//! under the coordinator mutex. C7 raises no rollback floor when the
+//! authority epoch is not 0 (FZ6): the publisher's P5 does. No cut starts in
+//! `Fenced` or `Claiming` (`CommitOutcome`).
+//!
+//! **Lock order** (the one place it is written; `control.rs`, `detach.rs` and
+//! `lunix-space` point here): the coordinator mutex; then the publisher's
+//! short `pins` and `core` mutexes (no I/O under them); then the commit store
+//! (`put` in a control call); then the space gate's ledger mutex; then the
+//! pressure source's atomics (the publisher's view) and the engine's atomics.
+//! Never the reverse: the publisher takes neither the coordinator nor the
+//! gate, and a source never calls the gate. Two rules callers can break: no
+//! `ControlCommits` call and no drop of a `ControlHold` while a publisher
+//! lock is held (the drop takes the coordinator); and `detach_async` keeps the
+//! coordinator across the lease release on purpose, so the release link must
+//! not call back into the engine.
+//!
 //! Failure handling: a destage failure leaves the map untouched and is
 //! classified ([`Retry`]): `MapFull` classes cut smaller, `Later` and
 //! `AfterSpace` fail this attempt (the next trigger retries), `Never` and
@@ -37,6 +55,7 @@ use lunix_format::commit::{Commit, CommitKind, CommonHeader, Full};
 use lunix_format::local::{CheckpointSlot, RollbackFloor};
 use lunix_format::segment::FooterBody;
 use lunix_format::{CommitSeq, Epoch, Hint, SegId, TimeMs, WriteSeq};
+use lunix_iface::chain::expected_chain_floor;
 use lunix_iface::clock::Clock;
 use lunix_iface::gc::{Collector, DeadSince, GcProgress, GcState, GcView, Moved};
 use lunix_iface::journal::WriteSeqRange;
@@ -44,6 +63,7 @@ use lunix_iface::map::{entry_hint, ChunkNo};
 use lunix_iface::overlay::OverlayCut;
 use lunix_iface::space::SpaceKind;
 use lunix_iface::store::{ExtentLocation, SealedSegment, SegmentInfo, SegmentStore, SegmentWriter};
+use lunix_iface::sync::{AuthorityState, CommitPublished, FenceState};
 use lunix_iface::{Error, ErrorKind, Result};
 
 use crate::config::CondemnOnCut;
@@ -72,14 +92,78 @@ const GC_SHARE_STALLS: u32 = 8;
 /// jstall): the collector gets this much after each cut, never nothing.
 pub(crate) const GC_YIELD_STEPS: u32 = 1;
 
+/// Who raises the rollback floor (plan 02 M8, FZ6, G3).
+///
+/// Derived from the authority's epoch, read where it is used, never
+/// configured: a volume with no backend (epoch 0) raises it at C7 and at
+/// recovery step 7 as in phase 1; a volume with a backend (epoch above 0)
+/// never raises it from the engine, because a floor above the newest commit
+/// the bucket holds would make the host's own restart a `Rollback`. There
+/// the publisher raises it at P5 (the commit it just confirmed) and the
+/// attach raises it at its own steps.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum FloorMode {
+    /// The floor follows the local tip (phase 1).
+    AtCommit,
+    /// The floor follows the published tip, raised by the publisher.
+    AtPublication,
+}
+
+impl FloorMode {
+    /// The mode `authority` puts the volume in right now.
+    pub(crate) fn of(authority: &dyn AuthorityState) -> Self {
+        if authority.epoch() == Epoch(0) {
+            Self::AtCommit
+        } else {
+            Self::AtPublication
+        }
+    }
+}
+
+/// The newest commit of the local chain, whatever its kind: what the next
+/// commit links to. It is the newest FULL's commit until an EPOCH or CONFIG
+/// commit is installed above it.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ChainTip {
+    /// Its `commit_seq`.
+    pub(crate) seq: CommitSeq,
+    /// BLAKE3 of its stored bytes (the next `parent_hash`).
+    pub(crate) hash: [u8; 32],
+    /// Its epoch (the next commit's epoch may not be lower).
+    pub(crate) epoch: Epoch,
+    /// Its `created_at` (the writer clamp of the next commit, D17).
+    pub(crate) created_at: TimeMs,
+}
+
 /// The coordinator's state, under the engine's coordinator mutex.
 pub(crate) struct Coord {
-    /// The durable tip.
+    /// The newest FULL: the map root, the cut and the size the engine runs
+    /// on. Not the newest commit once a control commit sits above it
+    /// (`chain_tip`).
     pub(crate) tip: Full,
-    /// BLAKE3 of the tip's stored bytes (the next `parent_hash`).
-    pub(crate) tip_hash: [u8; 32],
-    /// The retained FULL commits, `chain_floor ..= tip`, authenticated.
+    /// The newest commit of any kind.
+    pub(crate) chain_tip: ChainTip,
+    /// The retained commits of every kind, `chain_floor ..= chain_tip`,
+    /// authenticated.
     pub(crate) retained: Vec<Commit>,
+    /// The newest CONFIG at or below the chain tip (S-5): GC keeps that commit
+    /// object whatever `chain_floor` says, and finds no CONFIG by opening
+    /// commits itself.
+    pub(crate) newest_config: Option<CommitSeq>,
+    /// The control hold in force (`HoldGuard::id`): no cut starts while it is
+    /// set. The mutex is not kept for the hold's life (D1); this is.
+    pub(crate) hold: Option<u64>,
+    /// The id the next hold takes.
+    pub(crate) next_hold: u64,
+    /// The hold the open took (`EngineConfig::start_held`) and
+    /// `Engine::take_initial_hold` has not yet handed out.
+    pub(crate) initial_hold_pending: bool,
+    /// M-1: the rollback floor above the local chain tip. While set, only
+    /// `adopt` is accepted and no cut starts, hold or not.
+    pub(crate) behind: Option<RollbackFloor>,
+    /// The slot and `object_hash` of the control commit `seal` last returned
+    /// (the instance remembers one: only the tip plus 1 can be sealed).
+    pub(crate) sealed: Option<(CommitSeq, [u8; 32])>,
     /// Monotonic time of the last commit (the `T` trigger).
     pub(crate) last_commit_at: Duration,
     /// Compaction moves to apply at the next cut's C3.
@@ -158,11 +242,18 @@ impl Coord {
         rec: &Recovered,
         collector: Option<Box<dyn Collector>>,
         now: Duration,
+        held: bool,
     ) -> Self {
         Self {
             tip: rec.tip.clone(),
-            tip_hash: rec.tip_hash,
+            chain_tip: rec.chain_tip,
             retained: rec.retained.clone(),
+            newest_config: rec.newest_config,
+            hold: held.then_some(1),
+            next_hold: u64::from(held),
+            initial_hold_pending: held,
+            behind: rec.behind,
+            sealed: None,
             last_commit_at: now,
             moved: Vec::new(),
             pending_named: Vec::new(),
@@ -304,6 +395,25 @@ const NODE_BOUND: u64 = 66 << 10;
 enum CutFail {
     /// The cut does not fit the map's dirty-leaf cap: try a smaller one.
     Smaller(Error),
+    /// The authority's epoch is below the parent commit's: the format says an
+    /// epoch never decreases (a swapped authority would break it). Nothing
+    /// was written.
+    EpochRegressed {
+        /// The authority's epoch.
+        authority: Epoch,
+        /// The parent commit's epoch.
+        parent: Epoch,
+    },
+    /// The authority's epoch is above the chain tip's: no EPOCH commit of it
+    /// is below this cut (S-3). Only an EPOCH raises the epoch of the chain;
+    /// a FULL of epoch `e` on a chain whose tip is below `e` breaks it for
+    /// good, and the publisher would send it. Nothing was written.
+    EpochAhead {
+        /// The authority's epoch.
+        authority: Epoch,
+        /// The chain tip's epoch.
+        chain_tip: Epoch,
+    },
     /// Anything else.
     Other(Error),
 }
@@ -587,6 +697,22 @@ impl Inner {
         if self.is_failed() {
             return Err(crate::engine::stopped());
         }
+        // A control hold keeps cuts out (the slot after the tip belongs to the
+        // control commit being sealed), and so does an open behind the
+        // rollback floor, which only `adopt` can move (M-1). Judged before the
+        // lease: `Held` says why nothing was cut, whatever the fence is.
+        if co.hold.is_some() || co.behind.is_some() {
+            return Ok(CommitOutcome::Held);
+        }
+        // No cut in `Fenced` (the journal keeps what it has) and none in
+        // `Claiming`, hold or not: a FULL of this epoch needs an EPOCH of it
+        // below, and the reconcile that writes it has not finished (M-3).
+        // `Fencing` keeps cutting: local FULLs only, the publisher's gate waits.
+        match self.authority.fence() {
+            FenceState::Fenced => return Ok(CommitOutcome::Fenced),
+            FenceState::Claiming => return Ok(CommitOutcome::Claiming),
+            FenceState::Live | FenceState::Fencing { .. } => {}
+        }
         // N13: no new FULL while index entries of named segments are only
         // in memory.
         self.retry_persist(co)?;
@@ -631,6 +757,41 @@ impl Inner {
                     self.update_store_pace(co, 0);
                     c = prev + (c - prev) / 2;
                     tracing::info!(cut = c, "map dirty-leaf cap reached: cutting smaller");
+                }
+                Err(CutFail::EpochRegressed { authority, parent }) => {
+                    if self
+                        .epoch_alarm
+                        .swap(authority.0.saturating_add(1), Ordering::AcqRel)
+                        != authority.0.saturating_add(1)
+                    {
+                        tracing::error!(
+                            authority = authority.0,
+                            parent = parent.0,
+                            "the authority's epoch is below the chain's: no commit is cut"
+                        );
+                    }
+                    return Err(Error::Refused {
+                        why: "authority epoch is below the parent commit's",
+                    });
+                }
+                Err(CutFail::EpochAhead {
+                    authority,
+                    chain_tip,
+                }) => {
+                    if self
+                        .epoch_alarm
+                        .swap(authority.0.saturating_add(1), Ordering::AcqRel)
+                        != authority.0.saturating_add(1)
+                    {
+                        tracing::error!(
+                            authority = authority.0,
+                            chain_tip = chain_tip.0,
+                            "the authority's epoch is above the chain's: no EPOCH commit below the cut, none is cut"
+                        );
+                    }
+                    return Err(Error::Refused {
+                        why: "authority epoch is above the chain tip's: no EPOCH commit of it",
+                    });
                 }
                 Err(CutFail::Other(e)) => return Err(e),
                 Ok(o) => {
@@ -834,6 +995,24 @@ impl Inner {
         c
     }
 
+    /// The `chain_floor` of the FULL about to be written at `commit_seq`: the
+    /// older of the last `retain_last` FULLs (this one counts), with EPOCH and
+    /// CONFIG commits in between not counted, never below the newest FULL's
+    /// floor. The rule is `lunix_iface::chain::expected_chain_floor`, which
+    /// fsck applies to what is stored.
+    fn chain_floor_for(&self, co: &Coord, commit_seq: CommitSeq) -> Result<CommitSeq> {
+        let history = co
+            .retained
+            .iter()
+            .rev()
+            .map(|c| (c.common().commit_seq, c.kind()));
+        let kinds = std::iter::once((commit_seq, CommitKind::Full)).chain(history);
+        let expected = expected_chain_floor(kinds, self.cfg.retain_last).ok_or(Error::Invalid {
+            why: "the history of a FULL holds no FULL",
+        })?;
+        Ok(expected.max(co.tip.chain_floor))
+    }
+
     fn cut_and_commit(
         &self,
         co: &mut Coord,
@@ -842,6 +1021,25 @@ impl Inner {
     ) -> std::result::Result<CommitOutcome, CutFail> {
         let prev = co.tip.cut_seq.0;
         let cs = u64::from(self.cfg.chunk_size);
+        // The epoch of this cut, read once under the coordinator mutex (the
+        // authority changes only under a control hold, never mid-cut). Judged
+        // before anything is written.
+        let epoch = self.authority.epoch();
+        if epoch < co.chain_tip.epoch {
+            return Err(CutFail::EpochRegressed {
+                authority: epoch,
+                parent: co.chain_tip.epoch,
+            });
+        }
+        // S-3: a FULL of epoch `e` has an EPOCH of `e` below it. The fence
+        // state keeps cuts out of `Claiming` (M-3); this is the belt for an
+        // authority that reports `Live` above the chain (a wiring fault).
+        if epoch > co.chain_tip.epoch {
+            return Err(CutFail::EpochAhead {
+                authority: epoch,
+                chain_tip: co.chain_tip.epoch,
+            });
+        }
         // C2: the MVCC cut and the ledger bounds.
         let cut = self.overlay.cut(WriteSeq(c));
         let mut acct = self.reserve_bounds(&cut);
@@ -1006,12 +1204,15 @@ impl Inner {
         self.full.cut_alive(self.clock.monotonic());
         point!(self.points, "engine.c5.map_sealed");
         // C6: the FULL commit, the durability point of the cut.
-        let parent = &co.tip;
-        let commit_seq = parent.common.commit_seq.next().map_err(Error::from)?;
-        let keep = u64::from(self.cfg.retain_last.max(1)) - 1;
-        let chain_floor = CommitSeq(commit_seq.0.saturating_sub(keep)).max(parent.chain_floor);
-        let index_packs = match self.index.runs() {
-            Ok(r) => r.into_iter().map(|r| r.id).collect(),
+        // The next commit follows the chain tip, which a control commit may
+        // have moved above the newest FULL.
+        let commit_seq = co.chain_tip.seq.next().map_err(Error::from)?;
+        let chain_floor = self.chain_floor_for(co, commit_seq)?;
+        let (index_packs, index_bytes): (Vec<_>, u64) = match self.index.runs() {
+            Ok(r) => {
+                let bytes = r.iter().fold(0u64, |a, r| a.saturating_add(r.size_bytes));
+                (r.into_iter().map(|r| r.id).collect(), bytes)
+            }
             Err(e) => {
                 self.fatal("c6 index runs", &e);
                 return Err(e.into());
@@ -1021,10 +1222,10 @@ impl Inner {
             common: CommonHeader {
                 kind: CommitKind::Full,
                 commit_seq,
-                epoch: Epoch(0),
-                parent_hash: co.tip_hash,
+                epoch,
+                parent_hash: co.chain_tip.hash,
                 // D17 writer clamp: never before the parent.
-                created_at: TimeMs(self.clock.now().0.max(parent.common.created_at.0)),
+                created_at: TimeMs(self.clock.now().0.max(co.chain_tip.created_at.0)),
             },
             cut_seq: WriteSeq(c),
             size,
@@ -1053,12 +1254,17 @@ impl Inner {
             64 << 10,
             sealed.bytes.len() as u64,
         );
+        co.chain_tip = ChainTip {
+            seq: commit_seq,
+            hash: sealed.hash,
+            epoch,
+            created_at: full.common.created_at,
+        };
         co.tip = full;
         if let Some(refs) = &self.refs {
             lock(refs).seal_cut(commit_seq, self.clock.monotonic());
         }
-        co.tip_hash = sealed.hash;
-        self.full.note_cut(prev, c, commit_seq.0);
+        self.full.note_cut(prev, c);
         self.publish_tip(co);
         co.retained.push(commit);
         co.retained.retain(|r| r.common().commit_seq >= chain_floor);
@@ -1090,6 +1296,28 @@ impl Inner {
         if !self.legacy_release() {
             charge = Some(self.release_journal_charge(co, c, store_bytes));
         }
+        // The observer (plan 02 M8, D4): after the journal charge of the cut
+        // went to `covered_bytes` (the figure it carries needs it), before C7.
+        // It enqueues and returns; the commit is durable, so it cannot fail it.
+        let info = CommitPublished {
+            commit_seq,
+            cut_seq: WriteSeq(c),
+            epoch,
+            created_at: co.tip.common.created_at,
+            new_segments: co.tip.new_segments.clone(),
+            map_packs: co.tip.map_packs.clone(),
+            index_runs: co.tip.index_packs.clone(),
+            commit_bytes: u64::try_from(sealed.bytes.len()).unwrap_or(u64::MAX),
+            // An estimate for the status only: the sealed sizes of this cut's
+            // segments and map packs and the index runs the commit names.
+            object_bytes: seg_actual
+                .saturating_add(map_actual)
+                .saturating_add(index_bytes),
+            bytes_admitted: self.covered_bytes.load(Ordering::Acquire),
+        };
+        self.observer.committed(&info);
+        self.note_created(commit_seq, info.created_at);
+        point!(self.points, "engine.c6.after_observe");
         // C7: the checkpoint hint, then the rollback floor (D19: only after
         // C6 is durable, so the floor never exceeds the durable tip).
         let tail = self.journal.tail_after(WriteSeq(c));
@@ -1114,11 +1342,15 @@ impl Inner {
             }
         }
         point!(self.points, "engine.c7.checkpoint");
-        if let Err(e) = self.floor.raise(&RollbackFloor {
-            max_commit_seq: commit_seq,
-            tip_hash: sealed.hash,
-        }) {
-            tracing::warn!(error = %e, "rollback floor not raised (it stays lower, which is safe)");
+        // FZ6: with a backend the floor is the publisher's (P5), never the
+        // local tip's; the point is still passed so the protocol has one shape.
+        if FloorMode::of(&*self.authority) == FloorMode::AtCommit {
+            if let Err(e) = self.floor.raise(&RollbackFloor {
+                max_commit_seq: commit_seq,
+                tip_hash: sealed.hash,
+            }) {
+                tracing::warn!(error = %e, "rollback floor not raised (it stays lower, which is safe)");
+            }
         }
         point!(self.points, "engine.c7.floor");
         // C8: index entries for the sealed segments, then their run (named
@@ -1223,6 +1455,10 @@ impl Inner {
         co.cut_store_bytes = store_bytes;
         self.note_store_factor(co);
         let give = released.min(held);
+        // Covered first, then the charge falls: `admitted_bytes` reads the
+        // charge before the cover, so a reader racing this release sees the
+        // bytes twice (high), never not at all (M-4: a race errs high).
+        self.covered_bytes.fetch_add(give, Ordering::AcqRel);
         self.journal_charged.fetch_sub(give, Ordering::AcqRel);
         // The new factor, and nothing in flight, before the release: the
         // release re-judges the parked requests, and they must read the `J`
@@ -1430,12 +1666,12 @@ impl Inner {
         let Some(refs) = &self.refs else {
             return;
         };
-        let lag = 2 * (u64::from(v.params.retain_last.max(1)) - 1);
         let tip = v.tip.commit_seq;
+        let keep_floor = keep_floor(v);
         let now = self.clock.monotonic();
         let ready = {
             let mut t = lock(refs);
-            let ready = t.ready(tip, lag, skip, crate::refs::OFFER_MAX);
+            let ready = t.ready(keep_floor, skip, crate::refs::OFFER_MAX);
             t.note_ready(&ready, now);
             ready
         };
@@ -1543,4 +1779,19 @@ impl Inner {
             }
         }
     }
+}
+
+/// The lowest `chain_floor` of any retained FULL in the view (the tip's own
+/// when it retains none): the collector's `keep_floor` rule, which it uses to
+/// reject an offer for a cut above it (N-1).
+fn keep_floor(v: &GcView<'_>) -> CommitSeq {
+    v.retained
+        .iter()
+        .filter_map(|c| match c {
+            Commit::Full(f) => Some(f.chain_floor),
+            _ => None,
+        })
+        .chain(std::iter::once(v.tip.chain_floor))
+        .min()
+        .unwrap_or(v.tip.chain_floor)
 }

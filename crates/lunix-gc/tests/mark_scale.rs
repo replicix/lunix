@@ -680,6 +680,7 @@ fn bench<S: Store>(store: S, codec: Arc<PlainCodec>, p: &Params) {
             map_root: tip.map_root,
             chain_floor: tip.chain_floor,
             high_water_mark: high,
+            newest_config: None,
         },
         pins: &store,
         map: &map,

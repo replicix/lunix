@@ -112,11 +112,16 @@ impl SpaceGate for TSpace {
         bytes: u64,
         wake: Option<&WakeFd>,
         arrived: std::time::Duration,
-        _class: ReserveClass,
+        class: ReserveClass,
     ) -> Result<ReserveOutcome> {
         let mut st = lock(&self.st);
         if st.read_only {
             return Err(Error::ReadOnly);
+        }
+        if class == ReserveClass::Hole {
+            // The contract: never refused for space, never paced, no limit.
+            st.held[kind.index()] += bytes;
+            return Ok(ReserveOutcome::Reserved);
         }
         if st.waiters.is_empty() && self.fits(&st, bytes) {
             st.held[kind.index()] += bytes;
@@ -195,6 +200,10 @@ impl SpaceGate for TSpace {
             .retain(|p| p.waiter.state() == WaiterState::Pending);
         n
     }
+
+    /// A gate with no unsynced band: the source is dropped on purpose (the
+    /// trait has no default body so that a real gate cannot forget it).
+    fn set_pressure(&self, _p: Arc<dyn SpacePressure>) {}
 
     fn snapshot(&self) -> SpaceSnapshot {
         let st = lock(&self.st);

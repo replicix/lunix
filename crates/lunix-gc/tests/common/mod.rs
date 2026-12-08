@@ -90,6 +90,10 @@ pub struct Vol {
     pub chunks: u64,
     /// Steps whose progress asked for a cut (`GcProgress::cut_wanted`).
     pub cut_requests: u64,
+    /// The commit raises the rollback floor to itself, as C7 does without a
+    /// backend (default). A volume with a backend leaves the floor to the
+    /// publisher (FZ6): `false`.
+    pub floor_at_commit: bool,
 }
 
 impl Vol {
@@ -164,6 +168,7 @@ impl Vol {
             pending: BTreeMap::new(),
             chunks,
             cut_requests: 0,
+            floor_at_commit: true,
         }
     }
 
@@ -192,6 +197,7 @@ impl Vol {
                 map_root: self.tip.map_root,
                 chain_floor: self.tip.chain_floor,
                 high_water_mark: high_water(&self.retained),
+                newest_config: None,
             },
             pins: &self.store,
             map: &*self.map,
@@ -412,10 +418,12 @@ impl Vol {
         self.retained.push(Commit::Full(full));
         self.retained
             .retain(|r| r.common().commit_seq >= chain_floor);
-        self.store.raise_rollback_floor(&RollbackFloor {
-            max_commit_seq: seq,
-            tip_hash: sealed.hash,
-        })?;
+        if self.floor_at_commit {
+            self.store.raise_rollback_floor(&RollbackFloor {
+                max_commit_seq: seq,
+                tip_hash: sealed.hash,
+            })?;
+        }
         if let Some(&m) = new_segments.iter().max() {
             self.upto = Some(self.upto.map_or(m, |u| u.max(m)));
         }

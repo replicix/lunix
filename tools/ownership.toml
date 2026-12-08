@@ -1222,3 +1222,104 @@ paths = [
 # M2b: the widening of the model (same crate as `model`, plus its report).
 [model2]
 paths = ["crates/lunix-model/**", "docs/plans/v1/reports/p2-model.md", "tools/ownership.toml"]
+
+# M8 asyncmode, in runs: A (commits 0-3: deps, the iface seams, epoch in FULLs
+# and ids, the tip model with the fsck mirror). Later runs only add to this
+# block. Exceptions outside the plan's Owns list, by reason:
+#   Q1   crates/lunix-engine/Cargo.toml (the dev-dependencies of the tests)
+#   Q2   crates/lunix-iface/src/space.rs (SpaceGate::set_pressure), its
+#        implementors crates/lunix-iface/tests/trivial/space.rs and
+#        crates/lunix-fsck/src/gc.rs (the offline gate)
+#   Q3   crates/lunix-iface/src/chain.rs (expected_chain_floor), and for its
+#        second caller crates/lunix-fsck/src/{chain.rs,code.rs} with
+#        crates/lunix-fsck/tests/chain_floor.rs (the new code chain_floor_low)
+#   the engine files EngineDeps.authority, OpenError and the test bench need:
+#        crates/lunix-engine/src/{deps.rs,error.rs},
+#        crates/lunix-engine/tests/common/mod.rs
+#   crates/lunixd/src/stack/mod.rs (the one EngineDeps literal of the daemon)
+#   Run B: crates/lunix-engine/src/lib.rs (the crash point list) and, Q5 (Fable
+#        N-7), crates/lunix-sync/src/publish/{mod,account}.rs with
+#        crates/lunix-sync/tests/publish_floor.rs (P5 meets a floor above the
+#        commit it confirmed)
+#   Run B, the floor: crates/lunix-gc/tests/common/mod.rs and
+#        crates/lunix-sync/tests/publish_gc.rs (the test volume no longer
+#        raises the floor at commit when it models a volume with a backend)
+#   Run B, fence on the write path: crates/lunix-engine/src/{queue,gc}.rs (the
+#        admission check, the EROFS sweep, local GC inert while Claiming) and
+#        crates/lunixd/tests/wiring.rs and crates/lunix-engine/tests/model.rs
+#        (their CommitOutcome matches gained arms)
+#   Run C, control commits: crates/lunix-engine/src/{control,config}.rs
+#        (ControlCommits for Engine, EngineConfig::start_held) and
+#        crates/lunix-iface/src/sync.rs (ControlHold::guard, the one accessor
+#        that lets the engine tell its own hold from another's)
+#   Run E, detach with release and the mode switch: crates/lunix-engine/src/detach.rs
+#        (the new file; config, error, engine and lib were already listed)
+#   Run F, the last run (S-5, the carry items, the stack tests, the report):
+#        crates/lunix-gc/src/collector.rs (the newest CONFIG is kept; D2),
+#        crates/lunix-gc/src/tests/{scale,sim}.rs and
+#        crates/lunix-gc/tests/{mark_cost,mark_scale}.rs (one more field in
+#        their TipInfo literals), crates/lunix-iface/src/{gc.rs,store.rs}
+#        (TipInfo::newest_config, the `CommitStore::delete` doc),
+#        crates/lunix-iface/src/contract/sync.rs (install_survives_a_restart
+#        restarts at the next tenure), crates/lunix-engine/src/{full,refs}.rs
+#        (the window turn counts FULLs; offers follow keep_floor, N-1),
+#        crates/lunix-fsck/src/{facts,repair}.rs (a control commit at the tip),
+#        crates/lunix-engine/tests/async_common/** (the attach driver, the
+#        Behind fixture and the real-publisher stack), the engine README and
+#        the report docs/plans/v1/reports/p2-async.md
+[asyncmode]
+paths = [
+  "crates/lunix-engine/src/coord.rs",
+  "crates/lunix-engine/src/engine.rs",
+  "crates/lunix-engine/src/recover.rs",
+  "crates/lunix-engine/tests/async_*.rs",
+  "crates/lunix-testkit/**",
+  "tools/ownership.toml",
+  "crates/lunix-engine/Cargo.toml",
+  "crates/lunix-iface/src/space.rs",
+  "crates/lunix-iface/tests/trivial/space.rs",
+  "crates/lunix-fsck/src/gc.rs",
+  "crates/lunix-iface/src/chain.rs",
+  "crates/lunix-fsck/src/chain.rs",
+  "crates/lunix-fsck/src/code.rs",
+  "crates/lunix-fsck/tests/chain_floor.rs",
+  "crates/lunix-engine/src/deps.rs",
+  "crates/lunix-engine/src/error.rs",
+  "crates/lunix-engine/tests/common/mod.rs",
+  "crates/lunixd/src/stack/mod.rs",
+  "crates/lunix-space/src/gate.rs",
+  "crates/lunix-engine/src/lib.rs",
+  "crates/lunix-sync/src/publish/mod.rs",
+  "crates/lunix-sync/src/publish/account.rs",
+  "crates/lunix-sync/tests/publish_floor.rs",
+  "crates/lunix-gc/tests/common/mod.rs",
+  "crates/lunix-sync/tests/publish_gc.rs",
+  "crates/lunix-engine/src/queue.rs",
+  "crates/lunix-engine/src/gc.rs",
+  "crates/lunixd/tests/wiring.rs",
+  "crates/lunix-engine/tests/model.rs",
+  "crates/lunix-engine/src/control.rs",
+  "crates/lunix-engine/src/config.rs",
+  "crates/lunix-iface/src/sync.rs",
+  "crates/lunix-space/src/ledger.rs",
+  "crates/lunix-space/src/lib.rs",
+  "crates/lunix-space/tests/async_*.rs",
+  "crates/lunix-engine/src/detach.rs",
+  "crates/lunix-gc/src/collector.rs",
+  "crates/lunix-gc/src/tests/scale.rs",
+  "crates/lunix-gc/src/tests/sim.rs",
+  "crates/lunix-gc/tests/mark_cost.rs",
+  "crates/lunix-gc/tests/mark_scale.rs",
+  "crates/lunix-iface/src/gc.rs",
+  "crates/lunix-iface/src/store.rs",
+  "crates/lunix-iface/src/contract/sync.rs",
+  "crates/lunix-engine/src/full.rs",
+  "crates/lunix-engine/src/refs.rs",
+  "crates/lunix-fsck/src/facts.rs",
+  "crates/lunix-fsck/src/repair.rs",
+  "crates/lunix-engine/tests/async_common/**",
+  "crates/lunix-engine/README.md",
+  "docs/plans/v1/reports/p2-async.md",
+  "crates/lunix-iface/src/contract/space.rs",
+  "crates/lunix-iface/src/contract/mod.rs",
+]

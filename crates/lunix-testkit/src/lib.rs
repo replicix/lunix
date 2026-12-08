@@ -20,12 +20,14 @@
 //! | [`MemBlockEngine`] | `lunix-engine` | I/O semantics over a sparse device; immediate, deferred or mixed completions |
 //! | [`DeviceOracle`], [`OracleLog`] | | flat reference device; prefix-consistency check after a crash |
 //! | [`FakeCtlServer`] | `lunixd` | control-protocol server on a Unix socket for M13 |
+//! | [`FakeAuthority`] | `lunix-lease` state | settable epoch and fence for the engine's async tests (M8) |
 //!
 //! Every fake here passes the matching `lunix_iface::contract` suite; a fake
 //! that differs from its documented contract is a bug.
 
 #![forbid(unsafe_code)]
 
+pub mod authority;
 pub mod block;
 pub mod ctl;
 pub mod faults;
@@ -40,6 +42,7 @@ pub mod space;
 pub mod store;
 pub mod strategies;
 
+pub use authority::FakeAuthority;
 pub use block::{
     run_request, CompletionMode, MemBlockEngine, MemEngineConfig, MemEngineCounters, TestCompleter,
 };

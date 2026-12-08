@@ -84,6 +84,13 @@ pub struct TipInfo {
     /// Raw value of the highest object id any retained commit names. GC never
     /// condemns an object above it.
     pub high_water_mark: u64,
+    /// The `commit_seq` of the newest CONFIG commit at or below the chain
+    /// tip, `None` when the chain holds none (FZ7, G13). The collector keeps
+    /// that commit even below `chain_floor`: the engine finds it, GC never
+    /// opens a commit to look for one, and a restarting daemon learns its
+    /// backend from it. The store's `delete` cannot tell a CONFIG from a FULL
+    /// (it sees sealed bytes), so this rule is the collector's.
+    pub newest_config: Option<CommitSeq>,
 }
 
 /// Everything a step reads and writes, bundled by the engine for one call.

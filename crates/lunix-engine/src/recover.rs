@@ -29,6 +29,7 @@ use lunix_iface::store::{SegmentFooters, SegmentStore, SweepReport, SweepRequest
 use lunix_iface::Result;
 
 use crate::config::{EngineConfig, OnJournalDamage};
+use crate::coord::{ChainTip, FloorMode};
 use crate::deps::EngineDeps;
 use crate::error::OpenError;
 use crate::points::Points;
@@ -36,11 +37,15 @@ use crate::points::Points;
 /// What `open` found and did.
 #[derive(Clone, Debug, Default)]
 pub struct RecoveryReport {
-    /// The verified tip.
+    /// The newest FULL at or below the chain tip (the commit the map, the
+    /// journal replay and `chain_floor` come from).
     pub tip: CommitSeq,
+    /// The newest commit of any kind: `tip`, or an EPOCH or CONFIG commit
+    /// above it.
+    pub chain_tip: CommitSeq,
     /// Its cut (the journal recovery floor).
     pub cut_seq: WriteSeq,
-    /// The tip's `chain_floor`.
+    /// The newest FULL's `chain_floor`.
     pub chain_floor: CommitSeq,
     /// Journal records replayed into the overlay.
     pub replayed: usize,
@@ -71,9 +76,18 @@ pub struct RecoveryReport {
 
 /// What recovery hands to the engine.
 pub(crate) struct Recovered {
+    /// The newest FULL at or below the chain tip.
     pub(crate) tip: Full,
-    pub(crate) tip_hash: [u8; 32],
+    /// The newest commit of any kind.
+    pub(crate) chain_tip: ChainTip,
     pub(crate) retained: Vec<Commit>,
+    /// The newest CONFIG at or below the chain tip, which GC keeps (S-5).
+    pub(crate) newest_config: Option<CommitSeq>,
+    /// M-1: the rollback floor a held open with a backend found *above* its
+    /// chain tip (the attach raised it to the bucket's tip, the local chain
+    /// is a few control commits short): the engine is behind and takes only
+    /// `adopt` until the chain reaches it.
+    pub(crate) behind: Option<RollbackFloor>,
     pub(crate) map: Arc<dyn BlockMap>,
     pub(crate) stats: Option<EngineStats>,
     pub(crate) report: RecoveryReport,
@@ -245,26 +259,99 @@ fn refuse_worthy(rec: &lunix_iface::journal::Recovered) -> bool {
     rec.duplicate.is_some() || rec.gap_at.is_some_and(|g| g <= rec.flushed)
 }
 
+/// The newest FULL at or below the chain tip `commit` (at `seq`): the tip
+/// itself, or the first FULL below the EPOCH and CONFIG commits that sit above
+/// it. Those two kinds change neither the map nor the journal's cut; any other
+/// kind between the tip and the FULL is refused.
+fn newest_full(
+    d: &EngineDeps,
+    tip: Commit,
+    tip_seq: CommitSeq,
+) -> std::result::Result<Full, OpenError> {
+    let mut commit = tip;
+    let mut seq = tip_seq;
+    loop {
+        match commit {
+            Commit::Full(f) => return Ok(f),
+            Commit::Epoch(_) | Commit::Config(_) => {}
+            Commit::Delta(_) | Commit::Transfer(_) => {
+                return Err(OpenError::UnsupportedCommit {
+                    seq,
+                    kind: commit.kind(),
+                })
+            }
+        }
+        let Some(below) = seq.0.checked_sub(1) else {
+            return Err(OpenError::NoFullInWindow { tip: tip_seq });
+        };
+        seq = CommitSeq(below);
+        let broken = |source| OpenError::BrokenChain {
+            tip: tip_seq,
+            source,
+        };
+        let bytes = d.commits.get(seq).map_err(broken)?;
+        commit = d.commit_codec.open_commit(seq, &bytes).map_err(broken)?;
+    }
+}
+
+/// The newest CONFIG commit at or below the chain tip, `None` when the chain
+/// holds none. The retained window is looked at first; a CONFIG below
+/// `chain_floor` is found by listing the store and opening downwards (holes
+/// are legal there: GC deletes below the floor, and keeps the newest CONFIG,
+/// FZ7). A commit that does not open ends the open: a CONFIG that cannot be
+/// read must not read as "no CONFIG" (S-5).
+fn newest_config(
+    d: &EngineDeps,
+    retained: &[Commit],
+    chain_floor: CommitSeq,
+) -> std::result::Result<Option<lunix_format::commit::ConfigCommit>, OpenError> {
+    if let Some(c) = retained.iter().rev().find_map(|c| match c {
+        Commit::Config(c) => Some(c),
+        _ => None,
+    }) {
+        return Ok(Some(c.clone()));
+    }
+    let below: Vec<_> = d
+        .commits
+        .list()?
+        .into_iter()
+        .filter(|i| i.seq < chain_floor)
+        .collect();
+    for info in below.iter().rev() {
+        let bytes = d.commits.get(info.seq)?;
+        if let Commit::Config(c) = d.commit_codec.open_commit(info.seq, &bytes)? {
+            return Ok(Some(c));
+        }
+    }
+    Ok(None)
+}
+
+/// Whether `config` names a backend (`!detached` with at least one backend).
+fn names_backend(config: &lunix_format::commit::ConfigCommit) -> bool {
+    !config.detached && !config.backends.is_empty()
+}
+
 pub(crate) fn recover(
     cfg: &EngineConfig,
     d: &EngineDeps,
     points: &Points,
 ) -> std::result::Result<Recovered, OpenError> {
     let cs = u64::from(cfg.chunk_size);
-    // 1. The tip and the retained chain, authenticated; no fallback.
+    // 1. The chain tip and the retained chain, authenticated; no fallback.
+    // The chain tip is the newest commit of any kind (an EPOCH or CONFIG
+    // commit may sit above the newest FULL); `tip` is that FULL.
     let volume_hash = d.commit_codec.object_hash(&d.dir.volume_bytes()?);
     let tip_seq = d.commits.tip()?.ok_or(OpenError::NoCommit)?;
     let tip_bytes = d.commits.get(tip_seq)?;
-    let tip = d
+    let chain_commit = d
         .commit_codec
         .open_commit(tip_seq, &tip_bytes)
         .map_err(|source| OpenError::TipUnauthenticated {
             tip: tip_seq,
             source,
         })?;
-    let Commit::Full(tip) = tip else {
-        return Err(OpenError::TipNotFull { tip: tip_seq });
-    };
+    let chain_common = *chain_commit.common();
+    let tip = newest_full(d, chain_commit, tip_seq)?;
     if !tip.size.is_multiple_of(cs) {
         return Err(OpenError::Config(
             "volume size is not a multiple of the chunk size",
@@ -282,12 +369,22 @@ pub(crate) fn recover(
 
     // 2. R4: the rollback floor, before anything changes.
     let floor = d.floor.load()?;
+    let mut behind = None;
     if let Some(f) = &floor {
         if tip_seq < f.max_commit_seq {
-            return Err(OpenError::Rollback {
-                floor: f.max_commit_seq,
-                tip: tip_seq,
-            });
+            // M-1: the attach raised the floor to the bucket's verified tip
+            // before this open (M5 `raise_pins`), and a crash between the
+            // EPOCH's PUT and its local install left the chain a commit short.
+            // A held open with a backend takes the missing commits through
+            // `adopt`, which compares the hash at the floor's height; any
+            // other open is a rollback.
+            if !(cfg.start_held && d.authority.epoch() != lunix_format::Epoch(0)) {
+                return Err(OpenError::Rollback {
+                    floor: f.max_commit_seq,
+                    tip: tip_seq,
+                });
+            }
+            behind = Some(*f);
         }
         if tip_seq == f.max_commit_seq && f.tip_hash != tip_hash {
             return Err(OpenError::Fork { tip: tip_seq });
@@ -295,7 +392,7 @@ pub(crate) fn recover(
         if tip_seq > f.max_commit_seq {
             let link = lunix_iface::chain::Link {
                 seq: tip_seq,
-                common: tip.common,
+                common: chain_common,
                 hash: tip_hash,
             };
             check_floor_on_path(cfg, d, &link, f, &volume_hash)?;
@@ -309,6 +406,29 @@ pub(crate) fn recover(
         let bytes = d.commits.get(seq)?;
         retained.push(d.commit_codec.open_commit(seq, &bytes)?);
     }
+    // FZ6, before anything is swept or written: a volume whose newest CONFIG
+    // names a backend is opened with a lease or not at all.
+    let newest_config = newest_config(d, &retained, tip.chain_floor)?;
+    if d.authority.epoch() == lunix_format::Epoch(0) {
+        if let Some(config) = newest_config.as_ref().filter(|c| names_backend(c)) {
+            return Err(OpenError::BackendWithoutAuthority {
+                config: config.common.commit_seq,
+            });
+        }
+    }
+    // S-4, after the check above (N-1): a backend volume opened without a
+    // lease says `BackendWithoutAuthority`, which is the useful answer; the
+    // epoch checks follow, still before anything is swept or written.
+    let authority = d.authority.epoch();
+    if authority < chain_common.epoch
+        || (authority != lunix_format::Epoch(0) && authority == chain_common.epoch)
+    {
+        return Err(OpenError::StaleEpoch {
+            authority,
+            chain_tip: chain_common.epoch,
+        });
+    }
+
     let mut named_segments: HashSet<SegId> = HashSet::new();
     let mut named_packs = HashSet::new();
     for c in &retained {
@@ -335,6 +455,14 @@ pub(crate) fn recover(
     ids.observe(sweep.highest_id_before);
     if let Some(c) = &checkpoint {
         ids.observe(c.id_high);
+    }
+    // G27: every id of this attach is above every id of every older epoch,
+    // whichever tip a restart adopted (the epoch is the lease's, not the
+    // tip's). The observed value counts as taken, so the first id is
+    // `(epoch << 40) | 2`; `| 1` keeps the counter part non-zero.
+    let epoch = d.authority.epoch();
+    if epoch.0 != 0 {
+        ids.observe((epoch.0 << 40) | 1);
     }
     if !sweep.deleted_segments.is_empty() || !sweep.deleted_packs.is_empty() {
         tracing::info!(
@@ -434,7 +562,12 @@ pub(crate) fn recover(
     if first_attach {
         tracing::info!("no rollback floor on this host: rollback of earlier history cannot be detected; recording one now");
     }
-    if floor.is_none_or(|f| f.max_commit_seq < tip_seq) {
+    // With a backend (FZ6) the floor is the publisher's and the attach's: it
+    // lags the local tip by the unpublished commits, and raising it here would
+    // make the next restart a `Rollback`.
+    if FloorMode::of(&*d.authority) == FloorMode::AtCommit
+        && floor.is_none_or(|f| f.max_commit_seq < tip_seq)
+    {
         d.floor.raise(&RollbackFloor {
             max_commit_seq: tip_seq,
             tip_hash,
@@ -460,7 +593,8 @@ pub(crate) fn recover(
         }
     }
     let report = RecoveryReport {
-        tip: tip_seq,
+        tip: tip.common.commit_seq,
+        chain_tip: tip_seq,
         cut_seq: tip.cut_seq,
         chain_floor: tip.chain_floor,
         replayed: rec.records.len(),
@@ -477,8 +611,15 @@ pub(crate) fn recover(
     };
     Ok(Recovered {
         tip,
-        tip_hash,
+        chain_tip: ChainTip {
+            seq: tip_seq,
+            hash: tip_hash,
+            epoch: chain_common.epoch,
+            created_at: chain_common.created_at,
+        },
         retained,
+        newest_config: newest_config.map(|c| c.common.commit_seq),
+        behind,
         map,
         stats,
         report,

@@ -211,21 +211,26 @@ pub fn install_stores_the_sealed_bytes<F: ControlFixture>(f: &mut F) {
     }
 }
 
-/// Installing survives a restart of the same tenure: the store and the tip are
-/// what they were, and the chain continues.
+/// Installing survives a restart: the store and the tip are what they were,
+/// and the chain continues. The restart is the next tenure's, as a real one
+/// always is (every acquire raises the epoch, and an engine with a backend
+/// refuses to open at the epoch of its chain tip, S-4): it has no EPOCH of its
+/// own yet, so its first control commit is an EPOCH at the new lease epoch.
 pub fn install_survives_a_restart<F: ControlFixture>(f: &mut F) {
     let slot = next_slot(f);
     let hold = f.commits().hold().expect("hold");
     let sealed = f.commits().seal(&hold, own_epoch(f)).expect("seal");
     f.commits().install(&hold, &sealed).expect("install");
     drop(hold);
-    f.reopen();
+    f.reopen_next_tenure();
     assert_eq!(f.stored(slot).as_deref(), Some(sealed.bytes()));
     assert_eq!(f.local_tip(), slot);
     let hold = f.commits().hold().expect("hold after restart");
-    f.commits()
-        .seal(&hold, own_config(f))
+    let next = f
+        .commits()
+        .seal(&hold, own_epoch(f))
         .expect("the chain continues");
+    assert_eq!(next.seq(), CommitSeq(slot.0 + 1), "at the slot above it");
 }
 
 /// `install` refuses everything this instance did not seal, well-formed or

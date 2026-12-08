@@ -202,9 +202,20 @@ pub struct Checks {
     /// is): rings whose files hold fewer record bytes than their length
     /// (batch padding in the real journal).
     pub fill_scale: AtomicU64,
+    /// The volume's commit codec (`PlainCodec` unless the volume was created
+    /// with another one).
+    pub commit_codec: Mutex<Option<Arc<dyn CommitCodec>>>,
 }
 
 impl Checks {
+    /// Opens a stored commit with the volume's codec.
+    fn open_commit(&self, seq: CommitSeq, bytes: &[u8]) -> Option<Commit> {
+        match lock(&self.commit_codec).as_ref() {
+            Some(c) => c.open_commit(seq, bytes).ok(),
+            None => PlainCodec::new().open_commit(seq, bytes).ok(),
+        }
+    }
+
     fn violate(&self, s: String) {
         lock(&self.violations).push(s);
     }
@@ -214,7 +225,7 @@ impl Checks {
         let store = lock(&self.store).clone()?;
         let tip = CommitStore::tip(&store).ok()??;
         let bytes = CommitStore::get(&store, tip).ok()?;
-        match PlainCodec::new().open_commit(tip, &bytes).ok()? {
+        match self.open_commit(tip, &bytes)? {
             Commit::Full(f) => Some(f.cut_seq.0),
             _ => None,
         }
@@ -226,7 +237,7 @@ impl Checks {
         let Some(store) = lock(&self.store).clone() else {
             return;
         };
-        let Ok(Commit::Full(f)) = PlainCodec::new().open_commit(seq, bytes) else {
+        let Some(Commit::Full(f)) = self.open_commit(seq, bytes) else {
             return;
         };
         let segs: HashSet<SegId> = SegmentStore::list(&store)
@@ -848,6 +859,106 @@ pub struct Vol {
     /// The journal writes a mark after every group flush that raises the
     /// flushed watermark (`MemJournal::set_marks`).
     pub marks: bool,
+    /// The lease state the engine opens with (`NoAuthority` unless a test
+    /// sets one).
+    pub authority: Arc<dyn lunix_iface::sync::AuthorityState>,
+    /// Told of every commit (`NoObserver` unless a test sets one).
+    pub observer: Arc<dyn lunix_iface::sync::CommitObserver>,
+    /// The unsynced-bytes source the engine opens with: `NoPressure` (no cap)
+    /// for the tests that do not exercise `B_max`; `None` is what a volume
+    /// with a backend must be refused for.
+    pub pressure: Option<Arc<dyn lunix_iface::space::SpacePressure>>,
+    /// A gate to open with instead of the in-memory one (the `B_max` tests
+    /// run the real `lunix-space` gate; `Running::space` is then unused).
+    pub gate: Option<Arc<dyn lunix_iface::space::SpaceGate>>,
+    /// The codec of the commits (genesis, control commits, the engine's FULLs):
+    /// `PlainCodec` unless the volume is built for the real keys.
+    pub commit_codec: Arc<dyn CommitCodec>,
+    /// The rollback floor lives in the volume directory (`state/pins`), as in
+    /// production, so `raise_pins` and the publisher's P5 raise the floor the
+    /// engine reads; `floor` (the in-memory one) is unused.
+    pub store_floor: bool,
+    /// More pin sources beside the store's (the publisher's `Unpublished`
+    /// roots), united for the collector.
+    pub extra_pins: Option<Arc<dyn lunix_iface::store::PinSource>>,
+    /// More engine settings, applied after `tweak` (a closure may capture).
+    pub tweak_more: Option<Tweak>,
+    /// Do not install the EPOCH of the lease epoch after an unheld open
+    /// (see `own_epoch`).
+    pub no_auto_epoch: bool,
+}
+
+/// Review S-3: the engine refuses to cut a FULL of the lease epoch before an
+/// EPOCH of it is on the chain. A test that opened a volume with a lease and
+/// then cuts calls this first (`Vol::open` does for an unheld open): it
+/// installs the attach's EPOCH through the engine's own `ControlCommits` when
+/// the chain tip is below the lease epoch, and does nothing otherwise (no
+/// lease, a fenced lease, a hold or the open-behind state in force).
+pub fn own_epoch(r: &Running) {
+    use lunix_iface::sync::{ControlCommits, ControlKind, FenceState};
+    let lease = r.authority.epoch();
+    if lease == lunix_format::Epoch(0) || matches!(r.authority.fence(), FenceState::Fenced) {
+        return;
+    }
+    let tip = CommitStore::tip(&r.store).expect("tip").expect("a commit");
+    let bytes = CommitStore::get(&r.store, tip).expect("tip bytes");
+    let tip_epoch = r
+        .commit_codec
+        .open_commit(tip, &bytes)
+        .expect("opens")
+        .common()
+        .epoch;
+    if tip_epoch >= lease {
+        return;
+    }
+    let Ok(hold) = r.engine.hold() else {
+        return;
+    };
+    let sealed = r
+        .engine
+        .seal(
+            &hold,
+            ControlKind::Epoch {
+                slot: tip.next().expect("next slot"),
+                epoch: lease,
+                authority: None,
+            },
+        )
+        .expect("seal the EPOCH");
+    r.engine.install(&hold, &sealed).expect("install the EPOCH");
+}
+
+/// An unsynced-bytes source for the tests that do not exercise `B_max`: it
+/// reports nothing unsynced under a cap no test reaches (an own EPOCH needs a
+/// non-zero cap, review S-4).
+pub struct Roomy;
+
+impl lunix_iface::space::SpacePressure for Roomy {
+    fn unsynced_bytes(&self) -> u64 {
+        0
+    }
+    fn unsynced_max(&self) -> u64 {
+        1 << 40
+    }
+    fn drain_rate(&self) -> Option<u64> {
+        None
+    }
+}
+
+/// A closure that adjusts the engine's settings.
+pub type Tweak = Arc<dyn Fn(&mut EngineConfig) + Send + Sync>;
+
+/// The rollback floor of the volume directory, as the engine's seam.
+pub struct StoreFloor(pub MemStore);
+
+impl RollbackFloorStore for StoreFloor {
+    fn load(&self) -> Result<Option<RollbackFloor>> {
+        lunix_iface::store::VolumeDir::rollback_floor(&self.0)
+    }
+
+    fn raise(&self, f: &RollbackFloor) -> Result<()> {
+        lunix_iface::store::VolumeDir::raise_rollback_floor(&self.0, f)
+    }
 }
 
 pub fn default_tweak(_: &mut EngineConfig) {}
@@ -880,10 +991,38 @@ impl Vol {
         id_len: IdLen,
         segment_target: u64,
     ) -> Self {
+        Self::create_with_commits(
+            cs,
+            chunks,
+            lanes,
+            mode,
+            codec,
+            id_len,
+            segment_target,
+            Arc::new(codec),
+            MemStoreConfig::default().uuid,
+        )
+    }
+
+    /// As `create_sized`, with the codec of the commits (the extents stay
+    /// `codec`: publication copies sealed bytes verbatim).
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_with_commits(
+        cs: u32,
+        chunks: u64,
+        lanes: u16,
+        mode: JournalMode,
+        codec: PlainCodec,
+        id_len: IdLen,
+        segment_target: u64,
+        commit_codec: Arc<dyn CommitCodec>,
+        uuid: lunix_format::VolumeUuid,
+    ) -> Self {
         let clock = Arc::new(ManualClock::new(TimeMs(1_700_000_000_000)));
         let store = MemStore::with_config(MemStoreConfig {
             mode: codec.mode(),
             segment_target,
+            uuid,
             ..MemStoreConfig::default()
         });
         let packs: Arc<dyn PackRead> = Arc::new(store.clone());
@@ -891,12 +1030,14 @@ impl Vol {
         let empty = FlatMap::new(ext, packs, chunks, id_len).root();
         let vol_bytes = lunix_iface::store::VolumeDir::volume_bytes(&store).expect("volume");
         let g = Full::genesis(
-            codec.object_hash(&vol_bytes),
+            commit_codec.object_hash(&vol_bytes),
             chunks * u64::from(cs),
             empty.hash,
             clock.now(),
         );
-        let sealed = codec.seal_commit(&Commit::Full(g)).expect("seal genesis");
+        let sealed = commit_codec
+            .seal_commit(&Commit::Full(g))
+            .expect("seal genesis");
         CommitStore::put(&store, CommitSeq(0), &sealed.bytes).expect("put genesis");
         let jcfg = MemJournalConfig {
             lanes,
@@ -906,6 +1047,7 @@ impl Vol {
             mode,
         };
         let checks = Arc::new(Checks::default());
+        *lock(&checks.commit_codec) = Some(Arc::clone(&commit_codec));
         Self {
             cs,
             id_len,
@@ -936,23 +1078,46 @@ impl Vol {
             walk_faults: Arc::new(AtomicU64::new(0)),
             persist_faults: Arc::new(AtomicU64::new(0)),
             marks: false,
+            authority: Arc::new(lunix_iface::sync::NoAuthority),
+            observer: Arc::new(lunix_iface::sync::NoObserver),
+            pressure: Some(Arc::new(Roomy)),
+            gate: None,
+            commit_codec,
+            store_floor: false,
+            extra_pins: None,
+            tweak_more: None,
+            no_auto_epoch: false,
         }
     }
 
     pub fn config(&self) -> EngineConfig {
         let mut cfg = EngineConfig::new(self.cs);
         cfg.id_len = self.id_len;
+        // The mode the authority gives; the mode tests set it on purpose.
+        cfg.mode = if self.authority.epoch().0 == 0 {
+            lunix_engine::SyncMode::Local
+        } else {
+            lunix_engine::SyncMode::Async
+        };
         cfg.background = false;
         cfg.read_helpers = 2;
         cfg.inflight_timeout = Duration::from_secs(20);
         cfg.read_cache_max = 4 << 20;
         (self.tweak)(&mut cfg);
+        if let Some(f) = &self.tweak_more {
+            f(&mut cfg);
+        }
         cfg
     }
 
     /// Opens the volume.
     pub fn open(&self) -> std::result::Result<Running, (OpenError, Pieces)> {
-        let store = MemStore::from_image(&self.store);
+        self.open_with(MemStore::from_image(&self.store))
+    }
+
+    /// As `open`, over `store` (made from `self.store` by the caller, who
+    /// shares it with the publisher).
+    pub fn open_with(&self, store: MemStore) -> std::result::Result<Running, (OpenError, Pieces)> {
         let index = Arc::new(MemIndex::from_image(store.mem_ids(), &self.index));
         let journal = Arc::new(MemJournal::from_image(&self.journal));
         journal.set_completion_mode(self.jcfg.mode);
@@ -976,9 +1141,19 @@ impl Vol {
             packs: Arc::new(g.clone()),
             commits: Arc::new(g.clone()),
             checkpoint: Arc::new(store.clone()),
-            pins: Arc::new(store.clone()),
+            pins: match &self.extra_pins {
+                Some(p) => Arc::new(lunix_iface::store::PinUnion::new(vec![
+                    Arc::new(store.clone()),
+                    Arc::clone(p),
+                ])),
+                None => Arc::new(store.clone()),
+            },
             gc_state: Arc::new(store.clone()),
-            floor: self.floor.clone(),
+            floor: if self.store_floor {
+                Arc::new(StoreFloor(store.clone()))
+            } else {
+                self.floor.clone()
+            },
             journal: Arc::new(GJournal {
                 inner: Arc::clone(&journal),
                 checks: Arc::clone(&self.checks),
@@ -986,8 +1161,8 @@ impl Vol {
             overlay: Arc::new(FlatOverlay::new(u64::from(self.cs) / BLOCK)),
             index: Arc::new(GIndex(Arc::clone(&index), Arc::clone(&self.persist_faults))),
             extents: Arc::clone(&ext),
-            commit_codec: Arc::new(self.codec),
-            space: space.clone(),
+            commit_codec: Arc::clone(&self.commit_codec),
+            space: self.gate.clone().unwrap_or_else(|| space.clone()),
             clock: self.clock.clone(),
             maps: Arc::new(FlatOpener {
                 codec: ext,
@@ -1000,6 +1175,9 @@ impl Vol {
                 fail: Arc::clone(&self.destage_fault),
             }),
             collector: lock(&self.collector).take(),
+            authority: Arc::clone(&self.authority),
+            observer: Arc::clone(&self.observer),
+            pressure: self.pressure.clone(),
             hooks: self.hooks.clone(),
         };
         match Engine::open(self.config(), deps) {
@@ -1012,6 +1190,8 @@ impl Vol {
                     space,
                     queues: Vec::new(),
                     done: TestCompleter::new(4 << 20),
+                    authority: Arc::clone(&self.authority),
+                    commit_codec: Arc::clone(&self.commit_codec),
                     next_tag: 0,
                     read_len: HashMap::new(),
                     completed: HashMap::new(),
@@ -1028,6 +1208,9 @@ impl Vol {
                         .expect("queue handler");
                     r.queues.push(h);
                 }
+                if !self.no_auto_epoch && !self.config().start_held {
+                    own_epoch(&r);
+                }
                 Ok(r)
             }
             Err(e) => Err((
@@ -1039,6 +1222,75 @@ impl Vol {
                 },
             )),
         }
+    }
+
+    /// Appends an EPOCH (or, with `config`, a detached CONFIG) commit at
+    /// `epoch` above the durable chain tip, as an attach's `install` does:
+    /// the volume must be stopped. Returns its `commit_seq`.
+    pub fn put_control(&mut self, config: bool, epoch: u64) -> CommitSeq {
+        self.put_control_with(config, epoch, false)
+    }
+
+    /// As `put_control`; with `backend` the CONFIG names one authority backend
+    /// and does not detach the volume.
+    pub fn put_control_with(&mut self, config: bool, epoch: u64, backend: bool) -> CommitSeq {
+        use lunix_format::commit::{
+            Backend, BackendRole, BackendState, CommitKind, CommonHeader, ConfigCommit, EpochCommit,
+        };
+        use lunix_format::Epoch;
+        let store = MemStore::from_image(&self.store);
+        let tip = CommitStore::tip(&store).expect("tip").expect("a commit");
+        let bytes = CommitStore::get(&store, tip).expect("tip bytes");
+        let parent = self
+            .commit_codec
+            .open_commit(tip, &bytes)
+            .expect("open tip");
+        let seq = tip.next().expect("next seq");
+        let common = CommonHeader {
+            kind: if config {
+                CommitKind::Config
+            } else {
+                CommitKind::Epoch
+            },
+            commit_seq: seq,
+            epoch: Epoch(epoch),
+            parent_hash: self.commit_codec.object_hash(&bytes),
+            created_at: TimeMs(self.clock.now().0.max(parent.common().created_at.0)),
+        };
+        let commit = if config {
+            Commit::Config(ConfigCommit {
+                common,
+                config_version: 1,
+                detached: !backend,
+                authority: if backend { "b1".into() } else { String::new() },
+                policy_ver: 0,
+                backends: if backend {
+                    vec![Backend {
+                        id: "b1".into(),
+                        url: "s3://test/bucket".into(),
+                        role: BackendRole::Authority,
+                        state: BackendState::InSync,
+                        since_seq: seq,
+                    }]
+                } else {
+                    Vec::new()
+                },
+                policy: Vec::new(),
+            })
+        } else {
+            Commit::Epoch(EpochCommit {
+                common,
+                claim_nonce: [7; 16],
+                authority: None,
+            })
+        };
+        let sealed = self
+            .commit_codec
+            .seal_commit(&commit)
+            .expect("seal control");
+        CommitStore::put(&store, seq, &sealed.bytes).expect("put control");
+        self.store = store.close();
+        seq
     }
 
     /// Takes the durable images of a stopped or crashed volume.
@@ -1074,6 +1326,9 @@ pub struct Running {
     pub space: Arc<MemSpace>,
     pub queues: Vec<Box<dyn QueueHandler>>,
     pub done: TestCompleter,
+    /// The lease state the engine was opened with.
+    pub authority: Arc<dyn lunix_iface::sync::AuthorityState>,
+    pub commit_codec: Arc<dyn CommitCodec>,
     next_tag: u16,
     read_len: HashMap<Tag, usize>,
     completed: HashMap<Tag, (IoStatus, Vec<u8>)>,

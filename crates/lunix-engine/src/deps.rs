@@ -15,10 +15,11 @@ use lunix_iface::index::ChunkIndex;
 use lunix_iface::journal::Journal;
 use lunix_iface::map::BlockMap;
 use lunix_iface::overlay::Overlay;
-use lunix_iface::space::SpaceGate;
+use lunix_iface::space::{SpaceGate, SpacePressure};
 use lunix_iface::store::{
     CheckpointStore, CommitStore, GcStateStore, PackStore, PinSource, SegmentStore, VolumeDir,
 };
+use lunix_iface::sync::{AuthorityState, CommitObserver};
 use lunix_iface::Result;
 
 use crate::destage::Destager;
@@ -135,6 +136,23 @@ pub struct EngineDeps {
     pub destager: Arc<dyn Destager>,
     /// The garbage collector, called at C10 (M17); `None` for no GC.
     pub collector: Option<Box<dyn Collector>>,
+    /// The lease state: the epoch written into every FULL and every id, and
+    /// (later) the fence. [`NoAuthority`](lunix_iface::sync::NoAuthority) for a
+    /// volume with no backend: epoch 0, always `Live`, the phase 1 bytes.
+    pub authority: Arc<dyn AuthorityState>,
+    /// Told of every commit right after C6 (D4: after the cut's journal
+    /// charge went to `covered_bytes`, before C7).
+    /// [`NoObserver`](lunix_iface::sync::NoObserver) for a volume with no
+    /// backend.
+    pub observer: Arc<dyn CommitObserver>,
+    /// The unsynced-bytes source of the volume (the publisher's pressure
+    /// view, `B_max` and all): `Engine::open` registers it with the gate
+    /// (`SpaceGate::set_pressure`) and reads it for the status. Required for
+    /// a volume with a backend (a non-zero authority epoch): without it no
+    /// `B_max` bound would hold and nothing would say so, so the open is
+    /// refused (`OpenError::BackendWithoutPressure`, review M-6). `None` for
+    /// a local volume.
+    pub pressure: Option<Arc<dyn SpacePressure>>,
     /// Test hooks.
     pub hooks: Arc<dyn EngineHooks>,
 }
