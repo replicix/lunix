@@ -20,6 +20,12 @@ pub const POINTS: &[&str] = &[
     "backendadd.after_commits",
     "backendadd.after_intent_epoch",
     "backendadd.after_epoch",
+    "backendadd.after_intent_config",
+    "backendadd.after_config_put",
+    "backendadd.after_config",
+    "backendadd.after_confirm",
+    "backendadd.after_mode",
+    "backendadd.after_done",
 ];
 
 /// M5's points inside `EpochClaim::claim` and `Claimed::raise_pins`, which ride

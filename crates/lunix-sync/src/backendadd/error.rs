@@ -175,6 +175,20 @@ pub enum AddError {
     /// kept (past the `EpochPut` intent nothing releases it).
     #[error("the EPOCH claim: {0}")]
     Claim(#[from] ClaimError),
+    /// A control call of the engine failed (`seal`, `install`); the hold is
+    /// kept.
+    #[error("{op}: {source}")]
+    Control {
+        /// The call.
+        op: &'static str,
+        /// The engine's error.
+        #[source]
+        source: Error,
+    },
+    /// The lease refused its confirmation (it is fenced, or the token is not
+    /// this attach's).
+    #[error("confirming the lease: {0}")]
+    Confirm(#[from] crate::lease::FenceDenied),
     /// A wrapper refused to arm.
     #[error("arming the flip: {0}")]
     Arm(#[from] SwitchError),

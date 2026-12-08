@@ -567,25 +567,44 @@ pub fn local_bytes(deps: &AddDeps, obj: ObjRef) -> Vec<u8> {
 /// failed assertion fails the test instead of hanging it in the join.
 pub struct Run<'a> {
     pub l: &'a Local,
-    pub add: BackendAdd,
+    add: Option<BackendAdd>,
+}
+
+impl<'a> Run<'a> {
+    /// A guard over a session the test got back.
+    pub fn wrap(l: &'a Local, add: BackendAdd) -> Self {
+        Self { l, add: Some(add) }
+    }
+}
+
+impl Run<'_> {
+    /// Hands the lease and the publisher on, as the stack does at the end of an
+    /// add: the guard then stops nothing (the renewer is the authority's, and
+    /// the caller's now). The session comes back when the add is not done.
+    pub fn finish(mut self) -> Result<lunix_sync::backendadd::Finished, Box<BackendAdd>> {
+        match self.add.take() {
+            Some(add) => add.finish(),
+            None => unreachable!("a session is present until it is finished"),
+        }
+    }
 }
 
 impl std::ops::Deref for Run<'_> {
     type Target = BackendAdd;
     fn deref(&self) -> &BackendAdd {
-        &self.add
+        self.add.as_ref().expect("a session is present")
     }
 }
 
 impl std::ops::DerefMut for Run<'_> {
     fn deref_mut(&mut self) -> &mut BackendAdd {
-        &mut self.add
+        self.add.as_mut().expect("a session is present")
     }
 }
 
 impl Drop for Run<'_> {
     fn drop(&mut self) {
-        if let Some(a) = self.add.authority().cloned() {
+        if let Some(a) = self.add.as_ref().and_then(|s| s.authority().cloned()) {
             self.l.pumped(|| a.stop_renewer());
         }
     }
@@ -609,6 +628,6 @@ pub fn session<'a>(
 pub fn open_run(l: &Local, cfg: AddConfig, deps: AddDeps) -> Run<'_> {
     Run {
         l,
-        add: BackendAdd::open(cfg, deps).expect("open"),
+        add: Some(BackendAdd::open(cfg, deps).expect("open")),
     }
 }

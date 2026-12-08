@@ -147,7 +147,11 @@ impl BackendAdd {
         self.live()?;
         match self.stage {
             Stage::Committed | Stage::Flip => {}
-            Stage::Claiming => return Ok(self.epoch_claimed()),
+            Stage::Claiming
+            | Stage::Config
+            | Stage::ConfigInstalled
+            | Stage::Ending
+            | Stage::Done => return Ok(self.epoch_claimed()),
             Stage::Preflight
             | Stage::Bucket
             | Stage::Lease

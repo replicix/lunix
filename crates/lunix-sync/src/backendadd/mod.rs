@@ -12,6 +12,7 @@
 //! | `bucket` | steps 1 and 2: `volume`, the keyring, the prefix rule |
 //! | `barrier` | step 5 up to 5a: the hold, the last delta, the mark, the commits (C9) |
 //! | `flip` | step 5b: health, the arm, the EPOCH claim (C10) |
+//! | `finish` | steps 5c and 5d: the CONFIG, the confirmation, the end, `finish` (C11) |
 //! | [`switch`] | the one-way wrappers a local volume is opened with (S-3) |
 //! | [`copy`] | step 4: the live set, the rounds, the upload, the content proof (C8) |
 //! | [`holds`] | the copy's pins, the window, the held-bytes peak, the space rule (C7) |
@@ -34,6 +35,7 @@ pub(crate) mod bucket;
 pub mod config;
 pub mod copy;
 pub mod error;
+mod finish;
 mod flip;
 pub mod holds;
 pub mod intent;
@@ -51,6 +53,7 @@ pub use bucket::Found;
 pub use config::{AddConfig, AddEngine, FlipDeps, Ports};
 pub use copy::{LiveSet, LiveSetSource};
 pub use error::{AddError, UrlRefused};
+pub use finish::Finished;
 pub use holds::{HeldPeak, HoldPins};
 pub use intent::{FsIntentStore, Intent, IntentError, IntentStore, Mark, MemIntentStore, Phase};
 pub use lease::LeaseDeps;

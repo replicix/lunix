@@ -161,12 +161,13 @@ fn add_flip_claims_the_epoch_held_in_claiming_in_every_mode() {
         ] {
             assert_eq!(l.points.count(p), 1, "{mode:?} {p}");
         }
-        // The next step is the CONFIG's: C11.
+        // The next step is the CONFIG's (it stays `Claiming` through it).
         assert_eq!(
-            add.step_with(&l.eng(&r.engine)).expect("again"),
-            Progress::EpochClaimed { seq: slot },
+            add.step_with(&l.eng(&r.engine)).expect("the CONFIG"),
+            Progress::ConfigInstalled { slot: slot + 1 },
             "{mode:?}"
         );
+        assert_eq!(l.w.authority.fence(), FenceState::Claiming, "{mode:?}");
     }
 }
 

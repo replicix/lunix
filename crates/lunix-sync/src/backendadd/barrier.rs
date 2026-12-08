@@ -212,7 +212,11 @@ impl BackendAdd {
             | Stage::Leased
             | Stage::Copy
             | Stage::Flip
-            | Stage::Claiming => {
+            | Stage::Claiming
+            | Stage::Config
+            | Stage::ConfigInstalled
+            | Stage::Ending
+            | Stage::Done => {
                 return Err(AddError::OutOfOrder {
                     wanted: "the copy to be over and the flip not begun",
                 })

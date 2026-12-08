@@ -52,6 +52,8 @@ fn drive(w: &W) -> Result<(Leased, bool), Failed> {
                 | Progress::CommitsPut { .. }
                 | Progress::BarrierAborted { .. }
                 | Progress::EpochClaimed { .. }
+                | Progress::ConfigInstalled { .. }
+                | Progress::Done { .. }
                 | Progress::Stuck { .. }),
             ) => {
                 panic!("the copy ran in a steps 0 to 3 cell: {p:?}")
@@ -189,8 +191,9 @@ fn restart(l: &mut Local, r: common::Running, intents: &MemIntentStore) -> commo
 enum To {
     /// The end of 5a: the commits on the bucket, the hold held.
     Commits,
-    /// The end of the flip: the own EPOCH installed, held in `Claiming`.
-    Epoch,
+    /// The end of the add: the CONFIG installed, the lease confirmed, the
+    /// publisher live, the hold dropped, the intent cleared.
+    Done,
 }
 
 /// Steps the session to the end of `to`; a typed stop is no convergence.
@@ -204,7 +207,7 @@ fn drive_to(
         let p = add.step_with(&l.eng(&r.engine))?;
         match (to, p) {
             (To::Commits, Progress::CommitsPut { .. })
-            | (To::Epoch, Progress::EpochClaimed { .. }) => return Ok(p),
+            | (To::Done, Progress::Done { .. }) => return Ok(p),
             (_, Progress::Stuck { reason }) => panic!("stuck: {reason:?}"),
             _ => {}
         }
@@ -303,7 +306,7 @@ fn add_resume_at_every_crash_point() {
         let clean = cell(mode, None);
         let hits: Vec<(&str, u64)> = POINTS
             .iter()
-            .filter(|p| !PENDING_C12.contains(p))
+            .filter(|p| !PENDING_C12.contains(p) && **p != FINAL_POINT)
             .map(|&p| {
                 let n = clean.l.points.count(p);
                 assert!(n >= 1, "{mode:?}: {p} never ran");
@@ -373,7 +376,10 @@ fn add_resume_at_every_crash_point() {
                         "{tag}: commit {s}"
                     );
                 }
-                for p in POINTS.iter().filter(|p| !PENDING_C12.contains(p)) {
+                for p in POINTS
+                    .iter()
+                    .filter(|p| !PENDING_C12.contains(p) && **p != FINAL_POINT)
+                {
                     assert!(c.l.points.count(p) >= 1, "{tag}: {p} never ran");
                 }
                 cells += 1;
@@ -382,7 +388,7 @@ fn add_resume_at_every_crash_point() {
         // The points past the `EpochPut` intent: killed, the durable evidence
         // checked against the table; the restart is C12's.
         let dry = flip_cell(mode, None);
-        for &point in PENDING_C12 {
+        for &point in PENDING_C12.iter().chain(&[FINAL_POINT]) {
             let n = dry.points.count(point);
             assert!(n >= 1, "{mode:?}: {point} never ran");
             for nth in [1, n.div_ceil(2), n] {
@@ -391,20 +397,23 @@ fn add_resume_at_every_crash_point() {
             }
         }
     }
-    let early = POINTS.len() - PENDING_C12.iter().filter(|p| POINTS.contains(p)).count();
+    let late = PENDING_C12.iter().filter(|p| POINTS.contains(p)).count() + 1;
+    let early = POINTS.len() - late;
     assert!(cells as usize >= 3 * early, "{cells} cells");
+    // The pending cells include M5's points (`CLAIM_POINTS`) and `after_done`.
     assert!(
-        pending as usize >= 3 * PENDING_C12.len(),
-        "{pending} pending cells"
+        pending as usize >= 3 * (PENDING_C12.len() + 1),
+        "{pending} late cells"
     );
 }
 
 /// The points past the `EpochPut` intent. The restart from each needs the
 /// resume driver of C12 (held open, `adopt`, own EPOCH, CONFIG); here each is
-/// killed on the real engine and the durable evidence and the class `open_plan`
+/// killed on the real engine and the durable evidence and the plan `open_plan`
 /// gives are checked against the table (15.4). Listed, never skipped silently:
 /// the test fails when a point of `POINTS` or `CLAIM_POINTS` is in neither
-/// list.
+/// list. `after_done` is the exception that needs no driver: its restart is
+/// "nothing" (no intent), checked here against the bucket.
 const PENDING_C12: &[&str] = &[
     "backendadd.after_intent_epoch",
     "epoch.before_put",
@@ -412,7 +421,15 @@ const PENDING_C12: &[&str] = &[
     "epoch.after_local_write",
     "epoch.after_floor",
     "backendadd.after_epoch",
+    "backendadd.after_intent_config",
+    "backendadd.after_config_put",
+    "backendadd.after_config",
+    "backendadd.after_confirm",
+    "backendadd.after_mode",
 ];
+
+/// The point after which no restart is needed.
+const FINAL_POINT: &str = "backendadd.after_done";
 
 #[test]
 fn every_point_is_in_the_matrix() {
@@ -420,12 +437,12 @@ fn every_point_is_in_the_matrix() {
         .iter()
         .chain(CLAIM_POINTS)
         .copied()
-        .filter(|p| !PENDING_C12.contains(p))
+        .filter(|p| !PENDING_C12.contains(p) && *p != FINAL_POINT)
         .collect();
-    for p in PENDING_C12 {
+    for p in PENDING_C12.iter().chain(&[FINAL_POINT]) {
         assert!(
             POINTS.contains(p) || CLAIM_POINTS.contains(p),
-            "{p} is listed pending but is no point"
+            "{p} is listed but is no point"
         );
     }
     assert!(
@@ -434,21 +451,65 @@ fn every_point_is_in_the_matrix() {
     );
 }
 
-/// What the table says a crash at `point` leaves: the class of the held open,
-/// whether the bucket holds the EPOCH slot, whether the local chain does.
-fn evidence(point: &str) -> (HeldClass, bool, bool) {
+/// What the table says a crash at a point leaves.
+struct Evidence {
+    plan: Expect,
+    epoch_on_bucket: bool,
+    epoch_local: bool,
+    config_on_bucket: bool,
+    config_local: bool,
+    /// The control hold is leaked (the process death keeps it) rather than free.
+    hold_kept: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Expect {
+    Held(HeldClass),
+    Finish,
+    NoAdd,
+}
+
+fn evidence(point: &str) -> Evidence {
+    let ev = |plan, e_b, e_l, c_b, c_l, hold_kept| Evidence {
+        plan,
+        epoch_on_bucket: e_b,
+        epoch_local: e_l,
+        config_on_bucket: c_b,
+        config_local: c_l,
+        hold_kept,
+    };
+    let a = Expect::Held(HeldClass::A);
+    let b = Expect::Held(HeldClass::B);
     match point {
-        "backendadd.after_intent_epoch" | "epoch.before_put" => (HeldClass::A, false, false),
-        "epoch.after_put" => (HeldClass::A, true, false),
-        "epoch.after_local_write" | "epoch.after_floor" | "backendadd.after_epoch" => {
-            (HeldClass::B, true, true)
+        "backendadd.after_intent_epoch" | "epoch.before_put" => {
+            ev(a, false, false, false, false, true)
         }
+        "epoch.after_put" => ev(a, true, false, false, false, true),
+        "epoch.after_local_write" | "epoch.after_floor" | "backendadd.after_epoch" => {
+            ev(b, true, true, false, false, true)
+        }
+        "backendadd.after_intent_config" => ev(b, true, true, false, false, true),
+        "backendadd.after_config_put" => ev(b, true, true, true, false, true),
+        "backendadd.after_config" | "backendadd.after_confirm" => {
+            ev(Expect::Finish, true, true, true, true, true)
+        }
+        "backendadd.after_mode" => ev(Expect::Finish, true, true, true, true, false),
+        "backendadd.after_done" => ev(Expect::NoAdd, true, true, true, true, false),
         other => panic!("{other} has no evidence row"),
     }
 }
 
-/// One volume driven through the flip, killed at `kill` (or run to the end).
-/// Returns the volume's bench for the counts.
+fn lease_epoch_of(phase: Phase) -> Option<u64> {
+    match phase {
+        Phase::EpochPut { lease_epoch, .. }
+        | Phase::ConfigPut { lease_epoch, .. }
+        | Phase::Finishing { lease_epoch, .. } => Some(lease_epoch),
+        Phase::Begun | Phase::Copying { .. } | Phase::Barrier(_) | Phase::Aborted => None,
+    }
+}
+
+/// One volume driven through the whole add, killed at `kill` (or run to the
+/// end). Returns the volume's bench for the counts.
 fn flip_cell(mode: CryptoMode, kill: Option<(&str, u64)>) -> Local {
     let (l, r) = Local::with_data(mode);
     let host = l.rig.host("a");
@@ -457,9 +518,9 @@ fn flip_cell(mode: CryptoMode, kill: Option<(&str, u64)>) -> Local {
         l.points.kill_at(point, nth);
     }
     let mut add = process(&l, &r, &host, &intents);
-    let res = drive_to(&mut add, &l, &r, To::Epoch);
+    let res = drive_to(&mut add, &l, &r, To::Done);
     let Some((point, nth)) = kill else {
-        res.expect("the undisturbed flip");
+        res.expect("the undisturbed add");
         drop(add);
         return l;
     };
@@ -469,42 +530,67 @@ fn flip_cell(mode: CryptoMode, kill: Option<(&str, u64)>) -> Local {
     assert!(l.points.killed.load(Ordering::SeqCst), "{tag}: no kill fired");
     drop(add);
 
-    // The hold is leaked, never released (M-3): the volume cannot cut.
-    assert!(
-        matches!(r.engine.hold(), Err(ref e) if e.kind() == lunix_iface::ErrorKind::Busy),
-        "{tag}: the hold was released"
-    );
-    let intent = intents.load().expect("load").expect("an intent");
-    let Phase::EpochPut { mark, lease_epoch } = intent.phase() else {
-        panic!("{tag}: {:?}", intent.phase());
-    };
-    let (class, on_bucket, local) = evidence(point);
-    let slot = mark.epoch_slot;
-    let at_slot = host
-        .backend
-        .volume_key(&lunix_format::paths::commit(lunix_format::CommitSeq(slot)))
-        .expect("key");
+    let ev = evidence(point);
+    // The hold: leaked while the intent is past the point of no return (M-3),
+    // free once it was dropped.
     assert_eq!(
-        host.backend.get(&at_slot, 1 << 24).is_ok(),
-        on_bucket,
-        "{tag}: the bucket's EPOCH slot"
+        matches!(r.engine.hold(), Err(ref e) if e.kind() == lunix_iface::ErrorKind::Busy),
+        ev.hold_kept,
+        "{tag}: the control hold"
     );
+    let intent = intents.load().expect("load");
     let tip = CommitStore::tip(&r.store).expect("tip").expect("commit");
-    assert_eq!(tip.0 > mark.tip_n, local, "{tag}: the local chain's EPOCH");
     let facts = ChainFacts::scan(&r.store, &*l.codec(), None)
         .expect("scan")
         .expect("a chain");
     let hash = *blake3::hash(&descriptor_bytes(mode)).as_bytes();
-    let plan = open_plan(&hash, Some(&intent), &facts).expect("plan");
-    assert_eq!(
-        plan,
-        OpenPlan::Held {
-            class,
-            mark,
-            lease_epoch
-        },
-        "{tag}"
-    );
-    assert!(plan.start_held(), "{tag}");
+    let plan = open_plan(&hash, intent.as_ref(), &facts).expect("plan");
+    let on_bucket = |seq: u64| {
+        let key = host
+            .backend
+            .volume_key(&lunix_format::paths::commit(lunix_format::CommitSeq(seq)))
+            .expect("key");
+        host.backend.get(&key, 1 << 24).is_ok()
+    };
+    let phase = intent.as_ref().map(|i| i.phase());
+    // The chain's own slots: the EPOCH follows the barrier's tip, the CONFIG
+    // the EPOCH.
+    let (epoch_slot, config_slot) = match phase.and_then(|p| p.mark().copied()) {
+        Some(m) => (m.epoch_slot, m.epoch_slot + 1),
+        None => {
+            // After `after_done` no record is left: the chain says where they are.
+            let config = facts.tip_seq.0;
+            (config - 1, config)
+        }
+    };
+    assert_eq!(on_bucket(epoch_slot), ev.epoch_on_bucket, "{tag}: EPOCH on the bucket");
+    assert_eq!(on_bucket(config_slot), ev.config_on_bucket, "{tag}: CONFIG on the bucket");
+    assert_eq!(tip.0 >= epoch_slot, ev.epoch_local, "{tag}: the local EPOCH");
+    assert_eq!(tip.0 >= config_slot, ev.config_local, "{tag}: the local CONFIG");
+    match (ev.plan, plan.clone()) {
+        (Expect::Held(class), OpenPlan::Held { class: got, mark, lease_epoch }) => {
+            assert_eq!(class, got, "{tag}");
+            let p = phase.expect("an intent");
+            assert_eq!(p.mark(), Some(&mark), "{tag}");
+            assert_eq!(lease_epoch_of(p), Some(lease_epoch), "{tag}");
+        }
+        (Expect::Finish, OpenPlan::Finish) | (Expect::NoAdd, OpenPlan::NoAdd) => {}
+        (want, got) => panic!("{tag}: wanted {want:?}, the plan is {got:?}"),
+    }
+    assert_eq!(plan.start_held(), matches!(ev.plan, Expect::Held(_)), "{tag}");
+    if point == FINAL_POINT {
+        // Nothing to restart: no record, and the bucket is a volume another
+        // host can discover: the chain verifies up to the CONFIG.
+        assert!(intent.is_none(), "{tag}: the intent is cleared");
+        let volume_hash = l.codec().object_hash(&descriptor_bytes(mode));
+        let (found, verified) = lunix_sync::chain::discover_and_verify(
+            &l.rig.env.fresh_store(),
+            &*l.codec(),
+            &volume_hash,
+        )
+        .unwrap_or_else(|e| panic!("{tag}: the bucket does not verify: {e}"));
+        assert_eq!(found.seq.0, config_slot, "{tag}");
+        assert_eq!(verified.tip.seq.0, config_slot, "{tag}");
+    }
     l
 }

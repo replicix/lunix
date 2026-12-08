@@ -20,6 +20,10 @@
 //! the finish hands to the caller (S-9: the renewer is owned by the authority,
 //! not by the session, so a drop after the flip stops nothing).
 //!
+//! After the flip the session goes on through the CONFIG (`finish.rs`) to
+//! [`Progress::Done`], and [`BackendAdd::finish`] hands the lease and the
+//! publisher to the caller.
+//!
 //! # A drop past the point of no return
 //!
 //! From the `EpochPut` intent on, a request may be in flight that the process
@@ -29,6 +33,7 @@
 
 use std::sync::{Arc, Mutex};
 
+use lunix_format::CommitSeq;
 use lunix_iface::space::SpaceGate;
 use lunix_iface::sync::{AuthorityState, ControlHold, FenceState, SealedControl};
 
@@ -37,6 +42,7 @@ use super::bucket::{self, Found};
 use super::config::{AddConfig, AddEngine, FlipDeps, Ports};
 use super::copy::{self, Copier, LiveSetSource, RoundEnd, RoundEnv, ROUNDS_MAX};
 use super::error::AddError;
+use super::finish::{ConfigAt, EndAt};
 use super::flip::FlipAt;
 use super::holds::{self, HeldPeak, HoldPins};
 use super::intent::{Intent, Phase};
@@ -124,6 +130,19 @@ pub enum Progress {
         /// Commits the bucket now holds of the chain (floor to tip).
         commits: u32,
     },
+    /// The CONFIG is on the bucket and installed locally; the fence still
+    /// reads `Claiming` (the lease is confirmed after it).
+    ConfigInstalled {
+        /// The CONFIG's slot.
+        slot: u64,
+    },
+    /// The add is over: the lease is confirmed, the publisher is live, the
+    /// hold and the copy's pins are dropped, the intent is cleared.
+    /// [`BackendAdd::finish`] hands the lease and the publisher on.
+    Done {
+        /// The CONFIG's slot.
+        config_slot: u64,
+    },
     /// The flip is done: the own EPOCH is on the bucket and installed locally,
     /// the pins and the floor are raised. The session is held in `Claiming`:
     /// writes park, nothing cuts, no `begin` and no `confirm` yet.
@@ -165,6 +184,14 @@ pub(super) enum Stage {
     Flip,
     /// The own EPOCH is installed and the pins are raised: `Claiming`, held.
     Claiming,
+    /// The CONFIG runs (the intent `ConfigPut` may be written).
+    Config,
+    /// The CONFIG is installed; the lease is not confirmed yet.
+    ConfigInstalled,
+    /// The end runs (confirm, begin, drop the hold).
+    Ending,
+    /// Over.
+    Done,
 }
 
 /// The lease as the session holds it.
@@ -204,6 +231,12 @@ pub struct BackendAdd {
     pub(super) seal_memo: Mutex<Option<SealedControl>>,
     /// PUT attempts the claims of this session spent (the bound is per attach).
     pub(super) claim_rounds: u32,
+    pub(super) config_at: ConfigAt,
+    pub(super) end_at: EndAt,
+    /// The CONFIG's sealed bytes, kept across `Stuck` until installed.
+    pub(super) config_sealed: Option<SealedControl>,
+    /// The CONFIG's slot, once the intent names it.
+    pub(super) config_slot: Option<CommitSeq>,
 }
 
 impl std::fmt::Debug for BackendAdd {
@@ -251,6 +284,10 @@ impl BackendAdd {
             baseline: None,
             seal_memo: Mutex::new(None),
             claim_rounds: 0,
+            config_at: ConfigAt::Start,
+            end_at: EndAt::Start,
+            config_sealed: None,
+            config_slot: None,
         })
     }
 
@@ -342,11 +379,17 @@ impl BackendAdd {
                 Ok(Progress::Leased)
             }
             Stage::Copy => self.copy_round(),
-            Stage::CopyDone | Stage::Barrier | Stage::Committed | Stage::Flip | Stage::Claiming => {
-                Err(AddError::NotWired {
-                    what: "the engine's control calls (use `step_with`)",
-                })
-            }
+            Stage::CopyDone
+            | Stage::Barrier
+            | Stage::Committed
+            | Stage::Flip
+            | Stage::Claiming
+            | Stage::Config
+            | Stage::ConfigInstalled
+            | Stage::Ending
+            | Stage::Done => Err(AddError::NotWired {
+                what: "the engine's control calls (use `step_with`)",
+            }),
         }
     }
 
@@ -356,14 +399,17 @@ impl BackendAdd {
     /// its engine by value can drive it).
     ///
     /// # Errors
-    /// As [`step`](Self::step), [`barrier`](Self::barrier) and
-    /// [`flip`](Self::flip).
+    /// As [`step`](Self::step), [`barrier`](Self::barrier),
+    /// [`flip`](Self::flip), [`commit_config`](Self::commit_config) and
+    /// [`complete`](Self::complete).
     pub fn step_with(&mut self, engine: &dyn AddEngine) -> Result<Progress, AddError> {
         self.live()?;
         match self.stage {
             Stage::CopyDone | Stage::Barrier => self.barrier(engine),
             Stage::Committed | Stage::Flip => self.flip(engine),
-            Stage::Claiming => Ok(self.epoch_claimed()),
+            Stage::Claiming | Stage::Config => self.commit_config(engine),
+            Stage::ConfigInstalled | Stage::Ending => self.complete(engine),
+            Stage::Done => Ok(self.done()),
             Stage::Preflight | Stage::Bucket | Stage::Lease | Stage::Leased | Stage::Copy => {
                 self.step()
             }
