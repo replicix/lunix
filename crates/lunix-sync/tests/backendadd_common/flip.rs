@@ -628,7 +628,7 @@ pub fn expected(deps: &AddDeps) -> BTreeMap<ObjRef, u64> {
     let live = deps.live.live_set(true).expect("mark");
     let tip = deps.ports.commits.tip().expect("tip").expect("a commit");
     let floor = live.chain_floor;
-    let named = lunix_sync::backendadd::copy::named_by_window(
+    let named = lunix_sync::backendadd::testsupport::named_by_window(
         &*deps.ports.commits,
         &*deps.ports.codec,
         floor,

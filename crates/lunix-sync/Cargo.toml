@@ -14,6 +14,10 @@ workspace = true
 # Compiled out unless on (see lunix_iface::crashpoint); only lunixd's
 # crashpoints build enables it.
 crashpoints = ["lunix-iface/crashpoints"]
+# The internals of a backend add that the integration tests drive step by
+# step (`backendadd::testsupport`); never part of the public API. The crate's
+# own tests turn it on through the dev-dependency below.
+testsupport = []
 
 [dependencies]
 lunix-format.workspace = true
@@ -30,6 +34,9 @@ serde_json.workspace = true
 blake3.workspace = true
 
 [dev-dependencies]
+# The tests of this crate see the `testsupport` internals (a dev-dependency
+# cycle on itself is how cargo turns a feature on for the crate's own tests).
+lunix-sync = { path = ".", features = ["testsupport"] }
 lunix-s3fault.workspace = true
 lunix-testkit.workspace = true
 lunix-gc.workspace = true

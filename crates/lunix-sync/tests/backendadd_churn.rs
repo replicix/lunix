@@ -173,7 +173,8 @@ fn add_with_churn_gc_holds_objects() {
             assert_eq!(on_bucket.get(key), Some(size), "{mode:?}: {key} is missing");
         }
         let (_, floor) =
-            lunix_sync::backendadd::copy::local_window(&r.store, codec.as_ref()).expect("window");
+            lunix_sync::backendadd::testsupport::local_window(&r.store, codec.as_ref())
+                .expect("window");
         for seg in named_from(&r, codec.as_ref(), floor.0) {
             let key = lunix_format::paths::segment(seg);
             assert!(on_bucket.contains_key(&key), "{mode:?}: {key}");
@@ -250,7 +251,8 @@ fn add_round_keeps_what_its_mark_named_while_the_collector_runs_inside_it() {
         // The FULL the round's window will start at, and the segments only it
         // names (its chunks 0 to 3 are rewritten by the cut inside the round).
         let (tip_before, floor_before) =
-            lunix_sync::backendadd::copy::local_window(&r.store, codec.as_ref()).expect("window");
+            lunix_sync::backendadd::testsupport::local_window(&r.store, codec.as_ref())
+                .expect("window");
         let doomed: BTreeSet<ObjId> = named_from(&r, codec.as_ref(), tip_before.0);
         assert!(!doomed.is_empty(), "{mode:?}: the tip FULL names segments");
         // A journal tail for the cut inside the round.
@@ -332,7 +334,8 @@ fn add_round_keeps_what_its_mark_named_while_the_collector_runs_inside_it() {
             assert!(on_bucket.contains_key(&key), "{mode:?}: {key} was uploaded");
         }
         let (_, floor_after) =
-            lunix_sync::backendadd::copy::local_window(&r.store, codec.as_ref()).expect("window");
+            lunix_sync::backendadd::testsupport::local_window(&r.store, codec.as_ref())
+                .expect("window");
         assert!(
             floor_after > floor_before,
             "{mode:?}: the cut moved the retained roots on ({floor_before:?} to {floor_after:?})"

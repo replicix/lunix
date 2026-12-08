@@ -82,7 +82,7 @@ impl HoldPins {
     }
 
     /// Lifts the bound: the barrier was abandoned and the copy goes on.
-    pub fn unbound(&self) {
+    pub(crate) fn unbound(&self) {
         self.window_hi.store(u64::MAX, Ordering::SeqCst);
     }
 

@@ -117,7 +117,7 @@ impl BackendAdd {
     /// # Errors
     /// `OutOfOrder`, `NotLeased`, `Intent`, `Control` (seal, install), `Store`,
     /// `Local`, `Point`.
-    pub fn commit_config(&mut self, engine: &dyn AddEngine) -> Result<Progress, AddError> {
+    pub(crate) fn commit_config(&mut self, engine: &dyn AddEngine) -> Result<Progress, AddError> {
         self.live()?;
         match self.stage {
             Stage::Claiming | Stage::Config => {}
@@ -187,7 +187,7 @@ impl BackendAdd {
     ///
     /// # Errors
     /// `OutOfOrder`, `Confirm`, `Publish`, `Intent`, `Local`, `Point`.
-    pub fn complete(&mut self, _engine: &dyn AddEngine) -> Result<Progress, AddError> {
+    pub(crate) fn complete(&mut self, _engine: &dyn AddEngine) -> Result<Progress, AddError> {
         self.live()?;
         match self.stage {
             Stage::ConfigInstalled | Stage::Ending => {}

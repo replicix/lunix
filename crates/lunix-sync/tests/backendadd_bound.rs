@@ -119,8 +119,8 @@ fn barrier_bounded(fulls: u64) {
 
         let tip = CommitStore::tip(&r.store).expect("tip").expect("a commit");
         assert_eq!(tip.0, fulls, "{mode:?}: genesis and the FULLs");
-        let (_, floor) =
-            lunix_sync::backendadd::copy::local_window(&r.store, &*l.codec()).expect("the window");
+        let (_, floor) = lunix_sync::backendadd::testsupport::local_window(&r.store, &*l.codec())
+            .expect("the window");
         assert_eq!(
             floor,
             CommitSeq(0),

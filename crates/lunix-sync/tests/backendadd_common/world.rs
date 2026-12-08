@@ -12,6 +12,7 @@ use crate::lease_common::{self, Host, TestAudit};
 use lunix_format::CryptoMode;
 use lunix_iface::store::PinUnion;
 use lunix_s3::doctor::Verdict;
+use lunix_sync::backendadd::testsupport::Internals as _;
 use lunix_sync::backendadd::{AddConfig, AddDeps, AddError, BackendAdd, LeaseDeps, SwitchPins};
 use lunix_sync::lease::{Authority, LeaseConfig, Owner};
 

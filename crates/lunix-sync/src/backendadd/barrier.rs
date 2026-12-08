@@ -200,7 +200,7 @@ impl BackendAdd {
     /// `NotLeased`, `Hold`, `SpaceNotOpen`,
     /// `BarrierNeverConverges`, `LocalObjectMissing`, `CommitSlotDiffers`,
     /// `Store`, `Local`, `Point`.
-    pub fn barrier(&mut self, ctl: &dyn ControlCommits) -> Result<Progress, AddError> {
+    pub(crate) fn barrier(&mut self, ctl: &dyn ControlCommits) -> Result<Progress, AddError> {
         let out = self.barrier_inner(ctl);
         self.pre_flip_exit(&out);
         out

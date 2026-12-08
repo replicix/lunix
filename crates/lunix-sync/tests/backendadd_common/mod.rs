@@ -37,6 +37,11 @@ use lunix_testkit::{MemSpace, MemSpaceConfig, MemStore, MemStoreConfig};
 
 use crate::chain_common::{volume_uuid, Builder, Item, Vol, MODES};
 
+// The steps of a session that the tests drive one by one (glob-imported by
+// the test files with the rest of the bench).
+#[allow(unused_imports)] // each test binary uses a part of the bench
+pub use lunix_sync::backendadd::testsupport::Internals as _;
+
 pub mod liveset;
 
 pub const FAMILY_SEED: u8 = 21;

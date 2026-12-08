@@ -24,7 +24,7 @@ use lunix_format::CryptoMode;
 use lunix_iface::space::ThrottleState;
 use lunix_iface::sync::{AuthorityState, FenceState};
 use lunix_s3::{Backend, Lane};
-use lunix_sync::backendadd::copy::{local_window, named_by_window, prove_existing};
+use lunix_sync::backendadd::testsupport::{local_window, named_by_window, prove_existing};
 use lunix_sync::backendadd::{AddError, IntentStore, MemIntentStore, Phase, Progress};
 use lunix_sync::lease::{AcquireError, AcquireMode};
 use lunix_sync::publish::{Local as LocalObj, ObjRef};
@@ -109,9 +109,11 @@ fn add_copy_window_follows_the_chain_floor() {
     else {
         panic!("the intent is Copying");
     };
-    let (_, floor) =
-        lunix_sync::backendadd::copy::local_window(&*add_deps_commits(&l, &r, &host), &*l.codec())
-            .expect("window");
+    let (_, floor) = lunix_sync::backendadd::testsupport::local_window(
+        &*add_deps_commits(&l, &r, &host),
+        &*l.codec(),
+    )
+    .expect("window");
     assert_eq!(window_lo, floor.0);
     assert_eq!(l.holds().window_lo(), floor.0);
     drop(add);

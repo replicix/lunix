@@ -450,7 +450,7 @@ impl BackendAdd {
     /// `SpaceNotOpen` (after the abort), `Lease`, `ReacquireExhausted`,
     /// `ForeignObject`, `SizeMismatch`, `LocalObjectMissing`, `Store`, `Local`,
     /// `Point`; every one leaves the session able to run the round again.
-    pub fn copy_round(&mut self) -> Result<Progress, AddError> {
+    pub(crate) fn copy_round(&mut self) -> Result<Progress, AddError> {
         let out = self.copy_round_inner();
         self.pre_flip_exit(&out);
         out
@@ -560,7 +560,7 @@ impl BackendAdd {
     ///
     /// # Errors
     /// Every refusal of the preflight, typed.
-    pub fn preflight(&mut self) -> Result<&Preflight, AddError> {
+    pub(crate) fn preflight(&mut self) -> Result<&Preflight, AddError> {
         self.live()?;
         if self.pf.is_none() {
             self.status.phase = StatusPhase::Preflight;
@@ -585,7 +585,7 @@ impl BackendAdd {
     ///
     /// # Errors
     /// As [`bucket::run_steps_1_2`](super::bucket), and step 0's.
-    pub fn bucket_objects(&mut self) -> Result<&Found, AddError> {
+    pub(crate) fn bucket_objects(&mut self) -> Result<&Found, AddError> {
         self.live()?;
         self.preflight()?;
         if self.found.is_none() {
@@ -608,7 +608,7 @@ impl BackendAdd {
     ///
     /// # Errors
     /// `Lease`, `Store`, `Local`, `Point`.
-    pub fn acquire_lease(&mut self) -> Result<(), AddError> {
+    pub(crate) fn acquire_lease(&mut self) -> Result<(), AddError> {
         self.live()?;
         if matches!(self.lease, Lease::None) {
             self.status.phase = StatusPhase::Lease;
@@ -631,7 +631,7 @@ impl BackendAdd {
     /// flip; [`AddError::NotLeased`] before step 3;
     /// [`AddError::ReacquireExhausted`] past the bound; the acquire's own
     /// answer otherwise (`Lease(LeaseHeld)` when another host took the lease).
-    pub fn reacquire_if_fenced(&mut self) -> Result<bool, AddError> {
+    pub(crate) fn reacquire_if_fenced(&mut self) -> Result<bool, AddError> {
         match &mut self.lease {
             Lease::None => Err(AddError::NotLeased),
             Lease::Armed(_) => Err(AddError::ReacquireAfterArming),
@@ -645,7 +645,7 @@ impl BackendAdd {
     ///
     /// # Errors
     /// [`AddError::NotLeased`] before step 3.
-    pub fn arm_authority(&mut self) -> Result<Authority, AddError> {
+    pub(crate) fn arm_authority(&mut self) -> Result<Authority, AddError> {
         match std::mem::replace(&mut self.lease, Lease::None) {
             Lease::None => Err(AddError::NotLeased),
             Lease::Held(h) => {
@@ -669,7 +669,7 @@ impl BackendAdd {
     /// # Errors
     /// `Intent` when the record cannot be written (the window is unchanged),
     /// [`AddError::OutOfOrder`] from a phase that is not a copy phase.
-    pub fn slide_window(&mut self, to: u64) -> Result<bool, AddError> {
+    pub(crate) fn slide_window(&mut self, to: u64) -> Result<bool, AddError> {
         self.live()?;
         let intent = self.intent.clone().ok_or(AddError::OutOfOrder {
             wanted: "preflight",
@@ -707,7 +707,11 @@ impl BackendAdd {
     ///
     /// # Errors
     /// `Intent` when the record cannot be written.
-    pub fn record_held(&mut self, before_slide: u64, after_slide: u64) -> Result<u64, AddError> {
+    pub(crate) fn record_held(
+        &mut self,
+        before_slide: u64,
+        after_slide: u64,
+    ) -> Result<u64, AddError> {
         self.live()?;
         let before = self.peak.bytes();
         let peak = self.peak.record(before_slide, after_slide);
@@ -728,7 +732,7 @@ impl BackendAdd {
     ///
     /// # Errors
     /// [`AddError::SpaceNotOpen`], or the abort's own error.
-    pub fn check_space(&mut self) -> Result<(), AddError> {
+    pub(crate) fn check_space(&mut self) -> Result<(), AddError> {
         self.live()?;
         match holds::check_space(&*self.deps.space) {
             Ok(()) => Ok(()),
@@ -786,8 +790,11 @@ impl BackendAdd {
     }
 
     /// Takes over the barrier's control hold: the session now keeps it across
-    /// errors and leaks it on a drop past the point of no return.
-    pub fn adopt_hold(&mut self, hold: ControlHold) {
+    /// errors and leaks it on a drop past the point of no return. The tests
+    /// that drive a hold of their own use it; the session takes its own at the
+    /// barrier.
+    #[cfg(feature = "testsupport")]
+    pub(crate) fn adopt_hold(&mut self, hold: ControlHold) {
         self.hold = Some(hold);
     }
 
