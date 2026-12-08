@@ -112,6 +112,7 @@ impl Inner {
         let Coord {
             tip,
             retained,
+            newest_config,
             collector,
             moved: self_moved,
             ..
@@ -126,6 +127,7 @@ impl Inner {
                 map_root: tip.map_root,
                 chain_floor: tip.chain_floor,
                 high_water_mark: high_water(retained),
+                newest_config: *newest_config,
             },
             pins: &*self.pins,
             map: &*self.map,

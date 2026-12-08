@@ -173,6 +173,9 @@ impl Inner {
             epoch: common.epoch,
             created_at: common.created_at,
         };
+        if commit.kind() == CommitKind::Config {
+            co.newest_config = Some(seq);
+        }
         co.retained.push(commit);
         co.sealed = None;
         // The file is durable and exists: the ledger counts it as recovery

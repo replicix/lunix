@@ -81,6 +81,8 @@ pub(crate) struct Recovered {
     /// The newest commit of any kind.
     pub(crate) chain_tip: ChainTip,
     pub(crate) retained: Vec<Commit>,
+    /// The newest CONFIG at or below the chain tip, which GC keeps (S-5).
+    pub(crate) newest_config: Option<CommitSeq>,
     /// M-1: the rollback floor a held open with a backend found *above* its
     /// chain tip (the attach raised it to the bucket's tip, the local chain
     /// is a few control commits short): the engine is behind and takes only
@@ -292,26 +294,22 @@ fn newest_full(
     }
 }
 
-/// The `commit_seq` of the newest CONFIG commit when it names a backend
-/// (`!detached` with at least one backend), `None` when the newest CONFIG
-/// detaches the volume or no CONFIG exists. The retained window is looked at
-/// first; a CONFIG below `chain_floor` is found by listing the store and
-/// opening downwards (holes are legal there: GC deletes below the floor, and
-/// keeps the newest CONFIG). A commit that does not open ends the open: a
-/// CONFIG that cannot be read must not read as "no backend".
-fn newest_backend_config(
+/// The newest CONFIG commit at or below the chain tip, `None` when the chain
+/// holds none. The retained window is looked at first; a CONFIG below
+/// `chain_floor` is found by listing the store and opening downwards (holes
+/// are legal there: GC deletes below the floor, and keeps the newest CONFIG,
+/// FZ7). A commit that does not open ends the open: a CONFIG that cannot be
+/// read must not read as "no CONFIG" (S-5).
+fn newest_config(
     d: &EngineDeps,
     retained: &[Commit],
     chain_floor: CommitSeq,
-) -> std::result::Result<Option<CommitSeq>, OpenError> {
-    let names_backend = |c: &lunix_format::commit::ConfigCommit| {
-        (!c.detached && !c.backends.is_empty()).then_some(c.common.commit_seq)
-    };
+) -> std::result::Result<Option<lunix_format::commit::ConfigCommit>, OpenError> {
     if let Some(c) = retained.iter().rev().find_map(|c| match c {
         Commit::Config(c) => Some(c),
         _ => None,
     }) {
-        return Ok(names_backend(c));
+        return Ok(Some(c.clone()));
     }
     let below: Vec<_> = d
         .commits
@@ -322,10 +320,15 @@ fn newest_backend_config(
     for info in below.iter().rev() {
         let bytes = d.commits.get(info.seq)?;
         if let Commit::Config(c) = d.commit_codec.open_commit(info.seq, &bytes)? {
-            return Ok(names_backend(&c));
+            return Ok(Some(c));
         }
     }
     Ok(None)
+}
+
+/// Whether `config` names a backend (`!detached` with at least one backend).
+fn names_backend(config: &lunix_format::commit::ConfigCommit) -> bool {
+    !config.detached && !config.backends.is_empty()
 }
 
 pub(crate) fn recover(
@@ -414,9 +417,12 @@ pub(crate) fn recover(
     }
     // FZ6, before anything is swept or written: a volume whose newest CONFIG
     // names a backend is opened with a lease or not at all.
+    let newest_config = newest_config(d, &retained, tip.chain_floor)?;
     if d.authority.epoch() == lunix_format::Epoch(0) {
-        if let Some(config) = newest_backend_config(d, &retained, tip.chain_floor)? {
-            return Err(OpenError::BackendWithoutAuthority { config });
+        if let Some(config) = newest_config.as_ref().filter(|c| names_backend(c)) {
+            return Err(OpenError::BackendWithoutAuthority {
+                config: config.common.commit_seq,
+            });
         }
     }
     let mut named_segments: HashSet<SegId> = HashSet::new();
@@ -608,6 +614,7 @@ pub(crate) fn recover(
             created_at: chain_common.created_at,
         },
         retained,
+        newest_config: newest_config.map(|c| c.common.commit_seq),
         behind,
         map,
         stats,

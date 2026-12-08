@@ -215,6 +215,7 @@ fn mark_cost() {
             map_root: tip.map_root,
             chain_floor: tip.chain_floor,
             high_water_mark: high_water(&retained),
+            newest_config: None,
         },
         pins: &store,
         map: &map,

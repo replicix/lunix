@@ -136,6 +136,10 @@ pub(crate) struct Coord {
     /// The retained commits of every kind, `chain_floor ..= chain_tip`,
     /// authenticated.
     pub(crate) retained: Vec<Commit>,
+    /// The newest CONFIG at or below the chain tip (S-5): GC keeps that commit
+    /// object whatever `chain_floor` says, and finds no CONFIG by opening
+    /// commits itself.
+    pub(crate) newest_config: Option<CommitSeq>,
     /// The control hold in force (`HoldGuard::id`): no cut starts while it is
     /// set. The mutex is not kept for the hold's life (D1); this is.
     pub(crate) hold: Option<u64>,
@@ -234,6 +238,7 @@ impl Coord {
             tip: rec.tip.clone(),
             chain_tip: rec.chain_tip,
             retained: rec.retained.clone(),
+            newest_config: rec.newest_config,
             hold: held.then_some(1),
             next_hold: u64::from(held),
             initial_hold_pending: held,
@@ -1608,12 +1613,12 @@ impl Inner {
             return;
         };
         let tip = v.tip.commit_seq;
+        let keep_floor = keep_floor(v);
         let now = self.clock.monotonic();
         let ready = {
             let mut t = lock(refs);
             let ready = t.ready(keep_floor, skip, crate::refs::OFFER_MAX);
             t.note_ready(&ready, now);
-        let keep_floor = keep_floor(v);
             ready
         };
         if ready.is_empty() {

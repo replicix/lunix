@@ -47,7 +47,7 @@ use lunix_format::gcfile::Condemned;
 use lunix_format::local::SpaceSettings;
 use lunix_format::node::DataEntry;
 use lunix_format::paths::local as lpath;
-use lunix_format::{ChunkId, Hint, IdLen, ObjId};
+use lunix_format::{ChunkId, CommitSeq, Hint, IdLen, ObjId};
 use lunix_gc::mark::Root;
 use lunix_gc::{grace_floor, CondemnedList, FloorSource, Gc, GcConfig, Liveness, ObjectRef};
 use lunix_iface::clock::{Clock, ManualClock, SystemClock};
@@ -327,6 +327,40 @@ impl SpaceGate for OfflineSpace {
     }
 }
 
+/// The newest CONFIG at or below the tip, as the engine finds it (S-5): the
+/// verified window first, then the commits below it, newest first. A commit
+/// that is listed and does not open fails the pass.
+fn newest_config(s: &Session, f: &Facts) -> Result<Option<CommitSeq>> {
+    if let Some(r) = f
+        .retained
+        .iter()
+        .rev()
+        .find(|r| matches!(r.commit, Commit::Config(_)))
+    {
+        return Ok(Some(r.seq));
+    }
+    let Some(first) = f.retained.first().map(|r| r.seq) else {
+        return Ok(None);
+    };
+    let mut below: Vec<_> = s
+        .vol
+        .list()?
+        .into_iter()
+        .filter(|i| i.seq < first)
+        .collect();
+    below.sort_unstable_by_key(|i| i.seq);
+    for info in below.iter().rev() {
+        let bytes = s.vol.get(info.seq)?;
+        if matches!(
+            s.commit_codec().open_commit(info.seq, &bytes)?,
+            Commit::Config(_)
+        ) {
+            return Ok(Some(info.seq));
+        }
+    }
+    Ok(None)
+}
+
 /// Everything a [`GcView`] borrows besides the session, owned for one call.
 struct Parts {
     retained: Vec<Commit>,
@@ -351,6 +385,7 @@ impl Parts {
             tip.full.size / u64::from(s.desc.chunk_size),
             MapConfig::new(s.desc.map_fanout, s.desc.id_len).with_cache_max(32 << 20),
         )?;
+        let newest_config = newest_config(s, f)?;
         Ok(Self {
             retained: f.retained.iter().map(|r| r.commit.clone()).collect(),
             tip: TipInfo {
@@ -358,6 +393,7 @@ impl Parts {
                 map_root: tip.full.map_root,
                 chain_floor: tip.full.chain_floor,
                 high_water_mark: f.high_water,
+                newest_config,
             },
             map,
             clock: ManualClock::new(SystemClock.now()),

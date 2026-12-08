@@ -398,6 +398,7 @@ fn a_pass_over_four_million_chunks_stays_within_its_step_budgets() {
             map_root: v.tip.map_root,
             chain_floor: v.tip.chain_floor,
             high_water_mark: high_water(&v.retained),
+            newest_config: None,
         },
         pins: &store,
         map: &cmap,
