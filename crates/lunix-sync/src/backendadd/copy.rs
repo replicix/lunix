@@ -519,16 +519,20 @@ fn one(env: &RoundEnv<'_>, budget: &Budget, threshold: u64, item: Item) -> Resul
     };
     let key = env.data.volume_key(&rel).map_err(AddError::Store)?;
     let held = budget.take(len);
-    let out = put_or_prove(env, &key, obj, len, threshold, &rel);
+    let out = put_or_prove(env, &key, item, len, threshold, &rel);
     budget.give(held);
     let done = out?;
     point!(env.points, "copy.after_object")?;
     Ok(done)
 }
 
-fn open_local(env: &RoundEnv<'_>, obj: ObjRef, rel: &str) -> Result<Local, AddError> {
-    match env.local.open(obj) {
-        Ok(l) => Ok(l),
+/// Opens a local object. `Ok(None)`: it vanished since `len` and no FULL of
+/// the window names it (a collector or a compaction took it: a re-mark, S-7,
+/// review 28 M3); one the window names is damage.
+fn open_local(env: &RoundEnv<'_>, item: Item, rel: &str) -> Result<Option<Local>, AddError> {
+    match env.local.open(item.obj) {
+        Ok(l) => Ok(Some(l)),
+        Err(Error::NotFound { .. }) if !item.named => Ok(None),
         Err(Error::NotFound { .. }) => Err(AddError::LocalObjectMissing {
             key: rel.to_owned(),
         }),
@@ -539,11 +543,12 @@ fn open_local(env: &RoundEnv<'_>, obj: ObjRef, rel: &str) -> Result<Local, AddEr
 fn put_or_prove(
     env: &RoundEnv<'_>,
     key: &ObjectKey,
-    obj: ObjRef,
+    item: Item,
     len: u64,
     threshold: u64,
     rel: &str,
 ) -> Result<Done, AddError> {
+    let obj = item.obj;
     let size_checked = |remote: u64| {
         if remote == len {
             Ok(())
@@ -558,14 +563,18 @@ fn put_or_prove(
     match env.data.head(key) {
         Ok(info) => {
             size_checked(info.size)?;
-            let local = open_local(env, obj, rel)?;
+            let Some(local) = open_local(env, item, rel)? else {
+                return Ok(Done::Gone);
+            };
             prove_existing(env.data, key, obj, &local)?;
             return Ok(Done::Proved);
         }
         Err(Error::NotFound { .. }) => {}
         Err(e) => return Err(AddError::Store(e)),
     }
-    let local = open_local(env, obj, rel)?;
+    let Some(local) = open_local(env, item, rel)? else {
+        return Ok(Done::Gone);
+    };
     if local.len() != len {
         return Err(AddError::Local(Error::invalid(
             "a local object changed size while it was copied",
@@ -583,7 +592,9 @@ fn put_or_prove(
         // else): the same proof as a found object.
         Created::Exists { size } => {
             size_checked(size)?;
-            let local = open_local(env, obj, rel)?;
+            let Some(local) = open_local(env, item, rel)? else {
+                return Ok(Done::Gone);
+            };
             prove_existing(env.data, key, obj, &local)?;
             Ok(Done::Proved)
         }

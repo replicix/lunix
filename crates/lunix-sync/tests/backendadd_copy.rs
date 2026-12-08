@@ -429,6 +429,97 @@ fn add_copy_a_vanished_live_object_is_a_remark_and_a_vanished_named_one_is_damag
     drop(add);
 }
 
+/// Review 28 M3: an object that no window FULL names and that vanishes between
+/// the `len` and the `open` (a collector or a compaction took it) is a
+/// re-mark, not local damage; one a window FULL names is damage even then.
+#[test]
+fn add_copy_an_object_that_vanishes_between_len_and_open_is_a_remark() {
+    use lunix_sync::backendadd::{LiveSet, LiveSetSource};
+    use lunix_sync::publish::LocalObjects;
+    struct WithGhost(Arc<dyn LiveSetSource>, lunix_format::ObjId);
+    impl LiveSetSource for WithGhost {
+        fn live_set(&self, with_pins: bool) -> lunix_iface::Result<LiveSet> {
+            let mut s = self.0.live_set(with_pins)?;
+            s.segments.insert(self.1, 4096);
+            Ok(s)
+        }
+    }
+    /// `len` answers for `victim`, `open` says it is gone.
+    struct Vanishing {
+        inner: Arc<dyn LocalObjects>,
+        victim: ObjRef,
+        opens: std::sync::atomic::AtomicU32,
+    }
+    impl LocalObjects for Vanishing {
+        fn len(&self, obj: ObjRef) -> lunix_iface::Result<u64> {
+            if obj == self.victim {
+                return Ok(4096);
+            }
+            self.inner.len(obj)
+        }
+        fn open(&self, obj: ObjRef) -> lunix_iface::Result<LocalObj> {
+            if obj == self.victim {
+                self.opens.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                return Err(lunix_iface::Error::NotFound { what: "segment" });
+            }
+            self.inner.open(obj)
+        }
+    }
+    // Unnamed: a re-mark.
+    let (l, r) = Local::with_data(CryptoMode::Plain);
+    let host = l.rig.host("a");
+    let mut deps = l.add_deps(&r, Arc::new(MemIntentStore::new()), &host, open_space());
+    let ghost = lunix_format::ObjId::from_raw(9_999).expect("id");
+    deps.live = Arc::new(WithGhost(deps.live.clone(), ghost));
+    let vanishing = Arc::new(Vanishing {
+        inner: deps.local.clone(),
+        victim: ObjRef::Segment(ghost),
+        opens: std::sync::atomic::AtomicU32::new(0),
+    });
+    deps.local = vanishing.clone();
+    let mut cfg = l.add_config();
+    cfg.barrier_bytes = u64::MAX;
+    let mut add = open_run(&l, cfg, deps);
+    let p = loop {
+        let p = add.step().expect("a vanished unnamed object is no error");
+        if !matches!(
+            p,
+            Progress::Preflighted { .. } | Progress::BucketReady | Progress::Leased
+        ) {
+            break p;
+        }
+    };
+    assert!(matches!(p, Progress::Copied { round: 1, .. }), "{p:?}");
+    assert!(
+        vanishing.opens.load(std::sync::atomic::Ordering::SeqCst) >= 1,
+        "the object passed `len` and met the missing `open`"
+    );
+    drop(add);
+
+    // Named by a window FULL: damage.
+    let (l, r) = Local::with_data(CryptoMode::Plain);
+    let host = l.rig.host("a");
+    let mut deps = l.add_deps(&r, Arc::new(MemIntentStore::new()), &host, open_space());
+    let (tip, floor) = local_window(&*deps.ports.commits, &*deps.ports.codec).expect("the window");
+    let named =
+        named_by_window(&*deps.ports.commits, &*deps.ports.codec, floor, tip).expect("named");
+    let victim = *named
+        .iter()
+        .find(|o| matches!(o, ObjRef::Segment(_)))
+        .expect("a named segment");
+    deps.local = Arc::new(Vanishing {
+        inner: deps.local.clone(),
+        victim,
+        opens: std::sync::atomic::AtomicU32::new(0),
+    });
+    let mut add = open_run(&l, l.add_config(), deps);
+    let err = run_copy(&mut add).expect_err("damage");
+    assert!(
+        matches!(err, AddError::LocalObjectMissing { .. }),
+        "{err:?}"
+    );
+}
+
 /// The lease is checked before anything is sent: a thief's lease stops the
 /// round typed, with no object on the bucket.
 #[test]
