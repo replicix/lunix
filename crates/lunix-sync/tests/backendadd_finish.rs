@@ -238,10 +238,7 @@ fn add_idle_then_first_write_is_not_stalled() {
         pressure.level(),
         pressure.unsynced_bytes(),
     );
-    let done = stack::with_clock_kick(&l.rig.clock, || {
-        f.publisher
-            .drain(CommitSeq(config_slot), Duration::from_secs(60))
-    });
+    let done = wait_tip(&l, &f.publisher, CommitSeq(config_slot));
     // After the P5 of the EPOCH and the CONFIG: the tail only.
     let (level, unsynced) = (pressure.level(), pressure.unsynced_bytes());
     // A write that would park for good is not issued: the assertions below
@@ -259,7 +256,11 @@ fn add_idle_then_first_write_is_not_stalled() {
         PressureLevel::Stalled,
         "unsynced {unsynced_after_add} right after the add"
     );
-    assert!(matches!(done, Ok(Drained::Done)), "{done:?}");
+    assert_eq!(
+        done,
+        Ok(()),
+        "the publisher confirmed the EPOCH and the CONFIG"
+    );
     assert!(unsynced < 1 << 20, "unsynced {unsynced}");
     assert_eq!(level, PressureLevel::Clear);
     assert_ne!(level_after_write, PressureLevel::Stalled);

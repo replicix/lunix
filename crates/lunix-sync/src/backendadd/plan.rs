@@ -229,8 +229,11 @@ pub fn open_plan(
                 });
             }
             // Class B: the tip is an EPOCH at or above the announced slot.
+            // The tip is an EPOCH of the dead tenure, or a CONFIG a restart's
+            // claim adopted from the bucket (it names no backend of ours: one
+            // that does is class C above).
             let tip_marker_is_tip = facts.marker.is_some_and(|m| m.seq == facts.tip_seq);
-            if facts.tip_kind != CommitKind::Epoch
+            if !matches!(facts.tip_kind, CommitKind::Epoch | CommitKind::Config)
                 || !tip_marker_is_tip
                 || facts.tip_seq.0 < mark.epoch_slot
                 || facts.tip_epoch > lease_epoch
@@ -417,6 +420,44 @@ mod tests {
         full.tip_kind = CommitKind::Full;
         assert!(matches!(
             plan(&i, &full),
+            Err(IntentError::Inconsistent { .. })
+        ));
+    }
+
+    /// A restart's claim adopted a CONFIG of the dead tenure and died before
+    /// its own EPOCH: the tip is that CONFIG (it names no backend of ours), and
+    /// the open is class B, held, not inconsistent.
+    #[test]
+    fn a_class_b_tip_that_is_an_adopted_config_is_held() {
+        let mut adopted = own_epoch(11, 1);
+        adopted.tip_kind = CommitKind::Config;
+        adopted.marker = Some(Marker {
+            seq: CommitSeq(11),
+            kind: CommitKind::Config,
+            epoch: 1,
+        });
+        adopted.newest_config = Some(vec!["other".to_owned()]);
+        for p in [epoch_put(), config_put()] {
+            assert!(matches!(
+                plan(&phase(p), &adopted).expect("plan"),
+                OpenPlan::Held {
+                    class: HeldClass::B,
+                    ..
+                }
+            ));
+        }
+        // Not our CONFIG when it is below the announced slot, or of a later
+        // tenure than the intent names.
+        let mut low = adopted.clone();
+        low.tip_seq = CommitSeq(9);
+        assert!(matches!(
+            plan(&phase(epoch_put()), &low),
+            Err(IntentError::Inconsistent { .. })
+        ));
+        let mut later = adopted;
+        later.tip_epoch = 5;
+        assert!(matches!(
+            plan(&phase(epoch_put()), &later),
             Err(IntentError::Inconsistent { .. })
         ));
     }

@@ -48,10 +48,11 @@ use super::holds::{self, HeldPeak, HoldPins};
 use super::intent::{Intent, Phase};
 use super::lease::{LeaseDeps, LeaseHolder};
 use super::preflight::{self, AuthorityProbe, Preflight, PreflightDeps};
+use super::resume::Resumed;
 use super::status::{AddStatus, BarrierAbort, StatusPhase, StuckReason};
 use super::switch::SwitchPins;
 use crate::chain::Claimed;
-use crate::lease::{Authority, Released};
+use crate::lease::Authority;
 use crate::publish::{LocalObjects, Publisher};
 
 /// What the caller passes in; the library builds none of it.
@@ -237,6 +238,8 @@ pub struct BackendAdd {
     pub(super) config_sealed: Option<SealedControl>,
     /// The CONFIG's slot, once the intent names it.
     pub(super) config_slot: Option<CommitSeq>,
+    /// Set by `resume`: the session runs a held open's flip.
+    pub(super) resumed: Option<Resumed>,
 }
 
 impl std::fmt::Debug for BackendAdd {
@@ -288,6 +291,7 @@ impl BackendAdd {
             end_at: EndAt::Start,
             config_sealed: None,
             config_slot: None,
+            resumed: None,
         })
     }
 
@@ -706,22 +710,16 @@ impl BackendAdd {
             self.deps.ports.intents.store(&next)?;
             self.intent = Some(next);
         }
-        self.hold = None;
-        self.barrier = None;
-        self.deps.pins.drop_holds();
-        if let Some(a) = self.authority() {
-            // Best effort: an unconfirmed release lets the lease expire.
-            if a.release() == Released::NotConfirmed {
-                tracing::warn!(
-                    backend = %self.cfg.backend_id,
-                    "the lease release was not confirmed; it expires on its own"
-                );
-            }
-        }
-        self.lease = Lease::None;
-        self.aborted = true;
-        self.status.phase = StatusPhase::Idle;
+        self.end_unfinished();
         Ok(())
+    }
+
+    pub(super) fn is_aborted(&self) -> bool {
+        self.aborted
+    }
+
+    pub(super) fn mark_aborted(&mut self) {
+        self.aborted = true;
     }
 
     pub(super) fn live(&self) -> Result<(), AddError> {

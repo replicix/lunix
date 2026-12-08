@@ -18,8 +18,9 @@
 //! 3. The PUT on the bucket first (`Lane::Flush`): created, or `Exists` with
 //!    our bytes, goes on; an ambiguous outcome is `Stuck`; an occupant of an
 //!    equal or higher epoch calls `Authority::note_commit_lost` and stops
-//!    typed (`Fenced`); a lower-epoch occupant is the resume driver's
-//!    (`ConfigSlotOccupied`). `backendadd.after_config_put`.
+//!    typed (`Fenced`); a lower-epoch occupant is `adopt`ed, the flip claims
+//!    again on top of it and a new CONFIG follows (`ConfigSlotOccupied`, see
+//!    `resume.rs`). `backendadd.after_config_put`.
 //! 4. `install`, then `backendadd.after_config`: the local chain names the
 //!    backend. The fence still reads `Claiming`.
 //!
@@ -142,6 +143,15 @@ impl BackendAdd {
         }
         if self.config_at == ConfigAt::Sealed {
             if let Some(reason) = self.put_config()? {
+                if reason == StuckReason::ConfigSlotOccupied {
+                    // The resume driver's row: adopt, claim again, new CONFIG.
+                    if let Some(stop) = self.adopt_config_occupant(engine)? {
+                        self.status.stop_reason = Some(stop);
+                        return Ok(Progress::Stuck { reason: stop });
+                    }
+                    self.status.stop_reason = None;
+                    return self.flip(engine);
+                }
                 self.status.stop_reason = Some(reason);
                 return Ok(Progress::Stuck { reason });
             }

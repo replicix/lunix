@@ -185,6 +185,15 @@ impl LeaseHolder {
         })
     }
 
+    /// A holder over a lease that was won before the engine opened (a resume
+    /// of class B opens with it). Its renewer runs already.
+    pub(crate) fn from_authority(authority: Authority) -> Self {
+        Self {
+            authority,
+            reacquires: 0,
+        }
+    }
+
     /// `backendadd.after_lease`: the lease is won and renewed.
     ///
     /// # Errors

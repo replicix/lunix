@@ -53,7 +53,7 @@ use super::session::{BackendAdd, Progress, Stage};
 use super::status::{BarrierAbort, StatusPhase, StuckReason};
 use super::switch::EngineAdmitted;
 use crate::chain::{ClaimError, ClaimPoints, EpochClaim, ReconciledTip, MAX_CLAIM_ROUNDS};
-use crate::lease::RenewOutcome;
+use crate::lease::{Authority, RenewOutcome};
 use crate::publish::{PublishConfig, PublishDeps, Publisher};
 
 /// How far the flip got; each step complete with its crash point.
@@ -169,6 +169,17 @@ impl BackendAdd {
                 what: "the flip's wrappers and stores",
             });
         }
+        if self.flip_at == FlipAt::Start && self.resumed.is_some() {
+            // A resume is past the point of no return: nothing is abandoned
+            // and the hold is never released, whatever the lease says.
+            if let Some(reason) = self.prepare_resume(engine)? {
+                self.status.stop_reason = Some(reason);
+                return Ok(Progress::Stuck { reason });
+            }
+            self.status.stop_reason = None;
+            self.stage = Stage::Flip;
+            self.flip_at = FlipAt::Intent;
+        }
         if self.flip_at == FlipAt::Start {
             match self.prepare_flip(engine) {
                 Ok(None) => {}
@@ -225,14 +236,17 @@ impl BackendAdd {
         }
     }
 
-    /// S-1, the baseline, the publisher and the `EpochPut` intent. `Some(cause)`
-    /// abandons the barrier.
-    fn prepare_flip(&mut self, engine: &dyn AddEngine) -> Result<Option<BarrierAbort>, AddError> {
-        let since = self.since()?;
-        let flip = self.deps.flip.clone().ok_or(AddError::NotWired {
-            what: "the flip's wrappers and stores",
-        })?;
-        let authority = self.authority().cloned().ok_or(AddError::NotLeased)?;
+    /// S-1: one renewal, the validity it leaves, the fence reading `Claiming`
+    /// and the engine's waker. `Some(cause)` is a lease that cannot carry the
+    /// flip.
+    ///
+    /// # Errors
+    /// [`AddError::NotClaiming`] for a lease that reads `Live`.
+    pub(super) fn lease_health(
+        &self,
+        engine: &dyn AddEngine,
+        authority: &Authority,
+    ) -> Result<Option<BarrierAbort>, AddError> {
         // One renewal now; what is left must carry the whole flip.
         if authority.renew_once() == RenewOutcome::Fenced {
             return Ok(Some(BarrierAbort::Fenced));
@@ -258,9 +272,18 @@ impl BackendAdd {
         }
         // Set once; a second call (a retried step) is ignored.
         let _already_set = !authority.set_waker(engine.waker());
-        if self.over_budget(since) {
-            return Ok(Some(BarrierAbort::Budget));
-        }
+        Ok(None)
+    }
+
+    /// The baseline read under the hold (M-2) and the idle publisher.
+    pub(super) fn open_publisher(
+        &mut self,
+        engine: &dyn AddEngine,
+        authority: &Authority,
+    ) -> Result<(), AddError> {
+        let flip = self.deps.flip.clone().ok_or(AddError::NotWired {
+            what: "the flip's wrappers and stores",
+        })?;
         // Under the hold: no cut moves bytes between the two figures.
         if self.baseline.is_none() {
             self.baseline = Some(EngineAdmitted::baseline(
@@ -274,7 +297,7 @@ impl BackendAdd {
                 PublishDeps {
                     backend: d.lease.data.clone(),
                     auth: authority.clone(),
-                    clock,
+                    clock: d.lease.clock.clone(),
                     commits: d.ports.commits.clone(),
                     codec: d.ports.codec.clone(),
                     dir: d.ports.dir.clone(),
@@ -288,6 +311,21 @@ impl BackendAdd {
             )?;
             self.publisher = Some(publisher);
         }
+        Ok(())
+    }
+
+    /// S-1, the baseline, the publisher and the `EpochPut` intent. `Some(cause)`
+    /// abandons the barrier.
+    fn prepare_flip(&mut self, engine: &dyn AddEngine) -> Result<Option<BarrierAbort>, AddError> {
+        let since = self.since()?;
+        let authority = self.authority().cloned().ok_or(AddError::NotLeased)?;
+        if let Some(cause) = self.lease_health(engine, &authority)? {
+            return Ok(Some(cause));
+        }
+        if self.over_budget(since) {
+            return Ok(Some(BarrierAbort::Budget));
+        }
+        self.open_publisher(engine, &authority)?;
         let mark = self
             .barrier
             .as_ref()

@@ -227,6 +227,38 @@ impl Local {
         }
     }
 
+    /// The local seams over `store` (a directory that holds the keyring).
+    pub fn ports(&self, store: &MemStore, intents: Arc<MemIntentStore>) -> Ports {
+        let dir = TestDir {
+            inner: store.clone(),
+            path: self.tmp.path().join(volume_uuid().to_string()),
+        };
+        Ports {
+            dir: Arc::new(dir),
+            commits: Arc::new(store.clone()),
+            codec: self.codec(),
+            intents,
+            points: self.points.clone(),
+        }
+    }
+
+    /// The lease step's seams on `host`.
+    pub fn lease_deps(&self, host: &crate::lease_common::Host) -> LeaseDeps {
+        LeaseDeps {
+            lease: host.backend.clone(),
+            data: host.backend.clone(),
+            codec: self.rig.vol.crypto.meta().clone(),
+            clock: self.rig.clock.clone(),
+            owner: Owner {
+                host: host.name.clone(),
+                cluster: String::new(),
+            },
+            config: self.lease_config(),
+            own: host.own.clone(),
+            audit: Arc::new(crate::backendadd_common::NullAudit),
+        }
+    }
+
     /// The deps of a session over the running engine: its own store (behind a
     /// directory that holds the keyring), the sealed objects, the collector's
     /// mark, the volume's pin source. `intents` is the durable record, `host`
@@ -241,35 +273,13 @@ impl Local {
         let store = r.store.clone();
         let local = Arc::new(MemLocalObjects::new(store.clone()));
         local.bind_index(r.index.clone());
-        let dir = TestDir {
-            inner: store.clone(),
-            path: self.tmp.path().join(volume_uuid().to_string()),
-        };
         AddDeps {
-            ports: Ports {
-                dir: Arc::new(dir),
-                commits: Arc::new(store.clone()),
-                codec: self.codec(),
-                intents,
-                points: self.points.clone(),
-            },
+            ports: self.ports(&store, intents),
             probe: Arc::new(crate::backendadd_common::FixedProbe(Ok(
                 lunix_s3::doctor::Verdict::Authority,
             ))),
             space,
-            lease: LeaseDeps {
-                lease: host.backend.clone(),
-                data: host.backend.clone(),
-                codec: self.rig.vol.crypto.meta().clone(),
-                clock: self.rig.clock.clone(),
-                owner: Owner {
-                    host: host.name.clone(),
-                    cluster: String::new(),
-                },
-                config: self.lease_config(),
-                own: host.own.clone(),
-                audit: Arc::new(crate::backendadd_common::NullAudit),
-            },
+            lease: self.lease_deps(host),
             holds: self.holds(),
             pins: self.w.pins.clone(),
             local,
@@ -636,4 +646,178 @@ pub fn open_run(l: &Local, cfg: AddConfig, deps: AddDeps) -> Run<'_> {
         l,
         add: Some(BackendAdd::open(cfg, deps).expect("open")),
     }
+}
+
+// ------------------------------------------------- the restart, as the stack does it
+
+use lunix_iface::store::VolumeDir;
+use lunix_sync::backendadd::{
+    acquire_for_open, finish_resumed, open_plan, ChainFacts, HeldClass, IntentStore, OpenPlan,
+};
+use lunix_sync::lease::Authority;
+
+/// A volume reopened after a process death, by what the plan says.
+pub struct Reopened {
+    pub plan: OpenPlan,
+    pub r: Running,
+    /// The engine's initial hold, for a held open.
+    pub hold: Option<ControlHold>,
+    /// The lease won before the open (class B and class C).
+    pub auth: Option<Authority>,
+}
+
+impl Local {
+    /// The plan the intent and the local chain give for an open now.
+    pub fn plan(&self, intents: &MemIntentStore) -> OpenPlan {
+        let store = MemStore::from_image(&self.v.store);
+        let floor = VolumeDir::rollback_floor(&store).expect("floor");
+        let facts = ChainFacts::scan(&store, &*self.codec(), floor)
+            .expect("scan")
+            .expect("a chain");
+        let hash = *blake3::hash(&descriptor_bytes(self.mode)).as_bytes();
+        let intent = intents.load().expect("load");
+        open_plan(&hash, intent.as_ref(), &facts).expect("a plan")
+    }
+}
+
+/// The process dies and a new one opens the volume the way the stack does:
+/// the plan decides whether the open is held, whether the lease is won first
+/// (class B and C) and with which window the holds are built. A class C open
+/// finishes the add (the intent goes) and opens with the lease the attach
+/// path would have won.
+pub fn reopen(
+    l: &mut Local,
+    r: Running,
+    host: &crate::lease_common::Host,
+    intents: &Arc<MemIntentStore>,
+) -> Reopened {
+    l.v.absorb(r.stop(), 1);
+    let plan = l.plan(intents);
+    let cfg = l.add_config();
+    let pre = |l: &Local| {
+        let store = MemStore::from_image(&l.v.store);
+        l.ports(&store, intents.clone())
+    };
+    match plan.clone() {
+        OpenPlan::NoAdd => {
+            l.rewire(false);
+            l.window_lo = u64::MAX;
+            let r = l.open();
+            Reopened {
+                plan,
+                r,
+                hold: None,
+                auth: None,
+            }
+        }
+        OpenPlan::Unheld { window_lo } => {
+            l.rewire(false);
+            l.window_lo = window_lo;
+            let r = l.open();
+            Reopened {
+                plan,
+                r,
+                hold: None,
+                auth: None,
+            }
+        }
+        OpenPlan::Held {
+            class: HeldClass::A,
+            mark,
+            ..
+        } => {
+            l.rewire(true);
+            l.window_lo = mark.window_lo;
+            let r = l.open();
+            let hold = r.engine.take_initial_hold();
+            assert!(hold.is_some(), "class A opens held");
+            Reopened {
+                plan,
+                r,
+                hold,
+                auth: None,
+            }
+        }
+        OpenPlan::Held {
+            class: HeldClass::B,
+            mark,
+            ..
+        } => {
+            let auth = acquire_for_open(&cfg, &pre(l), &l.lease_deps(host)).expect("lease");
+            l.rewire(false);
+            l.w.authority.arm(&auth).expect("armed at open");
+            l.v.tweak = held_tweak;
+            l.window_lo = mark.window_lo;
+            let r = l.open();
+            let hold = r.engine.take_initial_hold();
+            assert!(hold.is_some(), "class B opens held");
+            Reopened {
+                plan,
+                r,
+                hold,
+                auth: Some(auth),
+            }
+        }
+        OpenPlan::Finish => {
+            finish_resumed(&pre(l), &plan).expect("finish the add");
+            let auth = acquire_for_open(&cfg, &pre(l), &l.lease_deps(host)).expect("lease");
+            l.rewire(false);
+            l.w.authority.arm(&auth).expect("armed at open");
+            l.window_lo = u64::MAX;
+            let r = l.open();
+            Reopened {
+                plan,
+                r,
+                hold: None,
+                auth: Some(auth),
+            }
+        }
+    }
+}
+
+/// The session of a held reopen.
+pub fn resumed_session<'a>(
+    l: &'a Local,
+    re: &mut Reopened,
+    host: &crate::lease_common::Host,
+    intents: &Arc<MemIntentStore>,
+) -> Run<'a> {
+    let deps = l.add_deps(
+        &re.r,
+        intents.clone(),
+        host,
+        crate::backendadd_common::open_space(),
+    );
+    let add = BackendAdd::resume(
+        l.add_config(),
+        deps,
+        &re.plan,
+        re.hold.take().expect("a held open has its hold"),
+        re.auth.take(),
+    )
+    .expect("resume");
+    Run::wrap(l, add)
+}
+
+/// Waits, on real time with the virtual clock kicked, until the publisher's
+/// authority tip reaches `seq` (it confirms the EPOCH and the CONFIG by GET and
+/// publishes what follows). `drain` is no help here: its bound is on the
+/// virtual clock, which the kick runs far ahead. `Err` carries the tip it
+/// stopped at.
+pub fn wait_tip(
+    l: &Local,
+    publisher: &lunix_sync::publish::Publisher,
+    seq: CommitSeq,
+) -> Result<(), Option<CommitSeq>> {
+    let started = std::time::Instant::now();
+    crate::stack::with_clock_kick(&l.rig.clock, || loop {
+        let tip = publisher.status().authority_tip;
+        if tip >= Some(seq) {
+            return Ok(());
+        }
+        if started.elapsed() > std::time::Duration::from_secs(30) {
+            return Err(tip);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    })
 }

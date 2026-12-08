@@ -91,6 +91,9 @@ pub enum StuckReason {
     /// The occupant of the slot is not a child of our tip.
     OccupantNotChild,
     /// A commit of a lower epoch holds the CONFIG slot: the resume driver
-    /// (C12) adopts it and claims again.
+    /// adopts it (the engine refuses when it cannot link) and claims again.
     ConfigSlotOccupied,
+    /// A resumed lease is fenced or would not carry the claim: the hold is
+    /// kept, and the next step tries again (a restart may be needed).
+    LeaseUnfit,
 }

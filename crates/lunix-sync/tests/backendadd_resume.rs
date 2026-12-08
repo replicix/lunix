@@ -22,15 +22,21 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use backendadd_common::*;
-use flip::{data_keys, expected_keys, open_run, Local, Run};
+use flip::{data_keys, expected_keys, open_run, reopen, resumed_session, wait_tip, Local, Run};
+use lunix_format::commit::{BackendState, Commit};
+use lunix_format::CommitSeq;
 use lunix_format::{CryptoMode, FamilyId};
 use lunix_iface::store::CommitStore;
 use lunix_iface::sync::AuthorityState;
-use lunix_iface::sync::ControlCommits;
+use lunix_iface::sync::{ControlCommits, FenceState};
 use lunix_sync::backendadd::{
-    open_plan, AddError, BackendAdd, ChainFacts, HeldClass, IntentStore, MemIntentStore, OpenPlan,
-    Phase, Progress, CLAIM_POINTS, POINTS,
+    open_plan, AddError, BackendAdd, ChainFacts, Finished, HeldClass, IntentStore, MemIntentStore,
+    OpenPlan, Phase, Progress, CLAIM_POINTS, POINTS,
 };
+use lunix_sync::chain::discover_and_verify;
+use lunix_sync::lease::Authority;
+use lunix_sync::publish::PublishState;
+use std::time::Duration;
 use world::{Leased, W};
 
 type Failed = Box<(AddError, Option<Leased>)>;
@@ -301,13 +307,14 @@ fn cell(mode: CryptoMode, kill: Option<(&str, u64)>) -> Cell {
 fn add_resume_at_every_crash_point() {
     assert!(!POINTS.is_empty());
     let mut cells = 0u32;
-    let mut pending = 0u32;
+    let mut converged = 0u32;
+    let mut ended = 0u32;
     for mode in all_modes() {
         // The dry run: how often every point is hit.
         let clean = cell(mode, None);
         let hits: Vec<(&str, u64)> = POINTS
             .iter()
-            .filter(|p| !PENDING_C12.contains(p) && **p != FINAL_POINT)
+            .filter(|p| is_early(p))
             .map(|&p| {
                 let n = clean.l.points.count(p);
                 assert!(n >= 1, "{mode:?}: {p} never ran");
@@ -382,78 +389,93 @@ fn add_resume_at_every_crash_point() {
                         "{tag}: commit {s}"
                     );
                 }
-                for p in POINTS
-                    .iter()
-                    .filter(|p| !PENDING_C12.contains(p) && **p != FINAL_POINT)
-                {
+                for p in POINTS.iter().filter(|p| is_early(p)) {
                     assert!(c.l.points.count(p) >= 1, "{tag}: {p} never ran");
                 }
                 cells += 1;
             }
         }
         // The points past the `EpochPut` intent: killed, the durable evidence
-        // checked against the table; the restart is C12's.
+        // checked against the table, then the restart the plan prescribes
+        // and its convergence.
         let dry = flip_cell(mode, None);
-        for &point in PENDING_C12.iter().chain(&[FINAL_POINT]) {
+        for point in late_points() {
             let n = dry.points.count(point);
             assert!(n >= 1, "{mode:?}: {point} never ran");
             for nth in [1, n.div_ceil(2), n] {
                 flip_cell(mode, Some((point, nth)));
-                pending += 1;
+                converged += 1;
             }
         }
+        for nth in {
+            let n = dry.points.count(FINAL_POINT);
+            assert!(n >= 1, "{mode:?}: {FINAL_POINT} never ran");
+            [1, n.div_ceil(2), n]
+        } {
+            flip_cell(mode, Some((FINAL_POINT, nth)));
+            ended += 1;
+        }
     }
-    let late = PENDING_C12.iter().filter(|p| POINTS.contains(p)).count() + 1;
-    let early = POINTS.len() - late;
+    let late = late_points().len();
+    let early = POINTS.len() - (late - CLAIM_POINTS.len()) - 1;
     assert!(cells as usize >= 3 * early, "{cells} cells");
-    // The pending cells include M5's points (`CLAIM_POINTS`) and `after_done`.
     assert!(
-        pending as usize >= 3 * (PENDING_C12.len() + 1),
-        "{pending} late cells"
+        converged as usize >= 3 * late,
+        "{converged} late cells converged"
     );
+    assert!(ended >= 3, "{ended} cells ended at the last point");
 }
-
-/// The points past the `EpochPut` intent. The restart from each needs the
-/// resume driver of C12 (held open, `adopt`, own EPOCH, CONFIG); here each is
-/// killed on the real engine and the durable evidence and the plan `open_plan`
-/// gives are checked against the table (15.4). Listed, never skipped silently:
-/// the test fails when a point of `POINTS` or `CLAIM_POINTS` is in neither
-/// list. `after_done` is the exception that needs no driver: its restart is
-/// "nothing" (no intent), checked here against the bucket.
-const PENDING_C12: &[&str] = &[
-    "backendadd.after_intent_epoch",
-    "epoch.before_put",
-    "epoch.after_put",
-    "epoch.after_local_write",
-    "epoch.after_floor",
-    "backendadd.after_epoch",
-    "backendadd.after_intent_config",
-    "backendadd.after_config_put",
-    "backendadd.after_config",
-    "backendadd.after_confirm",
-    "backendadd.after_mode",
-];
 
 /// The point after which no restart is needed.
 const FINAL_POINT: &str = "backendadd.after_done";
 
-#[test]
-fn every_point_is_in_the_matrix() {
-    let pre: Vec<&str> = POINTS
+/// The first point past the `EpochPut` intent: from it on a restart is the
+/// resume driver's, not step 0's.
+const FIRST_LATE: &str = "backendadd.after_intent_epoch";
+
+/// True for the points of steps 0 to 5a (the cells that end at 5a).
+fn is_early(p: &str) -> bool {
+    let from = POINTS
+        .iter()
+        .position(|q| *q == FIRST_LATE)
+        .expect("the first late point is listed");
+    POINTS
+        .iter()
+        .position(|q| *q == p)
+        .is_some_and(|i| i < from)
+}
+
+/// Every point past the `EpochPut` intent, M5's claim points included, but not
+/// the last one: each is killed and restarted to convergence. Generated from
+/// `POINTS` and `CLAIM_POINTS`, never listed by hand.
+fn late_points() -> Vec<&'static str> {
+    POINTS
         .iter()
         .chain(CLAIM_POINTS)
         .copied()
-        .filter(|p| !PENDING_C12.contains(p) && *p != FINAL_POINT)
-        .collect();
-    for p in PENDING_C12.iter().chain(&[FINAL_POINT]) {
-        assert!(
-            POINTS.contains(p) || CLAIM_POINTS.contains(p),
-            "{p} is listed but is no point"
-        );
+        .filter(|p| !is_early(p) && *p != FINAL_POINT)
+        .collect()
+}
+
+#[test]
+fn every_point_is_in_the_matrix() {
+    let all: Vec<&str> = POINTS.iter().chain(CLAIM_POINTS).copied().collect();
+    let early = all.iter().filter(|p| is_early(p)).count();
+    let late = late_points().len();
+    assert!(early > 0 && late > 0, "both halves exist");
+    // The last point is the one that needs no restart.
+    assert_eq!(early + late + 1, all.len(), "{all:?}");
+    assert!(POINTS.contains(&FINAL_POINT));
+    // Every late point has a row in the table of evidence (it panics for one
+    // that has none).
+    for p in late_points() {
+        let _ = evidence(p);
     }
-    assert!(
-        pre.iter().all(|p| POINTS.contains(p)),
-        "a claim point that is not pending: {pre:?}"
+    assert_eq!(
+        late,
+        11,
+        "the late points of the resume table: {:?}",
+        late_points()
     );
 }
 
@@ -517,7 +539,7 @@ fn lease_epoch_of(phase: Phase) -> Option<u64> {
 /// One volume driven through the whole add, killed at `kill` (or run to the
 /// end). Returns the volume's bench for the counts.
 fn flip_cell(mode: CryptoMode, kill: Option<(&str, u64)>) -> Local {
-    let (l, r) = Local::with_data(mode);
+    let (mut l, r) = Local::with_data(mode);
     let host = l.rig.host("a");
     let intents = Arc::new(MemIntentStore::new());
     if let Some((point, nth)) = kill {
@@ -627,6 +649,219 @@ fn flip_cell(mode: CryptoMode, kill: Option<(&str, u64)>) -> Local {
         .unwrap_or_else(|e| panic!("{tag}: the bucket does not verify: {e}"));
         assert_eq!(found.seq.0, config_slot, "{tag}");
         assert_eq!(verified.tip.seq.0, config_slot, "{tag}");
+    } else {
+        converge(&mut l, r, &host, &intents, &tag, point);
     }
     l
+}
+
+/// Ends a finished add on virtual time, also when an assertion fails first.
+struct Ending<'a> {
+    l: &'a Local,
+    f: Option<Finished>,
+    lease: Option<Authority>,
+}
+
+impl Drop for Ending<'_> {
+    fn drop(&mut self) {
+        if let Some(Finished {
+            authority,
+            publisher,
+            ..
+        }) = self.f.take()
+        {
+            stack::with_clock_kick(&self.l.rig.clock, || publisher.shutdown());
+            self.l.pumped(|| authority.stop_renewer());
+        }
+        if let Some(a) = self.lease.take() {
+            self.l.pumped(|| a.stop_renewer());
+        }
+    }
+}
+
+/// The restart the plan prescribes, driven to the end, and what convergence
+/// means: the intent is cleared, the bucket's chain verifies up to the last
+/// commit, the hold is free, a held resume ends with a live authority and a
+/// live publisher that confirmed the chain, and no commit slot of the bucket
+/// was written twice or holds other bytes than the local chain.
+fn converge(
+    l: &mut Local,
+    r: common::Running,
+    host: &lease_common::Host,
+    intents: &Arc<MemIntentStore>,
+    tag: &str,
+    point: &str,
+) {
+    l.points.disarm();
+    let mut re = reopen(l, r, host, intents);
+    let l: &Local = l;
+    let mode = l.mode;
+    let (end, last, config_version) = match re.plan.clone() {
+        OpenPlan::Held { .. } => {
+            let mut add = resumed_session(l, &mut re, host, intents);
+            drive_to(&mut add, l, &re.r, To::Done)
+                .unwrap_or_else(|e| panic!("{tag}: the resume did not converge: {e}"));
+            let finished = add
+                .finish()
+                .unwrap_or_else(|_| panic!("{tag}: not finished"));
+            let config_slot = finished.config_slot.0;
+            let end = Ending {
+                l,
+                f: Some(finished),
+                lease: None,
+            };
+            let f = end.f.as_ref().expect("finished");
+            assert_eq!(
+                f.authority.fence(),
+                FenceState::Live,
+                "{tag}: authority live"
+            );
+            assert_eq!(
+                f.publisher.state(),
+                PublishState::Live,
+                "{tag}: publisher live"
+            );
+            // The publisher confirms the EPOCH and the CONFIG by GET.
+            assert_eq!(
+                wait_tip(l, &f.publisher, CommitSeq(config_slot)),
+                Ok(()),
+                "{tag}: the publisher confirmed the chain up to the CONFIG"
+            );
+            (end, config_slot, true)
+        }
+        OpenPlan::Finish => {
+            // The attach path (M13) is not M9's: the add only finished.
+            let tip = CommitStore::tip(&re.r.store)
+                .expect("tip")
+                .expect("a commit");
+            let end = Ending {
+                l,
+                f: None,
+                lease: re.auth.take(),
+            };
+            (end, tip.0, false)
+        }
+        other => panic!("{tag}: a late point restarts as {other:?}"),
+    };
+    assert!(
+        intents.load().expect("load").is_none(),
+        "{tag}: the intent is cleared"
+    );
+    assert!(
+        re.r.engine.hold().is_ok(),
+        "{tag}: the control hold is free"
+    );
+    // The bucket is a volume another host verifies, up to the last commit.
+    let volume_hash = l.codec().object_hash(&descriptor_bytes(mode));
+    let (found, verified) =
+        discover_and_verify(&l.rig.env.fresh_store(), &*l.codec(), &volume_hash)
+            .unwrap_or_else(|e| panic!("{tag}: the bucket does not verify: {e}"));
+    assert_eq!(found.seq.0, last, "{tag}: the bucket's tip");
+    assert_eq!(verified.tip.seq.0, last, "{tag}: the verified tip");
+    // No slot was written twice, none holds other bytes than the local chain.
+    let page = host.backend.list("commits", None, 1000).expect("list");
+    let mut slots = 0u32;
+    for e in &page.entries {
+        let name = e.key.rsplit('/').next().expect("name");
+        let seq = u64::from_str_radix(name, 16).expect("a commit number");
+        let rel = lunix_format::paths::commit(CommitSeq(seq));
+        assert_eq!(
+            stack::BucketLog(&l.rig.env.bucket).applied(&rel).len(),
+            1,
+            "{tag}: slot {seq} was written more than once"
+        );
+        let key = host.backend.volume_key(&rel).expect("key");
+        assert_eq!(
+            host.backend
+                .get(&key, 1 << 24)
+                .expect("commit")
+                .body
+                .to_vec(),
+            CommitStore::get(&re.r.store, CommitSeq(seq)).expect("local commit"),
+            "{tag}: slot {seq} differs from the local chain"
+        );
+        slots += 1;
+    }
+    assert!(slots > 0, "{tag}: the bucket holds commits");
+    // The CONFIG: version 1 for a first add, newest + 1 after a CONFIG of the
+    // dead tenure was adopted (it was on the bucket at a crash after its PUT).
+    if config_version {
+        let bytes = CommitStore::get(&re.r.store, CommitSeq(last)).expect("the CONFIG");
+        let Commit::Config(c) = l
+            .codec()
+            .open_commit(CommitSeq(last), &bytes)
+            .expect("opens")
+        else {
+            panic!("{tag}: the last commit is not a CONFIG");
+        };
+        let want = if point == "backendadd.after_config_put" {
+            2
+        } else {
+            1
+        };
+        assert_eq!(c.config_version, want, "{tag}: config_version");
+        assert_eq!(c.backends.len(), 1, "{tag}");
+        assert_eq!(c.backends[0].state, BackendState::InSync, "{tag}");
+    }
+    drop(end);
+    let _ = re.r.stop();
+}
+
+/// Matrix cell `lease_expiry_in_park` (15.4): the flip is done, the writes
+/// park in `Claiming`, and the lease runs out before the CONFIG is installed
+/// (the renewer is gone and the clock moves past validity and grace). The
+/// parked write ends with `EROFS`, one way until a restart, the hold is kept
+/// and nothing is installed; the restart is class B and converges.
+#[test]
+fn lease_expiry_in_park() {
+    use lunix_iface::block::IoOp;
+    for mode in all_modes() {
+        let (mut l, mut r) = Local::with_data(mode);
+        let host = l.rig.host("a");
+        let intents = Arc::new(MemIntentStore::new());
+        let tag = format!("{mode:?} lease_expiry_in_park");
+        {
+            let mut add = process(&l, &r, &host, &intents);
+            let mut slot = None;
+            for _ in 0..256 {
+                if let Progress::EpochClaimed { seq } = add
+                    .step_with(&l.eng(&r.engine))
+                    .unwrap_or_else(|e| panic!("{tag}: {e}"))
+                {
+                    slot = Some(seq);
+                    break;
+                }
+            }
+            let slot = slot.unwrap_or_else(|| panic!("{tag}: the flip did not end"));
+            let parked = r.submit(
+                0,
+                IoOp::Write,
+                true,
+                0,
+                flip::CS,
+                &common::pattern(5, flip::CS as usize),
+            );
+            for _ in 0..50 {
+                r.pump();
+            }
+            assert!(!r.is_done(parked), "{tag}: a write parks in Claiming");
+            // The lease runs out: no renewal reaches the bucket any more.
+            let authority = add.authority().cloned().expect("lease");
+            l.pumped(|| authority.stop_renewer());
+            l.rig.clock.advance(Duration::from_secs(10_000 + 31));
+            assert_eq!(authority.fence(), FenceState::Fenced, "{tag}");
+            let status = r.wait(&[parked]);
+            assert!(!status[0].0.is_ok(), "{tag}: the parked write gets EROFS");
+            // A fenced engine refuses the hold as read-only, whoever has it.
+            assert!(r.engine.hold().is_err(), "{tag}: the hold is kept");
+            assert!(add.status().held, "{tag}: the session keeps it");
+            assert_eq!(
+                CommitStore::tip(&r.store).expect("tip"),
+                Some(CommitSeq(slot)),
+                "{tag}: nothing but the EPOCH is local"
+            );
+            // The process dies here; the session's drop leaks the hold.
+        }
+        converge(&mut l, r, &host, &intents, &tag, "lease_expiry_in_park");
+    }
 }

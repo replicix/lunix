@@ -146,6 +146,20 @@ pub enum AddError {
     /// `abort` from a phase past the point of no return.
     #[error("an abort is not allowed once the EPOCH is announced")]
     AbortRefused,
+    /// `abandon` from a state it is not allowed in (S-4): only before the
+    /// flip, or in class A (no local commit has epoch > 0). Classes B and C
+    /// have an own EPOCH or a CONFIG that the bucket may hold.
+    #[error("the add cannot be abandoned from here: {why}")]
+    AbandonRefused {
+        /// What forbids it.
+        why: &'static str,
+    },
+    /// The plan, the intent and the held engine do not fit one resume.
+    #[error("the resume does not fit: {why}")]
+    ResumeMismatch {
+        /// What does not fit.
+        why: &'static str,
+    },
     /// A step that needs the lease ran before step 3.
     #[error("the lease is not acquired yet")]
     NotLeased,
