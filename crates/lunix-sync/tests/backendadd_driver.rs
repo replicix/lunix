@@ -382,6 +382,58 @@ fn add_config_slot_taken_by_a_lower_epoch_commit_is_adopted_or_stops_typed() {
     }
 }
 
+/// Review 27 N-1: a class B session holds its lease armed (the engine's wrapper
+/// has it since the open): the add cannot replace it, whatever it reads.
+#[test]
+fn add_resume_class_b_lease_is_armed_and_never_replaced() {
+    let (mut l, r, host, intents) = die_at(CryptoMode::Plain, "backendadd.after_epoch", 1);
+    let mut re = reopen(&mut l, r, &host, &intents);
+    assert!(matches!(
+        re.plan,
+        OpenPlan::Held {
+            class: HeldClass::B,
+            ..
+        }
+    ));
+    {
+        let l: &Local = &l;
+        let mut add = resumed_session(l, &mut re, &host, &intents);
+        assert!(add.is_armed(), "the lease is the engine's");
+        let err = add
+            .reacquire_if_fenced()
+            .expect_err("not the add's to replace");
+        assert!(matches!(err, AddError::ReacquireAfterArming), "{err:?}");
+        run_to_done(&mut add, l, &re.r);
+        let f = add.finish().expect("done");
+        end(l, f);
+    }
+    let _ = re.r.stop();
+}
+
+/// Review 27 N-2: an add that ends before the flip takes the barrier's bound
+/// off the pins with it.
+#[test]
+fn add_abort_lifts_the_pins_bound_of_the_barrier() {
+    let (l, r) = Local::with_data(CryptoMode::Integrity);
+    let host = l.rig.host("a");
+    let (mut add, _) = session(&l, &r, &host);
+    let mut ended = false;
+    for _ in 0..64 {
+        if matches!(
+            add.step_with(&l.eng(&r.engine)).expect("step"),
+            Progress::CommitsPut { .. }
+        ) {
+            ended = true;
+            break;
+        }
+    }
+    assert!(ended, "the barrier ran");
+    let holds = l.holds();
+    assert_ne!(holds.window_hi(), u64::MAX, "the barrier bounded the pins");
+    l.pumped(|| add.abort()).expect("abort before the flip");
+    assert_eq!(holds.window_hi(), u64::MAX, "the bound is lifted");
+}
+
 /// Review 28 S7: an occupant of the CONFIG slot that does not decode is a
 /// foreign occupant: a typed stop with the hold kept and the bytes untouched,
 /// not a bucket call that failed.

@@ -157,8 +157,11 @@ impl BackendAdd {
         match Self::resume_checked(cfg, deps, plan, authority.is_some()) {
             Ok((mut add, resumed)) => {
                 add.hold = Some(hold);
+                // Class B's lease is armed in the engine's wrapper since the open
+                // (the engine refuses an equal tip epoch otherwise): it is the
+                // volume's, never the add's to replace (review 27 N-1).
                 add.lease = match authority {
-                    Some(a) => Lease::Held(LeaseHolder::from_authority(a)),
+                    Some(a) => Lease::Armed(a),
                     None => Lease::None,
                 };
                 add.resumed = Some(resumed);
@@ -377,6 +380,9 @@ impl BackendAdd {
         self.hold = None;
         self.barrier = None;
         self.deps.pins.drop_holds();
+        // A later add on this open must not run its rounds under the bound of
+        // a barrier that ended (review 27 N-2).
+        self.deps.holds.unbound();
         if let Some(a) = self.authority() {
             // Best effort: an unconfirmed release lets the lease expire.
             if a.release() == Released::NotConfirmed {
