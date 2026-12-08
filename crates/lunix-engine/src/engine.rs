@@ -63,8 +63,7 @@ impl TipView {
 impl Inner {
     /// Publishes the tip the coordinator just installed. Called with the
     /// coordinator mutex held, after `co.tip` changed and after
-    /// `FullState::note_cut` (`window_turn_left` pairs the published tip with
-    /// `hole_commit`, so a reader between the two must see the old tip).
+    /// `FullState::note_cut`.
     pub(crate) fn publish_tip(&self, co: &Coord) {
         *self.tip_view.write().unwrap_or_else(|p| p.into_inner()) = TipView::of(&co.tip);
     }
@@ -645,12 +644,7 @@ impl Engine {
             throttle_watch: Mutex::new(crate::pressure::ThrottleWatch::default()),
             resize_hook: Mutex::new(None),
             report: rec.report,
-            full: FullState::new(
-                cfg.full_timeout,
-                rec.tip.common.commit_seq.0,
-                rec.last_hole,
-                lanes,
-            ),
+            full: FullState::new(cfg.full_timeout, rec.last_hole, lanes),
             jcharges: JournalCharges::new(lanes, rec.journal_charges),
             cuts: crate::cut::CutCounters::default(),
             latency: crate::cut::LatencyHist::new(lanes),
@@ -890,8 +884,7 @@ impl Engine {
     /// decision M6) while writes are refused or parked for space; 0 when
     /// they are not.
     pub fn window_turn_left(&self) -> u64 {
-        self.inner
-            .window_turn_left(self.inner.tip_view().commit_seq)
+        self.inner.window_turn_left()
     }
 
     /// The volume is about to quiesce (ADR-32 review M3, beside

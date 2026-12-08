@@ -58,7 +58,6 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use lunix_format::CommitSeq;
 use lunix_iface::{ErrorKind, Result};
 
 use crate::coord::Coord;
@@ -122,9 +121,13 @@ pub(crate) struct FullState {
     close_bound_ms: AtomicU64,
     /// The `write_seq` of the newest hole record appended (0: none).
     last_hole: AtomicU64,
-    /// The `commit_seq` of the last commit that took a hole record (at
-    /// open: the tip, the conservative reading).
-    hole_commit: AtomicU64,
+    /// FULLs cut since the open, counted as they become durable. The window
+    /// turn counts FULLs, not `commit_seq` slots: EPOCH and CONFIG commits
+    /// take slots and turn nothing.
+    fulls: AtomicU64,
+    /// `fulls` at the last FULL that took a hole record (at open: 0, the
+    /// conservative reading).
+    hole_full: AtomicU64,
     /// `clock.monotonic()` in ms of the last ring-full log line + 1.
     ring_logged: AtomicU64,
     /// The pause between two urgent passes the space ladder asks for, in ms
@@ -140,12 +143,7 @@ pub(crate) struct FullState {
 
 impl FullState {
     /// `last_hole`: the highest replayed hole record (its cut is to come).
-    pub(crate) fn new(
-        full_timeout: Duration,
-        tip_commit: u64,
-        last_hole: u64,
-        lanes: usize,
-    ) -> Self {
+    pub(crate) fn new(full_timeout: Duration, last_hole: u64, lanes: usize) -> Self {
         Self {
             full_timeout_ms: AtomicU64::new(ms(full_timeout).max(1)),
             blocked: AtomicBool::new(false),
@@ -160,7 +158,8 @@ impl FullState {
             refused_logged: AtomicU64::new(0),
             close_bound_ms: AtomicU64::new(0),
             last_hole: AtomicU64::new(last_hole),
-            hole_commit: AtomicU64::new(tip_commit),
+            fulls: AtomicU64::new(0),
+            hole_full: AtomicU64::new(0),
             ring_logged: AtomicU64::new(0),
             ladder_backoff_ms: AtomicU64::new(ms(crate::gc::SPACE_URGENT_MIN)),
             closing: AtomicBool::new(false),
@@ -292,12 +291,17 @@ impl FullState {
         self.last_hole.fetch_max(write_seq, Ordering::AcqRel);
     }
 
-    /// The commit `commit_seq` is durable and cut `(prev, cut]`.
-    pub(crate) fn note_cut(&self, prev: u64, cut: u64, commit_seq: u64) {
+    /// A FULL is durable and cut `(prev, cut]`. Called under the coordinator
+    /// mutex, so the two counters have one writer.
+    pub(crate) fn note_cut(&self, prev: u64, cut: u64) {
+        let n = self.fulls.load(Ordering::Acquire).saturating_add(1);
         let hole = self.last_hole.load(Ordering::Acquire);
         if hole > prev && hole <= cut {
-            self.hole_commit.store(commit_seq, Ordering::Release);
+            self.hole_full.store(n, Ordering::Release);
         }
+        // After `hole_full`: a reader between the two sees fewer FULLs than
+        // `hole_full` and reads "none followed it" (owes the whole turn).
+        self.fulls.store(n, Ordering::Release);
     }
 
     /// Records a commit attempt's outcome at `now`. Only failures for space
@@ -546,12 +550,15 @@ impl Inner {
                 && snap.used().saturating_add(NEAR_LIMIT) > snap.limit)
     }
 
-    /// FULLs the window turn owes: `retain_last + 1` less the commits that
-    /// followed the last one that took a hole record.
-    fn turn_owed(&self, tip: CommitSeq) -> u64 {
-        let since = tip
-            .0
-            .saturating_sub(self.full.hole_commit.load(Ordering::Acquire));
+    /// FULLs the window turn owes: `retain_last + 1` less the FULLs that
+    /// followed the last one that took a hole record (control commits do not
+    /// count).
+    fn turn_owed(&self) -> u64 {
+        let since = self
+            .full
+            .fulls
+            .load(Ordering::Acquire)
+            .saturating_sub(self.full.hole_full.load(Ordering::Acquire));
         u64::from(self.cfg.retain_last)
             .saturating_add(1)
             .saturating_sub(since)
@@ -559,9 +566,9 @@ impl Inner {
 
     /// FULLs the window turn owes while the volume refuses writes (0
     /// otherwise).
-    pub(crate) fn window_turn_left(&self, tip: CommitSeq) -> u64 {
+    pub(crate) fn window_turn_left(&self) -> u64 {
         if self.space_refusing() {
-            self.turn_owed(tip)
+            self.turn_owed()
         } else {
             0
         }
@@ -582,7 +589,7 @@ impl Inner {
         if self.full.last_hole.load(Ordering::Acquire) > co.tip.cut_seq.0 {
             return Some(false);
         }
-        (self.turn_owed(co.tip.common.commit_seq) > 0).then_some(true)
+        (self.turn_owed() > 0).then_some(true)
     }
 
     /// After a tick's forced FULL of the window turn: one log line.
@@ -595,7 +602,7 @@ impl Inner {
         if wanted == Some(true) && matches!(res, Ok(CommitOutcome::Committed { .. })) {
             tracing::info!(
                 commit = co.tip.common.commit_seq.0,
-                owed = self.turn_owed(co.tip.common.commit_seq),
+                owed = self.turn_owed(),
                 "volume full: an empty FULL turns the retained window after a discard"
             );
         }
@@ -665,7 +672,7 @@ mod tests {
 
     #[test]
     fn only_space_and_io_failures_count_for_a_ring_wait() {
-        let f = FullState::new(Duration::from_secs(60), 0, 0, 1);
+        let f = FullState::new(Duration::from_secs(60), 0, 1);
         let busy: Result<()> = Err(Error::Busy {
             what: "writes in flight at the cut",
         });
@@ -688,7 +695,7 @@ mod tests {
 
     #[test]
     fn the_ladder_back_off_starts_over_only_after_writes_were_admitted_a_while() {
-        let f = FullState::new(Duration::from_secs(60), 0, 0, 1);
+        let f = FullState::new(Duration::from_secs(60), 0, 1);
         f.set_ladder_backoff(Duration::from_secs(32));
         assert!(f.set_blocked(true, Duration::from_secs(1)));
         assert!(f.set_blocked(false, Duration::from_secs(2)));
@@ -714,7 +721,7 @@ mod tests {
     fn a_new_episode_after_a_long_admitted_stretch_starts_at_the_minimum() {
         // Final review m-A: the next refusal comes before any ladder pass
         // asked for the back-off; the long admitted stretch still counts.
-        let f = FullState::new(Duration::from_secs(60), 0, 0, 1);
+        let f = FullState::new(Duration::from_secs(60), 0, 1);
         f.set_ladder_backoff(Duration::from_secs(60));
         assert!(f.set_blocked(true, Duration::from_secs(1)));
         assert!(f.set_blocked(false, Duration::from_secs(10)));

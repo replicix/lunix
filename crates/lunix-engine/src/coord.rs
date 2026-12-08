@@ -1205,7 +1205,7 @@ impl Inner {
         if let Some(refs) = &self.refs {
             lock(refs).seal_cut(commit_seq, self.clock.monotonic());
         }
-        self.full.note_cut(prev, c, commit_seq.0);
+        self.full.note_cut(prev, c);
         self.publish_tip(co);
         co.retained.push(commit);
         co.retained.retain(|r| r.common().commit_seq >= chain_floor);
