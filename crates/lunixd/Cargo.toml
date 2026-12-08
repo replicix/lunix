@@ -20,6 +20,7 @@ crashpoints = [
   "lunix-destage/crashpoints",
   "lunix-ublk/crashpoints",
   "lunix-gc/crashpoints",
+  "lunix-sync/crashpoints",
 ]
 # The in-process volume builder (`lunixd::testsupport`) for the stack tests
 # (M12b), fsck (M14) and GC (M17.B). Test code only.
@@ -44,6 +45,7 @@ lunix-destage.workspace = true
 lunix-ublk.workspace = true
 lunix-engine.workspace = true
 lunix-gc.workspace = true
+lunix-sync.workspace = true
 anyhow.workspace = true
 clap.workspace = true
 tokio.workspace = true
@@ -57,3 +59,6 @@ rustix.workspace = true
 [dev-dependencies]
 tempfile.workspace = true
 lunix-testkit.workspace = true
+# The stack test of a backend add runs the add against the fault store (M9).
+lunix-s3.workspace = true
+lunix-s3fault.workspace = true
