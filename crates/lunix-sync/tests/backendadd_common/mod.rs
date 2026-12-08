@@ -29,7 +29,7 @@ use lunix_sync::backendadd::{
 };
 use lunix_testkit::{MemSpace, MemSpaceConfig, MemStore, MemStoreConfig};
 
-use crate::chain_common::{volume_uuid, Builder, Vol, MODES};
+use crate::chain_common::{volume_uuid, Builder, Item, Vol, MODES};
 
 pub const FAMILY_SEED: u8 = 21;
 
@@ -230,6 +230,8 @@ impl AuthorityProbe for FixedProbe {
 /// The local volume of one test.
 pub struct Rig {
     pub mode: CryptoMode,
+    /// Every commit the builder made (the local store holds a prefix of it).
+    pub items: Vec<Item>,
     pub vol: Vol,
     pub tmp: tempfile::TempDir,
     pub dir: Arc<TestDir>,
@@ -248,6 +250,16 @@ impl Rig {
 
     /// A volume whose chain is genesis plus what `build` appends.
     pub fn with_chain(mode: CryptoMode, build: impl FnOnce(&mut Builder<'_>)) -> Self {
+        Self::with_chain_local(mode, u64::MAX, build)
+    }
+
+    /// As [`with_chain`](Self::with_chain), but the local store holds the
+    /// commits up to `local_upto` only; the rest are in `items` (for a bucket).
+    pub fn with_chain_local(
+        mode: CryptoMode,
+        local_upto: u64,
+        build: impl FnOnce(&mut Builder<'_>),
+    ) -> Self {
         let vol = Vol::new(mode, FAMILY_SEED);
         let mut b = Builder::new(vol.codec());
         build(&mut b);
@@ -260,6 +272,9 @@ impl Rig {
         });
         for (seq, item) in b.items.iter().enumerate() {
             let seq = u64::try_from(seq).expect("small");
+            if seq > local_upto {
+                break;
+            }
             lunix_iface::store::CommitStore::put(&store, CommitSeq(seq), &item.bytes)
                 .expect("commit");
         }
@@ -276,6 +291,7 @@ impl Rig {
         }
         Self {
             mode,
+            items: b.items.clone(),
             vol,
             tmp,
             dir: Arc::new(TestDir { inner: store, path }),

@@ -7,6 +7,7 @@
 //! | [`config`] | [`AddConfig`], [`Ports`] |
 //! | [`url`] | the normalised backend URL |
 //! | [`preflight`] | step 0 |
+//! | [`lease`] | step 3: the lease, the floor, the re-acquire after a fence |
 //! | [`bucket`] | steps 1 and 2: `volume`, the keyring, the prefix rule |
 //! | [`error`] | [`AddError`] |
 //! | [`status`] | [`AddStatus`] |
@@ -26,6 +27,7 @@ pub mod bucket;
 pub mod config;
 pub mod error;
 pub mod intent;
+pub mod lease;
 mod local;
 pub mod plan;
 pub mod points;
@@ -36,6 +38,7 @@ pub mod url;
 pub use config::{AddConfig, Ports};
 pub use error::{AddError, UrlRefused};
 pub use intent::{FsIntentStore, Intent, IntentError, IntentStore, Mark, MemIntentStore, Phase};
+pub use lease::{attach_floor, LeaseDeps, LeaseHolder};
 pub use plan::{open_plan, ChainFacts, HeldClass, Marker, OpenPlan};
 pub use points::{AddPoints, NoPoints, POINTS};
 pub use preflight::{AuthorityProbe, DoctorProbe, Notice, Preflight, PreflightDeps};

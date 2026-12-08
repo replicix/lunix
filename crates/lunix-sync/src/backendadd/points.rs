@@ -11,6 +11,7 @@ pub const POINTS: &[&str] = &[
     "backendadd.begin",
     "backendadd.after_volume",
     "backendadd.after_keyring",
+    "backendadd.after_lease",
 ];
 
 /// A test hook at each durable step, as `PublishPoints` is for the publisher:
