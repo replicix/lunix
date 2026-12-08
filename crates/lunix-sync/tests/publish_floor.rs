@@ -94,3 +94,38 @@ fn an_edge_that_arrives_after_the_scan_still_clears_the_figure_at_p5() {
     );
     assert_ne!(p.level(), PressureLevel::Stalled, "no stall is left behind");
 }
+
+/// Fable re-check R-4: a `committed()` that arrives after P5 confirmed its
+/// commit used to drop its edge, so the figure P5 had taken from the previous
+/// commit stayed (the model's equality probe flaked on a store with no
+/// latency, and the over-report could stick). The late call of the commit at
+/// the tip now raises `pub_admitted`; one below the tip adds nothing.
+#[test]
+fn a_committed_after_p5_for_the_commit_at_the_tip_clears_the_figure() {
+    use std::sync::atomic::Ordering;
+
+    const MIB: u64 = 1 << 20;
+    let mut w = World::new(CryptoMode::Integrity, 16_384);
+    w.unsynced_max = 4 * MIB;
+    let _ = w.attach_live();
+    w.wait_published(4);
+    let p = w.publisher().pressure();
+    let before = p.unsynced_bytes();
+    w.adm.0.fetch_add(8 * MIB, Ordering::SeqCst);
+    // The commit is on the local disk and the scan takes it before any edge
+    // is reported: P5 carries the previous figure.
+    let s = w.stage(Feed {
+        admit: 0,
+        ..Feed::default()
+    });
+    w.wait_published(s.0);
+    assert_eq!(
+        p.unsynced_bytes(),
+        before + 8 * MIB,
+        "P5 had no edge: the figure is the previous commit's"
+    );
+    w.report(s.0);
+    assert_eq!(p.unsynced_bytes(), 0, "the late edge is not lost");
+    w.report(s.0);
+    assert_eq!(p.unsynced_bytes(), 0, "a repeat changes nothing");
+}

@@ -40,6 +40,7 @@ pub enum Drained {
 /// engine never names those crates.
 pub trait DetachLink {
     /// Waits until the authority holds commit `target`, or `bound` passes.
+    /// Called with no engine lock held.
     ///
     /// # Errors
     /// Anything that stops publication (a fence, a race, a shutdown): the
@@ -47,7 +48,11 @@ pub trait DetachLink {
     fn drain(&self, target: CommitSeq, bound: Duration) -> Result<Drained>;
 
     /// Gives the lease up. Called only after `drain` returned `Done` for the
-    /// final commit.
+    /// final commit, **under the coordinator mutex**: the tick, GC and every
+    /// control call wait for it. The link must bound the call itself (a
+    /// timeout on the lease store); the engine has no bound to give it. After
+    /// it returned `Ok` the caller stops the coordinator, or the authority
+    /// stops reading `Live` (see [`Engine::detach_async`]).
     ///
     /// # Errors
     /// The lease could not be released: it expires on its own.
@@ -142,8 +147,20 @@ impl Engine {
     /// journal that no cut could cover and a failed release leave the lease
     /// to expire; the local data is intact in each case.
     ///
+    /// **After `Released` the caller must stop the coordinator, or the
+    /// authority must stop reading `Live`**: the engine keeps the coordinator
+    /// mutex across the release only, nothing in the engine refuses a cut after
+    /// it (the write latch keeps the tick from cutting, a control or space cut
+    /// is not covered by it), and a FULL cut with a released lease is a write
+    /// the authority never sees (R-3).
+    ///
     /// # Errors
-    /// The cut's own failure (nothing is published then).
+    /// The cut's own failure (nothing is published then), or the lease
+    /// refusing the cut's epoch. `Err` is terminal like every outcome that
+    /// is not `Held`, `Claiming` or an already `Fenced` lease: it comes after
+    /// GC was closed and the write path latched, and neither is restored. The
+    /// caller stops the volume (drops the engine); it does not go on or retry
+    /// (R-2).
     pub fn detach_async(
         &self,
         link: &dyn DetachLink,
@@ -168,6 +185,9 @@ impl Engine {
             self.begin_gc_close();
             self.begin_close(opts.publish_bound.unwrap_or(Duration::ZERO));
             self.inner.latch_writes();
+            // After the barrier of the latch every data number exists: the
+            // cuts must reach this one, not a mark the journal takes later.
+            co.latched_seq = Some(self.inner.journal.last_issued().0);
             loop {
                 let before = co.tip.cut_seq;
                 match self.inner.commit(&mut co, true, None, false)? {
