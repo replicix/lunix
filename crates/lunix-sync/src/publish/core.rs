@@ -118,9 +118,11 @@ impl Main {
         self.tip = cmd.tip;
         self.tip_hash = cmd.tip_hash;
         self.tip_epoch = cmd.tip_epoch;
-        self.prev_admitted = 0;
+        self.prev_admitted = cmd.admitted;
         self.prev_runs = cmd.prev_runs;
-        self.last_sample = Some((self.sh.d.clock.monotonic(), 0));
+        // The drain rate is measured from the seeded figure too: from 0 the
+        // first sample would count every byte admitted before the base.
+        self.last_sample = Some((self.sh.d.clock.monotonic(), cmd.admitted));
         self.ring.clear();
         true
     }

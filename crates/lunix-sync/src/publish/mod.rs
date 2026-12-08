@@ -438,6 +438,9 @@ pub(crate) struct BeginCmd {
     pub(crate) tip_hash: [u8; 32],
     pub(crate) tip_epoch: Epoch,
     pub(crate) prev_runs: HashSet<ObjId>,
+    /// The admission figure the entries above the tip are measured from: what
+    /// an entry with no edge (an EPOCH, a CONFIG) stores at its P5.
+    pub(crate) admitted: u64,
 }
 
 /// One object upload for a worker.
@@ -968,11 +971,24 @@ impl Publisher {
     /// commit. Only then are pins up to `base` dropped and PUTs armed
     /// (Backlog mode). May be called again after [`PublishError::Raced`].
     ///
+    /// `admitted_at_base` is the engine's admission figure at `base`: the
+    /// bytes in commits at or below it. It seeds both the figure `unsynced` is
+    /// measured from now and the one the P5 of an entry with no edge (an EPOCH,
+    /// a CONFIG) stores, so a publisher that starts long after the engine
+    /// opened (the live flip of a backend add) does not read every byte
+    /// admitted since the open as unsynced. An attach right after an open
+    /// passes 0: the engine's figure is the replayed tail then. A figure that
+    /// is too low only makes `unsynced` read high.
+    ///
     /// # Errors
     /// [`PublishError::NotIdle`], [`PublishError::BaseMismatch`],
     /// [`PublishError::Store`] for a failed read (nothing changed),
     /// [`PublishError::Local`].
-    pub fn begin(&self, base: &ReconciledTip) -> std::result::Result<(), PublishError> {
+    pub fn begin(
+        &self,
+        base: &ReconciledTip,
+        admitted_at_base: u64,
+    ) -> std::result::Result<(), PublishError> {
         let sh = &self.sh;
         if sh.state_u8() != S_IDLE {
             return Err(PublishError::NotIdle);
@@ -1060,11 +1076,12 @@ impl Publisher {
                 tip_hash: local_hash,
                 tip_epoch: base_commit.common().epoch,
                 prev_runs,
+                admitted: admitted_at_base,
             });
         }
         sh.tip_plus1
             .store(seq.0.saturating_add(1), Ordering::SeqCst);
-        sh.pub_admitted.store(0, Ordering::SeqCst);
+        sh.pub_admitted.store(admitted_at_base, Ordering::SeqCst);
         sh.drain_rate.store(0, Ordering::SeqCst);
         *lock(&sh.tip_info) = (seq, local_hash);
         sh.d.auth.note_tip(seq);

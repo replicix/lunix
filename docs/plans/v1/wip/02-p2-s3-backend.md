@@ -1537,8 +1537,13 @@ or a restart resumes the same operation.
       mirrors). Bucket first, then local.
    d. `head` update; the publisher (M7) is armed from `n + 2`; the coordinator
       resumes; mode becomes `async`; the `Unpublished` holds are dropped.
-   The barrier is bounded by: the last object delta (≤ 64 MiB), `n - floor + 1`
-   tiny commit PUTs, and 3 further PUTs. Crash points
+   The barrier is bounded by: the last object delta (≤ 64 MiB) and the commit
+   PUTs: for a commit window of `k = n - floor + 1` commits,
+   `ceil(k / flush_conns) + 2` PUT round trips (the window in parallel batches of
+   at most `flush_conns`, then the EPOCH, then the CONFIG; 3 when
+   `k <= flush_conns`). The flip's lease renewal (one PUT) and the publisher's
+   base read (one GET) are two further sequential requests of the chain, each a
+   round trip of its own. Crash points
    `backendadd.barrier.paused`, `backendadd.after_commits`,
    `backendadd.after_epoch`, `backendadd.after_config`, `backendadd.after_mode`.
 6. **Enable eviction** (§13.3 step 7): once the backend is `InSync` the
@@ -1591,8 +1596,10 @@ write acknowledged before the barrier ends is in the imported state or later),
 `add_with_churn_gc_holds_objects` (GC runs during the copy and compaction
 moves segments: the copy still ends with every object of the retained roots
 present; the holds are dropped afterwards and GC proceeds),
-`add_barrier_bounded` (the barrier's virtual duration ≤ 3 PUT RTT + the last
-delta's transfer time + 1 s), `add_keyring_conflict_refuses`,
+`add_barrier_bounded` (the barrier's virtual duration ≤ `ceil(k / flush_conns) + 2`
+PUT RTT for a commit window of `k` commits (3 when `k <= flush_conns`) + the lease
+renewal and the base read + the last delta's transfer time + 1 s),
+`add_keyring_conflict_refuses`,
 `add_zero_commit_chain` (a volume with only genesis).
 
 **Gate (fixed in advance):** all tests green; `add_resume_at_every_crash_point`

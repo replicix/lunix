@@ -1183,6 +1183,36 @@ paths = [
 
 [backendadd]
 paths = ["crates/lunix-sync/src/backendadd/**", "crates/lunix-sync/tests/backendadd_*.rs", "tools/ownership.toml"]
+# Added at M9 (additions only): the test bench directory and the lunix-sync
+# manifest (dev-dependencies lunix-engine and lunix-space); later runs append.
+paths = [
+  "crates/lunix-sync/tests/backendadd_common/**", "crates/lunix-sync/Cargo.toml",
+]
+# Added at M9 run B (additions only): the M-2 edit of Publisher::begin (finding
+# F-1; M7's files and the callers that pass 0), and the lunixd stack files of
+# the later commit that opens volumes with the switch wrappers (C12b).
+paths = [
+  "crates/lunix-sync/src/publish/mod.rs", "crates/lunix-sync/src/publish/core.rs",
+  "crates/lunix-sync/tests/publish_commit.rs", "crates/lunix-sync/tests/publish_gc.rs",
+  "crates/lunix-sync/tests/publish_common/mod.rs",
+  "crates/lunix-engine/tests/async_open.rs", "crates/lunix-engine/tests/async_common/stack.rs",
+  "crates/lunixd/src/stack/**",
+]
+# Added at M9 run D (additions only): the lunixd manifest (lunix-sync as a
+# dependency for the stack's add driver; the fault store and the S3 client as
+# dev-dependencies of its stack tests).
+paths = [
+  "crates/lunixd/Cargo.toml",
+]
+# Added at M9 run E (additions only): the report.
+paths = [
+  "docs/plans/v1/reports/p2-backendadd.md",
+]
+# Added at the M9 fix round (additions only): the plan's text of the barrier
+# bound (Opus E1).
+paths = [
+  "docs/plans/v1/wip/02-p2-s3-backend.md",
+]
 
 [miss]
 paths = [

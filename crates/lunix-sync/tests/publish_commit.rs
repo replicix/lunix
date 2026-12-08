@@ -211,7 +211,7 @@ fn begin_refuses_a_base_the_bucket_lacks() {
     let good = w.tip_at(3);
     let wrong = lunix_sync::chain::ReconciledTip::new(CommitSeq(3), good.link().common, [1; 32]);
     assert!(matches!(
-        w.publisher().begin(&wrong),
+        w.publisher().begin(&wrong, 0),
         Err(PublishError::BaseMismatch { slot: 3, .. })
     ));
     assert_eq!(

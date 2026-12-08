@@ -554,7 +554,7 @@ impl World {
     }
 
     pub fn begin(&self, base: u64) -> std::result::Result<(), PublishError> {
-        self.publisher().begin(&self.tip_at(base))
+        self.publisher().begin(&self.tip_at(base), 0)
     }
 
     pub fn drain(&self, target: u64) -> std::result::Result<Drained, PublishError> {

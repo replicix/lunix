@@ -317,7 +317,7 @@ fn a_raced_attach_with_the_real_publisher_reopens_clean() {
         st.rig.env.put(2, &late_bytes);
         // The publisher begins at the verified tip and meets the occupant.
         let base = ReconciledTip::new(CommitSeq(1), *parent_c.common(), codec.object_hash(&parent));
-        p.live.publisher.begin(&base).expect("begin");
+        p.live.publisher.begin(&base, 0).expect("begin");
         match p
             .live
             .publisher
