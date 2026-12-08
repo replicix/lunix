@@ -604,10 +604,17 @@ impl IntentStore for FsIntentStore {
     fn clear(&self) -> Result<(), IntentError> {
         match std::fs::remove_file(&self.path) {
             Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            // Gone already: an earlier call may have unlinked it and failed
+            // the directory `fsync`, so this one still syncs (review 27 N-4).
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(IntentError::Io(e)),
         }
-        std::fs::File::open(self.dir()?)?.sync_all()?;
+        match std::fs::File::open(self.dir()?) {
+            Ok(dir) => dir.sync_all()?,
+            // No state directory: nothing was ever stored.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(IntentError::Io(e)),
+        }
         Ok(())
     }
 }
