@@ -2372,6 +2372,7 @@ dependencies = [
  "lunix-s3",
  "lunix-s3fault",
  "lunix-space",
+ "lunix-sync",
  "lunix-testkit",
  "proptest",
  "serde",
