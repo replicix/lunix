@@ -36,8 +36,11 @@ pub struct AddStatus {
     /// The coordinator hold is taken by the add (the engine reports "held"
     /// without knowing why).
     pub held: bool,
-    /// The largest figure of bytes the copy's holds keep alive beyond the
-    /// retained roots.
+    /// The largest figure of bytes the copy's holds keep alive: per round the
+    /// live set marked with the window as the last round left it, minus the one
+    /// marked after the slide to the chain floor. The first round reads 0 (the
+    /// holds are inert until its slide) and the barrier's last interval is not
+    /// sampled.
     pub peak_held_bytes: u64,
     /// Copy rounds that completed.
     pub copy_rounds: u32,

@@ -506,3 +506,52 @@ fn add_session_dropped_before_the_flip_lets_go_of_the_pins() {
         assert!(!is_busy(&l.eng(&r.engine)), "barrier {in_barrier}: no hold");
     }
 }
+
+/// Review 27 S-5 (F-E1): the held figure is the difference of a mark taken
+/// before the slide of the window and one taken after it, so it reads what the
+/// holds kept of the last round's window. The first round reads 0 (inert
+/// pins); after churn the next round's figure is non-zero, durable in the
+/// intent.
+#[test]
+fn add_peak_held_bytes_is_non_zero_under_churn() {
+    for mode in all_modes() {
+        let (l, real) = local_on(mode, false);
+        let mut r = l.open();
+        for k in 0..3 {
+            write_and_cut(&mut r, k * 8, 8, 100 * (k + 1));
+        }
+        let host = l.rig.host("a");
+        let intents = Arc::new(MemIntentStore::new());
+        let deps = l.add_deps(&r, intents.clone(), &host, real.gate.clone());
+        let mut cfg = l.add_config();
+        cfg.barrier_bytes = 1;
+        let mut add = open_run(&l, cfg, deps);
+        let p = first_round(&mut add, &l);
+        assert!(matches!(p, Progress::Copied { .. }), "{mode:?}: {p:?}");
+        assert_eq!(
+            add.status().peak_held_bytes,
+            0,
+            "{mode:?}: the first round: the holds were inert"
+        );
+        for n in 1..=3 {
+            churn(&mut r, &l.v.clock, n);
+        }
+        let p = l
+            .pumped(|| add.step_with(&l.eng(&r.engine)))
+            .expect("round 2");
+        assert!(
+            matches!(p, Progress::Copied { round: 2, .. }),
+            "{mode:?}: {p:?}"
+        );
+        let peak = add.status().peak_held_bytes;
+        assert!(
+            peak > 0,
+            "{mode:?}: the holds kept bytes the window dropped"
+        );
+        assert_eq!(
+            intents.load().expect("load").expect("intent").peak_held(),
+            peak,
+            "{mode:?}: durable"
+        );
+    }
+}

@@ -496,6 +496,13 @@ impl BackendAdd {
             self.reacquire_if_fenced()?;
             let (_, floor) =
                 copy::local_window(&*self.deps.ports.commits, &*self.deps.ports.codec)?;
+            // What the holds keep alive is the difference of two marks (review
+            // 27 S-5): the first, with the window as the last round left it,
+            // before the slide; the copy's own mark after it (at that instant
+            // it equals the unpinned set), so the copy never uploads what the
+            // slide unpinned. The first round reads 0 (the holds are inert
+            // until its slide) and the barrier's B2 interval is not sampled.
+            let before_slide = self.deps.live.live_set(true).map_err(AddError::Local)?;
             self.slide_window(floor.0)?;
             // Read after the slide (review 27 N-3): a cut and a collector pass
             // between a read before it and the pins could delete an object of
@@ -503,8 +510,7 @@ impl BackendAdd {
             let (tip, floor) =
                 copy::local_window(&*self.deps.ports.commits, &*self.deps.ports.codec)?;
             let with = self.deps.live.live_set(true).map_err(AddError::Local)?;
-            let without = self.deps.live.live_set(false).map_err(AddError::Local)?;
-            self.record_held(with.total(), without.total())?;
+            self.record_held(before_slide.total(), with.total())?;
             let named = copy::named_by_window(
                 &*self.deps.ports.commits,
                 &*self.deps.ports.codec,
@@ -693,16 +699,18 @@ impl BackendAdd {
         Ok(moved)
     }
 
-    /// One round's measure of the bytes the holds keep alive beyond the
-    /// retained roots: the live set marked with the pins and without them.
-    /// The peak is written to the intent when it rises and is in the status.
+    /// One round's measure of the bytes the holds keep alive beyond what the
+    /// window needs: the live set marked with the window as the last round
+    /// left it (`before_slide`) minus the set marked after the window slid to
+    /// the chain floor (`after_slide`). The peak is written to the intent when
+    /// it rises and is in the status.
     ///
     /// # Errors
     /// `Intent` when the record cannot be written.
-    pub fn record_held(&mut self, with_pins: u64, without_pins: u64) -> Result<u64, AddError> {
+    pub fn record_held(&mut self, before_slide: u64, after_slide: u64) -> Result<u64, AddError> {
         self.live()?;
         let before = self.peak.bytes();
-        let peak = self.peak.record(with_pins, without_pins);
+        let peak = self.peak.record(before_slide, after_slide);
         if peak > before {
             if let Some(i) = &self.intent {
                 let next = i.with_peak_held(peak);

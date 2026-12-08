@@ -161,10 +161,10 @@ impl HeldPeak {
         Self(peak)
     }
 
-    /// One round's measure: the live set marked with the pins, minus the live
-    /// set marked without them (two marks per round). Returns the peak so far.
-    pub fn record(&mut self, with_pins: u64, without_pins: u64) -> u64 {
-        self.0 = self.0.max(with_pins.saturating_sub(without_pins));
+    /// One round's measure: the live set marked before the window slid, minus
+    /// the one marked after it (two marks per round). Returns the peak so far.
+    pub fn record(&mut self, before_slide: u64, after_slide: u64) -> u64 {
+        self.0 = self.0.max(before_slide.saturating_sub(after_slide));
         self.0
     }
 
