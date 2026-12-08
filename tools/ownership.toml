@@ -1183,6 +1183,11 @@ paths = [
 
 [backendadd]
 paths = ["crates/lunix-sync/src/backendadd/**", "crates/lunix-sync/tests/backendadd_*.rs", "tools/ownership.toml"]
+# Added at M9 (additions only): the test bench directory and the lunix-sync
+# manifest (dev-dependencies lunix-engine and lunix-space); later runs append.
+paths = [
+  "crates/lunix-sync/tests/backendadd_common/**", "crates/lunix-sync/Cargo.toml",
+]
 
 [miss]
 paths = [
