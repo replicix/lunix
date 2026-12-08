@@ -101,6 +101,12 @@ impl QueueShared {
         self.wake.signal();
     }
 
+    /// Waits for a writer inside its in-flight critical section (the latch
+    /// check and the number are taken under that lock): the detach's barrier.
+    pub(crate) fn barrier(&self) {
+        drop(lock(&self.inflight));
+    }
+
     pub(crate) fn has_inflight_upto(&self, c: u64) -> bool {
         lock(&self.inflight).range(..=c).next().is_some()
     }
@@ -625,19 +631,34 @@ impl Queue {
                 }
             }
             // The number and its in-flight registration in one step (C1).
+            let mut latched = false;
             let reserved = {
                 let mut infl = lock(&self.shared.inflight);
-                match self.lane.try_reserve(m.record, blocks32) {
-                    Ok(SlotOutcome::Reserved(slot)) => {
-                        infl.insert(slot.write_seq.0);
-                        Ok(Some(slot))
+                // A detach's latch is read under this lock: its barrier waits
+                // for a writer in here, so no number is taken after it.
+                if inner.write_latched() {
+                    latched = true;
+                    Ok(None)
+                } else {
+                    match self.lane.try_reserve(m.record, blocks32) {
+                        Ok(SlotOutcome::Reserved(slot)) => {
+                            infl.insert(slot.write_seq.0);
+                            Ok(Some(slot))
+                        }
+                        Ok(SlotOutcome::Full | SlotOutcome::NoSpace) => Ok(None),
+                        Err(e) => Err(e),
                     }
-                    Ok(SlotOutcome::Full | SlotOutcome::NoSpace) => Ok(None),
-                    Err(e) => Err(e),
                 }
             };
             let slot = match reserved {
                 Ok(Some(slot)) => slot,
+                Ok(None) if latched => {
+                    // The write path is latched: the charge goes back and the
+                    // write waits without a deadline, as in a fence park.
+                    Self::give_up_waits(&inner, m, &mut self.ring_refused);
+                    self.fence_parked = true;
+                    return Step::Parked;
+                }
                 Ok(None) => {
                     inner.space.release(SpaceKind::JournalReserved, charged);
                     m.space = SpaceWait::None;

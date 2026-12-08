@@ -22,7 +22,9 @@ use common::*;
 use lunix_engine::{DetachLink, DetachOptions, DetachOutcome, Drained, EngineConfig, ExpireReason};
 use lunix_format::commit::Commit;
 use lunix_format::CommitSeq;
+use lunix_iface::block::IoOp;
 use lunix_iface::crypto::CommitCodec;
+use lunix_iface::journal::Journal;
 use lunix_iface::space::SpacePressure;
 use lunix_iface::store::CommitStore;
 use lunix_iface::sync::FenceState;
@@ -196,6 +198,10 @@ fn detach_under_a_hold_is_held_and_sends_nothing() {
     assert_eq!(out, DetachOutcome::Held);
     assert!(link.log().is_empty(), "nothing was published or released");
     assert_eq!(store_tip(&r.store), tip, "no final FULL");
+    // Review S2: nothing was closed, so a caller that retries has a volume
+    // that still works: GC is not closed and a write is still admitted.
+    assert!(!r.engine.is_closing(), "GC was not closed");
+    write_one(&mut r, 2);
 }
 
 /// S-2 (M-3): `Claiming` cuts nothing, so there is no final FULL to publish
@@ -216,6 +222,7 @@ fn detach_while_claiming_sends_nothing() {
     assert_eq!(out, DetachOutcome::Claiming);
     assert!(link.log().is_empty());
     assert_eq!(store_tip(&r.store), tip);
+    assert!(!r.engine.is_closing(), "review S2: GC was not closed");
 }
 
 #[test]
@@ -230,9 +237,10 @@ fn detach_fenced_is_local() {
         .engine
         .detach_async(&link, opts(Some(BOUND)))
         .expect("detach");
-    assert_eq!(out, DetachOutcome::Fenced);
+    assert_eq!(out, DetachOutcome::Fenced { final_seq: None });
     assert!(link.log().is_empty(), "a fenced host sends nothing");
     assert_eq!(store_tip(&r.store), tip);
+    assert!(!r.engine.is_closing(), "review S2: GC was not closed");
 }
 
 /// A bound that passes leaves the lease alone and says how much the bucket
@@ -321,7 +329,13 @@ fn detach_fenced_during_the_drain_is_fenced() {
         .engine
         .detach_async(&FenceThenFail(&link, &a), opts(Some(BOUND)))
         .expect("detach");
-    assert_eq!(out, DetachOutcome::Fenced);
+    assert_eq!(
+        out,
+        DetachOutcome::Fenced {
+            final_seq: Some(store_tip(&r.store))
+        },
+        "the final FULL was cut before the fence: it is reported (review S3)"
+    );
     assert!(!link.log().contains(&"release".to_string()));
 }
 
@@ -406,4 +420,166 @@ fn detach_release_published_then_released() {
             "{mode:?}"
         );
     }
+}
+
+// ------------------------------------------------- Fable M-1 and Opus S2
+
+/// Small cuts: one map leaf each, so a journal of several leaves needs several
+/// FULLs (`bound_cut`).
+fn small_cuts(c: &mut EngineConfig) {
+    c.max_leaves_per_cut = 1;
+    c.map_fanout = 2;
+}
+
+/// Writes `n` chunks, two chunks apart (one map leaf each under
+/// `small_cuts`), each acknowledged; returns (offset, data).
+fn write_leaves(r: &mut Running, n: u64) -> Vec<(u64, Vec<u8>)> {
+    (0..n)
+        .map(|i| {
+            let d = pattern(40 + i, CS as usize);
+            let off = i * 2 * u64::from(CS);
+            assert!(r.write((i % 2) as usize, off, &d, true).is_ok());
+            (off, d)
+        })
+        .collect()
+}
+
+/// Fable M-1, run A: more dirty leaves than `max_leaves_per_cut`. One forced
+/// cut stops at the cap, so the detach used to publish the first part and
+/// answer `Released`, with the rest of the acknowledged writes only in the
+/// local journal. Now it cuts until a FULL covers the journal. Real publisher
+/// and lease on the fault store, every crypto mode; the bucket is read back.
+#[test]
+fn detach_cuts_until_the_journal_is_covered() {
+    for mode in MODES {
+        let mut st = Stack::new(mode, CS, 16, 2, JournalMode::Mixed(7));
+        st.tweak = Some(Arc::new(small_cuts));
+        let mut live = st.attach();
+        let clock = st.v.clock.clone();
+        let first = live.cut();
+        live.wait_published(&clock, first);
+        let writes = write_leaves(&mut live.r, 6);
+        let tip_before = live.engine().tip().0;
+        let out = live
+            .r
+            .engine
+            .detach_async(
+                &PubLink {
+                    publisher: &live.publisher,
+                    auth: &live.auth,
+                },
+                opts(Some(Duration::from_secs(600))),
+            )
+            .expect("detach");
+        let DetachOutcome::Released { final_seq } = out else {
+            panic!("{mode:?}: not released: {out:?}");
+        };
+        assert!(
+            final_seq.0 >= tip_before.0 + 6,
+            "{mode:?}: one FULL per leaf: {final_seq:?} after {tip_before:?}"
+        );
+        let log = BucketLog(&st.rig.env.bucket);
+        let put = log.commit_put(final_seq).expect("the final FULL was PUT");
+        assert_eq!(
+            log.lease_writes_after(put).len(),
+            1,
+            "{mode:?}: the release"
+        );
+        st.crash(live, 5);
+        let imp = st.import();
+        assert_eq!(imp.verified.tip.seq, final_seq, "{mode:?}");
+        let mut r = imp.v.open().map_err(|e| e.0).expect("open the import");
+        for (off, d) in &writes {
+            assert_eq!(
+                &r.read(0, *off, CS).1[..],
+                &d[..],
+                "{mode:?}: the bucket holds the acknowledged write at {off}"
+            );
+        }
+    }
+}
+
+/// The loop is bounded: with a bound that has passed after the first cut the
+/// journal is not covered and nothing is released or even asked of the link.
+#[test]
+fn detach_that_cannot_cover_the_journal_leaves_the_lease() {
+    let (mut v, _a, _u) = rig();
+    v.tweak = small_cuts;
+    let mut r = v.open().map_err(|e| e.0).expect("open");
+    write_leaves(&mut r, 4);
+    let link = Link::new(&r.store, Ok(Drained::Done), false);
+    let out = r
+        .engine
+        .detach_async(&link, opts(Some(Duration::ZERO)))
+        .expect("detach");
+    assert!(
+        matches!(
+            out,
+            DetachOutcome::LeftToExpire {
+                why: ExpireReason::JournalNotCovered,
+                ..
+            }
+        ),
+        "{out:?}"
+    );
+    assert!(link.log().is_empty(), "nothing is published or released");
+}
+
+/// A cut that follows the final FULL during the drain (the chain moved) is
+/// caught by the last look under the coordinator mutex: no release.
+#[test]
+fn detach_does_not_release_when_the_chain_moved_after_the_final_cut() {
+    struct CutDuringDrain<'a>(&'a Link, &'a lunix_engine::Engine);
+    impl DetachLink for CutDuringDrain<'_> {
+        fn drain(&self, t: CommitSeq, b: Duration) -> Result<Drained> {
+            let d = self.0.drain(t, b);
+            self.1.commit_now(true).expect("a cut during the drain");
+            d
+        }
+        fn release(&self) -> Result<()> {
+            self.0.release()
+        }
+    }
+    let (v, _a, _u) = rig();
+    let mut r = v.open().map_err(|e| e.0).expect("open");
+    write_one(&mut r, 2);
+    let link = Link::new(&r.store, Ok(Drained::Done), false);
+    let out = r
+        .engine
+        .detach_async(&CutDuringDrain(&link, &r.engine), opts(Some(BOUND)))
+        .expect("detach");
+    assert!(
+        matches!(
+            out,
+            DetachOutcome::LeftToExpire {
+                why: ExpireReason::TipMoved,
+                ..
+            }
+        ),
+        "{out:?}"
+    );
+    assert!(!link.log().contains(&"release".to_string()));
+}
+
+/// Fable M-1, the latch: after a detach no write takes a `write_seq`; a new
+/// write waits (it is failed or left by whoever stops the engine) and the
+/// journal does not grow.
+#[test]
+fn detach_latches_the_write_path() {
+    let (v, _a, _u) = rig();
+    let mut r = v.open().map_err(|e| e.0).expect("open");
+    write_one(&mut r, 1);
+    let link = Link::new(&r.store, Ok(Drained::Done), false);
+    let out = r
+        .engine
+        .detach_async(&link, opts(Some(BOUND)))
+        .expect("detach");
+    assert!(matches!(out, DetachOutcome::Released { .. }), "{out:?}");
+    let issued = r.journal.last_issued();
+    let tag = r.submit(0, IoOp::Write, false, 0, CS, &pattern(99, CS as usize));
+    for _ in 0..20 {
+        r.pump();
+    }
+    assert!(!r.is_done(tag), "the write waits, it is not acknowledged");
+    assert_eq!(r.journal.last_issued(), issued, "no write_seq was taken");
 }

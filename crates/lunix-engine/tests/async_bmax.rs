@@ -22,6 +22,7 @@ mod lease_common;
 #[path = "async_common/stack.rs"]
 mod stack;
 
+use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -44,7 +45,7 @@ use lunix_iface::sync::{CommitObserver, CommitPublished, FenceState};
 use lunix_iface::wake::WakeFd;
 use lunix_space::{LunixSpace, ManualFs, SpaceConfig};
 use lunix_testkit::{FakeAuthority, JournalMode, MemJournalConfig};
-use stack::Stack;
+use stack::{with_clock_kick, PubLink, Stack};
 
 const CS: u32 = 16 << 10;
 const CHUNKS: u64 = 512;
@@ -1090,4 +1091,153 @@ fn bmax_throttle_with_the_real_publisher() {
     assert_eq!(imp.verified.tip.seq, last);
     let mut r = imp.v.open().map_err(|e| e.0).expect("open the import");
     assert!(r.read_all() == w.oracle, "the bucket chain is the oracle");
+}
+
+// ------------------------------------------- detach with writers stalled
+
+/// The real publisher's drain, then the host's loops run while the engine
+/// waits: the gate's timer, the ring timer and the queues. After the drain the
+/// unsynced figure has fallen, so the gate grants what it held at `B_max`, and
+/// the queues act on the grants *before the detach decides to release*, which
+/// is the window Fable M-1 (run B) describes.
+struct StallLink<'a> {
+    inner: PubLink<'a>,
+    clock: &'a Arc<ManualClock>,
+    gate: Arc<LunixSpace>,
+    engine: &'a lunix_engine::Engine,
+    queues: RefCell<(
+        &'a mut Vec<Box<dyn lunix_iface::block::QueueHandler>>,
+        &'a mut lunix_testkit::TestCompleter,
+    )>,
+}
+
+impl DetachLink for StallLink<'_> {
+    fn drain(&self, target: CommitSeq, bound: Duration) -> lunix_iface::Result<Drained> {
+        let d = with_clock_kick(self.clock, || self.inner.drain(target, bound))?;
+        for _ in 0..50 {
+            self.gate.tick();
+            self.engine.ring_timer_tick();
+            let mut q = self.queues.borrow_mut();
+            let (queues, done) = &mut *q;
+            for h in queues.iter_mut() {
+                h.poll(&mut **done);
+            }
+        }
+        Ok(d)
+    }
+
+    fn release(&self) -> lunix_iface::Result<()> {
+        self.inner.release()
+    }
+}
+
+/// Fable M-1, run B: a detach while the writers are stalled at `B_max`, with
+/// the bucket healing during the drain. The drain's own P5 drops the level and
+/// the gate grants the stalled writes; they used to be journalled and
+/// acknowledged after the final cut, and the detach released. Now the write
+/// path is latched before the cut: the grants find it shut, the writes stay
+/// unacknowledged, and the bucket chain, imported, equals what was
+/// acknowledged before the detach (read back from the fault store).
+#[test]
+fn detach_with_stalled_writers_never_releases_a_missing_write() {
+    const BMAX: u64 = 4 << 20;
+    let mut st = Stack::new(
+        lunix_format::CryptoMode::Integrity,
+        CS,
+        CHUNKS,
+        4,
+        JournalMode::Immediate,
+    );
+    st.v.set_journal(MemJournalConfig {
+        lanes: 4,
+        file_bytes: lunix_testkit::journal::MIN_FILE_BYTES,
+        max_files: 64,
+        pool_depth: 64,
+        mode: JournalMode::Immediate,
+    });
+    st.unsynced_max = BMAX;
+    let fs = Arc::new(ManualFs::new(1 << 40, 1 << 40));
+    let gate = LunixSpace::new(space_config(), fs, st.v.clock.clone()).expect("gate");
+    st.gate = Some(gate.clone());
+    let mut live = st.attach();
+    let clock = st.v.clock.clone();
+    live.wait_published(&clock, live.claimed_epoch);
+    live.partition();
+    let mut w = Writers::new(4);
+    let mut turn = {
+        let gate = gate.clone();
+        move |r: &mut Running| {
+            gate.tick();
+            r.engine.ring_timer_tick();
+            r.pump();
+        }
+    };
+    for round in 0..200u64 {
+        w.step_on(&mut live.r, &mut turn);
+        clock.advance(Duration::from_secs(1));
+        if round % 8 == 7 {
+            live.r.engine.commit_now(false).expect("local cut");
+        }
+    }
+    assert_eq!(w.waiting(), 4, "every queue is stalled at the cap");
+    let acked = w.acked;
+    assert!(acked > 0, "writes were acknowledged before the stall");
+    let oracle = w.oracle.clone();
+    live.heal();
+    let out = {
+        let Running {
+            engine,
+            queues,
+            done,
+            ..
+        } = &mut live.r;
+        let engine: &lunix_engine::Engine = engine;
+        let link = StallLink {
+            inner: PubLink {
+                publisher: &live.publisher,
+                auth: &live.auth,
+            },
+            clock: &clock,
+            gate: gate.clone(),
+            engine,
+            queues: RefCell::new((queues, done)),
+        };
+        engine
+            .detach_async(
+                &link,
+                DetachOptions {
+                    publish_bound: Some(Duration::from_secs(3600)),
+                },
+            )
+            .expect("detach")
+    };
+    let DetachOutcome::Released { final_seq } = out else {
+        panic!("not released: {out:?}");
+    };
+    // The writers' bookkeeping: whatever completed is collected here.
+    w.stopped = true;
+    for _ in 0..20 {
+        w.step_on(&mut live.r, &mut turn);
+    }
+    assert_eq!(
+        w.acked, acked,
+        "no write was acknowledged after the final cut"
+    );
+    // None is journalled: each stalled write still waits, or (the lease is
+    // released, so the host is read-only) failed; it never succeeded.
+    assert_eq!(
+        w.waiting() + w.failed.len(),
+        4,
+        "every stalled write waits or fails: {:?}",
+        w.failed
+    );
+    st.crash(live, 2);
+    gate.shutdown();
+    let imp = st.import();
+    assert_eq!(imp.verified.tip.seq, final_seq);
+    let mut r = imp.v.open().map_err(|e| e.0).expect("open the import");
+    assert!(
+        r.read_all() == oracle,
+        "the bucket chain holds every acknowledged write and no other"
+    );
 }

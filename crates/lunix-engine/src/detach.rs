@@ -7,7 +7,17 @@
 //! outcomes. Only [`DetachOutcome::Released`] says the bucket holds everything
 //! and the lease is gone; every other one leaves the journal tail or the FULLs
 //! on the local disk, to be published by the next attach (S-2).
+//!
+//! **No acknowledged write is left behind a `Released` (Fable M-1).** The
+//! detach latches the write path before the cut (`Inner::latch_writes`: no
+//! write takes a `write_seq` after it, new writes and writes the gate grants
+//! later park and are failed or left by the caller with the engine), cuts in a
+//! loop until a FULL covers `Journal::last_issued`, waits for the authority to
+//! have that FULL, and re-checks under the coordinator mutex, which it keeps
+//! across the release, that the chain tip is that FULL and nothing is still
+//! charged to the journal.
 
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use lunix_format::CommitSeq;
@@ -64,10 +74,19 @@ pub enum ExpireReason {
     DrainFailed,
     /// The authority has everything, the release failed.
     ReleaseFailed,
+    /// The final cuts did not reach the end of the journal: a write failed
+    /// (the journal is poisoned below it), the bound passed, or a cut made no
+    /// progress. Acknowledged writes exist only in the local journal.
+    JournalNotCovered,
+    /// After the drain the chain tip was no longer the final FULL, or journal
+    /// bytes were charged again: what the authority holds is not the whole
+    /// volume.
+    TipMoved,
 }
 
-/// How a detach ended. Never `Released` unless the final FULL is on the
-/// authority and the release succeeded.
+/// How a detach ended. Never `Released` unless the final FULL covers every
+/// write the journal ever issued, is on the authority, and the release
+/// succeeded.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[must_use]
 pub enum DetachOutcome {
@@ -87,25 +106,41 @@ pub enum DetachOutcome {
         /// Why nothing was released.
         why: ExpireReason,
     },
-    /// The lease is `Fenced`: no final FULL, nothing sent. The journal tail
-    /// stays local.
-    Fenced,
-    /// The attach is still `Claiming`: no final FULL, nothing sent.
+    /// The lease is `Fenced`: another epoch owns it. `final_seq` is the last
+    /// FULL this detach cut (it is local, possibly part published), `None`
+    /// when the fence was found before any cut. The journal tail stays local.
+    Fenced {
+        /// The newest final FULL cut by this detach, if any.
+        final_seq: Option<CommitSeq>,
+    },
+    /// The attach is still `Claiming`: no final FULL, nothing sent, nothing
+    /// closed.
     Claiming,
     /// A control hold lives (or the open is behind the rollback floor): no
-    /// final FULL, nothing sent.
+    /// final FULL, nothing sent, nothing closed.
     Held,
 }
 
 impl Engine {
-    /// Detaches a volume with a backend: ends GC, bounds ring waits, cuts the
-    /// final FULL (forced, whole journal), then publishes it and releases the
-    /// lease through `link` within `opts.publish_bound`.
+    /// Detaches a volume with a backend: ends GC, bounds ring waits, latches
+    /// the write path, cuts final FULLs until the whole journal is covered,
+    /// then publishes the last one and releases the lease through `link`
+    /// within `opts.publish_bound`.
     ///
-    /// Nothing is sent when no final FULL was cut ([`DetachOutcome::Fenced`],
-    /// `Claiming`, `Held`) or with `--no-wait`. A failed or late publication
-    /// and a failed release leave the lease to expire; the local data is
-    /// intact in each case.
+    /// **Precondition** (as `quiesce`): the ublk layer has stopped delivering
+    /// requests, or the caller accepts that writes arriving meanwhile park for
+    /// good: after the latch no write is admitted, and a write that waits is
+    /// failed or left by the caller when it stops the engine, whatever the
+    /// outcome.
+    ///
+    /// `Held`, `Claiming` and an already `Fenced` lease are answered before
+    /// anything is closed or latched: the volume goes on as it was (review
+    /// S2). Every other outcome has closed GC, bounded the ring waits and
+    /// latched writes for good: the caller stops the volume.
+    ///
+    /// Nothing is sent with `--no-wait`. A failed or late publication, a
+    /// journal that no cut could cover and a failed release leave the lease
+    /// to expire; the local data is intact in each case.
     ///
     /// # Errors
     /// The cut's own failure (nothing is published then).
@@ -114,27 +149,61 @@ impl Engine {
         link: &dyn DetachLink,
         opts: DetachOptions,
     ) -> Result<DetachOutcome> {
-        // As `quiesce`: before the coordinator mutex, so no GC call starts
-        // after the final cut.
-        self.begin_gc_close();
-        self.begin_close(opts.publish_bound.unwrap_or(Duration::ZERO));
-        let final_seq = {
+        let started = self.inner.clock.monotonic();
+        let mut final_seq: Option<CommitSeq> = None;
+        let covered = {
             let mut co = self.inner.lock_coord();
-            match self.inner.commit(&mut co, true, None, false)? {
-                CommitOutcome::Committed { commit_seq, .. } => commit_seq,
-                CommitOutcome::Fenced => return Ok(DetachOutcome::Fenced),
-                CommitOutcome::Claiming => return Ok(DetachOutcome::Claiming),
-                CommitOutcome::Held => return Ok(DetachOutcome::Held),
-                CommitOutcome::Idle => {
-                    return Err(Error::invalid("a forced final cut answered Idle"));
+            // Judged before anything is closed: a caller that gets one of
+            // these retries or goes on with a volume that still works.
+            if co.hold.is_some() || co.behind.is_some() {
+                return Ok(DetachOutcome::Held);
+            }
+            match self.inner.authority.fence() {
+                FenceState::Fenced => return Ok(DetachOutcome::Fenced { final_seq: None }),
+                FenceState::Claiming => return Ok(DetachOutcome::Claiming),
+                FenceState::Live | FenceState::Fencing { .. } => {}
+            }
+            // As `quiesce`: no GC call starts after the final cut (they read
+            // the flag under this mutex).
+            self.begin_gc_close();
+            self.begin_close(opts.publish_bound.unwrap_or(Duration::ZERO));
+            self.inner.latch_writes();
+            loop {
+                let before = co.tip.cut_seq;
+                match self.inner.commit(&mut co, true, None, false)? {
+                    CommitOutcome::Committed { commit_seq, .. } => final_seq = Some(commit_seq),
+                    CommitOutcome::Fenced => return Ok(DetachOutcome::Fenced { final_seq }),
+                    CommitOutcome::Claiming => return Ok(DetachOutcome::Claiming),
+                    CommitOutcome::Held => return Ok(DetachOutcome::Held),
+                    CommitOutcome::Idle => {
+                        return Err(Error::invalid("a forced final cut answered Idle"));
+                    }
+                }
+                if self.inner.journal_covered(&co) {
+                    break true;
+                }
+                // Another cut only when this one moved the cut forward, and
+                // within the publish bound: a poisoned write or a smaller cut
+                // that cannot grow ends the loop with the journal uncovered.
+                let late = opts
+                    .publish_bound
+                    .is_some_and(|b| self.inner.clock.monotonic().saturating_sub(started) >= b);
+                if co.tip.cut_seq <= before || late {
+                    break false;
                 }
             }
+        };
+        let Some(final_seq) = final_seq else {
+            return Err(Error::invalid("the final cut loop made no commit"));
         };
         let left = |why| DetachOutcome::LeftToExpire {
             final_seq,
             unpublished_bytes: self.async_status().unsynced_bytes,
             why,
         };
+        if !covered {
+            return Ok(left(ExpireReason::JournalNotCovered));
+        }
         let Some(bound) = opts.publish_bound else {
             return Ok(left(ExpireReason::NoWait));
         };
@@ -145,17 +214,40 @@ impl Engine {
                 if matches!(self.inner.authority.fence(), FenceState::Fenced) {
                     // Another epoch took the lease meanwhile: there is
                     // nothing of ours to release.
-                    return Ok(DetachOutcome::Fenced);
+                    return Ok(DetachOutcome::Fenced {
+                        final_seq: Some(final_seq),
+                    });
                 }
                 tracing::warn!(error = %e, final_seq = final_seq.0, "detach: publication stopped, the lease is left to expire");
                 return Ok(left(ExpireReason::DrainFailed));
             }
         }
-        match link.release() {
-            Ok(()) => Ok(DetachOutcome::Released { final_seq }),
-            Err(e) => {
+        // The last look, under the coordinator mutex, which is kept across
+        // the release so no cut can follow it: what the authority holds is
+        // the final FULL, and it is the whole journal.
+        let released = {
+            let co = self.inner.lock_coord();
+            let whole = co.chain_tip.seq == final_seq
+                && self.inner.journal_covered(&co)
+                && self.inner.journal_charged.load(Ordering::Acquire) == 0;
+            if whole {
+                Some(link.release())
+            } else {
+                None
+            }
+        };
+        match released {
+            Some(Ok(())) => Ok(DetachOutcome::Released { final_seq }),
+            Some(Err(e)) => {
                 tracing::warn!(error = %e, final_seq = final_seq.0, "detach: release failed, the lease is left to expire");
                 Ok(left(ExpireReason::ReleaseFailed))
+            }
+            None => {
+                tracing::warn!(
+                    final_seq = final_seq.0,
+                    "detach: the chain moved or journal bytes are charged after the final cut, the lease is left to expire"
+                );
+                Ok(left(ExpireReason::TipMoved))
             }
         }
     }

@@ -258,6 +258,10 @@ pub(crate) struct Inner {
     /// The collector's status after its last call (`GcControl::status` and
     /// [`GcStatusHandle`] read it without the coordinator mutex).
     pub(crate) gc_status: Arc<Mutex<GcStatusSnapshot>>,
+    /// A detach latched the write path (M8 review, Fable M-1): no write takes
+    /// a `write_seq` any more, new and stalled writes park. One-way, like
+    /// `closing`; set under the coordinator mutex by `detach_async`.
+    pub(crate) write_latch: AtomicBool,
     /// `quiesce` was called: the engine is about to be dropped (detach, a
     /// quiesce handover). One-way: after it no collector call starts (a
     /// requested pass ends `Closed`, the ladder's urgent pass frees nothing,
@@ -326,11 +330,43 @@ impl Inner {
         match self.authority.fence() {
             FenceState::Fenced => Admission::Refuse,
             FenceState::Claiming | FenceState::Fencing { .. } => Admission::Park,
-            FenceState::Live => match self.authority.valid_until() {
-                Some(end) if self.clock.monotonic() >= end => Admission::Park,
-                Some(_) | None => Admission::Open,
-            },
+            FenceState::Live => {
+                if self.write_latched() {
+                    return Admission::Park;
+                }
+                match self.authority.valid_until() {
+                    Some(end) if self.clock.monotonic() >= end => Admission::Park,
+                    Some(_) | None => Admission::Open,
+                }
+            }
         }
+    }
+
+    /// The coordinator's tip covers every write the journal ever issued and
+    /// none failed: nothing acknowledged lives only in the journal.
+    pub(crate) fn journal_covered(&self, co: &Coord) -> bool {
+        self.poisoned_at.load(Ordering::Acquire) == u64::MAX
+            && co.tip.cut_seq.0 >= self.journal.last_issued().0
+    }
+
+    /// A detach latched the write path.
+    pub(crate) fn write_latched(&self) -> bool {
+        self.write_latch.load(Ordering::SeqCst)
+    }
+
+    /// Latches the write path (detach, Fable M-1): from here no write takes a
+    /// `write_seq`. The queues check the latch inside their in-flight lock,
+    /// right before the number is taken, so after this returns every write
+    /// that holds a number is registered in its queue's in-flight set (the
+    /// cut's C1 waits for it) and none can take another one: the barrier is a
+    /// lock and unlock of every queue's in-flight mutex. SeqCst: the store
+    /// must be ordered before the queues' check, which is under that mutex.
+    pub(crate) fn latch_writes(&self) {
+        self.write_latch.store(true, Ordering::SeqCst);
+        for q in self.all_queues() {
+            q.barrier();
+        }
+        self.signal_queues();
     }
 
     /// What the engine holds plus what the cuts released (see
@@ -636,6 +672,7 @@ impl Engine {
             coord: Mutex::new(coord),
             gc_status: Arc::new(Mutex::new(gc_status)),
             closing: AtomicBool::new(false),
+            write_latch: AtomicBool::new(false),
             gc_wake: (Mutex::new(()), Condvar::new()),
             gc_requests: AtomicU64::new(0),
             gc_busy: AtomicBool::new(false),
