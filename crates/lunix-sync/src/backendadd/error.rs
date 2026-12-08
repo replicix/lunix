@@ -46,6 +46,13 @@ pub enum AddError {
         /// The newest such commit.
         seq: u64,
     },
+    /// The local store holds no commit at all.
+    #[error("the local store has no commit")]
+    EmptyLocalChain,
+    /// The intent is past the flip (EPOCH announced, or a CONFIG installed):
+    /// the resume driver runs it, not step 0.
+    #[error("the intent is past the flip; the resume driver runs it")]
+    PastTheFlip,
     /// Another operation (another backend) holds `state/backend-add`.
     #[error("an add of backend {backend_id} is already in progress")]
     OtherAddInProgress {

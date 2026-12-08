@@ -1,0 +1,347 @@
+//! The bench of the M9 tests: a local volume (a `MemStore` behind a directory
+//! on a temp dir, so the keyring path is real), a chain of three crypto modes,
+//! the intent in memory, a hook that kills at the Nth hit of a named point, and
+//! the fixed-verdict probe. The bucket side is `chain_common::Env`.
+//!
+//! The including test file declares `mod chain_common;` (and `lease_common`
+//! where it needs a lease) next to `mod backendadd_common;`.
+#![allow(dead_code)] // each test binary uses a part of the bench
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use lunix_format::commit::Commit;
+use lunix_format::keyring::{Keyring, RootKind, Slot, SlotParams, SlotWrap};
+use lunix_format::local::{DeviceRecord, LocalPins, RollbackFloor, VolumeJson};
+use lunix_format::paths;
+use lunix_format::volume::{CodecPolicy, VolumeDescriptor};
+use lunix_format::{
+    CommitSeq, CryptoMode, DekGen, FamilyId, IdLen, ObjId, Profile, TimeMs, VolumeUuid,
+};
+use lunix_iface::clock::ManualClock;
+use lunix_iface::store::{FloorReset, IdAllocator, Leftover, SweepReport, SweepRequest, VolumeDir};
+use lunix_iface::{Error, Result};
+use lunix_s3::doctor::Verdict;
+use lunix_sync::backendadd::{
+    AddConfig, AddPoints, AuthorityProbe, IntentStore, MemIntentStore, Ports,
+};
+use lunix_testkit::{MemSpace, MemSpaceConfig, MemStore, MemStoreConfig};
+
+use crate::chain_common::{volume_uuid, Builder, Vol, MODES};
+
+pub const FAMILY_SEED: u8 = 21;
+
+pub fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// The descriptor `chain_common::Vol::new(mode, FAMILY_SEED)` was built from.
+pub fn descriptor(mode: CryptoMode) -> VolumeDescriptor {
+    VolumeDescriptor {
+        crypto_mode: mode,
+        profile: Profile::Default,
+        block_size: 4096,
+        chunk_size: 16_384,
+        map_fanout: 512,
+        id_len: IdLen::ThirtyTwo,
+        codec_policy: CodecPolicy::Auto,
+        codec_level: 1,
+        volume_uuid: volume_uuid(),
+        family_id: FamilyId([FAMILY_SEED; 16]),
+        kmk_fingerprint: [0; 16],
+        created_at: TimeMs(1_794_441_600_000),
+        lineage: Vec::new(),
+        mac: [0; 32],
+    }
+}
+
+pub fn descriptor_bytes(mode: CryptoMode) -> Vec<u8> {
+    let mut out = Vec::new();
+    descriptor(mode).encode(&mut out).expect("descriptor");
+    out
+}
+
+/// A keyring with the given slot kinds (a key file, a passphrase).
+pub fn keyring_bytes(mode: CryptoMode, with_passphrase: bool, salt: u8) -> Vec<u8> {
+    let wrap = SlotWrap::Key {
+        wrap_ver: 1,
+        nonce: [1; 24],
+        ciphertext: [2; 32],
+        tag: [3; 16],
+    };
+    let mut slots = vec![Slot {
+        slot_id: 1,
+        params: SlotParams::KeyFile,
+        wrap: wrap.clone(),
+    }];
+    if with_passphrase {
+        slots.push(Slot {
+            slot_id: 2,
+            params: SlotParams::Passphrase(lunix_format::keyring::Argon2Params {
+                m_kib: 64,
+                t: 1,
+                p: 1,
+                salt: [salt; 16],
+            }),
+            wrap,
+        });
+    }
+    let next = u32::try_from(slots.len() + 1).expect("small");
+    let ring = Keyring {
+        root_kind: if mode == CryptoMode::Encrypted {
+            RootKind::Kmk
+        } else {
+            RootKind::Ik
+        },
+        dek_gen: DekGen(0),
+        family_id: FamilyId([FAMILY_SEED; 16]),
+        keyring_seq: 1,
+        next_slot_id: next,
+        slots,
+        mac: [4; 32],
+    };
+    let mut out = Vec::new();
+    ring.encode(&mut out).expect("keyring");
+    out
+}
+
+/// A `MemStore` whose `dir()` is a real directory: the keyring lives at
+/// `<tmp>/families/<family>/keyring`, the parent of the volume directory.
+pub struct TestDir {
+    pub inner: MemStore,
+    pub path: PathBuf,
+}
+
+impl VolumeDir for TestDir {
+    fn uuid(&self) -> VolumeUuid {
+        self.inner.uuid()
+    }
+    fn dir(&self) -> &Path {
+        &self.path
+    }
+    fn volume_bytes(&self) -> Result<Vec<u8>> {
+        self.inner.volume_bytes()
+    }
+    fn volume_json(&self) -> Result<VolumeJson> {
+        self.inner.volume_json()
+    }
+    fn store_volume_json(&self, json: &VolumeJson) -> Result<()> {
+        self.inner.store_volume_json(json)
+    }
+    fn device_record(&self) -> Result<Option<DeviceRecord>> {
+        self.inner.device_record()
+    }
+    fn store_device_record(&self, rec: &DeviceRecord) -> Result<()> {
+        self.inner.store_device_record(rec)
+    }
+    fn clear_device_record(&self) -> Result<()> {
+        self.inner.clear_device_record()
+    }
+    fn local_pins(&self) -> Result<Option<LocalPins>> {
+        self.inner.local_pins()
+    }
+    fn store_local_pins(&self, pins: &LocalPins) -> Result<()> {
+        self.inner.store_local_pins(pins)
+    }
+    fn rollback_floor(&self) -> Result<Option<RollbackFloor>> {
+        self.inner.rollback_floor()
+    }
+    fn raise_rollback_floor(&self, floor: &RollbackFloor) -> Result<()> {
+        self.inner.raise_rollback_floor(floor)
+    }
+    fn raise_floor_and_epoch(&self, floor: &RollbackFloor, max_epoch: u64) -> Result<()> {
+        self.inner.raise_floor_and_epoch(floor, max_epoch)
+    }
+    fn reset_rollback_floor(
+        &self,
+        floor: &RollbackFloor,
+        why: FloorReset,
+    ) -> Result<Option<RollbackFloor>> {
+        self.inner.reset_rollback_floor(floor, why)
+    }
+    fn ids(&self) -> Arc<dyn IdAllocator> {
+        self.inner.ids()
+    }
+    fn leftovers(&self) -> Result<Vec<Leftover>> {
+        self.inner.leftovers()
+    }
+    fn remove_leftovers(&self) -> Result<u32> {
+        self.inner.remove_leftovers()
+    }
+    fn sweep_orphans(&self, req: &SweepRequest<'_>) -> Result<SweepReport> {
+        self.inner.sweep_orphans(req)
+    }
+}
+
+/// The hook of the tests: counts every point, and can kill (return `Err`) at
+/// the Nth hit of one name.
+#[derive(Default)]
+pub struct TestPoints {
+    pub hits: Mutex<BTreeMap<String, u64>>,
+    kill: Mutex<Option<(String, u64)>>,
+    pub killed: AtomicBool,
+}
+
+impl TestPoints {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+    pub fn kill_at(&self, name: &str, nth: u64) {
+        *lock(&self.kill) = Some((name.to_owned(), nth));
+        self.killed.store(false, Ordering::SeqCst);
+    }
+    pub fn disarm(&self) {
+        *lock(&self.kill) = None;
+    }
+    pub fn count(&self, name: &str) -> u64 {
+        lock(&self.hits).get(name).copied().unwrap_or(0)
+    }
+}
+
+impl AddPoints for TestPoints {
+    fn hit(&self, name: &'static str) -> Result<()> {
+        let n = {
+            let mut h = lock(&self.hits);
+            let e = h.entry(name.to_owned()).or_insert(0);
+            *e += 1;
+            *e
+        };
+        if let Some((kn, nth)) = lock(&self.kill).clone() {
+            if kn == name && n == nth {
+                self.killed.store(true, Ordering::SeqCst);
+                return Err(Error::Closed);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// A doctor that answers a fixed verdict (or fails to run).
+pub struct FixedProbe(pub std::result::Result<Verdict, &'static str>);
+
+impl AuthorityProbe for FixedProbe {
+    fn verdict(&self) -> Result<Verdict> {
+        self.0.map_err(|why| Error::Refused { why })
+    }
+}
+
+/// The local volume of one test.
+pub struct Rig {
+    pub mode: CryptoMode,
+    pub vol: Vol,
+    pub tmp: tempfile::TempDir,
+    pub dir: Arc<TestDir>,
+    pub intents: Arc<MemIntentStore>,
+    pub points: Arc<TestPoints>,
+    pub descriptor: Vec<u8>,
+    pub keyring: Vec<u8>,
+}
+
+impl Rig {
+    /// A local-only volume: genesis and `fulls` FULL commits at epoch 0, a
+    /// keyring with a key-file slot and a passphrase slot (none for `plain`).
+    pub fn new(mode: CryptoMode, fulls: u64) -> Self {
+        Self::with_chain(mode, |b| b.fulls(fulls, 0))
+    }
+
+    /// A volume whose chain is genesis plus what `build` appends.
+    pub fn with_chain(mode: CryptoMode, build: impl FnOnce(&mut Builder<'_>)) -> Self {
+        let vol = Vol::new(mode, FAMILY_SEED);
+        let mut b = Builder::new(vol.codec());
+        build(&mut b);
+        let descriptor = descriptor_bytes(mode);
+        let store = MemStore::with_config(MemStoreConfig {
+            uuid: volume_uuid(),
+            volume_bytes: descriptor.clone(),
+            mode,
+            ..MemStoreConfig::default()
+        });
+        for (seq, item) in b.items.iter().enumerate() {
+            let seq = u64::try_from(seq).expect("small");
+            lunix_iface::store::CommitStore::put(&store, CommitSeq(seq), &item.bytes)
+                .expect("commit");
+        }
+        let tmp = tempfile::tempdir().expect("tmp");
+        let path = tmp.path().join(volume_uuid().to_string());
+        std::fs::create_dir_all(&path).expect("volume dir");
+        let keyring = keyring_bytes(mode, true, 9);
+        if mode != CryptoMode::Plain {
+            let kr = tmp
+                .path()
+                .join(paths::keyring(&FamilyId([FAMILY_SEED; 16])));
+            std::fs::create_dir_all(kr.parent().expect("parent")).expect("families dir");
+            std::fs::write(&kr, &keyring).expect("keyring");
+        }
+        Self {
+            mode,
+            vol,
+            tmp,
+            dir: Arc::new(TestDir { inner: store, path }),
+            intents: Arc::new(MemIntentStore::new()),
+            points: TestPoints::new(),
+            descriptor,
+            keyring,
+        }
+    }
+
+    pub fn ports(&self) -> Ports {
+        Ports {
+            dir: self.dir.clone(),
+            commits: Arc::new(self.dir.inner.clone()),
+            codec: self.vol.crypto.meta().clone(),
+            intents: self.intents.clone() as Arc<dyn IntentStore>,
+            points: self.points.clone(),
+        }
+    }
+
+    /// The default request: `s3-main` at `s3://bucket/vol`, a 1 GiB cap, the
+    /// plain acknowledgement given when the volume is plain.
+    pub fn config(&self) -> AddConfig {
+        let mut c = AddConfig::new("s3-main", "s3://bucket/vol", 1 << 30);
+        c.ack_plain = self.mode == CryptoMode::Plain;
+        c
+    }
+
+    pub fn volume_hash(&self) -> [u8; 32] {
+        *blake3::hash(&self.descriptor).as_bytes()
+    }
+
+    /// Replaces the local keyring file.
+    pub fn write_keyring(&self, bytes: &[u8]) {
+        let kr = self
+            .tmp
+            .path()
+            .join(paths::keyring(&FamilyId([FAMILY_SEED; 16])));
+        std::fs::create_dir_all(kr.parent().expect("parent")).expect("dir");
+        std::fs::write(kr, bytes).expect("keyring");
+    }
+}
+
+/// A space gate that is open (and one the test can move out of `Open`).
+pub fn open_space() -> Arc<MemSpace> {
+    MemSpace::new(
+        MemSpaceConfig::new(1 << 30),
+        Arc::new(ManualClock::new(TimeMs(0))),
+    )
+}
+
+pub fn all_modes() -> [CryptoMode; 3] {
+    MODES
+}
+
+/// The newest commit of the local chain as a `Commit`.
+pub fn local_commit(rig: &Rig, seq: u64) -> Commit {
+    let bytes =
+        lunix_iface::store::CommitStore::get(&rig.dir.inner, CommitSeq(seq)).expect("commit");
+    rig.vol
+        .codec()
+        .open_commit(CommitSeq(seq), &bytes)
+        .expect("opens")
+}
+
+/// An object id for tests that need one.
+pub fn obj(raw: u64) -> ObjId {
+    ObjId::from_raw(raw).expect("id")
+}

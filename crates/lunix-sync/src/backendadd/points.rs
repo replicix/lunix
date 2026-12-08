@@ -7,7 +7,7 @@ use lunix_iface::Error;
 
 /// Every crash point of the add, in protocol order. M5's `epoch.*` points ride
 /// the same hook once the barrier lands.
-pub const POINTS: &[&str] = &[];
+pub const POINTS: &[&str] = &["backendadd.begin"];
 
 /// A test hook at each durable step, as `PublishPoints` is for the publisher:
 /// the process-level `crashpoint!` of the same name is compiled out unless the

@@ -4,6 +4,9 @@
 //! |---|---|
 //! | [`intent`] | `state/backend-add`: the operation's durable record |
 //! | [`plan`] | `open_plan`: what an open does with the record it finds |
+//! | [`config`] | [`AddConfig`], [`Ports`] |
+//! | [`url`] | the normalised backend URL |
+//! | [`preflight`] | step 0 |
 //! | [`error`] | [`AddError`] |
 //! | [`status`] | [`AddStatus`] |
 //! | [`points`] | [`POINTS`], [`AddPoints`] |
@@ -11,8 +14,6 @@
 /// A crash point: the process-level `crashpoint!` (compiled out unless the
 /// `crashpoints` feature is on), then the test hook, whose `Err` is the
 /// process death.
-// The first site is step 0 (the next commit); the walk test reads the sites.
-#[allow(unused_macros)]
 macro_rules! point {
     ($pts:expr, $name:literal) => {{
         lunix_iface::crashpoint!($name);
@@ -20,14 +21,20 @@ macro_rules! point {
     }};
 }
 
+pub mod config;
 pub mod error;
 pub mod intent;
+mod local;
 pub mod plan;
 pub mod points;
+pub mod preflight;
 pub mod status;
+pub mod url;
 
+pub use config::{AddConfig, Ports};
 pub use error::{AddError, UrlRefused};
 pub use intent::{FsIntentStore, Intent, IntentError, IntentStore, Mark, MemIntentStore, Phase};
 pub use plan::{open_plan, ChainFacts, HeldClass, Marker, OpenPlan};
 pub use points::{AddPoints, NoPoints, POINTS};
+pub use preflight::{AuthorityProbe, DoctorProbe, Notice, Preflight, PreflightDeps};
 pub use status::{AddStatus, StatusPhase};
