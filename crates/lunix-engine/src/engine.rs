@@ -140,6 +140,10 @@ pub enum CommitOutcome {
 /// The status text while the unsynced bytes are at `B_max` (G2).
 pub const STALL_REASON: &str = "unsynced bytes at B_max: waiting for the backend";
 
+/// The most `created_at` entries `Inner::created_at` keeps (review M1): a
+/// hard cap for a volume that has not published yet.
+const CREATED_AT_CAP: usize = 4096;
+
 /// The figures of the async side of a volume with a backend, from atomics and
 /// one short mutex (never the coordinator's): what `lunix status` shows.
 /// A volume with no backend reads all zeros, `None`s and `Live`.
@@ -210,8 +214,10 @@ pub(crate) struct Inner {
     /// with the gate; `None` for a local volume.
     pub(crate) unsynced: Option<Arc<dyn SpacePressure>>,
     /// `created_at` of the commits told to the observer, from the newest one
-    /// at or below the authority tip up: bounded by the unpublished commits
-    /// (`B_max` bounds them). The status's `rpo_age_ms` reads it.
+    /// at or below the authority tip up, seeded at open with the retained
+    /// commits (S4). Empty for a local volume (no pressure source or epoch 0:
+    /// it has no published age); capped at `CREATED_AT_CAP`. The status's
+    /// `rpo_age_ms` reads it.
     pub(crate) created_at: Mutex<BTreeMap<CommitSeq, TimeMs>>,
     pub(crate) destager: Arc<dyn Destager>,
     pub(crate) map: Arc<dyn BlockMap>,
@@ -244,11 +250,11 @@ pub(crate) struct Inner {
     pub(crate) journal_full: AtomicBool,
     /// `JournalReserved` bytes the engine holds: the records admitted and not
     /// yet at or below a durable cut (C6 releases per cut, `jcharges`).
-    pub(crate) journal_charged: AtomicU64,
+    pub(crate) journal_charged: Arc<AtomicU64>,
     /// The journal bytes of every cut released since this open (replayed
     /// records included): `journal_charged` moved here at each C6.
     /// `journal_charged + covered_bytes` only grows (`Engine::admitted_bytes`).
-    pub(crate) covered_bytes: AtomicU64,
+    pub(crate) covered_bytes: Arc<AtomicU64>,
     pub(crate) coord: Mutex<Coord>,
     /// The tip's figures as the coordinator last published them (ADR-33 T5):
     /// `tip`, `tip_created_at` and `window_turn_left` read this and never the
@@ -262,6 +268,10 @@ pub(crate) struct Inner {
     /// a `write_seq` any more, new and stalled writes park. One-way, like
     /// `closing`; set under the coordinator mutex by `detach_async`.
     pub(crate) write_latch: AtomicBool,
+    /// The authority epoch the last epoch refusal of a cut was logged for,
+    /// plus 1 (0: none): the refusal repeats at every coordinator tick while
+    /// the authority stays wrong, and is logged once per change (review N2).
+    pub(crate) epoch_alarm: AtomicU64,
     /// `quiesce` was called: the engine is about to be dropped (detach, a
     /// quiesce handover). One-way: after it no collector call starts (a
     /// requested pass ends `Closed`, the ladder's urgent pass frees nothing,
@@ -395,8 +405,19 @@ impl Inner {
     /// commit at or below it: that one is the published age). Called under
     /// the coordinator mutex, after the observer.
     pub(crate) fn note_created(&self, seq: CommitSeq, created_at: TimeMs) {
+        // A local volume has no authority tip to prune against and no
+        // published age to report (review M1).
+        if self.unsynced.is_none() || self.authority.epoch() == lunix_format::Epoch(0) {
+            return;
+        }
         let mut m = lock(&self.created_at);
         m.insert(seq, created_at);
+        // Before the first publication nothing prunes the map; a bounded
+        // volume cannot hold more unpublished commits than this (a FULL per
+        // cut), and the oldest entry only matters once published.
+        while m.len() > CREATED_AT_CAP {
+            m.pop_first();
+        }
         if let Some(tip) = self.authority.authority_tip() {
             if let Some(&keep) = m.range(..=tip).next_back().map(|(k, _)| k) {
                 *m = m.split_off(&keep);
@@ -629,6 +650,17 @@ impl Engine {
             )),
             None => Arc::clone(&rec.map),
         };
+        // Review S4: a restart into a partition still has an age to report:
+        // the retained commits, of which the authority's tip is one.
+        let created_seed: BTreeMap<CommitSeq, TimeMs> =
+            if deps.pressure.is_some() && deps.authority.epoch() != lunix_format::Epoch(0) {
+                rec.retained
+                    .iter()
+                    .map(|c| (c.common().commit_seq, c.common().created_at))
+                    .collect()
+            } else {
+                BTreeMap::new()
+            };
         let inner = Arc::new(Inner {
             size: AtomicU64::new(rec.tip.size),
             map: rec.map,
@@ -652,7 +684,7 @@ impl Engine {
             authority: deps.authority,
             observer: deps.observer,
             unsynced: deps.pressure,
-            created_at: Mutex::new(BTreeMap::new()),
+            created_at: Mutex::new(created_seed),
             destager: deps.destager,
             stats,
             points,
@@ -666,13 +698,14 @@ impl Engine {
             failed: AtomicBool::new(false),
             journal_full: AtomicBool::new(false),
             durable_cut: AtomicU64::new(rec.tip.cut_seq.0),
-            journal_charged: AtomicU64::new(rec.journal_charged),
-            covered_bytes: AtomicU64::new(0),
+            journal_charged: Arc::new(AtomicU64::new(rec.journal_charged)),
+            covered_bytes: Arc::new(AtomicU64::new(0)),
             tip_view: RwLock::new(TipView::of(&coord.tip)),
             coord: Mutex::new(coord),
             gc_status: Arc::new(Mutex::new(gc_status)),
             closing: AtomicBool::new(false),
             write_latch: AtomicBool::new(false),
+            epoch_alarm: AtomicU64::new(0),
             gc_wake: (Mutex::new(()), Condvar::new()),
             gc_requests: AtomicU64::new(0),
             gc_busy: AtomicBool::new(false),
@@ -842,10 +875,11 @@ impl Engine {
 
     /// One tick of the ring timer thread: wakes the queues that hold a write
     /// parked for the ring, so each judges its parked writes against their
-    /// deadlines. For tests without the thread.
+    /// deadlines. For tests without the thread. Returns how many queues it
+    /// woke.
     #[doc(hidden)]
-    pub fn ring_timer_tick(&self) {
-        self.inner.signal_ring_parked();
+    pub fn ring_timer_tick(&self) -> usize {
+        self.inner.signal_ring_parked()
     }
 
     /// Checks the commit triggers (`T`, `B`, journal fill, a full ring,
@@ -976,8 +1010,8 @@ impl Engine {
     /// `Live` and `Fencing` only. An evicted local copy depends on a bucket
     /// another owner may collect once this host is `Fenced`, and a compaction
     /// move needs a cut to commit, which `Fenced` stops. The space ladder's
-    /// `EvictSynced` and `Compact` steps ask this and free nothing while it
-    /// is false.
+    /// `EvictSynced` and `Compact` steps must ask this (M13 wires it: nothing
+    /// calls it today) and free nothing while it is false.
     pub fn evict_or_compact_ok(&self) -> bool {
         matches!(
             self.inner.authority.fence(),
@@ -1046,10 +1080,18 @@ impl Engine {
     /// [`admitted_bytes`](Self::admitted_bytes) as a handle that holds no
     /// engine: the wiring builds the publisher (which reads the figure) before
     /// it opens the engine (which reads the publisher's pressure view), so it
-    /// late-binds this. Reads 0 once the engine is gone.
+    /// late-binds this. It holds the two counters, not the engine (review
+    /// N-2: the gate calls it under its mutex, and the last engine must not be
+    /// dropped there), so it reads the last figure once the engine is gone.
     pub fn admitted_view(&self) -> Arc<dyn Fn() -> u64 + Send + Sync> {
-        let weak = Arc::downgrade(&self.inner);
-        Arc::new(move || weak.upgrade().map_or(0, |i| i.admitted_bytes()))
+        let charged = Arc::clone(&self.inner.journal_charged);
+        let covered = Arc::clone(&self.inner.covered_bytes);
+        // The same order as `Inner::admitted_bytes`: the charge before the
+        // cover, so a racing cut is counted twice, never not at all.
+        Arc::new(move || {
+            let held = charged.load(Ordering::Acquire);
+            held.saturating_add(covered.load(Ordering::Acquire))
+        })
     }
 
     /// Empties the decoded-chunk read cache (bounded by `read_cache_max`) and

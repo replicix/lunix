@@ -168,26 +168,31 @@ fn an_epoch_tip_above_a_full_opens_and_the_next_cut_links_to_it() {
     let mut r = v.open().map_err(|e| e.0).expect("open");
     let d = pattern(1, CS as usize);
     assert!(r.write(0, 0, &d, false).is_ok());
-    r.engine.commit_now(true).expect("cut");
+    let full_seq = match r.engine.commit_now(true).expect("cut") {
+        CommitOutcome::Committed { commit_seq, .. } => commit_seq,
+        other => panic!("not committed: {other:?}"),
+    };
     v.absorb(r.stop(), 1);
     let epoch_seq = v.put_control(false, 1);
     authority.set_epoch(2);
     let mut r = v.open().map_err(|e| e.0).expect("open at an EPOCH tip");
     assert_eq!(r.engine.recovery_report().chain_tip, epoch_seq);
-    assert_eq!(r.engine.recovery_report().tip, CommitSeq(1));
+    assert_eq!(r.engine.recovery_report().tip, full_seq);
     assert_eq!(r.read(0, 0, CS).1, d, "the map comes from the newest FULL");
     let d2 = pattern(2, CS as usize);
     assert!(r.write(1, u64::from(CS), &d2, false).is_ok());
     match r.engine.commit_now(true).expect("cut above the EPOCH") {
         CommitOutcome::Committed { commit_seq, .. } => {
-            assert_eq!(commit_seq, CommitSeq(epoch_seq.0 + 1));
+            // The attach's own EPOCH (installed after the open) sits between
+            // the old EPOCH and this FULL, which links to it.
+            assert_eq!(commit_seq, CommitSeq(epoch_seq.0 + 2));
         }
         other => panic!("a forced cut is not {other:?}"),
     }
     v.absorb(r.stop(), 2);
     authority.set_epoch(3);
     let r = v.open().map_err(|e| e.0).expect("reopen over the new FULL");
-    assert_eq!(r.engine.recovery_report().tip, CommitSeq(epoch_seq.0 + 1));
+    assert_eq!(r.engine.recovery_report().tip, CommitSeq(epoch_seq.0 + 2));
     assert!(v.violations().is_empty(), "{:?}", v.violations());
 }
 

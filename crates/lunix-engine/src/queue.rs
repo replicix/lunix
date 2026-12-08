@@ -396,6 +396,34 @@ impl Queue {
         }
     }
 
+    /// Every parked request waits from now, not from its arrival (M-5).
+    fn rebase_parked(&mut self) {
+        let now = self.inner.clock.monotonic();
+        for tag in self.parked.iter().chain(self.parked_holes.iter()) {
+            if let Some(Req {
+                kind: Kind::Mutate(m),
+                ..
+            }) = self.reqs.get_mut(tag)
+            {
+                m.arrived = now;
+            }
+        }
+    }
+
+    /// True when `tag` waits in the gate and was granted.
+    fn front_granted(&self, tag: Tag) -> bool {
+        matches!(
+            self.reqs.get(&tag),
+            Some(Req {
+                kind: Kind::Mutate(Mutation {
+                    space: SpaceWait::Waiting(w, _),
+                    ..
+                }),
+                ..
+            }) if w.state() == WaiterState::Granted
+        )
+    }
+
     /// True when a parked request waits for the journal ring.
     fn ring_wait_parked(&self) -> bool {
         self.ring_refused > 0
@@ -1204,16 +1232,7 @@ impl Queue {
                     if stall_over {
                         self.stall_parked = false;
                     }
-                    let now = self.inner.clock.monotonic();
-                    for tag in self.parked.iter().chain(self.parked_holes.iter()) {
-                        if let Some(Req {
-                            kind: Kind::Mutate(m),
-                            ..
-                        }) = self.reqs.get_mut(tag)
-                        {
-                            m.arrived = now;
-                        }
-                    }
+                    self.rebase_parked();
                 }
             }
             Admission::Park => {}
@@ -1268,6 +1287,14 @@ impl Queue {
                     q.pop_front();
                     continue;
                 }
+                // A waiter that turned `Granted` while a stall parked this
+                // queue is the edge of the stall's end for it (review S-2):
+                // re-base the whole list now, whatever the level reads again
+                // (at steady state under a slow bucket it flaps at every P5).
+                if self.stall_parked && self.front_granted(tag) {
+                    self.stall_parked = false;
+                    self.rebase_parked();
+                }
                 match self.advance(tag, None, done) {
                     Step::Parked => break,
                     Step::Done => {
@@ -1304,7 +1331,9 @@ impl Queue {
         // The timer thread's tick is what notices a lease that ended or came
         // back when no waker said so, so it also wakes a queue that holds a
         // fence park.
-        let ring = self.ring_refused > 0 || self.fence_parked;
+        // A stalled request is on the timer too: `Fenced` must reach it with
+        // no waker (review S-1).
+        let ring = self.ring_refused > 0 || self.fence_parked || self.stall_parked;
         if self.shared.ring_parked.load(Ordering::Relaxed) != ring {
             self.shared.ring_parked.store(ring, Ordering::Relaxed);
         }

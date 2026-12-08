@@ -68,6 +68,7 @@ pub fn put(r: &mut Running, n: u64) -> Vec<u8> {
 }
 
 pub fn cut(r: &Running) -> CommitSeq {
+    own_epoch(r);
     match r.engine.commit_now(true).expect("cut") {
         CommitOutcome::Committed { commit_seq, .. } => commit_seq,
         other => panic!("not committed: {other:?}"),
@@ -86,6 +87,7 @@ pub enum Step4<'a> {
 }
 
 /// How an attach ended.
+#[allow(clippy::large_enum_variant)] // a test value, moved once: boxing `Running` would touch every caller
 pub enum Attached {
     /// The claim is confirmed, the hold is dropped, queues may admit.
     Live(Running),

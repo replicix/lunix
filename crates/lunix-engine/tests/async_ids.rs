@@ -212,3 +212,23 @@ fn a_cut_under_a_lower_epoch_than_the_chain_writes_nothing() {
     assert_eq!(tip, after, "no commit was written");
     v.absorb(r.stop(), 1);
 }
+
+/// Review S-3, the belt: a FULL of epoch `e` has an EPOCH of `e` below it, and
+/// only an EPOCH raises the chain's epoch. An authority that reports `Live` at
+/// an epoch above the chain tip's (a wiring fault: a confirm without install)
+/// gets a refusal, and no FULL is written for the publisher to send.
+#[test]
+fn a_cut_above_the_chains_epoch_is_refused() {
+    let mut v = Vol::create(CS[0], 16, 2, JournalMode::Mixed(7));
+    v.authority = Arc::new(FakeAuthority::new(1));
+    v.no_auto_epoch = true;
+    let mut r = v.open().map_err(|e| e.0).expect("open");
+    assert!(r.write(0, 0, &pattern(1, CS[0] as usize), true).is_ok());
+    let tip = r.engine.tip().0;
+    let err = r
+        .engine
+        .commit_now(true)
+        .expect_err("no EPOCH of the lease epoch is below this cut");
+    assert!(matches!(err, lunix_iface::Error::Refused { .. }), "{err:?}");
+    assert_eq!(r.engine.tip().0, tip, "nothing was written");
+}

@@ -352,15 +352,6 @@ pub(crate) fn recover(
         })?;
     let chain_common = *chain_commit.common();
     let tip = newest_full(d, chain_commit, tip_seq)?;
-    let authority = d.authority.epoch();
-    if authority < chain_common.epoch
-        || (authority != lunix_format::Epoch(0) && authority == chain_common.epoch)
-    {
-        return Err(OpenError::StaleEpoch {
-            authority,
-            chain_tip: chain_common.epoch,
-        });
-    }
     if !tip.size.is_multiple_of(cs) {
         return Err(OpenError::Config(
             "volume size is not a multiple of the chunk size",
@@ -425,6 +416,19 @@ pub(crate) fn recover(
             });
         }
     }
+    // S-4, after the check above (N-1): a backend volume opened without a
+    // lease says `BackendWithoutAuthority`, which is the useful answer; the
+    // epoch checks follow, still before anything is swept or written.
+    let authority = d.authority.epoch();
+    if authority < chain_common.epoch
+        || (authority != lunix_format::Epoch(0) && authority == chain_common.epoch)
+    {
+        return Err(OpenError::StaleEpoch {
+            authority,
+            chain_tip: chain_common.epoch,
+        });
+    }
+
     let mut named_segments: HashSet<SegId> = HashSet::new();
     let mut named_packs = HashSet::new();
     for c in &retained {

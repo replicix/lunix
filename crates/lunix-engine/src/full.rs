@@ -608,13 +608,17 @@ impl Inner {
         }
     }
 
-    /// Signals the queues that hold a request parked for the ring.
-    pub(crate) fn signal_ring_parked(&self) {
+    /// Signals the queues that hold a request parked for the ring, a fence
+    /// park or a stall; returns how many it woke.
+    pub(crate) fn signal_ring_parked(&self) -> usize {
+        let mut woken = 0;
         for q in lock(&self.queues).iter().flatten() {
             if q.ring_parked.load(Ordering::Relaxed) {
                 q.signal();
+                woken += 1;
             }
         }
+        woken
     }
 
     /// A write has waited `waited` (from its arrival) for a free ring file so

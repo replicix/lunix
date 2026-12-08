@@ -883,6 +883,66 @@ pub struct Vol {
     pub extra_pins: Option<Arc<dyn lunix_iface::store::PinSource>>,
     /// More engine settings, applied after `tweak` (a closure may capture).
     pub tweak_more: Option<Tweak>,
+    /// Do not install the EPOCH of the lease epoch after an unheld open
+    /// (see `own_epoch`).
+    pub no_auto_epoch: bool,
+}
+
+/// Review S-3: the engine refuses to cut a FULL of the lease epoch before an
+/// EPOCH of it is on the chain. A test that opened a volume with a lease and
+/// then cuts calls this first (`Vol::open` does for an unheld open): it
+/// installs the attach's EPOCH through the engine's own `ControlCommits` when
+/// the chain tip is below the lease epoch, and does nothing otherwise (no
+/// lease, a fenced lease, a hold or the open-behind state in force).
+pub fn own_epoch(r: &Running) {
+    use lunix_iface::sync::{ControlCommits, ControlKind, FenceState};
+    let lease = r.authority.epoch();
+    if lease == lunix_format::Epoch(0) || matches!(r.authority.fence(), FenceState::Fenced) {
+        return;
+    }
+    let tip = CommitStore::tip(&r.store).expect("tip").expect("a commit");
+    let bytes = CommitStore::get(&r.store, tip).expect("tip bytes");
+    let tip_epoch = r
+        .commit_codec
+        .open_commit(tip, &bytes)
+        .expect("opens")
+        .common()
+        .epoch;
+    if tip_epoch >= lease {
+        return;
+    }
+    let Ok(hold) = r.engine.hold() else {
+        return;
+    };
+    let sealed = r
+        .engine
+        .seal(
+            &hold,
+            ControlKind::Epoch {
+                slot: tip.next().expect("next slot"),
+                epoch: lease,
+                authority: None,
+            },
+        )
+        .expect("seal the EPOCH");
+    r.engine.install(&hold, &sealed).expect("install the EPOCH");
+}
+
+/// An unsynced-bytes source for the tests that do not exercise `B_max`: it
+/// reports nothing unsynced under a cap no test reaches (an own EPOCH needs a
+/// non-zero cap, review S-4).
+pub struct Roomy;
+
+impl lunix_iface::space::SpacePressure for Roomy {
+    fn unsynced_bytes(&self) -> u64 {
+        0
+    }
+    fn unsynced_max(&self) -> u64 {
+        1 << 40
+    }
+    fn drain_rate(&self) -> Option<u64> {
+        None
+    }
 }
 
 /// A closure that adjusts the engine's settings.
@@ -1020,12 +1080,13 @@ impl Vol {
             marks: false,
             authority: Arc::new(lunix_iface::sync::NoAuthority),
             observer: Arc::new(lunix_iface::sync::NoObserver),
-            pressure: Some(Arc::new(lunix_iface::space::NoPressure)),
+            pressure: Some(Arc::new(Roomy)),
             gate: None,
             commit_codec,
             store_floor: false,
             extra_pins: None,
             tweak_more: None,
+            no_auto_epoch: false,
         }
     }
 
@@ -1129,6 +1190,8 @@ impl Vol {
                     space,
                     queues: Vec::new(),
                     done: TestCompleter::new(4 << 20),
+                    authority: Arc::clone(&self.authority),
+                    commit_codec: Arc::clone(&self.commit_codec),
                     next_tag: 0,
                     read_len: HashMap::new(),
                     completed: HashMap::new(),
@@ -1144,6 +1207,9 @@ impl Vol {
                         })
                         .expect("queue handler");
                     r.queues.push(h);
+                }
+                if !self.no_auto_epoch && !self.config().start_held {
+                    own_epoch(&r);
                 }
                 Ok(r)
             }
@@ -1260,6 +1326,9 @@ pub struct Running {
     pub space: Arc<MemSpace>,
     pub queues: Vec<Box<dyn QueueHandler>>,
     pub done: TestCompleter,
+    /// The lease state the engine was opened with.
+    pub authority: Arc<dyn lunix_iface::sync::AuthorityState>,
+    pub commit_codec: Arc<dyn CommitCodec>,
     next_tag: u16,
     read_len: HashMap<Tag, usize>,
     completed: HashMap<Tag, (IoStatus, Vec<u8>)>,

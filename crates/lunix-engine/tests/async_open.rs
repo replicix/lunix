@@ -50,12 +50,18 @@ fn attach_behind_adopts_then_drops_the_hold() {
     // The hold is gone and the engine is at the floor: a cut goes through
     // and continues the chain.
     let seq = cut(&r);
-    assert_eq!(seq.0, b.floor.max_commit_seq.0 + 1);
-    let (full, _) = commit_at(&r.store, seq);
     assert_eq!(
-        full.common().parent_hash,
+        seq.0,
+        b.floor.max_commit_seq.0 + 2,
+        "after the attach's own EPOCH"
+    );
+    let (full, _) = commit_at(&r.store, seq);
+    let (own, own_bytes) = commit_at(&r.store, CommitSeq(seq.0 - 1));
+    assert_eq!(
+        own.common().parent_hash,
         hash_of(&b.missing.last().expect("adopted").1)
     );
+    assert_eq!(full.common().parent_hash, hash_of(&own_bytes));
     assert_eq!(full.common().epoch, Epoch(L));
     assert_eq!(
         &r.read(1, 5 * u64::from(CS), CS).1[..],
@@ -73,7 +79,6 @@ fn attach_without_the_adoption_cuts_nothing() {
     let Attached::Live(r) = attach(&b.v, &b.auth, Step4::InSync) else {
         panic!("the attach restarted");
     };
-    std::thread::sleep(Duration::from_millis(50));
     assert_eq!(
         r.engine.commit_now(true).expect("cut"),
         CommitOutcome::Held,
@@ -108,12 +113,62 @@ fn attach_behind_with_a_fork_writes_nothing() {
     assert_ne!(fork, b.missing[0].1);
     let err = r.engine.adopt(&hold, slot, &fork).expect_err("a fork");
     assert_eq!(err.kind(), ErrorKind::Refused);
+    assert!(lunix_engine::is_fork(&err), "{err}");
     assert_eq!(store_tip(&r.store), b.local_tip, "nothing was written");
     let store = r.store.clone();
     let Running { engine, queues, .. } = r;
     drop(queues);
     engine.abandon(hold).expect("abandon");
     assert_eq!(store_tip(&store), b.local_tip, "and nothing after it");
+}
+
+/// Review S-5: the likelier fork, a bucket commit that does not link to the
+/// local tip while the open is behind (the hash at the floor's height is only
+/// the last link), gets the same typed answer as the hash mismatch, so the
+/// caller can tell "set aside and retry" from a plain refusal. Not behind, the
+/// same bytes are an ordinary refusal.
+#[test]
+fn attach_behind_with_an_unlinked_commit_is_the_same_fork() {
+    let b = behind(2);
+    let r = b.v.open().map_err(|e| e.0).expect("open held");
+    let hold = r.engine.take_initial_hold().expect("hold");
+    let slot = CommitSeq(b.local_tip.0 + 1);
+    let unlinked_at = |at: CommitSeq| {
+        PlainCodec::new()
+            .seal_commit(&Commit::Epoch(EpochCommit {
+                common: CommonHeader {
+                    kind: CommitKind::Epoch,
+                    commit_seq: at,
+                    epoch: Epoch(P),
+                    parent_hash: [0x5a; 32],
+                    created_at: TimeMs(1),
+                },
+                claim_nonce: [0xee; 16],
+                authority: None,
+            }))
+            .expect("seal")
+            .bytes
+    };
+    let unlinked = unlinked_at(slot);
+    let err = r
+        .engine
+        .adopt(&hold, slot, &unlinked)
+        .expect_err("does not link");
+    assert!(lunix_engine::is_fork(&err), "{err}");
+    assert_eq!(store_tip(&r.store), b.local_tip, "nothing was written");
+    // The hash mismatch at the floor's height is the same value.
+    let err2 = r
+        .engine
+        .adopt(&hold, slot, &b.missing[0].1)
+        .and_then(|_| {
+            r.engine.adopt(
+                &hold,
+                CommitSeq(slot.0 + 1),
+                &unlinked_at(CommitSeq(slot.0 + 1)),
+            )
+        })
+        .expect_err("the second commit does not link either");
+    assert!(lunix_engine::is_fork(&err2), "{err2}");
 }
 
 // ------------------------------------------------- the Raced case
@@ -127,6 +182,12 @@ fn attach_behind_with_a_fork_writes_nothing() {
 /// background coordinator would cut the moment it dropped.
 #[test]
 fn attach_raced_abandons_and_the_second_attach_is_clean() {
+    for _ in 0..10 {
+        raced_attach_once();
+    }
+}
+
+fn raced_attach_once() {
     let mut v = Vol::create(CS, 16, 2, JournalMode::Mixed(7));
     v.put_control(false, P);
     // A local FULL above the control commit (unpublished) and a write in
@@ -155,7 +216,17 @@ fn attach_raced_abandons_and_the_second_attach_is_clean() {
     ) else {
         panic!("a Raced attach must restart");
     };
-    std::thread::sleep(Duration::from_millis(100));
+    // No sleep (review S7): the hook counts the cuts that got past C1; the
+    // scenario runs many times because the abandon order is raced against the
+    // eager background coordinator.
+    assert_eq!(
+        lock(&v.hooks.hits)
+            .get("engine.c1.waited")
+            .copied()
+            .unwrap_or(0),
+        0,
+        "no cut reached C1 around the abandon"
+    );
     assert!(matches!(e, PublishError::Raced { slot: 3, epoch: 3 }));
     assert_eq!(
         store_tip(&p.store),
@@ -176,11 +247,13 @@ fn attach_raced_abandons_and_the_second_attach_is_clean() {
     let seq = cut(&r2);
     assert_eq!(
         seq.0,
-        tip_before.0 + 1,
-        "the first FULL follows the old chain"
+        tip_before.0 + 2,
+        "the first FULL follows the old chain (after the attach's own EPOCH)"
     );
     let (full, _) = commit_at(&r2.store, seq);
-    assert_eq!(full.common().parent_hash, hash_of(&tip_bytes));
+    let (own, own_bytes) = commit_at(&r2.store, CommitSeq(seq.0 - 1));
+    assert_eq!(own.common().parent_hash, hash_of(&tip_bytes));
+    assert_eq!(full.common().parent_hash, hash_of(&own_bytes));
     assert_eq!(full.common().epoch, Epoch(L + 1));
 }
 

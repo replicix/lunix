@@ -12,8 +12,9 @@
 //! * the rollback floor is at or below the authority tip (S-11: scoped to after
 //!   `begin`, which `Live` is);
 //! * `unsynced == T - covered(published)` (the publisher's figure against the
-//!   engine's admitted bytes);
-//! * `T - covered(local tip) == ledger JournalReserved` (M-4);
+//!   engine's admitted bytes, exactly);
+//! * `T - covered(local tip) == ` the space gate's `JournalReserved`, read from
+//!   its ledger (M-4);
 //! * the unpublished pins are exactly the FULLs above the authority tip.
 //!
 //! `LUNIX_ASYNC_CASES` sets the cases per (crypto mode, chunk size) cell
@@ -34,6 +35,7 @@ use std::collections::BTreeMap;
 use common::*;
 use lunix_format::{CommitSeq, CryptoMode};
 use lunix_iface::block::IoOp;
+use lunix_iface::space::{SpaceGate, SpaceKind};
 use lunix_testkit::JournalMode;
 use proptest::prelude::*;
 use proptest::test_runner::{Config, TestCaseError, TestRunner};
@@ -73,6 +75,9 @@ struct Model {
     restarts: u64,
     /// Restarts that found unpublished local FULLs (a backlog to publish).
     backlogs: u64,
+    /// Partitions that really began (review S9: `partition(false)` while
+    /// connected is a no-op and does not count).
+    partitions: u64,
 }
 
 impl Model {
@@ -93,6 +98,7 @@ impl Model {
             n: 0,
             restarts: 0,
             backlogs: 0,
+            partitions: 0,
         };
         m.snaps.insert(0, m.oracle.clone());
         let epoch = m.live().claimed_epoch;
@@ -157,6 +163,7 @@ impl Model {
 
     fn partition(&mut self, on: bool) {
         if on && !self.partitioned {
+            self.partitions += 1;
             self.live().partition();
         } else if !on && self.partitioned {
             self.live().heal();
@@ -218,13 +225,11 @@ impl Model {
         };
         let admitted = live.r.engine.admitted_bytes();
         let unsynced = live.publisher.status().unsynced;
-        // The figure is `T - covered(published)`. The publisher scans the local
-        // chain on its own and may read a FULL between C6 and the observer
-        // call: it then has no `bytes_admitted` for it and keeps the previous
-        // commit's, so the figure can over-report until the next commit and
-        // never under-reports (a report item for M7's accounting).
+        // The figure is exactly `T - covered(published)`: P5 takes the edge of
+        // the commit it confirmed at P5 time (review S-7), so a scan that read
+        // a FULL before the observer was told of it cannot leave it high.
         let exact = admitted - covered_at(tip);
-        if unsynced < exact || unsynced > admitted {
+        if unsynced != exact {
             return Err(fail(format!(
                 "{tag}: unsynced {unsynced} is not T {admitted} - covered(published) {}",
                 covered_at(tip)
@@ -232,10 +237,12 @@ impl Model {
         }
         let local_tip = told.iter().map(|(s, _)| *s).max();
         let held = admitted - covered_at(local_tip);
-        if held != live.r.engine.journal_charged() {
+        // The gate's ledger, read inside its own mutex (review M3): what the
+        // space gate holds for the journal, not the engine's own counter.
+        let ledger = live.r.space.snapshot().by_kind[SpaceKind::JournalReserved.index()];
+        if held != ledger {
             return Err(fail(format!(
-                "{tag}: T - covered(local tip) = {held} != ledger JournalReserved {}",
-                live.r.engine.journal_charged()
+                "{tag}: T - covered(local tip) = {held} != ledger JournalReserved {ledger}"
             )));
         }
         let want: std::collections::BTreeSet<CommitSeq> = told
@@ -346,10 +353,7 @@ fn run_model(mode: CryptoMode, cs: u32) {
             m.finish()?;
             restarts.fetch_add(m.restarts, std::sync::atomic::Ordering::Relaxed);
             backlogs.fetch_add(m.backlogs, std::sync::atomic::Ordering::Relaxed);
-            partitions.fetch_add(
-                u64::from(raws.iter().any(|r| r.0 % 20 == 17 || r.0 % 20 == 18)),
-                std::sync::atomic::Ordering::Relaxed,
-            );
+            partitions.fetch_add(m.partitions, std::sync::atomic::Ordering::Relaxed);
             Ok(())
         })
         .unwrap_or_else(|e| panic!("{mode:?} chunk {cs}: {e}"));

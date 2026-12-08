@@ -12,6 +12,7 @@ use lunix_engine::RollbackFloorStore;
 use lunix_format::commit::Commit;
 use lunix_format::journal::RecordKind;
 use lunix_iface::block::IoOp;
+use lunix_iface::clock::Clock;
 use lunix_iface::crypto::CommitCodec;
 use lunix_iface::journal::record_bytes;
 use lunix_iface::space::{SpaceGate, SpaceKind};
@@ -291,7 +292,11 @@ fn the_created_at_map_is_pruned_to_the_unpublished_commits() {
     for n in 0..6 {
         seqs.push(cut(&mut r, n));
     }
-    assert_eq!(r.engine.created_at_len(), 6, "nothing is published yet");
+    assert_eq!(
+        r.engine.created_at_len(),
+        7,
+        "nothing is published yet: the six cuts and the genesis the open seeded"
+    );
     assert_eq!(r.engine.async_status().rpo_age_ms, 0, "no authority tip");
     // The authority holds the third commit.
     let published = seqs[2];
@@ -311,4 +316,49 @@ fn the_created_at_map_is_pruned_to_the_unpublished_commits() {
     auth.set_published(seqs.last().copied(), None);
     seqs.push(cut(&mut r, 7));
     assert_eq!(r.engine.created_at_len(), 2);
+}
+
+/// Review M1: a local volume (epoch 0) keeps no `created_at` map at all: it has
+/// no authority tip to prune against and no published age, so the map used to
+/// grow by one entry per cut for the life of the process.
+#[test]
+fn a_local_volume_keeps_no_created_at_map() {
+    let mut v = Vol::create(CS, 16, 2, JournalMode::Mixed(7));
+    v.authority = Arc::new(FakeAuthority::new(0));
+    let mut r = v.open().map_err(|e| e.0).expect("open");
+    for n in 0..40 {
+        write_chunks(&mut r, 2, 100 * n);
+        match r.engine.commit_now(true).expect("cut") {
+            CommitOutcome::Committed { .. } => {}
+            other => panic!("not committed: {other:?}"),
+        }
+    }
+    assert_eq!(r.engine.created_at_len(), 0);
+    assert_eq!(r.engine.async_status().rpo_age_ms, 0);
+}
+
+/// Review S4: a host that restarts into a partition reports an age. The
+/// authority's tip is the previous tenure's last published commit, which the
+/// open seeds from the retained commits; without the seed the age read 0
+/// until a commit of this tenure was published.
+#[test]
+fn rpo_age_survives_a_restart_into_a_partition() {
+    let mut v = Vol::create(CS, 16, 2, JournalMode::Mixed(7));
+    let auth = Arc::new(FakeAuthority::new(3));
+    v.authority = auth.clone();
+    let mut r = v.open().map_err(|e| e.0).expect("open");
+    write_chunks(&mut r, 2, 7);
+    let last = match r.engine.commit_now(true).expect("cut") {
+        CommitOutcome::Committed { commit_seq, .. } => commit_seq,
+        other => panic!("not committed: {other:?}"),
+    };
+    let made = r.engine.tip_created_at();
+    v.absorb(r.stop(), 1);
+    auth.set_epoch(4);
+    let r = v.open().map_err(|e| e.0).expect("restart");
+    auth.set_published(Some(last), None);
+    v.clock.advance(std::time::Duration::from_secs(30));
+    let age = r.engine.async_status().rpo_age_ms;
+    assert_eq!(age, v.clock.now().0 - made.0);
+    assert!(age >= 30_000, "{age}");
 }

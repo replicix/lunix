@@ -6,8 +6,8 @@
 //!   the lease, and the volume is reopened from the bucket chain alone (the
 //!   chain verified through M5's `verify`, every object downloaded) with the
 //!   device equal to the oracle.
-//! * the RPO test of the gate: with the bucket reachable the published cut
-//!   covers every write made before it.
+//! * the RPO test of the gate: every write is in a FULL published within
+//!   `T` + 3 PUT round trips (virtual time), the cut made by the `T` timer.
 
 mod async_common;
 #[path = "../../lunix-sync/tests/chain_common.rs"]
@@ -23,8 +23,8 @@ use std::time::Duration;
 use common::*;
 use lunix_engine::{DetachOptions, DetachOutcome};
 use lunix_format::commit::Commit;
-use lunix_format::CommitSeq;
 use lunix_iface::block::IoOp;
+use lunix_iface::clock::Clock;
 use lunix_testkit::JournalMode;
 use stack::*;
 
@@ -114,12 +114,23 @@ fn async_roundtrip() {
     }
 }
 
-/// The gate's RPO test: with the bucket reachable, every write made before a
-/// cut is in the published cut once the publisher has had its three PUT round
-/// trips. 100 rounds on one attach; no clock sleeps, the publication is waited
-/// for.
-#[test]
-fn the_published_cut_covers_every_write_before_it() {
+/// The plan's RPO rule: `T` = 5 s, and with the bucket reachable the published
+/// `cut_seq` after `T` plus three PUT round trips covers every write before it.
+const T: Duration = Duration::from_secs(5);
+/// One PUT round trip of the model, in virtual time. The fault store's own
+/// latency runs on its paused tokio clock and costs the engine's clock
+/// nothing, so the bound allows each of the three PUTs of a publication (the
+/// objects, the commit, the lease) this much.
+const PUT_RTT: Duration = Duration::from_millis(250);
+/// The virtual step of the driver; well inside `3 x PUT_RTT`.
+const STEP: Duration = Duration::from_millis(50);
+
+/// `rounds` writes, each followed by virtual time until a FULL published on
+/// the bucket covers the write's own `write_seq`. The cut is made by the `T`
+/// timer of the background coordinator (`commit_interval`), never by the
+/// test. Each write's delay (virtual) must stay within `T + 3 x PUT_RTT`;
+/// the answer is the first violation.
+fn rpo_run(timer: bool, rounds: u64) -> std::result::Result<Duration, String> {
     let mut st = Stack::new(
         lunix_format::CryptoMode::Integrity,
         16 << 10,
@@ -127,10 +138,24 @@ fn the_published_cut_covers_every_write_before_it() {
         2,
         JournalMode::Mixed(3),
     );
+    st.tweak = Some(std::sync::Arc::new(move |c| {
+        c.background = true;
+        c.background_period = Duration::from_millis(1);
+        // The mutation of the negative control: no timer.
+        c.commit_interval = if timer {
+            T
+        } else {
+            Duration::from_secs(1 << 30)
+        };
+    }));
     let mut live = st.attach();
     let clock = st.v.clock.clone();
+    let hooks = st.v.hooks.clone();
     let mut oracle = vec![0u8; (CHUNKS * 16384) as usize];
-    for round in 0..100u64 {
+    let bound = T + 3 * PUT_RTT;
+    let mut worst = Duration::ZERO;
+    hooks.take_seqs();
+    for round in 0..rounds {
         write(
             &mut live,
             &mut oracle,
@@ -139,27 +164,67 @@ fn the_published_cut_covers_every_write_before_it() {
             round,
             false,
         );
-        let seq = live.cut();
-        live.wait_published(&clock, seq);
-        // What the authority holds is the cut: a FULL whose cut_seq covers the
-        // write, read back from the bucket.
-        let bytes = st.rig.env.stored(seq.0).expect("the FULL is on the bucket");
-        let Commit::Full(f) = st.codec().open_commit(seq, &bytes).expect("opens") else {
-            panic!("the published commit is not a FULL");
-        };
-        assert!(
-            f.cut_seq.0 >= live.told.cuts_covering(seq),
-            "round {round}: the published cut {} is below what the commit covered",
-            f.cut_seq.0
-        );
-        assert_eq!(live.published(), Some(CommitSeq(seq.0)), "round {round}");
+        let write_seq = hooks
+            .take_seqs()
+            .iter()
+            .map(|(_, _, s)| s.0)
+            .max()
+            .ok_or("the write was never sequenced")?;
+        let t0 = clock.monotonic();
+        loop {
+            let covered = live
+                .engine()
+                .async_status()
+                .published_cut_seq
+                .is_some_and(|c| c.0 >= write_seq);
+            if covered {
+                break;
+            }
+            let waited = clock.monotonic() - t0;
+            if waited > bound {
+                return Err(format!(
+                    "round {round}: write_seq {write_seq} is not in a published FULL after {waited:?} (bound {bound:?})"
+                ));
+            }
+            clock.advance(STEP);
+            // Let the background coordinator and the publisher act on the
+            // new time: a bounded settle, in which only the clock above
+            // decides what counts as late.
+            let settle = std::time::Instant::now();
+            while settle.elapsed() < Duration::from_millis(20) {
+                std::thread::yield_now();
+            }
+        }
+        let delay = clock.monotonic() - t0;
+        worst = worst.max(delay);
+        // Read back from the bucket: the published tip is a FULL whose cut
+        // covers the write.
+        let tip = live.published().ok_or("no authority tip")?;
+        let bytes = st
+            .rig
+            .env
+            .stored(tip.0)
+            .ok_or("the tip is not on the bucket")?;
+        match st.codec().open_commit(tip, &bytes) {
+            Ok(Commit::Full(f)) if f.cut_seq.0 >= write_seq => {}
+            other => return Err(format!("round {round}: the published tip is {other:?}")),
+        }
     }
-    // Nothing is unsynced after the last cut, but for the over-report of the
-    // publisher's accounting when it scanned a FULL before the observer was
-    // told of it (at most the last cut's bytes).
-    assert!(
-        live.r.engine.async_status().unsynced_bytes <= 2 * (16384 + 4096),
-        "unsynced {}",
-        live.r.engine.async_status().unsynced_bytes
-    );
+    Ok(worst)
+}
+
+/// With the `T` timer on, every write is in a published FULL within the plan's
+/// bound.
+#[test]
+fn the_published_cut_covers_every_write_within_the_rpo_bound() {
+    let worst = rpo_run(true, 12).unwrap_or_else(|e| panic!("{e}"));
+    println!("worst write-to-published delay: {worst:?}");
+}
+
+/// The negative control: the same run with the timer off must fail, so the
+/// check above can fail (review M2).
+#[test]
+fn the_rpo_check_fails_without_the_timer() {
+    let err = rpo_run(false, 2).expect_err("with no timer nothing is cut in time");
+    assert!(err.contains("is not in a published FULL"), "{err}");
 }

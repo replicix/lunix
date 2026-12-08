@@ -10,11 +10,21 @@
 //!
 //! With a backend (plan 02 M8): the commit observer is told of the FULL after
 //! the cut's journal charge was released and before C7 (`engine.c6.after_observe`),
-//! under the coordinator mutex. Lock order: coordinator, then the publisher's
-//! short inbox and pin mutexes, never the reverse; the publisher never calls
-//! into the engine while it holds either. C7 raises no rollback floor when the
+//! under the coordinator mutex. C7 raises no rollback floor when the
 //! authority epoch is not 0 (FZ6): the publisher's P5 does. No cut starts in
 //! `Fenced` or `Claiming` (`CommitOutcome`).
+//!
+//! **Lock order** (the one place it is written; `control.rs`, `detach.rs` and
+//! `lunix-space` point here): the coordinator mutex; then the publisher's
+//! short `pins` and `core` mutexes (no I/O under them); then the commit store
+//! (`put` in a control call); then the space gate's ledger mutex; then the
+//! pressure source's atomics (the publisher's view) and the engine's atomics.
+//! Never the reverse: the publisher takes neither the coordinator nor the
+//! gate, and a source never calls the gate. Two rules callers can break: no
+//! `ControlCommits` call and no drop of a `ControlHold` while a publisher
+//! lock is held (the drop takes the coordinator); and `detach_async` keeps the
+//! coordinator across the lease release on purpose, so the release link must
+//! not call back into the engine.
 //!
 //! Failure handling: a destage failure leaves the map untouched and is
 //! classified ([`Retry`]): `MapFull` classes cut smaller, `Later` and
@@ -394,6 +404,16 @@ enum CutFail {
         /// The parent commit's epoch.
         parent: Epoch,
     },
+    /// The authority's epoch is above the chain tip's: no EPOCH commit of it
+    /// is below this cut (S-3). Only an EPOCH raises the epoch of the chain;
+    /// a FULL of epoch `e` on a chain whose tip is below `e` breaks it for
+    /// good, and the publisher would send it. Nothing was written.
+    EpochAhead {
+        /// The authority's epoch.
+        authority: Epoch,
+        /// The chain tip's epoch.
+        chain_tip: Epoch,
+    },
     /// Anything else.
     Other(Error),
 }
@@ -739,13 +759,38 @@ impl Inner {
                     tracing::info!(cut = c, "map dirty-leaf cap reached: cutting smaller");
                 }
                 Err(CutFail::EpochRegressed { authority, parent }) => {
-                    tracing::error!(
-                        authority = authority.0,
-                        parent = parent.0,
-                        "the authority's epoch is below the chain's: no commit is cut"
-                    );
+                    if self
+                        .epoch_alarm
+                        .swap(authority.0.saturating_add(1), Ordering::AcqRel)
+                        != authority.0.saturating_add(1)
+                    {
+                        tracing::error!(
+                            authority = authority.0,
+                            parent = parent.0,
+                            "the authority's epoch is below the chain's: no commit is cut"
+                        );
+                    }
                     return Err(Error::Refused {
                         why: "authority epoch is below the parent commit's",
+                    });
+                }
+                Err(CutFail::EpochAhead {
+                    authority,
+                    chain_tip,
+                }) => {
+                    if self
+                        .epoch_alarm
+                        .swap(authority.0.saturating_add(1), Ordering::AcqRel)
+                        != authority.0.saturating_add(1)
+                    {
+                        tracing::error!(
+                            authority = authority.0,
+                            chain_tip = chain_tip.0,
+                            "the authority's epoch is above the chain's: no EPOCH commit below the cut, none is cut"
+                        );
+                    }
+                    return Err(Error::Refused {
+                        why: "authority epoch is above the chain tip's: no EPOCH commit of it",
                     });
                 }
                 Err(CutFail::Other(e)) => return Err(e),
@@ -984,6 +1029,15 @@ impl Inner {
             return Err(CutFail::EpochRegressed {
                 authority: epoch,
                 parent: co.chain_tip.epoch,
+            });
+        }
+        // S-3: a FULL of epoch `e` has an EPOCH of `e` below it. The fence
+        // state keeps cuts out of `Claiming` (M-3); this is the belt for an
+        // authority that reports `Live` above the chain (a wiring fault).
+        if epoch > co.chain_tip.epoch {
+            return Err(CutFail::EpochAhead {
+                authority: epoch,
+                chain_tip: co.chain_tip.epoch,
             });
         }
         // C2: the MVCC cut and the ledger bounds.

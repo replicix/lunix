@@ -168,6 +168,9 @@ fn stack_cfg(c: &mut lunix_engine::EngineConfig) {
     c.cut_min_bytes = Some(u64::MAX);
 }
 
+/// A `B_max` that no test reaches.
+pub const NO_CAP: u64 = 1 << 40;
+
 // ------------------------------------------------- the stack
 
 /// One volume with its bucket.
@@ -182,7 +185,8 @@ pub struct Stack {
     pub hint: Arc<MemSyncHint>,
     pub gen: u32,
     pub lease_cfg: LeaseConfig,
-    /// `B_max`; 0 is no cap.
+    /// `B_max`; `NO_CAP` is a cap no test reaches (the engine refuses an own
+    /// EPOCH over a zero one, review S-4).
     pub unsynced_max: u64,
     /// More engine settings (applied after the stack's own).
     pub tweak: Option<Tweak>,
@@ -229,7 +233,7 @@ impl Stack {
             hint: Arc::new(MemSyncHint::new()),
             gen: 0,
             lease_cfg: long_lease(),
-            unsynced_max: 0,
+            unsynced_max: NO_CAP,
             tweak: None,
             gate: None,
             drop_unpublished_pins: false,

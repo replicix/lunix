@@ -780,6 +780,81 @@ fn stalled_then_fenced_gets_erofs() {
     rig.end();
 }
 
+/// Review S-1: as above with no waker at all (a second engine on the same
+/// authority after an abandon gets none): a queue stalled at `B_max` is on the
+/// ring timer, so `Fenced` reaches it and it fails `EROFS` instead of hanging.
+#[test]
+fn stalled_then_fenced_gets_erofs_without_a_waker() {
+    let mut rig = rig(100 << 20, 2);
+    rig.p.hold(Some(100 << 20));
+    let t1 = rig
+        .r
+        .submit(0, IoOp::Write, false, 0, 4096, &pattern(1, 4096));
+    let t2 = rig.r.submit(1, IoOp::Discard, false, 8192, 4096, &[]);
+    rig.turns(5);
+    assert!(!rig.r.is_done(t1) && !rig.r.is_done(t2), "stalled");
+    rig.a.set_fence(FenceState::Fenced);
+    // No waker call: only the host's timers turn, and the ring timer must
+    // have the stalled queues on its list (review S-1).
+    assert_eq!(
+        rig.r.engine.ring_timer_tick(),
+        2,
+        "both stalled queues are on the ring timer"
+    );
+    rig.turns(5);
+    let done = rig.r.wait(&[t1, t2]);
+    assert!(
+        done.iter().all(|(s, _)| s.errno() == Some(EROFS)),
+        "{done:?}"
+    );
+    rig.end();
+}
+
+/// Review S-2: under a slow bucket the level flaps at every P5: the gate
+/// grants the front, the first append stalls it again, and the queue's read of
+/// the level at its next turn says `Stalled` once more. The grant is the edge:
+/// the requests queued behind the front are re-based there, so they wait on a
+/// fresh clock for the journal ring instead of failing `ENOSPC` with an arrival
+/// that is minutes old.
+#[test]
+fn a_flapping_stall_still_rebases_the_waits() {
+    let mut rig = rig(100 << 20, 1);
+    rig.p.hold(Some(100 << 20));
+    let t1 = rig
+        .r
+        .submit(0, IoOp::Write, false, 0, 4096, &pattern(1, 4096));
+    let t2 = rig
+        .r
+        .submit(0, IoOp::Write, false, 4096, 4096, &pattern(2, 4096));
+    rig.turns(5);
+    assert!(!rig.r.is_done(t1) && !rig.r.is_done(t2), "stalled");
+    rig.v.clock.advance(Duration::from_secs(300));
+    rig.turns(5);
+    rig.r.journal.set_nospace(true);
+    // One P5: the level drops, the gate's timer grants the front, and the
+    // level is up again before the queue looks.
+    rig.p.hold(None);
+    rig.gate.tick();
+    rig.p.hold(Some(100 << 20));
+    rig.r.engine.ring_timer_tick();
+    rig.r.pump();
+    rig.r.pump();
+    assert!(
+        !rig.r.is_done(t1) && !rig.r.is_done(t2),
+        "waiting for the ring on a fresh clock, not failed: {:?}",
+        rig.r.engine.cut_stats()
+    );
+    // The bucket and the ring recover: both complete.
+    rig.p.hold(None);
+    rig.p.max.store(0, Ordering::SeqCst);
+    rig.r.journal.set_nospace(false);
+    rig.r.engine.commit_now(true).expect("cut");
+    rig.turns(5);
+    let done = rig.r.wait(&[t1, t2]);
+    assert!(done.iter().all(|(s, _)| s.is_ok()), "{done:?}");
+    rig.end();
+}
+
 /// M-6: a volume with a backend and no pressure source is not opened; the
 /// source of one that has it is registered with the gate; a local volume
 /// needs none.

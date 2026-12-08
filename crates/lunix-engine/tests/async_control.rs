@@ -64,6 +64,8 @@ fn chain_vol(lease: u64) -> (Vol, Arc<FakeAuthority>) {
     v.put_control(false, P);
     let a = Arc::new(FakeAuthority::new(lease));
     v.authority = a.clone();
+    // These tests make the control commits themselves.
+    v.no_auto_epoch = true;
     (v, a)
 }
 
@@ -95,6 +97,7 @@ fn put(r: &mut Running, n: u64) -> Vec<u8> {
 }
 
 fn cut(r: &Running) -> CommitSeq {
+    own_epoch(r);
     match r.engine.commit_now(true).expect("cut") {
         CommitOutcome::Committed { commit_seq, .. } => commit_seq,
         other => panic!("not committed: {other:?}"),
@@ -404,6 +407,7 @@ fn held_engine_answers_held_not_idle() {
     assert_eq!(err.kind(), ErrorKind::Busy);
     assert_eq!(r.engine.tip(), tip, "nothing was cut");
     drop(hold);
+    own_epoch(&r);
     assert!(matches!(
         r.engine.commit_now(false).expect("cut"),
         CommitOutcome::Committed { .. }
@@ -652,6 +656,41 @@ fn an_own_epoch_installed_live_moves_the_id_base() {
     );
 }
 
+/// Review S-4 (M-6 on the live flip): the pressure source is fixed at open, so
+/// a local volume opened without one, or with one that has no cap, cannot take
+/// its first own EPOCH: no `B_max` bound would hold and nothing would say so.
+/// Nothing is written and the epoch of the chain does not move.
+#[test]
+fn an_own_epoch_is_refused_without_a_capped_pressure_source() {
+    let sources: [(&str, Option<Arc<dyn lunix_iface::space::SpacePressure>>); 2] = [
+        ("none", None),
+        ("no cap", Some(Arc::new(lunix_iface::space::NoPressure))),
+    ];
+    for (what, source) in sources {
+        let mut v = Vol::create(CS, 16, 2, JournalMode::Mixed(7));
+        let a = Arc::new(FakeAuthority::new(0));
+        v.authority = a.clone();
+        v.pressure = source;
+        v.tweak = held;
+        let r = open(&v);
+        drop(r.engine.take_initial_hold().expect("hold"));
+        let hold = r.engine.hold().expect("hold");
+        a.set_epoch(5);
+        let tip = store_tip(&r.store);
+        let slot = CommitSeq(tip.0 + 1);
+        let sealed = r.engine.seal(&hold, epoch_kind(slot, 5)).expect("seal");
+        let err = r
+            .engine
+            .install(&hold, &sealed)
+            .expect_err("an own EPOCH needs a capped pressure source");
+        assert!(
+            matches!(err, lunix_iface::Error::Refused { .. }),
+            "{what}: {err:?}"
+        );
+        assert_eq!(store_tip(&r.store), tip, "{what}: nothing was written");
+    }
+}
+
 // ------------------------------------------------- M-1: opening behind
 
 /// A volume whose local chain tip is `k` and whose bucket chain holds `extra`
@@ -788,9 +827,13 @@ fn restart_adopts_lower_epoch_epoch_commit() {
     drop(hold);
     assert_eq!(r.engine.tip(), tip, "adopting cut nothing");
     let seq = cut(&r);
-    assert_eq!(seq.0, slot.0 + 1);
+    // The attach's own EPOCH takes the next slot (the engine cuts no FULL of
+    // an epoch the chain has no EPOCH for); the FULL links to it.
+    assert_eq!(seq.0, slot.0 + 2);
+    let (epoch, eb) = commit_at(&r.store, CommitSeq(slot.0 + 1));
+    assert_eq!(epoch.common().parent_hash, hash_of(&b.missing[0].1));
     let (full, _) = commit_at(&r.store, seq);
-    assert_eq!(full.common().parent_hash, hash_of(&b.missing[0].1));
+    assert_eq!(full.common().parent_hash, hash_of(&eb));
 }
 
 #[test]
@@ -835,7 +878,11 @@ fn behind_adopts_several_and_stays_held_until_the_floor() {
         .expect("third: the floor's own commit");
     drop(hold);
     let seq = cut(&r);
-    assert_eq!(seq.0, slot(2).0 + 1);
+    assert_eq!(
+        seq.0,
+        slot(2).0 + 2,
+        "the attach's own EPOCH, then the FULL"
+    );
     // The chain on disk is the bucket's, byte for byte.
     for (s, bytes) in &b.missing {
         assert_eq!(&CommitStore::get(&r.store, *s).expect("stored"), bytes);
@@ -855,8 +902,27 @@ fn behind_open_without_a_backend_is_still_a_rollback() {
 
 // ------------------------------------------------- M-2: abandon
 
+/// How many cuts got past C1 on this volume's hooks.
+fn cuts_started(v: &Vol) -> u64 {
+    lock(&v.hooks.hits)
+        .get("engine.c1.waited")
+        .copied()
+        .unwrap_or(0)
+}
+
+/// The abandon order is raced against an eager 1 ms background coordinator, so
+/// the scenario runs many times: a hold dropped before the threads stop would
+/// let a tick reach C1 in some run. No sleeps: the evidence is the hook's
+/// count of cuts past C1 (review S7), and the replayed tail and the second
+/// open below are checked every time.
 #[test]
 fn raced_after_open_reopens_clean() {
+    for _ in 0..20 {
+        raced_after_open_once();
+    }
+}
+
+fn raced_after_open_once() {
     let (mut v, a) = chain_vol(L);
     v.tweak = held_eager;
     let mut r = open(&v);
@@ -882,7 +948,7 @@ fn raced_after_open_reopens_clean() {
     } = r;
     drop(queues);
     engine.abandon(hold).expect("abandon");
-    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(cuts_started(&v), 0, "no cut reached C1 around the abandon");
     assert_eq!(store_tip(&store), tip_before, "abandon cuts nothing");
     v.absorb(
         Pieces {
@@ -910,11 +976,13 @@ fn raced_after_open_reopens_clean() {
     let seq = cut(&r2);
     assert_eq!(
         seq.0,
-        tip_before.0 + 1,
-        "the first FULL follows the old chain"
+        tip_before.0 + 2,
+        "the first FULL follows the old chain (after the attach's own EPOCH)"
     );
     let (full, _) = commit_at(&r2.store, seq);
-    assert_eq!(full.common().parent_hash, hash_of(&tip_bytes));
+    let (own, own_bytes) = commit_at(&r2.store, CommitSeq(seq.0 - 1));
+    assert_eq!(own.common().parent_hash, hash_of(&tip_bytes));
+    assert_eq!(full.common().parent_hash, hash_of(&own_bytes));
     assert_eq!(r2.read_all(), oracle);
 }
 

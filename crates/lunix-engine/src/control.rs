@@ -21,8 +21,9 @@
 //! `Held` while behind. The way out of a rejected adoption is
 //! [`Engine::abandon`].
 //!
-//! Lock order: coordinator, then the commit store (`put`), then the space
-//! gate's ledger; the id allocator is lock-free of both.
+//! Lock order: see the top of `coord.rs` (the coordinator, then the commit store
+//! (`put`), then the space gate's ledger; the id allocator is lock-free of
+//! both).
 
 use std::io::Read;
 use std::sync::Arc;
@@ -35,6 +36,22 @@ use lunix_iface::{Error, Result};
 
 use crate::coord::{ChainTip, Coord};
 use crate::engine::{Engine, Inner};
+
+/// The refusal `adopt` answers for a fork (review S-5): the adopted chain is
+/// not the one the local chain or the rollback floor recorded. One value for
+/// both ways to see it (the hash at the floor's height differs, or the commit
+/// does not link to the local tip while the open is behind), so a caller
+/// compares `why` with it ([`is_fork`]) to choose between setting the chain
+/// aside and stopping for the operator. A typed `Fork` in the iface is M13's.
+pub const FORK_REFUSED: &str = "fork: the adopted chain is not the one the local chain recorded";
+
+/// Whether `e` is the refusal for a fork ([`FORK_REFUSED`]).
+#[must_use]
+pub fn is_fork(e: &Error) -> bool {
+    matches!(e, Error::Refused { why } if *why == FORK_REFUSED)
+}
+
+const NOT_LINKED: &str = "the commit does not link to the local tip";
 
 /// The guard inside a [`ControlHold`]: clears `Coord::hold` when dropped.
 pub(crate) struct HoldGuard {
@@ -144,9 +161,7 @@ impl Inner {
         }
         let c = commit.common();
         if c.parent_seq() != Some(co.chain_tip.seq) || c.parent_hash != co.chain_tip.hash {
-            return Err(Error::Refused {
-                why: "the commit does not link to the local tip",
-            });
+            return Err(Error::Refused { why: NOT_LINKED });
         }
         if c.epoch < co.chain_tip.epoch {
             return Err(Error::Refused {
@@ -376,6 +391,20 @@ impl ControlCommits for Engine {
         }
         let epoch = commit.common().epoch;
         let is_epoch = commit.kind() == CommitKind::Epoch;
+        // S-4 (M-6 on the live flip): an own EPOCH gives the volume a backend.
+        // The pressure source and the observer are fixed at open, so a volume
+        // opened without them (a local volume) cannot take one: no `B_max`
+        // bound would hold and nothing would say so.
+        if is_epoch
+            && inner
+                .unsynced
+                .as_ref()
+                .is_none_or(|p| p.unsynced_max() == 0)
+        {
+            return Err(Error::Refused {
+                why: "an own EPOCH needs a pressure source with a non-zero B_max: reopen with one",
+            });
+        }
         let seq = inner.record(&mut co, commit, sealed.bytes())?;
         if is_epoch {
             // S-3, G27: an own EPOCH installed live (a local volume taking its
@@ -395,7 +424,15 @@ impl ControlCommits for Engine {
         if seq != Inner::next_slot(&co)? {
             return Err(Error::invalid("the slot is not the chain tip plus 1"));
         }
-        let commit = inner.open_control(&co, seq, bytes)?;
+        let commit = match inner.open_control(&co, seq, bytes) {
+            // Behind, the local chain is a prefix of the bucket's (the floor
+            // says so): a commit that does not link is a fork, not noise.
+            Err(Error::Refused { why }) if why == NOT_LINKED && co.behind.is_some() => {
+                tracing::error!(seq = seq.0, "fork: the adopted commit does not link to the local tip while behind the floor");
+                return Err(Error::Refused { why: FORK_REFUSED });
+            }
+            r => r?,
+        };
         // The epoch never decreases and is strictly below this tenure's: an
         // equal one is a rival's.
         if commit.common().epoch >= inner.authority.epoch() {
@@ -413,9 +450,7 @@ impl ControlCommits for Engine {
                         floor = f.max_commit_seq.0,
                         "fork: the adopted chain does not pass through the commit the floor recorded"
                     );
-                    return Err(Error::Refused {
-                        why: "fork: the adopted commit is not the one the rollback floor recorded",
-                    });
+                    return Err(Error::Refused { why: FORK_REFUSED });
                 }
                 true
             }

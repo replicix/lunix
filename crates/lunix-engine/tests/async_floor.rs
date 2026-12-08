@@ -135,6 +135,9 @@ fn restart_after_publication_lag_is_not_rollback() {
     );
     v.absorb(r.stop(), 4);
     // The check itself is intact: a floor above the tip still refuses.
+    let tip = CommitStore::tip(&MemStore::from_image(&v.store))
+        .expect("tip")
+        .expect("a commit");
     let bytes = CommitStore::get(&MemStore::from_image(&v.store), tip).expect("tip");
     *lock(&v.floor.floor) = Some(RollbackFloor {
         max_commit_seq: CommitSeq(tip.0 + 1),
