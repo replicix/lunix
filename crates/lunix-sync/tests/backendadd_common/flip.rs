@@ -888,25 +888,43 @@ pub fn resumed_session<'a>(
     Run::wrap(l, add)
 }
 
-/// Waits, on real time with the virtual clock kicked, until the publisher's
-/// authority tip reaches `seq` (it confirms the EPOCH and the CONFIG by GET and
-/// publishes what follows). `drain` is no help here: its bound is on the
-/// virtual clock, which the kick runs far ahead. `Err` carries the tip it
-/// stopped at.
+/// The most virtual time `wait_tip` moves the clock: far below the lease's
+/// `renew` (3000 s), so the renewer never wakes and nothing can age the lease
+/// past its grace while the wait runs on real time.
+const WAIT_TIP_VIRTUAL_BUDGET: u32 = 16;
+
+/// Waits, on real time, until the publisher's authority tip reaches `seq` (it
+/// confirms the EPOCH and the CONFIG by GET and publishes what follows).
+/// `drain` is no help here: its bound is on the virtual clock. The clock is
+/// moved only a second at a time, at most [`WAIT_TIP_VIRTUAL_BUDGET`] times
+/// (the unbounded kick of `with_clock_kick` ran the clock past the lease's
+/// grace whenever the renewer thread woke late, which fenced the publisher one
+/// commit short of the cut: F-F1). `Err` carries the tip it stopped at; the
+/// publisher's state goes to stderr.
 pub fn wait_tip(
     l: &Local,
     publisher: &lunix_sync::publish::Publisher,
     seq: CommitSeq,
 ) -> Result<(), Option<CommitSeq>> {
     let started = std::time::Instant::now();
-    crate::stack::with_clock_kick(&l.rig.clock, || loop {
+    let mut moved = 0u32;
+    loop {
         let tip = publisher.status().authority_tip;
         if tip >= Some(seq) {
             return Ok(());
         }
         if started.elapsed() > std::time::Duration::from_secs(30) {
+            eprintln!(
+                "wait_tip: want {seq:?}, publisher {:?} at {tip:?}, {} sleepers",
+                publisher.status().state,
+                l.rig.clock.sleepers()
+            );
             return Err(tip);
         }
+        if moved < WAIT_TIP_VIRTUAL_BUDGET && l.rig.clock.sleepers() > 0 {
+            l.rig.clock.advance(std::time::Duration::from_secs(1));
+            moved += 1;
+        }
         std::thread::sleep(std::time::Duration::from_millis(1));
-    })
+    }
 }

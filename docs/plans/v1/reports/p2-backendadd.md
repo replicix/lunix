@@ -224,10 +224,17 @@ the collector never has a window object to reclaim between two rounds of the sin
   the copy's own mark **after** it (at that instant the unpinned set), and the figure is the difference; the copy uploads from the second mark, so it never sends what the slide
   unpinned. The first round reads 0 (the holds are inert until its slide) and the barrier's B2 interval is not sampled (`AddStatus::peak_held_bytes` says so). The test
   `add_peak_held_bytes_is_non_zero_under_churn` (`backendadd_space`) asserts 0 after the first round and a non-zero, durable figure after churn and a second round.
-- **F-F1. `add_under_writes` stalls one commit short of the last cut about one run in six (fix round, pre-existing).** The final `wait_tip` (`backendadd_writes.rs:275`) ends at the
-  30 s real-time bound with `publisher at Some(n)`, `n` one below the cut: seen at `67a7312d` (2 of 14 isolated runs) and on the fix round's tip (2 of 12, and once in the CI step).
-  The cut is in the engine and the journal; the publisher did not take it up in 30 s with the clock kicked. Either the wait is too tight for a loaded host, or a publisher wake-up is
-  lost (a cut right after the parked writes complete). Open for the lead; no code of M7 or M9 was changed for it.
+- **F-F1. `add_under_writes` stalls one commit short of the last cut about one run in six (fix round, pre-existing). Cause: the test, fixed; the product is correct.** The final
+  `wait_tip` (`backendadd_common/flip.rs`) ended at its 30 s real-time bound with `publisher at Some(n)`, `n` one below the cut. Evidence: under 8 parallel loops of the test
+  (200 runs) 87 failed, and in all 87 the publisher's state at the timeout was `Fenced` (no run ended `Live` or `Backlog`), so no wake-up was lost. The cause was `with_clock_kick`
+  (`lunix-engine/tests/async_common/stack.rs`), which `wait_tip` ran for the whole wait: it advances the manual clock 2 s per spin while any thread sleeps on it. The lease
+  renewer sleeps `renew` (3000 s) on that clock; `ManualClock::sleep` (`lunix-iface/src/clock.rs`) leaves the sleeper counted until the woken thread runs, so the kick kept moving
+  the clock during the renewer's wake-up latency. With `long_lease()` (ttl 10000 s, grace 30 s) a few thousand spins, a few ms of real time, put `now` past `valid_until + fence_grace`
+  and `fence_state` (`lease/state.rs`) latched `Fenced` (`Cause::Grace`, as designed); the publisher stops on a fence one commit short. A lease that the clock outran is fenced
+  by design, so no product code changed. Fix: `wait_tip` moves the clock one second at a time, at most 16 times (far below `renew`), so the renewer never wakes during it, and
+  reports the publisher's state on a timeout. `add_finish_hands_over_a_lease_that_keeps_renewing` (`backendadd_finish.rs`) had the same unbounded kick while it waits for a
+  renewal; it now advances once by `renew + 1 s` after the renewer sleeps. The other `with_clock_kick` uses end a publisher (shutdown, drop) or drain within a 60 s bound, where a
+  fence cannot matter. After the fix: 56 parallel runs and 50 consecutive runs of `add_under_writes` pass.
 - **F-E2. The hold's job is bounded by the round.** With D2 the pins only reach `[floor .. tip]` of the round start; nothing between two rounds needs them. What they protect is the
   upload inside one round (the mark names the FULLs of the window, a cut moves the retained roots on, the collector then finds the dropped FULL's segment dead). The mid-round
   test is the only test that fails without them.

@@ -536,21 +536,29 @@ fn add_finish_hands_over_a_lease_that_keeps_renewing() {
     let f = add.finish().expect("done");
     let a = f.authority.clone();
     let before = a.stats().renewals;
-    // The clock moves only while the renewer sleeps on it; a renewer that the
-    // hand-over stopped would never renew.
-    stack::with_clock_kick(&l.rig.clock, || {
-        let mut spins = 0u64;
-        while a.stats().renewals == before {
-            std::thread::yield_now();
-            spins += 1;
-            assert!(
-                spins < 50_000_000,
-                "the renewer is not running: {:?} {:?}",
-                a.stats(),
-                a.fence()
-            );
-        }
-    });
+    // The clock moves once, by one renewal interval, while the renewer sleeps
+    // on it; a renewer that the hand-over stopped would never renew. (A kick
+    // that keeps moving the clock while the woken renewer is not scheduled yet
+    // can run the lease past its grace: F-F1.)
+    let mut spins = 0u64;
+    while l.rig.clock.sleepers() == 0 {
+        std::thread::yield_now();
+        spins += 1;
+        assert!(spins < 50_000_000, "the renewer never went to sleep");
+    }
+    l.rig
+        .clock
+        .advance(stack::long_lease().renew + Duration::from_secs(1));
+    while a.stats().renewals == before {
+        std::thread::yield_now();
+        spins += 1;
+        assert!(
+            spins < 50_000_000,
+            "the renewer is not running: {:?} {:?}",
+            a.stats(),
+            a.fence()
+        );
+    }
     assert_eq!(a.fence(), FenceState::Live);
     end(&l, f);
 }
