@@ -3,8 +3,668 @@
 //! Append-only files of checksummed entries (`cache/slab-<n>`), keyed by the
 //! hint of the extent. Everything in it is a hint: it can be deleted and
 //! rebuilt, and no entry is trusted without its crc, its key and the engine's
-//! own tag and R1 checks.
+//! own tag and R1 checks. Nothing the cut, the journal or GC needs exists only
+//! here (insertion is a clean-data operation).
+//!
+//! # Durability order
+//!
+//! * Append: the entry is written (no `fdatasync` per entry: a lost tail is a
+//!   cold miss) and then put in the RAM index, in that order, so an index
+//!   entry never names bytes that were not written.
+//! * Checkpoint (`cache/slab.idx`): the index and each file's length are
+//!   snapshotted under the lock, then (outside it) every file touched since
+//!   the last checkpoint is `fdatasync`ed, then `slab.idx.tmp` is written,
+//!   `fdatasync`ed, renamed over `slab.idx`, and the directory is `fsync`ed.
+//!   The data comes first so that a checkpoint never names bytes that a crash
+//!   can take away; a crash at any point leaves the old checkpoint or the new
+//!   one, and either only costs misses.
+//! * Open: a good checkpoint is trusted for the entries below each file's
+//!   `valid_len` (a shorter file drops the entries beyond it); the header-only
+//!   scan covers the bytes after it. A bad or missing checkpoint means a
+//!   header-only scan of every file. A scan that stops short of the end of a
+//!   file truncates it to the stop offset before anything is appended.
+//!
+//! # Locks
+//!
+//! `append` then `state`; `cp` then `state`; the space gate is never called
+//! with a slab lock held (the ladder's `EvictCache` step takes the slab locks
+//! from the gate's thread). No lock is held across a file write except
+//! `append`, which only other writers wait for. Every method blocks on file
+//! I/O: call them from a blocking thread, never from a runtime worker.
 
 pub mod entry;
 pub mod file;
+pub mod index;
 pub mod io;
+pub mod scan;
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+use lunix_iface::crashpoint;
+use lunix_iface::{Error, Result};
+
+use entry::{Key, ENTRY_HEADER_LEN};
+use file::{
+    file_name, is_file_header, parse_file_name, AppendError, Appender, DEFAULT_FILE_LEN,
+    FILE_HEADER_LEN,
+};
+use index::{Index, Loc};
+use io::{OpenMode, SlabFile, SlabIo};
+
+/// The directory of the cache files, under the volume directory.
+pub const CACHE_DIR: &str = "cache";
+/// The checkpoint.
+pub const INDEX_FILE: &str = "slab.idx";
+const INDEX_TMP: &str = "slab.idx.tmp";
+/// A checkpoint file larger than this is not read (1 M entries are 30 MB).
+const INDEX_MAX_BYTES: u64 = 4 << 30;
+
+/// How a slab is laid out.
+#[derive(Clone, Copy, Debug)]
+pub struct SlabConfig {
+    file_len: u64,
+    ovh: u32,
+}
+
+impl SlabConfig {
+    /// 64 MiB files; `ovh` is `CryptoMode::extent_ovh()` of the volume.
+    pub fn new(ovh: u32) -> Self {
+        Self {
+            file_len: DEFAULT_FILE_LEN,
+            ovh,
+        }
+    }
+
+    /// Another file length (tests use 1 MiB files).
+    #[must_use]
+    pub fn with_file_len(mut self, file_len: u64) -> Self {
+        self.file_len = file_len;
+        self
+    }
+}
+
+/// What [`Slab::insert`] did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[must_use]
+pub enum InsertOutcome {
+    /// The entry was appended and indexed.
+    Stored,
+    /// The key is already indexed; nothing was written.
+    AlreadyThere,
+    /// The entry cannot be stored: wrong payload length for its key, larger
+    /// than a file, or the slab is shut down.
+    Rejected,
+    /// The host failed to write it; counted, never an error to the caller.
+    Failed,
+}
+
+macro_rules! counters {
+    ($($(#[$m:meta])* $name:ident),* $(,)?) => {
+        #[derive(Debug, Default)]
+        struct Counters { $($name: AtomicU64),* }
+
+        /// The slab's figures at one moment.
+        #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+        pub struct SlabStats {
+            /// Entries in the index.
+            pub entries: u64,
+            /// Bytes of the indexed entries (headers included).
+            pub live_bytes: u64,
+            /// Bytes of the slab files (what the space gate is charged).
+            pub file_bytes: u64,
+            /// Slab files.
+            pub files: u64,
+            $($(#[$m])* pub $name: u64),*
+        }
+
+        impl Counters {
+            fn fill(&self, s: &mut SlabStats) {
+                $(s.$name = self.$name.load(Ordering::Relaxed);)*
+            }
+        }
+    };
+}
+
+counters! {
+    /// Entries appended.
+    inserts,
+    /// Inserts refused: wrong length, too large, or shut down.
+    inserts_rejected,
+    /// Appends the host failed.
+    insert_failures,
+    /// Checkpoints written.
+    checkpoints,
+    /// Checkpoints that failed (the old one stays).
+    checkpoint_failures,
+    /// Checkpoints found unreadable at open.
+    bad_checkpoints,
+    /// Slab files removed at open because their header was wrong.
+    bad_files,
+    /// Files truncated at open because the scan stopped short of their end.
+    truncations,
+    /// Checkpoint records dropped at open (file missing or short, or out of
+    /// bounds).
+    dropped_records,
+    /// Tombstones the open skipped.
+    tombstones_seen,
+    /// Slab files removed at open because no entry named them.
+    files_removed_at_open,
+    /// Header reads of recovery scans.
+    header_reads,
+}
+
+#[derive(Debug)]
+struct FileInfo {
+    handle: Arc<dyn SlabFile>,
+    /// End of the last registered entry; what a checkpoint calls `valid_len`.
+    len: u64,
+    /// Bytes of the indexed entries of this file.
+    live: u64,
+}
+
+#[derive(Debug, Default)]
+struct State {
+    files: BTreeMap<u32, FileInfo>,
+    index: Index,
+    /// Files written since the last checkpoint took them.
+    dirty: BTreeSet<u32>,
+}
+
+/// The slab. See the module documentation for the durability order and the
+/// locks.
+#[derive(Debug)]
+pub struct Slab {
+    io: Arc<dyn SlabIo>,
+    dir: PathBuf,
+    cfg: SlabConfig,
+    append: Mutex<Appender>,
+    state: Mutex<State>,
+    cp: Mutex<()>,
+    closed: AtomicBool,
+    counters: Counters,
+}
+
+/// A slab lock. State edits are short and leave the maps consistent at every
+/// point they can panic, so a poisoned lock is taken over, not propagated.
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn bump(c: &AtomicU64) {
+    c.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Length of the entry a key implies, header included.
+fn entry_len(key: &Key, ovh: u32) -> Option<u64> {
+    key.payload_len(ovh)
+        .map(|p| ENTRY_HEADER_LEN as u64 + u64::from(p))
+}
+
+/// What open learned about one file.
+struct Opened {
+    handle: Arc<dyn SlabFile>,
+    size: u64,
+}
+
+impl Slab {
+    /// Opens (and recovers) the slab of the volume directory `volume_dir`; the
+    /// slab owns `cache/slab-*` and `cache/slab.idx` there.
+    ///
+    /// # Errors
+    /// `Invalid` for a file length too small for one entry; the host error
+    /// when the directory cannot be listed, a file cannot be opened, read or
+    /// truncated.
+    pub fn open(io: Arc<dyn SlabIo>, volume_dir: &Path, cfg: SlabConfig) -> Result<Self> {
+        if cfg.file_len <= FILE_HEADER_LEN + ENTRY_HEADER_LEN as u64 {
+            return Err(Error::Invalid {
+                why: "slab file length leaves no room for an entry",
+            });
+        }
+        let dir = volume_dir.join(CACHE_DIR);
+        io.create_dir_all(&dir)?;
+        let names = io.list(&dir)?;
+        let counters = Counters::default();
+        if names.iter().any(|n| n == INDEX_TMP) {
+            // A checkpoint that never got renamed (F11).
+            if let Err(e) = io.remove(&dir.join(INDEX_TMP)) {
+                tracing::warn!(error = %e, "slab: cannot remove a stale checkpoint temp file");
+            }
+        }
+        let mut numbers: Vec<u32> = names.iter().filter_map(|n| parse_file_name(n)).collect();
+        numbers.sort_unstable();
+        let mut max_seen = 0u32;
+        let mut opened: BTreeMap<u32, Opened> = BTreeMap::new();
+        for n in numbers {
+            max_seen = max_seen.max(n);
+            let path = dir.join(file_name(n));
+            let handle = io.open(&path, OpenMode::Existing)?;
+            let size = handle.size()?;
+            let mut head = [0u8; FILE_HEADER_LEN as usize];
+            let good = size >= FILE_HEADER_LEN
+                && handle.read_at(0, &mut head).is_ok()
+                && is_file_header(&head, n);
+            if !good {
+                tracing::warn!(file = n, size, "slab: removing a file with a bad header");
+                bump(&counters.bad_files);
+                if let Err(e) = io.remove(&path) {
+                    tracing::warn!(file = n, error = %e, "slab: cannot remove a bad file");
+                }
+                continue;
+            }
+            opened.insert(n, Opened { handle, size });
+        }
+        let checkpoint = read_checkpoint(io.as_ref(), &dir, &counters, !opened.is_empty());
+        if let Some(cp) = &checkpoint {
+            if let Some(last) = cp.files.last() {
+                max_seen = max_seen.max(last.0);
+            }
+        }
+        let mut needs_checkpoint = checkpoint.is_none() && !opened.is_empty();
+
+        // Per file: the bound below which checkpoint records are trusted, the
+        // entries the scan found after it, and the length the file keeps.
+        let mut bound: BTreeMap<u32, u64> = BTreeMap::new();
+        let mut tails: Vec<(u32, Vec<(Key, u64)>)> = Vec::new();
+        let mut strangers: Vec<(u32, Vec<(Key, u64)>)> = Vec::new();
+        let mut lens: BTreeMap<u32, u64> = BTreeMap::new();
+        // Files shorter than the checkpoint says: nothing is scanned, so the
+        // last whole entry is the end of the last record that still fits.
+        let mut short: Vec<u32> = Vec::new();
+        for (n, o) in &opened {
+            let listed = checkpoint.as_ref().and_then(|cp| {
+                cp.files
+                    .binary_search_by_key(n, |f| f.0)
+                    .ok()
+                    .map(|i| cp.files[i].1)
+            });
+            let (start, trusted) = match listed {
+                Some(valid) if valid <= o.size => (valid, valid),
+                // The file lost bytes the checkpoint counted on.
+                Some(_) => (o.size, o.size),
+                None => (FILE_HEADER_LEN, 0),
+            };
+            if listed.is_some_and(|valid| valid > o.size) {
+                needs_checkpoint = true;
+                short.push(*n);
+            }
+            let found = scan::scan(o.handle.as_ref(), start, o.size, cfg.ovh)?;
+            counters
+                .header_reads
+                .fetch_add(found.header_reads, Ordering::Relaxed);
+            counters
+                .tombstones_seen
+                .fetch_add(found.dead, Ordering::Relaxed);
+            let mut keep = o.size;
+            if found.stop < o.size {
+                tracing::warn!(
+                    file = n,
+                    stop = found.stop,
+                    size = o.size,
+                    "slab: scan stopped short of the end; truncating before any append"
+                );
+                o.handle.set_len(found.stop)?;
+                bump(&counters.truncations);
+                keep = found.stop;
+                needs_checkpoint = true;
+            }
+            if !found.live.is_empty() {
+                needs_checkpoint = true;
+            }
+            bound.insert(*n, trusted);
+            lens.insert(*n, keep);
+            if listed.is_some() {
+                tails.push((*n, found.live));
+            } else {
+                strangers.push((*n, found.live));
+            }
+        }
+
+        let mut index = Index::new();
+        if let Some(cp) = checkpoint {
+            let total = cp.records.len();
+            for (key, loc) in cp.records {
+                let fits = bound.get(&loc.file).is_some_and(|b| {
+                    entry_len(&key, cfg.ovh)
+                        .and_then(|len| loc.off.checked_add(len))
+                        .is_some_and(|end| loc.off >= FILE_HEADER_LEN && end <= *b)
+                });
+                if fits {
+                    index.insert(key, loc);
+                }
+            }
+            let dropped = total.saturating_sub(index.len());
+            if dropped > 0 {
+                counters.dropped_records.fetch_add(
+                    u64::try_from(dropped).unwrap_or(u64::MAX),
+                    Ordering::Relaxed,
+                );
+                needs_checkpoint = true;
+            }
+        }
+        for n in short {
+            let Some(o) = opened.get(&n) else { continue };
+            let end = index
+                .iter()
+                .filter(|(_, loc)| loc.file == n)
+                .filter_map(|(k, loc)| entry_len(k, cfg.ovh).and_then(|l| loc.off.checked_add(l)))
+                .max()
+                .unwrap_or(FILE_HEADER_LEN);
+            if end < o.size {
+                tracing::warn!(
+                    file = n,
+                    end,
+                    size = o.size,
+                    "slab: truncating a file that lost bytes"
+                );
+                o.handle.set_len(end)?;
+                bump(&counters.truncations);
+            }
+            lens.insert(n, end.min(o.size));
+        }
+        // Entries after a checkpoint are newer than it: they win.
+        for (file, found) in tails {
+            for (key, off) in found {
+                index.insert(key, Loc { file, off });
+            }
+        }
+        // A file no checkpoint knows (a rewrite's copy or its source after a
+        // crash, or every file when there is no checkpoint): what the index
+        // has already is kept.
+        for (file, found) in strangers {
+            for (key, off) in found {
+                index.entry(key).or_insert(Loc { file, off });
+            }
+        }
+
+        let mut live: BTreeMap<u32, u64> = BTreeMap::new();
+        for (key, loc) in &index {
+            if let Some(len) = entry_len(key, cfg.ovh) {
+                *live.entry(loc.file).or_insert(0) += len;
+            }
+        }
+        // A file no entry names is dropped, unless it is the newest: the
+        // newest number must stay so that numbers are never reused (N5).
+        let newest = opened.keys().next_back().copied();
+        let mut files: BTreeMap<u32, FileInfo> = BTreeMap::new();
+        for (n, o) in opened {
+            let live_bytes = live.get(&n).copied().unwrap_or(0);
+            if live_bytes == 0 && Some(n) != newest {
+                tracing::info!(file = n, "slab: removing a file no entry names");
+                match io.remove(&dir.join(file_name(n))) {
+                    Ok(()) => {
+                        bump(&counters.files_removed_at_open);
+                        needs_checkpoint = true;
+                        continue;
+                    }
+                    Err(e) => {
+                        tracing::warn!(file = n, error = %e, "slab: cannot remove an unused file");
+                    }
+                }
+            }
+            let len = lens.get(&n).copied().unwrap_or(o.size);
+            files.insert(
+                n,
+                FileInfo {
+                    handle: o.handle,
+                    len,
+                    live: live_bytes,
+                },
+            );
+        }
+        let active = files
+            .iter()
+            .next_back()
+            .filter(|(_, f)| f.len < cfg.file_len)
+            .map(|(n, f)| (*n, Arc::clone(&f.handle), f.len));
+        let next = max_seen.checked_add(1).ok_or(Error::Invalid {
+            why: "slab file numbers are exhausted",
+        })?;
+        let dirty: BTreeSet<u32> = if needs_checkpoint {
+            files.keys().copied().collect()
+        } else {
+            BTreeSet::new()
+        };
+        let slab = Self {
+            append: Mutex::new(Appender::new(
+                Arc::clone(&io),
+                dir.clone(),
+                cfg.file_len,
+                next,
+                active,
+            )),
+            io,
+            dir,
+            cfg,
+            state: Mutex::new(State {
+                files,
+                index,
+                dirty,
+            }),
+            cp: Mutex::new(()),
+            closed: AtomicBool::new(false),
+            counters,
+        };
+        if needs_checkpoint {
+            // The next start would otherwise repeat the scan; failing is only
+            // slow.
+            if let Err(e) = slab.checkpoint() {
+                tracing::warn!(error = %e, "slab: no checkpoint after recovery");
+            }
+        }
+        Ok(slab)
+    }
+
+    /// Appends `payload` (the sealed extent exactly as the bucket returned it)
+    /// under `key` and indexes it. Best effort: a host failure is counted and
+    /// reported as [`InsertOutcome::Failed`], never as an error, because a
+    /// cache that cannot store loses only speed.
+    pub fn insert(&self, key: Key, payload: &[u8]) -> InsertOutcome {
+        if self.closed.load(Ordering::Acquire)
+            || key
+                .payload_len(self.cfg.ovh)
+                .and_then(|n| usize::try_from(n).ok())
+                != Some(payload.len())
+        {
+            bump(&self.counters.inserts_rejected);
+            return InsertOutcome::Rejected;
+        }
+        if lock(&self.state).index.contains_key(&key) {
+            return InsertOutcome::AlreadyThere;
+        }
+        let mut app = lock(&self.append);
+        let placed = match app.append(key, payload) {
+            Ok(p) => p,
+            Err(AppendError::Io(e)) => {
+                tracing::warn!(error = %e, "slab: append failed");
+                bump(&self.counters.insert_failures);
+                return InsertOutcome::Failed;
+            }
+            Err(AppendError::TooLarge | AppendError::Entry(_)) => {
+                bump(&self.counters.inserts_rejected);
+                return InsertOutcome::Rejected;
+            }
+        };
+        let len = placed.end.saturating_sub(placed.off);
+        {
+            let mut st = lock(&self.state);
+            let info = st.files.entry(placed.file).or_insert_with(|| FileInfo {
+                handle: Arc::clone(&placed.handle),
+                len: 0,
+                live: 0,
+            });
+            info.len = placed.end;
+            // A racing insert of the same key keeps the first entry; this one
+            // is dead bytes until a rewrite.
+            let fresh = !st.index.contains_key(&key);
+            if fresh {
+                st.index.insert(
+                    key,
+                    Loc {
+                        file: placed.file,
+                        off: placed.off,
+                    },
+                );
+                if let Some(info) = st.files.get_mut(&placed.file) {
+                    info.live = info.live.saturating_add(len);
+                }
+            }
+            st.dirty.insert(placed.file);
+        }
+        drop(app);
+        bump(&self.counters.inserts);
+        if placed.created {
+            // A roll checkpoints (design note 4): the files before this one
+            // are final now.
+            if let Err(e) = self.checkpoint() {
+                tracing::warn!(error = %e, "slab: checkpoint after a roll failed");
+            }
+        }
+        InsertOutcome::Stored
+    }
+
+    /// True when the index names `key` (no file is read).
+    pub fn contains(&self, key: &Key) -> bool {
+        lock(&self.state).index.contains_key(key)
+    }
+
+    /// The slab file numbers, ascending.
+    pub fn file_numbers(&self) -> Vec<u32> {
+        lock(&self.state).files.keys().copied().collect()
+    }
+
+    /// The path of slab file `n` (tests damage files through it).
+    pub fn file_path(&self, n: u32) -> PathBuf {
+        self.dir.join(file_name(n))
+    }
+
+    /// The figures.
+    pub fn stats(&self) -> SlabStats {
+        let mut s = SlabStats::default();
+        {
+            let st = lock(&self.state);
+            s.entries = u64::try_from(st.index.len()).unwrap_or(u64::MAX);
+            s.files = u64::try_from(st.files.len()).unwrap_or(u64::MAX);
+            for f in st.files.values() {
+                s.live_bytes = s.live_bytes.saturating_add(f.live);
+                s.file_bytes = s.file_bytes.saturating_add(f.len);
+            }
+        }
+        self.counters.fill(&mut s);
+        s
+    }
+
+    /// Writes a checkpoint now.
+    ///
+    /// # Errors
+    /// The host error; the old checkpoint stays.
+    pub fn flush(&self) -> Result<()> {
+        self.checkpoint()
+    }
+
+    /// Checkpoints and refuses further inserts.
+    ///
+    /// # Errors
+    /// The host error of the checkpoint.
+    pub fn shutdown(&self) -> Result<()> {
+        self.closed.store(true, Ordering::Release);
+        self.checkpoint()
+    }
+
+    fn checkpoint(&self) -> Result<()> {
+        let _one = lock(&self.cp);
+        let (files, records, dirty) = {
+            let mut st = lock(&self.state);
+            let files: Vec<(u32, u64)> = st.files.iter().map(|(n, f)| (*n, f.len)).collect();
+            let records: Vec<(Key, Loc)> = st.index.iter().map(|(k, l)| (*k, *l)).collect();
+            let taken = std::mem::take(&mut st.dirty);
+            let handles: Vec<(u32, Arc<dyn SlabFile>)> = taken
+                .into_iter()
+                .filter_map(|n| st.files.get(&n).map(|f| (n, Arc::clone(&f.handle))))
+                .collect();
+            (files, records, handles)
+        };
+        match self.write_checkpoint(&files, &records, &dirty) {
+            Ok(()) => {
+                bump(&self.counters.checkpoints);
+                Ok(())
+            }
+            Err(e) => {
+                bump(&self.counters.checkpoint_failures);
+                let mut st = lock(&self.state);
+                st.dirty.extend(dirty.iter().map(|(n, _)| *n));
+                Err(e.into())
+            }
+        }
+    }
+
+    fn write_checkpoint(
+        &self,
+        files: &[(u32, u64)],
+        records: &[(Key, Loc)],
+        dirty: &[(u32, Arc<dyn SlabFile>)],
+    ) -> std::io::Result<()> {
+        // The data first: the checkpoint must not name bytes a crash can take.
+        for (_, handle) in dirty {
+            handle.sync_data()?;
+        }
+        let bytes = index::encode(files, records);
+        let tmp = self.dir.join(INDEX_TMP);
+        let f = self.io.open(&tmp, OpenMode::Truncate)?;
+        f.write_at(0, &bytes)?;
+        f.sync_data()?;
+        crashpoint!("slab.checkpoint.before_rename");
+        self.io.rename(&tmp, &self.dir.join(INDEX_FILE))?;
+        self.io.sync_dir(&self.dir)?;
+        crashpoint!("slab.after_checkpoint");
+        Ok(())
+    }
+}
+
+/// Reads `cache/slab.idx`: `None` when it is missing or does not decode.
+fn read_checkpoint(
+    io: &dyn SlabIo,
+    dir: &Path,
+    counters: &Counters,
+    have_files: bool,
+) -> Option<index::Checkpoint> {
+    let path = dir.join(INDEX_FILE);
+    let f = match io.open(&path, OpenMode::Existing) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(e) => {
+            tracing::warn!(error = %e, "slab: cannot open the checkpoint");
+            bump(&counters.bad_checkpoints);
+            return None;
+        }
+    };
+    let bytes = f.size().and_then(|size| {
+        if size > INDEX_MAX_BYTES {
+            return Err(std::io::Error::other("slab checkpoint is too large"));
+        }
+        let len = usize::try_from(size).map_err(std::io::Error::other)?;
+        let mut buf = vec![0u8; len];
+        f.read_at(0, &mut buf)?;
+        Ok(buf)
+    });
+    match bytes {
+        Ok(b) => match index::decode(&b) {
+            Ok(cp) => Some(cp),
+            Err(e) => {
+                tracing::warn!(error = %e, "slab: the checkpoint is bad; scanning every file");
+                bump(&counters.bad_checkpoints);
+                None
+            }
+        },
+        Err(e) => {
+            tracing::warn!(error = %e, have_files, "slab: cannot read the checkpoint");
+            bump(&counters.bad_checkpoints);
+            None
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;
