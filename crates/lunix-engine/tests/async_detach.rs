@@ -5,7 +5,14 @@
 //! the local store held at that moment. Publication against the fault store is
 //! the stack tests' (M16); here the engine's decisions are the subject.
 
+mod async_common;
+#[path = "../../lunix-sync/tests/chain_common.rs"]
+mod chain_common;
 mod common;
+#[path = "../../lunix-sync/tests/lease_common/mod.rs"]
+mod lease_common;
+#[path = "async_common/stack.rs"]
+mod stack;
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -21,6 +28,7 @@ use lunix_iface::store::CommitStore;
 use lunix_iface::sync::FenceState;
 use lunix_iface::{Error, Result};
 use lunix_testkit::{FakeAuthority, JournalMode, MemStore, PlainCodec};
+use stack::{BucketLog, PubLink, Stack, MODES};
 
 const CS: u32 = 16 << 10;
 const BOUND: Duration = Duration::from_secs(2);
@@ -136,9 +144,10 @@ fn opts(bound: Option<Duration>) -> DetachOptions {
 
 /// The final FULL is cut, durable and covers the acknowledged write before
 /// the link is asked to publish it, and the lease is released only after the
-/// drain: the engine's half of `detach_release_published_then_released`.
+/// drain: the engine's half of `detach_release_published_then_released` (below,
+/// on the fault store).
 #[test]
-fn detach_release_published_then_released() {
+fn detach_asks_the_link_in_order() {
     let (mut v, a, _u) = rig();
     let mut r = v.open().map_err(|e| e.0).expect("open");
     let data = write_one(&mut r, 3);
@@ -337,4 +346,64 @@ fn detach_release_failure_leaves_lease() {
         "{out:?}"
     );
     assert_eq!(link.log().len(), 2, "drained, then tried to release");
+}
+
+/// Plan 02 M8 item 9, order asserted from the bucket's op log: the final
+/// FULL's PUT is applied before the lease is released, and the lease object
+/// says `released` afterwards. Real publisher and lease on the fault store, in
+/// every crypto mode. A write acknowledged just before the detach is in the
+/// final FULL: the bucket chain alone holds it.
+#[test]
+fn detach_release_published_then_released() {
+    for mode in MODES {
+        let mut st = Stack::new(mode, CS, 16, 2, JournalMode::Mixed(7));
+        let mut live = st.attach();
+        let clock = st.v.clock.clone();
+        // One published cut, then a write that only the final FULL covers.
+        write_one(&mut live.r, 1);
+        let first = live.cut();
+        live.wait_published(&clock, first);
+        let data = write_one(&mut live.r, 2);
+        let lease_writes_before = BucketLog(&st.rig.env.bucket).applied("lease").len();
+        let out = live
+            .r
+            .engine
+            .detach_async(
+                &PubLink {
+                    publisher: &live.publisher,
+                    auth: &live.auth,
+                },
+                opts(Some(Duration::from_secs(600))),
+            )
+            .expect("detach");
+        let DetachOutcome::Released { final_seq } = out else {
+            panic!("{mode:?}: not released: {out:?}");
+        };
+        assert!(final_seq > first, "{mode:?}: a final FULL was cut");
+        let log = BucketLog(&st.rig.env.bucket);
+        let put = log
+            .commit_put(final_seq)
+            .unwrap_or_else(|| panic!("{mode:?}: the final FULL was never PUT"));
+        let released = log.lease_writes_after(put);
+        assert_eq!(
+            released.len(),
+            1,
+            "{mode:?}: exactly one lease write after the final FULL's PUT: the release"
+        );
+        assert!(
+            released[0] > put && log.applied("lease").len() > lease_writes_before,
+            "{mode:?}: the release is applied after the final FULL"
+        );
+        assert!(st.rig.read_lease().expect("lease").0.released, "{mode:?}");
+        // The bucket chain alone has the write.
+        st.crash(live, 5);
+        let imp = st.import();
+        assert_eq!(imp.verified.tip.seq, final_seq, "{mode:?}");
+        let mut r = imp.v.open().map_err(|e| e.0).expect("open the import");
+        assert_eq!(
+            &r.read(0, 2 * u64::from(CS), CS).1[..],
+            &data[..],
+            "{mode:?}"
+        );
+    }
 }
