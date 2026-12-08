@@ -1198,6 +1198,12 @@ paths = [
   "crates/lunix-engine/tests/async_open.rs", "crates/lunix-engine/tests/async_common/stack.rs",
   "crates/lunixd/src/stack/**",
 ]
+# Added at M9 run D (additions only): the lunixd manifest (lunix-sync as a
+# dependency for the stack's add driver; the fault store and the S3 client as
+# dev-dependencies of its stack tests).
+paths = [
+  "crates/lunixd/Cargo.toml",
+]
 
 [miss]
 paths = [
