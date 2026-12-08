@@ -34,6 +34,9 @@ lunix-s3fault.workspace = true
 lunix-testkit.workspace = true
 lunix-gc.workspace = true
 lunix-map.workspace = true
+# The backendadd tests run the real engine as the local volume (M9).
+lunix-engine.workspace = true
+lunix-space.workspace = true
 # F4 and F5 of the model replay on the real code (tests/lease_trace.rs).
 lunix-model.workspace = true
 stateright.workspace = true
