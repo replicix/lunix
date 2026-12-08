@@ -1220,6 +1220,7 @@ paths = [
   "crates/lunix-cache/src/tier/**",
   "crates/lunix-cache/src/inventory/**",
   "crates/lunix-cache/tests/miss_*.rs",
+  "crates/lunix-cache/tests/miss_common/**",
   "crates/lunix-cache/Cargo.toml",
   "tools/ownership.toml",
   # M10 stage 2, run A groundwork (design note 10.3, A1): the cache seams
