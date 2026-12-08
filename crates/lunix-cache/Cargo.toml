@@ -26,6 +26,7 @@ thiserror.workspace = true
 tracing.workspace = true
 rustix.workspace = true
 blake3.workspace = true
+crc32c.workspace = true
 
 [dev-dependencies]
 lunix-s3fault.workspace = true
