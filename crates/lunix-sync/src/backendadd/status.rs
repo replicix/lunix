@@ -48,7 +48,9 @@ pub struct AddStatus {
     pub last_round_bytes: u64,
     /// The barrier's time, once it has ended.
     pub barrier_time: Option<Duration>,
-    /// Barriers abandoned so far (over the hold budget).
+    /// Barriers that ended before the flip so far, whatever the cause (the hold
+    /// budget, the lease's validity, a latched lease, a typed error); the cap
+    /// `AddConfig::barrier_aborts_max` is on this figure.
     pub barrier_aborts: u32,
     /// How long the last B2 mark and delta took, in ms (S-7).
     pub barrier_mark_ms: Option<u64>,

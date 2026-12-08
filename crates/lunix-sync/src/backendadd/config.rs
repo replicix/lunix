@@ -20,7 +20,7 @@ use crate::publish::{PublishPoints, SyncHintStore};
 /// caller that does not know it.
 pub const HOLD_BUDGET: Duration = Duration::from_secs(30);
 
-/// Barriers that may be abandoned (budget) before the add stops with
+/// Barriers that may end before the flip before the add stops with
 /// `BarrierNeverConverges` (S-7, lead decision 2026-12-08).
 pub const BARRIER_ABORTS_MAX: u32 = 5;
 
@@ -62,8 +62,9 @@ pub struct AddConfig {
     /// barrier is abandoned: the intent goes back to `Copying`, the hold is
     /// dropped and the copy rounds go on.
     pub hold_budget: Duration,
-    /// How many abandoned barriers the add tolerates; the next one stops it
-    /// with `AddError::BarrierNeverConverges` (S-7).
+    /// How many barriers that end before the flip the add tolerates (whatever
+    /// the cause, review 28 M2); the next one stops it with
+    /// `AddError::BarrierNeverConverges` (S-7).
     pub barrier_aborts_max: u32,
     /// The remaining lease validity the flip needs after its own renewal
     /// (S-1). `None`: half of the lease's validity.
