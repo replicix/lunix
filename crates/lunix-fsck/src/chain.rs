@@ -1,7 +1,7 @@
 //! Step 2 and rule R4: the commit chain from the tip down to `chain_floor`,
 //! the rollback floor and the fork walk.
 
-use lunix_format::commit::{check_child, check_genesis, Commit, CommitKind};
+use lunix_format::commit::{check_child, check_genesis, Commit, CommitKind, Full};
 use lunix_format::local::RollbackFloor;
 use lunix_format::CommitSeq;
 use lunix_iface::chain::{expected_chain_floor, hash_at_floor, FloorCause, Link};
@@ -64,33 +64,34 @@ pub(crate) fn check(s: &Session, sink: &mut Sink, facts: &mut Facts) {
         }
     };
     facts.stats.commits += 1;
-    let Commit::Full(tip_full) = tip_commit else {
-        sink.push(Finding::new(
-            code::TIP_NOT_FULL,
-            name(tip_seq),
-            "the tip is not a FULL commit",
-        ));
+    let tip_hash = s.commit_codec().object_hash(&tip_bytes);
+    // The chain tip may be an EPOCH or CONFIG commit above the newest FULL
+    // (the engine's tip model, M8 item 3); the map, the journal cut and
+    // `chain_floor` come from that FULL.
+    let Some((full_seq, tip_full)) = newest_full(s, sink, facts, tip_seq, &tip_commit) else {
         return;
     };
-    let tip_hash = s.commit_codec().object_hash(&tip_bytes);
     let floor_seq = tip_full.chain_floor;
-    if floor_seq > tip_seq {
+    if floor_seq > full_seq {
         sink.push(Finding::new(
             code::CHAIN_FLOOR_ABOVE_TIP,
-            name(tip_seq),
-            format!("chain_floor {} is above the tip {}", floor_seq.0, tip_seq.0),
+            name(full_seq),
+            format!(
+                "chain_floor {} is above the tip {}",
+                floor_seq.0, full_seq.0
+            ),
         ));
         return;
     }
 
     // The chain, tip first.
+    let mut child_common = *tip_commit.common();
     let mut chain = vec![Retained {
         seq: tip_seq,
-        commit: Commit::Full(tip_full.clone()),
+        commit: tip_commit,
         hash: tip_hash,
     }];
     let mut complete = true;
-    let mut child_common = tip_full.common;
     let mut created_decrease: Option<u64> = None;
     let mut seq = tip_seq;
     while seq > floor_seq {
@@ -167,6 +168,7 @@ pub(crate) fn check(s: &Session, sink: &mut Sink, facts: &mut Facts) {
     facts.tip = Some(Tip {
         seq: tip_seq,
         hash: tip_hash,
+        full_seq,
         full: tip_full.clone(),
     });
 
@@ -181,7 +183,7 @@ pub(crate) fn check(s: &Session, sink: &mut Sink, facts: &mut Facts) {
     if !tip_full.size.is_multiple_of(u64::from(s.desc.chunk_size)) {
         sink.push(Finding::new(
             code::SIZE,
-            name(tip_seq),
+            name(full_seq),
             format!(
                 "size {} is not a multiple of the chunk size {}",
                 tip_full.size, s.desc.chunk_size
@@ -248,6 +250,70 @@ pub(crate) fn check(s: &Session, sink: &mut Sink, facts: &mut Facts) {
     rollback(s, sink, facts, tip_seq, &tip_hash);
 }
 
+/// The newest FULL at or below the chain tip `tip` (at `tip_seq`): the tip
+/// itself, or the first FULL below the EPOCH and CONFIG commits that sit above
+/// it. Any other kind in between, or no FULL at all, is `tip_not_full`; a
+/// commit on the way that cannot be read or authenticated is its own finding.
+fn newest_full(
+    s: &Session,
+    sink: &mut Sink,
+    facts: &mut Facts,
+    tip_seq: CommitSeq,
+    tip: &Commit,
+) -> Option<(CommitSeq, Full)> {
+    let mut seq = tip_seq;
+    let mut commit = tip.clone();
+    loop {
+        match commit {
+            Commit::Full(f) => return Some((seq, f)),
+            Commit::Epoch(_) | Commit::Config(_) => {}
+            Commit::Delta(_) | Commit::Transfer(_) => {
+                sink.push(Finding::new(
+                    code::TIP_NOT_FULL,
+                    name(seq),
+                    "the tip is not a FULL commit (only EPOCH and CONFIG commits may follow the newest FULL)",
+                ));
+                return None;
+            }
+        }
+        let Some(below) = seq.0.checked_sub(1) else {
+            sink.push(Finding::new(
+                code::TIP_NOT_FULL,
+                name(tip_seq),
+                "the chain holds no FULL commit",
+            ));
+            return None;
+        };
+        seq = CommitSeq(below);
+        let bytes = match s.vol.get(seq) {
+            Ok(b) => b,
+            Err(e) => {
+                sink.push(Finding::new(
+                    code::COMMIT_MISSING,
+                    name(seq),
+                    format!("a commit between the tip and the newest FULL cannot be read: {e}"),
+                ));
+                return None;
+            }
+        };
+        commit = match s.commit_codec().open_commit(seq, &bytes) {
+            Ok(c) => c,
+            Err(e) => {
+                sink.push(Finding::new(
+                    code::COMMIT_AUTH,
+                    name(seq),
+                    format!(
+                        "a commit between the tip and the newest FULL {}",
+                        auth_word(e.kind())
+                    ),
+                ));
+                return None;
+            }
+        };
+        facts.stats.commits += 1;
+    }
+}
+
 /// The kinds of the history below `chain_floor`, newest first, read from the
 /// commit files that still exist; the walk ends at the first one that does
 /// not (GC deleted it) or does not authenticate.
@@ -281,7 +347,11 @@ fn chain_floor_check(
     else {
         return;
     };
-    let tip_seq = retained.last().map_or(stored, |r| r.seq);
+    let tip_seq = retained
+        .iter()
+        .rev()
+        .find(|r| matches!(r.commit, Commit::Full(_)))
+        .map_or(stored, |r| r.seq);
     let keep = retain_last.max(1);
     if stored < expected {
         sink.push(Finding::new(

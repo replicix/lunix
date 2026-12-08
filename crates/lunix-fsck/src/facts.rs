@@ -15,9 +15,14 @@ use crate::report::{Ratios, Stats};
 /// The authenticated tip.
 #[derive(Clone, Debug)]
 pub(crate) struct Tip {
+    /// The newest commit of any kind: an EPOCH or CONFIG commit may sit above
+    /// the newest FULL (the rollback floor and the checkpoint hint are about
+    /// this one).
     pub(crate) seq: CommitSeq,
-    /// BLAKE3-256 of the stored bytes.
+    /// BLAKE3-256 of the stored bytes of `seq`.
     pub(crate) hash: [u8; 32],
+    /// The newest FULL at or below `seq` (`seq` itself when it is a FULL).
+    pub(crate) full_seq: CommitSeq,
     pub(crate) full: Full,
 }
 

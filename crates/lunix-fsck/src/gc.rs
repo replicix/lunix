@@ -354,7 +354,7 @@ impl Parts {
         Ok(Self {
             retained: f.retained.iter().map(|r| r.commit.clone()).collect(),
             tip: TipInfo {
-                commit_seq: tip.seq,
+                commit_seq: tip.full_seq,
                 map_root: tip.full.map_root,
                 chain_floor: tip.full.chain_floor,
                 high_water_mark: f.high_water,

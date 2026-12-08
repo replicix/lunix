@@ -485,6 +485,7 @@ fn previous_root_resolves(
         tip: Some(Tip {
             seq,
             hash,
+            full_seq: seq,
             full: prev.clone(),
         }),
         retained,
