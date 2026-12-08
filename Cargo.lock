@@ -2065,6 +2065,7 @@ dependencies = [
  "lunix-map",
  "lunix-s3",
  "lunix-s3fault",
+ "lunix-space",
  "lunix-store",
  "lunix-testkit",
  "proptest",
