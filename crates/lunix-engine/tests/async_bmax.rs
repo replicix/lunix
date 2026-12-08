@@ -1019,6 +1019,7 @@ fn bmax_throttle_with_the_real_publisher() {
         }
         max_unsynced = max_unsynced.max(live.r.engine.async_status().unsynced_bytes);
     }
+    println!("max unsynced {max_unsynced} for B_max {BMAX} (record {})", rec());
     assert!(w.failed.is_empty(), "parked, not failed: {:?}", w.failed);
     assert!(w.acked * rec() >= BMAX, "the writers got to the cap");
     assert_eq!(w.waiting(), 4, "every queue is stalled at the cap");
