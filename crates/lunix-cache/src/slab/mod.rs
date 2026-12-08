@@ -38,15 +38,16 @@ pub mod index;
 pub mod io;
 pub mod scan;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{btree_map, BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use lunix_iface::crashpoint;
+use lunix_iface::space::{SpaceGate, SpaceKind};
 use lunix_iface::{Error, Result};
 
-use entry::{Key, ENTRY_HEADER_LEN};
+use entry::{EntryHeader, Key, ENTRY_HEADER_LEN};
 use file::{
     file_name, is_file_header, parse_file_name, AppendError, Appender, DEFAULT_FILE_LEN,
     FILE_HEADER_LEN,
@@ -97,6 +98,9 @@ pub enum InsertOutcome {
     /// The entry cannot be stored: wrong payload length for its key, larger
     /// than a file, or the slab is shut down.
     Rejected,
+    /// The space gate did not grant the bytes (`try_charge` was false); the
+    /// read goes on without a cached copy.
+    NoSpace,
     /// The host failed to write it; counted, never an error to the caller.
     Failed,
 }
@@ -152,8 +156,26 @@ counters! {
     tombstones_seen,
     /// Slab files removed at open because no entry named them.
     files_removed_at_open,
-    /// Header reads of recovery scans.
+    /// Header reads: recovery scans and the tombstone writes.
     header_reads,
+    /// Preads of a whole entry for a lookup (the payload reads).
+    payload_reads,
+    /// Lookups that served an entry.
+    hits,
+    /// Lookups the index could not answer.
+    misses,
+    /// Entries that failed their checks on a read and were dropped.
+    bad_entries,
+    /// Lookups that failed on the host's read error (a miss; the entry stays).
+    read_errors,
+    /// Entries removed by `remove`, `remove_segment` or a bad read.
+    removed,
+    /// Tombstones written.
+    tombstones_written,
+    /// Tombstones that could not be written (the removal holds until restart).
+    tombstone_failures,
+    /// Inserts the space gate refused.
+    insert_skipped_space,
 }
 
 #[derive(Debug)]
@@ -175,16 +197,25 @@ struct State {
 
 /// The slab. See the module documentation for the durability order and the
 /// locks.
-#[derive(Debug)]
 pub struct Slab {
     io: Arc<dyn SlabIo>,
     dir: PathBuf,
     cfg: SlabConfig,
+    space: Arc<dyn SpaceGate>,
     append: Mutex<Appender>,
     state: Mutex<State>,
     cp: Mutex<()>,
     closed: AtomicBool,
     counters: Counters,
+}
+
+impl std::fmt::Debug for Slab {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Slab")
+            .field("dir", &self.dir)
+            .field("config", &self.cfg)
+            .finish_non_exhaustive()
+    }
 }
 
 /// A slab lock. State edits are short and leave the maps consistent at every
@@ -203,6 +234,23 @@ fn entry_len(key: &Key, ovh: u32) -> Option<u64> {
         .map(|p| ENTRY_HEADER_LEN as u64 + u64::from(p))
 }
 
+/// Checks the bytes read for `key`: header crc and fields, not dead, the
+/// key's own, `len` as the key implies, payload crc.
+fn check_entry(key: &Key, ovh: u32, buf: &[u8]) -> std::result::Result<(), entry::EntryError> {
+    let hb = buf
+        .first_chunk::<ENTRY_HEADER_LEN>()
+        .ok_or(entry::EntryError::Length)?;
+    let h = EntryHeader::decode(hb)?;
+    if h.is_dead() {
+        return Err(entry::EntryError::Dead);
+    }
+    if h.key() != *key {
+        return Err(entry::EntryError::WrongKey);
+    }
+    h.check_len(ovh)?;
+    h.check_payload(buf.get(ENTRY_HEADER_LEN..).unwrap_or(&[]))
+}
+
 /// What open learned about one file.
 struct Opened {
     handle: Arc<dyn SlabFile>,
@@ -213,11 +261,19 @@ impl Slab {
     /// Opens (and recovers) the slab of the volume directory `volume_dir`; the
     /// slab owns `cache/slab-*` and `cache/slab.idx` there.
     ///
+    /// The bytes of the files that are left are charged to `Cache` with
+    /// `charge` (startup accounting: no limit check).
+    ///
     /// # Errors
     /// `Invalid` for a file length too small for one entry; the host error
     /// when the directory cannot be listed, a file cannot be opened, read or
-    /// truncated.
-    pub fn open(io: Arc<dyn SlabIo>, volume_dir: &Path, cfg: SlabConfig) -> Result<Self> {
+    /// truncated; the gate's error from the charge.
+    pub fn open(
+        io: Arc<dyn SlabIo>,
+        volume_dir: &Path,
+        cfg: SlabConfig,
+        space: Arc<dyn SpaceGate>,
+    ) -> Result<Self> {
         if cfg.file_len <= FILE_HEADER_LEN + ENTRY_HEADER_LEN as u64 {
             return Err(Error::Invalid {
                 why: "slab file length leaves no room for an entry",
@@ -422,12 +478,17 @@ impl Slab {
         let next = max_seen.checked_add(1).ok_or(Error::Invalid {
             why: "slab file numbers are exhausted",
         })?;
+        let charged = files
+            .values()
+            .fold(0u64, |sum, f| sum.saturating_add(f.len));
+        space.charge(SpaceKind::Cache, charged)?;
         let dirty: BTreeSet<u32> = if needs_checkpoint {
             files.keys().copied().collect()
         } else {
             BTreeSet::new()
         };
         let slab = Self {
+            space,
             append: Mutex::new(Appender::new(
                 Arc::clone(&io),
                 dir.clone(),
@@ -458,9 +519,9 @@ impl Slab {
     }
 
     /// Appends `payload` (the sealed extent exactly as the bucket returned it)
-    /// under `key` and indexes it. Best effort: a host failure is counted and
-    /// reported as [`InsertOutcome::Failed`], never as an error, because a
-    /// cache that cannot store loses only speed.
+    /// under `key` and indexes it. Best effort: a refusal of the space gate or
+    /// a host failure is counted and reported in the outcome, never as an
+    /// error, because a cache that cannot store loses only speed.
     pub fn insert(&self, key: Key, payload: &[u8]) -> InsertOutcome {
         if self.closed.load(Ordering::Acquire)
             || key
@@ -474,17 +535,56 @@ impl Slab {
         if lock(&self.state).index.contains_key(&key) {
             return InsertOutcome::AlreadyThere;
         }
+        // The gate first, with no slab lock held. A file header is asked for
+        // when this entry looks like it starts a file; the figure is settled
+        // after the append (the other way round is a racing insert's roll).
+        let entry = u64::try_from(ENTRY_HEADER_LEN)
+            .unwrap_or(u64::MAX)
+            .saturating_add(u64::try_from(payload.len()).unwrap_or(u64::MAX));
+        let new_file = lock(&self.append).needs_new_file(entry);
+        let want = if new_file {
+            entry.saturating_add(FILE_HEADER_LEN)
+        } else {
+            entry
+        };
+        match self.space.try_charge(SpaceKind::Cache, want) {
+            Ok(true) => {}
+            Ok(false) => {
+                bump(&self.counters.insert_skipped_space);
+                return InsertOutcome::NoSpace;
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "slab: the space gate refused a charge");
+                bump(&self.counters.insert_failures);
+                return InsertOutcome::Failed;
+            }
+        }
+        let (outcome, kept) = self.append_entry(key, payload);
+        if kept < want {
+            self.space.release(SpaceKind::Cache, want - kept);
+        } else if kept > want {
+            // A file was rolled that this insert did not expect: its header.
+            if let Err(e) = self.space.charge(SpaceKind::Cache, kept - want) {
+                tracing::warn!(error = %e, "slab: cannot charge a file header");
+            }
+        }
+        outcome
+    }
+
+    /// Appends and indexes under the locks. Returns the outcome and the bytes
+    /// of the charge that the files now hold.
+    fn append_entry(&self, key: Key, payload: &[u8]) -> (InsertOutcome, u64) {
         let mut app = lock(&self.append);
         let placed = match app.append(key, payload) {
             Ok(p) => p,
             Err(AppendError::Io(e)) => {
                 tracing::warn!(error = %e, "slab: append failed");
                 bump(&self.counters.insert_failures);
-                return InsertOutcome::Failed;
+                return (InsertOutcome::Failed, 0);
             }
             Err(AppendError::TooLarge | AppendError::Entry(_)) => {
                 bump(&self.counters.inserts_rejected);
-                return InsertOutcome::Rejected;
+                return (InsertOutcome::Rejected, 0);
             }
         };
         let len = placed.end.saturating_sub(placed.off);
@@ -498,15 +598,11 @@ impl Slab {
             info.len = placed.end;
             // A racing insert of the same key keeps the first entry; this one
             // is dead bytes until a rewrite.
-            let fresh = !st.index.contains_key(&key);
-            if fresh {
-                st.index.insert(
-                    key,
-                    Loc {
-                        file: placed.file,
-                        off: placed.off,
-                    },
-                );
+            if let btree_map::Entry::Vacant(slot) = st.index.entry(key) {
+                slot.insert(Loc {
+                    file: placed.file,
+                    off: placed.off,
+                });
                 if let Some(info) = st.files.get_mut(&placed.file) {
                     info.live = info.live.saturating_add(len);
                 }
@@ -522,7 +618,185 @@ impl Slab {
                 tracing::warn!(error = %e, "slab: checkpoint after a roll failed");
             }
         }
-        InsertOutcome::Stored
+        let held = if placed.created {
+            len.saturating_add(FILE_HEADER_LEN)
+        } else {
+            len
+        };
+        (InsertOutcome::Stored, held)
+    }
+
+    /// Looks `key` up. On a hit, `out` is replaced by the payload (the sealed
+    /// extent) and the result is true. A miss leaves `out` alone. Never an
+    /// error: an entry that fails a check (crc, key, length) is removed and
+    /// counted, and a host read error is a counted miss.
+    ///
+    /// The entry is read once and checked in full (N6: `len` must follow from
+    /// the key before the pread). The caller still verifies tag and R1: the
+    /// slab is untrusted disk.
+    #[must_use]
+    pub fn get(&self, key: &Key, out: &mut Vec<u8>) -> bool {
+        let Some(plen) = key
+            .payload_len(self.cfg.ovh)
+            .and_then(|n| usize::try_from(n).ok())
+        else {
+            bump(&self.counters.misses);
+            return false;
+        };
+        let found = {
+            let st = lock(&self.state);
+            st.index.get(key).and_then(|loc| {
+                st.files
+                    .get(&loc.file)
+                    .map(|f| (Arc::clone(&f.handle), *loc))
+            })
+        };
+        let Some((handle, loc)) = found else {
+            bump(&self.counters.misses);
+            return false;
+        };
+        let mut buf = vec![0u8; ENTRY_HEADER_LEN.saturating_add(plen)];
+        bump(&self.counters.payload_reads);
+        if let Err(e) = handle.read_at(loc.off, &mut buf) {
+            tracing::warn!(file = loc.file, error = %e, "slab: read failed; serving a miss");
+            bump(&self.counters.read_errors);
+            bump(&self.counters.misses);
+            return false;
+        }
+        match check_entry(key, self.cfg.ovh, &buf) {
+            Ok(()) => {
+                buf.drain(..ENTRY_HEADER_LEN);
+                *out = buf;
+                bump(&self.counters.hits);
+                true
+            }
+            Err(why) => {
+                tracing::warn!(file = loc.file, reason = %why, "slab: dropping an entry that failed its checks");
+                bump(&self.counters.bad_entries);
+                bump(&self.counters.misses);
+                if self.unindex(key, loc) {
+                    // The header is already in hand: a tombstone needs no
+                    // extra read, and only for the key's own entry (another
+                    // key's entry at a stale offset is not ours to kill).
+                    let own = buf
+                        .first_chunk::<ENTRY_HEADER_LEN>()
+                        .and_then(|hb| EntryHeader::decode(hb).ok())
+                        .filter(|h| h.key() == *key && !h.is_dead());
+                    if let Some(h) = own {
+                        self.write_tombstone(&handle, loc, h);
+                    }
+                }
+                false
+            }
+        }
+    }
+
+    /// Removes `key` (the engine refused its bytes, or its segment is gone).
+    /// Returns true when it was indexed. The removal survives a restart on a
+    /// best-effort basis: a tombstone is written over the entry's kind
+    /// (S5); the space stays charged until a rewrite gives the file back.
+    pub fn remove(&self, key: &Key) -> bool {
+        let found = {
+            let mut st = lock(&self.state);
+            self.take(&mut st, key)
+        };
+        let Some((handle, loc)) = found else {
+            return false;
+        };
+        bump(&self.counters.removed);
+        self.tombstone_by_key(&handle, loc, key);
+        true
+    }
+
+    /// Removes every entry of segment or pack `seg`. Returns how many.
+    pub fn remove_segment(&self, seg: u64) -> u64 {
+        let taken: Vec<(Key, Arc<dyn SlabFile>, Loc)> = {
+            let mut st = lock(&self.state);
+            let mut keys = Vec::new();
+            for kind in [entry::Kind::Data, entry::Kind::Node] {
+                let lo = Key {
+                    kind,
+                    seg,
+                    off: 0,
+                    clen: 0,
+                };
+                let hi = Key {
+                    kind,
+                    seg,
+                    off: u32::MAX,
+                    clen: u32::MAX,
+                };
+                keys.extend(st.index.range(lo..=hi).map(|(k, _)| *k));
+            }
+            keys.into_iter()
+                .filter_map(|k| self.take(&mut st, &k).map(|(h, l)| (k, h, l)))
+                .collect()
+        };
+        for (key, handle, loc) in &taken {
+            bump(&self.counters.removed);
+            self.tombstone_by_key(handle, *loc, key);
+        }
+        u64::try_from(taken.len()).unwrap_or(u64::MAX)
+    }
+
+    /// Drops `key` from the index under the lock and settles its file's live
+    /// bytes.
+    fn take(&self, st: &mut State, key: &Key) -> Option<(Arc<dyn SlabFile>, Loc)> {
+        let loc = st.index.remove(key)?;
+        let len = entry_len(key, self.cfg.ovh).unwrap_or(0);
+        let file = st.files.get_mut(&loc.file)?;
+        file.live = file.live.saturating_sub(len);
+        Some((Arc::clone(&file.handle), loc))
+    }
+
+    /// Removes `key` from the index if it still names `loc` (a concurrent
+    /// insert or rewrite may have moved it).
+    fn unindex(&self, key: &Key, loc: Loc) -> bool {
+        let mut st = lock(&self.state);
+        if st.index.get(key) != Some(&loc) {
+            return false;
+        }
+        let removed = self.take(&mut st, key).is_some();
+        if removed {
+            bump(&self.counters.removed);
+        }
+        removed
+    }
+
+    /// Writes the tombstone of the entry at `loc`: reads its header (the
+    /// payload crc in it is needed to seal the new one) and writes it back
+    /// dead. Skipped when the bytes there are not this key's entry.
+    fn tombstone_by_key(&self, handle: &Arc<dyn SlabFile>, loc: Loc, key: &Key) {
+        let mut b = [0u8; ENTRY_HEADER_LEN];
+        bump(&self.counters.header_reads);
+        if let Err(e) = handle.read_at(loc.off, &mut b) {
+            tracing::warn!(file = loc.file, error = %e, "slab: cannot read a header to tombstone it");
+            bump(&self.counters.tombstone_failures);
+            return;
+        }
+        // Not this entry's header (a stale pointer, damage): nothing to kill,
+        // and another key's entry must not be.
+        let own = EntryHeader::decode(&b)
+            .ok()
+            .filter(|h| h.key() == *key && !h.is_dead());
+        if let Some(h) = own {
+            self.write_tombstone(handle, loc, h);
+        }
+    }
+
+    fn write_tombstone(&self, handle: &Arc<dyn SlabFile>, loc: Loc, h: EntryHeader) {
+        match handle.write_at(loc.off, &h.into_dead().encode()) {
+            Ok(()) => {
+                bump(&self.counters.tombstones_written);
+                // The next checkpoint syncs the file, so the tombstone is
+                // durable with it.
+                lock(&self.state).dirty.insert(loc.file);
+            }
+            Err(e) => {
+                tracing::warn!(file = loc.file, error = %e, "slab: cannot write a tombstone");
+                bump(&self.counters.tombstone_failures);
+            }
+        }
     }
 
     /// True when the index names `key` (no file is read).

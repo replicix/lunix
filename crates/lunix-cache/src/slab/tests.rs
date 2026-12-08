@@ -8,6 +8,9 @@ use super::entry::{Key, Kind, ENTRY_HEADER_LEN};
 use super::file::FILE_HEADER_LEN;
 use super::io::OsIo;
 use super::*;
+use lunix_format::TimeMs;
+use lunix_iface::clock::ManualClock;
+use lunix_testkit::space::{MemSpace, MemSpaceConfig};
 
 const OVH: u32 = 68;
 const CLEN: u32 = 100;
@@ -31,8 +34,23 @@ fn cfg() -> SlabConfig {
     SlabConfig::new(OVH).with_file_len(FILE_HEADER_LEN + 4 * ENTRY)
 }
 
+fn gate() -> Arc<MemSpace> {
+    MemSpace::new(
+        MemSpaceConfig::new(1 << 30),
+        Arc::new(ManualClock::new(TimeMs(0))),
+    )
+}
+
 fn open(dir: &Path) -> Slab {
-    Slab::open(Arc::new(OsIo), dir, cfg()).expect("open")
+    open_with(dir, gate())
+}
+
+fn open_with(dir: &Path, gate: Arc<MemSpace>) -> Slab {
+    Slab::open(Arc::new(OsIo), dir, cfg(), gate).expect("open")
+}
+
+fn cached(g: &MemSpace) -> u64 {
+    g.snapshot().by_kind[SpaceKind::Cache.index()]
 }
 
 fn put(s: &Slab, range: std::ops::Range<u32>) {
@@ -311,6 +329,204 @@ fn a_file_length_without_room_for_an_entry_is_refused() {
         Arc::new(OsIo),
         dir.path(),
         SlabConfig::new(OVH).with_file_len(FILE_HEADER_LEN + ENTRY_HEADER_LEN as u64),
+        gate(),
     );
     assert!(matches!(r, Err(Error::Invalid { .. })));
+}
+
+fn get(s: &Slab, i: u32) -> Option<Vec<u8>> {
+    let mut out = vec![0xEE; 3];
+    s.get(&key(i), &mut out).then_some(out)
+}
+
+fn flip(path: &Path, at: u64) {
+    let mut b = std::fs::read(path).expect("file");
+    b[usize::try_from(at).expect("at")] ^= 0x01;
+    std::fs::write(path, b).expect("write");
+}
+
+#[test]
+fn get_serves_the_stored_payload_and_counts() {
+    let dir = tempfile::tempdir().expect("tmp");
+    let s = open(dir.path());
+    put(&s, 0..6);
+    for i in 0..6 {
+        assert_eq!(get(&s, i), Some(payload(i)), "{i}");
+    }
+    let mut out = vec![9u8; 2];
+    assert!(!s.get(&key(40), &mut out));
+    assert_eq!(out, [9, 9], "a miss leaves the buffer alone");
+    let st = s.stats();
+    assert_eq!((st.hits, st.misses, st.payload_reads), (6, 1, 6));
+    assert_eq!((st.bad_entries, st.read_errors), (0, 0));
+}
+
+#[test]
+fn a_flipped_byte_anywhere_in_an_entry_is_never_served_and_the_entry_is_dropped() {
+    let dir = tempfile::tempdir().expect("tmp");
+    let f = cache(dir.path()).join(file::file_name(1));
+    // Every byte of the header and a spread of payload bytes.
+    let mut offsets: Vec<u64> = (0..ENTRY_HEADER_LEN as u64).collect();
+    offsets.extend(
+        (0..(OVH + CLEN) as u64)
+            .step_by(7)
+            .map(|o| ENTRY_HEADER_LEN as u64 + o),
+    );
+    for off in offsets {
+        let s = open(dir.path());
+        put(&s, 0..1);
+        s.flush().expect("flush");
+        flip(&f, FILE_HEADER_LEN + off);
+        assert_eq!(get(&s, 0), None, "a flip at entry byte {off} was served");
+        let st = s.stats();
+        assert_eq!(
+            (st.bad_entries, st.hits, st.entries),
+            (1, 0, 0),
+            "byte {off}"
+        );
+        drop(s);
+        std::fs::remove_dir_all(cache(dir.path())).expect("reset");
+    }
+}
+
+#[test]
+fn a_dropped_entry_stays_dropped_after_a_restart() {
+    let dir = tempfile::tempdir().expect("tmp");
+    let f = cache(dir.path()).join(file::file_name(1));
+    {
+        let s = open(dir.path());
+        put(&s, 0..2);
+        s.flush().expect("flush");
+        flip(&f, FILE_HEADER_LEN + ENTRY_HEADER_LEN as u64 + 3);
+        assert_eq!(get(&s, 0), None);
+        assert_eq!(s.stats().tombstones_written, 1);
+    }
+    let s = open(dir.path());
+    // The checkpoint still names it; the tombstone ends it at the first read.
+    assert_eq!(get(&s, 0), None);
+    assert!(!s.contains(&key(0)));
+    assert_eq!(get(&s, 1), Some(payload(1)));
+}
+
+#[test]
+fn remove_and_remove_segment_settle_the_live_counters() {
+    let dir = tempfile::tempdir().expect("tmp");
+    let s = open(dir.path());
+    put(&s, 0..4);
+    let other = Key { seg: 4, ..key(0) };
+    assert_eq!(s.insert(other, &payload(0)), InsertOutcome::Stored);
+    let node = Key::node(3, 0, 200);
+    assert_eq!(s.insert(node, &[5u8; 200]), InsertOutcome::Stored);
+    let before = s.stats();
+    assert_eq!(before.live_bytes, 5 * ENTRY + ENTRY_HEADER_LEN as u64 + 200);
+    assert!(s.remove(&key(1)));
+    assert!(!s.remove(&key(1)), "already gone");
+    assert!(!s.remove(&key(77)));
+    let st = s.stats();
+    assert_eq!((st.entries, st.live_bytes), (5, before.live_bytes - ENTRY));
+    assert_eq!(
+        st.file_bytes, before.file_bytes,
+        "dead bytes stay until a rewrite"
+    );
+    // Segment 3 holds key(0), (2), (3) as data and the node.
+    assert_eq!(s.remove_segment(3), 4);
+    assert!(s.contains(&other));
+    assert_eq!(s.stats().entries, 1);
+    assert_eq!(s.stats().live_bytes, ENTRY);
+    assert_eq!(s.remove_segment(3), 0);
+}
+
+#[test]
+fn removed_entries_stay_removed_whichever_way_the_restart_finds_them() {
+    for variant in ["checkpoint_after", "tombstone_in_the_tail", "full_scan"] {
+        let dir = tempfile::tempdir().expect("tmp");
+        {
+            let s = open(dir.path());
+            put(&s, 0..3);
+            if variant == "tombstone_in_the_tail" {
+                s.flush().expect("flush");
+            }
+            put(&s, 3..4);
+            if variant != "tombstone_in_the_tail" {
+                s.flush().expect("flush");
+            }
+            assert!(s.remove(&key(1)));
+            assert!(s.remove(&key(3)));
+            if variant == "checkpoint_after" {
+                s.flush().expect("flush");
+            }
+        }
+        if variant == "full_scan" {
+            std::fs::remove_file(cache(dir.path()).join(INDEX_FILE)).expect("rm");
+        }
+        let s = open(dir.path());
+        let before = s.stats().entries;
+        // A checkpoint taken before a removal still names the entry, and the
+        // tombstone ends it at the first read; one taken after, and a scan,
+        // never index it.
+        assert_eq!(
+            before,
+            if variant == "tombstone_in_the_tail" {
+                3
+            } else {
+                2
+            },
+            "{variant}"
+        );
+        assert_eq!(get(&s, 1), None, "{variant}");
+        assert_eq!(get(&s, 3), None, "{variant}");
+        assert_eq!(get(&s, 0), Some(payload(0)), "{variant}");
+        assert_eq!(get(&s, 2), Some(payload(2)), "{variant}");
+        assert!(!s.contains(&key(1)) && !s.contains(&key(3)), "{variant}");
+        assert_eq!(s.stats().entries, 2, "{variant}");
+        assert_eq!(s.stats().live_bytes, 2 * ENTRY, "{variant}");
+    }
+}
+
+#[test]
+fn the_ledger_holds_the_bytes_of_the_files() {
+    let dir = tempfile::tempdir().expect("tmp");
+    let g = gate();
+    let s = open_with(dir.path(), Arc::clone(&g));
+    assert_eq!(cached(&g), 0);
+    put(&s, 0..9);
+    assert_eq!(
+        cached(&g),
+        s.stats().file_bytes,
+        "inserts, including the rolls"
+    );
+    assert!(s.remove(&key(2)));
+    assert_eq!(cached(&g), s.stats().file_bytes, "dead bytes stay charged");
+    assert_eq!(s.insert(key(2), &[0u8; 3]), InsertOutcome::Rejected);
+    assert_eq!(
+        cached(&g),
+        s.stats().file_bytes,
+        "a rejected insert charges nothing"
+    );
+    s.shutdown().expect("shutdown");
+    let fresh = gate();
+    let again = open_with(dir.path(), Arc::clone(&fresh));
+    assert_eq!(
+        cached(&fresh),
+        again.stats().file_bytes,
+        "open charges what exists"
+    );
+}
+
+#[test]
+fn a_gate_that_refuses_skips_the_insert_and_charges_nothing() {
+    let dir = tempfile::tempdir().expect("tmp");
+    // Room for two entries and the first file's header, not three.
+    let g = MemSpace::new(
+        MemSpaceConfig::new(FILE_HEADER_LEN + 2 * ENTRY),
+        Arc::new(ManualClock::new(TimeMs(0))),
+    );
+    let s = open_with(dir.path(), Arc::clone(&g));
+    put(&s, 0..2);
+    assert_eq!(s.insert(key(2), &payload(2)), InsertOutcome::NoSpace);
+    let st = s.stats();
+    assert_eq!((st.entries, st.insert_skipped_space), (2, 1));
+    assert_eq!(cached(&g), FILE_HEADER_LEN + 2 * ENTRY);
+    assert_eq!(st.file_bytes, cached(&g));
+    assert!(!s.contains(&key(2)));
 }

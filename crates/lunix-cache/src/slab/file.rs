@@ -130,6 +130,16 @@ impl Appender {
         self.next
     }
 
+    /// True when an entry of `entry_len` bytes (header included) would start a
+    /// new file now.
+    pub fn needs_new_file(&self, entry_len: u64) -> bool {
+        !self.active.as_ref().is_some_and(|a| {
+            a.len
+                .checked_add(entry_len)
+                .is_some_and(|e| e <= self.file_len)
+        })
+    }
+
     /// The directory.
     pub fn dir(&self) -> &Path {
         &self.dir

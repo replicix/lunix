@@ -127,6 +127,12 @@ pub enum EntryError {
     /// The payload crc does not match.
     #[error("slab entry payload crc mismatch")]
     PayloadCrc,
+    /// The entry is a tombstone.
+    #[error("slab entry is a tombstone")]
+    Dead,
+    /// The entry at this offset belongs to another key.
+    #[error("slab entry belongs to another key")]
+    WrongKey,
     /// The payload does not fit the 32-bit length field.
     #[error("slab entry payload is too long")]
     TooLong,
