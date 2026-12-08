@@ -272,7 +272,7 @@ fn a_raced_attach_with_the_real_publisher_reopens_clean() {
         } = r;
         drop(queues);
         engine.abandon(hold).expect("abandon");
-        publisher.shutdown();
+        stack::with_clock_kick(&st.v.clock, || publisher.shutdown());
         drop(auth);
         assert_eq!(
             CommitStore::tip(&store).expect("tip"),

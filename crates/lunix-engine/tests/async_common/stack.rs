@@ -341,6 +341,9 @@ impl Stack {
         let hold = r.engine.take_initial_hold().expect("the open took a hold");
         Prepared {
             live: Live {
+                kick: Kick {
+                    clock: self.rig.clock.clone(),
+                },
                 r,
                 auth,
                 publisher,
@@ -433,7 +436,7 @@ impl Stack {
         let Live {
             r, publisher, auth, ..
         } = live;
-        publisher.shutdown();
+        with_clock_kick(&self.rig.clock, || publisher.shutdown());
         auth.stop_renewer();
         drop(auth);
         self.v.absorb(r.stop(), seed);
@@ -525,8 +528,59 @@ pub struct Imported {
 
 // ------------------------------------------------- a running attach
 
+/// Moves the manual clock while its owner is torn down: the publisher's
+/// threads sleep on virtual time in slices and notice a stop only when it
+/// advances, so a test that failed (or crashed) with the publisher in a
+/// backoff would hang in the join. Dropped first, it starts a helper that
+/// advances the clock for as long as someone sleeps on it (bounded).
+pub struct Kick {
+    clock: Arc<ManualClock>,
+}
+
+impl Drop for Kick {
+    fn drop(&mut self) {
+        let clock = self.clock.clone();
+        std::thread::spawn(move || kick(&clock));
+    }
+}
+
+fn kick(clock: &ManualClock) {
+    let start = Instant::now();
+    let mut idle = 0u32;
+    while start.elapsed() < Duration::from_secs(30) && idle < 200_000 {
+        if clock.sleepers() > 0 {
+            clock.advance(Duration::from_secs(2));
+            idle = 0;
+        } else {
+            idle += 1;
+        }
+        std::thread::yield_now();
+    }
+}
+
+/// Runs `f` (a publisher shutdown) while a helper moves the clock for the
+/// sleepers of the threads it joins.
+pub fn with_clock_kick<T>(clock: &Arc<ManualClock>, f: impl FnOnce() -> T) -> T {
+    let done = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            while !done.load(Ordering::SeqCst) {
+                if clock.sleepers() > 0 {
+                    clock.advance(Duration::from_secs(2));
+                }
+                std::thread::yield_now();
+            }
+        });
+        let out = f();
+        done.store(true, Ordering::SeqCst);
+        out
+    })
+}
+
 /// One attach, live.
 pub struct Live {
+    /// First, so it drops first: see [`Kick`].
+    pub kick: Kick,
     pub r: Running,
     pub auth: Authority,
     pub publisher: Publisher,
