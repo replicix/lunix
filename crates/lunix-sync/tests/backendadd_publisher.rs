@@ -3,6 +3,7 @@
 //! seeded with the figure the add computes under the hold, so `unsynced`
 //! never reads above `B_max` for bytes that sit in FULLs already.
 
+mod backendadd_common;
 mod chain_common;
 #[path = "../../lunix-engine/tests/common/mod.rs"]
 mod common;

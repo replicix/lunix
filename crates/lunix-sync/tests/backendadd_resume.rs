@@ -15,35 +15,27 @@ use std::sync::atomic::Ordering;
 use backendadd_common::*;
 use lunix_format::{CryptoMode, FamilyId};
 use lunix_iface::sync::AuthorityState;
-use lunix_s3::doctor::Verdict;
-use lunix_sync::backendadd::bucket::run_steps_1_2;
-use lunix_sync::backendadd::preflight::run;
-use lunix_sync::backendadd::{AddError, IntentStore, LeaseHolder, Phase, PreflightDeps, POINTS};
-use world::W;
+use lunix_sync::backendadd::{AddError, IntentStore, Phase, Progress, POINTS};
+use world::{Leased, W};
 
-type Failed = (AddError, Option<LeaseHolder>);
+type Failed = Box<(AddError, Option<Leased>)>;
 
 /// Steps 0 to 3 as one process would run them. An error after the lease is won
-/// hands the holder back (its renewer sleeps on virtual time and must be
+/// hands the session back (its renewer sleeps on virtual time and must be
 /// stopped by the test).
-fn drive(w: &W) -> Result<(LeaseHolder, bool), Failed> {
-    let (ports, cfg) = (w.local.ports(), w.local.config());
-    let probe = FixedProbe(Ok(Verdict::Authority));
-    let space = open_space();
-    let pf = run(
-        &cfg,
-        &PreflightDeps {
-            ports: &ports,
-            probe: &probe,
-            space: &*space,
-        },
-    )
-    .map_err(|e| (e, None))?;
-    run_steps_1_2(&w.lr.env.backend, &ports, &pf).map_err(|e| (e, None))?;
-    let h = LeaseHolder::acquire(&cfg, &ports, &w.deps()).map_err(|e| (e, None))?;
-    match h.checkpoint(&*ports.points) {
-        Ok(()) => Ok((h, pf.resumed)),
-        Err(e) => Err((e, Some(h))),
+fn drive(w: &W) -> Result<(Leased, bool), Failed> {
+    let mut add = w.session();
+    let mut resumed = false;
+    loop {
+        match add.step() {
+            Ok(Progress::Preflighted { resumed: r }) => resumed = r,
+            Ok(Progress::BucketReady) => {}
+            Ok(Progress::Leased) => return Ok((Leased { add }, resumed)),
+            Err(e) => {
+                let leased = add.authority().is_some();
+                return Err(Box::new((e, leased.then_some(Leased { add }))));
+            }
+        }
     }
 }
 
@@ -73,7 +65,7 @@ fn add_resume_at_every_crash_point_of_steps_0_to_3() {
             w.local.points.kill_at(point, 1);
             let (err, holder) = match drive(&w) {
                 Ok(_) => panic!("{mode:?} {point}: the cell did not kill"),
-                Err(f) => f,
+                Err(f) => *f,
             };
             assert!(
                 matches!(err, AddError::Point(_)),
@@ -93,7 +85,7 @@ fn add_resume_at_every_crash_point_of_steps_0_to_3() {
             // The restart is a new process: same local state, same bucket.
             w.local.points.disarm();
             let (h, resumed) =
-                drive(&w).unwrap_or_else(|(e, _)| panic!("{mode:?} {point}: restart: {e}"));
+                drive(&w).unwrap_or_else(|f| panic!("{mode:?} {point}: restart: {}", f.0));
             assert!(resumed, "{mode:?} {point}: the intent is adopted");
             let i = w.local.intents.load().expect("load").expect("intent");
             assert_eq!(i.phase(), Phase::Begun);

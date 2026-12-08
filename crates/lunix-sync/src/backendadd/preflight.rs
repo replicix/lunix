@@ -72,7 +72,7 @@ pub enum Notice {
 }
 
 /// What step 0 hands on.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Preflight {
     /// The intent, as it is now durable.
     pub intent: Intent,
@@ -103,13 +103,10 @@ impl Preflight {
 }
 
 /// The inputs of step 0 besides the request.
-pub struct PreflightDeps<'a> {
-    /// The local seams.
-    pub ports: &'a Ports,
-    /// The doctor.
-    pub probe: &'a dyn AuthorityProbe,
-    /// The space gate (a snapshot only).
-    pub space: &'a dyn SpaceGate,
+pub(crate) struct PreflightDeps<'a> {
+    pub(crate) ports: &'a Ports,
+    pub(crate) probe: &'a dyn AuthorityProbe,
+    pub(crate) space: &'a dyn SpaceGate,
 }
 
 /// Runs step 0.
@@ -117,7 +114,7 @@ pub struct PreflightDeps<'a> {
 /// # Errors
 /// [`AddError`]: every refusal is typed and nothing is left behind but,
 /// after the last check, the intent `Begun`.
-pub fn run(cfg: &AddConfig, deps: &PreflightDeps<'_>) -> Result<Preflight, AddError> {
+pub(crate) fn run(cfg: &AddConfig, deps: &PreflightDeps<'_>) -> Result<Preflight, AddError> {
     let ports = deps.ports;
     let (_spec, url) = url::normalise(&cfg.url)?;
     if cfg.unsynced_max == 0 {

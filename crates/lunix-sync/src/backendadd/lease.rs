@@ -77,7 +77,7 @@ impl std::fmt::Debug for LeaseDeps {
 /// # Errors
 /// `Local`, `Store`, `BucketNotEmpty` for more commits above the local tip
 /// than the claim's own bound.
-pub fn attach_floor(ports: &Ports, data: &Backend) -> Result<AttachFloor, AddError> {
+pub(crate) fn attach_floor(ports: &Ports, data: &Backend) -> Result<AttachFloor, AddError> {
     let tip = ports
         .commits
         .tip()
@@ -127,7 +127,7 @@ fn finish(ports: &Ports, chain_epoch: Epoch) -> Result<AttachFloor, AddError> {
 }
 
 /// The lease of one add, with its renewer running.
-pub struct LeaseHolder {
+pub(crate) struct LeaseHolder {
     authority: Authority,
     reacquires: u32,
 }
@@ -163,7 +163,11 @@ impl LeaseHolder {
     ///
     /// # Errors
     /// `Lease` (held, stale, ambiguous, ...), `Store`, `Local`.
-    pub fn acquire(cfg: &AddConfig, ports: &Ports, deps: &LeaseDeps) -> Result<Self, AddError> {
+    pub(crate) fn acquire(
+        cfg: &AddConfig,
+        ports: &Ports,
+        deps: &LeaseDeps,
+    ) -> Result<Self, AddError> {
         let mode = match cfg.acquire_mode {
             Some(m) => m,
             None => {
@@ -185,17 +189,17 @@ impl LeaseHolder {
     ///
     /// # Errors
     /// `Point`.
-    pub fn checkpoint(&self, points: &dyn AddPoints) -> Result<(), AddError> {
+    pub(crate) fn checkpoint(&self, points: &dyn AddPoints) -> Result<(), AddError> {
         point!(points, "backendadd.after_lease")
     }
 
     /// The authority.
-    pub fn authority(&self) -> &Authority {
+    pub(crate) fn authority(&self) -> &Authority {
         &self.authority
     }
 
     /// How many times the lease was re-acquired after a fence.
-    pub fn reacquires(&self) -> u32 {
+    pub(crate) fn reacquires(&self) -> u32 {
         self.reacquires
     }
 
@@ -208,7 +212,7 @@ impl LeaseHolder {
     /// [`AddError::ReacquireExhausted`] past `AddConfig::reacquire_max`, or
     /// whatever the acquire answers (`Lease(LeaseHeld)` when someone took the
     /// lease).
-    pub fn reacquire_if_fenced(
+    pub(crate) fn reacquire_if_fenced(
         &mut self,
         cfg: &AddConfig,
         ports: &Ports,
@@ -230,7 +234,7 @@ impl LeaseHolder {
     }
 
     /// Hands the authority on (the flip, a later commit).
-    pub fn into_authority(self) -> Authority {
+    pub(crate) fn into_authority(self) -> Authority {
         self.authority
     }
 }

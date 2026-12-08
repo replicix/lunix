@@ -11,21 +11,22 @@ use lunix_format::commit::Commit;
 use lunix_format::CryptoMode;
 use lunix_iface::space::ThrottleState;
 use lunix_s3::doctor::Verdict;
-use lunix_sync::backendadd::preflight::run;
 use lunix_sync::backendadd::{
-    AddError, IntentError, IntentStore, Notice, Phase, PreflightDeps, UrlRefused,
+    AddConfig, AddError, AuthorityProbe, BackendAdd, IntentError, IntentStore, Notice, Phase,
+    Preflight, UrlRefused,
 };
+use lunix_testkit::MemSpace;
 
-fn deps<'a>(
-    ports: &'a lunix_sync::backendadd::Ports,
-    probe: &'a FixedProbe,
-    space: &'a lunix_testkit::MemSpace,
-) -> PreflightDeps<'a> {
-    PreflightDeps {
-        ports,
-        probe,
-        space,
-    }
+/// Step 0 of a session over `rig` with the given doctor and gate.
+fn run_session(
+    rig: &Rig,
+    cfg: &AddConfig,
+    probe: Arc<dyn AuthorityProbe>,
+    space: Arc<MemSpace>,
+) -> Result<Preflight, AddError> {
+    let env = chain_common::Env::new();
+    let mut add = BackendAdd::open(cfg.clone(), rig.deps_with(&env.backend, probe, space))?;
+    add.preflight().cloned()
 }
 
 fn pass() -> FixedProbe {
@@ -34,14 +35,8 @@ fn pass() -> FixedProbe {
 
 /// Runs step 0 on a fresh rig and returns the outcome with the intent still in
 /// the store.
-fn try_run(
-    rig: &Rig,
-    cfg: &lunix_sync::backendadd::AddConfig,
-    probe: &FixedProbe,
-) -> Result<lunix_sync::backendadd::Preflight, AddError> {
-    let space = open_space();
-    let ports = rig.ports();
-    run(cfg, &deps(&ports, probe, &space))
+fn try_run(rig: &Rig, cfg: &AddConfig, probe: &FixedProbe) -> Result<Preflight, AddError> {
+    run_session(rig, cfg, Arc::new(FixedProbe(probe.0)), open_space())
 }
 
 fn assert_nothing_started(rig: &Rig) {
@@ -143,7 +138,6 @@ fn add_doctor_fail_refuses() {
 #[test]
 fn add_refuses_under_space_margin() {
     let rig = Rig::new(CryptoMode::Encrypted, 2);
-    let ports = rig.ports();
     let probe = pass();
     for state in [
         ThrottleState::Slowdown,
@@ -152,15 +146,21 @@ fn add_refuses_under_space_margin() {
     ] {
         let space = open_space();
         space.set_throttle_state(state);
-        let err = run(&rig.config(), &deps(&ports, &probe, &space)).expect_err("not open");
+        let err = run_session(&rig, &rig.config(), Arc::new(FixedProbe(probe.0)), space)
+            .expect_err("not open");
         assert!(
             matches!(err, AddError::SpaceNotOpen { state: s } if s == state),
             "{state:?}: {err:?}"
         );
         assert_nothing_started(&rig);
     }
-    let space = open_space();
-    run(&rig.config(), &deps(&ports, &probe, &space)).expect("open passes");
+    run_session(
+        &rig,
+        &rig.config(),
+        Arc::new(FixedProbe(probe.0)),
+        open_space(),
+    )
+    .expect("open passes");
 }
 
 /// S-11: the retained chain of a local-only volume has no EPOCH, CONFIG or
@@ -321,20 +321,10 @@ fn the_real_doctor_on_the_fault_store_decides_the_verdict() {
     }
 
     let rig = Rig::new(CryptoMode::Encrypted, 2);
-    let space = open_space();
-    let ports = rig.ports();
     let run_with = |preset, accept| {
         let mut cfg = rig.config();
         cfg.accept_warnings = accept;
-        let probe = OnFaultStore(preset);
-        run(
-            &cfg,
-            &PreflightDeps {
-                ports: &ports,
-                probe: &probe,
-                space: &*space,
-            },
-        )
+        run_session(&rig, &cfg, Arc::new(OnFaultStore(preset)), open_space())
     };
     let err = run_with(Preset::NoConditional, true).expect_err("mirror only");
     assert!(

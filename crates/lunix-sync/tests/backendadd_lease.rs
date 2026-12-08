@@ -18,9 +18,9 @@ use lunix_format::local::{LocalPins, RollbackFloor};
 use lunix_format::{CommitSeq, CryptoMode, FamilyId};
 use lunix_iface::store::{CommitStore, VolumeDir};
 use lunix_iface::sync::{AuthorityState, FenceState};
-use lunix_sync::backendadd::{AddError, LeaseHolder};
+use lunix_sync::backendadd::AddError;
 use lunix_sync::lease::{AcquireError, AcquireMode, LeaseOwn};
-use world::W;
+use world::{Leased, W};
 
 #[test]
 fn the_lease_is_epoch_one_on_an_empty_bucket_and_the_renewer_runs() {
@@ -131,7 +131,7 @@ fn the_mode_is_reclaim_only_when_lease_own_has_an_entry() {
     // The same restart with the mode forced to Normal is held.
     let mut cfg = w.local.config();
     cfg.acquire_mode = Some(AcquireMode::Normal);
-    let err = LeaseHolder::acquire(&cfg, &w.local.ports(), &w.deps()).expect_err("held");
+    let err = w.acquire_with(cfg).map(|_| ()).expect_err("held");
     assert!(
         matches!(err, AddError::Lease(AcquireError::LeaseHeld { .. })),
         "{err:?}"
@@ -143,17 +143,17 @@ fn a_crash_after_the_lease_restarts_with_reclaim_and_a_higher_epoch() {
     for mode in all_modes() {
         let w = W::new(mode);
         w.local.points.kill_at("backendadd.after_lease", 1);
-        let h = w.acquire().expect("acquire");
-        let err = h.checkpoint(&*w.local.points).expect_err("killed");
+        let mut add = w.session();
+        let err = add.acquire_lease().expect_err("killed");
         assert!(matches!(err, AddError::Point(_)), "{err:?}");
         assert!(w.local.points.killed.load(Ordering::SeqCst));
         // The process is dead: its renewer is gone, its lease object stays.
+        let h = Leased { add };
         w.stop(&h);
         drop(h);
         w.local.points.disarm();
         let again = w.acquire().expect("restart");
         assert_eq!(again.authority().epoch().0, 2, "{mode:?}");
-        again.checkpoint(&*w.local.points).expect("no kill");
         assert_eq!(w.local.points.count("backendadd.after_lease"), 2);
         w.stop(&again);
     }
@@ -163,14 +163,10 @@ fn a_crash_after_the_lease_restarts_with_reclaim_and_a_higher_epoch() {
 #[test]
 fn a_fence_before_the_flip_reacquires_up_to_the_bound_then_stops_typed() {
     let w = W::new(CryptoMode::Encrypted);
-    let cfg = w.local.config();
-    assert_eq!(cfg.reacquire_max, 3);
-    let ports = w.local.ports();
-    let deps = w.deps();
-    let mut h = LeaseHolder::acquire(&cfg, &ports, &deps).expect("acquire");
+    assert_eq!(w.local.config().reacquire_max, 3);
+    let mut h = w.acquire().expect("acquire");
     assert!(
-        !h.reacquire_if_fenced(&cfg, &ports, &deps)
-            .expect("not fenced"),
+        !h.add.reacquire_if_fenced().expect("not fenced"),
         "a live authority is left alone"
     );
     for n in 1..=3u32 {
@@ -178,10 +174,8 @@ fn a_fence_before_the_flip_reacquires_up_to_the_bound_then_stops_typed() {
         w.stop(&h);
         w.lr.clock.advance(Duration::from_secs(111));
         assert_eq!(h.authority().fence(), FenceState::Fenced, "round {n}");
-        assert!(h
-            .reacquire_if_fenced(&cfg, &ports, &deps)
-            .expect("reacquired"));
-        assert_eq!(h.reacquires(), n);
+        assert!(h.add.reacquire_if_fenced().expect("reacquired"));
+        assert_eq!(h.add.reacquires(), n);
         assert_eq!(
             h.authority().epoch().0,
             u64::from(n) + 1,
@@ -191,9 +185,7 @@ fn a_fence_before_the_flip_reacquires_up_to_the_bound_then_stops_typed() {
     }
     w.stop(&h);
     w.lr.clock.advance(Duration::from_secs(111));
-    let err = h
-        .reacquire_if_fenced(&cfg, &ports, &deps)
-        .expect_err("exhausted");
+    let err = h.add.reacquire_if_fenced().expect_err("exhausted");
     assert!(
         matches!(err, AddError::ReacquireExhausted { times: 3 }),
         "{err:?}"
@@ -203,12 +195,12 @@ fn a_fence_before_the_flip_reacquires_up_to_the_bound_then_stops_typed() {
     let w = W::new(CryptoMode::Plain);
     let mut cfg = w.local.config();
     cfg.reacquire_max = 0;
-    let (ports, deps) = (w.local.ports(), w.deps());
-    let mut h = LeaseHolder::acquire(&cfg, &ports, &deps).expect("acquire");
+    let mut h = w.acquire_with(cfg).expect("acquire");
     w.stop(&h);
     w.lr.clock.advance(Duration::from_secs(111));
     let err = h
-        .reacquire_if_fenced(&cfg, &ports, &deps)
+        .add
+        .reacquire_if_fenced()
         .expect_err("no re-acquire allowed");
     assert!(
         matches!(err, AddError::ReacquireExhausted { times: 0 }),
@@ -221,8 +213,7 @@ fn a_fence_before_the_flip_reacquires_up_to_the_bound_then_stops_typed() {
 #[test]
 fn a_fence_by_a_steal_is_a_typed_stop_not_a_reacquire() {
     let w = W::new(CryptoMode::Integrity);
-    let (cfg, ports, deps) = (w.local.config(), w.local.ports(), w.deps());
-    let mut h = LeaseHolder::acquire(&cfg, &ports, &deps).expect("acquire");
+    let mut h = w.acquire().expect("acquire");
     w.stop(&h);
     let thief = w.lr.host("b");
     let stolen =
@@ -230,14 +221,12 @@ fn a_fence_by_a_steal_is_a_typed_stop_not_a_reacquire() {
             .expect("steal");
     let _ = h.authority().renew_once();
     assert_eq!(h.authority().fence(), FenceState::Fenced);
-    let err = h
-        .reacquire_if_fenced(&cfg, &ports, &deps)
-        .expect_err("held by the thief");
+    let err = h.add.reacquire_if_fenced().expect_err("held by the thief");
     assert!(
         matches!(err, AddError::Lease(AcquireError::LeaseHeld { .. })),
         "{err:?}"
     );
-    assert_eq!(h.reacquires(), 0, "nothing was re-acquired");
+    assert_eq!(h.add.reacquires(), 0, "nothing was re-acquired");
     stolen.stop_renewer();
     let _ = CommitSeq(0);
 }

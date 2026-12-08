@@ -9,7 +9,7 @@ use lunix_iface::Error;
 use super::error::AddError;
 
 /// The descriptor bytes, their BLAKE3 and the decoded descriptor.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct Descriptor {
     pub(crate) bytes: Vec<u8>,
     pub(crate) hash: [u8; 32],

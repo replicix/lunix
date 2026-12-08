@@ -24,9 +24,12 @@ use lunix_iface::clock::ManualClock;
 use lunix_iface::store::{FloorReset, IdAllocator, Leftover, SweepReport, SweepRequest, VolumeDir};
 use lunix_iface::{Error, Result};
 use lunix_s3::doctor::Verdict;
+use lunix_s3::Backend;
 use lunix_sync::backendadd::{
-    AddConfig, AddPoints, AuthorityProbe, IntentStore, MemIntentStore, Ports,
+    AddConfig, AddDeps, AddPoints, AuthorityProbe, BackendAdd, IntentStore, LeaseDeps,
+    MemIntentStore, Ports,
 };
+use lunix_sync::lease::{AuditEvent, AuditSink, LeaseConfig, MemLeaseOwn, Owner};
 use lunix_testkit::{MemSpace, MemSpaceConfig, MemStore, MemStoreConfig};
 
 use crate::chain_common::{volume_uuid, Builder, Item, Vol, MODES};
@@ -360,4 +363,57 @@ pub fn local_commit(rig: &Rig, seq: u64) -> Commit {
 /// An object id for tests that need one.
 pub fn obj(raw: u64) -> ObjId {
     ObjId::from_raw(raw).expect("id")
+}
+
+/// An audit log that keeps nothing.
+pub struct NullAudit;
+
+impl AuditSink for NullAudit {
+    fn record(&self, _event: &AuditEvent) -> Result<()> {
+        Ok(())
+    }
+}
+
+impl Rig {
+    /// The deps of a session whose bucket is `backend` (the data lanes and, as
+    /// these tests never take a lease, the lease backend), with the given
+    /// doctor and gate.
+    pub fn deps_with(
+        &self,
+        backend: &Backend,
+        probe: Arc<dyn AuthorityProbe>,
+        space: Arc<MemSpace>,
+    ) -> AddDeps {
+        AddDeps {
+            ports: self.ports(),
+            probe,
+            space,
+            lease: LeaseDeps {
+                lease: backend.clone(),
+                data: backend.clone(),
+                codec: self.vol.crypto.meta().clone(),
+                clock: Arc::new(ManualClock::new(TimeMs(0))),
+                owner: Owner {
+                    host: "a".to_owned(),
+                    cluster: String::new(),
+                },
+                config: LeaseConfig::default(),
+                own: Arc::new(MemLeaseOwn::new()),
+                audit: Arc::new(NullAudit),
+            },
+        }
+    }
+
+    /// A session with the passing doctor and an open gate.
+    pub fn session(&self, backend: &Backend) -> BackendAdd {
+        BackendAdd::open(
+            self.config(),
+            self.deps_with(
+                backend,
+                Arc::new(FixedProbe(Ok(Verdict::Authority))),
+                open_space(),
+            ),
+        )
+        .expect("open the session")
+    }
 }

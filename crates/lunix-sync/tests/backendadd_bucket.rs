@@ -10,34 +10,19 @@ use bytes::Bytes;
 use chain_common::{shared_rt, Env};
 use lunix_format::{paths, CommitSeq, CryptoMode, FamilyId};
 use lunix_iface::store::CommitStore;
-use lunix_s3::doctor::Verdict;
 use lunix_s3::Lane;
 use lunix_s3fault::{Calls, CrashPoint, Fault, OpKind};
-use lunix_sync::backendadd::bucket::run_steps_1_2;
-use lunix_sync::backendadd::preflight::run;
-use lunix_sync::backendadd::{AddError, Preflight, PreflightDeps};
+use lunix_sync::backendadd::{AddError, BackendAdd, Found};
 
-fn begin(rig: &Rig) -> Preflight {
-    let ports = rig.ports();
-    let probe = FixedProbe(Ok(Verdict::Authority));
-    let space = open_space();
-    run(
-        &rig.config(),
-        &PreflightDeps {
-            ports: &ports,
-            probe: &probe,
-            space: &*space,
-        },
-    )
-    .expect("preflight")
+/// A session over `env`'s bucket with step 0 done.
+fn begin(rig: &Rig, env: &Env) -> BackendAdd {
+    let mut add = rig.session(&env.backend);
+    add.preflight().expect("preflight");
+    add
 }
 
-fn steps(
-    rig: &Rig,
-    env: &Env,
-    pf: &Preflight,
-) -> Result<lunix_sync::backendadd::bucket::Found, AddError> {
-    run_steps_1_2(&env.backend, &rig.ports(), pf)
+fn steps(add: &mut BackendAdd) -> Result<&Found, AddError> {
+    add.bucket_objects()
 }
 
 fn keys(env: &Env) -> Vec<String> {
@@ -74,8 +59,8 @@ fn volume_and_keyring_land_byte_for_byte_in_every_mode() {
     for mode in all_modes() {
         let rig = Rig::new(mode, 3);
         let env = Env::new();
-        let pf = begin(&rig);
-        let found = steps(&rig, &env, &pf).expect("steps 1 and 2");
+        let mut add = begin(&rig, &env);
+        let found = steps(&mut add).expect("steps 1 and 2");
         assert!(found.data.is_empty() && found.commits.is_empty());
         assert_eq!(
             stored(&env, "volume").as_deref(),
@@ -98,7 +83,7 @@ fn volume_and_keyring_land_byte_for_byte_in_every_mode() {
         let want = if mode == CryptoMode::Plain { 1 } else { 2 };
         assert_eq!(ks.len(), want, "{mode:?}: {ks:?}");
         // The whole sequence is idempotent: a second run changes nothing.
-        steps(&rig, &env, &pf).expect("a second run");
+        steps(&mut add).expect("a second run");
         assert_eq!(keys(&env), ks);
     }
 }
@@ -145,8 +130,8 @@ fn add_refuses_nonempty_prefix() {
         let env = Env::new();
         plant(&env, &rel, &body);
         let before = keys(&env);
-        let pf = begin(&rig);
-        let err = steps(&rig, &env, &pf).expect_err(what);
+        let mut add = begin(&rig, &env);
+        let err = steps(&mut add).expect_err(what);
         assert!(
             matches!(err, AddError::BucketNotEmpty { .. }),
             "{what}: {err:?}"
@@ -170,8 +155,8 @@ fn add_refuses_prefix_with_same_size_foreign_object() {
     ] {
         let env = Env::new();
         plant(&env, rel, &vec![0xee; local_len]);
-        let pf = begin(&rig);
-        let err = steps(&rig, &env, &pf).expect_err(rel);
+        let mut add = begin(&rig, &env);
+        let err = steps(&mut add).expect_err(rel);
         assert!(
             matches!(err, AddError::BucketNotEmpty { .. }),
             "{rel}: {err:?}"
@@ -186,8 +171,8 @@ fn a_lease_in_the_prefix_is_allowed() {
     let rig = Rig::new(CryptoMode::Encrypted, 2);
     let env = Env::new();
     plant(&env, "lease", b"lease bytes of an earlier attempt");
-    let pf = begin(&rig);
-    steps(&rig, &env, &pf).expect("a lease is allowed");
+    let mut add = begin(&rig, &env);
+    steps(&mut add).expect("a lease is allowed");
 }
 
 #[test]
@@ -198,8 +183,8 @@ fn add_refuses_foreign_volume_object() {
     let last = other.len() - 1;
     other[last] ^= 1;
     plant(&env, "volume", &other);
-    let pf = begin(&rig);
-    let err = steps(&rig, &env, &pf).expect_err("another volume's object");
+    let mut add = begin(&rig, &env);
+    let err = steps(&mut add).expect_err("another volume's object");
     assert!(matches!(err, AddError::BucketNotEmpty { .. }), "{err:?}");
     assert_eq!(
         stored(&env, "volume"),
@@ -210,7 +195,8 @@ fn add_refuses_foreign_volume_object() {
     // A same-length prefix of the right bytes is also not equal.
     let env2 = Env::new();
     plant(&env2, "volume", &rig.descriptor[..rig.descriptor.len() - 1]);
-    let err = steps(&rig, &env2, &pf).expect_err("a shorter object");
+    let mut add2 = begin(&rig, &env2);
+    let err = steps(&mut add2).expect_err("a shorter object");
     assert!(matches!(err, AddError::BucketNotEmpty { .. }), "{err:?}");
 }
 
@@ -228,8 +214,8 @@ fn add_keyring_conflict_refuses() {
         env.backend
             .put_create(&key, Bytes::from(other.clone()), Lane::Flush)
             .expect("plant keyring");
-        let pf = begin(&rig);
-        let err = steps(&rig, &env, &pf).expect_err("different keyring");
+        let mut add = begin(&rig, &env);
+        let err = steps(&mut add).expect_err("different keyring");
         assert!(
             matches!(err, AddError::KeyringConflict),
             "{mode:?}: {err:?}"
@@ -246,7 +232,8 @@ fn add_keyring_conflict_refuses() {
         env.backend
             .put_create(&key, Bytes::from(rig.keyring.clone()), Lane::Flush)
             .expect("plant keyring");
-        steps(&rig, &env, &pf).expect("an equal keyring is a resume");
+        let mut add = begin(&rig, &env);
+        steps(&mut add).expect("an equal keyring is a resume");
     }
 }
 
@@ -257,17 +244,19 @@ fn a_resume_returns_the_data_objects_and_commits_it_found() {
     use lunix_sync::backendadd::{IntentStore, Phase};
     let rig = Rig::new(CryptoMode::Encrypted, 3);
     let env = Env::new();
-    let pf = begin(&rig);
-    let copying = pf
+    let add = begin(&rig, &env);
+    let copying = add
+        .preflight_result()
+        .expect("step 0 ran")
         .intent
         .with_phase(Phase::Copying { window_lo: 1 })
         .expect("phase");
     rig.intents.store(&copying).expect("store");
-    let pf = begin(&rig);
-    assert!(pf.resumed);
+    let mut add = begin(&rig, &env);
+    assert!(add.preflight_result().expect("step 0 ran").resumed);
     plant(&env, "segments/0000000000000007", b"abc");
     plant(&env, &paths::commit(CommitSeq(2)), b"x");
-    let found = steps(&rig, &env, &pf).expect("resume");
+    let found = steps(&mut add).expect("resume");
     assert_eq!(found.data.len(), 1);
     assert_eq!(found.commits, vec![CommitSeq(2)]);
     // Above the local tip, gc and head still refuse.
@@ -278,7 +267,8 @@ fn a_resume_returns_the_data_objects_and_commits_it_found() {
     ] {
         let env = Env::new();
         plant(&env, &rel, b"x");
-        let err = steps(&rig, &env, &pf).expect_err(&rel);
+        let mut add = begin(&rig, &env);
+        let err = steps(&mut add).expect_err(&rel);
         assert!(
             matches!(err, AddError::BucketNotEmpty { .. }),
             "{rel}: {err:?}"
@@ -294,9 +284,9 @@ fn a_crash_after_volume_or_keyring_resumes_idempotently() {
         for point in ["backendadd.after_volume", "backendadd.after_keyring"] {
             let rig = Rig::new(mode, 3);
             let env = Env::new();
-            let pf = begin(&rig);
+            let mut add = begin(&rig, &env);
             rig.points.kill_at(point, 1);
-            let err = steps(&rig, &env, &pf).expect_err(point);
+            let err = steps(&mut add).expect_err(point);
             assert!(
                 matches!(err, AddError::Point(_)),
                 "{mode:?} {point}: {err:?}"
@@ -306,9 +296,9 @@ fn a_crash_after_volume_or_keyring_resumes_idempotently() {
             let before = keys(&env);
             rig.points.disarm();
             // The restart: preflight finds the Begun intent, the steps run again.
-            let pf = begin(&rig);
-            assert!(pf.resumed);
-            steps(&rig, &env, &pf).expect("restart");
+            let mut add = begin(&rig, &env);
+            assert!(add.preflight_result().expect("step 0 ran").resumed);
+            steps(&mut add).expect("restart");
             let want = if mode == CryptoMode::Plain { 1 } else { 2 };
             assert_eq!(keys(&env).len(), want, "{mode:?} {point}");
             assert!(before.iter().all(|k| keys(&env).contains(k)));
@@ -333,8 +323,8 @@ fn an_ambiguous_put_of_volume_or_keyring_is_settled_by_bytes() {
             Calls::First(1),
             Fault::AppliedThenTimeout,
         );
-        let pf = begin(&rig);
-        steps(&rig, &env, &pf).expect(pattern);
+        let mut add = begin(&rig, &env);
+        steps(&mut add).expect(pattern);
         assert_eq!(
             stored(&env, "volume").as_deref(),
             Some(rig.descriptor.as_slice())
@@ -351,13 +341,15 @@ fn an_ambiguous_put_of_volume_or_keyring_is_settled_by_bytes() {
 fn a_process_death_after_the_volume_put_applied_converges() {
     let rig = Rig::new(CryptoMode::Integrity, 2);
     let env = Env::new();
-    let pf = begin(&rig);
+    let mut add = begin(&rig, &env);
     env.handle.crash_at(CrashPoint::PutAfterApply, 1);
-    let err = steps(&rig, &env, &pf).expect_err("dead");
+    let err = steps(&mut add).expect_err("dead");
     assert!(matches!(err, AddError::Store(_)), "{err:?}");
     assert!(has(&env, "/volume"), "the PUT applied");
     // The restart is another process: a fresh handle on the same bucket.
     let (_handle, backend) = env.other_backend("restart");
-    run_steps_1_2(&backend, &rig.ports(), &begin(&rig)).expect("restart");
+    let mut add = rig.session(&backend);
+    add.preflight().expect("preflight");
+    steps(&mut add).expect("restart");
     assert!(has(&env, "/keyring"));
 }

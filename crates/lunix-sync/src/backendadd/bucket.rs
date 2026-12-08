@@ -168,7 +168,11 @@ pub(crate) fn put_create_equal(
 /// # Errors
 /// `BucketNotEmpty` for a prefix the rule refuses or a different `volume`,
 /// `KeyringConflict`, `Store`, `Local`, `Point`.
-pub fn run_steps_1_2(backend: &Backend, ports: &Ports, pf: &Preflight) -> Result<Found, AddError> {
+pub(crate) fn run_steps_1_2(
+    backend: &Backend,
+    ports: &Ports,
+    pf: &Preflight,
+) -> Result<Found, AddError> {
     let tip = ports
         .commits
         .tip()

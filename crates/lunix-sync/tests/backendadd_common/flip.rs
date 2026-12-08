@@ -16,9 +16,11 @@ use lunix_iface::crypto::CommitCodec;
 use lunix_iface::store::{CommitStore, PinUnion};
 use lunix_iface::sync::ControlKind;
 use lunix_sync::backendadd::{
-    EngineAdmitted, SwitchAuthority, SwitchObserver, SwitchPins, SwitchPressure,
+    AddDeps, EngineAdmitted, LeaseDeps, MemIntentStore, NoPoints as NoAddPoints, Ports,
+    SwitchAuthority, SwitchObserver, SwitchPins, SwitchPressure,
 };
 use lunix_sync::chain::ReconciledTip;
+use lunix_sync::lease::Owner;
 use lunix_testkit::{JournalMode, MemStore, PlainCodec};
 
 pub const CS: u32 = 16 << 10;
@@ -132,6 +134,43 @@ impl Local {
         for s in 0..=tip.0 {
             let bytes = CommitStore::get(store, CommitSeq(s)).expect("local commit");
             self.rig.env.put(s, &bytes);
+        }
+    }
+
+    /// The deps of a session over the engine's own store: `intents` is the
+    /// durable record, `host` the lease host of the rig.
+    pub fn add_deps(
+        &self,
+        store: &MemStore,
+        intents: Arc<MemIntentStore>,
+        host: &crate::lease_common::Host,
+        space: Arc<dyn lunix_iface::space::SpaceGate>,
+    ) -> AddDeps {
+        AddDeps {
+            ports: Ports {
+                dir: Arc::new(store.clone()),
+                commits: Arc::new(store.clone()),
+                codec: self.codec(),
+                intents,
+                points: Arc::new(NoAddPoints),
+            },
+            probe: Arc::new(crate::backendadd_common::FixedProbe(Ok(
+                lunix_s3::doctor::Verdict::Authority,
+            ))),
+            space,
+            lease: LeaseDeps {
+                lease: host.backend.clone(),
+                data: host.backend.clone(),
+                codec: self.rig.vol.crypto.meta().clone(),
+                clock: self.rig.clock.clone(),
+                owner: Owner {
+                    host: host.name.clone(),
+                    cluster: String::new(),
+                },
+                config: self.lease_config(),
+                own: host.own.clone(),
+                audit: Arc::new(crate::backendadd_common::NullAudit),
+            },
         }
     }
 

@@ -2,13 +2,14 @@
 //!
 //! | module | what |
 //! |---|---|
+//! | [`session`](BackendAdd) | the session: one add, owned by one value, steps 0 to 3 |
 //! | [`intent`] | `state/backend-add`: the operation's durable record |
 //! | [`plan`] | `open_plan`: what an open does with the record it finds |
 //! | [`config`] | [`AddConfig`], [`Ports`] |
 //! | [`url`] | the normalised backend URL |
-//! | [`preflight`] | step 0 |
-//! | [`lease`] | step 3: the lease, the floor, the re-acquire after a fence |
-//! | [`bucket`] | steps 1 and 2: `volume`, the keyring, the prefix rule |
+//! | `preflight` | step 0 |
+//! | `lease` | step 3: the lease, the floor, the re-acquire after a fence |
+//! | `bucket` | steps 1 and 2: `volume`, the keyring, the prefix rule |
 //! | [`switch`] | the one-way wrappers a local volume is opened with (S-3) |
 //! | [`error`] | [`AddError`] |
 //! | [`status`] | [`AddStatus`] |
@@ -24,26 +25,29 @@ macro_rules! point {
     }};
 }
 
-pub mod bucket;
+pub(crate) mod bucket;
 pub mod config;
 pub mod error;
 pub mod intent;
-pub mod lease;
+pub(crate) mod lease;
 mod local;
 pub mod plan;
 pub mod points;
-pub mod preflight;
+pub(crate) mod preflight;
+mod session;
 pub mod status;
 pub mod switch;
 pub mod url;
 
+pub use bucket::Found;
 pub use config::{AddConfig, Ports};
 pub use error::{AddError, UrlRefused};
 pub use intent::{FsIntentStore, Intent, IntentError, IntentStore, Mark, MemIntentStore, Phase};
-pub use lease::{attach_floor, LeaseDeps, LeaseHolder};
+pub use lease::LeaseDeps;
 pub use plan::{open_plan, ChainFacts, HeldClass, Marker, OpenPlan};
 pub use points::{AddPoints, NoPoints, POINTS};
-pub use preflight::{AuthorityProbe, DoctorProbe, Notice, Preflight, PreflightDeps};
+pub use preflight::{AuthorityProbe, DoctorProbe, Notice, Preflight};
+pub use session::{AddDeps, BackendAdd, Progress};
 pub use status::{AddStatus, StatusPhase};
 pub use switch::{
     EngineAdmitted, SwitchAuthority, SwitchError, SwitchObserver, SwitchPins, SwitchPressure,

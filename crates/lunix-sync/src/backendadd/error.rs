@@ -108,6 +108,20 @@ pub enum AddError {
         /// How many times.
         times: u32,
     },
+    /// `reacquire_if_fenced` after the authority was armed in the engine.
+    #[error(
+        "the authority is armed: a latched lease is the volume's state, not the add's to replace"
+    )]
+    ReacquireAfterArming,
+    /// A step that needs the lease ran before step 3.
+    #[error("the lease is not acquired yet")]
+    NotLeased,
+    /// A step ran before the one it depends on.
+    #[error("{wanted} has not run")]
+    OutOfOrder {
+        /// The step that is missing.
+        wanted: &'static str,
+    },
     /// A crash point returned `Err` (tests: the process died here).
     #[error("stopped at crash point: {0}")]
     Point(#[source] Error),

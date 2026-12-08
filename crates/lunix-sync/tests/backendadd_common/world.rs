@@ -7,11 +7,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::backendadd_common::Rig;
+use crate::backendadd_common::{open_space, FixedProbe, Rig};
 use crate::lease_common::{self, Host, TestAudit};
 use lunix_format::CryptoMode;
-use lunix_sync::backendadd::{AddError, LeaseDeps, LeaseHolder};
-use lunix_sync::lease::{LeaseConfig, Owner};
+use lunix_s3::doctor::Verdict;
+use lunix_sync::backendadd::{AddConfig, AddDeps, AddError, BackendAdd, LeaseDeps};
+use lunix_sync::lease::{Authority, LeaseConfig, Owner};
 
 pub struct W {
     pub local: Rig,
@@ -46,16 +47,43 @@ impl W {
         }
     }
 
-    pub fn acquire(&self) -> Result<LeaseHolder, AddError> {
-        LeaseHolder::acquire(&self.local.config(), &self.local.ports(), &self.deps())
+    pub fn add_deps(&self) -> AddDeps {
+        AddDeps {
+            ports: self.local.ports(),
+            probe: Arc::new(FixedProbe(Ok(Verdict::Authority))),
+            space: open_space(),
+            lease: self.deps(),
+        }
+    }
+
+    /// A session for the rig's default request.
+    pub fn session(&self) -> BackendAdd {
+        self.session_with(self.local.config())
+    }
+
+    /// A session for `cfg`.
+    pub fn session_with(&self, cfg: AddConfig) -> BackendAdd {
+        BackendAdd::open(cfg, self.add_deps()).expect("open the session")
+    }
+
+    /// A session that has taken the lease (step 3).
+    pub fn acquire(&self) -> Result<Leased, AddError> {
+        self.acquire_with(self.local.config())
+    }
+
+    pub fn acquire_with(&self, cfg: AddConfig) -> Result<Leased, AddError> {
+        let mut add = self.session_with(cfg);
+        add.acquire_lease()?;
+        Ok(Leased { add })
     }
 
     /// Stops a renewer whose sleeps are on virtual time.
-    pub fn stop(&self, h: &LeaseHolder) {
+    pub fn stop(&self, h: &Leased) {
         let finished = AtomicBool::new(false);
+        let authority = h.authority().clone();
         std::thread::scope(|s| {
             s.spawn(|| {
-                h.authority().stop_renewer();
+                authority.stop_renewer();
                 finished.store(true, Ordering::SeqCst);
             });
             let mut spins = 0u64;
@@ -66,5 +94,17 @@ impl W {
                 assert!(spins < 10_000_000, "the renewer did not stop");
             }
         });
+    }
+}
+
+/// A session whose lease is won.
+#[derive(Debug)]
+pub struct Leased {
+    pub add: BackendAdd,
+}
+
+impl Leased {
+    pub fn authority(&self) -> &Authority {
+        self.add.authority().expect("the lease is held")
     }
 }
