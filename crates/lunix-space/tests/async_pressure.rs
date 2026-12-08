@@ -448,20 +448,47 @@ fn a_fua_write_goes_through_the_pace_at_once_but_waits_in_a_stall() {
 }
 
 #[test]
-fn the_timer_thread_ends_a_stall_within_a_refresh_interval() {
+fn the_timer_thread_ends_a_stall() {
     let src = Src::new(CAP);
     let mut c = cfg();
     c.background_timers = true;
     let (g, _fs) = gate_cfg(GIB, 0, c, Arc::new(SystemClock));
     g.set_pressure(src.clone());
     let w = paced(g.reserve(K, 64 * KIB, None).unwrap());
-    std::thread::sleep(Duration::from_millis(200));
+    // Still stalled: the source says so, whatever the timer does meanwhile.
     assert_eq!(w.state(), WaiterState::Pending);
     src.set(0);
+    // Real threads and real time: a generous bound (review S6). The timing of
+    // one refresh interval is the manual-clock tests' (`tick`).
     wait_until(
         "the timer re-judges the source",
-        lunix_space::REFRESH_INTERVAL * 3,
+        Duration::from_secs(30),
         || w.state() == WaiterState::Granted,
     );
     g.shutdown();
+}
+
+/// Review S1: a request that arrives right after the stall ended, before any
+/// tick or release, finds the ex-stalled waiters granted first. It used to be
+/// parked behind them as a space wait (`Parked`: the volume reads as refusing
+/// writes) although everything fit.
+#[test]
+fn a_request_after_the_stall_ends_is_not_parked_behind_waiters_that_fit() {
+    let ck = clock();
+    let src = Src::new(CAP);
+    let g = gate_with(GIB, cfg(), &ck, &src);
+    let w1 = paced(g.reserve(K, 64 * KIB, None).unwrap());
+    assert_eq!(w1.state(), WaiterState::Pending);
+    src.set(0);
+    // No tick, no release: the next reserve reads the source itself.
+    match g.reserve(K, 64 * KIB, None).unwrap() {
+        ReserveOutcome::Reserved | ReserveOutcome::Paced(_) => {}
+        other => panic!("a space wait for a request that fits: {other:?}"),
+    }
+    assert_eq!(
+        w1.state(),
+        WaiterState::Granted,
+        "the ex-stalled head went first"
+    );
+    assert_eq!(g.snapshot().throttle.space_waiters, 0);
 }

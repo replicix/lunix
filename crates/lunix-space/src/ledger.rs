@@ -360,12 +360,18 @@ impl Ledger {
     /// grants, so one operation works with one reading. Lock order: the
     /// gate's mutex, then the source's atomics (the publisher's pressure
     /// view); the source never calls the gate.
-    pub fn judge(&mut self, now: Duration) {
+    ///
+    /// Returns whether a stall ended with this reading (waiters were
+    /// re-based): the caller grants before it decides anything new, so a
+    /// request that arrives right after the end is not parked behind waiters
+    /// that fit (review S1).
+    pub fn judge(&mut self, now: Duration) -> bool {
         let level = match (&self.pressure, self.closing) {
             (Some(s), false) => s.0.level(),
             // A quiesce admits what fits so the queues can drain.
             _ => PressureLevel::Clear,
         };
+        let mut ended = false;
         self.stall = level == PressureLevel::Stalled;
         self.pressure_pace = match (level, &self.pressure) {
             (PressureLevel::Paced, Some(s)) => Some(
@@ -390,6 +396,7 @@ impl Ledger {
             }
         } else if self.has_stalled {
             self.has_stalled = false;
+            ended = true;
             // The stall ended: what it held waits from now, not from its
             // arrival, which may be minutes ago (review M-5). It is judged
             // against space and the pace with a fresh deadline.
@@ -402,6 +409,7 @@ impl Ledger {
                 }
             }
         }
+        ended
     }
 
     /// Requests held back by the unsynced source.
@@ -409,7 +417,9 @@ impl Ledger {
         self.waiters
             .iter()
             .filter(|p| p.stalled && p.waiter.state() == WaiterState::Pending)
-            .count() as u64
+            .count()
+            .try_into()
+            .unwrap_or(u64::MAX)
     }
 
     /// Sets the ring pace (raised to the band's minimum rate).
@@ -808,7 +818,12 @@ impl Ledger {
         now: Duration,
     ) -> ReserveOutcome {
         self.update_latch();
-        self.judge(now);
+        if self.judge(now) {
+            // The stall ended with this reading: the waiters it held are
+            // granted (or paced) first, so this request queues behind granted
+            // ones instead of being parked for "space" (review S1).
+            self.grant_waiters(now);
+        }
         if class == ReserveClass::Hole {
             // Frees space: no limit, no pace, no latch (ADR-32, P4). Only the
             // unsynced source can make it wait (review S-6).

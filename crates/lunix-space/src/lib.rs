@@ -119,8 +119,9 @@
 //! * A quiesce ([`begin_close`](LunixSpace::begin_close)) ends the stall:
 //!   the queues must drain.
 //!
-//! Lock order: this gate's mutex, then the source's atomics. The source must
-//! not block and must not call the gate.
+//! Lock order: this gate's mutex, then the source's atomics (the whole order
+//! of the engine and the gate is at the top of `lunix-engine/src/coord.rs`).
+//! The source must not block and must not call the gate.
 //!
 //! # The bounded stop (ADR-32)
 //!

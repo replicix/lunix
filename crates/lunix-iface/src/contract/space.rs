@@ -318,6 +318,59 @@ pub fn headroom_is_not_for_writes<G: SpaceGate, M: Fn(SpaceSetup, Arc<ManualCloc
     assert_eq!(held(&*g, SpaceKind::Commits), 30);
 }
 
+/// A [`ReserveClass::Hole`] reservation (a DISCARD or WRITE_ZEROES record) is
+/// never refused for space and never paced: at the limit, with the volume
+/// latched full, in `wait` mode and inside the band alike it is `Reserved` at
+/// once, and its charge may exceed the limit (the record frees space). Review
+/// S5: the reference fake used to ignore the class.
+pub fn a_hole_is_never_refused_or_paced_for_space<
+    G: SpaceGate,
+    M: Fn(SpaceSetup, Arc<ManualClock>) -> Arc<G>,
+>(
+    make: &M,
+) {
+    const J: SpaceKind = SpaceKind::JournalReserved;
+    for on_full in [OnFull::Error, OnFull::Wait] {
+        let clock = Arc::new(ManualClock::new(lunix_format::TimeMs(0)));
+        let g = make(SpaceSetup::new(100, 0, on_full), clock.clone());
+        let now = clock.monotonic();
+        reserved(g.reserve(J, 100, None).expect("fill to the limit"));
+        let held_before = held(&*g, J);
+        assert_eq!(held_before, 100);
+        for i in 1..=3u64 {
+            let o = g
+                .reserve_since(J, 64, None, now, ReserveClass::Hole)
+                .expect("reserve a hole at the limit");
+            reserved(o);
+            assert_eq!(held(&*g, J), held_before + 64 * i, "{on_full:?}: charged");
+        }
+        // Nothing short of the limit is parked behind it either.
+        assert_eq!(g.snapshot().waiters, 0, "{on_full:?}");
+    }
+    // Inside the band of a gate that has one (8 MiB of headroom under a soft
+    // mark of 32 MiB): holes are not paced however many bulk reservations
+    // spent the bucket.
+    let clock = Arc::new(ManualClock::new(lunix_format::TimeMs(0)));
+    let g = make(SpaceSetup::new(64 << 20, 0, OnFull::Wait), clock.clone());
+    g.charge(K, 56 << 20).expect("charge");
+    let now = clock.monotonic();
+    let mut waiters = Vec::new();
+    for _ in 0..4 {
+        if let ReserveOutcome::Paced(w) | ReserveOutcome::Parked(w) = g
+            .reserve_since(J, 1 << 20, None, now, ReserveClass::Bulk)
+            .expect("reserve")
+        {
+            waiters.push(w);
+        }
+    }
+    for _ in 0..8 {
+        reserved(
+            g.reserve_since(J, 64, None, now, ReserveClass::Hole)
+                .expect("reserve a hole in the band"),
+        );
+    }
+}
+
 /// After `fatal_io` the volume is read-only and reservations fail.
 pub fn fatal_io_makes_the_volume_read_only<
     G: SpaceGate,

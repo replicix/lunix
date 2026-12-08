@@ -353,6 +353,13 @@ impl LunixSpace {
     /// (`TimedOut`, answered `ENOSPC`), and later reservations that do not
     /// fit fail at once, so the queues can drain. One-way: the gate of a
     /// quiesced volume is not reopened.
+    ///
+    /// It admits the writes held at `B_max` (bounded by the queue depth, above
+    /// `B_max`); it does not fail them (review N-5). With a detach the engine's
+    /// write latch decides what becomes of them: a grant that reaches a queue
+    /// after the latch is given back and the write parks, one that reached it
+    /// before is journalled and is covered by the detach's final cuts. The
+    /// shutdown that follows fails what still waits.
     pub fn begin_close(&self) {
         let now = self.sh.clock.monotonic();
         let mut st = lock(&self.sh.st);
