@@ -2430,6 +2430,7 @@ dependencies = [
  "lunix-journal",
  "lunix-map",
  "lunix-overlay",
+ "lunix-s3",
  "lunix-space",
  "lunix-store",
  "lunix-testkit",
