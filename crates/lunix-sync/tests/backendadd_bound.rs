@@ -1,13 +1,21 @@
 //! M9 C14: `add_barrier_bounded`. The barrier's time is judged on virtual
-//! time with a fixed round trip per commit PUT: every PUT of a commit is held
-//! at the bucket, and a pump that sees a settled set of parked PUTs moves the
-//! clock by one round trip and lets them all go. Parallel PUTs then cost one
-//! round trip together and sequential ones one each, whatever the machine does.
-//! Plan bound: 3 PUT round trips (the window, the EPOCH, the CONFIG) plus the
-//! last delta's transfer plus 1 s. That count holds while the window fits the
-//! flush lane's connections; a longer window costs one more round trip per
-//! `flush_conns` commits, which the test computes from the client's own setting
-//! (the sequential cost is what it must stay under).
+//! time with a fixed round trip per request of the barrier's chain: every
+//! request is held at the bucket until the batch the code issues at that moment
+//! has arrived (the window's commits `min(flush_conns, left)` at a time, then
+//! one request per step), and the pump then moves the clock by one round trip
+//! and lets the batch go. Parallel PUTs cost one round trip together and
+//! sequential ones one each, whatever the machine does; no batch is guessed
+//! from timing.
+//!
+//! The chain of the barrier for a window of `k` commits is the window
+//! (`ceil(k / flush_conns)` round trips), the flip's lease renewal (one PUT,
+//! S-1), the EPOCH (one PUT), the CONFIG (one PUT) and the publisher's GET of
+//! its base commit (`begin`): `ceil(k / flush_conns) + 2` commit-PUT round trips
+//! (3 for `k <= flush_conns`, the plan's figure) and two more for the lease and
+//! the base read. What the publisher does after it is `Live` (confirming the
+//! EPOCH and the CONFIG by GET, the head) runs on its own thread and is not in
+//! the barrier's time, so it is not held. The bound is that count plus 1 s.
+//! (A delta of objects is not in this volume: the copy uploaded all of them.)
 
 mod backendadd_common;
 mod chain_common;
@@ -19,8 +27,8 @@ mod lease_common;
 #[path = "../../lunix-engine/tests/async_common/stack.rs"]
 mod stack;
 
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use backendadd_common::*;
@@ -30,12 +38,8 @@ use lunix_iface::store::CommitStore;
 use lunix_s3fault::{Calls, Fault, OpKind, Select};
 use lunix_sync::backendadd::{MemIntentStore, Progress};
 
-/// One PUT's round trip on the virtual clock.
+/// One request's round trip on the virtual clock.
 const RTT: Duration = Duration::from_secs(1);
-
-/// Polls of an unchanged parked set before the pump calls it settled (CPU
-/// yields, no sleeps: the PUTs of one batch are issued together).
-const SETTLE: u32 = 50_000;
 
 /// Sets `done` and lets the pump finish when the test unwinds.
 struct Stop<'a>(&'a AtomicBool);
@@ -46,27 +50,38 @@ impl Drop for Stop<'_> {
     }
 }
 
-/// Moves the clock one round trip each time the parked PUTs settle, and lets
-/// them go. `rounds` counts the round trips it paid.
-fn pump(l: &Local, done: &AtomicBool, rounds: &AtomicU32) {
+/// What the pump saw: the kind and the key tail of each request, per batch.
+type Batches = Mutex<Vec<Vec<(OpKind, String)>>>;
+
+/// Moves the clock one round trip each time the batch the code issues has
+/// arrived at the bucket, and lets it go. The window's commits come
+/// `min(conns, left)` at a time (the flush lane's connections); every request
+/// after the window is a step of its own. A run that stops making progress for
+/// a minute is released and fails by the counts.
+fn pump(l: &Local, done: &AtomicBool, conns: usize, window: usize, batches: &Batches) {
     let bucket = &l.rig.env.bucket;
-    let (mut seen, mut stable) = (0usize, 0u32);
+    let mut left = window;
+    let mut quiet = std::time::Instant::now();
     while !done.load(Ordering::SeqCst) {
         let held = bucket.held();
-        if held.is_empty() {
-            (seen, stable) = (0, 0);
-        } else if held.len() == seen {
-            stable += 1;
-        } else {
-            (seen, stable) = (held.len(), 0);
-        }
-        if stable >= SETTLE {
+        let want = if left > 0 { conns.min(left) } else { 1 };
+        if held.len() >= want {
             l.rig.clock.advance(RTT);
+            let seen: Vec<(OpKind, String)> = held
+                .iter()
+                .map(|op| {
+                    let tail = op.key.rsplit('/').next().unwrap_or_default().to_owned();
+                    (op.kind, tail)
+                })
+                .collect();
+            left = left.saturating_sub(held.len());
+            lock(batches).push(seen);
             for op in held {
                 bucket.release(op.id);
             }
-            rounds.fetch_add(1, Ordering::SeqCst);
-            (seen, stable) = (0, 0);
+            quiet = std::time::Instant::now();
+        } else if quiet.elapsed() > Duration::from_secs(60) {
+            break;
         }
         std::thread::yield_now();
     }
@@ -102,8 +117,6 @@ fn barrier_bounded(fulls: u64) {
         let mut add = open_run(&l, l.add_config(), deps);
         run_copy(&mut add).expect("the copy");
 
-        // Every commit PUT of the barrier (the window, the EPOCH, the CONFIG)
-        // parks at the bucket until the pump pays its round trip.
         let tip = CommitStore::tip(&r.store).expect("tip").expect("a commit");
         assert_eq!(tip.0, fulls, "{mode:?}: genesis and the FULLs");
         let (_, floor) =
@@ -113,15 +126,21 @@ fn barrier_bounded(fulls: u64) {
             CommitSeq(0),
             "{mode:?}: the window is the whole chain"
         );
-        let conns = u32::try_from(host.backend.asynch().config().flush_conns).expect("small");
+        let conns_n = host.backend.asynch().config().flush_conns;
+        let conns = u32::try_from(conns_n).expect("small");
         let commits = u32::try_from(tip.0 + 1).expect("small");
         let window_rtts = commits.div_ceil(conns);
-        let bound = (window_rtts + 2) * RTT + Duration::from_secs(1);
-        let sequential = (commits + 2) * RTT;
+        // The window, the lease's renewal, the EPOCH, the CONFIG, the base read.
+        let chain = window_rtts + 4;
+        let bound = chain * RTT + Duration::from_secs(1);
+        let sequential = (commits + 4) * RTT;
         assert!(
             sequential > bound,
             "{mode:?}: the bound can tell sequential PUTs apart"
         );
+        // Held at the bucket until the pump pays the round trip: every commit
+        // PUT (the window, the EPOCH, the CONFIG), the lease's renewal and the
+        // GET of the publisher's base commit.
         for s in 0..=tip.0 + 2 {
             host.handle.script(
                 Select::Kind(OpKind::Put),
@@ -130,10 +149,23 @@ fn barrier_bounded(fulls: u64) {
                 Fault::Hold,
             );
         }
-        let (done, rounds) = (AtomicBool::new(false), AtomicU32::new(0));
+        host.handle.script(
+            Select::Kind(OpKind::Put),
+            "lease",
+            Calls::Every,
+            Fault::Hold,
+        );
+        host.handle.script(
+            Select::Kind(OpKind::Get),
+            &paths::commit(tip),
+            Calls::Every,
+            Fault::Hold,
+        );
+        let done = AtomicBool::new(false);
+        let batches: Batches = Mutex::new(Vec::new());
         let result = std::thread::scope(|s| {
             let _stop = Stop(&done);
-            s.spawn(|| pump(&l, &done, &rounds));
+            s.spawn(|| pump(&l, &done, conns_n, commits as usize, &batches));
             let mut out = None;
             for _ in 0..256 {
                 match add.step_with(&l.eng(&r.engine)).expect("step") {
@@ -145,6 +177,8 @@ fn barrier_bounded(fulls: u64) {
                     _ => {}
                 }
             }
+            // The publisher's own requests after `Live` are not held.
+            host.handle.clear();
             out
         });
         assert_eq!(
@@ -154,15 +188,39 @@ fn barrier_bounded(fulls: u64) {
         );
         let f = add.finish().expect("done");
         let took = f.status.barrier_time.expect("the barrier's time");
-        let paid = rounds.load(Ordering::SeqCst);
         stack::with_clock_kick(&l.rig.clock, || f.publisher.shutdown());
         l.pumped(|| f.authority.stop_renewer());
-        assert!(
-            paid >= window_rtts + 2,
-            "{mode:?}: the window, the EPOCH and the CONFIG each cost a round trip: {paid}"
+
+        // The batches the pump paid: the window, then one request per step, in
+        // the order of the chain.
+        let seen = lock(&batches).clone();
+        let paid = u32::try_from(seen.len()).expect("small");
+        let window: usize = seen.iter().take(window_rtts as usize).map(Vec::len).sum();
+        assert_eq!(
+            window, commits as usize,
+            "{mode:?}: the window's commits, in {window_rtts} batches of at most {conns}: {seen:?}"
         );
+        let tail: Vec<(OpKind, String)> = seen[window_rtts as usize..]
+            .iter()
+            .map(|b| {
+                assert_eq!(b.len(), 1, "{mode:?}: one request per step: {b:?}");
+                b[0].clone()
+            })
+            .collect();
+        let name = |seq: u64| format!("{:016x}", seq);
+        assert_eq!(
+            tail,
+            vec![
+                (OpKind::Put, "lease".to_owned()),
+                (OpKind::Put, name(tip.0 + 1)),
+                (OpKind::Put, name(tip.0 + 2)),
+                (OpKind::Get, name(tip.0)),
+            ],
+            "{mode:?}: the lease, the EPOCH, the CONFIG, the base read"
+        );
+        assert_eq!(paid, chain, "{mode:?}: every round trip was paid");
         assert!(
-            took >= (window_rtts + 2) * RTT,
+            took >= chain * RTT,
             "{mode:?}: the pump's time is in it: {took:?}"
         );
         assert!(
