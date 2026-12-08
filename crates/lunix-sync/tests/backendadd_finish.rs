@@ -239,7 +239,8 @@ fn add_idle_then_first_write_is_not_stalled() {
         pressure.unsynced_bytes(),
     );
     let done = stack::with_clock_kick(&l.rig.clock, || {
-        f.publisher.drain(CommitSeq(config_slot), Duration::from_secs(60))
+        f.publisher
+            .drain(CommitSeq(config_slot), Duration::from_secs(60))
     });
     // After the P5 of the EPOCH and the CONFIG: the tail only.
     let (level, unsynced) = (pressure.level(), pressure.unsynced_bytes());

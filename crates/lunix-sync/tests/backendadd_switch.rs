@@ -218,11 +218,12 @@ fn switch_authority_arm_last_needs_the_other_three_armed() {
     let pins = SwitchPins::new(Arc::new(PinUnion::default()));
     let pressure = SwitchPressure::new();
     let observer = SwitchObserver::new();
-    let refused = |s: &SwitchAuthority, pins: &SwitchPins, pr: &SwitchPressure, ob: &SwitchObserver| {
-        assert_eq!(s.arm_last(&auth, pins, pr, ob), Err(SwitchError::NotLast));
-        assert!(!s.is_armed(), "a refused arm arms nothing");
-        assert_eq!(s.fence(), FenceState::Live);
-    };
+    let refused =
+        |s: &SwitchAuthority, pins: &SwitchPins, pr: &SwitchPressure, ob: &SwitchObserver| {
+            assert_eq!(s.arm_last(&auth, pins, pr, ob), Err(SwitchError::NotLast));
+            assert!(!s.is_armed(), "a refused arm arms nothing");
+            assert_eq!(s.fence(), FenceState::Live);
+        };
     refused(&s, &pins, &pressure, &observer);
     pins.arm(Arc::new(PinUnion::default())).expect("pins");
     refused(&s, &pins, &pressure, &observer);

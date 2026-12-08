@@ -261,7 +261,9 @@ fn add_barrier_mark_fails_closed_and_releases() {
         }
     }
     ghost.on.store(true, Ordering::SeqCst);
-    let err = add.step_with(&l.eng(&r.engine)).expect_err("damage under the hold");
+    let err = add
+        .step_with(&l.eng(&r.engine))
+        .expect_err("damage under the hold");
     assert!(
         matches!(err, AddError::LocalObjectMissing { .. }),
         "{err:?}"
@@ -289,7 +291,9 @@ fn add_barrier_refuses_a_slot_with_other_bytes() {
         }
     }
     l.rig.env.put(2, b"someone else's commit");
-    let err = add.step_with(&l.eng(&r.engine)).expect_err("a foreign slot");
+    let err = add
+        .step_with(&l.eng(&r.engine))
+        .expect_err("a foreign slot");
     assert!(matches!(err, AddError::BucketNotEmpty { .. }), "{err:?}");
     assert!(!add.status().held);
     assert!(matches!(intent_phase(&intents), Phase::Copying { .. }));
@@ -330,7 +334,9 @@ fn add_barrier_fenced_before_the_flip_holds_nothing() {
         .expect("steal");
     let _ = a.renew_once();
     assert_eq!(a.fence(), FenceState::Fenced);
-    let p = add.step_with(&l.eng(&r.engine)).expect("the barrier declines");
+    let p = add
+        .step_with(&l.eng(&r.engine))
+        .expect("the barrier declines");
     assert_eq!(
         p,
         Progress::BarrierAborted {

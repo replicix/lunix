@@ -24,12 +24,12 @@ use std::sync::Arc;
 use backendadd_common::*;
 use flip::{data_keys, expected_keys, open_run, Local, Run};
 use lunix_format::{CryptoMode, FamilyId};
-use lunix_iface::sync::AuthorityState;
 use lunix_iface::store::CommitStore;
+use lunix_iface::sync::AuthorityState;
 use lunix_iface::sync::ControlCommits;
 use lunix_sync::backendadd::{
-    open_plan, BackendAdd, AddError, ChainFacts, HeldClass, IntentStore, MemIntentStore, OpenPlan, Phase,
-    Progress, CLAIM_POINTS, POINTS,
+    open_plan, AddError, BackendAdd, ChainFacts, HeldClass, IntentStore, MemIntentStore, OpenPlan,
+    Phase, Progress, CLAIM_POINTS, POINTS,
 };
 use world::{Leased, W};
 
@@ -206,8 +206,9 @@ fn drive_to(
     for _ in 0..256 {
         let p = add.step_with(&l.eng(&r.engine))?;
         match (to, p) {
-            (To::Commits, Progress::CommitsPut { .. })
-            | (To::Done, Progress::Done { .. }) => return Ok(p),
+            (To::Commits, Progress::CommitsPut { .. }) | (To::Done, Progress::Done { .. }) => {
+                return Ok(p)
+            }
             (_, Progress::Stuck { reason }) => panic!("stuck: {reason:?}"),
             _ => {}
         }
@@ -371,7 +372,12 @@ fn add_resume_at_every_crash_point() {
                         .volume_key(&lunix_format::paths::commit(lunix_format::CommitSeq(*s)))
                         .expect("key");
                     assert_eq!(
-                        c.host.backend.get(&key, 1 << 24).expect("commit").body.to_vec(),
+                        c.host
+                            .backend
+                            .get(&key, 1 << 24)
+                            .expect("commit")
+                            .body
+                            .to_vec(),
                         CommitStore::get(&c.r.store, lunix_format::CommitSeq(*s)).expect("local"),
                         "{tag}: commit {s}"
                     );
@@ -527,7 +533,10 @@ fn flip_cell(mode: CryptoMode, kill: Option<(&str, u64)>) -> Local {
     let tag = format!("{mode:?} {point}#{nth}");
     let err = res.expect_err(&format!("{tag}: the cell did not kill"));
     assert!(matches!(err, AddError::Point(_)), "{tag}: {err:?}");
-    assert!(l.points.killed.load(Ordering::SeqCst), "{tag}: no kill fired");
+    assert!(
+        l.points.killed.load(Ordering::SeqCst),
+        "{tag}: no kill fired"
+    );
     drop(add);
 
     let ev = evidence(point);
@@ -563,12 +572,35 @@ fn flip_cell(mode: CryptoMode, kill: Option<(&str, u64)>) -> Local {
             (config - 1, config)
         }
     };
-    assert_eq!(on_bucket(epoch_slot), ev.epoch_on_bucket, "{tag}: EPOCH on the bucket");
-    assert_eq!(on_bucket(config_slot), ev.config_on_bucket, "{tag}: CONFIG on the bucket");
-    assert_eq!(tip.0 >= epoch_slot, ev.epoch_local, "{tag}: the local EPOCH");
-    assert_eq!(tip.0 >= config_slot, ev.config_local, "{tag}: the local CONFIG");
+    assert_eq!(
+        on_bucket(epoch_slot),
+        ev.epoch_on_bucket,
+        "{tag}: EPOCH on the bucket"
+    );
+    assert_eq!(
+        on_bucket(config_slot),
+        ev.config_on_bucket,
+        "{tag}: CONFIG on the bucket"
+    );
+    assert_eq!(
+        tip.0 >= epoch_slot,
+        ev.epoch_local,
+        "{tag}: the local EPOCH"
+    );
+    assert_eq!(
+        tip.0 >= config_slot,
+        ev.config_local,
+        "{tag}: the local CONFIG"
+    );
     match (ev.plan, plan.clone()) {
-        (Expect::Held(class), OpenPlan::Held { class: got, mark, lease_epoch }) => {
+        (
+            Expect::Held(class),
+            OpenPlan::Held {
+                class: got,
+                mark,
+                lease_epoch,
+            },
+        ) => {
             assert_eq!(class, got, "{tag}");
             let p = phase.expect("an intent");
             assert_eq!(p.mark(), Some(&mark), "{tag}");
@@ -577,7 +609,11 @@ fn flip_cell(mode: CryptoMode, kill: Option<(&str, u64)>) -> Local {
         (Expect::Finish, OpenPlan::Finish) | (Expect::NoAdd, OpenPlan::NoAdd) => {}
         (want, got) => panic!("{tag}: wanted {want:?}, the plan is {got:?}"),
     }
-    assert_eq!(plan.start_held(), matches!(ev.plan, Expect::Held(_)), "{tag}");
+    assert_eq!(
+        plan.start_held(),
+        matches!(ev.plan, Expect::Held(_)),
+        "{tag}"
+    );
     if point == FINAL_POINT {
         // Nothing to restart: no record, and the bucket is a volume another
         // host can discover: the chain verifies up to the CONFIG.
