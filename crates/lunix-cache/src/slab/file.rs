@@ -130,6 +130,19 @@ impl Appender {
         self.next
     }
 
+    /// Spends and returns the next file number, for a file another writer
+    /// creates (the rewrite's copy).
+    ///
+    /// # Errors
+    /// The numbers are exhausted.
+    pub fn take_number(&mut self) -> std::io::Result<u32> {
+        let n = self.next;
+        self.next = n
+            .checked_add(1)
+            .ok_or_else(|| std::io::Error::other("slab file numbers are exhausted"))?;
+        Ok(n)
+    }
+
     /// True when an entry of `entry_len` bytes (header included) would start a
     /// new file now.
     pub fn needs_new_file(&self, entry_len: u64) -> bool {

@@ -530,3 +530,149 @@ fn a_gate_that_refuses_skips_the_insert_and_charges_nothing() {
     assert_eq!(st.file_bytes, cached(&g));
     assert!(!s.contains(&key(2)));
 }
+
+/// A node key and its payload of `len` bytes.
+fn node(seg: u64, off: u32, len: u32) -> (Key, Vec<u8>) {
+    (
+        Key::node(seg, off, len),
+        vec![u8::try_from(off % 251).expect("small"); len as usize],
+    )
+}
+
+/// A file that fills exactly (`FILE_LEN`): a live node of `x` bytes and a
+/// dead one that takes the rest, then a second file that takes the appends.
+const FILE_LEN: u64 = 544;
+
+fn sparse_case(dir: &Path, gate: Arc<MemSpace>, x: u32) -> (Slab, Key, Key) {
+    let s = Slab::open(
+        Arc::new(OsIo),
+        dir,
+        SlabConfig::new(OVH).with_file_len(FILE_LEN),
+        gate,
+    )
+    .expect("open");
+    let (a, pa) = node(1, 0, x);
+    let (b, pb) = node(1, 1000, 456 - x);
+    assert_eq!(s.insert(a, &pa), InsertOutcome::Stored);
+    assert_eq!(s.insert(b, &pb), InsertOutcome::Stored);
+    let (c, pc) = node(2, 0, 100);
+    assert_eq!(s.insert(c, &pc), InsertOutcome::Stored);
+    assert_eq!(s.file_numbers(), [1, 2], "the first file is exactly full");
+    assert!(s.remove(&b));
+    (s, a, c)
+}
+
+#[test]
+fn a_file_is_rewritten_below_a_quarter_live_and_not_at_or_above() {
+    for (x, rewritten) in [(99u32, true), (100, false), (101, false)] {
+        let dir = tempfile::tempdir().expect("tmp");
+        let (s, a, _) = sparse_case(dir.path(), gate(), x);
+        let st = s.stats();
+        assert_eq!(
+            st.file_bytes,
+            FILE_LEN + FILE_HEADER_LEN + ENTRY_HEADER_LEN as u64 + 100
+        );
+        let r = s.maintain_step().expect("step");
+        assert_eq!(
+            matches!(r, Maintained::Rewritten { .. }),
+            rewritten,
+            "x = {x}: {r:?}"
+        );
+        let mut out = Vec::new();
+        assert!(s.get(&a, &mut out), "x = {x}: the live entry is served");
+        assert_eq!(out, node(1, 0, x).1);
+    }
+}
+
+#[test]
+fn a_rewrite_moves_live_entries_releases_the_old_file_and_survives_a_restart() {
+    let dir = tempfile::tempdir().expect("tmp");
+    let g = gate();
+    let (s, a, c) = sparse_case(dir.path(), Arc::clone(&g), 99);
+    let r = s.maintain_step().expect("step");
+    assert_eq!(
+        r,
+        Maintained::Rewritten {
+            file: 1,
+            new_file: 3,
+            kept: 1,
+            dropped: 0
+        }
+    );
+    assert_eq!(s.file_numbers(), [2, 3]);
+    assert!(!s.file_path(1).exists());
+    let st = s.stats();
+    assert_eq!(
+        st.file_bytes,
+        cached(&g),
+        "the old file's bytes are released"
+    );
+    assert_eq!(
+        st.file_bytes,
+        2 * FILE_HEADER_LEN + (ENTRY_HEADER_LEN as u64 + 99) + ENTRY_HEADER_LEN as u64 + 100
+    );
+    assert_eq!((st.rewrites, st.rewrite_kept, st.files_deleted), (1, 1, 1));
+    let mut out = Vec::new();
+    assert!(s.get(&a, &mut out) && s.get(&c, &mut out));
+    assert_eq!(s.maintain_step().expect("step"), Maintained::Idle);
+    drop(s);
+    let fresh = gate();
+    let s = open_with(dir.path(), Arc::clone(&fresh));
+    assert!(s.get(&a, &mut out), "the checkpoint names the copy");
+    assert_eq!(s.stats().header_reads, 0);
+    assert_eq!(s.file_numbers(), [2, 3]);
+    assert_eq!(cached(&fresh), s.stats().file_bytes);
+}
+
+#[test]
+fn a_file_no_entry_names_is_deleted_and_released() {
+    let dir = tempfile::tempdir().expect("tmp");
+    let g = gate();
+    let (s, a, _) = sparse_case(dir.path(), Arc::clone(&g), 99);
+    assert!(s.remove(&a));
+    let before = s.stats().file_bytes;
+    let r = s.maintain_step().expect("step");
+    assert_eq!(r, Maintained::Deleted { file: 1 });
+    assert_eq!(s.stats().file_bytes, before - FILE_LEN);
+    assert_eq!(cached(&g), s.stats().file_bytes);
+    assert_eq!(s.file_numbers(), [2]);
+    assert_eq!(s.maintain_step().expect("step"), Maintained::Idle);
+}
+
+#[test]
+fn a_rewrite_does_not_carry_a_bad_entry_over() {
+    let dir = tempfile::tempdir().expect("tmp");
+    let (s, a, _) = sparse_case(dir.path(), gate(), 99);
+    flip(
+        &s.file_path(1),
+        FILE_HEADER_LEN + ENTRY_HEADER_LEN as u64 + 5,
+    );
+    let r = s.maintain_step().expect("step");
+    assert_eq!(
+        r,
+        Maintained::Rewritten {
+            file: 1,
+            new_file: 3,
+            kept: 0,
+            dropped: 1
+        }
+    );
+    assert!(!s.contains(&a));
+    assert_eq!(s.stats().rewrite_dropped, 1);
+    // The empty copy is the newest number and stays; it is not copied again.
+    assert_eq!(s.maintain_step().expect("step"), Maintained::Idle);
+}
+
+#[test]
+fn an_empty_newest_file_is_not_rewritten_in_a_loop() {
+    let dir = tempfile::tempdir().expect("tmp");
+    let (s, a, c) = sparse_case(dir.path(), gate(), 99);
+    assert!(s.remove(&a));
+    assert!(s.remove(&c));
+    let mut steps = 0;
+    while s.maintain_step().expect("step") != Maintained::Idle {
+        steps += 1;
+        assert!(steps < 5, "maintenance does not settle");
+    }
+    assert!(s.stats().entries == 0);
+}

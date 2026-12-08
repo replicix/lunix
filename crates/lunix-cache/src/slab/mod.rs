@@ -87,6 +87,31 @@ impl SlabConfig {
     }
 }
 
+/// What one [`Slab::maintain_step`] did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[must_use]
+pub enum Maintained {
+    /// Nothing is below the threshold.
+    Idle,
+    /// A file no entry names was deleted and its bytes released.
+    Deleted {
+        /// The file.
+        file: u32,
+    },
+    /// A sparse file was copied to a new one and deleted.
+    Rewritten {
+        /// The old file.
+        file: u32,
+        /// The copy.
+        new_file: u32,
+        /// Entries copied.
+        kept: u64,
+        /// Entries that failed their checks while being copied and were
+        /// dropped.
+        dropped: u64,
+    },
+}
+
 /// What [`Slab::insert`] did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[must_use]
@@ -176,7 +201,20 @@ counters! {
     tombstone_failures,
     /// Inserts the space gate refused.
     insert_skipped_space,
+    /// Files rewritten.
+    rewrites,
+    /// Entries copied by rewrites.
+    rewrite_kept,
+    /// Entries a rewrite found bad and did not copy.
+    rewrite_dropped,
+    /// Files deleted because no entry named them.
+    files_deleted,
 }
+
+/// A file is rewritten when less than a quarter of its bytes are live.
+const SPARSE_DIVISOR: u64 = 4;
+/// Bytes the rewrite buffers before it writes.
+const COPY_BATCH: usize = 1 << 20;
 
 #[derive(Debug)]
 struct FileInfo {
@@ -205,6 +243,7 @@ pub struct Slab {
     append: Mutex<Appender>,
     state: Mutex<State>,
     cp: Mutex<()>,
+    maint: Mutex<()>,
     closed: AtomicBool,
     counters: Counters,
 }
@@ -249,6 +288,25 @@ fn check_entry(key: &Key, ovh: u32, buf: &[u8]) -> std::result::Result<(), entry
     }
     h.check_len(ovh)?;
     h.check_payload(buf.get(ENTRY_HEADER_LEN..).unwrap_or(&[]))
+}
+
+/// What a maintenance step will do.
+#[derive(Clone, Copy, Debug)]
+enum Plan {
+    Idle,
+    Delete(u32),
+    Rewrite(u32),
+}
+
+/// A finished copy: the new file and where each entry went.
+struct Copied {
+    number: u32,
+    handle: Arc<dyn SlabFile>,
+    len: u64,
+    /// `(key, old offset, new offset)`.
+    moved: Vec<(Key, u64, u64)>,
+    /// `(key, old offset)` of entries that failed their checks.
+    bad: Vec<(Key, u64)>,
 }
 
 /// What open learned about one file.
@@ -505,6 +563,7 @@ impl Slab {
                 dirty,
             }),
             cp: Mutex::new(()),
+            maint: Mutex::new(()),
             closed: AtomicBool::new(false),
             counters,
         };
@@ -828,6 +887,284 @@ impl Slab {
         }
         self.counters.fill(&mut s);
         s
+    }
+
+    /// Reclaims the space of at most one file: deletes a file no entry names,
+    /// or copies the live entries of the sparsest file below 25 % live (the
+    /// newest file, which takes appends, is never touched) to a new file,
+    /// checkpoints, deletes the old file and releases its bytes. The copy is
+    /// charged with `charge` first and the old file is released after; it never
+    /// calls `reserve`. It runs on the ladder's thread (M12): the state lock is
+    /// held for index edits only, the copy and the checkpoint run outside it.
+    /// A crash anywhere leaves both files or one, and open sorts it out: the
+    /// checkpoint names the entries' files, and a file it does not know is
+    /// scanned for entries the index lacks.
+    ///
+    /// # Errors
+    /// The host error or the gate's; the slab stays consistent (the old file
+    /// stays and is retried).
+    pub fn maintain_step(&self) -> Result<Maintained> {
+        let _one = lock(&self.maint);
+        let plan = {
+            let app = lock(&self.append);
+            let active = app.active_file();
+            let st = lock(&self.state);
+            self.plan(&st, active)
+        };
+        match plan {
+            Plan::Idle => Ok(Maintained::Idle),
+            Plan::Delete(file) => {
+                self.delete_file(file)?;
+                Ok(Maintained::Deleted { file })
+            }
+            Plan::Rewrite(file) => self.rewrite(file),
+        }
+    }
+
+    fn plan(&self, st: &State, active: Option<u32>) -> Plan {
+        let newest = st.files.keys().next_back().copied();
+        let mut sparsest: Option<(u32, u64, u64)> = None;
+        for (n, f) in &st.files {
+            if Some(*n) == active {
+                continue;
+            }
+            if f.live == 0 {
+                if Some(*n) != newest {
+                    return Plan::Delete(*n);
+                }
+                // The newest number stays (never reused); an empty file of it
+                // is only worth a copy when it holds more than its header.
+                if f.len > FILE_HEADER_LEN && sparsest.is_none() {
+                    sparsest = Some((*n, 0, f.len));
+                }
+                continue;
+            }
+            if f.live.saturating_mul(SPARSE_DIVISOR) < f.len {
+                let sparser = sparsest.is_none_or(|(_, live, len)| {
+                    u128::from(f.live) * u128::from(len) < u128::from(live) * u128::from(f.len)
+                });
+                if sparser {
+                    sparsest = Some((*n, f.live, f.len));
+                }
+            }
+        }
+        sparsest.map_or(Plan::Idle, |(n, _, _)| Plan::Rewrite(n))
+    }
+
+    /// Deletes a file no entry names.
+    fn delete_file(&self, file: u32) -> Result<()> {
+        let path = self.dir.join(file_name(file));
+        let len = {
+            let st = lock(&self.state);
+            match st.files.get(&file) {
+                Some(f) if f.live == 0 => f.len,
+                // Something indexed it meanwhile: leave it.
+                _ => return Ok(()),
+            }
+        };
+        self.io.remove(&path)?;
+        {
+            let mut st = lock(&self.state);
+            st.files.remove(&file);
+            st.dirty.remove(&file);
+        }
+        self.space.release(SpaceKind::Cache, len);
+        bump(&self.counters.files_deleted);
+        Ok(())
+    }
+
+    fn rewrite(&self, file: u32) -> Result<Maintained> {
+        let (src, src_len, mut wanted) = {
+            let st = lock(&self.state);
+            let Some(f) = st.files.get(&file) else {
+                return Ok(Maintained::Idle);
+            };
+            let wanted: Vec<(Key, u64)> = st
+                .index
+                .iter()
+                .filter(|(_, loc)| loc.file == file)
+                .map(|(k, loc)| (*k, loc.off))
+                .collect();
+            (Arc::clone(&f.handle), f.len, wanted)
+        };
+        wanted.sort_unstable_by_key(|(_, off)| *off);
+        let ovh = self.cfg.ovh;
+        let planned = wanted.iter().fold(FILE_HEADER_LEN, |sum, (k, _)| {
+            sum.saturating_add(entry_len(k, ovh).unwrap_or(0))
+        });
+        self.space.charge(SpaceKind::Cache, planned)?;
+        let copy = self.copy_entries(file, &src, &wanted);
+        let copied = match copy {
+            Ok(c) => c,
+            Err(e) => {
+                self.space.release(SpaceKind::Cache, planned);
+                return Err(e);
+            }
+        };
+        if copied.len < planned {
+            self.space.release(SpaceKind::Cache, planned - copied.len);
+        }
+        crashpoint!("slab.rewrite.after_copy");
+        // The swap: entries still where the snapshot saw them move to the
+        // copy; any other changed meanwhile (removed, replaced) and its copy
+        // is dead.
+        let mut stale: Vec<(Key, u64)> = Vec::new();
+        {
+            let mut st = lock(&self.state);
+            let mut live = 0u64;
+            for (key, old, new) in &copied.moved {
+                let still = st
+                    .index
+                    .get(key)
+                    .is_some_and(|l| l.file == file && l.off == *old);
+                if still {
+                    st.index.insert(
+                        *key,
+                        Loc {
+                            file: copied.number,
+                            off: *new,
+                        },
+                    );
+                    live = live.saturating_add(entry_len(key, ovh).unwrap_or(0));
+                } else {
+                    stale.push((*key, *new));
+                }
+            }
+            for (key, old) in &copied.bad {
+                if st
+                    .index
+                    .get(key)
+                    .is_some_and(|l| l.file == file && l.off == *old)
+                {
+                    st.index.remove(key);
+                }
+            }
+            st.files.insert(
+                copied.number,
+                FileInfo {
+                    handle: Arc::clone(&copied.handle),
+                    len: copied.len,
+                    live,
+                },
+            );
+            if let Some(f) = st.files.get_mut(&file) {
+                // Nothing names it now; a failed checkpoint leaves it for the
+                // zero-live deletion of a later step.
+                f.live = 0;
+            }
+            st.dirty.insert(copied.number);
+        }
+        let new_handle: Arc<dyn SlabFile> = Arc::clone(&copied.handle);
+        for (key, off) in &stale {
+            self.tombstone_by_key(
+                &new_handle,
+                Loc {
+                    file: copied.number,
+                    off: *off,
+                },
+                key,
+            );
+        }
+        let kept = u64::try_from(copied.moved.len()).unwrap_or(u64::MAX);
+        let dropped = u64::try_from(copied.bad.len()).unwrap_or(u64::MAX);
+        self.counters
+            .rewrite_kept
+            .fetch_add(kept, Ordering::Relaxed);
+        self.counters
+            .rewrite_dropped
+            .fetch_add(dropped, Ordering::Relaxed);
+        // The checkpoint names the copy and no longer lists the old file.
+        self.checkpoint()?;
+        crashpoint!("slab.rewrite.after_swap");
+        self.delete_file(file)?;
+        bump(&self.counters.rewrites);
+        tracing::info!(
+            file,
+            new_file = copied.number,
+            kept,
+            dropped,
+            src_len,
+            "slab: rewrote a sparse file"
+        );
+        Ok(Maintained::Rewritten {
+            file,
+            new_file: copied.number,
+            kept,
+            dropped,
+        })
+    }
+
+    /// Copies the entries of `file` listed in `wanted` (sorted by offset) to a
+    /// new file, checking each as it is read (the bytes are read anyway; a bad
+    /// one is not carried over), and syncs the copy.
+    fn copy_entries(
+        &self,
+        file: u32,
+        src: &Arc<dyn SlabFile>,
+        wanted: &[(Key, u64)],
+    ) -> Result<Copied> {
+        let number = lock(&self.append).take_number()?;
+        let path = self.dir.join(file_name(number));
+        let handle = self.io.open(&path, OpenMode::CreateNew)?;
+        let done = self.copy_into(file, src, wanted, number, &handle);
+        match done {
+            Ok(c) => Ok(c),
+            Err(e) => {
+                if let Err(rm) = self.io.remove(&path) {
+                    tracing::warn!(file = number, error = %rm, "slab: cannot remove a failed copy");
+                }
+                Err(e)
+            }
+        }
+    }
+
+    fn copy_into(
+        &self,
+        file: u32,
+        src: &Arc<dyn SlabFile>,
+        wanted: &[(Key, u64)],
+        number: u32,
+        handle: &Arc<dyn SlabFile>,
+    ) -> Result<Copied> {
+        let ovh = self.cfg.ovh;
+        let mut out = Copied {
+            number,
+            handle: Arc::clone(handle),
+            len: FILE_HEADER_LEN,
+            moved: Vec::new(),
+            bad: Vec::new(),
+        };
+        let mut batch: Vec<u8> = Vec::with_capacity(COPY_BATCH);
+        batch.extend_from_slice(&file::encode_file_header(number));
+        let mut batch_at = 0u64;
+        for (key, off) in wanted {
+            let Some(len) = entry_len(key, ovh).and_then(|l| usize::try_from(l).ok()) else {
+                out.bad.push((*key, *off));
+                continue;
+            };
+            let mut buf = vec![0u8; len];
+            bump(&self.counters.payload_reads);
+            src.read_at(*off, &mut buf)?;
+            if let Err(why) = check_entry(key, ovh, &buf) {
+                tracing::warn!(file, reason = %why, "slab: a rewrite found a bad entry and drops it");
+                bump(&self.counters.bad_entries);
+                out.bad.push((*key, *off));
+                continue;
+            }
+            if !batch.is_empty() && batch.len().saturating_add(buf.len()) > COPY_BATCH {
+                handle.write_at(batch_at, &batch)?;
+                batch_at = out.len;
+                batch.clear();
+            }
+            out.moved.push((*key, *off, out.len));
+            out.len = out
+                .len
+                .saturating_add(u64::try_from(buf.len()).unwrap_or(u64::MAX));
+            batch.extend_from_slice(&buf);
+        }
+        handle.write_at(batch_at, &batch)?;
+        handle.sync_data()?;
+        Ok(out)
     }
 
     /// Writes a checkpoint now.
