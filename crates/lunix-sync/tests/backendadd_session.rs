@@ -101,7 +101,10 @@ fn epoch_put_intent(tip_n: u64) -> Intent {
 /// `EpochPut` a drop releases it.
 #[test]
 fn add_session_drop_past_epoch_put_leaks_the_hold() {
-    for (phase_past, mode) in [(true, CryptoMode::Encrypted), (false, CryptoMode::Plain)] {
+    for (phase_past, mode) in [true, false]
+        .into_iter()
+        .flat_map(|p| all_modes().into_iter().map(move |m| (p, m)))
+    {
         let l = Local::new(mode, 16, 2);
         let mut r = l.open();
         flip::write_and_cut(&mut r, 0, 4, 10);

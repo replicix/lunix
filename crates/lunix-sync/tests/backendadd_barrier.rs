@@ -196,7 +196,13 @@ fn add_barrier_over_budget_aborts_and_retries() {
 /// with the hold dropped and the intent `Copying`.
 #[test]
 fn add_barrier_aborts_are_capped_at_five() {
-    let (l, r) = Local::with_data(CryptoMode::Integrity);
+    for mode in all_modes() {
+        cap_add_barrier_aborts_are_capped_at_five(mode);
+    }
+}
+
+fn cap_add_barrier_aborts_are_capped_at_five(mode: CryptoMode) {
+    let (l, r) = Local::with_data(mode);
     let host = l.rig.host("a");
     let intents = Arc::new(MemIntentStore::new());
     let deps = l.add_deps(&r, intents.clone(), &host, open_space());
@@ -230,7 +236,13 @@ fn add_barrier_aborts_are_capped_at_five() {
 /// the hold dropped, instead of looping to the driver's step bound.
 #[test]
 fn add_barrier_aborts_for_validity_are_capped_at_five() {
-    let (l, r) = Local::with_data(CryptoMode::Integrity);
+    for mode in all_modes() {
+        cap_add_barrier_aborts_for_validity_are_capped_at_five(mode);
+    }
+}
+
+fn cap_add_barrier_aborts_for_validity_are_capped_at_five(mode: CryptoMode) {
+    let (l, r) = Local::with_data(mode);
     let host = l.rig.host("a");
     let intents = Arc::new(MemIntentStore::new());
     let deps = l.add_deps(&r, intents.clone(), &host, open_space());
@@ -265,7 +277,13 @@ fn add_barrier_aborts_for_validity_are_capped_at_five() {
 /// barrier ends `Store` with the hold dropped, and the sixth stops typed.
 #[test]
 fn add_barrier_typed_errors_are_capped_at_five() {
-    let (l, r) = Local::with_data(CryptoMode::Integrity);
+    for mode in all_modes() {
+        cap_add_barrier_typed_errors_are_capped_at_five(mode);
+    }
+}
+
+fn cap_add_barrier_typed_errors_are_capped_at_five(mode: CryptoMode) {
+    let (l, r) = Local::with_data(mode);
     let host = l.rig.host("a");
     let intents = Arc::new(MemIntentStore::new());
     let deps = l.add_deps(&r, intents.clone(), &host, open_space());
