@@ -150,11 +150,14 @@ fn publisher(v: &gcvol::Vol) -> Pub {
         .commit_codec
         .open_commit(CommitSeq(0), &genesis)
         .expect("opens");
-    p.begin(&ReconciledTip::new(
-        CommitSeq(0),
-        *c.common(),
-        v.commit_codec.object_hash(&genesis),
-    ))
+    p.begin(
+        &ReconciledTip::new(
+            CommitSeq(0),
+            *c.common(),
+            v.commit_codec.object_hash(&genesis),
+        ),
+        0,
+    )
     .expect("begin");
     Pub { p, rig, host }
 }

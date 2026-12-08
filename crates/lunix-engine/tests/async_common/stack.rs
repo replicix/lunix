@@ -393,7 +393,7 @@ impl Stack {
         // has above it.
         let base = self.tip_link(&store, verified.tip.seq);
         live.publisher
-            .begin(&base)
+            .begin(&base, 0)
             .expect("begin at the bucket tip");
         match live.publisher.drain(local_tip, Duration::from_secs(3600)) {
             Ok(Drained::Done) => {}
