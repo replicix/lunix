@@ -44,6 +44,7 @@ mod coord;
 mod cut;
 mod deps;
 mod destage;
+mod detach;
 mod engine;
 mod error;
 mod flush;
@@ -60,6 +61,7 @@ pub use config::{CondemnOnCut, EngineConfig, OnJournalDamage};
 pub use cut::{CutStats, WriteStats, LATENCY_BUCKETS};
 pub use deps::{EngineDeps, EngineHooks, MapOpener, NoHooks, RollbackFloorStore};
 pub use destage::{DestageCtx, DestageFailure, DestageOutcome, Destager, Retry, SimpleDestager};
+pub use detach::{DetachLink, DetachOptions, DetachOutcome, Drained, ExpireReason};
 #[cfg(feature = "testsupport")]
 pub use engine::CoordHold;
 pub use engine::{AsyncStatus, CommitOutcome, Engine, GcStatusHandle, TipView, STALL_REASON};

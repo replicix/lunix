@@ -1252,6 +1252,8 @@ paths = ["crates/lunix-model/**", "docs/plans/v1/reports/p2-model.md", "tools/ow
 #        (ControlCommits for Engine, EngineConfig::start_held) and
 #        crates/lunix-iface/src/sync.rs (ControlHold::guard, the one accessor
 #        that lets the engine tell its own hold from another's)
+#   Run E, detach with release and the mode switch: crates/lunix-engine/src/detach.rs
+#        (the new file; config, error, engine and lib were already listed)
 [asyncmode]
 paths = [
   "crates/lunix-engine/src/coord.rs",
@@ -1289,4 +1291,5 @@ paths = [
   "crates/lunix-space/src/ledger.rs",
   "crates/lunix-space/src/lib.rs",
   "crates/lunix-space/tests/async_*.rs",
+  "crates/lunix-engine/src/detach.rs",
 ]

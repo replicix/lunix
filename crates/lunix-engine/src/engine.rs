@@ -974,6 +974,15 @@ impl Engine {
         self.inner.cache.clear()
     }
 
+    /// Ends GC on this engine for good (see `Inner::closing`). Before the
+    /// coordinator mutex: every GC entry checks the flag under that mutex, so
+    /// none starts after the final commit that follows.
+    pub(crate) fn begin_gc_close(&self) {
+        self.inner.closing.store(true, Ordering::Release);
+        let _g = lock(&self.inner.gc_wake.0);
+        self.inner.gc_wake.1.notify_all();
+    }
+
     pub(crate) fn stop_threads(&self) {
         if let Some((stop, handles)) = lock(&self.bg).take() {
             *lock(&stop.0) = true;
@@ -1097,13 +1106,7 @@ impl BlockEngine for Engine {
     /// requested pass waiting between its steps wakes and ends `Closed`, and
     /// no collector call starts after the final commit.
     fn quiesce(&self) -> Result<()> {
-        // Before the coordinator mutex: every GC entry checks the flag under
-        // that mutex, so none starts after the final commit below.
-        self.inner.closing.store(true, Ordering::Release);
-        {
-            let _g = lock(&self.inner.gc_wake.0);
-            self.inner.gc_wake.1.notify_all();
-        }
+        self.begin_gc_close();
         let mut co = self.inner.lock_coord();
         match self.inner.commit(&mut co, false, None, false)? {
             CommitOutcome::Committed { .. } | CommitOutcome::Idle => {}

@@ -18,10 +18,14 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use common::*;
-use lunix_engine::{OpenError, STALL_REASON};
+use lunix_engine::{
+    DetachLink, DetachOptions, DetachOutcome, Drained, ExpireReason, OpenError, STALL_REASON,
+};
 use lunix_format::journal::RecordKind;
 use lunix_format::local::{FreeFloor, OnFull, SpaceSettings};
+use lunix_format::CommitSeq;
 use lunix_iface::block::{IoOp, Tag};
+use lunix_iface::clock::{Clock, ManualClock};
 use lunix_iface::journal::record_bytes;
 use lunix_iface::space::{
     Ladder, LadderStep, LadderStepKind, PressureLevel, ReserveClass, ReserveOutcome, SpaceEvents,
@@ -843,4 +847,101 @@ fn the_async_status_reports_the_figures() {
         (PressureLevel::Stalled, Some(STALL_REASON))
     );
     rig.end();
+}
+
+/// The link of a partitioned host: the drain waits out its bound on the
+/// virtual clock and finds the bucket unreachable; a release is a failure of
+/// the test.
+struct PartitionedLink {
+    clock: Arc<ManualClock>,
+    calls: Mutex<Vec<String>>,
+}
+
+impl DetachLink for PartitionedLink {
+    fn drain(&self, target: CommitSeq, bound: Duration) -> lunix_iface::Result<Drained> {
+        lock(&self.calls).push(format!("drain {} within {bound:?}", target.0));
+        self.clock.advance(bound);
+        Ok(Drained::TimedOut)
+    }
+
+    fn release(&self) -> lunix_iface::Result<()> {
+        lock(&self.calls).push("release".into());
+        Ok(())
+    }
+}
+
+/// S-7: a detach while the writers stall at `B_max` and the bucket is
+/// partitioned ends within its bound with `LeftToExpire`, never a release:
+/// the final FULL is cut (the stalled writes were never acknowledged and are
+/// not in it), the lease is left alone, and a reopen holds every acknowledged
+/// write.
+#[test]
+fn detach_while_stalled() {
+    const BMAX: u64 = 4 << 20;
+    let bound = Duration::from_secs(2);
+    let mut rig = rig(BMAX, 4);
+    rig.p.partition();
+    let mut w = Writers::new(4);
+    for round in 0..200u64 {
+        w.step(&mut rig);
+        rig.v.clock.advance(Duration::from_secs(1));
+        if round % 8 == 7 {
+            rig.r.engine.commit_now(false).expect("local cut");
+        }
+    }
+    assert_eq!(w.waiting(), 4, "every queue is stalled at the cap");
+    assert_eq!(rig.status().stall, Some(STALL_REASON));
+    assert!(w.acked > 0, "writes were acknowledged before the stall");
+    let acked = w.oracle.clone();
+    let tip_before = rig.r.engine.tip().0;
+    let link = PartitionedLink {
+        clock: rig.v.clock.clone(),
+        calls: Mutex::default(),
+    };
+    let started = rig.v.clock.monotonic();
+    let out = rig
+        .r
+        .engine
+        .detach_async(
+            &link,
+            DetachOptions {
+                publish_bound: Some(bound),
+            },
+        )
+        .expect("detach");
+    let final_seq = rig.r.engine.tip().0;
+    assert!(final_seq > tip_before, "the final FULL was cut");
+    let st = rig.status();
+    assert!(st.unsynced_bytes >= BMAX, "{st:?}");
+    assert_eq!(
+        out,
+        DetachOutcome::LeftToExpire {
+            final_seq,
+            unpublished_bytes: st.unsynced_bytes,
+            why: ExpireReason::TimedOut
+        }
+    );
+    assert_eq!(
+        *lock(&link.calls),
+        vec![format!("drain {} within {bound:?}", final_seq.0)],
+        "the lease is not released"
+    );
+    assert_eq!(
+        rig.v.clock.monotonic() - started,
+        bound,
+        "the detach took its bound and no more"
+    );
+    // The stalled writes are neither acknowledged nor failed by the detach:
+    // the device's shutdown ends them.
+    assert_eq!(w.waiting(), 4);
+    assert!(w.failed.is_empty(), "{:?}", w.failed);
+    let Rig {
+        mut v, r, a, gate, ..
+    } = rig;
+    v.absorb(r.stop(), 1);
+    gate.g.shutdown();
+    v.gate = None;
+    a.set_epoch(2);
+    let mut r2 = v.open().map_err(|e| e.0).expect("reopen");
+    assert!(r2.read_all() == acked, "every acknowledged write, no other");
 }
