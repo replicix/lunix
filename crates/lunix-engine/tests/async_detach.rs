@@ -583,3 +583,105 @@ fn detach_latches_the_write_path() {
     assert!(!r.is_done(tag), "the write waits, it is not acknowledged");
     assert_eq!(r.journal.last_issued(), issued, "no write_seq was taken");
 }
+
+/// A link that makes the journal write a mark of its own while the final FULL
+/// is being published: marks on, then a group flush that raises the flushed
+/// watermark (the `FileJournal` does the same `mark_idle` after a flush group,
+/// outside the latch, as its flush coordinator's own `write_seq`).
+struct MarkLink<'a> {
+    inner: Link,
+    engine: &'a lunix_engine::Engine,
+    journal: Arc<lunix_testkit::MemJournal>,
+    mark_taken: AtomicU64,
+}
+
+impl DetachLink for MarkLink<'_> {
+    fn drain(&self, target: CommitSeq, bound: Duration) -> Result<Drained> {
+        let before = self.journal.last_issued();
+        self.journal.set_marks(true);
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.journal
+            .submit_group_flush(
+                before,
+                Box::new(move |r| {
+                    let _ = tx.send(r);
+                }),
+            )
+            .expect("submit the flush");
+        rx.recv_timeout(BOUND)
+            .expect("the flush completed")
+            .expect("the flush succeeded");
+        let after = self.journal.last_issued();
+        assert_eq!(self.journal.marks(), 1, "a mark was written");
+        self.mark_taken.store(after.0 - before.0, Ordering::SeqCst);
+        // The tick must not cut the mark's number into an empty FULL: the
+        // chain tip would move under the detach (the volume is dirty by the
+        // journal's count, and `commit_interval` is zero).
+        let tip = self.engine.tip();
+        let ticked = self.engine.tick().expect("tick");
+        assert!(
+            matches!(ticked, lunix_engine::CommitOutcome::Idle),
+            "a tick after the latch cut: {ticked:?}"
+        );
+        assert_eq!(self.engine.tip(), tip, "the tick left the tip alone");
+        self.inner.drain(target, bound)
+    }
+
+    fn release(&self) -> Result<()> {
+        self.inner.release()
+    }
+}
+
+/// R-1: the journal takes a `write_seq` for a mark after the final cut, while
+/// the detach waits for the authority. The mark holds no data: the final FULL
+/// still covers every write, and the detach is `Released`.
+#[test]
+fn a_mark_after_the_final_cut_does_not_move_the_tip_for_a_detach() {
+    let (mut v, _a, _u) = rig();
+    v.tweak = |c| c.commit_interval = Duration::ZERO;
+    let mut r = v.open().map_err(|e| e.0).expect("open");
+    // No FUA: nothing flushes the journal before the detach.
+    let d = pattern(7, CS as usize);
+    assert!(r.write(0, 0, &d, false).is_ok());
+    let link = MarkLink {
+        inner: Link::new(&r.store, Ok(Drained::Done), false),
+        engine: &r.engine,
+        journal: Arc::clone(&r.journal),
+        mark_taken: AtomicU64::new(0),
+    };
+    let out = r
+        .engine
+        .detach_async(&link, opts(Some(BOUND)))
+        .expect("detach");
+    assert_eq!(
+        link.mark_taken.load(Ordering::SeqCst),
+        1,
+        "the mark took a number above the final cut"
+    );
+    assert!(matches!(out, DetachOutcome::Released { .. }), "{out:?}");
+    assert_eq!(link.inner.log().last().map(String::as_str), Some("release"));
+}
+
+/// R-2: an `Err` from `detach_async` is terminal. The cut was refused (the
+/// lease reads an epoch the chain has not reached), after GC was closed and
+/// the write path latched: neither is restored, a new write waits and the
+/// journal does not grow. The doc of `detach_async` says the volume is stopped.
+#[test]
+fn detach_err_leaves_the_write_path_latched() {
+    let (v, a, _u) = rig();
+    let mut r = v.open().map_err(|e| e.0).expect("open");
+    write_one(&mut r, 3);
+    a.set_epoch(5);
+    let link = Link::new(&r.store, Ok(Drained::Done), false);
+    let out = r.engine.detach_async(&link, opts(Some(BOUND)));
+    assert!(out.is_err(), "the epoch refusal is an Err: {out:?}");
+    assert!(link.log().is_empty(), "nothing was sent");
+    assert!(r.engine.is_closing(), "GC stays closed");
+    let issued = r.journal.last_issued();
+    let tag = r.submit(0, IoOp::Write, false, 0, CS, &pattern(99, CS as usize));
+    for _ in 0..20 {
+        r.pump();
+    }
+    assert!(!r.is_done(tag), "the write waits, it is not acknowledged");
+    assert_eq!(r.journal.last_issued(), issued, "no write_seq was taken");
+}

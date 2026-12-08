@@ -228,6 +228,11 @@ pub(crate) struct Coord {
     /// What the space gate was last told (`SpaceGate::set_store_pace`): a
     /// repeat is not sent.
     pub(crate) store_pace_sent: Option<(u64, u64)>,
+    /// `Journal::last_issued` read right after a detach latched the write
+    /// path: every data `write_seq` is at or below it. A number above it is a
+    /// mark of the journal's own (no data), so the final cut covers the
+    /// journal when it reaches this one (R-1).
+    pub(crate) latched_seq: Option<u64>,
 }
 
 impl Coord {
@@ -278,6 +283,7 @@ impl Coord {
             store_factor: crate::cut::StoreFactor::default(),
             cut_pred_milli: 0,
             store_pace_sent: None,
+            latched_seq: None,
         }
     }
 }
@@ -626,6 +632,12 @@ impl Inner {
     }
 
     fn wanted(&self, co: &mut Coord) -> bool {
+        // A detach latched the write path: it owns every cut from here (a
+        // mark the journal writes later is no data, and a tick that cut it
+        // would move the chain tip under the detach's last look, R-1).
+        if self.write_latched() {
+            return false;
+        }
         if !co.pending_named.is_empty() || co.index_unpersisted || co.gc_cut {
             return true;
         }

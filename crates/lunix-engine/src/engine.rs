@@ -352,11 +352,16 @@ impl Inner {
         }
     }
 
-    /// The coordinator's tip covers every write the journal ever issued and
-    /// none failed: nothing acknowledged lives only in the journal.
+    /// The coordinator's tip covers every write the journal issued before the
+    /// latch and none failed: nothing acknowledged lives only in the journal.
+    /// Judged against the number read at the latch (`Coord::latched_seq`), not
+    /// the journal's `last_issued`: the flush coordinator of the real journal
+    /// takes a number for a mark of its own some time after a flush group,
+    /// outside the latch, and a mark holds no data (R-1). Not latched: not
+    /// covered.
     pub(crate) fn journal_covered(&self, co: &Coord) -> bool {
         self.poisoned_at.load(Ordering::Acquire) == u64::MAX
-            && co.tip.cut_seq.0 >= self.journal.last_issued().0
+            && co.latched_seq.is_some_and(|l| co.tip.cut_seq.0 >= l)
     }
 
     /// A detach latched the write path.
@@ -454,6 +459,7 @@ impl Inner {
     pub(crate) fn coordinator_wait(&self, period: Duration) -> Duration {
         let hot = self.back_to_back.load(Ordering::Acquire)
             && !self.is_failed()
+            && !self.write_latched()
             && self.journal.last_issued().0 > self.durable_cut.load(Ordering::Acquire)
             && (self.journal.fill().ratio() > self.cfg.journal_fill_trigger
                 || self.journal_full.load(Ordering::Acquire)
