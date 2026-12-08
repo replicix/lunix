@@ -114,6 +114,11 @@ pub enum OpenError {
         /// The authority's epoch.
         epoch: Epoch,
     },
+    /// The requested mode or mode change is not available in this phase
+    /// (sync and write-through: phase 3; async to local with a backend:
+    /// phase 5).
+    #[error("not supported: {0}")]
+    Unsupported(&'static str),
     /// A configuration value does not fit the volume.
     #[error("invalid engine configuration: {0}")]
     Config(&'static str),

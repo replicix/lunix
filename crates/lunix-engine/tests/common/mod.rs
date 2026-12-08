@@ -958,6 +958,12 @@ impl Vol {
     pub fn config(&self) -> EngineConfig {
         let mut cfg = EngineConfig::new(self.cs);
         cfg.id_len = self.id_len;
+        // The mode the authority gives; the mode tests set it on purpose.
+        cfg.mode = if self.authority.epoch().0 == 0 {
+            lunix_engine::SyncMode::Local
+        } else {
+            lunix_engine::SyncMode::Async
+        };
         cfg.background = false;
         cfg.read_helpers = 2;
         cfg.inflight_timeout = Duration::from_secs(20);

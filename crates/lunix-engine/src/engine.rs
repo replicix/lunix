@@ -25,7 +25,7 @@ use lunix_iface::wake::WakeFd;
 use lunix_iface::{Error, Result};
 
 use crate::cache::ChunkCache;
-use crate::config::EngineConfig;
+use crate::config::{EngineConfig, SyncMode};
 use crate::coord::Coord;
 use crate::deps::{EngineDeps, RollbackFloorStore};
 use crate::destage::Destager;
@@ -501,6 +501,31 @@ impl Engine {
     /// Lanes are opened later, by `queue_handler`; the first one wipes the
     /// journal's stale tail, after the damage this returns was logged.
     ///
+    /// # Open with a lease
+    ///
+    /// For a volume with a backend (a non-zero authority epoch) this stays
+    /// the single entry, and it does none of the attach itself: it opens
+    /// `start_held`, with the lease `Claiming`, and verifies nothing about the
+    /// lease beyond the refusals of [`OpenError`] (mode, epoch, pressure
+    /// source, floor). The caller has done the attach prefix (verify the bucket
+    /// chain, raise the floor, acquire the lease, `seed_pass_floor`, build the
+    /// publisher) and continues after this call, in this order:
+    ///
+    /// 1. [`take_initial_hold`](Self::take_initial_hold), once.
+    /// 2. Reconcile (c): [`adopt`](lunix_iface::sync::ControlCommits::adopt) the
+    ///    predecessor's control commits. An open *behind* the rollback floor
+    ///    accepts nothing else and cuts nothing until the chain reaches the
+    ///    floor (M-1).
+    /// 3. Publisher `begin`, `drain` of the backlog, the epoch claim,
+    ///    `install`, `confirm`: the fence becomes `Live`.
+    /// 4. Drop the hold; queues start and cuts begin.
+    ///
+    /// A reconcile outcome other than (a), (b) or (c) after the open (the
+    /// publisher's `Raced`, reconcile (d) or (e)) ends the attempt with
+    /// [`abandon`](Self::abandon)`(hold)`, never with a plain drop, and the
+    /// attach restarts at its first step on the closed volume (M-2). Reconcile
+    /// (d) and (e) change local files and so happen on the closed volume.
+    ///
     /// # Errors
     /// The typed mount errors of [`OpenError`].
     pub fn open(cfg: EngineConfig, mut deps: EngineDeps) -> std::result::Result<Self, OpenError> {
@@ -511,6 +536,10 @@ impl Engine {
         if epoch.0 >= lunix_format::ObjId::EPOCH_LIMIT - 1 {
             return Err(OpenError::EpochExhausted { epoch });
         }
+        // The mode asked for must be the one the authority gives (M8 item 8).
+        cfg.mode
+            .check(crate::config::SyncMode::of_epoch(epoch))
+            .map_err(OpenError::Unsupported)?;
         // M-6: a backend without a pressure source would run with no `B_max`
         // bound and nothing would say so. Refused before anything is read.
         if epoch != lunix_format::Epoch(0) && deps.pressure.is_none() {
@@ -877,6 +906,26 @@ impl Engine {
             .full
             .begin_close(self.inner.clock.monotonic(), ring_bound);
         self.inner.signal_queues();
+    }
+
+    /// The mode the volume runs in, derived from the authority's epoch (a
+    /// non-zero epoch is a lease and so `Async`). It flips live when the
+    /// authority does (M9's backend add), with no call on the engine.
+    pub fn mode(&self) -> SyncMode {
+        SyncMode::of_epoch(self.inner.authority.epoch())
+    }
+
+    /// Asks for a live switch to `to`. The engine switches nothing itself: a
+    /// request for the mode it is in succeeds, and every other one says why
+    /// not (`Unsupported`): sync and write-through are phase 3, async to local
+    /// with a backend is phase 5, and local to async belongs to M9's backend
+    /// add, which gives the authority its epoch.
+    ///
+    /// # Errors
+    /// `Unsupported`, naming the reason.
+    pub fn switch_mode(&self, to: SyncMode) -> Result<()> {
+        to.check(self.mode())
+            .map_err(|what| Error::Unsupported { what })
     }
 
     /// A callback that makes the queues look at their parked writes again.
