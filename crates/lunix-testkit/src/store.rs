@@ -55,12 +55,15 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
+use lunix_format::envelope::EnvelopeBody;
 use lunix_format::gcfile::Condemned;
 use lunix_format::local::{CheckpointSlot, DeviceRecord, LocalPins, RollbackFloor, VolumeJson};
+use lunix_format::mode::Form;
 use lunix_format::node::NodeLoc;
 use lunix_format::paths::local as lpaths;
 use lunix_format::segment::{
-    encode_footer_form0, footer_frame, ContainerKind, FooterBody, FooterEntry, FrameCompression,
+    assemble_container, decode_footer_envelope, decode_footer_frame, encode_footer_form0,
+    footer_frame, split_container, ContainerKind, FooterBody, FooterEntry, FrameCompression,
     MAX_DATA_ULEN, MAX_NODE_ULEN, TRAILER_LEN,
 };
 use lunix_format::{
@@ -367,6 +370,63 @@ impl MemStore {
     /// The fault points.
     pub fn faults(&self) -> &Faults {
         &self.0.faults
+    }
+
+    /// The sealed file of a container as a bucket holds it: the extents, the
+    /// footer envelope (form 0 with a zero MAC, the form the store's size
+    /// accounting uses) and the trailer. The publication tests upload this
+    /// verbatim. `None` when the container is not in the store.
+    pub fn container_file(&self, kind: ContainerKind, id: ObjId) -> Option<Vec<u8>> {
+        let st = lock(&self.0.state);
+        let c = match kind {
+            ContainerKind::Segment => st.d.segments.get(&id.raw()),
+            ContainerKind::MapPack => st.d.packs.get(&id.raw()),
+        }?;
+        let how = if c.footer.entries.len() < 2000 {
+            FrameCompression::Raw
+        } else {
+            FrameCompression::Zstd(3)
+        };
+        let env = footer_frame(&c.footer, how)
+            .and_then(|f| encode_footer_form0(&f, &[0; 32]))
+            .ok()?;
+        let count = u32::try_from(c.footer.entries.len()).ok()?;
+        assemble_container(&c.extents, &env, id, kind, count).ok()
+    }
+
+    /// The inverse of [`container_file`](Self::container_file): installs a
+    /// container downloaded from a bucket (the import of a published chain).
+    /// Returns its kind and id.
+    ///
+    /// # Errors
+    /// `Corrupt` for bytes that are not such a container.
+    pub fn install_container_file(&self, bytes: &[u8]) -> Result<(ContainerKind, ObjId)> {
+        let bad = |detail: &'static str| Error::Corrupt {
+            what: "container file",
+            detail,
+        };
+        let parts = split_container(bytes).map_err(|_| bad("trailer"))?;
+        let env = decode_footer_envelope(parts.footer, Form::Mac).map_err(|_| bad("footer"))?;
+        let EnvelopeBody::Mac { body, .. } = env.body else {
+            return Err(bad("footer form"));
+        };
+        let footer =
+            decode_footer_frame(body, parts.trailer.footer_off).map_err(|_| bad("footer frame"))?;
+        let (kind, id) = (parts.trailer.container_kind, parts.trailer.object_id);
+        let c = Container {
+            extents: parts.extents.to_vec(),
+            footer,
+            size: bytes.len() as u64,
+        };
+        {
+            let mut st = lock(&self.0.state);
+            match kind {
+                ContainerKind::Segment => st.d.segments.insert(id.raw(), c),
+                ContainerKind::MapPack => st.d.packs.insert(id.raw(), c),
+            };
+        }
+        self.0.ids.observe(id.raw());
+        Ok((kind, id))
     }
 
     /// The shared id allocator (also hand it to a [`MemIndex`](crate::MemIndex)).

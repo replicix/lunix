@@ -108,6 +108,25 @@ fn run_id(raw: u64) -> Result<RunId> {
 }
 
 impl MemIndex {
+    /// The run file as bytes (`size_bytes` of its `RunRef` long): a 64-byte
+    /// header (magic, entry count) and 48 bytes per entry (chunk id, hint),
+    /// for the tests that publish it. `None` when there is no such file.
+    pub fn run_bytes(&self, id: RunId) -> Option<Vec<u8>> {
+        let st = lock(&self.state);
+        let f = st.image.files.get(&id.raw())?;
+        let mut out = Vec::with_capacity(usize::try_from(f.size()).unwrap_or(0));
+        out.extend_from_slice(b"lunix-testkit-run");
+        out.resize(56, 0);
+        out.extend_from_slice(&(f.entries.len() as u64).to_le_bytes());
+        for (id, hint) in &f.entries {
+            out.extend_from_slice(id.as_bytes());
+            hint.encode(&mut out);
+        }
+        Some(out)
+    }
+}
+
+impl MemIndex {
     /// An empty index; run ids come from `ids` (share the store's allocator).
     pub fn new(ids: Arc<dyn IdAllocator>) -> Self {
         Self::from_image(ids, &IndexImage::default())
