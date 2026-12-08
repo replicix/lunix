@@ -9,7 +9,9 @@
 //! its end. A cell whose crash did not fire fails the test.
 //!
 //! The crash points of the add itself (`backendadd_resume.rs`) kill between its
-//! steps; these kill inside a PUT, where the outcome is ambiguous.
+//! steps; these kill inside a PUT, where the outcome is ambiguous: the PUT
+//! landed and its caller never learned (`PutAfterApply`, every mode) or it never
+//! landed (`PutBeforeApply`, one mode).
 
 mod backendadd_common;
 mod chain_common;
@@ -70,9 +72,24 @@ impl Drop for Ending<'_> {
     }
 }
 
-/// Cells whose add died, and cells whose kill fell on another thread's PUT.
+/// Cells whose add died, and cells whose kill fell on another thread's PUT
+/// (the lease's renewer, the publisher): the add then ends, and what it left
+/// is checked through a fresh handle (the killed one fails every call).
 static DIED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static SURVIVED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Another process's handle on the same bucket: the same lease-own, a handle of
+/// its own that the crash did not kill.
+fn fresh_host(l: &Local, host: &Host, name: &str) -> Host {
+    let (handle, backend) = l.rig.env.other_backend(name);
+    Host {
+        name: host.name.clone(),
+        backend,
+        handle,
+        own: host.own.clone(),
+        audit: Default::default(),
+    }
+}
 
 enum Run1 {
     Done(u64),
@@ -153,16 +170,20 @@ fn check_end(
 }
 
 /// The add runs undisturbed (`kill = None`), or its process dies at the
-/// `kill`th landed PUT and a restart finishes it. Returns the PUTs the
-/// undisturbed add landed.
-fn cell(mode: CryptoMode, kill: Option<u64>) -> u64 {
+/// `n`th PUT (`kill = Some((point, n))`) and a restart finishes it. Returns the
+/// PUTs and the CONFIG slot of the undisturbed add; a restarted add must end at
+/// that slot or above (it adopts what the dead tenure left).
+fn cell(mode: CryptoMode, kill: Option<(CrashPoint, u64)>, baseline_last: u64) -> (u64, u64) {
     let (mut l, r) = Local::with_data(mode);
     let host = l.rig.host("a");
     let intents = Arc::new(MemIntentStore::new());
-    if let Some(n) = kill {
-        host.handle.crash_at(CrashPoint::PutAfterApply, n);
+    if let Some((point, n)) = kill {
+        host.handle.crash_at(point, n);
     }
-    let tag = format!("{mode:?} put#{}", kill.unwrap_or(0));
+    let tag = match kill {
+        Some((point, n)) => format!("{mode:?} {point:?}#{n}"),
+        None => format!("{mode:?} undisturbed"),
+    };
     let deps = l.add_deps(&r, intents.clone(), &host, open_space());
     let mut add = open_run(&l, l.add_config(), deps);
     let first = to_done(&mut add, &l, &r, &host);
@@ -179,12 +200,14 @@ fn cell(mode: CryptoMode, kill: Option<u64>) -> u64 {
             };
             check_end(&l, &r, &host, &intents, slot, &tag);
             drop(end);
-            return puts;
+            return (puts, slot);
         }
         (None, Run1::Died(why)) => panic!("{tag}: the undisturbed add died: {why}"),
         (Some(_), Run1::Done(slot)) => {
             // The PUT that was killed was another thread's (the lease or the
             // publisher): the add itself ended, and what it left is whole.
+            // The killed handle fails every call, so the bucket is read
+            // through another one.
             SURVIVED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             assert!(host.handle.is_dead(), "{tag}: the crash did not fire");
             let f = add
@@ -195,9 +218,10 @@ fn cell(mode: CryptoMode, kill: Option<u64>) -> u64 {
                 f: Some(f),
                 lease: None,
             };
-            check_end(&l, &r, &host, &intents, slot, &tag);
+            let reader = fresh_host(&l, &host, "a-reader");
+            check_end(&l, &r, &reader, &intents, slot, &tag);
             drop(end);
-            return puts;
+            return (puts, slot);
         }
         (Some(_), Run1::Died(_)) => {}
     }
@@ -206,14 +230,7 @@ fn cell(mode: CryptoMode, kill: Option<u64>) -> u64 {
     drop(add);
 
     // Another process: a fresh handle on the same bucket, the same lease-own.
-    let (handle, backend) = l.rig.env.other_backend("a2");
-    let host2 = Host {
-        name: host.name.clone(),
-        backend,
-        handle,
-        own: host.own.clone(),
-        audit: Default::default(),
-    };
+    let host2 = fresh_host(&l, &host, "a2");
     let mut re = reopen(&mut l, r, &host2, &intents);
     let l = &l;
     let last = match re.plan.clone() {
@@ -269,19 +286,22 @@ fn cell(mode: CryptoMode, kill: Option<u64>) -> u64 {
             tip.0
         }
     };
-    assert!(last > 0, "{tag}");
+    assert!(
+        last >= baseline_last,
+        "{tag}: the restarted add ended at {last}, below the undisturbed {baseline_last}"
+    );
     let _ = re.r.stop();
-    puts
+    (puts, baseline_last)
 }
 
 /// Every landed PUT of the add, in each crypto mode, killed after it landed.
 #[test]
 fn add_resumes_after_every_put_that_landed() {
     for mode in all_modes() {
-        let total = cell(mode, None);
+        let (total, last) = cell(mode, None, 0);
         assert!(total >= 10, "{mode:?}: the add makes PUTs: {total}");
         for n in 1..=total {
-            cell(mode, Some(n));
+            cell(mode, Some((CrashPoint::PutAfterApply, n)), last);
         }
     }
     let (died, survived) = (
@@ -292,4 +312,17 @@ fn add_resumes_after_every_put_that_landed() {
         died > survived,
         "most cells kill the add itself: {died} against {survived}"
     );
+}
+
+/// Every PUT of the add killed **before** it lands (the request never reached
+/// the bucket), in one mode: the restart finds the bucket without it and the
+/// add still ends, with nothing written twice.
+#[test]
+fn add_resumes_after_every_put_that_was_lost() {
+    let mode = CryptoMode::Integrity;
+    let (total, last) = cell(mode, None, 0);
+    assert!(total >= 10, "{mode:?}: the add makes PUTs: {total}");
+    for n in 1..=total {
+        cell(mode, Some((CrashPoint::PutBeforeApply, n)), last);
+    }
 }
