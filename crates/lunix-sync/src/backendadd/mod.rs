@@ -9,6 +9,7 @@
 //! | [`preflight`] | step 0 |
 //! | [`lease`] | step 3: the lease, the floor, the re-acquire after a fence |
 //! | [`bucket`] | steps 1 and 2: `volume`, the keyring, the prefix rule |
+//! | [`switch`] | the one-way wrappers a local volume is opened with (S-3) |
 //! | [`error`] | [`AddError`] |
 //! | [`status`] | [`AddStatus`] |
 //! | [`points`] | [`POINTS`], [`AddPoints`] |
@@ -33,6 +34,7 @@ pub mod plan;
 pub mod points;
 pub mod preflight;
 pub mod status;
+pub mod switch;
 pub mod url;
 
 pub use config::{AddConfig, Ports};
@@ -43,3 +45,6 @@ pub use plan::{open_plan, ChainFacts, HeldClass, Marker, OpenPlan};
 pub use points::{AddPoints, NoPoints, POINTS};
 pub use preflight::{AuthorityProbe, DoctorProbe, Notice, Preflight, PreflightDeps};
 pub use status::{AddStatus, StatusPhase};
+pub use switch::{
+    EngineAdmitted, SwitchAuthority, SwitchError, SwitchObserver, SwitchPins, SwitchPressure,
+};
