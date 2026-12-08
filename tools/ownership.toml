@@ -1208,6 +1208,11 @@ paths = [
 paths = [
   "docs/plans/v1/reports/p2-backendadd.md",
 ]
+# Added at the M9 fix round (additions only): the plan's text of the barrier
+# bound (Opus E1).
+paths = [
+  "docs/plans/v1/wip/02-p2-s3-backend.md",
+]
 
 [miss]
 paths = [
