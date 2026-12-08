@@ -27,19 +27,28 @@
 //! publisher to [`AddState`], which keeps them alive: dropping the session
 //! without `finish()` would stop the publisher, and the lease's renewer
 //! belongs to the authority, not to the session.
+//!
+//! A session that is past the `EpochPut` intent when a call ends in an error
+//! or a [`Progress::Stuck`] is **kept** in [`AddState`] (dropping it would
+//! leak the control hold and lose the sealed EPOCH and CONFIG bytes, so a
+//! transient stop would park the volume until a restart): the next `run_add`
+//! continues it. A session that is not past the flip is dropped; its drop
+//! releases the hold and the copy's pins, and the next call starts again from
+//! the intent.
 
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 
 use lunix_engine::Engine;
 use lunix_format::CommitSeq;
+use lunix_iface::clock::Clock;
 use lunix_iface::store::PinSource;
 use lunix_iface::sync::{ControlCommits, ControlHold, ControlKind, SealedControl};
 use lunix_iface::Result as IfaceResult;
 use lunix_sync::backendadd::{
     AddConfig, AddDeps, AddEngine, AddError, AddPoints, AuthorityProbe, BackendAdd, EngineAdmitted,
     EvictionSwitch, Finished, FlipDeps, FsIntentStore, HoldPins, LeaseDeps, LiveSetSource,
-    NoEviction, NoPoints, OpenPlan, Ports, Progress, StuckReason, SwitchAuthority, SwitchObserver,
-    SwitchPins, SwitchPressure,
+    NoEviction, NoPoints, OpenPlan, Ports, Progress, ResumeRefused, StuckReason, SwitchAuthority,
+    SwitchObserver, SwitchPins, SwitchPressure,
 };
 use lunix_sync::lease::{Authority, Waker};
 use lunix_sync::publish::{FsSyncHint, LocalObjects, NoPoints as PublishNoPoints};
@@ -126,6 +135,10 @@ pub struct AddState {
     hold: Mutex<Option<ControlHold>>,
     authority: Mutex<Option<Authority>>,
     finished: Mutex<Option<Finished>>,
+    /// The session of a call that ended past the flip (continued by the next
+    /// `run_add`). Held for the length of a call, so a second concurrent call
+    /// is refused instead of opening a second session on one intent.
+    session: Mutex<Option<BackendAdd>>,
 }
 
 impl std::fmt::Debug for AddState {
@@ -151,6 +164,7 @@ impl AddState {
             hold: Mutex::new(None),
             authority: Mutex::new(authority),
             finished: Mutex::new(None),
+            session: Mutex::new(None),
         }
     }
 
@@ -184,6 +198,9 @@ impl AddState {
         if let Some(a) = lock(&self.authority).take() {
             a.stop_renewer();
         }
+        // A kept session: its drop leaks the control hold when it is past the
+        // flip, which is what a process end does anyway.
+        drop(lock(&self.session).take());
     }
 }
 
@@ -282,18 +299,24 @@ pub enum AddRunError {
     /// intent its hold is kept until the process ends.
     #[error(transparent)]
     Add(#[from] AddError),
-    /// The add stopped with its hold kept: a retry after the cause is lifted,
-    /// or a restart, goes on.
+    /// The add stopped with its hold kept and its session kept in
+    /// [`AddState`]: the next `run_add`, after the cause is lifted, continues
+    /// it (an `Ambiguous` PUT is the usual one). The volume stays parked in
+    /// `Claiming` meanwhile, and detach answers `Held`: only a finished add or
+    /// a process end ends that.
     #[error("the add is stuck: {0:?}")]
     Stuck(StuckReason),
     /// The add did not end in the step bound.
     #[error("the add did not end in {STEPS_MAX} steps")]
     NoProgress,
     /// This open has nothing to run: the add already ran, or it is class C
-    /// (finished; the attach path takes over), or the held open's hold or
-    /// lease was taken by an earlier call.
+    /// (finished; the attach path takes over), or another call is running.
     #[error("nothing to run: {0}")]
     NotRunnable(&'static str),
+    /// The lease runs on another clock than the engine (the add's budget, the
+    /// lease's validity and the publisher's figures are all read on one).
+    #[error("the lease's clock is not the clock the engine runs on")]
+    ClockMismatch,
 }
 
 impl VolumeStack {
@@ -302,13 +325,56 @@ impl VolumeStack {
     /// open. The lease and the publisher stay alive in [`AddState`]. Returns
     /// the CONFIG's slot.
     ///
+    /// A call after one that ended past the `EpochPut` intent continues that
+    /// session (the request is not read again). It blocks on S3 for up to
+    /// 65 536 steps: M16 calls it from `spawn_blocking`.
+    ///
     /// # Errors
     /// [`AddRunError`]. After a typed stop past the `EpochPut` intent the
-    /// volume stays parked in `Claiming`: restart the process.
+    /// volume stays parked in `Claiming` until a call goes through or the
+    /// process ends.
     pub fn run_add(&self, req: AddRequest) -> Result<CommitSeq, AddRunError> {
         let st = &self.add;
         if st.is_finished() {
             return Err(AddRunError::NotRunnable("the add already ran on this open"));
+        }
+        let mut kept = match st.session.try_lock() {
+            Ok(g) => g,
+            Err(TryLockError::Poisoned(p)) => p.into_inner(),
+            Err(TryLockError::WouldBlock) => {
+                return Err(AddRunError::NotRunnable(
+                    "another run_add is running on this open",
+                ))
+            }
+        };
+        let mut add = match kept.take() {
+            Some(session) => session,
+            None => self.new_session(req)?,
+        };
+        match self.drive(&mut add) {
+            Ok(()) => {
+                let finished = add.finish().map_err(|_| {
+                    AddRunError::NotRunnable("the session is done but has nothing to hand over")
+                })?;
+                let slot = finished.config_slot;
+                *lock(&st.finished) = Some(finished);
+                Ok(slot)
+            }
+            Err(e) => {
+                if add.is_past_the_flip() {
+                    *kept = Some(add);
+                }
+                Err(e)
+            }
+        }
+    }
+
+    /// The session of a first call: a fresh start, or the resume of a held
+    /// open.
+    fn new_session(&self, req: AddRequest) -> Result<BackendAdd, AddRunError> {
+        let st = &self.add;
+        if !same_clock(&req.lease.clock, &self.clock) {
+            return Err(AddRunError::ClockMismatch);
         }
         let ports = Ports {
             dir: Arc::new(self.store.clone()),
@@ -337,32 +403,37 @@ impl VolumeStack {
             }),
             eviction: req.eviction,
         };
-        let mut add = match &st.plan {
-            OpenPlan::NoAdd | OpenPlan::Unheld { .. } => BackendAdd::open(req.cfg, deps)?,
+        match &st.plan {
+            OpenPlan::NoAdd | OpenPlan::Unheld { .. } => Ok(BackendAdd::open(req.cfg, deps)?),
             OpenPlan::Held { .. } => {
                 let hold = lock(&st.hold)
                     .take()
                     .ok_or(AddRunError::NotRunnable("the held open's hold was taken"))?;
                 let authority = lock(&st.authority).take();
-                BackendAdd::resume(req.cfg, deps, &st.plan, hold, authority)?
+                BackendAdd::resume(req.cfg, deps, &st.plan, hold, authority).map_err(|refused| {
+                    // Given back: a corrected request resumes with them.
+                    let ResumeRefused {
+                        error,
+                        hold,
+                        authority,
+                    } = *refused;
+                    st.keep_hold(Some(hold));
+                    *lock(&st.authority) = authority;
+                    AddRunError::Add(error)
+                })
             }
-            OpenPlan::Finish => {
-                return Err(AddRunError::NotRunnable(
-                    "the add is finished; the attach path takes over",
-                ))
-            }
-        };
+            OpenPlan::Finish => Err(AddRunError::NotRunnable(
+                "the add is finished; the attach path takes over",
+            )),
+        }
+    }
+
+    /// Steps `add` to its end.
+    fn drive(&self, add: &mut BackendAdd) -> Result<(), AddRunError> {
         let engine = EngineAdd(self.engine.clone());
         for _ in 0..STEPS_MAX {
             match add.step_with(&engine)? {
-                Progress::Done { .. } => {
-                    let finished = add.finish().map_err(|_| {
-                        AddRunError::NotRunnable("the session is done but has nothing to hand over")
-                    })?;
-                    let slot = finished.config_slot;
-                    *lock(&st.finished) = Some(finished);
-                    return Ok(slot);
-                }
+                Progress::Done { .. } => return Ok(()),
                 Progress::Stuck { reason } => return Err(AddRunError::Stuck(reason)),
                 Progress::Preflighted { .. }
                 | Progress::BucketReady
@@ -377,6 +448,11 @@ impl VolumeStack {
         }
         Err(AddRunError::NoProgress)
     }
+}
+
+/// True when both are the same clock object.
+fn same_clock(a: &Arc<dyn Clock>, b: &Arc<dyn Clock>) -> bool {
+    std::ptr::addr_eq(Arc::as_ptr(a), Arc::as_ptr(b))
 }
 
 #[cfg(all(test, feature = "testsupport"))]

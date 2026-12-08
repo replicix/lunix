@@ -26,10 +26,14 @@
 //!
 //! # 5d, `complete`
 //!
-//! `Authority::confirm` (`backendadd.after_confirm`), then `Publisher::begin`
-//! at the parent of our own EPOCH, seeded with the baseline read under the hold
-//! (M-1, M-2), then `Publisher::confirm`; the publisher confirms the EPOCH and
-//! the CONFIG by GET (N-4: the publisher writes the head). Then the intent
+//! `Publisher::begin` at the parent of our own EPOCH, seeded with the baseline
+//! read under the hold (M-1, M-2): its one GET of the base commit is the last
+//! network step that can fail, so it runs **before** the lease is confirmed
+//! (review 27 M-1, an amendment of design 15.3 B8: the order is begin, then
+//! confirm, so that no fallible bucket call is left between a `Live` fence and
+//! the hold's release). Then `Authority::confirm` (`backendadd.after_confirm`),
+//! then `Publisher::confirm` (local only: the publisher confirms the EPOCH and
+//! the CONFIG by GET, N-4: the publisher writes the head). Then the intent
 //! `Finishing`, the hold and the copy's pins dropped (cuts resume: the first
 //! FULL follows the CONFIG, its ids from `(epoch << 40) | 1`),
 //! `backendadd.after_mode`, the eviction seam (step 6, `EvictionSwitch`), the
@@ -74,6 +78,8 @@ pub(super) enum ConfigAt {
 pub(super) enum EndAt {
     /// Nothing done.
     Start,
+    /// The publisher began (`Backlog`, seeded; the lease is not confirmed).
+    Begun,
     /// The lease is confirmed and `after_confirm` returned.
     Confirmed,
     /// The publisher is `Live`.
@@ -205,6 +211,13 @@ impl BackendAdd {
         self.stage = Stage::Ending;
         self.status.phase = StatusPhase::Finishing;
         if self.end_at == EndAt::Start {
+            // The only bucket call left (the base GET) runs while the fence
+            // still reads `Claiming`: a failure leaves the volume parked, not
+            // `Live` with the hold in force (review 27 M-1).
+            self.begin_publisher()?;
+            self.end_at = EndAt::Begun;
+        }
+        if self.end_at == EndAt::Begun {
             let claimed = self.claimed.as_ref().ok_or(AddError::OutOfOrder {
                 wanted: "the EPOCH claim",
             })?;
@@ -214,7 +227,7 @@ impl BackendAdd {
             self.end_at = EndAt::Confirmed;
         }
         if self.end_at == EndAt::Confirmed {
-            self.go_live()?;
+            self.confirm_publisher()?;
             self.end_at = EndAt::Live;
         }
         if self.end_at == EndAt::Live {
@@ -510,9 +523,10 @@ impl BackendAdd {
     }
 
     /// `Publisher::begin` at the parent of our own EPOCH, seeded with the
-    /// baseline read under the hold, then `confirm` (M-1). The EPOCH's parent
-    /// is on the bucket by construction (5a put it, or the claim adopted it).
-    fn go_live(&mut self) -> Result<(), AddError> {
+    /// baseline read under the hold (M-1). The EPOCH's parent is on the bucket
+    /// by construction (5a put it, or the claim adopted it). Needs no `Live`
+    /// fence.
+    fn begin_publisher(&mut self) -> Result<(), AddError> {
         let claimed = self.claimed.as_ref().ok_or(AddError::OutOfOrder {
             wanted: "the EPOCH claim",
         })?;
@@ -536,13 +550,34 @@ impl BackendAdd {
                     wanted: "the baseline read under the hold",
                 })?;
                 publisher.begin(&base, baseline)?;
-                publisher.confirm(claimed.token())?;
+                Ok(())
             }
+            PublishState::Backlog | PublishState::Live => Ok(()),
+            PublishState::Stopped(_) | PublishState::Fenced | PublishState::Dead => {
+                Err(AddError::OutOfOrder {
+                    wanted: "a publisher that is not stopped",
+                })
+            }
+        }
+    }
+
+    /// `Publisher::confirm` (the lease is confirmed; no bucket call).
+    fn confirm_publisher(&mut self) -> Result<(), AddError> {
+        let claimed = self.claimed.as_ref().ok_or(AddError::OutOfOrder {
+            wanted: "the EPOCH claim",
+        })?;
+        let publisher = self.publisher.as_ref().ok_or(AddError::OutOfOrder {
+            wanted: "the publisher",
+        })?;
+        match publisher.state() {
             PublishState::Backlog => publisher.confirm(claimed.token())?,
             PublishState::Live => {}
-            PublishState::Stopped(_) | PublishState::Fenced | PublishState::Dead => {
+            PublishState::Idle
+            | PublishState::Stopped(_)
+            | PublishState::Fenced
+            | PublishState::Dead => {
                 return Err(AddError::OutOfOrder {
-                    wanted: "a publisher that is not stopped",
+                    wanted: "a publisher that began",
                 })
             }
         }

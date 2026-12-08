@@ -740,6 +740,14 @@ impl BackendAdd {
         self.hold = Some(hold);
     }
 
+    /// True from the `EpochPut` intent on: a request may be in flight, the
+    /// control hold is never released by this session, and a caller that gets
+    /// an error back keeps the session and calls it again instead of dropping
+    /// it (the stack's `run_add` does).
+    pub fn is_past_the_flip(&self) -> bool {
+        self.past_the_point_of_no_return()
+    }
+
     fn past_the_point_of_no_return(&self) -> bool {
         matches!(
             self.intent.as_ref().map(Intent::phase),

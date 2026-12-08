@@ -561,7 +561,9 @@ pub struct OpenParams {
     /// [`StackError::Invalid`].
     pub add: Option<AddOpen>,
     /// The one clock the engine, the space gate and the add's lease run on
-    /// (`None`: the system's).
+    /// (`None`: the system's, a clock of its own). An add's `LeaseDeps::clock`
+    /// must be this very `Arc`: `run_add` and the open of a class B volume
+    /// refuse another.
     pub clock: Option<Arc<dyn Clock>>,
     /// Step 6 of an add that ended past its CONFIG but before the intent went
     /// (class C): the switch of the local store's role. M12 gives it; until
@@ -658,6 +660,9 @@ pub struct VolumeStack {
     /// Calls that use the engine besides its owner (a `Gc` call, the compact
     /// step); a detach closes it and waits for them.
     pub borrows: Arc<Borrows>,
+    /// The clock the engine runs on (`OpenParams::clock`): the add's lease
+    /// must run on this very object.
+    pub clock: Arc<dyn Clock>,
     /// A backend add: what the open found, the wrappers, what a finished add
     /// keeps alive. Last: it is dropped after the engine.
     pub add: AddState,
@@ -875,6 +880,7 @@ pub fn open_volume(p: OpenParams) -> Result<VolumeStack, StackError> {
     // what the open is, decided from the intent and the local chain before
     // anything opens. The copy's pins are built from the intent's window, so
     // the first GC pass and the first index merge see them.
+    let clock: Arc<dyn Clock> = p.clock.clone().unwrap_or_else(|| Arc::new(SystemClock));
     let intents = Arc::new(FsIntentStore::new(&voldir));
     let plan = plan_for_open(&store, &store, &*meta, &*intents).map_err(add_error)?;
     let window_lo = match &plan {
@@ -915,6 +921,11 @@ pub fn open_volume(p: OpenParams) -> Result<VolumeStack, StackError> {
                 // The engine refuses a tip epoch equal to the authority's, so
                 // the lease is won first and armed at open.
                 Some(open) => {
+                    if !std::ptr::addr_eq(Arc::as_ptr(&open.lease.clock), Arc::as_ptr(&clock)) {
+                        return Err(invalid(
+                            "the add's lease runs on another clock than the engine (OpenParams::clock)",
+                        ));
+                    }
                     let a = acquire_for_open(&open.cfg, &add_ports(), &open.lease)
                         .map_err(add_error)?;
                     let sw = SwitchAuthority::new();
@@ -963,7 +974,6 @@ pub fn open_volume(p: OpenParams) -> Result<VolumeStack, StackError> {
     if report.fell_back || !report.discarded_runs.is_empty() {
         tracing::warn!(volume = %uuid, fell_back = report.fell_back, discarded = report.discarded_runs.len(), "index manifest fell back; catch-up rebuilds it");
     }
-    let clock: Arc<dyn Clock> = p.clock.clone().unwrap_or_else(|| Arc::new(SystemClock));
     // A percentage cap needs the volume size, which the engine knows only
     // once it opened: no cap until then, the resolved one right after. Safe
     // because nothing can reserve in between: recovery only charges, and no
@@ -1074,7 +1084,7 @@ pub fn open_volume(p: OpenParams) -> Result<VolumeStack, StackError> {
         extents: Arc::clone(&extents),
         commit_codec: meta.clone(),
         space: space.clone(),
-        clock,
+        clock: Arc::clone(&clock),
         maps: Arc::new(RadixOpener {
             codec: extents,
             packs: Arc::new(store.clone()),
@@ -1129,6 +1139,7 @@ pub fn open_volume(p: OpenParams) -> Result<VolumeStack, StackError> {
         floor_before,
         compact_runs,
         borrows,
+        clock,
         add,
     })
 }

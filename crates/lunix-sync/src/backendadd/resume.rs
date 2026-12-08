@@ -45,6 +45,24 @@ use super::url;
 use crate::chain::COMMIT_GET_CAP;
 use crate::lease::{Authority, Released};
 
+/// A resume the session refused, with what the caller handed in given back.
+pub struct ResumeRefused {
+    /// Why.
+    pub error: AddError,
+    /// The engine's initial hold.
+    pub hold: ControlHold,
+    /// The class B lease, if one was passed.
+    pub authority: Option<Authority>,
+}
+
+impl std::fmt::Debug for ResumeRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ResumeRefused")
+            .field("error", &self.error)
+            .finish_non_exhaustive()
+    }
+}
+
 /// What a resumed session knows about its open.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) struct Resumed {
@@ -124,23 +142,50 @@ impl BackendAdd {
     /// [`step_with`](Self::step_with): the first call is the flip's.
     ///
     /// # Errors
-    /// `ResumeMismatch` when the plan, the authority and the intent do not
-    /// fit one resume, `Intent` for an unreadable record. The hold is given
-    /// back to the caller's drop: the engine stays parked in `Claiming`, so
-    /// nothing cuts until the process is restarted.
+    /// [`ResumeRefused`]: `ResumeMismatch` when the plan, the authority and
+    /// the intent do not fit one resume, `Intent` for an unreadable record.
+    /// The hold and the authority are **given back** in it, so a corrected
+    /// request can resume with them (the engine stays parked in `Claiming`
+    /// until then).
     pub fn resume(
         cfg: AddConfig,
         deps: AddDeps,
         plan: &OpenPlan,
         hold: ControlHold,
         authority: Option<Authority>,
-    ) -> Result<Self, AddError> {
+    ) -> Result<Self, Box<ResumeRefused>> {
+        match Self::resume_checked(cfg, deps, plan, authority.is_some()) {
+            Ok((mut add, resumed)) => {
+                add.hold = Some(hold);
+                add.lease = match authority {
+                    Some(a) => Lease::Held(LeaseHolder::from_authority(a)),
+                    None => Lease::None,
+                };
+                add.resumed = Some(resumed);
+                Ok(add)
+            }
+            Err(error) => Err(Box::new(ResumeRefused {
+                error,
+                hold,
+                authority,
+            })),
+        }
+    }
+
+    /// Every check of [`resume`](Self::resume), before the hold and the
+    /// authority are taken.
+    fn resume_checked(
+        cfg: AddConfig,
+        deps: AddDeps,
+        plan: &OpenPlan,
+        has_authority: bool,
+    ) -> Result<(Self, Resumed), AddError> {
         let OpenPlan::Held { class, mark, .. } = *plan else {
             return Err(AddError::ResumeMismatch {
                 why: "the plan is not a held open",
             });
         };
-        match (class, authority.is_some()) {
+        match (class, has_authority) {
             (HeldClass::A, true) => {
                 return Err(AddError::ResumeMismatch {
                     why: "class A wins its lease after the open",
@@ -175,15 +220,9 @@ impl BackendAdd {
         }
         // S-8: the pins end at the barrier's tip.
         add.deps.holds.bound_to(mark.tip_n);
-        add.hold = Some(hold);
-        add.lease = match authority {
-            Some(a) => Lease::Held(LeaseHolder::from_authority(a)),
-            None => Lease::None,
-        };
-        add.resumed = Some(Resumed { class, mark });
         add.stage = Stage::Committed;
         add.status.phase = StatusPhase::Claiming;
-        Ok(add)
+        Ok((add, Resumed { class, mark }))
     }
 
     /// The first step of a resume: the lease (class A), its health, the

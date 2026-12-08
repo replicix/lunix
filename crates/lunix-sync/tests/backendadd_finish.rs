@@ -31,10 +31,10 @@ use lunix_iface::ErrorKind;
 use lunix_s3::Backend;
 use lunix_s3fault::{Calls, Fault, OpKind, Select};
 use lunix_sync::backendadd::{
-    BackendAdd, Finished, IntentStore, MemIntentStore, Phase, Progress, StuckReason,
+    AddError, BackendAdd, Finished, IntentStore, MemIntentStore, Phase, Progress, StuckReason,
 };
 use lunix_sync::chain::discover_and_verify;
-use lunix_sync::publish::{Drained, PublishState};
+use lunix_sync::publish::{Drained, PublishError, PublishState};
 
 fn bucket_commit(backend: &Backend, seq: u64) -> Option<Vec<u8>> {
     let key = backend
@@ -354,6 +354,73 @@ fn add_ambiguous_config_put_keeps_hold_and_bytes() {
         assert_eq!(l.w.authority.fence(), FenceState::Claiming);
         run_done(&mut add, &l, &r);
     }
+}
+
+/// Review 27 M-1: `Publisher::begin` (its one GET of the base commit) runs
+/// before the lease is confirmed. When that GET fails the fence still reads
+/// `Claiming` (writes park), the hold is kept, no `Live` fence is left with a
+/// hold in force, and the retry finishes the add.
+#[test]
+fn add_begin_failure_leaves_the_fence_claiming_and_the_retry_finishes() {
+    let (l, mut r) = Local::with_data(CryptoMode::Integrity);
+    let host = l.rig.host("a");
+    let (mut add, intents) = session(&l, &r, &host);
+    let epoch_slot = to_claiming(&mut add, &l, &r);
+    let p = add.step_with(&l.eng(&r.engine)).expect("the CONFIG");
+    assert_eq!(
+        p,
+        Progress::ConfigInstalled {
+            slot: epoch_slot + 1
+        }
+    );
+    // The base of the publisher: the parent of our own EPOCH.
+    host.handle.script(
+        Select::Kind(OpKind::Get),
+        &paths::commit(CommitSeq(epoch_slot - 1)),
+        Calls::Every,
+        Fault::Status(503),
+    );
+    let err = add
+        .step_with(&l.eng(&r.engine))
+        .expect_err("begin's base GET fails");
+    assert!(
+        matches!(&err, AddError::Publish(PublishError::Store { .. })),
+        "{err:?}"
+    );
+    assert_eq!(
+        l.w.authority.fence(),
+        FenceState::Claiming,
+        "no Live fence with the hold in force"
+    );
+    assert!(is_busy(&l.eng(&r.engine)), "the hold is kept");
+    assert_eq!(add.publisher_state(), Some(PublishState::Idle));
+    assert_eq!(
+        r.engine.commit_now(true).expect("held"),
+        CommitOutcome::Held
+    );
+    let t = r.submit(
+        1,
+        IoOp::Write,
+        true,
+        u64::from(CS),
+        CS,
+        &common::pattern(3, CS as usize),
+    );
+    for _ in 0..50 {
+        r.pump();
+        std::thread::yield_now();
+    }
+    assert!(!r.is_done(t), "a write still parks, not admitted as Live");
+    assert!(matches!(
+        intents.load().expect("load").expect("intent").phase(),
+        Phase::ConfigPut { .. }
+    ));
+    host.handle.clear();
+    run_done(&mut add, &l, &r);
+    let f = add.finish().expect("done");
+    assert_eq!(f.publisher.state(), PublishState::Live);
+    assert_eq!(l.w.authority.fence(), FenceState::Live);
+    end(&l, f);
 }
 
 /// M-3: a session dropped with the CONFIG ambiguous cuts nothing, and the fence

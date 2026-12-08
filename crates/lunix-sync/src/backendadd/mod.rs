@@ -65,7 +65,7 @@ pub use lease::LeaseDeps;
 pub use plan::{open_plan, ChainFacts, HeldClass, Marker, OpenPlan};
 pub use points::{AddPoints, NoPoints, CLAIM_POINTS, POINTS};
 pub use preflight::{AuthorityProbe, DoctorProbe, Notice, Preflight};
-pub use resume::{acquire_for_open, finish_resumed, plan_for_open};
+pub use resume::{acquire_for_open, finish_resumed, plan_for_open, ResumeRefused};
 pub use session::{AddDeps, BackendAdd, Progress};
 pub use status::{AddStatus, BarrierAbort, StatusPhase, StuckReason};
 pub use switch::{

@@ -9,8 +9,8 @@ use std::time::{Duration, Instant};
 
 use lunix_crypto::MetaSuite;
 use lunix_format::commit::{Commit, Full};
-use lunix_format::{CommitSeq, CryptoMode};
-use lunix_iface::clock::SystemClock;
+use lunix_format::{paths, CommitSeq, CryptoMode};
+use lunix_iface::clock::{Clock, SystemClock};
 use lunix_iface::crypto::{CommitCodec, ExtentCodec};
 use lunix_iface::gc::{GcParams, GcView, TipInfo};
 use lunix_iface::map::NodeSource;
@@ -19,10 +19,10 @@ use lunix_iface::sync::{AuthorityState, ControlCommits, FenceState};
 use lunix_map::{MapConfig, RadixMap};
 use lunix_s3::doctor::Verdict;
 use lunix_s3::{Backend, BackendConfig};
-use lunix_s3fault::Bucket;
+use lunix_s3fault::{Bucket, Calls, Fault, OpKind, Select};
 use lunix_sync::backendadd::{
     AddConfig, AddError, AddPoints, AuthorityProbe, EvictionSwitch, HeldClass, IntentStore,
-    LeaseDeps, LiveSet, LiveSetSource, OpenPlan, Phase, StoreRole,
+    LeaseDeps, LiveSet, LiveSetSource, OpenPlan, Phase, StoreRole, StuckReason,
 };
 use lunix_sync::chain::{discover_and_verify, RemoteCommitStore};
 use lunix_sync::lease::{LeaseConfig, MemLeaseOwn, Owner};
@@ -206,15 +206,23 @@ impl LiveSetSource for StackLive {
 
 /// A bucket on the fault store and what two processes share of it.
 struct World {
-    bucket: Arc<Bucket>,
+    /// The daemon's own handle: a test scripts faults on it.
+    daemon: Arc<lunix_s3fault::FaultyStore>,
+    /// The client's per-call cap: short, so a scripted outage ends a call soon.
+    call_cap: Duration,
     rt: tokio::runtime::Runtime,
     own: Arc<MemLeaseOwn>,
+    /// The one clock of the engine and of the lease (`OpenParams::clock`).
+    clock: Arc<dyn Clock>,
 }
 
 impl World {
     fn new() -> Self {
+        let bucket = Bucket::new();
         Self {
-            bucket: Bucket::new(),
+            clock: Arc::new(SystemClock),
+            daemon: bucket.handle("daemon"),
+            call_cap: Duration::from_secs(5),
             rt: tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(2)
                 .enable_all()
@@ -226,16 +234,16 @@ impl World {
 
     fn backend(&self, tv: &TestVolume) -> Backend {
         let cfg = BackendConfig {
-            call_cap: Duration::from_secs(5),
+            call_cap: self.call_cap,
             backoff_base: Duration::from_millis(5),
             backoff_max: Duration::from_millis(20),
-            request_timeout: Duration::from_secs(4),
+            request_timeout: self.call_cap.min(Duration::from_secs(4)),
             ..BackendConfig::default()
         };
         Backend::from_store(
             "stack",
             "stack-test",
-            self.bucket.handle("daemon"),
+            self.daemon.clone(),
             self.rt.handle().clone(),
             cfg,
         )
@@ -249,7 +257,7 @@ impl World {
             lease: backend.clone(),
             data: backend,
             codec,
-            clock: Arc::new(SystemClock),
+            clock: self.clock.clone(),
             owner: Owner {
                 host: "stack-test".to_owned(),
                 cluster: String::new(),
@@ -312,6 +320,12 @@ fn request(
     req
 }
 
+/// The volume opened on the world's clock, the one the add's lease runs on.
+fn open_in(w: &World, tv: &TestVolume) -> VolumeStack {
+    tv.open_with(|p: &mut OpenParams| p.clock = Some(w.clock.clone()))
+        .expect("open")
+}
+
 /// Three FULLs of eight chunks.
 fn fill(stack: &VolumeStack) {
     let mut d = Driver::new(stack).expect("driver");
@@ -369,7 +383,7 @@ fn stack_runs_one_add_end_to_end() {
     let scratch = Scratch::new("m9-stack-add");
     let tv = builder(scratch.path()).create().expect("volume");
     let w = World::new();
-    let stack = tv.open().expect("open");
+    let stack = open_in(&w, &tv);
     assert_eq!(stack.add.plan, OpenPlan::NoAdd);
     assert_eq!(
         stack.add.switches.holds.window_lo(),
@@ -420,6 +434,66 @@ fn stack_runs_one_add_end_to_end() {
     close(stack).expect("close");
 }
 
+/// Review 27 M-1 and S-1, review 28 M1: an ambiguous PUT of the EPOCH or of the
+/// CONFIG stops the add with its hold kept; the next `run_add` in the **same
+/// process** continues the kept session (the sealed bytes, the lease, the
+/// hold) and finishes, without a restart.
+#[test]
+fn stack_stuck_add_is_retried_in_the_same_process() {
+    for (name, config_slot) in [("epoch", false), ("config", true)] {
+        let scratch = Scratch::new(&format!("m9-stack-stuck-{name}"));
+        let tv = builder(scratch.path()).create().expect("volume");
+        let mut w = World::new();
+        w.call_cap = Duration::from_millis(300);
+        let stack = open_in(&w, &tv);
+        fill(&stack);
+        let tip = stack.store.tip().expect("tip").expect("a commit");
+        let slot = CommitSeq(tip.0 + if config_slot { 2 } else { 1 });
+        w.daemon.script(
+            Select::Kind(OpKind::Put),
+            &paths::commit(slot),
+            Calls::Every,
+            Fault::Status(503),
+        );
+        let seam = Arc::new(Seam::default());
+        let err = stack
+            .run_add(request(&w, &tv, &stack, None, &seam))
+            .expect_err("the PUT is ambiguous");
+        assert!(
+            matches!(err, AddRunError::Stuck(StuckReason::Ambiguous)),
+            "{name}: {err:?}"
+        );
+        // Parked: held, claiming, no cut.
+        assert_eq!(
+            stack.engine.commit_now(true).expect("held"),
+            lunix_engine::CommitOutcome::Held,
+            "{name}"
+        );
+        assert_eq!(
+            stack.add.switches.authority.fence(),
+            FenceState::Claiming,
+            "{name}"
+        );
+        assert!(!stack.add.is_finished(), "{name}");
+        // The cause is lifted; the same call goes on.
+        w.daemon.clear();
+        let done = stack
+            .run_add(request(&w, &tv, &stack, None, &seam))
+            .unwrap_or_else(|e| panic!("{name}: the retry: {e:?}"));
+        assert_eq!(verify(&w, &tv, &stack), (done, done), "{name}");
+        assert!(stack.add.is_finished(), "{name}");
+        assert_eq!(seam.calls(), vec![StoreRole::Cache], "{name}: step 6 once");
+        assert!(stack.engine.hold().is_ok(), "{name}: the hold is free");
+        assert_eq!(
+            stack.add.switches.authority.fence(),
+            FenceState::Live,
+            "{name}"
+        );
+        stack.add.shutdown();
+        close(stack).expect("close");
+    }
+}
+
 /// The process dies after the own EPOCH is installed (past the `EpochPut`
 /// intent): the next open is class B, held, with the lease won before the
 /// engine opened; the resume claims its own EPOCH, writes the CONFIG and ends
@@ -433,7 +507,7 @@ fn stack_resumes_after_a_crash_past_the_epoch_put() {
     let restart;
     let seam = Arc::new(Seam::default());
     {
-        let stack = tv.open().expect("open");
+        let stack = open_in(&w, &tv);
         crypto = stack.crypto.meta().clone();
         fill(&stack);
         let kill: Arc<dyn AddPoints> =
@@ -459,7 +533,10 @@ fn stack_resumes_after_a_crash_past_the_epoch_put() {
         lease: w.lease(&tv, crypto),
     };
     let stack = restart
-        .open_with(|p: &mut OpenParams| p.add = Some(open))
+        .open_with(|p: &mut OpenParams| {
+            p.add = Some(open);
+            p.clock = Some(w.clock.clone());
+        })
         .expect("the held open");
     assert!(
         matches!(
@@ -488,6 +565,15 @@ fn stack_resumes_after_a_crash_past_the_epoch_put() {
     assert_eq!(
         stack.engine.commit_now(true).expect("held"),
         lunix_engine::CommitOutcome::Held
+    );
+    // A request for another backend is refused, and the hold and the lease
+    // the resume would have taken are given back (review 28 M1).
+    let mut other = request(&w, &restart, &stack, None, &seam);
+    other.cfg = AddConfig::new("s3-other", "s3://bucket/other", 1 << 20);
+    let err = stack.run_add(other).expect_err("another operation");
+    assert!(
+        matches!(&err, AddRunError::Add(AddError::ResumeMismatch { .. })),
+        "{err:?}"
     );
     let slot = stack
         .run_add(request(&w, &restart, &stack, None, &seam))
