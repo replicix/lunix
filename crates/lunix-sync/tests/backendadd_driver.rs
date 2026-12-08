@@ -21,7 +21,7 @@ use flip::*;
 use lunix_format::commit::{decode_object, Commit, CommitKind, CommonHeader};
 use lunix_format::{paths, CommitSeq, CryptoMode, Epoch};
 use lunix_iface::store::CommitStore;
-use lunix_iface::sync::{AuthorityState, ControlCommits};
+use lunix_iface::sync::{AuthorityState, ControlCommits, FenceState};
 use lunix_iface::ErrorKind;
 use lunix_sync::backendadd::{
     AddError, Finished, HeldClass, IntentStore, MemIntentStore, OpenPlan, Phase, Progress,
@@ -369,6 +369,58 @@ fn add_config_slot_taken_by_a_lower_epoch_commit_is_adopted_or_stops_typed() {
             sealed.bytes
         );
     }
+}
+
+/// Fable S-2: a class A resume whose lease latched between the build of its
+/// publisher and the retry does not keep that publisher. The intent store
+/// fails once after the publisher was built (the first step ends in an error),
+/// the lease latches by grace, the retry re-acquires, and the add finishes
+/// with a publisher built on the new lease (the old one could never confirm
+/// the new tenure's EPOCH).
+#[test]
+fn add_resume_class_a_replaced_lease_gets_a_new_publisher() {
+    let (mut l, r, host, intents) = die_at(CryptoMode::Plain, "epoch.before_put", 1);
+    let mut re = reopen(&mut l, r, &host, &intents);
+    assert!(matches!(
+        re.plan,
+        OpenPlan::Held {
+            class: HeldClass::A,
+            ..
+        }
+    ));
+    {
+        let l: &Local = &l;
+        let flaky = FlakyIntents::new(intents.clone());
+        let mut deps = l.add_deps(&re.r, intents.clone(), &host, open_space());
+        deps.ports.intents = flaky.clone();
+        let add = lunix_sync::backendadd::BackendAdd::resume(
+            l.add_config(),
+            deps,
+            &re.plan,
+            re.hold.take().expect("hold"),
+            re.auth.take(),
+        )
+        .expect("resume");
+        let mut add = Run::wrap(l, add);
+        flaky.script(&[StoreFate::FailBefore]);
+        let err = add
+            .step_with(&l.eng(&re.r.engine))
+            .expect_err("the intent store fails");
+        assert!(matches!(err, AddError::Intent(_)), "{err:?}");
+        assert!(add.publisher_state().is_some(), "the publisher was built");
+        // The lease latches by grace before the retry.
+        let old = add.authority().expect("lease").clone();
+        l.pumped(|| old.stop_renewer());
+        // The test lease lives 10 000 s, plus the skew and the grace.
+        l.rig.clock.advance(Duration::from_secs(10_100));
+        assert_eq!(old.fence(), FenceState::Fenced);
+        run_to_done(&mut add, l, &re.r);
+        let f = add.finish().expect("done");
+        assert!(f.authority.epoch() > old.epoch(), "a new tenure");
+        assert_eq!(f.publisher.state(), PublishState::Live);
+        end(l, f);
+    }
+    let _ = re.r.stop();
 }
 
 /// A resumed lease that would not carry the claim is a typed stop, not an

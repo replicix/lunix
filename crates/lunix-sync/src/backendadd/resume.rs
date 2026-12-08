@@ -240,9 +240,15 @@ impl BackendAdd {
             self.status.phase = StatusPhase::Lease;
             let holder = LeaseHolder::acquire(&self.cfg, &self.deps.ports, &self.deps.lease)?;
             self.lease = Lease::Held(holder);
-        } else if resumed.class == HeldClass::A {
-            // Not armed yet: a lease latched by grace may still be replaced.
-            self.reacquire_if_fenced()?;
+        } else if resumed.class == HeldClass::A && self.reacquire_if_fenced()? {
+            // Not armed yet: a lease latched by grace was replaced. What an
+            // earlier call built on the old one (the publisher holds its
+            // authority, the baseline was read under its hold) is built
+            // again on the new one (review 27 S-2); the first call that fails
+            // after `open_publisher` and before the intent is stored leaves
+            // them behind.
+            self.publisher = None;
+            self.baseline = None;
         }
         self.status.phase = StatusPhase::Claiming;
         let authority = self.authority().cloned().ok_or(AddError::NotLeased)?;

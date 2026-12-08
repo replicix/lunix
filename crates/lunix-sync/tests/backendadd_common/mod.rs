@@ -28,8 +28,8 @@ use lunix_iface::{Error, Result};
 use lunix_s3::doctor::Verdict;
 use lunix_s3::Backend;
 use lunix_sync::backendadd::{
-    AddConfig, AddDeps, AddPoints, AuthorityProbe, BackendAdd, HoldPins, IntentStore, LeaseDeps,
-    LiveSet, LiveSetSource, MemIntentStore, Ports, SwitchPins,
+    AddConfig, AddDeps, AddPoints, AuthorityProbe, BackendAdd, HoldPins, Intent, IntentError,
+    IntentStore, LeaseDeps, LiveSet, LiveSetSource, MemIntentStore, Ports, SwitchPins,
 };
 use lunix_sync::lease::{AuditEvent, AuditSink, LeaseConfig, MemLeaseOwn, Owner};
 use lunix_sync::publish::{Local, LocalObjects, ObjRef};
@@ -237,6 +237,74 @@ impl AddPoints for TestPoints {
             }
         }
         Ok(())
+    }
+}
+
+/// What the next `store` of a [`FlakyIntents`] does.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum StoreFate {
+    /// Fails and writes nothing.
+    FailBefore,
+    /// Writes (the rename happened) and then fails (the directory `fsync`).
+    FailAfter,
+}
+
+/// An intent store over the in-memory one that fails on a script: each
+/// `store` takes the next fate (`Ok` once the script is empty), `load` fails
+/// while `fail_loads` is set.
+pub struct FlakyIntents {
+    pub inner: Arc<MemIntentStore>,
+    script: Mutex<std::collections::VecDeque<StoreFate>>,
+    pub fail_loads: AtomicBool,
+    /// Stores that were attempted.
+    pub stores: std::sync::atomic::AtomicU32,
+}
+
+impl FlakyIntents {
+    pub fn new(inner: Arc<MemIntentStore>) -> Arc<Self> {
+        Arc::new(Self {
+            inner,
+            script: Mutex::new(std::collections::VecDeque::new()),
+            fail_loads: AtomicBool::new(false),
+            stores: std::sync::atomic::AtomicU32::new(0),
+        })
+    }
+
+    /// The next stores fail in this order.
+    pub fn script(&self, fates: &[StoreFate]) {
+        lock(&self.script).extend(fates.iter().copied());
+    }
+}
+
+impl IntentStore for FlakyIntents {
+    fn load(&self) -> std::result::Result<Option<Intent>, IntentError> {
+        if self.fail_loads.load(Ordering::SeqCst) {
+            return Err(IntentError::Io(std::io::Error::other(
+                "a scripted read failure",
+            )));
+        }
+        self.inner.load()
+    }
+
+    fn store(&self, intent: &Intent) -> std::result::Result<(), IntentError> {
+        self.stores.fetch_add(1, Ordering::SeqCst);
+        let fate = lock(&self.script).pop_front();
+        match fate {
+            None => self.inner.store(intent),
+            Some(StoreFate::FailBefore) => Err(IntentError::Io(std::io::Error::other(
+                "a scripted write failure",
+            ))),
+            Some(StoreFate::FailAfter) => {
+                self.inner.store(intent)?;
+                Err(IntentError::Io(std::io::Error::other(
+                    "a scripted failure after the rename",
+                )))
+            }
+        }
+    }
+
+    fn clear(&self) -> std::result::Result<(), IntentError> {
+        self.inner.clear()
     }
 }
 
