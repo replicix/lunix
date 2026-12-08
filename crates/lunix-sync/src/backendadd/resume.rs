@@ -33,6 +33,7 @@ use lunix_iface::sync::{AuthorityState, ControlHold};
 
 use super::config::{AddConfig, Ports};
 use super::error::AddError;
+use super::eviction::{role_of, EvictionSwitch};
 use super::flip::FlipAt;
 use super::intent::{Intent, IntentStore, Mark, Phase};
 use super::lease::LeaseHolder;
@@ -89,17 +90,28 @@ pub fn acquire_for_open(
 }
 
 /// Class C: a local CONFIG names the backend, so the bucket is a volume and
-/// only the end of the operation is left. Clears the intent. The volume then
-/// opens through the normal attach path.
+/// only the end of the operation is left: the eviction seam (step 6) and the
+/// intent. The volume then opens through the normal attach path.
 ///
 /// # Errors
-/// `ResumeMismatch` for a plan that is not [`OpenPlan::Finish`], `Intent`.
-pub fn finish_resumed(ports: &Ports, plan: &OpenPlan) -> Result<(), AddError> {
+/// `ResumeMismatch` for a plan that is not [`OpenPlan::Finish`], `Intent`,
+/// `Eviction` (the intent stays and the next open runs it again).
+pub fn finish_resumed(
+    ports: &Ports,
+    plan: &OpenPlan,
+    eviction: &dyn EvictionSwitch,
+) -> Result<(), AddError> {
     if *plan != OpenPlan::Finish {
         return Err(AddError::ResumeMismatch {
             why: "the plan is not a class C finish",
         });
     }
+    let intent = ports.intents.load()?.ok_or(AddError::ResumeMismatch {
+        why: "there is no intent to finish",
+    })?;
+    eviction
+        .enable(role_of(intent.keep_store()))
+        .map_err(AddError::Eviction)?;
     ports.intents.clear()?;
     Ok(())
 }

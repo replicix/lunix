@@ -65,8 +65,8 @@ use lunix_overlay::ShardedOverlay;
 use lunix_space::{LunixSpace, SpaceConfig, StatvfsProbe};
 use lunix_store::{read_volume_file, FsOps, LocalVolume, StoreOptions};
 use lunix_sync::backendadd::{
-    acquire_for_open, finish_resumed, plan_for_open, FsIntentStore, HeldClass, HoldPins, NoPoints,
-    OpenPlan, Ports, SwitchAuthority,
+    acquire_for_open, finish_resumed, plan_for_open, EvictionSwitch, FsIntentStore, HeldClass,
+    HoldPins, NoEviction, NoPoints, OpenPlan, Ports, SwitchAuthority,
 };
 
 pub use backendadd::{AddOpen, AddRequest, AddRunError, AddState, EngineAdd, Switches};
@@ -563,6 +563,10 @@ pub struct OpenParams {
     /// The one clock the engine, the space gate and the add's lease run on
     /// (`None`: the system's).
     pub clock: Option<Arc<dyn Clock>>,
+    /// Step 6 of an add that ended past its CONFIG but before the intent went
+    /// (class C): the switch of the local store's role. M12 gives it; until
+    /// then nothing changes.
+    pub eviction: Arc<dyn EvictionSwitch>,
 }
 
 /// Recheck-only GC passes under pressure, as `OpenParams` asks for them.
@@ -617,6 +621,7 @@ impl OpenParams {
             throttle_mid_rate: None,
             add: None,
             clock: None,
+            eviction: Arc::new(NoEviction),
         }
     }
 }
@@ -904,7 +909,7 @@ pub fn open_volume(p: OpenParams) -> Result<VolumeStack, StackError> {
         }
         | OpenPlan::Finish => {
             if plan == OpenPlan::Finish {
-                finish_resumed(&add_ports(), &plan).map_err(add_error)?;
+                finish_resumed(&add_ports(), &plan, &*p.eviction).map_err(add_error)?;
             }
             match &p.add {
                 // The engine refuses a tip epoch equal to the authority's, so

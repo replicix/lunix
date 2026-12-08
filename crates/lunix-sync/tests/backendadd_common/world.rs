@@ -59,6 +59,7 @@ impl W {
             local: Arc::new(NoLocal),
             live: Arc::new(NoLive),
             flip: None,
+            eviction: Arc::new(lunix_sync::backendadd::NoEviction),
         }
     }
 

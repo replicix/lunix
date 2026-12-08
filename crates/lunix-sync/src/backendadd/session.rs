@@ -42,6 +42,7 @@ use super::bucket::{self, Found};
 use super::config::{AddConfig, AddEngine, FlipDeps, Ports};
 use super::copy::{self, Copier, LiveSetSource, RoundEnd, RoundEnv, ROUNDS_MAX};
 use super::error::AddError;
+use super::eviction::EvictionSwitch;
 use super::finish::{ConfigAt, EndAt};
 use super::flip::FlipAt;
 use super::holds::{self, HeldPeak, HoldPins};
@@ -82,6 +83,9 @@ pub struct AddDeps {
     /// What the flip needs. `None` for a session that only runs steps 0 to 5a:
     /// the flip answers [`AddError::NotWired`].
     pub flip: Option<FlipDeps>,
+    /// Step 6: the switch of the local store's role, called after the CONFIG
+    /// (`NoEviction` until M12).
+    pub eviction: Arc<dyn EvictionSwitch>,
 }
 
 impl std::fmt::Debug for AddDeps {

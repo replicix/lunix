@@ -20,8 +20,8 @@ use lunix_iface::store::{CommitStore, PinUnion};
 use lunix_iface::sync::ControlKind;
 use lunix_iface::sync::{ControlCommits, ControlHold, SealedControl};
 use lunix_sync::backendadd::{
-    AddDeps, AddEngine, EngineAdmitted, FlipDeps, HoldPins, LeaseDeps, MemIntentStore, Ports,
-    SwitchAuthority, SwitchObserver, SwitchPins, SwitchPressure,
+    AddDeps, AddEngine, EngineAdmitted, EvictionSwitch, FlipDeps, HoldPins, IntentStore, LeaseDeps,
+    MemIntentStore, Ports, StoreRole, SwitchAuthority, SwitchObserver, SwitchPins, SwitchPressure,
 };
 use lunix_sync::chain::ReconciledTip;
 use lunix_sync::lease::Owner;
@@ -30,6 +30,85 @@ use lunix_testkit::{JournalMode, MemStore, MemStoreConfig, PlainCodec};
 
 pub const CS: u32 = 16 << 10;
 const SEGMENT_TARGET: u64 = 256 << 10;
+
+/// What the eviction seam saw when it was called.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct EvictionCall {
+    /// The role it was asked for.
+    pub role: StoreRole,
+    /// How many times `backendadd.after_mode` had been hit.
+    pub after_mode_hits: u64,
+    /// The intent was still on disk.
+    pub intent_present: bool,
+    /// The newest local commit was a CONFIG (the backend is `InSync`).
+    pub config_is_tip: bool,
+}
+
+/// The fake seam: records every call with what the world looked like.
+pub struct RecordingEviction {
+    points: Arc<TestPoints>,
+    intents: std::sync::Mutex<Option<Arc<MemIntentStore>>>,
+    store: std::sync::Mutex<Option<MemStore>>,
+    codec: Arc<dyn CommitCodec>,
+    calls: std::sync::Mutex<Vec<EvictionCall>>,
+    /// The next calls fail (the seam is down).
+    pub fail: std::sync::atomic::AtomicBool,
+    /// Calls that failed.
+    pub failed: std::sync::atomic::AtomicU32,
+}
+
+impl RecordingEviction {
+    pub fn new(points: Arc<TestPoints>, codec: Arc<dyn CommitCodec>) -> Arc<Self> {
+        Arc::new(Self {
+            points,
+            intents: std::sync::Mutex::new(None),
+            store: std::sync::Mutex::new(None),
+            codec,
+            calls: std::sync::Mutex::new(Vec::new()),
+            fail: std::sync::atomic::AtomicBool::new(false),
+            failed: std::sync::atomic::AtomicU32::new(0),
+        })
+    }
+
+    /// The record and the local store the next calls look at.
+    pub fn bind(&self, intents: Arc<MemIntentStore>, store: MemStore) {
+        *crate::backendadd_common::lock(&self.intents) = Some(intents);
+        *crate::backendadd_common::lock(&self.store) = Some(store);
+    }
+
+    pub fn calls(&self) -> Vec<EvictionCall> {
+        crate::backendadd_common::lock(&self.calls).clone()
+    }
+}
+
+impl EvictionSwitch for RecordingEviction {
+    fn enable(&self, role: StoreRole) -> lunix_iface::Result<()> {
+        if self.fail.load(std::sync::atomic::Ordering::SeqCst) {
+            self.failed
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            return Err(lunix_iface::Error::Closed);
+        }
+        let intent_present = crate::backendadd_common::lock(&self.intents)
+            .as_ref()
+            .is_some_and(|i| i.load().ok().flatten().is_some());
+        let config_is_tip = crate::backendadd_common::lock(&self.store)
+            .as_ref()
+            .and_then(|st| {
+                let tip = CommitStore::tip(st).ok().flatten()?;
+                let bytes = CommitStore::get(st, tip).ok()?;
+                let c = self.codec.open_commit(tip, &bytes).ok()?;
+                Some(matches!(c, Commit::Config(_)))
+            })
+            .unwrap_or(false);
+        crate::backendadd_common::lock(&self.calls).push(EvictionCall {
+            role,
+            after_mode_hits: self.points.count("backendadd.after_mode"),
+            intent_present,
+            config_is_tip,
+        });
+        Ok(())
+    }
+}
 
 /// The wrappers one process opens its volume with.
 pub struct Wrappers {
@@ -80,6 +159,8 @@ pub struct Local {
     pub unheld_reads: Arc<std::sync::atomic::AtomicU32>,
     /// Admission figures read at all.
     pub figure_reads: Arc<std::sync::atomic::AtomicU32>,
+    /// The eviction seam of every session of this bench.
+    pub eviction: Arc<RecordingEviction>,
 }
 
 impl Local {
@@ -147,6 +228,8 @@ impl Local {
             env: Env::new(),
             clock: v.clock.clone(),
         };
+        let points = TestPoints::new();
+        let codec_for_eviction: Arc<dyn CommitCodec> = rig.vol.crypto.meta().clone();
         let mut l = Self {
             rig,
             mode,
@@ -156,9 +239,10 @@ impl Local {
             holds: std::sync::Mutex::new(None),
             tmp,
             retain: 2,
-            points: TestPoints::new(),
+            points: points.clone(),
             unheld_reads: Arc::new(std::sync::atomic::AtomicU32::new(0)),
             figure_reads: Arc::new(std::sync::atomic::AtomicU32::new(0)),
+            eviction: RecordingEviction::new(points, codec_for_eviction),
         };
         l.rewire(false);
         l
@@ -273,6 +357,7 @@ impl Local {
         let store = r.store.clone();
         let local = Arc::new(MemLocalObjects::new(store.clone()));
         local.bind_index(r.index.clone());
+        self.eviction.bind(intents.clone(), store.clone());
         AddDeps {
             ports: self.ports(&store, intents),
             probe: Arc::new(crate::backendadd_common::FixedProbe(Ok(
@@ -306,6 +391,7 @@ impl Local {
                 hint: Arc::new(MemSyncHint::new()),
                 publish_points: Arc::new(PublishNoPoints),
             }),
+            eviction: self.eviction.clone(),
         }
     }
 
@@ -652,7 +738,7 @@ pub fn open_run(l: &Local, cfg: AddConfig, deps: AddDeps) -> Run<'_> {
 
 use lunix_iface::store::VolumeDir;
 use lunix_sync::backendadd::{
-    acquire_for_open, finish_resumed, open_plan, ChainFacts, HeldClass, IntentStore, OpenPlan,
+    acquire_for_open, finish_resumed, open_plan, ChainFacts, HeldClass, OpenPlan,
 };
 use lunix_sync::lease::Authority;
 
@@ -759,7 +845,9 @@ pub fn reopen(
             }
         }
         OpenPlan::Finish => {
-            finish_resumed(&pre(l), &plan).expect("finish the add");
+            l.eviction
+                .bind(intents.clone(), MemStore::from_image(&l.v.store));
+            finish_resumed(&pre(l), &plan, &*l.eviction).expect("finish the add");
             let auth = acquire_for_open(&cfg, &pre(l), &l.lease_deps(host)).expect("lease");
             l.rewire(false);
             l.w.authority.arm(&auth).expect("armed at open");

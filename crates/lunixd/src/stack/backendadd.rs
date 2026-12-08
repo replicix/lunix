@@ -37,8 +37,9 @@ use lunix_iface::sync::{ControlCommits, ControlHold, ControlKind, SealedControl}
 use lunix_iface::Result as IfaceResult;
 use lunix_sync::backendadd::{
     AddConfig, AddDeps, AddEngine, AddError, AddPoints, AuthorityProbe, BackendAdd, EngineAdmitted,
-    Finished, FlipDeps, FsIntentStore, HoldPins, LeaseDeps, LiveSetSource, NoPoints, OpenPlan,
-    Ports, Progress, StuckReason, SwitchAuthority, SwitchObserver, SwitchPins, SwitchPressure,
+    EvictionSwitch, Finished, FlipDeps, FsIntentStore, HoldPins, LeaseDeps, LiveSetSource,
+    NoEviction, NoPoints, OpenPlan, Ports, Progress, StuckReason, SwitchAuthority, SwitchObserver,
+    SwitchPins, SwitchPressure,
 };
 use lunix_sync::lease::{Authority, Waker};
 use lunix_sync::publish::{FsSyncHint, LocalObjects, NoPoints as PublishNoPoints};
@@ -244,6 +245,9 @@ pub struct AddRequest {
     pub local: Arc<dyn LocalObjects>,
     /// The crash hook of the add (`NoPoints` outside tests).
     pub points: Arc<dyn AddPoints>,
+    /// Step 6: the switch of the local store's role, called once the CONFIG is
+    /// durable (`NoEviction` until M12).
+    pub eviction: Arc<dyn EvictionSwitch>,
 }
 
 impl AddRequest {
@@ -262,6 +266,7 @@ impl AddRequest {
             live,
             local,
             points: Arc::new(NoPoints),
+            eviction: Arc::new(NoEviction),
         }
     }
 }
@@ -330,6 +335,7 @@ impl VolumeStack {
                 hint: Arc::new(FsSyncHint::new(&self.voldir)),
                 publish_points: Arc::new(PublishNoPoints),
             }),
+            eviction: req.eviction,
         };
         let mut add = match &st.plan {
             OpenPlan::NoAdd | OpenPlan::Unheld { .. } => BackendAdd::open(req.cfg, deps)?,

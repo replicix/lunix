@@ -216,6 +216,10 @@ pub enum AddError {
         /// What it read.
         state: lunix_iface::sync::FenceState,
     },
+    /// The eviction seam refused (step 6); the intent stays and a restart
+    /// calls it again.
+    #[error("switching the local store's role: {0}")]
+    Eviction(#[source] Error),
     /// A crash point returned `Err` (tests: the process died here).
     #[error("stopped at crash point: {0}")]
     Point(#[source] Error),

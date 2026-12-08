@@ -31,7 +31,7 @@ use lunix_iface::sync::AuthorityState;
 use lunix_iface::sync::{ControlCommits, FenceState};
 use lunix_sync::backendadd::{
     open_plan, AddError, BackendAdd, ChainFacts, Finished, HeldClass, IntentStore, MemIntentStore,
-    OpenPlan, Phase, Progress, CLAIM_POINTS, POINTS,
+    OpenPlan, Phase, Progress, StoreRole, CLAIM_POINTS, POINTS,
 };
 use lunix_sync::chain::discover_and_verify;
 use lunix_sync::lease::Authority;
@@ -550,6 +550,7 @@ fn flip_cell(mode: CryptoMode, kill: Option<(&str, u64)>) -> Local {
     let Some((point, nth)) = kill else {
         res.expect("the undisturbed add");
         drop(add);
+        assert_seam_once(&l, &format!("{mode:?} undisturbed"), true);
         return l;
     };
     let tag = format!("{mode:?} {point}#{nth}");
@@ -640,6 +641,7 @@ fn flip_cell(mode: CryptoMode, kill: Option<(&str, u64)>) -> Local {
         // Nothing to restart: no record, and the bucket is a volume another
         // host can discover: the chain verifies up to the CONFIG.
         assert!(intent.is_none(), "{tag}: the intent is cleared");
+        assert_seam_once(&l, &tag, true);
         let volume_hash = l.codec().object_hash(&descriptor_bytes(mode));
         let (found, verified) = lunix_sync::chain::discover_and_verify(
             &l.rig.env.fresh_store(),
@@ -653,6 +655,24 @@ fn flip_cell(mode: CryptoMode, kill: Option<(&str, u64)>) -> Local {
         converge(&mut l, r, &host, &intents, &tag, point);
     }
     l
+}
+
+/// Step 6 ran exactly once over the whole cell, whichever process ran it: after
+/// the CONFIG was local and `backendadd.after_mode` was hit, before the intent
+/// went, with the role of a request without `--keep-store`.
+///
+/// `after_mode_first`: the add that ran step 6 had hit `after_mode` itself (a
+/// class C restart of an earlier crash point runs step 6 without it).
+fn assert_seam_once(l: &Local, tag: &str, after_mode_first: bool) {
+    let calls = l.eviction.calls();
+    assert_eq!(calls.len(), 1, "{tag}: the eviction seam ran {calls:?}");
+    let c = calls[0];
+    assert_eq!(c.role, StoreRole::Cache, "{tag}");
+    assert!(c.config_is_tip, "{tag}: the CONFIG was local at the call");
+    if after_mode_first {
+        assert!(c.after_mode_hits >= 1, "{tag}: after_mode had not been hit");
+    }
+    assert!(c.intent_present, "{tag}: the intent was gone at the call");
 }
 
 /// Ends a finished add on virtual time, also when an assertion fails first.
@@ -747,6 +767,8 @@ fn converge(
         intents.load().expect("load").is_none(),
         "{tag}: the intent is cleared"
     );
+    let finish_only = matches!(re.plan, OpenPlan::Finish) && point != "backendadd.after_mode";
+    assert_seam_once(l, tag, !finish_only);
     assert!(
         re.r.engine.hold().is_ok(),
         "{tag}: the control hold is free"

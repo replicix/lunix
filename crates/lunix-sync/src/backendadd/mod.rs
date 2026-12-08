@@ -13,6 +13,7 @@
 //! | `barrier` | step 5 up to 5a: the hold, the last delta, the mark, the commits (C9) |
 //! | `flip` | step 5b: health, the arm, the EPOCH claim (C10) |
 //! | `finish` | steps 5c and 5d: the CONFIG, the confirmation, the end, `finish` (C11) |
+//! | [`eviction`] | step 6: the seam that gives the local store its role (C13) |
 //! | `resume` | the resume driver: held opens (classes A, B), class C, `abandon` (C12) |
 //! | [`switch`] | the one-way wrappers a local volume is opened with (S-3) |
 //! | [`copy`] | step 4: the live set, the rounds, the upload, the content proof (C8) |
@@ -36,6 +37,7 @@ pub(crate) mod bucket;
 pub mod config;
 pub mod copy;
 pub mod error;
+pub mod eviction;
 mod finish;
 mod flip;
 pub mod holds;
@@ -55,6 +57,7 @@ pub use bucket::Found;
 pub use config::{AddConfig, AddEngine, FlipDeps, Ports};
 pub use copy::{LiveSet, LiveSetSource};
 pub use error::{AddError, UrlRefused};
+pub use eviction::{EvictionSwitch, NoEviction, StoreRole};
 pub use finish::Finished;
 pub use holds::{HeldPeak, HoldPins};
 pub use intent::{FsIntentStore, Intent, IntentError, IntentStore, Mark, MemIntentStore, Phase};

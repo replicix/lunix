@@ -32,7 +32,8 @@
 //! the CONFIG by GET (N-4: the publisher writes the head). Then the intent
 //! `Finishing`, the hold and the copy's pins dropped (cuts resume: the first
 //! FULL follows the CONFIG, its ids from `(epoch << 40) | 1`),
-//! `backendadd.after_mode`, the intent cleared, `backendadd.after_done`.
+//! `backendadd.after_mode`, the eviction seam (step 6, `EvictionSwitch`), the
+//! intent cleared, `backendadd.after_done`.
 //!
 //! [`BackendAdd::finish`] then hands the authority and the publisher to the
 //! caller (S-9): the renewer belongs to the authority, so the session's drop
@@ -81,7 +82,11 @@ pub(super) enum EndAt {
     Marked,
     /// The hold and the pins are dropped.
     Released,
-    /// `after_mode` returned and the intent is cleared.
+    /// `after_mode` returned.
+    Pointed,
+    /// The eviction seam was called (step 6).
+    Switched,
+    /// The intent is cleared.
     Cleared,
 }
 
@@ -230,6 +235,25 @@ impl BackendAdd {
         }
         if self.end_at == EndAt::Released {
             point!(self.deps.ports.points, "backendadd.after_mode")?;
+            self.end_at = EndAt::Pointed;
+        }
+        if self.end_at == EndAt::Pointed {
+            // Step 6: the backend is `InSync` by definition (G18). The intent
+            // is still there: a failed switch is run again by the restart.
+            let keep = self
+                .intent
+                .as_ref()
+                .map(super::intent::Intent::keep_store)
+                .ok_or(AddError::OutOfOrder {
+                    wanted: "the intent",
+                })?;
+            self.deps
+                .eviction
+                .enable(super::eviction::role_of(keep))
+                .map_err(AddError::Eviction)?;
+            self.end_at = EndAt::Switched;
+        }
+        if self.end_at == EndAt::Switched {
             self.deps.ports.intents.clear()?;
             self.end_at = EndAt::Cleared;
         }

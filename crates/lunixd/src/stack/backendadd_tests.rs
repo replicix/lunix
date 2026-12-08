@@ -21,8 +21,8 @@ use lunix_s3::doctor::Verdict;
 use lunix_s3::{Backend, BackendConfig};
 use lunix_s3fault::Bucket;
 use lunix_sync::backendadd::{
-    AddConfig, AddError, AddPoints, AuthorityProbe, HeldClass, IntentStore, LeaseDeps, LiveSet,
-    LiveSetSource, OpenPlan, Phase,
+    AddConfig, AddError, AddPoints, AuthorityProbe, EvictionSwitch, HeldClass, IntentStore,
+    LeaseDeps, LiveSet, LiveSetSource, OpenPlan, Phase, StoreRole,
 };
 use lunix_sync::chain::{discover_and_verify, RemoteCommitStore};
 use lunix_sync::lease::{LeaseConfig, MemLeaseOwn, Owner};
@@ -52,6 +52,23 @@ impl AddPoints for KillAt {
             return Err(lunix_iface::Error::Closed);
         }
         Ok(())
+    }
+}
+
+/// The seam of step 6, counting its calls.
+#[derive(Default)]
+struct Seam(Mutex<Vec<StoreRole>>);
+
+impl EvictionSwitch for Seam {
+    fn enable(&self, role: StoreRole) -> lunix_iface::Result<()> {
+        self.0.lock().unwrap_or_else(|p| p.into_inner()).push(role);
+        Ok(())
+    }
+}
+
+impl Seam {
+    fn calls(&self) -> Vec<StoreRole> {
+        self.0.lock().unwrap_or_else(|p| p.into_inner()).clone()
     }
 }
 
@@ -270,6 +287,7 @@ fn request(
     tv: &TestVolume,
     stack: &VolumeStack,
     points: Option<Arc<dyn AddPoints>>,
+    seam: &Arc<Seam>,
 ) -> AddRequest {
     let live = StackLive {
         store: stack.store.clone(),
@@ -290,6 +308,7 @@ fn request(
     if let Some(p) = points {
         req.points = p;
     }
+    req.eviction = seam.clone();
     req
 }
 
@@ -359,9 +378,11 @@ fn stack_runs_one_add_end_to_end() {
     );
     fill(&stack);
 
+    let seam = Arc::new(Seam::default());
     let slot = stack
-        .run_add(request(&w, &tv, &stack, None))
+        .run_add(request(&w, &tv, &stack, None, &seam))
         .expect("the add");
+    assert_eq!(seam.calls(), vec![StoreRole::Cache], "step 6 ran once");
     let tip = stack.store.tip().expect("tip").expect("a commit");
     assert_eq!(tip, slot, "the CONFIG is the local tip");
     assert_eq!(verify(&w, &tv, &stack), (slot, slot));
@@ -381,7 +402,7 @@ fn stack_runs_one_add_end_to_end() {
     assert_eq!(live.0, FenceState::Live, "the lease is alive");
     assert_eq!(stack.add.switches.authority.fence(), FenceState::Live);
     assert!(matches!(
-        stack.run_add(request(&w, &tv, &stack, None)),
+        stack.run_add(request(&w, &tv, &stack, None, &seam)),
         Err(AddRunError::NotRunnable(_))
     ));
 
@@ -410,6 +431,7 @@ fn stack_resumes_after_a_crash_past_the_epoch_put() {
     let w = World::new();
     let crypto;
     let restart;
+    let seam = Arc::new(Seam::default());
     {
         let stack = tv.open().expect("open");
         crypto = stack.crypto.meta().clone();
@@ -417,7 +439,7 @@ fn stack_resumes_after_a_crash_past_the_epoch_put() {
         let kill: Arc<dyn AddPoints> =
             Arc::new(KillAt("backendadd.after_epoch", Mutex::new(false)));
         let err = stack
-            .run_add(request(&w, &tv, &stack, Some(kill)))
+            .run_add(request(&w, &tv, &stack, Some(kill), &seam))
             .expect_err("the process dies");
         assert!(
             matches!(err, AddRunError::Add(AddError::Point(_))),
@@ -468,8 +490,13 @@ fn stack_resumes_after_a_crash_past_the_epoch_put() {
         lunix_engine::CommitOutcome::Held
     );
     let slot = stack
-        .run_add(request(&w, &restart, &stack, None))
+        .run_add(request(&w, &restart, &stack, None, &seam))
         .expect("the resumed add");
+    assert_eq!(
+        seam.calls(),
+        vec![StoreRole::Cache],
+        "step 6 ran once, after the resume"
+    );
     assert_eq!(verify(&w, &restart, &stack), (slot, slot));
     assert!(stack.add.is_finished());
     assert!(stack.engine.hold().is_ok(), "the hold is free");
