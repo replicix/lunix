@@ -1,0 +1,243 @@
+# Report: p2 M8 `asyncmode` (the engine runs async: epoch, T/B/B_max, fence, floor)
+
+## Header
+
+- Milestone M8 `asyncmode`, branch `p2/async` on `main` 2b40576f (M2-M7 and the M7 follow-up merged), six runs A to F of Sonnet coders,
+  15 work commits plus the `deps:` commits (see "Commits"). Design: `m8-async-design.md` of the lead's directory (section 15 is the stage 2
+  amendment of Fable 23 and the lead's rulings and wins over sections 1-14), reviewed by Fable 23 before code (6 MUST, 11 SHOULD, 8 NIT,
+  all taken or placed in the lists below).
+- Date 2026-12-07 to 2026-12-08. rustc 1.98, builds `-j 4` on the shared test host through `tools/remote.sh`, no root. Nothing was compiled on a
+  workstation. fio, MinIO and provider cells are not part of M8.
+- Backends the tests ran against: the fault store (`FaultyStore` over `InMemory`) through the real blocking `lunix_s3::Backend`; the real
+  lease (`Authority`) and `Publisher` on one `ManualClock` shared with the engine and the gate. The engine's own fakes are the testkit's
+  (`MemStore`, `MemJournal`, `MemIndex`, `MemSpace`), plus the real `lunix-space` gate in the B_max tests.
+- Gate: see "Gates". The phase 1 gate commands are `tools/ci.sh` (fmt, clippy `-D warnings`, `cargo test --workspace` which runs the phase 1
+  engine, GC, journal, store and `lunixd` stack suites, the `crashpoints` and `testsupport` variants, the feature-edge check and the ownership
+  check); nothing in phase 1 changed status.
+
+## What is built
+
+| item (plan 02 M8) | what | where |
+|---|---|---|
+| 1 epoch in every FULL and id | `Coord` reads `AuthorityState::epoch()`; a cut under an epoch below the chain tip's writes nothing; `ids.observe((epoch << 40) \| 1)` at open and when an own EPOCH is installed (S-3); `OpenError::EpochExhausted` at 2^24 - 1; `OpenError::StaleEpoch` (S-4: below the chain tip's epoch, and with a backend not above it) | `coord.rs`, `recover.rs`, `control.rs`, `error.rs` |
+| 2 observer | `CommitObserver::committed` after C6 and the release of the journal charge, before C7 (D4), then the crash point `engine.c6.after_observe` (the only new crash point, D7) | `coord.rs`, `lib.rs` |
+| 3 `chain_floor` over non-FULL commits | the tip model: `chain_tip` (newest commit of any kind) beside the newest FULL; `chain_floor` = the older of the last `retain_last` FULLs (`lunix_iface::chain::expected_chain_floor`, shared with fsck), maxed with the parent FULL's; DELTA/TRANSFER above the newest FULL are refused (`UnsupportedCommit`) | `coord.rs`, `recover.rs`, `lunix-iface/src/chain.rs`, `lunix-fsck/src/chain.rs` |
+| 4 the floor | `FloorMode` from the authority epoch: with a lease C7 and recover step 7 raise nothing, the attach and the publisher do (FZ6); `OpenError::BackendWithoutAuthority` when the newest CONFIG names a backend and no lease exists; P5 stops fatally on a floor above the commit it confirmed (N-7, in `lunix-sync`) | `coord.rs`, `recover.rs`, `lunix-sync/src/publish/{mod,account}.rs` |
+| 5 fencing | `Inner::admission()` on the monotonic clock and `fence()`: writes park in `Claiming` and `Fencing` (no `write_seq`, no deadline, M-5 re-base), `EROFS` in `Fenced`, no cut in `Claiming` or `Fenced` (`CommitOutcome::{Fenced, Claiming, Held}`, M-3), local GC inert while `Claiming` (S-1), `Engine::evict_or_compact_ok()`, `Engine::waker()` | `queue.rs`, `coord.rs`, `gc.rs`, `engine.rs` |
+| 6 control commits | `impl ControlCommits for Engine`: `hold` (a flag under the coordinator mutex, D1), `seal`, `install`, `adopt`, the start-held open and `take_initial_hold`, the open **behind** the rollback floor (M-1: only `adopt` until the chain reaches the floor, `Fork` on a hash mismatch), `Engine::abandon(hold)` (M-2), no checkpoint write at install (N-2), the seal memory (N-8) | `control.rs`, `recover.rs`, `config.rs` |
+| 7 `B_max`, `T`/`B` | the gate half in `lunix-space`: `Stalled` waiters without a deadline, the third pace input from the drain rate, holes parked only by the stall (S-6, `ReserveClass::Hole`), the M-5 re-base; the engine half: `EngineDeps.pressure` registered with the gate (M-6: `OpenError::BackendWithoutPressure`), `admitted() = ledger JournalReserved + covered_bytes` with no counter (M-4), `Engine::async_status()`, `admitted_view()` | `lunix-space/src/{gate,ledger,lib}.rs`, `pressure.rs`, `engine.rs` |
+| 8 mode switch | `SyncMode` (4 variants), `EngineConfig::mode` checked against the authority at open (`OpenError::Unsupported`), `Engine::mode()` follows the lease live, `switch_mode` | `config.rs`, `engine.rs`, `error.rs` |
+| 9 detach with release | `Engine::detach_async(&dyn DetachLink, DetachOptions) -> DetachOutcome`: final forced FULL, `drain` within the bound, then `release`; `Released` only after the drain of the final commit; `Held`, `Claiming`, `Fenced` and `LeftToExpire{why}` are distinct | `detach.rs` |
+| 10 GC pins | nothing to change in `lunix-index` (D3: the collector is the only caller of `delete_run`, now a grep test); the publisher's `Unpublished` roots reach the real collector through `PinUnion` | tests |
+| 11 open with a lease | the attach order documented on `Engine::open` and run end to end by `tests/async_common/stack.rs` | `recover.rs`, tests |
+| 12 the newest CONFIG survives locally | `TipInfo::newest_config`: the engine finds the newest CONFIG at open (window, then the store below it; a commit that does not open ends the open), moves it at `install`/`adopt`, and passes its slot; the collector keeps that commit (`Keep::NewestConfig`) and opens nothing (S-5, D2); offline fsck computes the same for its view | `recover.rs`, `coord.rs`, `control.rs`, `gc.rs`, `lunix-gc/src/collector.rs`, `lunix-iface/src/gc.rs`, `lunix-fsck/src/gc.rs` |
+
+Carry items of the earlier runs, closed in run F:
+
+- **(a)** the full volume's window turn counted `commit_seq` slots between the discard's FULL and the tip; it now counts FULLs cut since the open
+  (`FullState::{fulls, hole_full}`), so control commits do not shorten the turn.
+- **(b)** N-1: the reference table's offers go by `keep_floor` (`since <= keep_floor`, computed from the view by the collector's own rule), not
+  by `2 x (retain_last - 1)` slots.
+- **(c)** fsck accepts an EPOCH or CONFIG at the chain tip (walks down to the newest FULL; DELTA/TRANSFER or no FULL stay `tip_not_full`);
+  `Facts::tip` keeps the chain tip (the floor and the report) and the FULL beside it.
+- the contract test `install_survives_a_restart` restarts at the next tenure, as a real restart must (S-4); the real engine runs it with the rest
+  of the suite (its private copy is gone), the trivial fake of `lunix-iface` still passes. `lunix-sync`'s `FakeEngine` implements `ControlCommits`
+  but has no `ControlFixture`: the suite never ran on it (list for M13).
+- `queue.rs` top-of-file doc names `ReserveClass::Hole`; the `created_at` map behind `rpo_age_ms` has a pruning test (`Engine::created_at_len`,
+  doc-hidden); the `async_model` floor probe is scoped to after `begin` (S-11) and a directed test shows why.
+
+## The bound
+
+`unsynced <= B_max + queues x record`. The gate judges the engine's derived figure, which lags the ledger by the records granted and not
+yet appended (one per queue), so a 4-queue volume overshoots by up to four records. Measured with 256 KiB writes (record 262 208 bytes), `B_max` 4 194 304:
+**4 719 744 bytes** unsynced at the stall, +525 440 = 2.0 records, against the bound of 4 records (+1 048 832). The number is the same
+with the stand-in publisher (`bmax_throttle_end_to_end`) and with the real publisher on the fault store
+(`bmax_throttle_with_the_real_publisher`), where the publisher's own `unsynced` figure equals the engine's at the stall.
+
+## Gates
+
+`tools/ci.sh` on the final tree (run detached on the host; the tree differs from the pushed tip only in this report's CI line): `ci: all green`. Over
+the whole log 381 test binaries, **3321 passed, 0 failed, 66 ignored** (run E: 3272); the `cargo test --workspace` step alone 299 binaries, 2472 passed, 0 failed,
+52 ignored. fmt, clippy `-D warnings`, the `crashpoints` and `testsupport` steps, the feature-edge check and `check-ownership` (git mode, `LUNIX_BRANCH=p2/asyncmode`:
+`asyncmode ok (72 changed paths)`) all passed.
+
+| test | rule | result |
+|---|---|---|
+| `async_roundtrip` (3 crypto modes x 2 chunk sizes) | writes, flushes, cuts and a discard published; `detach_async` publishes the final FULL then releases (the lease says `released`); the chain verified through M5's `verify`, every object downloaded into a fresh store, the engine opened on it: device == oracle | pass, 6 runs |
+| `the_published_cut_covers_every_write_before_it` (RPO) | with the bucket reachable the published FULL's `cut_seq` covers every write made before the cut, 100 rounds, no sleeps | pass |
+| `stack_model_async_{encrypted,integrity,plain}_{16k,64k}` | random {write, discard, flush, cut, publish step, partition on/off, crash + restart at a higher epoch}; the imported bucket chain is the oracle at a cut between the last published and the last cut after every publish step, restart and at the end; probes (below) | 6 x 300 = **1800 cases**, no counterexample (twice the gate's 900); every cell restarted with a backlog and partitioned (asserted) |
+| probes of the model | floor <= authority tip (after `begin`); `unsynced >= T - covered(published)` and `<= T` (see the finding below); `T - covered(local tip) == ledger JournalReserved` (M-4); the publisher's pins == the FULLs above the authority tip | exact at every quiescent point |
+| `detach_release_published_then_released` (3 modes) | from the bucket's op log: the final FULL's PUT is applied before the one lease write after it, which is the release; the bucket chain alone holds the last write | pass |
+| `detach_timeout_leaves_lease`, `detach_while_stalled`, `detach_under_a_hold_is_held_and_sends_nothing`, `detach_while_claiming_sends_nothing`, `detach_fenced_is_local`, `detach_no_wait`, `detach_publication_failure_leaves_lease`, `detach_release_failure_leaves_lease`, `detach_fenced_during_the_drain_is_fenced` | the outcomes of the detach | pass |
+| `bmax_throttle_end_to_end`, `bmax_paced_band_engine`, `stalled_fua_write_waits`, `ring_full_give_back_under_a_partition_leaks_nothing`, `a_stall_is_not_counted_towards_the_ring_deadline`, `a_discard_waits_for_the_stall_and_for_nothing_else`, `stalled_then_fenced_gets_erofs`, `open_refuses_a_backend_without_a_pressure_source`, `the_async_status_reports_the_figures` | G2 | pass |
+| `bmax_throttle_with_the_real_publisher` | the same partition with the real publisher: writers stall, none fails, a heal publishes, the imported chain is the oracle | pass |
+| `fence_parks_then_readonly`, `claiming_and_fencing_park_and_live_resumes`, `a_fence_park_is_not_counted_towards_the_ring_deadline`, `no_cut_in_fenced`, `fenced_flush_is_local`, `local_gc_is_inert_while_claiming` | item 5 (virtual clock, exact times) | pass |
+| `chain_floor_with_epoch_and_config_commits`, `floor_at_publication_with_backend`, `floor_at_commit_unchanged_without_backend`, `restart_after_publication_lag_is_not_rollback`, `a_backend_config_*` | items 3 and 4 | pass |
+| `fenced_host_reattach_after_steal_is_not_rollback` | real lease and publisher: the thief's EPOCH takes the slot of the host's unpublished FULL, the 412 fences it, the floor stays at the last published tip, R4 passes at the reattach (`FloorOutcome::Passed`) | 3 modes |
+| `ids_carry_epoch_after_every_crash_point` | every engine crash point (`CRASH_POINTS` + `engine.c6.after_observe`), hits first, middle, last, 2 chunk sizes, a counting run asserts each point is hit | pass |
+| `control_commit_under_load` + the 30 tests of `async_control.rs` | an EPOCH appended while 4 queues write: no write lost, map and journal untouched; the contract suite on the real engine; M-1, M-2, S-2, S-3, N-2, N-8 | pass |
+| `attach_*`, `a_raced_attach_with_the_real_publisher_reopens_clean` | the attach driver; a real 412 from the fault store gives `PublishError::Raced`, the engine is abandoned with its hold alive, the local FULL is set aside and the journal discarded, the restart adopts the commit that took the slot, claims above it, publishes and the import is clean | 3 modes |
+| `unpublished_pin_with_real_gc`, `index_run_of_unpublished_full_survives` | real collector, real publisher: 12 unpublished FULLs keep their segments and commit files through a partition and `retain_last = 2`; reclaimed after the publication; the runs they name are on the bucket | 3 modes |
+| `local_config_survives_churn_then_restart_finds_backend` | 40 FULLs with the real collector: the CONFIG file stays, a restart finds the backend; the control run (an EPOCH there) does not | pass |
+| `the_collector_and_the_tip_repair_are_the_only_commit_deleters`, `the_collector_is_the_only_index_run_deleter` | source greps (S-5, D3) | pass |
+| `the_window_turn_counts_fulls_not_commit_seq_slots`, `offers_follow_keep_floor_with_control_commits_between_fulls`, `the_created_at_map_is_pruned_to_the_unpublished_commits` | carry (a), N-1, `rpo_age_ms` | pass |
+| fsck `chain_floor.rs` (6) | the writer's floor, a floor above/below, a control commit at the tip, a mixed-kind chain, the slot-counted floor flagged | pass |
+| `lunix-gc` `config_guard` (2) | the `Judge` keeps the newest CONFIG and condemns its neighbours | pass |
+| no queue thread blocks | the bench's `not_on_queue` wrappers stay on the store and the journal in every stack test | pass |
+
+## Mutation tables (each applied, seen red, reverted)
+
+Run A recorded no table (the epoch test asserts every id's epoch against its attach, so it fails without the change); run B reported one mutant
+(the M-5 re-base removed: `a_fence_park_is_not_counted_towards_the_ring_deadline`).
+
+Run C (`async_control.rs`):
+
+| mutation | red |
+|---|---|
+| fork check removed | `restart_adopts_lower_epoch_epoch_commit` |
+| behind allowance removed from recover | that test and `behind_adopts_several_and_stays_held_until_the_floor` |
+| `abandon` drops the hold before the threads stop | `raced_after_open_reopens_clean` |
+| `Held` answered as `Idle` | 5 tests |
+| id-base observe removed at install | `an_own_epoch_installed_live_moves_the_id_base` |
+| seal memory not cleared | `adopt_clears_the_seal_memory`, `the_seal_memory_clears_where_the_note_says`, `a_seal_does_not_outlive_its_hold` |
+| checkpoint written at install | `install_writes_no_checkpoint` |
+
+Run D (gate and engine):
+
+| mutation | red |
+|---|---|
+| gate: no re-base at stall end (M-5) | 3 gate tests, `stalled_fua_write_waits` |
+| gate: no stall branch in `reserve` | 11 of 16 gate tests, 4 engine tests |
+| gate: the latch fails stalled requests | `the_expiry_latch_does_not_fail_a_stalled_request` |
+| gate: no `Hole` class / holes not first / holes ignore the stall | 3 hole tests, `a_hole_waits_for_the_stall_and_goes_first` (twice) |
+| gate: no third pace input | 4 gate tests, `bmax_paced_band_engine`, `stalled_fua_write_waits` |
+| engine: no `BackendWithoutPressure` check | `open_refuses_a_backend_without_a_pressure_source` |
+| engine: no re-base at stall end | `a_stall_is_not_counted_towards_the_ring_deadline` |
+| engine: no `set_pressure` registration | 7 of 9 engine tests |
+| engine: holes back to `charge` | `a_discard_waits_for_the_stall_and_for_nothing_else`, `stalled_then_fenced_gets_erofs` |
+| engine: a ring give-back leaks into `journal_charged` (M-4) | `ring_full_give_back_under_a_partition_leaks_nothing` |
+| engine: `fail` does not cancel the gate waiter | `stalled_then_fenced_gets_erofs` |
+| engine: `stall` always `None` / no `note_created` | the status test, `stalled_fua_write_waits`, `bmax_throttle_end_to_end` |
+
+Run E (detach, open, mode):
+
+| mutation | red |
+|---|---|
+| `Held`/`Claiming` mapped to `Released` | `detach_under_a_hold_is_held_and_sends_nothing`, `detach_while_claiming_sends_nothing` |
+| `Drained::TimedOut` treated as done | `detach_timeout_leaves_lease`, `detach_while_stalled` |
+| behind acceptance removed from recover | the three behind-open tests |
+| `behind` dropped from the `Held` condition | `attach_without_the_adoption_cuts_nothing` |
+| mode check removed at open / `switch_mode` always Ok | 4 `async_mode` tests / `switch_mode_answers_for_both_modes` |
+| driver drops the hold instead of `abandon` | `attach_raced_abandons_and_the_second_attach_is_clean` |
+
+Run F:
+
+| mutation | red |
+|---|---|
+| S-5: the newest-CONFIG check removed from `Judge::commit_kept` | `config_guard::the_newest_config_below_the_window_is_never_condemned`, `local_config_survives_churn_then_restart_finds_backend` |
+| (a): control commits counted as FULLs in the turn | `the_window_turn_counts_fulls_not_commit_seq_slots` |
+| (c): an EPOCH/CONFIG tip refused again | `a_control_commit_at_the_tip_is_not_tip_not_full`, `a_chain_of_mixed_kinds_is_judged_over_its_fulls` |
+| N-1: the old slot-counted lag in `offer` | `offers_follow_keep_floor_with_control_commits_between_fulls` |
+| `created_at` map not pruned | `the_created_at_map_is_pruned_to_the_unpublished_commits` |
+| detach: `release` called before `drain` | `detach_release_published_then_released` and 5 more of `async_detach` |
+| the collector does not see the publisher's pins | `unpublished_pin_with_real_gc` |
+| the attach skips the backlog drain | all six `stack_model_async_*` |
+| `B_max` cap off in the real-publisher test | `bmax_throttle_with_the_real_publisher` |
+
+## Deviations accepted, runs A to F
+
+- **A.** `SpaceGate::set_pressure` is a required method with no default and `SpacePressure::admitted` is gone (Fable M-6, M-4); `expected_chain_floor`
+  returns `Option` (no FULL in the history seen is `None`, never a floor from nothing); `TipNotFull` became `NoFullInWindow`; commit 2 was never run
+  alone (only the rebased tip was).
+- **B.** `admitted_bytes()` uses the engine's `journal_charged`, which lags a grant by one record per queue (hence the bound above); P5's N-7 stop
+  is in `lunix-sync` (`StopReason::FloorAbovePublished`); `lunix-gc/tests/common` and `publish_gc.rs` take `floor_at_commit = false` for a volume with a backend.
+- **C.** `ControlHold::guard` (additive, in `lunix-iface/src/sync.rs`) lets the engine tell its own hold from another's; dropping a hold cannot be
+  refused, so while behind cuts answer `Held` hold or not and `abandon` is the exit; a fork at the floor is `Error::Refused` with a `fork:` reason
+  (no iface `Fork` variant); the claim nonce is read from `/dev/urandom` with std (a crate would need a `deps:` commit); one sealed slot, not a
+  map; `seal` also refuses epoch 0 and an epoch below the chain tip's; `seal(Config)` needs `config_version` = newest + 1 and an EPOCH of the lease epoch
+  in the window or at the chain tip; `Engine::pending_seal()` is doc-hidden for N-8.
+- **D.** the bound is `B_max + queues x record` (no exact ledger term: that needs a `SpacePressure`/`AdmittedBytes` change reaching the publisher);
+  the stalled state lives on the ledger's parked entries and in `ThrottleFigures::stalled_waiters` (the iface is frozen: no new `WaiterState`);
+  `ReserveClass::Hole` is an iface addition; the engine decides "stall ended" by reading the source level (open review point below); the testkit
+  `MemSpace` treats `Hole` as a plain charge.
+- **E.** `SyncMode` has four variants so the `Unsupported` arms have something to refuse; the final cut of a detach is unbounded (as `quiesce`'s),
+  not `commit_bounded(true)`; `DetachLink::drain` returns an engine-local `Drained` (the engine cannot name `lunix-sync`); S-3's switchable
+  `Authority` wrapper is the stack's (M9/M16), the engine side (`mode()` follows the lease live) is done.
+- **F.** `MemLocalObjects` is in `tests/async_common/stack.rs`, not in the testkit: the testkit would need a `lunix-sync` dependency (a manifest
+  and lock change); the testkit gets `MemStore::{container_file, install_container_file}` and `MemIndex::run_bytes` instead. The tests include
+  `lunix-sync`'s `chain_common` and `lease_common` by `#[path]` (precedent: `publish_gc.rs`), and the engine takes `bytes` and `tokio` as dev-dependencies
+  for them (own `deps:` commits). `TipInfo` gains `newest_config` (iface, additive; eight literals updated). `stack_model_async` runs 300 cases per
+  (mode, chunk size) cell, 1800 in all, reading the plan's "300 x 2 chunk sizes x 3 modes" literally (the gate's 900 is half); the collector in the
+  stack tests has no rollback-floor source, so the pins alone carry the commit files there (in the wiring the floor also protects them); the
+  reconcile (d) of the Raced test (set aside the local FULL, discard the journal) is done by hand in the test, M13's job; a guard (`Kick`) moves
+  the manual clock while a stack test is torn down, since the publisher's threads sleep on virtual time and a failing test would hang in the join.
+- **Ownership exceptions** (all in the `[asyncmode]` block, additions only, named by reason in the file): `lunix-gc/src/collector.rs` (D2, the one
+  call site) and the `TipInfo` literals of its tests; `lunix-iface/src/{gc,store,chain,space,sync}.rs`, `contract/sync.rs`; `lunix-fsck/src/{chain,code,gc,facts,repair}.rs`;
+  `lunix-sync/src/publish/{mod,account}.rs` (N-7); `lunix-space/src/{gate,ledger,lib}.rs`; `lunixd/src/stack/mod.rs` and `tests/wiring.rs` (the new
+  `EngineDeps` fields and `CommitOutcome` arms); `crates/lunix-engine/Cargo.toml`; the engine files outside the plan's list (`full.rs`, `refs.rs`, `queue.rs`, `gc.rs`, `deps.rs`, `error.rs`, `lib.rs`).
+
+## Finding: the unsynced figure can over-report (M7 accounting)
+
+The publisher scans the local commit store on its own and may read a FULL between C6 and the observer call. It then has no `bytes_admitted` for it
+and keeps the previous commit's (`core.rs`: `edge.unwrap_or(prev_admitted)`), so `unsynced` over-reports by up to one cut's bytes until the next
+commit; it never under-reports. The `async_model` probe therefore asserts `T - covered(published) <= unsynced <= T`, not equality (seen in one case
+of the first 1800-case run; every other probe point was exact). Not fixed here (`lunix-sync/src/publish/core.rs` is M7's): P5 could
+take the edge at P5 time, when `committed()` has long run. On a quiet volume the next timer cut corrects it; a stall that depends on the figure is
+corrected the same way.
+
+## Open review point
+
+The engine detects the end of a `B_max` stall by reading the source's level (D4 above): a stall that starts and ends within microseconds, between
+the park and the next engine read, may skip the re-base of the requests queued behind the front, which would then be judged against their
+original arrival for `full_timeout` and could get a false `ENOSPC` from the ring wait. The window is microseconds long; the fix, if wanted, is an edge from the gate
+(`stalled_waiters` falling to 0) instead of a level read.
+
+## For later milestones
+
+**M9 (backend add).**
+- S-3: the switchable `Authority` wrapper, with a forwarding `CommitObserver` and `SpacePressure`, that the stack opens a local volume with, all
+  inert until M9 arms them under the hold (the engine side is done: the id base moves at `install` of an own EPOCH).
+- `ControlHold` must not be released while a control PUT is ambiguous (`seal` keeps its bytes until `install` or drop).
+- S-10: hold time under a long hold with a full ring ends in `ENOSPC` unless M9 bounds the hold or the status says "held".
+
+**M13 (attach, import).**
+- The lease `Backend` with `call_cap <= 10 s` (M6 S6): `LeaseConfig::default().validate` fails against the 30 s data-lane backend and passes with
+  10 s (`the_lease_constants_validate_against_a_short_call_cap`); the engine never builds a `Backend`.
+- The production `DetachLink` (two lines: `Publisher::drain` and `Authority::release`, as `PubLink` in the tests) and the wiring order: publisher,
+  engine held, `Authority::set_waker(Engine::waker())`, `take_initial_hold`, adopt, `begin`, `drain`, claim, confirm the lease, confirm the publisher,
+  drop the hold (`Engine::abandon` on `Raced` and on reconcile (d)/(e), then the restart at step 1; the set-aside and the journal discard are M13's).
+- confirm after claim and `Authority::note_commit_lost` on a 412 from an equal or higher epoch.
+- N-3: `expected_chain_floor(kinds, retain_last)` has no parent-floor argument although the writer maxes with the parent's floor; fsck sees only the window.
+- N-4: every attach adds an EPOCH and `chain_floor` moves only at a FULL: a crash loop on an idle volume grows the window without bound; force one
+  FULL when more than a few control commits sit above the newest FULL.
+- `lunixd` passes `pressure: None` today: wire `Publisher::pressure()` (and the forwarding pressure of S-3); the engine refuses a backend without it.
+- The collector's own compaction state in `Fenced` is not stoppable through the iface: the ladder's `Compact` and `EvictSynced` steps must consult
+  `Engine::evict_or_compact_ok()` (`Live | Fencing`), whoever registers them.
+- `lunix-sync`'s `FakeEngine` has no `ControlFixture`: add one so the contract suite runs on it (or retire the fake for the real engine).
+- The importer: the test importer (`Stack::import`) is the shape (discover and verify through `discover_and_verify`, fetch every object a FULL names,
+  install, open at the next epoch).
+
+**M16 (wire).**
+- N-5: `rpo_age_ms` is the age of the newest published commit, which jumps to the idle time at the first cut after a quiet hour; the `created_at`
+  map the engine keeps gives `now - created_at(oldest unpublished)`: use that and saturate on a wall-clock step.
+- The `lunixd` stack variant of the async model (the real journal and store under the model) is not in M8's files (D6, S-8): M16's gate names it.
+- Writes stalled at `B_max` have no deadline: after `LeftToExpire` the device shutdown must fail them.
+- A Date-header skew alarm (the lease's `skew_allowance` against the bucket's clock).
+
+## Commits
+
+`deps:` four lock commits and one manifest commit in run A, `lunix-space` lock and manifest in run D; run F added `bytes` and `tokio` (two lock
+commits, one manifest commit). Work commits: epoch, tip model, observer, floor, fence, control commits, space gate, B_max and status, detach, open
+with a lease (runs A-E); run F: the window turn, offers by `keep_floor`, fsck control tip, the contract reword, the queue doc, the `created_at` test,
+the newest-CONFIG guard, the testkit accessors, the bench's real codec, the real stack, one commit per async test file, ownership and README, this report.
+
+## Not run
+
+- fio, MinIO and the provider cells (not M8's).
+- The `lunixd` stack variant of the async model (M16).
+
+## Remote disk use
+
+`target/` was 16 GiB before the first CI of run F and 64 GiB after one full `tools/ci.sh` (the release builds of the `lunixd` stack steps and the
+new test binaries): over the 40 GiB budget inside one run, with nothing to check in between. It is removed at the end of the run. Run G
+or the lead should expect a CI to need about 65 GiB of `target/` (or run `cargo clean -p` between its steps).
