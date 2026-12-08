@@ -218,7 +218,7 @@ The publisher scans the local commit store on its own and may read a FULL betwee
 the previous commit's, so `unsynced` over-reported by up to one cut's bytes until the next commit, and with nothing left to cut and the over-reported cut alone at
 or above `B_max` the stall never ended (Fable S-7). P5 (`lunix-sync/src/publish/account.rs`) now takes the edge at P5 time, when `committed()` has run, so
 `unsynced` is exact once the commit is confirmed; the model probe asserts equality and `an_edge_that_arrives_after_the_scan_still_clears_the_figure_at_p5` is the
-directed case. One window remains in theory: an observer call that is slower than the whole of the commit's publication leaves the previous figure.
+directed case. The window that remained (an observer call slower than the whole of the commit's publication) is closed in the follow-up below (R-4).
 
 ## The stall's end (was: open review point)
 
@@ -237,7 +237,8 @@ list. The known gap is closed for the engine; `a_flapping_stall_still_rebases_th
 
 **M13 (attach, import).**
 - A typed `Fork` error in the iface (S-5): today `Error::Refused` with the one value `lunix_engine::FORK_REFUSED` (`lunix_engine::is_fork`), for both the hash mismatch at the floor and a commit that does not link while behind.
-- `OpenError` accepts a backend whose pressure source has `unsynced_max() == 0` (only `install` refuses it): decide whether "no cap" is a ruled option for a volume with a backend.
+- S-4, a gate item: `OpenError` accepts a backend whose pressure source has `unsynced_max() == 0` (`NoPressure`, "no cap"; only `install` refuses it, so open and `install` disagree): rule that "no cap" is a legal option for a volume with a backend, or refuse it at open.
+- R-3: the production `DetachLink::release` must bound itself (the engine calls it under the coordinator mutex and has no bound to give it), and after `Released` the wiring stops the coordinator or makes the released authority read not `Live`: nothing in the engine refuses a space or control cut after the release.
 - Two clocks fail the stack test (Fable known point 4): make "the engine, the lease and the publisher share one `Clock`" a gate item; the engine cannot check it.
 - The ladder's registration of `EvictSynced` and `Compact` should take the `evict_or_compact_ok` check as an argument so it cannot be forgotten (Fable known point 5).
 - `keep_floor` in `coord.rs` duplicates `lunix_gc::mark::keep_floor` (Opus N3): call the collector's (a normal dependency needs a `deps:` commit) or pin the two to one input in a test.
@@ -264,6 +265,28 @@ list. The known gap is closed for the engine; `a_flapping_stall_still_rebases_th
 - The `lunixd` stack variant of the async model (the real journal and store under the model) is not in M8's files (D6, S-8): M16's gate names it.
 - Writes stalled at `B_max` have no deadline: after any detach outcome the write path is latched (they park, N-5: the gate's `begin_close` admits them and the engine's latch parks what reaches a queue after it) and the device shutdown must fail them.
 - A Date-header skew alarm (the lease's `skew_allowance` against the bucket's clock).
+
+## Follow-up (branch `p2/async-r1`, Fable re-check of fdb91db4)
+
+- **R-1** (the mark). Measured first: on the real journal a detach right after a FLUSH answers `Released` even without a change (`crates/lunixd/tests/async_detach_real.rs`, marks
+  at 1 ms, 20 volumes, and a variant that waits for the mark to fire first): the journal skips a mark whose watermark a cut already asked for (`max_cut_asked`, set at C7) and a mark
+  taken during a cut is caught by the detach's cut loop, so the window is only a mark whose number is taken after the last cut's covered check. That window is real, and the
+  engine could not tell a mark from data. Fix (smaller than quiescing the journal, no trait change, no hot-path cost): the detach reads `last_issued` once, right after the latch
+  barrier (`Coord::latched_seq`); every data number is at or below it, and `journal_covered` compares the tip's cut with that number, not with the live `last_issued`. Once the
+  latch is set `wanted` and `coordinator_wait` do not cut or spin, so a tick cannot cut an empty FULL for a mark and move the chain tip under the last look. Test:
+  `a_mark_after_the_final_cut_does_not_move_the_tip_for_a_detach` (engine bench; `MemJournal` marks switched on in the drain, with a group flush that raises the watermark, as the
+  file journal's coordinator does later) fails before the fix with `LeftToExpire { why: TipMoved }`, and with only the `wanted` guard removed fails with a tick that cuts a FULL. The real-journal
+  tests are regression guards: they are green before and after.
+- **R-2.** `detach_async`'s doc says an `Err` is terminal like the outcomes that closed GC and latched writes (the caller stops the volume); the existing outcome docs already said so
+  for everything but `Held`, `Claiming` and an already `Fenced` lease. `detach_err_leaves_the_write_path_latched` (the lease reads an epoch the chain has not reached, so the cut is
+  refused) asserts `Err`, GC closed, the next write parked and no `write_seq` taken.
+- **R-3.** Doc only: `DetachLink::release` runs under the coordinator mutex and the link bounds it; after `Released` the caller stops the coordinator or the authority stops
+  reading `Live`. In the M13 list above.
+- **R-4.** P5 reads the edge once more after it raised the tip, and `committed()` for the commit at the tip (called after P5, or between its two locks) raises `pub_admitted`
+  (`fetch_max`) instead of dropping its edge; the pin of a late call is still not taken. Test: `a_committed_after_p5_for_the_commit_at_the_tip_clears_the_figure` fails before
+  the fix (the figure stays 8 MiB over) and passes after.
+- S-4's open-time zero cap is in the M13 list as a gate item (rule "no cap" or refuse).
+- No on-disk or on-bucket format change; no `Cargo.toml` or `Cargo.lock` change.
 
 ## Commits
 
