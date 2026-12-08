@@ -1320,4 +1320,6 @@ paths = [
   "crates/lunix-engine/tests/async_common/**",
   "crates/lunix-engine/README.md",
   "docs/plans/v1/reports/p2-async.md",
+  "crates/lunix-iface/src/contract/space.rs",
+  "crates/lunix-iface/src/contract/mod.rs",
 ]
