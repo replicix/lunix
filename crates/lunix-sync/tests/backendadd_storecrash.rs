@@ -37,15 +37,25 @@ use lunix_sync::backendadd::{
 use lunix_sync::chain::discover_and_verify;
 use lunix_sync::lease::Authority;
 
-/// PUTs that landed from `name`'s handle.
-fn landed_puts(l: &Local, name: &str) -> u64 {
-    l.rig
+/// PUTs that landed from `name`'s handle, up to and including the CONFIG's
+/// (`config_slot`): the add's own chain. What the publisher puts after it
+/// (the head) runs on a thread of its own and may or may not have landed when
+/// the add returns, so it is no ordinal a cell can rely on.
+fn landed_puts(l: &Local, name: &str, config_slot: u64) -> u64 {
+    let config = paths::commit(CommitSeq(config_slot));
+    let puts: Vec<_> = l
+        .rig
         .env
         .bucket
         .ops()
-        .iter()
+        .into_iter()
         .filter(|o| &*o.handle == name && o.kind == OpKind::Put && o.applied)
-        .count() as u64
+        .collect();
+    let at = puts
+        .iter()
+        .position(|o| o.key.ends_with(&config))
+        .expect("the CONFIG's PUT landed");
+    u64::try_from(at + 1).expect("small")
 }
 
 /// Ends what a cell started, on virtual time, also when an assertion fails.
@@ -187,9 +197,9 @@ fn cell(mode: CryptoMode, kill: Option<(CrashPoint, u64)>, baseline_last: u64) -
     let deps = l.add_deps(&r, intents.clone(), &host, open_space());
     let mut add = open_run(&l, l.add_config(), deps);
     let first = to_done(&mut add, &l, &r, &host);
-    let puts = landed_puts(&l, "a");
     match (kill, first) {
         (None, Run1::Done(slot)) => {
+            let puts = landed_puts(&l, "a", slot);
             let f = add
                 .finish()
                 .unwrap_or_else(|_| panic!("{tag}: not finished"));
@@ -221,7 +231,7 @@ fn cell(mode: CryptoMode, kill: Option<(CrashPoint, u64)>, baseline_last: u64) -
             let reader = fresh_host(&l, &host, "a-reader");
             check_end(&l, &r, &reader, &intents, slot, &tag);
             drop(end);
-            return (puts, slot);
+            return (0, slot);
         }
         (Some(_), Run1::Died(_)) => {}
     }
@@ -291,7 +301,7 @@ fn cell(mode: CryptoMode, kill: Option<(CrashPoint, u64)>, baseline_last: u64) -
         "{tag}: the restarted add ended at {last}, below the undisturbed {baseline_last}"
     );
     let _ = re.r.stop();
-    (puts, baseline_last)
+    (0, baseline_last)
 }
 
 /// Every landed PUT of the add, in each crypto mode, killed after it landed.
