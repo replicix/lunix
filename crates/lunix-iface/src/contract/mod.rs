@@ -260,6 +260,9 @@ macro_rules! contract_space_suite {
                     a_hole_is_never_refused_or_paced_for_space,
                     fatal_io_makes_the_volume_read_only,
                     ladder_frees_space_for_a_parked_write,
+                    try_charge_charges_what_fits_and_a_refusal_changes_nothing,
+                    try_charge_refuses_while_a_write_waits,
+                    try_charge_refuses_the_headroom_kind_and_a_read_only_volume,
                 ]
             );
         }

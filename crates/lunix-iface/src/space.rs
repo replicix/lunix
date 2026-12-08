@@ -564,6 +564,25 @@ pub trait SpaceGate: Ladder + SpaceEvents + Send + Sync {
     /// `NoSpace` only if the headroom itself is exhausted.
     fn reserve_headroom(&self, kind: SpaceKind, bytes: u64) -> Result<()>;
 
+    /// Charges `bytes` to `kind` for a user that may be refused and must
+    /// never get in a write's way (the cache tier's inserts): true when
+    /// charged, false when not. It never parks, takes no pacing tokens, bumps
+    /// no counter (`admitted`, `enospc`) and kicks no ladder step, so a read
+    /// that fills the cache cannot slow, park or fail a guest write. It
+    /// charges only when the volume is not latched full, no request is
+    /// waiting, and the headroom left after the charge is still at or above
+    /// the soft mark of the band (a gate with no band: still within the
+    /// limit), so the cache never pushes the volume into the band.
+    ///
+    /// Required, with no default body (M10 review M1, M2): a gate that took
+    /// the wrong default would let cache bytes count against writes without
+    /// anything saying so.
+    ///
+    /// # Errors
+    /// `ReadOnly` after `fatal_io`; `Invalid` for `Headroom` (charged with
+    /// `reserve_headroom`).
+    fn try_charge(&self, kind: SpaceKind, bytes: u64) -> Result<bool>;
+
     /// Returns `bytes` of `kind` (saturating at zero is a bug and is reported
     /// by debug assertions). Wakes parked requests that now fit, FIFO.
     fn release(&self, kind: SpaceKind, bytes: u64);

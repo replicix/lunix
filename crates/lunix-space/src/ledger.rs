@@ -1014,6 +1014,24 @@ impl Ledger {
         }
     }
 
+    /// The cache's charge (`SpaceGate::try_charge`): charges `bytes` only
+    /// when nothing can be hurt by it, and touches nothing else: no token, no
+    /// counter, no waiter, no state change (`update_latch` is not called; the
+    /// latch is read as it would be after it). True when charged.
+    pub fn try_charge(&mut self, kind: SpaceKind, bytes: u64) -> bool {
+        let latched = self.full && self.headroom() < self.resume_mark().max(1);
+        if latched || self.pending_waiters() > 0 {
+            return false;
+        }
+        // The headroom left after the charge must stay at or above the soft
+        // mark (0 with the band off: it must still fit the limit).
+        if self.headroom() < bytes.saturating_add(self.soft()) {
+            return false;
+        }
+        self.charge_raw(kind, bytes);
+        true
+    }
+
     /// `reserve_headroom`: bounded by the whole store (limit plus reserve),
     /// counting the bounds already held; the `Headroom` pseudo-kind is also
     /// capped at the reserved region itself.

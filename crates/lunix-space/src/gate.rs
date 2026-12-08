@@ -532,6 +532,21 @@ impl SpaceGate for LunixSpace {
         lock(&self.sh.st).ledger.reserve_headroom(kind, bytes)
     }
 
+    fn try_charge(&self, kind: SpaceKind, bytes: u64) -> Result<bool> {
+        if kind == SpaceKind::Headroom {
+            return Err(Error::invalid(
+                "the Headroom kind is charged with reserve_headroom",
+            ));
+        }
+        let mut st = lock(&self.sh.st);
+        if st.ledger.read_only {
+            return Err(Error::ReadOnly);
+        }
+        // No file system refresh, no ladder kick, no wake-up: the view as of
+        // the last refresh decides, and a stale one costs a skipped insert.
+        Ok(st.ledger.try_charge(kind, bytes))
+    }
+
     fn release(&self, kind: SpaceKind, bytes: u64) {
         let now = self.sh.clock.monotonic();
         let mut st = lock(&self.sh.st);

@@ -390,6 +390,23 @@ impl SpaceGate for MemSpace {
         Ok(ReserveOutcome::Parked(waiter))
     }
 
+    fn try_charge(&self, kind: SpaceKind, bytes: u64) -> Result<bool> {
+        if kind == SpaceKind::Headroom {
+            return Err(Error::invalid(
+                "the Headroom kind is charged with reserve_headroom",
+            ));
+        }
+        let mut st = lock(&self.st);
+        if st.read_only {
+            return Err(Error::ReadOnly);
+        }
+        if st.full || !st.waiters.is_empty() || !st.fits(bytes) {
+            return Ok(false);
+        }
+        st.held[kind.index()] += bytes;
+        Ok(true)
+    }
+
     fn reserve_headroom(&self, kind: SpaceKind, bytes: u64) -> Result<()> {
         let mut st = lock(&self.st);
         // Headroom draws on the whole capacity: the ledger plus the bounds

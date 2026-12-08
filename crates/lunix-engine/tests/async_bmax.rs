@@ -209,6 +209,10 @@ impl SpaceGate for CountGate {
         self.g.reserve_since(kind, bytes, wake, arrived, class)
     }
 
+    fn try_charge(&self, kind: SpaceKind, bytes: u64) -> lunix_iface::Result<bool> {
+        self.g.try_charge(kind, bytes)
+    }
+
     fn reserve_headroom(&self, kind: SpaceKind, bytes: u64) -> lunix_iface::Result<()> {
         self.g.reserve_headroom(kind, bytes)
     }
