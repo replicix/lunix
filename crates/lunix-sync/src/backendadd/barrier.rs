@@ -47,6 +47,7 @@ use lunix_s3::{Backend, Created, Lane};
 
 use super::copy::{self, RoundEnd, RoundEnv};
 use super::error::AddError;
+use super::flip::FlipAt;
 use super::intent::{Mark, Phase};
 use super::session::{BackendAdd, Lease, Progress, Stage};
 use super::status::{BarrierAbort, StatusPhase};
@@ -87,8 +88,13 @@ impl BarrierRun {
     }
 
     /// The clock sample of B1.
-    pub(super) fn since(&self) -> Duration {
+    pub(super) fn since_sample(&self) -> Duration {
         self.since
+    }
+
+    /// The barrier's mark, once B3 wrote it.
+    pub(super) fn mark(&self) -> Option<Mark> {
+        self.mark
     }
 }
 
@@ -200,9 +206,15 @@ impl BackendAdd {
         match self.stage {
             Stage::CopyDone | Stage::Barrier => {}
             Stage::Committed => return Ok(self.commits_put()),
-            Stage::Preflight | Stage::Bucket | Stage::Lease | Stage::Leased | Stage::Copy => {
+            Stage::Preflight
+            | Stage::Bucket
+            | Stage::Lease
+            | Stage::Leased
+            | Stage::Copy
+            | Stage::Flip
+            | Stage::Claiming => {
                 return Err(AddError::OutOfOrder {
-                    wanted: "the copy to be over",
+                    wanted: "the copy to be over and the flip not begun",
                 })
             }
         }
@@ -246,7 +258,7 @@ impl BackendAdd {
         let (tip_n, commits) = self
             .barrier
             .as_ref()
-            .map_or((0, 0), |b| (b.mark.map_or(0, |m| m.tip_n), b.commits));
+            .map_or((0, 0), |b| (b.mark().map_or(0, |m| m.tip_n), b.commits));
         Progress::CommitsPut { tip_n, commits }
     }
 
@@ -255,10 +267,10 @@ impl BackendAdd {
             .is_some_and(|a| a.fence() == FenceState::Fenced)
     }
 
-    fn since(&self) -> Result<Duration, AddError> {
+    pub(super) fn since(&self) -> Result<Duration, AddError> {
         self.barrier
             .as_ref()
-            .map(BarrierRun::since)
+            .map(BarrierRun::since_sample)
             .ok_or(AddError::OutOfOrder {
                 wanted: "a running barrier",
             })
@@ -299,13 +311,13 @@ impl BackendAdd {
             point!(self.deps.ports.points, "backendadd.after_intent_barrier")?;
             self.set_barrier_at(BarrierAt::Marked);
         }
-        let mark = self
-            .barrier
-            .as_ref()
-            .and_then(|b| b.mark)
-            .ok_or(AddError::OutOfOrder {
-                wanted: "the barrier's mark",
-            })?;
+        let mark =
+            self.barrier
+                .as_ref()
+                .and_then(BarrierRun::mark)
+                .ok_or(AddError::OutOfOrder {
+                    wanted: "the barrier's mark",
+                })?;
         let (_, floor) = copy::local_window(&*self.deps.ports.commits, &*self.deps.ports.codec)?;
         let authority = self.authority().cloned().ok_or(AddError::NotLeased)?;
         let fenced = move || authority.fence() == FenceState::Fenced;
@@ -415,7 +427,7 @@ impl BackendAdd {
         Ok(())
     }
 
-    fn abandon_barrier(&mut self, cause: BarrierAbort) -> Result<Progress, AddError> {
+    pub(super) fn abandon_barrier(&mut self, cause: BarrierAbort) -> Result<Progress, AddError> {
         self.release_barrier(cause == BarrierAbort::Budget)?;
         Ok(Progress::BarrierAborted { cause })
     }
@@ -441,6 +453,11 @@ impl BackendAdd {
         self.deps.holds.unbound();
         self.hold = None;
         self.barrier = None;
+        // What the flip prepared belongs to the barrier that ended (its
+        // publisher was built on the lease that may be replaced).
+        self.flip_at = FlipAt::Start;
+        self.publisher = None;
+        self.baseline = None;
         self.stage = Stage::Copy;
         self.status.phase = StatusPhase::Copying;
         if count {

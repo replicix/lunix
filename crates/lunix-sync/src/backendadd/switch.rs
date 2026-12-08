@@ -41,6 +41,11 @@ pub enum SwitchError {
     /// Armed with a different object already.
     #[error("the switch is armed with another object; a switch never changes back")]
     AlreadyArmed,
+    /// The flip arms the authority last: another wrapper is still unarmed.
+    #[error(
+        "the authority is armed last: the pins, the pressure and the observer are not all armed"
+    )]
+    NotLast,
 }
 
 fn same<T: ?Sized>(a: &Arc<T>, b: &Arc<T>) -> bool {
@@ -94,6 +99,26 @@ impl SwitchAuthority {
             return Err(SwitchError::AlreadyArmed);
         }
         Ok(())
+    }
+
+    /// The flip's arm: as [`arm`](Self::arm), but refused with
+    /// [`SwitchError::NotLast`] unless the pins, the pressure and the observer
+    /// are armed already. The fence reads `Claiming` from this moment on, so
+    /// everything the parked writes and the claim read must be in place first.
+    ///
+    /// # Errors
+    /// [`SwitchError::NotLast`], and `arm`'s.
+    pub fn arm_last(
+        &self,
+        auth: &Authority,
+        pins: &SwitchPins,
+        pressure: &SwitchPressure,
+        observer: &SwitchObserver,
+    ) -> Result<(), SwitchError> {
+        if !(pins.is_armed() && pressure.is_armed() && observer.is_armed()) {
+            return Err(SwitchError::NotLast);
+        }
+        self.arm(auth)
     }
 
     fn is_armed_with(&self, auth: &Authority) -> bool {

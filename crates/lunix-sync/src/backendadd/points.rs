@@ -18,6 +18,18 @@ pub const POINTS: &[&str] = &[
     "barrier.after_delta",
     "backendadd.after_intent_barrier",
     "backendadd.after_commits",
+    "backendadd.after_intent_epoch",
+    "backendadd.after_epoch",
+];
+
+/// M5's points inside `EpochClaim::claim` and `Claimed::raise_pins`, which ride
+/// the add's hook (the flip hands the claim an adapter). `tests/backendadd_points.rs`
+/// checks the list against `chain/claim.rs`.
+pub const CLAIM_POINTS: &[&str] = &[
+    "epoch.before_put",
+    "epoch.after_put",
+    "epoch.after_local_write",
+    "epoch.after_floor",
 ];
 
 /// A test hook at each durable step, as `PublishPoints` is for the publisher:

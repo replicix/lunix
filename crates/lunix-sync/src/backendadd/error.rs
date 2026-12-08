@@ -6,7 +6,10 @@ use lunix_iface::Error;
 use lunix_s3::doctor::Verdict;
 
 use super::intent::IntentError;
+use super::switch::SwitchError;
+use crate::chain::ClaimError;
 use crate::lease::AcquireError;
+use crate::publish::PublishError;
 
 /// What step 0 refuses about a URL (it is written into a CONFIG commit that
 /// anyone who reads the bucket sees).
@@ -167,6 +170,23 @@ pub enum AddError {
     BarrierNeverConverges {
         /// How many barriers were abandoned.
         aborts: u32,
+    },
+    /// The EPOCH claim failed in a way that is no typed stop; the hold is
+    /// kept (past the `EpochPut` intent nothing releases it).
+    #[error("the EPOCH claim: {0}")]
+    Claim(#[from] ClaimError),
+    /// A wrapper refused to arm.
+    #[error("arming the flip: {0}")]
+    Arm(#[from] SwitchError),
+    /// The publisher refused.
+    #[error("the publisher: {0}")]
+    Publish(#[from] PublishError),
+    /// The fresh authority does not read `Claiming` before its EPOCH is
+    /// confirmed: something confirmed it, and the add does not guess.
+    #[error("the authority reads {state:?} before the EPOCH, not Claiming")]
+    NotClaiming {
+        /// What it read.
+        state: lunix_iface::sync::FenceState,
     },
     /// A crash point returned `Err` (tests: the process died here).
     #[error("stopped at crash point: {0}")]

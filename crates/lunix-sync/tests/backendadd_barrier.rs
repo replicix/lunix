@@ -68,7 +68,7 @@ fn add_barrier_holds_and_puts_the_window_in_every_mode() {
         let (l, mut r) = Local::with_data(mode);
         let host = l.rig.host("a");
         let (mut add, intents) = session(&l, &r, &host);
-        let steps = run_barrier(&mut add, &r.engine).expect("the barrier");
+        let steps = run_barrier(&mut add, &l.eng(&r.engine)).expect("the barrier");
         let Some(&Progress::CommitsPut { tip_n, commits }) = steps.last() else {
             panic!("{mode:?}: {steps:?}");
         };
@@ -158,7 +158,7 @@ fn add_barrier_over_budget_aborts_and_retries() {
     let mut add = open_run(&l, cfg, deps);
     advance_at(&l, "barrier.paused", Duration::from_secs(2), false);
     let steps = loop {
-        let p = add.step_with(&r.engine).expect("step");
+        let p = add.step_with(&l.eng(&r.engine)).expect("step");
         if matches!(p, Progress::BarrierAborted { .. }) {
             break p;
         }
@@ -179,7 +179,7 @@ fn add_barrier_over_budget_aborts_and_retries() {
     let tip_after_cut = CommitStore::tip(&r.store).expect("tip").expect("commit");
     // The retry completes and carries the new FULL.
     l.points.set_hook(None);
-    let steps = run_barrier(&mut add, &r.engine).expect("the second barrier");
+    let steps = run_barrier(&mut add, &l.eng(&r.engine)).expect("the second barrier");
     let Some(&Progress::CommitsPut { tip_n, .. }) = steps.last() else {
         panic!("{steps:?}");
     };
@@ -206,7 +206,7 @@ fn add_barrier_aborts_are_capped_at_five() {
     advance_at(&l, "barrier.paused", Duration::from_secs(2), true);
     let mut aborted = 0u32;
     let err = loop {
-        match add.step_with(&r.engine) {
+        match add.step_with(&l.eng(&r.engine)) {
             Ok(Progress::BarrierAborted { .. }) => aborted += 1,
             Ok(_) => {}
             Err(e) => break e,
@@ -254,14 +254,14 @@ fn add_barrier_mark_fails_closed_and_releases() {
     let mut add = open_run(&l, l.add_config(), deps);
     loop {
         if matches!(
-            add.step_with(&r.engine).expect("step"),
+            add.step_with(&l.eng(&r.engine)).expect("step"),
             Progress::CopyDone { .. }
         ) {
             break;
         }
     }
     ghost.on.store(true, Ordering::SeqCst);
-    let err = add.step_with(&r.engine).expect_err("damage under the hold");
+    let err = add.step_with(&l.eng(&r.engine)).expect_err("damage under the hold");
     assert!(
         matches!(err, AddError::LocalObjectMissing { .. }),
         "{err:?}"
@@ -282,14 +282,14 @@ fn add_barrier_refuses_a_slot_with_other_bytes() {
     let (mut add, intents) = session(&l, &r, &host);
     loop {
         if matches!(
-            add.step_with(&r.engine).expect("step"),
+            add.step_with(&l.eng(&r.engine)).expect("step"),
             Progress::CopyDone { .. }
         ) {
             break;
         }
     }
     l.rig.env.put(2, b"someone else's commit");
-    let err = add.step_with(&r.engine).expect_err("a foreign slot");
+    let err = add.step_with(&l.eng(&r.engine)).expect_err("a foreign slot");
     assert!(matches!(err, AddError::BucketNotEmpty { .. }), "{err:?}");
     assert!(!add.status().held);
     assert!(matches!(intent_phase(&intents), Phase::Copying { .. }));
@@ -309,7 +309,7 @@ fn add_barrier_fenced_before_the_flip_holds_nothing() {
     let (mut add, intents) = session(&l, &r, &host);
     loop {
         if matches!(
-            add.step_with(&r.engine).expect("step"),
+            add.step_with(&l.eng(&r.engine)).expect("step"),
             Progress::CopyDone { .. }
         ) {
             break;
@@ -330,7 +330,7 @@ fn add_barrier_fenced_before_the_flip_holds_nothing() {
         .expect("steal");
     let _ = a.renew_once();
     assert_eq!(a.fence(), FenceState::Fenced);
-    let p = add.step_with(&r.engine).expect("the barrier declines");
+    let p = add.step_with(&l.eng(&r.engine)).expect("the barrier declines");
     assert_eq!(
         p,
         Progress::BarrierAborted {
@@ -354,7 +354,7 @@ fn add_step_without_control_calls_is_typed() {
     let err = add.step().expect_err("needs the engine");
     assert!(matches!(err, AddError::NotWired { .. }), "{err:?}");
     assert!(matches!(
-        add.step_with(&r.engine).expect("the barrier"),
+        add.step_with(&l.eng(&r.engine)).expect("the barrier"),
         Progress::CommitsPut { .. }
     ));
 }

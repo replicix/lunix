@@ -449,6 +449,7 @@ impl Rig {
             pins: Arc::new(SwitchPins::new(Arc::new(PinUnion::default()))),
             local: Arc::new(NoLocal),
             live: Arc::new(NoLive),
+            flip: None,
         }
     }
 

@@ -27,24 +27,26 @@
 //! released, so that no FULL cut can take a slot a late EPOCH may fill. The
 //! process end is what releases it. Before `EpochPut` a drop releases the hold.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use lunix_iface::space::SpaceGate;
-use lunix_iface::sync::{AuthorityState, ControlCommits, ControlHold, FenceState};
+use lunix_iface::sync::{AuthorityState, ControlHold, FenceState, SealedControl};
 
 use super::barrier::BarrierRun;
 use super::bucket::{self, Found};
-use super::config::{AddConfig, Ports};
+use super::config::{AddConfig, AddEngine, FlipDeps, Ports};
 use super::copy::{self, Copier, LiveSetSource, RoundEnd, RoundEnv, ROUNDS_MAX};
 use super::error::AddError;
+use super::flip::FlipAt;
 use super::holds::{self, HeldPeak, HoldPins};
 use super::intent::{Intent, Phase};
 use super::lease::{LeaseDeps, LeaseHolder};
 use super::preflight::{self, AuthorityProbe, Preflight, PreflightDeps};
-use super::status::{AddStatus, BarrierAbort, StatusPhase};
+use super::status::{AddStatus, BarrierAbort, StatusPhase, StuckReason};
 use super::switch::SwitchPins;
+use crate::chain::Claimed;
 use crate::lease::{Authority, Released};
-use crate::publish::LocalObjects;
+use crate::publish::{LocalObjects, Publisher};
 
 /// What the caller passes in; the library builds none of it.
 #[derive(Clone)]
@@ -70,6 +72,9 @@ pub struct AddDeps {
     pub local: Arc<dyn LocalObjects>,
     /// What is live: the stack's mark over its own handles.
     pub live: Arc<dyn LiveSetSource>,
+    /// What the flip needs. `None` for a session that only runs steps 0 to 5a:
+    /// the flip answers [`AddError::NotWired`].
+    pub flip: Option<FlipDeps>,
 }
 
 impl std::fmt::Debug for AddDeps {
@@ -119,6 +124,21 @@ pub enum Progress {
         /// Commits the bucket now holds of the chain (floor to tip).
         commits: u32,
     },
+    /// The flip is done: the own EPOCH is on the bucket and installed locally,
+    /// the pins and the floor are raised. The session is held in `Claiming`:
+    /// writes park, nothing cuts, no `begin` and no `confirm` yet.
+    EpochClaimed {
+        /// The EPOCH's slot (the first one is `tip_n + 1`; later when the claim
+        /// adopted lower-epoch occupants first).
+        seq: u64,
+    },
+    /// The flip stopped with the hold kept (past the `EpochPut` intent
+    /// nothing is released). The next step retries with the same bytes where
+    /// a retry can help.
+    Stuck {
+        /// Why.
+        reason: StuckReason,
+    },
     /// The barrier was abandoned before the point of no return: the intent is
     /// `Copying` again, the hold is dropped and the copy rounds go on.
     BarrierAborted {
@@ -141,6 +161,10 @@ pub(super) enum Stage {
     Barrier,
     /// 5a is over: the commits are on the bucket, the hold is held.
     Committed,
+    /// The flip runs (the intent `EpochPut` may be written).
+    Flip,
+    /// The own EPOCH is installed and the pins are raised: `Claiming`, held.
+    Claiming,
 }
 
 /// The lease as the session holds it.
@@ -168,6 +192,18 @@ pub struct BackendAdd {
     aborted: bool,
     pub(super) status: AddStatus,
     pub(super) barrier: Option<BarrierRun>,
+    pub(super) flip_at: FlipAt,
+    /// Built at the flip, kept until `finish`.
+    pub(super) publisher: Option<Publisher>,
+    /// The own EPOCH's proof, once the claim succeeded.
+    pub(super) claimed: Option<Claimed>,
+    /// `EngineAdmitted::baseline` read under the hold (M-2), passed to
+    /// `Publisher::begin`.
+    pub(super) baseline: Option<u64>,
+    /// The first seal of the EPOCH slot, kept across `Stuck` (never re-sealed).
+    pub(super) seal_memo: Mutex<Option<SealedControl>>,
+    /// PUT attempts the claims of this session spent (the bound is per attach).
+    pub(super) claim_rounds: u32,
 }
 
 impl std::fmt::Debug for BackendAdd {
@@ -209,6 +245,12 @@ impl BackendAdd {
                 ..AddStatus::default()
             },
             barrier: None,
+            flip_at: FlipAt::Start,
+            publisher: None,
+            claimed: None,
+            baseline: None,
+            seal_memo: Mutex::new(None),
+            claim_rounds: 0,
         })
     }
 
@@ -220,7 +262,12 @@ impl BackendAdd {
     /// The figures for the daemon status.
     pub fn status(&self) -> AddStatus {
         let hold_age_ms = self.hold.as_ref().and(self.barrier.as_ref()).map(|b| {
-            let age = self.deps.lease.clock.monotonic().saturating_sub(b.since());
+            let age = self
+                .deps
+                .lease
+                .clock
+                .monotonic()
+                .saturating_sub(b.since_sample());
             u64::try_from(age.as_millis()).unwrap_or(u64::MAX)
         });
         AddStatus {
@@ -295,9 +342,11 @@ impl BackendAdd {
                 Ok(Progress::Leased)
             }
             Stage::Copy => self.copy_round(),
-            Stage::CopyDone | Stage::Barrier | Stage::Committed => Err(AddError::NotWired {
-                what: "the engine's control calls (use `step_with`)",
-            }),
+            Stage::CopyDone | Stage::Barrier | Stage::Committed | Stage::Flip | Stage::Claiming => {
+                Err(AddError::NotWired {
+                    what: "the engine's control calls (use `step_with`)",
+                })
+            }
         }
     }
 
@@ -307,12 +356,14 @@ impl BackendAdd {
     /// its engine by value can drive it).
     ///
     /// # Errors
-    /// As [`step`](Self::step) and [`barrier`](Self::barrier).
-    pub fn step_with(&mut self, ctl: &dyn ControlCommits) -> Result<Progress, AddError> {
+    /// As [`step`](Self::step), [`barrier`](Self::barrier) and
+    /// [`flip`](Self::flip).
+    pub fn step_with(&mut self, engine: &dyn AddEngine) -> Result<Progress, AddError> {
         self.live()?;
         match self.stage {
-            Stage::CopyDone | Stage::Barrier => self.barrier(ctl),
-            Stage::Committed => Ok(self.commits_put()),
+            Stage::CopyDone | Stage::Barrier => self.barrier(engine),
+            Stage::Committed | Stage::Flip => self.flip(engine),
+            Stage::Claiming => Ok(self.epoch_claimed()),
             Stage::Preflight | Stage::Bucket | Stage::Lease | Stage::Leased | Stage::Copy => {
                 self.step()
             }

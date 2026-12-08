@@ -5,11 +5,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use lunix_iface::crypto::CommitCodec;
-use lunix_iface::store::{CommitStore, VolumeDir};
+use lunix_iface::store::{CommitStore, GcStateStore, VolumeDir};
+use lunix_iface::sync::ControlCommits;
 
 use super::intent::IntentStore;
 use super::points::AddPoints;
-use crate::lease::AcquireMode;
+use super::switch::{EngineAdmitted, SwitchAuthority, SwitchObserver, SwitchPressure};
+use crate::lease::{AcquireMode, Waker};
+use crate::publish::{PublishPoints, SyncHintStore};
 
 /// How long the barrier may hold the coordinator before the point of no
 /// return: half of the engine's default `full_timeout` (60 s). The caller
@@ -62,6 +65,9 @@ pub struct AddConfig {
     /// How many abandoned barriers the add tolerates; the next one stops it
     /// with `AddError::BarrierNeverConverges` (S-7).
     pub barrier_aborts_max: u32,
+    /// The remaining lease validity the flip needs after its own renewal
+    /// (S-1). `None`: half of the lease's validity.
+    pub min_validity: Option<Duration>,
 }
 
 impl AddConfig {
@@ -80,7 +86,50 @@ impl AddConfig {
             barrier_bytes: super::copy::BARRIER_BYTES,
             hold_budget: HOLD_BUDGET,
             barrier_aborts_max: BARRIER_ABORTS_MAX,
+            min_validity: None,
         }
+    }
+}
+
+/// The engine as the barrier and the flip see it: its control calls, the two
+/// admission figures the publisher is seeded from, and the waker the lease
+/// calls when the fence changes. The stack implements it over its engine
+/// (`lunix-sync` does not depend on the engine crate).
+pub trait AddEngine: ControlCommits {
+    /// Bytes the engine admitted since this open (`Engine::admitted_bytes`).
+    fn admitted_bytes(&self) -> u64;
+    /// Bytes in the journal that no cut has taken yet
+    /// (`Engine::journal_charged`).
+    fn journal_charged(&self) -> u64;
+    /// The engine's waker (`Engine::waker`).
+    fn waker(&self) -> Waker;
+}
+
+/// What the flip needs besides the local seams: the three wrappers it arms
+/// (the pin source is `AddDeps::pins`), the admission view the publisher
+/// reads, and the publisher's local stores and hook. The stack builds them at
+/// open.
+#[derive(Clone)]
+pub struct FlipDeps {
+    /// The authority wrapper (armed last).
+    pub authority: Arc<SwitchAuthority>,
+    /// The commit observer wrapper.
+    pub observer: Arc<SwitchObserver>,
+    /// The unsynced-bytes wrapper.
+    pub pressure: Arc<SwitchPressure>,
+    /// The publisher's admission counter (bound to the engine's view).
+    pub admitted: Arc<EngineAdmitted>,
+    /// The evidence objects of the publisher.
+    pub gc: Arc<dyn GcStateStore>,
+    /// `state/sync`.
+    pub hint: Arc<dyn SyncHintStore>,
+    /// The publisher's crash hook.
+    pub publish_points: Arc<dyn PublishPoints>,
+}
+
+impl std::fmt::Debug for FlipDeps {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FlipDeps").finish_non_exhaustive()
     }
 }
 

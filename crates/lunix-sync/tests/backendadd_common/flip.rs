@@ -18,12 +18,14 @@ use lunix_format::{paths, CommitSeq, CryptoMode, FamilyId, IdLen};
 use lunix_iface::crypto::{CommitCodec, ExtentCodec};
 use lunix_iface::store::{CommitStore, PinUnion};
 use lunix_iface::sync::ControlKind;
+use lunix_iface::sync::{ControlCommits, ControlHold, SealedControl};
 use lunix_sync::backendadd::{
-    AddDeps, EngineAdmitted, HoldPins, LeaseDeps, MemIntentStore, Ports, SwitchAuthority,
-    SwitchObserver, SwitchPins, SwitchPressure,
+    AddDeps, AddEngine, EngineAdmitted, FlipDeps, HoldPins, LeaseDeps, MemIntentStore, Ports,
+    SwitchAuthority, SwitchObserver, SwitchPins, SwitchPressure,
 };
 use lunix_sync::chain::ReconciledTip;
 use lunix_sync::lease::Owner;
+use lunix_sync::publish::{MemSyncHint, NoPoints as PublishNoPoints};
 use lunix_testkit::{JournalMode, MemStore, MemStoreConfig, PlainCodec};
 
 pub const CS: u32 = 16 << 10;
@@ -73,6 +75,11 @@ pub struct Local {
     pub retain: usize,
     /// The crash hook of the add (as `Rig::points`).
     pub points: Arc<TestPoints>,
+    /// Admission figures read while no control hold lived (the baseline must
+    /// be read under the hold).
+    pub unheld_reads: Arc<std::sync::atomic::AtomicU32>,
+    /// Admission figures read at all.
+    pub figure_reads: Arc<std::sync::atomic::AtomicU32>,
 }
 
 impl Local {
@@ -150,6 +157,8 @@ impl Local {
             tmp,
             retain: 2,
             points: TestPoints::new(),
+            unheld_reads: Arc::new(std::sync::atomic::AtomicU32::new(0)),
+            figure_reads: Arc::new(std::sync::atomic::AtomicU32::new(0)),
         };
         l.rewire(false);
         l
@@ -273,13 +282,94 @@ impl Local {
                 cs: CS,
                 id_len: IdLen::Sixteen,
                 retain: self.retain,
-                pins: Arc::new(PinUnion::new(vec![Arc::new(store), self.w.pins.clone()])),
+                pins: Arc::new(PinUnion::new(vec![
+                    Arc::new(store.clone()),
+                    self.w.pins.clone(),
+                ])),
             }),
+            flip: Some(FlipDeps {
+                authority: self.w.authority.clone(),
+                observer: self.w.observer.clone(),
+                pressure: self.w.pressure.clone(),
+                admitted: self.w.admitted.clone(),
+                gc: Arc::new(store),
+                hint: Arc::new(MemSyncHint::new()),
+                publish_points: Arc::new(PublishNoPoints),
+            }),
+        }
+    }
+
+    /// The engine as the add drives it (see [`Eng`]).
+    pub fn eng<'a>(&self, engine: &'a lunix_engine::Engine) -> Eng<'a> {
+        Eng {
+            engine,
+            unheld_reads: self.unheld_reads.clone(),
+            figure_reads: self.figure_reads.clone(),
         }
     }
 
     pub fn lease_config(&self) -> lunix_sync::lease::LeaseConfig {
         long_lease()
+    }
+}
+
+/// The engine as the add drives it: its control calls, and the two admission
+/// figures, which it checks are read under a control hold (it counts the reads
+/// that were not).
+pub struct Eng<'a> {
+    pub engine: &'a lunix_engine::Engine,
+    pub unheld_reads: Arc<std::sync::atomic::AtomicU32>,
+    pub figure_reads: Arc<std::sync::atomic::AtomicU32>,
+}
+
+impl Eng<'_> {
+    fn note_read(&self) {
+        self.figure_reads
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        // `hold` answers `Busy` while the add's hold lives; a free one is
+        // taken and dropped at once.
+        if self.engine.hold().is_ok() {
+            self.unheld_reads
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+}
+
+impl ControlCommits for Eng<'_> {
+    fn hold(&self) -> lunix_iface::Result<ControlHold> {
+        self.engine.hold()
+    }
+    fn seal(&self, hold: &ControlHold, kind: ControlKind) -> lunix_iface::Result<SealedControl> {
+        self.engine.seal(hold, kind)
+    }
+    fn install(
+        &self,
+        hold: &ControlHold,
+        sealed: &SealedControl,
+    ) -> lunix_iface::Result<CommitSeq> {
+        self.engine.install(hold, sealed)
+    }
+    fn adopt(
+        &self,
+        hold: &ControlHold,
+        seq: CommitSeq,
+        bytes: &[u8],
+    ) -> lunix_iface::Result<CommitSeq> {
+        self.engine.adopt(hold, seq, bytes)
+    }
+}
+
+impl AddEngine for Eng<'_> {
+    fn admitted_bytes(&self) -> u64 {
+        self.note_read();
+        self.engine.admitted_bytes()
+    }
+    fn journal_charged(&self) -> u64 {
+        self.note_read();
+        self.engine.journal_charged()
+    }
+    fn waker(&self) -> lunix_sync::lease::Waker {
+        self.engine.waker()
     }
 }
 
@@ -401,11 +491,11 @@ pub fn run_copy(add: &mut BackendAdd) -> Result<Vec<Progress>, AddError> {
 /// The first error of a step.
 pub fn run_barrier(
     add: &mut BackendAdd,
-    ctl: &dyn lunix_iface::sync::ControlCommits,
+    engine: &dyn AddEngine,
 ) -> Result<Vec<Progress>, AddError> {
     let mut out = Vec::new();
     for _ in 0..128 {
-        let p = add.step_with(ctl)?;
+        let p = add.step_with(engine)?;
         out.push(p);
         if matches!(p, Progress::CommitsPut { .. }) {
             return Ok(out);

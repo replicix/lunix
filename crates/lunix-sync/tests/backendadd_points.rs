@@ -38,3 +38,23 @@ fn points_is_the_list_of_the_sources() {
     assert_eq!(found, listed, "POINTS and the point! sites differ");
     assert_eq!(listed.len(), POINTS.len(), "a name is listed twice");
 }
+
+/// The claim's points ride the add's hook: the list is the one `chain/claim.rs`
+/// has (every `hit("epoch....")` of it).
+#[test]
+fn claim_points_are_the_list_of_the_claim() {
+    use lunix_sync::backendadd::CLAIM_POINTS;
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/chain/claim.rs");
+    let text = std::fs::read_to_string(path).expect("read claim.rs");
+    let mut found = BTreeSet::new();
+    for part in text.split("hit(\"").skip(1) {
+        if let Some(name) = part.split('"').next() {
+            if name.starts_with("epoch.") {
+                found.insert(name.to_owned());
+            }
+        }
+    }
+    let listed: BTreeSet<String> = CLAIM_POINTS.iter().map(|s| (*s).to_owned()).collect();
+    assert!(!found.is_empty(), "the walk found no claim point");
+    assert_eq!(found, listed, "CLAIM_POINTS and claim.rs differ");
+}

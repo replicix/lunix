@@ -11,6 +11,7 @@
 //! | `lease` | step 3: the lease, the floor, the re-acquire after a fence |
 //! | `bucket` | steps 1 and 2: `volume`, the keyring, the prefix rule |
 //! | `barrier` | step 5 up to 5a: the hold, the last delta, the mark, the commits (C9) |
+//! | `flip` | step 5b: health, the arm, the EPOCH claim (C10) |
 //! | [`switch`] | the one-way wrappers a local volume is opened with (S-3) |
 //! | [`copy`] | step 4: the live set, the rounds, the upload, the content proof (C8) |
 //! | [`holds`] | the copy's pins, the window, the held-bytes peak, the space rule (C7) |
@@ -33,6 +34,7 @@ pub(crate) mod bucket;
 pub mod config;
 pub mod copy;
 pub mod error;
+mod flip;
 pub mod holds;
 pub mod intent;
 pub(crate) mod lease;
@@ -46,17 +48,17 @@ pub mod switch;
 pub mod url;
 
 pub use bucket::Found;
-pub use config::{AddConfig, Ports};
+pub use config::{AddConfig, AddEngine, FlipDeps, Ports};
 pub use copy::{LiveSet, LiveSetSource};
 pub use error::{AddError, UrlRefused};
 pub use holds::{HeldPeak, HoldPins};
 pub use intent::{FsIntentStore, Intent, IntentError, IntentStore, Mark, MemIntentStore, Phase};
 pub use lease::LeaseDeps;
 pub use plan::{open_plan, ChainFacts, HeldClass, Marker, OpenPlan};
-pub use points::{AddPoints, NoPoints, POINTS};
+pub use points::{AddPoints, NoPoints, CLAIM_POINTS, POINTS};
 pub use preflight::{AuthorityProbe, DoctorProbe, Notice, Preflight};
 pub use session::{AddDeps, BackendAdd, Progress};
-pub use status::{AddStatus, BarrierAbort, StatusPhase};
+pub use status::{AddStatus, BarrierAbort, StatusPhase, StuckReason};
 pub use switch::{
     EngineAdmitted, SwitchAuthority, SwitchError, SwitchObserver, SwitchPins, SwitchPressure,
 };

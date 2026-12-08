@@ -200,7 +200,7 @@ fn add_copy_ends_after_eight_rounds() {
     assert_eq!(add.status().copy_rounds, PLAN_ROUNDS);
     // It stays done: the next step is the barrier, not a ninth round.
     assert!(matches!(
-        add.step_with(&r.engine).expect("the barrier"),
+        add.step_with(&l.eng(&r.engine)).expect("the barrier"),
         Progress::CommitsPut { .. }
     ));
     assert_eq!(add.status().copy_rounds, PLAN_ROUNDS);

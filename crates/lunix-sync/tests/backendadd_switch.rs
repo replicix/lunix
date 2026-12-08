@@ -207,6 +207,38 @@ fn switch_authority_arm_forwards_and_never_goes_back() {
     assert_ne!(s.epoch(), Epoch(0));
 }
 
+/// The flip arms the authority last: before the pins, the pressure and the
+/// observer are armed, `arm_last` is refused and arms nothing.
+#[test]
+fn switch_authority_arm_last_needs_the_other_three_armed() {
+    use lunix_iface::space::NoPressure;
+    use lunix_iface::store::PinUnion;
+    let (_lr, auth) = real_authority();
+    let s = SwitchAuthority::new();
+    let pins = SwitchPins::new(Arc::new(PinUnion::default()));
+    let pressure = SwitchPressure::new();
+    let observer = SwitchObserver::new();
+    let refused = |s: &SwitchAuthority, pins: &SwitchPins, pr: &SwitchPressure, ob: &SwitchObserver| {
+        assert_eq!(s.arm_last(&auth, pins, pr, ob), Err(SwitchError::NotLast));
+        assert!(!s.is_armed(), "a refused arm arms nothing");
+        assert_eq!(s.fence(), FenceState::Live);
+    };
+    refused(&s, &pins, &pressure, &observer);
+    pins.arm(Arc::new(PinUnion::default())).expect("pins");
+    refused(&s, &pins, &pressure, &observer);
+    pressure.arm(Arc::new(NoPressure)).expect("pressure");
+    refused(&s, &pins, &pressure, &observer);
+    observer
+        .arm(Arc::new(Tell(Mutex::new(Vec::new()))))
+        .expect("observer");
+    s.arm_last(&auth, &pins, &pressure, &observer)
+        .expect("all three armed");
+    assert!(s.is_armed());
+    // Idempotent for the same authority (N-2).
+    s.arm_last(&auth, &pins, &pressure, &observer)
+        .expect("again");
+}
+
 struct Tell(Mutex<Vec<CommitSeq>>);
 
 impl CommitObserver for Tell {

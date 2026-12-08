@@ -51,6 +51,11 @@ pub struct AddStatus {
     pub barrier_mark_ms: Option<u64>,
     /// How long the control hold has been held, in ms, while it is.
     pub hold_age_ms: Option<u64>,
+    /// From the flip on a bucket outage longer than the lease's validity plus
+    /// its grace gives `EROFS`, one way until a restart (S-1).
+    pub outage_exposure: bool,
+    /// Why the last step stopped with the hold kept, until a step goes on.
+    pub stop_reason: Option<StuckReason>,
 }
 
 /// Why a barrier was abandoned before the point of no return.
@@ -60,4 +65,32 @@ pub enum BarrierAbort {
     Budget,
     /// The lease latched `Fenced`: the next copy round re-acquires (N-7).
     Fenced,
+    /// The lease would not carry the flip: after the flip's own renewal the
+    /// remaining validity was below `AddConfig::min_validity`, or the lease
+    /// was already in its grace (S-1).
+    Validity,
+}
+
+/// Why the flip stopped with the hold kept (15.4): past the `EpochPut` intent
+/// nothing is released, the same sealed bytes are retried, and a stop that no
+/// retry can lift is for the operator or a restart.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum StuckReason {
+    /// The PUT's outcome is unknown; the next step retries with the same
+    /// bytes.
+    Ambiguous,
+    /// The claim spent its PUT attempts.
+    ClaimStarved,
+    /// A lower-epoch FULL holds the slot: attach reconcile (M13) decides.
+    NeedsReconcile,
+    /// A commit of an equal or higher epoch holds a slot we need: this tenure
+    /// lost (the lease is latched `Fenced`).
+    Fenced,
+    /// A TRANSFER commit holds the slot.
+    AuthorityMoved,
+    /// The occupant of the slot is not a child of our tip.
+    OccupantNotChild,
+    /// A commit of a lower epoch holds the CONFIG slot: the resume driver
+    /// (C12) adopts it and claims again.
+    ConfigSlotOccupied,
 }
