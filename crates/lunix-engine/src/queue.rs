@@ -14,11 +14,12 @@
 //! The bounded full volume (ADR-32): a write parked in the gate fails
 //! `ENOSPC` when its waiter expires (`EIO` when the volume went read-only);
 //! a write parked for a full ring fails at its `full_timeout` or at once when
-//! the engine stops (`crate::full`). DISCARD and WRITE_ZEROES take their
-//! 64-byte hole records from the reserved region (`reserve_headroom`), so
-//! they never wait for space, and queue only behind other hole requests
-//! parked for the ring, never behind parked writes (two requests in flight
-//! together have no order).
+//! the engine stops (`crate::full`). DISCARD and WRITE_ZEROES charge their
+//! 64-byte hole records as `ReserveClass::Hole`: no limit check, never paced
+//! and never refused for space, so they never wait for space. Only a stalled
+//! gate (`B_max`, review S-6) parks them. They queue only behind other hole
+//! requests parked for the ring, never behind parked writes (two requests in
+//! flight together have no order).
 
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::os::fd::{AsFd, BorrowedFd};
