@@ -1,10 +1,10 @@
-//! M9, steps 0 to 3: restart at every crash point the code has converges. The
-//! cells are generated from `POINTS` (the points of those steps; the matrix
-//! over every point, the copy's included, runs on the real engine in
-//! `backendadd_copy.rs`); a cell that does not kill, a point that
-//! is never hit and a bucket with an object the sequence does not own each
-//! fail the test. The rows of the later steps are added by the commits that
-//! add their points.
+//! M9: restart at every crash point the code has converges. The cells are
+//! generated from `POINTS`. `add_resume_at_every_crash_point_of_steps_0_to_3`
+//! checks the buckets of the points of steps 0 to 3 on a bench with no engine;
+//! `add_resume_at_every_crash_point` runs every point, those included, on the
+//! real engine and **drives each restart to a finished, verified volume**
+//! (review 28 S6); a cell that does not kill, a point that is never hit and a
+//! bucket with an object the sequence does not own each fail the test.
 
 mod backendadd_common;
 mod chain_common;
@@ -309,6 +309,7 @@ fn add_resume_at_every_crash_point() {
     let mut cells = 0u32;
     let mut converged = 0u32;
     let mut ended = 0u32;
+    let mut finished: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
     for mode in all_modes() {
         // The dry run: how often every point is hit.
         let clean = cell(mode, None);
@@ -322,9 +323,7 @@ fn add_resume_at_every_crash_point() {
             })
             .collect();
         for (point, n) in hits {
-            let mut nths = vec![1, n.div_ceil(2), n];
-            nths.dedup();
-            for nth in nths {
+            for nth in nths(n) {
                 let c = cell(mode, Some((point, nth)));
                 let tag = format!("{mode:?} {point}#{nth}");
                 let deps = c.l.add_deps(&c.r, c.intents.clone(), &c.host, open_space());
@@ -392,6 +391,16 @@ fn add_resume_at_every_crash_point() {
                 for p in POINTS.iter().filter(|p| is_early(p)) {
                     assert!(c.l.points.count(p) >= 1, "{tag}: {p} never ran");
                 }
+                // And on to a finished, verified volume (review 28 S6): the
+                // restart past 5a, the flip, the CONFIG, the lease, the end.
+                let Cell {
+                    mut l,
+                    host,
+                    intents,
+                    r,
+                } = c;
+                converge(&mut l, r, &host, &intents, &tag, point);
+                finished.insert(point);
                 cells += 1;
             }
         }
@@ -402,16 +411,14 @@ fn add_resume_at_every_crash_point() {
         for point in late_points() {
             let n = dry.points.count(point);
             assert!(n >= 1, "{mode:?}: {point} never ran");
-            for nth in [1, n.div_ceil(2), n] {
+            for nth in nths(n) {
                 flip_cell(mode, Some((point, nth)));
                 converged += 1;
             }
         }
-        for nth in {
-            let n = dry.points.count(FINAL_POINT);
-            assert!(n >= 1, "{mode:?}: {FINAL_POINT} never ran");
-            [1, n.div_ceil(2), n]
-        } {
+        let n = dry.points.count(FINAL_POINT);
+        assert!(n >= 1, "{mode:?}: {FINAL_POINT} never ran");
+        for nth in nths(n) {
             flip_cell(mode, Some((FINAL_POINT, nth)));
             ended += 1;
         }
@@ -419,11 +426,25 @@ fn add_resume_at_every_crash_point() {
     let late = late_points().len();
     let early = POINTS.len() - (late - CLAIM_POINTS.len()) - 1;
     assert!(cells as usize >= 3 * early, "{cells} cells");
+    // Every early point's restart ended in a finished, verified volume.
+    for p in POINTS.iter().filter(|p| is_early(p)) {
+        assert!(finished.contains(p), "{p}: no restart finished the add");
+    }
+    // Hits `{first, middle, last}` without repeats: the cells of a point hit
+    // once are one cell, so the counts are lower bounds.
     assert!(
-        converged as usize >= 3 * late,
+        converged as usize >= late,
         "{converged} late cells converged"
     );
     assert!(ended >= 3, "{ended} cells ended at the last point");
+}
+
+/// The hits of a point a matrix kills at: the first, the middle and the last,
+/// each once.
+fn nths(n: u64) -> Vec<u64> {
+    let mut v = vec![1, n.div_ceil(2), n];
+    v.dedup();
+    v
 }
 
 /// The point after which no restart is needed.
@@ -699,8 +720,8 @@ impl Drop for Ending<'_> {
     }
 }
 
-/// The restart the plan prescribes, driven to the end, and what convergence
-/// means: the intent is cleared, the bucket's chain verifies up to the last
+/// The restart the plan prescribes (a resume past the flip, a fresh start
+/// before it), driven to the end, and what convergence means: the intent is cleared, the bucket's chain verifies up to the last
 /// commit, the hold is free, a held resume ends with a live authority and a
 /// live publisher that confirmed the chain, and no commit slot of the bucket
 /// was written twice or holds other bytes than the local chain.
@@ -717,10 +738,16 @@ fn converge(
     let l: &Local = l;
     let mode = l.mode;
     let (end, last, config_version) = match re.plan.clone() {
-        OpenPlan::Held { .. } => {
-            let mut add = resumed_session(l, &mut re, host, intents);
+        // A held open resumes; a crash before the flip restarts as a fresh
+        // start from the intent (the early cells, review 28 S6).
+        OpenPlan::Held { .. } | OpenPlan::Unheld { .. } | OpenPlan::NoAdd => {
+            let mut add = if matches!(re.plan, OpenPlan::Held { .. }) {
+                resumed_session(l, &mut re, host, intents)
+            } else {
+                process(l, &re.r, host, intents)
+            };
             drive_to(&mut add, l, &re.r, To::Done)
-                .unwrap_or_else(|e| panic!("{tag}: the resume did not converge: {e}"));
+                .unwrap_or_else(|e| panic!("{tag}: the restart did not converge: {e}"));
             let finished = add
                 .finish()
                 .unwrap_or_else(|_| panic!("{tag}: not finished"));
@@ -761,7 +788,6 @@ fn converge(
             };
             (end, tip.0, false)
         }
-        other => panic!("{tag}: a late point restarts as {other:?}"),
     };
     assert!(
         intents.load().expect("load").is_none(),
@@ -873,9 +899,19 @@ fn lease_expiry_in_park() {
             l.rig.clock.advance(Duration::from_secs(10_000 + 31));
             assert_eq!(authority.fence(), FenceState::Fenced, "{tag}");
             let status = r.wait(&[parked]);
-            assert!(!status[0].0.is_ok(), "{tag}: the parked write gets EROFS");
-            // A fenced engine refuses the hold as read-only, whoever has it.
-            assert!(r.engine.hold().is_err(), "{tag}: the hold is kept");
+            assert_eq!(
+                status[0].0.errno(),
+                Some(30),
+                "{tag}: the parked write gets EROFS"
+            );
+            // `Held` is judged before the lease: it says the hold is in force
+            // although the engine is fenced (a fenced engine refuses a new
+            // hold as read-only whoever has the old one).
+            assert_eq!(
+                r.engine.commit_now(true).expect("held"),
+                lunix_engine::CommitOutcome::Held,
+                "{tag}: the hold is kept"
+            );
             assert!(add.status().held, "{tag}: the session keeps it");
             assert_eq!(
                 CommitStore::tip(&r.store).expect("tip"),
