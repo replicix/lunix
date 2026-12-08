@@ -9,6 +9,8 @@ mod chain_common;
 mod common;
 #[path = "backendadd_common/flip.rs"]
 mod flip;
+#[path = "backendadd_common/import.rs"]
+mod import;
 mod lease_common;
 #[path = "../../lunix-engine/tests/async_common/stack.rs"]
 mod stack;
@@ -20,6 +22,7 @@ use std::time::Duration;
 use backendadd_common::*;
 use chain_common::{Builder, Vol as Keys};
 use flip::*;
+use import::import_device;
 use lunix_engine::CommitOutcome;
 use lunix_format::commit::{BackendRole, BackendState, Commit};
 use lunix_format::{paths, CommitSeq, CryptoMode};
@@ -80,14 +83,20 @@ fn end(l: &Local, f: Finished) {
     l.pumped(|| authority.stop_renewer());
 }
 
-/// The whole add on an idle volume: the bucket is a volume another host can
-/// discover (the chain verifies up to the CONFIG), the CONFIG names the
+/// The whole add on an idle volume of six commits (genesis and five FULLs): the
+/// bucket is a volume another host can discover (the chain verifies up to the
+/// CONFIG) and **import** (the imported device reads as the local one, which
+/// no oracle built from the add's own mark can promise), the CONFIG names the
 /// backend and the authority, the EPOCH none, the local chain has the same
 /// bytes, and what the add held is let go.
 #[test]
 fn add_finishes_and_the_bucket_is_a_volume_in_every_mode() {
     for mode in all_modes() {
-        let (l, r) = Local::with_data(mode);
+        let l = Local::new(mode, 64, 2);
+        let mut r = l.open();
+        for k in 0..5 {
+            write_and_cut(&mut r, k * 8, 8, 100 * (k + 1));
+        }
         let host = l.rig.host("a");
         let (mut add, intents) = session(&l, &r, &host);
         let config_slot = run_done(&mut add, &l, &r);
@@ -98,7 +107,7 @@ fn add_finishes_and_the_bucket_is_a_volume_in_every_mode() {
         let epoch = f.authority.epoch();
         let tip = CommitStore::tip(&r.store).expect("tip").expect("a commit");
         assert_eq!(tip.0, config_slot, "{mode:?}: the CONFIG is the local tip");
-        assert_eq!(config_slot, 5, "{mode:?}: three FULLs, EPOCH 4, CONFIG 5");
+        assert_eq!(config_slot, 7, "{mode:?}: five FULLs, EPOCH 6, CONFIG 7");
 
         // The CONFIG: bytes equal on both sides, and what it says.
         let local = CommitStore::get(&r.store, tip).expect("local CONFIG");
@@ -139,9 +148,14 @@ fn add_finishes_and_the_bucket_is_a_volume_in_every_mode() {
             (config_slot, config_slot)
         );
         assert_eq!(verified.tip_epoch(), epoch);
-        // Its objects are all there.
+        // Its objects are all there, and enough: another host imports the
+        // bucket and reads what this volume reads.
         let deps = l.add_deps(&r, Arc::new(MemIntentStore::new()), &host, open_space());
         assert_eq!(data_keys(&host.backend), expected_keys(&deps), "{mode:?}");
+        assert!(
+            import_device(&l, 64, 2) == r.read_all(),
+            "{mode:?}: the imported device differs from the local one"
+        );
 
         // What the add held is let go.
         assert!(
