@@ -85,6 +85,40 @@ for f in $(grep -rlE 'impl SegmentStore for' crates --include=*.rs | grep -vE '/
   grep -q 'fn size(' "$f" || { echo "$f implements SegmentStore without overriding size" >&2; exit 1; }
 done
 
+step "every SegmentStore, PackRead, NodeSource and SpaceGate outside the tests directories defines the cache seams (M10 review M2: a default, or a wrapper that does not forward, would read the bucket from the dedup confirmation or charge the cache like a write, with nothing saying so)"
+seams=(
+  "SegmentStore:read_extent_cached list_local reject_extent"
+  "PackRead:reject_node"
+  "NodeSource:reject_node"
+  "SpaceGate:try_charge"
+)
+for spec in "${seams[@]}"; do
+  trait="${spec%%:*}"
+  # Per impl block, not per file: a second impl in the same file (a test
+  # double) must not stand in for a wrapper that forgot to forward.
+  for f in $(grep -rlE "^[[:space:]]*impl(<[^>]*>)? +$trait +for " crates --include=*.rs | grep -vE '/tests?/'); do
+    awk -v trait="$trait" -v methods="${spec#*:}" '
+      BEGIN { n = split(methods, want, " "); inimpl = 0 }
+      !inimpl && $0 ~ ("^[ \t]*impl(<[^>]*>)? +" trait " +for ") {
+        inimpl = 1; start = FNR; body = ""
+        indent = $0; sub(/[^ \t].*$/, "", indent)
+      }
+      inimpl {
+        body = body "\n" $0
+        if ($0 == indent "}") {
+          for (k = 1; k <= n; k++)
+            if (body !~ ("fn " want[k] "\\(")) {
+              printf "%s:%d: impl %s does not define %s\n", FILENAME, start, trait, want[k] > "/dev/stderr"
+              bad = 1
+            }
+          inimpl = 0
+        }
+      }
+      END { exit bad }
+    ' "$f" || exit 1
+  done
+done
+
 step "feature-edge check"
 bash tools/check-features.sh
 

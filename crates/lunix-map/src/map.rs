@@ -300,10 +300,18 @@ impl RadixMap {
     // ---- node I/O --------------------------------------------------------
 
     /// Reads, authenticates and opens the node extent at `loc` whose id must
-    /// be `hash`; returns the plaintext.
+    /// be `hash`; returns the plaintext. A node that was read but does not
+    /// open, or is not the node `hash` names, is reported to the source
+    /// (`reject_node`): a cache of remote nodes must not serve that copy
+    /// again. A failed read is not.
     fn read_plain(&self, hash: &NodeHash, loc: NodeLoc) -> Result<Vec<u8>> {
         let mut ext = Vec::with_capacity(loc.len as usize);
         self.source.load_node(loc, &mut ext)?;
+        self.open_plain(hash, &ext)
+            .inspect_err(|_| self.source.reject_node(loc))
+    }
+
+    fn open_plain(&self, hash: &NodeHash, ext: &[u8]) -> Result<Vec<u8>> {
         let id = ChunkId(*hash);
         let expect = OpenExpect {
             chunk_size: u32::try_from(MAX_NODE_ULEN).unwrap_or(u32::MAX),
@@ -313,9 +321,7 @@ impl RadixMap {
             output: OpenOutput::Plaintext,
         };
         let mut body = Vec::new();
-        let meta = self
-            .codec
-            .open(ExtentKind::Node, &ext, &expect, &mut body)?;
+        let meta = self.codec.open(ExtentKind::Node, ext, &expect, &mut body)?;
         // R2: nodes are stored raw, and the header id is the node hash (the
         // caller then recomputes the hash from the decoded content).
         if meta.desc.codec != Codec::Raw {
@@ -329,10 +335,13 @@ impl RadixMap {
         Ok(body)
     }
 
-    fn check_hash(&self, input: &[u8], want: &NodeHash) -> Result<()> {
+    /// R2: the recomputed hash of the node stored at `loc` must be the one its
+    /// parent names; a node that is not is reported to the source.
+    fn check_hash(&self, input: &[u8], want: &NodeHash, loc: NodeLoc) -> Result<()> {
         if self.codec.chunk_id(ExtentKind::Node, input).0 == *want {
             Ok(())
         } else {
+            self.source.reject_node(loc);
             Err(Error::Auth {
                 what: "map node hash",
             })
@@ -348,7 +357,7 @@ impl RadixMap {
         if level.is_some_and(|l| l != node.level) {
             return Err(corrupt("node level does not match its position"));
         }
-        self.check_hash(&node.hash_input()?, &child.hash)?;
+        self.check_hash(&node.hash_input()?, &child.hash, loc)?;
         let below = self.empty[usize::from(node.level) - 1];
         if node
             .children
@@ -392,7 +401,7 @@ impl RadixMap {
     fn read_leaf_bytes(&self, child: &Child) -> Result<Vec<u8>> {
         let loc = child.loc.ok_or(corrupt("child without a location"))?;
         let body = self.read_plain(&child.hash, loc)?;
-        self.check_hash(&body, &child.hash)?;
+        self.check_hash(&body, &child.hash, loc)?;
         LeafView::parse(&body, &self.params)?;
         Ok(body)
     }

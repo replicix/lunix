@@ -96,12 +96,39 @@ fn revalidates(e: &Error) -> bool {
     stale(e) || e.kind() == ErrorKind::Auth
 }
 
+/// Where `open_at` takes the stored bytes from.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ReadVia {
+    /// `read_extent`: a store with a remote tier may fetch the extent.
+    Full,
+    /// `read_extent_cached`: what this host holds, or `NotFound` (the dedup
+    /// confirmation: a hit that is not here is a miss, G26).
+    Cached,
+}
+
 impl ExtentReader {
-    /// Reads the extent at `hint` and opens it against `exp`. The only call
-    /// of `read_extent` in the engine.
-    fn open_at(&self, hint: &Hint, exp: Expectation<'_>, out: &mut Vec<u8>) -> Result<()> {
+    /// Reads the extent at `hint` and opens it against `exp`. The only reads
+    /// of the segment store in the engine's read path.
+    ///
+    /// An extent that was read but fails the open against a map entry
+    /// (`Expectation::Prefix`) is reported with `reject_extent`, so a cache of
+    /// remote extents drops that copy. Never for a read that itself failed,
+    /// and never for `Expectation::Full`: its candidate hints come from the
+    /// index (runs are checksummed, not authenticated), and a wrong candidate
+    /// must not evict a valid entry.
+    fn open_at(
+        &self,
+        hint: &Hint,
+        exp: Expectation<'_>,
+        via: ReadVia,
+        out: &mut Vec<u8>,
+    ) -> Result<()> {
         let mut raw = Vec::with_capacity(self.chunk_size as usize + 128);
-        self.segments.read_extent(hint, &mut raw)?;
+        match via {
+            ReadVia::Full => self.segments.read_extent(hint, &mut raw)?,
+            ReadVia::Cached => self.segments.read_extent_cached(hint, &mut raw)?,
+        }
+        let from_map_entry = matches!(exp, Expectation::Prefix(_));
         let (chunk_id, id_prefix) = match exp {
             Expectation::Prefix(p) if p.id_len() == IdLen::Zero => (None, None),
             Expectation::Prefix(p) => (None, Some(p)),
@@ -117,7 +144,12 @@ impl ExtentReader {
             output: OpenOutput::Plaintext,
         };
         out.clear();
-        self.codec.open(ExtentKind::Data, &raw, &expect, out)?;
+        if let Err(e) = self.codec.open(ExtentKind::Data, &raw, &expect, out) {
+            if from_map_entry {
+                self.segments.reject_extent(hint);
+            }
+            return Err(e);
+        }
         if out.len() != self.chunk_size as usize {
             out.clear();
             return Err(Error::Corrupt {
@@ -145,7 +177,12 @@ impl ExtentReader {
         auth: &mut u64,
     ) -> Result<()> {
         let hint = entry_hint(entry);
-        let first = match self.open_at(&hint, Expectation::Prefix(&entry.prefix), out) {
+        let first = match self.open_at(
+            &hint,
+            Expectation::Prefix(&entry.prefix),
+            ReadVia::Full,
+            out,
+        ) {
             Ok(()) => return Ok(()),
             Err(e) => e,
         };
@@ -163,7 +200,7 @@ impl ExtentReader {
             if cand.hint == hint || !entry.prefix.matches(&cand.id) {
                 continue;
             }
-            match self.open_at(&cand.hint, Expectation::Full(&cand.id), out) {
+            match self.open_at(&cand.hint, Expectation::Full(&cand.id), ReadVia::Full, out) {
                 Ok(()) => return Ok(()),
                 Err(e) if e.kind() == ErrorKind::Auth => *auth += 1,
                 Err(e) if stale(&e) => {}
@@ -185,7 +222,7 @@ impl ChunkReader for ExtentReader {
 
     fn confirm(&self, hint: &Hint, id: &ChunkId) -> Result<bool> {
         let mut out = Vec::new();
-        match self.open_at(hint, Expectation::Full(id), &mut out) {
+        match self.open_at(hint, Expectation::Full(id), ReadVia::Cached, &mut out) {
             Ok(()) => Ok(true),
             Err(e) if e.kind() == ErrorKind::Auth => {
                 self.count_auth(1);
