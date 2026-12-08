@@ -312,6 +312,7 @@ contract_tests!(
     seal_refuses_a_wrong_slot_or_epoch,
     seal_config_needs_an_epoch_of_the_lease_below_it,
     install_stores_the_sealed_bytes,
+    install_survives_a_restart,
     install_refuses_what_is_not_ours,
     install_of_an_overtaken_slot_is_invalid,
     a_wrong_slot_is_invalid_not_refused,
@@ -320,45 +321,6 @@ contract_tests!(
     adopt_refuses_what_is_not_a_lower_tenures_control_commit,
     a_hold_keeps_cuts_out,
 );
-
-/// `contract::install_survives_a_restart` restarts at the *same* epoch after an
-/// own EPOCH was installed, which S-4 refuses with a backend (a restart always
-/// has a higher epoch). The same property at the next tenure: the installed
-/// commit is in the store and is the tip, the chain continues, and an adopted
-/// restart has no EPOCH of its own yet.
-#[test]
-fn install_survives_a_restart_at_the_next_epoch() {
-    let mut f = Fix::new();
-    let slot = CommitSeq(f.local_tip().0 + 1);
-    let hold = f.commits().hold().expect("hold");
-    let sealed = f
-        .commits()
-        .seal(&hold, f.kind_at(slot, f.lease_epoch()))
-        .expect("seal");
-    f.commits().install(&hold, &sealed).expect("install");
-    drop(hold);
-    // The same epoch is refused at open (S-4): the restart takes the next.
-    f.seed += 1;
-    let r = f.r.take().expect("running");
-    f.v.absorb(r.stop(), f.seed);
-    assert!(
-        matches!(
-            f.v.open().map_err(|e| e.0),
-            Err(OpenError::StaleEpoch { .. })
-        ),
-        "a restart at the epoch of the chain tip is refused"
-    );
-    f.auth.set_epoch(L + 1);
-    f.r = Some(open(&f.v));
-    assert_eq!(f.stored(slot).as_deref(), Some(sealed.bytes()));
-    assert_eq!(f.local_tip(), slot);
-    let hold = f.commits().hold().expect("hold after the restart");
-    let own = f
-        .commits()
-        .seal(&hold, f.kind_at(CommitSeq(slot.0 + 1), Epoch(L + 1)))
-        .expect("the chain continues");
-    assert_eq!(own.seq().0, slot.0 + 1);
-}
 
 // ------------------------------------------------- the hold
 
