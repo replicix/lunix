@@ -494,6 +494,33 @@ fn stack_stuck_add_is_retried_in_the_same_process() {
     }
 }
 
+/// Review 27 S-4: "one shared clock" is checked, not a convention. A request
+/// whose lease runs on another clock object than the engine is refused typed
+/// before anything is written.
+#[test]
+fn stack_refuses_a_lease_on_another_clock() {
+    let scratch = Scratch::new("m9-stack-clock");
+    let tv = builder(scratch.path()).create().expect("volume");
+    let w = World::new();
+    let stack = open_in(&w, &tv);
+    fill(&stack);
+    let seam = Arc::new(Seam::default());
+    let mut req = request(&w, &tv, &stack, None, &seam);
+    req.lease.clock = Arc::new(SystemClock);
+    let err = stack.run_add(req).expect_err("another clock");
+    assert!(matches!(err, AddRunError::ClockMismatch), "{err:?}");
+    assert!(
+        stack.add.intents.load().expect("load").is_none(),
+        "nothing was written"
+    );
+    let slot = stack
+        .run_add(request(&w, &tv, &stack, None, &seam))
+        .expect("the same clock runs");
+    assert_eq!(verify(&w, &tv, &stack), (slot, slot));
+    stack.add.shutdown();
+    close(stack).expect("close");
+}
+
 /// Review 27 M-2 (c): the process dies in the copy (the intent says
 /// `Copying{window_lo}`). The next open is `Unheld` and builds the copy's holds
 /// **inert**: nothing runs the add until a caller does, and pins nobody watches
@@ -584,6 +611,19 @@ fn stack_resumes_after_a_crash_past_the_epoch_put() {
         drop(stack);
     }
 
+    // A lease on another clock than the engine's is refused at open.
+    let mut wrong = AddOpen {
+        cfg: config(),
+        lease: w.lease(&tv, crypto.clone()),
+    };
+    wrong.lease.clock = Arc::new(SystemClock);
+    let err = restart
+        .open_with(|p: &mut OpenParams| {
+            p.add = Some(wrong);
+            p.clock = Some(w.clock.clone());
+        })
+        .expect_err("another clock");
+    assert!(err.to_string().contains("clock"), "{err}");
     let open = AddOpen {
         cfg: config(),
         lease: w.lease(&tv, crypto),
