@@ -218,6 +218,16 @@ fn add_with_churn_gc_holds_objects() {
     }
 }
 
+/// Answers the round's hook when it goes, whatever the test thread did.
+struct AckOnDrop(std::sync::mpsc::Sender<()>);
+
+impl Drop for AckOnDrop {
+    fn drop(&mut self) {
+        // The receiver may be gone with the hook; nobody waits then.
+        self.0.send(()).unwrap_or_default();
+    }
+}
+
 /// The collector runs inside a round. The round's mark named the objects of the
 /// FULLs of the window; a cut inside the round moves the retained roots on, the
 /// collector then finds the segment of the FULL that fell out dead, and only the
@@ -267,6 +277,11 @@ fn add_round_keeps_what_its_mark_named_while_the_collector_runs_inside_it() {
             }
         })));
         let outcome = std::thread::scope(|s| {
+            // The round waits in the hook for the answer. When the test thread
+            // panics on the way (the cut, the tick) the guard answers as it
+            // unwinds, so the scope's join fails the test instead of hanging
+            // (review 28 S11).
+            let ack = AckOnDrop(ack_tx);
             let round = s.spawn(|| add.step());
             // The volume cuts and the collector runs while the round uploads.
             let mut asked = false;
@@ -291,8 +306,9 @@ fn add_round_keeps_what_its_mark_named_while_the_collector_runs_inside_it() {
                         .copied()
                         .collect();
                 }
-                ack_tx.send(()).expect("the round waits");
+                ack.0.send(()).expect("the round waits");
             }
+            drop(ack);
             (round.join().expect("the round's thread"), asked, cut, gone)
         });
         let (round, asked, cut, gone) = outcome;
