@@ -1254,6 +1254,19 @@ paths = ["crates/lunix-model/**", "docs/plans/v1/reports/p2-model.md", "tools/ow
 #        that lets the engine tell its own hold from another's)
 #   Run E, detach with release and the mode switch: crates/lunix-engine/src/detach.rs
 #        (the new file; config, error, engine and lib were already listed)
+#   Run F, the last run (S-5, the carry items, the stack tests, the report):
+#        crates/lunix-gc/src/collector.rs (the newest CONFIG is kept; D2),
+#        crates/lunix-gc/src/tests/{scale,sim}.rs and
+#        crates/lunix-gc/tests/{mark_cost,mark_scale}.rs (one more field in
+#        their TipInfo literals), crates/lunix-iface/src/{gc.rs,store.rs}
+#        (TipInfo::newest_config, the `CommitStore::delete` doc),
+#        crates/lunix-iface/src/contract/sync.rs (install_survives_a_restart
+#        restarts at the next tenure), crates/lunix-engine/src/{full,refs}.rs
+#        (the window turn counts FULLs; offers follow keep_floor, N-1),
+#        crates/lunix-fsck/src/{facts,repair}.rs (a control commit at the tip),
+#        crates/lunix-engine/tests/async_common/** (the attach driver, the
+#        Behind fixture and the real-publisher stack), the engine README and
+#        the report docs/plans/v1/reports/p2-async.md
 [asyncmode]
 paths = [
   "crates/lunix-engine/src/coord.rs",
@@ -1292,4 +1305,19 @@ paths = [
   "crates/lunix-space/src/lib.rs",
   "crates/lunix-space/tests/async_*.rs",
   "crates/lunix-engine/src/detach.rs",
+  "crates/lunix-gc/src/collector.rs",
+  "crates/lunix-gc/src/tests/scale.rs",
+  "crates/lunix-gc/src/tests/sim.rs",
+  "crates/lunix-gc/tests/mark_cost.rs",
+  "crates/lunix-gc/tests/mark_scale.rs",
+  "crates/lunix-iface/src/gc.rs",
+  "crates/lunix-iface/src/store.rs",
+  "crates/lunix-iface/src/contract/sync.rs",
+  "crates/lunix-engine/src/full.rs",
+  "crates/lunix-engine/src/refs.rs",
+  "crates/lunix-fsck/src/facts.rs",
+  "crates/lunix-fsck/src/repair.rs",
+  "crates/lunix-engine/tests/async_common/**",
+  "crates/lunix-engine/README.md",
+  "docs/plans/v1/reports/p2-async.md",
 ]
