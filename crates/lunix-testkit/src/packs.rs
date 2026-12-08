@@ -82,6 +82,7 @@ impl PackWrite for MemPackWriter {
 }
 
 impl PackRead for MemPacks {
+    fn reject_node(&self, _loc: NodeLoc) {}
     fn read_node(&self, loc: NodeLoc, out: &mut Vec<u8>) -> Result<()> {
         let sealed = lock(&self.0.sealed);
         let pack = sealed

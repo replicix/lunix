@@ -3,7 +3,7 @@
 
 mod common;
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use common::{plain, Fix, ID_LEN};
 use lunix_format::node::NodeLoc;
@@ -21,6 +21,8 @@ struct Subst {
     inner: MemPacks,
     at: NodeLoc,
     serve: Vec<u8>,
+    /// The nodes the map reported as failing its checks.
+    rejected: Mutex<Vec<NodeLoc>>,
 }
 
 impl NodeSource for Subst {
@@ -30,6 +32,10 @@ impl NodeSource for Subst {
             return Ok(());
         }
         self.inner.read_node(loc, out)
+    }
+
+    fn reject_node(&self, loc: NodeLoc) {
+        self.rejected.lock().expect("rejected").push(loc);
     }
 }
 
@@ -62,8 +68,9 @@ fn expect_refused_with(
         inner: f.packs.clone(),
         at,
         serve,
+        rejected: Mutex::new(Vec::new()),
     });
-    let map = RadixMap::open(plain(), src, root, 5_000_000, f.cfg).expect("open");
+    let map = RadixMap::open(plain(), src.clone(), root, 5_000_000, f.cfg).expect("open");
     let err = map
         .walk_leaves(root, &mut |_, _| {})
         .expect_err("the substituted node must be refused");

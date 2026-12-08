@@ -51,6 +51,9 @@ impl CheckReport {
 struct Packs(LocalVolume);
 
 impl NodeSource for Packs {
+    fn reject_node(&self, loc: lunix_format::node::NodeLoc) {
+        PackRead::reject_node(&self.0, loc);
+    }
     fn load_node(
         &self,
         loc: lunix_format::node::NodeLoc,

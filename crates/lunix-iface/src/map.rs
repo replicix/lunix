@@ -47,11 +47,20 @@ pub fn entry_hint(e: &DataEntry) -> Hint {
 pub trait NodeSource: Send + Sync {
     /// Appends the stored bytes of the node extent at `loc` to `out`.
     fn load_node(&self, loc: NodeLoc, out: &mut Vec<u8>) -> Result<()>;
+
+    /// The node at `loc` failed the map's check against its parent (R2);
+    /// see [`PackRead::reject_node`]. Required, with no default body: a
+    /// source that wraps a [`PackRead`] must forward it.
+    fn reject_node(&self, loc: NodeLoc);
 }
 
 impl<T: PackRead + ?Sized> NodeSource for T {
     fn load_node(&self, loc: NodeLoc, out: &mut Vec<u8>) -> Result<()> {
         self.read_node(loc, out)
+    }
+
+    fn reject_node(&self, loc: NodeLoc) {
+        PackRead::reject_node(self, loc);
     }
 }
 

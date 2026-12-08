@@ -168,6 +168,9 @@ impl Counting {
 }
 
 impl NodeSource for Counting {
+    fn reject_node(&self, loc: NodeLoc) {
+        PackRead::reject_node(&self.inner, loc);
+    }
     fn load_node(&self, loc: NodeLoc, out: &mut Vec<u8>) -> Result<()> {
         self.reads.fetch_add(1, Ordering::Relaxed);
         self.inner.read_node(loc, out)

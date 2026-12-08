@@ -148,6 +148,15 @@ impl SegmentWriter for SegW {
 }
 
 impl SegmentStore for TStore {
+    fn read_extent_cached(&self, hint: &Hint, out: &mut Vec<u8>) -> Result<()> {
+        self.read_extent(hint, out)
+    }
+    fn reject_extent(&self, _hint: &Hint) {
+        // Nothing is cached here.
+    }
+    fn list_local(&self) -> Result<Vec<SegmentInfo>> {
+        SegmentStore::list(self)
+    }
     fn open_segment(&self) -> Result<Box<dyn SegmentWriter>> {
         Ok(Box::new(SegW {
             st: self.st.clone(),
@@ -252,6 +261,7 @@ impl PackWrite for PackW {
 }
 
 impl PackRead for TStore {
+    fn reject_node(&self, _loc: NodeLoc) {}
     fn read_node(&self, loc: NodeLoc, out: &mut Vec<u8>) -> Result<()> {
         let st = lock(&self.st);
         let p = st

@@ -148,6 +148,9 @@ struct VirtSource {
 }
 
 impl NodeSource for VirtSource {
+    fn reject_node(&self, loc: NodeLoc) {
+        PackRead::reject_node(&self.packs, loc);
+    }
     fn load_node(&self, loc: NodeLoc, out: &mut Vec<u8>) -> Result<()> {
         self.reads.fetch_add(1, Ordering::Relaxed);
         if loc.pack != virt_pack() {

@@ -174,6 +174,108 @@ pub fn a_location_outlives_the_delete_and_new_reads_are_not_found<F: StoreFixtur
     assert!(!s.list().expect("list").iter().any(|i| i.seg == sealed.seg));
 }
 
+/// A store with no backend reads `read_extent_cached` exactly as
+/// `read_extent` (phase 1 behaviour): the same bytes appended to `out`, and
+/// the same error kind for a missing segment and for a hint outside the file.
+pub fn cached_read_is_the_local_read<F: StoreFixture>(f: &mut F) {
+    let mut w = f.segments().open_segment().expect("open");
+    let exts: Vec<Vec<u8>> = (1..=2u8)
+        .map(|n| f.data_extent(&cid(n), 200 + usize::from(n)))
+        .collect();
+    let hints: Vec<_> = exts
+        .iter()
+        .enumerate()
+        .map(|(i, e)| w.append_extent(&cid(i as u8 + 1), None, e).expect("append"))
+        .collect();
+    let sealed = w.seal(None).expect("seal");
+    let s = f.segments();
+    for (hint, want) in hints.iter().zip(&exts) {
+        let mut full = vec![0xEE];
+        s.read_extent(hint, &mut full).expect("read_extent");
+        let mut cached = vec![0xEE];
+        s.read_extent_cached(hint, &mut cached)
+            .expect("read_extent_cached");
+        assert_eq!(&cached[1..], want.as_slice(), "the stored bytes");
+        assert_eq!(cached, full, "appends exactly what read_extent appends");
+    }
+    let mut outside = hints[0];
+    outside.off = u32::try_from(sealed.size_bytes).expect("small") + 4096;
+    let full = s
+        .read_extent(&outside, &mut Vec::new())
+        .expect_err("outside the file");
+    let cached = s
+        .read_extent_cached(&outside, &mut Vec::new())
+        .expect_err("outside the file");
+    assert_eq!(cached.kind(), full.kind(), "a hint outside the file");
+    assert_eq!(s.delete(sealed.seg).expect("delete"), sealed.size_bytes);
+    for hint in &hints {
+        let mut out = Vec::new();
+        let e = s
+            .read_extent_cached(hint, &mut out)
+            .expect_err("deleted segment");
+        assert_eq!(e.kind(), ErrorKind::NotFound, "a miss is NotFound");
+        assert!(out.is_empty(), "a miss appends nothing");
+    }
+}
+
+/// A store with no backend lists `list_local` exactly as `list`, empty,
+/// after a seal, after a delete and after a reopen.
+pub fn list_local_is_the_list<F: StoreFixture>(f: &mut F) {
+    fn same<F: StoreFixture>(f: &F, what: &str) -> Vec<crate::store::SegmentInfo> {
+        let all = f.segments().list().expect("list");
+        let local = f.segments().list_local().expect("list_local");
+        assert_eq!(local, all, "list_local equals list {what}");
+        all
+    }
+    same(f, "on an empty store");
+    let mut seen = Vec::new();
+    for n in 1..=2u8 {
+        let mut w = f.segments().open_segment().expect("open");
+        let e = f.data_extent(&cid(n), 100);
+        w.append_extent(&cid(n), None, &e).expect("append");
+        seen.push(w.seal(None).expect("seal").seg);
+    }
+    let all = same(f, "after two seals");
+    assert_eq!(all.iter().map(|i| i.seg).collect::<Vec<_>>(), seen);
+    f.segments().delete(seen[0]).expect("delete");
+    let all = same(f, "after a delete");
+    assert_eq!(all.iter().map(|i| i.seg).collect::<Vec<_>>(), seen[1..]);
+    f.reopen();
+    let all = same(f, "after a reopen");
+    assert_eq!(all.len(), 1);
+}
+
+/// Rejecting an extent or a node on a store with no cache is a no-op: the
+/// bytes still read, a hint that names nothing is harmless.
+pub fn rejecting_on_a_store_with_no_cache_changes_nothing<F: StoreFixture>(f: &mut F) {
+    let e = f.data_extent(&cid(1), 150);
+    let mut w = f.segments().open_segment().expect("open");
+    let hint = w.append_extent(&cid(1), None, &e).expect("append");
+    let sealed = w.seal(None).expect("seal");
+    let mut nowhere = hint;
+    nowhere.off = 7;
+    f.segments().reject_extent(&hint);
+    f.segments().reject_extent(&nowhere);
+    let mut out = Vec::new();
+    f.segments().read_extent(&hint, &mut out).expect("read");
+    assert_eq!(out, e, "the rejected extent still reads");
+    assert!(f
+        .segments()
+        .list()
+        .expect("list")
+        .iter()
+        .any(|i| i.seg == sealed.seg));
+
+    let node = f.node_extent(&[1; 32], 200);
+    let mut p = f.packs().open_pack().expect("pack");
+    let loc = p.append_node(&[1; 32], &node).expect("append");
+    p.seal().expect("seal");
+    f.packs().reject_node(loc);
+    let mut out = Vec::new();
+    f.packs().read_node(loc, &mut out).expect("read");
+    assert_eq!(out, node, "the rejected node still reads");
+}
+
 /// Ids rise across segments, packs and reopen, and are never reused.
 pub fn ids_are_never_reused<F: StoreFixture>(f: &mut F) {
     let mut seen = Vec::new();

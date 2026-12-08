@@ -7,7 +7,7 @@
 
 use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -348,6 +348,15 @@ pub struct ReadFaults {
     /// few real milliseconds, so a thread that watches sees the steps): a cut
     /// that takes long and keeps sealing.
     pub seal_advance: Mutex<Option<(Arc<ManualClock>, Duration)>>,
+    /// `read_extent_cached` calls (the dedup confirmation).
+    pub cached_reads: AtomicU64,
+    /// Every cached read is `NotFound`: the extents are only in the bucket.
+    pub cached_miss: AtomicBool,
+    /// The hints and nodes the engine told the store to reject.
+    pub rejected: Mutex<Vec<Hint>>,
+    pub rejected_nodes: Mutex<Vec<lunix_format::node::NodeLoc>>,
+    /// Segments `list_local` leaves out: the bucket holds them, the disk not.
+    pub not_local: Mutex<HashSet<SegId>>,
 }
 
 /// A segment writer whose seal takes manual time (`ReadFaults::seal_advance`).
@@ -398,6 +407,23 @@ pub struct GStore {
 }
 
 impl SegmentStore for GStore {
+    fn read_extent_cached(&self, hint: &Hint, out: &mut Vec<u8>) -> Result<()> {
+        self.faults.cached_reads.fetch_add(1, Ordering::SeqCst);
+        if self.faults.cached_miss.load(Ordering::SeqCst) {
+            // An extent only the bucket holds: not here, never fetched.
+            return Err(lunix_iface::Error::not_found("segment"));
+        }
+        self.read_extent(hint, out)
+    }
+    fn reject_extent(&self, hint: &Hint) {
+        lock(&self.faults.rejected).push(*hint);
+    }
+    fn list_local(&self) -> Result<Vec<SegmentInfo>> {
+        let mut l = SegmentStore::list(&self.inner)?;
+        let gone = lock(&self.faults.not_local);
+        l.retain(|s| !gone.contains(&s.seg));
+        Ok(l)
+    }
     fn open_segment(&self) -> Result<Box<dyn SegmentWriter>> {
         not_on_queue("open_segment");
         let inner = self.inner.open_segment()?;
@@ -464,6 +490,9 @@ impl SegmentStore for GStore {
 }
 
 impl PackRead for GStore {
+    fn reject_node(&self, loc: lunix_format::node::NodeLoc) {
+        lock(&self.faults.rejected_nodes).push(loc);
+    }
     fn read_node(&self, loc: lunix_format::node::NodeLoc, out: &mut Vec<u8>) -> Result<()> {
         not_on_queue("read_node");
         self.inner.read_node(loc, out)

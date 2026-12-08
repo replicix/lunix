@@ -177,6 +177,15 @@ impl ChunkIndex for CostIndex<'_> {
 struct CostSegs<'a>(&'a MemStore, &'a Cost);
 
 impl SegmentStore for CostSegs<'_> {
+    fn read_extent_cached(&self, hint: &Hint, out: &mut Vec<u8>) -> Result<()> {
+        self.read_extent(hint, out)
+    }
+    fn reject_extent(&self, _hint: &Hint) {
+        // Nothing is cached here.
+    }
+    fn list_local(&self) -> Result<Vec<SegmentInfo>> {
+        SegmentStore::list(self)
+    }
     fn open_segment(&self) -> Result<Box<dyn SegmentWriter>> {
         self.0.open_segment()
     }

@@ -159,6 +159,34 @@ pub trait SegmentStore: Send + Sync {
     /// `NotFound` for a missing segment, `Corrupt` for a hint outside the file.
     fn read_extent(&self, hint: &Hint, out: &mut Vec<u8>) -> Result<()>;
 
+    /// [`read_extent`](Self::read_extent) that never goes to a remote
+    /// backend: the extent is read from what this host holds (a local
+    /// segment, or a cache of remote bytes) or it is `NotFound`. A dedup
+    /// confirmation uses it, so a hit whose extent is not here is a miss and
+    /// never waits on a bucket. A store with no backend reads exactly as
+    /// `read_extent` does.
+    ///
+    /// Required, with no default body (M10 review M2): a default that fell
+    /// back to `read_extent` would make a wrapper that forgot to forward it
+    /// read the bucket without anything saying so (CI checks that every
+    /// implementation outside the tests directories defines it).
+    ///
+    /// # Errors
+    /// As [`read_extent`](Self::read_extent); `NotFound` also for an extent
+    /// that is only remote.
+    fn read_extent_cached(&self, hint: &Hint, out: &mut Vec<u8>) -> Result<()>;
+
+    /// Tells a store that caches remote extents that the extent at `hint`
+    /// failed the reader's check against its map entry (R1: a swapped,
+    /// relocated or replayed extent), so it must not serve that copy again.
+    /// Best effort and never an error: a store with no cache does nothing.
+    /// Called only for a failed check against a map entry, never for a read
+    /// that itself failed and never for a candidate named by the index.
+    ///
+    /// Required, with no default body, like
+    /// [`read_extent_cached`](Self::read_extent_cached).
+    fn reject_extent(&self, hint: &Hint);
+
     /// Resolves a hint to a file and range (non-blocking apart from a possible
     /// first open of the file).
     fn locate(&self, hint: &Hint) -> Result<ExtentLocation>;
@@ -171,6 +199,18 @@ pub trait SegmentStore: Send + Sync {
 
     /// All sealed segments with sizes, ascending by id.
     fn list(&self) -> Result<Vec<SegmentInfo>>;
+
+    /// [`list`](Self::list) restricted to what this host holds: the segments
+    /// whose files are on its disk. A store with no backend returns exactly
+    /// `list()`. Startup accounting of the bytes on this disk uses it; the
+    /// segment universe (GC's reconcile and mark) stays on `list`.
+    ///
+    /// Required, with no default body, like
+    /// [`read_extent_cached`](Self::read_extent_cached).
+    ///
+    /// # Errors
+    /// As [`list`](Self::list).
+    fn list_local(&self) -> Result<Vec<SegmentInfo>>;
 
     /// The size of one sealed segment, `None` when it does not exist (an
     /// `.open` file is not sealed). A failed read is an error, never `None`.
@@ -262,6 +302,13 @@ pub trait PackRead: Send + Sync {
     /// # Errors
     /// `NotFound` (pack missing), `Corrupt` (range outside the pack).
     fn read_node(&self, loc: NodeLoc, out: &mut Vec<u8>) -> Result<()>;
+
+    /// Tells a store that caches remote nodes that the node at `loc` failed
+    /// the map's check against its parent (R2: wrong hash or id), so it must
+    /// not serve that copy again. Best effort and never an error: a store
+    /// with no cache does nothing. Required, with no default body, like
+    /// [`SegmentStore::read_extent_cached`].
+    fn reject_node(&self, loc: NodeLoc);
 
     /// The footer of a sealed pack.
     fn pack_footer(&self, pack: PackId) -> Result<FooterBody>;
