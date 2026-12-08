@@ -2062,6 +2062,7 @@ dependencies = [
  "lunix-engine",
  "lunix-format",
  "lunix-iface",
+ "lunix-map",
  "lunix-s3",
  "lunix-s3fault",
  "lunix-testkit",
