@@ -6,8 +6,10 @@
 //! cut only: every map transaction of a cut (the destage and the compaction
 //! re-hints) goes through it, so the table follows the map without a walk.
 //! A count that reaches zero is a segment no tip entry names; it is *ready*
-//! `2 x (retain_last - 1)` cuts later, when no retained FULL names it either
-//! (the collector's `keep_floor` rule).
+//! cut at or below the collector's `keep_floor`, when no retained FULL names it
+//! either (N-1: the rule is in `commit_seq` slots of the lowest retained
+//! `chain_floor`, not a count of cuts, so EPOCH and CONFIG commits between
+//! the FULLs do not make an offer early).
 //!
 //! Nothing here is authoritative and nothing is persisted. The table is
 //! checked against every mark: the mark counts the entries of its tip root by
@@ -338,15 +340,15 @@ impl SegRefs {
         });
     }
 
-    /// Segments zero for at least `lag` cuts at `tip`, not in `skip`, oldest
-    /// first, at most `max`. Nothing unless the table is `Ready`. Looks at
+    /// Segments that reached zero in a cut at or below `keep_floor` (the lowest
+    /// `chain_floor` of any retained FULL: no retained root can still name
+    /// them), not in `skip`, oldest first, at most `max`. Nothing unless the table is `Ready`. Looks at
     /// the front of the per-cut queue only: its cost does not grow with the
     /// number of segments waiting (a large discard leaves hundreds of
     /// thousands).
     pub(crate) fn ready(
         &mut self,
-        tip: CommitSeq,
-        lag: u64,
+        keep_floor: CommitSeq,
         skip: &HashSet<SegId>,
         max: usize,
     ) -> Vec<Ready> {
@@ -362,7 +364,7 @@ impl SegRefs {
             let Some(cut) = queue.get_mut(i) else {
                 break;
             };
-            if cut.seq.0.saturating_add(lag) > tip.0 {
+            if cut.seq > keep_floor {
                 break;
             }
             let live = |s: &SegId| zero_since.get(s).filter(|(k, _)| *k == cut.seq).copied();
@@ -1126,7 +1128,7 @@ pub(crate) fn bench_costs(segments: usize, zeros: usize, reps: u32) -> (u64, u64
     let mut ready_total = Duration::ZERO;
     for _ in 0..reps {
         let t0 = std::time::Instant::now();
-        let r = std::hint::black_box(t.ready(CommitSeq(u64::MAX / 2), 0, &skip, OFFER_MAX));
+        let r = std::hint::black_box(t.ready(CommitSeq(u64::MAX / 2), &skip, OFFER_MAX));
         ready_total += t0.elapsed();
         t.consume(&r, Duration::ZERO);
     }
@@ -1275,7 +1277,7 @@ mod tests {
         let mut seen = Vec::new();
         let mut calls = 0;
         loop {
-            let r = t.ready(seq(6), 2, &HashSet::new(), OFFER_MAX);
+            let r = t.ready(seq(4), &HashSet::new(), OFFER_MAX);
             if r.is_empty() {
                 break;
             }
@@ -1306,14 +1308,14 @@ mod tests {
         t.apply(&deltas(&[(1, -1), (2, -1), (3, -1)]));
         t.seal_cut(seq(2), at(5));
         let skip: HashSet<SegId> = [seg(1)].into_iter().collect();
-        let r = t.ready(seq(4), 2, &skip, 9);
+        let r = t.ready(seq(2), &skip, 9);
         assert_eq!(
             r.iter().map(|x| x.seg).collect::<Vec<_>>(),
             vec![seg(2), seg(3)]
         );
         t.consume(&r, at(9));
         // The re-hint landed: the segment is offered at the next call.
-        let r = t.ready(seq(4), 2, &HashSet::new(), 9);
+        let r = t.ready(seq(2), &HashSet::new(), 9);
         assert_eq!(r.iter().map(|x| x.seg).collect::<Vec<_>>(), vec![seg(1)]);
         // A revival of a queued segment drops it from the offer, whichever
         // way it left `zero_since`.
@@ -1323,12 +1325,12 @@ mod tests {
         t.apply(&deltas(&[(1, -1), (2, -1)]));
         t.seal_cut(seq(2), at(5));
         t.apply(&deltas(&[(1, 1)]));
-        let r = t.ready(seq(4), 2, &HashSet::new(), 9);
+        let r = t.ready(seq(2), &HashSet::new(), 9);
         assert_eq!(r.iter().map(|x| x.seg).collect::<Vec<_>>(), vec![seg(2)]);
         // A zero after the revival is a new transition, in its own cut.
         t.apply(&deltas(&[(1, -1)]));
         t.seal_cut(seq(3), at(9));
-        let r = t.ready(seq(6), 2, &HashSet::new(), 9);
+        let r = t.ready(seq(4), &HashSet::new(), 9);
         assert_eq!(
             r.iter().map(|x| (x.seg, x.since)).collect::<Vec<_>>(),
             vec![(seg(2), seq(2)), (seg(1), seq(3))]
@@ -1370,11 +1372,11 @@ mod tests {
             t.seal_cut(seq(11), at(5));
             assert_eq!(2 * (retain - 1), lag);
             assert!(
-                t.ready(seq(10 + lag), lag, &HashSet::new(), 9).is_empty(),
+                t.ready(seq(10), &HashSet::new(), 9).is_empty(),
                 "retain {retain}: not yet at {}",
                 10 + lag
             );
-            let r = t.ready(seq(11 + lag), lag, &HashSet::new(), 9);
+            let r = t.ready(seq(11), &HashSet::new(), 9);
             assert_eq!(
                 r,
                 vec![Ready {
@@ -1420,7 +1422,7 @@ mod tests {
         t.apply(&deltas(&[(1, -1), (2, -1), (4, -1)]));
         t.seal_cut(seq(3), at(2));
         let skip: HashSet<SegId> = [seg(2)].into_iter().collect();
-        let r = t.ready(seq(9), 2, &skip, 2);
+        let r = t.ready(seq(7), &skip, 2);
         let segs: Vec<SegId> = r.iter().map(|x| x.seg).collect();
         assert_eq!(
             segs,
@@ -1436,14 +1438,14 @@ mod tests {
         t.apply(&deltas(&[(1, -1)]));
         t.seal_cut(seq(1), at(0));
         assert!(t.went_zero.is_empty() && t.zero_since.is_empty());
-        assert!(t.ready(seq(99), 0, &HashSet::new(), 9).is_empty());
+        assert!(t.ready(seq(99), &HashSet::new(), 9).is_empty());
         let mut t = ready_table();
         t.apply(&deltas(&[(1, 1)]));
         t.apply(&deltas(&[(1, -1)]));
         t.seal_cut(seq(1), at(0));
         t.drifted(true);
         assert_eq!(t.state(), RefsState::Drifted);
-        assert!(t.ready(seq(99), 0, &HashSet::new(), 9).is_empty());
+        assert!(t.ready(seq(99), &HashSet::new(), 9).is_empty());
         assert_eq!(t.stats().report_mismatches, 1);
     }
 
@@ -1740,7 +1742,7 @@ mod tests {
             t.apply(&deltas(&[(s, -1)]));
             t.seal_cut(seq(2 + k), at(0));
             // The engine asks, a pin holds the offer back: nothing consumed.
-            let _ = t.ready(seq(10_000), 0, &skip, OFFER_MAX);
+            let _ = t.ready(seq(10000), &skip, OFFER_MAX);
             // A mark condemns the new segment: it leaves the waiting set.
             t.judge(&mc(2 + k, &[s], &[], &[]), at(0));
             worst = worst.max(t.queue.len());
@@ -1751,7 +1753,7 @@ mod tests {
         assert_eq!(t.stats().queue_len, t.queue.len() as u64);
         // The unpin: one call pops a bounded amount and offers 64.
         let before = t.queue.len();
-        let out = t.ready(seq(10_000), 0, &skip, OFFER_MAX);
+        let out = t.ready(seq(10000), &skip, OFFER_MAX);
         assert_eq!(out.len(), OFFER_MAX);
         assert!(
             before <= 2 * 101 + QUEUE_SLACK + 1,
@@ -1830,7 +1832,7 @@ mod tests {
             // The mark saw the tip as it was at the snapshot: no difference.
             assert_eq!(t.rebase(&tip_refs(1, &[(1, 1), (2, 1)])), 0);
             assert_eq!(t.state(), RefsState::Drifted, "{report_mismatch}");
-            assert!(t.ready(seq(99), 0, &HashSet::new(), 9).is_empty());
+            assert!(t.ready(seq(99), &HashSet::new(), 9).is_empty());
             assert_eq!(t.judged, Some((seq(1), false)));
             // The next mark began after the failure: its snapshot holds the
             // bad count, the mark finds the difference and repairs it.
@@ -1850,7 +1852,7 @@ mod tests {
         t.seal_cut(seq(1), at(0));
         t.apply(&deltas(&[(1, -1), (2, -1), (3, -1)]));
         t.seal_cut(seq(2), at(10));
-        let r = t.ready(seq(4), 2, &HashSet::new(), 9);
+        let r = t.ready(seq(2), &HashSet::new(), 9);
         t.shadow_offer(&r, seq(4), at(100), true);
         t.mark_started(seq(4));
         t.rebase(&tip_refs(4, &[]));
@@ -1887,7 +1889,7 @@ mod tests {
         assert_eq!(t.count(seg(3)), 1, "the first one is repaired");
         assert_eq!(t.count(seg(2)), 1, "the second one is not");
         assert_eq!(t.judged, Some((seq(1), false)));
-        assert!(t.ready(seq(99), 0, &HashSet::new(), 9).is_empty());
+        assert!(t.ready(seq(99), &HashSet::new(), 9).is_empty());
         // A mark that began after both repairs the second.
         t.mark_started(seq(2));
         assert_eq!(t.rebase(&tip_refs(2, &[(1, 1), (3, 1)])), 1);
@@ -1915,19 +1917,19 @@ mod tests {
         t.seal_cut(seq(2), at(10));
         assert_eq!(t.state(), RefsState::Drifted);
         assert!(t.zero_since.contains_key(&seg(1)), "recorded while drifted");
-        assert!(t.ready(seq(99), 0, &HashSet::new(), 9).is_empty());
+        assert!(t.ready(seq(99), &HashSet::new(), 9).is_empty());
         // The mark that began before the failure repairs nothing (diff 0)
         // and keeps the zero, still unoffered.
         assert_eq!(t.rebase(&tip_refs(1, &[(1, 1), (2, 1)])), 0);
         assert_eq!(t.state(), RefsState::Drifted);
         assert!(t.zero_since.contains_key(&seg(1)));
-        assert!(t.ready(seq(99), 0, &HashSet::new(), 9).is_empty());
+        assert!(t.ready(seq(99), &HashSet::new(), 9).is_empty());
         // The next mark finds segment 3, repairs and drops every zero.
         t.mark_started(seq(2));
         assert_eq!(t.rebase(&tip_refs(2, &[(2, 1), (3, 1)])), 1);
         assert_eq!(t.state(), RefsState::Ready);
         assert!(t.zero_since.is_empty() && t.went_zero.is_empty());
-        assert!(t.ready(seq(99), 0, &HashSet::new(), 9).is_empty());
+        assert!(t.ready(seq(99), &HashSet::new(), 9).is_empty());
         assert_eq!(t.count(seg(3)), 1);
     }
 
@@ -1962,7 +1964,7 @@ mod tests {
         t.seal_cut(seq(2), at(10));
         // 1..4 are offered (idle), 5 and 6 stay in `zero_since` (cap).
         let r: Vec<Ready> = t
-            .ready(seq(4), 2, &HashSet::new(), 9)
+            .ready(seq(2), &HashSet::new(), 9)
             .into_iter()
             .take(4)
             .collect();
@@ -1989,7 +1991,7 @@ mod tests {
         assert_eq!(s.shadow_offered_idle, 4);
         assert_eq!(s.first_mark_condemn_ms, Some(450));
         // 5 is listed now: it is not offered later; 6 still is.
-        let r = t.ready(seq(9), 2, &HashSet::new(), 9);
+        let r = t.ready(seq(7), &HashSet::new(), 9);
         assert_eq!(r.iter().map(|x| x.seg).collect::<Vec<_>>(), vec![seg(6)]);
     }
 
@@ -2001,7 +2003,7 @@ mod tests {
         t.seal_cut(seq(1), at(0));
         t.apply(&deltas(&[(1, -1), (2, -1)]));
         t.seal_cut(seq(2), at(10));
-        let r = t.ready(seq(4), 2, &HashSet::new(), 9);
+        let r = t.ready(seq(2), &HashSet::new(), 9);
         t.shadow_offer(&r, seq(4), at(100), false);
         assert_eq!(t.stats().idle_waiting, 2);
         assert_eq!(t.stats().shadow_offered_busy, 2);
@@ -2022,7 +2024,7 @@ mod tests {
         t.seal_cut(seq(1), at(0));
         t.apply(&deltas(&[(1, -1), (2, -1), (3, -1)]));
         t.seal_cut(seq(2), at(100));
-        let r = t.ready(seq(4), 2, &HashSet::new(), 9);
+        let r = t.ready(seq(2), &HashSet::new(), 9);
         assert_eq!(r.len(), 3);
         t.shadow_offer(&r, seq(4), at(350), false);
         let s = t.stats();
@@ -2061,7 +2063,7 @@ mod tests {
         assert_eq!(t.stats().first_ready_ms, None);
         t.apply(&deltas(&[(1, -1), (2, -1)]));
         t.seal_cut(seq(2), at(1_300));
-        let r = t.ready(seq(4), 2, &HashSet::new(), 9);
+        let r = t.ready(seq(2), &HashSet::new(), 9);
         // The collector is mid-pass at the offer, idle 700 ms later.
         t.note_ready(&r, at(2_000));
         t.shadow_offer(&r, seq(4), at(2_000), false);
@@ -2416,7 +2418,7 @@ mod tests {
         let t = lock(&refs).stats();
         assert_eq!((t.report_mismatches, t.state), (1, RefsState::Drifted));
         assert_ne!(table(&refs), counted(&*real), "the table is wrong now");
-        assert!(lock(&refs).ready(seq(99), 0, &HashSet::new(), 9).is_empty());
+        assert!(lock(&refs).ready(seq(99), &HashSet::new(), 9).is_empty());
         // The next mark: the real counts.
         let truth: Vec<(SegId, u64)> = counted(&*real)
             .into_iter()
@@ -2441,6 +2443,6 @@ mod tests {
         commit(&m, &[Op::Set(ChunkNo(1), hint(1, 0)), Op::Hole(ChunkNo(1))]).expect("commit");
         let t = lock(&refs).stats();
         assert_eq!((t.report_mismatches, t.state), (1, RefsState::Drifted));
-        assert!(lock(&refs).ready(seq(99), 0, &HashSet::new(), 9).is_empty());
+        assert!(lock(&refs).ready(seq(99), &HashSet::new(), 9).is_empty());
     }
 }

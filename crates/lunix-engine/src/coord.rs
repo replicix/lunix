@@ -1607,13 +1607,13 @@ impl Inner {
         let Some(refs) = &self.refs else {
             return;
         };
-        let lag = 2 * (u64::from(v.params.retain_last.max(1)) - 1);
         let tip = v.tip.commit_seq;
         let now = self.clock.monotonic();
         let ready = {
             let mut t = lock(refs);
-            let ready = t.ready(tip, lag, skip, crate::refs::OFFER_MAX);
+            let ready = t.ready(keep_floor, skip, crate::refs::OFFER_MAX);
             t.note_ready(&ready, now);
+        let keep_floor = keep_floor(v);
             ready
         };
         if ready.is_empty() {
@@ -1720,4 +1720,19 @@ impl Inner {
             }
         }
     }
+}
+
+/// The lowest `chain_floor` of any retained FULL in the view (the tip's own
+/// when it retains none): the collector's `keep_floor` rule, which it uses to
+/// reject an offer for a cut above it (N-1).
+fn keep_floor(v: &GcView<'_>) -> CommitSeq {
+    v.retained
+        .iter()
+        .filter_map(|c| match c {
+            Commit::Full(f) => Some(f.chain_floor),
+            _ => None,
+        })
+        .chain(std::iter::once(v.tip.chain_floor))
+        .min()
+        .unwrap_or(v.tip.chain_floor)
 }
