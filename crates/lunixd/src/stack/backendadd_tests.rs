@@ -55,6 +55,21 @@ impl AddPoints for KillAt {
     }
 }
 
+/// Blocks the intent store's temp file at the first hit of one point: every
+/// store after it fails before it writes anything.
+struct BlockIntentsAt(&'static str, std::path::PathBuf, Mutex<bool>);
+
+impl AddPoints for BlockIntentsAt {
+    fn hit(&self, name: &'static str) -> lunix_iface::Result<()> {
+        let mut fired = self.2.lock().unwrap_or_else(|p| p.into_inner());
+        if name == self.0 && !*fired {
+            *fired = true;
+            std::fs::create_dir_all(&self.1)?;
+        }
+        Ok(())
+    }
+}
+
 /// The seam of step 6, counting its calls.
 #[derive(Default)]
 struct Seam(Mutex<Vec<StoreRole>>);
@@ -492,6 +507,48 @@ fn stack_stuck_add_is_retried_in_the_same_process() {
         stack.add.shutdown();
         close(stack).expect("close");
     }
+}
+
+/// Fable R-1: the `EpochPut` store fails and so does the rewrite to `Copying`
+/// (the intent store is blocked from the barrier's mark on): the disk may say
+/// `EpochPut`, the hold is kept and the error is the caller's. `run_add` must
+/// keep the session (a dropped one leaks the hold while the fence is Live) and
+/// the next call must go on to the end once the store works again.
+#[test]
+fn stack_unsure_epoch_put_intent_keeps_the_session_for_the_next_call() {
+    let scratch = Scratch::new("m9-stack-unsure");
+    let tv = builder(scratch.path()).create().expect("volume");
+    let w = World::new();
+    let stack = open_in(&w, &tv);
+    fill(&stack);
+    let blocker = stack.voldir.join("state").join("backend-add.tmp");
+    let points = Arc::new(BlockIntentsAt(
+        "backendadd.after_intent_barrier",
+        blocker.clone(),
+        Mutex::new(false),
+    ));
+    let seam = Arc::new(Seam::default());
+    let err = stack
+        .run_add(request(&w, &tv, &stack, Some(points), &seam))
+        .expect_err("the intent store is blocked");
+    assert!(
+        matches!(err, AddRunError::Add(AddError::Intent(_))),
+        "{err:?}"
+    );
+    assert!(blocker.is_dir(), "the hook fired");
+    assert!(stack.engine.hold().is_err(), "the hold is kept");
+    std::fs::remove_dir(&blocker).expect("unblock");
+    let slot = stack
+        .run_add(request(&w, &tv, &stack, None, &seam))
+        .expect("the kept session goes on");
+    assert_eq!(verify(&w, &tv, &stack), (slot, slot));
+    assert!(stack.add.is_finished());
+    assert!(
+        stack.engine.hold().is_ok(),
+        "the hold is free after the add"
+    );
+    stack.add.shutdown();
+    close(stack).expect("close");
 }
 
 /// Review 27 S-4: "one shared clock" is checked, not a convention. A request

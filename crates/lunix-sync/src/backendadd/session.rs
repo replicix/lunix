@@ -798,12 +798,14 @@ impl BackendAdd {
         self.hold = Some(hold);
     }
 
-    /// True from the `EpochPut` intent on: a request may be in flight, the
-    /// control hold is never released by this session, and a caller that gets
-    /// an error back keeps the session and calls it again instead of dropping
-    /// it (the stack's `run_add` does).
+    /// True from the `EpochPut` intent on, and while a failed `EpochPut` store
+    /// leaves the disk's word unknown (`intent_unsure`; the drop leaks the hold
+    /// then, as past the flip): a request may be in flight, the control hold is
+    /// never released by this session, and a caller that gets an error back
+    /// keeps the session and calls it again instead of dropping it (the
+    /// stack's `run_add` does).
     pub fn is_past_the_flip(&self) -> bool {
-        self.past_the_point_of_no_return()
+        self.past_the_point_of_no_return() || self.intent_unsure
     }
 
     fn past_the_point_of_no_return(&self) -> bool {
