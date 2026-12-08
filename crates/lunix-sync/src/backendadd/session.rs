@@ -244,6 +244,12 @@ pub struct BackendAdd {
     pub(super) config_slot: Option<CommitSeq>,
     /// Set by `resume`: the session runs a held open's flip.
     pub(super) resumed: Option<Resumed>,
+    /// A store of the `EpochPut` intent failed: the record may be durable
+    /// (the rename happened and the directory `fsync` failed) while memory
+    /// still says `Barrier`. Until a store of either value succeeds the
+    /// session is treated as past the point of no return (review 27 S-3): the
+    /// hold is kept, a drop leaks it.
+    pub(super) intent_unsure: bool,
 }
 
 impl std::fmt::Debug for BackendAdd {
@@ -296,6 +302,7 @@ impl BackendAdd {
             config_sealed: None,
             config_slot: None,
             resumed: None,
+            intent_unsure: false,
         })
     }
 
@@ -457,7 +464,10 @@ impl BackendAdd {
     /// death: nothing runs after it.
     pub(super) fn pre_flip_exit<T>(&self, out: &Result<T, AddError>) {
         if let Err(e) = out {
-            if !matches!(e, AddError::Point(_)) && !self.past_the_point_of_no_return() {
+            if !matches!(e, AddError::Point(_))
+                && !self.past_the_point_of_no_return()
+                && !self.intent_unsure
+            {
                 self.deps.pins.drop_holds();
             }
         }
@@ -745,6 +755,7 @@ impl BackendAdd {
             let next = i.with_phase(Phase::Aborted)?;
             self.deps.ports.intents.store(&next)?;
             self.intent = Some(next);
+            self.intent_unsure = false;
         }
         self.end_unfinished();
         Ok(())
@@ -790,9 +801,10 @@ impl BackendAdd {
 
 impl Drop for BackendAdd {
     fn drop(&mut self) {
-        if self.past_the_point_of_no_return() {
+        if self.past_the_point_of_no_return() || self.intent_unsure {
             if let Some(hold) = self.hold.take() {
-                // M-3: never released from here; the process end does it.
+                // M-3: never released from here; the process end does it. The
+                // same when the disk may already say `EpochPut` (S-3).
                 std::mem::forget(hold);
             }
         } else if matches!(

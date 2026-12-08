@@ -31,7 +31,8 @@ use lunix_iface::ErrorKind;
 use lunix_s3::Backend;
 use lunix_s3fault::{Calls, Fault, OpKind, Select};
 use lunix_sync::backendadd::{
-    AddError, BarrierAbort, IntentStore, MemIntentStore, Phase, Progress, StuckReason,
+    AddError, BarrierAbort, HeldClass, IntentStore, MemIntentStore, OpenPlan, Phase, Progress,
+    StuckReason,
 };
 use lunix_sync::lease::AcquireMode;
 use lunix_sync::publish::PublishState;
@@ -538,4 +539,84 @@ fn epoch_install_refused_without_a_capped_pressure_source() {
     drop(hold);
     stack::with_clock_kick(&l.rig.clock, || publisher.shutdown());
     l.pumped(|| auth.stop_renewer());
+}
+
+/// Review 27 S-3: the store of the `EpochPut` intent fails after the record was
+/// renamed into place (the directory `fsync` failed): the disk may say
+/// `EpochPut` while the session says `Barrier`. When the rewrite to `Copying`
+/// fails as well the hold is kept, and a drop leaks it like any session past
+/// the point of no return: nothing cuts, and the next open reads an intent and
+/// a chain that agree (before the fix the drop released the hold, the engine
+/// cut, and the open stopped with `Inconsistent`).
+#[test]
+fn add_epoch_put_store_failure_with_a_failed_rewrite_keeps_the_hold() {
+    let (mut l, mut r) = Local::with_data(CryptoMode::Integrity);
+    let host = l.rig.host("a");
+    let intents = Arc::new(MemIntentStore::new());
+    let flaky = FlakyIntents::new(intents.clone());
+    {
+        let l: &Local = &l;
+        let mut deps = l.add_deps(&r, intents.clone(), &host, open_space());
+        deps.ports.intents = flaky.clone();
+        let mut add = open_run(l, l.add_config(), deps);
+        to_commits(&mut add, l, &r);
+        flaky.script(&[StoreFate::FailAfter, StoreFate::FailBefore]);
+        let err = add
+            .step_with(&l.eng(&r.engine))
+            .expect_err("both stores fail");
+        assert!(matches!(err, AddError::Intent(_)), "{err:?}");
+        assert!(
+            add.status().held,
+            "the hold stays: the disk may say EpochPut"
+        );
+        assert!(matches!(phase(&intents), Phase::EpochPut { .. }));
+        drop(add);
+        assert!(is_busy(&l.eng(&r.engine)), "a drop leaks the hold");
+        assert_eq!(
+            r.engine.commit_now(true).expect("held"),
+            CommitOutcome::Held,
+            "nothing cuts"
+        );
+        write_tail(&mut r, 5, 4_321);
+    }
+    let re = reopen(&mut l, r, &host, &intents);
+    assert!(
+        matches!(
+            re.plan,
+            OpenPlan::Held {
+                class: HeldClass::A,
+                ..
+            }
+        ),
+        "{:?}",
+        re.plan
+    );
+    let _ = re.r.stop();
+}
+
+/// Review 27 S-3: when the rewrite to `Copying` goes through after the failed
+/// store, memory and disk agree again, the hold is released and the add goes
+/// on to its end.
+#[test]
+fn add_epoch_put_store_failure_with_a_good_rewrite_goes_on() {
+    let (l, r) = Local::with_data(CryptoMode::Integrity);
+    let host = l.rig.host("a");
+    let intents = Arc::new(MemIntentStore::new());
+    let flaky = FlakyIntents::new(intents.clone());
+    let mut deps = l.add_deps(&r, intents.clone(), &host, open_space());
+    deps.ports.intents = flaky.clone();
+    let mut add = open_run(&l, l.add_config(), deps);
+    to_commits(&mut add, &l, &r);
+    flaky.script(&[StoreFate::FailAfter]);
+    let err = add
+        .step_with(&l.eng(&r.engine))
+        .expect_err("the store fails");
+    assert!(matches!(err, AddError::Intent(_)), "{err:?}");
+    assert!(!add.status().held, "released after the rewrite");
+    assert!(matches!(phase(&intents), Phase::Copying { .. }));
+    drop(r.engine.hold().expect("the hold is free"));
+    until(&mut add, &l, &r, |p| matches!(p, Progress::Done { .. }));
+    let f = add.finish().expect("done");
+    stack::with_clock_kick(&l.rig.clock, || f.publisher.shutdown());
+    l.pumped(|| f.authority.stop_renewer());
 }

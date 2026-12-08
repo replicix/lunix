@@ -463,6 +463,7 @@ impl BackendAdd {
                 })?;
                 self.deps.ports.intents.store(&next)?;
                 self.intent = Some(next);
+                self.intent_unsure = false;
             }
         }
         self.deps.holds.unbound();

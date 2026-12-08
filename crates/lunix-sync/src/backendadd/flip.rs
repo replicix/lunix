@@ -347,7 +347,12 @@ impl BackendAdd {
             mark,
             lease_epoch: authority.epoch().0,
         })?;
+        // A store that fails may still have renamed the record into place (the
+        // directory `fsync` is what failed): until a store answers, the disk
+        // may say `EpochPut` while memory says `Barrier` (review 27 S-3).
+        self.intent_unsure = true;
         self.deps.ports.intents.store(&next)?;
+        self.intent_unsure = false;
         self.intent = Some(next);
         Ok(None)
     }
