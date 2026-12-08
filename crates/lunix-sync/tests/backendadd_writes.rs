@@ -2,8 +2,8 @@
 //! seeded I/O of 4 KiB to 1 MiB on four queues between the steps of the add, 50
 //! seeds in each of the three crypto modes, and checks what the bucket holds
 //! against an oracle. `add_write_parks_not_errors_during_flip` holds the flip
-//! open past the gate's `full_timeout` and checks that a write waits and then
-//! completes.
+//! open past the gate's `full_timeout` on a full disk and checks that a write
+//! waits (on the fence, not in the gate's full wait) and then completes.
 //!
 //! The driver is the test thread itself, interleaved with the session's steps:
 //! the engine's test bench (`Running`) is single-threaded by construction, so
@@ -321,6 +321,16 @@ fn add_write_parks_not_errors_during_flip() {
         }
         assert!(epoch_slot.is_some(), "{mode:?}: the flip ran");
         assert_eq!(l.w.authority.fence(), FenceState::Claiming, "{mode:?}");
+        // The disk is full: a write that reached the gate's full wait would
+        // time out into `ENOSPC` after `FULL_TIMEOUT` (review 28 S3). Under
+        // `Claiming` it must park before it gets there.
+        real.fs.set_external(realgate::TOTAL);
+        real.gate.refresh();
+        assert_ne!(
+            real.state(),
+            lunix_iface::space::ThrottleState::Open,
+            "{mode:?}: the gate is not open"
+        );
 
         for _ in 0..usize::from(LANES) {
             d.park_one(&mut r);
@@ -340,7 +350,9 @@ fn add_write_parks_not_errors_during_flip() {
             );
         }
 
-        // The CONFIG confirms and the writes go through.
+        // Room again, then the CONFIG confirms and the writes go through.
+        real.fs.set_external(0);
+        real.gate.refresh();
         let mut done = false;
         for _ in 0..256 {
             if matches!(
