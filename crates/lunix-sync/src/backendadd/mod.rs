@@ -7,6 +7,7 @@
 //! | [`config`] | [`AddConfig`], [`Ports`] |
 //! | [`url`] | the normalised backend URL |
 //! | [`preflight`] | step 0 |
+//! | [`bucket`] | steps 1 and 2: `volume`, the keyring, the prefix rule |
 //! | [`error`] | [`AddError`] |
 //! | [`status`] | [`AddStatus`] |
 //! | [`points`] | [`POINTS`], [`AddPoints`] |
@@ -21,6 +22,7 @@ macro_rules! point {
     }};
 }
 
+pub mod bucket;
 pub mod config;
 pub mod error;
 pub mod intent;

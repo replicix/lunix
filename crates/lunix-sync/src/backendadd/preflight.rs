@@ -90,6 +90,16 @@ impl Preflight {
     pub fn volume_bytes(&self) -> &[u8] {
         &self.descriptor.bytes
     }
+
+    /// The volume's crypto mode.
+    pub fn crypto_mode(&self) -> CryptoMode {
+        self.descriptor.decoded.crypto_mode
+    }
+
+    /// The volume's key family.
+    pub fn family(&self) -> lunix_format::FamilyId {
+        self.descriptor.decoded.family_id
+    }
 }
 
 /// The inputs of step 0 besides the request.
