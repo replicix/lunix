@@ -40,3 +40,57 @@ fn p5_meets_a_floor_above_the_commit_it_confirmed_and_stops() {
         "the pin of the unconfirmed commit is kept: {roots:?}"
     );
 }
+
+/// M8 review S-7 (and the known over-report): the scan may read a FULL between
+/// C6 and the observer's call; it then has no `bytes_admitted` for it. P5 takes
+/// the edge at P5 time, when `committed()` has long run, so `unsynced` is exact
+/// once the commit is confirmed. Before, the figure kept the previous commit's
+/// admitted bytes and, with nothing left to cut, stayed at `B_max` for ever: a
+/// stall nothing could end.
+#[test]
+fn an_edge_that_arrives_after_the_scan_still_clears_the_figure_at_p5() {
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+
+    use lunix_iface::space::PressureLevel;
+    use lunix_s3fault::PartitionMode;
+
+    const MIB: u64 = 1 << 20;
+    let mut w = World::new(CryptoMode::Integrity, 16_384);
+    w.unsynced_max = 4 * MIB;
+    let _ = w.attach_live();
+    w.wait_published(4);
+    let p = w.publisher().pressure();
+    let h = &w.host.handle;
+    let now = h.now();
+    h.partition(now, now + Duration::from_secs(3600), PartitionMode::Before);
+    // Eight MiB admitted, twice the cap, and one cut that covers all of it,
+    // which the publisher scans before the observer is told.
+    w.adm.0.fetch_add(8 * MIB, Ordering::SeqCst);
+    let s = w.stage(Feed {
+        admit: 0,
+        ..Feed::default()
+    });
+    let start = std::time::Instant::now();
+    while w.publisher().status().pinned == 0 {
+        assert!(
+            start.elapsed() < Duration::from_secs(60),
+            "the scan never took the commit"
+        );
+        std::thread::yield_now();
+    }
+    assert_eq!(
+        p.level(),
+        PressureLevel::Stalled,
+        "over the cap, unpublished"
+    );
+    w.report(s.0);
+    h.heal();
+    w.wait_published(s.0);
+    assert_eq!(
+        p.unsynced_bytes(),
+        0,
+        "the cut covers everything admitted: nothing is unsynced"
+    );
+    assert_ne!(p.level(), PressureLevel::Stalled, "no stall is left behind");
+}

@@ -72,7 +72,19 @@ impl Main {
                 .store(e.created_at.0.saturating_add(1), Ordering::SeqCst);
         }
         sh.d.auth.note_tip(seq);
-        sh.pub_admitted.store(e.admitted, Ordering::SeqCst);
+        // The edge is taken now (M8 review S-7): the scan may have read the
+        // commit between C6 and the observer's call and then carried the
+        // previous commit's figure, which would leave `unsynced` too high for
+        // good when nothing follows. `committed()` has run long before P5.
+        let admitted = if e.from_edge {
+            e.admitted
+        } else {
+            lock(&sh.core)
+                .edges
+                .get(&seq.0)
+                .map_or(e.admitted, |&a| a.max(e.admitted))
+        };
+        sh.pub_admitted.store(admitted, Ordering::SeqCst);
         // 5. The pin and the tip, together under the pins lock.
         {
             let mut pins = lock(&sh.pins);
@@ -82,7 +94,7 @@ impl Main {
         }
         lock(&sh.core).edges.retain(|&k, _| k > seq.0);
 
-        self.sample(e.admitted);
+        self.sample(admitted);
         sh.head_target
             .fetch_max(seq.0.saturating_add(1), Ordering::SeqCst);
 

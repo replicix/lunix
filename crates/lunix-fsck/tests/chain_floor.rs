@@ -5,10 +5,13 @@
 mod common;
 
 use common::*;
-use lunix_format::commit::{Commit, CommitKind, CommonHeader, ConfigCommit, EpochCommit, Full};
+use lunix_format::commit::{
+    Backend, BackendRole, BackendState, Commit, CommitKind, CommonHeader, ConfigCommit,
+    EpochCommit, Full,
+};
 use lunix_format::local::RollbackFloor;
 use lunix_format::{CommitSeq, CryptoMode, Epoch, TimeMs};
-use lunix_fsck::code;
+use lunix_fsck::{code, Options};
 use lunix_iface::crypto::CommitCodec;
 use lunix_iface::store::{CommitStore, VolumeDir};
 
@@ -109,6 +112,8 @@ enum Next {
     Epoch,
     /// A detached CONFIG.
     Config,
+    /// A CONFIG that names an authority backend.
+    BackendConfig,
 }
 
 /// Appends one commit above the stored tip, whatever its kind, and raises the
@@ -161,6 +166,21 @@ fn append_next(b: &Built, next: Next) -> u64 {
             authority: String::new(),
             policy_ver: 0,
             backends: Vec::new(),
+            policy: Vec::new(),
+        }),
+        Next::BackendConfig => Commit::Config(ConfigCommit {
+            common: common(CommitKind::Config),
+            config_version: 1,
+            detached: false,
+            authority: "b1".into(),
+            policy_ver: 0,
+            backends: vec![Backend {
+                id: "b1".into(),
+                url: "s3://test/bucket".into(),
+                role: BackendRole::Authority,
+                state: BackendState::InSync,
+                since_seq: CommitSeq(seq),
+            }],
             policy: Vec::new(),
         }),
     };
@@ -238,4 +258,46 @@ fn a_mixed_chain_with_a_wrong_floor_is_flagged_by_fulls() {
     let r = b.fsck(&b.opts());
     assert!(r.has(code::CHAIN_FLOOR), "{}", r.render_text());
     assert!(!r.has(code::CHAIN_FLOOR_LOW), "{}", r.render_text());
+}
+
+// ------------------------------------------------- review S-6
+
+/// `--reset-floor` and `--repair-pins` set the floor to the local chain tip.
+/// On a volume whose newest CONFIG names a backend that is a floor above what
+/// the bucket may hold (unpublished commits): the next attach would publish
+/// below it and the publisher stops fatally. Both refuse there and say to
+/// re-attach; the same repairs on a detached volume are untouched.
+#[test]
+fn the_floor_repairs_refuse_when_the_newest_config_names_a_backend() {
+    for detached in [false, true] {
+        for pins in [false, true] {
+            let b = built(2);
+            append_next(
+                &b,
+                if detached {
+                    Next::Config
+                } else {
+                    Next::BackendConfig
+                },
+            );
+            if pins {
+                b.flip("state/pins", 20);
+            }
+            let r = b.fsck(&Options {
+                repair: true,
+                reset_floor: !pins,
+                repair_pins: pins,
+                ..b.opts()
+            });
+            let tag = format!("detached {detached} pins {pins}\n{}", r.render_text());
+            let refused = r.with_code(code::REPAIR_REFUSED).next();
+            if detached {
+                assert!(refused.is_none(), "{tag}");
+            } else {
+                let f = refused.unwrap_or_else(|| panic!("{tag}"));
+                assert!(f.message.contains("re-attach"), "{tag}");
+                assert!(r.repairs.is_empty(), "{tag}");
+            }
+        }
+    }
 }

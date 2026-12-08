@@ -519,6 +519,32 @@ fn previous_root_resolves(
     }
 }
 
+/// S-6: both floor repairs set the floor to the local chain tip. On a volume
+/// whose newest CONFIG names a backend that is a floor above what the bucket
+/// holds (unpublished commits): the next attach would publish its backlog below
+/// the floor and the publisher stops fatally, or R4 fails against the bucket.
+/// They refuse there; the attach raises the floor itself.
+fn refuse_with_backend(s: &Session, facts: &Facts, sink: &mut Sink, what: &'static str) -> bool {
+    match gc::newest_config_commit(s, facts) {
+        Ok(Some((seq, c))) if !c.detached && !c.backends.is_empty() => {
+            refuse(
+                sink,
+                what,
+                format!(
+                    "the newest CONFIG (commit {}) names a backend: the floor follows the published tip there; re-attach the volume instead",
+                    seq.0
+                ),
+            );
+            true
+        }
+        Ok(_) => false,
+        Err(e) => {
+            refuse(sink, what, format!("the newest CONFIG cannot be read: {e}"));
+            true
+        }
+    }
+}
+
 /// `--repair-pins`: a rejected `state/pins` is replaced from the verified tip.
 fn repair_pins(
     s: &Session,
@@ -535,6 +561,9 @@ fn repair_pins(
         refuse(sink, what, "the tip or its chain does not verify");
         return false;
     };
+    if refuse_with_backend(s, facts, sink, what) {
+        return false;
+    }
     let new = RollbackFloor {
         max_commit_seq: tip.seq,
         tip_hash: tip.hash,
@@ -578,6 +607,9 @@ fn reset_floor(
     };
     if !facts.chain_ok {
         refuse(sink, what, "the chain does not verify down to chain_floor");
+        return false;
+    }
+    if refuse_with_backend(s, facts, sink, what) {
         return false;
     }
     let new = RollbackFloor {

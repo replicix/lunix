@@ -42,7 +42,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
-use lunix_format::commit::Commit;
+use lunix_format::commit::{Commit, ConfigCommit};
 use lunix_format::gcfile::Condemned;
 use lunix_format::local::SpaceSettings;
 use lunix_format::node::DataEntry;
@@ -330,14 +330,15 @@ impl SpaceGate for OfflineSpace {
 /// The newest CONFIG at or below the tip, as the engine finds it (S-5): the
 /// verified window first, then the commits below it, newest first. A commit
 /// that is listed and does not open fails the pass.
-fn newest_config(s: &Session, f: &Facts) -> Result<Option<CommitSeq>> {
-    if let Some(r) = f
-        .retained
-        .iter()
-        .rev()
-        .find(|r| matches!(r.commit, Commit::Config(_)))
-    {
-        return Ok(Some(r.seq));
+pub(crate) fn newest_config_commit(
+    s: &Session,
+    f: &Facts,
+) -> Result<Option<(CommitSeq, ConfigCommit)>> {
+    if let Some((r, c)) = f.retained.iter().rev().find_map(|r| match &r.commit {
+        Commit::Config(c) => Some((r, c)),
+        _ => None,
+    }) {
+        return Ok(Some((r.seq, c.clone())));
     }
     let Some(first) = f.retained.first().map(|r| r.seq) else {
         return Ok(None);
@@ -351,14 +352,15 @@ fn newest_config(s: &Session, f: &Facts) -> Result<Option<CommitSeq>> {
     below.sort_unstable_by_key(|i| i.seq);
     for info in below.iter().rev() {
         let bytes = s.vol.get(info.seq)?;
-        if matches!(
-            s.commit_codec().open_commit(info.seq, &bytes)?,
-            Commit::Config(_)
-        ) {
-            return Ok(Some(info.seq));
+        if let Commit::Config(c) = s.commit_codec().open_commit(info.seq, &bytes)? {
+            return Ok(Some((info.seq, c)));
         }
     }
     Ok(None)
+}
+
+fn newest_config(s: &Session, f: &Facts) -> Result<Option<CommitSeq>> {
+    Ok(newest_config_commit(s, f)?.map(|(seq, _)| seq))
 }
 
 /// Everything a [`GcView`] borrows besides the session, owned for one call.
