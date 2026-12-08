@@ -209,6 +209,13 @@ pub(crate) struct Queue {
     /// `Fencing`, an ended lease). The park has no deadline and is not a full
     /// volume; when it ends every parked request's wait clock restarts (M-5).
     fence_parked: bool,
+    /// A request of this queue waits in the gate while the unsynced bytes are
+    /// at `B_max` (a stall has no deadline and is not a full volume). When the
+    /// stall ends every parked request's wait clock restarts (M-5), as it does
+    /// after a fence park: the ones queued behind the front never reached the
+    /// gate, and a request granted after minutes must not meet a full ring
+    /// with an arrival that old.
+    stall_parked: bool,
     next_token: u64,
     next_gen: u64,
     jbuf: Vec<JournalCompletion>,
@@ -237,6 +244,7 @@ impl Queue {
             ring_count: 0,
             ring_refused: 0,
             fence_parked: false,
+            stall_parked: false,
             next_token: 1,
             next_gen: 1,
             jbuf: Vec::new(),
@@ -526,12 +534,30 @@ impl Queue {
                 },
                 // A hole record frees space: it is charged without a limit
                 // check (its 64 bytes go into a preallocated ring file; the
-                // ring, which has a deadline, is its bound), never parked and
-                // never refused for space (ADR-32, P4; review M5).
+                // ring, which has a deadline, is its bound), never paced and
+                // never refused for space (ADR-32, P4; review M5). It waits
+                // only while the unsynced bytes are at `B_max` (review S-6):
+                // a discard trickle would otherwise add a FULL per `T` to the
+                // unpublished chain with almost no bytes.
                 SpaceWait::None if m.record == RecordKind::Hole => {
-                    match inner.space.charge(SpaceKind::JournalReserved, charge) {
-                        Ok(()) => m.space = SpaceWait::Charged(charge),
-                        Err(_) => {
+                    match inner.space.reserve_since(
+                        SpaceKind::JournalReserved,
+                        charge,
+                        Some(&self.shared.wake),
+                        m.arrived,
+                        ReserveClass::Hole,
+                    ) {
+                        Ok(ReserveOutcome::Reserved) => m.space = SpaceWait::Charged(charge),
+                        Ok(ReserveOutcome::Paced(w) | ReserveOutcome::Parked(w)) => {
+                            if inner.unsynced_stalled() {
+                                self.stall_parked = true;
+                            }
+                            m.space = SpaceWait::Waiting(w, charge);
+                            return Step::Parked;
+                        }
+                        // The class is never refused for space: a gate that
+                        // does is broken.
+                        Ok(ReserveOutcome::NoSpace) | Err(_) => {
                             self.fail(tag, EIO, done);
                             return Step::Done;
                         }
@@ -557,8 +583,13 @@ impl Queue {
                             return Step::Parked;
                         }
                         // Paced, not refused: the volume is slow, not full
-                        // (no window turn, no refusal flag).
+                        // (no window turn, no refusal flag). Also what a
+                        // stall at `B_max` answers: no deadline, never
+                        // `ENOSPC`.
                         Ok(ReserveOutcome::Paced(w)) => {
+                            if inner.unsynced_stalled() {
+                                self.stall_parked = true;
+                            }
                             m.space = SpaceWait::Waiting(w, charge);
                             return Step::Parked;
                         }
@@ -1134,17 +1165,23 @@ impl Queue {
             self.shared.ring_parked.store(false, Ordering::Relaxed);
             self.ring_refused = 0;
             self.fence_parked = false;
+            self.stall_parked = false;
             self.set_ring_count(0);
             return true;
         }
         match self.inner.admission() {
             Admission::Open => {
-                // The fence park ended: every request waits from now, not
-                // from its arrival, which may be minutes ago (M-5). The
-                // ones queued behind the front never reached the gate, so
-                // they are re-based here too.
-                if self.fence_parked {
+                // The fence park or the stall ended: every request waits from
+                // now, not from its arrival, which may be minutes ago (M-5).
+                // The ones queued behind the front never reached the gate, so
+                // they are re-based here too. The gate re-based the ones it
+                // holds itself.
+                let stall_over = self.stall_parked && !self.inner.unsynced_stalled();
+                if self.fence_parked || stall_over {
                     self.fence_parked = false;
+                    if stall_over {
+                        self.stall_parked = false;
+                    }
                     let now = self.inner.clock.monotonic();
                     for tag in self.parked.iter().chain(self.parked_holes.iter()) {
                         if let Some(Req {
@@ -1173,6 +1210,7 @@ impl Queue {
                     self.shared.ring_parked.store(false, Ordering::Relaxed);
                     self.ring_refused = 0;
                     self.fence_parked = false;
+                    self.stall_parked = false;
                     self.set_ring_count(0);
                     return true;
                 }

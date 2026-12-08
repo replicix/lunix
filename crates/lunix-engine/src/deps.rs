@@ -15,7 +15,7 @@ use lunix_iface::index::ChunkIndex;
 use lunix_iface::journal::Journal;
 use lunix_iface::map::BlockMap;
 use lunix_iface::overlay::Overlay;
-use lunix_iface::space::SpaceGate;
+use lunix_iface::space::{SpaceGate, SpacePressure};
 use lunix_iface::store::{
     CheckpointStore, CommitStore, GcStateStore, PackStore, PinSource, SegmentStore, VolumeDir,
 };
@@ -145,6 +145,14 @@ pub struct EngineDeps {
     /// [`NoObserver`](lunix_iface::sync::NoObserver) for a volume with no
     /// backend.
     pub observer: Arc<dyn CommitObserver>,
+    /// The unsynced-bytes source of the volume (the publisher's pressure
+    /// view, `B_max` and all): `Engine::open` registers it with the gate
+    /// (`SpaceGate::set_pressure`) and reads it for the status. Required for
+    /// a volume with a backend (a non-zero authority epoch): without it no
+    /// `B_max` bound would hold and nothing would say so, so the open is
+    /// refused (`OpenError::BackendWithoutPressure`, review M-6). `None` for
+    /// a local volume.
+    pub pressure: Option<Arc<dyn SpacePressure>>,
     /// Test hooks.
     pub hooks: Arc<dyn EngineHooks>,
 }

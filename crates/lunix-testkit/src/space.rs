@@ -336,6 +336,11 @@ impl SpaceGate for MemSpace {
         if st.read_only {
             return Err(Error::ReadOnly);
         }
+        if class == ReserveClass::Hole {
+            // No limit, no pace, no latch; this fake has no unsynced source.
+            st.held[kind.index()] += bytes;
+            return Ok(ReserveOutcome::Reserved);
+        }
         st.update_latch();
         if st.full {
             return Ok(ReserveOutcome::NoSpace);

@@ -853,6 +853,13 @@ pub struct Vol {
     pub authority: Arc<dyn lunix_iface::sync::AuthorityState>,
     /// Told of every commit (`NoObserver` unless a test sets one).
     pub observer: Arc<dyn lunix_iface::sync::CommitObserver>,
+    /// The unsynced-bytes source the engine opens with: `NoPressure` (no cap)
+    /// for the tests that do not exercise `B_max`; `None` is what a volume
+    /// with a backend must be refused for.
+    pub pressure: Option<Arc<dyn lunix_iface::space::SpacePressure>>,
+    /// A gate to open with instead of the in-memory one (the `B_max` tests
+    /// run the real `lunix-space` gate; `Running::space` is then unused).
+    pub gate: Option<Arc<dyn lunix_iface::space::SpaceGate>>,
 }
 
 pub fn default_tweak(_: &mut EngineConfig) {}
@@ -943,6 +950,8 @@ impl Vol {
             marks: false,
             authority: Arc::new(lunix_iface::sync::NoAuthority),
             observer: Arc::new(lunix_iface::sync::NoObserver),
+            pressure: Some(Arc::new(lunix_iface::space::NoPressure)),
+            gate: None,
         }
     }
 
@@ -994,7 +1003,7 @@ impl Vol {
             index: Arc::new(GIndex(Arc::clone(&index), Arc::clone(&self.persist_faults))),
             extents: Arc::clone(&ext),
             commit_codec: Arc::new(self.codec),
-            space: space.clone(),
+            space: self.gate.clone().unwrap_or_else(|| space.clone()),
             clock: self.clock.clone(),
             maps: Arc::new(FlatOpener {
                 codec: ext,
@@ -1009,6 +1018,7 @@ impl Vol {
             collector: lock(&self.collector).take(),
             authority: Arc::clone(&self.authority),
             observer: Arc::clone(&self.observer),
+            pressure: self.pressure.clone(),
             hooks: self.hooks.clone(),
         };
         match Engine::open(self.config(), deps) {

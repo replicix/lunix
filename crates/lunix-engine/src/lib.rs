@@ -62,7 +62,7 @@ pub use deps::{EngineDeps, EngineHooks, MapOpener, NoHooks, RollbackFloorStore};
 pub use destage::{DestageCtx, DestageFailure, DestageOutcome, Destager, Retry, SimpleDestager};
 #[cfg(feature = "testsupport")]
 pub use engine::CoordHold;
-pub use engine::{CommitOutcome, Engine, GcStatusHandle, TipView};
+pub use engine::{AsyncStatus, CommitOutcome, Engine, GcStatusHandle, TipView, STALL_REASON};
 pub use error::OpenError;
 pub use pressure::{Pressure, PressureTracker};
 #[doc(hidden)]

@@ -1257,6 +1257,7 @@ impl Inner {
             bytes_admitted: self.covered_bytes.load(Ordering::Acquire),
         };
         self.observer.committed(&info);
+        self.note_created(commit_seq, info.created_at);
         point!(self.points, "engine.c6.after_observe");
         // C7: the checkpoint hint, then the rollback floor (D19: only after
         // C6 is durable, so the floor never exceeds the durable tip).

@@ -107,6 +107,13 @@ pub enum OpenError {
         /// The CONFIG commit's `commit_seq`.
         config: CommitSeq,
     },
+    /// M-6: the volume has a backend (a non-zero authority epoch) but no
+    /// unsynced-bytes source was given, so the gate could not hold `B_max`.
+    #[error("the volume has a backend (epoch {epoch:?}) but no pressure source was given")]
+    BackendWithoutPressure {
+        /// The authority's epoch.
+        epoch: Epoch,
+    },
     /// A configuration value does not fit the volume.
     #[error("invalid engine configuration: {0}")]
     Config(&'static str),

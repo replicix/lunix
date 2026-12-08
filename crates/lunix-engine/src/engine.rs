@@ -1,11 +1,12 @@
 //! The engine: shared state, `BlockEngine`, the control-plane entry points.
 
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use lunix_format::{CommitSeq, WriteSeq};
+use lunix_format::{CommitSeq, TimeMs, WriteSeq};
 use lunix_iface::block::{BlockEngine, QueueConfig, QueueHandler, ResizeHook};
 use lunix_iface::clock::Clock;
 use lunix_iface::crypto::{CommitCodec, ExtentCodec};
@@ -14,7 +15,7 @@ use lunix_iface::index::ChunkIndex;
 use lunix_iface::journal::{Journal, LaneId};
 use lunix_iface::map::BlockMap;
 use lunix_iface::overlay::Overlay;
-use lunix_iface::space::SpaceGate;
+use lunix_iface::space::{PressureLevel, SpaceGate, SpacePressure};
 use lunix_iface::stats::EngineStats;
 use lunix_iface::store::{
     CheckpointStore, CommitStore, GcStateStore, PackStore, PinSource, SegmentStore, VolumeDir,
@@ -137,6 +138,40 @@ pub enum CommitOutcome {
     Held,
 }
 
+/// The status text while the unsynced bytes are at `B_max` (G2).
+pub const STALL_REASON: &str = "unsynced bytes at B_max: waiting for the backend";
+
+/// The figures of the async side of a volume with a backend, from atomics and
+/// one short mutex (never the coordinator's): what `lunix status` shows.
+/// A volume with no backend reads all zeros, `None`s and `Live`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct AsyncStatus {
+    /// Journal bytes admitted and not yet confirmed on the authority
+    /// (`SpacePressure::unsynced_bytes`).
+    pub unsynced_bytes: u64,
+    /// `B_max`, 0 without a cap (`SpacePressure::unsynced_max`).
+    pub unsynced_max: u64,
+    /// The level the two give: `Clear`, `Paced` from 3/4 of `B_max`,
+    /// `Stalled` at it.
+    pub level: PressureLevel,
+    /// Bytes per second the last publications drained; `None` until known.
+    pub drain_rate: Option<u64>,
+    /// The newest commit confirmed on the authority.
+    pub authority_tip: Option<CommitSeq>,
+    /// The `cut_seq` of that commit: every write at or below it is on the
+    /// authority.
+    pub published_cut_seq: Option<WriteSeq>,
+    /// The lease state.
+    pub fence: FenceState,
+    /// Milliseconds since the newest commit confirmed on the authority was
+    /// created (0 when none is known). It jumps to the idle time at the first
+    /// cut after a quiet hour (review N-5, listed for M13).
+    pub rpo_age_ms: u64,
+    /// Why writes wait for the backend, while the unsynced bytes are at
+    /// `B_max` ([`STALL_REASON`]).
+    pub stall: Option<&'static str>,
+}
+
 /// What the lease lets a write do now (plan 02 M8 item 5, DESIGN 8.5).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Admission {
@@ -172,6 +207,13 @@ pub(crate) struct Inner {
     pub(crate) authority: Arc<dyn AuthorityState>,
     /// Told of each commit between C6 and C7 (under the coordinator mutex).
     pub(crate) observer: Arc<dyn CommitObserver>,
+    /// The unsynced-bytes source (`EngineDeps::pressure`), also registered
+    /// with the gate; `None` for a local volume.
+    pub(crate) unsynced: Option<Arc<dyn SpacePressure>>,
+    /// `created_at` of the commits told to the observer, from the newest one
+    /// at or below the authority tip up: bounded by the unpublished commits
+    /// (`B_max` bounds them). The status's `rpo_age_ms` reads it.
+    pub(crate) created_at: Mutex<BTreeMap<CommitSeq, TimeMs>>,
     pub(crate) destager: Arc<dyn Destager>,
     pub(crate) map: Arc<dyn BlockMap>,
     /// The map as the cut's transactions see it: `map` itself, or a wrapper
@@ -289,6 +331,41 @@ impl Inner {
                 Some(end) if self.clock.monotonic() >= end => Admission::Park,
                 Some(_) | None => Admission::Open,
             },
+        }
+    }
+
+    /// What the engine holds plus what the cuts released (see
+    /// `Engine::admitted_bytes`).
+    pub(crate) fn admitted_bytes(&self) -> u64 {
+        // The charge before the cover: a cut moves bytes from the first to the
+        // second, so a reader racing it counts them twice (too high), never
+        // not at all.
+        let held = self.journal_charged.load(Ordering::Acquire);
+        let covered = self.covered_bytes.load(Ordering::Acquire);
+        held.saturating_add(covered)
+    }
+
+    /// True while the unsynced bytes are at `B_max`: journal reservations
+    /// wait in the gate (G2). The gate judges the same source under its own
+    /// lock; this read is for the queues' wait clock (review M-5) and the
+    /// status.
+    pub(crate) fn unsynced_stalled(&self) -> bool {
+        self.unsynced
+            .as_ref()
+            .is_some_and(|p| p.level() == PressureLevel::Stalled)
+    }
+
+    /// Remembers the `created_at` of a commit the observer was told of and
+    /// forgets what the authority tip has left behind (keeping the newest
+    /// commit at or below it: that one is the published age). Called under
+    /// the coordinator mutex, after the observer.
+    pub(crate) fn note_created(&self, seq: CommitSeq, created_at: TimeMs) {
+        let mut m = lock(&self.created_at);
+        m.insert(seq, created_at);
+        if let Some(tip) = self.authority.authority_tip() {
+            if let Some(&keep) = m.range(..=tip).next_back().map(|(k, _)| k) {
+                *m = m.split_off(&keep);
+            }
         }
     }
 
@@ -434,6 +511,11 @@ impl Engine {
         if epoch.0 >= lunix_format::ObjId::EPOCH_LIMIT - 1 {
             return Err(OpenError::EpochExhausted { epoch });
         }
+        // M-6: a backend without a pressure source would run with no `B_max`
+        // bound and nothing would say so. Refused before anything is read.
+        if epoch != lunix_format::Epoch(0) && deps.pressure.is_none() {
+            return Err(OpenError::BackendWithoutPressure { epoch });
+        }
         let points = Points::new(Arc::clone(&deps.hooks));
         let collector = deps.collector.take();
         let rec = recover(&cfg, &deps, &points)?;
@@ -505,6 +587,8 @@ impl Engine {
             clock: deps.clock,
             authority: deps.authority,
             observer: deps.observer,
+            unsynced: deps.pressure,
+            created_at: Mutex::new(BTreeMap::new()),
             destager: deps.destager,
             stats,
             points,
@@ -549,6 +633,10 @@ impl Engine {
             inner,
             bg: Mutex::new(None),
         };
+        // The gate judges the source at every grant from now on.
+        if let Some(p) = &engine.inner.unsynced {
+            engine.inner.space.set_pressure(Arc::clone(p));
+        }
         if engine.inner.cfg.background {
             engine.start_background();
         }
@@ -823,6 +911,41 @@ impl Engine {
         self.inner.journal_charged.load(Ordering::Acquire)
     }
 
+    /// The async figures of the volume (see [`AsyncStatus`]). Atomics, the
+    /// pressure view and one short mutex; never the coordinator's.
+    pub fn async_status(&self) -> AsyncStatus {
+        let i = &self.inner;
+        let (unsynced_bytes, unsynced_max, drain_rate, level) = match &i.unsynced {
+            Some(p) => (
+                p.unsynced_bytes(),
+                p.unsynced_max(),
+                p.drain_rate(),
+                p.level(),
+            ),
+            None => (0, 0, None, PressureLevel::Clear),
+        };
+        let authority_tip = i.authority.authority_tip();
+        let rpo_age_ms = authority_tip
+            .and_then(|tip| {
+                lock(&i.created_at)
+                    .range(..=tip)
+                    .next_back()
+                    .map(|(_, &t)| t)
+            })
+            .map_or(0, |t| i.clock.now().0.saturating_sub(t.0));
+        AsyncStatus {
+            unsynced_bytes,
+            unsynced_max,
+            level,
+            drain_rate,
+            authority_tip,
+            published_cut_seq: i.authority.published_cut_seq(),
+            fence: i.authority.fence(),
+            rpo_age_ms,
+            stall: (level == PressureLevel::Stalled).then_some(STALL_REASON),
+        }
+    }
+
     /// The journal bytes admitted since this open, counting the replayed
     /// tail: what is held now plus what the cuts released. Derived, never
     /// counted at the gate, so a reservation handed back (a full ring) cannot
@@ -830,12 +953,16 @@ impl Engine {
     /// `CommitPublished::bytes_admitted` carried for the commit it last
     /// confirmed. Lock-free.
     pub fn admitted_bytes(&self) -> u64 {
-        // The charge before the cover: a cut moves bytes from the first to the
-        // second, so a reader racing it counts them twice (too high), never
-        // not at all.
-        let held = self.inner.journal_charged.load(Ordering::Acquire);
-        let covered = self.inner.covered_bytes.load(Ordering::Acquire);
-        held.saturating_add(covered)
+        self.inner.admitted_bytes()
+    }
+
+    /// [`admitted_bytes`](Self::admitted_bytes) as a handle that holds no
+    /// engine: the wiring builds the publisher (which reads the figure) before
+    /// it opens the engine (which reads the publisher's pressure view), so it
+    /// late-binds this. Reads 0 once the engine is gone.
+    pub fn admitted_view(&self) -> Arc<dyn Fn() -> u64 + Send + Sync> {
+        let weak = Arc::downgrade(&self.inner);
+        Arc::new(move || weak.upgrade().map_or(0, |i| i.admitted_bytes()))
     }
 
     /// Empties the decoded-chunk read cache (bounded by `read_cache_max`) and

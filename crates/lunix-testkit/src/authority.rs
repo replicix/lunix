@@ -15,6 +15,7 @@ pub struct FakeAuthority {
     epoch: AtomicU64,
     fence: Mutex<FenceState>,
     valid_until: Mutex<Option<Duration>>,
+    published: Mutex<(Option<CommitSeq>, Option<WriteSeq>)>,
 }
 
 impl FakeAuthority {
@@ -24,6 +25,7 @@ impl FakeAuthority {
             epoch: AtomicU64::new(epoch),
             fence: Mutex::new(FenceState::Live),
             valid_until: Mutex::new(None),
+            published: Mutex::new((None, None)),
         }
     }
 
@@ -36,6 +38,11 @@ impl FakeAuthority {
     /// end, as without a backend).
     pub fn set_valid_until(&self, end: Option<Duration>) {
         *self.valid_until.lock().unwrap_or_else(|p| p.into_inner()) = end;
+    }
+
+    /// Sets the newest commit confirmed on the authority and its cut.
+    pub fn set_published(&self, tip: Option<CommitSeq>, cut: Option<WriteSeq>) {
+        *self.published.lock().unwrap_or_else(|p| p.into_inner()) = (tip, cut);
     }
 
     /// Sets the lease state.
@@ -58,10 +65,10 @@ impl AuthorityState for FakeAuthority {
     }
 
     fn authority_tip(&self) -> Option<CommitSeq> {
-        None
+        self.published.lock().unwrap_or_else(|p| p.into_inner()).0
     }
 
     fn published_cut_seq(&self) -> Option<WriteSeq> {
-        None
+        self.published.lock().unwrap_or_else(|p| p.into_inner()).1
     }
 }
