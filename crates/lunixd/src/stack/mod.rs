@@ -24,6 +24,7 @@
 //! 6. Only then record the trust-on-first-use pin and the keyring sequence in
 //!    `state/pins` (R4 precedes every write).
 
+mod backendadd;
 mod destage;
 mod floor;
 mod ladder;
@@ -55,7 +56,7 @@ use lunix_iface::crypto::{CommitCodec, ExtentCodec, MetaCodec};
 use lunix_iface::map::{BlockMap, NodeSource};
 use lunix_iface::space::{Ladder, LadderStepKind, SpaceGate};
 use lunix_iface::store::{CommitStore, PackRead, VolumeDir};
-use lunix_iface::sync::NoAuthority;
+use lunix_iface::sync::AuthorityState;
 use lunix_iface::Error;
 use lunix_index::LsmIndex;
 use lunix_journal::{FileJournal, JournalConfig};
@@ -63,7 +64,12 @@ use lunix_map::{MapConfig, RadixMap};
 use lunix_overlay::ShardedOverlay;
 use lunix_space::{LunixSpace, SpaceConfig, StatvfsProbe};
 use lunix_store::{read_volume_file, FsOps, LocalVolume, StoreOptions};
+use lunix_sync::backendadd::{
+    acquire_for_open, finish_resumed, plan_for_open, FsIntentStore, HeldClass, HoldPins, NoPoints,
+    OpenPlan, Ports, SwitchAuthority,
+};
 
+pub use backendadd::{AddOpen, AddRequest, AddRunError, AddState, EngineAdd, Switches};
 pub use destage::{map_error, map_outcome, retry_of, PipelineDestager, PressureThresholds};
 pub use floor::DirFloor;
 pub use ladder::{Borrow, Borrows, CompactStep};
@@ -146,6 +152,12 @@ impl From<std::io::Error> for StackError {
 
 fn invalid(s: impl Into<String>) -> StackError {
     StackError::Invalid(s.into())
+}
+
+/// A backend add that was running when the last process ended cannot be
+/// resumed from what is on disk: the open stops, nothing is guessed.
+fn add_error(e: lunix_sync::backendadd::AddError) -> StackError {
+    invalid(format!("backend add: {e}"))
 }
 
 /// Random bytes from the kernel (`getrandom(2)`, cross-cutting rule 3).
@@ -544,6 +556,13 @@ pub struct OpenParams {
     /// `max(gc_rate, 16 MiB/s)` (`None`). Tests only: a slow band lets a
     /// small volume hold writes for seconds; the daemon never sets it.
     pub throttle_mid_rate: Option<u64>,
+    /// What a volume with a backend add past its flip needs before the engine
+    /// opens (the lease of class B). `None`: such an open stops with
+    /// [`StackError::Invalid`].
+    pub add: Option<AddOpen>,
+    /// The one clock the engine, the space gate and the add's lease run on
+    /// (`None`: the system's).
+    pub clock: Option<Arc<dyn Clock>>,
 }
 
 /// Recheck-only GC passes under pressure, as `OpenParams` asks for them.
@@ -596,6 +615,8 @@ impl OpenParams {
             #[cfg(feature = "crashpoints")]
             segment_read_hook: None,
             throttle_mid_rate: None,
+            add: None,
+            clock: None,
         }
     }
 }
@@ -632,6 +653,9 @@ pub struct VolumeStack {
     /// Calls that use the engine besides its owner (a `Gc` call, the compact
     /// step); a detach closes it and waits for them.
     pub borrows: Arc<Borrows>,
+    /// A backend add: what the open found, the wrappers, what a finished add
+    /// keeps alive. Last: it is dropped after the engine.
+    pub add: AddState,
 }
 
 impl std::fmt::Debug for VolumeStack {
@@ -842,6 +866,71 @@ pub fn open_volume(p: OpenParams) -> Result<VolumeStack, StackError> {
     let json = store.volume_json()?;
     let floor_before = store.rollback_floor()?;
 
+    // A backend add that was running when the last process ended (M9, C12b):
+    // what the open is, decided from the intent and the local chain before
+    // anything opens. The copy's pins are built from the intent's window, so
+    // the first GC pass and the first index merge see them.
+    let intents = Arc::new(FsIntentStore::new(&voldir));
+    let plan = plan_for_open(&store, &store, &*meta, &*intents).map_err(add_error)?;
+    let window_lo = match &plan {
+        OpenPlan::Unheld { window_lo } => *window_lo,
+        OpenPlan::Held { mark, .. } => mark.window_lo,
+        OpenPlan::NoAdd | OpenPlan::Finish => lunix_sync::backendadd::holds::INERT,
+    };
+    let holds = Arc::new(HoldPins::new(
+        Arc::new(store.clone()),
+        meta.clone(),
+        window_lo,
+    ));
+    if let OpenPlan::Held { mark, .. } = &plan {
+        // S-8: the pins end at the barrier's tip.
+        holds.bound_to(mark.tip_n);
+    }
+    let add_ports = || Ports {
+        dir: Arc::new(store.clone()),
+        commits: Arc::new(store.clone()),
+        codec: meta.clone(),
+        intents: intents.clone(),
+        points: Arc::new(NoPoints),
+    };
+    let (authority, lease) = match &plan {
+        OpenPlan::Held {
+            class: HeldClass::A,
+            ..
+        } => (SwitchAuthority::held_open(), None),
+        OpenPlan::Held {
+            class: HeldClass::B,
+            ..
+        }
+        | OpenPlan::Finish => {
+            if plan == OpenPlan::Finish {
+                finish_resumed(&add_ports(), &plan).map_err(add_error)?;
+            }
+            match &p.add {
+                // The engine refuses a tip epoch equal to the authority's, so
+                // the lease is won first and armed at open.
+                Some(open) => {
+                    let a = acquire_for_open(&open.cfg, &add_ports(), &open.lease)
+                        .map_err(add_error)?;
+                    let sw = SwitchAuthority::new();
+                    sw.arm(&a)
+                        .map_err(|e| invalid(format!("arming the lease at open: {e}")))?;
+                    (sw, Some(a))
+                }
+                None if matches!(plan, OpenPlan::Held { .. }) => {
+                    return Err(invalid(
+                        "a backend add is past its flip: the open needs its lease (OpenParams::add)",
+                    ));
+                }
+                // Class C without a lease: the engine says what a volume with
+                // a backend needs.
+                None => (SwitchAuthority::new(), None),
+            }
+        }
+        OpenPlan::NoAdd | OpenPlan::Unheld { .. } => (SwitchAuthority::new(), None),
+    };
+    let switches = Switches::new(authority, Arc::new(store.clone()), holds);
+
     let uuid = desc.volume_uuid;
     let cs = desc.chunk_size;
     let mut jcfg = JournalConfig::new(voldir.join("journal"), uuid, p.queues, json.journal_max);
@@ -869,7 +958,7 @@ pub fn open_volume(p: OpenParams) -> Result<VolumeStack, StackError> {
     if report.fell_back || !report.discarded_runs.is_empty() {
         tracing::warn!(volume = %uuid, fell_back = report.fell_back, discarded = report.discarded_runs.len(), "index manifest fell back; catch-up rebuilds it");
     }
-    let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+    let clock: Arc<dyn Clock> = p.clock.clone().unwrap_or_else(|| Arc::new(SystemClock));
     // A percentage cap needs the volume size, which the engine knows only
     // once it opened: no cap until then, the resolved one right after. Safe
     // because nothing can reserve in between: recovery only charges, and no
@@ -939,6 +1028,13 @@ pub fn open_volume(p: OpenParams) -> Result<VolumeStack, StackError> {
     if let Some(t) = &p.tweak {
         t(&mut cfg);
     }
+    // The plan decides, not the tweak: a held open parks everything until the
+    // add's session has read the slot after the tip, and a volume with a lease
+    // runs in the mode the lease gives.
+    cfg.start_held = matches!(plan, OpenPlan::Held { .. });
+    if switches.authority.epoch() != lunix_format::Epoch(0) {
+        cfg.mode = lunix_engine::SyncMode::Async;
+    }
     #[cfg(feature = "crashpoints")]
     if let Some(h) = &p.segment_read_hook {
         store.set_read_hook(Some(Arc::clone(h)));
@@ -964,7 +1060,7 @@ pub fn open_volume(p: OpenParams) -> Result<VolumeStack, StackError> {
         packs: Arc::new(store.clone()),
         commits: Arc::new(store.clone()),
         checkpoint: Arc::new(store.clone()),
-        pins: Arc::new(store.clone()),
+        pins: switches.pins.clone(),
         gc_state: Arc::new(store.clone()),
         floor: Arc::new(DirFloor(dir)),
         journal: journal.clone(),
@@ -988,12 +1084,18 @@ pub fn open_volume(p: OpenParams) -> Result<VolumeStack, StackError> {
             Arc::new(store.clone()) as Arc<dyn lunix_gc::FloorSource>,
             gc_config,
         ))),
-        authority: Arc::new(NoAuthority),
-        observer: Arc::new(lunix_iface::sync::NoObserver),
-        pressure: None,
+        authority: switches.authority.clone(),
+        observer: switches.observer.clone(),
+        pressure: Some(switches.pressure.clone()),
         hooks: Arc::new(NoHooks),
     };
     let engine = Arc::new(Engine::open(cfg, deps)?);
+    switches
+        .admitted
+        .bind(engine.admitted_view())
+        .map_err(|e| invalid(format!("binding the admission view: {e}")))?;
+    let add = AddState::new(plan, switches, intents, lease);
+    add.keep_hold(engine.take_initial_hold());
     if json.space.cache_max_percent.is_some() {
         space.reconfigure(&effective_space(&json, engine.size_bytes()))?;
     }
@@ -1022,6 +1124,7 @@ pub fn open_volume(p: OpenParams) -> Result<VolumeStack, StackError> {
         floor_before,
         compact_runs,
         borrows,
+        add,
     })
 }
 
