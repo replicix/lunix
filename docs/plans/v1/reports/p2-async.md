@@ -287,6 +287,7 @@ list. The known gap is closed for the engine; `a_flapping_stall_still_rebases_th
   the fix (the figure stays 8 MiB over) and passes after.
 - S-4's open-time zero cap is in the M13 list as a gate item (rule "no cap" or refuse).
 - No on-disk or on-bucket format change; no `Cargo.toml` or `Cargo.lock` change.
+- CI after the follow-up, step by step with `target/` removed between the large steps, on the pushed tip (the tree differs from it only in this line): fmt, clippy `-D warnings` (workspace and every feature step), the tool tests, the greps, the feature-edge check and `check-ownership` (`asyncmode ok`, no line removed from `tools/ownership.toml`) pass. `cargo test --workspace`: 300 binaries, 2497 passed, 0 failed, 52 ignored (before: 299, 2492). Feature steps: iface 133, store 109, journal 11, destage 63, engine 371 (+ `commit_space` 6), ublk 76, index 10, `lunixd` startup 2; the `lunixd` stack steps in release 81 + 2 + 1.
 
 ## Commits
 
