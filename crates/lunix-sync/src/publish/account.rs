@@ -75,7 +75,10 @@ impl Main {
         // The edge is taken now (M8 review S-7): the scan may have read the
         // commit between C6 and the observer's call and then carried the
         // previous commit's figure, which would leave `unsynced` too high for
-        // good when nothing follows. `committed()` has run long before P5.
+        // good when nothing follows. An edge that is still not there is not
+        // lost (R-4): the tip is raised below, and the edge is read once more
+        // after that; `committed()` for the commit at the tip raises the
+        // figure itself.
         let admitted = if e.from_edge {
             e.admitted
         } else {
@@ -92,7 +95,22 @@ impl Main {
             sh.tip_plus1
                 .store(seq.0.saturating_add(1), Ordering::SeqCst);
         }
-        lock(&sh.core).edges.retain(|&k, _| k > seq.0);
+        // The last look at the edge, after the tip is raised: an observer call
+        // that was between its own two locks inserted it before this read, a
+        // later one sees the raised tip and raises `pub_admitted` itself.
+        let late = {
+            let mut core = lock(&sh.core);
+            let late = core.edges.get(&seq.0).copied();
+            core.edges.retain(|&k, _| k > seq.0);
+            late
+        };
+        let admitted = match late {
+            Some(a) => {
+                sh.pub_admitted.fetch_max(a, Ordering::SeqCst);
+                admitted.max(a)
+            }
+            None => admitted,
+        };
 
         self.sample(admitted);
         sh.head_target

@@ -716,9 +716,16 @@ impl CommitObserver for Handle {
         {
             let mut pins = lock(&sh.pins);
             // A commit at or below the published tip was published before this
-            // late call: it takes no pin and no edge (P5 drops the pin and
-            // raises `tip_plus1` under this same lock).
-            if info.commit_seq.0 < sh.tip_plus1.load(Ordering::SeqCst) {
+            // late call: it takes no pin (P5 drops the pin and raises
+            // `tip_plus1` under this same lock). The commit at the tip still
+            // brings its edge: P5 may have taken the previous commit's figure
+            // for it, which the late edge raises (R-4).
+            let tip1 = sh.tip_plus1.load(Ordering::SeqCst);
+            if info.commit_seq.0 < tip1 {
+                if info.commit_seq.0.saturating_add(1) == tip1 {
+                    sh.pub_admitted
+                        .fetch_max(info.bytes_admitted, Ordering::SeqCst);
+                }
                 return;
             }
             pins.insert(info.commit_seq.0);
@@ -728,8 +735,15 @@ impl CommitObserver for Handle {
         }
         {
             let mut core = lock(&sh.core);
-            if info.commit_seq.0 >= sh.tip_plus1.load(Ordering::SeqCst) {
+            // The tip is read under the core lock, where P5 takes the edge it
+            // consumes after it raised the tip: an edge is either inserted
+            // before that read (and consumed) or sees the raised tip here.
+            let tip1 = sh.tip_plus1.load(Ordering::SeqCst);
+            if info.commit_seq.0 >= tip1 {
                 core.edges.insert(info.commit_seq.0, info.bytes_admitted);
+            } else if info.commit_seq.0.saturating_add(1) == tip1 {
+                sh.pub_admitted
+                    .fetch_max(info.bytes_admitted, Ordering::SeqCst);
             }
         }
         sh.bell.notify_all();
