@@ -2059,6 +2059,7 @@ dependencies = [
  "bytes",
  "crc32c",
  "lunix-crypto",
+ "lunix-engine",
  "lunix-format",
  "lunix-iface",
  "lunix-s3",
