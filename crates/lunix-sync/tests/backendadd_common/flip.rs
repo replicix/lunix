@@ -16,7 +16,7 @@ use lunix_iface::crypto::CommitCodec;
 use lunix_iface::store::{CommitStore, PinUnion};
 use lunix_iface::sync::ControlKind;
 use lunix_sync::backendadd::{
-    AddDeps, EngineAdmitted, LeaseDeps, MemIntentStore, NoPoints as NoAddPoints, Ports,
+    AddDeps, EngineAdmitted, HoldPins, LeaseDeps, MemIntentStore, NoPoints as NoAddPoints, Ports,
     SwitchAuthority, SwitchObserver, SwitchPins, SwitchPressure,
 };
 use lunix_sync::chain::ReconciledTip;
@@ -58,6 +58,11 @@ pub struct Local {
     pub mode: CryptoMode,
     pub v: Vol,
     pub w: Wrappers,
+    /// Where the copy window starts at the next open (the intent's value;
+    /// inert for none).
+    pub window_lo: u64,
+    /// The holds of the last open, over the engine's own commit store.
+    pub holds: std::sync::Mutex<Option<Arc<HoldPins>>>,
 }
 
 impl Local {
@@ -88,6 +93,8 @@ impl Local {
             mode,
             v,
             w: Wrappers::new(false),
+            window_lo: u64::MAX,
+            holds: std::sync::Mutex::new(None),
         };
         l.rewire(false);
         l
@@ -105,9 +112,19 @@ impl Local {
 
     /// Opens the engine over the volume's images and binds the admission view.
     pub fn open(&self) -> Running {
+        // As the stack does: the holds exist before the engine opens, over the
+        // engine's own store handle, and sit in the pin source from then on.
+        let store = MemStore::from_image(&self.v.store);
+        let holds = Arc::new(HoldPins::new(
+            Arc::new(store.clone()),
+            self.codec(),
+            self.window_lo,
+        ));
+        self.w.pins.set_holds(holds.clone());
+        *self.holds.lock().expect("lock") = Some(holds);
         let r = self
             .v
-            .open()
+            .open_with(store)
             .map_err(|e| e.0)
             .expect("open the local volume");
         self.w
@@ -115,6 +132,15 @@ impl Local {
             .bind(r.engine.admitted_view())
             .expect("bind the admission view");
         r
+    }
+
+    /// The holds of the last open.
+    pub fn holds(&self) -> Arc<HoldPins> {
+        self.holds
+            .lock()
+            .expect("lock")
+            .clone()
+            .expect("the volume was opened")
     }
 
     pub fn codec(&self) -> Arc<dyn CommitCodec> {
@@ -171,6 +197,8 @@ impl Local {
                 own: host.own.clone(),
                 audit: Arc::new(crate::backendadd_common::NullAudit),
             },
+            holds: self.holds(),
+            pins: self.w.pins.clone(),
         }
     }
 

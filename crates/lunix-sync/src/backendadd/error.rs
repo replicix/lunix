@@ -113,6 +113,12 @@ pub enum AddError {
         "the authority is armed: a latched lease is the volume's state, not the add's to replace"
     )]
     ReacquireAfterArming,
+    /// The add was aborted: this session does nothing more.
+    #[error("the add was aborted")]
+    Aborted,
+    /// `abort` from a phase past the point of no return.
+    #[error("an abort is not allowed once the EPOCH is announced")]
+    AbortRefused,
     /// A step that needs the lease ran before step 3.
     #[error("the lease is not acquired yet")]
     NotLeased,

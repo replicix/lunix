@@ -21,13 +21,15 @@ use lunix_format::{
     CommitSeq, CryptoMode, DekGen, FamilyId, IdLen, ObjId, Profile, TimeMs, VolumeUuid,
 };
 use lunix_iface::clock::ManualClock;
-use lunix_iface::store::{FloorReset, IdAllocator, Leftover, SweepReport, SweepRequest, VolumeDir};
+use lunix_iface::store::{
+    FloorReset, IdAllocator, Leftover, PinUnion, SweepReport, SweepRequest, VolumeDir,
+};
 use lunix_iface::{Error, Result};
 use lunix_s3::doctor::Verdict;
 use lunix_s3::Backend;
 use lunix_sync::backendadd::{
-    AddConfig, AddDeps, AddPoints, AuthorityProbe, BackendAdd, IntentStore, LeaseDeps,
-    MemIntentStore, Ports,
+    AddConfig, AddDeps, AddPoints, AuthorityProbe, BackendAdd, HoldPins, IntentStore, LeaseDeps,
+    MemIntentStore, Ports, SwitchPins,
 };
 use lunix_sync::lease::{AuditEvent, AuditSink, LeaseConfig, MemLeaseOwn, Owner};
 use lunix_testkit::{MemSpace, MemSpaceConfig, MemStore, MemStoreConfig};
@@ -401,7 +403,27 @@ impl Rig {
                 own: Arc::new(MemLeaseOwn::new()),
                 audit: Arc::new(NullAudit),
             },
+            holds: self.holds(),
+            pins: Arc::new(SwitchPins::new(Arc::new(PinUnion::default()))),
         }
+    }
+
+    /// The copy's holds over the rig's commits, from the window the intent
+    /// holds (inert for none), as the stack builds them at open.
+    pub fn holds(&self) -> Arc<HoldPins> {
+        let lo = match self.intents.load().expect("intent") {
+            Some(i) => match i.phase() {
+                lunix_sync::backendadd::Phase::Copying { window_lo } => window_lo,
+                lunix_sync::backendadd::Phase::Barrier(m) => m.window_lo,
+                _ => u64::MAX,
+            },
+            None => u64::MAX,
+        };
+        Arc::new(HoldPins::new(
+            Arc::new(self.dir.inner.clone()),
+            self.vol.crypto.meta().clone(),
+            lo,
+        ))
     }
 
     /// A session with the passing doctor and an open gate.

@@ -10,8 +10,9 @@ use std::time::Duration;
 use crate::backendadd_common::{open_space, FixedProbe, Rig};
 use crate::lease_common::{self, Host, TestAudit};
 use lunix_format::CryptoMode;
+use lunix_iface::store::PinUnion;
 use lunix_s3::doctor::Verdict;
-use lunix_sync::backendadd::{AddConfig, AddDeps, AddError, BackendAdd, LeaseDeps};
+use lunix_sync::backendadd::{AddConfig, AddDeps, AddError, BackendAdd, LeaseDeps, SwitchPins};
 use lunix_sync::lease::{Authority, LeaseConfig, Owner};
 
 pub struct W {
@@ -53,7 +54,29 @@ impl W {
             probe: Arc::new(FixedProbe(Ok(Verdict::Authority))),
             space: open_space(),
             lease: self.deps(),
+            holds: self.local.holds(),
+            pins: Arc::new(SwitchPins::new(Arc::new(PinUnion::default()))),
         }
+    }
+
+    /// Runs `f` while the virtual clock is moved, for the calls that join a
+    /// renewer sleeping on it (`release`, `abort`).
+    pub fn pumped<T>(&self, f: impl FnOnce() -> T) -> T {
+        let done = AtomicBool::new(false);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                let mut spins = 0u64;
+                while !done.load(Ordering::SeqCst) {
+                    self.lr.clock.advance(Duration::from_millis(50));
+                    std::thread::yield_now();
+                    spins += 1;
+                    assert!(spins < 50_000_000, "the call never returned");
+                }
+            });
+            let out = f();
+            done.store(true, Ordering::SeqCst);
+            out
+        })
     }
 
     /// A session for the rig's default request.

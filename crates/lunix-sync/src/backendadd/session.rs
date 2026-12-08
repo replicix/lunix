@@ -35,11 +35,13 @@ use lunix_iface::sync::ControlHold;
 use super::bucket::{self, Found};
 use super::config::{AddConfig, Ports};
 use super::error::AddError;
+use super::holds::{self, HeldPeak, HoldPins};
 use super::intent::{Intent, Phase};
 use super::lease::{LeaseDeps, LeaseHolder};
 use super::preflight::{self, AuthorityProbe, Preflight, PreflightDeps};
 use super::status::{AddStatus, StatusPhase};
-use crate::lease::Authority;
+use super::switch::SwitchPins;
+use crate::lease::{Authority, Released};
 
 /// What the caller passes in; the library builds none of it.
 #[derive(Clone)]
@@ -54,6 +56,13 @@ pub struct AddDeps {
     /// and the volume-scoped data lanes (`LeaseDeps::data`), which steps 1 and
     /// 2 and the copy use too.
     pub lease: LeaseDeps,
+    /// The copy's holds. The stack builds them from the intent's `window_lo`
+    /// **before** the engine opens (the first GC pass and index merge must see
+    /// them) and installs them in `pins`; the session only moves the window.
+    pub holds: Arc<HoldPins>,
+    /// The volume's pin source: the session removes the holds from it when the
+    /// add is over or aborted.
+    pub pins: Arc<SwitchPins>,
 }
 
 impl std::fmt::Debug for AddDeps {
@@ -107,6 +116,8 @@ pub struct BackendAdd {
     found: Option<Found>,
     lease: Lease,
     hold: Option<ControlHold>,
+    peak: HeldPeak,
+    aborted: bool,
     status: AddStatus,
 }
 
@@ -129,6 +140,9 @@ impl BackendAdd {
     /// volume's): an unreadable intent is never "no add in progress".
     pub fn open(cfg: AddConfig, deps: AddDeps) -> Result<Self, AddError> {
         let intent = deps.ports.intents.load()?;
+        // Idempotent: the stack installed them before the engine opened.
+        deps.pins.set_holds(deps.holds.clone());
+        let peak = HeldPeak::resume(intent.as_ref().map_or(0, Intent::peak_held));
         Ok(Self {
             cfg,
             deps,
@@ -138,7 +152,12 @@ impl BackendAdd {
             found: None,
             lease: Lease::None,
             hold: None,
-            status: AddStatus::default(),
+            peak,
+            aborted: false,
+            status: AddStatus {
+                peak_held_bytes: peak.bytes(),
+                ..AddStatus::default()
+            },
         })
     }
 
@@ -198,6 +217,7 @@ impl BackendAdd {
     /// Whatever the step answers; the session is unchanged by an error (a
     /// retry runs the same step again).
     pub fn step(&mut self) -> Result<Progress, AddError> {
+        self.live()?;
         match self.stage {
             Stage::Preflight => {
                 let resumed = self.preflight()?.resumed;
@@ -219,6 +239,7 @@ impl BackendAdd {
     /// # Errors
     /// Every refusal of the preflight, typed.
     pub fn preflight(&mut self) -> Result<&Preflight, AddError> {
+        self.live()?;
         if self.pf.is_none() {
             self.status.phase = StatusPhase::Preflight;
             let pf = preflight::run(
@@ -243,6 +264,7 @@ impl BackendAdd {
     /// # Errors
     /// As [`bucket::run_steps_1_2`](super::bucket), and step 0's.
     pub fn bucket_objects(&mut self) -> Result<&Found, AddError> {
+        self.live()?;
         self.preflight()?;
         if self.found.is_none() {
             self.status.phase = StatusPhase::Volume;
@@ -265,6 +287,7 @@ impl BackendAdd {
     /// # Errors
     /// `Lease`, `Store`, `Local`, `Point`.
     pub fn acquire_lease(&mut self) -> Result<(), AddError> {
+        self.live()?;
         if matches!(self.lease, Lease::None) {
             self.status.phase = StatusPhase::Lease;
             let holder = LeaseHolder::acquire(&self.cfg, &self.deps.ports, &self.deps.lease)?;
@@ -312,6 +335,131 @@ impl BackendAdd {
                 self.lease = Lease::Armed(a.clone());
                 Ok(a)
             }
+        }
+    }
+
+    /// Moves the copy window to start at `to` (the chain floor of the local
+    /// tip at the start of a round): the intent `Copying{window_lo}` is
+    /// written first, then the holds change. The first call lowers the window
+    /// from inert, later ones only raise it; a smaller value is a no-op.
+    /// Returns whether the window moved.
+    ///
+    /// # Errors
+    /// `Intent` when the record cannot be written (the window is unchanged),
+    /// [`AddError::OutOfOrder`] from a phase that is not a copy phase.
+    pub fn slide_window(&mut self, to: u64) -> Result<bool, AddError> {
+        self.live()?;
+        let intent = self.intent.clone().ok_or(AddError::OutOfOrder {
+            wanted: "preflight",
+        })?;
+        if !matches!(
+            intent.phase(),
+            Phase::Begun | Phase::Copying { .. } | Phase::Aborted
+        ) {
+            return Err(AddError::OutOfOrder {
+                wanted: "a copy phase",
+            });
+        }
+        let ports = &self.deps.ports;
+        let mut written = None;
+        let moved = self.deps.holds.slide(to, |lo| {
+            let next = intent.with_phase(Phase::Copying { window_lo: lo })?;
+            ports.intents.store(&next)?;
+            written = Some(next);
+            Ok(())
+        })?;
+        if let Some(next) = written {
+            self.intent = Some(next);
+        }
+        self.status.phase = StatusPhase::Copying;
+        Ok(moved)
+    }
+
+    /// One round's measure of the bytes the holds keep alive beyond the
+    /// retained roots: the live set marked with the pins and without them.
+    /// The peak is written to the intent when it rises and is in the status.
+    ///
+    /// # Errors
+    /// `Intent` when the record cannot be written.
+    pub fn record_held(&mut self, with_pins: u64, without_pins: u64) -> Result<u64, AddError> {
+        self.live()?;
+        let before = self.peak.bytes();
+        let peak = self.peak.record(with_pins, without_pins);
+        if peak > before {
+            if let Some(i) = &self.intent {
+                let next = i.with_peak_held(peak);
+                self.deps.ports.intents.store(&next)?;
+                self.intent = Some(next);
+            }
+        }
+        self.status.peak_held_bytes = peak;
+        Ok(peak)
+    }
+
+    /// The space rule (S-10): the holds must not drive the ladder. When the
+    /// gate is not `Open` the add is aborted (the holds and the lease are
+    /// released, the intent says `Aborted`) and the typed refusal returned.
+    ///
+    /// # Errors
+    /// [`AddError::SpaceNotOpen`], or the abort's own error.
+    pub fn check_space(&mut self) -> Result<(), AddError> {
+        self.live()?;
+        match holds::check_space(&*self.deps.space) {
+            Ok(()) => Ok(()),
+            Err(refusal) => {
+                self.abort()?;
+                Err(refusal)
+            }
+        }
+    }
+
+    /// Ends the add before the point of no return: the intent becomes
+    /// `Aborted` (its uploads may be reused, content-proved), the control
+    /// hold and the copy's pins are released and the lease is given back.
+    /// Nothing is deleted from the bucket. The session does nothing more.
+    ///
+    /// # Errors
+    /// [`AddError::AbortRefused`] from `EpochPut` on (a request may still
+    /// land), `Intent` when the record cannot be written (nothing released).
+    pub fn abort(&mut self) -> Result<(), AddError> {
+        if self.aborted {
+            return Ok(());
+        }
+        if self.past_the_point_of_no_return()
+            || matches!(
+                self.intent.as_ref().map(Intent::phase),
+                Some(Phase::Finishing { .. })
+            )
+        {
+            return Err(AddError::AbortRefused);
+        }
+        if let Some(i) = &self.intent {
+            let next = i.with_phase(Phase::Aborted)?;
+            self.deps.ports.intents.store(&next)?;
+            self.intent = Some(next);
+        }
+        self.hold = None;
+        self.deps.pins.drop_holds();
+        if let Some(a) = self.authority() {
+            // Best effort: an unconfirmed release lets the lease expire.
+            if a.release() == Released::NotConfirmed {
+                tracing::warn!(
+                    backend = %self.cfg.backend_id,
+                    "the lease release was not confirmed; it expires on its own"
+                );
+            }
+        }
+        self.lease = Lease::None;
+        self.aborted = true;
+        self.status.phase = StatusPhase::Idle;
+        Ok(())
+    }
+
+    fn live(&self) -> Result<(), AddError> {
+        if self.aborted {
+            Err(AddError::Aborted)
+        } else {
+            Ok(())
         }
     }
 
