@@ -23,6 +23,7 @@
 //! No engine path that runs in `Claiming` reads the epoch (the test
 //! `held_open_class_a_parks_writes_without_epoch` counts the reads).
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
@@ -48,6 +49,31 @@ pub enum SwitchError {
     NotLast,
 }
 
+/// Hands out the sequence numbers that say in which order the wrappers were
+/// armed (the flip arms the authority last; a test reads the order, so a
+/// reordering is visible without a race).
+static ARMED: AtomicU64 = AtomicU64::new(1);
+
+/// 0 until stamped.
+#[derive(Debug, Default)]
+struct Stamp(AtomicU64);
+
+impl Stamp {
+    fn set_once(&self) {
+        let n = ARMED.fetch_add(1, Ordering::SeqCst);
+        let _ = self
+            .0
+            .compare_exchange(0, n, Ordering::SeqCst, Ordering::SeqCst);
+    }
+
+    fn get(&self) -> Option<u64> {
+        match self.0.load(Ordering::SeqCst) {
+            0 => None,
+            n => Some(n),
+        }
+    }
+}
+
 fn same<T: ?Sized>(a: &Arc<T>, b: &Arc<T>) -> bool {
     std::ptr::addr_eq(Arc::as_ptr(a), Arc::as_ptr(b))
 }
@@ -70,6 +96,7 @@ enum Unarmed {
 pub struct SwitchAuthority {
     unarmed: Unarmed,
     armed: OnceLock<Authority>,
+    stamp: Stamp,
 }
 
 impl SwitchAuthority {
@@ -78,6 +105,7 @@ impl SwitchAuthority {
         Self {
             unarmed: Unarmed::Local,
             armed: OnceLock::new(),
+            stamp: Stamp::default(),
         }
     }
 
@@ -87,6 +115,7 @@ impl SwitchAuthority {
         Self {
             unarmed: Unarmed::HeldOpen,
             armed: OnceLock::new(),
+            stamp: Stamp::default(),
         }
     }
 
@@ -95,10 +124,18 @@ impl SwitchAuthority {
     /// # Errors
     /// [`SwitchError::AlreadyArmed`] when another authority was armed.
     pub fn arm(&self, auth: &Authority) -> Result<(), SwitchError> {
-        if self.armed.set(auth.clone()).is_err() && !self.is_armed_with(auth) {
-            return Err(SwitchError::AlreadyArmed);
+        match self.armed.set(auth.clone()) {
+            Ok(()) => self.stamp.set_once(),
+            Err(_) if self.is_armed_with(auth) => {}
+            Err(_) => return Err(SwitchError::AlreadyArmed),
         }
         Ok(())
+    }
+
+    /// The order this wrapper was armed in (see [`SwitchAuthority::arm_last`]);
+    /// `None` while unarmed.
+    pub fn armed_at(&self) -> Option<u64> {
+        self.stamp.get()
     }
 
     /// The flip's arm: as [`arm`](Self::arm), but refused with
@@ -170,6 +207,7 @@ impl AuthorityState for SwitchAuthority {
 #[derive(Default)]
 pub struct SwitchObserver {
     armed: OnceLock<Arc<dyn CommitObserver>>,
+    stamp: Stamp,
 }
 
 impl SwitchObserver {
@@ -188,8 +226,15 @@ impl SwitchObserver {
             if !same_one {
                 return Err(SwitchError::AlreadyArmed);
             }
+        } else {
+            self.stamp.set_once();
         }
         Ok(())
+    }
+
+    /// The order this wrapper was armed in; `None` while unarmed.
+    pub fn armed_at(&self) -> Option<u64> {
+        self.stamp.get()
     }
 
     /// True once armed.
@@ -219,6 +264,7 @@ impl CommitObserver for SwitchObserver {
 #[derive(Default)]
 pub struct SwitchPressure {
     armed: OnceLock<Arc<dyn SpacePressure>>,
+    stamp: Stamp,
 }
 
 impl SwitchPressure {
@@ -237,8 +283,15 @@ impl SwitchPressure {
             if !same_one {
                 return Err(SwitchError::AlreadyArmed);
             }
+        } else {
+            self.stamp.set_once();
         }
         Ok(())
+    }
+
+    /// The order this wrapper was armed in; `None` while unarmed.
+    pub fn armed_at(&self) -> Option<u64> {
+        self.stamp.get()
     }
 
     /// True once armed.
@@ -283,6 +336,7 @@ pub struct SwitchPins {
     local: Arc<dyn PinSource>,
     holds: Mutex<Option<Arc<dyn PinSource>>>,
     armed: OnceLock<Arc<dyn PinSource>>,
+    stamp: Stamp,
 }
 
 impl SwitchPins {
@@ -293,6 +347,7 @@ impl SwitchPins {
             local,
             holds: Mutex::new(None),
             armed: OnceLock::new(),
+            stamp: Stamp::default(),
         }
     }
 
@@ -322,8 +377,15 @@ impl SwitchPins {
             if !same_one {
                 return Err(SwitchError::AlreadyArmed);
             }
+        } else {
+            self.stamp.set_once();
         }
         Ok(())
+    }
+
+    /// The order this wrapper was armed in; `None` while unarmed.
+    pub fn armed_at(&self) -> Option<u64> {
+        self.stamp.get()
     }
 
     /// True once armed.

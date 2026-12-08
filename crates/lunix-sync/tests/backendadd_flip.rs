@@ -136,6 +136,15 @@ fn add_flip_claims_the_epoch_held_in_claiming_in_every_mode() {
         );
         assert_eq!(l.w.authority.fence(), FenceState::Claiming, "{mode:?}");
         assert_eq!(l.w.authority.epoch(), epoch, "{mode:?}");
+        // Pins, pressure, observer, then the authority last.
+        let order = [
+            l.w.pins.armed_at(),
+            l.w.pressure.armed_at(),
+            l.w.observer.armed_at(),
+            l.w.authority.armed_at(),
+        ];
+        assert!(order.iter().all(Option::is_some), "{mode:?}: {order:?}");
+        assert!(order.windows(2).all(|w| w[0] < w[1]), "{mode:?}: {order:?}");
         // Held: no hold, no cut; writes park (the fence says so).
         assert!(is_busy(&l.eng(&r.engine)), "{mode:?}");
         assert_eq!(
