@@ -144,6 +144,12 @@ impl BackendAdd {
     /// `NotWired`, `NotLeased`, `NotClaiming`, `Publish`, `Intent`, `Arm`,
     /// `Claim` (an outcome that is no typed stop), `Point`.
     pub fn flip(&mut self, engine: &dyn AddEngine) -> Result<Progress, AddError> {
+        let out = self.flip_inner(engine);
+        self.pre_flip_exit(&out);
+        out
+    }
+
+    fn flip_inner(&mut self, engine: &dyn AddEngine) -> Result<Progress, AddError> {
         self.live()?;
         match self.stage {
             Stage::Committed | Stage::Flip => {}

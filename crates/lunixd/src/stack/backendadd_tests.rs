@@ -494,6 +494,62 @@ fn stack_stuck_add_is_retried_in_the_same_process() {
     }
 }
 
+/// Review 27 M-2 (c): the process dies in the copy (the intent says
+/// `Copying{window_lo}`). The next open is `Unheld` and builds the copy's holds
+/// **inert**: nothing runs the add until a caller does, and pins nobody watches
+/// would keep the collector from reclaiming. The add then runs from the intent
+/// and ends.
+#[test]
+fn stack_open_before_the_flip_builds_inert_holds() {
+    let scratch = Scratch::new("m9-stack-unheld");
+    let tv = builder(scratch.path()).create().expect("volume");
+    let w = World::new();
+    let restart;
+    let seam = Arc::new(Seam::default());
+    {
+        let stack = open_in(&w, &tv);
+        fill(&stack);
+        let kill: Arc<dyn AddPoints> = Arc::new(KillAt("copy.after_round", Mutex::new(false)));
+        let err = stack
+            .run_add(request(&w, &tv, &stack, Some(kill), &seam))
+            .expect_err("the process dies");
+        assert!(
+            matches!(err, AddRunError::Add(AddError::Point(_))),
+            "{err:?}"
+        );
+        assert!(matches!(
+            stack.add.intents.load().expect("load").map(|i| i.phase()),
+            Some(Phase::Copying { .. })
+        ));
+        restart = tv.copy_as("restart").expect("the directory as it was left");
+        drop(stack);
+    }
+    let stack = restart
+        .open_with(|p: &mut OpenParams| p.clock = Some(w.clock.clone()))
+        .expect("the open");
+    assert!(
+        matches!(stack.add.plan, OpenPlan::Unheld { window_lo } if window_lo != lunix_sync::backendadd::holds::INERT),
+        "{:?}",
+        stack.add.plan
+    );
+    assert_eq!(
+        stack.add.switches.holds.window_lo(),
+        lunix_sync::backendadd::holds::INERT,
+        "the dead process's window is not carried over"
+    );
+    let roots = stack.add.switches.pins.roots().expect("pin roots");
+    assert!(
+        roots.iter().all(|r| r.kind != PinKind::Unpublished),
+        "{roots:?}"
+    );
+    let slot = stack
+        .run_add(request(&w, &restart, &stack, None, &seam))
+        .expect("the add from the intent");
+    assert_eq!(verify(&w, &restart, &stack), (slot, slot));
+    stack.add.shutdown();
+    close(stack).expect("close");
+}
+
 /// The process dies after the own EPOCH is installed (past the `EpochPut`
 /// intent): the next open is class B, held, with the lease won before the
 /// engine opened; the resume claims its own EPOCH, writes the CONFIG and ends

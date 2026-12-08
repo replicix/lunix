@@ -30,10 +30,13 @@ use lunix_engine::CondemnOnCut;
 use lunix_format::{paths, CommitSeq, CryptoMode};
 use lunix_iface::clock::ManualClock;
 use lunix_iface::space::ThrottleState;
-use lunix_iface::store::{CommitStore, PinSource};
+use lunix_iface::store::{CommitStore, PinKind, PinSource};
 use lunix_iface::sync::{AuthorityState, ControlCommits, FenceState};
 use lunix_iface::ErrorKind;
-use lunix_sync::backendadd::{AddError, BackendAdd, IntentStore, MemIntentStore, Phase, Progress};
+use lunix_s3fault::{Calls, Fault, OpKind, Select};
+use lunix_sync::backendadd::{
+    AddError, BackendAdd, IntentStore, LiveSet, LiveSetSource, MemIntentStore, Phase, Progress,
+};
 use realgate::{Real, TOTAL};
 
 /// A local volume opened on the real gate (and, for the churn, the real
@@ -293,5 +296,213 @@ fn add_past_the_flip_does_not_abort_when_the_real_gate_leaves_open() {
         let f = add.finish().expect("done");
         stack::with_clock_kick(&l.rig.clock, || f.publisher.shutdown());
         l.pumped(|| f.authority.stop_renewer());
+    }
+}
+
+/// Steps a session (on the pumped clock) until its first copy round ended.
+fn first_round(add: &mut BackendAdd, l: &Local) -> Progress {
+    for _ in 0..16 {
+        let p = l.pumped(|| add.step()).expect("step");
+        if matches!(p, Progress::Copied { .. } | Progress::CopyDone { .. }) {
+            return p;
+        }
+    }
+    panic!("no copy round ended");
+}
+
+/// The cuts of churn that drive the gate out of `Open` while the holds keep
+/// what the collector would free (the reference of the next tests).
+fn held_cuts(mode: CryptoMode) -> u64 {
+    let (l, real) = local_on(mode, true);
+    let mut r = l.open();
+    for k in 0..3 {
+        write_and_cut(&mut r, k * 8, 8, 100 * (k + 1));
+    }
+    let host = l.rig.host("a");
+    let deps = l.add_deps(
+        &r,
+        Arc::new(MemIntentStore::new()),
+        &host,
+        real.gate.clone(),
+    );
+    let mut add = open_run(&l, l.add_config(), deps);
+    first_round(&mut add, &l);
+    churn_until_not_open(&mut r, &l, &real)
+}
+
+/// A live-set source that fills the disk when the round marks, once: the gate
+/// leaves `Open` after the round's start check and before its first object.
+/// (A round's objects go up on up to 32 workers at once, so "mid-round" is the
+/// moment before they are taken; the test needs no timing.)
+struct FillOnMark {
+    inner: Arc<dyn LiveSetSource>,
+    fs: Arc<lunix_space::SimFs>,
+    gate: Arc<lunix_space::LunixSpace>,
+    fired: std::sync::atomic::AtomicBool,
+}
+
+impl LiveSetSource for FillOnMark {
+    fn live_set(&self, with_pins: bool) -> lunix_iface::Result<LiveSet> {
+        let set = self.inner.live_set(with_pins)?;
+        if !self.fired.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            self.fs.set_external(TOTAL);
+            self.gate.refresh();
+        }
+        Ok(set)
+    }
+}
+
+/// Review 27 M-2 (a): the space rule is judged before every object of a
+/// round, not only at its start. The gate leaves `Open` after the round's
+/// start check (the first round carries the whole volume while the holds keep
+/// what churn frees): no object is sent, the add ends typed and lets go.
+#[test]
+fn add_round_stops_when_the_real_gate_leaves_open_mid_round() {
+    for mode in all_modes() {
+        let (l, real) = local_on(mode, false);
+        let mut r = l.open();
+        for k in 0..3 {
+            write_and_cut(&mut r, k * 8, 8, 100 * (k + 1));
+        }
+        let host = l.rig.host("a");
+        let intents = Arc::new(MemIntentStore::new());
+        let mut deps = l.add_deps(&r, intents.clone(), &host, real.gate.clone());
+        let total = expected_keys(&deps).len();
+        assert!(total >= 6, "{mode:?}: a round of several objects: {total}");
+        deps.live = Arc::new(FillOnMark {
+            inner: deps.live.clone(),
+            fs: real.fs.clone(),
+            gate: real.gate.clone(),
+            fired: std::sync::atomic::AtomicBool::new(false),
+        });
+        let mut add = open_run(&l, l.add_config(), deps);
+        let mut ended = None;
+        for _ in 0..16 {
+            match l.pumped(|| add.step()) {
+                Ok(_) => {}
+                Err(e) => {
+                    ended = Some(e);
+                    break;
+                }
+            }
+        }
+        let err = ended.expect("the round ends typed");
+        assert!(
+            matches!(err, AddError::SpaceNotOpen { .. }),
+            "{mode:?}: {err:?}"
+        );
+        let sent = data_keys(&host.backend).len();
+        assert_eq!(
+            sent, 0,
+            "{mode:?}: the round stopped at the gate ({total} objects)"
+        );
+        assert_eq!(phase_of(&intents), Phase::Aborted, "{mode:?}");
+        assert!(!l.w.pins.has_holds(), "{mode:?}: the holds are released");
+        assert!(
+            add.authority().is_none(),
+            "{mode:?}: the lease is given back"
+        );
+    }
+}
+
+/// Review 27 M-2 (b): a session that stops with an error before the flip does
+/// not leave the copy's pins behind. After a `Store` error in a round the pins
+/// are gone, and the churn that drives the gate out of `Open` while they hold
+/// (the reference) leaves it open: the collector reclaims.
+#[test]
+fn add_error_before_the_flip_lets_the_collector_reclaim() {
+    for mode in all_modes() {
+        let cuts = held_cuts(mode);
+        let (l, real) = local_on(mode, true);
+        let mut r = l.open();
+        for k in 0..3 {
+            write_and_cut(&mut r, k * 8, 8, 100 * (k + 1));
+        }
+        let host = l.rig.host("a");
+        let deps = l.add_deps(
+            &r,
+            Arc::new(MemIntentStore::new()),
+            &host,
+            real.gate.clone(),
+        );
+        // A round that uploads more than a byte is not the last one.
+        let mut cfg = l.add_config();
+        cfg.barrier_bytes = 1;
+        let mut add = open_run(&l, cfg, deps);
+        let p = first_round(&mut add, &l);
+        assert!(matches!(p, Progress::Copied { .. }), "{mode:?}: {p:?}");
+        assert!(l.w.pins.has_holds(), "{mode:?}: the window is held");
+        // A new FULL, so the next round has an object to send; the bucket
+        // refuses every PUT with a status no retry lifts.
+        churn(&mut r, &l.v.clock, 1);
+        host.handle.script(
+            Select::Kind(OpKind::Put),
+            "",
+            Calls::Every,
+            Fault::Status(403),
+        );
+        let err = l
+            .pumped(|| add.step_with(&l.eng(&r.engine)))
+            .expect_err("the round fails");
+        assert!(matches!(err, AddError::Store(_)), "{mode:?}: {err:?}");
+        assert!(
+            !l.w.pins.has_holds(),
+            "{mode:?}: the error let go of the pins"
+        );
+        assert!(
+            l.w.pins
+                .roots()
+                .expect("roots")
+                .iter()
+                .all(|p| p.kind != PinKind::Unpublished),
+            "{mode:?}"
+        );
+        // The same churn that left `Open` under the holds.
+        for n in 2..=cuts {
+            churn(&mut r, &l.v.clock, n);
+            assert_eq!(
+                real.state(),
+                ThrottleState::Open,
+                "{mode:?}: the collector reclaims (cut {n} of {cuts})"
+            );
+        }
+        // The retry installs them again and the round goes on.
+        host.handle.clear();
+        assert!(matches!(
+            l.pumped(|| add.step_with(&l.eng(&r.engine)))
+                .expect("the retry"),
+            Progress::Copied { .. } | Progress::CopyDone { .. }
+        ));
+        assert!(l.w.pins.has_holds(), "{mode:?}: the retry holds again");
+    }
+}
+
+/// Review 27 M-2 (b): a session dropped before the flip, in the copy or in
+/// the barrier, takes the copy's pins and its control hold with it.
+#[test]
+fn add_session_dropped_before_the_flip_lets_go_of_the_pins() {
+    for in_barrier in [false, true] {
+        let (l, real) = local_on(CryptoMode::Integrity, false);
+        let mut r = l.open();
+        for k in 0..3 {
+            write_and_cut(&mut r, k * 8, 8, 100 * (k + 1));
+        }
+        let host = l.rig.host("a");
+        let deps = l.add_deps(
+            &r,
+            Arc::new(MemIntentStore::new()),
+            &host,
+            real.gate.clone(),
+        );
+        let mut add = open_run(&l, l.add_config(), deps);
+        first_round(&mut add, &l);
+        if in_barrier {
+            run_barrier(&mut add, &l.eng(&r.engine)).expect("5a");
+            assert!(is_busy(&l.eng(&r.engine)), "the barrier holds");
+        }
+        assert!(l.w.pins.has_holds(), "barrier {in_barrier}: pins installed");
+        drop(add);
+        assert!(!l.w.pins.has_holds(), "barrier {in_barrier}: the pins went");
+        assert!(!is_busy(&l.eng(&r.engine)), "barrier {in_barrier}: no hold");
     }
 }

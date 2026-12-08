@@ -12,13 +12,13 @@
 //!
 //! | plan | the open |
 //! |---|---|
-//! | no add, or before the flip | normal; the copy's [`HoldPins`] are built from the intent's `window_lo` **before** `Engine::open` (the first GC pass and index merge see them) |
+//! | no add, or before the flip | normal; the copy's [`HoldPins`] are built **inert** before `Engine::open` (a restarted add re-marks from the current chain floor, so the dead process's window protects nothing the new rounds use) |
 //! | class A | `start_held`; the authority wrapper reads `Claiming` at epoch 0 until the resume arms it; the engine's initial hold is kept for the session |
 //! | class B | the lease is won first ([`acquire_for_open`](lunix_sync::backendadd::acquire_for_open): the engine refuses a tip epoch equal to the authority's), armed in the wrapper at open, `start_held`, mode `Async` |
 //! | class C | the add is finished (the intent goes); the volume opens with a lease the attach path of M13 and M16 claims on, or not at all |
 //!
 //! The pins' bound `tip_n` (S-8) applies from `Barrier` on; classes A and B
-//! are bounded at the mark's tip. Class C builds no holds.
+//! keep the mark's window, bounded at the mark's tip. Class C builds no holds.
 //!
 //! # The driver
 //!

@@ -202,6 +202,12 @@ impl BackendAdd {
     /// `BarrierNeverConverges`, `LocalObjectMissing`, `BucketNotEmpty`,
     /// `Store`, `Local`, `Point`.
     pub fn barrier(&mut self, ctl: &dyn ControlCommits) -> Result<Progress, AddError> {
+        let out = self.barrier_inner(ctl);
+        self.pre_flip_exit(&out);
+        out
+    }
+
+    fn barrier_inner(&mut self, ctl: &dyn ControlCommits) -> Result<Progress, AddError> {
         self.live()?;
         match self.stage {
             Stage::CopyDone | Stage::Barrier => {}
@@ -232,6 +238,7 @@ impl BackendAdd {
             Lease::Held(_) => {}
         }
         if self.barrier.is_none() {
+            self.deps.pins.set_holds(self.deps.holds.clone());
             self.check_space()?;
             if self.is_fenced() {
                 // Nothing is held and nothing was sent: the next round

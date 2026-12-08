@@ -883,10 +883,19 @@ pub fn open_volume(p: OpenParams) -> Result<VolumeStack, StackError> {
     let clock: Arc<dyn Clock> = p.clock.clone().unwrap_or_else(|| Arc::new(SystemClock));
     let intents = Arc::new(FsIntentStore::new(&voldir));
     let plan = plan_for_open(&store, &store, &*meta, &*intents).map_err(add_error)?;
+    // An open before the flip builds the holds **inert** (review 27 M-2 c):
+    // nothing runs the add until a caller does, and a process that restarts
+    // re-marks from the current chain floor with an empty `done` set (every
+    // object it finds on the bucket is content-proved), so the dead process's
+    // window protects nothing the new rounds use, while pins nobody watches
+    // would keep the collector from reclaiming. The first round lowers the
+    // window again. A held open keeps its window: the volume is parked in
+    // `Claiming` and the collector is inert.
     let window_lo = match &plan {
-        OpenPlan::Unheld { window_lo } => *window_lo,
         OpenPlan::Held { mark, .. } => mark.window_lo,
-        OpenPlan::NoAdd | OpenPlan::Finish => lunix_sync::backendadd::holds::INERT,
+        OpenPlan::NoAdd | OpenPlan::Unheld { .. } | OpenPlan::Finish => {
+            lunix_sync::backendadd::holds::INERT
+        }
     };
     let holds = Arc::new(HoldPins::new(
         Arc::new(store.clone()),

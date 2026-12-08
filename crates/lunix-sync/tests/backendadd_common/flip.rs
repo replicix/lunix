@@ -796,9 +796,10 @@ pub fn reopen(
                 auth: None,
             }
         }
-        OpenPlan::Unheld { window_lo } => {
+        OpenPlan::Unheld { .. } => {
+            // Inert, as the stack builds them (review 27 M-2 c).
             l.rewire(false);
-            l.window_lo = window_lo;
+            l.window_lo = u64::MAX;
             let r = l.open();
             Reopened {
                 plan,

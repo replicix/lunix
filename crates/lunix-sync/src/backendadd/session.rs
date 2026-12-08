@@ -444,6 +444,26 @@ impl BackendAdd {
     /// `ForeignObject`, `SizeMismatch`, `LocalObjectMissing`, `Store`, `Local`,
     /// `Point`; every one leaves the session able to run the round again.
     pub fn copy_round(&mut self) -> Result<Progress, AddError> {
+        let out = self.copy_round_inner();
+        self.pre_flip_exit(&out);
+        out
+    }
+
+    /// Review 27 M-2 (b): an error before the flip lets go of the copy's pins.
+    /// They protect the window only while a session runs rounds; one that
+    /// stopped must not keep the local collector from reclaiming (the next
+    /// call installs them again, and its first slide of the window moves them
+    /// to the chain floor of the day). A crash point's `Err` is the process
+    /// death: nothing runs after it.
+    pub(super) fn pre_flip_exit<T>(&self, out: &Result<T, AddError>) {
+        if let Err(e) = out {
+            if !matches!(e, AddError::Point(_)) && !self.past_the_point_of_no_return() {
+                self.deps.pins.drop_holds();
+            }
+        }
+    }
+
+    fn copy_round_inner(&mut self) -> Result<Progress, AddError> {
         loop {
             self.live()?;
             if self.barrier.is_some() {
@@ -460,11 +480,18 @@ impl BackendAdd {
                 }
                 Lease::Held(_) => {}
             }
+            // Installed again after an error exit dropped them (idempotent).
+            self.deps.pins.set_holds(self.deps.holds.clone());
             self.check_space()?;
             self.reacquire_if_fenced()?;
-            let (tip, floor) =
+            let (_, floor) =
                 copy::local_window(&*self.deps.ports.commits, &*self.deps.ports.codec)?;
             self.slide_window(floor.0)?;
+            // Read after the slide (review 27 N-3): a cut and a collector pass
+            // between a read before it and the pins could delete an object of
+            // the window that the round then names.
+            let (tip, floor) =
+                copy::local_window(&*self.deps.ports.commits, &*self.deps.ports.codec)?;
             let with = self.deps.live.live_set(true).map_err(AddError::Local)?;
             let without = self.deps.live.live_set(false).map_err(AddError::Local)?;
             self.record_held(with.total(), without.total())?;
@@ -475,21 +502,26 @@ impl BackendAdd {
                 tip.max(with.tip),
             )?;
             let authority = self.authority().cloned().ok_or(AddError::NotLeased)?;
-            let fenced = move || authority.fence() == FenceState::Fenced;
+            // Review 27 M-2 (a): the space rule is judged before every object,
+            // not only at the start of a round (the first round uploads the
+            // whole volume while the holds keep what churn frees).
+            let space = self.deps.space.clone();
+            let stop = move || {
+                authority.fence() == FenceState::Fenced || holds::check_space(&*space).is_err()
+            };
             let report = {
                 let env = RoundEnv {
                     data: &self.deps.lease.data,
                     local: &*self.deps.local,
                     points: &*self.deps.ports.points,
-                    fenced: &fenced,
+                    fenced: &stop,
                 };
                 self.copier.round(&env, &with, &named)?
             };
             let remark = match report.end {
-                RoundEnd::Fenced => {
-                    self.reacquire_if_fenced()?;
-                    continue;
-                }
+                // A latched lease or a gate that left `Open`: the top of the
+                // loop judges both (the abort, or the re-acquire).
+                RoundEnd::Fenced => continue,
                 RoundEnd::Complete { remark } => remark,
             };
             let rounds = self.copier.rounds();
@@ -763,6 +795,13 @@ impl Drop for BackendAdd {
                 // M-3: never released from here; the process end does it.
                 std::mem::forget(hold);
             }
+        } else if matches!(
+            self.intent.as_ref().map(Intent::phase),
+            Some(Phase::Begun | Phase::Copying { .. } | Phase::Barrier(_) | Phase::Aborted)
+        ) {
+            // Review 27 M-2 (b): a session that goes before the flip takes the
+            // copy's pins with it (the hold goes with its own drop).
+            self.deps.pins.drop_holds();
         }
     }
 }
