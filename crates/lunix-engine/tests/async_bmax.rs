@@ -3,15 +3,24 @@
 //! registration of the pressure source and the refusal of a backend without
 //! one.
 //!
-//! The publisher is a stand-in (`Pub`): it implements the two traits the real
-//! one does for the engine, `CommitObserver` and `SpacePressure`, with the
-//! real one's arithmetic (`unsynced = admitted - admitted at the newest
-//! published commit`), and a partition is a flag that stops it publishing. The
-//! real `Publisher` on the fault store joins at the `async_*` stack tests
-//! (run E, commit 13); everything else here is the real engine, queues, cuts
-//! and gate.
+//! The publisher of most tests here is a stand-in (`Pub`): it implements the
+//! two traits the real one does for the engine, `CommitObserver` and
+//! `SpacePressure`, with the real one's arithmetic (`unsynced = admitted -
+//! admitted at the newest published commit`), and a partition is a flag that
+//! stops it publishing. `bmax_throttle_with_the_real_publisher` runs the same
+//! scenario with the real `Publisher` and lease on the fault store
+//! (`async_common::stack`), a partition of the bucket and the import of what
+//! the bucket holds at the end; everything else here is the real engine,
+//! queues, cuts and gate.
 
+mod async_common;
+#[path = "../../lunix-sync/tests/chain_common.rs"]
+mod chain_common;
 mod common;
+#[path = "../../lunix-sync/tests/lease_common/mod.rs"]
+mod lease_common;
+#[path = "async_common/stack.rs"]
+mod stack;
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -35,6 +44,7 @@ use lunix_iface::sync::{CommitObserver, CommitPublished, FenceState};
 use lunix_iface::wake::WakeFd;
 use lunix_space::{LunixSpace, ManualFs, SpaceConfig};
 use lunix_testkit::{FakeAuthority, JournalMode, MemJournalConfig};
+use stack::Stack;
 
 const CS: u32 = 16 << 10;
 const CHUNKS: u64 = 512;
@@ -353,6 +363,8 @@ struct Writers {
     next: u64,
     acked: u64,
     failed: Vec<String>,
+    /// No new write is submitted: the flights in the air finish.
+    stopped: bool,
 }
 
 impl Writers {
@@ -363,17 +375,28 @@ impl Writers {
             next: 0,
             acked: 0,
             failed: Vec::new(),
+            stopped: false,
         }
     }
 
     /// Tops every idle queue up with a write, then collects the completions.
     fn step(&mut self, rig: &mut Rig) {
+        let gate = rig.gate.clone();
+        self.step_on(&mut rig.r, &mut |r| {
+            gate.tick();
+            r.engine.ring_timer_tick();
+            r.pump();
+        });
+    }
+
+    /// As `step` on any engine, with the host's turn as `turn`.
+    fn step_on(&mut self, r: &mut Running, turn: &mut dyn FnMut(&mut Running)) {
         for q in 0..self.flights.len() {
-            if self.flights[q].is_none() {
+            if self.flights[q].is_none() && !self.stopped {
                 let off = (self.next * WRITE_BYTES as u64) % VOL;
                 let data = pattern(self.next, WRITE_BYTES);
                 self.next += 1;
-                let tag = rig.r.submit(
+                let tag = r.submit(
                     q,
                     IoOp::Write,
                     false,
@@ -384,14 +407,14 @@ impl Writers {
                 self.flights[q] = Some(Flight { tag, off, data });
             }
         }
-        rig.turn();
+        turn(r);
         for slot in &mut self.flights {
             let Some(f) = slot.take() else { continue };
-            if !rig.r.is_done(f.tag) {
+            if !r.is_done(f.tag) {
                 *slot = Some(f);
                 continue;
             }
-            let (st, _) = rig.r.wait(&[f.tag]).remove(0);
+            let (st, _) = r.wait(&[f.tag]).remove(0);
             if st.is_ok() {
                 let at = usize::try_from(f.off).expect("off");
                 self.oracle[at..at + WRITE_BYTES].copy_from_slice(&f.data);
@@ -944,4 +967,123 @@ fn detach_while_stalled() {
     a.set_epoch(2);
     let mut r2 = v.open().map_err(|e| e.0).expect("reopen");
     assert!(r2.read_all() == acked, "every acknowledged write, no other");
+}
+
+// ------------------------------------------------- the real publisher
+
+/// G2 with the real `Publisher`, lease and bucket: a partition of the bucket
+/// stalls the writers at `B_max` (plus at most one record per queue), none
+/// fails, the stall says why; the heal publishes the local cuts, the
+/// publisher's own unsynced figure falls, the writers go on, and in the end
+/// the chain the bucket holds, imported, equals the oracle.
+#[test]
+fn bmax_throttle_with_the_real_publisher() {
+    const BMAX: u64 = 4 << 20;
+    let mut st = Stack::new(
+        lunix_format::CryptoMode::Integrity,
+        CS,
+        CHUNKS,
+        4,
+        JournalMode::Immediate,
+    );
+    st.v.set_journal(MemJournalConfig {
+        lanes: 4,
+        file_bytes: lunix_testkit::journal::MIN_FILE_BYTES,
+        max_files: 64,
+        pool_depth: 64,
+        mode: JournalMode::Immediate,
+    });
+    st.unsynced_max = BMAX;
+    let fs = Arc::new(ManualFs::new(1 << 40, 1 << 40));
+    let gate = LunixSpace::new(space_config(), fs, st.v.clock.clone()).expect("gate");
+    st.gate = Some(gate.clone());
+    let mut live = st.attach();
+    let clock = st.v.clock.clone();
+    live.wait_published(&clock, live.claimed_epoch);
+    live.partition();
+    let mut w = Writers::new(4);
+    let mut max_unsynced = 0;
+    let mut turn = {
+        let gate = gate.clone();
+        move |r: &mut Running| {
+            gate.tick();
+            r.engine.ring_timer_tick();
+            r.pump();
+        }
+    };
+    for round in 0..200u64 {
+        w.step_on(&mut live.r, &mut turn);
+        clock.advance(Duration::from_secs(1));
+        if round % 8 == 7 {
+            live.r.engine.commit_now(false).expect("local cut");
+        }
+        max_unsynced = max_unsynced.max(live.r.engine.async_status().unsynced_bytes);
+    }
+    assert!(w.failed.is_empty(), "parked, not failed: {:?}", w.failed);
+    assert!(w.acked * rec() >= BMAX, "the writers got to the cap");
+    assert_eq!(w.waiting(), 4, "every queue is stalled at the cap");
+    assert!(
+        max_unsynced >= BMAX && max_unsynced < BMAX + 4 * rec(),
+        "B_max plus one record per queue: {max_unsynced}"
+    );
+    let status = live.r.engine.async_status();
+    assert_eq!(status.level, PressureLevel::Stalled);
+    assert_eq!(status.stall, Some(STALL_REASON));
+    assert_eq!(status.unsynced_max, BMAX);
+    assert_eq!(
+        live.publisher.status().unsynced,
+        status.unsynced_bytes,
+        "the publisher and the engine report one figure"
+    );
+    let t = gate.snapshot().throttle;
+    assert_eq!(
+        (t.stalled_waiters, t.enospc, t.fulls, t.space_waiters),
+        (4, 0, 0, 0),
+        "a stall is not a full volume: {t:?}"
+    );
+    // The heal: a cut, the bucket confirms it, the gate's timer lets the
+    // writers go.
+    live.r.engine.commit_now(true).expect("cut");
+    live.heal();
+    let acked = w.acked;
+    let start = std::time::Instant::now();
+    while w.acked < acked + 8 {
+        w.step_on(&mut live.r, &mut turn);
+        if clock.sleepers() > 0 {
+            clock.advance(Duration::from_secs(1));
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(60),
+            "the stall never ended"
+        );
+    }
+    assert!(w.failed.is_empty(), "{:?}", w.failed);
+    // Stop the writers, finish what is in the air, publish the last cut.
+    w.stopped = true;
+    let start = std::time::Instant::now();
+    while w.waiting() > 0 {
+        w.step_on(&mut live.r, &mut turn);
+        live.r.engine.commit_now(false).expect("cut");
+        if clock.sleepers() > 0 {
+            clock.advance(Duration::from_secs(1));
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(60),
+            "flights never ended"
+        );
+    }
+    assert!(w.failed.is_empty(), "{:?}", w.failed);
+    let last = live.cut();
+    live.wait_published(&clock, last);
+    assert_eq!(live.r.engine.async_status().unsynced_bytes, 0);
+    assert!(
+        live.r.read_all() == w.oracle,
+        "the device equals the oracle"
+    );
+    st.crash(live, 2);
+    gate.shutdown();
+    let imp = st.import();
+    assert_eq!(imp.verified.tip.seq, last);
+    let mut r = imp.v.open().map_err(|e| e.0).expect("open the import");
+    assert!(r.read_all() == w.oracle, "the bucket chain is the oracle");
 }
