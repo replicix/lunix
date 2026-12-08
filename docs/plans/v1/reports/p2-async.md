@@ -56,10 +56,12 @@ with the stand-in publisher (`bmax_throttle_end_to_end`) and with the real publi
 
 ## Gates
 
-`tools/ci.sh` on the final tree (run detached on the host; the tree differs from the pushed tip only in this report's CI line): `ci: all green`. Over
-the whole log 381 test binaries, **3321 passed, 0 failed, 66 ignored** (run E: 3272); the `cargo test --workspace` step alone 299 binaries, 2472 passed, 0 failed,
-52 ignored. fmt, clippy `-D warnings`, the `crashpoints` and `testsupport` steps, the feature-edge check and `check-ownership` (git mode, `LUNIX_BRANCH=p2/asyncmode`:
-`asyncmode ok (72 changed paths)`) all passed.
+`tools/ci.sh` after run G (the review fixes), run **step by step** on the host with the target directory removed between the large steps (the single script grew
+`target/` past the 40 GiB budget last time), on the pushed tip (the tree differs from it only in this report's CI line): every step green. Over the whole log 3355 test cases
+passed, 0 failed, 66 ignored: the `cargo test --workspace` step 299 binaries, 2492 passed, 0 failed, 52 ignored; the `crashpoints` and `testsupport` steps (iface 133, store 109,
+journal 11, destage 63, engine 369 + `commit_space` 6, ublk 76, index 10, `lunixd` startup 2), the `lunixd` stack steps in release (81 + 2 + 1). The tool tests, fmt, clippy
+`-D warnings` (workspace, all targets, and each feature step), the feature-edge check, the two greps and `check-ownership` (git mode, `LUNIX_BRANCH=p2/asyncmode`:
+`asyncmode ok (74 changed paths)`, no line removed from `tools/ownership.toml`) all passed.
 
 | test | rule | result |
 |---|---|---|
