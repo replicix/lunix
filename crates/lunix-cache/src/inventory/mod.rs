@@ -35,6 +35,8 @@
 //! mark made meanwhile waits for the rebuild) then `state` (short, never held
 //! across I/O).
 
+pub mod sidecar;
+
 mod atomic;
 mod codec;
 
