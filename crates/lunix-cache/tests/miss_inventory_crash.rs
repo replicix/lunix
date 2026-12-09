@@ -350,7 +350,7 @@ fn points_are_registered() {
         .flatten()
     {
         let n = e.file_name().to_string_lossy().into_owned();
-        if n.starts_with("miss_") && n.ends_with("_crash.rs") {
+        if (n.starts_with("miss_") || n.starts_with("evict_")) && n.ends_with("_crash.rs") {
             cells.push_str(&std::fs::read_to_string(e.path()).expect("cell file"));
         }
     }
