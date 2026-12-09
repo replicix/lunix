@@ -6,14 +6,17 @@
 
 mod cache;
 mod evidence;
+pub mod marks;
 pub mod restart;
 mod s3fifo;
 mod segment;
+mod steps;
 
 pub use cache::{CacheConfig, CacheEvictor, CacheStats};
 pub use evidence::{Evidence, EvidenceStats, Pin, PinReason, PinSet, Verdict};
 pub use s3fifo::{S3Fifo, FREQ_MAX, PROMOTE_MIN};
 pub use segment::{SegmentConfig, SegmentEvictor, SegmentStats};
+pub use steps::{EvictCacheStep, EvictConfig, EvictGuard, EvictStats, EvictSyncedStep, Evictor};
 
 use crate::slab::Origin;
 
