@@ -1271,6 +1271,8 @@ paths = [
   "crates/lunixd/tests/destage_adapter.rs",
   # Run B (N7): the kernel-claim and ftruncate rules of design note 7 as a tool test.
   "tools/tests/run.sh",
+  # Fix round (review 31 N1): the seam rule as a script the tool tests drive.
+  "tools/check-seams.sh",
   # Run C (S15, additions only): the backend add preflight refuses a backend
   # on a lean volume in integrity or encrypted mode (a typed error in
   # error.rs), with its tests.

@@ -132,6 +132,63 @@ expect 1 "cache claims: ftruncate outside the slab fails" cache_claims "$cc/ftru
 mkcc third; printf 'fn t() {\n  h.set_len(1);\n  h.set_len(2);\n  h.set_len(3);\n}\n' > "$cc/third/src/slab/mod.rs"
 expect 1 "cache claims: a third truncation in the slab fails" cache_claims "$cc/third"
 
+# --- check-seams.sh: the cache seams of every impl (M10 review M2, review 31 N1)
+seams() { bash "$tools/check-seams.sh" --root "$1"; }
+expect 0 "seams: the tree passes" seams "$tools/.."
+sm="$tmp/seams"
+mkseam() { # <name> <file body>: a tree with one source file
+  mkdir -p "$sm/$1/crates/x/src"
+  printf '%s\n' "$2" > "$sm/$1/crates/x/src/lib.rs"
+}
+GOOD='impl SegmentStore for A {
+    fn read_extent_cached(&self) {}
+    fn list_local(&self) {}
+    fn reject_extent(&self) {}
+}'
+mkseam good "$GOOD"
+expect 0 "seams: an impl that defines all three passes" seams "$sm/good"
+mkseam missing 'impl SegmentStore for A {
+    fn read_extent_cached(&self) {}
+    fn list_local(&self) {}
+}'
+expect 1 "seams: an impl without reject_extent fails" seams "$sm/missing"
+# A second impl in the file does not stand in for the first.
+mkseam second "impl SegmentStore for Wrapper {
+    fn list_local(&self) {}
+}
+$GOOD"
+expect 1 "seams: a complete second impl does not cover an incomplete first" seams "$sm/second"
+mkseam path 'impl lunix_iface::store::SegmentStore for A {
+    fn list_local(&self) {}
+}'
+expect 1 "seams: a path-qualified trait name is checked" seams "$sm/path"
+mkseam generic 'impl<T: Inner<Other>> SegmentStore for A<T> {
+    fn list_local(&self) {}
+}'
+expect 1 "seams: an impl with nested generics is checked" seams "$sm/generic"
+mkseam pathgeneric 'impl<S: Q> lunix_iface::store::PackRead for A<S> {
+    fn read_node(&self) {}
+}'
+expect 1 "seams: PackRead through a path without reject_node fails" seams "$sm/pathgeneric"
+mkseam oneline 'impl SpaceGate for A { fn reserve(&self) {} }'
+expect 1 "seams: a one-line impl without try_charge fails" seams "$sm/oneline"
+mkseam onelineok 'impl SpaceGate for A { fn try_charge(&self) {} }'
+expect 0 "seams: a one-line impl with try_charge passes" seams "$sm/onelineok"
+mkseam comment 'impl NodeSource for A {
+    fn read(&self) {}
+} // the end'
+expect 1 "seams: a closing brace with a comment is still the end" seams "$sm/comment"
+mkseam braces 'impl NodeSource for A {
+    fn reject_node(&self) { let s = "}"; f(s); } // a } in a string and a comment {
+}'
+expect 0 "seams: braces in strings and comments do not end an impl early" seams "$sm/braces"
+mkseam unclosed 'impl SpaceGate for A {
+    fn try_charge(&self) {}'
+expect 1 "seams: an impl whose end is not found fails" seams "$sm/unclosed"
+mkseam intests 'impl SegmentStore for A {}'
+mkdir -p "$sm/intests/crates/x/tests" && mv "$sm/intests/crates/x/src/lib.rs" "$sm/intests/crates/x/tests/t.rs"
+expect 0 "seams: impls under tests directories are not checked" seams "$sm/intests"
+
 # --- the ownership base is origin/main, not a stale local main
 repo="$tmp/repo"
 mkdir -p "$repo"
