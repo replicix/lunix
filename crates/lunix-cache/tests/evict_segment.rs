@@ -11,13 +11,13 @@ use std::time::{Duration, Instant};
 
 use evict_common::*;
 use lunix_cache::evict::{Evidence, Role, SegmentConfig, SegmentEvictor};
+use lunix_cache::tier::footer::object_name;
+use lunix_format::segment::ContainerKind;
 use lunix_format::{CommitSeq, SegId};
 use lunix_iface::space::{Freed, LadderStep, LadderStepKind, SpaceGate, SpaceKind, Urgency};
 use lunix_iface::store::SegmentStore;
-use lunix_iface::sync::FenceState;
-use lunix_cache::tier::footer::object_name;
-use lunix_format::segment::ContainerKind;
 use lunix_iface::store::{CommitStore, PinSource};
+use lunix_iface::sync::FenceState;
 use lunix_s3fault::{Calls, Fault, OpKind};
 use miss_common::real::{cells, Fixture};
 use miss_common::MemDisk;
@@ -307,8 +307,7 @@ struct CountingPins {
 
 impl PinSource for CountingPins {
     fn roots(&self) -> lunix_iface::Result<Vec<lunix_iface::store::PinRoot>> {
-        self.reads
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         self.inner.roots()
     }
 }
@@ -349,7 +348,13 @@ fn the_pin_set_is_read_once_per_pass_and_once_per_batch() {
     let f = &cells()[0];
     let r = rig(f);
     let segs = r.published(f, 6);
-    let (ev, pins) = counting_pass(&r, SegmentConfig { batch: 3, ..pass_cfg() });
+    let (ev, pins) = counting_pass(
+        &r,
+        SegmentConfig {
+            batch: 3,
+            ..pass_cfg()
+        },
+    );
     ev.evict(u64::MAX).expect("pass");
     assert_eq!(r.local(&segs), 0);
     assert_eq!(reads(&pins), 3, "one at the start, one per batch");
@@ -402,7 +407,13 @@ fn a_head_error_after_some_proofs_ends_the_pass_and_keeps_the_invariant() {
         let name = object_name(ContainerKind::Segment, segs[2]);
         r.b.fault
             .script(OpKind::Head, &name, Calls::Every, Fault::Status(503));
-        let ev = r.c.evictor(&r.b, SegmentConfig { batch: 3, ..pass_cfg() });
+        let ev = r.c.evictor(
+            &r.b,
+            SegmentConfig {
+                batch: 3,
+                ..pass_cfg()
+            },
+        );
         ev.evict(u64::MAX).expect_err("the pass ends in an error");
         assert_eq!(ev.stats().failed_passes, 1, "{f:?}");
         assert_eq!(r.local(&segs[..2]), 0, "{f:?}: proven members are evicted");
@@ -486,7 +497,10 @@ fn a_pin_or_a_delete_in_the_middle_of_a_batch_is_seen() {
     let segs = r.published(f, 3);
     let (tier, store) = (r.b.tier.clone(), r.c.store.clone());
     let (s0, s1) = (segs[0], segs[1]);
-    let c = Commits { store, codec: r.c.codec };
+    let c = Commits {
+        store,
+        codec: r.c.codec,
+    };
     let ev = hooked_pass(&r, move || {
         tier.delete(s0).expect("GC deletes the first");
         c.put_full(1, &[s1]);
@@ -499,7 +513,10 @@ fn a_pin_or_a_delete_in_the_middle_of_a_batch_is_seen() {
     assert_eq!(st.victim_gone, 1, "the deleted one is dropped");
     assert_eq!(ev.evidence().stats().pinned_after_head, 1);
     let inv = r.b.tier.inventory().expect("inventory");
-    assert!(inv.get(segs[0]).is_none(), "no record for a deleted segment");
+    assert!(
+        inv.get(segs[0]).is_none(),
+        "no record for a deleted segment"
+    );
     assert_eq!(assert_evict_invariant(&r.b, &segs[1..]), 1);
 }
 
@@ -512,10 +529,9 @@ fn a_file_that_vanishes_before_the_door_is_dropped_and_the_batch_goes_on() {
     let f = &cells()[0];
     let r = rig(f);
     let segs = r.published(f, 3);
-    let file = r
-        .b
-        .root
-        .join(lunix_format::paths::local::segment_sealed(segs[0]));
+    let file =
+        r.b.root
+            .join(lunix_format::paths::local::segment_sealed(segs[0]));
     let ev = hooked_pass(&r, move || {
         std::fs::remove_file(file).expect("remove the file");
     });

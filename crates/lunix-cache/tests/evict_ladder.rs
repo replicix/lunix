@@ -13,7 +13,7 @@ use std::time::Duration;
 use evict_common::*;
 use lunix_cache::evict::marks::Marks;
 use lunix_cache::evict::{
-    CacheConfig, Evidence, EvictCacheStep, EvictConfig, EvictGuard, EvictSyncedStep, Evictor, Role,
+    CacheConfig, EvictCacheStep, EvictConfig, EvictGuard, EvictSyncedStep, Evictor, Evidence, Role,
 };
 use lunix_cache::slab::entry::{Key, Kind};
 use lunix_cache::slab::{InsertOutcome, Origin};
@@ -25,10 +25,10 @@ use lunix_iface::space::{
 };
 use lunix_s3fault::OpKind;
 use lunix_space::{LunixSpace, SimFs, SpaceConfig};
+use lunix_testkit::space::{MemSpace, MemSpaceConfig};
 use miss_common::real::{cells, Fixture};
 use miss_common::tier::{wait_until, Opts};
 use miss_common::{settings, MemDisk, EH, FH};
-use lunix_testkit::space::{MemSpace, MemSpaceConfig};
 
 const CLEN: u32 = 100;
 const PER_FILE: u64 = 6;
@@ -161,11 +161,22 @@ fn evict_to_low_watermark() {
         let Freed(got) = ev.trickle_tick().expect("tick");
         let after = r.used();
         assert_eq!(before - after, got, "{f:?}: the ledger agrees");
-        assert!(after <= marks.low(), "{f:?}: {after} above LOW {}: {:?}", marks.low(), ev.stats());
+        assert!(
+            after <= marks.low(),
+            "{f:?}: {after} above LOW {}: {:?}",
+            marks.low(),
+            ev.stats()
+        );
         // A pass stops at LOW, not far below it: within one file and a batch.
         let slack = 2 * (PER_FILE * r.e + FH);
-        assert!(after + slack > marks.low(), "{f:?}: {after} is far below LOW");
-        assert!(ev.stats().trickle_slices > 1, "{f:?}: it looped while it freed");
+        assert!(
+            after + slack > marks.low(),
+            "{f:?}: {after} is far below LOW"
+        );
+        assert!(
+            ev.stats().trickle_slices > 1,
+            "{f:?}: it looped while it freed"
+        );
         // Hysteresis: below HIGH nothing more happens.
         assert_eq!(ev.trickle_tick().expect("tick"), Freed(0), "{f:?}");
         ev.shutdown();
@@ -187,7 +198,10 @@ fn the_urgent_step_frees_want_plus_one_batch_not_down_to_low() {
     // want + one batch (a file's worth), rounded up to a file: far less than
     // the way to LOW.
     let slack = PER_FILE * r.e + FH;
-    assert!(got <= want + PER_FILE * r.e + slack, "{got} is too much for one write");
+    assert!(
+        got <= want + PER_FILE * r.e + slack,
+        "{got} is too much for one write"
+    );
     assert!(before - got > marks.low(), "it did not go down to LOW");
     ev.shutdown();
 }
@@ -243,11 +257,17 @@ fn register_logged(
     };
     gate.register(
         LadderStepKind::EvictCache,
-        mk("evict_cache", Some(Box::new(EvictCacheStep::new(ev.clone())))),
+        mk(
+            "evict_cache",
+            Some(Box::new(EvictCacheStep::new(ev.clone()))),
+        ),
     );
     gate.register(
         LadderStepKind::EvictSynced,
-        mk("evict_synced", Some(Box::new(EvictSyncedStep::new(ev.clone())))),
+        mk(
+            "evict_synced",
+            Some(Box::new(EvictSyncedStep::new(ev.clone()))),
+        ),
     );
     gate.register(LadderStepKind::Compact, mk("compact", None));
     (log, rx)
@@ -265,13 +285,23 @@ fn ladder_order_evict_before_compact() {
     r.fill(117);
     let (ev, _g) = r.evictor(Role::Cache, SLEEPY);
     let (log, rx) = register_logged(&gate, &ev);
-    let w = match gate.reserve(SpaceKind::Segments, 2 * file, None).expect("reserve") {
+    let w = match gate
+        .reserve(SpaceKind::Segments, 2 * file, None)
+        .expect("reserve")
+    {
         ReserveOutcome::Parked(w) => w,
         other => panic!("the volume is full, the write parks: {other:?}"),
     };
     wait_until("the write is granted", || w.state() == WaiterState::Granted);
-    assert_eq!(rx.recv_timeout(Duration::from_secs(30)).ok(), Some("evict_cache"));
-    assert_eq!(*log.lock().expect("log"), ["evict_cache"], "Compact did not run");
+    assert_eq!(
+        rx.recv_timeout(Duration::from_secs(30)).ok(),
+        Some("evict_cache")
+    );
+    assert_eq!(
+        *log.lock().expect("log"),
+        ["evict_cache"],
+        "Compact did not run"
+    );
     ev.shutdown();
     gate.shutdown();
 
@@ -282,11 +312,16 @@ fn ladder_order_evict_before_compact() {
     gate.charge(SpaceKind::Segments, 20 * file).expect("fill");
     let (ev, _g) = r.evictor(Role::Cache, SLEEPY);
     let (log, rx) = register_logged(&gate, &ev);
-    let _parked = gate.reserve(SpaceKind::Segments, file, None).expect("reserve");
+    let _parked = gate
+        .reserve(SpaceKind::Segments, file, None)
+        .expect("reserve");
     for want in ["evict_cache", "evict_synced", "compact"] {
         assert_eq!(rx.recv_timeout(Duration::from_secs(30)).ok(), Some(want));
     }
-    assert_eq!(log.lock().expect("log")[..3], ["evict_cache", "evict_synced", "compact"]);
+    assert_eq!(
+        log.lock().expect("log")[..3],
+        ["evict_cache", "evict_synced", "compact"]
+    );
     ev.shutdown();
     gate.shutdown();
 }
@@ -317,7 +352,8 @@ fn evict_trickle_idle() {
 #[test]
 fn the_trickle_gives_way_to_a_parked_write() {
     let f = &cells()[0];
-    let gate = real_gate(20 * (PER_FILE * (EH + u64::from(f.mode.extent_ovh()) + u64::from(CLEN)) + FH));
+    let gate =
+        real_gate(20 * (PER_FILE * (EH + u64::from(f.mode.extent_ovh()) + u64::from(CLEN)) + FH));
     let r = rig(f, gate.clone());
     r.fill(117);
     gate.charge(SpaceKind::Segments, r.e * 6).expect("fill");
@@ -372,7 +408,10 @@ fn evict_role_store_never() {
         // set_role is idempotent and arms the evictor.
         ev.set_role(Role::Cache);
         ev.set_role(Role::Cache);
-        assert!(cache.run(r.e, Urgency::Urgent).expect("step").0 > 0, "{f:?}");
+        assert!(
+            cache.run(r.e, Urgency::Urgent).expect("step").0 > 0,
+            "{f:?}"
+        );
         ev.shutdown();
     }
 }

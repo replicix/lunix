@@ -383,7 +383,10 @@ fn a_kill_at_any_evict_point_leaves_a_volume_that_is_right() {
                     .expect("reconcile")
                     .forgotten;
                 done.sort();
-                assert_eq!(done, model, "{at}: the reconcile forgot the model's records");
+                assert_eq!(
+                    done, model,
+                    "{at}: the reconcile forgot the model's records"
+                );
                 for (seg, _) in &p.segs {
                     assert!(
                         !(b.tier.size(*seg).expect("size").is_some() && inv.get(*seg).is_some()),
