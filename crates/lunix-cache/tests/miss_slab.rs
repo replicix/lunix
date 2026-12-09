@@ -817,3 +817,24 @@ fn reset_does_not_hold_the_state_lock_across_its_unlinks() {
         "reset left a Cache charge"
     );
 }
+
+/// After a `fatal_io` the gate answers `ReadOnly` to a charge: the slab stops
+/// filling as it does at the soft mark, with a counted skip and no failure or
+/// warning per miss (review 30 N9).
+#[test]
+fn a_read_only_gate_is_a_skipped_insert_not_a_failure() {
+    use lunix_iface::space::SpaceEvents;
+    let dir = tempfile::tempdir().expect("tmp");
+    let g = roomy();
+    let s = open_os(dir.path(), MIB, g.clone());
+    let (k0, k1) = (dkey(0), dkey(1));
+    assert_eq!(s.insert(k0, &payload(&k0)), InsertOutcome::Stored);
+    g.fatal_io("a test");
+    assert!(g.is_read_only());
+    assert_eq!(s.insert(k1, &payload(&k1)), InsertOutcome::NoSpace);
+    let st = s.stats();
+    assert_eq!((st.insert_failures, st.insert_skipped_space), (0, 1));
+    assert!(!s.contains(&k1));
+    // What is cached is still served.
+    assert_eq!(get(&s, &k0), Some(payload(&k0)));
+}

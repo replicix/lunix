@@ -311,7 +311,9 @@ impl Core {
         }
         match r.sidecars.put(id, trailer, envelope) {
             Ok(()) => {}
-            Err(Error::NoSpace) => {}
+            // A full cache or a read-only volume: the footer is fetched again
+            // next time, which costs nothing worth a warning per footer.
+            Err(Error::NoSpace | Error::ReadOnly) => {}
             Err(e) => {
                 tracing::warn!(error = %e, seg = id.raw(), "tier: cannot write a footer sidecar");
             }

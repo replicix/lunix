@@ -629,6 +629,13 @@ impl Slab {
                 bump(&self.counters.insert_skipped_space);
                 return InsertOutcome::NoSpace;
             }
+            // The volume went read-only (`fatal_io`): the cache stops filling,
+            // as it does at the soft mark, instead of a warning and a failure
+            // per miss (review 30 N9).
+            Err(Error::ReadOnly) => {
+                bump(&self.counters.insert_skipped_space);
+                return InsertOutcome::NoSpace;
+            }
             Err(e) => {
                 tracing::warn!(error = %e, "slab: the space gate refused a charge");
                 bump(&self.counters.insert_failures);
