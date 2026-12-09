@@ -1271,6 +1271,12 @@ paths = [
   "crates/lunixd/tests/destage_adapter.rs",
   # Run B (N7): the kernel-claim and ftruncate rules of design note 7 as a tool test.
   "tools/tests/run.sh",
+  # Run C (S15, additions only): the backend add preflight refuses a backend
+  # on a lean volume in integrity or encrypted mode (a typed error in
+  # error.rs), with its tests.
+  "crates/lunix-sync/src/backendadd/preflight.rs",
+  "crates/lunix-sync/src/backendadd/error.rs",
+  "crates/lunix-sync/tests/miss_*.rs",
 ]
 
 [readahead]
