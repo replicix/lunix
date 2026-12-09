@@ -1196,11 +1196,15 @@ impl Slab {
         let mut released = 0u64;
         let mut failure: Option<std::io::Error> = None;
         {
+            // `state` is taken for the short edits only, never across an
+            // unlink or a sync: a reader of `contains` (the flight map, under
+            // its own lock) and every request task that releases a key wait
+            // on it (review 30 S6). `maint`, `cp` and `append` stay, so no
+            // file appears or goes meanwhile.
             let _maint = lock(&self.maint);
             let _cp = lock(&self.cp);
             let mut app = lock(&self.append);
-            let mut st = lock(&self.state);
-            let numbers: Vec<u32> = st.files.keys().copied().collect();
+            let numbers: Vec<u32> = lock(&self.state).files.keys().copied().collect();
             for n in numbers {
                 match self.io.remove(&self.dir.join(file_name(n))) {
                     Ok(()) => {}
@@ -1210,6 +1214,7 @@ impl Slab {
                         continue;
                     }
                 }
+                let mut st = lock(&self.state);
                 if let Some(f) = st.files.remove(&n) {
                     released = released.saturating_add(f.len);
                 }

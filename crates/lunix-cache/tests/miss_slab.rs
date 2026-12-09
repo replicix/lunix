@@ -695,3 +695,117 @@ fn threads_insert_read_remove_and_rewrite_together() {
         }
     }
 }
+
+/// A disk whose first `remove` once armed parks until the test lets it go,
+/// and says when it is parked.
+struct Park {
+    disk: MemDisk,
+    armed: std::sync::atomic::AtomicBool,
+    entered: Mutex<std::sync::mpsc::Sender<()>>,
+    go: Mutex<std::sync::mpsc::Receiver<()>>,
+}
+
+impl std::fmt::Debug for Park {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Park")
+    }
+}
+
+impl lunix_cache::slab::io::SlabIo for Park {
+    fn create_dir_all(&self, dir: &Path) -> std::io::Result<()> {
+        self.disk.create_dir_all(dir)
+    }
+
+    fn list(&self, dir: &Path) -> std::io::Result<Vec<String>> {
+        self.disk.list(dir)
+    }
+
+    fn open(
+        &self,
+        path: &Path,
+        mode: lunix_cache::slab::io::OpenMode,
+    ) -> std::io::Result<Arc<dyn lunix_cache::slab::io::SlabFile>> {
+        self.disk.open(path, mode)
+    }
+
+    fn rename(&self, from: &Path, to: &Path) -> std::io::Result<()> {
+        self.disk.rename(from, to)
+    }
+
+    fn remove(&self, path: &Path) -> std::io::Result<()> {
+        if self.armed.swap(false, Ordering::SeqCst) {
+            self.entered
+                .lock()
+                .expect("entered")
+                .send(())
+                .expect("the test is listening");
+            self.go.lock().expect("go").recv().expect("the test lets go");
+        }
+        self.disk.remove(path)
+    }
+
+    fn sync_dir(&self, dir: &Path) -> std::io::Result<()> {
+        self.disk.sync_dir(dir)
+    }
+}
+
+/// `reset` unlinks the slab's files without the `state` lock: while an unlink
+/// is parked, the lookups the flight map and every request task make still
+/// answer (review 30 S6).
+#[test]
+fn reset_does_not_hold_the_state_lock_across_its_unlinks() {
+    use std::sync::mpsc::channel;
+    let (entered_tx, entered_rx) = channel();
+    let (go_tx, go_rx) = channel();
+    let park = Arc::new(Park {
+        disk: MemDisk::new(),
+        armed: std::sync::atomic::AtomicBool::new(false),
+        entered: Mutex::new(entered_tx),
+        go: Mutex::new(go_rx),
+    });
+    let gate = roomy();
+    let slab = Arc::new(
+        Slab::open(park.clone(), Path::new("vol"), cfg(1 << 20), gate.clone()).expect("open"),
+    );
+    for i in 0..20 {
+        let k = dkey(i);
+        assert_eq!(slab.insert(k, &payload(&k)), InsertOutcome::Stored);
+    }
+    assert!(slab.contains(&dkey(0)));
+
+    park.armed.store(true, Ordering::SeqCst);
+    let resetting = {
+        let s = Arc::clone(&slab);
+        std::thread::spawn(move || s.reset())
+    };
+    entered_rx.recv().expect("reset reached its first unlink");
+
+    // The lookups run on their own thread so that a lock held across the
+    // unlink fails this test by its bound, not by hanging it.
+    let (done_tx, done_rx) = channel();
+    let lookups = {
+        let s = Arc::clone(&slab);
+        std::thread::spawn(move || {
+            let _ = s.contains(&dkey(0));
+            let _ = get(&s, &dkey(1));
+            let _ = s.stats();
+            done_tx.send(()).expect("the test is listening");
+        })
+    };
+    let answered = done_rx.recv_timeout(Duration::from_secs(20));
+    go_tx.send(()).expect("let the unlink go");
+    resetting
+        .join()
+        .expect("reset thread")
+        .expect("reset succeeds");
+    lookups.join().expect("lookup thread");
+    answered.expect("a lookup waited for the unlink: reset held the state lock");
+
+    let st = slab.stats();
+    assert_eq!((st.entries, st.files), (0, 0));
+    assert_eq!(
+        gate.snapshot().by_kind[CACHE.index()],
+        0,
+        "reset left a Cache charge"
+    );
+}
