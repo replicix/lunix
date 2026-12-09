@@ -666,3 +666,68 @@ fn a_restart_charges_what_is_on_disk() {
         "a restart did not charge what exists"
     );
 }
+
+/// Claiming and Fencing park writes, not reads: misses are served, a 404 on a
+/// named object is still corruption (the lease may come back), and the bucket
+/// stays trusted however late the clock is.
+#[test]
+fn claiming_reads_continue() {
+    let f = fixture(CryptoMode::Integrity, 16 << 10, 3);
+    for fence in [
+        FenceState::Claiming,
+        FenceState::Fencing {
+            since: Duration::from_secs(1),
+        },
+    ] {
+        let bed = Bed::sync(&f, Opts::default());
+        let b = build(&f, ContainerKind::Segment, obj(13), 13, 3);
+        let gone = build(&f, ContainerKind::Segment, obj(14), 14, 1);
+        bed.put_sync(&b);
+        bed.tier
+            .inventory()
+            .expect("inventory")
+            .mark_evicted(gone.id, 1 << 20)
+            .expect("named");
+        bed.auth.set_valid_until(Some(Duration::from_secs(100)));
+        bed.auth.set_fence(fence);
+        bed.clock.advance(Duration::from_secs(10_000));
+        let mut out = Vec::new();
+        bed.tier
+            .read_extent(&hint(&b, 1), &mut out)
+            .expect("a miss is served");
+        assert_eq!(out, sealed(&b, 1), "{fence:?}");
+        let mut out = Vec::new();
+        let e = bed
+            .tier
+            .read_extent(&hint(&gone, 0), &mut out)
+            .expect_err("missing");
+        assert_eq!(e.kind(), ErrorKind::Corrupt, "{fence:?}: {e}");
+        assert!(bed.tier.status().remote_trusted, "{fence:?}");
+        assert_eq!(bed.tier.stats().remote_gone_after_fence, 0);
+    }
+}
+
+/// The status reads the fence itself: a tier that was built fenced and has
+/// served nothing yet is already not trusted.
+#[test]
+fn status_of_an_idle_fenced_tier_is_untrusted() {
+    let f = fixture(CryptoMode::Plain, 16 << 10, 3);
+    let bed = Bed::sync(
+        &f,
+        Opts {
+            fenced: true,
+            ..Opts::default()
+        },
+    );
+    assert!(!bed.tier.status().remote_trusted);
+    // A live tier whose lease later fences, past the grace, with no read in
+    // between.
+    let live = Bed::sync(&f, Opts::default());
+    live.auth.set_valid_until(Some(Duration::from_secs(100)));
+    assert!(live.tier.status().remote_trusted);
+    live.auth.set_fence(FenceState::Fenced);
+    live.clock.advance(Duration::from_secs(300));
+    assert!(live.tier.status().remote_trusted, "inside the grace");
+    live.clock.advance(Duration::from_secs(100));
+    assert!(!live.tier.status().remote_trusted, "past the grace");
+}

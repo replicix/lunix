@@ -415,6 +415,8 @@ impl TieredSegments {
     /// The counters and the state of the cache files.
     pub fn status(&self) -> MissStatus {
         let c = &self.shared.core;
+        // A fenced tier that nobody has read from still reports the truth.
+        let _past = c.grace.past_grace();
         MissStatus {
             remote_trusted: c.grace.remote_trusted(),
             miss: c.counters.snapshot(),
