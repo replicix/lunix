@@ -640,12 +640,12 @@ impl SegmentStore for TieredSegments {
             return core.local.delete(seg);
         };
         // Late inserts of fetches that started before this are dropped (N11):
-        // the bump comes first, then the local delete, then the cache's.
+        // the bump comes first, then the cache's steps, and the local delete
+        // last.
         {
             let _w = core::write(&core.gate);
             core.gens.bump((Kind::Data, seg.raw()));
         }
-        let freed = core.local.delete(seg)?;
         let slab = r.slab.remove_segment(seg.raw());
         let side = r.sidecars.remove(seg);
         let inv = r.inventory.forget(seg);
@@ -654,11 +654,14 @@ impl SegmentStore for TieredSegments {
             slab,
             "tier: the cache of a deleted segment was dropped"
         );
-        // Every step was tried; a failure is reported so the caller retries
-        // (the delete is idempotent).
+        // Every cache step was tried; a failure is reported before the local
+        // file goes, so the caller retries (the delete is idempotent) and the
+        // retry still frees the bytes the caller must release (review 30 S3).
+        // A crash between the steps leaves a local segment with no record,
+        // which is harmless.
         side?;
         inv?;
-        Ok(freed)
+        core.local.delete(seg)
     }
 }
 

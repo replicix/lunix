@@ -731,3 +731,39 @@ fn status_of_an_idle_fenced_tier_is_untrusted() {
     live.clock.advance(Duration::from_secs(100));
     assert!(!live.tier.status().remote_trusted, "past the grace");
 }
+
+/// A segment that is local and also named by the inventory (the state M12
+/// leaves if it crashes between `mark_evicted` and the unlink) whose inventory
+/// rewrite fails: `delete` fails before the local file goes, so the bytes it
+/// frees are still there for the retry to report. The collector releases the
+/// `Segments` charge by that figure (review 30 S3).
+#[test]
+fn a_delete_that_fails_on_the_inventory_frees_nothing_and_the_retry_does() {
+    for f in cells() {
+        let bed = Bed::sync(&f, Opts::default());
+        let a = build(&f, ContainerKind::Segment, obj(1), 1, 3);
+        let n = u64::try_from(a.object.len()).expect("len");
+        bed.install_local(&a);
+        bed.inventory_name(a.id, n);
+        assert_eq!(bed.tier.size(a.id).expect("size"), Some(n));
+
+        bed.disk.fail_writes(true);
+        let e = bed.tier.delete(a.id).expect_err("the rewrite fails");
+        assert_eq!(e.kind(), ErrorKind::Io, "{f:?}");
+        assert_eq!(
+            bed.store.size(a.id).expect("local size"),
+            Some(n),
+            "{f:?}: the local file went before the failure"
+        );
+        assert!(bed.tier.inventory().expect("inv").get(a.id).is_some());
+
+        bed.disk.fail_writes(false);
+        assert_eq!(
+            bed.tier.delete(a.id).expect("retry"),
+            n,
+            "{f:?}: the retry lost the freed bytes"
+        );
+        assert_eq!(bed.store.size(a.id).expect("local size"), None);
+        assert!(bed.tier.inventory().expect("inv").get(a.id).is_none());
+    }
+}
