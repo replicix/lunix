@@ -144,6 +144,17 @@ impl Bed {
         Self::build(f, opts, Handle::current(), None, None)
     }
 
+    /// A bed with its own runtime over a local store of its own.
+    pub fn sync_over(f: &Fixture, opts: Opts, local: Local) -> Self {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(3)
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let handle = rt.handle().clone();
+        Self::build(f, opts, handle, Some(rt), Some(local)).expect("build the tier")
+    }
+
     /// A bed on the runtime the caller is in, over a local store of its own.
     pub fn over(f: &Fixture, opts: Opts, local: Local) -> Result<Self, TierError> {
         Self::build(f, opts, Handle::current(), None, Some(local))
@@ -274,6 +285,29 @@ impl Bed {
     /// Installs a container as a local sealed file.
     pub fn install_local(&self, b: &Built) {
         self.store.install(b);
+    }
+
+    /// Names a segment in the inventory as evicted, with its object size.
+    pub fn inventory_name(&self, seg: ObjId, size: u64) {
+        self.tier
+            .inventory()
+            .expect("inventory")
+            .mark_evicted(seg, size)
+            .expect("name the segment");
+    }
+
+    /// Puts an object of `kind` in the bucket from a plain thread.
+    pub fn put_raw(&self, kind: ContainerKind, id: ObjId, bytes: Vec<u8>) {
+        let key = self
+            .scoped()
+            .volume_key(&object_name(kind, id))
+            .expect("key");
+        let rt = self.rt.as_ref().expect("a bed with its own runtime");
+        rt.block_on(
+            self.scoped()
+                .put_plain(&key, Bytes::from(bytes), Lane::Bulk),
+        )
+        .expect("seed the bucket");
     }
 
     pub fn used_cache(&self) -> u64 {

@@ -310,8 +310,21 @@ async fn shutdown_wakes_every_waiter_at_once() {
         before.elapsed() < Duration::from_secs(1),
         "the waiters waited for the deadline"
     );
-    // A read that needs the bucket now fails at once and asks nothing.
-    let ops = bed.reads().len();
+    // A read that needs the bucket now fails at once and asks nothing. The
+    // requests of the other waiters may still be starting when the shutdown
+    // returns: count after the log has been still for a while.
+    let mut ops = bed.reads().len();
+    let mut still = 0;
+    while still < 5 {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        let n = bed.reads().len();
+        if n == ops {
+            still += 1;
+        } else {
+            ops = n;
+            still = 0;
+        }
+    }
     let e = bed
         .tier
         .read_extent_async(&hint(&b, 3))
@@ -319,4 +332,59 @@ async fn shutdown_wakes_every_waiter_at_once() {
         .expect_err("after shutdown");
     assert_eq!(e.kind(), ErrorKind::Closed);
     assert_eq!(bed.reads().len(), ops);
+}
+
+/// A reader that refuses the bytes of a flight that is still running (the
+/// engine's R1 or the map's R2 check, which run after the bytes are handed
+/// over) stops the insert that is still to come: the waiters get their bytes,
+/// the slab never holds them.
+#[tokio::test(start_paused = true)]
+async fn a_refusal_while_the_flight_runs_stops_its_insert() {
+    let f = fixture(CryptoMode::Integrity, 16 << 10, 3);
+    let bed = Bed::here(&f, Opts::patient());
+    let b = build(&f, ContainerKind::Segment, obj(5), 11, 3);
+    bed.put(&b).await;
+    bed.fault
+        .script(Select::AnyGet, "", Calls::Every, Fault::Hold);
+    let h = hint(&b, 1);
+    let tier = bed.tier.clone();
+    let reader = tokio::spawn(async move { tier.read_extent_async(&h).await });
+    // The request is parked at the bucket: the flight exists.
+    for _ in 0..1000 {
+        if bed.tier.in_flight() == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    assert_eq!(bed.tier.in_flight(), 1);
+    bed.tier.reject_extent(&h);
+    for _ in 0..1000 {
+        if bed.fault.release_all() == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    let got = reader
+        .await
+        .expect("join")
+        .expect("the waiter has its bytes");
+    assert_eq!(got.as_ref(), sealed(&b, 1).as_slice());
+    bed.settle_async().await;
+    assert!(
+        !bed.tier
+            .slab()
+            .expect("slab")
+            .contains(&lunix_cache::slab::entry::Key::data(&h)),
+        "the refused bytes were inserted behind the refusal"
+    );
+    assert_eq!(bed.tier.stats().inserts_skipped_rejected, 1);
+    // A later read of the same extent is a miss again, and now it is kept.
+    bed.fault.clear();
+    bed.tier.read_extent_async(&h).await.expect("a later read");
+    bed.settle_async().await;
+    assert!(bed
+        .tier
+        .slab()
+        .expect("slab")
+        .contains(&lunix_cache::slab::entry::Key::data(&h)));
 }

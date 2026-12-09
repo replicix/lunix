@@ -44,6 +44,7 @@ use crate::miss_common::MemDisk;
 #[path = "../../../lunix-engine/tests/common/mod.rs"]
 pub mod ecommon;
 
+#[allow(unused_imports, reason = "each test target uses a part")]
 pub use ecommon::{pattern, Running, Vol};
 
 pub trait Both: SegmentStore + PackRead {}
@@ -106,6 +107,7 @@ impl SegmentStore for HideLocal {
     }
 
     fn read_extent(&self, hint: &Hint, out: &mut Vec<u8>) -> Result<()> {
+        ecommon::not_on_queue("the tier");
         if self.seg_hidden(hint.seg) {
             return Err(Error::NotFound { what: "segment" });
         }
@@ -113,6 +115,7 @@ impl SegmentStore for HideLocal {
     }
 
     fn read_extent_cached(&self, hint: &Hint, out: &mut Vec<u8>) -> Result<()> {
+        ecommon::not_on_queue("the tier");
         if self.seg_hidden(hint.seg) {
             return Err(Error::NotFound { what: "segment" });
         }
@@ -133,6 +136,7 @@ impl SegmentStore for HideLocal {
     }
 
     fn footer(&self, seg: ObjId) -> Result<FooterBody> {
+        ecommon::not_on_queue("the tier");
         if self.seg_hidden(seg) {
             return Err(Error::NotFound { what: "segment" });
         }
@@ -164,6 +168,7 @@ impl SegmentStore for HideLocal {
 
 impl PackRead for HideLocal {
     fn read_node(&self, loc: NodeLoc, out: &mut Vec<u8>) -> Result<()> {
+        ecommon::not_on_queue("the tier");
         if self.pack_hidden(loc.pack) {
             return Err(Error::NotFound { what: "map pack" });
         }
