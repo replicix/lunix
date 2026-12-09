@@ -86,7 +86,11 @@ fn evict_never_calls_delete() {
         ev.evict(u64::MAX).expect("pass");
         assert_eq!(r.local(&segs), 0, "{f:?}: all were published and cold");
         assert_eq!(r.b.count(OpKind::Delete), 0, "{f:?}");
-        assert_eq!(r.b.count(OpKind::Put), 4, "{f:?}: only the test's own uploads");
+        assert_eq!(
+            r.b.count(OpKind::Put),
+            4,
+            "{f:?}: only the test's own uploads"
+        );
         let ops = r.b.bucket.ops();
         let after: Vec<_> = ops[before..].iter().map(|o| o.kind).collect();
         assert!(
@@ -128,7 +132,11 @@ fn the_pass_frees_about_what_was_asked() {
     let ev = r.c.evictor(&r.b, pass_cfg());
     let Freed(n) = ev.evict(1).expect("pass");
     assert!(n > 0);
-    assert_eq!(ev.stats().evicted, 1, "one victim covers a want of one byte");
+    assert_eq!(
+        ev.stats().evicted,
+        1,
+        "one victim covers a want of one byte"
+    );
     assert_eq!(r.local(&segs), 5);
 }
 
@@ -272,7 +280,11 @@ fn head_errors_do_not_stall_the_ladder() {
         .expect("Compact ran after the failing EvictSynced step");
     // One HEAD failed and ended the pass; Compact ran within about one
     // request's timeouts, not eight.
-    assert_eq!(ev.evidence().stats().heads, 1, "the pass ended on the first error");
+    assert_eq!(
+        ev.evidence().stats().heads,
+        1,
+        "the pass ended on the first error"
+    );
     assert!(
         ran.duration_since(t0) < Duration::from_secs(20),
         "{:?}",

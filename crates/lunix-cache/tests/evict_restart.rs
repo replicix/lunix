@@ -76,7 +76,10 @@ fn a_record_whose_file_is_still_there_is_forgotten_and_one_whose_file_is_gone_is
         // Segment 1 is evicted for good. Segments 2 and 3 are killed between
         // the record and the unlink (prepared, never committed).
         r.b.tier.evict_segment(segs[0]).expect("evict");
-        let tickets = segs[1..].iter().map(|s| r.b.tier.proven_ticket(*s)).collect();
+        let tickets = segs[1..]
+            .iter()
+            .map(|s| r.b.tier.proven_ticket(*s))
+            .collect();
         let batch = r.b.tier.evict_prepare(tickets).expect("prepare");
         assert_eq!(batch.ready(), segs[1..]);
         drop(batch);
@@ -87,14 +90,20 @@ fn a_record_whose_file_is_still_there_is_forgotten_and_one_whose_file_is_gone_is
         }
         let done = restart::reconcile(&r.b.tier).expect("reconcile");
         assert_eq!(done.forgotten, segs[1..], "{f:?}");
-        assert!(inv.get(segs[1]).is_none() && inv.get(segs[2]).is_none(), "{f:?}");
+        assert!(
+            inv.get(segs[1]).is_none() && inv.get(segs[2]).is_none(),
+            "{f:?}"
+        );
         assert_eq!(
             inv.get(segs[0]).map(|e| e.state),
             Some(State::Evicted),
             "{f:?}: a record with no file is never touched"
         );
         // Idempotent.
-        assert!(restart::reconcile(&r.b.tier).expect("again").forgotten.is_empty());
+        assert!(restart::reconcile(&r.b.tier)
+            .expect("again")
+            .forgotten
+            .is_empty());
         assert_evict_invariant(&r.b, &segs);
     }
 }
@@ -192,7 +201,11 @@ fn insert_main_puts_a_key_in_main_with_no_heat_and_keeps_a_tracked_one() {
     assert_eq!(p.frequency(&1), Some(0));
     assert!(p.touch(&1));
     p.insert_main(1, 10);
-    assert_eq!(p.frequency(&1), Some(1), "a tracked key is left where it is");
+    assert_eq!(
+        p.frequency(&1),
+        Some(1),
+        "a tracked key is left where it is"
+    );
     // Oldest first.
     let v = p.evict().expect("a victim");
     assert_eq!(v.key(), 2, "1 was touched and gets a second chance");

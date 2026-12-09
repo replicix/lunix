@@ -243,7 +243,11 @@ fn open_read_survives_eviction() {
         std::fs::File::from(loc.fd.try_clone().expect("dup"))
             .read_exact_at(&mut held, loc.offset)
             .expect("pread on the open fd");
-        assert_eq!(held[..], object[off..off + held.len()], "{f:?}: the open fd");
+        assert_eq!(
+            held[..],
+            object[off..off + held.len()],
+            "{f:?}: the open fd"
+        );
 
         // A read that opens after the unlink: both views are served from the
         // bucket, with the object's bytes.
@@ -252,10 +256,17 @@ fn open_read_survives_eviction() {
             let mut out = Vec::new();
             view.read_extent(&hint, &mut out)
                 .unwrap_or_else(|e| panic!("{f:?} {name}: {e}"));
-            assert_eq!(out[..len.min(out.len())], object[off..off + len.min(out.len())], "{f:?} {name}");
+            assert_eq!(
+                out[..len.min(out.len())],
+                object[off..off + len.min(out.len())],
+                "{f:?} {name}"
+            );
             assert!(!out.is_empty());
         }
-        assert!(r.b.count(OpKind::Get) + r.b.count(OpKind::GetRange) > gets, "{f:?}");
+        assert!(
+            r.b.count(OpKind::Get) + r.b.count(OpKind::GetRange) > gets,
+            "{f:?}"
+        );
 
         // The reopen case: a new process, a read that opens after the unlink.
         drop(ev);
@@ -266,7 +277,11 @@ fn open_read_survives_eviction() {
             let mut out = Vec::new();
             view.read_extent(&hint, &mut out)
                 .unwrap_or_else(|e| panic!("{f:?} reopen {name}: {e}"));
-            assert_eq!(out[..len.min(out.len())], object[off..off + len.min(out.len())], "{f:?} reopen {name}");
+            assert_eq!(
+                out[..len.min(out.len())],
+                object[off..off + len.min(out.len())],
+                "{f:?} reopen {name}"
+            );
         }
         // The raw local store has no such segment any more: that is why every
         // reader must go through the tier (the arming precondition of M16).
@@ -294,8 +309,14 @@ fn local_only_never_evicts() {
             Arc::new(c.store.clone()),
             Arc::new(c.codec),
         );
-        let pass = SegmentEvictor::open(b.tier.clone(), ev, b.auth.clone(), b.clock.clone(), pass_cfg())
-            .expect("open");
+        let pass = SegmentEvictor::open(
+            b.tier.clone(),
+            ev,
+            b.auth.clone(),
+            b.clock.clone(),
+            pass_cfg(),
+        )
+        .expect("open");
         assert_eq!(pass.tracked(), 3, "{f:?}: the policy is full of segments");
         assert_eq!(pass.evict(u64::MAX).expect("pass"), Freed(0), "{f:?}");
         for s in &segs {
@@ -305,7 +326,9 @@ fn local_only_never_evicts() {
         assert_eq!(pass.evidence().stats().heads, 0, "{f:?}");
         assert!(b.tier.inventory().is_none() && b.tier.sidecars().is_none());
         // The door refuses too.
-        b.tier.evict_ticket(segs[0]).expect_err("no backend, no ticket");
+        b.tier
+            .evict_ticket(segs[0])
+            .expect_err("no backend, no ticket");
         // Eviction was the only thing that could make a segment absent.
         assert_eq!(b.tier.stats().evicted_segments, 0, "{f:?}");
         drop(b.rt);

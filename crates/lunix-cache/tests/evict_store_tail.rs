@@ -208,7 +208,10 @@ fn the_default_segment_tail_is_unsupported() {
         ) -> lunix_iface::Result<lunix_iface::store::ExtentLocation> {
             unreachable!("not used")
         }
-        fn footer(&self, _: lunix_format::SegId) -> lunix_iface::Result<lunix_format::segment::FooterBody> {
+        fn footer(
+            &self,
+            _: lunix_format::SegId,
+        ) -> lunix_iface::Result<lunix_format::segment::FooterBody> {
             unreachable!("not used")
         }
         fn list(&self) -> lunix_iface::Result<Vec<SegmentInfo>> {

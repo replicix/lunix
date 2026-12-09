@@ -161,7 +161,10 @@ fn a_failed_unlink_sync_releases_the_bytes_and_a_failed_unlink_does_not() {
         .expect("prepare");
     fb.store.set(DeleteMode::FailAfter);
     let results = b.tier.evict_commit(batch);
-    assert_eq!(evicted(results[0].1.as_ref().expect("evicted").to_owned()), size);
+    assert_eq!(
+        evicted(results[0].1.as_ref().expect("evicted").to_owned()),
+        size
+    );
     assert!(!b.is_local(segs[0]));
     assert_eq!(b.segments_charged(), before - size, "Segments ledger");
     let st = b.tier.stats();
@@ -272,7 +275,10 @@ fn a_failed_inventory_write_unlinks_nothing_and_a_retry_works() {
         evicted(r.expect("commit"));
     }
     assert!(!b.tier.inventory().expect("inventory").disk_unknown());
-    assert_eq!(cache_charged(b), b.tier.sidecars().expect("s").stats().bytes);
+    assert_eq!(
+        cache_charged(b),
+        b.tier.sidecars().expect("s").stats().bytes
+    );
 }
 
 #[test]
@@ -326,7 +332,10 @@ fn the_sidecar_directory_is_synced_before_the_inventory_before_the_unlink() {
         .rposition(|l| l == "sync_dir:cache")
         .unwrap_or_else(|| panic!("no cache dir sync in {log:?}"));
     let unlink = at("unlink");
-    assert!(sidecar_dir < inv_rename && inv_rename < inv_sync && inv_sync < unlink, "{log:?}");
+    assert!(
+        sidecar_dir < inv_rename && inv_rename < inv_sync && inv_sync < unlink,
+        "{log:?}"
+    );
     // The power goes after the unlink: the sidecar and the record are there.
     fb.disk.crash();
     let sc = lunix_cache::inventory::sidecar::Sidecars::open(Arc::new(fb.disk.clone()), &b.root)
@@ -348,11 +357,9 @@ fn a_power_loss_after_prepare_keeps_every_sidecar_and_record() {
         assert_eq!(batch.ready(), segs);
         // Unsynced bytes and names are gone; what the steps synced is there.
         fb.disk.crash();
-        let sc = lunix_cache::inventory::sidecar::Sidecars::open(
-            Arc::new(fb.disk.clone()),
-            &b.root,
-        )
-        .expect("reopen the sidecars");
+        let sc =
+            lunix_cache::inventory::sidecar::Sidecars::open(Arc::new(fb.disk.clone()), &b.root)
+                .expect("reopen the sidecars");
         assert_eq!(sc.ids(), segs, "{f:?}");
         for s in &segs {
             assert!(

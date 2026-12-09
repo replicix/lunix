@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 use evict_common::*;
 use lunix_cache::evict::{Evidence, Pin, PinReason, Verdict};
 use lunix_format::commit::{
-    Commit, CommonHeader, Delta, DeltaRef, Full, RecordsCodec, RefKind, CommitKind,
+    Commit, CommitKind, CommonHeader, Delta, DeltaRef, Full, RecordsCodec, RefKind,
 };
 use lunix_format::{CommitSeq, Epoch, SegId, TimeMs, WriteSeq};
 use lunix_iface::crypto::CommitCodec;
@@ -139,11 +139,7 @@ impl World {
         self.evidence_over(Arc::new(self.store.clone()), Arc::new(self.store.clone()))
     }
 
-    fn evidence_over(
-        &self,
-        commits: Arc<dyn CommitStore>,
-        pins: Arc<dyn PinSource>,
-    ) -> Evidence {
+    fn evidence_over(&self, commits: Arc<dyn CommitStore>, pins: Arc<dyn PinSource>) -> Evidence {
         Evidence::new(
             self.b.tier.clone(),
             self.b.auth.clone(),
@@ -161,7 +157,9 @@ impl World {
     }
 
     fn put(&self, seq: u64, bytes: Vec<u8>) {
-        self.store.put(CommitSeq(seq), &bytes).expect("put a commit");
+        self.store
+            .put(CommitSeq(seq), &bytes)
+            .expect("put a commit");
     }
 
     fn verdict(&self, ev: &Evidence, seg: SegId, size: u64) -> Verdict {
@@ -203,7 +201,11 @@ fn a_commit_above_the_tip_pins_its_segments_with_no_request() {
         assert_eq!(w.verdict(&ev, x, xs), above(false), "{f:?}");
         assert_eq!(w.heads(), heads, "{f:?}: no request for a pinned segment");
         // Y is named by commit 1, at the tip: published, so evictable.
-        assert_eq!(w.verdict(&ev, y, ys), Verdict::Evictable { size: ys }, "{f:?}");
+        assert_eq!(
+            w.verdict(&ev, y, ys),
+            Verdict::Evictable { size: ys },
+            "{f:?}"
+        );
         let st = ev.stats();
         assert_eq!((st.pinned_above_tip, st.heads, st.evictable), (1, 1, 1));
     }
@@ -233,7 +235,12 @@ fn a_delta_above_the_tip_pins_the_segments_it_references() {
 
 #[test]
 fn a_root_pins_the_segments_of_its_commit() {
-    for kind in [PinKind::Unpublished, PinKind::Snapshot, PinKind::Reader, PinKind::Hold] {
+    for kind in [
+        PinKind::Unpublished,
+        PinKind::Snapshot,
+        PinKind::Reader,
+        PinKind::Hold,
+    ] {
         let f = &cells()[0];
         let w = world(f);
         let (x, xs) = w.segment(f, 1);
@@ -302,7 +309,11 @@ fn the_head_is_one_request_and_its_size_is_compared() {
         // The bucket holds another size.
         let (z, zs) = w.segment(&f, 2);
         w.b.upload_bytes(z, vec![0u8; usize::try_from(zs).expect("size") + 5]);
-        assert_eq!(w.verdict(&ev, z, zs), Verdict::Unproven, "{f:?}: other size");
+        assert_eq!(
+            w.verdict(&ev, z, zs),
+            Verdict::Unproven,
+            "{f:?}: other size"
+        );
 
         // Not in the bucket.
         let m = w.b.seal(&f, 3, 2);
@@ -340,7 +351,9 @@ fn a_commit_that_appears_while_the_head_is_out_pins_the_segment() {
             lists: AtomicUsize::new(0),
             at: 2,
             hook: Mutex::new(Some(Box::new(move || {
-                store.put(CommitSeq(1), &commit).expect("the commit appears");
+                store
+                    .put(CommitSeq(1), &commit)
+                    .expect("the commit appears");
             }))),
         });
         let ev = w.evidence_over(racy, Arc::new(w.store.clone()));

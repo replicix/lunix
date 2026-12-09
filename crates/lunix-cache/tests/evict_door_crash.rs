@@ -154,10 +154,7 @@ fn child_body() {
         segs.push(seg);
     }
     log(&progress, "S 0");
-    let tickets: Vec<_> = segs[..2]
-        .iter()
-        .map(|s| b.tier.proven_ticket(*s))
-        .collect();
+    let tickets: Vec<_> = segs[..2].iter().map(|s| b.tier.proven_ticket(*s)).collect();
     let batch = b.tier.evict_prepare(tickets).expect("prepare");
     for (_, r) in b.tier.evict_commit(batch) {
         assert!(matches!(r.expect("commit"), EvictOutcome::Evicted { .. }));
@@ -407,7 +404,11 @@ fn the_evict_points_are_registered_once() {
     let src =
         std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tier/evict.rs"))
             .expect("source");
-    for p in ["evict.before_sidecar", "evict.before_unlink", "evict.after_unlink"] {
+    for p in [
+        "evict.before_sidecar",
+        "evict.before_unlink",
+        "evict.after_unlink",
+    ] {
         assert!(
             src.contains(&format!("crashpoint!(\"{p}\")")),
             "{p} is not in the door any more"

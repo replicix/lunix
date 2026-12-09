@@ -195,10 +195,7 @@ fn a_batch_is_one_inventory_rewrite_and_all_is_durable_before_any_unlink() {
         b.upload(*s);
     }
     let writes = b.tier.inventory().expect("inventory").stats().writes;
-    let tickets: Vec<_> = segs
-        .iter()
-        .map(|s| b.tier.proven_ticket(*s))
-        .collect();
+    let tickets: Vec<_> = segs.iter().map(|s| b.tier.proven_ticket(*s)).collect();
     let batch = b.tier.evict_prepare(tickets).expect("prepare");
     assert_eq!(batch.ready(), segs);
     assert_eq!(
