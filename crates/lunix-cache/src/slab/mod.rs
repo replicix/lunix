@@ -299,7 +299,7 @@ fn bump(c: &AtomicU64) {
 }
 
 /// Length of the entry a key implies, header included.
-fn entry_len(key: &Key, ovh: u32) -> Option<u64> {
+pub(crate) fn entry_len(key: &Key, ovh: u32) -> Option<u64> {
     key.payload_len(ovh)
         .map(|p| ENTRY_HEADER_LEN as u64 + u64::from(p))
 }

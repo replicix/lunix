@@ -35,7 +35,9 @@
 //! stops it instead of finding nothing to remove.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{
+    Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard,
+};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -59,7 +61,7 @@ use super::fetch::{timeout_error, Fetcher};
 use super::flight::{FlightMap, Item, Join, SegGens, SegToken};
 use super::stats::{bump, Counters};
 use super::verify::{check_data, check_node, VerifyError};
-use super::TierConfig;
+use super::{CacheEvents, TierConfig};
 
 pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
@@ -187,6 +189,7 @@ pub(crate) struct Core {
     pub(crate) rebuild: Mutex<()>,
     pub(crate) gate: RwLock<()>,
     pub(crate) reset_gen: AtomicU64,
+    pub(crate) events: OnceLock<Arc<dyn CacheEvents>>,
     pub(crate) grace: Grace,
     pub(crate) rt: Handle,
 }
@@ -213,6 +216,9 @@ impl Core {
         match self.local.read_extent(hint, out) {
             Ok(()) => {
                 bump(&self.counters.local_hits);
+                if let Some(ev) = self.events.get() {
+                    ev.local_hit(hint.seg);
+                }
                 return Ok(true);
             }
             Err(Error::NotFound { .. }) => {}
@@ -238,6 +244,9 @@ impl Core {
         };
         if hit {
             bump(&self.counters.slab_hits);
+            if let Some(ev) = self.events.get() {
+                ev.slab_hit(key);
+            }
         }
         hit
     }
@@ -279,7 +288,14 @@ impl Core {
         } else {
             crate::slab::Origin::Demand
         };
-        let _outcome = r.slab.insert_as(*f.key(), bytes, origin);
+        let outcome = r.slab.insert_as(*f.key(), bytes, origin);
+        if outcome == crate::slab::InsertOutcome::Stored {
+            if let (Some(ev), Some(len)) =
+                (self.events.get(), crate::slab::entry_len(f.key(), self.ovh))
+            {
+                ev.inserted(f.key(), len, origin);
+            }
+        }
     }
 
     /// A reader refused the bytes of `key` (R1, R2): stops an insert of them
@@ -293,7 +309,11 @@ impl Core {
         self.flights.reject(key);
         // Best effort: a copy that stays is refused again by the same check
         // on its next read.
-        let _removed = r.slab.remove(key);
+        if r.slab.remove(key) {
+            if let Some(ev) = self.events.get() {
+                ev.removed(key);
+            }
+        }
     }
 
     /// True while a flight that started in reset generation `reset_gen` with

@@ -55,7 +55,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::atomic::AtomicU64;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -79,7 +79,7 @@ use crate::inventory::sidecar::{SidecarStats, Sidecars};
 use crate::inventory::{Inventory, InventoryStats};
 use crate::slab::entry::{Key, Kind};
 use crate::slab::io::SlabIo;
-use crate::slab::{Slab, SlabConfig, SlabStats};
+use crate::slab::{Origin, Slab, SlabConfig, SlabStats};
 
 use self::core::{lock, Core, Grace, Remote};
 use self::fetch::Fetcher;
@@ -199,6 +199,33 @@ pub struct MissStatus {
     pub inventory: Option<InventoryStats>,
     /// The footer sidecars, when there is a backend.
     pub sidecars: Option<SidecarStats>,
+}
+
+/// What the tier tells its cache policy (M12). Every method is a plain
+/// notification: it returns nothing, never fails, and must not call back into
+/// the tier or the slab. They run on the read helper threads and on the
+/// request tasks' blocking threads, some with the persist gate held (`inserted`
+/// for reading, `reset` for writing), so an implementation takes only its own
+/// short lock and does no I/O.
+///
+/// An entry the slab drops by itself (one that failed its checks on a read,
+/// or a file rewrite that dropped a bad copy) is not announced: the policy may
+/// still name it, and a removal of it finds nothing.
+pub trait CacheEvents: Send + Sync + std::fmt::Debug {
+    /// An extent was stored in the slab. `bytes` is what it takes in its slab
+    /// file (header included), the unit of [`Slab::entries_by_age`].
+    fn inserted(&self, key: &Key, bytes: u64, origin: Origin);
+    /// A lookup was served from the slab.
+    fn slab_hit(&self, key: &Key);
+    /// A read was served from the local sealed segment `seg`.
+    fn local_hit(&self, seg: SegId);
+    /// The slab entry `key` was removed (a reader refused its bytes).
+    fn removed(&self, key: &Key);
+    /// The segment or pack `seg` was deleted: its local file is gone and every
+    /// slab entry of it was removed.
+    fn removed_segment(&self, seg: SegId);
+    /// The cache was reset: the slab holds nothing and no segment is known.
+    fn reset(&self);
 }
 
 struct Shared {
@@ -332,6 +359,7 @@ impl TieredSegments {
             rebuild: Mutex::new(()),
             gate: RwLock::new(()),
             reset_gen: AtomicU64::new(0),
+            events: OnceLock::new(),
             grace: Grace::new(deps.authority, deps.clock, cfg.remote_grace),
             rt: deps.runtime.clone(),
         });
@@ -409,6 +437,23 @@ impl TieredSegments {
     /// The tier's footer sidecars (`None` without a backend).
     pub fn sidecars(&self) -> Option<&Sidecars> {
         self.shared.core.remote.as_ref().map(|r| &r.sidecars)
+    }
+
+    /// Installs the receiver of the cache events (M12's policies). It is set
+    /// once, after the tier is built and before the first read: a tier
+    /// without one announces nothing. A tier without a backend has no cache
+    /// and announces nothing either.
+    ///
+    /// # Errors
+    /// `Invalid` when events were set already (nothing changed).
+    pub fn set_events(&self, events: Arc<dyn CacheEvents>) -> Result<()> {
+        self.shared
+            .core
+            .events
+            .set(events)
+            .map_err(|_| Error::Invalid {
+                why: "cache events are already set",
+            })
     }
 
     /// The live counters, for readahead (M11) to count into.
@@ -673,6 +718,9 @@ impl SegmentStore for TieredSegments {
             core.gens.bump((Kind::Data, seg.raw()));
         }
         let slab = r.slab.remove_segment(seg.raw());
+        if let Some(ev) = core.events.get() {
+            ev.removed_segment(seg);
+        }
         let side = r.sidecars.remove(seg);
         let inv = r.inventory.forget(seg);
         tracing::debug!(
@@ -760,6 +808,9 @@ impl TieredSegments {
         core.reset_gen
             .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         let slab = r.slab.reset();
+        if let Some(ev) = core.events.get() {
+            ev.reset();
+        }
         let side = r.sidecars.reset();
         let inv = r.inventory.reset();
         // Only a reset that cleared everything makes the bucket trusted
