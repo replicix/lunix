@@ -17,9 +17,10 @@
 //! # Whole objects (S13, S6b)
 //!
 //! A request the planner made whole is verified by the footer in the object's
-//! own tail. A region whose `seg_hash` differs from the footer's serves the
-//! wanted extents that verify on their own (counted `seg_hash_failures`; no
-//! sidecar is written from it). A size the inventory had wrong makes the GET
+//! own tail, and that footer is persisted as a sidecar once the region matches
+//! its `seg_hash`. A region whose `seg_hash` differs from the footer's serves
+//! the wanted extents that verify on their own (counted `seg_hash_failures`;
+//! no sidecar is written from it). A size the inventory had wrong makes the GET
 //! fail or the object differ in length: one HEAD, one retry, and the corrected
 //! size is stored.
 
@@ -28,6 +29,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use bytes::Bytes;
+use lunix_format::segment::{split_container, Trailer};
 use lunix_format::ObjId;
 use lunix_iface::Error;
 use lunix_s3::ObjectKey;
@@ -36,7 +38,7 @@ use tokio::task::{JoinError, JoinSet};
 use crate::slab::entry::{Key, Kind};
 
 use super::core::{container_kind, Core};
-use super::flight::{Dispatch, Flight, FlightError, Item, RequestGuard};
+use super::flight::{Dispatch, Flight, FlightError, Item, RequestGuard, SegToken};
 use super::footer::{check_seg_hash, open_whole};
 use super::plan::{highest, plan, Fetch, PlanConfig, Request, Want};
 use super::stats::bump;
@@ -309,7 +311,8 @@ impl Core {
                     return;
                 }
             };
-            if check_seg_hash(&footer, region).is_err() {
+            let hash_ok = check_seg_hash(&footer, region).is_ok();
+            if !hash_ok {
                 // The wanted extents are still checked one by one below, and
                 // nothing from this object is kept as a footer.
                 bump(&self.counters.seg_hash_failures);
@@ -334,8 +337,42 @@ impl Core {
                     bytes: slice(&region, p.at, p.len),
                 })
                 .collect();
+            // The claim the sidecar is persisted under, taken while the
+            // flights are still held.
+            let claim = guard
+                .flight(0)
+                .map(|f| (Arc::clone(f.token()), f.reset_gen()));
             self.deliver_checked(key, req, guard, parts).await;
+            // The footer was authenticated above and the whole region matches
+            // it: the sidecar costs the next mark its two footer GETs
+            // (review 31 S1). After the waiters were answered, and not when
+            // the region failed its hash (S13).
+            if let (true, Some((token, reset_gen))) = (hash_ok, claim) {
+                self.persist_whole_footer(&token, reset_gen, id, footer.trailer, object)
+                    .await;
+            }
             return;
+        }
+    }
+
+    /// Writes the sidecar of the footer of an authenticated whole object.
+    async fn persist_whole_footer(
+        self: &Arc<Self>,
+        token: &Arc<SegToken>,
+        reset_gen: u64,
+        id: ObjId,
+        trailer: Trailer,
+        object: Bytes,
+    ) {
+        let token = Arc::clone(token);
+        let put = self
+            .blocking(move |c| match split_container(&object) {
+                Ok(parts) => c.persist_sidecar(&token, reset_gen, id, &trailer, parts.footer),
+                Err(e) => tracing::warn!(error = %e, "tier: a whole object does not split"),
+            })
+            .await;
+        if let Err(e) = put {
+            tracing::warn!(error = %e, "tier: the sidecar step failed");
         }
     }
 

@@ -7,6 +7,7 @@ mod miss_common;
 
 use lunix_format::segment::ContainerKind;
 use lunix_format::{CryptoMode, Hint};
+use lunix_iface::store::SegmentStore;
 use lunix_iface::ErrorKind;
 use lunix_s3fault::OpKind;
 use miss_common::real::{build, fixture, obj, Built};
@@ -113,6 +114,14 @@ fn whole_segment_over_half() {
     assert_eq!(bed.count(OpKind::GetRange), 0);
     // Only the wanted extents are cached.
     assert_eq!(bed.tier.status().slab.expect("slab").entries, 6);
+    // The footer in the object's own tail was persisted: a mark that wants it
+    // next makes no request (review 31 S1).
+    assert_eq!(bed.tier.sidecars().expect("sidecars").stats().files, 1);
+    let before = bed.reads().len();
+    let body = bed.tier.footer(b.id).expect("footer from the sidecar");
+    assert_eq!(body.entries.len(), b.extents.len());
+    assert_eq!(bed.reads().len(), before, "footer() asked the bucket");
+    assert_eq!(bed.tier.stats().footer_sidecar_hits, 1);
     // Five of ten is below half: ranged.
     let bed = Bed::sync(&f, Opts::default());
     bed.put_sync(&b);
@@ -166,6 +175,11 @@ fn whole_segment_seg_hash_checked() {
         check(&bed, &b, &[0, 1, 2, 3, 4, 5]);
         assert_eq!(bed.tier.stats().seg_hash_failures, 1, "{mode:?}");
         assert_eq!(bed.count(OpKind::Get), 1);
+        assert_eq!(
+            bed.tier.sidecars().expect("sidecars").stats().files,
+            0,
+            "{mode:?}: a footer was kept from a region that failed its hash"
+        );
         // A flip in a wanted extent: that extent is refused, the rest served.
         let bed = Bed::sync(&f, Opts::default());
         damage(2, &bed);
