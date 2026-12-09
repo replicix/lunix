@@ -10,7 +10,7 @@ mod common;
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use lunix_format::local::OnFull;
 use lunix_iface::clock::ManualClock;
@@ -146,12 +146,10 @@ fn try_charge_leaves_the_gate_untouched() {
         "no counter, waiter or state of the write path moved"
     );
 
-    // The ladder is a thread: give a wrongly kicked run a bounded real time.
-    let until = Instant::now() + Duration::from_millis(300);
-    while Instant::now() < until {
-        assert_eq!(g.ladder_runs(), 0, "try_charge kicked the ladder");
-        std::thread::yield_now();
-    }
+    // A kick is counted by the thread that asks, before the call returns, so
+    // this needs no wait for the ladder thread (and so no real time).
+    assert_eq!(g.ladder_kicks(), 0, "try_charge kicked the ladder");
+    assert_eq!(g.ladder_runs(), 0);
     assert_eq!(runs.load(Ordering::SeqCst), 0);
 
     // The oracle is live: a plain reservation does move the same figures.
@@ -171,6 +169,14 @@ fn try_charge_leaves_the_gate_untouched() {
         twin.snapshot().throttle.ingest_rate > 0,
         "a reservation shows in the ingest rate"
     );
+    // ... and one that does not fit parks and kicks the ladder: the counter
+    // the silence above was read from is live.
+    assert_eq!(twin.ladder_kicks(), 0);
+    assert!(matches!(
+        twin.reserve(K, 4 * GIB, None).expect("reserve"),
+        ReserveOutcome::Parked(_)
+    ));
+    assert_eq!(twin.ladder_kicks(), 1, "a parked reservation kicks the ladder");
 }
 
 #[test]

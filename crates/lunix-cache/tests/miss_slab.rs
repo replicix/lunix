@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use lunix_cache::slab::entry::Key;
 use lunix_cache::slab::{InsertOutcome, Maintained, Slab};
@@ -141,11 +141,10 @@ fn cache_insert_leaves_gate_untouched() {
         ),
         "no counter, waiter or state of the write path moved"
     );
-    let until = Instant::now() + Duration::from_millis(300);
-    while Instant::now() < until {
-        assert_eq!(g.ladder_runs(), 0, "an insert kicked the ladder");
-        std::thread::yield_now();
-    }
+    // A kick is counted by the thread that asks, before the call returns: no
+    // wait for the ladder thread, no real time.
+    assert_eq!(g.ladder_kicks(), 0, "an insert kicked the ladder");
+    assert_eq!(g.ladder_runs(), 0);
     assert_eq!(runs.load(Ordering::SeqCst), 0);
 
     // The oracle is live: a plain reservation moves the same figures.
@@ -163,6 +162,15 @@ fn cache_insert_leaves_gate_untouched() {
     ck2.advance(Duration::from_secs(1));
     twin.tick();
     assert!(twin.snapshot().throttle.ingest_rate > 0);
+    // ... and a reservation that does not fit parks and kicks the ladder: the
+    // counter the silence above was read from is live.
+    assert_eq!(twin.ladder_kicks(), 0);
+    assert!(matches!(
+        twin.reserve(SpaceKind::JournalReserved, 4 * GIB, None)
+            .expect("reserve"),
+        ReserveOutcome::Parked(_)
+    ));
+    assert_eq!(twin.ladder_kicks(), 1, "a parked reservation kicks the ladder");
 }
 
 #[test]

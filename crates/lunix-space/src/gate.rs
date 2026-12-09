@@ -97,6 +97,7 @@ struct Shared {
     steps: Mutex<BTreeMap<LadderStepKind, SharedStep>>,
     step_errors: AtomicU64,
     ladder_runs: AtomicU64,
+    ladder_kicks: AtomicU64,
 }
 
 impl Shared {
@@ -152,6 +153,9 @@ impl Shared {
     }
 
     fn kick_ladder(&self, st: &mut State, want: u64) {
+        // Counted by the caller's thread, under the state lock: a test reads
+        // it right after the call, with no wait for the ladder thread.
+        self.ladder_kicks.fetch_add(1, Ordering::Relaxed);
         st.ladder_want = st.ladder_want.max(want.max(1));
         self.ladder_cv.notify_all();
     }
@@ -311,6 +315,7 @@ impl LunixSpace {
             steps: Mutex::new(BTreeMap::new()),
             step_errors: AtomicU64::new(0),
             ladder_runs: AtomicU64::new(0),
+            ladder_kicks: AtomicU64::new(0),
         });
         let mut threads = Vec::with_capacity(2);
         let worker = Arc::clone(&sh);
@@ -426,6 +431,14 @@ impl LunixSpace {
     /// How many times the ladder ran so far.
     pub fn ladder_runs(&self) -> u64 {
         self.sh.ladder_runs.load(Ordering::Relaxed)
+    }
+
+    /// How many times a run of the ladder was asked for so far (the asking
+    /// thread counts it before it returns; the run itself follows on the
+    /// ladder thread). A call that must not kick the ladder leaves it at zero,
+    /// which a test can read at once.
+    pub fn ladder_kicks(&self) -> u64 {
+        self.sh.ladder_kicks.load(Ordering::Relaxed)
     }
 }
 
