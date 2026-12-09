@@ -79,7 +79,13 @@ struct Lead<'a> {
 impl Lead<'_> {
     fn finish(&self, r: Outcome) {
         self.slot.complete(r);
-        lock(self.flights).remove(&self.key);
+        // Only this leader's slot: `finish` runs twice (explicitly and from
+        // `Drop`), and between the two a newer leader of the key may have put
+        // its own slot there (review 30 N3).
+        let mut m = lock(self.flights);
+        if m.get(&self.key).is_some_and(|s| Arc::ptr_eq(s, &self.slot)) {
+            m.remove(&self.key);
+        }
     }
 }
 
@@ -304,5 +310,36 @@ impl Core {
                 tracing::warn!(error = %e, seg = id.raw(), "tier: cannot write a footer sidecar");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_finished_leader_does_not_remove_a_newer_leaders_slot() {
+        let flights: FooterFlights = Mutex::new(HashMap::new());
+        let key = (Kind::Data, 7);
+        let slot_of = |flights: &FooterFlights| {
+            let s = Arc::new(FooterSlot::default());
+            lock(flights).insert(key, Arc::clone(&s));
+            s
+        };
+        let first = Lead {
+            flights: &flights,
+            key,
+            slot: slot_of(&flights),
+        };
+        first.finish(Err(FlightError::Aborted));
+        assert!(lock(&flights).is_empty(), "the finished leader left its slot");
+        // A newer leader of the same key, then the first one's drop.
+        let newer = slot_of(&flights);
+        drop(first);
+        let held = lock(&flights).get(&key).cloned();
+        assert!(
+            held.is_some_and(|s| Arc::ptr_eq(&s, &newer)),
+            "the first leader's drop removed the newer leader's slot"
+        );
     }
 }
