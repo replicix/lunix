@@ -632,8 +632,27 @@ fn cell(f: &Fixture) {
     s.ev.shutdown();
 }
 
+/// The test runs in a child process with one malloc arena. With the default
+/// arenas the many threads of the stack (engine helpers, runtime workers,
+/// the evictor) leave freed 16 MiB containers in arenas that are never
+/// trimmed, and the process grows to 30 GiB for a 256 MiB volume (measured:
+/// 2.4 GiB with one arena). The same binary is run again for the one test,
+/// and its status is the test's.
+const CHILD: &str = "LUNIX_EVICT_STACK_CHILD";
+
 #[test]
 fn stack_cache_smaller_than_data() {
+    if std::env::var_os(CHILD).is_none() {
+        let exe = std::env::current_exe().expect("the test binary");
+        let st = std::process::Command::new(exe)
+            .args(["stack_cache_smaller_than_data", "--exact", "--nocapture"])
+            .env(CHILD, "1")
+            .env("MALLOC_ARENA_MAX", "1")
+            .status()
+            .expect("run the test in a child process");
+        assert!(st.success(), "the stack test failed in its child: {st:?}");
+        return;
+    }
     for f in cells() {
         cell(&f);
     }
