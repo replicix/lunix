@@ -58,6 +58,15 @@ const ENV_LEN_AT: usize = TRAILER_AT + TRAILER_LEN;
 const ENV_AT: usize = ENV_LEN_AT + 4;
 const CRC_LEN: usize = 4;
 
+/// How a put is charged to the gate.
+#[derive(Clone, Copy, Debug)]
+enum Charge {
+    /// `try_charge`: the gate may refuse.
+    Try,
+    /// `charge`: no limit check (M12's sidecar before an unlink).
+    Force,
+}
+
 /// Why sidecar bytes are refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum SidecarError {
@@ -334,12 +343,38 @@ impl Sidecars {
 
     /// Persists the footer of container `id`: its trailer and the envelope as
     /// the bucket holds it. The caller has authenticated them. Returns after
-    /// the durable rewrite.
+    /// the durable rewrite. The bytes are charged with `try_charge`: a gate
+    /// that refuses them makes the put `NoSpace`.
     ///
     /// # Errors
     /// `Invalid` when the trailer does not name `id` or the envelope is not
-    /// the trailer's length; the host error otherwise (nothing changed).
+    /// the trailer's length; `NoSpace` when the gate refuses; the host error
+    /// otherwise (nothing changed).
     pub fn put(&self, id: ObjId, trailer: &Trailer, envelope: &[u8]) -> Result<()> {
+        self.put_charged(id, trailer, envelope, Charge::Try)
+    }
+
+    /// [`put`](Self::put) with `charge` instead of `try_charge` (M12, F7):
+    /// the sidecar a segment needs before its local file is unlinked must be
+    /// written exactly when the gate refuses cache bytes, so the gate cannot
+    /// refuse it. The file is the same bytes; only the accounting differs. The
+    /// charge may take the cache over its limit, and the cache pass that
+    /// follows an eviction gives it back.
+    ///
+    /// # Errors
+    /// As `put`, except that the gate does not refuse for lack of space; its
+    /// own error from `charge` is returned and nothing was written.
+    pub fn put_forced(&self, id: ObjId, trailer: &Trailer, envelope: &[u8]) -> Result<()> {
+        self.put_charged(id, trailer, envelope, Charge::Force)
+    }
+
+    fn put_charged(
+        &self,
+        id: ObjId,
+        trailer: &Trailer,
+        envelope: &[u8],
+        how: Charge,
+    ) -> Result<()> {
         if trailer.object_id != id {
             return Err(Error::Invalid {
                 why: "sidecar trailer names another object",
@@ -352,9 +387,14 @@ impl Sidecars {
         // The gate first, with no sidecar lock held (the ladder's thread takes
         // its own locks while it holds the gate's).
         if let Some(g) = &self.space {
-            if !g.try_charge(SpaceKind::Cache, len)? {
-                self.counters.skipped_space.fetch_add(1, Ordering::Relaxed);
-                return Err(Error::NoSpace);
+            match how {
+                Charge::Try => {
+                    if !g.try_charge(SpaceKind::Cache, len)? {
+                        self.counters.skipped_space.fetch_add(1, Ordering::Relaxed);
+                        return Err(Error::NoSpace);
+                    }
+                }
+                Charge::Force => g.charge(SpaceKind::Cache, len)?,
             }
         }
         let w = lock(&self.write);

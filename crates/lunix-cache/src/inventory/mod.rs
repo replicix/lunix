@@ -43,7 +43,7 @@ mod codec;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use lunix_format::ObjId;
@@ -127,6 +127,12 @@ pub struct Inventory {
     dir: PathBuf,
     state: Mutex<Inner>,
     write: Mutex<()>,
+    /// A rewrite or a reset failed part-way: the file on disk may hold a state
+    /// the memory does not (the rename went through and the directory sync
+    /// failed). The next change writes whatever it says, so the disk is
+    /// brought back in line (review 30 N4). Read and set under `write`; the
+    /// accessor is advisory, so `Relaxed` is enough.
+    disk_unknown: AtomicBool,
     bad_at_open: bool,
     counters: Counters,
 }
@@ -189,6 +195,7 @@ impl Inventory {
             dir,
             state: Mutex::new(inner),
             write: Mutex::new(()),
+            disk_unknown: AtomicBool::new(false),
             bad_at_open,
             counters: Counters::default(),
         })
@@ -224,6 +231,12 @@ impl Inventory {
             .collect()
     }
 
+    /// True after a failed rewrite or reset, until the next write succeeds:
+    /// the file on disk may differ from what [`entries`](Self::entries) says.
+    pub fn disk_unknown(&self) -> bool {
+        self.disk_unknown.load(Ordering::Relaxed)
+    }
+
     /// The figures.
     pub fn stats(&self) -> InventoryStats {
         let st = lock(&self.state);
@@ -249,6 +262,30 @@ impl Inventory {
                 state: State::Evicted,
             };
             st.entries.insert(seg, new) != Some(new)
+        })
+        .map(|_| ())
+    }
+
+    /// [`mark_evicted`](Self::mark_evicted) for a batch with one rewrite of
+    /// the file (M12: with 600 000 records a rewrite is about 10 MB, so one per
+    /// segment would write far more than it frees). Returns after the durable
+    /// rewrite; the caller unlinks the segments only after it. All records
+    /// are recorded or none is. A segment that appears twice takes its last
+    /// size. An empty batch, or one that changes nothing, writes nothing.
+    ///
+    /// # Errors
+    /// The host error; nothing was recorded.
+    pub fn mark_evicted_many(&self, segs: &[(ObjId, u64)]) -> Result<()> {
+        self.change(|st| {
+            let mut changed = false;
+            for (seg, size) in segs {
+                let new = Entry {
+                    size: *size,
+                    state: State::Evicted,
+                };
+                changed |= st.entries.insert(*seg, new) != Some(new);
+            }
+            changed
         })
         .map(|_| ())
     }
@@ -320,10 +357,18 @@ impl Inventory {
         match self.io.remove(&self.dir.join(INVENTORY_FILE)) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e.into()),
+            Err(e) => {
+                self.disk_unknown.store(true, Ordering::Relaxed);
+                return Err(e.into());
+            }
         }
-        self.io.sync_dir(&self.dir)?;
+        if let Err(e) = self.io.sync_dir(&self.dir) {
+            // The file is gone for now, and the memory still has its records.
+            self.disk_unknown.store(true, Ordering::Relaxed);
+            return Err(e.into());
+        }
         *lock(&self.state) = Inner::default();
+        self.disk_unknown.store(false, Ordering::Relaxed);
         Ok(())
     }
 
@@ -404,15 +449,20 @@ impl Inventory {
     }
 
     /// Applies `mutate` to a copy, persists it when `mutate` says it changed
-    /// something, and only then makes it the state.
+    /// something, and only then makes it the state. After a failed write the
+    /// copy is persisted even when `mutate` changed nothing: the disk may hold
+    /// a state the memory lacks, and a no-op would leave it there (`forget` of
+    /// a record only the disk has). The result is still whether `mutate`
+    /// changed the memory.
     fn change(&self, mutate: impl FnOnce(&mut Inner) -> bool) -> Result<bool> {
         let w = lock(&self.write);
         let mut next = lock(&self.state).clone();
-        if !mutate(&mut next) {
+        let changed = mutate(&mut next);
+        if !changed && !self.disk_unknown.load(Ordering::Relaxed) {
             return Ok(false);
         }
         self.persist(next, &w)?;
-        Ok(true)
+        Ok(changed)
     }
 
     /// Writes `next` and, when the write succeeded, makes it the state. The
@@ -434,10 +484,12 @@ impl Inventory {
             Ok(()) => {
                 self.counters.writes.fetch_add(1, Ordering::Relaxed);
                 *lock(&self.state) = next;
+                self.disk_unknown.store(false, Ordering::Relaxed);
                 Ok(())
             }
             Err(e) => {
                 self.counters.write_failures.fetch_add(1, Ordering::Relaxed);
+                self.disk_unknown.store(true, Ordering::Relaxed);
                 Err(e.into())
             }
         }
