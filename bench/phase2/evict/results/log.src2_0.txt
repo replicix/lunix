@@ -1,0 +1,2 @@
+src2_0 chunk 16384: 1557814 lines (0 unparsable), 169669 events, 782 sealed segments
+src2_0 chunk 65536: 1557814 lines (0 unparsable), 168296 events, 2061 sealed segments

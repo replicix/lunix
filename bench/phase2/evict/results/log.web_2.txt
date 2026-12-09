@@ -1,0 +1,2 @@
+web_2 chunk 16384: 5175368 lines (0 unparsable), 5153372 events, 61 sealed segments
+web_2 chunk 65536: 5175368 lines (0 unparsable), 5152863 events, 90 sealed segments

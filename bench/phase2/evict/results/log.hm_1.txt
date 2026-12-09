@@ -1,0 +1,2 @@
+hm_1 chunk 16384: 609311 lines (0 unparsable), 650270 events, 46 sealed segments
+hm_1 chunk 65536: 609311 lines (0 unparsable), 557966 events, 86 sealed segments

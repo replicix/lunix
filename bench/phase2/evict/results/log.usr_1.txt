@@ -1,0 +1,2 @@
+usr_1 chunk 16384: 45283980 lines (0 unparsable), 62114709 events, 5245 sealed segments
+usr_1 chunk 65536: 45283980 lines (0 unparsable), 51767017 events, 9592 sealed segments
