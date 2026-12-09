@@ -536,3 +536,77 @@ fn the_door_makes_no_bucket_request() {
     evicted(b.tier.evict_segment(seg).expect("evict"));
     assert_eq!(b.bucket.ops().len(), before, "steps 0 to 9 asked nothing");
 }
+
+/// A store that forwards to a real volume but cannot resolve an extent to a
+/// file: the door must take the tail from `segment_tail`, not from `locate`.
+struct NoLocate(lunix_store::LocalVolume);
+
+impl SegmentStore for NoLocate {
+    fn open_segment(&self) -> lunix_iface::Result<Box<dyn lunix_iface::store::SegmentWriter>> {
+        self.0.open_segment()
+    }
+    fn read_extent(&self, h: &lunix_format::Hint, out: &mut Vec<u8>) -> lunix_iface::Result<()> {
+        self.0.read_extent(h, out)
+    }
+    fn read_extent_cached(
+        &self,
+        h: &lunix_format::Hint,
+        out: &mut Vec<u8>,
+    ) -> lunix_iface::Result<()> {
+        self.0.read_extent_cached(h, out)
+    }
+    fn reject_extent(&self, h: &lunix_format::Hint) {
+        self.0.reject_extent(h);
+    }
+    fn locate(
+        &self,
+        _: &lunix_format::Hint,
+    ) -> lunix_iface::Result<lunix_iface::store::ExtentLocation> {
+        Err(lunix_iface::Error::Unsupported { what: "locate" })
+    }
+    fn footer(&self, seg: SegId) -> lunix_iface::Result<lunix_format::segment::FooterBody> {
+        self.0.footer(seg)
+    }
+    fn list(&self) -> lunix_iface::Result<Vec<lunix_iface::store::SegmentInfo>> {
+        self.0.list()
+    }
+    fn list_local(&self) -> lunix_iface::Result<Vec<lunix_iface::store::SegmentInfo>> {
+        self.0.list_local()
+    }
+    fn size(&self, seg: SegId) -> lunix_iface::Result<Option<u64>> {
+        self.0.size(seg)
+    }
+    fn delete(&self, seg: SegId) -> lunix_iface::Result<u64> {
+        self.0.delete(seg)
+    }
+    fn segment_tail(
+        &self,
+        seg: SegId,
+    ) -> lunix_iface::Result<([u8; lunix_format::segment::TRAILER_LEN], Vec<u8>)> {
+        self.0.segment_tail(seg)
+    }
+}
+
+#[test]
+fn the_door_takes_the_tail_from_segment_tail_not_from_an_extent() {
+    for f in cells() {
+        let dir = scratch();
+        let root = dir.path().join("vol");
+        let vol = create_volume(&root, &f);
+        let local: Arc<dyn SegmentStore> = Arc::new(NoLocate(vol.clone()));
+        let b = EvictBed::over_store(
+            &f,
+            vol,
+            local,
+            &root,
+            lunix_s3fault::Bucket::new(),
+            Arc::new(MemDisk::new()),
+        );
+        let seg = b.seal(&f, 1, 2);
+        let size = b.upload(seg);
+        let (freed, sidecar) = evicted(b.tier.evict_segment(seg).expect("evict"));
+        assert_eq!(freed, size, "{f:?}");
+        assert!(sidecar > 0, "{f:?}");
+        assert!(!b.is_local(seg), "{f:?}");
+    }
+}

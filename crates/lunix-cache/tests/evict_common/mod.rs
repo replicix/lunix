@@ -136,6 +136,20 @@ impl EvictBed {
         bucket: Arc<Bucket>,
         io: Arc<dyn SlabIo>,
     ) -> Self {
+        let local: Arc<dyn SegmentStore> = Arc::new(vol.clone());
+        Self::over_store(f, vol, local, root, bucket, io)
+    }
+
+    /// Like [`over`](Self::over), with `local` (a wrapper of `vol`) as the
+    /// store the tier holds.
+    pub fn over_store(
+        f: &Fixture,
+        vol: LocalVolume,
+        local: Arc<dyn SegmentStore>,
+        root: &Path,
+        bucket: Arc<Bucket>,
+        io: Arc<dyn SlabIo>,
+    ) -> Self {
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
@@ -155,7 +169,6 @@ impl EvictBed {
         let auth = Arc::new(FakeAuthority::new(1));
         auth.set_valid_until(Some(LEASE));
         let opts = Opts::default();
-        let local: Arc<dyn SegmentStore> = Arc::new(vol.clone());
         let packs: Arc<dyn lunix_iface::store::PackRead> = Arc::new(vol.clone());
         let tier = TieredSegments::new(
             TierDeps {

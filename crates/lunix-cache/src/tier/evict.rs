@@ -65,7 +65,7 @@ pub enum Skip {
     /// There is no local sealed file of the segment.
     NotLocal,
     /// The local footer or the raw tail could not be read, did not
-    /// authenticate, or the segment has no extent to find its file by.
+    /// authenticate, or (for a store without `segment_tail`) the segment has no extent to find its file by.
     Footer,
     /// A sidecar that opens holds other bytes than the local footer.
     FooterMismatch,
@@ -136,18 +136,34 @@ impl PreparedBatch {
     }
 }
 
-/// The trailer and the raw envelope of a local sealed segment, read through
-/// the fd of its first extent. `LocalVolume::segment_tail` does the same for
-/// any segment, but the tier holds the store as `dyn SegmentStore` and the
-/// trait has no such method (a change in `lunix-iface`, not M12's). A segment
-/// with no extent cannot be found this way and stays.
+/// The trailer and the raw envelope of a local sealed segment. The store's
+/// own `segment_tail` is used first; a store without it (`Unsupported`) is
+/// read through the fd of the segment's first extent, which a segment with no
+/// extent cannot offer (`Ok(None)`: it stays).
 fn read_tail(
     local: &dyn SegmentStore,
     seg: SegId,
-    hint: &Hint,
+    first: Option<Hint>,
     size: u64,
-) -> Result<(Trailer, Vec<u8>)> {
-    let loc = local.locate(hint)?;
+) -> Result<Option<(Trailer, Vec<u8>)>> {
+    match local.segment_tail(seg) {
+        Ok((raw, envelope)) => {
+            let trailer =
+                parse_trailer(&raw, Some(size), ContainerKind::Segment, seg).map_err(|_| {
+                    Error::Corrupt {
+                        what: "segment",
+                        detail: "trailer does not fit the file",
+                    }
+                })?;
+            return Ok(Some((trailer, envelope)));
+        }
+        Err(Error::Unsupported { .. }) => {}
+        Err(e) => return Err(e),
+    }
+    let Some(hint) = first else {
+        return Ok(None);
+    };
+    let loc = local.locate(&hint)?;
     let file = std::fs::File::from(loc.fd.try_clone()?);
     let tail_off = size.checked_sub(TRAILER_LEN as u64).ok_or(Error::Corrupt {
         what: "segment",
@@ -169,7 +185,7 @@ fn read_tail(
         })?
     ];
     file.read_exact_at(&mut envelope, trailer.footer_off)?;
-    Ok((trailer, envelope))
+    Ok(Some((trailer, envelope)))
 }
 
 impl TieredSegments {
@@ -322,17 +338,14 @@ impl TieredSegments {
                 return skip(Skip::Footer);
             }
         };
-        let Some(first) = body.entries.first() else {
-            return skip(Skip::Footer);
-        };
-        let hint = Hint {
+        let first = body.entries.first().map(|e| Hint {
             seg,
-            off: first.off,
-            clen: first.clen,
-        };
-        let tail = read_tail(&*core.local, seg, &hint, size);
-        let (trailer, envelope) = match tail {
-            Ok(t) => t,
+            off: e.off,
+            clen: e.clen,
+        });
+        let (trailer, envelope) = match read_tail(&*core.local, seg, first, size) {
+            Ok(Some(t)) => t,
+            Ok(None) => return skip(Skip::Footer),
             Err(e) => {
                 tracing::warn!(seg = seg.raw(), error = %e, "evict: the raw tail cannot be read");
                 return skip(Skip::Footer);

@@ -180,3 +180,49 @@ fn a_damaged_file_is_corrupt_not_a_tail() {
         "{e}"
     );
 }
+
+/// A store that does not define `segment_tail` answers `Unsupported`, so the
+/// caller falls back (the door reads through the first extent's fd).
+#[test]
+fn the_default_segment_tail_is_unsupported() {
+    use lunix_iface::store::{SegmentInfo, SegmentStore, SegmentWriter};
+    struct Bare;
+    impl SegmentStore for Bare {
+        fn open_segment(&self) -> lunix_iface::Result<Box<dyn SegmentWriter>> {
+            unreachable!("not used")
+        }
+        fn read_extent(&self, _: &lunix_format::Hint, _: &mut Vec<u8>) -> lunix_iface::Result<()> {
+            unreachable!("not used")
+        }
+        fn read_extent_cached(
+            &self,
+            _: &lunix_format::Hint,
+            _: &mut Vec<u8>,
+        ) -> lunix_iface::Result<()> {
+            unreachable!("not used")
+        }
+        fn reject_extent(&self, _: &lunix_format::Hint) {}
+        fn locate(
+            &self,
+            _: &lunix_format::Hint,
+        ) -> lunix_iface::Result<lunix_iface::store::ExtentLocation> {
+            unreachable!("not used")
+        }
+        fn footer(&self, _: lunix_format::SegId) -> lunix_iface::Result<lunix_format::segment::FooterBody> {
+            unreachable!("not used")
+        }
+        fn list(&self) -> lunix_iface::Result<Vec<SegmentInfo>> {
+            Ok(Vec::new())
+        }
+        fn list_local(&self) -> lunix_iface::Result<Vec<SegmentInfo>> {
+            Ok(Vec::new())
+        }
+        fn delete(&self, _: lunix_format::SegId) -> lunix_iface::Result<u64> {
+            Ok(0)
+        }
+    }
+    let e = Bare
+        .segment_tail(ObjId::new(1, 1).expect("id"))
+        .expect_err("no tail");
+    assert_eq!(e.kind(), ErrorKind::Unsupported);
+}
