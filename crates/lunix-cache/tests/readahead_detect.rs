@@ -366,7 +366,7 @@ fn a_stray_read_inside_the_window_does_not_end_the_scan() {
     }
     assert!(view(&d, id).sequential);
     // One random read that lands inside the window, far above the guest.
-    let stray = d.observe(40);
+    let stray = d.observe(25);
     assert_eq!(stray.access, Access::New, "a stray read took the scan over");
     assert_ne!(stray.stream, id);
     // The scan goes on where it was: the same stream, still sequential, and
