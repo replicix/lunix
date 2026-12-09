@@ -45,14 +45,13 @@ fn the_unlink_does_not_stop_the_persist_steps_of_readers() {
     let f = &cells()[0];
     let fb = flaky_bed(f);
     let b = &fb.bed;
-    // `other` is evicted first: a read of it goes to the bucket and persists
-    // into the slab under the persist gate.
-    let other = b.seal(f, 1, 2);
-    b.upload(other);
-    let hint = b.hint(other, 0);
-    evicted(b.tier.evict_segment(other).expect("evict the other"));
-    let seg = b.seal(f, 2, 2);
+    let seg = b.seal(f, 1, 2);
     b.upload(seg);
+    // Another segment's preparation (its sidecar and record are persist
+    // steps under the gate for reading, like a reader's slab insert).
+    let other = b.seal(f, 2, 2);
+    b.upload(other);
+    let other_ticket = b.tier.proven_ticket(other);
     let batch = b
         .tier
         .evict_prepare(vec![b.tier.proven_ticket(seg)])
@@ -70,16 +69,19 @@ fn the_unlink_does_not_stop_the_persist_steps_of_readers() {
             .expect("the unlink started");
         let (done_tx, done_rx) = mpsc::channel();
         s.spawn(move || {
-            let mut out = Vec::new();
-            b.tier
-                .demand()
-                .read_extent(&hint, &mut out)
-                .expect("a read while the unlink is in progress");
-            done_tx.send(()).ok();
+            let batch = b
+                .tier
+                .evict_prepare(vec![other_ticket])
+                .expect("a persist step while the unlink is in progress");
+            done_tx.send(batch.ready()).ok();
         });
-        let finished = done_rx.recv_timeout(Duration::from_secs(5)).is_ok();
+        let finished = done_rx.recv_timeout(Duration::from_secs(5)).ok();
         release_tx.send(()).expect("release the unlink");
-        assert!(finished, "a persist step waited for the unlink");
+        assert_eq!(
+            finished,
+            Some(vec![other]),
+            "a persist step waited for the unlink"
+        );
         let results = commit.join().expect("commit thread");
         assert!(matches!(results[0].1, Ok(EvictOutcome::Evicted { .. })));
     });
