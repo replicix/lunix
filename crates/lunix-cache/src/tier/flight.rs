@@ -215,6 +215,9 @@ pub(crate) struct Flight {
     /// The verified bytes go in the slab. False for a `Gc` flight until a
     /// reader of another class joins it (S1).
     insert: AtomicBool,
+    /// The engine refused the bytes at this key (`reject_extent`) while the
+    /// flight was still to insert them: they are never inserted.
+    rejected: AtomicBool,
 }
 
 impl Flight {
@@ -229,6 +232,7 @@ impl Flight {
             attempts: AtomicUsize::new(1),
             raced: AtomicBool::new(false),
             insert: AtomicBool::new(class != ReadClass::Gc),
+            rejected: AtomicBool::new(false),
         }
     }
 
@@ -250,6 +254,12 @@ impl Flight {
     /// Whether the verified bytes are to be inserted in the slab.
     pub(crate) fn wants_insert(&self) -> bool {
         self.insert.load(Ordering::Acquire)
+    }
+
+    /// Whether the bytes were refused by their reader after they were handed
+    /// over (they must not be inserted behind that refusal's back).
+    pub(crate) fn is_rejected(&self) -> bool {
+        self.rejected.load(Ordering::Acquire)
     }
 
     /// A request that carried this flight ended without a result of its own
@@ -326,6 +336,19 @@ pub(crate) struct FlightMap {
 }
 
 impl FlightMap {
+    /// Marks the flight of `key`, if there is one, as refused: the waiters
+    /// have the bytes and the reader found them wrong, so the insert that is
+    /// still to come is skipped.
+    pub(crate) fn reject(&self, key: &Key) -> bool {
+        match lock(&self.st).flights.get(key) {
+            Some(f) => {
+                f.rejected.store(true, Ordering::Release);
+                true
+            }
+            None => false,
+        }
+    }
+
     /// Joins the flight of `key` or creates it. `in_slab` is asked under the
     /// lock when there is none (it must not block: the slab's index lookup).
     pub(crate) fn join_or_create(
@@ -633,6 +656,20 @@ mod tests {
         assert!(!f.wants_insert());
         let _ = m.join_or_create(k, ReadClass::Prefetch, &g, 0, &|_| false);
         assert!(f.wants_insert());
+    }
+
+    #[test]
+    fn a_refused_flight_is_marked_and_a_key_without_a_flight_is_not() {
+        let (m, g) = (Arc::new(FlightMap::default()), Arc::new(SegGens::default()));
+        let k = key(0, 100);
+        assert!(!m.reject(&k), "no flight, nothing to mark");
+        let f = new_flight(&m, &g, k, ReadClass::Demand);
+        assert!(!f.is_rejected());
+        assert!(m.reject(&k));
+        assert!(f.is_rejected());
+        // A later reader of another class does not undo the refusal.
+        let _ = m.join_or_create(k, ReadClass::Prefetch, &g, 0, &|_| false);
+        assert!(f.is_rejected());
     }
 
     #[tokio::test]

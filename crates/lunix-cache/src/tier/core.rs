@@ -21,7 +21,9 @@
 //! checking that the tier was not reset and the segment not deleted since the
 //! flight started. `reset` and `delete` take it for writing for the bump
 //! itself, so no persist step that passed its check is still running when they
-//! go on to clear (S8a, N11).
+//! go on to clear (S8a, N11). `reject_key` (a reader refused the bytes) does
+//! the same, so a refusal that comes while the insert is still to be made
+//! stops it instead of finding nothing to remove.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
@@ -256,8 +258,28 @@ impl Core {
             bump(&self.counters.inserts_skipped_stale);
             return;
         }
+        // Checked under the gate: `reject` sets the flag holding it for
+        // writing, so a refusal is either seen here or finds the entry.
+        if f.is_rejected() {
+            bump(&self.counters.inserts_skipped_rejected);
+            return;
+        }
         // A refusal is counted by the slab and costs only a later fetch.
         let _outcome = r.slab.insert(*f.key(), bytes);
+    }
+
+    /// A reader refused the bytes of `key` (R1, R2): stops an insert of them
+    /// that is still to come and drops one already made. Takes the gate for
+    /// writing, as `delete` does, so no insert is half way.
+    pub(crate) fn reject_key(&self, key: &Key) {
+        let Some(r) = &self.remote else {
+            return;
+        };
+        let _gate = write(&self.gate);
+        self.flights.reject(key);
+        // Best effort: a copy that stays is refused again by the same check
+        // on its next read.
+        let _removed = r.slab.remove(key);
     }
 
     /// True while a flight that started in reset generation `reset_gen` with

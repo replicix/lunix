@@ -586,11 +586,7 @@ impl SegmentStore for TieredSegments {
     }
 
     fn reject_extent(&self, hint: &Hint) {
-        if let Some(r) = &self.shared.core.remote {
-            // Best effort: a copy that stays is refused again by the same
-            // check on its next read.
-            let _removed = r.slab.remove(&Key::data(hint));
-        }
+        self.shared.core.reject_key(&Key::data(hint));
     }
 
     fn locate(&self, hint: &Hint) -> Result<ExtentLocation> {
@@ -833,10 +829,9 @@ impl PackRead for TieredPacks {
     }
 
     fn reject_node(&self, loc: NodeLoc) {
-        if let Some(r) = &self.shared.core.remote {
-            // Best effort, like `reject_extent`.
-            let _removed = r.slab.remove(&Key::node(loc.pack.raw(), loc.off, loc.len));
-        }
+        self.shared
+            .core
+            .reject_key(&Key::node(loc.pack.raw(), loc.off, loc.len));
     }
 
     fn pack_footer(&self, pack: PackId) -> Result<FooterBody> {
