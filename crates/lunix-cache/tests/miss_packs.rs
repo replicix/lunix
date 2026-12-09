@@ -44,7 +44,11 @@ fn node_roundtrip() {
         assert_eq!(bed.count(OpKind::GetRange), 4);
         // The flights of nodes are counted apart from the data's (review 31 S6).
         let st = bed.tier.stats();
-        assert_eq!((st.node_flights_started, st.flights_started), (4, 0), "{f:?}");
+        assert_eq!(
+            (st.node_flights_started, st.flights_started),
+            (4, 0),
+            "{f:?}"
+        );
         // Keyed on map/<pack>, never on segments/.
         assert!(bed.reads().iter().all(|o| o.key.contains("/map/")), "{f:?}");
         assert_eq!(bed.tier.status().slab.expect("slab").entries, 4);
@@ -193,7 +197,11 @@ fn the_gc_view_of_the_packs_never_inserts_a_node() {
             gc.read_node(loc(&b, 1), &mut out).expect("gc read");
             bed.settle();
             assert_eq!(out, sealed(&b, 1));
-            assert_eq!(bed.count(OpKind::GetRange), round, "{f:?}: the gc view cached");
+            assert_eq!(
+                bed.count(OpKind::GetRange),
+                round,
+                "{f:?}: the gc view cached"
+            );
             let slab = bed.tier.status().slab.expect("slab");
             assert_eq!((slab.entries, slab.inserts), (0, 0), "{f:?}");
         }
@@ -205,6 +213,10 @@ fn the_gc_view_of_the_packs_never_inserts_a_node() {
         let before = bed.count(OpKind::GetRange);
         let mut out = Vec::new();
         gc.read_node(loc(&b, 1), &mut out).expect("gc hit");
-        assert_eq!(bed.count(OpKind::GetRange), before, "{f:?}: the slab was skipped");
+        assert_eq!(
+            bed.count(OpKind::GetRange),
+            before,
+            "{f:?}: the slab was skipped"
+        );
     }
 }

@@ -170,7 +170,11 @@ fn cache_insert_leaves_gate_untouched() {
             .expect("reserve"),
         ReserveOutcome::Parked(_)
     ));
-    assert_eq!(twin.ladder_kicks(), 1, "a parked reservation kicks the ladder");
+    assert_eq!(
+        twin.ladder_kicks(),
+        1,
+        "a parked reservation kicks the ladder"
+    );
 }
 
 #[test]
@@ -747,7 +751,11 @@ impl lunix_cache::slab::io::SlabIo for Park {
                 .expect("entered")
                 .send(())
                 .expect("the test is listening");
-            self.go.lock().expect("go").recv().expect("the test lets go");
+            self.go
+                .lock()
+                .expect("go")
+                .recv()
+                .expect("the test lets go");
         }
         self.disk.remove(path)
     }

@@ -176,7 +176,11 @@ fn try_charge_leaves_the_gate_untouched() {
         twin.reserve(K, 4 * GIB, None).expect("reserve"),
         ReserveOutcome::Parked(_)
     ));
-    assert_eq!(twin.ladder_kicks(), 1, "a parked reservation kicks the ladder");
+    assert_eq!(
+        twin.ladder_kicks(),
+        1,
+        "a parked reservation kicks the ladder"
+    );
 }
 
 #[test]

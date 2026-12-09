@@ -116,7 +116,10 @@ fn an_intent_on_a_lean_keyed_volume_is_not_resumed() {
         let codec: Arc<dyn CommitCodec> = keyed.vol.crypto.meta().clone();
         let e = plan_for_open(&*keyed.dir, &keyed.dir.inner, &*codec, &*plain.intents)
             .expect_err("a lean keyed volume");
-        assert!(matches!(e, AddError::LeanKeyedVolume { .. }), "{mode:?}: {e:?}");
+        assert!(
+            matches!(e, AddError::LeanKeyedVolume { .. }),
+            "{mode:?}: {e:?}"
+        );
     }
     // The plain volume itself still resumes.
     let codec: Arc<dyn CommitCodec> = plain.vol.crypto.meta().clone();

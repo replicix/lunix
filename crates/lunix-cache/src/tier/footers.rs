@@ -340,7 +340,10 @@ mod tests {
             slot: slot_of(&flights),
         };
         first.finish(Err(FlightError::Aborted));
-        assert!(lock(&flights).is_empty(), "the finished leader left its slot");
+        assert!(
+            lock(&flights).is_empty(),
+            "the finished leader left its slot"
+        );
         // A newer leader of the same key, then the first one's drop.
         let newer = slot_of(&flights);
         drop(first);

@@ -364,7 +364,10 @@ impl Inventory {
                     // segment would be neither local nor named (review 30 S4).
                     Some(id)
                         if local.contains(&id)
-                            && old.entries.get(&id).is_none_or(|e| e.state != State::Evicted) =>
+                            && old
+                                .entries
+                                .get(&id)
+                                .is_none_or(|e| e.state != State::Evicted) =>
                     {
                         report.local = report.local.saturating_add(1);
                     }

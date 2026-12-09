@@ -519,7 +519,11 @@ fn a_late_size_update_does_not_recreate_a_forgotten_record() {
     let writes = inv.stats().writes;
 
     assert!(!inv.update_size(obj(1), 120).expect("late update"));
-    assert_eq!(inv.get(obj(1)), None, "the update named a forgotten segment");
+    assert_eq!(
+        inv.get(obj(1)),
+        None,
+        "the update named a forgotten segment"
+    );
     assert_eq!(inv.stats().writes, writes, "an update of nothing wrote");
     assert_eq!(open(&disk).get(obj(1)), None, "nor does the file name it");
 
@@ -547,7 +551,11 @@ fn a_rebuild_keeps_the_evicted_record_of_a_segment_its_local_snapshot_still_has(
     // The snapshot predates the eviction of 1 and holds 2, which is local.
     let local: BTreeSet<ObjId> = [obj(1), obj(2)].into();
     let report = rebuild(&inv, &local, &lister).expect("rebuild");
-    assert_eq!(inv.get(obj(1)), Some(ev(100)), "the evicted record was lost");
+    assert_eq!(
+        inv.get(obj(1)),
+        Some(ev(100)),
+        "the evicted record was lost"
+    );
     assert_eq!(inv.get(obj(2)), None, "a local segment got a record");
     assert_eq!(inv.get(obj(3)), Some(rm(300)));
     assert_eq!((report.local, report.kept), (1, 2), "{report:?}");

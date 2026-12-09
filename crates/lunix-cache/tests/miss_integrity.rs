@@ -149,7 +149,11 @@ fn run_integrity(f: &Fixture, opts: Opts, roomy: bool) {
             chunks.len()
         );
         let st = slab.stats();
-        assert_eq!((st.entries, st.inserts), (0, 0), "{f:?}: something was kept");
+        assert_eq!(
+            (st.entries, st.inserts),
+            (0, 0),
+            "{f:?}: something was kept"
+        );
         assert!(st.insert_skipped_space > 0, "{f:?}: the gate was not asked");
         assert_eq!(st.payload_reads, 0, "{f:?}");
     }

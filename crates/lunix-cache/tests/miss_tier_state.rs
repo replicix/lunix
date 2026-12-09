@@ -822,7 +822,11 @@ fn a_tier_that_fails_to_build_or_is_dropped_gives_its_cache_charge_back() {
         match r {
             Err(_) => {
                 failed += 1;
-                assert_eq!(charged(), 0, "a build that failed at call {k} kept its charge");
+                assert_eq!(
+                    charged(),
+                    0,
+                    "a build that failed at call {k} kept its charge"
+                );
             }
             Ok(t) => {
                 built = Some(t);
@@ -887,7 +891,11 @@ fn a_fetch_that_starts_after_the_delete_persists_nothing() {
             0,
             "{f:?}: a slab entry of the deleted segment"
         );
-        assert_eq!(sidecar_files(&bed), 0, "{f:?}: a sidecar of the deleted segment");
+        assert_eq!(
+            sidecar_files(&bed),
+            0,
+            "{f:?}: a sidecar of the deleted segment"
+        );
         assert_eq!(bed.used_cache(), 0, "{f:?}");
         assert_eq!(bed.tier.stats().inserts_skipped_stale, 2, "{f:?}");
 
@@ -922,7 +930,9 @@ fn a_failed_reset_does_not_trust_the_bucket_again() {
     assert!(!bed.tier.status().remote_trusted);
 
     bed.disk.die_after(bed.disk.ops() + 1);
-    bed.tier.reset().expect_err("the power goes during the reset");
+    bed.tier
+        .reset()
+        .expect_err("the power goes during the reset");
     bed.disk.revive();
     assert!(
         !bed.tier.status().remote_trusted,
