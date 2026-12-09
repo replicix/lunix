@@ -270,3 +270,31 @@ fn sidecars_do_not_outgrow_the_cache() {
         assert!(!sidecars.ids().contains(&live), "{f:?}: and was dropped");
     }
 }
+
+#[test]
+fn a_failing_keep_does_not_lose_the_released_bytes() {
+    // Fable D-N2: the slab files were released, then the sidecar step's
+    // `keep` fails. The step reports what it freed and counts the failure.
+    let f = &cells()[0];
+    let r = rig(f);
+    r.fill(18);
+    let seg = r.b.seal(f, 1, 2);
+    r.b.upload(seg);
+    r.b.tier.evict_segment(seg).expect("evict a segment: a sidecar exists");
+    assert!(r.b.tier.sidecars().expect("sidecars").ids().contains(&seg));
+    let ce = r.evictor(2 * r.e);
+    let files_before = r.slab().stats().file_bytes;
+    let Freed(got) = ce
+        .evict(u64::MAX, &|| {
+            Err(lunix_iface::Error::Invalid { why: "test keep" })
+        })
+        .expect("the bytes released are reported, not the error");
+    let files_after = r.slab().stats().file_bytes;
+    assert!(got > 0, "the slab released files");
+    assert_eq!(got, files_before - files_after);
+    assert_eq!(ce.stats().sidecar_failures, 1);
+    assert!(
+        r.b.tier.sidecars().expect("sidecars").ids().contains(&seg),
+        "the failing keep touched no sidecar"
+    );
+}

@@ -78,6 +78,9 @@ pub struct CacheStats {
     pub forced_steps: u64,
     /// Sidecars dropped.
     pub sidecars_dropped: u64,
+    /// Sidecar reclaims that ended early on an error after some bytes were
+    /// released.
+    pub sidecar_failures: u64,
 }
 
 #[derive(Debug, Default)]
@@ -90,6 +93,7 @@ struct Counters {
     plain_steps: AtomicU64,
     forced_steps: AtomicU64,
     sidecars_dropped: AtomicU64,
+    sidecar_failures: AtomicU64,
 }
 
 fn bump(c: &AtomicU64) {
@@ -159,6 +163,7 @@ impl CacheEvictor {
             plain_steps: get(&c.plain_steps),
             forced_steps: get(&c.forced_steps),
             sidecars_dropped: get(&c.sidecars_dropped),
+            sidecar_failures: get(&c.sidecar_failures),
         }
     }
 
@@ -258,7 +263,18 @@ impl CacheEvictor {
         }
         let mut total = released(slab);
         if total < need {
-            total = total.saturating_add(self.drop_sidecars(need - total, keep)?);
+            let mut dropped = 0u64;
+            let r = self.drop_sidecars(need - total, keep, &mut dropped);
+            total = total.saturating_add(dropped);
+            if let Err(e) = r {
+                // What the slab and the sidecars already released stays
+                // counted, or the gate would under-count the step (Fable D-N2).
+                if total == 0 {
+                    return Err(e);
+                }
+                bump(&self.counters.sidecar_failures);
+                tracing::warn!(error = %e, freed = total, "evict: the sidecar reclaim stopped early");
+            }
         }
         Ok(Freed(total))
     }
@@ -275,15 +291,21 @@ impl CacheEvictor {
     }
 
     /// Drops the sidecars of evicted segments, lowest id first, until `want`
-    /// bytes are released or none may go. Returns the bytes released.
-    fn drop_sidecars(&self, want: u64, keep: &dyn Fn() -> Result<BTreeSet<SegId>>) -> Result<u64> {
+    /// bytes are released or none may go. `dropped` gets the bytes released,
+    /// also when an error ends the loop.
+    fn drop_sidecars(
+        &self,
+        want: u64,
+        keep: &dyn Fn() -> Result<BTreeSet<SegId>>,
+        dropped: &mut u64,
+    ) -> Result<()> {
         let (Some(sidecars), Some(inventory)) = (self.tier.sidecars(), self.tier.inventory())
         else {
-            return Ok(0);
+            return Ok(());
         };
         let ids = sidecars.ids();
         if ids.is_empty() {
-            return Ok(0);
+            return Ok(());
         }
         // Local files first: an eviction in flight (record written, file not
         // yet unlinked) is then in `local` and skipped.
@@ -298,9 +320,8 @@ impl CacheEvictor {
             .map(|(seg, _)| seg)
             .collect();
         let named = keep()?;
-        let mut dropped = 0u64;
         for id in ids {
-            if dropped >= want {
+            if *dropped >= want {
                 break;
             }
             if !evicted.contains(&id) || local.contains(&id) || named.contains(&id) {
@@ -309,9 +330,9 @@ impl CacheEvictor {
             let before = sidecars.stats().bytes;
             if sidecars.remove(id)? {
                 bump(&self.counters.sidecars_dropped);
-                dropped = dropped.saturating_add(before.saturating_sub(sidecars.stats().bytes));
+                *dropped = (*dropped).saturating_add(before.saturating_sub(sidecars.stats().bytes));
             }
         }
-        Ok(dropped)
+        Ok(())
     }
 }
