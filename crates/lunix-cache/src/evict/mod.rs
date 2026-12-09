@@ -5,6 +5,7 @@
 //! disk or in the bucket depends on it, so replacing it is a code change.
 
 mod evidence;
+pub mod restart;
 mod s3fifo;
 mod segment;
 

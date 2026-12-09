@@ -51,6 +51,7 @@ use crate::tier::evict::{EvictOutcome, EvictTicket, Skip};
 use crate::tier::TieredSegments;
 
 use super::evidence::{Evidence, Verdict};
+use super::restart;
 use super::{Policy, S3Fifo, Victim};
 
 /// What the caller names; there are no defaults.
@@ -147,11 +148,14 @@ impl std::fmt::Debug for SegmentEvictor {
 }
 
 impl SegmentEvictor {
-    /// Starts the pass with an empty policy: the first pass's diff against
-    /// `list_local()` fills it. Call it before the steps are registered.
+    /// Starts the pass: the restart reconcile first (it undoes a kill between
+    /// the inventory record and the unlink), then the policy from the local
+    /// segments, oldest id first ([`restart`]). Call it before the steps are
+    /// registered.
     ///
     /// # Errors
-    /// `Invalid` for a zero `batch` or `head_cap`.
+    /// `Invalid` for a zero `batch` or `head_cap`; the reconcile's and the
+    /// listing's errors.
     pub fn open(
         tier: Arc<TieredSegments>,
         evidence: Evidence,
@@ -164,6 +168,9 @@ impl SegmentEvictor {
                 why: "the batch and the HEAD cap must be above zero",
             });
         }
+        restart::reconcile(&tier)?;
+        let policy = restart::segment_policy(&tier)?;
+        let tracked = tier.list_local()?.into_iter().map(|s| s.seg).collect();
         Ok(Self {
             tier,
             evidence,
@@ -171,8 +178,8 @@ impl SegmentEvictor {
             clock,
             cfg,
             state: Mutex::new(State {
-                policy: S3Fifo::new(),
-                tracked: BTreeSet::new(),
+                policy,
+                tracked,
                 unproven: BTreeMap::new(),
             }),
             counters: Counters::default(),

@@ -256,6 +256,18 @@ impl<K: Copy + Ord + Hash> S3Fifo<K> {
         }
     }
 
+    /// Starts tracking `k` at the tail of the main queue with frequency 0
+    /// (the restart rebuild: nothing is known of the heat, and a restarted
+    /// cache evicts oldest first). A tracked key is left where it is.
+    pub fn insert_main(&mut self, k: K, bytes: u64) {
+        let fp = fingerprint(&k);
+        if self.find(fp, &k).is_some() {
+            return;
+        }
+        self.drop_ghost(fp);
+        self.push(fp, k, Lane::Main, 0, clamp_bytes(bytes));
+    }
+
     fn find(&self, fp: u64, k: &K) -> Option<(u32, usize)> {
         let pos = self.index.find(fp, |i| self.nodes[ix(i)].key == *k)?;
         Some((self.index.value(pos), pos))
