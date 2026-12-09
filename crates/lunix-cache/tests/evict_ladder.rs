@@ -13,7 +13,7 @@ use std::time::Duration;
 use evict_common::*;
 use lunix_cache::evict::marks::Marks;
 use lunix_cache::evict::{
-    CacheConfig, EvictCacheStep, EvictConfig, EvictGuard, EvictSyncedStep, Evictor, Role,
+    CacheConfig, Evidence, EvictCacheStep, EvictConfig, EvictGuard, EvictSyncedStep, Evictor, Role,
 };
 use lunix_cache::slab::entry::{Key, Kind};
 use lunix_cache::slab::{InsertOutcome, Origin};
@@ -113,12 +113,21 @@ impl Rig {
     }
 
     fn evictor(&self, role: Role, interval: Duration) -> (Arc<Evictor>, Arc<Gate>) {
+        self.evictor_over(role, interval, self.c.evidence(&self.b))
+    }
+
+    fn evictor_over(
+        &self,
+        role: Role,
+        interval: Duration,
+        evidence: Evidence,
+    ) -> (Arc<Evictor>, Arc<Gate>) {
         let guard = Arc::new(Gate(AtomicBool::new(true)));
         let ev = Evictor::open(
             self.b.tier.clone(),
             self.b.space.clone(),
             guard.clone(),
-            self.c.evidence(&self.b),
+            evidence,
             self.b.auth.clone(),
             self.b.clock.clone(),
             EvictConfig {
@@ -381,5 +390,102 @@ fn the_guard_stops_the_steps_and_the_tick() {
     assert_eq!(ev.stats().refused_guard, 2);
     guard.0.store(true, Ordering::SeqCst);
     assert!(step.run(r.e, Urgency::Urgent).expect("step").0 > 0);
+    ev.shutdown();
+}
+
+/// A commit store whose first `list()` reports that it was entered and then
+/// waits to be released: it parks a pass inside its pin read, which the pass
+/// reaches with the pass mutex held.
+struct Parking {
+    inner: lunix_testkit::MemStore,
+    entered: Mutex<Option<mpsc::Sender<()>>>,
+    release: Mutex<mpsc::Receiver<()>>,
+}
+
+impl lunix_iface::store::CommitStore for Parking {
+    fn put(&self, seq: lunix_format::CommitSeq, o: &[u8]) -> lunix_iface::Result<()> {
+        self.inner.put(seq, o)
+    }
+    fn get(&self, seq: lunix_format::CommitSeq) -> lunix_iface::Result<Vec<u8>> {
+        self.inner.get(seq)
+    }
+    fn list(&self) -> lunix_iface::Result<Vec<lunix_iface::store::CommitInfo>> {
+        let first = self.entered.lock().expect("entered").take();
+        if let Some(tx) = first {
+            tx.send(()).ok();
+            self.release.lock().expect("release").recv().ok();
+        }
+        lunix_iface::store::CommitStore::list(&self.inner)
+    }
+    fn tip(&self) -> lunix_iface::Result<Option<lunix_format::CommitSeq>> {
+        self.inner.tip()
+    }
+    fn delete(
+        &self,
+        seq: lunix_format::CommitSeq,
+        floor: lunix_format::CommitSeq,
+    ) -> lunix_iface::Result<u64> {
+        lunix_iface::store::CommitStore::delete(&self.inner, seq, floor)
+    }
+    fn set_aside(&self, seq: lunix_format::CommitSeq) -> lunix_iface::Result<()> {
+        self.inner.set_aside(seq)
+    }
+}
+
+#[test]
+fn a_ladder_step_never_waits_for_a_trickle_pass() {
+    // Fable M4: a trickle slice sits inside the segment pass (here: parked in
+    // its pin read, the pass mutex held). Both ladder steps return Freed(0)
+    // at once; they do not queue behind it.
+    let f = &cells()[0];
+    let tiny = MemSpace::new(
+        MemSpaceConfig::new(1 << 10),
+        Arc::new(ManualClock::new(TimeMs(0))),
+    );
+    let r = rig(f, tiny);
+    for i in 1..=3 {
+        let s = r.b.seal(f, i, 2);
+        r.b.upload(s);
+    }
+    let (etx, erx) = mpsc::channel();
+    let (rtx, rrx) = mpsc::channel();
+    let parking = Arc::new(Parking {
+        inner: r.c.store.clone(),
+        entered: Mutex::new(Some(etx)),
+        release: Mutex::new(rrx),
+    });
+    let evidence = Evidence::new(
+        r.b.tier.clone(),
+        r.b.auth.clone(),
+        Arc::new(r.c.store.clone()),
+        parking,
+        Arc::new(r.c.codec),
+    );
+    let (ev, _g) = r.evictor_over(Role::Cache, SLEEPY, evidence);
+    std::thread::scope(|sc| {
+        let tick = sc.spawn(|| ev.trickle_tick());
+        erx.recv_timeout(Duration::from_secs(30))
+            .expect("the trickle pass is inside its pin read");
+        let (tx, rx) = mpsc::channel();
+        let steps = sc.spawn({
+            let ev = ev.clone();
+            move || {
+                let a = EvictCacheStep::new(ev.clone()).run(1, Urgency::Urgent);
+                let b = EvictSyncedStep::new(ev).run(1, Urgency::Urgent);
+                tx.send((a.ok(), b.ok())).ok();
+            }
+        });
+        let got = rx.recv_timeout(Duration::from_secs(10));
+        // Release the parked pass first: a failing run must not hang the scope.
+        rtx.send(()).ok();
+        assert_eq!(
+            got.ok(),
+            Some((Some(Freed(0)), Some(Freed(0)))),
+            "a ladder step waited for the trickle pass"
+        );
+        steps.join().expect("steps");
+        assert!(tick.join().expect("tick").is_ok());
+    });
+    assert_eq!(ev.stats().pass_busy, 2);
     ev.shutdown();
 }
