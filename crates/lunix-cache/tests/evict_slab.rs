@@ -1,0 +1,243 @@
+//! Slab-entry eviction (M12 run D1): accounting by file, the forced step and
+//! its trigger, the sidecar reclaim, and no eviction while the bucket is not
+//! trusted.
+
+mod evict_common;
+mod miss_common;
+
+use std::collections::BTreeSet;
+use std::sync::Arc;
+use std::time::Duration;
+
+use evict_common::*;
+use lunix_cache::evict::{CacheConfig, CacheEvictor};
+use lunix_cache::inventory::State;
+use lunix_cache::slab::entry::{Key, Kind};
+use lunix_cache::slab::{InsertOutcome, Origin};
+use lunix_format::{CommitSeq, SegId};
+use lunix_iface::space::{Freed, SpaceKind};
+use lunix_iface::sync::FenceState;
+use miss_common::real::{cells, Fixture};
+use miss_common::tier::Opts;
+use miss_common::{MemDisk, EH, FH};
+
+const CLEN: u32 = 100;
+const PER_FILE: u64 = 6;
+
+struct Rig {
+    b: EvictBed,
+    _dir: tempfile::TempDir,
+    /// Bytes of one slab entry (header included).
+    e: u64,
+    ovh: u32,
+}
+
+fn rig(f: &Fixture) -> Rig {
+    let ovh = f.mode.extent_ovh();
+    let e = EH + u64::from(ovh) + u64::from(CLEN);
+    let dir = scratch();
+    let opts = Opts {
+        slab_file_len: PER_FILE * e + FH,
+        ..Opts::default()
+    };
+    let b = EvictBed::with(
+        f,
+        &dir.path().join("vol"),
+        Arc::new(MemDisk::new()),
+        opts,
+        None,
+    );
+    Rig {
+        b,
+        _dir: dir,
+        e,
+        ovh,
+    }
+}
+
+fn key(i: u32) -> Key {
+    Key {
+        kind: Kind::Data,
+        seg: u64::from(1 + i / 6),
+        off: (i % 6) * 4096,
+        clen: CLEN,
+    }
+}
+
+impl Rig {
+    fn slab(&self) -> &lunix_cache::slab::Slab {
+        self.b.tier.slab().expect("slab")
+    }
+
+    /// Inserts entries `0..n` straight into the slab (no event reaches a
+    /// policy).
+    fn fill(&self, n: u32) {
+        for i in 0..n {
+            let k = key(i);
+            let len = usize::try_from(k.payload_len(self.ovh).expect("len")).expect("len");
+            assert_eq!(
+                self.slab().insert_as(k, &vec![7u8; len], Origin::Demand),
+                InsertOutcome::Stored
+            );
+        }
+    }
+
+    fn cache_used(&self) -> u64 {
+        self.b.space.snapshot().by_kind[SpaceKind::Cache.index()]
+    }
+
+    fn evictor(&self, batch_bytes: u64) -> CacheEvictor {
+        CacheEvictor::new(self.b.tier.clone(), CacheConfig { batch_bytes }).expect("evictor")
+    }
+}
+
+fn no_sidecars() -> lunix_iface::Result<BTreeSet<SegId>> {
+    Ok(BTreeSet::new())
+}
+
+#[test]
+fn evict_cache_accounts_by_file() {
+    for f in cells() {
+        let r = rig(&f);
+        r.fill(18);
+        let ce = r.evictor(2 * r.e);
+        assert_eq!(ce.tracked(), 18, "{f:?}: the policy came from the slab");
+        let used = r.cache_used();
+        assert_eq!(used, r.slab().stats().file_bytes, "{f:?}: charged by file");
+        // Removing entries releases nothing until a file is empty: asking for
+        // one file's worth frees exactly the first file.
+        let need = PER_FILE * r.e + FH;
+        let Freed(got) = ce.evict(need, &no_sidecars).expect("pass");
+        assert!(got >= need, "{f:?}: {got} < {need}");
+        assert_eq!(r.cache_used(), used - got, "{f:?}: the ledger gave it back");
+        // The six entries of the oldest file are 6E, short of the file with
+        // its header: the seventh victim is what reaches `need`.
+        assert_eq!(ce.stats().evicted, PER_FILE + 1, "{f:?}");
+        assert!(!r.slab().contains(&key(0)));
+        assert!(!r.slab().contains(&key(6)));
+        assert!(r.slab().contains(&key(7)));
+        assert_eq!(ce.tracked(), 11, "{f:?}");
+    }
+}
+
+#[test]
+fn forced_reclaim_gets_bytes_from_files_that_stay_above_a_quarter() {
+    let f = &cells()[0];
+    let r = rig(f);
+    r.fill(18);
+    let ce = r.evictor(2 * r.e);
+    // Heat the first three entries of every file: the cold half is evicted
+    // and every file keeps half its entries, far above the 25 % line.
+    for i in 0..18 {
+        if i % 6 < 3 {
+            ce.slab_hit(&key(i));
+        }
+    }
+    let need = 4 * r.e;
+    let used = r.cache_used();
+    let Freed(got) = ce.evict(need, &no_sidecars).expect("pass");
+    let st = ce.stats();
+    assert!(got >= need, "released {got}, wanted {need}");
+    assert_eq!(r.cache_used(), used - got);
+    assert!(st.forced_steps >= 1, "the plain step cannot reclaim: {st:?}");
+    assert_eq!(st.plain_steps, 0, "{st:?}");
+    for i in 0..18 {
+        assert_eq!(
+            r.slab().contains(&key(i)),
+            ![3, 4, 5, 9].contains(&i),
+            "entry {i}: only the first four cold ones go"
+        );
+    }
+}
+
+#[test]
+fn forced_reclaim_waits_for_the_removed_bytes_to_reach_need() {
+    // Fable S6: the policy knows none of these entries, so nothing is
+    // removed. Dead space sits in the files (removed behind the pass's back),
+    // but copying live entries for it is not this pass's business.
+    let f = &cells()[0];
+    let r = rig(f);
+    let ce = r.evictor(2 * r.e);
+    r.fill(18);
+    for i in 0..3 {
+        assert!(r.slab().remove(&key(i)));
+    }
+    assert_eq!(ce.tracked(), 0);
+    let rewrites = r.slab().stats().rewrites;
+    let used = r.cache_used();
+    assert_eq!(ce.evict(10 * r.e, &no_sidecars).expect("pass"), Freed(0));
+    assert_eq!(ce.stats().forced_steps, 0);
+    assert_eq!(r.slab().stats().rewrites, rewrites, "nothing was copied");
+    assert_eq!(r.cache_used(), used);
+}
+
+#[test]
+fn evict_cache_frees_nothing_while_the_bucket_is_untrusted() {
+    // Q12: past the fence grace a slab entry may be the only copy.
+    let f = &cells()[0];
+    let r = rig(f);
+    r.fill(18);
+    let ce = r.evictor(2 * r.e);
+    r.b.auth.set_fence(FenceState::Fenced);
+    r.b.clock.advance(LEASE + Duration::from_secs(241));
+    assert!(!r.b.tier.status().remote_trusted, "the fixture is distrusted");
+    let used = r.cache_used();
+    assert_eq!(ce.evict(u64::MAX, &no_sidecars).expect("pass"), Freed(0));
+    assert_eq!(ce.stats().refused_untrusted, 1);
+    assert_eq!(ce.stats().evicted, 0);
+    assert_eq!(r.slab().stats().entries, 18);
+    assert_eq!(r.cache_used(), used);
+}
+
+#[test]
+fn sidecars_do_not_outgrow_the_cache() {
+    // Fable M2: an evicted segment leaves a forced sidecar charged to the
+    // cache. With the slab empty the cache pass reclaims them, lowest id
+    // first, keeps the one a retained local commit names and the inventory
+    // records, and gives the ledger the bytes back.
+    for f in cells() {
+        let dir = scratch();
+        let b = EvictBed::new(&f, &dir.path().join("vol"), Arc::new(MemDisk::new()));
+        let c = Commits::new();
+        let segs: Vec<SegId> = (1..=4)
+            .map(|i| {
+                let s = b.seal(&f, i, 2);
+                b.upload(s);
+                s
+            })
+            .collect();
+        // Commit 1 names the third segment and is published: not a pin, but
+        // retained, and `catch_up` reads it at open.
+        c.put_full(1, &segs[2..3]);
+        b.auth.set_published(Some(CommitSeq(1)), None);
+        let pass = c.evictor(&b, pass_cfg());
+        pass.evict(u64::MAX).expect("evict the segments");
+        let sidecars = b.tier.sidecars().expect("sidecars");
+        assert_eq!(sidecars.ids().len(), 4, "{f:?}: one forced sidecar each");
+        let side_bytes = sidecars.stats().bytes;
+        assert!(side_bytes > 0);
+        let cache_before = b.space.snapshot().by_kind[SpaceKind::Cache.index()];
+        assert!(cache_before >= side_bytes, "{f:?}: they are charged");
+
+        let ce = CacheEvictor::new(b.tier.clone(), CacheConfig { batch_bytes: 1 }).expect("ev");
+        let ev = c.evidence(&b);
+        let Freed(got) = ce
+            .evict(u64::MAX, &|| ev.local_commit_segments())
+            .expect("pass");
+        assert_eq!(sidecars.ids(), vec![segs[2]], "{f:?}: the named one stays");
+        assert_eq!(got, side_bytes - sidecars.stats().bytes, "{f:?}");
+        assert_eq!(ce.stats().sidecars_dropped, 3, "{f:?}");
+        let cache_after = b.space.snapshot().by_kind[SpaceKind::Cache.index()];
+        assert_eq!(cache_after, cache_before - got, "{f:?}: the ledger agrees");
+        // The inventory keeps all four records (17 bytes each).
+        let inv = b.tier.inventory().expect("inventory");
+        for s in &segs {
+            assert_eq!(inv.get(*s).map(|e| e.state), Some(State::Evicted), "{f:?}");
+        }
+        // The cache pass drops no sidecar of a segment that is still local.
+        let live = b.seal(&f, 9, 2);
+        b.upload(live);
+        assert_eq!(ce.evict(u64::MAX, &|| ev.local_commit_segments()).expect("p"), Freed(0));
+        assert!(b.is_local(live));
+    }
+}

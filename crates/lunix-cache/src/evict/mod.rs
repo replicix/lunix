@@ -4,11 +4,13 @@
 //! one implementation is [`S3Fifo`]. The policy is memory only: nothing on
 //! disk or in the bucket depends on it, so replacing it is a code change.
 
+mod cache;
 mod evidence;
 pub mod restart;
 mod s3fifo;
 mod segment;
 
+pub use cache::{CacheConfig, CacheEvictor, CacheStats};
 pub use evidence::{Evidence, EvidenceStats, Pin, PinReason, PinSet, Verdict};
 pub use s3fifo::{S3Fifo, FREQ_MAX, PROMOTE_MIN};
 pub use segment::{SegmentConfig, SegmentEvictor, SegmentStats};

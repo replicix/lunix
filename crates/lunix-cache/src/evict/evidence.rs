@@ -227,6 +227,20 @@ impl Evidence {
         Ok(PinSet(set))
     }
 
+    /// Every segment a retained local commit names, at or below the tip as
+    /// well (the cache pass keeps the sidecar of each: recover's `catch_up`
+    /// reads them at open).
+    ///
+    /// # Errors
+    /// A commit that cannot be listed, read or authenticated.
+    pub fn local_commit_segments(&self) -> Result<std::collections::BTreeSet<SegId>> {
+        let mut set = std::collections::BTreeSet::new();
+        for info in self.commits.list()? {
+            set.extend(self.segments_of(info.seq)?);
+        }
+        Ok(set)
+    }
+
     /// The segments commit `seq` names.
     fn segments_of(&self, seq: CommitSeq) -> Result<Vec<SegId>> {
         let bytes = self.commits.get(seq)?;
