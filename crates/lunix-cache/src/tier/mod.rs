@@ -55,12 +55,15 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use bytes::Bytes;
+use lunix_format::node::{NodeLoc, MAX_NODE_EXTENT_LEN};
 use lunix_format::segment::{ContainerKind, FooterBody};
-use lunix_format::{ChunkId, CryptoMode, Hint, IdLen, ObjId, SegId, VolumeUuid};
+use lunix_format::{ChunkId, CryptoMode, Hint, IdLen, ObjId, PackId, SegId, VolumeUuid};
 use lunix_iface::clock::Clock;
 use lunix_iface::crypto::{ExtentCodec, MetaCodec};
 use lunix_iface::space::SpaceGate;
-use lunix_iface::store::{ExtentLocation, PackRead, SegmentInfo, SegmentStore, SegmentWriter};
+use lunix_iface::store::{
+    ExtentLocation, PackInfo, PackRead, SegmentInfo, SegmentStore, SegmentWriter,
+};
 use lunix_iface::sync::AuthorityState;
 use lunix_iface::{Error, Result};
 use lunix_s3::{AsyncBackend, ReadClass};
@@ -733,5 +736,114 @@ impl TieredSegments {
         side?;
         inv?;
         Ok(())
+    }
+}
+
+/// The volume's map packs with a bucket behind them: [`TieredSegments`] for
+/// map nodes. A node is local, in the slab (`kind = node`, keyed by the
+/// location), or fetched from `map/<pack>` and checked (`Demand` class). The
+/// parent's `child_hash` (R2) is the map's: a node that fails it is reported
+/// with [`reject_node`](PackRead::reject_node) and its copy dropped.
+///
+/// Packs are not in the inventory (D6): a 404 on a pack is `NotFound`, and a
+/// pack's size is learned with a HEAD when its footer is wanted.
+#[derive(Clone)]
+pub struct TieredPacks {
+    shared: Arc<Shared>,
+}
+
+impl std::fmt::Debug for TieredPacks {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TieredPacks").finish_non_exhaustive()
+    }
+}
+
+impl TieredSegments {
+    /// The map packs of the same tier (same slab, flights and bucket).
+    pub fn packs(&self) -> TieredPacks {
+        TieredPacks {
+            shared: Arc::clone(&self.shared),
+        }
+    }
+}
+
+impl TieredPacks {
+    fn loc_ok(loc: &NodeLoc) -> Result<()> {
+        if loc.len == 0 || loc.len > MAX_NODE_EXTENT_LEN {
+            return Err(Error::Corrupt {
+                what: "map node",
+                detail: "location length is out of range",
+            });
+        }
+        Ok(())
+    }
+
+    /// [`PackRead::read_node`] for a caller on the tier's runtime.
+    ///
+    /// # Errors
+    /// As `read_node`.
+    pub async fn read_node_async(&self, loc: NodeLoc) -> Result<Bytes> {
+        let core = &self.shared.core;
+        let looked = core
+            .blocking(move |c| {
+                let mut v = Vec::new();
+                match c.local_packs.read_node(loc, &mut v) {
+                    Ok(()) => return Ok(Some(v)),
+                    Err(Error::NotFound { .. }) => {}
+                    Err(e) => return Err(e),
+                }
+                Ok(
+                    c.slab_get(&Key::node(loc.pack.raw(), loc.off, loc.len), &mut v)
+                        .then_some(v),
+                )
+            })
+            .await??;
+        if let Some(v) = looked {
+            return Ok(Bytes::from(v));
+        }
+        Self::loc_ok(&loc)?;
+        let key = Key::node(loc.pack.raw(), loc.off, loc.len);
+        let Some(tx) = &self.shared.tx else {
+            return Err(Error::NotFound { what: "map pack" });
+        };
+        let mut got = core.fetch_extents(tx, &[key], ReadClass::Demand).await;
+        got.pop().unwrap_or_else(|| Err(fetch::remote_failed()))
+    }
+}
+
+impl PackRead for TieredPacks {
+    fn read_node(&self, loc: NodeLoc, out: &mut Vec<u8>) -> Result<()> {
+        let core = &self.shared.core;
+        match core.local_packs.read_node(loc, out) {
+            Ok(()) => return Ok(()),
+            Err(Error::NotFound { .. }) if core.remote.is_some() => {}
+            Err(e) => return Err(e),
+        }
+        let key = Key::node(loc.pack.raw(), loc.off, loc.len);
+        if core.slab_get(&key, out) {
+            return Ok(());
+        }
+        Self::loc_ok(&loc)?;
+        let mut got = self.shared.fetch_blocking(&[key], ReadClass::Demand)?;
+        let bytes = got.pop().unwrap_or_else(|| Err(fetch::remote_failed()))?;
+        out.extend_from_slice(&bytes);
+        Ok(())
+    }
+
+    fn reject_node(&self, loc: NodeLoc) {
+        if let Some(r) = &self.shared.core.remote {
+            // Best effort, like `reject_extent`.
+            let _removed = r.slab.remove(&Key::node(loc.pack.raw(), loc.off, loc.len));
+        }
+    }
+
+    fn pack_footer(&self, pack: PackId) -> Result<FooterBody> {
+        self.shared
+            .core
+            .footer(ContainerKind::MapPack, pack, ReadClass::Demand)
+    }
+
+    fn list_packs(&self) -> Result<Vec<PackInfo>> {
+        self.shared.core.local_packs.list_packs()
     }
 }
