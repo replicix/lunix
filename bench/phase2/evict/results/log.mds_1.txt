@@ -1,0 +1,2 @@
+mds_1 chunk 16384: 1637711 lines (0 unparsable), 1526556 events, 138 sealed segments
+mds_1 chunk 65536: 1637711 lines (0 unparsable), 1525444 events, 230 sealed segments

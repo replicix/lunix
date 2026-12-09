@@ -1,0 +1,2 @@
+proj_0 chunk 16384: 4224524 lines (0 unparsable), 530265 events, 6522 sealed segments
+proj_0 chunk 65536: 4224524 lines (0 unparsable), 521437 events, 7965 sealed segments

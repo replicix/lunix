@@ -1,0 +1,2 @@
+stg_1 chunk 16384: 2196861 lines (0 unparsable), 1407416 events, 785 sealed segments
+stg_1 chunk 65536: 2196861 lines (0 unparsable), 1408157 events, 1968 sealed segments
