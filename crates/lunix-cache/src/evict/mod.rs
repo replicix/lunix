@@ -9,11 +9,32 @@ pub mod restart;
 mod s3fifo;
 mod segment;
 
-pub use evidence::{Evidence, EvidenceStats, Pin, PinReason, Verdict};
+pub use evidence::{Evidence, EvidenceStats, Pin, PinReason, PinSet, Verdict};
 pub use s3fifo::{S3Fifo, FREQ_MAX, PROMOTE_MIN};
 pub use segment::{SegmentConfig, SegmentEvictor, SegmentStats};
 
 use crate::slab::Origin;
+
+/// What this volume does with its local copy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Role {
+    /// The bucket is the store: clean cache and synced segments may be dropped.
+    Cache,
+    /// The local disk is the store: nothing is evicted.
+    Store,
+}
+
+impl Role {
+    /// The role a name stands for. Only `cache` is `Cache`: an unknown or
+    /// missing name is `Store`, the side that evicts nothing (Fable N4).
+    pub fn from_name(name: &str) -> Self {
+        if name == "cache" {
+            Self::Cache
+        } else {
+            Self::Store
+        }
+    }
+}
 
 /// Which queue a victim left (so `requeue` can put it back).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -8,7 +8,7 @@
 //! pins and its HEAD again.
 
 use lunix_format::SegId;
-use lunix_iface::store::SegmentStore;
+use lunix_iface::store::{SegmentInfo, SegmentStore};
 use lunix_iface::Result;
 
 use crate::inventory::State;
@@ -58,13 +58,18 @@ pub fn reconcile(tier: &TieredSegments) -> Result<Reconciled> {
 /// # Errors
 /// The local listing.
 pub fn segment_policy(tier: &TieredSegments) -> Result<S3Fifo<SegId>> {
-    let mut local = tier.list_local()?;
-    local.sort_by_key(|s| s.seg);
+    Ok(segment_policy_of(&tier.list_local()?))
+}
+
+/// [`segment_policy`] over a listing the caller already has.
+pub fn segment_policy_of(local: &[SegmentInfo]) -> S3Fifo<SegId> {
+    let mut sorted: Vec<&SegmentInfo> = local.iter().collect();
+    sorted.sort_by_key(|s| s.seg);
     let mut policy = S3Fifo::new();
-    for s in local {
+    for s in sorted {
         policy.insert_main(s.seg, s.size_bytes);
     }
-    Ok(policy)
+    policy
 }
 
 /// The slab-entry policy at start: every indexed entry, oldest first (file,

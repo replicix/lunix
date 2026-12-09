@@ -22,6 +22,20 @@
 //! commit naming the segment: a FULL names only its new segments and GC drops
 //! old commits, so most segments are named by none.
 //!
+//! What it does not cover: a commit created **after** step 3 that names a
+//! segment that is already published (a compaction output whose re-hints the
+//! coordinator defers is named by every cut until its moves are applied). Such
+//! a segment is not pinned, so it may be evicted; the publisher then does not
+//! need to send it only because its own bookkeeping (`present`) remembers it.
+//! That safety lives in the publisher, not here (lead carry before M16 arms
+//! eviction).
+//!
+//! The pin set is built once per pass and once more after the last HEAD of
+//! each batch ([`Evidence::pin_set`], [`Evidence::classify_with`],
+//! [`Evidence::confirm`]), not per victim: one read after the last HEAD is
+//! after every HEAD of the batch, so the order above holds for each member.
+//! [`Evidence::classify`] is the one-victim form of all three.
+//!
 //! The caller takes its door ticket ([`TieredSegments::evict_ticket`]) before
 //! calling [`Evidence::classify`], so a reset or a delete after the checks is
 //! seen by the door. The HEAD is made with that ticket
@@ -61,11 +75,33 @@ pub struct Pin {
     pub after_head: bool,
 }
 
+/// The segments a commit names and may not be evicted, as of one reading.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PinSet(BTreeMap<SegId, PinReason>);
+
+impl PinSet {
+    /// Why `seg` is pinned, if it is.
+    pub fn reason(&self, seg: SegId) -> Option<PinReason> {
+        self.0.get(&seg).copied()
+    }
+
+    /// Segments pinned.
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    /// True when nothing is pinned.
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
 /// What the evidence says about one segment.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Verdict {
-    /// Not pinned, and the bucket holds it at this size. The pins were read
-    /// again after the HEAD.
+    /// Not pinned, and the bucket holds it at this size. From
+    /// [`Evidence::classify_with`] this stands until [`Evidence::confirm`]
+    /// has read the pins again after the batch's last HEAD.
     Evictable {
         /// The size the bucket reported (equal to the local size).
         size: u64,
@@ -164,12 +200,13 @@ impl Evidence {
     }
 
     /// Every segment a commit names and may not be evicted: one read of the
-    /// tip, the local commits above it and the roots.
+    /// tip, the local commits above it and the roots. With no confirmed tip
+    /// every local commit pins (stricter than design 5.1, which asks for a tip).
     ///
     /// # Errors
     /// Any commit or root that cannot be read or authenticated: the pin set is
     /// then unknown, and the caller must not evict.
-    fn pin_set(&self) -> Result<BTreeMap<SegId, PinReason>> {
+    pub fn pin_set(&self) -> Result<PinSet> {
         let mut set: BTreeMap<SegId, PinReason> = BTreeMap::new();
         let tip = self.authority.authority_tip();
         for info in self.commits.list()? {
@@ -187,7 +224,7 @@ impl Evidence {
                 set.entry(seg).or_insert(PinReason::Root);
             }
         }
-        Ok(set)
+        Ok(PinSet(set))
     }
 
     /// The segments commit `seq` names.
@@ -216,19 +253,25 @@ impl Evidence {
     /// # Errors
     /// As the pin set.
     pub fn pinned(&self, seg: SegId) -> Result<Option<PinReason>> {
-        Ok(self.pin_set()?.get(&seg).copied())
+        Ok(self.pin_set()?.reason(seg))
     }
 
-    /// Pins, one HEAD with `size` (the local size) made for `ticket`, pins
-    /// again. The ticket keeps the proof only when the verdict is
-    /// [`Verdict::Evictable`]: a segment pinned after the HEAD gives it up.
+    /// Pins (read by the caller, once for many victims), then one HEAD with
+    /// `size` (the local size) made for `ticket`. A pinned victim costs no
+    /// request. [`Verdict::Evictable`] is provisional: the caller reads the
+    /// pins again after the last HEAD of its batch with
+    /// [`confirm`](Self::confirm) and evicts only what that leaves.
     ///
     /// # Errors
-    /// The pin set could not be read, or the HEAD failed (anything but 200
-    /// and 404): the caller ends its pass.
-    pub fn classify(&self, ticket: &mut EvictTicket, size: u64) -> Result<Verdict> {
+    /// The HEAD failed (anything but 200 and 404): the caller ends its pass.
+    pub fn classify_with(
+        &self,
+        ticket: &mut EvictTicket,
+        size: u64,
+        pins: &PinSet,
+    ) -> Result<Verdict> {
         let seg = ticket.seg();
-        if let Some(reason) = self.pinned(seg)? {
+        if let Some(reason) = pins.reason(seg) {
             match reason {
                 PinReason::AboveTip => bump(&self.counters.pinned_above_tip),
                 PinReason::Root => bump(&self.counters.pinned_root),
@@ -243,15 +286,51 @@ impl Evidence {
             bump(&self.counters.unproven);
             return Ok(Verdict::Unproven);
         }
-        if let Some(reason) = self.pinned(seg)? {
-            ticket.forget_proof();
-            bump(&self.counters.pinned_after_head);
-            return Ok(Verdict::Pinned(Pin {
-                reason,
-                after_head: true,
-            }));
-        }
-        bump(&self.counters.evictable);
         Ok(Verdict::Evictable { size })
+    }
+
+    /// The pins again, after the last HEAD of a batch: every ticket whose
+    /// segment is named now gives its proof up. Returns those segments.
+    ///
+    /// # Errors
+    /// The pin set could not be read: nothing may be evicted, and the caller
+    /// puts the whole batch back.
+    pub fn confirm<'a>(
+        &self,
+        tickets: impl IntoIterator<Item = &'a mut EvictTicket>,
+    ) -> Result<BTreeMap<SegId, PinReason>> {
+        let pins = self.pin_set()?;
+        let mut now = BTreeMap::new();
+        for ticket in tickets {
+            if let Some(reason) = pins.reason(ticket.seg()) {
+                ticket.forget_proof();
+                bump(&self.counters.pinned_after_head);
+                now.insert(ticket.seg(), reason);
+            } else {
+                bump(&self.counters.evictable);
+            }
+        }
+        Ok(now)
+    }
+
+    /// Pins, one HEAD, pins again: [`pin_set`](Self::pin_set),
+    /// [`classify_with`](Self::classify_with) and [`confirm`](Self::confirm)
+    /// for one victim. The ticket keeps the proof only when the verdict is
+    /// [`Verdict::Evictable`].
+    ///
+    /// # Errors
+    /// The pin set could not be read, or the HEAD failed.
+    pub fn classify(&self, ticket: &mut EvictTicket, size: u64) -> Result<Verdict> {
+        let pins = self.pin_set()?;
+        let verdict = self.classify_with(ticket, size, &pins)?;
+        if matches!(verdict, Verdict::Evictable { .. }) {
+            if let Some(reason) = self.confirm([&mut *ticket])?.remove(&ticket.seg()) {
+                return Ok(Verdict::Pinned(Pin {
+                    reason,
+                    after_head: true,
+                }));
+            }
+        }
+        Ok(verdict)
     }
 }

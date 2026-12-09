@@ -117,7 +117,7 @@ pub struct EvictBed {
     pub bucket: Arc<Bucket>,
     pub fault: Arc<FaultyStore>,
     pub be: AsyncBackend,
-    pub space: Arc<MemSpace>,
+    pub space: Arc<dyn SpaceGate>,
     pub auth: Arc<FakeAuthority>,
     pub clock: Arc<ManualClock>,
     pub tier: Arc<TieredSegments>,
@@ -151,6 +151,37 @@ impl EvictBed {
         bucket: Arc<Bucket>,
         io: Arc<dyn SlabIo>,
     ) -> Self {
+        Self::build(f, vol, local, root, bucket, io, Opts::default(), None)
+    }
+
+    /// A fresh volume under `root` with `opts` (a small slab file, say) and,
+    /// when given, `space` as the gate the tier charges (else a roomy fake).
+    pub fn with(
+        f: &Fixture,
+        root: &Path,
+        io: Arc<dyn SlabIo>,
+        opts: Opts,
+        space: Option<Arc<dyn SpaceGate>>,
+    ) -> Self {
+        let vol = create_volume(root, f);
+        let local: Arc<dyn SegmentStore> = Arc::new(vol.clone());
+        Self::build(f, vol, local, root, Bucket::new(), io, opts, space)
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "one private constructor for the bed"
+    )]
+    fn build(
+        f: &Fixture,
+        vol: LocalVolume,
+        local: Arc<dyn SegmentStore>,
+        root: &Path,
+        bucket: Arc<Bucket>,
+        io: Arc<dyn SlabIo>,
+        opts: Opts,
+        space: Option<Arc<dyn SpaceGate>>,
+    ) -> Self {
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
@@ -166,10 +197,10 @@ impl EvictBed {
         )
         .expect("backend");
         let clock = Arc::new(ManualClock::new(TimeMs(0)));
-        let space = MemSpace::new(MemSpaceConfig::new(1 << 40), clock.clone());
+        let space: Arc<dyn SpaceGate> =
+            space.unwrap_or_else(|| MemSpace::new(MemSpaceConfig::new(1 << 40), clock.clone()));
         let auth = Arc::new(FakeAuthority::new(1));
         auth.set_valid_until(Some(LEASE));
-        let opts = Opts::default();
         let packs: Arc<dyn lunix_iface::store::PackRead> = Arc::new(vol.clone());
         let tier = TieredSegments::new(
             TierDeps {
@@ -638,6 +669,7 @@ impl Commits {
             b.auth.clone(),
             b.clock.clone(),
             cfg,
+            lunix_cache::evict::Role::Cache,
         )
         .expect("open the pass")
     }
@@ -649,6 +681,7 @@ pub fn pass_cfg() -> lunix_cache::evict::SegmentConfig {
     lunix_cache::evict::SegmentConfig {
         batch: 1,
         head_cap: 1000,
+        pin_cap: 1000,
         unproven_for: Duration::from_secs(10),
     }
 }

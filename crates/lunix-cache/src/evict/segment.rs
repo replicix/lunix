@@ -5,7 +5,7 @@
 //!
 //! # One pass
 //!
-//! 1. Only a volume with a backend and a `Live` lease evicts (Fable S2): the
+//! 1. Only a volume with a backend, the role `Cache` and a `Live` lease evicts (Fable S2): the
 //!    pass returns `Freed(0)` and touches nothing otherwise, with no HEAD.
 //! 2. The policy is diffed against `list_local()` (Fable M3): ids it does not
 //!    know are inserted in id order as demand inserts, ids that are gone are
@@ -35,7 +35,7 @@
 //! `Cache`).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -52,6 +52,7 @@ use crate::tier::TieredSegments;
 
 use super::evidence::{Evidence, Verdict};
 use super::restart;
+use super::Role;
 use super::{Policy, S3Fifo, Victim};
 
 /// What the caller names; there are no defaults.
@@ -61,6 +62,9 @@ pub struct SegmentConfig {
     pub batch: usize,
     /// HEADs one pass may send (Fable M4).
     pub head_cap: usize,
+    /// Pinned victims one pass looks at before it ends (not an error): a
+    /// pinned victim costs no request, so `head_cap` does not bound them.
+    pub pin_cap: usize,
     /// How long a 404 or a wrong size is not asked again (memory only).
     pub unproven_for: Duration,
 }
@@ -72,6 +76,8 @@ pub struct SegmentStats {
     pub passes: u64,
     /// Passes that did nothing: no backend.
     pub refused_no_backend: u64,
+    /// Passes that did nothing: the role is `Store`.
+    pub refused_role: u64,
     /// Passes that did nothing: the lease was not `Live`.
     pub refused_not_live: u64,
     /// Segments the diff added to the policy.
@@ -86,6 +92,8 @@ pub struct SegmentStats {
     pub door_skips: u64,
     /// Passes ended by the HEAD cap.
     pub head_cap_hits: u64,
+    /// Passes ended by the pin cap.
+    pub pin_cap_hits: u64,
     /// Passes ended by an error (a HEAD, a pin, the door).
     pub failed_passes: u64,
     /// Segments evicted.
@@ -96,6 +104,7 @@ pub struct SegmentStats {
 struct Counters {
     passes: AtomicU64,
     refused_no_backend: AtomicU64,
+    refused_role: AtomicU64,
     refused_not_live: AtomicU64,
     tracked: AtomicU64,
     untracked: AtomicU64,
@@ -103,6 +112,7 @@ struct Counters {
     victim_gone: AtomicU64,
     door_skips: AtomicU64,
     head_cap_hits: AtomicU64,
+    pin_cap_hits: AtomicU64,
     failed_passes: AtomicU64,
     evicted: AtomicU64,
 }
@@ -135,6 +145,8 @@ pub struct SegmentEvictor {
     authority: Arc<dyn AuthorityState>,
     clock: Arc<dyn Clock>,
     cfg: SegmentConfig,
+    /// True while the role is `Cache`.
+    armed: AtomicBool,
     state: Mutex<State>,
     counters: Counters,
 }
@@ -162,21 +174,26 @@ impl SegmentEvictor {
         authority: Arc<dyn AuthorityState>,
         clock: Arc<dyn Clock>,
         cfg: SegmentConfig,
+        role: Role,
     ) -> Result<Self> {
-        if cfg.batch == 0 || cfg.head_cap == 0 {
+        if cfg.batch == 0 || cfg.head_cap == 0 || cfg.pin_cap == 0 {
             return Err(Error::Invalid {
-                why: "the batch and the HEAD cap must be above zero",
+                why: "the batch, the HEAD cap and the pin cap must be above zero",
             });
         }
         restart::reconcile(&tier)?;
-        let policy = restart::segment_policy(&tier)?;
-        let tracked = tier.list_local()?.into_iter().map(|s| s.seg).collect();
+        // One listing for both: a segment sealed between two listings would be
+        // tracked and never inserted (Fable C-N1).
+        let local = tier.list_local()?;
+        let policy = restart::segment_policy_of(&local);
+        let tracked = local.iter().map(|s| s.seg).collect();
         Ok(Self {
             tier,
             evidence,
             authority,
             clock,
             cfg,
+            armed: AtomicBool::new(role == Role::Cache),
             state: Mutex::new(State {
                 policy,
                 tracked,
@@ -186,12 +203,29 @@ impl SegmentEvictor {
         })
     }
 
+    /// Sets the role. Idempotent. A pass under [`Role::Store`] frees nothing
+    /// (an unknown role is `Store`, [`Role::from_name`]).
+    pub fn set_role(&self, role: Role) {
+        // Release pairs with the Acquire in `evict`.
+        self.armed.store(role == Role::Cache, Ordering::Release);
+    }
+
+    /// The role now.
+    pub fn role(&self) -> Role {
+        if self.armed.load(Ordering::Acquire) {
+            Role::Cache
+        } else {
+            Role::Store
+        }
+    }
+
     /// The counters.
     pub fn stats(&self) -> SegmentStats {
         let c = &self.counters;
         SegmentStats {
             passes: get(&c.passes),
             refused_no_backend: get(&c.refused_no_backend),
+            refused_role: get(&c.refused_role),
             refused_not_live: get(&c.refused_not_live),
             tracked: get(&c.tracked),
             untracked: get(&c.untracked),
@@ -199,6 +233,7 @@ impl SegmentEvictor {
             victim_gone: get(&c.victim_gone),
             door_skips: get(&c.door_skips),
             head_cap_hits: get(&c.head_cap_hits),
+            pin_cap_hits: get(&c.pin_cap_hits),
             failed_passes: get(&c.failed_passes),
             evicted: get(&c.evicted),
         }
@@ -298,6 +333,10 @@ impl SegmentEvictor {
     /// Segments evicted before it stay evicted.
     pub fn evict(&self, want_bytes: u64) -> Result<Freed> {
         bump(&self.counters.passes);
+        if !self.armed.load(Ordering::Acquire) {
+            bump(&self.counters.refused_role);
+            return Ok(Freed(0));
+        }
         if self.tier.inventory().is_none() {
             bump(&self.counters.refused_no_backend);
             return Ok(Freed(0));
@@ -314,9 +353,19 @@ impl SegmentEvictor {
             .collect();
         self.sync_policy(&sizes);
         let now = self.clock.monotonic();
+        // The pin set is read once here and once after each batch's last HEAD
+        // (Fable C-S1), not per victim.
+        let pins = match self.evidence.pin_set() {
+            Ok(p) => p,
+            Err(e) => {
+                bump(&self.counters.failed_passes);
+                return Err(e);
+            }
+        };
         let mut freed = 0u64;
         let mut budget = lock(&self.state).policy.len();
         let mut heads_left = self.cfg.head_cap;
+        let mut pins_left = self.cfg.pin_cap;
         let mut failure: Option<Error> = None;
         while freed < want_bytes && budget > 0 && failure.is_none() {
             let mut batch: Vec<(Victim<SegId>, EvictTicket)> = Vec::new();
@@ -353,14 +402,23 @@ impl SegmentEvictor {
                         break;
                     }
                 };
-                let heads_before = self.evidence.stats().heads;
-                let verdict = self.evidence.classify(&mut ticket, size);
-                let sent = self.evidence.stats().heads.saturating_sub(heads_before);
-                heads_left = heads_left.saturating_sub(usize::try_from(sent).unwrap_or(usize::MAX));
-                match verdict {
-                    Ok(Verdict::Evictable { .. }) => batch.push((v, ticket)),
-                    Ok(Verdict::Pinned(_)) => self.requeue(v),
+                match self.evidence.classify_with(&mut ticket, size, &pins) {
+                    Ok(Verdict::Evictable { .. }) => {
+                        heads_left -= 1;
+                        batch.push((v, ticket));
+                    }
+                    Ok(Verdict::Pinned(_)) => {
+                        // No request was sent. The pinned looks are bounded
+                        // so a publisher that is behind cannot hold the pass.
+                        self.requeue(v);
+                        pins_left = pins_left.saturating_sub(1);
+                        if pins_left == 0 {
+                            bump(&self.counters.pin_cap_hits);
+                            budget = 0;
+                        }
+                    }
                     Ok(Verdict::Unproven) => {
+                        heads_left -= 1;
                         self.set_memo(seg, now);
                         self.requeue(v);
                     }
@@ -372,6 +430,13 @@ impl SegmentEvictor {
                     }
                 }
             }
+            let batch = match self.confirm(batch) {
+                Ok(b) => b,
+                Err(e) => {
+                    failure.get_or_insert(e);
+                    Vec::new()
+                }
+            };
             if !batch.is_empty() {
                 let (net, err) = self.door(batch);
                 freed = freed.saturating_add(net);
@@ -386,6 +451,35 @@ impl SegmentEvictor {
                 Err(e)
             }
             None => Ok(Freed(freed)),
+        }
+    }
+
+    /// The pins again after the batch's last HEAD: a member a commit names now
+    /// gives up its proof and goes back to the policy. When the pins cannot
+    /// be read the whole batch goes back and the error is returned.
+    fn confirm(
+        &self,
+        mut batch: Vec<(Victim<SegId>, EvictTicket)>,
+    ) -> std::result::Result<Vec<(Victim<SegId>, EvictTicket)>, Error> {
+        if batch.is_empty() {
+            return Ok(batch);
+        }
+        match self.evidence.confirm(batch.iter_mut().map(|(_, t)| t)) {
+            Ok(pinned) => {
+                let (keep, put_back): (Vec<_>, Vec<_>) = batch
+                    .into_iter()
+                    .partition(|(v, _)| !pinned.contains_key(&v.key()));
+                for (v, _) in put_back {
+                    self.requeue(v);
+                }
+                Ok(keep)
+            }
+            Err(e) => {
+                for (v, _) in batch {
+                    self.requeue(v);
+                }
+                Err(e)
+            }
         }
     }
 

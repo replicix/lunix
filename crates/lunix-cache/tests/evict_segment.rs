@@ -10,11 +10,14 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use evict_common::*;
-use lunix_cache::evict::SegmentConfig;
+use lunix_cache::evict::{Evidence, Role, SegmentConfig, SegmentEvictor};
 use lunix_format::{CommitSeq, SegId};
 use lunix_iface::space::{Freed, LadderStep, LadderStepKind, SpaceGate, SpaceKind, Urgency};
 use lunix_iface::store::SegmentStore;
 use lunix_iface::sync::FenceState;
+use lunix_cache::tier::footer::object_name;
+use lunix_format::segment::ContainerKind;
+use lunix_iface::store::{CommitStore, PinSource};
 use lunix_s3fault::{Calls, Fault, OpKind};
 use miss_common::real::{cells, Fixture};
 use miss_common::MemDisk;
@@ -294,4 +297,232 @@ fn head_errors_do_not_stall_the_ladder() {
     assert_eq!(r.local(&segs), 8);
     assert!(gate.step_errors() >= 1, "the gate counted the failed step");
     gate.shutdown();
+}
+
+/// Counts `roots()` calls: one per pin-set read.
+struct CountingPins {
+    inner: lunix_testkit::MemStore,
+    reads: std::sync::atomic::AtomicUsize,
+}
+
+impl PinSource for CountingPins {
+    fn roots(&self) -> lunix_iface::Result<Vec<lunix_iface::store::PinRoot>> {
+        self.reads
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.inner.roots()
+    }
+}
+
+/// A pass over `r` whose pin reads are counted.
+fn counting_pass(r: &Rig, cfg: SegmentConfig) -> (SegmentEvictor, Arc<CountingPins>) {
+    let pins = Arc::new(CountingPins {
+        inner: r.c.store.clone(),
+        reads: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let evidence = Evidence::new(
+        r.b.tier.clone(),
+        r.b.auth.clone(),
+        pins.clone(),
+        Arc::new(r.c.store.clone()),
+        Arc::new(r.c.codec),
+    );
+    let ev = SegmentEvictor::open(
+        r.b.tier.clone(),
+        evidence,
+        r.b.auth.clone(),
+        r.b.clock.clone(),
+        cfg,
+        Role::Cache,
+    )
+    .expect("open the pass");
+    (ev, pins)
+}
+
+fn reads(p: &CountingPins) -> usize {
+    p.reads.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+#[test]
+fn the_pin_set_is_read_once_per_pass_and_once_per_batch() {
+    // Fable C-S1: six victims in two batches of three read the pins three
+    // times (the start, after each batch), not twelve.
+    let f = &cells()[0];
+    let r = rig(f);
+    let segs = r.published(f, 6);
+    let (ev, pins) = counting_pass(&r, SegmentConfig { batch: 3, ..pass_cfg() });
+    ev.evict(u64::MAX).expect("pass");
+    assert_eq!(r.local(&segs), 0);
+    assert_eq!(reads(&pins), 3, "one at the start, one per batch");
+}
+
+#[test]
+fn pinned_victims_are_bounded_per_pass() {
+    let f = &cells()[0];
+    let r = rig(f);
+    let segs = r.published(f, 6);
+    r.c.put_full(1, &segs);
+    let cfg = SegmentConfig {
+        pin_cap: 2,
+        ..pass_cfg()
+    };
+    let (ev, pins) = counting_pass(&r, cfg);
+    assert_eq!(ev.evict(u64::MAX).expect("pass"), Freed(0));
+    assert_eq!(ev.stats().pin_cap_hits, 1);
+    assert_eq!(ev.evidence().stats().pinned_above_tip, 2, "two looked at");
+    assert_eq!(r.b.count(OpKind::Head), 0, "a pinned victim costs no HEAD");
+    assert_eq!(reads(&pins), 1, "and no pin read of its own");
+}
+
+#[test]
+fn the_pass_refuses_under_role_store_and_an_unknown_role() {
+    let f = &cells()[0];
+    let r = rig(f);
+    let segs = r.published(f, 3);
+    let ev = r.c.evictor(&r.b, pass_cfg());
+    for name in ["store", "bogus", ""] {
+        ev.set_role(Role::from_name(name));
+        assert_eq!(ev.evict(u64::MAX).expect("pass"), Freed(0), "{name:?}");
+    }
+    assert_eq!(ev.stats().refused_role, 3);
+    assert_eq!(r.local(&segs), 3);
+    assert_eq!(r.b.count(OpKind::Head), 0, "no request");
+    ev.set_role(Role::from_name("cache"));
+    ev.evict(u64::MAX).expect("pass");
+    assert_eq!(r.local(&segs), 0);
+}
+
+#[test]
+fn a_head_error_after_some_proofs_ends_the_pass_and_keeps_the_invariant() {
+    // Fable C-S3: batch of three, the third HEAD fails. The two proven
+    // members are still evicted (their proofs stand), the third stays, and
+    // the pass is an error.
+    for f in cells() {
+        let r = rig(&f);
+        let segs = r.published(&f, 3);
+        let name = object_name(ContainerKind::Segment, segs[2]);
+        r.b.fault
+            .script(OpKind::Head, &name, Calls::Every, Fault::Status(503));
+        let ev = r.c.evictor(&r.b, SegmentConfig { batch: 3, ..pass_cfg() });
+        ev.evict(u64::MAX).expect_err("the pass ends in an error");
+        assert_eq!(ev.stats().failed_passes, 1, "{f:?}");
+        assert_eq!(r.local(&segs[..2]), 0, "{f:?}: proven members are evicted");
+        assert!(r.b.is_local(segs[2]), "{f:?}");
+        assert_eq!(assert_evict_invariant(&r.b, &segs), 2, "{f:?}");
+    }
+}
+
+/// A commit store that runs `hook` at its second `list()`: the pin read that
+/// follows the batch's last HEAD, before the door. The first `list()` is the
+/// pass's start.
+struct HookedCommits {
+    inner: lunix_testkit::MemStore,
+    lists: std::sync::atomic::AtomicUsize,
+    hook: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
+}
+
+impl lunix_iface::store::CommitStore for HookedCommits {
+    fn put(&self, seq: CommitSeq, object: &[u8]) -> lunix_iface::Result<()> {
+        self.inner.put(seq, object)
+    }
+    fn get(&self, seq: CommitSeq) -> lunix_iface::Result<Vec<u8>> {
+        self.inner.get(seq)
+    }
+    fn list(&self) -> lunix_iface::Result<Vec<lunix_iface::store::CommitInfo>> {
+        let n = self.lists.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        if n == 2 {
+            if let Some(h) = self.hook.lock().expect("hook").take() {
+                h();
+            }
+        }
+        CommitStore::list(&self.inner)
+    }
+    fn tip(&self) -> lunix_iface::Result<Option<CommitSeq>> {
+        self.inner.tip()
+    }
+    fn delete(&self, seq: CommitSeq, floor: CommitSeq) -> lunix_iface::Result<u64> {
+        CommitStore::delete(&self.inner, seq, floor)
+    }
+    fn set_aside(&self, seq: CommitSeq) -> lunix_iface::Result<()> {
+        self.inner.set_aside(seq)
+    }
+}
+
+/// A batch-of-three pass whose confirming pin read runs `mid` first, which is
+/// exactly between the proofs and the door.
+fn hooked_pass(r: &Rig, mid: impl FnOnce() + Send + 'static) -> SegmentEvictor {
+    let commits = Arc::new(HookedCommits {
+        inner: r.c.store.clone(),
+        lists: std::sync::atomic::AtomicUsize::new(0),
+        hook: std::sync::Mutex::new(Some(Box::new(mid))),
+    });
+    let evidence = Evidence::new(
+        r.b.tier.clone(),
+        r.b.auth.clone(),
+        Arc::new(r.c.store.clone()),
+        commits,
+        Arc::new(r.c.codec),
+    );
+    SegmentEvictor::open(
+        r.b.tier.clone(),
+        evidence,
+        r.b.auth.clone(),
+        r.b.clock.clone(),
+        SegmentConfig {
+            batch: 3,
+            ..pass_cfg()
+        },
+        Role::Cache,
+    )
+    .expect("open the pass")
+}
+
+#[test]
+fn a_pin_or_a_delete_in_the_middle_of_a_batch_is_seen() {
+    // Fable C-S3: all three members are proven when GC deletes one and a
+    // commit above the tip names another. The re-read pins keep that one, the
+    // door skips the condemned one, the third goes.
+    let f = &cells()[0];
+    let r = rig(f);
+    let segs = r.published(f, 3);
+    let (tier, store) = (r.b.tier.clone(), r.c.store.clone());
+    let (s0, s1) = (segs[0], segs[1]);
+    let c = Commits { store, codec: r.c.codec };
+    let ev = hooked_pass(&r, move || {
+        tier.delete(s0).expect("GC deletes the first");
+        c.put_full(1, &[s1]);
+    });
+    ev.evict(u64::MAX).expect("the pass");
+    assert!(r.b.is_local(segs[1]), "pinned after its HEAD: stays");
+    assert!(!r.b.is_local(segs[2]), "the third was evicted");
+    let st = ev.stats();
+    assert_eq!(st.evicted, 1);
+    assert_eq!(st.victim_gone, 1, "the deleted one is dropped");
+    assert_eq!(ev.evidence().stats().pinned_after_head, 1);
+    let inv = r.b.tier.inventory().expect("inventory");
+    assert!(inv.get(segs[0]).is_none(), "no record for a deleted segment");
+    assert_eq!(assert_evict_invariant(&r.b, &segs[1..]), 1);
+}
+
+#[test]
+fn a_file_that_vanishes_before_the_door_is_dropped_and_the_batch_goes_on() {
+    // The first member's file vanishes behind the pass's back (not a
+    // delete): the door skips it, the pass drops it from the policy, and the
+    // other two members are evicted. (The door reports every member it was
+    // given; a member it did not report would go back with `requeue`.)
+    let f = &cells()[0];
+    let r = rig(f);
+    let segs = r.published(f, 3);
+    let file = r
+        .b
+        .root
+        .join(lunix_format::paths::local::segment_sealed(segs[0]));
+    let ev = hooked_pass(&r, move || {
+        std::fs::remove_file(file).expect("remove the file");
+    });
+    ev.evict(u64::MAX).expect("the pass");
+    assert!(!r.b.is_local(segs[2]));
+    assert!(!r.b.is_local(segs[1]));
+    assert_eq!(ev.stats().evicted, 2);
+    assert_eq!(ev.stats().victim_gone, 1);
+    assert_eq!(ev.tracked(), 0, "nothing is left to track");
 }

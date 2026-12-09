@@ -315,6 +315,7 @@ fn local_only_never_evicts() {
             b.auth.clone(),
             b.clock.clone(),
             pass_cfg(),
+            lunix_cache::evict::Role::Cache,
         )
         .expect("open");
         assert_eq!(pass.tracked(), 3, "{f:?}: the policy is full of segments");
