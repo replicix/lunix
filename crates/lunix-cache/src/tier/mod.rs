@@ -695,14 +695,13 @@ impl SegmentStore for TieredSegments {
         self.shared.core.local.list_local()
     }
 
+    /// The size of the **local** sealed segment: `None` for one that is only in
+    /// the bucket, evicted segments included. The callers (GC's expedite
+    /// proposal, a failed compaction seal) read it as bytes a delete frees on
+    /// this disk (F10, review 30). The inventory's size is
+    /// [`remote_size`](TieredSegments::remote_size).
     fn size(&self, seg: SegId) -> Result<Option<u64>> {
-        let core = &self.shared.core;
-        if let Some(n) = core.local.size(seg)? {
-            return Ok(Some(n));
-        }
-        // The inventory's size is a hint: a name and a bound, never a fact
-        // about the bucket (no request is made for it).
-        Ok(core.remote.as_ref().and_then(|r| r.inventory.size(seg)))
+        self.shared.core.local.size(seg)
     }
 
     fn delete(&self, seg: SegId) -> Result<u64> {
@@ -740,6 +739,19 @@ impl SegmentStore for TieredSegments {
 }
 
 impl TieredSegments {
+    /// The size the inventory records for `seg`: a segment that is in the
+    /// bucket and not local (evicted, or seen in a LIST). A hint, never a fact
+    /// about the bucket: no request is made for it. `None` when there is no
+    /// backend or no record, and for a segment that is local (a local segment
+    /// has no record).
+    pub fn remote_size(&self, seg: SegId) -> Option<u64> {
+        self.shared
+            .core
+            .remote
+            .as_ref()
+            .and_then(|r| r.inventory.size(seg))
+    }
+
     /// The first `list()` of a tier whose inventory is not known to be
     /// complete runs one paged LIST of `segments/` and stores it (S6c: a LIST
     /// that fails or is cut short is an error, never a local-only answer).

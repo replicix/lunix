@@ -432,7 +432,7 @@ fn size_is_local_then_inventory_and_asks_nothing() {
         bed.tier.size(local.id).expect("local"),
         Some(u64::try_from(local.object.len()).expect("len"))
     );
-    assert_eq!(bed.tier.size(evicted.id).expect("evicted"), Some(4321));
+    assert_eq!(bed.tier.size(evicted.id).expect("evicted"), None);
     assert_eq!(bed.tier.size(obj(3)).expect("unknown"), None);
     assert!(bed.bucket.ops().is_empty());
 }
