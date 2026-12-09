@@ -680,3 +680,60 @@ pub fn assert_evict_invariant(b: &EvictBed, created: &[SegId]) -> usize {
     }
     absent
 }
+
+/// A tier over a real volume with **no backend** (a local-only volume).
+pub struct LocalOnlyBed {
+    pub rt: Runtime,
+    pub vol: LocalVolume,
+    pub auth: Arc<FakeAuthority>,
+    pub clock: Arc<ManualClock>,
+    pub tier: Arc<TieredSegments>,
+}
+
+impl LocalOnlyBed {
+    pub fn new(f: &Fixture, root: &Path, io: Arc<dyn SlabIo>) -> Self {
+        let vol = create_volume(root, f);
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let clock = Arc::new(ManualClock::new(TimeMs(0)));
+        let space = MemSpace::new(MemSpaceConfig::new(1 << 40), clock.clone());
+        let auth = Arc::new(FakeAuthority::new(1));
+        auth.set_valid_until(Some(LEASE));
+        let opts = Opts::default();
+        let local: Arc<dyn SegmentStore> = Arc::new(vol.clone());
+        let packs: Arc<dyn lunix_iface::store::PackRead> = Arc::new(vol.clone());
+        let tier = TieredSegments::new(
+            TierDeps {
+                local,
+                local_packs: packs,
+                backend: None,
+                volume: volume(),
+                runtime: rt.handle().clone(),
+                codec: Arc::clone(&f.extents),
+                meta: Arc::clone(&f.meta),
+                space,
+                authority: auth.clone(),
+                clock: clock.clone(),
+                io,
+                dir: root.to_path_buf(),
+            },
+            config_of(f, &opts),
+        )
+        .map(Arc::new)
+        .expect("build the tier");
+        Self {
+            rt,
+            vol,
+            auth,
+            clock,
+            tier,
+        }
+    }
+
+    pub fn seal(&self, f: &Fixture, seed: u64, extents: u64) -> SegId {
+        seal_segment(&self.vol, f, seed, extents)
+    }
+}
