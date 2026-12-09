@@ -200,8 +200,11 @@ async fn sequential_run_fetches_ahead_in_coalesced_gets() {
     let f = fixture(CryptoMode::Plain, 16 << 10, 3);
     let rig = Rig::new(&f, Opts::patient(), 128, plan(&f)).await;
     latency(&rig.bed, Duration::from_millis(25));
+    // The guest reads a chunk every 3 ms of virtual time and fetches nothing
+    // itself, so every chunk that arrives was fetched by readahead.
     for c in 0..100 {
-        rig.read(c).await;
+        rig.ra.observe(c);
+        tokio::time::sleep(Duration::from_millis(3)).await;
     }
     rig.settle().await;
     let st = rig.bed.tier.stats();
