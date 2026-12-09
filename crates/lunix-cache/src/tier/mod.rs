@@ -23,7 +23,11 @@
 //! # Threads
 //!
 //! The trait methods are blocking and run on the engine's helper threads (a
-//! queue thread never calls them). The bucket side runs as tasks of the
+//! queue thread never calls them). They must be called from a plain thread: a
+//! runtime worker **and a `spawn_blocking` thread** both count as a runtime
+//! thread (`Handle::try_current` succeeds on both) and get `Refused`, so a
+//! driver run through `spawn_blocking` (GC, `lunixd check`) needs its own
+//! thread (review 31 N6). The bucket side runs as tasks of the
 //! collector, owned by one `JoinSet`, on the runtime the dependencies name;
 //! `shutdown` wakes every waiter and aborts them. The `*_async` methods are
 //! the same reads for callers that are already on that runtime (tests under
