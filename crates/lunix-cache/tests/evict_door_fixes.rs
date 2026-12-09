@@ -14,8 +14,7 @@ use std::time::Duration;
 use evict_common::*;
 use lunix_cache::tier::evict::{EvictOutcome, Skip};
 use lunix_format::SegId;
-use lunix_iface::space::{SpaceGate, SpaceKind};
-use lunix_iface::store::SegmentStore;
+use lunix_iface::space::SpaceKind;
 use lunix_iface::sync::FenceState;
 use miss_common::real::cells;
 

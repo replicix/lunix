@@ -501,13 +501,16 @@ pub enum DeleteMode {
     },
 }
 
+/// A hook and the number of `list_local` calls to wait for before it runs.
+type ListHook = (usize, Box<dyn FnOnce() + Send>);
+
 /// A store that forwards to a real volume, logs its unlinks and fails or
 /// blocks `delete` on demand.
 pub struct FlakyStore {
     pub vol: LocalVolume,
     pub log: Log,
     mode: std::sync::Mutex<DeleteMode>,
-    after_list: std::sync::Mutex<Option<(usize, Box<dyn FnOnce() + Send>)>>,
+    after_list: std::sync::Mutex<Option<ListHook>>,
 }
 
 impl FlakyStore {
