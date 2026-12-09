@@ -477,13 +477,21 @@ impl RequestGuard {
 
     /// Wakes the waiters of slot `i` with verified `bytes`. The key stays
     /// until [`release`](Self::release): the slab insert comes between.
-    pub(crate) fn deliver(&mut self, i: usize, bytes: Bytes) {
-        if let Some(f) = self.take_open(i) {
-            f.complete(Ok(bytes));
-            if let Some(slot) = self.slots.get_mut(i) {
-                *slot = Slot::Delivered(f);
-            }
+    ///
+    /// True when this call set the flight's result: only that request's bytes
+    /// are the ones the waiters have, so only it may insert them. A twin
+    /// (S2) whose `complete` lost still frees its key through `release`, but
+    /// its bytes must not reach the slab behind a refusal of the winner's
+    /// (review 30 S1).
+    pub(crate) fn deliver(&mut self, i: usize, bytes: Bytes) -> bool {
+        let Some(f) = self.take_open(i) else {
+            return false;
+        };
+        let won = f.complete(Ok(bytes));
+        if let Some(slot) = self.slots.get_mut(i) {
+            *slot = Slot::Delivered(f);
         }
+        won
     }
 
     /// Removes the key of a delivered slot (after the insert).

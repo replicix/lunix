@@ -64,6 +64,9 @@ counters! {
     inserts_skipped_gc,
     /// Verified extents not inserted: the reader refused them first (R1, R2).
     inserts_skipped_rejected,
+    /// Verified extents not inserted: the request was the losing twin of a
+    /// raced flight (S2), so the waiters hold the other request's bytes.
+    inserts_skipped_twin,
     /// Verified extents not inserted: the segment was deleted or the tier
     /// reset meanwhile (N11, S8a).
     inserts_skipped_stale,

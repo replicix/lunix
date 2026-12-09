@@ -388,3 +388,67 @@ async fn a_refusal_while_the_flight_runs_stops_its_insert() {
         .expect("slab")
         .contains(&lunix_cache::slab::entry::Key::data(&h)));
 }
+
+/// The racing twin of a raced flight (S2) that lands after the winner has
+/// inserted and its reader has refused the bytes does not insert its own copy:
+/// the waiters hold the winner's bytes, which that refusal covers (review 30
+/// S1). The held request is the twin that loses.
+#[tokio::test(start_paused = true)]
+async fn a_twin_that_lost_does_not_insert_after_a_refusal() {
+    let f = fixture(CryptoMode::Integrity, 16 << 10, 3);
+    let bed = Bed::here(&f, Opts::patient());
+    let b = build(&f, ContainerKind::Segment, obj(8), 14, 3);
+    bed.put(&b).await;
+    bed.fault
+        .script(Select::AnyGet, "", Calls::Nth(1), Fault::Hold);
+    let h = hint(&b, 2);
+    let key = lunix_cache::slab::entry::Key::data(&h);
+    let prefetch = {
+        let t = bed.tier.prefetch();
+        tokio::spawn(async move { t.read_extent_async(&h).await })
+    };
+    for _ in 0..100 {
+        if bed.bucket.held().len() == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    assert_eq!(bed.bucket.held().len(), 1, "the prefetch request is parked");
+    // The demand reader's own request wins, inserts and releases the key.
+    let got = bed
+        .tier
+        .demand()
+        .read_extent_async(&h)
+        .await
+        .expect("demand read");
+    assert_eq!(got.as_ref(), sealed(&b, 2).as_slice());
+    bed.settle_async().await;
+    assert!(
+        bed.tier.slab().expect("slab").contains(&key),
+        "the winner inserted"
+    );
+    // Its reader refuses the bytes (R1): the entry goes, and the flight is
+    // already off the map.
+    bed.tier.reject_extent(&h);
+    assert!(!bed.tier.slab().expect("slab").contains(&key));
+    // The parked twin lands now.
+    assert_eq!(bed.fault.release_all(), 1);
+    for _ in 0..1000 {
+        if bed.tier.stats().inserts_skipped_twin == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    assert_eq!(
+        bed.tier.stats().inserts_skipped_twin,
+        1,
+        "the twin never finished"
+    );
+    bed.settle_async().await;
+    let waiter = prefetch.await.expect("task").expect("prefetch read");
+    assert_eq!(waiter.as_ref(), sealed(&b, 2).as_slice());
+    assert!(
+        !bed.tier.slab().expect("slab").contains(&key),
+        "the losing twin inserted the refused bytes"
+    );
+}

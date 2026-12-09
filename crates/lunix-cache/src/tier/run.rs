@@ -468,10 +468,15 @@ impl Core {
         }
         let mut to_insert: Vec<(Arc<Flight>, Bytes)> = Vec::new();
         for (slot, bytes) in &good {
-            if let Some(f) = guard.flight(*slot) {
-                to_insert.push((Arc::clone(f), bytes.clone()));
+            let flight = guard.flight(*slot).map(Arc::clone);
+            let won = guard.deliver(*slot, bytes.clone());
+            match flight {
+                Some(f) if won => to_insert.push((f, bytes.clone())),
+                // The racing twin of S2 lost: the waiters have the other
+                // request's bytes, which may be refused any moment.
+                Some(_) => bump(&self.counters.inserts_skipped_twin),
+                None => {}
             }
-            guard.deliver(*slot, bytes.clone());
         }
         if !to_insert.is_empty() {
             let inserted = self
