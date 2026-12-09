@@ -1286,7 +1286,12 @@ paths = [
 ]
 
 [readahead]
-paths = ["crates/lunix-cache/src/readahead/**", "crates/lunix-cache/tests/readahead_*.rs", "tools/ownership.toml"]
+paths = [
+  "crates/lunix-cache/src/readahead/**",
+  "crates/lunix-cache/tests/readahead_*.rs",
+  "tools/ownership.toml",
+  "docs/plans/v1/reports/p2-readahead.md",
+]
 
 [evict]
 paths = [
