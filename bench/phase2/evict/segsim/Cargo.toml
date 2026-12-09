@@ -1,0 +1,16 @@
+[package]
+name = "segsim"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "M12 study: segment-granular cache replay (S3-FIFO, SIEVE, LRU, W-TinyLFU) on block traces"
+
+# Standalone, like spikes/tracesim: not a member of the root workspace.
+[workspace]
+
+# No dependencies on purpose (std only; deterministic hashing in ds.rs).
+[dependencies]
+
+[profile.release]
+opt-level = 3
+debug = false
