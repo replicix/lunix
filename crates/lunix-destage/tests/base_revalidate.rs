@@ -76,6 +76,15 @@ struct RaceStore<'a> {
 }
 
 impl SegmentStore for RaceStore<'_> {
+    fn read_extent_cached(&self, hint: &Hint, out: &mut Vec<u8>) -> lunix_iface::Result<()> {
+        self.read_extent(hint, out)
+    }
+    fn reject_extent(&self, _hint: &Hint) {
+        // Nothing is cached here.
+    }
+    fn list_local(&self) -> lunix_iface::Result<Vec<lunix_iface::store::SegmentInfo>> {
+        SegmentStore::list(self)
+    }
     fn open_segment(&self) -> lunix_iface::Result<Box<dyn lunix_iface::store::SegmentWriter>> {
         self.inner.open_segment()
     }

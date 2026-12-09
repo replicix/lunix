@@ -172,6 +172,15 @@ impl Drop for Running<'_> {
 }
 
 impl SegmentStore for SlowStore {
+    fn read_extent_cached(&self, hint: &Hint, out: &mut Vec<u8>) -> Result<()> {
+        self.inner.read_extent_cached(hint, out)
+    }
+    fn reject_extent(&self, hint: &Hint) {
+        self.inner.reject_extent(hint);
+    }
+    fn list_local(&self) -> Result<Vec<SegmentInfo>> {
+        self.inner.list_local()
+    }
     fn open_segment(&self) -> Result<Box<dyn SegmentWriter>> {
         let n = self.seen.opened.fetch_add(1, Ordering::SeqCst) + 1;
         Ok(Box::new(SlowWriter {

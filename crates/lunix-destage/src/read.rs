@@ -21,11 +21,24 @@ fn is_data_error(e: &Error) -> bool {
     )
 }
 
+/// Where `read_open` takes the stored bytes from.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ReadVia {
+    /// `read_extent`: a store with a remote tier may fetch the extent (the
+    /// base of a partial overwrite: a cold read-modify-write).
+    Full,
+    /// `read_extent_cached`: what this host holds, or `NotFound` (the dedup
+    /// confirmation never waits on a bucket: a hit that is not here is a
+    /// miss, G26).
+    Cached,
+}
+
 /// Reads and opens the extent at `hint` into `plain` (cleared first), checking
 /// the expected id and the chunk size. `raw` is scratch.
 fn read_open(
     deps: &DestageDeps<'_>,
     hint: &Hint,
+    via: ReadVia,
     expect: &OpenExpect<'_>,
     raw: &mut Vec<u8>,
     out: &mut Vec<u8>,
@@ -38,7 +51,10 @@ fn read_open(
         });
     }
     raw.clear();
-    deps.segments.read_extent(hint, raw)?;
+    match via {
+        ReadVia::Full => deps.segments.read_extent(hint, raw)?,
+        ReadVia::Cached => deps.segments.read_extent_cached(hint, raw)?,
+    }
     out.clear();
     deps.codec.open(ExtentKind::Data, raw, expect, out)?;
     Ok(())
@@ -62,7 +78,7 @@ pub(crate) fn confirm_hint(
         verify_id: false,
         output: OpenOutput::Stored,
     };
-    match read_open(deps, hint, &expect, raw, scratch) {
+    match read_open(deps, hint, ReadVia::Cached, &expect, raw, scratch) {
         Ok(()) => Ok(true),
         Err(e) if is_data_error(&e) => {
             if e.kind() == ErrorKind::Auth {
@@ -100,7 +116,7 @@ pub(crate) fn read_base(
         verify_id: lean,
         output: OpenOutput::Plaintext,
     };
-    let first = match read_open(deps, &hint, &expect, raw, out) {
+    let first = match read_open(deps, &hint, ReadVia::Full, &expect, raw, out) {
         Ok(()) => return check_len(deps, out),
         Err(e) if is_data_error(&e) => e,
         Err(e) => return Err(e),
@@ -125,7 +141,7 @@ pub(crate) fn read_base(
             verify_id: false,
             output: OpenOutput::Plaintext,
         };
-        match read_open(deps, &cand.hint, &expect, raw, out) {
+        match read_open(deps, &cand.hint, ReadVia::Full, &expect, raw, out) {
             Ok(()) => {
                 check_len(deps, out)?;
                 stats.stale_hint_fallbacks += 1;

@@ -409,12 +409,7 @@ impl Compactor {
                 // file is then an orphan with no relocation, charged at its
                 // size; otherwise nothing exists and the headroom goes back.
                 self.pending.clear();
-                let size = view
-                    .segments
-                    .list()
-                    .ok()
-                    .and_then(|l| l.into_iter().find(|x| x.seg == id))
-                    .map(|x| x.size_bytes);
+                let size = view.segments.size(id).ok().flatten();
                 match size {
                     Some(n) => {
                         if view

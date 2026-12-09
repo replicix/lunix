@@ -82,6 +82,113 @@ expect 2 "remote: an id without an ownership entry is refused" rem -m cargo chec
 expect 2 "remote: an id with a slash is refused" rem -m "m1/x" check-id
 expect 2 "remote: an id with a dot is refused" rem -m "m1.x" check-id
 
+# --- lunix-cache kernel claims (M10 design note 7 and S5, review N7): plain
+# userspace file I/O only, and the one `ftruncate` the slab needs (cutting a file
+# at the stop of its recovery scan, S5) stays the only one.
+cache_claims() { # <crate dir>: names each violation on stderr, exit 1 if any
+  local dir="$1" bad=0 hits
+  code() { # the lines of the crate's own source (no tests) that match, comments skipped
+    { grep -rnE "$1" "$dir/src" --include='*.rs' --exclude=tests.rs --exclude-dir=tests || true; } \
+      | grep -vE '^[^:]+:[0-9]+:[[:space:]]*//' || true
+  }
+  hits="$(code 'io_uring|io-uring|libublk|copy_file_range|fallocate|O_TMPFILE|renameat2|statx|RWF_')"
+  if [ -n "$hits" ]; then echo "kernel-specific call in lunix-cache:" >&2; echo "$hits" >&2; bad=1; fi
+  if grep -qE '^[[:space:]]*(io-uring|libublk|lunix-ublk)[[:space:]]*[.=]' "$dir/Cargo.toml"; then
+    echo "lunix-cache depends on a ublk or io_uring crate" >&2; bad=1
+  fi
+  hits="$(code '\bset_len\(|\bftruncate\b' | grep -vE "^$dir/src/slab/io\.rs:" || true)"
+  if [ -n "$(printf '%s\n' "$hits" | grep -vE "^$dir/src/slab/mod\.rs:" | grep . || true)" ]; then
+    echo "ftruncate or set_len outside the slab (S5):" >&2; echo "$hits" >&2; bad=1
+  fi
+  if [ "$(printf '%s\n' "$hits" | grep -cE "^$dir/src/slab/mod\.rs:" || true)" -gt 2 ]; then
+    echo "more than the two S5 truncations in the slab" >&2; echo "$hits" >&2; bad=1
+  fi
+  return "$bad"
+}
+expect 0 "cache claims: lunix-cache passes" cache_claims "$tools/../crates/lunix-cache"
+cc="$tmp/cc"
+mkcc() { # <name> : a minimal crate tree that passes
+  mkdir -p "$cc/$1/src/slab" "$cc/$1/src/tier"
+  printf '[dependencies]\nbytes.workspace = true\n' > "$cc/$1/Cargo.toml"
+  printf '// io_uring is not used here; neither is statx\nfn a() {}\n' > "$cc/$1/src/lib.rs"
+  printf 'fn set_len(&self) { self.0.set_len(1) }\n' > "$cc/$1/src/slab/io.rs"
+  printf 'fn t() {\n  h.set_len(1);\n  h.set_len(2);\n}\n' > "$cc/$1/src/slab/mod.rs"
+  printf 'fn test() { f.set_len(1); io_uring(); }\n' > "$cc/$1/src/slab/tests.rs"
+}
+mkcc ok
+expect 0 "cache claims: comments, the seam, two S5 truncations and unit tests pass" cache_claims "$cc/ok"
+mkcc uring; printf 'fn f() { let r = io_uring::IoUring::new(8); }\n' > "$cc/uring/src/tier/fetch.rs"
+expect 1 "cache claims: io_uring in code fails" cache_claims "$cc/uring"
+for word in libublk copy_file_range fallocate O_TMPFILE renameat2 statx RWF_NOWAIT; do
+  mkcc "w-$word"; printf 'fn f() { call("%s"); }\n' "$word" > "$cc/w-$word/src/tier/fetch.rs"
+  expect 1 "cache claims: $word in code fails" cache_claims "$cc/w-$word"
+done
+mkcc dep; printf '[dependencies]\nlibublk.workspace = true\n' > "$cc/dep/Cargo.toml"
+expect 1 "cache claims: a ublk dependency fails" cache_claims "$cc/dep"
+mkcc trunc; printf 'fn f(file: &F) { file.set_len(0); }\n' > "$cc/trunc/src/tier/fetch.rs"
+expect 1 "cache claims: set_len outside the slab fails" cache_claims "$cc/trunc"
+mkcc ftrunc; printf 'fn f() { rustix::fs::ftruncate(fd, 0); }\n' > "$cc/ftrunc/src/inventory.rs"
+expect 1 "cache claims: ftruncate outside the slab fails" cache_claims "$cc/ftrunc"
+mkcc third; printf 'fn t() {\n  h.set_len(1);\n  h.set_len(2);\n  h.set_len(3);\n}\n' > "$cc/third/src/slab/mod.rs"
+expect 1 "cache claims: a third truncation in the slab fails" cache_claims "$cc/third"
+
+# --- check-seams.sh: the cache seams of every impl (M10 review M2, review 31 N1)
+seams() { bash "$tools/check-seams.sh" --root "$1"; }
+expect 0 "seams: the tree passes" seams "$tools/.."
+sm="$tmp/seams"
+mkseam() { # <name> <file body>: a tree with one source file
+  mkdir -p "$sm/$1/crates/x/src"
+  printf '%s\n' "$2" > "$sm/$1/crates/x/src/lib.rs"
+}
+GOOD='impl SegmentStore for A {
+    fn read_extent_cached(&self) {}
+    fn list_local(&self) {}
+    fn reject_extent(&self) {}
+}'
+mkseam good "$GOOD"
+expect 0 "seams: an impl that defines all three passes" seams "$sm/good"
+mkseam missing 'impl SegmentStore for A {
+    fn read_extent_cached(&self) {}
+    fn list_local(&self) {}
+}'
+expect 1 "seams: an impl without reject_extent fails" seams "$sm/missing"
+# A second impl in the file does not stand in for the first.
+mkseam second "impl SegmentStore for Wrapper {
+    fn list_local(&self) {}
+}
+$GOOD"
+expect 1 "seams: a complete second impl does not cover an incomplete first" seams "$sm/second"
+mkseam path 'impl lunix_iface::store::SegmentStore for A {
+    fn list_local(&self) {}
+}'
+expect 1 "seams: a path-qualified trait name is checked" seams "$sm/path"
+mkseam generic 'impl<T: Inner<Other>> SegmentStore for A<T> {
+    fn list_local(&self) {}
+}'
+expect 1 "seams: an impl with nested generics is checked" seams "$sm/generic"
+mkseam pathgeneric 'impl<S: Q> lunix_iface::store::PackRead for A<S> {
+    fn read_node(&self) {}
+}'
+expect 1 "seams: PackRead through a path without reject_node fails" seams "$sm/pathgeneric"
+mkseam oneline 'impl SpaceGate for A { fn reserve(&self) {} }'
+expect 1 "seams: a one-line impl without try_charge fails" seams "$sm/oneline"
+mkseam onelineok 'impl SpaceGate for A { fn try_charge(&self) {} }'
+expect 0 "seams: a one-line impl with try_charge passes" seams "$sm/onelineok"
+mkseam comment 'impl NodeSource for A {
+    fn read(&self) {}
+} // the end'
+expect 1 "seams: a closing brace with a comment is still the end" seams "$sm/comment"
+mkseam braces 'impl NodeSource for A {
+    fn reject_node(&self) { let s = "}"; f(s); } // a } in a string and a comment {
+}'
+expect 0 "seams: braces in strings and comments do not end an impl early" seams "$sm/braces"
+mkseam unclosed 'impl SpaceGate for A {
+    fn try_charge(&self) {}'
+expect 1 "seams: an impl whose end is not found fails" seams "$sm/unclosed"
+mkseam intests 'impl SegmentStore for A {}'
+mkdir -p "$sm/intests/crates/x/tests" && mv "$sm/intests/crates/x/src/lib.rs" "$sm/intests/crates/x/tests/t.rs"
+expect 0 "seams: impls under tests directories are not checked" seams "$sm/intests"
+
 # --- the ownership base is origin/main, not a stale local main
 repo="$tmp/repo"
 mkdir -p "$repo"

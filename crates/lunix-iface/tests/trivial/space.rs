@@ -154,6 +154,21 @@ impl SpaceGate for TSpace {
         Ok(ReserveOutcome::Parked(waiter))
     }
 
+    fn try_charge(&self, kind: SpaceKind, bytes: u64) -> Result<bool> {
+        if kind == SpaceKind::Headroom {
+            return Err(Error::invalid("Headroom has reserve_headroom"));
+        }
+        let mut st = lock(&self.st);
+        if st.read_only {
+            return Err(Error::ReadOnly);
+        }
+        if !st.waiters.is_empty() || !self.fits(&st, bytes) {
+            return Ok(false);
+        }
+        st.held[kind.index()] += bytes;
+        Ok(true)
+    }
+
     fn reserve_headroom(&self, kind: SpaceKind, bytes: u64) -> Result<()> {
         let mut st = lock(&self.st);
         if Self::used(&st) + st.held[SpaceKind::Headroom.index()] + bytes > self.setup.capacity {

@@ -1,7 +1,8 @@
 //! Step 0: everything that can be refused before a byte leaves the host.
 //!
 //! In order: the URL (no userinfo, query or fragment), the unsynced cap
-//! (the own EPOCH will not install without one), the plain acknowledgement,
+//! (the own EPOCH will not install without one), a lean volume in a keyed mode
+//! (S15: refused), the plain acknowledgement,
 //! the intent of an earlier attempt (the same operation is adopted, another
 //! is `OtherAddInProgress`), the local chain (S-11: a local-only volume has no
 //! EPOCH, CONFIG or commit of epoch > 0, unless this is the resume of this
@@ -14,7 +15,7 @@
 //! proved by content.
 
 use lunix_format::keyring::{Keyring, SlotParams};
-use lunix_format::CryptoMode;
+use lunix_format::{CryptoMode, IdLen};
 use lunix_iface::space::{SpaceGate, ThrottleState};
 use lunix_iface::Error;
 use lunix_s3::doctor::{self, Verdict};
@@ -109,6 +110,22 @@ pub(crate) struct PreflightDeps<'a> {
     pub(crate) space: &'a dyn SpaceGate,
 }
 
+/// S15: a backend cannot be used on a lean (`id_len` 0) volume in a keyed
+/// mode. The preflight and the resume of an add both ask.
+///
+/// # Errors
+/// `LeanKeyedVolume`.
+pub(crate) fn refuse_lean_keyed(id_len: IdLen, mode: CryptoMode) -> Result<(), AddError> {
+    if id_len != IdLen::Zero {
+        return Ok(());
+    }
+    match mode {
+        CryptoMode::Plain => Ok(()),
+        CryptoMode::Integrity => Err(AddError::LeanKeyedVolume { mode: "integrity" }),
+        CryptoMode::Encrypted => Err(AddError::LeanKeyedVolume { mode: "encrypted" }),
+    }
+}
+
 /// Runs step 0.
 ///
 /// # Errors
@@ -121,6 +138,8 @@ pub(crate) fn run(cfg: &AddConfig, deps: &PreflightDeps<'_>) -> Result<Preflight
         return Err(AddError::UnsyncedMaxZero);
     }
     let desc = local::descriptor(&*ports.dir)?;
+    // S15: before anything else about the volume is asked.
+    refuse_lean_keyed(desc.decoded.id_len, desc.decoded.crypto_mode)?;
     if desc.decoded.crypto_mode == CryptoMode::Plain && !cfg.ack_plain {
         return Err(AddError::PlainNeedsAck);
     }

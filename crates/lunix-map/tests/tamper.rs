@@ -3,7 +3,7 @@
 
 mod common;
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use common::{plain, Fix, ID_LEN};
 use lunix_format::node::NodeLoc;
@@ -21,6 +21,8 @@ struct Subst {
     inner: MemPacks,
     at: NodeLoc,
     serve: Vec<u8>,
+    /// The nodes the map reported as failing its checks.
+    rejected: Mutex<Vec<NodeLoc>>,
 }
 
 impl NodeSource for Subst {
@@ -30,6 +32,10 @@ impl NodeSource for Subst {
             return Ok(());
         }
         self.inner.read_node(loc, out)
+    }
+
+    fn reject_node(&self, loc: NodeLoc) {
+        self.rejected.lock().expect("rejected").push(loc);
     }
 }
 
@@ -62,8 +68,9 @@ fn expect_refused_with(
         inner: f.packs.clone(),
         at,
         serve,
+        rejected: Mutex::new(Vec::new()),
     });
-    let map = RadixMap::open(plain(), src, root, 5_000_000, f.cfg).expect("open");
+    let map = RadixMap::open(plain(), src.clone(), root, 5_000_000, f.cfg).expect("open");
     let err = map
         .walk_leaves(root, &mut |_, _| {})
         .expect_err("the substituted node must be refused");
@@ -78,6 +85,14 @@ fn expect_refused_with(
             assert_eq!(e, data_entry(ci, 1, ID_LEN), "a lookup returned wrong data");
         }
     }
+    // The refusal reached the source, and only for the substituted node: a
+    // cache of remote nodes drops that copy instead of serving it again.
+    let rejected = src.rejected.lock().expect("rejected");
+    assert!(!rejected.is_empty(), "the refused node was not reported");
+    assert!(
+        rejected.iter().all(|l| *l == at),
+        "only the substituted node is reported: {rejected:?}"
+    );
 }
 
 #[test]
@@ -139,4 +154,46 @@ fn a_node_stored_with_another_codec_is_refused() {
         .seal(ExtentKind::Node, &ChunkId(n.hash), &desc, &body, &mut ext)
         .expect("seal");
     expect_refused_with(&f, &root, n.loc, ext, true);
+}
+
+/// R2 proper: the extent opens (the header id is the node hash the parent
+/// names, the tag is right) but its content hashes to another node. The map
+/// refuses it at the hash check and reports the node.
+#[test]
+fn a_node_with_the_parents_hash_as_its_id_but_other_content_is_refused() {
+    let f = Fix::new(512, 5_000_000);
+    common::set_all(&f.map, [7, 3_000_000], 1);
+    let root = f.seal().root;
+    let leaves: Vec<_> = nodes(&f, &root)
+        .into_iter()
+        .filter(|n| n.level == 0)
+        .collect();
+    assert!(leaves.len() >= 2, "two leaves");
+    let (n, other) = (leaves[0], leaves[1]);
+    assert_ne!(n.hash, other.hash);
+    let body = {
+        let mut b = Vec::new();
+        let e = lunix_iface::crypto::OpenExpect {
+            chunk_size: 65_536,
+            chunk_id: Some(&ChunkId(other.hash)),
+            id_prefix: None,
+            verify_id: false,
+            output: lunix_iface::crypto::OpenOutput::Plaintext,
+        };
+        f.codec
+            .open(ExtentKind::Node, &raw(&f, other.loc), &e, &mut b)
+            .expect("open");
+        b
+    };
+    let desc = EncodingDesc {
+        codec: Codec::Raw,
+        level: Level(0),
+        ulen: u32::try_from(body.len()).expect("small"),
+        dict_id: None,
+    };
+    let mut ext = Vec::new();
+    f.codec
+        .seal(ExtentKind::Node, &ChunkId(n.hash), &desc, &body, &mut ext)
+        .expect("seal");
+    expect_refused(&f, &root, n.loc, ext);
 }

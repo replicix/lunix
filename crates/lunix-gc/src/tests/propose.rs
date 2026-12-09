@@ -950,6 +950,15 @@ impl<'a> Lookups<'a> {
 }
 
 impl SegmentStore for Lookups<'_> {
+    fn read_extent_cached(&self, hint: &Hint, out: &mut Vec<u8>) -> lunix_iface::Result<()> {
+        self.read_extent(hint, out)
+    }
+    fn reject_extent(&self, _hint: &Hint) {
+        // Nothing is cached here.
+    }
+    fn list_local(&self) -> lunix_iface::Result<Vec<SegmentInfo>> {
+        SegmentStore::list(self)
+    }
     fn open_segment(&self) -> lunix_iface::Result<Box<dyn SegmentWriter>> {
         self.inner.open_segment()
     }

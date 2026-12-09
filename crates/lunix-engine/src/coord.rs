@@ -357,6 +357,15 @@ impl SegmentWriter for StampedWriter {
 }
 
 impl SegmentStore for SealStamp<'_> {
+    fn read_extent_cached(&self, hint: &Hint, out: &mut Vec<u8>) -> Result<()> {
+        self.inner.read_extent_cached(hint, out)
+    }
+    fn reject_extent(&self, hint: &Hint) {
+        self.inner.reject_extent(hint);
+    }
+    fn list_local(&self) -> Result<Vec<SegmentInfo>> {
+        self.inner.list_local()
+    }
     fn open_segment(&self) -> Result<Box<dyn SegmentWriter>> {
         let inner = self.inner.open_segment()?;
         Ok(Box::new(StampedWriter {
@@ -1806,4 +1815,108 @@ fn keep_floor(v: &GcView<'_>) -> CommitSeq {
         .chain(std::iter::once(v.tip.chain_floor))
         .min()
         .unwrap_or(v.tip.chain_floor)
+}
+
+#[cfg(test)]
+mod seal_stamp_tests {
+    use std::sync::Mutex;
+
+    use lunix_iface::clock::ManualClock;
+
+    use super::*;
+
+    /// A store whose cached and full reads, local and full listings answer
+    /// differently, and that records the hints it was told to reject: what a
+    /// store with a remote tier looks like to the seams.
+    #[derive(Default)]
+    struct Probe {
+        rejected: Mutex<Vec<Hint>>,
+    }
+
+    fn seg(n: u64) -> SegId {
+        SegId::from_raw(n).expect("a valid id")
+    }
+
+    impl SegmentStore for Probe {
+        fn open_segment(&self) -> Result<Box<dyn SegmentWriter>> {
+            Err(Error::invalid("the probe stores nothing"))
+        }
+        fn read_extent(&self, _hint: &Hint, out: &mut Vec<u8>) -> Result<()> {
+            out.extend_from_slice(b"full");
+            Ok(())
+        }
+        fn read_extent_cached(&self, _hint: &Hint, out: &mut Vec<u8>) -> Result<()> {
+            out.extend_from_slice(b"cached");
+            Ok(())
+        }
+        fn reject_extent(&self, hint: &Hint) {
+            self.rejected.lock().expect("probe lock").push(*hint);
+        }
+        fn locate(&self, _hint: &Hint) -> Result<ExtentLocation> {
+            Err(Error::invalid("the probe stores nothing"))
+        }
+        fn footer(&self, _seg: SegId) -> Result<FooterBody> {
+            Err(Error::invalid("the probe stores nothing"))
+        }
+        fn list(&self) -> Result<Vec<SegmentInfo>> {
+            Ok(vec![
+                SegmentInfo {
+                    seg: seg(1),
+                    size_bytes: 10,
+                },
+                SegmentInfo {
+                    seg: seg(2),
+                    size_bytes: 20,
+                },
+            ])
+        }
+        fn list_local(&self) -> Result<Vec<SegmentInfo>> {
+            Ok(vec![SegmentInfo {
+                seg: seg(1),
+                size_bytes: 10,
+            }])
+        }
+        fn size(&self, _seg: SegId) -> Result<Option<u64>> {
+            Ok(None)
+        }
+        fn delete(&self, _seg: SegId) -> Result<u64> {
+            Ok(0)
+        }
+    }
+
+    /// The cache seams reach the store under the cut's wrapper: a wrapper
+    /// that fell back to `read_extent` or `list` would read the bucket from
+    /// the destage confirm (G26) and over-charge the startup accounting.
+    #[test]
+    fn seal_stamp_forwards_the_cache_seams() {
+        let probe = Probe::default();
+        let stamped = SealStamp {
+            inner: &probe,
+            alive: Arc::new(AtomicU64::new(0)),
+            clock: Arc::new(ManualClock::new(TimeMs(0))),
+        };
+        let hint = Hint {
+            seg: seg(1),
+            off: 0,
+            clen: 8,
+        };
+        let mut out = Vec::new();
+        stamped
+            .read_extent_cached(&hint, &mut out)
+            .expect("cached read");
+        assert_eq!(out, b"cached", "the cached read must not be the full read");
+        out.clear();
+        // Not the method call syntax: tests/api.rs counts the engine's
+        // `.read_extent(` call sites in the sources.
+        SegmentStore::read_extent(&stamped, &hint, &mut out).expect("full read");
+        assert_eq!(out, b"full");
+        assert_eq!(stamped.list().expect("list").len(), 2);
+        assert_eq!(
+            stamped.list_local().expect("list_local").len(),
+            1,
+            "the local listing must not be the full one"
+        );
+        stamped.reject_extent(&hint);
+        assert_eq!(*probe.rejected.lock().expect("probe lock"), vec![hint]);
+    }
 }

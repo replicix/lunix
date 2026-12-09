@@ -455,6 +455,11 @@ pub struct TamperStore {
     pub reads: std::sync::atomic::AtomicU64,
     /// Fail every read with a host `EIO`.
     pub eio: std::sync::atomic::AtomicBool,
+    /// `read_extent_cached` calls (the dedup confirmation; they count in
+    /// `reads` as well).
+    pub cached_reads: std::sync::atomic::AtomicU64,
+    /// Every cached read is `NotFound`: the extents are only in the bucket.
+    pub cached_miss: std::sync::atomic::AtomicBool,
 }
 
 impl TamperStore {
@@ -464,6 +469,8 @@ impl TamperStore {
             flip: Mutex::new(None),
             reads: std::sync::atomic::AtomicU64::new(0),
             eio: std::sync::atomic::AtomicBool::new(false),
+            cached_reads: std::sync::atomic::AtomicU64::new(0),
+            cached_miss: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -473,6 +480,20 @@ impl TamperStore {
 }
 
 impl SegmentStore for TamperStore {
+    fn read_extent_cached(&self, hint: &Hint, out: &mut Vec<u8>) -> lunix_iface::Result<()> {
+        self.cached_reads
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if self.cached_miss.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(lunix_iface::Error::not_found("segment"));
+        }
+        self.read_extent(hint, out)
+    }
+    fn reject_extent(&self, _hint: &Hint) {
+        // Nothing is cached here.
+    }
+    fn list_local(&self) -> lunix_iface::Result<Vec<lunix_iface::store::SegmentInfo>> {
+        SegmentStore::list(self)
+    }
     fn open_segment(&self) -> lunix_iface::Result<Box<dyn lunix_iface::store::SegmentWriter>> {
         self.inner.open_segment()
     }

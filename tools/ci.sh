@@ -55,6 +55,10 @@ cargo test -j "$jobs" -p lunix-engine --features crashpoints
 step "lunix-engine commit_space with testsupport: the old-order negative control of the journal ledger (gcfu review S1)"
 cargo test -j "$jobs" -p lunix-engine --features testsupport --test commit_space
 
+step "lunix-cache with crashpoints: clippy and tests (lead, M10)"
+cargo clippy -j "$jobs" -p lunix-cache --all-targets --features crashpoints -- -D warnings
+cargo test -j "$jobs" -p lunix-cache --features crashpoints
+
 step "lunix-ublk with crashpoints: clippy and unit tests (lead, M10; root cells run via tools/remote.sh root only)"
 cargo clippy -j "$jobs" -p lunix-ublk --all-targets --features crashpoints -- -D warnings
 cargo test -j "$jobs" -p lunix-ublk --features crashpoints
@@ -84,6 +88,9 @@ step "every SegmentStore outside the tests directories overrides size (the defau
 for f in $(grep -rlE 'impl SegmentStore for' crates --include=*.rs | grep -vE '/tests?/'); do
   grep -q 'fn size(' "$f" || { echo "$f implements SegmentStore without overriding size" >&2; exit 1; }
 done
+
+step "every SegmentStore, PackRead, NodeSource and SpaceGate outside the tests directories defines the cache seams (M10 review M2: a default, or a wrapper that does not forward, would read the bucket from the dedup confirmation or charge the cache like a write, with nothing saying so)"
+bash tools/check-seams.sh
 
 step "feature-edge check"
 bash tools/check-features.sh

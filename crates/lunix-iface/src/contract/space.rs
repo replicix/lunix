@@ -392,6 +392,87 @@ pub fn fatal_io_makes_the_volume_read_only<
     );
 }
 
+/// `try_charge` charges what fits and refuses what does not; a refusal
+/// changes nothing (no waiter, no charge, no counter), and neither does it
+/// park whatever `on_full` says.
+pub fn try_charge_charges_what_fits_and_a_refusal_changes_nothing<
+    G: SpaceGate,
+    M: Fn(SpaceSetup, Arc<ManualClock>) -> Arc<G>,
+>(
+    make: &M,
+) {
+    for on_full in [OnFull::Error, OnFull::Wait] {
+        let g = make(
+            SpaceSetup::new(1000, 0, on_full),
+            Arc::new(ManualClock::new(lunix_format::TimeMs(0))),
+        );
+        assert!(g.try_charge(K, 10).expect("try_charge"), "{on_full:?}");
+        assert_eq!(held(&*g, K), 10);
+        let before = g.snapshot();
+        assert!(
+            !g.try_charge(K, 5000).expect("try_charge"),
+            "more than the limit is refused ({on_full:?})"
+        );
+        assert_eq!(g.snapshot(), before, "a refusal changes nothing");
+        assert_eq!(g.snapshot().waiters, 0, "and never parks");
+        g.release(K, 10);
+        assert_eq!(used(&*g), 0);
+    }
+}
+
+/// A request is waiting: `try_charge` refuses even what would fit, so the
+/// cache never takes the space a parked write is waiting for.
+pub fn try_charge_refuses_while_a_write_waits<
+    G: SpaceGate,
+    M: Fn(SpaceSetup, Arc<ManualClock>) -> Arc<G>,
+>(
+    make: &M,
+) {
+    let g = make(
+        SpaceSetup::new(100, 0, OnFull::Wait),
+        Arc::new(ManualClock::new(lunix_format::TimeMs(0))),
+    );
+    reserved(g.reserve(K, 100, None).expect("reserve"));
+    let ReserveOutcome::Parked(w) = g.reserve(K, 60, None).expect("reserve") else {
+        panic!("expected a parked request");
+    };
+    g.release(K, 10);
+    assert_eq!(w.state(), WaiterState::Pending, "60 bytes still do not fit");
+    assert_eq!(used(&*g), 90);
+    assert!(
+        !g.try_charge(SpaceKind::Map, 1).expect("try_charge"),
+        "1 byte fits, but a write is waiting"
+    );
+    assert_eq!(used(&*g), 90);
+}
+
+/// `Headroom` is charged with `reserve_headroom`, and a read-only volume
+/// refuses.
+pub fn try_charge_refuses_the_headroom_kind_and_a_read_only_volume<
+    G: SpaceGate,
+    M: Fn(SpaceSetup, Arc<ManualClock>) -> Arc<G>,
+>(
+    make: &M,
+) {
+    let g = make(
+        SpaceSetup::new(1000, 100, OnFull::Error),
+        Arc::new(ManualClock::new(lunix_format::TimeMs(0))),
+    );
+    assert_eq!(
+        g.try_charge(SpaceKind::Headroom, 1)
+            .expect_err("Headroom")
+            .kind(),
+        ErrorKind::Invalid
+    );
+    assert_eq!(held(&*g, SpaceKind::Headroom), 0);
+    g.fatal_io("test");
+    assert_eq!(
+        g.try_charge(K, 1).expect_err("read-only").kind(),
+        ErrorKind::ReadOnly
+    );
+    assert_eq!(used(&*g), 0);
+}
+
 struct Freeing<G: SpaceGate>(Arc<G>);
 
 impl<G: SpaceGate> LadderStep for Freeing<G> {

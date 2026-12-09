@@ -559,6 +559,15 @@ impl PackWrite for PackWriter {
 }
 
 impl SegmentStore for LocalVolume {
+    fn read_extent_cached(&self, hint: &Hint, out: &mut Vec<u8>) -> Result<()> {
+        self.read_extent(hint, out)
+    }
+    fn reject_extent(&self, _hint: &Hint) {
+        // Nothing is cached here.
+    }
+    fn list_local(&self) -> Result<Vec<SegmentInfo>> {
+        SegmentStore::list(self)
+    }
     fn open_segment(&self) -> Result<Box<dyn SegmentWriter>> {
         let w = ContainerWriter::start(self.inner.clone(), ContainerKind::Segment)?;
         Ok(Box::new(SegWriter(w)))
@@ -622,6 +631,7 @@ impl SegmentStore for LocalVolume {
 }
 
 impl PackRead for LocalVolume {
+    fn reject_node(&self, _loc: NodeLoc) {}
     fn read_node(&self, loc: NodeLoc, out: &mut Vec<u8>) -> Result<()> {
         let c = self
             .inner

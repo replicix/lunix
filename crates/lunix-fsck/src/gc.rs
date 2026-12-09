@@ -300,6 +300,11 @@ impl SpaceGate for OfflineSpace {
         Ok(ReserveOutcome::Reserved)
     }
 
+    /// The offline gate has no limit: everything fits.
+    fn try_charge(&self, _kind: SpaceKind, _bytes: u64) -> Result<bool> {
+        Ok(true)
+    }
+
     fn reserve_headroom(&self, _kind: SpaceKind, _bytes: u64) -> Result<()> {
         Ok(())
     }

@@ -24,6 +24,15 @@ struct Counting<'a> {
 }
 
 impl SegmentStore for Counting<'_> {
+    fn read_extent_cached(&self, hint: &Hint, out: &mut Vec<u8>) -> Result<()> {
+        self.inner.read_extent_cached(hint, out)
+    }
+    fn reject_extent(&self, hint: &Hint) {
+        self.inner.reject_extent(hint);
+    }
+    fn list_local(&self) -> Result<Vec<SegmentInfo>> {
+        self.inner.list_local()
+    }
     fn open_segment(&self) -> Result<Box<dyn SegmentWriter>> {
         self.inner.open_segment()
     }

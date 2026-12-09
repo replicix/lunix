@@ -745,6 +745,15 @@ impl SegmentWriter for MemSegmentWriter {
 }
 
 impl SegmentStore for MemStore {
+    fn read_extent_cached(&self, hint: &Hint, out: &mut Vec<u8>) -> Result<()> {
+        self.read_extent(hint, out)
+    }
+    fn reject_extent(&self, _hint: &Hint) {
+        // Nothing is cached here.
+    }
+    fn list_local(&self) -> Result<Vec<SegmentInfo>> {
+        SegmentStore::list(self)
+    }
     fn size(&self, seg: SegId) -> Result<Option<u64>> {
         Ok(self.st()?.d.segments.get(&seg.raw()).map(|c| c.size))
     }
@@ -885,6 +894,7 @@ impl PackWrite for MemPackWriter {
 }
 
 impl PackRead for MemStore {
+    fn reject_node(&self, _loc: NodeLoc) {}
     fn read_node(&self, loc: NodeLoc, out: &mut Vec<u8>) -> Result<()> {
         self.0.faults.point("pack.read")?;
         let st = self.st()?;

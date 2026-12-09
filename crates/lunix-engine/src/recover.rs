@@ -577,7 +577,9 @@ pub(crate) fn recover(
     lunix_iface::crashpoint!("engine.recover.floor");
 
     // 8. The ledger: what exists on disk, and the journal records kept.
-    let seg_bytes: u64 = d.segments.list()?.iter().map(|s| s.size_bytes).sum();
+    // What is on this disk: a store with a remote tier lists more in `list`
+    // (segments only the bucket holds), and those bytes are not ours to charge.
+    let seg_bytes: u64 = d.segments.list_local()?.iter().map(|s| s.size_bytes).sum();
     let pack_bytes: u64 = d.packs.list_packs()?.iter().map(|p| p.size_bytes).sum();
     let commit_bytes: u64 = d.commits.list()?.iter().map(|c| c.size_bytes).sum();
     let index_charged: u64 = d.index.all_runs()?.iter().map(|r| r.size_bytes).sum();

@@ -704,6 +704,9 @@ impl MapOpener for RadixOpener {
 struct PackSource(Arc<dyn PackRead>);
 
 impl NodeSource for PackSource {
+    fn reject_node(&self, loc: lunix_format::node::NodeLoc) {
+        self.0.reject_node(loc);
+    }
     fn load_node(
         &self,
         loc: lunix_format::node::NodeLoc,
