@@ -49,6 +49,15 @@ fn ranges(reqs: &[Request]) -> Vec<(u64, u64)> {
         .collect()
 }
 
+/// The cases below use `GAP` and `MERGE_MAX` as their boundaries, so a changed
+/// constant would move the oracle with the code: the design's literals are
+/// pinned here (review 31 N2). The 900 KiB case below is a literal as well.
+#[test]
+fn the_planner_constants_are_the_designs() {
+    assert_eq!(GAP, 1 << 20, "the merge gap is 1 MiB");
+    assert_eq!(MERGE_MAX, 8 << 20, "a merged request is at most 8 MiB");
+}
+
 #[test]
 fn merge_gap_boundary() {
     // Two 16 KiB extents; the gap between them is the variable.
