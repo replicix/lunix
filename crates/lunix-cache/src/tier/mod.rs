@@ -411,6 +411,11 @@ impl TieredSegments {
         self.shared.core.remote.as_ref().map(|r| &r.sidecars)
     }
 
+    /// The live counters, for readahead (M11) to count into.
+    pub(crate) fn counters(&self) -> &Counters {
+        &self.shared.core.counters
+    }
+
     /// The tier's counters.
     pub fn stats(&self) -> MissStats {
         self.shared.core.counters.snapshot()
