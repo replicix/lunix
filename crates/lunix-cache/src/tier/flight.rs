@@ -221,6 +221,9 @@ pub(crate) struct Flight {
     /// The engine refused the bytes at this key (`reject_extent`) while the
     /// flight was still to insert them: they are never inserted.
     rejected: AtomicBool,
+    /// A `Demand` read joined the flight: the guest wants these bytes, so the
+    /// entry is not a prefetch entry (M11, M12's small queue).
+    demanded: AtomicBool,
 }
 
 impl Flight {
@@ -236,7 +239,15 @@ impl Flight {
             raced: AtomicBool::new(false),
             insert: AtomicBool::new(class != ReadClass::Gc),
             rejected: AtomicBool::new(false),
+            demanded: AtomicBool::new(class == ReadClass::Demand),
         }
+    }
+
+    /// Whether the flight's entry is a prefetch entry (and is tagged): a
+    /// prefetch created it and no `Demand` read has joined it, so nothing the
+    /// guest asked for is under the tag.
+    pub(crate) fn is_prefetch(&self) -> bool {
+        self.class == ReadClass::Prefetch && !self.demanded.load(Ordering::Acquire)
     }
 
     /// The extent's key.
@@ -370,6 +381,9 @@ impl FlightMap {
             let flight = Arc::clone(f);
             if class != ReadClass::Gc {
                 flight.insert.store(true, Ordering::Release);
+            }
+            if class == ReadClass::Demand {
+                flight.demanded.store(true, Ordering::Release);
             }
             let race = class == ReadClass::Demand
                 && flight.class != ReadClass::Demand

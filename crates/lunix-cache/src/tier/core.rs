@@ -274,7 +274,12 @@ impl Core {
             return;
         }
         // A refusal is counted by the slab and costs only a later fetch.
-        let _outcome = r.slab.insert(*f.key(), bytes);
+        let origin = if f.is_prefetch() {
+            crate::slab::Origin::Prefetch
+        } else {
+            crate::slab::Origin::Demand
+        };
+        let _outcome = r.slab.insert_as(*f.key(), bytes, origin);
     }
 
     /// A reader refused the bytes of `key` (R1, R2): stops an insert of them
@@ -350,6 +355,19 @@ impl Core {
         keys: &[Key],
         class: lunix_s3::ReadClass,
     ) -> Vec<Result<Bytes>> {
+        self.fetch_extents_flags(tx, keys, class).await.0
+    }
+
+    /// [`fetch_extents`](Self::fetch_extents), and per key whether this call
+    /// started the flight (so the request is this call's own, not another
+    /// read's that this one joined).
+    pub(crate) async fn fetch_extents_flags(
+        self: &Arc<Self>,
+        tx: &mpsc::Sender<Vec<Item>>,
+        keys: &[Key],
+        class: lunix_s3::ReadClass,
+    ) -> (Vec<Result<Bytes>>, Vec<bool>) {
+        let mut created = vec![false; keys.len()];
         let deadline = Instant::now() + self.cfg.read_timeout;
         let mut out: Vec<Option<Result<Bytes>>> = keys.iter().map(|_| None).collect();
         // A key the slab named when the flight map was asked is read from the
@@ -363,14 +381,17 @@ impl Core {
             if todo.is_empty() {
                 break;
             }
-            self.fetch_round(tx, keys, class, deadline, &todo, &mut out)
+            self.fetch_round(tx, keys, class, deadline, &todo, &mut out, &mut created)
                 .await;
         }
-        out.into_iter()
+        let results = out
+            .into_iter()
             .map(|o| o.unwrap_or_else(|| Err(super::fetch::remote_failed())))
-            .collect()
+            .collect();
+        (results, created)
     }
 
+    #[allow(clippy::too_many_arguments, reason = "one round's parts, named")]
     async fn fetch_round(
         self: &Arc<Self>,
         tx: &mpsc::Sender<Vec<Item>>,
@@ -379,6 +400,7 @@ impl Core {
         deadline: Instant,
         todo: &[usize],
         out: &mut [Option<Result<Bytes>>],
+        created: &mut [bool],
     ) {
         let Some(remote) = &self.remote else {
             for &i in todo {
@@ -416,6 +438,7 @@ impl Core {
                 });
             match join {
                 Join::Created(f) => {
+                    created[i] = true;
                     bump(match keys[i].kind {
                         Kind::Data => &self.counters.flights_started,
                         Kind::Node => &self.counters.node_flights_started,

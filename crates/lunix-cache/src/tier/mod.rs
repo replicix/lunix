@@ -411,6 +411,11 @@ impl TieredSegments {
         self.shared.core.remote.as_ref().map(|r| &r.sidecars)
     }
 
+    /// The live counters, for readahead (M11) to count into.
+    pub(crate) fn counters(&self) -> &Counters {
+        &self.shared.core.counters
+    }
+
     /// The tier's counters.
     pub fn stats(&self) -> MissStats {
         self.shared.core.counters.snapshot()
@@ -501,8 +506,21 @@ impl TieredSegments {
 
     /// [`read_batch`](Self::read_batch) for a caller on the tier's runtime.
     pub async fn read_batch_async(&self, hints: &[Hint]) -> Vec<Result<Bytes>> {
+        self.read_batch_flags_async(hints)
+            .await
+            .into_iter()
+            .map(|(r, _)| r)
+            .collect()
+    }
+
+    /// [`read_batch_async`](Self::read_batch_async), and per hint whether this
+    /// call started the bucket request for it (false for what was local, in
+    /// the slab, or already being fetched for another read). Readahead counts
+    /// only the chunks its own requests fetched.
+    pub async fn read_batch_flags_async(&self, hints: &[Hint]) -> Vec<(Result<Bytes>, bool)> {
         let core = &self.shared.core;
         let mut out: Vec<Option<Result<Bytes>>> = hints.iter().map(|_| None).collect();
+        let mut created = vec![false; hints.len()];
         let mut misses: Vec<usize> = Vec::new();
         for (i, h) in hints.iter().enumerate() {
             let hint = *h;
@@ -528,19 +546,23 @@ impl TieredSegments {
         }
         if !misses.is_empty() {
             let keys: Vec<Key> = misses.iter().map(|&i| Key::data(&hints[i])).collect();
-            let results = match &self.shared.tx {
-                Some(tx) => core.fetch_extents(tx, &keys, self.class).await,
-                None => keys
-                    .iter()
-                    .map(|_| Err(Error::NotFound { what: "extent" }))
-                    .collect(),
+            let (results, started) = match &self.shared.tx {
+                Some(tx) => core.fetch_extents_flags(tx, &keys, self.class).await,
+                None => (
+                    keys.iter()
+                        .map(|_| Err(Error::NotFound { what: "extent" }))
+                        .collect(),
+                    vec![false; keys.len()],
+                ),
             };
-            for (i, r) in misses.iter().zip(results) {
+            for ((i, r), c) in misses.iter().zip(results).zip(started) {
                 out[*i] = Some(r);
+                created[*i] = c;
             }
         }
         out.into_iter()
-            .map(|o| o.unwrap_or_else(|| Err(fetch::remote_failed())))
+            .zip(created)
+            .map(|(o, c)| (o.unwrap_or_else(|| Err(fetch::remote_failed())), c))
             .collect()
     }
 

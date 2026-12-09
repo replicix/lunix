@@ -112,6 +112,15 @@ pub enum Maintained {
     },
 }
 
+/// Who asked for the bytes of an insert.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Origin {
+    /// A guest read (or anything but a prefetch).
+    Demand,
+    /// Readahead (M11): the entry is tagged in memory for M12.
+    Prefetch,
+}
+
 /// What [`Slab::insert`] did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[must_use]
@@ -231,6 +240,11 @@ struct State {
     index: Index,
     /// Files written since the last checkpoint took them.
     dirty: BTreeSet<u32>,
+    /// Keys whose entry a prefetch inserted (M11, for M12's admission to the
+    /// small queue). Memory only: the file formats and the checkpoint do not
+    /// carry it, so a restart forgets it and every entry reads as a demand
+    /// entry (the safe side for the policy). Always a subset of `index`.
+    prefetched: BTreeSet<Key>,
 }
 
 /// The slab. See the module documentation for the durability order and the
@@ -578,6 +592,7 @@ impl Slab {
                 files,
                 index,
                 dirty,
+                prefetched: BTreeSet::new(),
             }),
             cp: Mutex::new(()),
             maint: Mutex::new(()),
@@ -599,6 +614,13 @@ impl Slab {
     /// a host failure is counted and reported in the outcome, never as an
     /// error, because a cache that cannot store loses only speed.
     pub fn insert(&self, key: Key, payload: &[u8]) -> InsertOutcome {
+        self.insert_as(key, payload, Origin::Demand)
+    }
+
+    /// [`insert`](Self::insert) saying who asked for the bytes. An entry a
+    /// prefetch inserted is remembered in memory (see
+    /// [`is_prefetched`](Self::is_prefetched)); nothing on disk differs.
+    pub fn insert_as(&self, key: Key, payload: &[u8], origin: Origin) -> InsertOutcome {
         if self.closed.load(Ordering::Acquire)
             || key
                 .payload_len(self.cfg.ovh)
@@ -642,7 +664,7 @@ impl Slab {
                 return InsertOutcome::Failed;
             }
         }
-        let (outcome, kept) = self.append_entry(key, payload);
+        let (outcome, kept) = self.append_entry(key, payload, origin);
         if kept < want {
             self.space.release(SpaceKind::Cache, want - kept);
         } else if kept > want {
@@ -656,7 +678,7 @@ impl Slab {
 
     /// Appends and indexes under the locks. Returns the outcome and the bytes
     /// of the charge that the files now hold.
-    fn append_entry(&self, key: Key, payload: &[u8]) -> (InsertOutcome, u64) {
+    fn append_entry(&self, key: Key, payload: &[u8], origin: Origin) -> (InsertOutcome, u64) {
         let mut app = lock(&self.append);
         let placed = match app.append(key, payload) {
             Ok(p) => p,
@@ -688,6 +710,9 @@ impl Slab {
                 });
                 if let Some(info) = st.files.get_mut(&placed.file) {
                     info.live = info.live.saturating_add(len);
+                }
+                if origin == Origin::Prefetch {
+                    st.prefetched.insert(key);
                 }
             }
             st.dirty.insert(placed.file);
@@ -826,6 +851,7 @@ impl Slab {
     /// bytes.
     fn take(&self, st: &mut State, key: &Key) -> Option<(Arc<dyn SlabFile>, Loc)> {
         let loc = st.index.remove(key)?;
+        st.prefetched.remove(key);
         let len = entry_len(key, self.cfg.ovh).unwrap_or(0);
         let file = st.files.get_mut(&loc.file)?;
         file.live = file.live.saturating_sub(len);
@@ -885,6 +911,18 @@ impl Slab {
     /// True when the index names `key` (no file is read).
     pub fn contains(&self, key: &Key) -> bool {
         lock(&self.state).index.contains_key(key)
+    }
+
+    /// Whether the entry of `key` was inserted by a prefetch (M12 admits such
+    /// entries to the small queue only). False for a key that is not indexed,
+    /// and for every entry after a restart: the tag lives in memory only.
+    pub fn is_prefetched(&self, key: &Key) -> bool {
+        lock(&self.state).prefetched.contains(key)
+    }
+
+    /// How many indexed entries carry the prefetch tag.
+    pub fn prefetched_len(&self) -> usize {
+        lock(&self.state).prefetched.len()
     }
 
     /// The slab file numbers, ascending.
@@ -1061,6 +1099,7 @@ impl Slab {
                     .is_some_and(|l| l.file == file && l.off == *old)
                 {
                     st.index.remove(key);
+                    st.prefetched.remove(key);
                 }
             }
             st.files.insert(
@@ -1228,6 +1267,10 @@ impl Slab {
                 }
                 st.dirty.remove(&n);
                 st.index.retain(|_, loc| loc.file != n);
+                let State {
+                    index, prefetched, ..
+                } = &mut *st;
+                prefetched.retain(|k| index.contains_key(k));
             }
             app.forget_active();
             if failure.is_none() {

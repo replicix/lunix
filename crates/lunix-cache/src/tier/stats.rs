@@ -84,6 +84,19 @@ counters! {
     footer_local,
     /// Request tasks that panicked (the flights were freed by their guard).
     flight_tasks_panicked,
+    /// Chunks readahead fetched ahead of the guest (M11).
+    prefetch_issued,
+    /// Prefetched chunks the guest then read.
+    prefetch_used,
+    /// Prefetched chunks that were never read: skipped over, or their stream
+    /// ended.
+    prefetch_wasted,
+    /// Bytes of `prefetch_issued` (logical chunk bytes).
+    prefetch_issued_bytes,
+    /// Bytes of `prefetch_used`.
+    prefetch_used_bytes,
+    /// Bytes of `prefetch_wasted`.
+    prefetch_wasted_bytes,
 }
 
 /// Counts one event.
