@@ -748,33 +748,72 @@ impl TieredSegments {
 
 /// The volume's map packs with a bucket behind them: [`TieredSegments`] for
 /// map nodes. A node is local, in the slab (`kind = node`, keyed by the
-/// location), or fetched from `map/<pack>` and checked (`Demand` class). The
-/// parent's `child_hash` (R2) is the map's: a node that fails it is reported
-/// with [`reject_node`](PackRead::reject_node) and its copy dropped.
+/// location), or fetched from `map/<pack>` and checked (the class of its view,
+/// `Demand` unless it came from [`gc`](TieredPacks::gc) or
+/// [`prefetch`](TieredPacks::prefetch)). The parent's `child_hash` (R2) is the
+/// map's: a node that fails it is reported with
+/// [`reject_node`](PackRead::reject_node) and its copy dropped.
 ///
 /// Packs are not in the inventory (D6): a 404 on a pack is `NotFound`, and a
 /// pack's size is learned with a HEAD when its footer is wanted.
 #[derive(Clone)]
 pub struct TieredPacks {
     shared: Arc<Shared>,
+    class: ReadClass,
 }
 
 impl std::fmt::Debug for TieredPacks {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("TieredPacks").finish_non_exhaustive()
+        f.debug_struct("TieredPacks")
+            .field("class", &self.class)
+            .finish_non_exhaustive()
     }
 }
 
 impl TieredSegments {
-    /// The map packs of the same tier (same slab, flights and bucket).
+    /// The map packs of the same tier (same slab, flights and bucket), in this
+    /// view's class: `gc().packs()` reads nodes as GC does (review 31 S2).
     pub fn packs(&self) -> TieredPacks {
         TieredPacks {
             shared: Arc::clone(&self.shared),
+            class: self.class,
         }
     }
 }
 
 impl TieredPacks {
+    fn with_class(&self, class: ReadClass) -> Self {
+        Self {
+            shared: Arc::clone(&self.shared),
+            class,
+        }
+    }
+
+    /// The view of guest reads: `Demand`, hedged, and the slab is filled.
+    #[must_use]
+    pub fn demand(&self) -> Self {
+        self.with_class(ReadClass::Demand)
+    }
+
+    /// The view of GC marks and `lunixd check` walking the map: class `Gc`,
+    /// never hedged; the slab is looked up but no node is inserted, so a walk
+    /// of every node does not push guest data out (review 31 S2).
+    #[must_use]
+    pub fn gc(&self) -> Self {
+        self.with_class(ReadClass::Gc)
+    }
+
+    /// The view of readahead: class `Prefetch`, never hedged.
+    #[must_use]
+    pub fn prefetch(&self) -> Self {
+        self.with_class(ReadClass::Prefetch)
+    }
+
+    /// The class this view reads with.
+    pub fn class(&self) -> ReadClass {
+        self.class
+    }
+
     fn loc_ok(loc: &NodeLoc) -> Result<()> {
         if loc.len == 0 || loc.len > MAX_NODE_EXTENT_LEN {
             return Err(Error::Corrupt {
@@ -813,7 +852,7 @@ impl TieredPacks {
         let Some(tx) = &self.shared.tx else {
             return Err(Error::NotFound { what: "map pack" });
         };
-        let mut got = core.fetch_extents(tx, &[key], ReadClass::Demand).await;
+        let mut got = core.fetch_extents(tx, &[key], self.class).await;
         got.pop().unwrap_or_else(|| Err(fetch::remote_failed()))
     }
 }
@@ -831,7 +870,7 @@ impl PackRead for TieredPacks {
             return Ok(());
         }
         Self::loc_ok(&loc)?;
-        let mut got = self.shared.fetch_blocking(&[key], ReadClass::Demand)?;
+        let mut got = self.shared.fetch_blocking(&[key], self.class)?;
         let bytes = got.pop().unwrap_or_else(|| Err(fetch::remote_failed()))?;
         out.extend_from_slice(&bytes);
         Ok(())
@@ -846,7 +885,7 @@ impl PackRead for TieredPacks {
     fn pack_footer(&self, pack: PackId) -> Result<FooterBody> {
         self.shared
             .core
-            .footer(ContainerKind::MapPack, pack, ReadClass::Demand)
+            .footer(ContainerKind::MapPack, pack, self.class)
     }
 
     fn list_packs(&self) -> Result<Vec<PackInfo>> {

@@ -168,3 +168,40 @@ fn pack_footer_is_fetched_authenticated_and_kept() {
         assert_eq!(bed.reads().len(), ops);
     }
 }
+
+/// The `gc()` view of the packs looks the slab up and never inserts a node,
+/// and reads its nodes and footers in class `Gc` (never hedged, no demand
+/// pool), as the segments' `gc()` view does (review 31 S2). The class itself is
+/// the backend's business: this shows the view's class and what only a `Gc`
+/// flight does, which is to skip the insert.
+#[test]
+fn the_gc_view_of_the_packs_never_inserts_a_node() {
+    use lunix_s3::ReadClass;
+    for f in cells() {
+        let bed = Bed::sync(&f, Opts::default());
+        let b = build(&f, ContainerKind::MapPack, obj(1), 1, 4);
+        bed.put_sync(&b);
+        let gc = bed.tier.packs().gc();
+        assert_eq!(gc.class(), ReadClass::Gc);
+        assert_eq!(bed.tier.gc().packs().class(), ReadClass::Gc);
+        assert_eq!(bed.tier.packs().class(), ReadClass::Demand);
+        for round in 1..=2u64 {
+            let mut out = Vec::new();
+            gc.read_node(loc(&b, 1), &mut out).expect("gc read");
+            bed.settle();
+            assert_eq!(out, sealed(&b, 1));
+            assert_eq!(bed.count(OpKind::GetRange), round, "{f:?}: the gc view cached");
+            let slab = bed.tier.status().slab.expect("slab");
+            assert_eq!((slab.entries, slab.inserts), (0, 0), "{f:?}");
+        }
+        assert_eq!(bed.tier.stats().inserts_skipped_gc, 2, "{f:?}");
+        gc.pack_footer(b.id).expect("footer");
+        // The demand view fills the slab, and the gc view then finds it.
+        assert_eq!(read(&bed, loc(&b, 1)).expect("demand"), sealed(&b, 1));
+        assert_eq!(bed.tier.status().slab.expect("slab").entries, 1);
+        let before = bed.count(OpKind::GetRange);
+        let mut out = Vec::new();
+        gc.read_node(loc(&b, 1), &mut out).expect("gc hit");
+        assert_eq!(bed.count(OpKind::GetRange), before, "{f:?}: the slab was skipped");
+    }
+}
