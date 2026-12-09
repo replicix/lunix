@@ -332,10 +332,12 @@ impl Inventory {
     /// `list(start_after)` returns the next page (`start_after` is the `next`
     /// of the page before; `None` for the first). Names that are not
     /// `segments/<16 lowercase hex>` of a valid id are ignored, never trusted;
-    /// ids in `local` stay local and get no record; a record that already
-    /// existed keeps its state. A page that fails, or a listing whose `next`
-    /// does not advance, fails the whole rebuild: nothing is persisted, the
-    /// old contents and `listed` stay.
+    /// ids in `local` stay local and get no record, unless the old contents
+    /// hold them as `Evicted`, which keep their record (a segment evicted
+    /// while the caller's `local` snapshot was being taken is not lost); a
+    /// record that already existed keeps its state. A page that fails, or a
+    /// listing whose `next` does not advance, fails the whole rebuild: nothing
+    /// is persisted, the old contents and `listed` stay.
     ///
     /// # Errors
     /// The lister's error, `Corrupt` for a listing that does not advance, or
@@ -356,7 +358,14 @@ impl Inventory {
                 report.listed = report.listed.saturating_add(1);
                 match parse_key(&obj.key) {
                     None => report.junk = report.junk.saturating_add(1),
-                    Some(id) if local.contains(&id) => {
+                    // A record that says `Evicted` stays whatever `local` says:
+                    // the caller's snapshot of `local` may predate a
+                    // `mark_evicted` that returned and an unlink, and the
+                    // segment would be neither local nor named (review 30 S4).
+                    Some(id)
+                        if local.contains(&id)
+                            && old.entries.get(&id).is_none_or(|e| e.state != State::Evicted) =>
+                    {
                         report.local = report.local.saturating_add(1);
                     }
                     Some(id) => {

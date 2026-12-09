@@ -532,3 +532,24 @@ fn a_late_size_update_does_not_recreate_a_forgotten_record() {
     assert_eq!(inv.stats().writes, writes);
     assert_eq!(open(&disk).get(obj(2)), Some(ev(130)));
 }
+
+/// A segment that M12 evicted (`mark_evicted` returned, the file was
+/// unlinked) after the rebuild's caller took its `local` snapshot is still in
+/// that snapshot: its record stays (review 30 S4). A segment that is local and
+/// was never marked stays local with no record.
+#[test]
+fn a_rebuild_keeps_the_evicted_record_of_a_segment_its_local_snapshot_still_has() {
+    let names = vec![(key(obj(1)), 100), (key(obj(2)), 200), (key(obj(3)), 300)];
+    let lister = Lister::new(names, 10);
+    let disk = MemDisk::new();
+    let inv = open(&disk);
+    inv.mark_evicted(obj(1), 90).expect("evict");
+    // The snapshot predates the eviction of 1 and holds 2, which is local.
+    let local: BTreeSet<ObjId> = [obj(1), obj(2)].into();
+    let report = rebuild(&inv, &local, &lister).expect("rebuild");
+    assert_eq!(inv.get(obj(1)), Some(ev(100)), "the evicted record was lost");
+    assert_eq!(inv.get(obj(2)), None, "a local segment got a record");
+    assert_eq!(inv.get(obj(3)), Some(rm(300)));
+    assert_eq!((report.local, report.kept), (1, 2), "{report:?}");
+    assert_eq!(open(&disk).get(obj(1)), Some(ev(100)), "and it is durable");
+}
