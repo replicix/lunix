@@ -1277,6 +1277,8 @@ paths = [
   "crates/lunix-sync/src/backendadd/preflight.rs",
   "crates/lunix-sync/src/backendadd/error.rs",
   "crates/lunix-sync/tests/miss_*.rs",
+  # Fix round (review 30 N12): the same refusal on resume.
+  "crates/lunix-sync/src/backendadd/resume.rs",
   # Run D (additions only): the milestone report.
   "docs/plans/v1/reports/p2-miss.md",
 ]

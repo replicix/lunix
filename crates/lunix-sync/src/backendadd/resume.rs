@@ -88,6 +88,9 @@ pub fn plan_for_open(
         return Ok(OpenPlan::NoAdd);
     };
     let desc = local::descriptor(dir)?;
+    // S15 on resume too: an intent written before the preflight refused lean
+    // keyed volumes would otherwise be taken up (review 30 N12).
+    super::preflight::refuse_lean_keyed(desc.decoded.id_len, desc.decoded.crypto_mode)?;
     let floor = dir.rollback_floor().map_err(AddError::Local)?;
     let facts = ChainFacts::scan(commits, codec, floor)?.ok_or(AddError::EmptyLocalChain)?;
     Ok(open_plan(&desc.hash, Some(&intent), &facts)?)

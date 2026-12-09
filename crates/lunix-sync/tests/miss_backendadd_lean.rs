@@ -97,3 +97,29 @@ fn a_volume_with_an_id_prefix_is_never_refused() {
         }
     }
 }
+
+/// An intent that exists on a lean keyed volume (one written before the
+/// preflight refused such volumes) is not resumed: the open stops with the
+/// same typed error (review 30 N12).
+#[test]
+fn an_intent_on_a_lean_keyed_volume_is_not_resumed() {
+    use lunix_iface::crypto::CommitCodec;
+    use lunix_sync::backendadd::plan_for_open;
+
+    // The intent comes from a plain lean volume, where the preflight allows it.
+    let plain = rig_with(CryptoMode::Plain, IdLen::Zero);
+    preflight(&plain).expect("a plain lean volume may have a backend");
+    assert!(plain.intents.load().expect("load").is_some());
+
+    for mode in [CryptoMode::Integrity, CryptoMode::Encrypted] {
+        let keyed = rig_with(mode, IdLen::Zero);
+        let codec: Arc<dyn CommitCodec> = keyed.vol.crypto.meta().clone();
+        let e = plan_for_open(&*keyed.dir, &keyed.dir.inner, &*codec, &*plain.intents)
+            .expect_err("a lean keyed volume");
+        assert!(matches!(e, AddError::LeanKeyedVolume { .. }), "{mode:?}: {e:?}");
+    }
+    // The plain volume itself still resumes.
+    let codec: Arc<dyn CommitCodec> = plain.vol.crypto.meta().clone();
+    plan_for_open(&*plain.dir, &plain.dir.inner, &*codec, &*plain.intents)
+        .expect("a plain lean volume resumes");
+}

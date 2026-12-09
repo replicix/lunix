@@ -110,6 +110,22 @@ pub(crate) struct PreflightDeps<'a> {
     pub(crate) space: &'a dyn SpaceGate,
 }
 
+/// S15: a backend cannot be used on a lean (`id_len` 0) volume in a keyed
+/// mode. The preflight and the resume of an add both ask.
+///
+/// # Errors
+/// `LeanKeyedVolume`.
+pub(crate) fn refuse_lean_keyed(id_len: IdLen, mode: CryptoMode) -> Result<(), AddError> {
+    if id_len != IdLen::Zero {
+        return Ok(());
+    }
+    match mode {
+        CryptoMode::Plain => Ok(()),
+        CryptoMode::Integrity => Err(AddError::LeanKeyedVolume { mode: "integrity" }),
+        CryptoMode::Encrypted => Err(AddError::LeanKeyedVolume { mode: "encrypted" }),
+    }
+}
+
 /// Runs step 0.
 ///
 /// # Errors
@@ -123,13 +139,7 @@ pub(crate) fn run(cfg: &AddConfig, deps: &PreflightDeps<'_>) -> Result<Preflight
     }
     let desc = local::descriptor(&*ports.dir)?;
     // S15: before anything else about the volume is asked.
-    if desc.decoded.id_len == IdLen::Zero {
-        match desc.decoded.crypto_mode {
-            CryptoMode::Plain => {}
-            CryptoMode::Integrity => return Err(AddError::LeanKeyedVolume { mode: "integrity" }),
-            CryptoMode::Encrypted => return Err(AddError::LeanKeyedVolume { mode: "encrypted" }),
-        }
-    }
+    refuse_lean_keyed(desc.decoded.id_len, desc.decoded.crypto_mode)?;
     if desc.decoded.crypto_mode == CryptoMode::Plain && !cfg.ack_plain {
         return Err(AddError::PlainNeedsAck);
     }
