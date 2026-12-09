@@ -197,7 +197,7 @@ fn a_batch_is_one_inventory_rewrite_and_all_is_durable_before_any_unlink() {
     let writes = b.tier.inventory().expect("inventory").stats().writes;
     let tickets: Vec<_> = segs
         .iter()
-        .map(|s| b.tier.evict_ticket(*s).expect("ticket"))
+        .map(|s| b.tier.proven_ticket(*s))
         .collect();
     let batch = b.tier.evict_prepare(tickets).expect("prepare");
     assert_eq!(batch.ready(), segs);
@@ -237,7 +237,7 @@ fn evict_vs_delete_race() {
     let (b, _d, _disk) = bed(f);
     let seg = b.seal(f, 1, 2);
     b.upload(seg);
-    let ticket = b.tier.evict_ticket(seg).expect("ticket");
+    let ticket = b.tier.proven_ticket(seg);
     b.tier.delete(seg).expect("GC deletes it");
     let batch = b.tier.evict_prepare(vec![ticket]).expect("prepare");
     assert_eq!(batch.skipped(), [(seg, Skip::NotLocal)], "the file is gone");
@@ -247,7 +247,7 @@ fn evict_vs_delete_race() {
     let (b, _d, _disk) = bed(f);
     let seg = b.seal(f, 1, 2);
     b.upload(seg);
-    let ticket = b.tier.evict_ticket(seg).expect("ticket");
+    let ticket = b.tier.proven_ticket(seg);
     let sidecars = b.tier.sidecars().expect("sidecars");
     let _ = b.tier.delete(seg);
     assert!(b.tier.is_condemned(seg));
@@ -264,7 +264,7 @@ fn evict_vs_delete_race() {
     let (b, _d, _disk) = bed(f);
     let seg = b.seal(f, 1, 2);
     b.upload(seg);
-    let ticket = b.tier.evict_ticket(seg).expect("ticket");
+    let ticket = b.tier.proven_ticket(seg);
     let batch = b.tier.evict_prepare(vec![ticket]).expect("prepare");
     assert_eq!(batch.ready(), [seg]);
     let inv = b.tier.inventory().expect("inventory");
@@ -289,7 +289,7 @@ fn evict_vs_reset_race() {
     let (b, _d, _disk) = bed(f);
     let seg = b.seal(f, 1, 2);
     b.upload(seg);
-    let ticket = b.tier.evict_ticket(seg).expect("ticket");
+    let ticket = b.tier.proven_ticket(seg);
     b.tier.reset().expect("reset");
     let batch = b.tier.evict_prepare(vec![ticket]).expect("prepare");
     assert_eq!(batch.skipped(), [(seg, Skip::Reset)]);
@@ -301,7 +301,7 @@ fn evict_vs_reset_race() {
     let (b, _d, _disk) = bed(f);
     let seg = b.seal(f, 1, 2);
     b.upload(seg);
-    let ticket = b.tier.evict_ticket(seg).expect("ticket");
+    let ticket = b.tier.proven_ticket(seg);
     let batch = b.tier.evict_prepare(vec![ticket]).expect("prepare");
     b.tier.reset().expect("reset");
     let r = b.tier.evict_commit(batch);
@@ -353,7 +353,7 @@ fn the_unlink_needs_a_live_lease_with_time_left() {
         let (b, _d, _disk) = bed(f);
         let seg = b.seal(f, 1, 2);
         b.upload(seg);
-        let ticket = b.tier.evict_ticket(seg).expect("ticket");
+        let ticket = b.tier.proven_ticket(seg);
         let batch = b.tier.evict_prepare(vec![ticket]).expect("prepare");
         b.auth.set_fence(state);
         let r = b.tier.evict_commit(batch);
@@ -369,7 +369,7 @@ fn the_unlink_needs_a_live_lease_with_time_left() {
     let (b, _d, _disk) = bed(f);
     let seg = b.seal(f, 1, 2);
     b.upload(seg);
-    let ticket = b.tier.evict_ticket(seg).expect("ticket");
+    let ticket = b.tier.proven_ticket(seg);
     let batch = b.tier.evict_prepare(vec![ticket]).expect("prepare");
     b.clock.advance(LEASE + Duration::from_secs(1));
     let r = b.tier.evict_commit(batch);
@@ -532,9 +532,13 @@ fn the_door_makes_no_bucket_request() {
     let (b, _d, _disk) = bed(f);
     let seg = b.seal(f, 1, 2);
     b.upload(seg);
+    let ticket = b.tier.proven_ticket(seg);
     let before = b.bucket.ops().len();
-    evicted(b.tier.evict_segment(seg).expect("evict"));
-    assert_eq!(b.bucket.ops().len(), before, "steps 0 to 9 asked nothing");
+    let batch = b.tier.evict_prepare(vec![ticket]).expect("prepare");
+    let out = b.tier.evict_commit(batch);
+    assert_eq!(out.len(), 1);
+    assert!(matches!(out[0].1, Ok(EvictOutcome::Evicted { .. })));
+    assert_eq!(b.bucket.ops().len(), before, "steps 1 to 9 asked nothing");
 }
 
 /// A store that forwards to a real volume but cannot resolve an extent to a

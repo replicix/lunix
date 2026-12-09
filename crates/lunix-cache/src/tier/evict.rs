@@ -10,6 +10,10 @@
 //! 0. [`evict_ticket`](TieredSegments::evict_ticket): take the reset
 //!    generation and a segment token. The caller takes it **before** its
 //!    pin checks and the HEAD, so a reset or a delete after them is seen.
+//!    [`prove`](TieredSegments::prove) makes the HEAD with that ticket and
+//!    records the size it proved in it. A ticket with no proof, or a local
+//!    file of another size than the proof, is not evicted: no path unlinks
+//!    without evidence (Fable S5).
 //! 1. Read the local footer and the file size. No file: skip.
 //! 2. Read the raw trailer and the footer envelope of the sealed file, and
 //!    authenticate exactly those bytes as the segment's footer.
@@ -23,9 +27,12 @@
 //!    before the first unlink. There is no undo: a check that fails stops the
 //!    segment and writes nothing more.
 //! 6. `crashpoint!("evict.before_unlink")`.
-//! 7. Under the persist gate **held for writing**: the checks again, and the
-//!    lease must be `Live` with the clock before `valid_until`. Then the
-//!    unlink with its directory sync.
+//! 7. Under the persist gate **held for reading** (it already excludes the
+//!    bump of `delete` and the whole of `reset`, and does not stall the
+//!    persist steps of readers across the unlink, Fable S1): the checks
+//!    again, the `Evicted` record must still exist (a rebuild may have
+//!    dropped it, S6), and the lease must be `Live` with the clock before
+//!    `valid_until`. Then the unlink with its directory sync.
 //! 8. `crashpoint!("evict.after_unlink")`.
 //! 9. After the gate is dropped: the freed bytes go back to the space gate.
 //!
@@ -34,11 +41,15 @@
 //! record. No step reaches the bucket: the HEAD is the evictor's
 //! ([`remote_has`](TieredSegments::remote_has)).
 //!
-//! The door never calls `TieredSegments::delete` or `reset` and never
-//! reserves space.
+//! A host error of one segment is that segment's skip, never the batch's; only
+//! the inventory rewrite fails a batch. The door never calls
+//! `TieredSegments::delete` or `reset` and never reserves space.
 
+use std::collections::BTreeSet;
 use std::os::unix::fs::FileExt;
 use std::sync::atomic::Ordering;
+use std::sync::RwLockReadGuard;
+use std::time::Instant;
 
 use lunix_format::segment::{ContainerKind, Trailer, TRAILER_LEN};
 use lunix_format::{Hint, SegId};
@@ -47,10 +58,10 @@ use lunix_iface::space::SpaceKind;
 use lunix_iface::store::SegmentStore;
 use lunix_iface::{Error, Result};
 
-use crate::inventory::sidecar::encode as encode_sidecar;
+use crate::inventory::State;
 use crate::slab::entry::Kind;
 
-use super::core::{read, write, Remote};
+use super::core::{read, Remote};
 use super::flight::SegToken;
 use super::footer::{open_footer, parse_trailer};
 use super::stats::{add, bump};
@@ -65,7 +76,8 @@ pub enum Skip {
     /// There is no local sealed file of the segment.
     NotLocal,
     /// The local footer or the raw tail could not be read, did not
-    /// authenticate, or (for a store without `segment_tail`) the segment has no extent to find its file by.
+    /// authenticate, or (for a store without `segment_tail`) the segment has
+    /// no extent to find its file by.
     Footer,
     /// A sidecar that opens holds other bytes than the local footer.
     FooterMismatch,
@@ -75,6 +87,15 @@ pub enum Skip {
     Reset,
     /// The lease is not `Live` or its clock is at or past `valid_until`.
     Lease,
+    /// A host error on this segment alone (its size, its sidecar). The rest
+    /// of the batch went on.
+    Io,
+    /// The ticket holds no proof ([`TieredSegments::prove`]) of the size the
+    /// local file has now.
+    Unproven,
+    /// The segment's `Evicted` record was gone at the unlink (a rebuild or a
+    /// forget dropped it): the invariant would not hold.
+    NoRecord,
 }
 
 /// What the door did with one segment.
@@ -82,7 +103,9 @@ pub enum Skip {
 pub enum EvictOutcome {
     /// The file is unlinked; its sidecar and record are durable.
     Evicted {
-        /// Bytes the unlink freed (what the local store reported).
+        /// Bytes the unlink freed (what the local store reported; the
+        /// segment's size when the unlink's directory sync failed after the
+        /// file was gone).
         freed: u64,
         /// Bytes of the sidecar this eviction wrote (0 when an equal one was
         /// already there). They stay charged to `Cache`.
@@ -92,19 +115,32 @@ pub enum EvictOutcome {
     Skipped(Skip),
 }
 
-/// Step 0: what an eviction must still find true at its last step.
+/// Step 0: what an eviction must still find true at its last step, and the
+/// size the bucket was proven to hold.
 #[derive(Debug)]
 #[must_use]
 pub struct EvictTicket {
     seg: SegId,
     reset_gen: u64,
     token: SegToken,
+    proven: Option<u64>,
 }
 
 impl EvictTicket {
     /// The segment.
     pub fn seg(&self) -> SegId {
         self.seg
+    }
+
+    /// Gives the proof up (the pins found the segment after the HEAD).
+    pub(crate) fn forget_proof(&mut self) {
+        self.proven = None;
+    }
+
+    /// The size a HEAD proved the bucket holds, set by
+    /// [`TieredSegments::prove`]; `None` before it.
+    pub fn proven(&self) -> Option<u64> {
+        self.proven
     }
 }
 
@@ -196,7 +232,8 @@ impl TieredSegments {
     }
 
     /// Whether the bucket holds `seg` with exactly `size` bytes: one HEAD
-    /// (404 or another size is `Ok(false)`). Eviction's rule 2.
+    /// (404 or another size is `Ok(false)`). Eviction's rule 2. Use
+    /// [`prove`](Self::prove) to keep the answer in a ticket.
     ///
     /// # Errors
     /// `Refused` on a runtime thread or without a backend; the backend's
@@ -213,6 +250,20 @@ impl TieredSegments {
             Err(Error::NotFound { .. }) => Ok(false),
             Err(e) => Err(e),
         }
+    }
+
+    /// [`remote_has`](Self::remote_has) for a ticket: on a 200 with `size`
+    /// the ticket keeps that size as its proof, else it keeps none. Only a
+    /// proven ticket is evicted, and only while the local file has the
+    /// proven size.
+    ///
+    /// # Errors
+    /// As `remote_has`; the ticket then has no proof.
+    pub fn prove(&self, ticket: &mut EvictTicket, size: u64) -> Result<bool> {
+        ticket.proven = None;
+        let held = self.remote_has(ticket.seg, size)?;
+        ticket.proven = held.then_some(size);
+        Ok(held)
     }
 
     /// Step 0.
@@ -232,6 +283,7 @@ impl TieredSegments {
             seg,
             reset_gen,
             token,
+            proven: None,
         })
     }
 
@@ -246,6 +298,19 @@ impl TieredSegments {
         }
     }
 
+    /// The persist gate for reading, with the time spent waiting for it
+    /// counted (`evict_waited_ms`).
+    fn gate_read(&self) -> RwLockReadGuard<'_, ()> {
+        let core = &self.shared.core;
+        let t0 = Instant::now();
+        let guard = read(&core.gate);
+        let ms = u64::try_from(t0.elapsed().as_millis()).unwrap_or(u64::MAX);
+        if ms > 0 {
+            add(&core.counters.evict_waited_ms, ms);
+        }
+        guard
+    }
+
     fn count_skip(&self, skip: Skip) {
         let c = &self.shared.core.counters;
         match skip {
@@ -256,17 +321,23 @@ impl TieredSegments {
             Skip::Condemned => bump(&c.evict_skipped_condemned),
             Skip::Reset => bump(&c.evict_skipped_reset),
             Skip::Lease => bump(&c.evict_skipped_lease),
+            Skip::Io => bump(&c.evict_skipped_io),
+            Skip::Unproven => bump(&c.evict_skipped_unproven),
+            Skip::NoRecord => bump(&c.evict_skipped_no_record),
         }
     }
 
     /// Steps 1 to 5 for a batch: every segment's footer is read and
     /// authenticated and its sidecar written, then **one** inventory rewrite
-    /// records all that are still current. Nothing is unlinked.
+    /// records all that are still current. Nothing is unlinked. A segment
+    /// named twice is prepared once. A ticket with no proof for the local
+    /// size is skipped.
     ///
     /// # Errors
-    /// The host error of a sidecar or inventory write (counted in
-    /// `evict_write_failures`). Segments that were not skipped before it keep
-    /// their file; sidecars already written stay (they are cache).
+    /// The host error of the inventory rewrite (counted in
+    /// `evict_write_failures`): the whole batch keeps its files; sidecars
+    /// already written stay (they are cache). A host error of one segment is
+    /// that segment's [`Skip::Io`].
     pub fn evict_prepare(&self, tickets: Vec<EvictTicket>) -> Result<PreparedBatch> {
         let core = &self.shared.core;
         let Some(r) = &core.remote else {
@@ -278,15 +349,27 @@ impl TieredSegments {
             ready: Vec::new(),
             skipped: Vec::new(),
         };
-        if core.grace.past_grace() || !core.grace.remote_trusted() {
+        let mut seen = BTreeSet::new();
+        let tickets: Vec<EvictTicket> =
+            tickets.into_iter().filter(|t| seen.insert(t.seg)).collect();
+        // Before any write: a lease the commit would refuse must not leave
+        // forced sidecars and records behind (Fable N4).
+        let refusal = if core.grace.past_grace() || !core.grace.remote_trusted() {
+            Some(Skip::Untrusted)
+        } else if !core.grace.lease_live() {
+            Some(Skip::Lease)
+        } else {
+            None
+        };
+        if let Some(why) = refusal {
             for t in tickets {
-                self.count_skip(Skip::Untrusted);
-                batch.skipped.push((t.seg, Skip::Untrusted));
+                self.count_skip(why);
+                batch.skipped.push((t.seg, why));
             }
             return Ok(batch);
         }
         for t in tickets {
-            match self.prepare_one(r, t)? {
+            match self.prepare_one(r, t) {
                 Ok(ready) => batch.ready.push(ready),
                 Err((seg, skip)) => {
                     self.count_skip(skip);
@@ -295,7 +378,7 @@ impl TieredSegments {
             }
         }
         // Step 5, once for the batch.
-        let _gate = read(&core.gate);
+        let _gate = self.gate_read();
         let mut records: Vec<(SegId, u64)> = Vec::new();
         let mut current: Vec<Ready> = Vec::new();
         for ready in batch.ready.drain(..) {
@@ -318,18 +401,27 @@ impl TieredSegments {
         Ok(batch)
     }
 
-    /// Steps 1 to 4 for one segment. The outer `Result` is a host error.
+    /// Steps 1 to 4 for one segment.
     fn prepare_one(
         &self,
         r: &Remote,
         ticket: EvictTicket,
-    ) -> Result<std::result::Result<Ready, (SegId, Skip)>> {
+    ) -> std::result::Result<Ready, (SegId, Skip)> {
         let core = &self.shared.core;
         let seg = ticket.seg;
-        let skip = |s: Skip| Ok(Err((seg, s)));
-        let Some(size) = core.local.size(seg)? else {
-            return skip(Skip::NotLocal);
+        let skip = |s: Skip| -> std::result::Result<Ready, (SegId, Skip)> { Err((seg, s)) };
+        let io = |what: &'static str, e: &Error| -> std::result::Result<Ready, (SegId, Skip)> {
+            tracing::warn!(seg = seg.raw(), what, error = %e, "evict: host error on one segment; it stays");
+            Err((seg, Skip::Io))
         };
+        let size = match core.local.size(seg) {
+            Ok(Some(n)) => n,
+            Ok(None) => return skip(Skip::NotLocal),
+            Err(e) => return io("size", &e),
+        };
+        if ticket.proven != Some(size) {
+            return skip(Skip::Unproven);
+        }
         let body = match core.local.footer(seg) {
             Ok(b) => b,
             Err(Error::NotFound { .. }) => return skip(Skip::NotLocal),
@@ -367,36 +459,60 @@ impl TieredSegments {
         }
         crashpoint!("evict.before_sidecar");
         // Step 4, under the gate held for reading.
-        let _gate = read(&core.gate);
+        let _gate = self.gate_read();
         if let Some(why) = self.stale(&ticket) {
             return skip(why);
         }
-        let mut written = 0u64;
-        if r.sidecars
+        let opens = r
+            .sidecars
             .open_footer(&*core.meta, core.ovh, ContainerKind::Segment, seg)
-            .is_some()
-        {
-            if !r.sidecars.holds(seg, &trailer, &envelope)? {
-                tracing::warn!(
-                    seg = seg.raw(),
-                    "evict: a sidecar holds other bytes than the local footer; the segment stays"
-                );
-                return skip(Skip::FooterMismatch);
+            .is_some();
+        let equal = if opens {
+            match r.sidecars.holds(seg, &trailer, &envelope) {
+                Ok(true) => true,
+                // Gone between the two reads: put it (N5). Else other bytes.
+                Ok(false)
+                    if r.sidecars
+                        .open_footer(&*core.meta, core.ovh, ContainerKind::Segment, seg)
+                        .is_none() =>
+                {
+                    false
+                }
+                Ok(false) => {
+                    tracing::warn!(
+                        seg = seg.raw(),
+                        "evict: a sidecar holds other bytes than the local footer; the segment stays"
+                    );
+                    return skip(Skip::FooterMismatch);
+                }
+                Err(e) => return io("sidecar read", &e),
             }
         } else {
-            if let Err(e) = r.sidecars.put_forced(seg, &trailer, &envelope) {
+            false
+        };
+        let written = if equal {
+            // The file is equal, but a put that failed at its directory sync
+            // may have left it unsynced: make it durable before the unlink
+            // (Fable S3).
+            if let Err(e) = r.sidecars.sync_dir() {
                 bump(&core.counters.evict_write_failures);
-                return Err(e);
+                return io("sidecar directory sync", &e);
             }
-            written = encode_sidecar(&trailer, &envelope)
-                .map(|b| u64::try_from(b.len()).unwrap_or(u64::MAX))
-                .unwrap_or(0);
-        }
-        Ok(Ok(Ready {
+            0
+        } else {
+            match r.sidecars.put_forced(seg, &trailer, &envelope) {
+                Ok(n) => n,
+                Err(e) => {
+                    bump(&core.counters.evict_write_failures);
+                    return io("sidecar put", &e);
+                }
+            }
+        };
+        Ok(Ready {
             ticket,
             size,
             sidecar: written,
-        }))
+        })
     }
 
     /// Steps 6 to 9: unlinks what [`evict_prepare`](Self::evict_prepare)
@@ -412,11 +528,20 @@ impl TieredSegments {
         for ready in batch.ready {
             let seg = ready.ticket.seg;
             crashpoint!("evict.before_unlink");
+            // A read guard across the checks and the unlink: it excludes the
+            // bump of `delete` and the whole of `reset`, and does not stall
+            // the persist steps of readers for the length of an unlink.
             let freed = {
-                let gate = write(&core.gate);
+                let gate = self.gate_read();
+                let recorded = core.remote.as_ref().is_some_and(|r| {
+                    r.inventory
+                        .get(seg)
+                        .is_some_and(|e| e.state == State::Evicted && e.size == ready.size)
+                });
                 let stopped = self
                     .stale(&ready.ticket)
-                    .or_else(|| (!core.grace.lease_live()).then_some(Skip::Lease));
+                    .or_else(|| (!core.grace.lease_live()).then_some(Skip::Lease))
+                    .or_else(|| (!recorded).then_some(Skip::NoRecord));
                 if let Some(why) = stopped {
                     drop(gate);
                     self.count_skip(why);
@@ -441,26 +566,32 @@ impl TieredSegments {
                         }),
                     ));
                 }
-                Err(e) => out.push((seg, Err(e))),
+                Err(e) => match core.local.size(seg) {
+                    // The unlink happened and its directory sync failed: the
+                    // file is gone, so a retry is `NotLocal` and GC frees 0.
+                    // Release here or the ledger keeps the segment for ever
+                    // (Fable S4).
+                    Ok(None) => {
+                        tracing::warn!(seg = seg.raw(), error = %e, "evict: the unlink's directory sync failed after the file was gone");
+                        core.space.release(SpaceKind::Segments, ready.size);
+                        bump(&core.counters.evict_unlink_unsynced);
+                        bump(&core.counters.evicted_segments);
+                        add(&core.counters.evicted_bytes, ready.size);
+                        out.push((
+                            seg,
+                            Ok(EvictOutcome::Evicted {
+                                freed: ready.size,
+                                sidecar: ready.sidecar,
+                            }),
+                        ));
+                    }
+                    Ok(Some(_)) | Err(_) => {
+                        bump(&core.counters.evict_unlink_failures);
+                        out.push((seg, Err(e)));
+                    }
+                },
             }
         }
         out
-    }
-
-    /// The whole of 5.2 for one segment: ticket, prepare, commit.
-    ///
-    /// # Errors
-    /// As the three steps.
-    pub fn evict_segment(&self, seg: SegId) -> Result<EvictOutcome> {
-        let ticket = self.evict_ticket(seg)?;
-        let batch = self.evict_prepare(vec![ticket])?;
-        self.evict_commit(batch).into_iter().next().map_or_else(
-            || {
-                Err(Error::Invalid {
-                    why: "eviction of one segment gave no result",
-                })
-            },
-            |(_, r)| r,
-        )
     }
 }

@@ -119,6 +119,19 @@ counters! {
     evict_skipped_untrusted,
     /// Sidecar or inventory writes of an eviction that failed (the file stays).
     evict_write_failures,
+    /// Evictions skipped: a host error on this segment alone (the batch went on).
+    evict_skipped_io,
+    /// Evictions skipped: the ticket carries no proof of the local size.
+    evict_skipped_unproven,
+    /// Evictions stopped: the segment's `Evicted` record was gone at the unlink.
+    evict_skipped_no_record,
+    /// Unlinks that failed with the file still there.
+    evict_unlink_failures,
+    /// Unlinks whose directory sync failed after the file was gone: the bytes
+    /// were released, the removal may not be durable.
+    evict_unlink_unsynced,
+    /// Milliseconds the door waited for the persist gate.
+    evict_waited_ms,
 }
 
 /// Counts one event.

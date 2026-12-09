@@ -27,6 +27,7 @@ use tokio::runtime::Runtime;
 
 use crate::miss_common::real::{noise, seal, Fixture};
 use crate::miss_common::tier::{backend_config, config_of, volume, Opts, PREFIX};
+use crate::miss_common::MemDisk;
 
 /// The lease end the bed starts with (its clock starts at zero).
 pub const LEASE: Duration = Duration::from_secs(1000);
@@ -293,4 +294,291 @@ impl EvictBed {
 /// An id that no segment of a volume has.
 pub fn unknown_id() -> ObjId {
     ObjId::new(1, 987_654).expect("id")
+}
+
+/// The door's calls with the proof a production caller makes first: the
+/// ticket is taken, then one HEAD with the local size proves it. `evict_segment`
+/// is the whole of the door for one segment, test-only (no production path
+/// unlinks without evidence, Fable S5).
+pub trait Door {
+    /// A ticket, proven when the bucket holds the local size.
+    fn proven_ticket(&self, seg: SegId) -> lunix_cache::tier::evict::EvictTicket;
+    /// Ticket, proof, prepare, commit for one segment.
+    fn evict_segment(
+        &self,
+        seg: SegId,
+    ) -> lunix_iface::Result<lunix_cache::tier::evict::EvictOutcome>;
+}
+
+impl Door for TieredSegments {
+    fn proven_ticket(&self, seg: SegId) -> lunix_cache::tier::evict::EvictTicket {
+        let mut t = self.evict_ticket(seg).expect("ticket");
+        if let Some(n) = self.size(seg).expect("local size") {
+            self.prove(&mut t, n).expect("the HEAD");
+        }
+        t
+    }
+
+    fn evict_segment(
+        &self,
+        seg: SegId,
+    ) -> lunix_iface::Result<lunix_cache::tier::evict::EvictOutcome> {
+        let batch = self.evict_prepare(vec![self.proven_ticket(seg)])?;
+        self.evict_commit(batch).into_iter().next().map_or_else(
+            || {
+                Err(lunix_iface::Error::Invalid {
+                    why: "eviction of one segment gave no result",
+                })
+            },
+            |(_, r)| r,
+        )
+    }
+}
+
+/// An ordered log of the durable steps of a run, shared by the faulty disk
+/// and the faulty store: `rename:<name>`, `sync_dir:<dir>`, `unlink`.
+pub type Log = Arc<std::sync::Mutex<Vec<String>>>;
+
+/// Which call of the cache disk a rule fails.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IoOp {
+    /// `rename` to the file name of the rule.
+    Rename,
+    /// `sync_dir` of the directory name of the rule (`foot`, `cache`).
+    SyncDir,
+}
+
+/// A cache disk over a [`MemDisk`] that logs its renames and directory syncs
+/// and fails named ones a set number of times.
+pub struct FailIo {
+    pub disk: MemDisk,
+    pub log: Log,
+    rules: std::sync::Mutex<Vec<(IoOp, String, usize)>>,
+}
+
+impl std::fmt::Debug for FailIo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("FailIo")
+    }
+}
+
+impl FailIo {
+    pub fn new(disk: MemDisk, log: Log) -> Arc<Self> {
+        Arc::new(Self {
+            disk,
+            log,
+            rules: std::sync::Mutex::new(Vec::new()),
+        })
+    }
+
+    /// Fails the next `times` calls of `op` on `name`.
+    pub fn fail(&self, op: IoOp, name: &str, times: usize) {
+        self.rules
+            .lock()
+            .expect("rules")
+            .push((op, name.to_owned(), times));
+    }
+
+    fn hit(&self, op: IoOp, name: &str) -> bool {
+        let mut rules = self.rules.lock().expect("rules");
+        for r in rules.iter_mut() {
+            if r.0 == op && r.1 == name && r.2 > 0 {
+                r.2 -= 1;
+                return true;
+            }
+        }
+        false
+    }
+
+    /// The log entries that start with `prefix`, in order.
+    pub fn logged(&self, prefix: &str) -> Vec<String> {
+        self.log
+            .lock()
+            .expect("log")
+            .iter()
+            .filter(|l| l.starts_with(prefix))
+            .cloned()
+            .collect()
+    }
+}
+
+fn leaf(p: &Path) -> String {
+    p.file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("?")
+        .to_owned()
+}
+
+impl lunix_cache::slab::io::SlabIo for FailIo {
+    fn create_dir_all(&self, dir: &Path) -> std::io::Result<()> {
+        self.disk.create_dir_all(dir)
+    }
+    fn list(&self, dir: &Path) -> std::io::Result<Vec<String>> {
+        self.disk.list(dir)
+    }
+    fn open(
+        &self,
+        path: &Path,
+        mode: lunix_cache::slab::io::OpenMode,
+    ) -> std::io::Result<Arc<dyn lunix_cache::slab::io::SlabFile>> {
+        self.disk.open(path, mode)
+    }
+    fn rename(&self, from: &Path, to: &Path) -> std::io::Result<()> {
+        let name = leaf(to);
+        if self.hit(IoOp::Rename, &name) {
+            return Err(std::io::Error::other("injected rename failure"));
+        }
+        self.disk.rename(from, to)?;
+        self.log.lock().expect("log").push(format!("rename:{name}"));
+        Ok(())
+    }
+    fn remove(&self, path: &Path) -> std::io::Result<()> {
+        self.disk.remove(path)
+    }
+    fn sync_dir(&self, dir: &Path) -> std::io::Result<()> {
+        let name = leaf(dir);
+        // A failed sync still syncs nothing: the names stay unsynced.
+        if self.hit(IoOp::SyncDir, &name) {
+            self.log
+                .lock()
+                .expect("log")
+                .push(format!("sync_dir_failed:{name}"));
+            return Err(std::io::Error::other("injected directory sync failure"));
+        }
+        self.disk.sync_dir(dir)?;
+        self.log
+            .lock()
+            .expect("log")
+            .push(format!("sync_dir:{name}"));
+        Ok(())
+    }
+}
+
+/// What the faulty store's `delete` does next.
+#[derive(Clone)]
+pub enum DeleteMode {
+    Normal,
+    /// Fails without unlinking.
+    FailBefore,
+    /// Unlinks, then reports the directory sync as failed.
+    FailAfter,
+    /// Tells `entered`, waits for `release`, then unlinks.
+    Block {
+        entered: std::sync::mpsc::Sender<()>,
+        release: Arc<std::sync::Mutex<std::sync::mpsc::Receiver<()>>>,
+    },
+}
+
+/// A store that forwards to a real volume, logs its unlinks and fails or
+/// blocks `delete` on demand.
+pub struct FlakyStore {
+    pub vol: LocalVolume,
+    pub log: Log,
+    mode: std::sync::Mutex<DeleteMode>,
+}
+
+impl FlakyStore {
+    pub fn new(vol: LocalVolume, log: Log) -> Arc<Self> {
+        Arc::new(Self {
+            vol,
+            log,
+            mode: std::sync::Mutex::new(DeleteMode::Normal),
+        })
+    }
+
+    pub fn set(&self, mode: DeleteMode) {
+        *self.mode.lock().expect("mode") = mode;
+    }
+}
+
+impl SegmentStore for FlakyStore {
+    fn open_segment(&self) -> lunix_iface::Result<Box<dyn lunix_iface::store::SegmentWriter>> {
+        self.vol.open_segment()
+    }
+    fn read_extent(&self, h: &Hint, out: &mut Vec<u8>) -> lunix_iface::Result<()> {
+        self.vol.read_extent(h, out)
+    }
+    fn read_extent_cached(&self, h: &Hint, out: &mut Vec<u8>) -> lunix_iface::Result<()> {
+        self.vol.read_extent_cached(h, out)
+    }
+    fn reject_extent(&self, h: &Hint) {
+        self.vol.reject_extent(h);
+    }
+    fn locate(&self, h: &Hint) -> lunix_iface::Result<lunix_iface::store::ExtentLocation> {
+        self.vol.locate(h)
+    }
+    fn footer(&self, seg: SegId) -> lunix_iface::Result<lunix_format::segment::FooterBody> {
+        self.vol.footer(seg)
+    }
+    fn list(&self) -> lunix_iface::Result<Vec<lunix_iface::store::SegmentInfo>> {
+        self.vol.list()
+    }
+    fn list_local(&self) -> lunix_iface::Result<Vec<lunix_iface::store::SegmentInfo>> {
+        self.vol.list_local()
+    }
+    fn size(&self, seg: SegId) -> lunix_iface::Result<Option<u64>> {
+        self.vol.size(seg)
+    }
+    fn segment_tail(
+        &self,
+        seg: SegId,
+    ) -> lunix_iface::Result<([u8; lunix_format::segment::TRAILER_LEN], Vec<u8>)> {
+        self.vol.segment_tail(seg)
+    }
+    fn delete(&self, seg: SegId) -> lunix_iface::Result<u64> {
+        let mode = self.mode.lock().expect("mode").clone();
+        let unlink = || {
+            self.log.lock().expect("log").push("unlink".to_owned());
+            self.vol.delete(seg)
+        };
+        match mode {
+            DeleteMode::Normal => unlink(),
+            DeleteMode::FailBefore => Err(lunix_iface::Error::Io(std::io::Error::other(
+                "injected unlink failure",
+            ))),
+            DeleteMode::FailAfter => {
+                unlink()?;
+                Err(lunix_iface::Error::Io(std::io::Error::other(
+                    "injected directory sync failure",
+                )))
+            }
+            DeleteMode::Block { entered, release } => {
+                entered.send(()).expect("the test listens");
+                release
+                    .lock()
+                    .expect("release")
+                    .recv_timeout(Duration::from_secs(20))
+                    .expect("the test releases the unlink");
+                unlink()
+            }
+        }
+    }
+}
+
+/// A bed whose store and cache disk fail on demand and share one log.
+pub struct FlakyBed {
+    pub bed: EvictBed,
+    pub store: Arc<FlakyStore>,
+    pub io: Arc<FailIo>,
+    pub disk: MemDisk,
+    pub dir: tempfile::TempDir,
+}
+
+pub fn flaky_bed(f: &Fixture) -> FlakyBed {
+    let dir = scratch();
+    let root = dir.path().join("vol");
+    let vol = create_volume(&root, f);
+    let log: Log = Arc::default();
+    let disk = MemDisk::new();
+    let io = FailIo::new(disk.clone(), log.clone());
+    let store = FlakyStore::new(vol.clone(), log);
+    let local: Arc<dyn SegmentStore> = store.clone();
+    let bed = EvictBed::over_store(f, vol, local, &root, Bucket::new(), io.clone());
+    FlakyBed {
+        bed,
+        store,
+        io,
+        disk,
+        dir,
+    }
 }

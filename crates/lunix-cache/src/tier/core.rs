@@ -11,12 +11,14 @@
 //! Lock order: the persist gate, then the flight map, then a slab / inventory
 //! / sidecar lock (the slab `state`, the `SegGens` mutex), then the space
 //! gate's mutex, which is a leaf. The inserts call `try_charge` with
-//! the persist gate held for reading (never with a slab lock held); that is
-//! safe because the gate's `try_charge` and `release` take its state mutex for
-//! a ledger edit only and call nothing while they hold it, and its ladder
-//! steps run with that mutex dropped. So a step that takes the persist gate
-//! for writing (M12's `EvictCache` through `delete` or `reset`) cannot close a
-//! cycle with an insert. That property of `lunix-space` must stay: a step is
+//! the persist gate held for reading (never with a slab lock held), and the
+//! sidecar put of an eviction calls `charge` the same way; that is
+//! safe because the gate's `try_charge`, `charge` and `release` take its state
+//! mutex for a ledger edit only and call nothing while they hold it, and its
+//! ladder steps run with that mutex dropped. So a step that takes the persist
+//! gate (M12's evict door holds it for reading across its writes and the
+//! unlink; `delete` and `reset` take it for writing) cannot close a cycle with
+//! an insert. The door releases space after it dropped the gate. That property of `lunix-space` must stay: a step is
 //! never called from inside `reserve`, `charge`, `try_charge` or `release`.
 //! `reject_key` takes the flight map under the persist gate held for writing,
 //! and `join_or_create` takes the slab `state` lock and the `SegGens` mutex
@@ -169,7 +171,8 @@ impl Grace {
     /// `valid_until`. The clock is compared here and not left to the fence
     /// state, which another thread sets only after it wakes (the write path
     /// does the same). A missing `valid_until` is not live: eviction fails
-    /// closed.
+    /// closed. The door calls it with the persist gate held, so an
+    /// `AuthorityState` implementation must never wait on a tier lock.
     pub(crate) fn lease_live(&self) -> bool {
         matches!(self.state.fence(), FenceState::Live)
             && self

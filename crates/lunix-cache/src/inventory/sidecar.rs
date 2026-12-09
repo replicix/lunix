@@ -352,6 +352,7 @@ impl Sidecars {
     /// otherwise (nothing changed).
     pub fn put(&self, id: ObjId, trailer: &Trailer, envelope: &[u8]) -> Result<()> {
         self.put_charged(id, trailer, envelope, Charge::Try)
+            .map(drop)
     }
 
     /// [`put`](Self::put) with `charge` instead of `try_charge` (M12, F7):
@@ -361,10 +362,12 @@ impl Sidecars {
     /// charge may take the cache over its limit, and the cache pass that
     /// follows an eviction gives it back.
     ///
+    /// Returns the bytes of the file it wrote (what it charged).
+    ///
     /// # Errors
     /// As `put`, except that the gate does not refuse for lack of space; its
     /// own error from `charge` is returned and nothing was written.
-    pub fn put_forced(&self, id: ObjId, trailer: &Trailer, envelope: &[u8]) -> Result<()> {
+    pub fn put_forced(&self, id: ObjId, trailer: &Trailer, envelope: &[u8]) -> Result<u64> {
         self.put_charged(id, trailer, envelope, Charge::Force)
     }
 
@@ -374,7 +377,7 @@ impl Sidecars {
         trailer: &Trailer,
         envelope: &[u8],
         how: Charge,
-    ) -> Result<()> {
+    ) -> Result<u64> {
         if trailer.object_id != id {
             return Err(Error::Invalid {
                 why: "sidecar trailer names another object",
@@ -413,7 +416,7 @@ impl Sidecars {
                 let replaced = lock(&self.sizes).insert(id, len);
                 drop(w);
                 self.release(replaced.unwrap_or(0));
-                Ok(())
+                Ok(len)
             }
             Err(e) => {
                 self.counters.put_failures.fetch_add(1, Ordering::Relaxed);
@@ -422,6 +425,16 @@ impl Sidecars {
                 Err(e.into())
             }
         }
+    }
+
+    /// Syncs the sidecar directory: a sidecar that was renamed into place by
+    /// an earlier put whose own directory sync failed is durable after it
+    /// (M12 calls it before it trusts a sidecar it did not just write).
+    ///
+    /// # Errors
+    /// The host error of the sync.
+    pub fn sync_dir(&self) -> Result<()> {
+        self.io.sync_dir(&self.dir).map_err(Into::into)
     }
 
     /// Whether the sidecar file of `id` is byte for byte the one `put` writes
