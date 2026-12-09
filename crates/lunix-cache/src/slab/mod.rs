@@ -1090,7 +1090,8 @@ impl Slab {
         self.counters
             .rewrite_dropped
             .fetch_add(dropped, Ordering::Relaxed);
-        // The checkpoint names the copy and no longer lists the old file.
+        // The checkpoint names the copy; it still lists the old file, with no
+        // records, and `open` removes it (review 30 N7).
         self.checkpoint()?;
         crashpoint!("slab.rewrite.after_swap");
         self.delete_file(file)?;
