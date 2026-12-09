@@ -1307,6 +1307,20 @@ paths = [
   "crates/lunix-space/src/policy.rs",
   "bench/phase2/evict/**",
   "tools/ownership.toml",
+  "crates/lunix-cache/tests/evict_common/**",
+  "docs/plans/v1/reports/p2-evict.md",
+  # Additive seams in M10 files (runs B1-B4b):
+  "crates/lunix-cache/src/slab/mod.rs",
+  "crates/lunix-cache/src/inventory/mod.rs",
+  "crates/lunix-cache/src/inventory/sidecar.rs",
+  "crates/lunix-cache/src/tier/mod.rs",
+  "crates/lunix-cache/src/tier/core.rs",
+  "crates/lunix-cache/src/tier/flight.rs",
+  "crates/lunix-cache/src/tier/stats.rs",
+  "crates/lunix-cache/src/tier/evict.rs",
+  "crates/lunix-cache/tests/miss_tier_state.rs",
+  # Raw trailer and envelope of a sealed segment (design Q14, additive):
+  "crates/lunix-store/src/volume.rs",
 ]
 
 [import]
