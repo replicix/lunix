@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use lunix_format::ids::hex_lower;
 use lunix_format::local::{DeviceRecord, LocalPins, LocalPinsFile, RollbackFloor, VolumeJson};
 use lunix_format::paths::local as lpath;
-use lunix_format::segment::ContainerKind;
+use lunix_format::segment::{footer_body_cap, ContainerKind, TRAILER_LEN};
 use lunix_format::volume::VolumeDescriptor;
 use lunix_format::{ObjId, VolumeUuid};
 use lunix_iface::crypto::MetaCodec;
@@ -24,8 +24,8 @@ use replicix_platform_lite::{open_lock_file, FileLock, FlockLock, LockGuard};
 
 use crate::container::Container;
 use crate::fsops::{
-    io_err, io_or_missing, list_hex_ids, publish, read_capped, read_dir_names, unlink_durable,
-    FsOps, Publish, RealFs, STATE_POINTS,
+    io_err, io_or_missing, list_hex_ids, pread_exact, publish, read_capped, read_dir_names,
+    unlink_durable, FsOps, Publish, RealFs, STATE_POINTS,
 };
 
 /// The durable record of every floor reset, relative to the volume directory.
@@ -521,6 +521,45 @@ impl LocalVolume {
                 _lock: guard,
             }),
         }
+    }
+
+    /// The raw trailer and the footer envelope of the sealed local segment
+    /// `seg`, as the file holds them: the last `TRAILER_LEN` bytes, and the
+    /// `footer_len` bytes at the trailer's `footer_off`. M12's eviction writes
+    /// them to the segment's footer sidecar before it unlinks the file, so a
+    /// segment with no extent entry can be evicted too (design 5.2 step 2).
+    ///
+    /// Read-only: nothing is written and no format changes. The bytes are not
+    /// authenticated here. The trailer was checked against the file size and
+    /// the segment's id when the container was opened; the envelope is
+    /// checked only for the length bound a footer can have. The caller opens
+    /// them as a footer before it trusts them.
+    ///
+    /// # Errors
+    /// `NotFound` for a segment that is not sealed here, `Corrupt` for a file
+    /// whose trailer or footer length is wrong, `Io`.
+    pub fn segment_tail(&self, seg: ObjId) -> Result<([u8; TRAILER_LEN], Vec<u8>)> {
+        let c = self.inner.open_container(ContainerKind::Segment, seg)?;
+        let t = &c.trailer;
+        let too_long = || Error::Corrupt {
+            what: "segment",
+            detail: "footer longer than the limit",
+        };
+        let cap = u64::try_from(footer_body_cap(t.footer_off)?).map_err(|_| too_long())?;
+        if u64::from(t.footer_len) > cap.saturating_add(cap / 128).saturating_add(1024) {
+            return Err(too_long());
+        }
+        let env_len = usize::try_from(t.footer_len).map_err(|_| too_long())?;
+        let mut envelope = vec![0u8; env_len];
+        pread_exact(&c.fd, &mut envelope, t.footer_off).map_err(io_err)?;
+        // `open_container` proved the file ends right after the envelope.
+        let tail_off = t
+            .footer_off
+            .checked_add(u64::from(t.footer_len))
+            .ok_or_else(too_long)?;
+        let mut trailer = [0u8; TRAILER_LEN];
+        pread_exact(&c.fd, &mut trailer, tail_off).map_err(io_err)?;
+        Ok((trailer, envelope))
     }
 
     /// Warnings the store raised since the last call (an ignored checkpoint, a
