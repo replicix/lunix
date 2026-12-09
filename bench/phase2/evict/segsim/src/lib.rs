@@ -26,6 +26,7 @@
 
 pub mod ds;
 pub mod gate;
+pub mod golden;
 pub mod layout;
 pub mod policies;
 pub mod replay;

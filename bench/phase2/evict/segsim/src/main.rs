@@ -2,14 +2,15 @@
 //!
 //!   segsim run --vol NAME --chunk 16384,65536 [--scan] [--threads N] --out DIR FILE
 //!   segsim gate DIR
+//!   segsim golden [--seed S] [--cap C] [--accesses N]
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use segsim::layout::Builder;
 use segsim::replay::{run_volume, H_INFO, H_ROWS};
-use segsim::{gate, trace, SimError};
+use segsim::{gate, golden, trace, SimError};
 
-const USAGE: &str = "usage:\n  segsim run --vol NAME --chunk 16384,65536 [--scan] [--threads N] --out DIR FILE\n  segsim gate DIR";
+const USAGE: &str = "usage:\n  segsim run --vol NAME --chunk 16384,65536 [--scan] [--threads N] --out DIR FILE\n  segsim gate DIR\n  segsim golden [--seed S] [--cap C] [--accesses N]";
 
 fn usage(m: &str) -> SimError {
     SimError::Usage(format!("{m}\n{USAGE}"))
@@ -99,6 +100,20 @@ fn main_inner() -> Result<(), SimError> {
             };
             let (infos, rows) = gate::load(Path::new(dir))?;
             print!("{}", gate::report(&infos, &rows)?);
+            Ok(())
+        }
+        Some("golden") => {
+            let (mut seed, mut cap, mut n) = (golden::SEED, golden::CAP, golden::ACCESSES);
+            let mut it = args[1..].iter();
+            while let Some(a) = it.next() {
+                match a.as_str() {
+                    "--seed" => seed = num("--seed", it.next())?,
+                    "--cap" => cap = num("--cap", it.next())?,
+                    "--accesses" => n = num("--accesses", it.next())?,
+                    f => return Err(usage(&format!("unexpected {f}"))),
+                }
+            }
+            print!("{}", golden::render(seed, cap, n));
             Ok(())
         }
         _ => Err(usage("a subcommand is needed")),
