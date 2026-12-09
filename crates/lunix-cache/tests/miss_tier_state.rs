@@ -767,3 +767,92 @@ fn a_delete_that_fails_on_the_inventory_frees_nothing_and_the_retry_does() {
         assert!(bed.tier.inventory().expect("inv").get(a.id).is_none());
     }
 }
+
+/// The `Cache` charge has an owner: a tier whose build fails part-way, once
+/// the slab has charged its files, and a tier that is dropped both give it
+/// back, so a retry or a second tier on the same gate does not charge twice
+/// (review 30 S5).
+#[test]
+fn a_tier_that_fails_to_build_or_is_dropped_gives_its_cache_charge_back() {
+    use lunix_cache::tier::TieredSegments;
+    use lunix_iface::space::{SpaceGate, SpaceKind};
+    use lunix_testkit::space::{MemSpace, MemSpaceConfig};
+    use miss_common::tier::{config_of, deps_of};
+
+    let f = fixture(CryptoMode::Integrity, 16 << 10, 3);
+    let bed = Bed::sync(&f, Opts::default());
+    let b = build(&f, ContainerKind::Segment, obj(1), 1, 3);
+    bed.put_sync(&b);
+    for i in 0..3 {
+        let mut out = Vec::new();
+        bed.tier.read_extent(&hint(&b, i), &mut out).expect("read");
+    }
+    bed.settle();
+    bed.tier.footer(b.id).expect("footer");
+    bed.tier.shutdown().expect("shutdown");
+    let held = bed.used_cache();
+    assert!(held > 0, "nothing was cached");
+
+    // A new process's gate, and builds whose power goes at the k-th file
+    // operation from the start of the build.
+    let gate = MemSpace::new(MemSpaceConfig::new(1 << 40), bed.clock.clone());
+    let charged = || gate.snapshot().by_kind[SpaceKind::Cache.index()];
+    let build_tier = || {
+        TieredSegments::new(
+            deps_of(
+                &f,
+                &bed.opts,
+                &bed.local,
+                &bed.be,
+                &gate,
+                bed.bomb.clone(),
+                &bed.clock,
+                &bed.disk,
+                bed.handle(),
+            ),
+            config_of(&f, &bed.opts),
+        )
+    };
+    let mut failed = 0u64;
+    let mut built = None;
+    for k in 1..=64 {
+        bed.disk.die_after(bed.disk.ops() + k);
+        let r = build_tier();
+        bed.disk.revive();
+        match r {
+            Err(_) => {
+                failed += 1;
+                assert_eq!(charged(), 0, "a build that failed at call {k} kept its charge");
+            }
+            Ok(t) => {
+                built = Some(t);
+                break;
+            }
+        }
+    }
+    assert!(failed >= 2, "no build failed part-way ({failed})");
+    let tier = built.expect("a build that no power loss reached");
+    assert_eq!(charged(), held, "the files are charged once");
+
+    // A second tier on the same gate (the old one still alive) charges the
+    // files again, and gives them back when it goes.
+    let second = build_tier().expect("second tier");
+    assert_eq!(charged(), held * 2);
+    second.shutdown().expect("shutdown");
+    drop(second);
+    let wait = |want: u64| {
+        let t0 = std::time::Instant::now();
+        while charged() != want {
+            assert!(
+                t0.elapsed() < Duration::from_secs(60),
+                "the charge stayed at {} (wanted {want})",
+                charged()
+            );
+            std::thread::yield_now();
+        }
+    };
+    wait(held);
+    tier.shutdown().expect("shutdown");
+    drop(tier);
+    wait(0);
+}

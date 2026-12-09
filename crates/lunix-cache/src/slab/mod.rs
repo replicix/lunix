@@ -257,6 +257,23 @@ impl std::fmt::Debug for Slab {
     }
 }
 
+impl Drop for Slab {
+    /// Gives the files' bytes back to the gate: the charge has no other owner,
+    /// so a slab that goes away without a `reset` (a tier that failed to build
+    /// part-way, one that was dropped, a second tier on the same gate) would
+    /// leave it charged for good (review 30 S5).
+    fn drop(&mut self) {
+        let st = self.state.get_mut().unwrap_or_else(PoisonError::into_inner);
+        let held = st
+            .files
+            .values()
+            .fold(0u64, |sum, f| sum.saturating_add(f.len));
+        if held > 0 {
+            self.space.release(SpaceKind::Cache, held);
+        }
+    }
+}
+
 /// A slab lock. State edits are short and leave the maps consistent at every
 /// point they can panic, so a poisoned lock is taken over, not propagated.
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {

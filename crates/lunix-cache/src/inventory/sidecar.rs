@@ -234,6 +234,16 @@ fn parse_tmp(name: &str) -> Option<ObjId> {
     parse_name(name.strip_suffix(TMP_SUFFIX)?)
 }
 
+impl Drop for Sidecars {
+    /// Gives the files' bytes back to the gate (review 30 S5, as the slab's
+    /// drop does).
+    fn drop(&mut self) {
+        let sizes = self.sizes.get_mut().unwrap_or_else(PoisonError::into_inner);
+        let held = sizes.values().fold(0u64, |sum, n| sum.saturating_add(*n));
+        self.release(held);
+    }
+}
+
 impl Sidecars {
     /// Opens the sidecars of the volume directory `volume_dir`
     /// (`cache/foot/` there): creates the directory, removes the temp names a
