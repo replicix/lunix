@@ -89,10 +89,16 @@ pub fn backend_config(hedge_budget: f64, call_cap: Duration) -> BackendConfig {
     }
 }
 
+/// What the tier reads before it goes to the bucket: its local segments and
+/// packs.
+pub type Local = (Arc<dyn SegmentStore>, Arc<dyn PackRead>);
+
 pub struct Bed {
     pub rt: Option<Runtime>,
     pub mode: CryptoMode,
+    /// The fake local store; unused by a bed made with `over`.
     pub store: Arc<LocalFake>,
+    pub local: Local,
     pub bucket: Arc<Bucket>,
     pub fault: Arc<FaultyStore>,
     pub be: AsyncBackend,
@@ -126,16 +132,21 @@ impl Bed {
             .build()
             .expect("runtime");
         let handle = rt.handle().clone();
-        Self::build(f, opts, handle, Some(rt))
+        Self::build(f, opts, handle, Some(rt), None)
     }
 
     /// A bed on the runtime the caller is in.
     pub fn here(f: &Fixture, opts: Opts) -> Self {
-        Self::build(f, opts, Handle::current(), None).expect("build the tier")
+        Self::build(f, opts, Handle::current(), None, None).expect("build the tier")
     }
 
     pub fn try_here(f: &Fixture, opts: Opts) -> Result<Self, TierError> {
-        Self::build(f, opts, Handle::current(), None)
+        Self::build(f, opts, Handle::current(), None, None)
+    }
+
+    /// A bed on the runtime the caller is in, over a local store of its own.
+    pub fn over(f: &Fixture, opts: Opts, local: Local) -> Result<Self, TierError> {
+        Self::build(f, opts, Handle::current(), None, Some(local))
     }
 
     fn build(
@@ -143,8 +154,10 @@ impl Bed {
         opts: Opts,
         handle: Handle,
         rt: Option<Runtime>,
+        local: Option<Local>,
     ) -> Result<Self, TierError> {
         let store = Arc::new(LocalFake::new(f));
+        let local: Local = local.unwrap_or_else(|| (store.clone(), store.clone()));
         let bucket = Bucket::new();
         let fault = bucket.handle("daemon");
         let be = AsyncBackend::from_store(
@@ -167,13 +180,24 @@ impl Bed {
         });
         let disk = MemDisk::new();
         let tier = TieredSegments::new(
-            deps_of(f, &opts, &store, &be, &space, &bomb, &clock, &disk, handle),
+            deps_of(
+                f,
+                &opts,
+                &local,
+                &be,
+                &space,
+                bomb.clone(),
+                &clock,
+                &disk,
+                handle,
+            ),
             config_of(f, &opts),
         )?;
         Ok(Self {
             rt,
             mode: f.mode,
             store,
+            local,
             bucket,
             fault,
             be,
@@ -205,10 +229,10 @@ impl Bed {
             deps_of(
                 f,
                 &self.opts,
-                &self.store,
+                &self.local,
                 &self.be,
                 &self.space,
-                &self.bomb,
+                self.bomb.clone(),
                 &self.clock,
                 &self.disk,
                 self.handle(),
@@ -309,27 +333,27 @@ impl Bed {
 }
 
 #[allow(clippy::too_many_arguments, reason = "the parts of a bed, named")]
-fn deps_of(
+pub fn deps_of(
     f: &Fixture,
     opts: &Opts,
-    store: &Arc<LocalFake>,
+    local: &Local,
     be: &AsyncBackend,
     space: &Arc<MemSpace>,
-    auth: &Arc<Bomb>,
+    auth: Arc<dyn AuthorityState>,
     clock: &Arc<ManualClock>,
     disk: &MemDisk,
     handle: Handle,
 ) -> TierDeps {
     TierDeps {
-        local: store.clone(),
-        local_packs: store.clone(),
+        local: Arc::clone(&local.0),
+        local_packs: Arc::clone(&local.1),
         backend: opts.backend.then(|| be.clone()),
         volume: volume(),
         runtime: handle,
         codec: Arc::clone(&f.extents),
         meta: Arc::clone(&f.meta),
         space: space.clone(),
-        authority: auth.clone(),
+        authority: auth,
         clock: clock.clone(),
         io: Arc::new(disk.clone()),
         dir: VOL_DIR.into(),

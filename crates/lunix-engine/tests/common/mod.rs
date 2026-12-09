@@ -867,6 +867,12 @@ pub struct Vol {
     pub id_len: IdLen,
     pub lanes: u16,
     pub codec: PlainCodec,
+    /// The extents' codec: `codec` unless the volume was made with
+    /// `create_with_ext` (the real codecs of the miss tests).
+    pub ext: Arc<dyn ExtentCodec>,
+    /// Builds what the engine reads segments and map packs through, from the
+    /// bench's own store (the miss tier over it); `None`: the store itself.
+    pub tier_hook: Option<TierHook>,
     pub store: StoreImage,
     pub index: IndexImage,
     pub journal: JournalImage,
@@ -974,6 +980,11 @@ impl lunix_iface::space::SpacePressure for Roomy {
     }
 }
 
+/// The segment store and the map-pack reader the engine is given, made from the
+/// bench's store.
+pub type TierHook =
+    Arc<dyn Fn(&GStore) -> (Arc<dyn SegmentStore>, Arc<dyn PackRead>) + Send + Sync>;
+
 /// A closure that adjusts the engine's settings.
 pub type Tweak = Arc<dyn Fn(&mut EngineConfig) + Send + Sync>;
 
@@ -1047,16 +1058,44 @@ impl Vol {
         commit_codec: Arc<dyn CommitCodec>,
         uuid: lunix_format::VolumeUuid,
     ) -> Self {
+        Self::create_with_ext(
+            cs,
+            chunks,
+            lanes,
+            mode,
+            codec,
+            Arc::new(codec),
+            id_len,
+            segment_target,
+            commit_codec,
+            uuid,
+        )
+    }
+
+    /// As `create_with_commits`, with the codec of the extents and the map's
+    /// nodes (`ext`; its mode is the store's). `codec` stays the commits'.
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_with_ext(
+        cs: u32,
+        chunks: u64,
+        lanes: u16,
+        mode: JournalMode,
+        codec: PlainCodec,
+        ext: Arc<dyn ExtentCodec>,
+        id_len: IdLen,
+        segment_target: u64,
+        commit_codec: Arc<dyn CommitCodec>,
+        uuid: lunix_format::VolumeUuid,
+    ) -> Self {
         let clock = Arc::new(ManualClock::new(TimeMs(1_700_000_000_000)));
         let store = MemStore::with_config(MemStoreConfig {
-            mode: codec.mode(),
+            mode: ext.mode(),
             segment_target,
             uuid,
             ..MemStoreConfig::default()
         });
         let packs: Arc<dyn PackRead> = Arc::new(store.clone());
-        let ext: Arc<dyn ExtentCodec> = Arc::new(codec);
-        let empty = FlatMap::new(ext, packs, chunks, id_len).root();
+        let empty = FlatMap::new(Arc::clone(&ext), packs, chunks, id_len).root();
         let vol_bytes = lunix_iface::store::VolumeDir::volume_bytes(&store).expect("volume");
         let g = Full::genesis(
             commit_codec.object_hash(&vol_bytes),
@@ -1082,6 +1121,8 @@ impl Vol {
             id_len,
             lanes,
             codec,
+            ext,
+            tier_hook: None,
             store: store.close(),
             index: IndexImage::default(),
             journal: MemJournal::new(jcfg).crash_with(0, CrashModel::keep_all()),
@@ -1163,10 +1204,15 @@ impl Vol {
             checks: Arc::clone(&self.checks),
             faults: Arc::clone(&self.read_faults),
         };
-        let ext: Arc<dyn ExtentCodec> = Arc::new(self.codec);
+        let ext: Arc<dyn ExtentCodec> = Arc::clone(&self.ext);
+        let (segments, map_packs): (Arc<dyn SegmentStore>, Arc<dyn PackRead>) =
+            match &self.tier_hook {
+                Some(hook) => hook(&g),
+                None => (Arc::new(g.clone()), Arc::new(g.clone())),
+            };
         let deps = EngineDeps {
             dir: Arc::new(store.clone()),
-            segments: Arc::new(g.clone()),
+            segments,
             packs: Arc::new(g.clone()),
             commits: Arc::new(g.clone()),
             checkpoint: Arc::new(store.clone()),
@@ -1195,7 +1241,7 @@ impl Vol {
             clock: self.clock.clone(),
             maps: Arc::new(FlatOpener {
                 codec: ext,
-                packs: Arc::new(g),
+                packs: map_packs,
                 id_len: self.id_len,
                 dirty_cap: self.dirty_cap,
                 walk_faults: Arc::clone(&self.walk_faults),

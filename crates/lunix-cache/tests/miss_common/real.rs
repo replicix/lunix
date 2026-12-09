@@ -18,6 +18,7 @@ use lunix_format::{
 use lunix_iface::crypto::{EncodingDesc, ExtentCodec, MetaCodec};
 
 /// One volume mode with its codecs.
+#[derive(Clone)]
 pub struct Fixture {
     pub mode: CryptoMode,
     pub chunk_size: u32,
