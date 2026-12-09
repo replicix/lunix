@@ -507,6 +507,7 @@ pub struct FlakyStore {
     pub vol: LocalVolume,
     pub log: Log,
     mode: std::sync::Mutex<DeleteMode>,
+    after_list: std::sync::Mutex<Option<(usize, Box<dyn FnOnce() + Send>)>>,
 }
 
 impl FlakyStore {
@@ -515,7 +516,14 @@ impl FlakyStore {
             vol,
             log,
             mode: std::sync::Mutex::new(DeleteMode::Normal),
+            after_list: std::sync::Mutex::new(None),
         })
+    }
+
+    /// Runs `hook` once, right after the `n`-th next `list_local` returned its
+    /// answer (a segment sealed between two listings).
+    pub fn after_nth_list(&self, n: usize, hook: impl FnOnce() + Send + 'static) {
+        *self.after_list.lock().expect("hook") = Some((n, Box::new(hook)));
     }
 
     pub fn set(&self, mode: DeleteMode) {
@@ -546,7 +554,22 @@ impl SegmentStore for FlakyStore {
         self.vol.list()
     }
     fn list_local(&self) -> lunix_iface::Result<Vec<lunix_iface::store::SegmentInfo>> {
-        self.vol.list_local()
+        let out = self.vol.list_local();
+        let due = {
+            let mut slot = self.after_list.lock().expect("hook");
+            match slot.as_mut() {
+                Some((n, _)) if *n > 1 => {
+                    *n -= 1;
+                    None
+                }
+                Some(_) => slot.take().map(|(_, h)| h),
+                None => None,
+            }
+        };
+        if let Some(h) = due {
+            h();
+        }
+        out
     }
     fn size(&self, seg: SegId) -> lunix_iface::Result<Option<u64>> {
         self.vol.size(seg)

@@ -234,3 +234,34 @@ fn a_restart_keeps_the_evicted_segments_readable_and_the_invariant() {
         assert!(r.b.tier.list_local().expect("local").is_empty(), "{f:?}");
     }
 }
+
+#[test]
+fn open_builds_the_policy_and_the_tracked_set_from_one_listing() {
+    // Fable C-N1: a segment sealed after open's listing is in neither set, so
+    // the first pass's diff inserts it. With two listings it would be tracked
+    // and absent from the policy, and never evicted until a restart.
+    let f = &cells()[0];
+    let fb = flaky_bed(f);
+    let b = &fb.bed;
+    let first = b.seal(f, 1, 2);
+    b.upload(first);
+    let late = std::sync::Arc::new(std::sync::Mutex::new(None));
+    {
+        let (vol, late) = (b.vol.clone(), late.clone());
+        let f2 = f.clone();
+        // The reconcile lists first, open's own listing is the second.
+        fb.store.after_nth_list(2, move || {
+            let s = seal_segment(&vol, &f2, 2, 2);
+            *late.lock().expect("late") = Some(s);
+        });
+    }
+    let c = Commits::new();
+    let ev = c.evictor(b, pass_cfg());
+    let late = late.lock().expect("late").expect("the hook ran");
+    b.charge_segment(late);
+    b.upload(late);
+    assert_eq!(ev.tracked(), 1, "the late segment is not in the policy yet");
+    ev.evict(u64::MAX).expect("pass");
+    assert!(!b.is_local(first));
+    assert!(!b.is_local(late), "the diff picked the late segment up");
+}
