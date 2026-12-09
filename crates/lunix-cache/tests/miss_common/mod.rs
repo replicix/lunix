@@ -4,6 +4,8 @@
 //! Each test target compiles this file and uses a part of it.
 #![allow(dead_code, reason = "every test target uses a different part")]
 
+pub mod real;
+
 use std::collections::BTreeMap;
 use std::io;
 use std::path::Path;
@@ -429,4 +431,43 @@ impl SlabIo for MemDisk {
         f.durable_dir = f.live_dir.clone();
         Ok(())
     }
+}
+
+/// Where the power went off in a [`power_loss_at_every_call`] run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Cut {
+    /// During the `n`-th mutating call (1-based); that call and the rest of the
+    /// run failed.
+    During(u64),
+    /// Right after the run returned: everything it acknowledged must be there.
+    After,
+}
+
+/// Runs `run` on a fresh disk once to count its mutating calls, then once per
+/// call with the power going off in that call, then once more with a power
+/// loss right after it returns. After each, the disk is back up (`revive`d,
+/// holding only what was synced) and `check` sees it with what `run` reported.
+/// Returns the number of calls `run` makes.
+pub fn power_loss_at_every_call<T>(
+    run: impl Fn(&MemDisk) -> T,
+    check: impl Fn(&MemDisk, &T, Cut),
+) -> u64 {
+    let counting = MemDisk::new();
+    let _ = run(&counting);
+    let total = counting.ops();
+    assert!(total > 0, "the run makes no mutating call");
+    for n in 1..=total {
+        let disk = MemDisk::new();
+        disk.die_after(n);
+        let out = run(&disk);
+        assert!(disk.is_dead(), "the power did not go off at call {n}");
+        disk.revive();
+        check(&disk, &out, Cut::During(n));
+    }
+    let disk = MemDisk::new();
+    let out = run(&disk);
+    assert!(!disk.is_dead());
+    disk.crash();
+    check(&disk, &out, Cut::After);
+    total
 }
