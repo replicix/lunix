@@ -5,6 +5,7 @@
 #![allow(dead_code, reason = "every test target uses a different part")]
 
 pub mod real;
+pub mod tier;
 
 use std::collections::BTreeMap;
 use std::io;

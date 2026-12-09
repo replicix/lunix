@@ -37,3 +37,4 @@ lunix-store.workspace = true
 lunix-map.workspace = true
 lunix-engine.workspace = true
 tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
