@@ -1,0 +1,385 @@
+//! The ladder and the trickle (M12 run D4): the watermarks drive a pass down
+//! to LOW, `EvictCache` and `EvictSynced` run before `Compact` on the real
+//! gate, an idle volume trickles by itself, and a volume that is not a cache
+//! evicts nothing.
+
+mod evict_common;
+mod miss_common;
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::Duration;
+
+use evict_common::*;
+use lunix_cache::evict::marks::Marks;
+use lunix_cache::evict::{
+    CacheConfig, EvictCacheStep, EvictConfig, EvictGuard, EvictSyncedStep, Evictor, Role,
+};
+use lunix_cache::slab::entry::{Key, Kind};
+use lunix_cache::slab::{InsertOutcome, Origin};
+use lunix_format::local::OnFull;
+use lunix_format::{SegId, TimeMs};
+use lunix_iface::clock::ManualClock;
+use lunix_iface::space::{
+    Freed, LadderStep, LadderStepKind, ReserveOutcome, SpaceGate, SpaceKind, Urgency, WaiterState,
+};
+use lunix_s3fault::OpKind;
+use lunix_space::{LunixSpace, SimFs, SpaceConfig};
+use miss_common::real::{cells, Fixture};
+use miss_common::tier::{wait_until, Opts};
+use miss_common::{settings, MemDisk, EH, FH};
+use lunix_testkit::space::{MemSpace, MemSpaceConfig};
+
+const CLEN: u32 = 100;
+const PER_FILE: u64 = 6;
+
+/// The guard of a test: allows, or not.
+struct Gate(AtomicBool);
+
+impl EvictGuard for Gate {
+    fn check(&self) -> lunix_iface::Result<()> {
+        if self.0.load(Ordering::SeqCst) {
+            Ok(())
+        } else {
+            Err(lunix_iface::Error::Refused { why: "test guard" })
+        }
+    }
+}
+
+struct Rig {
+    b: EvictBed,
+    c: Commits,
+    _dir: tempfile::TempDir,
+    e: u64,
+    ovh: u32,
+}
+
+fn rig(f: &Fixture, space: Arc<dyn SpaceGate>) -> Rig {
+    let ovh = f.mode.extent_ovh();
+    let e = EH + u64::from(ovh) + u64::from(CLEN);
+    let dir = scratch();
+    let opts = Opts {
+        slab_file_len: PER_FILE * e + FH,
+        ..Opts::default()
+    };
+    let b = EvictBed::with(
+        f,
+        &dir.path().join("vol"),
+        Arc::new(MemDisk::new()),
+        opts,
+        Some(space),
+    );
+    Rig {
+        b,
+        c: Commits::new(),
+        _dir: dir,
+        e,
+        ovh,
+    }
+}
+
+/// A fake gate whose limit is `files` slab files.
+fn mem_gate(f: &Fixture, files: u64) -> Arc<dyn SpaceGate> {
+    let e = EH + u64::from(f.mode.extent_ovh()) + u64::from(CLEN);
+    let clock = Arc::new(ManualClock::new(TimeMs(0)));
+    MemSpace::new(MemSpaceConfig::new(files * (PER_FILE * e + FH)), clock)
+}
+
+fn key(i: u32) -> Key {
+    Key {
+        kind: Kind::Data,
+        seg: u64::from(1 + i / 6),
+        off: (i % 6) * 4096,
+        clen: CLEN,
+    }
+}
+
+impl Rig {
+    fn fill(&self, n: u32) {
+        let slab = self.b.tier.slab().expect("slab");
+        for i in 0..n {
+            let k = key(i);
+            let len = usize::try_from(k.payload_len(self.ovh).expect("len")).expect("len");
+            assert_eq!(
+                slab.insert_as(k, &vec![7u8; len], Origin::Demand),
+                InsertOutcome::Stored,
+                "entry {i}"
+            );
+        }
+    }
+
+    fn used(&self) -> u64 {
+        self.b.space.snapshot().used()
+    }
+
+    fn evictor(&self, role: Role, interval: Duration) -> (Arc<Evictor>, Arc<Gate>) {
+        let guard = Arc::new(Gate(AtomicBool::new(true)));
+        let ev = Evictor::open(
+            self.b.tier.clone(),
+            self.b.space.clone(),
+            guard.clone(),
+            self.c.evidence(&self.b),
+            self.b.auth.clone(),
+            self.b.clock.clone(),
+            EvictConfig {
+                role,
+                trickle_interval: interval,
+                cache: CacheConfig {
+                    batch_bytes: PER_FILE * self.e,
+                },
+                segments: pass_cfg(),
+            },
+        )
+        .expect("open the evictor");
+        (ev, guard)
+    }
+}
+
+/// The interval of a test that drives ticks by hand: the thread sleeps for
+/// the whole test.
+const SLEEPY: Duration = Duration::from_secs(3600);
+
+#[test]
+fn evict_to_low_watermark() {
+    for f in cells() {
+        let r = rig(&f, mem_gate(&f, 20));
+        // 117 entries fill 19 files and a corner of the twentieth: above HIGH.
+        r.fill(117);
+        let marks = Marks::of(&r.b.space.snapshot());
+        let before = r.used();
+        assert!(marks.trickle_due(before), "{f:?}: {before} vs {marks:?}");
+        let (ev, _g) = r.evictor(Role::Cache, SLEEPY);
+        let Freed(got) = ev.trickle_tick().expect("tick");
+        let after = r.used();
+        assert_eq!(before - after, got, "{f:?}: the ledger agrees");
+        assert!(after <= marks.low(), "{f:?}: {after} above LOW {}: {:?}", marks.low(), ev.stats());
+        // A pass stops at LOW, not far below it: within one file and a batch.
+        let slack = 2 * (PER_FILE * r.e + FH);
+        assert!(after + slack > marks.low(), "{f:?}: {after} is far below LOW");
+        assert!(ev.stats().trickle_slices > 1, "{f:?}: it looped while it freed");
+        // Hysteresis: below HIGH nothing more happens.
+        assert_eq!(ev.trickle_tick().expect("tick"), Freed(0), "{f:?}");
+        ev.shutdown();
+    }
+}
+
+#[test]
+fn the_urgent_step_frees_want_plus_one_batch_not_down_to_low() {
+    let f = &cells()[0];
+    let r = rig(f, mem_gate(f, 40));
+    r.fill(235);
+    let (ev, _g) = r.evictor(Role::Cache, SLEEPY);
+    let marks = Marks::of(&r.b.space.snapshot());
+    let before = r.used();
+    let want = r.e;
+    let mut step = EvictCacheStep::new(ev.clone());
+    let Freed(got) = step.run(want, Urgency::Urgent).expect("step");
+    assert!(got >= want, "{got}");
+    // want + one batch (a file's worth), rounded up to a file: far less than
+    // the way to LOW.
+    let slack = PER_FILE * r.e + FH;
+    assert!(got <= want + PER_FILE * r.e + slack, "{got} is too much for one write");
+    assert!(before - got > marks.low(), "it did not go down to LOW");
+    ev.shutdown();
+}
+
+/// A step that logs its name, then runs `inner` (or frees nothing).
+struct Logged {
+    name: &'static str,
+    log: Arc<Mutex<Vec<&'static str>>>,
+    tx: mpsc::Sender<&'static str>,
+    inner: Option<Box<dyn LadderStep>>,
+}
+
+impl LadderStep for Logged {
+    fn run(&mut self, want: u64, urgency: Urgency) -> lunix_iface::Result<Freed> {
+        self.log.lock().expect("log").push(self.name);
+        let freed = match &mut self.inner {
+            Some(s) => s.run(want, urgency)?,
+            None => Freed(0),
+        };
+        self.tx.send(self.name).ok();
+        Ok(freed)
+    }
+}
+
+/// The real gate over a simulated file system of `limit` bytes: no band, no
+/// timers, a manual clock.
+fn real_gate(limit: u64) -> Arc<LunixSpace> {
+    let mut c = SpaceConfig::new(settings(OnFull::Wait, None));
+    c.segment_size = 0;
+    c.background_timers = false;
+    c.throttle.enabled = false;
+    let fs = Arc::new(SimFs::new(limit, 0));
+    let clock = Arc::new(ManualClock::new(TimeMs(0)));
+    let g = LunixSpace::new(c, fs.clone(), clock).expect("gate");
+    fs.attach(&g);
+    g
+}
+
+fn register_logged(
+    gate: &LunixSpace,
+    ev: &Arc<Evictor>,
+) -> (Arc<Mutex<Vec<&'static str>>>, mpsc::Receiver<&'static str>) {
+    use lunix_iface::space::Ladder;
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let (tx, rx) = mpsc::channel();
+    let mk = |name, inner: Option<Box<dyn LadderStep>>| {
+        Box::new(Logged {
+            name,
+            log: log.clone(),
+            tx: tx.clone(),
+            inner,
+        })
+    };
+    gate.register(
+        LadderStepKind::EvictCache,
+        mk("evict_cache", Some(Box::new(EvictCacheStep::new(ev.clone())))),
+    );
+    gate.register(
+        LadderStepKind::EvictSynced,
+        mk("evict_synced", Some(Box::new(EvictSyncedStep::new(ev.clone())))),
+    );
+    gate.register(LadderStepKind::Compact, mk("compact", None));
+    (log, rx)
+}
+
+#[test]
+fn ladder_order_evict_before_compact() {
+    let f = &cells()[0];
+    let e = EH + u64::from(f.mode.extent_ovh()) + u64::from(CLEN);
+    let file = PER_FILE * e + FH;
+
+    // (1) Clean cache covers the write: EvictCache runs, nothing after it.
+    let gate = real_gate(20 * file);
+    let r = rig(f, gate.clone());
+    r.fill(117);
+    let (ev, _g) = r.evictor(Role::Cache, SLEEPY);
+    let (log, rx) = register_logged(&gate, &ev);
+    let w = match gate.reserve(SpaceKind::Segments, 2 * file, None).expect("reserve") {
+        ReserveOutcome::Parked(w) => w,
+        other => panic!("the volume is full, the write parks: {other:?}"),
+    };
+    wait_until("the write is granted", || w.state() == WaiterState::Granted);
+    assert_eq!(rx.recv_timeout(Duration::from_secs(30)).ok(), Some("evict_cache"));
+    assert_eq!(*log.lock().expect("log"), ["evict_cache"], "Compact did not run");
+    ev.shutdown();
+    gate.shutdown();
+
+    // (2) Nothing to evict anywhere: both evict rungs run, in order, then
+    // Compact.
+    let gate = real_gate(20 * file);
+    let r = rig(f, gate.clone());
+    gate.charge(SpaceKind::Segments, 20 * file).expect("fill");
+    let (ev, _g) = r.evictor(Role::Cache, SLEEPY);
+    let (log, rx) = register_logged(&gate, &ev);
+    let _parked = gate.reserve(SpaceKind::Segments, file, None).expect("reserve");
+    for want in ["evict_cache", "evict_synced", "compact"] {
+        assert_eq!(rx.recv_timeout(Duration::from_secs(30)).ok(), Some(want));
+    }
+    assert_eq!(log.lock().expect("log")[..3], ["evict_cache", "evict_synced", "compact"]);
+    ev.shutdown();
+    gate.shutdown();
+}
+
+#[test]
+fn evict_trickle_idle() {
+    // No write is parked and no ladder step runs: the evictor's own thread
+    // brings an over-full cache down to LOW.
+    let f = &cells()[0];
+    let r = rig(f, mem_gate(f, 20));
+    r.fill(117);
+    let marks = Marks::of(&r.b.space.snapshot());
+    assert!(marks.trickle_due(r.used()));
+    let (ev, _g) = r.evictor(Role::Cache, Duration::from_millis(5));
+    wait_until("the trickle brings the cache to LOW", || {
+        r.used() <= marks.low()
+    });
+    let st = ev.stats();
+    assert!(st.trickle_freed > 0, "{st:?}");
+    assert_eq!(st.cache_steps + st.synced_steps, 0, "no ladder step ran");
+    // It is owned and cancellable: shutdown joins it, and no tick follows.
+    ev.shutdown();
+    let ticks = ev.stats().trickle_ticks;
+    std::thread::yield_now();
+    assert_eq!(ev.stats().trickle_ticks, ticks, "the thread is gone");
+}
+
+#[test]
+fn the_trickle_gives_way_to_a_parked_write() {
+    let f = &cells()[0];
+    let gate = real_gate(20 * (PER_FILE * (EH + u64::from(f.mode.extent_ovh()) + u64::from(CLEN)) + FH));
+    let r = rig(f, gate.clone());
+    r.fill(117);
+    gate.charge(SpaceKind::Segments, r.e * 6).expect("fill");
+    let (ev, _g) = r.evictor(Role::Cache, SLEEPY);
+    // A parked reservation (no steps registered: it stays parked).
+    let _w = gate
+        .reserve(SpaceKind::Segments, 1 << 40, None)
+        .expect("reserve");
+    assert!(gate.snapshot().waiters > 0);
+    assert_eq!(ev.trickle_tick().expect("tick"), Freed(0));
+    assert_eq!(ev.stats().trickle_waiter_skips, 1);
+    ev.shutdown();
+    gate.shutdown();
+}
+
+#[test]
+fn evict_role_store_never() {
+    // The Role half of local_only_never_evicts: a backend, published
+    // segments, a full cache, and no eviction under Role::Store, an unknown
+    // role included. Then Cache arms it.
+    for f in cells() {
+        let r = rig(&f, mem_gate(&f, 20));
+        r.fill(117);
+        let segs: Vec<SegId> = (1..=3)
+            .map(|i| {
+                let s = r.b.seal(&f, i, 2);
+                r.b.upload(s);
+                s
+            })
+            .collect();
+        let heads = r.b.count(OpKind::Head);
+        let writes = r.b.tier.inventory().expect("inventory").stats().writes;
+        let used = r.used();
+        let (ev, _g) = r.evictor(Role::from_name("no-such-role"), SLEEPY);
+        assert_eq!(ev.role(), Role::Store, "{f:?}: unknown is Store");
+        let mut cache = EvictCacheStep::new(ev.clone());
+        let mut synced = EvictSyncedStep::new(ev.clone());
+        for u in [Urgency::Urgent, Urgency::Normal] {
+            assert_eq!(cache.run(u64::MAX, u).expect("step"), Freed(0), "{f:?}");
+            assert_eq!(synced.run(u64::MAX, u).expect("step"), Freed(0), "{f:?}");
+        }
+        assert_eq!(ev.trickle_tick().expect("tick"), Freed(0), "{f:?}");
+        assert_eq!(r.used(), used, "{f:?}: nothing was freed");
+        assert_eq!(r.b.count(OpKind::Head), heads, "{f:?}: no request");
+        assert_eq!(
+            r.b.tier.inventory().expect("inventory").stats().writes,
+            writes,
+            "{f:?}: no record"
+        );
+        assert!(segs.iter().all(|s| r.b.is_local(*s)), "{f:?}: no unlink");
+        assert_eq!(ev.stats().refused_role, 5, "{f:?}");
+        // set_role is idempotent and arms the evictor.
+        ev.set_role(Role::Cache);
+        ev.set_role(Role::Cache);
+        assert!(cache.run(r.e, Urgency::Urgent).expect("step").0 > 0, "{f:?}");
+        ev.shutdown();
+    }
+}
+
+#[test]
+fn the_guard_stops_the_steps_and_the_tick() {
+    let f = &cells()[0];
+    let r = rig(f, mem_gate(f, 20));
+    r.fill(117);
+    let (ev, guard) = r.evictor(Role::Cache, SLEEPY);
+    guard.0.store(false, Ordering::SeqCst);
+    let mut step = EvictCacheStep::new(ev.clone());
+    assert_eq!(step.run(u64::MAX, Urgency::Urgent).expect("step"), Freed(0));
+    assert_eq!(ev.trickle_tick().expect("tick"), Freed(0));
+    assert_eq!(ev.stats().refused_guard, 2);
+    guard.0.store(true, Ordering::SeqCst);
+    assert!(step.run(r.e, Urgency::Urgent).expect("step").0 > 0);
+    ev.shutdown();
+}
