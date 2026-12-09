@@ -132,6 +132,12 @@ impl Core {
             bump(&self.counters.footer_sidecar_hits);
             return Ok(f.body);
         }
+        if self.flights.is_closed() {
+            // A shut down tier asks the bucket for nothing (the doc of
+            // `shutdown`; review 31 N7): what a sidecar or the local file
+            // answered above still stands.
+            return Err(Error::Closed);
+        }
         if tokio::runtime::Handle::try_current().is_ok() {
             return Err(Error::Refused {
                 why: "blocking call on a runtime thread",

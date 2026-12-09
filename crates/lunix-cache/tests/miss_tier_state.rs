@@ -931,3 +931,38 @@ fn a_failed_reset_does_not_trust_the_bucket_again() {
     bed.tier.reset().expect("the retry");
     assert!(bed.tier.status().remote_trusted);
 }
+
+/// After `shutdown` every read that needs the bucket fails with `Closed`: the
+/// footer fetch and the inventory's rebuild LIST included, and they ask the
+/// bucket for nothing. What a sidecar or the local files answer still stands
+/// (review 31 N7).
+#[test]
+fn after_shutdown_footers_and_the_list_rebuild_fail_closed() {
+    let f = fixture(CryptoMode::Integrity, 16 << 10, 3);
+    let bed = Bed::sync(&f, Opts::default());
+    let (cached, other) = (
+        build(&f, ContainerKind::Segment, obj(1), 1, 3),
+        build(&f, ContainerKind::Segment, obj(2), 2, 3),
+    );
+    bed.put_sync(&cached);
+    bed.put_sync(&other);
+    bed.tier.footer(cached.id).expect("footer");
+    assert_eq!(sidecar_files(&bed), 1);
+    bed.tier.shutdown().expect("shutdown");
+    let reads = bed.reads().len();
+
+    assert_eq!(
+        bed.tier.footer(other.id).expect_err("closed").kind(),
+        ErrorKind::Closed
+    );
+    assert_eq!(
+        bed.tier.list().expect_err("closed").kind(),
+        ErrorKind::Closed
+    );
+    assert_eq!(bed.reads().len(), reads, "a closed tier asked the bucket");
+    // A sidecar still answers.
+    assert_eq!(
+        bed.tier.footer(cached.id).expect("sidecar"),
+        expected(&f, &cached)
+    );
+}

@@ -417,7 +417,8 @@ impl FlightMap {
         }
     }
 
-    fn is_closed(&self) -> bool {
+    /// True after [`close`](Self::close): the tier is shut down.
+    pub(crate) fn is_closed(&self) -> bool {
         lock(&self.st).closed
     }
 

@@ -674,6 +674,9 @@ impl TieredSegments {
             return Ok(());
         }
         let core = &self.shared.core;
+        if core.flights.is_closed() {
+            return Err(Error::Closed);
+        }
         let _one = lock(&core.rebuild);
         if !r.inventory.needs_rebuild() {
             return Ok(());
