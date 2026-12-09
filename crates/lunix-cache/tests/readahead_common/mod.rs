@@ -112,7 +112,7 @@ impl Rig {
 
     /// Ends the streams, waits for the requests and for the slab inserts.
     pub async fn settle(&self) {
-        self.ra.finish().await;
+        self.ra.drain().await;
         self.bed.settle_async().await;
     }
 }

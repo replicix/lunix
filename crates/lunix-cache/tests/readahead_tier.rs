@@ -456,3 +456,149 @@ async fn waste_bounded() {
         assert!(st.prefetch_issued > 0, "{shape}: readahead did not run");
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn random_large_reads_make_no_request() {
+    // 1 MiB reads (16 chunks of 64 KiB) anywhere in a large volume: each is
+    // one access, so no stream gets a hit and nothing is prefetched. The
+    // table maps only the first chunks, the rest are holes, which is no help
+    // to a prefetch that never starts.
+    let f = fixture(CryptoMode::Integrity, 64 << 10, 3);
+    let rig = Rig::new(&f, Opts::patient(), 128, plan(&f)).await;
+    latency(&rig.bed, Duration::from_millis(25));
+    let mut rng = Rng(0x0DDB_1A5E_5BAD_5EED);
+    for n in 0..1_000u64 {
+        rig.ra.observe_range(rng.below(50_000_000), 16);
+        if n % 200 == 199 {
+            rig.ra.flush().await;
+        }
+    }
+    rig.settle().await;
+    let s = rig.ra.status();
+    assert_eq!(s.events_dropped, 0, "the test must not lose observations");
+    assert_eq!(s.requests, 0, "a random large read made a request");
+    assert!(s.streams.iter().all(|v| !v.sequential));
+    assert!(rig.bed.reads().is_empty(), "a GET was made");
+    let st = rig.bed.tier.stats();
+    assert_eq!((st.prefetch_issued, st.prefetch_wasted_bytes), (0, 0));
+
+    // Sequential 1 MiB reads, on the other hand, are followed: four reads in
+    // a row, then one request per window.
+    for k in 0..6u64 {
+        rig.ra.observe_range(k * 16, 16);
+        rig.ra.flush().await;
+    }
+    assert!(
+        rig.ra.status().requests > 0,
+        "a scan of large reads was not followed"
+    );
+    rig.settle().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn finish_returns_while_the_bucket_hangs() {
+    let f = fixture(CryptoMode::Plain, 16 << 10, 3);
+    let rig = Rig::new(&f, Opts::patient(), 64, plan(&f)).await;
+    latency(&rig.bed, Duration::from_secs(3_600));
+    rig.observe_all(0..6, 100).await;
+    rig.ra.flush().await;
+    let s = rig.ra.status();
+    assert!(s.inflight_requests > 0, "nothing was in flight: {s:?}");
+    // A detach does not wait for it: on a paused clock a wait would jump an
+    // hour.
+    let t0 = tokio::time::Instant::now();
+    rig.ra.finish().await;
+    assert!(
+        t0.elapsed() < Duration::from_secs(1),
+        "finish waited {:?}",
+        t0.elapsed()
+    );
+    let s = rig.ra.status();
+    assert_eq!((s.inflight_requests, s.inflight_bytes), (0, 0));
+    assert!(s.streams.is_empty());
+    let st = rig.bed.tier.stats();
+    assert_eq!(st.prefetch_issued, st.prefetch_used + st.prefetch_wasted);
+}
+
+/// Lets the runtime run until the tier has a flight (bounded; a pass does not
+/// depend on the bound).
+async fn until_in_flight(rig: &Rig, at_least: usize) {
+    for _ in 0..10_000 {
+        if rig.bed.tier.in_flight() >= at_least {
+            return;
+        }
+        tokio::task::yield_now().await;
+    }
+    panic!("the tier never had {at_least} flights");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_chunk_the_guest_fetched_first_is_not_prefetch() {
+    let f = fixture(CryptoMode::Integrity, 16 << 10, 3);
+    let rig = Rig::new(&f, Opts::patient(), 64, plan(&f)).await;
+    latency(&rig.bed, Duration::from_millis(25));
+    // The guest's own read of chunk 5 is on its way when the stream asks for
+    // chunks 4 and 5.
+    let tier = rig.bed.tier.demand();
+    let h = rig.hint(5);
+    let guest = tokio::spawn(async move { tier.read_extent_async(&h).await });
+    until_in_flight(&rig, 1).await;
+    rig.observe_all(0..4, 100).await;
+    rig.ra.drain().await;
+    guest.await.expect("join").expect("guest read");
+    rig.bed.settle_async().await;
+    let slab = rig.bed.tier.slab().expect("slab");
+    assert!(slab.contains(&rig.key(5)) && slab.contains(&rig.key(4)));
+    assert!(
+        slab.is_prefetched(&rig.key(4)),
+        "chunk 4 was fetched by readahead"
+    );
+    assert!(
+        !slab.is_prefetched(&rig.key(5)),
+        "the guest's chunk is tagged as prefetch"
+    );
+    let st = rig.bed.tier.stats();
+    assert_eq!(
+        st.prefetch_issued, 1,
+        "chunk 5 was not fetched by a prefetch"
+    );
+    assert_eq!(slab.prefetched_len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_demand_twin_on_a_prefetch_flight_leaves_the_entry_untagged() {
+    let f = fixture(CryptoMode::Integrity, 16 << 10, 3);
+    let rig = Rig::new(&f, Opts::patient(), 64, plan(&f)).await;
+    latency(&rig.bed, Duration::from_millis(25));
+    rig.observe_all(0..4, 100).await;
+    rig.ra.flush().await;
+    until_in_flight(&rig, 2).await;
+    // Chunks 4 and 5 are on their way for readahead; the guest wants 5 now,
+    // which starts a demand twin of the flight.
+    let got = rig
+        .bed
+        .tier
+        .demand()
+        .read_extent_async(&rig.hint(5))
+        .await
+        .expect("guest read");
+    assert_eq!(got.as_ref(), rig.sealed(5).as_slice());
+    rig.settle().await;
+    let st = rig.bed.tier.stats();
+    assert!(
+        st.demand_races >= 1,
+        "the demand read did not race the flight"
+    );
+    let slab = rig.bed.tier.slab().expect("slab");
+    assert!(slab.is_prefetched(&rig.key(4)));
+    assert!(slab.contains(&rig.key(5)));
+    assert!(
+        !slab.is_prefetched(&rig.key(5)),
+        "a chunk the guest asked for is tagged as prefetch"
+    );
+    assert_eq!(
+        st.prefetch_issued, 2,
+        "both chunks were fetched by the prefetch request"
+    );
+    assert_eq!(slab.prefetched_len(), 1);
+}

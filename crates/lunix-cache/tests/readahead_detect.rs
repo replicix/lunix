@@ -171,6 +171,17 @@ fn eight_interleaved_streams() {
     assert_eq!(s.delta.wasted, 2, "the evicted stream's fetched chunks");
 }
 
+/// What the issuer does when nothing holds it back: hands out everything
+/// queued and settles it as fetched from the bucket.
+fn fetch_all(d: &mut Detector) -> u64 {
+    let mut n = 0;
+    for i in drain(d) {
+        let got: Vec<u64> = i.chunks.clone().collect();
+        n += d.settled(&i, &got).issued;
+    }
+    n
+}
+
 #[test]
 fn window_doubles_to_32_and_caps() {
     assert_eq!((WINDOW_START, WINDOW_MAX), (2, 32));
@@ -179,25 +190,36 @@ fn window_doubles_to_32_and_caps() {
     for c in 1..=3 {
         d.observe(c);
     }
+    fetch_all(&mut d);
     let mut windows = vec![view(&d, id).window];
-    // Every further hit lands on data that was asked for ahead.
+    // Every further hit lands on a chunk that was fetched ahead.
     for c in 4..=14 {
         d.observe(c);
         windows.push(view(&d, id).window);
+        fetch_all(&mut d);
     }
     assert_eq!(
         windows,
         [2, 4, 8, 16, 32, 32, 32, 32, 32, 32, 32, 32],
-        "the window doubles on every hit on prefetched data and stops at 32"
+        "the window doubles on every hit on fetched data and stops at 32"
     );
     // Once capped, the stream is still topped up and never past one window
     // beyond the guest.
-    let issues = drain(&mut d);
-    let farthest = issues.iter().map(|i| i.chunks.end).max().expect("issues");
-    assert!(
-        farthest <= 14 + 1 + u64::from(WINDOW_MAX),
-        "ahead by {farthest}"
-    );
+    let mut issues = Vec::new();
+    for c in 15..=60 {
+        d.observe(c);
+        for i in drain(&mut d) {
+            let got: Vec<u64> = i.chunks.clone().collect();
+            d.settled(&i, &got);
+            assert!(
+                i.chunks.end <= c + 1 + u64::from(WINDOW_MAX),
+                "ahead by {}",
+                i.chunks.end
+            );
+            issues.push(i);
+        }
+    }
+    assert!(!issues.is_empty(), "the capped stream was not topped up");
     assert!(
         issues
             .iter()
@@ -207,35 +229,50 @@ fn window_doubles_to_32_and_caps() {
 }
 
 #[test]
-fn a_hit_beyond_what_was_asked_for_does_not_double() {
+fn a_hit_on_a_chunk_that_was_only_queued_does_not_double() {
+    // The guest outruns the issuer: nothing is ever handed out, so nothing is
+    // ever fetched, and the window has no reason to grow.
+    let mut d = Detector::new();
+    let id = d.observe(0).stream;
+    for c in 1..=10 {
+        d.observe(c);
+    }
+    assert_eq!(view(&d, id).window, WINDOW_START, "grew on queued chunks");
+}
+
+#[test]
+fn a_hit_on_a_handed_out_or_fetched_chunk_doubles() {
     let mut d = Detector::new();
     let id = d.observe(0).stream;
     for c in 1..=3 {
         d.observe(c);
     }
-    assert_eq!(view(&d, id).window, 2);
-    // Chunks 4 and 5 were asked for; 6 and 7 were not: a guest that is a
-    // chunk past the window found nothing prefetched.
+    // Chunks 4 and 5 are handed out (on their way): a hit on 4 doubles.
+    let issue = d.next_issue(WINDOW_MAX).expect("the first window");
+    assert_eq!(issue.chunks, 4..6);
+    d.observe(4);
+    assert_eq!(view(&d, id).window, 4, "a hit on a chunk on its way");
+    // They settle; 5 is fetched, and a hit on it doubles again.
+    d.settled(&issue, &[4, 5]);
     d.observe(5);
-    assert_eq!(view(&d, id).window, 4, "inside the window it doubles");
-    let before = view(&d, id).window;
+    assert_eq!(view(&d, id).window, 8, "a hit on a fetched chunk");
+    // 6 and 7 were asked for, not handed out: a hit on 7 does not.
     d.observe(7);
-    assert_eq!(
-        view(&d, id).window,
-        before.saturating_mul(2).min(WINDOW_MAX)
-    );
+    assert_eq!(view(&d, id).window, 8, "a hit on a queued chunk");
 }
 
 #[test]
 fn seek_cancels_unissued() {
     let mut d = Detector::new();
     let id = d.observe(0).stream;
-    for c in 1..=8 {
+    for c in 1..=3 {
         d.observe(c);
     }
+    fetch_all(&mut d);
+    d.observe(4);
     // Part of what is asked for is handed out (in flight); the rest waits.
     let handed = d.next_issue(2).expect("a first run");
-    assert_eq!(handed.stream, id);
+    assert_eq!((handed.stream, handed.chunks.clone()), (id, 6..8));
     let waiting = d.queued_chunks();
     assert!(waiting > 0, "the test needs unissued prefetch");
     // A seek far from everything.
@@ -256,11 +293,93 @@ fn seek_cancels_unissued() {
     assert_eq!(settled.issued, 2);
     // The old stream resumes and asks again from where the handed-out part
     // ends, not from the start of what was cancelled.
-    let s = d.observe(9);
+    let s = d.observe(5);
     assert_eq!((s.access, s.stream), (Access::Extend, id));
     let again = drain(&mut d);
     assert!(!again.is_empty(), "the stream did not ask again");
-    assert!(again.iter().all(|i| i.stream == id && i.chunks.start > 9));
+    assert_eq!(again[0].chunks.start, 8);
+    assert!(again.iter().all(|i| i.stream == id));
+}
+
+#[test]
+fn large_random_reads_are_one_access_each() {
+    // 1 MiB reads of 64 KiB chunks, anywhere: one access each, so no stream
+    // gets a hit and nothing is asked for.
+    let mut d = Detector::new();
+    let mut rng = Rng(0x1357_9BDF_2468_ACE1);
+    for _ in 0..5_000 {
+        let first = rng.next() % 100_000_000;
+        let s = d.observe_range(first, 16);
+        assert_eq!(s.access, Access::New);
+        assert_eq!(s.delta, Delta::default());
+        assert_eq!(d.queued_chunks(), 0);
+    }
+    assert!(d.views().iter().all(|v| !v.sequential && v.hits == 0));
+}
+
+#[test]
+fn one_large_read_is_one_hit() {
+    let mut d = Detector::new();
+    let id = d.observe_range(100, 16).stream;
+    assert_eq!(view(&d, id).last, 115);
+    let s = d.observe_range(116, 16);
+    assert_eq!((s.access, s.stream), (Access::Extend, id));
+    assert_eq!(view(&d, id).hits, 1);
+    assert!(!view(&d, id).sequential, "two reads made it sequential");
+    d.observe_range(132, 16);
+    d.observe_range(148, 16);
+    assert!(view(&d, id).sequential, "four reads in a row");
+    assert_eq!(view(&d, id).last, 163);
+    // A read that overlaps the last chunk still extends.
+    let s = d.observe_range(160, 16);
+    assert_eq!((s.access, s.stream), (Access::Extend, id));
+    // A read that ends on the last chunk again is a repeat.
+    assert_eq!(d.observe_range(170, 6).access, Access::Repeat);
+}
+
+#[test]
+fn a_range_read_uses_every_fetched_chunk_it_covers() {
+    let mut d = Detector::new();
+    let id = d.observe(0).stream;
+    for c in 1..=3 {
+        d.observe(c);
+    }
+    fetch_all(&mut d);
+    for c in 4..=6 {
+        d.observe(c);
+        fetch_all(&mut d);
+    }
+    assert_eq!(view(&d, id).last, 6);
+    // One read of 7..=10 covers four fetched chunks: all used, none wasted.
+    let s = d.observe_range(7, 4);
+    assert_eq!(s.access, Access::Extend);
+    assert_eq!((s.delta.used, s.delta.wasted), (4, 0));
+}
+
+#[test]
+fn a_stray_read_inside_the_window_does_not_end_the_scan() {
+    let mut d = Detector::new();
+    let id = d.observe(0).stream;
+    for c in 1..=20 {
+        d.observe(c);
+        fetch_all(&mut d);
+    }
+    assert!(view(&d, id).sequential);
+    // One random read that lands inside the window, far above the guest.
+    let stray = d.observe(40);
+    assert_eq!(stray.access, Access::New, "a stray read took the scan over");
+    assert_ne!(stray.stream, id);
+    // The scan goes on where it was: the same stream, still sequential, and
+    // the chunks it reads from the slab were not counted wasted.
+    let mut wasted = 0;
+    for c in 21..=30 {
+        let s = d.observe(c);
+        assert_eq!((s.access, s.stream), (Access::Extend, id), "chunk {c}");
+        wasted += s.delta.wasted;
+        fetch_all(&mut d);
+    }
+    assert_eq!(wasted, 0);
+    assert!(view(&d, id).sequential);
 }
 
 #[test]
