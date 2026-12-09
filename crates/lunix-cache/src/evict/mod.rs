@@ -4,8 +4,10 @@
 //! one implementation is [`S3Fifo`]. The policy is memory only: nothing on
 //! disk or in the bucket depends on it, so replacing it is a code change.
 
+mod evidence;
 mod s3fifo;
 
+pub use evidence::{Evidence, EvidenceStats, Pin, PinReason, Verdict};
 pub use s3fifo::{S3Fifo, FREQ_MAX, PROMOTE_MIN};
 
 use crate::slab::Origin;

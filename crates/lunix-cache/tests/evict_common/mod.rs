@@ -120,7 +120,7 @@ pub struct EvictBed {
     pub space: Arc<MemSpace>,
     pub auth: Arc<FakeAuthority>,
     pub clock: Arc<ManualClock>,
-    pub tier: TieredSegments,
+    pub tier: Arc<TieredSegments>,
 }
 
 impl EvictBed {
@@ -188,6 +188,7 @@ impl EvictBed {
             },
             config_of(f, &opts),
         )
+        .map(Arc::new)
         .expect("build the tier");
         Self {
             rt,
