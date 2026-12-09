@@ -5,7 +5,7 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::collections::BTreeSet;
 
-use lunix_cache::evict::{FREQ_MAX, Policy, S3Fifo, Victim};
+use lunix_cache::evict::{Policy, S3Fifo, Victim, FREQ_MAX};
 use lunix_cache::slab::entry::{Key, Kind};
 use lunix_cache::slab::Origin;
 use proptest::prelude::*;
@@ -72,13 +72,7 @@ fn key(i: u64) -> Key {
 
 /// Insert as the cache does when full: make room first, then insert.
 /// Returns the victims.
-fn insert_bounded(
-    p: &mut S3Fifo<u64>,
-    k: u64,
-    cap: usize,
-    origin: Origin,
-    out: &mut Vec<u64>,
-) {
+fn insert_bounded(p: &mut S3Fifo<u64>, k: u64, cap: usize, origin: Origin, out: &mut Vec<u64>) {
     while p.len() >= cap {
         let v = p.evict().expect("a full policy yields a victim");
         out.push(v.key());
@@ -366,9 +360,7 @@ fn policy_requeue_keeps_state() {
     assert!(p.in_small(&0));
     assert!(!p.ghost_contains(&0), "requeue drops the ghost record");
     // Its place: after 2 and 3. The next victims are 2, 3 (1 is promoted).
-    let order: Vec<u64> = std::iter::from_fn(|| p.evict())
-        .map(|v| v.key())
-        .collect();
+    let order: Vec<u64> = std::iter::from_fn(|| p.evict()).map(|v| v.key()).collect();
     assert_eq!(order, vec![2, 3, 0, 1]);
 
     // A main victim goes back to main, and a requeue does not change the
@@ -386,7 +378,10 @@ fn policy_requeue_keeps_state() {
     p.touch(&5);
     let v = p.evict().expect("victim"); // 5 pays one pass, 6 goes
     assert_eq!(v.key(), 6);
-    assert!(!p.ghost_contains(&6), "a main victim leaves no ghost record");
+    assert!(
+        !p.ghost_contains(&6),
+        "a main victim leaves no ghost record"
+    );
     p.requeue(v);
     assert!(p.in_main(&6), "a main victim returns to main");
     assert_eq!(p.frequency(&5), Some(1), "the others keep their counters");
