@@ -6,9 +6,11 @@
 
 mod evidence;
 mod s3fifo;
+mod segment;
 
 pub use evidence::{Evidence, EvidenceStats, Pin, PinReason, Verdict};
 pub use s3fifo::{S3Fifo, FREQ_MAX, PROMOTE_MIN};
+pub use segment::{SegmentConfig, SegmentEvictor, SegmentStats};
 
 use crate::slab::Origin;
 

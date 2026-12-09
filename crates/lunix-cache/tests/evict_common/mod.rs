@@ -583,3 +583,100 @@ pub fn flaky_bed(f: &Fixture) -> FlakyBed {
         dir,
     }
 }
+
+/// Commits for the evidence and the pass: a plain codec over a memory store
+/// that is both the commit store and the pin source.
+pub struct Commits {
+    pub store: lunix_testkit::MemStore,
+    pub codec: lunix_testkit::plain::PlainCodec,
+}
+
+impl Commits {
+    pub fn new() -> Self {
+        Self {
+            store: lunix_testkit::MemStore::new(),
+            codec: lunix_testkit::plain::PlainCodec::new(),
+        }
+    }
+
+    /// Stores a FULL commit `seq` that names `segs`.
+    pub fn put_full(&self, seq: u64, segs: &[SegId]) {
+        use lunix_iface::crypto::CommitCodec;
+        use lunix_iface::store::CommitStore;
+        let mut f = lunix_format::commit::Full::genesis([1; 32], 1 << 20, [2; 32], TimeMs(0));
+        f.common.commit_seq = lunix_format::CommitSeq(seq);
+        f.new_segments = segs.to_vec();
+        let sealed = self
+            .codec
+            .seal_commit(&lunix_format::commit::Commit::Full(f))
+            .expect("seal a FULL");
+        self.store
+            .put(lunix_format::CommitSeq(seq), &sealed.bytes)
+            .expect("put a commit");
+    }
+
+    /// The evidence over this bed's tier and these commits.
+    pub fn evidence(&self, b: &EvictBed) -> lunix_cache::evict::Evidence {
+        lunix_cache::evict::Evidence::new(
+            b.tier.clone(),
+            b.auth.clone(),
+            Arc::new(self.store.clone()),
+            Arc::new(self.store.clone()),
+            Arc::new(self.codec),
+        )
+    }
+
+    /// The whole-segment pass over this bed.
+    pub fn evictor(
+        &self,
+        b: &EvictBed,
+        cfg: lunix_cache::evict::SegmentConfig,
+    ) -> lunix_cache::evict::SegmentEvictor {
+        lunix_cache::evict::SegmentEvictor::open(
+            b.tier.clone(),
+            self.evidence(b),
+            b.auth.clone(),
+            b.clock.clone(),
+            cfg,
+        )
+        .expect("open the pass")
+    }
+}
+
+/// A config for a test: one victim at a time, a generous HEAD cap, a memo of
+/// ten seconds.
+pub fn pass_cfg() -> lunix_cache::evict::SegmentConfig {
+    lunix_cache::evict::SegmentConfig {
+        batch: 1,
+        head_cap: 1000,
+        unproven_for: Duration::from_secs(10),
+    }
+}
+
+/// The evict invariant (design 5.4) over every segment `created`: a segment
+/// file that is absent has an inventory record (or the inventory is not
+/// `listed`), and the bucket holds the object at the recorded size. Returns
+/// how many segments were absent, so a caller can assert that the check was
+/// not empty.
+pub fn assert_evict_invariant(b: &EvictBed, created: &[SegId]) -> usize {
+    let inv = b.tier.inventory().expect("inventory");
+    let mut absent = 0;
+    for seg in created {
+        if b.is_local(*seg) {
+            continue;
+        }
+        absent += 1;
+        match inv.get(*seg) {
+            Some(rec) => assert!(
+                b.tier.remote_has(*seg, rec.size).expect("HEAD"),
+                "{seg}: the bucket does not hold the recorded size {}",
+                rec.size
+            ),
+            None => assert!(
+                !inv.listed(),
+                "{seg}: not local, no record, inventory listed"
+            ),
+        }
+    }
+    absent
+}
