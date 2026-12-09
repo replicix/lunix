@@ -1790,11 +1790,17 @@ segments.
 
 **Eligibility of a whole segment (all must hold; restated because a mistake
 loses data):**
-1. the commit that names it is **published**: `commit_seq ≤ authority_tip`
-   (not "the object exists in the bucket"; an uploaded but unnamed object can
-   still be collected as an orphan);
-2. the publisher's upload record shows the object **present with the local
-   size** (M7 P2);
+1. **no unpublished commit names it**: every local commit above
+   `authority_tip` pins its new segments, and every `roots()` entry pins its
+   segments. The check runs before the HEAD of rule 2 and **again after the
+   HEAD returns**, so a commit written meanwhile is seen. An uploaded but
+   unnamed object can still be collected as an orphan, so presence alone
+   proves nothing;
+2. **one HEAD per victim** shows the object **present with the local size**.
+   A 404 or another size means "unproven" (kept, asked again later). Any other
+   answer ends the pass. The publisher keeps no upload record, so the proof
+   is taken from the bucket at eviction time (maintainer sign-off,
+   2026-12-09, replacing "the publisher's upload record");
 3. it is not an input or output of the cut in flight or of a compaction step,
    and has no `ExtentLocation` or read in flight (pin count 0);
 4. it is cold by the policy;

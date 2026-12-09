@@ -1321,8 +1321,10 @@ never reclaimed before step 5 is durable.
 
 - **S3-FIFO** over clean cache entries: small FIFO (10%), main FIFO,
   ghost queue.
-- Own segments become evictable once committed on the authority and
-  cold, as whole files.
+- Own segments become evictable as whole files once cold, when no
+  unpublished commit names them and a HEAD right before the unlink shows
+  the bucket holds the object at the local size (the pin check is repeated
+  after the HEAD).
 - Dirty data, unsynced data, data pinned by an in-flight cut, and the
   journal are never evictable.
 - Local-only volumes evict nothing: their segments are the store.
