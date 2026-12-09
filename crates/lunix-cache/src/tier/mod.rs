@@ -6,6 +6,7 @@
 //! They take bytes and return a verdict; none of them does I/O.
 
 pub mod fetch;
+pub mod flight;
 pub mod footer;
 pub mod plan;
 pub mod stats;
