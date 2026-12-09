@@ -172,6 +172,11 @@ impl SegGens {
         lock(&self.m).deleted.insert(key);
     }
 
+    /// True when `delete` was called on `key`: its tokens are stale for good.
+    pub(crate) fn is_deleted(&self, key: SegKey) -> bool {
+        lock(&self.m).deleted.contains(&key)
+    }
+
     #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         lock(&self.m).refs.len()

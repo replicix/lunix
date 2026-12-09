@@ -45,8 +45,9 @@ use lunix_format::segment::ContainerKind;
 use lunix_format::{Hint, ObjId};
 use lunix_iface::clock::Clock;
 use lunix_iface::crypto::{ExtentCodec, MetaCodec};
+use lunix_iface::space::SpaceGate;
 use lunix_iface::store::{PackRead, SegmentStore};
-use lunix_iface::sync::AuthorityState;
+use lunix_iface::sync::{AuthorityState, FenceState};
 use lunix_iface::{Error, Result};
 use tokio::runtime::Handle;
 use tokio::sync::mpsc;
@@ -164,6 +165,19 @@ impl Grace {
         past
     }
 
+    /// True while this owner's lease is `Live` and its own clock is before
+    /// `valid_until`. The clock is compared here and not left to the fence
+    /// state, which another thread sets only after it wakes (the write path
+    /// does the same). A missing `valid_until` is not live: eviction fails
+    /// closed.
+    pub(crate) fn lease_live(&self) -> bool {
+        matches!(self.state.fence(), FenceState::Live)
+            && self
+                .state
+                .valid_until()
+                .is_some_and(|v| self.clock.monotonic() < v)
+    }
+
     pub(crate) fn remote_trusted(&self) -> bool {
         self.trusted.load(Ordering::Acquire)
     }
@@ -190,6 +204,7 @@ pub(crate) struct Core {
     pub(crate) gate: RwLock<()>,
     pub(crate) reset_gen: AtomicU64,
     pub(crate) events: OnceLock<Arc<dyn CacheEvents>>,
+    pub(crate) space: Arc<dyn SpaceGate>,
     pub(crate) grace: Grace,
     pub(crate) rt: Handle,
 }

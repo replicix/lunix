@@ -424,6 +424,23 @@ impl Sidecars {
         }
     }
 
+    /// Whether the sidecar file of `id` is byte for byte the one `put` writes
+    /// for this trailer and envelope. A file that is missing, torn or longer
+    /// or shorter than that is not (M12 compares the sidecar a fetch left
+    /// with the local file's own footer before it unlinks the file).
+    ///
+    /// # Errors
+    /// `Invalid` as `put`; the host error of the read.
+    pub fn holds(&self, id: ObjId, trailer: &Trailer, envelope: &[u8]) -> Result<bool> {
+        let want = encode(trailer, envelope).map_err(|_| Error::Invalid {
+            why: "sidecar envelope differs from its trailer",
+        })?;
+        match self.read(&self.dir.join(file_name(id)))? {
+            Some(have) => Ok(have == want),
+            None => Ok(false),
+        }
+    }
+
     /// The authenticated footer of container `kind`/`id` from its sidecar, or
     /// `None` when there is none or it does not open (then it is removed, so
     /// that the refetch replaces it). `meta` and `ovh` are the volume's.

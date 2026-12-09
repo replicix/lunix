@@ -48,6 +48,7 @@ pub mod stats;
 pub mod verify;
 
 mod core;
+pub mod evict;
 mod footers;
 mod run;
 
@@ -360,6 +361,7 @@ impl TieredSegments {
             gate: RwLock::new(()),
             reset_gen: AtomicU64::new(0),
             events: OnceLock::new(),
+            space: Arc::clone(&deps.space),
             grace: Grace::new(deps.authority, deps.clock, cfg.remote_grace),
             rt: deps.runtime.clone(),
         });
