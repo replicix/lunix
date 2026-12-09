@@ -403,13 +403,11 @@ fn policy_requeue_keeps_state() {
     assert_eq!(p.bytes(), bytes);
 }
 
-/// Bytes the heap holds for `n` entries (n resident, n ghost): the whole
-/// policy with its ghost, per tracked entry.
-fn measure(n: u64) -> (f64, u64, u64) {
+/// Heap bytes per resident entry for `n` residents and a full ghost (it
+/// holds up to 9/10 of the tracked bytes): the whole policy, ghost included.
+fn measure(n: u64) -> (f64, u64) {
     let before = live();
     let mut p = S3Fifo::<Key>::new();
-    // Fill to `n` resident entries and then keep inserting new keys so the
-    // ghost fills to its bound (9/10 of the tracked bytes).
     let mut next = 0u64;
     while p.len() < usize::try_from(n).expect("n fits") {
         p.insert(key(next), ENTRY, Origin::Demand);
@@ -429,27 +427,35 @@ fn measure(n: u64) -> (f64, u64, u64) {
     let used = u64::try_from(live() - before).expect("memory grew");
     let ghost = p.ghost_len() as u64;
     assert!(ghost * 2 >= n, "the ghost is populated: {ghost} of {n}");
-    let per_entry = used as f64 / n as f64;
     std::mem::forget(p);
-    (per_entry, ghost, used)
+    (used as f64 / n as f64, ghost)
 }
+
+/// Most policy memory per resident entry, ghost included, at the two sizes
+/// measured: 500 000 (arena nearly full after doubling) and 300 000 (arena
+/// at 57 % of its capacity, the worst slack of the doubling). Measured 71.3
+/// and 104.9 B; the ceiling is the larger plus about 10 %.
+const CEILING_BYTES_PER_ENTRY: f64 = 116.0;
 
 #[test]
 fn policy_bytes_per_entry() {
-    const N: u64 = 500_000;
-    let (per_entry, ghost, used) = measure(N);
-    // Per GiB of tracked data at 16 KiB entries: 65 536 entries.
-    let per_gib = per_entry * (1u64 << 30) as f64 / ENTRY as f64;
-    println!(
-        "policy memory: {per_entry:.1} B per resident entry (ghost {ghost} records included), \
-         {:.1} MiB per GiB of tracked data at 16 KiB entries, {} entries, {used} B",
-        per_gib / (1024.0 * 1024.0),
-        N
+    let mut worst = 0.0f64;
+    for n in [500_000u64, 300_000] {
+        let (per_entry, ghost) = measure(n);
+        // Per GiB of tracked data at 16 KiB entries: 65 536 entries.
+        let per_gib = per_entry * (1u64 << 30) as f64 / ENTRY as f64;
+        println!(
+            "policy memory at {n} entries: {per_entry:.1} B per resident entry \
+             (ghost {ghost} records included), {:.2} MiB per GiB of tracked data at 16 KiB entries",
+            per_gib / (1024.0 * 1024.0),
+        );
+        assert!(per_entry > 24.0, "implausibly small: {per_entry}");
+        worst = worst.max(per_entry);
+    }
+    assert!(
+        worst <= CEILING_BYTES_PER_ENTRY,
+        "policy memory per entry: {worst}"
     );
-    // Q10 ceiling: 100 GiB of slab at 16 KiB entries must stay well below
-    // 1 GiB of policy memory (about 10 MiB per GiB).
-    assert!(per_entry > 24.0, "implausibly small: {per_entry}");
-    assert!(per_entry <= 320.0, "policy memory per entry: {per_entry}");
 }
 
 #[derive(Clone, Debug)]
