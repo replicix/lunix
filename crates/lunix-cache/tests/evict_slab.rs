@@ -139,7 +139,10 @@ fn forced_reclaim_gets_bytes_from_files_that_stay_above_a_quarter() {
     let st = ce.stats();
     assert!(got >= need, "released {got}, wanted {need}");
     assert_eq!(r.cache_used(), used - got);
-    assert!(st.forced_steps >= 1, "the plain step cannot reclaim: {st:?}");
+    assert!(
+        st.forced_steps >= 1,
+        "the plain step cannot reclaim: {st:?}"
+    );
     assert_eq!(st.plain_steps, 0, "{st:?}");
     for i in 0..18 {
         assert_eq!(
@@ -180,7 +183,10 @@ fn evict_cache_frees_nothing_while_the_bucket_is_untrusted() {
     let ce = r.evictor(2 * r.e);
     r.b.auth.set_fence(FenceState::Fenced);
     r.b.clock.advance(LEASE + Duration::from_secs(241));
-    assert!(!r.b.tier.status().remote_trusted, "the fixture is distrusted");
+    assert!(
+        !r.b.tier.status().remote_trusted,
+        "the fixture is distrusted"
+    );
     let used = r.cache_used();
     assert_eq!(ce.evict(u64::MAX, &no_sidecars).expect("pass"), Freed(0));
     assert_eq!(ce.stats().refused_untrusted, 1);
@@ -251,14 +257,21 @@ fn sidecars_do_not_outgrow_the_cache() {
             Some(State::Evicted),
             "{f:?}: the record is written"
         );
-        assert!(sidecars.ids().contains(&live), "{f:?}: the sidecar is written");
+        assert!(
+            sidecars.ids().contains(&live),
+            "{f:?}: the sidecar is written"
+        );
         let dropped = ce.stats().sidecars_dropped;
         assert_eq!(
-            ce.evict(u64::MAX, &|| ev.local_commit_segments()).expect("pass"),
+            ce.evict(u64::MAX, &|| ev.local_commit_segments())
+                .expect("pass"),
             Freed(0),
             "{f:?}"
         );
-        assert!(sidecars.ids().contains(&live), "{f:?}: a local segment keeps its sidecar");
+        assert!(
+            sidecars.ids().contains(&live),
+            "{f:?}: a local segment keeps its sidecar"
+        );
         assert_eq!(ce.stats().sidecars_dropped, dropped, "{f:?}");
         let results = b.tier.evict_commit(batch);
         assert!(results.iter().all(|(_, r)| r.is_ok()), "{f:?}: {results:?}");
@@ -280,7 +293,9 @@ fn a_failing_keep_does_not_lose_the_released_bytes() {
     r.fill(18);
     let seg = r.b.seal(f, 1, 2);
     r.b.upload(seg);
-    r.b.tier.evict_segment(seg).expect("evict a segment: a sidecar exists");
+    r.b.tier
+        .evict_segment(seg)
+        .expect("evict a segment: a sidecar exists");
     assert!(r.b.tier.sidecars().expect("sidecars").ids().contains(&seg));
     let ce = r.evictor(2 * r.e);
     let files_before = r.slab().stats().file_bytes;
