@@ -40,10 +40,13 @@
 //!
 //! The warm-start prefetcher of phase 4 reads `heat/` objects and fetches
 //! ranges with no stream behind them. It needs the same issuer (bounds,
-//! counters, tagging) and none of this detector: the pump's job is a run of
-//! chunks of a stream, and a heat-map job is the same run with no stream (its
-//! settle step then finds no stream and counts the chunks as issued). Nothing
-//! in the pump assumes that every prefetch belongs to a stream.
+//! counters, tagging) and none of this detector. The pump's unit of work is
+//! an [`Issue`], a run of chunks, and its bounds, resolver, skip-what-is-here
+//! step and slab tag serve a heat-map run as they are. Phase 4 adds the queue
+//! to take such runs from (behind the detector's own: warm-up is lower
+//! priority than a guest's stream) and a settle that does not count them
+//! against a stream (today a settle for a missing stream counts the chunks
+//! issued and wasted, which is right for a stream that ended).
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
