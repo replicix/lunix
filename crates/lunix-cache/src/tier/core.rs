@@ -8,8 +8,9 @@
 //! `spawn_blocking`, never on a worker and never while holding a lock across
 //! an `.await`.
 //!
-//! Lock order: the persist gate, then a slab / inventory / sidecar lock, then
-//! the space gate's mutex, which is a leaf. The inserts call `try_charge` with
+//! Lock order: the persist gate, then the flight map, then a slab / inventory
+//! / sidecar lock (the slab `state`, the `SegGens` mutex), then the space
+//! gate's mutex, which is a leaf. The inserts call `try_charge` with
 //! the persist gate held for reading (never with a slab lock held); that is
 //! safe because the gate's `try_charge` and `release` take its state mutex for
 //! a ledger edit only and call nothing while they hold it, and its ladder
@@ -17,8 +18,10 @@
 //! for writing (M12's `EvictCache` through `delete` or `reset`) cannot close a
 //! cycle with an insert. That property of `lunix-space` must stay: a step is
 //! never called from inside `reserve`, `charge`, `try_charge` or `release`.
-//! The flight map lock is taken alone, and only for a map operation and the
-//! slab's index lookup.
+//! `reject_key` takes the flight map under the persist gate held for writing,
+//! and `join_or_create` takes the slab `state` lock and the `SegGens` mutex
+//! under the flight map. Nothing takes the gate under the flight map, so there
+//! is no cycle.
 //!
 //! # The persist gate
 //!

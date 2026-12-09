@@ -140,7 +140,7 @@ struct GenState {
     /// is gone from the bucket would otherwise persist a sidecar or slab
     /// entries nobody ever drops (review 30 S7). Ids are not reused, so a mark
     /// never blocks a live segment. One entry per deleted segment of this
-    /// tier's life; the M16 carry list names the bound.
+    /// tier's life; carry item 12 of the report (M14) names the bound.
     deleted: HashSet<SegKey>,
 }
 
@@ -484,21 +484,26 @@ impl RequestGuard {
     ///
     /// True when this call set the flight's result: only that request's bytes
     /// are the ones the waiters have, so only it may insert them. A twin
-    /// (S2) whose `complete` lost still frees its key through `release`, but
-    /// its bytes must not reach the slab behind a refusal of the winner's
-    /// (review 30 S1).
+    /// (S2) whose `complete` lost leaves its slot `Done` and does not touch
+    /// the key: the winner's `release` (or its guard's drop) removes it, and
+    /// until then a refusal still finds the flight, so it stops the winner's
+    /// insert (review 30 S1, R1). Its bytes must not reach the slab behind a
+    /// refusal of the winner's.
     pub(crate) fn deliver(&mut self, i: usize, bytes: Bytes) -> bool {
         let Some(f) = self.take_open(i) else {
             return false;
         };
         let won = f.complete(Ok(bytes));
-        if let Some(slot) = self.slots.get_mut(i) {
-            *slot = Slot::Delivered(f);
+        if won {
+            if let Some(slot) = self.slots.get_mut(i) {
+                *slot = Slot::Delivered(f);
+            }
         }
         won
     }
 
-    /// Removes the key of a delivered slot (after the insert).
+    /// Removes the key of a delivered slot (after the insert). A slot whose
+    /// `deliver` lost is `Done` and does nothing.
     pub(crate) fn release(&mut self, i: usize) {
         let Some(slot) = self.slots.get_mut(i) else {
             return;
@@ -712,6 +717,29 @@ mod tests {
         assert_eq!(g.len(), 1, "the flight still holds its token");
         drop(f);
         assert_eq!(g.len(), 0, "the token was not released");
+    }
+
+    #[tokio::test]
+    async fn a_twin_that_lost_leaves_the_key_to_the_winner() {
+        let (m, g) = (Arc::new(FlightMap::default()), Arc::new(SegGens::default()));
+        let k = key(0, 100);
+        let f = new_flight(&m, &g, k, ReadClass::Prefetch);
+        let Join::Joined { race: true, .. } =
+            m.join_or_create(k, ReadClass::Demand, &g, 0, &|_| false)
+        else {
+            panic!("the demand joiner was not granted the race")
+        };
+        let mut a = RequestGuard::new(Arc::clone(&m), vec![Arc::clone(&f)]);
+        let mut b = RequestGuard::new(Arc::clone(&m), vec![Arc::clone(&f)]);
+        assert!(a.deliver(0, Bytes::from_static(b"a")), "the winner lost");
+        assert!(!b.deliver(0, Bytes::from_static(b"b")), "the twin won too");
+        b.release(0);
+        drop(b);
+        assert_eq!(m.len(), 1, "the twin removed the winner's key");
+        assert!(m.reject(&k), "a refusal found no flight to mark");
+        assert!(f.is_rejected());
+        a.release(0);
+        assert_eq!(m.len(), 0, "the winner's release left the key");
     }
 
     #[tokio::test]

@@ -512,7 +512,8 @@ impl Core {
             match flight {
                 Some(f) if won => to_insert.push((f, bytes.clone())),
                 // The racing twin of S2 lost: the waiters have the other
-                // request's bytes, which may be refused any moment.
+                // request's bytes, which may be refused any moment. The key
+                // stays for the winner (R1).
                 Some(_) => bump(&self.counters.inserts_skipped_twin),
                 None => {}
             }

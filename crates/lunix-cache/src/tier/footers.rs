@@ -78,14 +78,19 @@ struct Lead<'a> {
 
 impl Lead<'_> {
     fn finish(&self, r: Outcome) {
-        self.slot.complete(r);
-        // Only this leader's slot: `finish` runs twice (explicitly and from
-        // `Drop`), and between the two a newer leader of the key may have put
-        // its own slot there (review 30 N3).
-        let mut m = lock(self.flights);
-        if m.get(&self.key).is_some_and(|s| Arc::ptr_eq(s, &self.slot)) {
-            m.remove(&self.key);
+        // The key goes before the wake-up, as for extent flights (d181c55d):
+        // a caller that wakes with an error and asks again at once must start
+        // a new fetch, not join this finished slot. Only this leader's slot:
+        // `finish` runs twice (explicitly and from `Drop`), and between the
+        // two a newer leader of the key may have put its own slot there
+        // (review 30 N3, R-N1).
+        {
+            let mut m = lock(self.flights);
+            if m.get(&self.key).is_some_and(|s| Arc::ptr_eq(s, &self.slot)) {
+                m.remove(&self.key);
+            }
         }
+        self.slot.complete(r);
     }
 }
 
