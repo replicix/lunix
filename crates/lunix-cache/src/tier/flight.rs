@@ -239,6 +239,11 @@ impl Flight {
         }
     }
 
+    /// Whether a prefetch created the flight (its slab entry is tagged).
+    pub(crate) fn is_prefetch(&self) -> bool {
+        self.class == ReadClass::Prefetch
+    }
+
     /// The extent's key.
     pub(crate) fn key(&self) -> &Key {
         &self.key

@@ -1291,6 +1291,12 @@ paths = [
   "crates/lunix-cache/tests/readahead_*.rs",
   "tools/ownership.toml",
   "docs/plans/v1/reports/p2-readahead.md",
+  # The prefetch tag and the prefetch counters (additive hook, own commit):
+  "crates/lunix-cache/src/slab/mod.rs",
+  "crates/lunix-cache/src/tier/mod.rs",
+  "crates/lunix-cache/src/tier/core.rs",
+  "crates/lunix-cache/src/tier/flight.rs",
+  "crates/lunix-cache/src/tier/stats.rs",
 ]
 
 [evict]

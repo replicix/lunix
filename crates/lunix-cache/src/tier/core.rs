@@ -274,7 +274,12 @@ impl Core {
             return;
         }
         // A refusal is counted by the slab and costs only a later fetch.
-        let _outcome = r.slab.insert(*f.key(), bytes);
+        let origin = if f.is_prefetch() {
+            crate::slab::Origin::Prefetch
+        } else {
+            crate::slab::Origin::Demand
+        };
+        let _outcome = r.slab.insert_as(*f.key(), bytes, origin);
     }
 
     /// A reader refused the bytes of `key` (R1, R2): stops an insert of them
