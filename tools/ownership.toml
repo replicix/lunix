@@ -1269,6 +1269,8 @@ paths = [
   "crates/lunixd/src/stack/mod.rs",
   "crates/lunixd/src/stack/backendadd_tests.rs",
   "crates/lunixd/tests/destage_adapter.rs",
+  # Run B (N7): the kernel-claim and ftruncate rules of design note 7 as a tool test.
+  "tools/tests/run.sh",
 ]
 
 [readahead]

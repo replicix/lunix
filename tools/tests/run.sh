@@ -82,6 +82,56 @@ expect 2 "remote: an id without an ownership entry is refused" rem -m cargo chec
 expect 2 "remote: an id with a slash is refused" rem -m "m1/x" check-id
 expect 2 "remote: an id with a dot is refused" rem -m "m1.x" check-id
 
+# --- lunix-cache kernel claims (M10 design note 7 and S5, review N7): plain
+# userspace file I/O only, and the one `ftruncate` the slab needs (cutting a file
+# at the stop of its recovery scan, S5) stays the only one.
+cache_claims() { # <crate dir>: names each violation on stderr, exit 1 if any
+  local dir="$1" bad=0 hits
+  code() { # the lines of the crate's own source (no tests) that match, comments skipped
+    { grep -rnE "$1" "$dir/src" --include='*.rs' --exclude=tests.rs --exclude-dir=tests || true; } \
+      | grep -vE '^[^:]+:[0-9]+:[[:space:]]*//' || true
+  }
+  hits="$(code 'io_uring|io-uring|libublk|copy_file_range|fallocate|O_TMPFILE|renameat2|statx|RWF_')"
+  if [ -n "$hits" ]; then echo "kernel-specific call in lunix-cache:" >&2; echo "$hits" >&2; bad=1; fi
+  if grep -qE '^[[:space:]]*(io-uring|libublk|lunix-ublk)[[:space:]]*[.=]' "$dir/Cargo.toml"; then
+    echo "lunix-cache depends on a ublk or io_uring crate" >&2; bad=1
+  fi
+  hits="$(code '\bset_len\(|\bftruncate\b' | grep -vE "^$dir/src/slab/io\.rs:" || true)"
+  if [ -n "$(printf '%s\n' "$hits" | grep -vE "^$dir/src/slab/mod\.rs:" | grep . || true)" ]; then
+    echo "ftruncate or set_len outside the slab (S5):" >&2; echo "$hits" >&2; bad=1
+  fi
+  if [ "$(printf '%s\n' "$hits" | grep -cE "^$dir/src/slab/mod\.rs:" || true)" -gt 2 ]; then
+    echo "more than the two S5 truncations in the slab" >&2; echo "$hits" >&2; bad=1
+  fi
+  return "$bad"
+}
+expect 0 "cache claims: lunix-cache passes" cache_claims "$tools/../crates/lunix-cache"
+cc="$tmp/cc"
+mkcc() { # <name> : a minimal crate tree that passes
+  mkdir -p "$cc/$1/src/slab" "$cc/$1/src/tier"
+  printf '[dependencies]\nbytes.workspace = true\n' > "$cc/$1/Cargo.toml"
+  printf '// io_uring is not used here; neither is statx\nfn a() {}\n' > "$cc/$1/src/lib.rs"
+  printf 'fn set_len(&self) { self.0.set_len(1) }\n' > "$cc/$1/src/slab/io.rs"
+  printf 'fn t() {\n  h.set_len(1);\n  h.set_len(2);\n}\n' > "$cc/$1/src/slab/mod.rs"
+  printf 'fn test() { f.set_len(1); io_uring(); }\n' > "$cc/$1/src/slab/tests.rs"
+}
+mkcc ok
+expect 0 "cache claims: comments, the seam, two S5 truncations and unit tests pass" cache_claims "$cc/ok"
+mkcc uring; printf 'fn f() { let r = io_uring::IoUring::new(8); }\n' > "$cc/uring/src/tier/fetch.rs"
+expect 1 "cache claims: io_uring in code fails" cache_claims "$cc/uring"
+for word in libublk copy_file_range fallocate O_TMPFILE renameat2 statx RWF_NOWAIT; do
+  mkcc "w-$word"; printf 'fn f() { call("%s"); }\n' "$word" > "$cc/w-$word/src/tier/fetch.rs"
+  expect 1 "cache claims: $word in code fails" cache_claims "$cc/w-$word"
+done
+mkcc dep; printf '[dependencies]\nlibublk.workspace = true\n' > "$cc/dep/Cargo.toml"
+expect 1 "cache claims: a ublk dependency fails" cache_claims "$cc/dep"
+mkcc trunc; printf 'fn f(file: &F) { file.set_len(0); }\n' > "$cc/trunc/src/tier/fetch.rs"
+expect 1 "cache claims: set_len outside the slab fails" cache_claims "$cc/trunc"
+mkcc ftrunc; printf 'fn f() { rustix::fs::ftruncate(fd, 0); }\n' > "$cc/ftrunc/src/inventory.rs"
+expect 1 "cache claims: ftruncate outside the slab fails" cache_claims "$cc/ftrunc"
+mkcc third; printf 'fn t() {\n  h.set_len(1);\n  h.set_len(2);\n  h.set_len(3);\n}\n' > "$cc/third/src/slab/mod.rs"
+expect 1 "cache claims: a third truncation in the slab fails" cache_claims "$cc/third"
+
 # --- the ownership base is origin/main, not a stale local main
 repo="$tmp/repo"
 mkdir -p "$repo"
