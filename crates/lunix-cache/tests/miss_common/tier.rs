@@ -413,6 +413,19 @@ fn parse_range(text: &str) -> Option<Range<u64>> {
     Some(a.trim().parse().ok()?..b.trim().parse().ok()?)
 }
 
+/// Waits, yielding, until `cond` holds. The bound only turns a bug into a
+/// failure; a passing run never depends on it.
+pub fn wait_until(what: &str, cond: impl Fn() -> bool) {
+    let t0 = std::time::Instant::now();
+    while !cond() {
+        assert!(
+            t0.elapsed() < Duration::from_secs(60),
+            "never happened: {what}"
+        );
+        std::thread::yield_now();
+    }
+}
+
 /// The hint of extent `i` of `b`.
 pub fn hint(b: &Built, i: usize) -> Hint {
     let e = &b.extents[i];

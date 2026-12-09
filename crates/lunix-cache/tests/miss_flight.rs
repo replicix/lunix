@@ -15,7 +15,7 @@ use lunix_iface::store::SegmentStore;
 use lunix_iface::ErrorKind;
 use lunix_s3fault::{Calls, Fault, Latency, OpKind, Select};
 use miss_common::real::{build, fixture, obj};
-use miss_common::tier::{hint, sealed, Bed, Opts};
+use miss_common::tier::{hint, sealed, wait_until, Bed, Opts};
 
 const RACERS: usize = 64;
 const ROUNDS: usize = 200;
@@ -90,22 +90,27 @@ fn single_flight_without_an_insert_still_serves_every_racer() {
     race(|b| b.tier.gc(), false);
 }
 
+/// Sixteen readers of one extent whose request fails: one request, one error
+/// for all of them. The request is held at the bucket until every reader is
+/// attached to the flight, so no reader can arrive after the flight failed and
+/// start another (review 31 S8).
 #[test]
 fn flight_error_shared_to_all() {
+    const READERS: u64 = 16;
     let f = fixture(CryptoMode::Plain, 16 << 10, 3);
-    let bed = Arc::new(Bed::sync(&f, Opts::default()));
+    let opts = Opts {
+        read_timeout: Duration::from_secs(120),
+        ..Opts::patient()
+    };
+    let bed = Arc::new(Bed::sync(&f, opts));
     let b = Arc::new(build(&f, ContainerKind::Segment, obj(2), 8, 2));
     bed.put_sync(&b);
-    bed.fault.script(
-        Select::AnyGet,
-        "",
-        Calls::Every,
-        Fault::Latency(Latency::Fixed(Duration::from_millis(150))),
-    );
+    bed.fault
+        .script(Select::AnyGet, "", Calls::Every, Fault::Hold);
     bed.fault
         .script(Select::AnyGet, "", Calls::Every, Fault::Status(403));
-    let start = Arc::new(Barrier::new(17));
-    let threads: Vec<_> = (0..16)
+    let start = Arc::new(Barrier::new(usize::try_from(READERS).expect("readers") + 1));
+    let threads: Vec<_> = (0..READERS)
         .map(|_| {
             let (bed, b, start) = (Arc::clone(&bed), Arc::clone(&b), Arc::clone(&start));
             std::thread::spawn(move || {
@@ -116,6 +121,16 @@ fn flight_error_shared_to_all() {
         })
         .collect();
     start.wait();
+    // One flight, every reader on it, its request parked.
+    wait_until("every reader joined the one flight", || {
+        let st = bed.tier.stats();
+        st.flights_started + st.flights_joined == READERS
+    });
+    wait_until("the request is parked at the bucket", || {
+        bed.bucket.held().len() == 1
+    });
+    assert_eq!(bed.tier.stats().flights_started, 1);
+    assert_eq!(bed.fault.release_all(), 1);
     let kinds: Vec<_> = threads
         .into_iter()
         .map(|t| t.join().expect("racer").expect_err("a 403").kind())
