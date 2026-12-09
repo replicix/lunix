@@ -521,10 +521,13 @@ impl RequestGuard {
 
     fn end(map: &FlightMap, f: &Arc<Flight>, err: FlightError) {
         if f.attempts.fetch_sub(1, Ordering::AcqRel) <= 1 {
-            f.complete(Err(err));
-            // `complete` may have lost to a twin's success; the key goes
-            // either way.
+            // The key goes first: a waiter that wakes with the error and asks
+            // again at once must start a new flight, not join this finished one
+            // and get the same error back (found as a 1-in-20 flake of
+            // `an_extent_404_means_corrupt_before_the_grace_and_notfound_after_it`).
+            // `complete` may lose to a twin's success; the key goes either way.
             map.remove(f);
+            f.complete(Err(err));
         }
     }
 }
@@ -786,6 +789,35 @@ mod tests {
         twin.deliver(0, Bytes::from_static(b"x"));
         assert_eq!(f.wait().await, Ok(Bytes::from_static(b"x")));
         twin.release(0);
+        assert_eq!(m.len(), 0);
+    }
+
+    /// A failed flight leaves the map before its waiters are woken: the map's
+    /// lock is held while the failing request runs, so the order shows. A waiter
+    /// that wakes and asks again then starts a new flight.
+    #[test]
+    fn a_failed_flight_leaves_the_map_before_its_waiters_wake() {
+        let (m, g) = (Arc::new(FlightMap::default()), Arc::new(SegGens::default()));
+        let f = new_flight(&m, &g, key(0, 100), ReadClass::Demand);
+        let mut guard = RequestGuard::new(Arc::clone(&m), vec![Arc::clone(&f)]);
+        let held = lock(&m.st);
+        let failing = std::thread::spawn(move || {
+            guard.fail(0, FlightError::NotFound("object"));
+        });
+        // The request has taken its attempt and is at the map's lock.
+        while f.attempts.load(Ordering::Acquire) != 0 {
+            std::thread::yield_now();
+        }
+        for _ in 0..20_000 {
+            assert!(
+                !f.is_complete(),
+                "the waiters were woken while the key was still in the map"
+            );
+            std::thread::yield_now();
+        }
+        drop(held);
+        failing.join().expect("failing request");
+        assert!(f.is_complete());
         assert_eq!(m.len(), 0);
     }
 
