@@ -856,3 +856,49 @@ fn a_tier_that_fails_to_build_or_is_dropped_gives_its_cache_charge_back() {
     drop(tier);
     wait(0);
 }
+
+/// A fetch that starts after `delete(S)` (the object is still in the bucket
+/// until M14 deletes it) persists no sidecar and no slab entry for it, while
+/// the reader is still answered (review 30 S7).
+#[test]
+fn a_fetch_that_starts_after_the_delete_persists_nothing() {
+    for f in cells() {
+        let bed = Bed::sync(&f, Opts::default());
+        let (gone, kept) = (
+            build(&f, ContainerKind::Segment, obj(1), 1, 3),
+            build(&f, ContainerKind::Segment, obj(2), 2, 3),
+        );
+        bed.put_sync(&gone);
+        bed.put_sync(&kept);
+        bed.inventory_name(gone.id, u64::try_from(gone.object.len()).expect("len"));
+        bed.tier.delete(gone.id).expect("delete");
+        assert_eq!(bed.tier.delete(gone.id).expect("again"), 0);
+
+        let mut out = Vec::new();
+        bed.tier
+            .read_extent(&hint(&gone, 0), &mut out)
+            .expect("still answered");
+        assert_eq!(out, sealed(&gone, 0), "{f:?}");
+        let body = bed.tier.footer(gone.id).expect("footer");
+        assert_eq!(body, expected(&f, &gone), "{f:?}");
+        bed.settle();
+        assert_eq!(
+            bed.tier.status().slab.expect("slab").entries,
+            0,
+            "{f:?}: a slab entry of the deleted segment"
+        );
+        assert_eq!(sidecar_files(&bed), 0, "{f:?}: a sidecar of the deleted segment");
+        assert_eq!(bed.used_cache(), 0, "{f:?}");
+        assert_eq!(bed.tier.stats().inserts_skipped_stale, 2, "{f:?}");
+
+        // Another segment is cached as ever.
+        let mut out = Vec::new();
+        bed.tier
+            .read_extent(&hint(&kept, 0), &mut out)
+            .expect("read");
+        bed.tier.footer(kept.id).expect("footer");
+        bed.settle();
+        assert_eq!(bed.tier.status().slab.expect("slab").entries, 1, "{f:?}");
+        assert_eq!(sidecar_files(&bed), 1, "{f:?}");
+    }
+}

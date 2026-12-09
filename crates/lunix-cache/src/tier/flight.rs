@@ -32,7 +32,9 @@
 //!
 //! A flight carries a [`SegToken`] and the tier's reset generation. The
 //! persist steps of a flight check both under the persist gate; a segment that
-//! was deleted or a tier that was reset meanwhile gets no late insert.
+//! was deleted or a tier that was reset meanwhile gets no late insert. A
+//! segment `delete` has been called on stays marked, so a fetch that starts
+//! after the delete persists nothing either (review 30 S7).
 //!
 //! # The collector
 //!
@@ -44,7 +46,7 @@
 //! when the collector looked. Dropping the collector aborts every request
 //! task, and each task's guard frees its keys.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -128,74 +130,75 @@ pub(crate) type Payload = Result<Bytes, FlightError>;
 /// Which container a flight's segment generation is of.
 type SegKey = (Kind, u64);
 
-#[derive(Debug)]
-struct GenEntry {
-    gen: u64,
-    refs: usize,
+#[derive(Debug, Default)]
+struct GenState {
+    /// Tokens alive per segment.
+    refs: HashMap<SegKey, usize>,
+    /// Segments `delete` was called on. A delete marks the segment for good:
+    /// the tokens taken before it are stale, and so are the ones taken after
+    /// it, because a fetch that starts after the delete but before the object
+    /// is gone from the bucket would otherwise persist a sidecar or slab
+    /// entries nobody ever drops (review 30 S7). Ids are not reused, so a mark
+    /// never blocks a live segment. One entry per deleted segment of this
+    /// tier's life; the M16 carry list names the bound.
+    deleted: HashSet<SegKey>,
 }
 
-/// Per-segment generations, kept only while a flight holds the segment: a
-/// delete bumps the generation of a segment someone is fetching, and the
-/// fetcher's late insert sees it (N11). A segment nobody is fetching has no
-/// entry, so the map is bounded by the flights in progress.
+/// Per-segment delete marks, and the claims of the flights that hold a
+/// segment. A flight's late insert checks its token under the persist gate
+/// (N11).
 #[derive(Debug, Default)]
 pub(crate) struct SegGens {
-    m: Mutex<HashMap<SegKey, GenEntry>>,
+    m: Mutex<GenState>,
 }
 
 impl SegGens {
-    /// A token for `key`, valid until the segment is [`bump`](Self::bump)ed.
+    /// A token for `key`, current until the segment is [`bump`](Self::bump)ed
+    /// (and stale from the start when it already was).
     pub(crate) fn token(self: &Arc<Self>, key: SegKey) -> SegToken {
-        let gen = {
+        {
             let mut m = lock(&self.m);
-            let e = m.entry(key).or_insert(GenEntry { gen: 0, refs: 0 });
-            e.refs += 1;
-            e.gen
-        };
+            let n = m.refs.entry(key).or_insert(0);
+            *n = n.saturating_add(1);
+        }
         SegToken {
             gens: Arc::clone(self),
             key,
-            gen,
         }
     }
 
-    /// Invalidates the tokens of `key` (it was deleted).
+    /// Marks `key` deleted: every token of it, past and future, is stale.
     pub(crate) fn bump(&self, key: SegKey) {
-        if let Some(e) = lock(&self.m).get_mut(&key) {
-            e.gen = e.gen.wrapping_add(1);
-        }
+        lock(&self.m).deleted.insert(key);
     }
 
     #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
-        lock(&self.m).len()
+        lock(&self.m).refs.len()
     }
 }
 
-/// A flight's claim on a segment's generation. Dropping it releases the claim.
+/// A flight's claim on a segment. Dropping it releases the claim.
 #[derive(Debug)]
 pub(crate) struct SegToken {
     gens: Arc<SegGens>,
     key: SegKey,
-    gen: u64,
 }
 
 impl SegToken {
-    /// True while the segment was not deleted since the token was taken.
+    /// True while the segment was not deleted.
     pub(crate) fn is_current(&self) -> bool {
-        lock(&self.gens.m)
-            .get(&self.key)
-            .is_some_and(|e| e.gen == self.gen)
+        !lock(&self.gens.m).deleted.contains(&self.key)
     }
 }
 
 impl Drop for SegToken {
     fn drop(&mut self) {
         let mut m = lock(&self.gens.m);
-        if let Some(e) = m.get_mut(&self.key) {
-            e.refs = e.refs.saturating_sub(1);
-            if e.refs == 0 {
-                m.remove(&self.key);
+        if let Some(n) = m.refs.get_mut(&self.key) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                m.refs.remove(&self.key);
             }
         }
     }
@@ -800,7 +803,7 @@ mod tests {
     }
 
     #[test]
-    fn a_delete_invalidates_the_tokens_of_a_segment_in_flight() {
+    fn a_delete_invalidates_the_tokens_of_a_segment_for_good() {
         let g = Arc::new(SegGens::default());
         let a = g.token((Kind::Data, 7));
         let other = g.token((Kind::Data, 8));
@@ -808,14 +811,16 @@ mod tests {
         g.bump((Kind::Data, 7));
         assert!(!a.is_current());
         assert!(other.is_current(), "another segment was invalidated");
-        // A token taken after the bump is current again.
+        // A token taken after the delete is stale from the start (S7).
         let b = g.token((Kind::Data, 7));
-        assert!(b.is_current());
-        assert!(!a.is_current());
-        // A segment nobody holds has no entry.
+        assert!(!b.is_current());
+        // The mark is of the container kind and the id.
+        assert!(g.token((Kind::Node, 7)).is_current());
+        // Claims are released with their tokens; the marks stay.
         g.bump((Kind::Data, 99));
         drop((a, b, other));
         assert_eq!(g.len(), 0);
+        assert!(!g.token((Kind::Data, 99)).is_current());
     }
 
     #[test]
