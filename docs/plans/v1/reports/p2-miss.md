@@ -27,7 +27,7 @@
 All under `<volume dir>/cache/`, all local-only, all hints: nothing in them is trusted without being checked again, and a file that does not decode is treated as missing. Little
 endian everywhere.
 
-**Slab file `cache/slab-<n:08x>`** (64 MiB by default; file numbers only grow and are never reused). `"LXSLAB01" | n u32 | 4 zero bytes` (16 bytes), then entries back to back. An entry:
+**Slab file `cache/slab-<n:08x>`** (64 MiB by default; file numbers only grow within a run, and restart from 1 after a completed `reset()` followed by a restart, which is harmless because nothing stale survives and `get` checks the whole key). `"LXSLAB01" | n u32 | 4 zero bytes` (16 bytes), then entries back to back. An entry:
 
 ```text
 0   "LXSE"
@@ -54,13 +54,14 @@ persists nothing and leaves `listed` false (`list()` is then an error, never "lo
 
 **Footer sidecar `cache/foot/<16 hex>`** (the container's id; segments and packs share one counter, the kind is in the trailer): `"LXFS" | ver u8 = 1 | 3 zero bytes | trailer[64]
 | env_len u32 | envelope | crc u32`. Authenticated again on every use (`MetaCodec::open` under the container's own bucket name); one that does not open is a missing sidecar, removed and
-fetched again, never an error that stops a mark. Written only after the footer authenticated.
+fetched again, never an error that stops a mark. Written only after the footer authenticated: by a footer fetch, and (fix round) by a whole-segment GET whose region matched the footer's `seg_hash`.
 
 ## The counters
 
 `MissStats` (tier, `status().miss`): `local_hits`, `slab_hits`, `remote_reads`, `remote_gets`, `remote_whole_gets`, `remote_heads`, `remote_bytes`, `remote_errors`,
-`remote_read_timeouts`, `remote_verify_failures`, `remote_verify_refetch`, `seg_hash_failures`, `named_object_missing`, `remote_gone_after_fence`, `flights_started`, `flights_joined`,
-`demand_races`, `inserts_skipped_gc`, **`inserts_skipped_rejected`** (new in run D), `inserts_skipped_stale`, `sizes_corrected`, `footer_sidecar_hits`, `footer_gets`, `footer_local`,
+`remote_read_timeouts`, `remote_verify_failures`, `remote_verify_refetch`, `seg_hash_failures`, `named_object_missing`, `remote_gone_after_fence`, `flights_started`, `flights_joined`
+(data extents only since the fix round), `node_flights_started`, `node_flights_joined` (map nodes; fix round),
+`demand_races`, `inserts_skipped_gc`, **`inserts_skipped_rejected`** (new in run D), **`inserts_skipped_twin`** (fix round: the losing twin of a raced flight), `inserts_skipped_stale`, `sizes_corrected`, `footer_sidecar_hits`, `footer_gets`, `footer_local`,
 `flight_tasks_panicked`. The engine's own: `cold_rmw` (it also counts local base reads, N2), `extent_auth_failures`, `dedup_hits`.
 
 `SlabStats`: `entries`, `live_bytes`, `file_bytes`, `files`, `inserts`, `inserts_rejected`, `insert_failures`, `checkpoints`, `checkpoint_failures`, `bad_checkpoints`, `bad_files`,
@@ -126,7 +127,7 @@ was because the size guard had removed `target/` under it (a missing binary or f
 | gate (plan) | result |
 |---|---|
 | `single_flight_64_racers_one_get`: exactly one request in 200 of 200 rounds | pass |
-| merge boundaries exact | pass (900 KiB: 1 GET; 1 MiB - 1: 1; 1 MiB: 2; 1.2 MiB: 2; `merge_max` 8 MiB splits; half-of-size boundary both sides) |
+| merge boundaries exact | pass. The gap cases (900 KiB: 1 request; 1 MiB - 1: 1; 1 MiB: 2; 1.2 MiB: 2) are **planner** results (`miss_plan`, pure over the wants, no bucket); the bucket-level tests are `merge_gap_boundary` (`miss_merge`: a gap of ten extents is one GET, one of 1.1 MiB is two) and `merge_max_splits`; `merge_max` 8 MiB splits; the half-of-size boundary both sides |
 | `corrupt_flip_refused_never_served` 0 of 10 000 served | pass: 10 500 cases, 0 served; the oracle is exact (see Deviations) |
 | a cold 4 KiB read over a 25 ms fixed latency in <= 25 ms + 5 ms (virtual clock) | pass: **25 ms** of virtual time in all six cells, one request, no HEAD |
 | warm restart of a 16 GiB slab <= 5 s (checkpoint path) | pass: 256 files of 64 MiB (16 GiB logical, sparse), **1 048 320 entries**, opened from the checkpoint in **about 0.25 s**; through the file seam 512 preads at open (one file header and one tail header per file), the largest 36 bytes: no payload is read |
@@ -183,9 +184,19 @@ Runs A0 to C: the commit messages of those runs record gates and no mutation res
   insert checks the mark under the gate (`inserts_skipped_rejected`). `a_refusal_while_the_flight_runs_stops_its_insert` pins it deterministically.
 - **F-D2. A flaky run C test.** `shutdown_wakes_every_waiter_at_once` counted the bucket's request log when one of four held requests had started; the others could be logged later
   (1 run of 20 failed). It now counts after the log has been still. The D3/D4 engine and tier tests then ran 20 times in a row, all green (see below).
-- **F-D3. The engine asks the tier for the same extent more than once per guest read** (in one cell three guest reads produced 3 flights and 9 joins). The repeats are joins of the
-  running flight or slab hits, never extra GETs, so nothing in this milestone is wrong, but `integrity_no_extra_reads` therefore asserts "every pread of the slab served a hit" and not
-  "one pread per guest read". Worth a look when the read path is next touched.
+- **F-D3. The engine asks the tier for the same extent more than once per guest read** (in one cell three guest reads produced 3 flights and 9 joins). **Cause (traced in the fix
+  round, review 31 S6):** the engine's queue turns a read into one `ReadJob` per piece, and a piece is one 4 KiB block (`queue.rs`, `map_parts`, called once per overlay piece), not
+  one per chunk. A 16 KiB chunk is four jobs; two read helper threads run them at once, and `ReadCtx::chunk` looks in the `ChunkCache` and on a miss reads and decodes the chunk. Jobs
+  of one chunk that run together all miss the cache (it has no single flight), so each calls `read_extent`. Observed with a probe, for one guest read of one 16 KiB chunk: four
+  `read_extent` calls from `ReadCtx::chunk` on the two helpers, which the tier answered as 1 flight started, 1 join and 2 slab hits. The counters then counted data and nodes
+  together (the packs share the tier's flights); they are split now (`flights_*` data, `node_flights_*` nodes), and in this test only data is read, so the 9 joins were data. **The
+  claim "never extra GETs" is qualified:** a repeat is a join or a slab hit only while the flight is in the map or its insert landed. After the key left the map, a repeat is a new
+  GET when the insert was refused (the gate refuses at the soft mark), on a `Gc`-class flight, on a rejected extent and on a stale one. `integrity_at_the_soft_mark_repeats_may_become_gets`
+  runs the same reads with a gate that takes no cache byte: every GET is still exactly the range of a wanted extent (no HEAD, no read-ahead, no read-back) and there are at most
+  as many as blocks, but the count is no longer one per chunk: **3 to 6 GETs for the 3 chunk reads of the 16 KiB cells and 23 to 24 for the 64 KiB cells** (about 8 per chunk), over three
+  runs, against exactly 3 with a roomy gate. A cache that is full is the steady state, so this is the cost M11 and M12 will see; the fix, when the read path is next touched, is a
+  single flight in the engine's `ChunkCache` (an engine change, not this milestone's). The testkit gate has no band: `space_capacity: 1` makes its `try_charge` false, which is the
+  same `Ok(false)` as the real gate's refusal at the soft mark; the real gate's own `try_charge` tests are in `lunix-space`.
 - **F-D4. The S3 backend maps a 403 to `Refused`, not `Auth`.** `Retry::classify` sends `Refused` to `Never` through its default arm, so a refused base read stops the commits as S12
   intends; the test covers both a 403 and a base that does not authenticate.
 
@@ -205,7 +216,7 @@ Runs A0 to C: the commit messages of those runs record gates and no mutation res
   written outside it (S4), so every checkpoint also costs that clone in memory for as long as it takes to write. A per-file index written once at roll was not taken (it is a format
   change).
 - **Stale-entry behaviour.** An entry removed after the last checkpoint can reappear at the next open until its first `get`, which finds the tombstone written at removal (S5) and ends
-  it; at most one extra miss. A tombstone that could not be written (`tombstone_failures`) holds until restart.
+  it; at most one extra miss (after a power loss the tombstone itself may be lost too, and the entry is served once more to the engine, which refuses it again: one extra refusal). A tombstone that could not be written (`tombstone_failures`) holds until restart.
 - **S15 outcome.** The user decided (2026-12-08) to refuse a backend on a lean volume (`id_len` 0) in integrity or encrypted mode: every read of a lean volume is a scan, so a hostile
   bucket could serve any authentic extent of equal `clen` at a hint and R1 could not catch the swap. The refusal is in the `backend add` preflight (`lunix-sync`, a typed error) and in
   `TieredSegments::new` (`TierError::LeanKeyed`, mapped to `Error::Invalid`); plain mode is exempt.
@@ -215,19 +226,149 @@ Runs A0 to C: the commit messages of those runs record gates and no mutation res
 - **A sidecar proves a footer's content, not that the object still exists.** M14's eligibility rule must not take a sidecar as presence across a foreign tenure (also in the doc
   comment of `footer_shows`).
 
-## Carry items (10.4)
+- **Lock order (fix round, review 30 N1, review 31 S5).** The persist gate, then a slab / inventory / sidecar lock, then the space gate's mutex, which is a leaf. The inserts call
+  `try_charge` with the persist gate held for reading; that is safe because `try_charge` and `release` take the gate's state mutex for a ledger edit only and call nothing while they
+  hold it, and the ladder's steps run with it dropped. The comment in `tier/core.rs` said the opposite and is corrected (carry item 6 states what M12 must keep).
+- **Waits under the persist gate (review 30 N2, N14).** `persist_extent` holds the gate for reading across a slab roll, which includes the checkpoint write and `fdatasync`, so
+  `reject_extent` and `delete` (the gate for writing) wait that long. `Inventory::rebuild` holds the inventory's write lock across its LIST, so a `persist_size` waits on it while
+  holding the gate for reading, and `reject_extent`, `delete` and `reset` wait for the LIST too. Both are rare and bounded by the backend's own timeouts; accepted.
+- **Hedging is broader than "Demand `get_range` only" (review 31 N5).** `get_range` hedges only `Demand` (`lunix-s3/src/backend.rs`), but `get_with` also hedges a `Demand` whole-object
+  GET of at most 1 MiB, so the planner's whole requests for small segments are hedged, and so are the footer GETs of the demand view and `pack_footer` of a `Demand` packs view.
+  `hedge_on_demand_only` covers ranged GETs only. A `gc()` or `prefetch()` view is never hedged (the packs now have both views).
+- **The cold-read gate does not measure the tier's own cost (review 31 N3).** Under paused time the verify, `spawn_blocking` and the slab write cost no virtual time, so the "+ 5 ms"
+  of `cold_4k_read_25ms_plus_5ms` is **not measured**; the test does catch an extra timer, a HEAD and an extra request. A real-time cell on the host was not added.
+- **A delete marks the segment for good (review 30 S7).** `SegGens` keeps a mark per deleted segment for the life of the tier (one `(kind, id)` entry, 16 bytes, per `delete`;
+  `reset` does not clear it, because a deleted object may still be in the bucket after a reset). A fetch that starts after the delete persists neither a sidecar nor slab entries for it.
+  The bound is the number of segments this process deletes; ids are not reused.
+
+## Carry items (10.4, with the fix round's additions)
 
 1. **M13**: reconcile (e) calls the live `TieredSegments::reset()` (generation-guarded: in-flight flights and footer fetches do not re-persist; it releases the `Cache` charge and drops the
-   slab, sidecars and inventory).
+   slab, sidecars and inventory). **`reset` is not atomic across a power loss** (review 30 S8): the slab files are unlinked and the directory synced once at the end, so a power loss in
+   between can keep any of the files, without the checkpoint, and the next open scans them back in. A reset that returned `Ok` is durable. M13 needs its own durable "reset pending"
+   record (the redo record this fix round did not build) and must run `reset()` again until it returns `Ok`. `remote_trusted` is trusted again only by a reset that succeeded.
 2. **M14**: eligibility (e) must not treat a sidecar as the object's presence.
-3. **M14**: for an evicted segment, `Inventory::forget` (durable) before the remote DELETE; the condemned list is the durable record.
+3. **M14**: for an evicted segment, `Inventory::forget` (durable) before the remote DELETE; the condemned list is the durable record. A late size correction no longer re-creates a
+   forgotten record (`update_size`), and a fetch that starts after `delete` persists nothing.
 4. **M14/M13**: `footer_shows` returns `Err`, never `Ok(false)`, when the footer cannot be had; callers must keep it that way.
 5. **Residual** (Q4): see above; `fsck --bucket` detects it.
 6. **M12**: write the inventory entry and the sidecar before unlinking a local segment (`mark_evicted` returns after the durable rename; `Sidecars::put` takes the trailer and the envelope M12 reads from the sealed file's tail; there is no `put_from_local`); register `EvictCache`
    (until then the cache stops at the soft mark through `try_charge`); `Slab::{remove, remove_segment, maintain_step}` run on the ladder thread and never call `reserve`.
+   **Lock-order constraint** (review 30 rulings, review 31 S5): an `EvictCache` step may take the persist gate and the slab locks, because the gate runs its steps without its state
+   mutex. That property of `lunix-space` must stay, and a step must never be called from inside `reserve`, `charge`, `try_charge` or `release`.
 7. **M3 follow-ups**: a bounded deadline or attempt limit for `Demand` reads (S11); `head` uses the `Demand` pool (N8).
-8. **M16**: build the tier after the space gate; supply `gc_remote_grace`; surface `MissStatus.remote_trusted` in the status and the detach decision; pass the tier's `gc()` view to GC
-   and `lunixd check` (they look up the slab and never insert).
+8. **M16**: build the tier after the space gate (a tier no longer has to be built once per gate: a slab and the sidecars give their charge back when dropped); supply `gc_remote_grace`;
+   surface `MissStatus.remote_trusted` in the status and the detach decision; pass the tier's `gc()` view **and `packs().gc()`** to GC and `lunixd check` (they look up the slab and
+   never insert). If `remote_trusted` decides a detach, **call `status()` at least once per lease renewal** (or pass the renew event to the tier): the grace is observed only on reads
+   and on `status()`, so an idle tier keeps an old `last_valid`, and one that is then fenced is past the grace at once, which is early and never late (review 31 N11, review 30
+   ruling). `TierConfig.id_len` must come from the decoded descriptor (review 30 N12). Decide what an attach does when `Slab::open` fails on one bad slab file (a host read or
+   truncate error fails `TieredSegments::new`; one bad cache sector should not keep a volume from opening; review 30 N8). The trait methods must be called from a plain thread, not a
+   `spawn_blocking` one (review 31 N6, now in the module docs).
+9. **M12/M14** (review 31 S3): `TieredSegments::size()` answers the inventory's size for an evicted segment. That size is an unauthenticated hint, and `lunix-gc` takes it as local
+   bytes (`collector.rs` propose, `eligible_by` and so the expedite plan). With evicted segments the ladder's expedite plan then believes a mark frees N bytes of local space that a
+   delete of an evicted segment does not free, and picks an expedite that frees nothing. Latent: nothing evicts yet. Fix either by keeping `size()` local-only and adding a
+   `remote_size()` for the planner, or by weighing condemned bytes by `list_local()` membership.
+10. **M12/M14** (review 30 N10): `TieredPacks` has no delete; node entries and pack sidecars of a deleted pack stay charged until a reset. `Slab::remove_segment` already covers
+    both kinds.
+11. **M16** (review 31 S7): narrow the public surface to the design's list (`TieredSegments`, `TieredPacks`, `TierDeps`, `TierConfig`, `Slab`, `Inventory`, `MissStats`, `MissStatus`,
+    `Want`). `pub mod fetch, flight, footer, plan, stats, verify` of `tier`, `pub mod entry, file, index, io, scan` of `slab` and `pub mod sidecar` are public because the integration
+    tests use them (the planner, the verifiers, `Fetcher`, the checkpoint codec). Until narrowed, M11, M12 or M16 code could call `Fetcher::range` or the slab file codecs and bypass the
+    flights, the verify step or the persist gate.
+
+## Fix round (reviews 30 and 31)
+
+Fable's durability review (`30-p2-miss-fable.md`, 0 MUST, 8 SHOULD, 14 NIT) and Opus's code review (`31-p2-miss-opus.md`, 0 MUST, 9 SHOULD, 11 NIT) of tip 924ea3c7 were taken in one
+round on the same branch, with the lead's rulings (S1 of Fable = S4b of Opus; the change to `end` is not needed, Opus S4a is unreachable; Opus S5 is Fable N1). The fix commits are in
+"Commits" below; every code fix has a test that was red with just that fix reverted (the mutation table), and every commit builds.
+
+### Items to commits
+
+| review item | disposition |
+|---|---|
+| Fable S1 = Opus S4b: the losing twin inserted after a refusal | `e38551bc`: `deliver` returns whether its `complete` won, only a winner goes in `to_insert`, the loser is counted `inserts_skipped_twin`. Test `a_twin_that_lost_does_not_insert_after_a_refusal` |
+| Opus S4a: `end` removes the key under a delivering twin | not taken: unreachable (ruling: `attempts` is 2 after the one granted race, so the removing branch needs every request failed) |
+| Fable S2: a size correction undoes a `forget` | `427597e7`: `Inventory::update_size` (update only), used by `persist_size`. Test `a_late_size_update_does_not_recreate_a_forgotten_record` at the method, because the race is between two calls inside one function |
+| Fable S3: `delete` loses the freed byte count | `f6ded7d4`: the cache steps first, the local delete last. Test `a_delete_that_fails_on_the_inventory_frees_nothing_and_the_retry_does` (the local file is still there and the retry returns its size) |
+| Fable S4: a rebuild drops the record of a segment evicted just before | `bd17c0fc`: an old `Evicted` record is kept whatever `local` says. Test `a_rebuild_keeps_the_evicted_record_of_a_segment_its_local_snapshot_still_has` |
+| Fable S5: the `Cache` charge has no owner | `9e89830a`: `Drop` of `Slab` and of `Sidecars` releases what they hold, which covers the error path of `new`. Test `a_tier_that_fails_to_build_or_is_dropped_gives_its_cache_charge_back` (builds that lose power at every file call from the start, the gate figure after each, then a second tier on one gate) |
+| Fable S6: `Slab::reset` holds `state` across the unlinks | `01da0666`: `state` is taken for the short edits, `maint`, `cp` and `append` stay. Test `reset_does_not_hold_the_state_lock_across_its_unlinks` (a disk whose unlink parks) |
+| Fable S7: a fetch that starts after `delete` persists | `dcea2638`: a delete marks the segment in `SegGens` for good. Test `a_fetch_that_starts_after_the_delete_persists_nothing` (a read and a footer; slab entries and sidecar files stay 0, the reader is answered) |
+| Fable S8: `trust_again` only when the reset succeeded | `fe02e264`. Test `a_failed_reset_does_not_trust_the_bucket_again`. The durable redo record for reset: carried (M13, item 1) |
+| Fable N1 | `6bf42107` (the comment names the real rule) |
+| Fable N12: S15 on resume | `83c69587`: the same refusal in `plan_for_open` (`refuse_lean_keyed`, one function for both); `ownership.toml` gains `resume.rs`. Test `an_intent_on_a_lean_keyed_volume_is_not_resumed`. `TierConfig.id_len` from the descriptor: carried (item 8) |
+| Fable N3 (= Opus N4) | `77efdf98`: a footer leader removes only its own slot. Unit test |
+| Fable N7 | `6bf42107` (the comment) |
+| Fable N9: `ReadOnly` is a skip | `a762a773` (slab and sidecar). Test `a_read_only_gate_is_a_skipped_insert_not_a_failure` |
+| Fable N2, N14, N11 | report statements (above) |
+| Fable N8, N10 | carried (items 8, 10) |
+| Fable N4 (inventory "disk unknown" flag), N5 (sidecar `reset` from the directory), N6 (remove `slab.idx` when the recovery checkpoint fails), N13 (close the flight map when the collector ends) | not taken: none is a one-liner, and each needs a failure-injection test of its own. They are small follow-ups for M12 |
+| Opus S1: the whole GET persists the sidecar | `b05035a0`, after authentication and the `seg_hash` check, with the claim of the first flight, after the waiters were answered. `whole_segment_over_half` (sidecar present, `footer()` then makes zero requests) and `whole_segment_seg_hash_checked` (none on a hash failure). This removes a design item that runs A to D had not built and not listed |
+| Opus S2: `TieredPacks` has no class views | `c8e4124a`: `demand()`, `gc()`, `prefetch()`, `class()`, and `packs()` of a view carries its class. Test `the_gc_view_of_the_packs_never_inserts_a_node` |
+| Opus S3: `size()` answers an unauthenticated size for an evicted segment | carried (item 9) |
+| Opus S5 | comment `6bf42107`, constraint in item 6 |
+| Opus S6: F-D3 | `21f164d1` and the report: the cause is traced (F-D3 above), the claim is qualified, `integrity_at_the_soft_mark_repeats_may_become_gets` runs the second case, the flight counters are split by data and node |
+| Opus S7: the wide `pub` surface | carried (item 11) |
+| Opus S8: `flight_error_shared_to_all` | `388aa91f`: the request is held at the bucket until `flights_started + flights_joined` is 16 and the request is parked, then released |
+| Opus S9: wall-clock spins | `0000a0f2`: `LunixSpace::ladder_kicks()` counts a kick on the asking thread, so `try_charge_leaves_the_gate_untouched` and `cache_insert_leaves_gate_untouched` read it at once, with a live control (a reservation that parks kicks once) |
+| Opus N1: the seam rule | `c0b3717d`: `tools/check-seams.sh` (called by `ci.sh`) finds the end of an impl by counting braces outside strings and comments, fails when it cannot find one, and finds `impl a::b::Trait for` and nested generics; 13 tool-test cases, six of which the old rule passed |
+| Opus N2 | `4635b892` (`the_planner_constants_are_the_designs`), and the gates table says which "1 GET" is the planner's |
+| Opus N7 | `73fa3f07`: code, not wording: `footer()` (after a sidecar hit) and the list rebuild return `Closed` when the tier is shut down. Test `after_shutdown_footers_and_the_list_rebuild_fail_closed` |
+| Opus N6 | `17bfb3a9` (module docs), item 8 |
+| Opus N11 | carried (item 8) |
+| Opus N3, N5 | report statements (above) |
+| Opus N8 (reject on any error after a load, in the engine's `open_at` and the map's `read_interior`), N9 (the HEAD of `run_whole`, a wrong-length count), N10 (`lookup` through `read_extent_cached`) | not taken: each is a change in the engine or the map or the read path that needs its own test (N8 matters in plain mode only), not a one-liner |
+
+### Two flakes the round's own runs found
+
+- `28d738f7`: the whole-GET sidecar was written after the keys were released, so `whole_segment_over_half` (which waits for `in_flight() == 0`) could look before it. It is now written between the insert and the release.
+- `d181c55d`: `RequestGuard::end` completed a failed flight and then removed its key, so a waiter that woke and asked again at once could join the finished flight and get its old error (seen once in 20 runs as a `Corrupt` where `NotFound` was expected). It now removes the key first. This race is older than the round (it is in the code of run C); a joiner of a failed flight is now always a new flight.
+
+### Mutation table (fix round)
+
+Each row: the fix reverted alone on the committed tree (or the named part of it), the test run, red seen, `git checkout`, tree clean.
+
+| fix | what was reverted | red test |
+|---|---|---|
+| `e38551bc` | a lost twin pushed to `to_insert` | `a_twin_that_lost_does_not_insert_after_a_refusal` |
+| `427597e7` | `update_size` inserts a missing record | `a_late_size_update_does_not_recreate_a_forgotten_record` |
+| `f6ded7d4` | the local delete first again | `a_delete_that_fails_on_the_inventory_frees_nothing_and_the_retry_does` |
+| `bd17c0fc` | the `Evicted` guard dropped from the rebuild | `a_rebuild_keeps_the_evicted_record_of_a_segment_its_local_snapshot_still_has` |
+| `9e89830a` | the slab's `Drop` releases nothing | `a_tier_that_fails_to_build_or_is_dropped_gives_its_cache_charge_back` (red at the first build that fails after the slab charged) |
+| `01da0666` | the old `reset` (the lock across the unlinks) | `reset_does_not_hold_the_state_lock_across_its_unlinks` (red by its 20 s bound) |
+| `dcea2638` | the old `SegGens` (a token taken after a delete is current) | `a_fetch_that_starts_after_the_delete_persists_nothing` |
+| `d181c55d` | the old order in `end` (complete, then remove the key) | `a_failed_flight_leaves_the_map_before_its_waiters_wake` (unit; the order is shown by holding the map lock) |
+| `fe02e264` | `trust_again` always | `a_failed_reset_does_not_trust_the_bucket_again` |
+| `77efdf98` | `finish` removes the key whatever the slot | `a_finished_leader_does_not_remove_a_newer_leaders_slot` |
+| `83c69587` | the check removed from `plan_for_open` | `an_intent_on_a_lean_keyed_volume_is_not_resumed` |
+| `b05035a0` | the sidecar persisted when the hash failed (inverted) | `whole_segment_over_half`, and `whole_segment_seg_hash_checked` |
+| `c8e4124a` | `read_node` of a `Gc` view reads as `Demand` | `the_gc_view_of_the_packs_never_inserts_a_node` |
+| `21f164d1` | node flights counted as data | `node_roundtrip` |
+| `0000a0f2` | `try_charge` kicks the ladder | `try_charge_leaves_the_gate_untouched`, `cache_insert_leaves_gate_untouched` |
+| `c0b3717d` | the old rule (no path, no nested generics, the end at an unindented `}`) | six of the 13 new tool-test cases |
+| `73fa3f07` | the check in `footer()`, and separately the one in the rebuild, removed | `after_shutdown_footers_and_the_list_rebuild_fail_closed` (both) |
+| `a762a773` | the `ReadOnly` arm removed | `a_read_only_gate_is_a_skipped_insert_not_a_failure` |
+
+Not mutated: `388aa91f` and `4635b892` and the comment commits (tests and comments only: they have no fix to revert), `2f360c34` (formatting).
+
+### Gates on the fix round tip
+
+`tools/ci.sh` was run step by step again (the driver ran its commands one at a time on the host, a failed step rerun once). **Every step is green on the code tip `28d738f7`**. The one commit after it that changes code, `d181c55d` (`flight.rs` only), was then checked by `cargo fmt --check`, `clippy --workspace --all-targets`, clippy and tests of `lunix-cache` with crashpoints, `lunix-cache` plain (inside the 20x series) and `check-ownership` (`miss ok (102 changed paths)`, no line removed), all green; the other steps (the other 21 crates, the `lunixd` steps) ran on `28d738f7` and do not depend on `lunix-cache`'s flight code. The commit of this report changes only this file. The first full pass ran on `2f360c34` and found one real flake in the whole-GET sidecar (`whole_segment_over_half`: the sidecar was written after the
+keys were released, so `settle()` did not cover it); the fix is `28d738f7` and the whole run was repeated on it. Three first tries failed on a linker error after the size guard removed `target/` (`lunix-engine`,
+`lunix-sync`, `lunix-engine` with crashpoints) and passed on the rerun.
+
+- Tool tests (13 new seam cases included), `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`: ok.
+- `cargo test -p <crate> --no-fail-fast` for the 22 crates: **2935 passed, 0 failed, 52 ignored** (`lunix-cache` 232, `lunix-space` 162, `lunix-sync` 346, `lunix-engine` 380).
+- Feature steps: iface 139, store 118, journal 11, destage 66, engine 380, engine `commit_space` 6, **cache with crashpoints 237**, ublk 76, index 10; clippy `-D warnings` for each, for `lunix-gc`, `lunixd` and `lunix-crypto`; the `allow_floor_reset` and `size` greps, the seam rule (`tools/check-seams.sh`) and the feature-edge check: ok; `lunixd` startup 2; the `lunixd` stack steps in release 87 (2 ignored) + ring 2 + pgrace 1.
+- `check-ownership` (git mode, `LUNIX_BRANCH=p2/miss`): ok.
+- **Flake runs, on the tip `d181c55d`: the `lunix-cache` tests (all binaries, plain) plus the engine's and destage's `miss_seams`, 20 times in a row: 20 of 20 green.** A first series on `28d738f7` was 18 of 20: run 1 was a rebuild after the size guard removed `target/` (no test ran), run 15 failed `an_extent_404_means_corrupt_before_the_grace_and_notfound_after_it` once. That was a real, older race (below), fixed in `d181c55d`, and the series was repeated on the fix.
+
+### Deviations of the fix round
+
+- The formatting of the round is one commit (`2f360c34`) at the end, not folded into each fix commit: `cargo fmt --check` was run once the code was done.
+- `Slab` and `Sidecars` release their charge in `Drop`, not only in the error path of `TieredSegments::new` (Fable's second option is "charge once at the end of `new`", not taken). A tier that is dropped therefore returns its bytes; a process that exits does not need it.
+- Fable S7's per-segment generation became a per-segment **mark** (a set of deleted `(kind, id)`), because a token taken after the delete must be stale from the start and a counter cannot say that.
+- `tools/ci.sh`'s seam loop moved to `tools/check-seams.sh` (a new file, added to the milestone's paths, additions only) so that the tool tests can drive it.
+- The testkit gate has no soft mark: the second `integrity` case uses a gate that refuses every `try_charge`.
 
 ## Commits
 
@@ -278,6 +419,34 @@ Runs A0 to C: the commit messages of those runs record gates and no mutation res
 - `ae9652fe` miss: R1 and read-path tests
 - `419af5bd` miss: footer, inventory and gate tests
 - `<report>` miss: report (this file; `tools/ownership.toml` gains its path, additions only)
+
+Fix round (reviews 30 and 31), on top of `924ea3c7`:
+
+- `e38551bc` tier: only the winning request inserts (review 30 S1, review 31 S4)
+- `427597e7` tier: a size correction only updates a record that exists (review 30 S2)
+- `f6ded7d4` tier: delete drops the cache first and the local file last (review 30 S3)
+- `bd17c0fc` inventory: a rebuild keeps the record of an evicted segment (review 30 S4)
+- `9e89830a` cache: a slab and the sidecars give their Cache charge back when dropped (review 30 S5)
+- `01da0666` slab: reset does not hold the state lock across its unlinks (review 30 S6)
+- `dcea2638` tier: a fetch that starts after a delete persists nothing for the segment (review 30 S7)
+- `fe02e264` tier: reset trusts the bucket again only when it succeeded (review 30 S8)
+- `6bf42107` tier: state the real lock order; fix the rewrite comment (review 30 N1, N7; review 31 S5)
+- `77efdf98` tier: a footer leader removes only its own slot (review 30 N3, review 31 N4)
+- `83c69587` sync: the S15 refusal also stops a resume (review 30 N12)
+- `b05035a0` tier: a whole-segment GET persists the authenticated footer as a sidecar (review 31 S1)
+- `c8e4124a` tier: TieredPacks has demand, gc and prefetch views (review 31 S2)
+- `21f164d1` tier: split the flight counters by data and node; run the integrity test at the soft mark (review 31 S6)
+- `0000a0f2` space: count the ladder's kicks so the try_charge tests need no real-time spin (review 31 S9)
+- `388aa91f` tests: flight_error_shared_to_all holds the request until every reader joined (review 31 S8)
+- `c0b3717d` ci: the seam rule fails on an impl it cannot close and finds path-qualified traits (review 31 N1)
+- `73fa3f07` tier: a shut down tier fails footers and the list rebuild with Closed (review 31 N7)
+- `4635b892` tests: pin the planner's gap and merge limit to the design's literals (review 31 N2)
+- `17bfb3a9` tier: document that a spawn_blocking thread is refused (review 31 N6)
+- `a762a773` slab: a read-only gate is a skipped insert, not a failure (review 30 N9)
+- `2f360c34` miss: cargo fmt of the fix round
+- `28d738f7` tier: the whole-GET sidecar is written before the keys are released (review 31 S1, flake found by the CI run)
+- `d181c55d` tier: a failed flight leaves the map before its waiters wake (flake found by the 20x run)
+- the commit of this report
 
 ## Not run
 
