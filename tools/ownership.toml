@@ -1289,6 +1289,7 @@ paths = [
 paths = [
   "crates/lunix-cache/src/readahead/**",
   "crates/lunix-cache/tests/readahead_*.rs",
+  "crates/lunix-cache/tests/readahead_common/**",
   "tools/ownership.toml",
   "docs/plans/v1/reports/p2-readahead.md",
   # The prefetch tag and the prefetch counters (additive hook, own commit):
