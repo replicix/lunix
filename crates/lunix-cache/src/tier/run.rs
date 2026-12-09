@@ -164,6 +164,15 @@ async fn run_request(core: Arc<Core>, mut req: Request, mut guard: RequestGuard)
     core.run_request(&req, &mut guard).await;
 }
 
+/// The footer of an authenticated whole object, to be written as a sidecar.
+struct WholeFooter {
+    token: Arc<SegToken>,
+    reset_gen: u64,
+    id: ObjId,
+    trailer: Trailer,
+    object: Bytes,
+}
+
 /// One extent of a fetched region.
 struct Part {
     slot: usize,
@@ -248,7 +257,7 @@ impl Core {
                 bytes: slice(&bytes, p.at, p.len),
             })
             .collect();
-        self.deliver_checked(key, req, guard, parts).await;
+        self.deliver_checked(key, req, guard, parts, None).await;
     }
 
     async fn run_whole(
@@ -337,37 +346,29 @@ impl Core {
                     bytes: slice(&region, p.at, p.len),
                 })
                 .collect();
-            // The claim the sidecar is persisted under, taken while the
-            // flights are still held.
-            let claim = guard
-                .flight(0)
-                .map(|f| (Arc::clone(f.token()), f.reset_gen()));
-            self.deliver_checked(key, req, guard, parts).await;
-            // The footer was authenticated above and the whole region matches
-            // it: the sidecar costs the next mark its two footer GETs
-            // (review 31 S1). After the waiters were answered, and not when
-            // the region failed its hash (S13).
-            if let (true, Some((token, reset_gen))) = (hash_ok, claim) {
-                self.persist_whole_footer(&token, reset_gen, id, footer.trailer, object)
-                    .await;
-            }
+            // The sidecar the footer of an authenticated whole object becomes
+            // (review 31 S1): not when the region failed its hash (S13). It
+            // is written after the waiters were answered and before the keys
+            // are released, so `in_flight() == 0` covers it.
+            let sidecar = guard.flight(0).filter(|_| hash_ok).map(|f| WholeFooter {
+                token: Arc::clone(f.token()),
+                reset_gen: f.reset_gen(),
+                id,
+                trailer: footer.trailer,
+                object: object.clone(),
+            });
+            self.deliver_checked(key, req, guard, parts, sidecar).await;
             return;
         }
     }
 
     /// Writes the sidecar of the footer of an authenticated whole object.
-    async fn persist_whole_footer(
-        self: &Arc<Self>,
-        token: &Arc<SegToken>,
-        reset_gen: u64,
-        id: ObjId,
-        trailer: Trailer,
-        object: Bytes,
-    ) {
-        let token = Arc::clone(token);
+    async fn persist_whole_footer(self: &Arc<Self>, w: WholeFooter) {
         let put = self
-            .blocking(move |c| match split_container(&object) {
-                Ok(parts) => c.persist_sidecar(&token, reset_gen, id, &trailer, parts.footer),
+            .blocking(move |c| match split_container(&w.object) {
+                Ok(parts) => {
+                    c.persist_sidecar(&w.token, w.reset_gen, w.id, &w.trailer, parts.footer);
+                }
                 Err(e) => tracing::warn!(error = %e, "tier: a whole object does not split"),
             })
             .await;
@@ -438,6 +439,7 @@ impl Core {
         req: &Request,
         guard: &mut RequestGuard,
         parts: Vec<Part>,
+        sidecar: Option<WholeFooter>,
     ) {
         let Some(remote) = &self.remote else {
             return;
@@ -527,6 +529,9 @@ impl Core {
                 // The keys are freed below either way.
                 tracing::warn!(error = %e, "tier: the slab insert step failed");
             }
+        }
+        if let Some(w) = sidecar {
+            self.persist_whole_footer(w).await;
         }
         for (slot, _) in good {
             guard.release(slot);
