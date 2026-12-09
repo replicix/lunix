@@ -26,11 +26,91 @@ use lunix_format::{Hint, SegId};
 use lunix_iface::store::SegmentStore;
 use miss_common::real::{cells, Fixture};
 
-const POINTS: [&str; 3] = [
-    "evict.before_sidecar",
-    "evict.before_unlink",
-    "evict.after_unlink",
+/// The points of the door and the inner ones it reaches (design 5.3), with
+/// how often the workload hits each: a batch of two, then one segment.
+const POINTS: [(&str, u64); 10] = [
+    ("evict.before_sidecar", 3),
+    ("sidecar.before_rename", 3),
+    ("sidecar.after_write", 3),
+    ("inventory.before_rename", 2),
+    ("inventory.after_write", 2),
+    ("evict.before_unlink", 3),
+    ("store.segment_delete.before_unlink", 3),
+    ("store.segment_delete.after_unlink", 3),
+    ("store.segment_delete.after_dirsync", 3),
+    ("evict.after_unlink", 3),
 ];
+
+/// What a kill leaves, by segment number (1 to 3): which files are gone,
+/// which have an `Evicted` record, which have a sidecar.
+#[derive(Debug, PartialEq, Eq)]
+struct Exp {
+    absent: Vec<usize>,
+    records: Vec<usize>,
+    sidecars: Vec<usize>,
+}
+
+fn upto(n: usize) -> Vec<usize> {
+    (1..=n).collect()
+}
+
+/// The model of the workload (a batch of segments 1 and 2, then segment 3),
+/// for a kill at hit `hit` (1-based) of `point`.
+fn expect(point: &str, hit: usize) -> Exp {
+    // Before the inventory write of the batch nothing is recorded; during the
+    // single segment's preparation the batch is done.
+    let batch_done = if hit == 3 { 2 } else { 0 };
+    let all_recorded = if hit <= 2 { 2 } else { 3 };
+    match point {
+        "evict.before_sidecar" | "sidecar.before_rename" => Exp {
+            absent: upto(batch_done),
+            records: upto(batch_done),
+            sidecars: upto(hit - 1),
+        },
+        "sidecar.after_write" => Exp {
+            absent: upto(batch_done),
+            records: upto(batch_done),
+            sidecars: upto(hit),
+        },
+        "inventory.before_rename" => match hit {
+            1 => Exp {
+                absent: vec![],
+                records: vec![],
+                sidecars: upto(2),
+            },
+            _ => Exp {
+                absent: upto(2),
+                records: upto(2),
+                sidecars: upto(3),
+            },
+        },
+        "inventory.after_write" => match hit {
+            1 => Exp {
+                absent: vec![],
+                records: upto(2),
+                sidecars: upto(2),
+            },
+            _ => Exp {
+                absent: upto(2),
+                records: upto(3),
+                sidecars: upto(3),
+            },
+        },
+        "evict.before_unlink" | "store.segment_delete.before_unlink" => Exp {
+            absent: upto(hit - 1),
+            records: upto(all_recorded),
+            sidecars: upto(all_recorded),
+        },
+        "evict.after_unlink"
+        | "store.segment_delete.after_unlink"
+        | "store.segment_delete.after_dirsync" => Exp {
+            absent: upto(hit),
+            records: upto(all_recorded),
+            sidecars: upto(all_recorded),
+        },
+        other => panic!("no model for {other}"),
+    }
+}
 
 /// Segments of the workload: a batch of two, then one.
 const SEGMENTS: u64 = 3;
@@ -69,13 +149,14 @@ fn child_body() {
         let object = b.object_of(seg);
         // The bucket's copy: the parent uploads it after the kill.
         std::fs::write(dir.join(format!("object-{}", seg.raw())), &object).expect("object");
+        b.upload(seg);
         log(&progress, &format!("SEG {} {}", seg.raw(), object.len()));
         segs.push(seg);
     }
     log(&progress, "S 0");
     let tickets: Vec<_> = segs[..2]
         .iter()
-        .map(|s| b.tier.evict_ticket(*s).expect("ticket"))
+        .map(|s| b.tier.proven_ticket(*s))
         .collect();
     let batch = b.tier.evict_prepare(tickets).expect("prepare");
     for (_, r) in b.tier.evict_commit(batch) {
@@ -175,6 +256,49 @@ fn check_invariant(f: &Fixture, root: &Path, p: &Progress, at: &str) {
     assert_eq!(sc.stats().bad, 0, "{at}: a torn sidecar");
 }
 
+/// The exact state a kill left, against the model: the files, the records
+/// and the sidecars of all three segments, and no temp file after the open.
+fn check_state(f: &Fixture, root: &Path, p: &Progress, exp: &Exp, at: &str) {
+    let inv = Inventory::open(Arc::new(OsIo), root).expect("the inventory opens");
+    let sc = lunix_cache::inventory::sidecar::Sidecars::open(Arc::new(OsIo), root)
+        .expect("the sidecars open");
+    let mut absent = Vec::new();
+    let mut records = Vec::new();
+    let mut sidecars = Vec::new();
+    assert_eq!(p.segs.len(), 3, "{at}");
+    for (i, (seg, size)) in p.segs.iter().enumerate() {
+        let n = i + 1;
+        if !root
+            .join(lunix_format::paths::local::segment_sealed(*seg))
+            .exists()
+        {
+            absent.push(n);
+        }
+        if let Some(rec) = inv.get(*seg) {
+            assert_eq!((rec.state, rec.size), (State::Evicted, *size), "{at}: {n}");
+            records.push(n);
+        }
+        if sc
+            .open_footer(&*f.meta, f.ovh, ContainerKind::Segment, *seg)
+            .is_some()
+        {
+            sidecars.push(n);
+        }
+    }
+    let got = Exp {
+        absent,
+        records,
+        sidecars,
+    };
+    assert_eq!(&got, exp, "{at}: the state after the kill");
+    for dir in [root.join("cache"), root.join("cache").join("foot")] {
+        for e in std::fs::read_dir(&dir).expect("cache dir").flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            assert!(!name.ends_with(".tmp"), "{at}: a temp file {name} is left");
+        }
+    }
+}
+
 /// Reads extent 0 of every segment through a new tier whose bucket holds the
 /// objects, and compares it with the object's own bytes.
 fn read_all_from_tier(f: &Fixture, dir: &Path, root: &Path, p: &Progress, at: &str) -> EvictBed {
@@ -214,11 +338,11 @@ fn a_kill_at_any_evict_point_leaves_a_volume_that_is_right() {
     for cell_ix in 0..cells().len() {
         let f = cell(cell_ix);
         let counts = hit_counts(cell_ix);
-        for point in POINTS {
+        for (point, hits) in POINTS {
             let total = counts.get(point).copied().unwrap_or(0);
             assert_eq!(
-                total, SEGMENTS,
-                "{f:?}: {point} is hit once per segment (all of it is covered)"
+                total, hits,
+                "{f:?}: {point} is hit as often as the model says (all of it is covered)"
             );
             for hit in 1..=total {
                 let dir = scratch();
@@ -237,10 +361,12 @@ fn a_kill_at_any_evict_point_leaves_a_volume_that_is_right() {
                 assert_eq!(p.segs.len(), 3, "{at}: the workload sealed its segments");
                 assert!(p.started >= 1, "{at}: the eviction had started");
                 let root = dir.path().join("vol");
+                let hit_n = usize::try_from(hit).expect("small");
 
+                // The exact state, by the model, then the invariant (a missing
+                // file has its record, size and an opening sidecar).
+                check_state(&f, &root, &p, &expect(point, hit_n), &at);
                 check_invariant(&f, &root, &p, &at);
-                // At `before_unlink` and `after_unlink` the segment in flight
-                // has its sidecar and record, and at `before_unlink` its file.
                 let b = read_all_from_tier(&f, dir.path(), &root, &p, &at);
                 // A record whose file is still there is undone (design 8
                 // step 1); then the door goes on from the kill.
@@ -263,15 +389,14 @@ fn a_kill_at_any_evict_point_leaves_a_volume_that_is_right() {
             }
         }
     }
-    assert!(kills >= 9 * cells().len(), "{kills} kills");
+    assert!(kills >= 25 * cells().len(), "{kills} kills");
 }
 
-/// The three points are registered once each and every one has a kill cell
-/// here.
+/// The points are registered once each and every one has a kill cell here.
 #[test]
 fn the_evict_points_are_registered_once() {
     let registered = lunix_iface::crashpoint::registered();
-    for p in POINTS {
+    for (p, _) in POINTS {
         assert_eq!(
             registered.iter().filter(|r| **r == p).count(),
             1,
@@ -282,7 +407,7 @@ fn the_evict_points_are_registered_once() {
     let src =
         std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tier/evict.rs"))
             .expect("source");
-    for p in POINTS {
+    for p in ["evict.before_sidecar", "evict.before_unlink", "evict.after_unlink"] {
         assert!(
             src.contains(&format!("crashpoint!(\"{p}\")")),
             "{p} is not in the door any more"
