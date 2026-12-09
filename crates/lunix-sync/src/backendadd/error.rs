@@ -68,6 +68,16 @@ pub enum AddError {
     /// A `plain` volume needs the operator's acknowledgement.
     #[error("a plain volume needs the acknowledgement of the plain-backend warning")]
     PlainNeedsAck,
+    /// A lean volume (`id_len` 0) in a keyed mode cannot have a backend: every
+    /// read of a lean volume is a scan, so a hostile bucket could serve any
+    /// authentic extent of equal length at a hint and the map could not tell
+    /// (R1 needs the id prefix). `plain` is exempt: its checksums are not
+    /// keyed, so the bucket is trusted no less there.
+    #[error("a backend cannot be added to a lean (id_len 0) volume in {mode} mode")]
+    LeanKeyedVolume {
+        /// `integrity` or `encrypted`.
+        mode: &'static str,
+    },
     /// The doctor said the bucket may not be an authority.
     #[error("doctor verdict {verdict:?}: the bucket cannot be the authority")]
     DoctorRefused {

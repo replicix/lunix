@@ -1,7 +1,8 @@
 //! Step 0: everything that can be refused before a byte leaves the host.
 //!
 //! In order: the URL (no userinfo, query or fragment), the unsynced cap
-//! (the own EPOCH will not install without one), the plain acknowledgement,
+//! (the own EPOCH will not install without one), a lean volume in a keyed mode
+//! (S15: refused), the plain acknowledgement,
 //! the intent of an earlier attempt (the same operation is adopted, another
 //! is `OtherAddInProgress`), the local chain (S-11: a local-only volume has no
 //! EPOCH, CONFIG or commit of epoch > 0, unless this is the resume of this
@@ -14,7 +15,7 @@
 //! proved by content.
 
 use lunix_format::keyring::{Keyring, SlotParams};
-use lunix_format::CryptoMode;
+use lunix_format::{CryptoMode, IdLen};
 use lunix_iface::space::{SpaceGate, ThrottleState};
 use lunix_iface::Error;
 use lunix_s3::doctor::{self, Verdict};
@@ -121,6 +122,14 @@ pub(crate) fn run(cfg: &AddConfig, deps: &PreflightDeps<'_>) -> Result<Preflight
         return Err(AddError::UnsyncedMaxZero);
     }
     let desc = local::descriptor(&*ports.dir)?;
+    // S15: before anything else about the volume is asked.
+    if desc.decoded.id_len == IdLen::Zero {
+        match desc.decoded.crypto_mode {
+            CryptoMode::Plain => {}
+            CryptoMode::Integrity => return Err(AddError::LeanKeyedVolume { mode: "integrity" }),
+            CryptoMode::Encrypted => return Err(AddError::LeanKeyedVolume { mode: "encrypted" }),
+        }
+    }
     if desc.decoded.crypto_mode == CryptoMode::Plain && !cfg.ack_plain {
         return Err(AddError::PlainNeedsAck);
     }
