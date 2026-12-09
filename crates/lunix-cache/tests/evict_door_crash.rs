@@ -366,13 +366,29 @@ fn a_kill_at_any_evict_point_leaves_a_volume_that_is_right() {
                 check_invariant(&f, &root, &p, &at);
                 let b = read_all_from_tier(&f, dir.path(), &root, &p, &at);
                 // A record whose file is still there is undone (design 8
-                // step 1); then the door goes on from the kill.
+                // step 1), by the reconcile itself; then the door goes on
+                // from the kill. The model: exactly the segments that have
+                // both a file and a record, and none that lost its file.
                 let inv = b.tier.inventory().expect("inventory");
+                let mut model: Vec<_> = p
+                    .segs
+                    .iter()
+                    .map(|(seg, _)| *seg)
+                    .filter(|seg| {
+                        b.tier.size(*seg).expect("size").is_some() && inv.get(*seg).is_some()
+                    })
+                    .collect();
+                model.sort();
+                let mut done = lunix_cache::evict::restart::reconcile(&b.tier)
+                    .expect("reconcile")
+                    .forgotten;
+                done.sort();
+                assert_eq!(done, model, "{at}: the reconcile forgot the model's records");
                 for (seg, _) in &p.segs {
-                    let local = b.tier.size(*seg).expect("size").is_some();
-                    if local && inv.get(*seg).is_some() {
-                        assert!(inv.forget(*seg).expect("forget"), "{at}");
-                    }
+                    assert!(
+                        !(b.tier.size(*seg).expect("size").is_some() && inv.get(*seg).is_some()),
+                        "{at}: a record is left beside a file"
+                    );
                 }
                 for (seg, _) in &p.segs {
                     if b.tier.size(*seg).expect("size").is_some() {
