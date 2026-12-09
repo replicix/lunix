@@ -24,7 +24,7 @@
 //! go on to clear (S8a, N11).
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -39,6 +39,7 @@ use tokio::runtime::Handle;
 use tokio::sync::mpsc;
 use tokio::time::Instant;
 
+use crate::inventory::sidecar::Sidecars;
 use crate::inventory::Inventory;
 use crate::slab::entry::{Key, Kind};
 use crate::slab::Slab;
@@ -57,6 +58,10 @@ pub(crate) fn read<T>(m: &RwLock<T>) -> RwLockReadGuard<'_, T> {
     m.read().unwrap_or_else(PoisonError::into_inner)
 }
 
+pub(crate) fn write<T>(m: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
+    m.write().unwrap_or_else(PoisonError::into_inner)
+}
+
 /// The container kind a slab key kind lives in.
 pub(crate) fn container_kind(kind: Kind) -> ContainerKind {
     match kind {
@@ -71,6 +76,15 @@ pub(crate) struct Remote {
     pub(crate) fetch: Fetcher,
     pub(crate) slab: Slab,
     pub(crate) inventory: Inventory,
+    pub(crate) sidecars: Sidecars,
+}
+
+/// The slab key kind of a container kind.
+pub(crate) fn kind_of(ck: ContainerKind) -> Kind {
+    match ck {
+        ContainerKind::Segment => Kind::Data,
+        ContainerKind::MapPack => Kind::Node,
+    }
 }
 
 /// The fence state and the grace after it (Q5, S7).
@@ -158,6 +172,8 @@ pub(crate) struct Core {
     pub(crate) counters: Arc<Counters>,
     pub(crate) flights: Arc<FlightMap>,
     pub(crate) gens: Arc<SegGens>,
+    pub(crate) footer_flights: super::footers::FooterFlights,
+    pub(crate) rebuild: Mutex<()>,
     pub(crate) gate: RwLock<()>,
     pub(crate) reset_gen: AtomicU64,
     pub(crate) grace: Grace,

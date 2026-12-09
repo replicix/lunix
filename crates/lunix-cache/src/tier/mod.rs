@@ -44,8 +44,10 @@ pub mod stats;
 pub mod verify;
 
 mod core;
+mod footers;
 mod run;
 
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::atomic::AtomicU64;
@@ -53,8 +55,8 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use bytes::Bytes;
-use lunix_format::segment::FooterBody;
-use lunix_format::{CryptoMode, Hint, IdLen, SegId, VolumeUuid};
+use lunix_format::segment::{ContainerKind, FooterBody};
+use lunix_format::{ChunkId, CryptoMode, Hint, IdLen, ObjId, SegId, VolumeUuid};
 use lunix_iface::clock::Clock;
 use lunix_iface::crypto::{ExtentCodec, MetaCodec};
 use lunix_iface::space::SpaceGate;
@@ -66,8 +68,9 @@ use tokio::runtime::Handle;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
+use crate::inventory::sidecar::{SidecarStats, Sidecars};
 use crate::inventory::{Inventory, InventoryStats};
-use crate::slab::entry::Key;
+use crate::slab::entry::{Key, Kind};
 use crate::slab::io::SlabIo;
 use crate::slab::{Slab, SlabConfig, SlabStats};
 
@@ -187,6 +190,8 @@ pub struct MissStatus {
     pub slab: Option<SlabStats>,
     /// The inventory, when there is a backend.
     pub inventory: Option<InventoryStats>,
+    /// The footer sidecars, when there is a backend.
+    pub sidecars: Option<SidecarStats>,
 }
 
 struct Shared {
@@ -196,6 +201,27 @@ struct Shared {
 }
 
 impl Shared {
+    /// Runs `fut` on the tier's runtime from a blocking thread.
+    fn block<T>(&self, fut: impl Future<Output = T>) -> Result<T> {
+        if Handle::try_current().is_ok() {
+            return Err(Error::Refused {
+                why: "blocking call on a runtime thread",
+            });
+        }
+        Ok(self.core.rt.block_on(fut))
+    }
+
+    /// The bucket reads of `keys`, on the calling thread.
+    fn fetch_blocking(&self, keys: &[Key], class: ReadClass) -> Result<Vec<Result<Bytes>>> {
+        let Some(tx) = &self.tx else {
+            return Ok(keys
+                .iter()
+                .map(|_| Err(Error::NotFound { what: "extent" }))
+                .collect());
+        };
+        self.block(self.core.fetch_extents(tx, keys, class))
+    }
+
     fn stop(&self) {
         self.core.flights.close();
         if let Some(t) = lock(&self.task).take() {
@@ -270,10 +296,16 @@ impl TieredSegments {
                     Arc::clone(&deps.space),
                 )?;
                 let inventory = Inventory::open(Arc::clone(&deps.io), &deps.dir)?;
+                let sidecars = Sidecars::open_with_gate(
+                    Arc::clone(&deps.io),
+                    &deps.dir,
+                    Arc::clone(&deps.space),
+                )?;
                 Some(Remote {
                     fetch: Fetcher::new(be, &deps.volume, Arc::clone(&counters)),
                     slab,
                     inventory,
+                    sidecars,
                 })
             }
         };
@@ -289,6 +321,8 @@ impl TieredSegments {
             counters,
             flights: Arc::new(FlightMap::default()),
             gens: Arc::new(SegGens::default()),
+            footer_flights: Mutex::new(HashMap::new()),
+            rebuild: Mutex::new(()),
             gate: RwLock::new(()),
             reset_gen: AtomicU64::new(0),
             grace: Grace::new(deps.authority, deps.clock, cfg.remote_grace),
@@ -365,6 +399,11 @@ impl TieredSegments {
         self.shared.core.flights.len()
     }
 
+    /// The tier's footer sidecars (`None` without a backend).
+    pub fn sidecars(&self) -> Option<&Sidecars> {
+        self.shared.core.remote.as_ref().map(|r| &r.sidecars)
+    }
+
     /// The tier's counters.
     pub fn stats(&self) -> MissStats {
         self.shared.core.counters.snapshot()
@@ -378,6 +417,7 @@ impl TieredSegments {
             miss: c.counters.snapshot(),
             slab: c.remote.as_ref().map(|r| r.slab.stats()),
             inventory: c.remote.as_ref().map(|r| r.inventory.stats()),
+            sidecars: c.remote.as_ref().map(|r| r.sidecars.stats()),
         }
     }
 
@@ -395,16 +435,6 @@ impl TieredSegments {
         }
     }
 
-    /// Runs `fut` on the tier's runtime from a blocking thread.
-    fn block<T>(&self, fut: impl Future<Output = T>) -> Result<T> {
-        if Handle::try_current().is_ok() {
-            return Err(Error::Refused {
-                why: "blocking call on a runtime thread",
-            });
-        }
-        Ok(self.shared.core.rt.block_on(fut))
-    }
-
     fn hint_ok(&self, hint: &Hint) -> Result<()> {
         if hint.clen == 0 || hint.clen > self.shared.core.cfg.chunk_size {
             return Err(Error::Corrupt {
@@ -413,18 +443,6 @@ impl TieredSegments {
             });
         }
         Ok(())
-    }
-
-    /// The bucket reads of `keys`, on the calling thread.
-    fn fetch_blocking(&self, keys: &[Key]) -> Result<Vec<Result<Bytes>>> {
-        let Some(tx) = &self.shared.tx else {
-            return Ok(keys
-                .iter()
-                .map(|_| Err(Error::NotFound { what: "extent" }))
-                .collect());
-        };
-        let core = &self.shared.core;
-        self.block(core.fetch_extents(tx, keys, self.class))
     }
 
     /// Reads several extents at once: what is local or cached is read in
@@ -453,7 +471,7 @@ impl TieredSegments {
         }
         if !misses.is_empty() {
             let keys: Vec<Key> = misses.iter().map(|&i| Key::data(&hints[i])).collect();
-            match self.fetch_blocking(&keys) {
+            match self.shared.fetch_blocking(&keys, self.class) {
                 Ok(results) => {
                     for (i, r) in misses.iter().zip(results) {
                         out[*i] = Some(r.map(|b| b.to_vec()));
@@ -544,7 +562,7 @@ impl SegmentStore for TieredSegments {
             return Ok(());
         }
         self.hint_ok(hint)?;
-        let mut got = self.fetch_blocking(&[Key::data(hint)])?;
+        let mut got = self.shared.fetch_blocking(&[Key::data(hint)], self.class)?;
         let bytes = got.pop().unwrap_or_else(|| Err(fetch::remote_failed()))?;
         out.extend_from_slice(&bytes);
         Ok(())
@@ -575,11 +593,30 @@ impl SegmentStore for TieredSegments {
     }
 
     fn footer(&self, seg: SegId) -> Result<FooterBody> {
-        self.shared.core.local.footer(seg)
+        self.shared
+            .core
+            .footer(ContainerKind::Segment, seg, self.class)
     }
 
     fn list(&self) -> Result<Vec<SegmentInfo>> {
-        self.shared.core.local.list()
+        let core = &self.shared.core;
+        let mut all: BTreeMap<u64, SegmentInfo> = core
+            .local
+            .list()?
+            .into_iter()
+            .map(|s| (s.seg.raw(), s))
+            .collect();
+        let Some(r) = &core.remote else {
+            return Ok(all.into_values().collect());
+        };
+        self.rebuild_inventory_once(r)?;
+        for (seg, e) in r.inventory.entries() {
+            all.entry(seg.raw()).or_insert(SegmentInfo {
+                seg,
+                size_bytes: e.size,
+            });
+        }
+        Ok(all.into_values().collect())
     }
 
     fn list_local(&self) -> Result<Vec<SegmentInfo>> {
@@ -587,10 +624,114 @@ impl SegmentStore for TieredSegments {
     }
 
     fn size(&self, seg: SegId) -> Result<Option<u64>> {
-        self.shared.core.local.size(seg)
+        let core = &self.shared.core;
+        if let Some(n) = core.local.size(seg)? {
+            return Ok(Some(n));
+        }
+        // The inventory's size is a hint: a name and a bound, never a fact
+        // about the bucket (no request is made for it).
+        Ok(core.remote.as_ref().and_then(|r| r.inventory.size(seg)))
     }
 
     fn delete(&self, seg: SegId) -> Result<u64> {
-        self.shared.core.local.delete(seg)
+        let core = &self.shared.core;
+        let Some(r) = &core.remote else {
+            return core.local.delete(seg);
+        };
+        // Late inserts of fetches that started before this are dropped (N11):
+        // the bump comes first, then the local delete, then the cache's.
+        {
+            let _w = core::write(&core.gate);
+            core.gens.bump((Kind::Data, seg.raw()));
+        }
+        let freed = core.local.delete(seg)?;
+        let slab = r.slab.remove_segment(seg.raw());
+        let side = r.sidecars.remove(seg);
+        let inv = r.inventory.forget(seg);
+        tracing::debug!(
+            seg = seg.raw(),
+            slab,
+            "tier: the cache of a deleted segment was dropped"
+        );
+        // Every step was tried; a failure is reported so the caller retries
+        // (the delete is idempotent).
+        side?;
+        inv?;
+        Ok(freed)
+    }
+}
+
+impl TieredSegments {
+    /// The first `list()` of a tier whose inventory is not known to be
+    /// complete runs one paged LIST of `segments/` and stores it (S6c: a LIST
+    /// that fails or is cut short is an error, never a local-only answer).
+    fn rebuild_inventory_once(&self, r: &Remote) -> Result<()> {
+        if !r.inventory.needs_rebuild() {
+            return Ok(());
+        }
+        let core = &self.shared.core;
+        let _one = lock(&core.rebuild);
+        if !r.inventory.needs_rebuild() {
+            return Ok(());
+        }
+        let local: BTreeSet<ObjId> = core
+            .local
+            .list_local()?
+            .into_iter()
+            .map(|s| s.seg)
+            .collect();
+        let report = r.inventory.rebuild(&local, &mut |after| {
+            self.shared.block(r.fetch.list_segments(after))?
+        })?;
+        tracing::info!(
+            listed = report.listed,
+            junk = report.junk,
+            kept = report.kept,
+            "tier: the inventory was rebuilt from the bucket"
+        );
+        Ok(())
+    }
+
+    /// Whether the footer of `seg` names chunk `id`: one lookup in the
+    /// authenticated footer (the local file's, a sidecar that re-opened, or one
+    /// fetched and opened now).
+    ///
+    /// `Err` when the footer cannot be had, never `Ok(false)` for that: an
+    /// index run that says an id lives in `seg` counts only after this says
+    /// so. A sidecar proves a footer's **content**, not that the object is still
+    /// in the bucket (S8b); eligibility to delete a remote object must not read
+    /// it as presence.
+    ///
+    /// # Errors
+    /// As `footer`.
+    pub fn footer_shows(&self, seg: SegId, id: &ChunkId) -> Result<bool> {
+        let body = self.footer(seg)?;
+        Ok(body.entries.iter().any(|e| e.chunk_id == *id))
+    }
+
+    /// Forgets everything the tier cached: the slab, the footer sidecars and
+    /// the inventory (M13's reconcile, when a foreign tenure may have changed
+    /// the bucket under this volume). Fetches and footer fetches that are in
+    /// flight finish and answer their readers but persist nothing (the
+    /// generation guard, S8a); `remote_trusted` is trusted again.
+    ///
+    /// # Errors
+    /// The host error of the first removal that failed; the others were tried.
+    pub fn reset(&self) -> Result<()> {
+        let core = &self.shared.core;
+        let Some(r) = &core.remote else {
+            return Ok(());
+        };
+        let _w = core::write(&core.gate);
+        core.reset_gen
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        let slab = r.slab.reset();
+        let side = r.sidecars.reset();
+        let inv = r.inventory.reset();
+        core.grace.trust_again();
+        slab?;
+        side?;
+        inv?;
+        Ok(())
     }
 }

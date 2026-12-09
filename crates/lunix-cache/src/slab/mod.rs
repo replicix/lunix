@@ -1167,6 +1167,58 @@ impl Slab {
         Ok(out)
     }
 
+    /// Drops everything the slab holds: every entry, every file and the
+    /// checkpoint, and releases the files' bytes to the gate (`reset` of the
+    /// tier, M13's reconcile). File numbers are not reused. A file that cannot
+    /// be removed stays, with its entries indexed, and the error is returned
+    /// (the next call removes it).
+    ///
+    /// # Errors
+    /// The host error of the first removal that failed.
+    pub fn reset(&self) -> Result<()> {
+        let mut released = 0u64;
+        let mut failure: Option<std::io::Error> = None;
+        {
+            let _maint = lock(&self.maint);
+            let _cp = lock(&self.cp);
+            let mut app = lock(&self.append);
+            let mut st = lock(&self.state);
+            let numbers: Vec<u32> = st.files.keys().copied().collect();
+            for n in numbers {
+                match self.io.remove(&self.dir.join(file_name(n))) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => {
+                        failure.get_or_insert(e);
+                        continue;
+                    }
+                }
+                if let Some(f) = st.files.remove(&n) {
+                    released = released.saturating_add(f.len);
+                }
+                st.dirty.remove(&n);
+                st.index.retain(|_, loc| loc.file != n);
+            }
+            app.forget_active();
+            if failure.is_none() {
+                match self.io.remove(&self.dir.join(INDEX_FILE)) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => failure = Some(e),
+                }
+            }
+            if failure.is_none() {
+                if let Err(e) = self.io.sync_dir(&self.dir) {
+                    failure = Some(e);
+                }
+            }
+        }
+        if released > 0 {
+            self.space.release(SpaceKind::Cache, released);
+        }
+        failure.map_or(Ok(()), |e| Err(e.into()))
+    }
+
     /// Writes a checkpoint now.
     ///
     /// # Errors

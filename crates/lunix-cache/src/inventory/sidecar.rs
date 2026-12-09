@@ -40,6 +40,7 @@ use lunix_format::segment::{ContainerKind, Trailer, TRAILER_LEN};
 use lunix_format::ObjId;
 use lunix_iface::crashpoint;
 use lunix_iface::crypto::MetaCodec;
+use lunix_iface::space::{SpaceGate, SpaceKind};
 use lunix_iface::{Error, Result};
 
 use super::atomic::write_atomic;
@@ -171,6 +172,8 @@ macro_rules! counters {
 }
 
 counters! {
+    /// Sidecars not written: the space gate did not take the bytes.
+    skipped_space,
     /// Sidecars written.
     puts,
     /// Writes that failed (nothing changed).
@@ -197,6 +200,8 @@ pub struct Sidecars {
     sizes: Mutex<BTreeMap<ObjId, u64>>,
     write: Mutex<()>,
     counters: Counters,
+    /// The gate the files are charged to (`Cache`); none for a bare set.
+    space: Option<Arc<dyn SpaceGate>>,
 }
 
 impl std::fmt::Debug for Sidecars {
@@ -275,7 +280,46 @@ impl Sidecars {
             sizes: Mutex::new(sizes),
             write: Mutex::new(()),
             counters,
+            space: None,
         })
+    }
+
+    /// [`open`](Self::open), with the files charged to `Cache`: what exists is
+    /// charged now (`charge`, no limit check), each [`put`](Self::put) is
+    /// `try_charge`d first and skipped with `NoSpace` when the gate does not
+    /// take it, and a removal or a replacement releases the bytes it frees.
+    ///
+    /// # Errors
+    /// As `open`; the gate's error from the charge.
+    pub fn open_with_gate(
+        io: Arc<dyn SlabIo>,
+        volume_dir: &Path,
+        space: Arc<dyn SpaceGate>,
+    ) -> Result<Self> {
+        let mut s = Self::open(io, volume_dir)?;
+        space.charge(SpaceKind::Cache, s.stats().bytes)?;
+        s.space = Some(space);
+        Ok(s)
+    }
+
+    fn release(&self, bytes: u64) {
+        if let (Some(g), true) = (&self.space, bytes > 0) {
+            g.release(SpaceKind::Cache, bytes);
+        }
+    }
+
+    /// Removes every sidecar and releases their bytes.
+    ///
+    /// # Errors
+    /// The host error of the first removal that failed; the others were tried.
+    pub fn reset(&self) -> Result<()> {
+        let mut first: Option<Error> = None;
+        for id in self.ids() {
+            if let Err(e) = self.remove(id) {
+                first.get_or_insert(e);
+            }
+        }
+        first.map_or(Ok(()), Err)
     }
 
     /// Persists the footer of container `id`: its trailer and the envelope as
@@ -294,7 +338,16 @@ impl Sidecars {
         let bytes = encode(trailer, envelope).map_err(|_| Error::Invalid {
             why: "sidecar envelope differs from its trailer",
         })?;
-        let _w = lock(&self.write);
+        let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+        // The gate first, with no sidecar lock held (the ladder's thread takes
+        // its own locks while it holds the gate's).
+        if let Some(g) = &self.space {
+            if !g.try_charge(SpaceKind::Cache, len)? {
+                self.counters.skipped_space.fetch_add(1, Ordering::Relaxed);
+                return Err(Error::NoSpace);
+            }
+        }
+        let w = lock(&self.write);
         let wrote = write_atomic(
             &*self.io,
             &self.dir,
@@ -307,12 +360,15 @@ impl Sidecars {
         match wrote {
             Ok(()) => {
                 self.counters.puts.fetch_add(1, Ordering::Relaxed);
-                let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
-                lock(&self.sizes).insert(id, len);
+                let replaced = lock(&self.sizes).insert(id, len);
+                drop(w);
+                self.release(replaced.unwrap_or(0));
                 Ok(())
             }
             Err(e) => {
                 self.counters.put_failures.fetch_add(1, Ordering::Relaxed);
+                drop(w);
+                self.release(len);
                 Err(e.into())
             }
         }
@@ -369,18 +425,23 @@ impl Sidecars {
     /// # Errors
     /// The host error.
     pub fn remove(&self, id: ObjId) -> Result<bool> {
-        let _w = lock(&self.write);
+        let w = lock(&self.write);
         match self.io.remove(&self.dir.join(file_name(id))) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                lock(&self.sizes).remove(&id);
+                let recorded = lock(&self.sizes).remove(&id);
+                drop(w);
+                self.release(recorded.unwrap_or(0));
                 return Ok(false);
             }
             Err(e) => return Err(e.into()),
         }
-        lock(&self.sizes).remove(&id);
+        let recorded = lock(&self.sizes).remove(&id);
         self.counters.removed.fetch_add(1, Ordering::Relaxed);
-        self.io.sync_dir(&self.dir)?;
+        let synced = self.io.sync_dir(&self.dir);
+        drop(w);
+        self.release(recorded.unwrap_or(0));
+        synced?;
         Ok(true)
     }
 

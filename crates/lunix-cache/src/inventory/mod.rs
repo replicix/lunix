@@ -290,6 +290,24 @@ impl Inventory {
         self.change(|st| st.entries.remove(&seg).is_some())
     }
 
+    /// Forgets everything: removes the file, syncs the directory and empties
+    /// the memory (`listed` is false again). Returns after the removal is
+    /// durable; on a host error nothing changed.
+    ///
+    /// # Errors
+    /// The host error.
+    pub fn reset(&self) -> Result<()> {
+        let _w = lock(&self.write);
+        match self.io.remove(&self.dir.join(INVENTORY_FILE)) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+        self.io.sync_dir(&self.dir)?;
+        *lock(&self.state) = Inner::default();
+        Ok(())
+    }
+
     /// Replaces the contents with one paged LIST of `segments/`.
     ///
     /// `list(start_after)` returns the next page (`start_after` is the `next`

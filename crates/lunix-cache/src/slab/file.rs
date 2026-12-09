@@ -125,6 +125,12 @@ impl Appender {
         self.active.as_ref().map(|a| a.n)
     }
 
+    /// Stops appending to the active file (it was deleted); the next append
+    /// starts a new file. Numbers are never reused.
+    pub fn forget_active(&mut self) {
+        self.active = None;
+    }
+
     /// The number the next new file gets.
     pub fn next_file(&self) -> u32 {
         self.next
