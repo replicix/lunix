@@ -234,10 +234,39 @@ fn sidecars_do_not_outgrow_the_cache() {
         for s in &segs {
             assert_eq!(inv.get(*s).map(|e| e.state), Some(State::Evicted), "{f:?}");
         }
-        // The cache pass drops no sidecar of a segment that is still local.
+        // A segment in the door: proven and prepared, so its file, its record
+        // and its sidecar are all there, and the unlink has not happened.
+        // The cache pass keeps its sidecar (Fable D-S1); once the unlink is
+        // committed a second pass drops it.
         let live = b.seal(&f, 9, 2);
         b.upload(live);
-        assert_eq!(ce.evict(u64::MAX, &|| ev.local_commit_segments()).expect("p"), Freed(0));
-        assert!(b.is_local(live));
+        let batch = b
+            .tier
+            .evict_prepare(vec![b.tier.proven_ticket(live)])
+            .expect("prepare");
+        assert_eq!(batch.ready(), vec![live], "{f:?}: prepared");
+        assert!(b.is_local(live), "{f:?}: the file is still there");
+        assert_eq!(
+            inv.get(live).map(|e| e.state),
+            Some(State::Evicted),
+            "{f:?}: the record is written"
+        );
+        assert!(sidecars.ids().contains(&live), "{f:?}: the sidecar is written");
+        let dropped = ce.stats().sidecars_dropped;
+        assert_eq!(
+            ce.evict(u64::MAX, &|| ev.local_commit_segments()).expect("pass"),
+            Freed(0),
+            "{f:?}"
+        );
+        assert!(sidecars.ids().contains(&live), "{f:?}: a local segment keeps its sidecar");
+        assert_eq!(ce.stats().sidecars_dropped, dropped, "{f:?}");
+        let results = b.tier.evict_commit(batch);
+        assert!(results.iter().all(|(_, r)| r.is_ok()), "{f:?}: {results:?}");
+        assert!(!b.is_local(live), "{f:?}: unlinked");
+        let Freed(got) = ce
+            .evict(u64::MAX, &|| ev.local_commit_segments())
+            .expect("second pass");
+        assert!(got > 0, "{f:?}: the sidecar is reclaimable now");
+        assert!(!sidecars.ids().contains(&live), "{f:?}: and was dropped");
     }
 }
