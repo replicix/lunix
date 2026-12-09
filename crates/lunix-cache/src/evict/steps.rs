@@ -43,6 +43,7 @@ use crate::tier::{CacheEvents, TieredSegments};
 use super::cache::{CacheConfig, CacheEvictor, CacheStats};
 use super::marks::Marks;
 use super::segment::{SegmentConfig, SegmentEvictor, SegmentStats};
+use super::trickle::Trickle;
 use super::{Evidence, Role};
 
 /// The attach guard: the checks that only the daemon can make (the epoch is
@@ -86,6 +87,16 @@ pub struct EvictStats {
     pub cache_steps: u64,
     /// `EvictSynced` steps run.
     pub synced_steps: u64,
+    /// Trickle ticks started.
+    pub trickle_ticks: u64,
+    /// Trickle slices run.
+    pub trickle_slices: u64,
+    /// Ticks that stopped because a waiter is parked (the ladder works).
+    pub trickle_waiter_skips: u64,
+    /// Ticks that stopped because a step held the pass mutex.
+    pub trickle_busy_skips: u64,
+    /// Bytes the trickle freed.
+    pub trickle_freed: u64,
     /// The slab-entry pass.
     pub cache: CacheStats,
     /// The segment pass.
@@ -100,6 +111,11 @@ pub(super) struct Counters {
     pub(super) pass_busy: AtomicU64,
     pub(super) cache_steps: AtomicU64,
     pub(super) synced_steps: AtomicU64,
+    pub(super) trickle_ticks: AtomicU64,
+    pub(super) trickle_slices: AtomicU64,
+    pub(super) trickle_waiter_skips: AtomicU64,
+    pub(super) trickle_busy_skips: AtomicU64,
+    pub(super) trickle_freed: AtomicU64,
 }
 
 pub(super) fn bump(c: &AtomicU64) {
@@ -120,6 +136,7 @@ pub struct Evictor {
     pub(super) segments: SegmentEvictor,
     enabled: bool,
     pub(super) pass: Mutex<()>,
+    trickle: Trickle,
     pub(super) counters: Counters,
 }
 
@@ -227,10 +244,13 @@ impl Evictor {
             segments,
             enabled,
             pass: Mutex::new(()),
+            trickle: Trickle::default(),
             counters: Counters::default(),
         });
         if enabled {
             ev.tier.set_events(Arc::new(Feed(Arc::downgrade(&ev))))?;
+            ev.trickle
+                .start(Arc::downgrade(&ev), cfg.trickle_interval)?;
         }
         Ok(ev)
     }
@@ -248,9 +268,13 @@ impl Evictor {
         );
     }
 
-    /// Sets the role (and the segment pass's). Idempotent.
+    /// Sets the role. Idempotent; arming wakes the trickle.
     pub fn set_role(&self, role: Role) {
+        let was = self.segments.role();
         self.segments.set_role(role);
+        if was == Role::Store && role == Role::Cache {
+            self.trickle.wake();
+        }
     }
 
     /// The role now.
@@ -273,6 +297,11 @@ impl Evictor {
             pass_busy: get(&c.pass_busy),
             cache_steps: get(&c.cache_steps),
             synced_steps: get(&c.synced_steps),
+            trickle_ticks: get(&c.trickle_ticks),
+            trickle_slices: get(&c.trickle_slices),
+            trickle_waiter_skips: get(&c.trickle_waiter_skips),
+            trickle_busy_skips: get(&c.trickle_busy_skips),
+            trickle_freed: get(&c.trickle_freed),
             cache: self.cache.stats(),
             segments: self.segments.stats(),
         }
@@ -286,6 +315,12 @@ impl Evictor {
     /// The segment pass.
     pub fn segments(&self) -> &SegmentEvictor {
         &self.segments
+    }
+
+    /// Stops the trickle thread and joins it. Idempotent. The steps stay
+    /// registered and still work; the gate's own shutdown drops them.
+    pub fn shutdown(&self) {
+        self.trickle.stop();
     }
 
     /// True when nothing may be evicted now; the cause is counted.

@@ -11,6 +11,7 @@ pub mod restart;
 mod s3fifo;
 mod segment;
 mod steps;
+mod trickle;
 
 pub use cache::{CacheConfig, CacheEvictor, CacheStats};
 pub use evidence::{Evidence, EvidenceStats, Pin, PinReason, PinSet, Verdict};
