@@ -226,7 +226,7 @@ Runs A0 to C: the commit messages of those runs record gates and no mutation res
 - **A sidecar proves a footer's content, not that the object still exists.** M14's eligibility rule must not take a sidecar as presence across a foreign tenure (also in the doc
   comment of `footer_shows`).
 
-- **Lock order (fix round, review 30 N1, review 31 S5).** The persist gate, then a slab / inventory / sidecar lock, then the space gate's mutex, which is a leaf. The inserts call
+- **Lock order (fix round, review 30 N1, R-N3, review 31 S5).** The persist gate, then the flight map, then a slab `state` / inventory / sidecar lock or the `SegGens` mutex, then the space gate's mutex, which is a leaf (`reject_key` takes the flight map under the persist gate held for writing). The inserts call
   `try_charge` with the persist gate held for reading; that is safe because `try_charge` and `release` take the gate's state mutex for a ledger edit only and call nothing while they
   hold it, and the ladder's steps run with it dropped. The comment in `tier/core.rs` said the opposite and is corrected (carry item 6 states what M12 must keep).
 - **Waits under the persist gate (review 30 N2, N14).** `persist_extent` holds the gate for reading across a slab roll, which includes the checkpoint write and `fdatasync`, so
@@ -256,6 +256,9 @@ Runs A0 to C: the commit messages of those runs record gates and no mutation res
    (until then the cache stops at the soft mark through `try_charge`); `Slab::{remove, remove_segment, maintain_step}` run on the ladder thread and never call `reserve`.
    **Lock-order constraint** (review 30 rulings, review 31 S5): an `EvictCache` step may take the persist gate and the slab locks, because the gate runs its steps without its state
    mutex. That property of `lunix-space` must stay, and a step must never be called from inside `reserve`, `charge`, `try_charge` or `release`.
+   **A delete that set the mark and then failed** (review 30 S3 order: the mark first, then the sidecar and inventory steps, the local file kept) leaves a live segment whose fetches
+   persist nothing until the next restart; if M12 evicted it in that state its reads would work and cache nothing. M12 must not evict a segment through `TieredSegments::delete`, and a
+   condemned segment whose delete failed must not be evicted.
 7. **M3 follow-ups**: a bounded deadline or attempt limit for `Demand` reads (S11); `head` uses the `Demand` pool (N8).
 8. **M16**: build the tier after the space gate (a tier no longer has to be built once per gate: a slab and the sidecars give their charge back when dropped); supply `gc_remote_grace`;
    surface `MissStatus.remote_trusted` in the status and the detach decision; pass the tier's `gc()` view **and `packs().gc()`** to GC and `lunixd check` (they look up the slab and
@@ -274,6 +277,19 @@ Runs A0 to C: the commit messages of those runs record gates and no mutation res
     `Want`). `pub mod fetch, flight, footer, plan, stats, verify` of `tier`, `pub mod entry, file, index, io, scan` of `slab` and `pub mod sidecar` are public because the integration
     tests use them (the planner, the verifiers, `Fetcher`, the checkpoint codec). Until narrowed, M11, M12 or M16 code could call `Fetcher::range` or the slab file codecs and bypass the
     flights, the verify step or the persist gate.
+12. **M14** (review 30 S7, R-N2): the delete-mark set of `SegGens` grows by one `(kind, id)` entry per `delete` for the life of the process (`reset` does not clear it; the failed-cut
+    deletes of destage add entries too). M14 clears the mark of a segment once its remote DELETE is confirmed: a fetch after that gets a 404 and has nothing to persist. That is
+    the bound of the set.
+13. **M12** (review 30 N4): `cache/inventory/mod.rs` change: when the rename succeeded and the directory sync failed, disk holds the new state and RAM the old, and a later `forget` of a
+    record only disk has returns `Ok(false)` and writes nothing. Keep a "disk unknown" flag that forces the next change to write.
+14. **M13** (review 30 N5): `Sidecars::reset` removes the ids of its `sizes` map, not what is in the directory, so a sidecar whose put failed after the rename survives a reset. List the
+    directory instead. Reconcile (e) calls `reset`, so M13 needs it.
+15. **M12** (review 30 N6): a slab file shorter than `valid_len` is truncated below it; if the recovery checkpoint then fails the old checkpoint stays, and after later appends the next
+    open starts its tail scan inside an entry (misses and a second truncation, never served bytes). Remove `slab.idx` when that checkpoint fails.
+16. **M16** (review 30 N13): the collector's `JoinHandle` is never observed; if `dispatch` panicked, flights already in the map would time out for every later reader of those keys. Close
+    the flight map when the collector ends.
+17. **M12** (review 30 R-N5): a whole GET holds its keys across the sidecar write, so a reader that joins a finished flight in that time gets its bytes even when the flight was refused
+    meanwhile, and is refused again. `join_or_create` could treat a flight with `rejected` set as absent. Cost only, never wrong data.
 
 ## Fix round (reviews 30 and 31)
 
@@ -296,12 +312,17 @@ round on the same branch, with the lead's rulings (S1 of Fable = S4b of Opus; th
 | Fable S8: `trust_again` only when the reset succeeded | `fe02e264`. Test `a_failed_reset_does_not_trust_the_bucket_again`. The durable redo record for reset: carried (M13, item 1) |
 | Fable N1 | `6bf42107` (the comment names the real rule) |
 | Fable N12: S15 on resume | `83c69587`: the same refusal in `plan_for_open` (`refuse_lean_keyed`, one function for both); `ownership.toml` gains `resume.rs`. Test `an_intent_on_a_lean_keyed_volume_is_not_resumed`. `TierConfig.id_len` from the descriptor: carried (item 8) |
+| Fable R1: a losing twin that succeeds removed the flight's key before the winner inserted | `d33aab55`: `deliver` leaves the slot `Done` when its `complete` lost; the winner's `release` or its guard's drop removes the key. Test `a_twin_that_lost_leaves_the_key_to_the_winner` (red with the fix reverted: "the twin removed the winner's key") |
+| Fable R-N1: `Lead::finish` completed the slot before it removed the key | `d33aab55`: key first, as for extent flights. No existing test shows the old order (the mutation left all 63 lib tests and the integration tests green); not covered |
+| Fable R-N2, R-N3 | `d33aab55` and this report: carry item 12; the lock-order comment and paragraph name the full order |
+| Fable R-N4: `GenState::refs` read only by a test helper | not taken: the tests assert the token count through it, so it is not a one-liner |
+| Fable R-N5 | carry item 17 |
 | Fable N3 (= Opus N4) | `77efdf98`: a footer leader removes only its own slot. Unit test |
 | Fable N7 | `6bf42107` (the comment) |
 | Fable N9: `ReadOnly` is a skip | `a762a773` (slab and sidecar). Test `a_read_only_gate_is_a_skipped_insert_not_a_failure` |
 | Fable N2, N14, N11 | report statements (above) |
 | Fable N8, N10 | carried (items 8, 10) |
-| Fable N4 (inventory "disk unknown" flag), N5 (sidecar `reset` from the directory), N6 (remove `slab.idx` when the recovery checkpoint fails), N13 (close the flight map when the collector ends) | not taken: none is a one-liner, and each needs a failure-injection test of its own. They are small follow-ups for M12 |
+| Fable N4 (inventory "disk unknown" flag), N5 (sidecar `reset` from the directory), N6 (remove `slab.idx` when the recovery checkpoint fails), N13 (close the flight map when the collector ends) | not taken: none is a one-liner, and each needs a failure-injection test of its own. Carried as items 13 (N4, M12), 14 (N5, M13), 15 (N6, M12) and 16 (N13, M16) |
 | Opus S1: the whole GET persists the sidecar | `b05035a0`, after authentication and the `seg_hash` check, with the claim of the first flight, after the waiters were answered. `whole_segment_over_half` (sidecar present, `footer()` then makes zero requests) and `whole_segment_seg_hash_checked` (none on a hash failure). This removes a design item that runs A to D had not built and not listed |
 | Opus S2: `TieredPacks` has no class views | `c8e4124a`: `demand()`, `gc()`, `prefetch()`, `class()`, and `packs()` of a view carries its class. Test `the_gc_view_of_the_packs_never_inserts_a_node` |
 | Opus S3: `size()` answers an unauthenticated size for an evicted segment | carried (item 9) |
