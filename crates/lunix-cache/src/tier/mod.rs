@@ -5,6 +5,8 @@
 //! cached, and [`footer`] opens and checks a container's trailer and footer.
 //! They take bytes and return a verdict; none of them does I/O.
 
+pub mod fetch;
 pub mod footer;
 pub mod plan;
+pub mod stats;
 pub mod verify;
