@@ -23,7 +23,7 @@ use bytes::Bytes;
 use lunix_format::segment::ContainerKind;
 use lunix_format::{ObjId, VolumeUuid};
 use lunix_iface::{Error, Result};
-use lunix_s3::{AsyncBackend, Backend, ObjectKey, ReadClass};
+use lunix_s3::{AsyncBackend, ObjectKey, ReadClass};
 
 use super::footer::object_name;
 use super::stats::{add, bump, Counters};
@@ -61,9 +61,13 @@ pub struct Fetcher {
 
 impl Fetcher {
     /// A fetcher over `backend`, scoped to `volume`.
-    pub(crate) fn new(backend: &Backend, volume: &VolumeUuid, counters: Arc<Counters>) -> Self {
+    pub(crate) fn new(
+        backend: &AsyncBackend,
+        volume: &VolumeUuid,
+        counters: Arc<Counters>,
+    ) -> Self {
         Self {
-            be: backend.asynch().for_volume(volume),
+            be: backend.for_volume(volume),
             counters,
         }
     }

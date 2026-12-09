@@ -73,10 +73,6 @@ counters! {
     footer_gets,
     /// Footers served from a local container.
     footer_local,
-    /// Sidecars not written: the space gate did not take the bytes.
-    sidecar_skipped_space,
-    /// Sidecars the host failed to write.
-    sidecar_put_failures,
     /// Request tasks that panicked (the flights were freed by their guard).
     flight_tasks_panicked,
 }

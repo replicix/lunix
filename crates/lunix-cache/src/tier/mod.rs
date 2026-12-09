@@ -4,6 +4,37 @@
 //! requests, [`verify`] checks the bytes of one extent before anything is
 //! cached, and [`footer`] opens and checks a container's trailer and footer.
 //! They take bytes and return a verdict; none of them does I/O.
+//!
+//! The rest is the tier itself:
+//!
+//! * [`TieredSegments`] wraps the local store of the volume and serves a read
+//!   from, in order, the local sealed segments, the slab, and the bucket. A
+//!   bucket read goes through the single flight of [`flight`], the collector
+//!   and the planner, and only extents that pass [`verify`] are served or
+//!   cached. `read_extent_cached` never reaches the bucket (a dedup
+//!   confirmation must not wait on it).
+//! * The three views ([`TieredSegments::demand`], [`gc`](TieredSegments::gc),
+//!   [`prefetch`](TieredSegments::prefetch)) choose the class of the bucket
+//!   reads: only `Demand` is hedged, and the `gc()` view looks the slab up but
+//!   never inserts (S1).
+//! * With no backend the tier is a **pure pass-through** (Q9): it creates no
+//!   `cache/`, charges no `Cache`, and every call is the local store's.
+//!
+//! # Threads
+//!
+//! The trait methods are blocking and run on the engine's helper threads (a
+//! queue thread never calls them). The bucket side runs as tasks of the
+//! collector, owned by one `JoinSet`, on the runtime the dependencies name;
+//! `shutdown` wakes every waiter and aborts them. The `*_async` methods are
+//! the same reads for callers that are already on that runtime (tests under
+//! paused time).
+//!
+//! # Lean volumes (S15)
+//!
+//! With `id_len = 0` every map entry carries no id prefix, so the engine
+//! cannot tell an authentic extent swapped to the wrong hint from the right
+//! one (R1). A volume keyed by a secret (`integrity`, `encrypted`) is refused
+//! a backend: [`TierError::LeanKeyed`]. `plain` is exempt.
 
 pub mod fetch;
 pub mod flight;
@@ -11,3 +42,555 @@ pub mod footer;
 pub mod plan;
 pub mod stats;
 pub mod verify;
+
+mod core;
+mod run;
+
+use std::future::Future;
+use std::path::PathBuf;
+use std::sync::atomic::AtomicU64;
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
+
+use bytes::Bytes;
+use lunix_format::segment::FooterBody;
+use lunix_format::{CryptoMode, Hint, IdLen, SegId, VolumeUuid};
+use lunix_iface::clock::Clock;
+use lunix_iface::crypto::{ExtentCodec, MetaCodec};
+use lunix_iface::space::SpaceGate;
+use lunix_iface::store::{ExtentLocation, PackRead, SegmentInfo, SegmentStore, SegmentWriter};
+use lunix_iface::sync::AuthorityState;
+use lunix_iface::{Error, Result};
+use lunix_s3::{AsyncBackend, ReadClass};
+use tokio::runtime::Handle;
+use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
+
+use crate::inventory::{Inventory, InventoryStats};
+use crate::slab::entry::Key;
+use crate::slab::io::SlabIo;
+use crate::slab::{Slab, SlabConfig, SlabStats};
+
+use self::core::{lock, Core, Grace, Remote};
+use self::fetch::Fetcher;
+use self::flight::{collect, FlightMap, Item, SegGens};
+use self::run::Dispatcher;
+use self::stats::Counters;
+pub use self::stats::MissStats;
+
+/// What a tier is built from. The library builds none of it: the daemon
+/// (M16) and the tests do.
+pub struct TierDeps {
+    /// The volume's local sealed segments.
+    pub local: Arc<dyn SegmentStore>,
+    /// The volume's local map packs.
+    pub local_packs: Arc<dyn PackRead>,
+    /// The bucket, if the volume has one (`Backend::asynch().clone()` of the
+    /// blocking facade; the tier runs on the async core, F6). `None` makes the
+    /// tier a pure pass-through: no `cache/` is created and nothing is
+    /// charged.
+    pub backend: Option<AsyncBackend>,
+    /// The volume's uuid: the bucket keys are its.
+    pub volume: VolumeUuid,
+    /// The runtime of the bucket side (the collector and the request tasks).
+    pub runtime: Handle,
+    /// The volume's extent codec (tag and id checks).
+    pub codec: Arc<dyn ExtentCodec>,
+    /// The volume's metadata codec (footers).
+    pub meta: Arc<dyn MetaCodec>,
+    /// The space gate. Build the tier after it: the slab and the sidecars
+    /// charge what exists to `Cache` at open.
+    pub space: Arc<dyn SpaceGate>,
+    /// The lease state, for the fence grace.
+    pub authority: Arc<dyn AuthorityState>,
+    /// The clock of the grace.
+    pub clock: Arc<dyn Clock>,
+    /// File access of the cache files ([`crate::slab::io::OsIo`] outside
+    /// tests).
+    pub io: Arc<dyn SlabIo>,
+    /// The volume directory; the tier owns `cache/` in it.
+    pub dir: PathBuf,
+}
+
+impl std::fmt::Debug for TierDeps {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TierDeps")
+            .field("dir", &self.dir)
+            .field("backend", &self.backend.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+/// How a tier is tuned. None of it has a default: the caller names each.
+#[derive(Clone, Copy, Debug)]
+pub struct TierConfig {
+    /// The volume's chunk size.
+    pub chunk_size: u32,
+    /// The volume's map id-prefix length (S15).
+    pub id_len: IdLen,
+    /// How long a read waits for the bucket before it gives up with an error
+    /// (`VolumeJson.read_timeout_ms`, at least a second). The request goes on.
+    pub read_timeout: Duration,
+    /// How long after the last `valid_until` a fenced tier trusts the bucket
+    /// (`gc_remote_grace`, 240 s).
+    pub remote_grace: Duration,
+    /// Messages the collector's queue holds: the read helpers plus the
+    /// prefetch cap. A read that finds it full waits inside its deadline.
+    pub pending_max: usize,
+    /// Bytes of a slab file (64 MiB; tests use 1 MiB).
+    pub slab_file_len: u64,
+}
+
+/// Why a tier cannot be built.
+#[derive(Debug, thiserror::Error)]
+pub enum TierError {
+    /// A lean volume (`id_len = 0`) in a keyed mode cannot use a backend: its
+    /// reads cannot check an extent against the map's id prefix, so a hostile
+    /// bucket could serve any authentic extent of equal length at a hint.
+    #[error("a backend cannot be used on a lean (id_len 0) volume in {mode} mode")]
+    LeanKeyed {
+        /// `integrity` or `encrypted`.
+        mode: &'static str,
+    },
+    /// The configuration is not usable.
+    #[error("tier configuration: {0}")]
+    Config(&'static str),
+    /// The cache files, or the gate, failed.
+    #[error(transparent)]
+    Store(#[from] Error),
+}
+
+impl From<TierError> for Error {
+    fn from(e: TierError) -> Self {
+        match e {
+            TierError::LeanKeyed { mode: "integrity" } => Error::Invalid {
+                why: "a backend cannot be used on a lean volume in integrity mode",
+            },
+            TierError::LeanKeyed { .. } => Error::Invalid {
+                why: "a backend cannot be used on a lean volume in encrypted mode",
+            },
+            TierError::Config(why) => Error::Invalid { why },
+            TierError::Store(e) => e,
+        }
+    }
+}
+
+/// The tier's figures.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MissStatus {
+    /// False once the bucket was found past the fence grace; stays false until
+    /// `reset` (for the daemon's status and for a detach).
+    pub remote_trusted: bool,
+    /// The tier's counters.
+    pub miss: MissStats,
+    /// The slab, when there is a backend.
+    pub slab: Option<SlabStats>,
+    /// The inventory, when there is a backend.
+    pub inventory: Option<InventoryStats>,
+}
+
+struct Shared {
+    core: Arc<Core>,
+    tx: Option<mpsc::Sender<Vec<Item>>>,
+    task: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl Shared {
+    fn stop(&self) {
+        self.core.flights.close();
+        if let Some(t) = lock(&self.task).take() {
+            t.abort();
+        }
+    }
+}
+
+impl Drop for Shared {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// The volume's segments with a bucket behind them. Clones share everything;
+/// the class of a clone is that of its view.
+#[derive(Clone)]
+pub struct TieredSegments {
+    shared: Arc<Shared>,
+    class: ReadClass,
+}
+
+impl std::fmt::Debug for TieredSegments {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TieredSegments")
+            .field("class", &self.class)
+            .finish_non_exhaustive()
+    }
+}
+
+fn mode_name(m: CryptoMode) -> Option<&'static str> {
+    match m {
+        CryptoMode::Plain => None,
+        CryptoMode::Integrity => Some("integrity"),
+        CryptoMode::Encrypted => Some("encrypted"),
+    }
+}
+
+impl TieredSegments {
+    /// Builds the tier (opens the slab, the inventory and, with a backend,
+    /// starts the collector).
+    ///
+    /// # Errors
+    /// [`TierError::LeanKeyed`] for a backend on a lean volume in a keyed mode
+    /// (S15); `Config` for an unusable configuration; the host's or the
+    /// gate's error from opening the cache files.
+    pub fn new(deps: TierDeps, cfg: TierConfig) -> std::result::Result<Self, TierError> {
+        if cfg.pending_max == 0 {
+            return Err(TierError::Config("pending_max is zero"));
+        }
+        if cfg.read_timeout.is_zero() {
+            return Err(TierError::Config("read_timeout is zero"));
+        }
+        if cfg.chunk_size == 0 {
+            return Err(TierError::Config("chunk_size is zero"));
+        }
+        let mode = deps.codec.mode();
+        if deps.backend.is_some() && cfg.id_len == IdLen::Zero {
+            if let Some(mode) = mode_name(mode) {
+                return Err(TierError::LeanKeyed { mode });
+            }
+        }
+        let ovh = mode.extent_ovh();
+        let counters = Arc::new(Counters::default());
+        let remote = match &deps.backend {
+            None => None,
+            Some(be) => {
+                let slab = Slab::open(
+                    Arc::clone(&deps.io),
+                    &deps.dir,
+                    SlabConfig::new(ovh).with_file_len(cfg.slab_file_len),
+                    Arc::clone(&deps.space),
+                )?;
+                let inventory = Inventory::open(Arc::clone(&deps.io), &deps.dir)?;
+                Some(Remote {
+                    fetch: Fetcher::new(be, &deps.volume, Arc::clone(&counters)),
+                    slab,
+                    inventory,
+                })
+            }
+        };
+        let has_remote = remote.is_some();
+        let core = Arc::new(Core {
+            local: deps.local,
+            local_packs: deps.local_packs,
+            remote,
+            codec: deps.codec,
+            meta: deps.meta,
+            cfg,
+            ovh,
+            counters,
+            flights: Arc::new(FlightMap::default()),
+            gens: Arc::new(SegGens::default()),
+            gate: RwLock::new(()),
+            reset_gen: AtomicU64::new(0),
+            grace: Grace::new(deps.authority, deps.clock, cfg.remote_grace),
+            rt: deps.runtime.clone(),
+        });
+        let (tx, task) = if has_remote {
+            let (tx, rx) = mpsc::channel(cfg.pending_max);
+            let d = Arc::new(Dispatcher {
+                core: Arc::clone(&core),
+            });
+            (Some(tx), Some(deps.runtime.spawn(collect(rx, d))))
+        } else {
+            (None, None)
+        };
+        Ok(Self {
+            shared: Arc::new(Shared {
+                core,
+                tx,
+                task: Mutex::new(task),
+            }),
+            class: ReadClass::Demand,
+        })
+    }
+
+    fn with_class(&self, class: ReadClass) -> Self {
+        Self {
+            shared: Arc::clone(&self.shared),
+            class,
+        }
+    }
+
+    /// The view of guest reads: `Demand`, hedged, and the slab is filled.
+    #[must_use]
+    pub fn demand(&self) -> Self {
+        self.with_class(ReadClass::Demand)
+    }
+
+    /// The view of GC and compaction (and `lunixd check`): class `Gc`, never
+    /// hedged; the slab is looked up but never filled (S1).
+    #[must_use]
+    pub fn gc(&self) -> Self {
+        self.with_class(ReadClass::Gc)
+    }
+
+    /// The view of readahead: class `Prefetch`, never hedged.
+    #[must_use]
+    pub fn prefetch(&self) -> Self {
+        self.with_class(ReadClass::Prefetch)
+    }
+
+    /// The class this view reads with.
+    pub fn class(&self) -> ReadClass {
+        self.class
+    }
+
+    /// The tier's slab (for the eviction ladder, M12, and the tests); `None`
+    /// without a backend.
+    pub fn slab(&self) -> Option<&Slab> {
+        self.shared.core.remote.as_ref().map(|r| &r.slab)
+    }
+
+    /// The tier's inventory (M12 marks a segment evicted through it before it
+    /// unlinks the file; M14 forgets one before the remote DELETE); `None`
+    /// without a backend.
+    pub fn inventory(&self) -> Option<&Inventory> {
+        self.shared.core.remote.as_ref().map(|r| &r.inventory)
+    }
+
+    /// Flights not yet released: requests whose waiters may already have their
+    /// bytes but whose slab insert is not done. Zero means everything that was
+    /// asked for is settled (the tests wait for it before they look at the
+    /// slab).
+    pub fn in_flight(&self) -> usize {
+        self.shared.core.flights.len()
+    }
+
+    /// The tier's counters.
+    pub fn stats(&self) -> MissStats {
+        self.shared.core.counters.snapshot()
+    }
+
+    /// The counters and the state of the cache files.
+    pub fn status(&self) -> MissStatus {
+        let c = &self.shared.core;
+        MissStatus {
+            remote_trusted: c.grace.remote_trusted(),
+            miss: c.counters.snapshot(),
+            slab: c.remote.as_ref().map(|r| r.slab.stats()),
+            inventory: c.remote.as_ref().map(|r| r.inventory.stats()),
+        }
+    }
+
+    /// Wakes every waiter with `Closed`, stops the bucket side, and
+    /// checkpoints the slab. Later reads that need the bucket fail with
+    /// `Closed`; local reads go on.
+    ///
+    /// # Errors
+    /// The host error of the checkpoint.
+    pub fn shutdown(&self) -> Result<()> {
+        self.shared.stop();
+        match &self.shared.core.remote {
+            Some(r) => r.slab.shutdown(),
+            None => Ok(()),
+        }
+    }
+
+    /// Runs `fut` on the tier's runtime from a blocking thread.
+    fn block<T>(&self, fut: impl Future<Output = T>) -> Result<T> {
+        if Handle::try_current().is_ok() {
+            return Err(Error::Refused {
+                why: "blocking call on a runtime thread",
+            });
+        }
+        Ok(self.shared.core.rt.block_on(fut))
+    }
+
+    fn hint_ok(&self, hint: &Hint) -> Result<()> {
+        if hint.clen == 0 || hint.clen > self.shared.core.cfg.chunk_size {
+            return Err(Error::Corrupt {
+                what: "extent",
+                detail: "hint length is out of range",
+            });
+        }
+        Ok(())
+    }
+
+    /// The bucket reads of `keys`, on the calling thread.
+    fn fetch_blocking(&self, keys: &[Key]) -> Result<Vec<Result<Bytes>>> {
+        let Some(tx) = &self.shared.tx else {
+            return Ok(keys
+                .iter()
+                .map(|_| Err(Error::NotFound { what: "extent" }))
+                .collect());
+        };
+        let core = &self.shared.core;
+        self.block(core.fetch_extents(tx, keys, self.class))
+    }
+
+    /// Reads several extents at once: what is local or cached is read in
+    /// place and everything else is presented to the planner as one set, so
+    /// neighbours merge into one request (readahead and the tests use it).
+    /// One result per hint, in order.
+    pub fn read_batch(&self, hints: &[Hint]) -> Vec<Result<Vec<u8>>> {
+        let core = &self.shared.core;
+        let mut out: Vec<Option<Result<Vec<u8>>>> = hints.iter().map(|_| None).collect();
+        let mut misses: Vec<usize> = Vec::new();
+        for (i, h) in hints.iter().enumerate() {
+            let mut v = Vec::new();
+            let r = if core.remote.is_none() {
+                core.local.read_extent(h, &mut v).map(|()| true)
+            } else {
+                core.lookup(h, &mut v)
+            };
+            match r {
+                Ok(true) => out[i] = Some(Ok(v)),
+                Ok(false) => match self.hint_ok(h) {
+                    Ok(()) => misses.push(i),
+                    Err(e) => out[i] = Some(Err(e)),
+                },
+                Err(e) => out[i] = Some(Err(e)),
+            }
+        }
+        if !misses.is_empty() {
+            let keys: Vec<Key> = misses.iter().map(|&i| Key::data(&hints[i])).collect();
+            match self.fetch_blocking(&keys) {
+                Ok(results) => {
+                    for (i, r) in misses.iter().zip(results) {
+                        out[*i] = Some(r.map(|b| b.to_vec()));
+                    }
+                }
+                Err(e) => {
+                    let fe = flight::FlightError::from(&e);
+                    for &i in &misses {
+                        out[i] = Some(Err(fe.into()));
+                    }
+                }
+            }
+        }
+        out.into_iter()
+            .map(|o| o.unwrap_or_else(|| Err(fetch::remote_failed())))
+            .collect()
+    }
+
+    /// [`read_batch`](Self::read_batch) for a caller on the tier's runtime.
+    pub async fn read_batch_async(&self, hints: &[Hint]) -> Vec<Result<Bytes>> {
+        let core = &self.shared.core;
+        let mut out: Vec<Option<Result<Bytes>>> = hints.iter().map(|_| None).collect();
+        let mut misses: Vec<usize> = Vec::new();
+        for (i, h) in hints.iter().enumerate() {
+            let hint = *h;
+            let looked = core
+                .blocking(move |c| {
+                    let mut v = Vec::new();
+                    let r = if c.remote.is_none() {
+                        c.local.read_extent(&hint, &mut v).map(|()| true)
+                    } else {
+                        c.lookup(&hint, &mut v)
+                    };
+                    r.map(|hit| hit.then_some(v))
+                })
+                .await;
+            match looked {
+                Ok(Ok(Some(v))) => out[i] = Some(Ok(Bytes::from(v))),
+                Ok(Ok(None)) => match self.hint_ok(h) {
+                    Ok(()) => misses.push(i),
+                    Err(e) => out[i] = Some(Err(e)),
+                },
+                Ok(Err(e)) | Err(e) => out[i] = Some(Err(e)),
+            }
+        }
+        if !misses.is_empty() {
+            let keys: Vec<Key> = misses.iter().map(|&i| Key::data(&hints[i])).collect();
+            let results = match &self.shared.tx {
+                Some(tx) => core.fetch_extents(tx, &keys, self.class).await,
+                None => keys
+                    .iter()
+                    .map(|_| Err(Error::NotFound { what: "extent" }))
+                    .collect(),
+            };
+            for (i, r) in misses.iter().zip(results) {
+                out[*i] = Some(r);
+            }
+        }
+        out.into_iter()
+            .map(|o| o.unwrap_or_else(|| Err(fetch::remote_failed())))
+            .collect()
+    }
+
+    /// [`SegmentStore::read_extent`] for a caller on the tier's runtime.
+    ///
+    /// # Errors
+    /// As `read_extent`.
+    pub async fn read_extent_async(&self, hint: &Hint) -> Result<Bytes> {
+        self.read_batch_async(std::slice::from_ref(hint))
+            .await
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| Err(fetch::remote_failed()))
+    }
+}
+
+impl SegmentStore for TieredSegments {
+    fn open_segment(&self) -> Result<Box<dyn SegmentWriter>> {
+        self.shared.core.local.open_segment()
+    }
+
+    fn read_extent(&self, hint: &Hint, out: &mut Vec<u8>) -> Result<()> {
+        let core = &self.shared.core;
+        if core.remote.is_none() {
+            return core.local.read_extent(hint, out);
+        }
+        if core.lookup(hint, out)? {
+            return Ok(());
+        }
+        self.hint_ok(hint)?;
+        let mut got = self.fetch_blocking(&[Key::data(hint)])?;
+        let bytes = got.pop().unwrap_or_else(|| Err(fetch::remote_failed()))?;
+        out.extend_from_slice(&bytes);
+        Ok(())
+    }
+
+    fn read_extent_cached(&self, hint: &Hint, out: &mut Vec<u8>) -> Result<()> {
+        let core = &self.shared.core;
+        if core.remote.is_none() {
+            return core.local.read_extent_cached(hint, out);
+        }
+        if core.lookup(hint, out)? {
+            Ok(())
+        } else {
+            Err(Error::NotFound { what: "extent" })
+        }
+    }
+
+    fn reject_extent(&self, hint: &Hint) {
+        if let Some(r) = &self.shared.core.remote {
+            // Best effort: a copy that stays is refused again by the same
+            // check on its next read.
+            let _removed = r.slab.remove(&Key::data(hint));
+        }
+    }
+
+    fn locate(&self, hint: &Hint) -> Result<ExtentLocation> {
+        self.shared.core.local.locate(hint)
+    }
+
+    fn footer(&self, seg: SegId) -> Result<FooterBody> {
+        self.shared.core.local.footer(seg)
+    }
+
+    fn list(&self) -> Result<Vec<SegmentInfo>> {
+        self.shared.core.local.list()
+    }
+
+    fn list_local(&self) -> Result<Vec<SegmentInfo>> {
+        self.shared.core.local.list_local()
+    }
+
+    fn size(&self, seg: SegId) -> Result<Option<u64>> {
+        self.shared.core.local.size(seg)
+    }
+
+    fn delete(&self, seg: SegId) -> Result<u64> {
+        self.shared.core.local.delete(seg)
+    }
+}

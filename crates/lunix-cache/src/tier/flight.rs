@@ -206,7 +206,7 @@ impl Drop for SegToken {
 pub(crate) struct Flight {
     key: Key,
     class: ReadClass,
-    token: SegToken,
+    token: Arc<SegToken>,
     reset_gen: u64,
     tx: watch::Sender<Option<Payload>>,
     /// Requests that carry this flight and have not ended.
@@ -223,7 +223,7 @@ impl Flight {
         Self {
             key,
             class,
-            token,
+            token: Arc::new(token),
             reset_gen,
             tx,
             attempts: AtomicUsize::new(1),
@@ -243,13 +243,20 @@ impl Flight {
     }
 
     /// The segment token (for the persist checks).
-    pub(crate) fn token(&self) -> &SegToken {
+    pub(crate) fn token(&self) -> &Arc<SegToken> {
         &self.token
     }
 
     /// Whether the verified bytes are to be inserted in the slab.
     pub(crate) fn wants_insert(&self) -> bool {
         self.insert.load(Ordering::Acquire)
+    }
+
+    /// A request that carried this flight ended without a result of its own
+    /// (it was merged into another request of the same batch, or the flight
+    /// was already done).
+    pub(crate) fn drop_attempt(&self) {
+        self.attempts.fetch_sub(1, Ordering::AcqRel);
     }
 
     /// True once a result is set.
@@ -418,6 +425,11 @@ impl RequestGuard {
             map,
             slots: flights.into_iter().map(Slot::Open).collect(),
         }
+    }
+
+    /// Slots the guard was made with.
+    pub(crate) fn len(&self) -> usize {
+        self.slots.len()
     }
 
     /// The flight of slot `i`, while it is held.

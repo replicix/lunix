@@ -104,7 +104,7 @@ fn rank(c: ReadClass) -> u8 {
     }
 }
 
-fn highest(a: ReadClass, b: ReadClass) -> ReadClass {
+pub(crate) fn highest(a: ReadClass, b: ReadClass) -> ReadClass {
     if rank(b) > rank(a) {
         b
     } else {
