@@ -7,11 +7,16 @@
 //!
 //! # Rules (plan 02, M11)
 //!
-//! * An access at chunk `c` **extends** a stream whose last chunk is within
-//!   [`NEAR`] chunks below `c` (`c - last <= NEAR`); so does an access inside
-//!   the region a sequential stream has already asked for. The same chunk
-//!   again (a guest read of 4 KiB pieces) refreshes the stream and is not a
-//!   hit. Any other access is a **seek**: it starts a new stream, and the
+//! * One guest read is **one access**, whatever its length
+//!   ([`Detector::observe_range`]: chunks `first..=end`). It **extends** a
+//!   stream whose last chunk is within [`NEAR`] chunks below `first`
+//!   (`first - last <= NEAR`, and `end > last`), for every stream alike,
+//!   sequential or not: a stray read inside a sequential stream's window is
+//!   a seek and does not take the stream over. A read that ends on a
+//!   stream's last chunk again (4 KiB pieces of one chunk) refreshes the
+//!   stream and is not a hit. A large random read therefore never makes a
+//!   stream sequential: it is one access, and the next read is far away.
+//!   Any other access is a **seek**: it starts a new stream, and the
 //!   stream touched just before it loses its **unissued** prefetch (what was
 //!   asked for but not yet handed to the backend). Prefetch already issued
 //!   is never recalled.
@@ -19,7 +24,9 @@
 //!   fourth chunk of a run: the first access starts the stream and is not a
 //!   hit).
 //! * A sequential stream's **window** starts at [`WINDOW_START`] chunks and
-//!   doubles on every hit on data that was asked for ahead, up to
+//!   doubles on every hit on a chunk that was handed out or fetched (not on
+//!   one that is only queued: a guest that outruns the bounds is not helped
+//!   by a larger window), up to
 //!   [`WINDOW_MAX`]. The stream is topped up to `window` chunks beyond the
 //!   guest once fewer than half a window are still ahead (the async trigger
 //!   of Linux's readahead), so a request is a run of half a window or more
@@ -49,7 +56,7 @@
 //! issued and wasted, which is right for a stream that ended).
 
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::ops::Range;
 
 /// Streams tracked at once.
@@ -172,8 +179,8 @@ impl Stream {
         }
     }
 
-    fn extends(&self, c: u64) -> bool {
-        c > self.last && (c - self.last <= NEAR || (self.sequential && c < self.requested_to))
+    fn extends(&self, first: u64, end: u64) -> bool {
+        end > self.last && first.saturating_sub(self.last) <= NEAR
     }
 
     fn queued_chunks(&self) -> u64 {
@@ -245,16 +252,20 @@ impl Stream {
     }
 
     /// The stream ends: its queue is cancelled and what was fetched and not
-    /// read is wasted.
-    fn end(&mut self) -> Delta {
+    /// read is wasted. Returns what was handed out and has not settled, with
+    /// the flags of the chunks the guest read meanwhile.
+    fn end(&mut self) -> (Delta, BTreeMap<u64, bool>) {
         let ahead = u64::try_from(self.ahead.len()).unwrap_or(u64::MAX);
         let cancelled = self.cancel_queued();
         self.ahead.clear();
-        Delta {
-            wasted: ahead,
-            cancelled,
-            ..Delta::default()
-        }
+        (
+            Delta {
+                wasted: ahead,
+                cancelled,
+                ..Delta::default()
+            },
+            std::mem::take(&mut self.pending),
+        )
     }
 }
 
@@ -266,6 +277,9 @@ pub struct Detector {
     next_id: u64,
     /// The stream the last access belonged to.
     current: Option<StreamId>,
+    /// Streams that ended with requests still on their way: the chunks of
+    /// those requests, `true` where the guest read the chunk meanwhile.
+    gone: HashMap<StreamId, BTreeMap<u64, bool>>,
 }
 
 impl Detector {
@@ -280,9 +294,20 @@ impl Detector {
 
     /// Takes one guest access at `chunk`.
     pub fn observe(&mut self, chunk: u64) -> Seen {
+        self.observe_range(chunk, 1)
+    }
+
+    /// Takes one guest read of `count` chunks from `first` as one access
+    /// (`count` zero reads nothing and counts as one chunk).
+    pub fn observe_range(&mut self, first: u64, count: u32) -> Seen {
+        let end = first.saturating_add(u64::from(count.saturating_sub(1)));
         self.tick = self.tick.saturating_add(1);
         let tick = self.tick;
-        if let Some(s) = self.streams.iter_mut().find(|s| s.last == chunk) {
+        if let Some(s) = self
+            .streams
+            .iter_mut()
+            .find(|s| s.last == end && first <= end)
+        {
             s.touched = tick;
             self.current = Some(s.id);
             return Seen {
@@ -295,54 +320,57 @@ impl Detector {
             .streams
             .iter()
             .enumerate()
-            .filter(|(_, s)| s.extends(chunk))
-            .min_by_key(|(_, s)| (chunk - s.last, Reverse(s.touched)))
+            .filter(|(_, s)| s.extends(first, end))
+            .min_by_key(|(_, s)| (first.saturating_sub(s.last), Reverse(s.touched)))
             .map(|(i, _)| i);
         match nearest {
-            Some(i) => self.extend(i, chunk, tick),
-            None => self.seek(chunk, tick),
+            Some(i) => self.extend(i, first, end, tick),
+            None => self.seek(end, tick),
         }
     }
 
-    fn extend(&mut self, i: usize, c: u64, tick: u64) -> Seen {
+    fn extend(&mut self, i: usize, first: u64, end: u64, tick: u64) -> Seen {
         let Some(s) = self.streams.get_mut(i) else {
             // `i` was just taken from this table.
-            return self.seek(c, tick);
+            return self.seek(end, tick);
         };
         s.touched = tick;
         s.hits = s.hits.saturating_add(1);
         let was_sequential = s.sequential;
-        // A hit on data asked for ahead (before this access moves `last`).
-        let on_prefetched = was_sequential && c < s.requested_to;
+        // The read lands on a chunk that was handed out or fetched: prefetch
+        // is helping (checked before this access moves anything).
+        let on_fetched = was_sequential
+            && (s.pending.range(first..=end).next().is_some()
+                || s.ahead.range(first..=end).next().is_some());
         let mut delta = Delta::default();
-        // Fetched chunks up to `c`: `c` itself was used, the ones skipped over
-        // will never be.
-        let above = s.ahead.split_off(&c.saturating_add(1));
+        // Fetched chunks up to `end`: those the read covers were used, the
+        // ones skipped over will never be.
+        let above = s.ahead.split_off(&end.saturating_add(1));
         for ch in std::mem::replace(&mut s.ahead, above) {
-            if ch == c {
+            if ch >= first {
                 delta.used = delta.used.saturating_add(1);
             } else {
                 delta.wasted = delta.wasted.saturating_add(1);
             }
         }
-        // Chunks handed out and still on their way that the guest has now
-        // reached: its read joins them.
-        if let Some(p) = s.pending.get_mut(&c) {
-            *p = true;
+        // Chunks handed out and still on their way that the read covers: the
+        // read joins them.
+        for (_, read) in s.pending.range_mut(first..=end) {
+            *read = true;
         }
-        delta.cancelled = s.trim_queue(c.saturating_add(1));
-        s.last = c;
+        delta.cancelled = s.trim_queue(end.saturating_add(1));
+        s.last = end;
         if !was_sequential {
             if s.hits >= SEQUENTIAL_AFTER {
                 s.sequential = true;
                 s.window = WINDOW_START;
-                s.requested_to = c.saturating_add(1);
+                s.requested_to = end.saturating_add(1);
             }
-        } else if on_prefetched {
+        } else if on_fetched {
             s.window = s.window.saturating_mul(2).min(WINDOW_MAX);
         }
         if s.sequential {
-            s.top_up(c);
+            s.top_up(end);
         }
         let id = s.id;
         self.current = Some(id);
@@ -369,7 +397,11 @@ impl Detector {
                 .map(|(i, _)| i)
             {
                 let mut gone = self.streams.swap_remove(i);
-                delta.add(gone.end());
+                let (d, pending) = gone.end();
+                delta.add(d);
+                if !pending.is_empty() {
+                    self.gone.insert(gone.id, pending);
+                }
             }
         }
         self.next_id = self.next_id.saturating_add(1);
@@ -418,10 +450,26 @@ impl Detector {
     /// from the bucket (the rest were present already, holes, or failed).
     pub fn settled(&mut self, issue: &Issue, fetched: &[u64]) -> Delta {
         let mut delta = Delta::default();
+        if !self.streams.iter().any(|s| s.id == issue.stream) {
+            // The stream ended: a chunk the guest read meanwhile was used.
+            let mut flags = self.gone.remove(&issue.stream).unwrap_or_default();
+            for ch in issue.chunks.clone() {
+                let read = flags.remove(&ch).unwrap_or(false);
+                if fetched.binary_search(&ch).is_ok() {
+                    delta.issued = delta.issued.saturating_add(1);
+                    if read {
+                        delta.used = delta.used.saturating_add(1);
+                    } else {
+                        delta.wasted = delta.wasted.saturating_add(1);
+                    }
+                }
+            }
+            if !flags.is_empty() {
+                self.gone.insert(issue.stream, flags);
+            }
+            return delta;
+        }
         let Some(s) = self.find(issue.stream) else {
-            let n = u64::try_from(fetched.len()).unwrap_or(u64::MAX);
-            delta.issued = n;
-            delta.wasted = n;
             return delta;
         };
         for ch in issue.chunks.clone() {
@@ -445,10 +493,20 @@ impl Detector {
     pub fn end_all(&mut self) -> Delta {
         let mut delta = Delta::default();
         for mut s in self.streams.drain(..) {
-            delta.add(s.end());
+            let (d, pending) = s.end();
+            delta.add(d);
+            if !pending.is_empty() {
+                self.gone.insert(s.id, pending);
+            }
         }
         self.current = None;
         delta
+    }
+
+    /// Forgets the requests of ended streams that will never settle (they
+    /// were aborted).
+    pub fn forget_unsettled(&mut self) {
+        self.gone.clear();
     }
 
     /// The streams, most recently touched first.

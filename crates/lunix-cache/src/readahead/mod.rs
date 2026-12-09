@@ -37,9 +37,11 @@
 //! the engine's R1 check when the guest reads them from the slab. It adds no
 //! read-back after a write and no read whose purpose is to detect anything: a
 //! chunk is fetched only because a stream says the guest will read it, and
-//! only when it is not already local or in the slab. A random or demand-only
-//! pattern makes no prefetch at all (the detector needs four chunks in a row),
-//! so the `integrity_no_extra_reads` tests of M10 are not affected.
+//! only when it is not already local or in the slab. Every guest read is one
+//! access to the detector, however long (a 1 MiB read is one access, not
+//! sixteen hits), and a stream needs four accesses in a row, each within two
+//! chunks above the last, so a random pattern makes no prefetch at all at any
+//! read size and the `integrity_no_extra_reads` tests of M10 are not affected.
 //!
 //! [`prefetch`]: crate::tier::TieredSegments::prefetch
 //! [`Slab::is_prefetched`]: crate::slab::Slab::is_prefetched
@@ -200,6 +202,8 @@ pub(crate) enum Event {
     /// Answers once every earlier event is handled and its requests started.
     Flush(oneshot::Sender<()>),
     /// Ends every stream and answers once the requests in flight are over.
+    Drain(oneshot::Sender<()>),
+    /// Ends every stream, drops the requests in flight, and answers.
     Finish(oneshot::Sender<()>),
 }
 
@@ -264,7 +268,7 @@ impl Readahead {
         self.observe_range(chunk, 1);
     }
 
-    /// The guest read `count` consecutive chunks from `first`.
+    /// The guest read `count` consecutive chunks from `first`: one access.
     pub fn observe_range(&self, first: u64, count: u32) {
         let Some(tx) = &self.tx else {
             return;
@@ -285,11 +289,19 @@ impl Readahead {
         self.ask(Event::Flush).await;
     }
 
-    /// Ends every stream and waits for the requests in flight: what they
-    /// fetched and nobody read is counted wasted. The readahead keeps working
-    /// afterwards, with no streams.
+    /// Ends every stream and **drops** the requests in flight: for a detach,
+    /// which must not wait on bytes nobody will read. Their flights go on in
+    /// the tier. The readahead keeps working afterwards, with no streams.
     pub async fn finish(&self) {
         self.ask(Event::Finish).await;
+    }
+
+    /// Ends every stream and waits for the requests in flight, so that what
+    /// they fetched and nobody read is counted wasted and `issued == used +
+    /// wasted`. For tests and status reads; a detach calls
+    /// [`finish`](Self::finish).
+    pub async fn drain(&self) {
+        self.ask(Event::Drain).await;
     }
 
     async fn ask(&self, make: fn(oneshot::Sender<()>) -> Event) {

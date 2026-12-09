@@ -77,12 +77,26 @@ impl Pump {
                         self.publish();
                         let _gone = ack.send(());
                     }
-                    Some(Event::Finish(ack)) => {
+                    Some(Event::Drain(ack)) => {
                         let d = self.det.end_all();
                         self.count(d);
                         while let Some(r) = self.set.join_next_with_id().await {
                             self.joined(r);
                         }
+                        self.publish();
+                        let _gone = ack.send(());
+                    }
+                    Some(Event::Finish(ack)) => {
+                        let d = self.det.end_all();
+                        self.count(d);
+                        // Prefetch is only speed: nothing waits for it. The
+                        // requests are dropped; their flights go on in the
+                        // tier and fill the slab.
+                        self.set.abort_all();
+                        while let Some(r) = self.set.join_next_with_id().await {
+                            self.joined(r);
+                        }
+                        self.det.forget_unsettled();
                         self.publish();
                         let _gone = ack.send(());
                     }
@@ -93,11 +107,8 @@ impl Pump {
     }
 
     fn observe(&mut self, first: u64, count: u32) {
-        for i in 0..count {
-            let chunk = first.saturating_add(u64::from(i));
-            let seen = self.det.observe(chunk);
-            self.count(seen.delta);
-        }
+        let seen = self.det.observe_range(first, count);
+        self.count(seen.delta);
     }
 
     /// Adds a delta to the tier's counters (and the cancelled chunks to ours).
@@ -144,6 +155,13 @@ impl Pump {
     fn joined(&mut self, r: std::result::Result<(Id, Fetched), JoinError>) {
         let (id, got) = match r {
             Ok((id, got)) => (id, Some(got)),
+            Err(e) if e.is_cancelled() => {
+                // Aborted at `finish`: nothing was fetched that counts.
+                if let Some((_, bytes)) = self.jobs.remove(&e.id()) {
+                    self.inflight_bytes = self.inflight_bytes.saturating_sub(bytes);
+                }
+                return;
+            }
             Err(e) => {
                 tracing::warn!(error = %e, "readahead: a prefetch task did not finish");
                 if e.is_panic() {
@@ -187,13 +205,14 @@ impl Pump {
 /// neighbours into ranged GETs).
 async fn fetch(tier: TieredSegments, resolver: Arc<dyn Resolver>, chunks: Range<u64>) -> Fetched {
     let t = tier.clone();
+    let span = chunks.end.saturating_sub(chunks.start);
     let resolved = tokio::task::spawn_blocking(move || resolve(&t, &*resolver, chunks)).await;
     let Ok(resolved) = resolved else {
         tracing::warn!("readahead: the lookup of a request panicked");
         return Fetched {
             chunks: Vec::new(),
             present: 0,
-            failed: 1,
+            failed: span,
         };
     };
     let hints: Vec<Hint> = resolved.wanted.iter().map(|(_, h)| *h).collect();
@@ -205,10 +224,18 @@ async fn fetch(tier: TieredSegments, resolver: Arc<dyn Resolver>, chunks: Range<
     if hints.is_empty() {
         return out;
     }
-    let results = tier.read_batch_async(&hints).await;
-    for ((chunk, _), r) in resolved.wanted.iter().zip(results) {
+    let results = tier.read_batch_flags_async(&hints).await;
+    for ((chunk, _), (r, started)) in resolved.wanted.iter().zip(results) {
         match r {
-            Ok(_) => out.chunks.push(*chunk),
+            // Only a chunk this request fetched is prefetch; one that was in
+            // the slab by now, or already on its way for another read, is not.
+            Ok(_) => {
+                if started {
+                    out.chunks.push(*chunk);
+                } else {
+                    out.present = out.present.saturating_add(1);
+                }
+            }
             Err(e) => {
                 tracing::debug!(chunk, error = %e, "readahead: a prefetched chunk failed");
                 out.failed = out.failed.saturating_add(1);
