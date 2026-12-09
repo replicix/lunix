@@ -54,10 +54,14 @@ counters! {
     named_object_missing,
     /// A 404 on an extent or node read after the fence grace (S7).
     remote_gone_after_fence,
-    /// Flights started.
+    /// Flights started for data extents.
     flights_started,
-    /// Reads that joined a flight of another read.
+    /// Reads of data extents that joined a flight of another read.
     flights_joined,
+    /// Flights started for map nodes (the packs share the tier's flights).
+    node_flights_started,
+    /// Reads of map nodes that joined a flight of another read.
+    node_flights_joined,
     /// Demand requests started beside a lower-class flight (S2).
     demand_races,
     /// Verified extents not inserted: the `gc()` view never inserts.

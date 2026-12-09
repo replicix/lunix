@@ -42,6 +42,9 @@ fn node_roundtrip() {
             );
         }
         assert_eq!(bed.count(OpKind::GetRange), 4);
+        // The flights of nodes are counted apart from the data's (review 31 S6).
+        let st = bed.tier.stats();
+        assert_eq!((st.node_flights_started, st.flights_started), (4, 0), "{f:?}");
         // Keyed on map/<pack>, never on segments/.
         assert!(bed.reads().iter().all(|o| o.key.contains("/map/")), "{f:?}");
         assert_eq!(bed.tier.status().slab.expect("slab").entries, 4);

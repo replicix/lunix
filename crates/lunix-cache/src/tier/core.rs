@@ -413,7 +413,10 @@ impl Core {
                 });
             match join {
                 Join::Created(f) => {
-                    bump(&self.counters.flights_started);
+                    bump(match keys[i].kind {
+                        Kind::Data => &self.counters.flights_started,
+                        Kind::Node => &self.counters.node_flights_started,
+                    });
                     batch.push(Item {
                         flight: Arc::clone(&f),
                         class,
@@ -421,7 +424,10 @@ impl Core {
                     waits.push((i, f));
                 }
                 Join::Joined { flight, race } => {
-                    bump(&self.counters.flights_joined);
+                    bump(match keys[i].kind {
+                        Kind::Data => &self.counters.flights_joined,
+                        Kind::Node => &self.counters.node_flights_joined,
+                    });
                     if race {
                         bump(&self.counters.demand_races);
                         batch.push(Item {
