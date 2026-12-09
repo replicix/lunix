@@ -1325,6 +1325,8 @@ paths = [
   "crates/lunix-cache/tests/miss_inventory_crash.rs",
   # Defaulted SegmentStore::segment_tail so the tier can use the Q14 seam (run C, additive):
   "crates/lunix-iface/src/store.rs",
+  # LocalVolume's SegmentStore impl forwards segment_tail (run C, additive):
+  "crates/lunix-store/src/container.rs",
 ]
 
 [import]
