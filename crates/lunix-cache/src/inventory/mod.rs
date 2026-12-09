@@ -279,6 +279,25 @@ impl Inventory {
         .map(|_| ())
     }
 
+    /// Changes the size of the record `seg` has, keeping its state. It never
+    /// creates a record: a size learned from the bucket that arrives after the
+    /// record was forgotten must not name the segment again (review 30 S2; M14
+    /// forgets a record before it deletes the object). `Ok(true)`: the record
+    /// was rewritten; `Ok(false)`: there is none, or it already has `size`,
+    /// and nothing was written.
+    ///
+    /// # Errors
+    /// The host error; the record keeps its size.
+    pub fn update_size(&self, seg: ObjId, size: u64) -> Result<bool> {
+        self.change(|st| match st.entries.get_mut(&seg) {
+            Some(e) if e.size != size => {
+                e.size = size;
+                true
+            }
+            _ => false,
+        })
+    }
+
     /// Drops the record of `seg` (it is gone from the bucket, or about to be
     /// deleted from it). Returns after the durable rewrite, so a crash never
     /// brings the record back (M14 calls it before the remote DELETE).

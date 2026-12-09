@@ -505,3 +505,30 @@ fn rebuild_power_loss_at_every_call() {
     };
     power_loss_at_every_call(run, check);
 }
+
+/// A size learned from the bucket after the record was forgotten does not
+/// bring the record back (review 30 S2): `update_size` changes a record that
+/// exists and never creates one.
+#[test]
+fn a_late_size_update_does_not_recreate_a_forgotten_record() {
+    let disk = MemDisk::new();
+    let inv = open(&disk);
+    inv.mark_evicted(obj(1), 100).expect("evicted");
+    inv.mark_evicted(obj(2), 100).expect("evicted");
+    assert!(inv.forget(obj(1)).expect("forget"));
+    let writes = inv.stats().writes;
+
+    assert!(!inv.update_size(obj(1), 120).expect("late update"));
+    assert_eq!(inv.get(obj(1)), None, "the update named a forgotten segment");
+    assert_eq!(inv.stats().writes, writes, "an update of nothing wrote");
+    assert_eq!(open(&disk).get(obj(1)), None, "nor does the file name it");
+
+    // A record that exists takes the size and keeps its state; the same size
+    // writes nothing.
+    assert!(inv.update_size(obj(2), 130).expect("update"));
+    assert_eq!(inv.get(obj(2)), Some(ev(130)));
+    let writes = inv.stats().writes;
+    assert!(!inv.update_size(obj(2), 130).expect("same size"));
+    assert_eq!(inv.stats().writes, writes);
+    assert_eq!(open(&disk).get(obj(2)), Some(ev(130)));
+}

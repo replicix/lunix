@@ -487,11 +487,13 @@ impl Core {
             return false;
         };
         let _gate = read(&self.gate);
-        if !self.persist_current(reset_gen, token) || r.inventory.get(id).is_none() {
+        if !self.persist_current(reset_gen, token) {
             return false;
         }
-        match r.inventory.mark_remote(id, size) {
-            Ok(()) => true,
+        // Update only: a `forget` that M14 made directly on the inventory (it
+        // bumps no generation) must stay forgotten.
+        match r.inventory.update_size(id, size) {
+            Ok(changed) => changed,
             Err(e) => {
                 tracing::warn!(error = %e, "tier: cannot store a corrected size");
                 false
