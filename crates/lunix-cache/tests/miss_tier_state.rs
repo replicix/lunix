@@ -902,3 +902,32 @@ fn a_fetch_that_starts_after_the_delete_persists_nothing() {
         assert_eq!(sidecar_files(&bed), 1, "{f:?}");
     }
 }
+
+/// The bucket is trusted again only by a reset that cleared everything: one
+/// that failed part-way leaves it untrusted, and the retry that succeeds
+/// trusts it (review 30 S8).
+#[test]
+fn a_failed_reset_does_not_trust_the_bucket_again() {
+    let f = fixture(CryptoMode::Plain, 16 << 10, 3);
+    let bed = Bed::sync(
+        &f,
+        Opts {
+            fenced: true,
+            ..Opts::default()
+        },
+    );
+    assert!(!bed.tier.status().remote_trusted, "built fenced");
+    // The lease reads as live again; the distrust is sticky.
+    bed.auth.set_fence(FenceState::Live);
+    assert!(!bed.tier.status().remote_trusted);
+
+    bed.disk.die_after(bed.disk.ops() + 1);
+    bed.tier.reset().expect_err("the power goes during the reset");
+    bed.disk.revive();
+    assert!(
+        !bed.tier.status().remote_trusted,
+        "a reset that failed trusted the bucket"
+    );
+    bed.tier.reset().expect("the retry");
+    assert!(bed.tier.status().remote_trusted);
+}

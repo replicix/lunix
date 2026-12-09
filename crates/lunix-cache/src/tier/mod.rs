@@ -717,7 +717,8 @@ impl TieredSegments {
     /// the inventory (M13's reconcile, when a foreign tenure may have changed
     /// the bucket under this volume). Fetches and footer fetches that are in
     /// flight finish and answer their readers but persist nothing (the
-    /// generation guard, S8a); `remote_trusted` is trusted again.
+    /// generation guard, S8a); `remote_trusted` is trusted again once all three
+    /// parts were cleared.
     ///
     /// # Errors
     /// The host error of the first removal that failed; the others were tried.
@@ -732,7 +733,12 @@ impl TieredSegments {
         let slab = r.slab.reset();
         let side = r.sidecars.reset();
         let inv = r.inventory.reset();
-        core.grace.trust_again();
+        // Only a reset that cleared everything makes the bucket trusted
+        // again: after a partial one, what was cached under the old tenure
+        // may be still there (review 30 S8).
+        if slab.is_ok() && side.is_ok() && inv.is_ok() {
+            core.grace.trust_again();
+        }
         slab?;
         side?;
         inv?;
