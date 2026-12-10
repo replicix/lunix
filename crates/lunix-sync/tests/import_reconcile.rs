@@ -1832,10 +1832,11 @@ fn reconcile_lost_base_of_a_backlog_is_published_not_set_aside() {
 /// is about to take (a rival's, between P3 and the PUT). The claim must not
 /// adopt it and write its own one slot higher: the publisher began at the
 /// reconciled tip and confirms only the slot right above it. The driver goes
-/// back to P3, adopts the occupant as case (c), and claims above it.
+/// back to P3, adopts the occupant as case (c), and claims above it. The
+/// occupant is an EPOCH or a CONFIG (both are adopted by the claim on its own).
 #[test]
 fn attach_survives_a_late_lower_epoch_epoch() {
-    for mode in policy::MODES {
+    for (mode, config) in policy::MODES.into_iter().flat_map(|m| [(m, false), (m, true)]) {
         let w = Bucket::new(mode, CHUNK);
         standard(&w);
         let dir = import_into(&w, w.dir.path());
@@ -1844,7 +1845,11 @@ fn attach_survives_a_late_lower_epoch_epoch() {
         let rival = FnClaim(|name| {
             if name == "epoch.before_put" && !planted.swap(true, Ordering::SeqCst) {
                 let mut c = chain_from_bucket(&w);
-                c.epoch(tip_epoch);
+                if config {
+                    policy::config(&mut c, tip_epoch, false, Some(&w.url));
+                } else {
+                    c.epoch(tip_epoch);
+                }
                 let at = u64::try_from(c.items.len()).expect("small") - 1;
                 w.put_commits(&c, [at]);
             }
@@ -1874,5 +1879,91 @@ fn attach_survives_a_late_lower_epoch_epoch() {
             .count();
         assert_eq!(own, 1, "{mode:?}: one EPOCH of the lease epoch");
         drop(a);
+    }
+}
+
+/// An attach that fails after its EPOCH reached the bucket, on a directory the
+/// engine's control commits write (the `DiskHost` engine installs into the
+/// volume directory): the same host attaches again as case (a) and claims the
+/// next slot at a higher epoch. At `epoch.after_put` the install has not
+/// happened, so the directory is still at T and the re-attach adopts the
+/// bucket's EPOCH (case (c)): that is the one point where the local tip is not
+/// T+1.
+#[test]
+fn attach_same_host_after_a_failed_claim_is_case_a() {
+    for point in [
+        "epoch.after_local_write",
+        "epoch.after_floor",
+        "epoch.after_put",
+    ] {
+        for mode in policy::MODES {
+            let label = format!("{mode:?}/{point}");
+            let w = Bucket::new(mode, CHUNK);
+            standard(&w);
+            let dir = import_into(&w, w.dir.path());
+            let t = 3u64;
+            let hook = FnClaim(|name| {
+                if name == point {
+                    return Err(Error::Refused { why: "injected" });
+                }
+                Ok(())
+            });
+            let mut h = DiskHost::new(&w, &dir, "a", new_clock());
+            let err = attach_host_with(&mut h, &NoPts, &hook).expect_err(&label);
+            assert!(
+                matches!(
+                    err,
+                    ReconcileError::Claim(lunix_sync::chain::ClaimError::Injected(_))
+                ),
+                "{label}: {err:?}"
+            );
+            let installed = point != "epoch.after_put";
+            let local = commits_of(&dir);
+            assert_eq!(
+                local.last().copied(),
+                Some(if installed { t + 1 } else { t }),
+                "{label}: the local tip ({local:?})"
+            );
+            let top = chain_from_bucket(&w).items.len() as u64 - 1;
+            assert_eq!(top, t + 1, "{label}: the EPOCH is in the bucket");
+            let failed_epoch = window(&w).tip_epoch().0;
+            // The failed host never released its lease: the next attach
+            // waits for the deadline.
+            let mut h2 = DiskHost::new(&w, &dir, "b", new_clock());
+            h2.clock.advance(Duration::from_secs(300));
+            let a = attach_host(&mut h2, &NoPts)
+                .unwrap_or_else(|e| panic!("{label}: the re-attach: {e:?}"));
+            if installed {
+                assert_eq!((a.case, a.rounds), (Case::Same, 1), "{label}");
+            } else {
+                assert_eq!(a.case, Case::Adopt, "{label}");
+            }
+            assert_eq!(a.claimed.seq(), CommitSeq(t + 2), "{label}: the next slot");
+            let epoch = AuthorityState::epoch(&a.auth).0;
+            assert!(epoch > failed_epoch, "{label}: a higher epoch");
+            let mut per_epoch = std::collections::BTreeMap::new();
+            for (i, it) in chain_from_bucket(&w).items.iter().enumerate() {
+                let c = w
+                    .codec()
+                    .open_commit(CommitSeq(u64::try_from(i).expect("small")), &it.bytes)
+                    .expect("authentic");
+                if c.common().kind == CommitKind::Epoch {
+                    *per_epoch.entry(c.common().epoch.0).or_insert(0u32) += 1;
+                }
+            }
+            assert!(per_epoch.contains_key(&epoch), "{label}: {per_epoch:?}");
+            assert!(
+                per_epoch.values().all(|n| *n == 1),
+                "{label}: one EPOCH per epoch: {per_epoch:?}"
+            );
+            drop(a);
+            let pins = build::pins_file(&dir);
+            assert_eq!(pins.pins.max_epoch, epoch, "{label}: max_epoch");
+            assert_eq!(
+                pins.floor.expect("a floor").max_commit_seq,
+                CommitSeq(t + 2),
+                "{label}: the floor"
+            );
+        }
     }
 }
