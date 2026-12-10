@@ -3,6 +3,8 @@
 //! | module | what |
 //! |---|---|
 //! | [`plan`] | [`decide`]: the case table, a pure function of the two commit stores |
+//! | `engine` | [`ReconcileEngine`]: what the online path needs of the engine |
+//! | `online` | [`apply_online`]: (a), (b), (c) with the engine open and held |
 //!
 //! # The decision comes before the engine opens
 //!
@@ -24,11 +26,18 @@
 
 pub mod plan;
 
+mod engine;
+mod online;
+
 use lunix_format::CommitSeq;
-use lunix_iface::sync::FenceState;
+use lunix_iface::sync::{AuthorityState, FenceState};
 use lunix_iface::Error;
 
 use crate::chain::ChainError;
+use crate::publish::PublishError;
+
+pub use engine::ReconcileEngine;
+pub use online::{apply_online, Online};
 pub use plan::{decide, BelowConfig, Case, Decision};
 
 /// Every crash point of a reconcile, in protocol order. The six offline points
@@ -42,6 +51,18 @@ pub const POINTS: &[&str] = &[
     "reconcile.after_aside",
     "reconcile.after_window",
 ];
+
+/// A crash point: the process-level `crashpoint!` (compiled out unless the
+/// `crashpoints` feature is on), then the test hook, whose `Err` is the
+/// process death.
+macro_rules! point {
+    ($pts:expr, $name:literal) => {{
+        lunix_iface::crashpoint!($name);
+        $pts.hit($name)
+            .map_err($crate::reconcile::ReconcileError::Point)
+    }};
+}
+pub(crate) use point;
 
 /// A test hook at each durable step, as `ImportPoints` is for an import: the
 /// process-level `crashpoint!` of the same name is compiled out unless the
@@ -62,6 +83,15 @@ pub struct NoReconcilePoints;
 impl ReconcilePoints for NoReconcilePoints {
     fn hit(&self, _name: &'static str) -> Result<(), Error> {
         Ok(())
+    }
+}
+
+/// Fails unless the lease is held (`Live`, or `Claiming` while the attach is
+/// still reconciling): no destructive step runs under any other state (I12).
+pub(crate) fn require_held(auth: &dyn AuthorityState) -> Result<(), ReconcileError> {
+    match auth.fence() {
+        FenceState::Live | FenceState::Claiming => Ok(()),
+        other => Err(ReconcileError::Fenced(other)),
     }
 }
 
@@ -108,6 +138,35 @@ pub enum ReconcileError {
         "the local store is the primary copy (tier store) and is stale: refused, nothing changed"
     )]
     KeepStoreStale,
+    /// `adopt` refused or failed on a control commit of the bucket.
+    #[error("adopt commit {}: {source}", seq.0)]
+    Adopt {
+        /// The commit.
+        seq: CommitSeq,
+        /// The engine's error.
+        #[source]
+        source: Error,
+    },
+    /// A rival holds a slot of the backlog (`PublishError::Raced`): the
+    /// driver goes back to P3, which refreshes the chain and decides again.
+    #[error("the bucket moved: slot {slot} holds an occupant of epoch {epoch}")]
+    Raced {
+        /// The slot.
+        slot: u64,
+        /// The occupant's epoch.
+        epoch: u64,
+    },
+    /// The backlog did not reach the bucket in time.
+    #[error("the backlog stopped at {} of {}", tip.0, target.0)]
+    DrainTimeout {
+        /// Where publication stands.
+        tip: CommitSeq,
+        /// The commit it was asked to reach.
+        target: CommitSeq,
+    },
+    /// The publisher refused or failed.
+    #[error("publisher: {0}")]
+    Publish(#[source] PublishError),
     /// The lease is not held: no destructive step runs (I12).
     #[error("the lease is not held ({0:?}): no destructive step runs")]
     Fenced(FenceState),
