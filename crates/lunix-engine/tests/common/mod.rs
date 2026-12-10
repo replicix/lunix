@@ -774,6 +774,48 @@ impl ChunkIndex for GIndex {
     fn iter_entries(&self, f: &mut dyn FnMut(&IndexedChunk)) -> Result<()> {
         self.0.iter_entries(f)
     }
+    // The lazy-index methods (M13): an engine over a store with a remote tier
+    // recovers through `catch_up_local`, and a lazy index answers its mode.
+    fn mode(&self) -> lunix_iface::index::IndexMode {
+        self.0.mode()
+    }
+    fn pending_runs(&self) -> Result<Vec<lunix_format::RunId>> {
+        self.0.pending_runs()
+    }
+    fn lost_state(&self) -> bool {
+        self.0.lost_state()
+    }
+    fn adopt_run(
+        &self,
+        id: lunix_format::RunId,
+        len: u64,
+        src: &mut dyn lunix_iface::index::RunSource,
+    ) -> Result<RunRef> {
+        self.0.adopt_run(id, len, src)
+    }
+    fn absorb(&self, footers: &[(SegId, FooterBody)]) -> Result<u64> {
+        self.0.absorb(footers)
+    }
+    fn replace_pending(&self, pending: &[lunix_format::RunId], absorb: &[SegId]) -> Result<()> {
+        self.0.replace_pending(pending, absorb)
+    }
+    fn ensure_pending(&self, pending: &[lunix_format::RunId], absorb: &[SegId]) -> Result<()> {
+        self.0.ensure_pending(pending, absorb)
+    }
+    fn finish_lazy(&self) -> Result<()> {
+        self.0.finish_lazy()
+    }
+    fn catch_up_local(
+        &self,
+        segments: &[SegId],
+        footers: &dyn SegmentFooters,
+    ) -> Result<CatchUpReport> {
+        not_on_queue("index catch_up_local");
+        self.0.catch_up_local(segments, footers)
+    }
+    fn staged_bytes(&self) -> u64 {
+        self.0.staged_bytes()
+    }
 }
 
 /// The map with the queue-thread rule (only `try_get_cached` is allowed)
