@@ -421,9 +421,16 @@ fn online(
             return Err(e);
         }
     };
-    let engine: &dyn ControlCommits = opened.engine.as_ref();
+    // The publisher began at `tip` and confirms only an EPOCH in the slot
+    // right above it. A claim that adopts a lower-epoch EPOCH or CONFIG would
+    // land its own one slot higher, where `Publisher::confirm` refuses it. So
+    // the claim is not allowed to adopt: the refusal of `adopt` ends it before
+    // anything of ours is written, and the driver decides again (P3 adopts the
+    // occupant as case (c) and begins above it).
+    let ctl: &dyn ControlCommits = opened.engine.as_ref();
+    let gate = LateOccupant::new(ctl);
     let mut claim = EpochClaim::new(
-        engine,
+        &gate,
         deps.backend,
         deps.codec,
         deps.claim_points,
@@ -433,6 +440,11 @@ fn online(
     let claimed = match claim.claim(&opened.hold, &tip) {
         Ok(c) => c,
         Err(ClaimError::NeedsReconcile { .. }) => {
+            host.abandon(opened);
+            return Ok(Attempt::Again);
+        }
+        Err(ClaimError::Local { .. }) if gate.met_occupant() => {
+            tracing::warn!(round, "a lower-epoch commit holds the EPOCH slot: back to P3");
             host.abandon(opened);
             return Ok(Attempt::Again);
         }
@@ -447,8 +459,14 @@ fn online(
         }
     };
     let done = || -> Result<(), ReconcileError> {
+        // A fence is a fence; any other refusal (a token of another volume or
+        // epoch) is reported as it is, not as a `Claiming` fence that did not
+        // happen.
         auth.confirm(claimed.token())
-            .map_err(|_| ReconcileError::Fenced(auth.fence()))?;
+            .map_err(|e| match auth.fence() {
+                FenceState::Fenced => ReconcileError::Fenced(FenceState::Fenced),
+                _ => ReconcileError::Confirm(e),
+            })?;
         opened
             .publisher
             .confirm(claimed.token())
@@ -458,6 +476,11 @@ fn online(
             .map_err(ReconcileError::Claim)
     };
     if let Err(e) = done() {
+        tracing::warn!(
+            slot = claimed.seq().0,
+            epoch = AuthorityState::epoch(auth).0,
+            "the EPOCH is in the bucket and the attach failed after it; the next attach continues above it"
+        );
         host.abandon(opened);
         return Err(e);
     }
@@ -477,4 +500,58 @@ fn online(
         engine,
         publisher,
     })))
+}
+
+/// The engine's control commits for the claim, with `adopt` refused: the claim
+/// meets a lower-epoch EPOCH or CONFIG in its slot, reads it, and asks to adopt
+/// it; the refusal is how this driver turns that into "decide again".
+struct LateOccupant<'a> {
+    inner: &'a dyn ControlCommits,
+    met: std::sync::atomic::AtomicBool,
+}
+
+impl<'a> LateOccupant<'a> {
+    fn new(inner: &'a dyn ControlCommits) -> Self {
+        Self {
+            inner,
+            met: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    /// Whether the claim asked to adopt an occupant.
+    fn met_occupant(&self) -> bool {
+        // Relaxed: set and read on the claiming thread only.
+        self.met.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+impl ControlCommits for LateOccupant<'_> {
+    fn hold(&self) -> lunix_iface::Result<ControlHold> {
+        self.inner.hold()
+    }
+    fn seal(
+        &self,
+        hold: &ControlHold,
+        kind: lunix_iface::sync::ControlKind,
+    ) -> lunix_iface::Result<lunix_iface::sync::SealedControl> {
+        self.inner.seal(hold, kind)
+    }
+    fn install(
+        &self,
+        hold: &ControlHold,
+        sealed: &lunix_iface::sync::SealedControl,
+    ) -> lunix_iface::Result<lunix_format::CommitSeq> {
+        self.inner.install(hold, sealed)
+    }
+    fn adopt(
+        &self,
+        _hold: &ControlHold,
+        _seq: lunix_format::CommitSeq,
+        _bytes: &[u8],
+    ) -> lunix_iface::Result<lunix_format::CommitSeq> {
+        self.met.store(true, std::sync::atomic::Ordering::Relaxed);
+        Err(lunix_iface::Error::Refused {
+            why: "a lower-epoch commit holds the EPOCH slot: reconcile first",
+        })
+    }
 }

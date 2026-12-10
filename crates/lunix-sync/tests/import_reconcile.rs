@@ -1827,3 +1827,52 @@ fn reconcile_lost_base_of_a_backlog_is_published_not_set_aside() {
         assert_eq!(s.journal, 3, "the journal is kept");
     }
 }
+
+/// S3 of the locking review: a lower-epoch EPOCH lands in the slot the claim
+/// is about to take (a rival's, between P3 and the PUT). The claim must not
+/// adopt it and write its own one slot higher: the publisher began at the
+/// reconciled tip and confirms only the slot right above it. The driver goes
+/// back to P3, adopts the occupant as case (c), and claims above it.
+#[test]
+fn attach_survives_a_late_lower_epoch_epoch() {
+    for mode in policy::MODES {
+        let w = Bucket::new(mode, CHUNK);
+        standard(&w);
+        let dir = import_into(&w, w.dir.path());
+        let tip_epoch = window(&w).tip_epoch().0;
+        let planted = std::sync::atomic::AtomicBool::new(false);
+        let rival = FnClaim(|name| {
+            if name == "epoch.before_put" && !planted.swap(true, Ordering::SeqCst) {
+                let mut c = chain_from_bucket(&w);
+                c.epoch(tip_epoch);
+                let at = u64::try_from(c.items.len()).expect("small") - 1;
+                w.put_commits(&c, [at]);
+            }
+            Ok(())
+        });
+        let mut h = DiskHost::new(&w, &dir, "a", new_clock());
+        let a = attach_host_with(&mut h, &NoPts, &rival)
+            .unwrap_or_else(|e| panic!("{mode:?}: the attach fails after the late EPOCH: {e}"));
+        assert!(planted.load(Ordering::SeqCst), "{mode:?}: the rival wrote");
+        assert_eq!(a.case, Case::Adopt, "{mode:?}: the occupant was adopted");
+        assert_eq!(a.rounds, 2, "{mode:?}");
+        assert_eq!(a.claimed.seq(), CommitSeq(5), "{mode:?}");
+        assert_eq!(a.publisher.state(), PublishState::Live, "{mode:?}");
+        let lease_epoch = AuthorityState::epoch(&a.auth).0;
+        let bucket = chain_from_bucket(&w);
+        let own = bucket
+            .items
+            .iter()
+            .enumerate()
+            .filter(|(i, it)| {
+                let c = w
+                    .codec()
+                    .open_commit(CommitSeq(u64::try_from(*i).expect("small")), &it.bytes)
+                    .expect("authentic");
+                c.common().kind == CommitKind::Epoch && c.common().epoch.0 == lease_epoch
+            })
+            .count();
+        assert_eq!(own, 1, "{mode:?}: one EPOCH of the lease epoch");
+        drop(a);
+    }
+}

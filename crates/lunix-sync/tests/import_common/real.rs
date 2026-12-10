@@ -493,6 +493,8 @@ pub struct RealHost<'w> {
     pub index: Arc<Mutex<Option<Arc<dyn ChunkIndex>>>>,
     pub store: Arc<Mutex<Option<MemStore>>>,
     pub auth: Option<Authority>,
+    /// The lease as soon as it is taken (a hook inside the attach reads it).
+    pub auth_slot: Arc<Mutex<Option<Authority>>>,
     chunks: u64,
     hint: Arc<MemSyncHint>,
     /// The engine's id allocator starts above this (the bucket's highest id).
@@ -508,6 +510,7 @@ impl<'w> RealHost<'w> {
             index: Arc::new(Mutex::new(None)),
             store: Arc::new(Mutex::new(None)),
             auth: None,
+            auth_slot: Arc::new(Mutex::new(None)),
             chunks,
             hint: Arc::new(MemSyncHint::new()),
             ids_high: 0,
@@ -719,6 +722,7 @@ impl AttachHost for RealHost<'_> {
     ) -> std::result::Result<Authority, ReconcileError> {
         let a = self.inner.acquire(floor)?;
         self.auth = Some(a.clone());
+        *lock(&self.auth_slot) = Some(a.clone());
         Ok(a)
     }
     fn quiesce(&mut self) -> std::result::Result<(), ReconcileError> {
@@ -803,6 +807,15 @@ pub fn attach_real(
     host: &mut RealHost<'_>,
     points: &dyn ReconcilePoints,
 ) -> std::result::Result<Attached, ReconcileError> {
+    attach_real_with(host, points, &NoClaimPoints)
+}
+
+/// As `attach_real`, with the points of the EPOCH claim.
+pub fn attach_real_with(
+    host: &mut RealHost<'_>,
+    points: &dyn ReconcilePoints,
+    claim_points: &dyn lunix_sync::chain::ClaimPoints,
+) -> std::result::Result<Attached, ReconcileError> {
     let w = host.inner.w;
     let (_, normal) = lunix_sync::backendadd::url::normalise(&w.url).expect("the bucket url");
     let backend = host.inner.backend.clone();
@@ -819,7 +832,7 @@ pub fn attach_real(
             normal_url: &normal,
             force: false,
             points,
-            claim_points: &NoClaimPoints,
+            claim_points,
             drain_bound: Duration::from_secs(3600),
         },
         host,

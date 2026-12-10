@@ -28,7 +28,7 @@ use lunix_iface::{Error, Result};
 use lunix_s3::Backend;
 use lunix_s3fault::FaultyStore;
 use lunix_store::{LocalVolume, RealFs};
-use lunix_sync::chain::NoPoints as NoClaimPoints;
+use lunix_sync::chain::{ClaimPoints, NoPoints as NoClaimPoints};
 use lunix_sync::lease::{
     AcquireMode, Acquirer, AttachFloor, Authority, LeaseConfig, MemLeaseOwn, Owner, Waker,
 };
@@ -407,10 +407,29 @@ impl AttachHost for DiskHost<'_> {
     }
 }
 
+/// A `ClaimPoints` that runs a closure at every point; its `Err` is the
+/// process death.
+pub struct FnClaim<F>(pub F);
+
+impl<F: Fn(&'static str) -> std::result::Result<(), Error>> ClaimPoints for FnClaim<F> {
+    fn hit(&self, name: &'static str) -> std::result::Result<(), Error> {
+        (self.0)(name)
+    }
+}
+
 /// Runs the driver for `host` on its directory.
 pub fn attach_host(
     host: &mut DiskHost<'_>,
     points: &dyn ReconcilePoints,
+) -> std::result::Result<Attached, ReconcileError> {
+    attach_host_with(host, points, &NoClaimPoints)
+}
+
+/// As `attach_host`, with the points of the EPOCH claim.
+pub fn attach_host_with(
+    host: &mut DiskHost<'_>,
+    points: &dyn ReconcilePoints,
+    claim_points: &dyn ClaimPoints,
 ) -> std::result::Result<Attached, ReconcileError> {
     let w = host.w;
     let (_, normal) = lunix_sync::backendadd::url::normalise(&w.url).expect("the bucket url");
@@ -428,7 +447,7 @@ pub fn attach_host(
             normal_url: &normal,
             force: false,
             points,
-            claim_points: &NoClaimPoints,
+            claim_points,
             drain_bound: Duration::from_secs(3600),
         },
         host,

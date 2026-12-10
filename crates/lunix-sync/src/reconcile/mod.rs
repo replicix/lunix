@@ -193,6 +193,10 @@ pub enum ReconcileError {
     /// The lease is not held: no destructive step runs (I12).
     #[error("the lease is not held ({0:?}): no destructive step runs")]
     Fenced(FenceState),
+    /// The lease refused the confirmation of the EPOCH (a token of another
+    /// volume or epoch), without being fenced.
+    #[error("the lease refused to confirm the EPOCH")]
+    Confirm(#[source] crate::lease::FenceDenied),
     /// Another user of the local volume holds its `LOCK`: a user of the tier
     /// was not joined first (a driver bug, never a normal result).
     #[error("the volume is in use")]
