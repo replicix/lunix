@@ -189,6 +189,48 @@ mkseam intests 'impl SegmentStore for A {}'
 mkdir -p "$sm/intests/crates/x/tests" && mv "$sm/intests/crates/x/src/lib.rs" "$sm/intests/crates/x/tests/t.rs"
 expect 0 "seams: impls under tests directories are not checked" seams "$sm/intests"
 
+# A wrapper (it forwards list_local or iter_entries) must define the fail-open
+# seams; a leaf impl may keep the trait default.
+mkseam wrapnotier "impl SegmentStore for W {
+    fn read_extent_cached(&self) { self.i.read_extent_cached() }
+    fn list_local(&self) { self.i.list_local() }
+    fn reject_extent(&self) {}
+}"
+expect 1 "seams: a store wrapper without has_remote_tier fails" seams "$sm/wrapnotier"
+mkseam wraptier "impl SegmentStore for W {
+    fn read_extent_cached(&self) { self.i.read_extent_cached() }
+    fn list_local(&self) { self.i.list_local() }
+    fn reject_extent(&self) {}
+    fn has_remote_tier(&self) -> bool { self.i.has_remote_tier() }
+}"
+expect 0 "seams: a store wrapper with has_remote_tier passes" seams "$sm/wraptier"
+mkseam leafnotier "impl SegmentStore for L {
+    fn read_extent_cached(&self) {}
+    fn list_local(&self) { self.list() }
+    fn reject_extent(&self) {}
+}"
+expect 0 "seams: a leaf store may keep the has_remote_tier default" seams "$sm/leafnotier"
+mkseam ixnomode "impl ChunkIndex for W {
+    fn iter_entries(&self) { self.i.iter_entries() }
+    fn lost_state(&self) -> bool { self.i.lost_state() }
+}"
+expect 1 "seams: an index wrapper without mode fails" seams "$sm/ixnomode"
+mkseam ixnolost "impl ChunkIndex for W {
+    fn iter_entries(&self) { self.i.iter_entries() }
+    fn mode(&self) -> IndexMode { self.i.mode() }
+}"
+expect 1 "seams: an index wrapper without lost_state fails" seams "$sm/ixnolost"
+mkseam ixok "impl ChunkIndex for W {
+    fn iter_entries(&self) { self.i.iter_entries() }
+    fn mode(&self) -> IndexMode { self.i.mode() }
+    fn lost_state(&self) -> bool { self.i.lost_state() }
+}"
+expect 0 "seams: an index wrapper with both passes" seams "$sm/ixok"
+mkseam ixleaf "impl ChunkIndex for L {
+    fn iter_entries(&self) { self.scan() }
+}"
+expect 0 "seams: a leaf index may keep the defaults" seams "$sm/ixleaf"
+
 # --- the ownership base is origin/main, not a stale local main
 repo="$tmp/repo"
 mkdir -p "$repo"
