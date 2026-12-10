@@ -25,6 +25,7 @@ use std::time::Duration;
 use lunix_iface::gc::{
     Collector, GcBudget, GcPassSummary, GcProgress, GcState, GcStats, GcView, TipInfo,
 };
+use lunix_iface::index::IndexMode;
 use lunix_iface::{Error, ErrorKind, Result};
 
 use crate::coord::Coord;
@@ -77,6 +78,20 @@ impl Inner {
         Ok(())
     }
 
+    /// The index of an imported volume is not whole until its runs and the
+    /// footers of its segments are loaded: a miss proves nothing, and a pass
+    /// would delete on the strength of one. Every way into the collector (a
+    /// requested pass, a dry run, a step, an urgent pass, an expedite) passes
+    /// this one gate.
+    fn index_whole(&self) -> Result<()> {
+        match self.index.mode() {
+            IndexMode::Complete => Ok(()),
+            IndexMode::Lazy => Err(Error::Refused {
+                why: "the index is lazy: gc waits until it is whole",
+            }),
+        }
+    }
+
     /// True when the hook's precondition holds: between cuts, the in-memory
     /// map equal to the tip's root, no dirty leaf.
     pub(crate) fn map_at_tip(&self, co: &Coord) -> bool {
@@ -104,6 +119,7 @@ impl Inner {
                 what: "the attach is not confirmed",
             });
         }
+        self.index_whole()?;
         if !self.map_at_tip(co) {
             return Err(Error::Busy {
                 what: "the map is ahead of the tip",
@@ -222,6 +238,8 @@ impl Inner {
         if dry_run {
             return self.with_collector(&mut co, |c, v| c.dry_run(v));
         }
+        // Before the request: a refused pass must not leave one pending.
+        self.index_whole()?;
         let c = co.collector.as_mut().ok_or_else(no_collector)?;
         let start = c.stats();
         let need = start.passes

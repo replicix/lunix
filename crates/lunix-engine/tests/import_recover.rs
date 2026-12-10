@@ -13,6 +13,7 @@ mod common;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use common::*;
 use lunix_engine::{Engine, EngineDeps, OpenError, SimpleDestager};
@@ -21,6 +22,9 @@ use lunix_format::segment::FooterBody;
 use lunix_format::{ChunkId, Hint, IdPrefix, RunId, SegId};
 use lunix_iface::block::{BlockEngine, IoOp, IoStatus, QueueConfig, QueueHandler, QueueId, Tag};
 use lunix_iface::crypto::{CommitCodec, ExtentCodec};
+use lunix_iface::gc::{
+    Collector, GcBudget, GcControl, GcParams, GcPassSummary, GcProgress, GcState, GcStats, GcView,
+};
 use lunix_iface::index::{
     CatchUpReport, ChunkIndex, DedupHit, IndexMode, IndexedChunk, RunRef, RunSource,
 };
@@ -28,7 +32,7 @@ use lunix_iface::space::{SpaceGate, SpaceKind};
 use lunix_iface::store::{
     CommitStore, ExtentLocation, PackRead, SegmentFooters, SegmentInfo, SegmentStore, SegmentWriter,
 };
-use lunix_iface::{Error, Result};
+use lunix_iface::{Error, ErrorKind, Result};
 use lunix_testkit::{MemIndex, MemJournal, MemSpace, MemSpaceConfig, MemStore, TestCompleter};
 
 const CS: u32 = 16 << 10;
@@ -210,6 +214,67 @@ impl SegmentStore for Tier {
     }
 }
 
+/// A collector that counts what the engine asks of it.
+#[derive(Default)]
+struct Asked {
+    steps: AtomicU64,
+    dry_runs: AtomicU64,
+    urgents: AtomicU64,
+    requests: AtomicU64,
+}
+
+struct Counting(Arc<Asked>);
+
+impl Collector for Counting {
+    fn step(&mut self, _v: &GcView<'_>, _b: GcBudget) -> Result<GcProgress> {
+        self.0.steps.fetch_add(1, Ordering::SeqCst);
+        Ok(GcProgress {
+            moved: Vec::new(),
+            freed: 0,
+            state: GcState::Idle,
+            done: true,
+            cut_wanted: false,
+        })
+    }
+    fn urgent(&mut self, _v: &GcView<'_>, _w: u64) -> Result<GcProgress> {
+        self.0.urgents.fetch_add(1, Ordering::SeqCst);
+        Ok(GcProgress {
+            moved: Vec::new(),
+            freed: 0,
+            state: GcState::Idle,
+            done: true,
+            cut_wanted: false,
+        })
+    }
+    fn dry_run(&mut self, _v: &GcView<'_>) -> Result<GcPassSummary> {
+        self.0.dry_runs.fetch_add(1, Ordering::SeqCst);
+        Ok(GcPassSummary::default())
+    }
+    fn request_pass(&mut self) -> bool {
+        self.0.requests.fetch_add(1, Ordering::SeqCst);
+        true
+    }
+    fn stats(&self) -> GcStats {
+        GcStats::default()
+    }
+}
+
+fn gc_on(cfg: &mut lunix_engine::EngineConfig) {
+    cfg.gc_budget = Some(GcBudget {
+        max_duration: Duration::from_millis(50),
+        max_bytes: 1 << 20,
+    });
+    cfg.gc_params = Some(GcParams {
+        retain_last: 2,
+        grace: Duration::from_secs(60),
+        read_timeout: Duration::from_secs(10),
+        rate_bytes_per_s: 64 << 20,
+        live_threshold: 0.5,
+        chunk_size: CS,
+        id_len: lunix_format::IdLen::Sixteen,
+    });
+}
+
 // ---------------------------------------------------------------- the bench
 
 /// What a test chooses about the engine under test.
@@ -217,6 +282,7 @@ struct Setup {
     /// The index, built from the volume's image.
     index: Arc<MemIndex>,
     remote: bool,
+    collector: Option<Arc<Asked>>,
     /// Segments whose footer the bucket does not answer for (`NotFound`).
     no_footer: Vec<SegId>,
 }
@@ -305,7 +371,10 @@ fn open_over(v: &Vol, store: MemStore, setup: &Setup) -> std::result::Result<Ope
     });
     let map_packs: Arc<dyn PackRead> = Arc::new(g.clone());
     let ext: Arc<dyn ExtentCodec> = Arc::clone(&v.ext);
-    let cfg = v.config();
+    let mut cfg = v.config();
+    if setup.collector.is_some() {
+        gc_on(&mut cfg);
+    }
     let deps = EngineDeps {
         dir: Arc::new(store.clone()),
         segments,
@@ -337,7 +406,10 @@ fn open_over(v: &Vol, store: MemStore, setup: &Setup) -> std::result::Result<Ope
             walk_faults: Arc::clone(&v.walk_faults),
         }),
         destager: Arc::new(SimpleDestager),
-        collector: None,
+        collector: setup
+            .collector
+            .as_ref()
+            .map(|a| Box::new(Counting(Arc::clone(a))) as Box<dyn Collector>),
         authority: Arc::clone(&v.authority),
         observer: Arc::clone(&v.observer),
         pressure: v.pressure.clone(),
@@ -450,6 +522,7 @@ fn recover_lazy_reads_no_footer() {
         &Setup {
             index: Arc::clone(&index),
             remote: true,
+            collector: None,
             no_footer: Vec::new(),
         },
     )
@@ -488,6 +561,7 @@ fn recover_lazy_catches_up_local_segments_and_persists() {
         &Setup {
             index: Arc::clone(&index),
             remote: true,
+            collector: None,
             no_footer: Vec::new(),
         },
     )
@@ -524,6 +598,7 @@ fn recover_reinstates_pending_from_tip_full() {
         &Setup {
             index: Arc::clone(&index),
             remote: true,
+            collector: None,
             no_footer: Vec::new(),
         },
     )
@@ -573,6 +648,7 @@ fn recover_after_merge_stays_complete() {
         &Setup {
             index: Arc::clone(&index),
             remote: true,
+            collector: None,
             no_footer: Vec::new(),
         },
     )
@@ -598,6 +674,7 @@ fn recover_remote_tier_has_no_existence_pass() {
         &Setup {
             index: Arc::clone(&index),
             remote: true,
+            collector: None,
             no_footer: Vec::new(),
         },
     )
@@ -637,6 +714,7 @@ fn catch_up_local_never_retires() {
         &Setup {
             index: Arc::clone(&index),
             remote: true,
+            collector: None,
             no_footer: vec![last],
         },
     );
@@ -665,6 +743,7 @@ fn recover_complete_unchanged() {
         &Setup {
             index: Arc::clone(&index),
             remote: false,
+            collector: None,
             no_footer: Vec::new(),
         },
     )
@@ -692,6 +771,7 @@ fn true_up_counts_staged_run_bytes() {
         &Setup {
             index: Arc::clone(&index),
             remote: false,
+            collector: None,
             no_footer: Vec::new(),
         },
     )
@@ -718,4 +798,67 @@ fn true_up_counts_staged_run_bytes() {
     o.staged.store(0, Ordering::SeqCst);
     o.commit_with_data(3);
     assert_eq!(o.index_charge(), runs(&index), "released with the staging");
+}
+
+// ------------------------------------------------------------------- B2
+
+#[test]
+fn gc_refuses_while_lazy() {
+    let v = written(2);
+    let store = store_of(&v);
+    let segs = named(&v, &store);
+    let index = index_of(&v, &store);
+    index.replace_pending(&[], &segs).expect("lazy");
+    let asked = Arc::new(Asked::default());
+    let o = open_over(
+        &v,
+        store,
+        &Setup {
+            index: Arc::clone(&index),
+            remote: true,
+            collector: Some(Arc::clone(&asked)),
+            no_footer: Vec::new(),
+        },
+    )
+    .map_err(|e| e.to_string())
+    .expect("open");
+    for dry in [false, true] {
+        let e = GcControl::run_pass(&o.engine, dry).expect_err("refused while lazy");
+        assert_eq!(e.kind(), ErrorKind::Refused, "dry_run={dry}: {e}");
+    }
+    assert!(GcControl::run_urgent(&o.engine, 1 << 20).is_err());
+    assert_eq!(
+        asked.steps.load(Ordering::SeqCst)
+            + asked.dry_runs.load(Ordering::SeqCst)
+            + asked.urgents.load(Ordering::SeqCst)
+            + asked.requests.load(Ordering::SeqCst),
+        0,
+        "the collector was never called"
+    );
+}
+
+#[test]
+fn gc_runs_after_finish() {
+    let v = written(2);
+    let store = store_of(&v);
+    let index = index_of(&v, &store);
+    index.ensure_pending(&[], &[]).expect("lazy, nothing to do");
+    let asked = Arc::new(Asked::default());
+    let o = open_over(
+        &v,
+        store,
+        &Setup {
+            index: Arc::clone(&index),
+            remote: true,
+            collector: Some(Arc::clone(&asked)),
+            no_footer: Vec::new(),
+        },
+    )
+    .map_err(|e| e.to_string())
+    .expect("open");
+    assert!(GcControl::run_pass(&o.engine, true).is_err(), "still lazy");
+    index.finish_lazy().expect("finish");
+    assert_eq!(index.mode(), IndexMode::Complete);
+    GcControl::run_pass(&o.engine, true).expect("a dry run now runs");
+    assert_eq!(asked.dry_runs.load(Ordering::SeqCst), 1);
 }
