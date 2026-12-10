@@ -43,6 +43,13 @@ pub(crate) fn run_path(dir: &Path, id: RunId) -> PathBuf {
 /// Fsyncs a directory so that a rename in it is durable.
 pub(crate) fn sync_dir(dir: &Path) -> Result<()> {
     File::open(dir)?.sync_all()?;
+    crate::note(|| {
+        format!(
+            "fsync dir {}",
+            dir.file_name()
+                .map_or_else(String::new, |n| n.to_string_lossy().into_owned())
+        )
+    });
     Ok(())
 }
 

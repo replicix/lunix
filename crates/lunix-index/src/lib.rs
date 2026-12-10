@@ -283,10 +283,30 @@ impl std::fmt::Debug for LsmIndex {
     }
 }
 
+// What the durable steps did, in order (tests only): the power-loss model of
+// `seed_pending_is_durable_before_it_returns` reads it.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static IO_LOG: std::cell::RefCell<Vec<String>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Records one durable step (compiled out of a release or non-test build).
+pub(crate) fn note(_event: impl FnOnce() -> String) {
+    #[cfg(test)]
+    IO_LOG.with(|l| l.borrow_mut().push(_event()));
+}
+
+fn base_name(p: &Path) -> String {
+    p.file_name()
+        .map_or_else(String::new, |n| n.to_string_lossy().into_owned())
+}
+
 fn write_synced(path: &Path, bytes: &[u8]) -> Result<()> {
     let mut f = fs::File::create(path)?;
     f.write_all(bytes)?;
     f.sync_all()?;
+    note(|| format!("fsync file {}", base_name(path)));
     Ok(())
 }
 
@@ -344,6 +364,7 @@ fn swap_manifest_with(
         }
     }
     fs::rename(&tmp, dir.join("manifest"))?;
+    note(|| "rename manifest.tmp -> manifest".to_owned());
     sync_dir(dir)?;
     crashpoint!("index.after_manifest_swap");
     *committed = new;
@@ -706,6 +727,8 @@ impl LsmIndex {
         check_lazy_lists(pending, absorb)?;
         let dir = root.join("index");
         fs::create_dir_all(&dir)?;
+        // The new `index/` entry must survive a power loss too.
+        sync_dir(root)?;
         for name in ["manifest", "manifest.prev"] {
             if dir.join(name).exists() {
                 return Err(Error::Refused {
@@ -1899,5 +1922,53 @@ mod lazy_tests {
         let mut metas = vec![meta_of(&v[0]), meta_of(&v[4])];
         insert_by_id(&mut metas, meta_of(&v[2]), |m| m.id);
         assert_eq!(metas[1].id, v[2].id, "manifest entries too");
+    }
+
+    /// A power-loss model of the seed: every step the new volume's index
+    /// depends on is fsynced, in the order that makes it durable, before
+    /// `seed_pending` returns: the `index/` entry in its parent, the staged
+    /// manifest file, and (after the rename into place) the directory that
+    /// holds it. A kill cannot show a missing fsync; the log can.
+    #[test]
+    fn seed_pending_is_durable_before_it_returns() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let root = base_name(dir.path());
+        IO_LOG.with(|l| l.borrow_mut().clear());
+        LsmIndex::seed_pending(
+            dir.path(),
+            &[ObjId::new(0, 3).expect("run")],
+            &[ObjId::new(0, 1).expect("seg")],
+        )
+        .expect("seed");
+        let log = IO_LOG.with(|l| l.borrow().clone());
+        let at = |what: &str| {
+            log.iter()
+                .position(|e| e == what)
+                .unwrap_or_else(|| panic!("{what:?} missing from {log:?}"))
+        };
+        let parent = at(&format!("fsync dir {root}"));
+        let file = at("fsync file manifest.tmp");
+        let rename = at("rename manifest.tmp -> manifest");
+        let index = log
+            .iter()
+            .rposition(|e| e == "fsync dir index")
+            .unwrap_or_else(|| panic!("no fsync of index/ in {log:?}"));
+        assert!(
+            parent < file,
+            "the index/ entry is durable before the file: {log:?}"
+        );
+        assert!(
+            file < rename,
+            "the file is fsynced before it is renamed: {log:?}"
+        );
+        assert!(
+            rename < index,
+            "the rename is fsynced (dir) before seed returns: {log:?}"
+        );
+        assert_eq!(
+            index,
+            log.len() - 1,
+            "nothing durable follows the last fsync: {log:?}"
+        );
     }
 }
