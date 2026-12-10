@@ -2370,6 +2370,7 @@ dependencies = [
  "blake3",
  "bytes",
  "futures",
+ "lunix-cache",
  "lunix-crypto",
  "lunix-engine",
  "lunix-format",
