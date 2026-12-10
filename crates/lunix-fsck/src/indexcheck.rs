@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use lunix_format::commit::Commit;
 use lunix_format::{ChunkId, ObjId};
-use lunix_iface::index::ChunkIndex;
+use lunix_iface::index::{ChunkIndex, IndexMode};
 use lunix_iface::store::{SegmentFooters, VolumeDir};
 use lunix_index::LsmIndex;
 
@@ -350,7 +350,25 @@ pub(crate) fn rebuild_upto(
     facts: &Facts,
     high_water: u64,
 ) -> lunix_iface::Result<u64> {
+    // A rebuild from the local footers would call a partial volume whole, and
+    // the next FULL would name only the rebuilt runs (the bucket's runs would
+    // be named by no FULL). It is refused for a volume whose newest CONFIG
+    // names a backend and for an index that is lazy; the volume repairs
+    // itself from the chain when it is opened.
+    let refuse = |why: &'static str| lunix_iface::Error::Refused { why };
+    if let Some((_, config)) = crate::gc::newest_config_commit(s, facts)? {
+        if !config.detached && !config.backends.is_empty() {
+            return Err(refuse(
+                "the volume has a backend: open the volume, the index repairs itself from the chain",
+            ));
+        }
+    }
     let idx = LsmIndex::open(&s.dir, s.vol.ids(), s.desc.id_len)?;
+    if idx.mode() == IndexMode::Lazy {
+        return Err(refuse(
+            "the index is lazy: open the volume, the index repairs itself from the chain",
+        ));
+    }
     // Every good sealed segment at or below the high-water mark (DESIGN 4.4
     // step 4, M17 rule 7): a stale hint is resolved only through the index,
     // so a segment left out here would leave its entries unresolved and look
@@ -364,6 +382,11 @@ pub(crate) fn rebuild_upto(
         .map(|(id, _)| *id)
         .collect();
     let footers: &dyn SegmentFooters = &s.vol;
+    if idx.lost_state() {
+        // A manifest the open found damaged: a whole local volume re-derives
+        // it from the footers first, which is what clears the doubt.
+        idx.catch_up(&segs, footers)?;
+    }
     idx.rebuild(&segs, footers)?;
     let mut n = 0u64;
     idx.iter_entries(&mut |_| n += 1)?;
