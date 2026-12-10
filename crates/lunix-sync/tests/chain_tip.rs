@@ -183,6 +183,46 @@ fn find_tip_kept_config_below_floor_ok() {
 }
 
 #[test]
+fn find_tip_isolated_epoch_leftover_is_not_a_tip() {
+    // M14 keeps every EPOCH commit for good, so a bucket can hold one far
+    // below the window (here slot 3, floor 6) with nothing around it. It is a
+    // leftover: not the tip, with or without a hint, and not part of the
+    // verified window.
+    for mode in MODES {
+        let vol = Vol::new(mode, 2);
+        let mut b = Builder::new(vol.codec());
+        b.fulls(2, 0); // 1..=2
+        b.epoch(1); // 3, the kept leftover
+        b.fulls(2, 1); // 4, 5
+        b.full(1, 6); // 6, floor 6
+        b.full(1, 6); // 7
+        b.full(1, 6); // 8
+        let env = Env::new();
+        env.seed(&b, 3, 3);
+        env.seed(&b, 6, 8);
+        let t = find_tip(&env.store).expect("tip");
+        assert_eq!((t.seq, t.hint), (CommitSeq(8), HintUse::None), "{mode:?}");
+        let (t, v) = discover_and_verify(&env.store, vol.codec(), &VOLUME_HASH).expect("verifies");
+        assert_eq!(
+            (t.seq, v.chain_floor),
+            (CommitSeq(8), CommitSeq(6)),
+            "{mode:?}"
+        );
+        let seqs: Vec<u64> = v.window.keys().map(|s| s.0).collect();
+        assert_eq!(
+            seqs,
+            vec![6, 7, 8],
+            "{mode:?}: the leftover is outside the window"
+        );
+        // A stale head that points at the leftover: its slot exists, the
+        // listing after it still reaches the real tip.
+        env.write_head(b"0000000000000003\n");
+        let t = find_tip(&env.fresh_store()).expect("tip");
+        assert_eq!((t.seq, t.hint), (CommitSeq(8), HintUse::Used), "{mode:?}");
+    }
+}
+
+#[test]
 fn find_tip_empty_prefix_is_no_commits() {
     let env = Env::new();
     let err = find_tip(&env.store).expect_err("empty");
