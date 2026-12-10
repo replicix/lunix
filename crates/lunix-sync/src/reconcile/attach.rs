@@ -254,7 +254,9 @@ enum Attempt {
 /// # Errors
 /// [`ReconcileError`]. Every refusal before the first step that discards
 /// leaves the local volume as it was; an interrupted offline run is decided
-/// again by the next attach.
+/// again by the next attach. On an error the lease is not released here: no
+/// commit was written under it before the EPOCH, so the host may let it
+/// expire or release it.
 pub fn attach(
     deps: &AttachDeps<'_>,
     host: &mut dyn AttachHost,
