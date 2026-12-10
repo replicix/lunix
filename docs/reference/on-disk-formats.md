@@ -978,6 +978,13 @@ The genesis commit is a FULL with `commit_seq` 0, `has_parent` clear,
 `parent_hash` = BLAKE3-256 of `volume`, `cut_seq` 0, `chain_floor` 0, the
 empty map and empty lists (example [§23.6](#236-full-commits-genesis-and-commit-1)).
 
+**Where the named runs live.** Every run a FULL's `index_packs[]` names is a
+bucket object (`index/<pack:016x>`, D3). With a
+remote tier the host need not hold all of them locally: a run named by a
+retained FULL can exist only in the bucket. A reader or a collector therefore
+takes the list as names of bucket objects, not as local files. This is a note
+on existing semantics; no field or encoding changes.
+
 ### 10.3 Why FULL names its root's location
 
 An interior entry carries its child's location; the root has no parent, so
