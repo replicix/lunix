@@ -258,6 +258,22 @@ impl MemIndex {
         );
     }
 
+    /// Marks the lazy state as possibly lost, as an open that found a damaged
+    /// manifest does (`ChunkIndex::lost_state`).
+    pub fn mark_lost(&self) {
+        lock(&self.state).image.lost = true;
+    }
+
+    /// The segments still to be indexed (the `absorb` list), ascending.
+    pub fn absorb_list(&self) -> Vec<SegId> {
+        lock(&self.state)
+            .image
+            .absorb
+            .iter()
+            .filter_map(|&r| SegId::from_raw(r).ok())
+            .collect()
+    }
+
     /// The fault points of this index.
     pub fn faults(&self) -> &Faults {
         &self.faults
