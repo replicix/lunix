@@ -1836,7 +1836,10 @@ fn reconcile_lost_base_of_a_backlog_is_published_not_set_aside() {
 /// occupant is an EPOCH or a CONFIG (both are adopted by the claim on its own).
 #[test]
 fn attach_survives_a_late_lower_epoch_epoch() {
-    for (mode, config) in policy::MODES.into_iter().flat_map(|m| [(m, false), (m, true)]) {
+    for (mode, config) in policy::MODES
+        .into_iter()
+        .flat_map(|m| [(m, false), (m, true)])
+    {
         let w = Bucket::new(mode, CHUNK);
         standard(&w);
         let dir = import_into(&w, w.dir.path());
