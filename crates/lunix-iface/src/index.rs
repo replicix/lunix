@@ -16,9 +16,10 @@
 //! it; an unconfirmed hit is a miss. A hit from the in-process table built from
 //! verified footers is [`Confirm::Verified`].
 
+use lunix_format::segment::FooterBody;
 use lunix_format::{ChunkId, Hint, IdPrefix, RunId, SegId};
 
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::store::SegmentFooters;
 
 /// How far an index hit can be trusted.
@@ -28,6 +29,29 @@ pub enum Confirm {
     Verified,
     /// Read from a persisted run: confirm before use (D17).
     Hinted,
+}
+
+/// Whether the index covers every segment its volume names.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum IndexMode {
+    /// Every run of the volume is installed and every segment is indexed.
+    Complete,
+    /// A volume imported from a bucket whose runs and segment footers are
+    /// still being fetched: a miss proves nothing, and nothing that relies on
+    /// the index being whole (GC, rebuild) may run.
+    Lazy,
+}
+
+/// Ranged reads of one index run that lives in a bucket (or any other remote
+/// place), for [`ChunkIndex::adopt_run`]. The run is checksummed block by
+/// block by the reader, so the source is trusted for bytes and nothing else.
+pub trait RunSource: Send {
+    /// Appends exactly `len` bytes starting at `offset` to `out`.
+    ///
+    /// # Errors
+    /// `NotFound` when the run is gone, `Corrupt` for a range past its end,
+    /// and whatever the transport reports otherwise.
+    fn read_range(&mut self, offset: u64, len: u64, out: &mut Vec<u8>) -> Result<()>;
 }
 
 /// A dedup candidate.
@@ -259,4 +283,115 @@ pub trait ChunkIndex: Send + Sync {
 
     /// Calls `f` for every entry (fsck equality checks, tests). Blocking.
     fn iter_entries(&self, f: &mut dyn FnMut(&IndexedChunk)) -> Result<()>;
+
+    /// Whether the index is [`IndexMode::Complete`]. The default is `Complete`:
+    /// an index with no lazy state is always whole.
+    fn mode(&self) -> IndexMode {
+        IndexMode::Complete
+    }
+
+    /// The runs the volume names that are not installed yet, ascending. The
+    /// default is none.
+    ///
+    /// # Errors
+    /// Whatever reading the lazy state reports.
+    fn pending_runs(&self) -> Result<Vec<RunId>> {
+        Ok(Vec::new())
+    }
+
+    /// Installs run `id` of `len` bytes read through `src`: staged, verified
+    /// (every block checksum, the run id, the entry count, the run hash),
+    /// renamed, then one manifest swap that also removes `id` from the pending
+    /// list. A run that fails a check is refused and nothing is installed.
+    /// The default refuses.
+    ///
+    /// # Errors
+    /// `Unsupported` by default; `Corrupt` for a run that fails a check.
+    fn adopt_run(&self, id: RunId, len: u64, src: &mut dyn RunSource) -> Result<RunRef> {
+        let _ = (id, len, src);
+        Err(Error::Unsupported {
+            what: "adopt_run: this index is never lazy",
+        })
+    }
+
+    /// Writes one run from the entries of `footers` (each pair a segment and
+    /// its verified footer) and installs it in one manifest swap. The entries
+    /// are [`Confirm::Hinted`], never `Verified`, and an id already resolved
+    /// to the same or a newer segment is skipped. Returns the entries written.
+    /// The default refuses.
+    ///
+    /// # Errors
+    /// `Unsupported` by default.
+    fn absorb(&self, footers: &[(SegId, FooterBody)]) -> Result<u64> {
+        let _ = footers;
+        Err(Error::Unsupported {
+            what: "absorb: this index is never lazy",
+        })
+    }
+
+    /// Replaces the lazy state: `pending` (strictly ascending) are the runs to
+    /// fetch and `absorb` (ascending) the segments whose footers must be
+    /// indexed. The mode becomes [`IndexMode::Lazy`]. The old timeline's
+    /// condemned and dropped flags are cleared, and no older manifest
+    /// generation is left to fall back to. The default refuses.
+    ///
+    /// # Errors
+    /// `Unsupported` by default; `Invalid` for lists out of order.
+    fn replace_pending(&self, pending: &[RunId], absorb: &[SegId]) -> Result<()> {
+        let _ = (pending, absorb);
+        Err(Error::Unsupported {
+            what: "replace_pending: this index is never lazy",
+        })
+    }
+
+    /// Adds to the lazy state what is missing from it: every run of `pending`
+    /// that is neither installed nor pending, and every segment of `absorb`
+    /// not already listed, then sets the mode to [`IndexMode::Lazy`]. A
+    /// superset is safe. The default refuses.
+    ///
+    /// # Errors
+    /// `Unsupported` by default; `Invalid` for lists out of order.
+    fn ensure_pending(&self, pending: &[RunId], absorb: &[SegId]) -> Result<()> {
+        let _ = (pending, absorb);
+        Err(Error::Unsupported {
+            what: "ensure_pending: this index is never lazy",
+        })
+    }
+
+    /// Ends the lazy state in one manifest swap. Allowed only when no run is
+    /// pending and every segment of the `absorb` list is covered by an
+    /// installed run; otherwise `Refused`. The default refuses.
+    ///
+    /// # Errors
+    /// `Unsupported` by default; `Refused` while work is outstanding.
+    fn finish_lazy(&self) -> Result<()> {
+        Err(Error::Unsupported {
+            what: "finish_lazy: this index is never lazy",
+        })
+    }
+
+    /// [`catch_up`](Self::catch_up) for a volume whose segments may live in a
+    /// bucket: it inserts the entries of the footers of `segments` that the
+    /// manifest does not cover and nothing else. It never drops an entry and
+    /// never retires a segment, and a `NotFound` footer is an error to the
+    /// caller. The default refuses.
+    ///
+    /// # Errors
+    /// `Unsupported` by default; `NotFound` from `footers`.
+    fn catch_up_local(
+        &self,
+        segments: &[SegId],
+        footers: &dyn SegmentFooters,
+    ) -> Result<CatchUpReport> {
+        let _ = (segments, footers);
+        Err(Error::Unsupported {
+            what: "catch_up_local: this index has no remote tier",
+        })
+    }
+
+    /// Bytes of run files being staged (`index/<id>.tmp`) that `all_runs` does
+    /// not list, so the space ledger can count them. The default is 0.
+    fn staged_bytes(&self) -> u64 {
+        0
+    }
 }

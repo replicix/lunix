@@ -212,6 +212,14 @@ pub trait SegmentStore: Send + Sync {
     /// As [`list`](Self::list).
     fn list_local(&self) -> Result<Vec<SegmentInfo>>;
 
+    /// Whether this store reads segments from a bucket as well as from this
+    /// host. A volume with a remote tier has segments no local listing shows,
+    /// so an index must not treat a segment it cannot list as gone. The
+    /// default is false.
+    fn has_remote_tier(&self) -> bool {
+        false
+    }
+
     /// The size of one sealed segment, `None` when it does not exist (an
     /// `.open` file is not sealed). A failed read is an error, never `None`.
     /// The default lists the whole store; a store that can look one segment up
