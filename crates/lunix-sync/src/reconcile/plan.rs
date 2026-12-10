@@ -97,6 +97,7 @@ pub struct Decision {
     l: Vec<CommitSeq>,
     s_full: bool,
     chain: LocalChain,
+    lost_base: Option<CommitSeq>,
 }
 
 /// Whether the local chain reaches from its tip to the `chain_floor` of its
@@ -160,6 +161,15 @@ impl Decision {
         self.s_full
     }
 
+    /// The bucket's tip, when this host holds the commit right above it but
+    /// not the tip itself: a backlog whose base is lost. The case reads
+    /// offline (no common commit), but it is not a divergence:
+    /// [`repair_local_chain`] puts the tip back from the window and the case
+    /// becomes (b). The offline steps refuse such a decision.
+    pub fn lost_base(&self) -> Option<CommitSeq> {
+        self.lost_base
+    }
+
     /// What the local chain looks like to `recover`.
     pub fn local_chain(&self) -> &LocalChain {
         &self.chain
@@ -214,17 +224,7 @@ pub fn decide(
     let bucket_tip = remote.tip.seq;
 
     let k = find_k(local_store, remote, codec, &seqs)?;
-    if let (None, Some(&lowest)) = (k, seqs.first()) {
-        // No common commit and every local commit above the bucket's tip: the
-        // local copy of the published tip is gone. A pure backlog looks like
-        // this, and setting it all aside would lose it.
-        if lowest > bucket_tip {
-            return Err(ReconcileError::LocalChainDamaged {
-                seq: lowest,
-                why: "every local commit is above the bucket's tip and the commit at the tip is not local",
-            });
-        }
-    }
+    let lost_base = lost_base(local_store, remote, codec, &seqs, k)?;
     let above = |s: &CommitSeq| k.is_none_or(|k| *s > k);
     let s: Vec<CommitSeq> = remote.window.keys().copied().filter(above).collect();
     let mut l: Vec<CommitSeq> = seqs.iter().copied().filter(above).collect();
@@ -254,6 +254,47 @@ pub fn decide(
         l,
         s_full,
         chain,
+        lost_base,
+    })
+}
+
+/// With no common commit: local commits above the bucket's tip and none in the
+/// window's range means the local copy of the published tip is gone (an old
+/// CONFIG kept below the window does not change that). If the first commit
+/// above the tip names the tip as its parent, the base can be put back
+/// (`Some(tip)`); otherwise the shape is refused with nothing changed.
+fn lost_base(
+    local_store: &dyn CommitStore,
+    remote: &Verified,
+    codec: &dyn CommitCodec,
+    seqs: &[CommitSeq],
+    k: Option<CommitSeq>,
+) -> Result<Option<CommitSeq>, ReconcileError> {
+    let tip = remote.tip.seq;
+    if k.is_some() {
+        return Ok(None);
+    }
+    let Some(&first_above) = seqs.iter().find(|s| **s > tip) else {
+        return Ok(None);
+    };
+    if seqs.iter().any(|s| *s >= remote.chain_floor && *s <= tip) {
+        // Commits inside the window that match none of its bytes: diverged.
+        return Ok(None);
+    }
+    let bytes = local("read a local commit", local_store.get(first_above))?;
+    let commit = codec
+        .open_commit(first_above, &bytes)
+        .map_err(|source| ReconcileError::Open {
+            seq: first_above,
+            source,
+        })?;
+    if tip.0.checked_add(1) == Some(first_above.0) && commit.common().parent_hash == remote.tip.hash
+    {
+        return Ok(Some(tip));
+    }
+    Err(ReconcileError::LocalChainDamaged {
+        seq: first_above,
+        why: "local commits above the bucket's tip and none in its window: the commit at the tip is not local and the first one above does not name it",
     })
 }
 
@@ -386,45 +427,74 @@ pub fn repair_local_chain(
     below_config: Option<&BelowConfig<'_>>,
     decision: Decision,
 ) -> Result<Decision, ReconcileError> {
-    if decision.is_offline() {
-        return Ok(decision);
-    }
-    let holes = match decision.local_chain() {
-        LocalChain::Sound => return Ok(decision),
-        LocalChain::NoFull => {
+    let mut decision = decision;
+    // Each round fills something and decides again; the shapes need at most
+    // the base, the newest FULL, and the holes.
+    for _ in 0..3 {
+        let put_back = |seq: CommitSeq, why: &'static str| -> Result<(), ReconcileError> {
+            let bytes = remote
+                .window
+                .get(&seq)
+                .ok_or(ReconcileError::LocalChainDamaged { seq, why })?;
+            local("refill a missing local commit", local_store.put(seq, bytes))
+        };
+        if let Some(base) = decision.lost_base() {
+            put_back(base, "the base of the backlog is not in the window")?;
+            decision = decide(local_store, remote, codec, floor, below_config)?;
+            continue;
+        }
+        if decision.is_offline() {
+            return Ok(decision);
+        }
+        let holes = match decision.local_chain() {
+            LocalChain::Sound => return Ok(decision),
+            LocalChain::NoFull => Vec::new(),
+            LocalChain::Holes(h) => h.clone(),
+        };
+        let Some(k) = decision.k() else {
+            return Err(ReconcileError::LocalChainDamaged {
+                seq: holes.first().copied().unwrap_or(CommitSeq(0)),
+                why: "a hole and no common commit",
+            });
+        };
+        // The window's newest FULL at or below `k` may be the very file that
+        // is missing: its `chain_floor` is what the holes are measured from,
+        // so put it back first and look again.
+        let nf = remote.newest_full;
+        if nf <= k && local_store.get(nf).is_err() {
+            put_back(nf, "the newest FULL is not in the window")?;
+            decision = decide(local_store, remote, codec, floor, below_config)?;
+            continue;
+        }
+        if holes.is_empty() {
             return Err(ReconcileError::LocalChainDamaged {
                 seq: decision.local_tip().unwrap_or(CommitSeq(0)),
                 why: "the local store has no FULL",
-            })
+            });
         }
-        LocalChain::Holes(h) => h.clone(),
-    };
-    let k = decision.k().ok_or(ReconcileError::LocalChainDamaged {
-        seq: holes[0],
-        why: "a hole and no common commit",
-    })?;
-    // Check every hole before writing any.
-    let mut fill = Vec::new();
-    for h in &holes {
-        match remote.window.get(h) {
-            Some(bytes) if *h <= k => fill.push((*h, bytes)),
-            _ => {
-                return Err(ReconcileError::LocalChainDamaged {
-                    seq: *h,
-                    why: "a missing local commit the verified window cannot supply",
-                })
+        // Check every hole before writing any.
+        let mut fill = Vec::new();
+        for h in &holes {
+            match remote.window.get(h) {
+                Some(bytes) if *h <= k => fill.push((*h, bytes)),
+                _ => {
+                    return Err(ReconcileError::LocalChainDamaged {
+                        seq: *h,
+                        why: "a missing local commit the verified window cannot supply",
+                    })
+                }
             }
         }
+        for (seq, bytes) in fill {
+            local("refill a missing local commit", local_store.put(seq, bytes))?;
+        }
+        decision = decide(local_store, remote, codec, floor, below_config)?;
     }
-    for (seq, bytes) in fill {
-        local("refill a missing local commit", local_store.put(seq, bytes))?;
-    }
-    let again = decide(local_store, remote, codec, floor, below_config)?;
-    if again.local_unopenable() && !again.is_offline() {
+    if decision.local_unopenable() && !decision.is_offline() || decision.lost_base().is_some() {
         return Err(ReconcileError::LocalChainDamaged {
-            seq: holes[0],
+            seq: decision.local_tip().unwrap_or(CommitSeq(0)),
             why: "the local chain still cannot open after the refill",
         });
     }
-    Ok(again)
+    Ok(decision)
 }

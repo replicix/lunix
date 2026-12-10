@@ -246,6 +246,9 @@ fn reconcile_empty_local_store_decides_offline() {
 struct Windowed {
     vol: Vol,
     b_commits: Vec<(u64, Vec<u8>)>,
+    /// The chain as built (with the commits below the window the bucket lacks),
+    /// to continue it.
+    items: Vec<chain_common::Item>,
 }
 
 fn windowed(mode: CryptoMode) -> (Windowed, Verified) {
@@ -264,7 +267,15 @@ fn windowed(mode: CryptoMode) -> (Windowed, Verified) {
     let v = verified(&env, &vol);
     assert_eq!((v.chain_floor, v.tip.seq), (CommitSeq(5), CommitSeq(7)));
     let b_commits = (0..=7).map(|s| (s, b.get(s).bytes.clone())).collect();
-    (Windowed { vol, b_commits }, v)
+    let items = b.items.clone();
+    (
+        Windowed {
+            vol,
+            b_commits,
+            items,
+        },
+        v,
+    )
 }
 
 fn bytes(w: &Windowed, seq: u64) -> &[u8] {
@@ -284,12 +295,12 @@ fn reconcile_no_common_commit_sets_aside_all_but_the_config() {
             other.epoch(8);
         }
         // 1 the bucket's CONFIG (kept), 2 a foreign commit below the floor,
-        // 9 and 10 above the bucket's tip.
+        // 6 and 7 inside the window, with other bytes.
         let store = local_store();
         store.put(CommitSeq(1), bytes(&w, 1)).expect("put");
         store.put(CommitSeq(2), &other.get(2).bytes).expect("put");
-        store.put(CommitSeq(9), &other.get(9).bytes).expect("put");
-        store.put(CommitSeq(10), &other.get(10).bytes).expect("put");
+        store.put(CommitSeq(6), &other.get(6).bytes).expect("put");
+        store.put(CommitSeq(7), &other.get(7).bytes).expect("put");
         let below = BelowConfig {
             seq: CommitSeq(1),
             bytes: bytes(&w, 1),
@@ -301,7 +312,7 @@ fn reconcile_no_common_commit_sets_aside_all_but_the_config() {
             assert!(d.is_offline());
             assert_eq!(
                 d.aside(),
-                [CommitSeq(10), CommitSeq(9), CommitSeq(2)],
+                [CommitSeq(7), CommitSeq(6), CommitSeq(2)],
                 "{mode:?}: the CONFIG stays, the rest goes tip first"
             );
             assert_eq!(d.bucket_above().len(), 3, "S is the whole window");
@@ -318,7 +329,7 @@ fn reconcile_no_common_commit_sets_aside_all_but_the_config() {
         let d = decide(&store, &v, w.vol.codec(), None, None).expect("decides");
         assert_eq!(
             d.aside(),
-            [CommitSeq(10), CommitSeq(9), CommitSeq(2), CommitSeq(1)]
+            [CommitSeq(7), CommitSeq(6), CommitSeq(2), CommitSeq(1)]
         );
 
         // A local commit below the CONFIG keeps it from staying: it could not
@@ -363,18 +374,19 @@ fn reconcile_unopenable_local_chain_is_reported_not_offline() {
         assert_eq!(*d.local_chain(), LocalChain::Sound);
         assert_eq!(d.case(), Case::Same, "{mode:?}");
         assert_eq!(store.get(CommitSeq(5)).expect("refilled"), bytes(&w, 5));
-        // No FULL at all: damaged, and nothing written.
+        // No FULL at all: the window's newest FULL is put back, then the rest.
         let ctl = local_store();
         ctl.put(CommitSeq(7), bytes(&w, 7)).expect("put");
         let d = decide(&ctl, &v, w.vol.codec(), None, None).expect("decides");
         assert_eq!(*d.local_chain(), LocalChain::NoFull);
         assert_eq!(d.case(), Case::Same);
-        let err = repair_local_chain(&ctl, &v, w.vol.codec(), None, None, d).expect_err("damaged");
-        assert!(
-            matches!(err, ReconcileError::LocalChainDamaged { .. }),
-            "{err}"
+        let d = repair_local_chain(&ctl, &v, w.vol.codec(), None, None, d).expect("repaired");
+        assert_eq!(*d.local_chain(), LocalChain::Sound, "{mode:?}");
+        assert_eq!(
+            ctl.list().expect("list").len(),
+            3,
+            "the FULL and the commit it names"
         );
-        assert_eq!(ctl.list().expect("list").len(), 1, "nothing written");
     }
 }
 
@@ -463,5 +475,106 @@ fn reconcile_imported_then_stale_has_no_common_commit() {
         assert_eq!(d.k(), None, "{mode:?}: the local tip is below chain_floor");
         assert_eq!(d.case(), Case::Stale);
         assert!(d.bucket_has_full() && d.is_offline());
+    }
+}
+
+/// R1: a backlog whose base (the commit at the bucket's tip) is lost locally,
+/// with the old CONFIG still below the window. The commit above names the tip,
+/// so the decision carries the lost base, and the repair puts the tip (and the
+/// newest FULL under it) back from the window: the case becomes (b).
+#[test]
+fn reconcile_lost_base_of_a_backlog_is_refilled() {
+    for mode in MODES {
+        let (w, v) = windowed(mode);
+        let mut b = Builder {
+            codec: w.vol.codec(),
+            items: w.items.clone(),
+        };
+        b.epoch(1); // 8: names the bucket's tip 7 as its parent
+        let store = local_store();
+        store
+            .put(CommitSeq(1), bytes(&w, 1))
+            .expect("the old CONFIG");
+        store
+            .put(CommitSeq(8), &b.get(8).bytes)
+            .expect("the backlog");
+        let below = BelowConfig {
+            seq: CommitSeq(1),
+            bytes: bytes(&w, 1),
+        };
+        let d = decide(&store, &v, w.vol.codec(), None, Some(&below)).expect("decides");
+        assert_eq!(d.lost_base(), Some(CommitSeq(7)), "{mode:?}");
+        assert!(d.is_offline(), "no common commit yet");
+        let d =
+            repair_local_chain(&store, &v, w.vol.codec(), None, Some(&below), d).expect("repaired");
+        assert_eq!(
+            (d.case(), d.k()),
+            (Case::Backlog, Some(CommitSeq(7))),
+            "{mode:?}"
+        );
+        assert_eq!(d.local_above(), [CommitSeq(8)]);
+        assert_eq!(d.lost_base(), None);
+        assert_eq!(
+            *d.local_chain(),
+            LocalChain::Sound,
+            "the FULL and the hole were refilled"
+        );
+        let seqs: Vec<u64> = store
+            .list()
+            .expect("list")
+            .iter()
+            .map(|c| c.seq.0)
+            .collect();
+        assert_eq!(seqs, [1, 5, 6, 7, 8], "{mode:?}");
+
+        // The commit above the tip does not name it: refused, nothing written.
+        let mut other = Builder::new(w.vol.codec());
+        for _ in 0..8 {
+            other.epoch(2);
+        }
+        let stray = local_store();
+        stray.put(CommitSeq(1), bytes(&w, 1)).expect("put");
+        stray.put(CommitSeq(8), &other.get(8).bytes).expect("put");
+        let err = decide(&stray, &v, w.vol.codec(), None, Some(&below)).expect_err("refused");
+        assert!(
+            matches!(err, ReconcileError::LocalChainDamaged { seq, .. } if seq == CommitSeq(8)),
+            "{mode:?}: {err}"
+        );
+        // A gap above the tip is no base either.
+        let gap = local_store();
+        gap.put(CommitSeq(1), bytes(&w, 1)).expect("put");
+        let mut c = Builder {
+            codec: w.vol.codec(),
+            items: w.items.clone(),
+        };
+        c.epoch(1);
+        c.epoch(1);
+        gap.put(CommitSeq(9), &c.get(9).bytes).expect("put");
+        assert!(matches!(
+            decide(&gap, &v, w.vol.codec(), None, Some(&below)),
+            Err(ReconcileError::LocalChainDamaged { .. })
+        ));
+        assert_eq!(gap.list().expect("list").len(), 2);
+    }
+}
+
+/// R2: the newest FULL's own file is the one that is missing: it is put back
+/// from the window, then the rest is measured.
+#[test]
+fn reconcile_missing_newest_full_is_refilled() {
+    for mode in MODES {
+        let (w, v) = windowed(mode);
+        let store = local_store();
+        store.put(CommitSeq(5), bytes(&w, 5)).expect("put");
+        store.put(CommitSeq(7), bytes(&w, 7)).expect("put");
+        let d = decide(&store, &v, w.vol.codec(), None, None).expect("decides");
+        assert_eq!(*d.local_chain(), LocalChain::NoFull);
+        let d = repair_local_chain(&store, &v, w.vol.codec(), None, None, d).expect("repaired");
+        assert_eq!(
+            (d.case(), d.local_chain().clone()),
+            (Case::Same, LocalChain::Sound),
+            "{mode:?}"
+        );
+        assert_eq!(store.get(CommitSeq(6)).expect("the FULL"), bytes(&w, 6));
     }
 }

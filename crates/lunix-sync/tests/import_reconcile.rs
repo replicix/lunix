@@ -1661,18 +1661,17 @@ fn reconcile_missing_published_commit_is_refilled_not_discarded() {
 /// journal, the backlog and the cache stay).
 #[test]
 fn reconcile_local_damage_the_bucket_cannot_repair_changes_nothing() {
-    for which in ["hole above k", "published tip lost"] {
+    for which in ["hole above k", "published tip lost, not named"] {
         let w = Bucket::new(CryptoMode::Integrity, CHUNK);
         standard(&w);
         let dir = import_into(&w, w.dir.path());
         let mut l = chain_from_bucket(&w);
         l.full(1, 0);
         l.full(1, 0);
-        // `hole above k`: 5 is local, 4 is not. `published tip lost`: 4 and 5
-        // are local and nothing at or below 3 is.
+        // `hole above k`: 5 is local, 4 is not. `published tip lost, not
+        // named`: 5 is local, nothing at or below 3 is, and 5 does not name 3.
         put_local(&w, &dir, &l, [5]);
-        if which == "published tip lost" {
-            put_local(&w, &dir, &l, [4]);
+        if which != "hole above k" {
             for s in 0..=3u64 {
                 std::fs::remove_file(dir.join(format!("state/commits/{s:016x}"))).expect("remove");
             }
@@ -1782,4 +1781,49 @@ fn reconcile_journal_line_is_honest_and_stray_files_stay() {
         "a ring file goes"
     );
     assert!(audit.cache_bytes > 0, "the wipe counts bytes");
+}
+
+/// R1 in the driver: the old CONFIG below the window, a backlog whose base
+/// (the bucket's tip) is lost locally. The base is put back from the window,
+/// the backlog is published, nothing is set aside, the journal stays.
+#[test]
+fn reconcile_lost_base_of_a_backlog_is_published_not_set_aside() {
+    for mode in policy::MODES {
+        let w = Bucket::new(mode, CHUNK);
+        let mut b = standard(&w);
+        let dir = import_into(&w, w.dir.path());
+        // The bucket moves on to a window [7..9] (4 to 6 gone) with the
+        // CONFIG at 2 below it; this host's own commit 10 names 9.
+        for _ in 0..4 {
+            b.epoch(2);
+        }
+        b.full(2, 7);
+        b.epoch(2);
+        w.put_commits(&b, 7..=9);
+        b.full(2, 10);
+        put_local(&w, &dir, &b, [10]);
+        for s in [0u64, 1, 3] {
+            std::fs::remove_file(dir.join(format!("state/commits/{s:016x}"))).expect("remove");
+        }
+        seed_state(&w, &dir);
+        assert_eq!(commits_of(&dir), [2, 10]);
+        let mut h = DiskHost::new(&w, &dir, "a", new_clock());
+        let a = attach_host(&mut h, &NoPts).expect("attach");
+        assert_eq!(
+            (a.case, a.rounds, a.audits.len()),
+            (Case::Backlog, 1, 0),
+            "{mode:?}"
+        );
+        assert_eq!(h.events(), ["acquire", "open"]);
+        assert_eq!(a.claimed.seq(), CommitSeq(11));
+        drop(a);
+        let s = snap(&dir);
+        assert!(s.asides.is_empty(), "{mode:?}: {:?}", s.asides);
+        assert_eq!(
+            s.commits,
+            [2, 9, 10, 11],
+            "{mode:?}: only the base came back"
+        );
+        assert_eq!(s.journal, 3, "the journal is kept");
+    }
 }

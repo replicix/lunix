@@ -148,6 +148,14 @@ pub fn apply_offline(on: &Offline<'_>) -> Result<OfflineOutcome, ReconcileError>
     if !decision.is_offline() {
         return Ok(OfflineOutcome::NotNeeded(decision));
     }
+    if let Some(base) = decision.lost_base() {
+        // A backlog whose base is lost, not a divergence: `repair_local_chain`
+        // puts the base back. Nothing is discarded here.
+        return Err(ReconcileError::LocalChainDamaged {
+            seq: base,
+            why: "the base of a local backlog is missing; repair it first",
+        });
+    }
     // Before step 1: a `store` volume that needs this work changes nothing.
     let json = local("read volume.json", vol.volume_json())?;
     if json.tier == Tier::Store {
