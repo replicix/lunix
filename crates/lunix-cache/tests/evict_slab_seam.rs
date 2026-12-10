@@ -93,7 +93,7 @@ fn entries_by_age_gives_a_rewrite_the_age_of_its_copy() {
     let disk = MemDisk::new();
     let s = three_files(&disk);
     assert!(s.remove(&k(0)));
-    let step = s.maintain_step_forced(E).expect("forced step");
+    let step = s.maintain_step_forced(E, u64::MAX).expect("forced step");
     assert!(matches!(
         step,
         Maintained::Rewritten {
@@ -124,7 +124,7 @@ fn forced_step_frees_a_file_the_quarter_rule_leaves() {
     let before = s.stats();
     let used = gate.snapshot().used();
 
-    let step = s.maintain_step_forced(E).expect("forced step");
+    let step = s.maintain_step_forced(E, u64::MAX).expect("forced step");
     assert_eq!(
         step,
         Maintained::Rewritten {
@@ -157,7 +157,7 @@ fn forced_step_does_not_copy_a_file_with_nothing_dead() {
     let s = three_files(&disk);
     let before = s.stats();
     assert_eq!(
-        s.maintain_step_forced(1 << 20).expect("forced"),
+        s.maintain_step_forced(1 << 20, u64::MAX).expect("forced"),
         Maintained::Idle
     );
     let after = s.stats();
@@ -177,14 +177,14 @@ fn forced_step_with_nothing_needed_copies_nothing() {
     assert!(s.remove(&k(0)));
     assert!(s.remove(&k(6)));
     let before = s.stats();
-    assert_eq!(s.maintain_step_forced(0).expect("forced"), Maintained::Idle);
+    assert_eq!(s.maintain_step_forced(0, u64::MAX).expect("forced"), Maintained::Idle);
     let after = s.stats();
     assert_eq!(after.rewrites, 0);
     assert_eq!(after.payload_reads, before.payload_reads);
     assert_eq!(after.file_bytes, before.file_bytes);
     // The same slab, asked for one byte, does move one file.
     assert!(matches!(
-        s.maintain_step_forced(1).expect("forced"),
+        s.maintain_step_forced(1, u64::MAX).expect("forced"),
         Maintained::Rewritten { .. }
     ));
     assert_eq!(s.stats().rewrites, 1, "one step copies one file");
@@ -199,7 +199,7 @@ fn forced_step_takes_the_sparsest_file_first() {
     for i in 6..9 {
         assert!(s.remove(&k(i)));
     }
-    let first = s.maintain_step_forced(1).expect("first");
+    let first = s.maintain_step_forced(1, u64::MAX).expect("first");
     assert!(
         matches!(
             first,
@@ -211,7 +211,7 @@ fn forced_step_takes_the_sparsest_file_first() {
         ),
         "{first:?}"
     );
-    let second = s.maintain_step_forced(1).expect("second");
+    let second = s.maintain_step_forced(1, u64::MAX).expect("second");
     assert!(
         matches!(
             second,
@@ -223,7 +223,7 @@ fn forced_step_takes_the_sparsest_file_first() {
         ),
         "{second:?}"
     );
-    assert_eq!(s.maintain_step_forced(1).expect("third"), Maintained::Idle);
+    assert_eq!(s.maintain_step_forced(1, u64::MAX).expect("third"), Maintained::Idle);
 }
 
 #[test]
@@ -235,11 +235,11 @@ fn forced_step_deletes_an_empty_file_before_it_copies() {
     }
     assert!(s.remove(&k(6)));
     assert_eq!(
-        s.maintain_step_forced(1).expect("first"),
+        s.maintain_step_forced(1, u64::MAX).expect("first"),
         Maintained::Deleted { file: 1 }
     );
     assert!(matches!(
-        s.maintain_step_forced(1).expect("second"),
+        s.maintain_step_forced(1, u64::MAX).expect("second"),
         Maintained::Rewritten { file: 2, .. }
     ));
 }
@@ -253,7 +253,7 @@ fn forced_step_never_touches_the_file_that_takes_appends() {
     // File 2 takes the appends; both its entries go.
     assert!(s.remove(&k(6)));
     assert!(s.remove(&k(7)));
-    assert_eq!(s.maintain_step_forced(1).expect("forced"), Maintained::Idle);
+    assert_eq!(s.maintain_step_forced(1, u64::MAX).expect("forced"), Maintained::Idle);
     assert_eq!(s.file_numbers().len(), 2, "nothing was deleted");
 }
 

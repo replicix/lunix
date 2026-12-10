@@ -1010,8 +1010,9 @@ impl Slab {
     ///
     /// Call it when the removed bytes reached `need` and the bytes released
     /// stayed below it, not before: the plain step already deletes every file
-    /// with no live entry. `need` is the bytes still wanted. The step deletes a
-    /// file no entry names (as `maintain_step` does), else it copies the file
+    /// with no live entry. `need` is the bytes still wanted; `max_copy` bounds the
+    /// live bytes of the file to copy (a file above it is skipped, Opus S3). The
+    /// step deletes a file no entry names (as `maintain_step` does), else it copies the file
     /// with the lowest share of live bytes (the most freed per byte copied),
     /// and a file is a candidate only when its dead part is at least the
     /// smallest entry (the entry header and the extent overhead): a file that
@@ -1022,7 +1023,7 @@ impl Slab {
     ///
     /// # Errors
     /// The host error or the gate's; the slab stays consistent.
-    pub fn maintain_step_forced(&self, need: u64) -> Result<Maintained> {
+    pub fn maintain_step_forced(&self, need: u64, max_copy: u64) -> Result<Maintained> {
         if need == 0 {
             return Ok(Maintained::Idle);
         }
@@ -1031,15 +1032,15 @@ impl Slab {
             let app = lock(&self.append);
             let active = app.active_file();
             let st = lock(&self.state);
-            self.plan_forced(&st, active)
+            self.plan_forced(&st, active, max_copy)
         };
         self.run_plan(plan)
     }
 
     /// The forced plan: a file no entry names goes first (it costs nothing),
     /// then the file with the lowest live share among those whose dead part
-    /// is at least one entry.
-    fn plan_forced(&self, st: &State, active: Option<u32>) -> Plan {
+    /// is at least one entry and whose live part is at most `max_copy`.
+    fn plan_forced(&self, st: &State, active: Option<u32>, max_copy: u64) -> Plan {
         let first = self.plan(st, active);
         if matches!(first, Plan::Delete(_)) {
             return first;
@@ -1053,7 +1054,9 @@ impl Slab {
                 continue;
             }
             let kept = f.live.saturating_add(FILE_HEADER_LEN);
-            if f.len.saturating_sub(kept) < smallest {
+            // A file whose live part is above the copy bound is not worth
+            // its copy now: its dead part grows with the next removals.
+            if f.len.saturating_sub(kept) < smallest || f.live > max_copy {
                 continue;
             }
             let sparser = sparsest.is_none_or(|(_, live, len)| {

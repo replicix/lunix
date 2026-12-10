@@ -147,8 +147,8 @@ fn forced_reclaim_gets_bytes_from_files_that_stay_above_a_quarter() {
     for i in 0..18 {
         assert_eq!(
             r.slab().contains(&key(i)),
-            ![3, 4, 5, 9].contains(&i),
-            "entry {i}: only the first four cold ones go"
+            ![3, 4, 5, 9, 10].contains(&i),
+            "entry {i}: only the first five cold ones go"
         );
     }
 }
@@ -312,4 +312,89 @@ fn a_failing_keep_does_not_lose_the_released_bytes() {
         r.b.tier.sidecars().expect("sidecars").ids().contains(&seg),
         "the failing keep touched no sidecar"
     );
+}
+
+#[test]
+fn the_forced_copy_stays_proportional_to_the_batch_with_realistic_files() {
+    // Opus S3: 64 MiB slab files and a 1 MiB batch. Taking a batch off the
+    // oldest file leaves it far above 25 % live; copying "the rest of the
+    // file" for each batch would write about 60 times what it frees. The
+    // pass now skips a file whose live part is above two batches and takes
+    // more victims until the plain 25 % rule frees one.
+    const FILE: u64 = 64 << 20;
+    const BATCH: u64 = 1 << 20;
+    const CHUNK: u32 = 16 << 10;
+    let f = &cells()[0];
+    let ovh = f.mode.extent_ovh();
+    let e = EH + u64::from(ovh) + u64::from(CHUNK);
+    let per_file = (FILE - FH) / e;
+    let dir = scratch();
+    let b = EvictBed::with(
+        f,
+        &dir.path().join("vol"),
+        Arc::new(MemDisk::new()),
+        Opts {
+            slab_file_len: FILE,
+            ..Opts::default()
+        },
+        None,
+    );
+    let slab = b.tier.slab().expect("slab");
+    for i in 0..(3 * per_file + 10) {
+        let k = Key {
+            kind: Kind::Data,
+            seg: 1 + i / per_file,
+            off: u32::try_from(i % per_file).expect("off") * 4096,
+            clen: CHUNK,
+        };
+        let len = usize::try_from(k.payload_len(ovh).expect("len")).expect("len");
+        assert_eq!(
+            slab.insert_as(k, &vec![7u8; len], Origin::Demand),
+            InsertOutcome::Stored
+        );
+    }
+    assert_eq!(slab.stats().files, 4);
+    let ce = CacheEvictor::new(b.tier.clone(), CacheConfig { batch_bytes: BATCH }).expect("ev");
+    let before = b.space.snapshot().by_kind[SpaceKind::Cache.index()];
+    let mut released = 0;
+    for _ in 0..10 {
+        released += ce.evict(BATCH, &no_sidecars).expect("slice").0;
+    }
+    let after = b.space.snapshot().by_kind[SpaceKind::Cache.index()];
+    assert_eq!(before - after, released, "the ledger agrees");
+    let copied = slab.stats().rewrite_kept * e;
+    assert!(released >= 10 * BATCH, "{released}");
+    assert!(
+        copied <= released,
+        "copied {copied} bytes to free {released}: the copy is not bounded by the batch"
+    );
+}
+
+#[test]
+fn adopting_the_slab_keeps_what_the_events_already_announced() {
+    // Opus S5: the evictor installs the tier's events first and adopts the
+    // slab after, so an entry stored in between is not missed. The adoption
+    // fills gaps only: a key the feed announced keeps its lane. Here key 5 is
+    // announced as a prefetch (small queue, so evicted first) before the
+    // adoption lists the slab; a policy rebuilt over it would put it last in
+    // the main queue and evict key 0 first.
+    let f = &cells()[0];
+    let r = rig(f);
+    r.fill(18);
+    let ce = CacheEvictor::unadopted(
+        r.b.tier.clone(),
+        CacheConfig {
+            batch_bytes: 100 * r.e,
+        },
+    )
+    .expect("evictor");
+    // Two of 18 entries in the small queue: a tenth of the bytes, so it is
+    // taken from first.
+    ce.inserted(key(5), r.e, Origin::Prefetch);
+    ce.inserted(key(4), r.e, Origin::Prefetch);
+    ce.adopt_slab();
+    assert_eq!(ce.tracked(), 18, "adopted without a duplicate");
+    ce.evict(r.e, &no_sidecars).expect("pass");
+    assert!(!r.slab().contains(&key(5)), "the announced prefetch went first");
+    assert!(r.slab().contains(&key(0)));
 }

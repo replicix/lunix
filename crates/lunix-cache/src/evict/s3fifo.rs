@@ -13,8 +13,9 @@
 //!   one demand insert to main instead of small: harmless.
 //!
 //! Determinism: no `RandomState`, no clock, no random. Fingerprints come
-//! from `DefaultHasher::new()`, which has fixed keys, and the tables are
-//! never iterated for a decision.
+//! from `DefaultHasher::new()`, which has fixed keys within one build (not
+//! across Rust releases: never persist or compare a fingerprint), and the
+//! tables are never iterated for a decision.
 //!
 //! Sizes are held as `u32` (an entry or segment is far below 4 GiB); a larger
 //! size is counted as `u32::MAX - 1` bytes.
@@ -254,6 +255,26 @@ impl<K: Copy + Ord + Hash> S3Fifo<K> {
             ghost_tab: Table::default(),
             ghost_bytes: 0,
         }
+    }
+
+    /// Forgets every tracked key `drop_it` names, ghost records included (as
+    /// [`remove`](Policy::remove) does). One scan of the arena: the caller
+    /// uses it for the keys of a deleted segment, which no pass would ever
+    /// pop. Returns how many were tracked.
+    pub fn remove_where(&mut self, mut drop_it: impl FnMut(&K) -> bool) -> usize
+    where
+        K: Send,
+    {
+        let dead: Vec<K> = self
+            .nodes
+            .iter()
+            .filter(|n| n.meta & FREE == 0 && drop_it(&n.key))
+            .map(|n| n.key)
+            .collect();
+        for k in &dead {
+            Policy::remove(self, k);
+        }
+        dead.len()
     }
 
     /// Starts tracking `k` at the tail of the main queue with frequency 0

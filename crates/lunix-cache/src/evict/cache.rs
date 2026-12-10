@@ -19,15 +19,19 @@
 //! 4. Only when the removed bytes reached `need` and the released bytes did
 //!    not, the **forced** step copies the sparsest files until they do (the
 //!    only way to get bytes back from files that hold 25 % hot entries). With
-//!    the policy empty nothing is forced: the bytes are live and not ours.
+//!    the policy empty nothing is forced: the bytes are live and not ours. The
+//!    copy is bounded: a file whose live part is above `FORCED_COPY_MULTIPLE`
+//!    batches is skipped, and when no file qualifies the pass takes more
+//!    victims until the plain 25 % rule frees one (Opus S3).
 //! 5. Still short: drop the sidecars of evicted segments (Fable M2), lowest
 //!    id first, never one that a retained local commit names (`catch_up`
 //!    reads those at open). The inventory record stays; a later footer read
 //!    is an authenticated ranged GET.
 //!
-//! Released bytes are measured as the drop of the file figures, so an insert
-//! that races the pass makes them smaller, never larger: the pass then does
-//! more work, not less.
+//! Released bytes are measured as the drop of the file figures. An insert that
+//! races the pass makes them smaller (the pass then does more work, not less);
+//! a reset or another `maintain_step` that runs meanwhile can make them larger.
+//! Both callers re-read the ledger, so neither matters.
 //!
 //! # Locks
 //!
@@ -48,7 +52,11 @@ use crate::slab::entry::Key;
 use crate::slab::{Maintained, Origin, Slab};
 use crate::tier::TieredSegments;
 
-use super::{restart, Policy, S3Fifo};
+use super::{Policy, S3Fifo};
+
+/// A forced copy takes a file only when its live part is at most this many
+/// batches (Opus S3).
+const FORCED_COPY_MULTIPLE: u64 = 2;
 
 /// What the caller names; there are no defaults.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -127,23 +135,47 @@ impl std::fmt::Debug for CacheEvictor {
 
 impl CacheEvictor {
     /// The pass over `tier`, its policy rebuilt from the slab's entries
-    /// ([`restart::slab_policy`]).
+    /// ([`adopt_slab`](Self::adopt_slab)). Use [`unadopted`](Self::unadopted)
+    /// when the tier's events must be installed first.
     ///
     /// # Errors
     /// `Invalid` for a zero `batch_bytes`.
     pub fn new(tier: std::sync::Arc<TieredSegments>, cfg: CacheConfig) -> Result<Self> {
+        let ce = Self::unadopted(tier, cfg)?;
+        ce.adopt_slab();
+        Ok(ce)
+    }
+
+    /// The pass with an empty policy: the caller installs the tier's events
+    /// and then calls [`adopt_slab`](Self::adopt_slab), so an entry stored
+    /// between the listing and the feed cannot be missed (Opus S5).
+    ///
+    /// # Errors
+    /// `Invalid` for a zero `batch_bytes`.
+    pub fn unadopted(tier: std::sync::Arc<TieredSegments>, cfg: CacheConfig) -> Result<Self> {
         if cfg.batch_bytes == 0 {
             return Err(Error::Invalid {
                 why: "the cache batch must be above zero bytes",
             });
         }
-        let policy = restart::slab_policy(&tier);
         Ok(Self {
             tier,
             cfg,
-            policy: Mutex::new(policy),
+            policy: Mutex::new(S3Fifo::new()),
             counters: Counters::default(),
         })
+    }
+
+    /// Adds every indexed slab entry, oldest first, to the main queue with no
+    /// heat ([`restart::slab_policy`]'s rule). A key the events already
+    /// announced keeps its place, lane and heat: this only fills the gaps.
+    pub fn adopt_slab(&self) {
+        let Some(slab) = self.tier.slab() else { return };
+        let rows = slab.entries_by_age();
+        let mut policy = lock(&self.policy);
+        for (key, bytes) in rows {
+            policy.insert_main(key, bytes);
+        }
     }
 
     /// The batch, in bytes.
@@ -180,14 +212,28 @@ impl CacheEvictor {
     /// A lookup was served from the slab. The lock is only tried: a hit lost to
     /// contention costs one frequency step, and a read thread never waits.
     pub fn slab_hit(&self, key: &Key) {
-        if let Ok(mut p) = self.policy.try_lock() {
-            let _tracked = p.touch(key);
-        }
+        // A poisoned lock still holds a usable policy (the other users take it
+        // the same way); only a busy one costs the hit.
+        let mut p = match self.policy.try_lock() {
+            Ok(p) => p,
+            Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return,
+        };
+        let _tracked = p.touch(key);
     }
 
     /// The entry was removed by someone else.
     pub fn removed(&self, key: &Key) {
         lock(&self.policy).remove(key);
+    }
+
+    /// The segment or pack `seg` was deleted: its slab entries are gone and
+    /// segment ids are never reused, so the policy forgets every key of it
+    /// (Opus S2). One scan under the policy lock, at the pace of deletes.
+    /// Returns how many keys it dropped.
+    pub fn removed_segment(&self, seg: SegId) -> usize {
+        let raw = seg.raw();
+        lock(&self.policy).remove_where(|k| k.seg == raw)
     }
 
     /// The cache was reset.
@@ -222,44 +268,71 @@ impl CacheEvictor {
         };
         let start = slab.stats().file_bytes;
         let released = |slab: &Slab| start.saturating_sub(slab.stats().file_bytes);
+        // The forced copy is bounded (Opus S3): a file is copied only when its
+        // live part is at most `FORCED_COPY_MULTIPLE` batches, and a pass makes
+        // at most as many forced steps as it has batches to free, so the bytes
+        // copied stay within a small multiple of the bytes asked for.
+        let copy_cap = self.cfg.batch_bytes.saturating_mul(FORCED_COPY_MULTIPLE);
+        let mut forced_left = usize::try_from(need / self.cfg.batch_bytes)
+            .unwrap_or(usize::MAX)
+            .saturating_add(1);
 
+        let stats = slab.stats();
+        let ext_limit = need.saturating_add(stats.file_bytes / stats.files.max(1));
         let mut removed = 0u64;
+        let mut goal = need;
         let mut since_step = 0u64;
-        while removed < need {
-            let Some(victim) = self.pop() else { break };
-            if !slab.remove(&victim.key()) {
-                bump(&self.counters.victim_gone);
-                continue;
-            }
-            bump(&self.counters.evicted);
-            removed = removed.saturating_add(victim.bytes());
-            since_step = since_step.saturating_add(victim.bytes());
-            if since_step >= self.cfg.batch_bytes {
-                since_step = 0;
-                self.plain(slab)?;
-            }
-        }
-
         // Each non-idle step reclaims a different file, so the files bound it.
         let bound = slab.stats().files.saturating_add(1);
-        for _ in 0..bound {
-            if released(slab) >= need || !self.plain(slab)? {
+        loop {
+            while removed < goal {
+                let Some(victim) = self.pop() else { break };
+                if !slab.remove(&victim.key()) {
+                    bump(&self.counters.victim_gone);
+                    continue;
+                }
+                bump(&self.counters.evicted);
+                removed = removed.saturating_add(victim.bytes());
+                since_step = since_step.saturating_add(victim.bytes());
+                if since_step >= self.cfg.batch_bytes {
+                    since_step = 0;
+                    self.plain(slab)?;
+                }
+            }
+            for _ in 0..bound {
+                if released(slab) >= need || !self.plain(slab)? {
+                    break;
+                }
+            }
+            // The policy ran dry before `goal`: no more to remove or force.
+            if released(slab) >= need || removed < goal {
                 break;
             }
-        }
-        if removed >= need {
-            for _ in 0..bound {
+            while forced_left > 0 {
                 let short = need.saturating_sub(released(slab));
                 if short == 0 {
                     break;
                 }
-                match slab.maintain_step_forced(short)? {
+                match slab.maintain_step_forced(short, copy_cap)? {
                     Maintained::Idle => break,
                     Maintained::Deleted { .. } | Maintained::Rewritten { .. } => {
                         bump(&self.counters.forced_steps);
+                        forced_left -= 1;
                     }
                 }
             }
+            if released(slab) >= need || forced_left == 0 {
+                break;
+            }
+            // No file is cheap enough to copy: take more victims, so that
+            // the dead part of a file grows until it is. At most one file's
+            // worth more than `need` is removed this way: no more can come
+            // back from it.
+            let next = removed.saturating_add(need.saturating_sub(released(slab)));
+            if next > ext_limit {
+                break;
+            }
+            goal = next;
         }
         let mut total = released(slab);
         if total < need {
