@@ -554,8 +554,7 @@ fn lazy_writes(mode: lunix_format::CryptoMode, chunk: u32, seed: u64) {
     let at_dir = tempfile::tempdir().expect("tmp");
     let dir_c = fx::import_into(&o.w, at_dir.path());
     let mut c = host_for(&o, &dir_c, "c");
-    let at =
-        attach_real(&mut c, &NoReconcilePoints).unwrap_or_else(|e| panic!("{label}: C: {e}"));
+    let at = attach_real(&mut c, &NoReconcilePoints).unwrap_or_else(|e| panic!("{label}: C: {e}"));
     assert_eq!(
         c.engine_index().mode(),
         IndexMode::Lazy,
@@ -627,7 +626,8 @@ fn failed_attach_converges(point: &'static str, next: Next) {
         let dir = o.import();
         let other = tempfile::tempdir().expect("tmp");
         let dir_c = fx::import_into(&o.w, other.path());
-        let top = |o: &Origin| u64::try_from(chain_from_bucket(&o.w).items.len()).expect("small") - 1;
+        let top =
+            |o: &Origin| u64::try_from(chain_from_bucket(&o.w).items.len()).expect("small") - 1;
         let t = top(&o);
 
         let mut h = host_for(&o, &dir, "b");
