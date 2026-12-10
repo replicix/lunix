@@ -10,7 +10,7 @@
 
 mod common;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -19,15 +19,17 @@ use lunix_engine::{Engine, EngineDeps, OpenError, SimpleDestager};
 use lunix_format::commit::{Commit, Full};
 use lunix_format::segment::FooterBody;
 use lunix_format::{ChunkId, Hint, IdPrefix, RunId, SegId};
+use lunix_iface::block::{BlockEngine, IoOp, IoStatus, QueueConfig, QueueHandler, QueueId, Tag};
 use lunix_iface::crypto::{CommitCodec, ExtentCodec};
 use lunix_iface::index::{
     CatchUpReport, ChunkIndex, DedupHit, IndexMode, IndexedChunk, RunRef, RunSource,
 };
+use lunix_iface::space::{SpaceGate, SpaceKind};
 use lunix_iface::store::{
     CommitStore, ExtentLocation, PackRead, SegmentFooters, SegmentInfo, SegmentStore, SegmentWriter,
 };
 use lunix_iface::{Error, Result};
-use lunix_testkit::{MemIndex, MemJournal, MemSpace, MemSpaceConfig, MemStore};
+use lunix_testkit::{MemIndex, MemJournal, MemSpace, MemSpaceConfig, MemStore, TestCompleter};
 
 const CS: u32 = 16 << 10;
 
@@ -222,8 +224,54 @@ struct Setup {
 /// An engine opened over the lazy seams.
 struct Opened {
     engine: Engine,
+    space: Arc<MemSpace>,
+    queues: Vec<Box<dyn QueueHandler>>,
+    done: TestCompleter,
     counts: Arc<Counts>,
+    staged: Arc<AtomicU64>,
     footers: Arc<Mutex<Vec<SegId>>>,
+    next_tag: u16,
+    completed: HashMap<Tag, IoStatus>,
+}
+
+impl Opened {
+    fn index_charge(&self) -> u64 {
+        self.space.snapshot().by_kind[SpaceKind::Index.index()]
+    }
+
+    /// One chunk of data, then a commit.
+    fn commit_with_data(&mut self, seed: u64) {
+        let off = (seed % 32) * u64::from(CS);
+        let data = pattern(seed, CS as usize);
+        let tag = self.next_tag();
+        let mut buf = data;
+        let req = lunix_iface::block::IoRequest {
+            tag,
+            op: IoOp::Write,
+            fua: false,
+            offset_bytes: off,
+            len: CS,
+        };
+        self.queues[0].on_request(req, &mut buf, &mut self.done);
+        self.collect();
+        while !self.completed.contains_key(&tag) {
+            self.queues[0].poll(&mut self.done);
+            self.collect();
+        }
+        assert!(self.completed.remove(&tag).expect("done").is_ok());
+        self.engine.commit_now(false).expect("commit");
+    }
+
+    fn next_tag(&mut self) -> Tag {
+        self.next_tag += 1;
+        Tag(self.next_tag)
+    }
+
+    fn collect(&mut self) {
+        for (t, s) in self.done.take_completed() {
+            self.completed.insert(t, s);
+        }
+    }
 }
 
 /// Opens `v`'s images over the lazy seams.
@@ -296,10 +344,29 @@ fn open_over(v: &Vol, store: MemStore, setup: &Setup) -> std::result::Result<Ope
         hooks: v.hooks.clone(),
     };
     let engine = Engine::open(cfg, deps)?;
+    let mut queues = Vec::new();
+    for q in 0..v.lanes {
+        queues.push(
+            engine
+                .queue_handler(&QueueConfig {
+                    queue: QueueId(q),
+                    nr_queues: v.lanes,
+                    depth: 128,
+                    max_io_buf_bytes: 4 << 20,
+                })
+                .expect("queue handler"),
+        );
+    }
     Ok(Opened {
         engine,
+        space,
+        queues,
+        done: TestCompleter::new(4 << 20),
         counts,
+        staged,
         footers,
+        next_tag: 0,
+        completed: HashMap::new(),
     })
 }
 
@@ -610,4 +677,45 @@ fn recover_complete_unchanged() {
         "the entries of the gone segment are dropped"
     );
     assert_eq!(index.mode(), IndexMode::Complete);
+}
+
+// ------------------------------------------------------------------ B1b
+
+#[test]
+fn true_up_counts_staged_run_bytes() {
+    let v = written(1);
+    let store = store_of(&v);
+    let index = index_of(&v, &store);
+    let mut o = open_over(
+        &v,
+        store,
+        &Setup {
+            index: Arc::clone(&index),
+            remote: false,
+            no_footer: Vec::new(),
+        },
+    )
+    .map_err(|e| e.to_string())
+    .expect("open");
+    let runs = |ix: &MemIndex| -> u64 {
+        ix.all_runs()
+            .expect("runs")
+            .iter()
+            .map(|r| r.size_bytes)
+            .sum()
+    };
+    // The warmer has reserved the bytes of a run it is fetching: the file is
+    // staged, `all_runs` does not list it, the index says how big it is.
+    let staged = 5 << 20;
+    o.staged.store(staged, Ordering::SeqCst);
+    o.commit_with_data(2);
+    assert_eq!(
+        o.index_charge(),
+        runs(&index) + staged,
+        "the true-up keeps the reservation instead of erasing it"
+    );
+    // Once the file is renamed it is a run, and no longer staged.
+    o.staged.store(0, Ordering::SeqCst);
+    o.commit_with_data(3);
+    assert_eq!(o.index_charge(), runs(&index), "released with the staging");
 }
