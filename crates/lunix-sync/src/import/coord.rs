@@ -347,6 +347,12 @@ impl SegmentStore for SealStamp<'_> {
     fn read_extent(&self, hint: &Hint, out: &mut Vec<u8>) -> Result<()> {
         self.inner.read_extent(hint, out)
     }
+    fn read_extent_cached(&self, hint: &Hint, out: &mut Vec<u8>) -> Result<()> {
+        self.inner.read_extent_cached(hint, out)
+    }
+    fn reject_extent(&self, hint: &Hint) {
+        self.inner.reject_extent(hint);
+    }
     fn locate(&self, hint: &Hint) -> Result<ExtentLocation> {
         self.inner.locate(hint)
     }
@@ -355,6 +361,12 @@ impl SegmentStore for SealStamp<'_> {
     }
     fn list(&self) -> Result<Vec<SegmentInfo>> {
         self.inner.list()
+    }
+    fn list_local(&self) -> Result<Vec<SegmentInfo>> {
+        self.inner.list_local()
+    }
+    fn has_remote_tier(&self) -> bool {
+        SegmentStore::has_remote_tier(self.inner)
     }
     fn size(&self, seg: SegId) -> Result<Option<u64>> {
         self.inner.size(seg)
