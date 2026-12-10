@@ -106,11 +106,18 @@ impl ImportPoints for Quiet {
 #[derive(Default, Debug)]
 pub struct MemRegistry {
     entries: Mutex<Vec<(String, VolumeUuid, PathBuf)>>,
+    /// At each `register`: was `entry.dir` a whole volume (its `volume` file
+    /// there) and the scratch directory gone?
+    whole: Mutex<Vec<bool>>,
 }
 
 impl MemRegistry {
     pub fn new() -> Arc<Self> {
         Arc::new(Self::default())
+    }
+
+    pub fn complete_at_register(&self) -> Vec<bool> {
+        self.whole.lock().expect("whole").clone()
     }
 
     pub fn len(&self) -> usize {
@@ -148,6 +155,12 @@ impl Registrar for MemRegistry {
             .any(|e| e.1 == *volume))
     }
     fn register(&self, entry: &Registration<'_>) -> Result<(), Error> {
+        let mut scratch = entry.dir.as_os_str().to_owned();
+        scratch.push(".importing");
+        self.whole
+            .lock()
+            .expect("whole")
+            .push(entry.dir.join("volume").is_file() && !PathBuf::from(scratch).exists());
         let mut all = self.entries.lock().expect("entries");
         if all.iter().any(|e| e.0 == entry.name || e.1 == entry.volume) {
             return Err(Error::AlreadyExists { what: "volume" });
@@ -266,4 +279,106 @@ pub fn pins_file(dir: &Path) -> LocalPinsFile {
 
 pub fn volume_json(vol: &LocalVolume) -> VolumeJson {
     VolumeDir::volume_json(vol).expect("volume.json")
+}
+
+/// A hook that runs `f` at every point; its `Err` is the process death.
+pub struct Hook<F>(pub F);
+
+impl<F: Fn(&'static str) -> Result<(), Error> + Send + Sync> ImportPoints for Hook<F> {
+    fn hit(&self, name: &'static str) -> Result<(), Error> {
+        (self.0)(name)
+    }
+}
+
+/// The error an injected crash returns.
+pub fn died() -> Error {
+    Error::Refused {
+        why: "injected crash",
+    }
+}
+
+/// Dies at the first hit of `point`.
+pub fn crash_at(point: &'static str) -> impl ImportPoints {
+    Hook(move |name| if name == point { Err(died()) } else { Ok(()) })
+}
+
+/// Every file under `dir` (relative path) with its length and hash; a symlink
+/// is listed by its target text, never followed.
+pub fn tree_digest(dir: &Path) -> std::collections::BTreeMap<String, (u64, [u8; 32])> {
+    fn walk(root: &Path, at: &Path, out: &mut std::collections::BTreeMap<String, (u64, [u8; 32])>) {
+        for e in std::fs::read_dir(at).expect("read dir") {
+            let e = e.expect("entry");
+            let path = e.path();
+            let rel = path
+                .strip_prefix(root)
+                .expect("under root")
+                .display()
+                .to_string();
+            let ty = e.file_type().expect("file type");
+            // The scratch lock file is created by any import, even a refused one.
+            if rel.ends_with(".importing.lock") {
+                continue;
+            }
+            if ty.is_dir() {
+                out.insert(format!("{rel}/"), (0, [0; 32]));
+                walk(root, &path, out);
+            } else if ty.is_symlink() {
+                let t = std::fs::read_link(&path).expect("link");
+                out.insert(
+                    rel,
+                    (
+                        0,
+                        *blake3::hash(t.as_os_str().as_encoded_bytes()).as_bytes(),
+                    ),
+                );
+            } else {
+                let b = std::fs::read(&path).expect("read");
+                out.insert(rel, (b.len() as u64, *blake3::hash(&b).as_bytes()));
+            }
+        }
+    }
+    let mut out = std::collections::BTreeMap::new();
+    walk(dir, dir, &mut out);
+    out
+}
+
+/// What the import sent to the bucket, by object.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Traffic {
+    pub mutations: usize,
+    pub get_volume: usize,
+    pub get_keyring: usize,
+    pub get_head: usize,
+    pub get_commits: usize,
+    pub head_commits: usize,
+    pub list_commits: usize,
+    pub head_index: usize,
+    /// Anything else: a GET or HEAD of an index run, any request to
+    /// `segments/`, `map/` or `lease`, any other LIST.
+    pub other: Vec<String>,
+}
+
+pub fn traffic(ops: &[lunix_s3fault::OpRecord]) -> Traffic {
+    use lunix_s3fault::OpKind;
+    let mut t = Traffic::default();
+    for op in ops {
+        if op.kind.is_mutation() {
+            t.mutations += 1;
+            continue;
+        }
+        let parts: Vec<&str> = op.key.split('/').collect();
+        let last = parts.last().copied().unwrap_or("");
+        let under = |name: &str| parts.contains(&name);
+        match op.kind {
+            OpKind::Get if last == "volume" => t.get_volume += 1,
+            OpKind::Get if last == "keyring" => t.get_keyring += 1,
+            OpKind::Get if last == "head" => t.get_head += 1,
+            OpKind::Get if under("commits") => t.get_commits += 1,
+            OpKind::Head if under("commits") => t.head_commits += 1,
+            OpKind::List if last == "commits" => t.list_commits += 1,
+            OpKind::Head if under("index") => t.head_index += 1,
+            kind => t.other.push(format!("{kind:?} {}", op.key)),
+        }
+    }
+    t
 }
