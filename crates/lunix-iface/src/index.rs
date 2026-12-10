@@ -353,6 +353,22 @@ pub trait ChunkIndex: Send + Sync {
         })
     }
 
+    /// The segments whose footers the lazy index still has to absorb:
+    /// those of `window` (the segments the volume's local commits name) and of
+    /// the `absorb` list that no installed run covers, ascending. A segment an
+    /// [`absorb`](Self::absorb) call found fully superseded leaves the list
+    /// without being covered; a caller that passes `window` remembers what it
+    /// absorbed itself. The default refuses.
+    ///
+    /// # Errors
+    /// `Unsupported` by default.
+    fn absorb_todo(&self, window: &[SegId]) -> Result<Vec<SegId>> {
+        let _ = window;
+        Err(Error::Unsupported {
+            what: "absorb_todo: this index is never lazy",
+        })
+    }
+
     /// Replaces the whole index by the lazy state: `pending` (strictly
     /// ascending) are the runs to fetch and `absorb` (strictly ascending) the
     /// segments whose footers must be indexed. The mode becomes

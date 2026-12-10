@@ -424,6 +424,27 @@ impl ChunkIndex for MemIndex {
         Ok(n)
     }
 
+    fn absorb_todo(&self, window: &[SegId]) -> Result<Vec<SegId>> {
+        self.faults.alive()?;
+        let st = lock(&self.state);
+        let covered: BTreeSet<u64> = st
+            .image
+            .manifest
+            .iter()
+            .filter_map(|r| st.image.files.get(r))
+            .flat_map(|f| f.covered.iter().copied())
+            .collect();
+        Ok(window
+            .iter()
+            .map(|s| s.raw())
+            .chain(st.image.absorb.iter().copied())
+            .filter(|s| !covered.contains(s))
+            .collect::<BTreeSet<u64>>()
+            .into_iter()
+            .filter_map(|r| SegId::from_raw(r).ok())
+            .collect())
+    }
+
     fn ensure_pending(&self, pending: &[RunId], absorb: &[SegId]) -> Result<()> {
         self.faults.alive()?;
         if pending.windows(2).any(|w| w[0] >= w[1]) || absorb.windows(2).any(|w| w[0] >= w[1]) {

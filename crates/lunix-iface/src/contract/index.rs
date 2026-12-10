@@ -618,6 +618,34 @@ pub fn lazy_ensure_then_finish<F: LazyIndexFixture>(f: &mut F) {
         .expect("finishing a whole index is a no-op");
 }
 
+/// The segments still to absorb are those of the window and of the `absorb`
+/// list that no run covers: covering one removes it, a segment of the window
+/// that is not in the list is reported, and the answer ascends.
+pub fn lazy_absorb_todo_lists_the_uncovered<F: LazyIndexFixture>(f: &mut F) {
+    f.index()
+        .replace_pending(&[], &[seg(5), seg(8)])
+        .expect("replace");
+    assert_eq!(
+        f.index().absorb_todo(&[seg(9), seg(5)]).expect("todo"),
+        [seg(5), seg(8), seg(9)],
+        "the list and the window, once each, ascending"
+    );
+    f.add_segment(seg(5), &[(id(1), hint(5, 50))]);
+    let fb = f.footers().segment_footer(seg(5)).expect("footer");
+    f.index().absorb(&[(seg(5), fb)]).expect("absorb");
+    assert_eq!(
+        f.index().absorb_todo(&[seg(9), seg(5)]).expect("todo"),
+        [seg(8), seg(9)],
+        "segment 5 is covered by the run"
+    );
+    f.reopen();
+    assert_eq!(
+        f.index().absorb_todo(&[]).expect("todo"),
+        [seg(8)],
+        "and stays covered after a restart"
+    );
+}
+
 /// `catch_up_local` inserts the footers of uncovered named segments and
 /// nothing else: a footer that is not found is the caller's error, and no
 /// entry is dropped for it.
@@ -664,6 +692,7 @@ macro_rules! contract_index_lazy_suite {
                     lazy_absorb_writes_hinted_entries_newest_wins,
                     lazy_absorb_refuses_what_it_must,
                     lazy_ensure_then_finish,
+                    lazy_absorb_todo_lists_the_uncovered,
                     lazy_catch_up_local_never_drops,
                 ]
             );

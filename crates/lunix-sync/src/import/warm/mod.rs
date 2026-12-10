@@ -6,6 +6,8 @@
 //! | file | what |
 //! |---|---|
 //! | `runs` | step 1: the pending runs, one `adopt_run` each |
+//! | `segments` | step 2: footers in batches, one `absorb` per batch |
+//! | `finish` | step 4: `finish_lazy` |
 //!
 //! One plain thread, a stop flag, joined on drop. Level-triggered: every step
 //! re-derives what is left from the index's own durable state, so a restart,
@@ -26,7 +28,9 @@
 //! `Fencing` and `Claiming` pause: nothing is fetched until the lease is
 //! `Live` again (N9).
 
+mod finish;
 mod runs;
+mod segments;
 
 use std::fmt;
 use std::path::PathBuf;
@@ -341,14 +345,17 @@ impl Worker {
         });
     }
 
-    /// Runs steps until the runs are installed (`None`) or one ends the thread.
+    /// Runs steps until the index is complete (`None`) or one ends the thread.
     fn drive(&self) -> Option<WarmStop> {
+        let mut todo = segments::Todo::default();
         loop {
-            match self.step() {
+            match self.step(&mut todo) {
                 Ok(true) => return None,
                 Ok(false) => self.set(|s| s.retrying = None),
                 Err(Halt::Stop(why)) => return Some(why),
                 Err(Halt::Retry(why)) => {
+                    // The batch in hand may be stale after a failure.
+                    todo.forget();
                     let first = self.status().retrying != Some(why);
                     self.set(|s| s.retrying = Some(why));
                     if first {
@@ -360,24 +367,27 @@ impl Worker {
         }
     }
 
-    /// One unit of work; `true` when no run is left to fetch. The footers of
-    /// the segments and the end of the lazy state are the next commit's.
-    fn step(&self) -> Step<bool> {
+    /// One unit of work; `true` when the index is complete.
+    fn step(&self, todo: &mut segments::Todo) -> Step<bool> {
         self.gate()?;
         if self.deps.index.mode() == IndexMode::Complete {
             return Ok(true);
         }
         let pending = self.deps.index.pending_runs().map_err(halt_index)?;
         self.set(|s| s.runs_total = s.runs_total.max(s.runs_done + pending.len()));
-        match pending.first() {
-            Some(&id) => {
-                self.set(|s| s.phase = WarmPhase::Runs);
-                self.fetch_run(id)?;
-                warm_point!(self, "warm.after_run")?;
-                Ok(false)
-            }
-            None => Ok(true),
+        if let Some(&id) = pending.first() {
+            self.set(|s| s.phase = WarmPhase::Runs);
+            self.fetch_run(id)?;
+            warm_point!(self, "warm.after_run")?;
+            return Ok(false);
         }
+        if self.absorb_some(todo)? {
+            warm_point!(self, "warm.after_absorb")?;
+            return Ok(false);
+        }
+        self.finish()?;
+        warm_point!(self, "warm.after_finish")?;
+        Ok(true)
     }
 
     /// The stop flag and the lease, before every unit of work. A paused

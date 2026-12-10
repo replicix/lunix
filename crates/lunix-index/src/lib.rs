@@ -1148,6 +1148,24 @@ impl ChunkIndex for LsmIndex {
         Ok(keep.len() as u64)
     }
 
+    fn absorb_todo(&self, window: &[SegId]) -> Result<Vec<SegId>> {
+        let c = self.writer();
+        let covered: BTreeSet<SegId> = self
+            .rd()
+            .runs
+            .iter()
+            .flat_map(|r| r.covered.iter().copied())
+            .collect();
+        Ok(window
+            .iter()
+            .chain(c.absorb.iter())
+            .copied()
+            .filter(|s| !covered.contains(s))
+            .collect::<BTreeSet<SegId>>()
+            .into_iter()
+            .collect())
+    }
+
     fn ensure_pending(&self, pending: &[RunId], absorb: &[SegId]) -> Result<()> {
         check_lazy_lists(pending, absorb)?;
         let mut c = self.writer();
