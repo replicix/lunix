@@ -26,9 +26,10 @@ use super::{halt_index, Halt, Retry, Step, WarmPhase, WarmStop, Worker};
 ///
 /// `done` is a per-thread cache, not a durable fact: a new warmer starts with
 /// it empty and reads those footers once more (a fully superseded segment of
-/// the window, once per warmer). It is cleared whenever a step retries, so a
-/// stale entry can never hold a retry loop if something adds to the
-/// manifest's list under a live warmer.
+/// the window, once per warmer). It is cleared only when `finish_lazy`
+/// retries (it found work the index still counts), so a stale entry can never
+/// hold a retry loop if something adds to the manifest's list under a live
+/// warmer.
 #[derive(Default)]
 pub(super) struct Todo {
     queue: Option<VecDeque<SegId>>,

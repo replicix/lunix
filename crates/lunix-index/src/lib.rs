@@ -2145,6 +2145,10 @@ mod lazy_tests {
         (done.load(Ordering::SeqCst), h)
     }
 
+    /// A timed negative: the persist thread is given 500 ms and must not finish
+    /// in it; a correct `absorb` makes that always true, a dropped lock makes it
+    /// false at once, so the test never fails by luck on correct code.
+    ///
     /// `absorb` keeps `committed` from the keep pass to the swap: a `persist`
     /// that starts in between (a cut) waits for it, so its run, which holds
     /// the newer segment of the chunk, gets the higher id. Without the hold
