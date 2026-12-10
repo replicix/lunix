@@ -1377,6 +1377,8 @@ paths = [
   "crates/lunix-fsck/tests/import_*.rs",
   # Flake fix in the async test harness clock kick:
   "crates/lunix-engine/tests/async_common/stack.rs",
+  # Destage half of the absorbed-hit rule (Fable A+B S7):
+  "crates/lunix-destage/tests/import_*.rs",
 ]
 
 [remotegc]
