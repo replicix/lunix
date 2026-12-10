@@ -560,6 +560,29 @@ impl<'w> RealHost<'w> {
         .expect("start the warmer")
     }
 
+    /// Starts the warmer and waits for it to end (done, or stopped for good),
+    /// at most `limit`: `Warmer::wait` never returns while the warmer retries,
+    /// which would hang a test until its job timeout. Panics with the status
+    /// when the limit passes.
+    pub fn warm_to_end(&self, auth: &Authority, limit: Duration) -> WarmStatus {
+        let w = self.warm(auth);
+        let end = std::time::Instant::now() + limit;
+        loop {
+            let s = w.status();
+            if matches!(
+                s.phase,
+                lunix_sync::import::WarmPhase::Done | lunix_sync::import::WarmPhase::Stopped(_)
+            ) {
+                return s;
+            }
+            assert!(
+                std::time::Instant::now() < end,
+                "the warmer did not end within {limit:?}: {s:?}"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
     /// Stops the engine and the tier (the end of a test).
     pub fn close(&mut self) {
         let r = lock(&self.run).take();

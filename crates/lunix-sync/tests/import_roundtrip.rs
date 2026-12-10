@@ -30,6 +30,9 @@ use real::*;
 
 const CHUNKS: u64 = 24;
 
+/// What a warm of these small volumes may take.
+const WARM_LIMIT: std::time::Duration = std::time::Duration::from_secs(120);
+
 fn seeds() -> u64 {
     std::env::var("LUNIX_IMPORT_SEEDS")
         .ok()
@@ -67,7 +70,7 @@ fn roundtrip(mode: lunix_format::CryptoMode, chunk: u32, seed: u64) {
             .filter(|op| !op.kind.is_mutation() && op.key.contains("segments"))
             .count();
     assert!(from_bucket > 0, "{label}: the reads went to the bucket");
-    let status = h.warm(&at.auth).wait();
+    let status = h.warm_to_end(&at.auth, WARM_LIMIT);
     assert!(done(&status), "{label}: warm ended {status:?}");
     assert_eq!(h.engine_index().mode(), IndexMode::Complete, "{label}");
     assert_eq!(h.read_all(), o.oracle, "{label}: oracle after the warm");
@@ -559,7 +562,7 @@ fn lazy_writes(mode: lunix_format::CryptoMode, chunk: u32, seed: u64) {
         "{label}: C is lazy"
     );
     assert_eq!(c.read_all(), exp, "{label}: C before the warm");
-    let status = c.warm(&at.auth).wait();
+    let status = c.warm_to_end(&at.auth, WARM_LIMIT);
     assert!(done(&status), "{label}: C's warm ended {status:?}");
     let ix = c.engine_index();
     assert_eq!(ix.mode(), IndexMode::Complete, "{label}");

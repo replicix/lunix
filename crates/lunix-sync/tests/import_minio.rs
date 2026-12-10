@@ -156,7 +156,7 @@ fn measure(o: &Origin, put: &[(u64, u64)]) -> Timing {
     let first_io = t1.elapsed();
     check(&h, put);
     let t2 = Instant::now();
-    let status = h.warm(&at.auth).wait();
+    let status = h.warm_to_end(&at.auth, WARM_LIMIT);
     let warm = t2.elapsed();
     assert!(done(&status), "warm ended {status:?}");
     assert_eq!(h.engine_index().mode(), IndexMode::Complete);
@@ -190,6 +190,9 @@ fn measure(o: &Origin, put: &[(u64, u64)]) -> Timing {
         second_first_io,
     }
 }
+
+/// What a warm of one cell may take against MinIO.
+const WARM_LIMIT: Duration = Duration::from_secs(900);
 
 fn s(d: Duration) -> String {
     format!("{:.3}s", d.as_secs_f64())
