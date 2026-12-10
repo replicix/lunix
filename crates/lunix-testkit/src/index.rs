@@ -94,6 +94,10 @@ pub struct MemIndex {
     faults: Faults,
     /// Calls of the batch updates, for tests that count them.
     batches: BatchCalls,
+    /// The dedup scope (`ChunkIndex::set_dedup_scope`); a reopen loses it.
+    scope: AtomicU64,
+    /// The segments vouched for dedup; a reopen loses them.
+    vouched: Mutex<BTreeSet<SegId>>,
 }
 
 #[derive(Default)]
@@ -235,7 +239,17 @@ impl MemIndex {
             }),
             faults: Faults::default(),
             batches: BatchCalls::default(),
+            scope: AtomicU64::new(0),
+            vouched: Mutex::new(BTreeSet::new()),
         }
+    }
+
+    /// An empty index whose dedup scope is already `epoch` (the open of a
+    /// volume with a backend).
+    pub fn new_scoped(ids: Arc<dyn IdAllocator>, epoch: u64) -> Self {
+        let index = Self::new(ids);
+        index.set_dedup_scope(epoch);
+        index
     }
 
     /// What a crash right now leaves (the memtable is lost). The index stays
@@ -294,6 +308,18 @@ impl MemIndex {
 }
 
 impl ChunkIndex for MemIndex {
+    fn set_dedup_scope(&self, epoch: u64) {
+        self.scope.fetch_max(epoch, Ordering::SeqCst);
+    }
+
+    fn vouch_for_dedup(&self, segs: &[SegId]) {
+        lock(&self.vouched).extend(segs.iter().copied());
+    }
+
+    fn dedup_scope(&self) -> u64 {
+        self.scope.load(Ordering::SeqCst)
+    }
+
     fn mode(&self) -> IndexMode {
         if lock(&self.state).image.lazy {
             IndexMode::Lazy
@@ -993,6 +1019,16 @@ mod lazy_contract {
             let image = self.index.image();
             self.index = MemIndex::from_image(self.ids.clone() as Arc<dyn IdAllocator>, &image);
         }
+    }
+
+    lunix_iface::contract_index_dedup_suite!(contract_dedup, Fix::new);
+
+    #[test]
+    fn new_scoped_starts_at_the_epoch() {
+        let ix = MemIndex::new_scoped(Arc::new(MemIds::new()), 4);
+        assert_eq!(ix.dedup_scope(), 4);
+        ix.set_dedup_scope(2);
+        assert_eq!(ix.dedup_scope(), 4);
     }
 
     impl LazyIndexFixture for Fix {

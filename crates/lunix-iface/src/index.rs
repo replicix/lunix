@@ -153,6 +153,30 @@ pub trait ChunkIndex: Send + Sync {
     /// the moment of `mark_condemned` (also after a reopen).
     fn get_for_dedup(&self, id: &ChunkId) -> Result<Option<DedupHit>>;
 
+    /// Raises the dedup scope to `epoch`: the lease epoch of the tenure. A
+    /// dedup hit in a segment of an earlier epoch is only safe when the
+    /// segment is vouched for ([`vouch_for_dedup`](Self::vouch_for_dedup)),
+    /// because the objects of earlier tenures may be deleted from the bucket
+    /// by a collector that never saw this index (FZ9). The scope only rises:
+    /// a lower or equal `epoch` changes nothing. Memory only; a reopen starts
+    /// again from the epoch the open was given, or 0.
+    ///
+    /// There is **no default body**: an index that ignores the scope would
+    /// dedup into data nobody vouches for, so every implementation answers
+    /// (the contract tests run against each).
+    fn set_dedup_scope(&self, epoch: u64);
+
+    /// Vouches for `segs`: a dedup hit in one of them is allowed whatever its
+    /// epoch. The caller passes only segments the tip's entries hint into,
+    /// with the id confirmed in the footer, from a mark that began after its
+    /// own EPOCH was confirmed. The set only grows within the tenure (a
+    /// segment that dies is condemned, which `get_for_dedup` filters on its
+    /// own). Memory only. No default body, as for `set_dedup_scope`.
+    fn vouch_for_dedup(&self, segs: &[SegId]);
+
+    /// The dedup scope in force: 0 until raised.
+    fn dedup_scope(&self) -> u64;
+
     /// The current copy of `id`, condemned or not (read fallback, GC liveness).
     fn get(&self, id: &ChunkId) -> Result<Option<IndexedChunk>>;
 

@@ -175,6 +175,11 @@ pub struct LsmIndex {
     report: OpenReport,
     /// What `get_many` read (`ChunkIndex::read_stats`).
     stats: ReadCounters,
+    /// The dedup scope (`ChunkIndex::set_dedup_scope`): memory only.
+    scope: AtomicU64,
+    /// The segments vouched for dedup (`ChunkIndex::vouch_for_dedup`): memory
+    /// only. A leaf lock: never held while taking another.
+    vouched: Mutex<BTreeSet<SegId>>,
 }
 
 /// The cumulative counters behind `ChunkIndex::read_stats`.
@@ -731,7 +736,27 @@ impl LsmIndex {
             inner: RwLock::new(inner),
             report,
             stats: ReadCounters::default(),
+            scope: AtomicU64::new(0),
+            vouched: Mutex::new(BTreeSet::new()),
         })
+    }
+
+    /// [`open`](Self::open) with the dedup scope already set to `epoch`, the
+    /// lease epoch of a volume with a backend: no later call is needed for
+    /// the gate to hold (FZ9). `open` itself starts at scope 0, which is only
+    /// right for a volume with no authority.
+    ///
+    /// # Errors
+    /// As [`open`](Self::open).
+    pub fn open_scoped(
+        root: &Path,
+        ids: Arc<dyn IdAllocator>,
+        id_len: IdLen,
+        epoch: u64,
+    ) -> Result<Self> {
+        let index = Self::open(root, ids, id_len)?;
+        index.set_dedup_scope(epoch);
+        Ok(index)
     }
 
     /// Writes the first manifest of a volume imported from a bucket: no runs,
@@ -1036,6 +1061,23 @@ impl LsmIndex {
 }
 
 impl ChunkIndex for LsmIndex {
+    fn set_dedup_scope(&self, epoch: u64) {
+        // `fetch_max` is the only writer: the scope never falls. SeqCst, as
+        // nothing here argues for less.
+        self.scope.fetch_max(epoch, Ordering::SeqCst);
+    }
+
+    fn vouch_for_dedup(&self, segs: &[SegId]) {
+        self.vouched
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .extend(segs.iter().copied());
+    }
+
+    fn dedup_scope(&self) -> u64 {
+        self.scope.load(Ordering::SeqCst)
+    }
+
     fn mode(&self) -> IndexMode {
         if self.rd().lazy {
             IndexMode::Lazy

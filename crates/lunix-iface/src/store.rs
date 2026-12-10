@@ -50,6 +50,21 @@ pub trait IdAllocator: Send + Sync {
     /// what the checkpoint records as `id_high`.
     fn high_water(&self) -> u64;
 
+    /// The first raw id this instance could issue since its open, taken before
+    /// its first allocation: every id below it was issued by an earlier
+    /// instance or observed at startup, every id this instance issues is at or
+    /// above it. Remote GC releases an orphan above the mark only when it is
+    /// of an earlier epoch **and** below this floor, so an id this process may
+    /// still be writing (a retried cut output, an index merge) stays
+    /// protected (M14, R10).
+    ///
+    /// The default is 0, which releases nothing: an allocator that does not
+    /// know its floor fails closed. An implementation latches the value no
+    /// later than its first `allocate`.
+    fn open_floor(&self) -> u64 {
+        0
+    }
+
     /// Raises the floor to at least `raw` (a raw `ObjId` value): startup feeds
     /// it the checkpoint `id_high`, the highest id the chain names and the
     /// highest id on disk before the orphan sweep. Never lowers it.
@@ -436,6 +451,14 @@ pub enum PinKind {
     /// `CommitStore::delete` only removes commits below `chain_floor`
     /// (and never the newest CONFIG).
     Unpublished,
+    /// A FULL commit at or below the authority tip that the bucket keeps but
+    /// the local retention no longer does (phase 2, M14): the window the
+    /// remote delete rules protect. In memory only, not a directory; `name`
+    /// is the commit's `commit_seq` as `CommitSeq`'s `Display` form,
+    /// `commit_seq` the same commit and `deadline` is `None`. GC keeps
+    /// everything the commit names alive, as for
+    /// [`Unpublished`](Self::Unpublished).
+    AuthorityWindow,
 }
 
 /// A commit that a pin keeps alive.

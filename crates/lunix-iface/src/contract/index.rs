@@ -401,6 +401,75 @@ pub fn delete_run_never_fails_a_lookup_in_flight<F: IndexFixture>(f: &mut F) {
         .any(|r| r.id == victim.id));
 }
 
+// ---- the dedup scope (M14): run the suite with `contract_index_dedup_suite!`
+
+/// The scope starts at 0 and only rises: a lower or equal value changes
+/// nothing, and a reopen starts again (memory only).
+pub fn dedup_scope_starts_at_zero_and_only_rises<F: IndexFixture>(f: &mut F) {
+    assert_eq!(f.index().dedup_scope(), 0);
+    f.index().set_dedup_scope(5);
+    assert_eq!(f.index().dedup_scope(), 5);
+    f.index().set_dedup_scope(3);
+    assert_eq!(f.index().dedup_scope(), 5, "a lower scope was taken");
+    f.index().set_dedup_scope(5);
+    assert_eq!(f.index().dedup_scope(), 5);
+    f.index().set_dedup_scope(9);
+    assert_eq!(f.index().dedup_scope(), 9);
+    f.reopen();
+    assert_eq!(f.index().dedup_scope(), 0, "the scope is memory only");
+}
+
+/// The scope and the vouch list gate dedup alone: lookups for reads and GC
+/// still return the entry, and vouching does not move the scope.
+pub fn dedup_scope_does_not_touch_reads<F: IndexFixture>(f: &mut F) {
+    let ix = f.index();
+    ix.insert(id(1), hint(1, 0)).expect("insert");
+    ix.insert(id(2), hint(2, 0)).expect("insert");
+    ix.set_dedup_scope(5);
+    ix.vouch_for_dedup(&[]);
+    ix.vouch_for_dedup(&[seg(2), seg(2)]);
+    assert_eq!(ix.dedup_scope(), 5, "vouching moved the scope");
+    for n in [1, 2] {
+        let got = ix.get(&id(n)).expect("get").expect("entry");
+        assert_eq!(got.hint, hint(u64::from(n), 0));
+    }
+    let many = ix.get_many(&[id(1), id(2)]).expect("get_many");
+    assert!(many.iter().all(Option::is_some), "get_many is not gated");
+    let p = IdPrefix::of(&id(1), IdLen::Sixteen);
+    assert_eq!(ix.get_by_prefix(&p).expect("prefix").len(), 1);
+    // A segment of the scope's epoch or later is never behind the gate.
+    let late = ObjId::new(5, 1).expect("id");
+    ix.insert(
+        id(3),
+        Hint {
+            seg: late,
+            off: 0,
+            clen: 500,
+        },
+    )
+    .expect("insert");
+    assert!(ix.get_for_dedup(&id(3)).expect("dedup").is_some());
+}
+
+/// Runs the dedup-scope suite:
+/// `contract_index_dedup_suite!(module_name, || fixture)`.
+#[macro_export]
+#[doc(hidden)]
+macro_rules! contract_index_dedup_suite {
+    ($m:ident, $make:expr) => {
+        mod $m {
+            use super::*;
+            $crate::__contract_index_lazy_tests!(
+                $make,
+                [
+                    dedup_scope_starts_at_zero_and_only_rises,
+                    dedup_scope_does_not_touch_reads,
+                ]
+            );
+        }
+    };
+}
+
 // ---- the lazy index (M13): run the suite with `contract_index_lazy_suite!`
 
 /// An index fixture that can also say what a run of the bucket looks like for
