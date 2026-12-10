@@ -97,6 +97,32 @@ impl ScratchLock {
     }
 }
 
+impl ScratchLock {
+    /// Removes a leftover `D/<uuid>.importing` of an earlier run and makes the
+    /// removal durable. Only this exact name; a symlink or a file there is
+    /// refused, never followed or deleted. Returns whether one was removed.
+    ///
+    /// # Errors
+    /// [`ImportError::ScratchNotDirectory`], [`ImportError::Io`].
+    pub(crate) fn remove_leftover(&self, fs: &dyn FsOps) -> Result<bool, ImportError> {
+        match std::fs::symlink_metadata(&self.importing) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(source) => Err(ImportError::Io {
+                op: "look at the scratch directory",
+                source,
+            }),
+            Ok(m) if m.file_type().is_dir() => {
+                std::fs::remove_dir_all(&self.importing)
+                    .map_err(io("remove the scratch directory"))?;
+                fs.fsync_dir(&self.root)
+                    .map_err(io("sync the data directory"))?;
+                Ok(true)
+            }
+            Ok(_) => Err(ImportError::ScratchNotDirectory),
+        }
+    }
+}
+
 /// The family flock of a keyed import, held until the import ends.
 #[derive(Debug)]
 pub(crate) struct FamilyLock {

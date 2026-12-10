@@ -9,11 +9,13 @@ use std::sync::{Arc, Mutex};
 
 use lunix_format::commit::{Commit, CommitKind, Full};
 use lunix_format::local::{LocalPinsFile, VolumeJson};
-use lunix_format::{paths, CommitSeq, ObjId, WriteSeq};
+use lunix_format::{paths, CommitSeq, ObjId, VolumeUuid, WriteSeq};
 use lunix_iface::store::{CommitStore, VolumeDir};
 use lunix_iface::Error;
 use lunix_store::{FsOps, LocalVolume, RealFs, StoreOptions};
-use lunix_sync::import::{import, ImportError, ImportPoints, ImportPorts, Imported};
+use lunix_sync::import::{
+    import, ImportError, ImportPoints, ImportPorts, Imported, Registrar, Registration,
+};
 
 use crate::chain_common::Builder;
 use crate::policy::{push, World};
@@ -100,17 +102,74 @@ impl ImportPoints for Quiet {
     }
 }
 
-/// Runs `import` of `w`'s volume with `points` and the recorded `fs`.
+/// The registry of a test: names and uuids, in order of registration.
+#[derive(Default, Debug)]
+pub struct MemRegistry {
+    entries: Mutex<Vec<(String, VolumeUuid, PathBuf)>>,
+}
+
+impl MemRegistry {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.lock().expect("entries").len()
+    }
+
+    pub fn entries(&self) -> Vec<(String, VolumeUuid, PathBuf)> {
+        self.entries.lock().expect("entries").clone()
+    }
+
+    /// Registers a volume as another import would have.
+    pub fn add(&self, name: &str, volume: VolumeUuid, dir: &Path) {
+        self.entries
+            .lock()
+            .expect("entries")
+            .push((name.to_owned(), volume, dir.to_path_buf()));
+    }
+}
+
+impl Registrar for MemRegistry {
+    fn name_taken(&self, name: &str) -> Result<bool, Error> {
+        Ok(self
+            .entries
+            .lock()
+            .expect("entries")
+            .iter()
+            .any(|e| e.0 == name))
+    }
+    fn uuid_registered(&self, volume: &VolumeUuid) -> Result<bool, Error> {
+        Ok(self
+            .entries
+            .lock()
+            .expect("entries")
+            .iter()
+            .any(|e| e.1 == *volume))
+    }
+    fn register(&self, entry: &Registration<'_>) -> Result<(), Error> {
+        let mut all = self.entries.lock().expect("entries");
+        if all.iter().any(|e| e.0 == entry.name || e.1 == entry.volume) {
+            return Err(Error::AlreadyExists { what: "volume" });
+        }
+        all.push((entry.name.to_owned(), entry.volume, entry.dir.to_path_buf()));
+        Ok(())
+    }
+}
+
+/// Runs `import` of `w`'s volume with `points`, the recorded `fs` and `reg`.
 pub fn run_import(
     w: &World,
     points: &dyn ImportPoints,
     fs: Arc<dyn FsOps>,
+    reg: &MemRegistry,
 ) -> Result<Imported, ImportError> {
     import(
         &w.request(),
         &ImportPorts {
             backend: &w.root,
             points,
+            registrar: reg,
             store: store_options(fs),
         },
     )

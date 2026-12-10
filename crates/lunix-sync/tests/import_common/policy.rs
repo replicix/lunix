@@ -18,7 +18,7 @@ use lunix_format::{paths, CommitSeq, CryptoMode, FamilyId, IdLen, Profile, TimeM
 use lunix_iface::crypto::CommitCodec;
 use lunix_s3::{Backend, Lane};
 use lunix_s3fault::{Bucket, FaultyStore, OpKind, OpRecord};
-use lunix_sync::import::{ImportCredential, ImportRequest};
+use lunix_sync::import::{ImportCredential, ImportRequest, Registrar, Registration};
 
 use crate::chain_common::{fast_config, shared_rt, volume_uuid, Builder, Item, PREFIX};
 
@@ -397,4 +397,21 @@ pub fn assert_budget(ops: &[OpRecord], label: &str) {
         "{label}: {} LISTs of commits/",
         s.commit_lists
     );
+}
+
+/// A registry that `admit` never reaches: nothing is registered.
+pub struct NoRegistry;
+
+impl Registrar for NoRegistry {
+    fn name_taken(&self, _name: &str) -> Result<bool, lunix_iface::Error> {
+        Ok(false)
+    }
+    fn uuid_registered(&self, _volume: &VolumeUuid) -> Result<bool, lunix_iface::Error> {
+        Ok(false)
+    }
+    fn register(&self, _entry: &Registration<'_>) -> Result<(), lunix_iface::Error> {
+        Err(lunix_iface::Error::Refused {
+            why: "admit does not register",
+        })
+    }
 }

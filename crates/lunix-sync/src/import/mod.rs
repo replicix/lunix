@@ -10,6 +10,9 @@
 //! | `config` | step 3: the newest CONFIG |
 //! | `authority` | step 3: the authority check |
 //! | `scratch` | the scratch lock and the family lock |
+//! | `exists` | what is already at `D/<uuid>` |
+//! | [`registrar`] | [`Registrar`], the registry port |
+//! | `hint` | the notice and the index size hint |
 //! | `build` | step 6: the local half, renamed into place |
 //!
 //! [`admit`] runs steps 0 to 3: everything an import decides from the bucket
@@ -31,21 +34,27 @@ mod build;
 mod chain;
 mod config;
 pub mod error;
+mod exists;
+mod hint;
 pub mod points;
 mod policy;
+pub mod registrar;
 pub mod request;
 mod scratch;
+
+use std::path::PathBuf;
 
 use lunix_crypto::VolumeCrypto;
 use lunix_format::commit::ConfigCommit;
 use lunix_format::local::Pin;
 use lunix_format::volume::VolumeDescriptor;
-use std::path::PathBuf;
 
 use lunix_format::{CommitSeq, RunId, SegId, VolumeUuid};
 
 pub use error::{ImportError, LocalKeyringFault};
+pub use hint::{RunHint, NOTICE};
 pub use points::{ImportPoints, NoImportPoints, POINTS};
+pub use registrar::{Registrar, Registration};
 pub use request::{ImportCredential, ImportPorts, ImportRequest};
 
 use crate::backendadd::url::normalise;
@@ -179,30 +188,106 @@ pub struct Imported {
     /// Its directory, `D/<uuid>`.
     pub dir: PathBuf,
     /// An earlier run had already renamed the directory; this run finished
-    /// it (Q11).
+    /// it by registering (Q11).
     pub resumed: bool,
+    /// The size of the index the warmer will fetch (zero when `resumed`).
+    pub index: RunHint,
 }
 
-/// Imports `req.volume` from the bucket: admits it, then builds the local
-/// half under the scratch lock, which is held until the function returns
-/// (S6). Runs on a plain thread (rule 1).
+fn exists(why: &'static str) -> ImportError {
+    ImportError::VolumeExists { why }
+}
+
+fn registry(op: &'static str) -> impl FnOnce(lunix_iface::Error) -> ImportError {
+    move |source| ImportError::store(op, source)
+}
+
+/// Imports `req.volume` from the bucket.
+///
+/// The scratch lock `D/<uuid>.importing.lock` is taken first and held until
+/// this function returns, so a leftover scratch directory is removed and the
+/// new one renamed under one lock (S6). Durable order:
+///
+/// 1. scratch lock; registered name or uuid is `VolumeExists`;
+/// 2. the bucket is read (steps 1 to 3, [`admit`]);
+/// 3. an existing `D/<uuid>`: a floor or a stranger is `VolumeExists`, a
+///    finished unregistered import is registered and returned (Q11);
+/// 4. a leftover `D/<uuid>.importing` is removed (fsynced);
+/// 5. the build (`build`): volume, keyring, commits, pins, lazy index, then
+///    the rename of the scratch directory, which is the commit point;
+/// 6. the registry entry, last (`import.after_registry`).
+///
+/// Runs on a plain thread (rule 1).
 ///
 /// # Errors
 /// [`ImportError`]. Before the rename an error leaves at most a scratch
-/// directory and the family keyring; nothing is a volume.
+/// directory and the family keyring; nothing is a volume. After it the
+/// directory stays and the same command finishes by registering.
 pub fn import(req: &ImportRequest<'_>, ports: &ImportPorts<'_>) -> Result<Imported, ImportError> {
     if req.at_commit.is_some() {
         return Err(ImportError::Unsupported {
             what: "import at a commit (phase 4)",
         });
     }
+    if ports
+        .registrar
+        .name_taken(req.name)
+        .map_err(registry("read the registry"))?
+    {
+        return Err(exists("the name is registered"));
+    }
     let scratch = scratch::ScratchLock::take(req.dir, &req.volume)?;
     let json = build::settings(req, scratch.final_dir())?;
+    if ports
+        .registrar
+        .uuid_registered(&req.volume)
+        .map_err(registry("read the registry"))?
+    {
+        return Err(exists("the volume is registered"));
+    }
     let admitted = admit(req, ports)?;
-    build::build(req, &admitted, ports, &scratch, &json)?;
-    Ok(Imported {
+    let entry = Registration {
+        name: req.name,
+        volume: req.volume,
+        dir: scratch.final_dir(),
+    };
+    let imported = |resumed, index| Imported {
         volume: req.volume,
         dir: scratch.final_dir().to_path_buf(),
-        resumed: false,
-    })
+        resumed,
+        index,
+    };
+
+    if let exists::Existing::Finished(vol) = exists::check(req, &admitted, ports, &scratch)? {
+        // The volume `LOCK` stays held until the entry is made.
+        ports.registrar.register(&entry).map_err(register_error)?;
+        drop(vol);
+        point!(ports.points, "import.after_registry")?;
+        return Ok(imported(true, RunHint::default()));
+    }
+    scratch.remove_leftover(ports.store.fs.as_ref())?;
+
+    tracing::warn!(volume = %req.volume, "{NOTICE}");
+    let index = hint::size_runs(ports.backend, &req.volume, admitted.pending_runs());
+    tracing::info!(
+        volume = %req.volume,
+        bytes = index.bytes,
+        unsized_runs = index.unsized_runs,
+        "the warm will fetch the index runs"
+    );
+
+    build::build(req, &admitted, ports, &scratch, &json)?;
+    ports.registrar.register(&entry).map_err(register_error)?;
+    point!(ports.points, "import.after_registry")?;
+    Ok(imported(false, index))
+}
+
+/// The directory is renamed; a registry that says the name or uuid is taken
+/// is `VolumeExists`, anything else is "imported, not registered".
+fn register_error(e: lunix_iface::Error) -> ImportError {
+    if e.kind() == lunix_iface::ErrorKind::AlreadyExists {
+        exists("the registry took the name or uuid meanwhile")
+    } else {
+        ImportError::Register(e)
+    }
 }

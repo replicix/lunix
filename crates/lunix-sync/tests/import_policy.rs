@@ -23,7 +23,7 @@ use lunix_sync::import::{
     NoImportPoints,
 };
 
-use policy::{assert_budget, config, seen, World, CHUNKS, MODES};
+use policy::{assert_budget, config, seen, NoRegistry, World, CHUNKS, MODES};
 
 const MATRIX: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
@@ -36,6 +36,7 @@ fn run(w: &World, req: &ImportRequest<'_>) -> Result<Admitted, ImportError> {
         &ImportPorts {
             backend: &w.root,
             points: &NoImportPoints,
+            registrar: &NoRegistry,
             store: lunix_store::StoreOptions::default(),
         },
     )

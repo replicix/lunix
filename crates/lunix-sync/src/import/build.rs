@@ -49,6 +49,11 @@ fn local(op: &'static str) -> impl FnOnce(lunix_iface::Error) -> ImportError {
     move |source| ImportError::store(op, source)
 }
 
+/// The directory as `volume.json` writes it.
+pub(crate) fn volume_directory(dir: &Path) -> Result<&str, ImportError> {
+    utf8(dir, "locate the volume directory")
+}
+
 /// The `volume.json` of the new volume: the defaults, the request's settings,
 /// then the three fields an imported volume does not choose: the local store
 /// is a cache of the bucket (`tier`, L2), and the name and directory are what
@@ -58,7 +63,7 @@ fn local(op: &'static str) -> impl FnOnce(lunix_iface::Error) -> ImportError {
 /// [`ImportError::Store`] when the settings fail the ranges of `volume.json`
 /// (a bad name, a zero `commit.unsynced_max`, Q8).
 pub(crate) fn settings(req: &ImportRequest<'_>, dir: &Path) -> Result<VolumeJson, ImportError> {
-    let directory = utf8(dir, "locate the volume directory")?;
+    let directory = volume_directory(dir)?;
     let mut json = VolumeJson::new(req.name, directory);
     if let Some(apply) = req.json {
         apply(&mut json);

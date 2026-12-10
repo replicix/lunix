@@ -9,6 +9,7 @@ use lunix_s3::Backend;
 use lunix_store::StoreOptions;
 
 use super::points::ImportPoints;
+use super::registrar::Registrar;
 
 /// The credential of an import. A key means the volume must be `encrypted`, an
 /// integrity credential that it must be `integrity`; plain needs none and a
@@ -54,6 +55,8 @@ pub struct ImportPorts<'a> {
     pub backend: &'a Backend,
     /// The crash-point hook.
     pub points: &'a dyn ImportPoints,
+    /// The volume registry; the entry is the last step of an import.
+    pub registrar: &'a dyn Registrar,
     /// The options the new local volume is created with. Its [`FsOps`]
     /// (`StoreOptions::fs`) also carries every durability call the build
     /// makes itself, so a test sees them in order.

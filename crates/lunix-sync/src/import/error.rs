@@ -111,6 +111,21 @@ pub enum ImportError {
         #[source]
         source: std::io::Error,
     },
+    /// A volume of this name or uuid is already there: registered, attached
+    /// before (a rollback floor), or a directory that is not this import's.
+    /// Nothing was touched.
+    #[error("volume exists: {why}")]
+    VolumeExists {
+        /// Which rule found it.
+        why: &'static str,
+    },
+    /// `D/<uuid>.importing` is a symlink or a file, not a directory.
+    #[error("the scratch name is not a directory; remove it by hand")]
+    ScratchNotDirectory,
+    /// The directory is built and renamed but the registry refused or
+    /// failed. The directory stays; the same command finishes it.
+    #[error("imported, not registered; run the same command again: {0}")]
+    Register(#[source] Error),
     /// Another process holds a lock the import needs: the scratch lock (an
     /// import of this uuid is running) or the family lock (a key change).
     #[error("busy: {what}")]

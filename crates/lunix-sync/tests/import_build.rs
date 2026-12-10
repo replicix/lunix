@@ -15,7 +15,8 @@ use lunix_iface::store::VolumeDir;
 use lunix_store::RealFs;
 
 use build::{
-    commit_seqs, final_dir, open_volume, pins_file, run_import, scratch_dir, seed_indexed, Quiet,
+    commit_seqs, final_dir, open_volume, pins_file, run_import, scratch_dir, seed_indexed,
+    MemRegistry, Quiet,
 };
 use policy::{World, CHUNKS, MODES};
 
@@ -31,9 +32,15 @@ fn import_records_no_floor_first_attach_does() {
     for w in worlds() {
         let label = w.label();
         let tip = seed_indexed(&w);
-        let done =
-            run_import(&w, &Quiet, Arc::new(RealFs)).unwrap_or_else(|e| panic!("{label}: {e}"));
+        let reg = MemRegistry::new();
+        let done = run_import(&w, &Quiet, Arc::new(RealFs), &reg)
+            .unwrap_or_else(|e| panic!("{label}: {e}"));
         assert!(!done.resumed, "{label}");
+        assert_eq!(
+            reg.entries(),
+            vec![("vol".to_owned(), w.uuid(), final_dir(&w))],
+            "{label}"
+        );
         let dir = final_dir(&w);
         assert_eq!(done.dir, dir, "{label}");
         assert!(
