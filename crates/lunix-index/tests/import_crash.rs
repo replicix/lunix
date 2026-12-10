@@ -1,0 +1,127 @@
+//! Kill tests of the lazy index (M13 runs A1 to A5). A child process runs one
+//! operation and is killed (SIGKILL) at a named crash point; the parent
+//! reopens the directory. Every point named here must fire: a child that
+//! survives fails the test. Needs `--features crashpoints`.
+#![cfg(feature = "crashpoints")]
+
+mod common;
+
+use std::os::unix::process::ExitStatusExt;
+use std::path::Path;
+use std::process::Command;
+
+use common::{cid, hint, open, seg, Ids};
+use lunix_format::{ObjId, RunId};
+use lunix_iface::index::{ChunkIndex, IndexMode};
+use lunix_iface::store::IdAllocator;
+use lunix_index::LsmIndex;
+
+fn run(n: u64) -> RunId {
+    ObjId::new(0, n).expect("run id")
+}
+
+/// The child: the operation named by `LUNIX_IMPORT_OP` on the directory
+/// `LUNIX_IMPORT_DIR`.
+#[test]
+fn child_body() {
+    let (Some(dir), Some(op)) = (
+        std::env::var_os("LUNIX_IMPORT_DIR"),
+        std::env::var("LUNIX_IMPORT_OP").ok(),
+    ) else {
+        return;
+    };
+    let dir = std::path::PathBuf::from(dir);
+    let ids = Ids::new();
+    ids.observe(2_000_000);
+    println!("op start");
+    match op.as_str() {
+        "seed" => LsmIndex::seed_pending(&dir, &[run(3), run(5)], &[seg(1)]).expect("seed"),
+        "replace" => {
+            let ix = open(&dir, &ids);
+            ix.replace_pending(&[run(4), run(6)], &[seg(7)])
+                .expect("replace");
+        }
+        other => panic!("unknown op {other}"),
+    }
+    println!("survived");
+}
+
+fn kill_at(dir: &Path, op: &str, point: &str) {
+    let exe = std::env::current_exe().expect("exe");
+    let out = Command::new(exe)
+        .args(["--exact", "child_body", "--nocapture", "--test-threads=1"])
+        .env("LUNIX_IMPORT_DIR", dir)
+        .env("LUNIX_IMPORT_OP", op)
+        .env("LUNIX_CRASH_AT", point)
+        .output()
+        .expect("spawn child");
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(
+        out.status.signal(),
+        Some(9),
+        "{op} killed at {point}: {text}"
+    );
+    assert!(text.contains("op start"), "killed inside {op}: {text}");
+    assert!(!text.contains("survived"), "{op} passed {point}: {text}");
+}
+
+/// An index with one persisted run, condemned segment 1.
+fn old_index(dir: &Path) -> RunId {
+    let ids = Ids::new();
+    let ix = open(dir, &ids);
+    ix.insert(cid(1), hint(1, 0)).expect("insert");
+    let id = ix.persist(seg(1)).expect("persist")[0].id;
+    ix.mark_condemned(seg(1)).expect("condemn");
+    id
+}
+
+#[test]
+fn seed_killed_before_the_swap_leaves_nothing() {
+    let dir = tempfile::tempdir().expect("tmp");
+    kill_at(dir.path(), "seed", "index.before_manifest_swap");
+    let ids = Ids::new();
+    let ix = open(dir.path(), &ids);
+    assert_eq!(ix.mode(), IndexMode::Complete, "no manifest: a fresh start");
+    assert!(ix.pending_runs().expect("pending").is_empty());
+    drop(ix);
+    // The seed can be run again.
+    LsmIndex::seed_pending(dir.path(), &[run(3)], &[]).expect("seed after a kill");
+}
+
+#[test]
+fn seed_killed_after_the_swap_is_lazy() {
+    let dir = tempfile::tempdir().expect("tmp");
+    kill_at(dir.path(), "seed", "index.after_manifest_swap");
+    let ix = open(dir.path(), &Ids::new());
+    assert_eq!(ix.mode(), IndexMode::Lazy);
+    assert_eq!(ix.pending_runs().expect("pending"), vec![run(3), run(5)]);
+    assert!(!dir.path().join("index/manifest.prev").exists());
+}
+
+#[test]
+fn replace_killed_before_the_swap_keeps_the_old_timeline() {
+    let dir = tempfile::tempdir().expect("tmp");
+    let old = old_index(dir.path());
+    kill_at(dir.path(), "replace", "index.before_manifest_swap");
+    let ix = open(dir.path(), &Ids::new());
+    assert_eq!(ix.mode(), IndexMode::Complete, "still the old index");
+    assert!(ix.get(&cid(1)).expect("get").is_some());
+    assert_eq!(ix.runs().expect("runs")[0].id, old);
+    assert!(!ix.lost_state());
+}
+
+#[test]
+fn replace_killed_after_the_swap_is_lazy_with_orphans_at_most() {
+    let dir = tempfile::tempdir().expect("tmp");
+    let old = old_index(dir.path());
+    kill_at(dir.path(), "replace", "index.after_manifest_swap");
+    let ix = open(dir.path(), &Ids::new());
+    assert_eq!(ix.mode(), IndexMode::Lazy);
+    assert_eq!(ix.pending_runs().expect("pending"), vec![run(4), run(6)]);
+    assert!(ix.runs().expect("runs").iter().all(|r| r.size_bytes == 0));
+    assert!(ix.get(&cid(1)).expect("get").is_none(), "old entries gone");
+    assert!(ix.condemned().expect("condemned").is_empty());
+    // The old run file may still be on disk: no manifest names it.
+    let listed = ix.all_runs().expect("all_runs");
+    assert!(listed.iter().all(|r| r.id == old), "{listed:?}");
+}

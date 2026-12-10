@@ -15,6 +15,17 @@
 //!   order, the condemned segments and the dropped segments, replaced
 //!   atomically. It is local only and not a frozen format.
 //!
+//! # Lazy state
+//!
+//! A volume imported from a bucket starts with no runs: the manifest names
+//! the runs to fetch (`pending`), the segments to index (`absorb`) and says
+//! `lazy` ([`ChunkIndex::mode`]). A miss proves nothing while it is set. No
+//! door may turn it off by accident: every fallback of `open` keeps the state
+//! of the newest manifest that decodes, `seed_pending` and `replace_pending`
+//! leave no older generation behind, a damaged manifest is remembered in
+//! the durable `lost` bit ([`ChunkIndex::lost_state`]) until the engine
+//! re-derives the state from the chain, and `rebuild` refuses.
+//!
 //! # The persist rule
 //!
 //! `persist(upto)` writes a run with, for every id, its newest known location
@@ -67,7 +78,7 @@ use lunix_format::{ChunkId, Hint, IdLen, IdPrefix, ObjId, RunId, SegId};
 use lunix_iface::crashpoint;
 use lunix_iface::index::{
     ensure_ascending, ensure_prefixes_ascending, CatchUpReport, ChunkIndex, Confirm, DedupHit,
-    IndexReadStats, IndexedChunk, RunRef,
+    IndexMode, IndexReadStats, IndexedChunk, RunRef,
 };
 use lunix_iface::store::{IdAllocator, SegmentFooters};
 use lunix_iface::{Error, ErrorKind, Result};
@@ -105,6 +116,11 @@ pub struct OpenReport {
     pub fell_back: bool,
     /// Runs that were named but failed validation.
     pub discarded_runs: Vec<RunId>,
+    /// The open could not tell whether the lazy state (`pending`, `lazy`) of
+    /// the newest manifest survived: it did not decode, or none did. The
+    /// state of the newest manifest that decodes is kept; the engine
+    /// re-derives the rest from the chain (`ChunkIndex::lost_state`).
+    pub lazy_unknown: bool,
 }
 
 /// Hashes a chunk id with `xxh3`: ids are already hashes, but a volume with a
@@ -136,6 +152,11 @@ struct Inner {
     runs: Vec<Arc<Run>>,
     condemned: BTreeSet<SegId>,
     dropped: BTreeSet<SegId>,
+    /// The lazy state of the manifest (`manifest.rs`), mirrored so that
+    /// readers need not take `committed`. Ascending.
+    pending: Vec<RunId>,
+    lazy: bool,
+    lost: bool,
 }
 
 /// The index over a directory. See the crate docs.
@@ -268,22 +289,74 @@ fn write_synced(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// What happens to the generation a swap replaces.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Prev {
+    /// It becomes `manifest.prev`, one generation to fall back to.
+    Keep,
+    /// No older generation is left to fall back to (M3.1): `manifest.prev` is
+    /// removed before the new manifest is renamed into place, so a crash never
+    /// brings the old timeline back after the new manifest is in place. Used
+    /// where the old generation belongs to another timeline or predates the
+    /// lazy state. A crash after the removal leaves the old manifest alone (a
+    /// state the caller's next attempt replaces again), a crash before it
+    /// leaves both.
+    Drop,
+}
+
 /// Replaces the manifest durably, keeping the generation it replaces as
 /// `manifest.prev`.
-fn swap_manifest(dir: &Path, committed: &mut Manifest, mut new: Manifest) -> Result<()> {
+fn swap_manifest(dir: &Path, committed: &mut Manifest, new: Manifest) -> Result<()> {
+    swap_manifest_with(dir, committed, new, Prev::Keep)
+}
+
+/// [`swap_manifest`] that leaves no older generation (`Prev::Drop`).
+fn swap_manifest_fresh(dir: &Path, committed: &mut Manifest, new: Manifest) -> Result<()> {
+    swap_manifest_with(dir, committed, new, Prev::Drop)
+}
+
+fn swap_manifest_with(
+    dir: &Path,
+    committed: &mut Manifest,
+    mut new: Manifest,
+    prev: Prev,
+) -> Result<()> {
     new.generation = committed.generation.checked_add(1).ok_or(Error::Refused {
         why: "manifest generation exhausted",
     })?;
     let tmp = dir.join("manifest.tmp");
     write_synced(&tmp, &new.encode())?;
     crashpoint!("index.before_manifest_swap");
-    let prev_tmp = dir.join("manifest.prev.tmp");
-    write_synced(&prev_tmp, &committed.encode())?;
-    fs::rename(&prev_tmp, dir.join("manifest.prev"))?;
+    match prev {
+        Prev::Keep => {
+            let prev_tmp = dir.join("manifest.prev.tmp");
+            write_synced(&prev_tmp, &committed.encode())?;
+            fs::rename(&prev_tmp, dir.join("manifest.prev"))?;
+        }
+        Prev::Drop => {
+            match fs::remove_file(dir.join("manifest.prev")) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
+            sync_dir(dir)?;
+        }
+    }
     fs::rename(&tmp, dir.join("manifest"))?;
     sync_dir(dir)?;
     crashpoint!("index.after_manifest_swap");
     *committed = new;
+    Ok(())
+}
+
+/// The lists of the lazy state must be strictly ascending.
+fn check_lazy_lists(pending: &[RunId], absorb: &[SegId]) -> Result<()> {
+    if pending.windows(2).any(|w| w[0] >= w[1]) {
+        return Err(Error::invalid("pending runs must strictly ascend"));
+    }
+    if absorb.windows(2).any(|w| w[0] >= w[1]) {
+        return Err(Error::invalid("absorb segments must strictly ascend"));
+    }
     Ok(())
 }
 
@@ -484,13 +557,21 @@ impl LsmIndex {
             }
         }
         let mut manifest_files_bad = false;
+        let mut newest_bad = false;
+        let mut newest_present = false;
         let mut cands: Vec<Manifest> = Vec::new();
         for name in ["manifest", "manifest.prev"] {
             match fs::read(dir.join(name)) {
-                Ok(b) => match Manifest::decode(&b) {
-                    Ok(m) => cands.push(m),
-                    Err(_) => manifest_files_bad = true,
-                },
+                Ok(b) => {
+                    newest_present |= name == "manifest";
+                    match Manifest::decode(&b) {
+                        Ok(m) => cands.push(m),
+                        Err(_) => {
+                            manifest_files_bad = true;
+                            newest_bad |= name == "manifest";
+                        }
+                    }
+                }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => return Err(e.into()),
             }
@@ -498,9 +579,13 @@ impl LsmIndex {
         cands.sort_by_key(|m| std::cmp::Reverse(m.generation));
         cands.dedup_by_key(|m| m.generation);
 
+        // `manifest` itself is damaged or missing while an older one decodes:
+        // its lazy state is unknown, what follows is the older one's.
+        let unknown = newest_bad || (!newest_present && !cands.is_empty());
         let mut report = OpenReport {
             manifest_found: !cands.is_empty(),
-            fell_back: manifest_files_bad,
+            fell_back: manifest_files_bad || unknown,
+            lazy_unknown: unknown,
             ..OpenReport::default()
         };
         let (committed, runs) = match cands.first() {
@@ -533,6 +618,11 @@ impl LsmIndex {
                             runs: good.iter().map(|r| meta_of(r)).collect(),
                             condemned: newest.condemned.clone(),
                             dropped,
+                            // No fallback door loses the lazy state (M3.2).
+                            pending: newest.pending.clone(),
+                            absorb: newest.absorb.clone(),
+                            lazy: newest.lazy,
+                            lost: newest.lost,
                         },
                         good,
                     )
@@ -540,17 +630,28 @@ impl LsmIndex {
             }
         };
         let mut committed = committed;
+        // Runs that were named and are gone, or a manifest whose lazy state
+        // is unknown: the pending list may be short. Durable, so that a crash
+        // before the engine's re-derivation does not forget it (the next open
+        // would see a clean manifest).
+        if !report.discarded_runs.is_empty() || report.lazy_unknown {
+            committed.lost = true;
+        }
         if report.fell_back {
             // Put a clean manifest on disk at once so that the damaged one can
             // never become `manifest.prev` of a later swap.
             let same = committed.clone();
             swap_manifest(&dir, &mut committed, same)?;
         }
+        report.lazy_unknown |= committed.lost;
         report.generation = committed.generation;
         let inner = Inner {
             condemned: committed.condemned.clone(),
             dropped: committed.dropped.clone(),
             runs,
+            pending: committed.pending.clone(),
+            lazy: committed.lazy,
+            lost: committed.lost,
             ..Inner::default()
         };
         Ok(Self {
@@ -563,6 +664,35 @@ impl LsmIndex {
             report,
             stats: ReadCounters::default(),
         })
+    }
+
+    /// Writes the first manifest of a volume imported from a bucket: no runs,
+    /// the runs to fetch (`pending`, strictly ascending) and the segments to
+    /// index (`absorb`, strictly ascending), mode [`IndexMode::Lazy`]. No older
+    /// generation is left (`manifest.prev` is removed). Open the index after.
+    ///
+    /// # Errors
+    /// `Refused` when `root/index/` already holds a manifest (an import starts
+    /// from nothing); `Invalid` for lists out of order; `Io`.
+    pub fn seed_pending(root: &Path, pending: &[RunId], absorb: &[SegId]) -> Result<()> {
+        check_lazy_lists(pending, absorb)?;
+        let dir = root.join("index");
+        fs::create_dir_all(&dir)?;
+        for name in ["manifest", "manifest.prev"] {
+            if dir.join(name).exists() {
+                return Err(Error::Refused {
+                    why: "seed_pending: the index already has a manifest",
+                });
+            }
+        }
+        let mut committed = Manifest::default();
+        let next = Manifest {
+            pending: pending.to_vec(),
+            absorb: absorb.to_vec(),
+            lazy: true,
+            ..Manifest::default()
+        };
+        swap_manifest_fresh(&dir, &mut committed, next)
     }
 
     /// What `open` found.
@@ -823,6 +953,63 @@ impl LsmIndex {
 }
 
 impl ChunkIndex for LsmIndex {
+    fn mode(&self) -> IndexMode {
+        if self.rd().lazy {
+            IndexMode::Lazy
+        } else {
+            IndexMode::Complete
+        }
+    }
+
+    fn pending_runs(&self) -> Result<Vec<RunId>> {
+        Ok(self.rd().pending.clone())
+    }
+
+    fn lost_state(&self) -> bool {
+        self.rd().lost
+    }
+
+    fn replace_pending(&self, pending: &[RunId], absorb: &[SegId]) -> Result<()> {
+        check_lazy_lists(pending, absorb)?;
+        let mut c = self.writer();
+        let old: Vec<RunId> = c.runs.iter().map(|r| r.id).collect();
+        // The old timeline goes: its runs, memtable, and the flags that
+        // belong to it (condemned, dropped). Nothing of it may answer a
+        // lookup or be named by the next FULL.
+        let next = Manifest {
+            generation: c.generation,
+            runs: Vec::new(),
+            condemned: BTreeSet::new(),
+            dropped: BTreeSet::new(),
+            pending: pending.to_vec(),
+            absorb: absorb.to_vec(),
+            lazy: true,
+            lost: false,
+        };
+        swap_manifest_fresh(&self.dir, &mut c, next)?;
+        {
+            let mut g = self.wr();
+            g.mem.clear();
+            g.shadow.clear();
+            g.runs.clear();
+            g.condemned.clear();
+            g.dropped.clear();
+            g.pending = pending.to_vec();
+            g.lazy = true;
+            g.lost = false;
+        }
+        // Unreferenced now; a crash before the unlink leaves files no
+        // manifest names.
+        for id in old {
+            match fs::remove_file(run_path(&self.dir, id)) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        sync_dir(&self.dir)
+    }
+
     fn get_for_dedup(&self, id: &ChunkId) -> Result<Option<DedupHit>> {
         let g = self.rd();
         Ok(resolve(&g, id)?
@@ -1253,10 +1440,27 @@ impl ChunkIndex for LsmIndex {
         };
         report.dropped = self.count_entries(&gone)?;
         self.retire_locked(&mut committed, &gone, false)?;
+        // A whole index is re-derived from the footers named, which repairs
+        // what a damaged manifest lost; a lazy one is repaired by the engine
+        // from the chain (`ensure_pending`), never here.
+        if committed.lost && !committed.lazy && committed.pending.is_empty() {
+            let mut next = committed.clone();
+            next.lost = false;
+            swap_manifest(&self.dir, &mut committed, next)?;
+            self.wr().lost = false;
+        }
         Ok(report)
     }
 
     fn rebuild(&self, segments: &[SegId], footers: &dyn SegmentFooters) -> Result<()> {
+        // A rebuild from the footers this host can read would call a partial
+        // volume whole: refuse on a lazy index and on a volume with a remote
+        // tier (the same predicate), until phase 5 defines it (M3.4).
+        if self.mode() == IndexMode::Lazy || footers.has_remote_tier() {
+            return Err(Error::Unsupported {
+                what: "rebuild of a lazy index or of a volume with a remote tier",
+            });
+        }
         let mut committed = self.writer();
         let ordered: BTreeSet<SegId> = segments.iter().copied().collect();
         let mut mem: BTreeMap<ChunkId, Hint> = BTreeMap::new();
@@ -1302,12 +1506,15 @@ impl ChunkIndex for LsmIndex {
         let mut next = committed.clone();
         next.runs = new_runs.iter().map(meta_of).collect();
         next.dropped.clear();
+        // The whole index is now derived from footers: nothing is lost any more.
+        next.lost = false;
         swap_manifest(&self.dir, &mut committed, next)?;
         let mut g = self.wr();
         g.mem.clear();
         g.shadow.clear();
         g.runs = new_runs.into_iter().map(Arc::new).collect();
         g.dropped.clear();
+        g.lost = false;
         Ok(())
     }
 

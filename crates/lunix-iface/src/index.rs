@@ -290,6 +290,16 @@ pub trait ChunkIndex: Send + Sync {
         IndexMode::Complete
     }
 
+    /// Whether the index may have lost its lazy state: an open found the
+    /// manifest damaged or a run gone (so `pending` may be short). A manifest
+    /// that does not exist at all is not reported: a new volume has none. The caller
+    /// with a remote tier re-derives the state from the chain
+    /// ([`ensure_pending`](Self::ensure_pending), which clears the flag). The
+    /// default is false.
+    fn lost_state(&self) -> bool {
+        false
+    }
+
     /// The runs the volume names that are not installed yet, ascending. The
     /// default is none.
     ///
@@ -329,11 +339,12 @@ pub trait ChunkIndex: Send + Sync {
         })
     }
 
-    /// Replaces the lazy state: `pending` (strictly ascending) are the runs to
-    /// fetch and `absorb` (ascending) the segments whose footers must be
-    /// indexed. The mode becomes [`IndexMode::Lazy`]. The old timeline's
-    /// condemned and dropped flags are cleared, and no older manifest
-    /// generation is left to fall back to. The default refuses.
+    /// Replaces the whole index by the lazy state: `pending` (strictly
+    /// ascending) are the runs to fetch and `absorb` (strictly ascending) the
+    /// segments whose footers must be indexed. The mode becomes
+    /// [`IndexMode::Lazy`]. The old timeline goes: installed runs (their files
+    /// are removed), the memtable, and the condemned and dropped flags. No
+    /// older manifest generation is left to fall back to. The default refuses.
     ///
     /// # Errors
     /// `Unsupported` by default; `Invalid` for lists out of order.

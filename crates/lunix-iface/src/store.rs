@@ -270,6 +270,12 @@ pub trait SegmentStore: Send + Sync {
 /// Footers by segment, as the index needs them for `catch_up` and `rebuild`.
 /// Implemented for every [`SegmentStore`].
 pub trait SegmentFooters {
+    /// Whether the segments this reads from live in a bucket as well as on
+    /// this host (see [`SegmentStore::has_remote_tier`]). The default is false.
+    fn has_remote_tier(&self) -> bool {
+        false
+    }
+
     /// The footer of `seg`.
     ///
     /// # Errors
@@ -278,6 +284,10 @@ pub trait SegmentFooters {
 }
 
 impl<T: SegmentStore + ?Sized> SegmentFooters for T {
+    fn has_remote_tier(&self) -> bool {
+        SegmentStore::has_remote_tier(self)
+    }
+
     fn segment_footer(&self, seg: SegId) -> Result<FooterBody> {
         self.footer(seg)
     }
