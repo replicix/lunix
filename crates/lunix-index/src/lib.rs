@@ -1075,6 +1075,43 @@ impl ChunkIndex for LsmIndex {
         Ok(out)
     }
 
+    fn adopt_local_run(&self, id: RunId) -> Result<RunRef> {
+        {
+            let g = self.rd();
+            if let Some(r) = g.runs.iter().find(|r| r.id == id) {
+                return Ok(run_ref(r));
+            }
+            if g.pending.binary_search(&id).is_err() {
+                return Err(Error::Refused {
+                    why: "adopt_local_run: the run is not pending",
+                });
+            }
+        }
+        let path = run_path(&self.dir, id);
+        if !path.exists() {
+            return Err(Error::not_found("index run"));
+        }
+        // Verified where it lies: the file was fsynced and renamed by the
+        // pass that left it, and `open_path` checks it end to end.
+        let run = Arc::new(Run::open_path(&path, id)?);
+        let mut c = self.writer();
+        if c.pending.binary_search(&id).is_err() {
+            return Err(Error::Refused {
+                why: "adopt_local_run: the run is no longer pending",
+            });
+        }
+        let mut next = c.clone();
+        next.pending.retain(|p| *p != id);
+        insert_by_id(&mut next.runs, meta_of(&run), |m| m.id);
+        swap_manifest(&self.dir, &mut c, next)?;
+        crashpoint!("index.adopt_local.after_swap");
+        let out = run_ref(&run);
+        let mut g = self.wr();
+        g.pending.retain(|p| *p != id);
+        insert_by_id(&mut g.runs, run, |r| r.id);
+        Ok(out)
+    }
+
     fn absorb(&self, footers: &[(SegId, FooterBody)]) -> Result<u64> {
         if footers.is_empty() {
             return Ok(0);

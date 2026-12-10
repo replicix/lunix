@@ -349,9 +349,9 @@ pub struct Fixture {
 
 impl Fixture {
     /// The bucket of an indexed volume, with its two runs.
-    fn bucket(mode: lunix_format::CryptoMode, chunk: u32) -> World {
+    fn bucket(mode: lunix_format::CryptoMode, chunk: u32, seed: fn(&World)) -> World {
         let w = World::new(mode, chunk);
-        seed_indexed(&w);
+        seed(&w);
         for (id, entries, covered) in runs_in_bucket() {
             w.put_object(&paths::index_run(id), &run_bytes(id, &entries, &covered));
         }
@@ -375,7 +375,14 @@ impl Fixture {
 
     /// The bucket, imported into the world's own directory.
     pub fn new(mode: lunix_format::CryptoMode, chunk: u32) -> Self {
-        let w = Self::bucket(mode, chunk);
+        Self::seeded(mode, chunk, |w| {
+            seed_indexed(w);
+        })
+    }
+
+    /// As [`new`](Self::new) over a chain `seed` builds.
+    pub fn seeded(mode: lunix_format::CryptoMode, chunk: u32, seed: fn(&World)) -> Self {
+        let w = Self::bucket(mode, chunk, seed);
         let reg = MemRegistry::new();
         let imported =
             run_import(&w, &Quiet, Arc::new(RealFs), &reg).expect("import the indexed volume");
@@ -385,7 +392,13 @@ impl Fixture {
     /// The same bucket (a pure function of the mode in plain volumes) over the
     /// volume directory `dir`, which an import of it made.
     pub fn at(mode: lunix_format::CryptoMode, chunk: u32, dir: &Path) -> Self {
-        Self::around(Self::bucket(mode, chunk), dir.to_path_buf(), None)
+        Self::around(
+            Self::bucket(mode, chunk, |w| {
+                seed_indexed(w);
+            }),
+            dir.to_path_buf(),
+            None,
+        )
     }
 
     pub fn index_dir(&self) -> PathBuf {
@@ -417,7 +430,6 @@ impl Fixture {
     ) -> WarmDeps {
         WarmDeps {
             index,
-            index_dir: self.index_dir(),
             backend: self.w.root.clone(),
             volume: self.w.uuid(),
             footers: self.footers.clone(),
@@ -480,4 +492,23 @@ pub fn copy_dir(from: &Path, to: &Path) {
             std::fs::copy(e.path(), dest).expect("copy");
         }
     }
+}
+
+/// A chain whose newest FULL (commit 4, `chain_floor` 4) names the import's
+/// segments, and whose older FULL (commit 3) names segment 9, which no footer
+/// serves any more.
+pub fn seed_with_old_full(w: &World) {
+    let mut b = w.builder();
+    b.epoch(1);
+    crate::policy::config(&mut b, 1, false, Some(&w.url));
+    crate::build::full_naming(&mut b, 1, 0, &[seg(9)], &[]);
+    crate::build::full_naming(&mut b, 1, 4, &seg_ids(), &run_ids());
+    w.put_commits(&b, 0..=4);
+}
+
+/// A run of `n` entries of segment 1 (several windows of 256 blocks when `n`
+/// is large).
+pub fn big_run_bytes(id: RunId, n: u64) -> Vec<u8> {
+    let entries: Vec<(ChunkId, Hint)> = (0..n).map(|i| (cid(100_000 + i), hint(1, 0))).collect();
+    run_bytes(id, &entries, &[seg(1)])
 }

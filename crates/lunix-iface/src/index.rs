@@ -331,6 +331,24 @@ pub trait ChunkIndex: Send + Sync {
         })
     }
 
+    /// Installs the run file `index/<id>` that is already on this host (an
+    /// earlier pass renamed it and died before the manifest swap), verified in
+    /// place: every block checksum, the run id, the entry count and the run
+    /// hash, with no second copy staged. Then one manifest swap that also
+    /// removes `id` from the pending list. A run already installed is
+    /// returned as it is. The default refuses.
+    ///
+    /// # Errors
+    /// `Unsupported` by default; `NotFound` when there is no such file;
+    /// `Corrupt` for a file that fails a check (it is left as it is);
+    /// `Refused` when `id` is not pending.
+    fn adopt_local_run(&self, id: RunId) -> Result<RunRef> {
+        let _ = id;
+        Err(Error::Unsupported {
+            what: "adopt_local_run: this index is never lazy",
+        })
+    }
+
     /// Writes one run from the entries of `footers` (each pair a segment and
     /// its verified footer, at most [`ABSORB_MAX_FOOTERS`]) and installs it in
     /// one manifest swap, then compacts like `persist`, so the run count stays

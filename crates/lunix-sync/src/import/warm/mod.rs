@@ -33,7 +33,6 @@ mod runs;
 mod segments;
 
 use std::fmt;
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
@@ -87,9 +86,6 @@ macro_rules! warm_point {
 pub struct WarmDeps {
     /// The volume's index (lazy after an import).
     pub index: Arc<dyn ChunkIndex>,
-    /// The directory the index was opened on (`<volume>/index`): a run file
-    /// an earlier pass left there is adopted without a fetch.
-    pub index_dir: PathBuf,
     /// The bucket, not scoped to a volume.
     pub backend: Backend,
     /// The volume.
@@ -231,7 +227,7 @@ struct Shared {
     status: Mutex<WarmStatus>,
 }
 
-fn locked<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+pub(super) fn locked<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     // A panic elsewhere must not hide the status.
     m.lock().unwrap_or_else(|p| p.into_inner())
 }
@@ -270,6 +266,7 @@ impl Warmer {
         let worker = Worker {
             deps,
             shared: shared.clone(),
+            checked: Mutex::new(None),
         };
         let thread = std::thread::Builder::new()
             .name("lunix-warm".into())
@@ -286,9 +283,17 @@ impl Warmer {
         *locked(&self.shared.status)
     }
 
+    /// Asks the thread to stop without waiting for it: it notices before the
+    /// next range of a run it is fetching, and within one [`WAIT_SLICE`]
+    /// otherwise. [`stop`](Self::stop) or a drop then joins.
+    pub fn signal_stop(&self) {
+        self.shared.stop.store(true, Ordering::Release);
+    }
+
     /// Asks the thread to stop and joins it. The thread notices within one
-    /// [`WAIT_SLICE`] or at the end of the bucket call it is in (bounded by
-    /// the backend's call cap).
+    /// [`WAIT_SLICE`], before the next range of a run it is fetching, or at
+    /// the end of the one bucket call it is in (bounded by the backend's call
+    /// cap).
     pub fn stop(&mut self) {
         self.shared.stop.store(true, Ordering::Release);
         self.join();
@@ -320,6 +325,8 @@ impl Drop for Warmer {
 struct Worker {
     deps: WarmDeps,
     shared: Arc<Shared>,
+    /// The run whose length a HEAD and its trailer already confirmed.
+    checked: Mutex<Option<(RunId, u64)>>,
 }
 
 impl Worker {

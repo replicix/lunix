@@ -68,6 +68,9 @@ fn logged(fx: &Fixture) -> usize {
     fx.w.bucket.ops().len()
 }
 
+/// A hook called before every range of a run.
+type RangeHook = Arc<dyn Fn(usize) + Send + Sync>;
+
 /// The ledger as the first read of a run saw it, around a simulated true-up.
 #[derive(Clone, Copy)]
 struct TrueUp {
@@ -81,8 +84,15 @@ struct TrueUp {
 struct Spy {
     inner: Arc<LsmIndex>,
     absorbs: Mutex<Vec<(usize, usize)>>,
+    /// Runs `adopt_run` was asked for (a staged copy), and runs installed in
+    /// place.
+    staged: Mutex<Vec<RunId>>,
+    in_place: Mutex<Vec<RunId>>,
     /// Run first-read hook of `adopt_run`.
     on_first_read: Mutex<Option<Box<dyn FnMut() + Send>>>,
+    /// Called before every range of a run with the number of ranges read so
+    /// far.
+    on_range: Mutex<Option<RangeHook>>,
 }
 
 impl Spy {
@@ -90,7 +100,10 @@ impl Spy {
         Arc::new(Self {
             inner,
             absorbs: Mutex::new(Vec::new()),
+            staged: Mutex::new(Vec::new()),
+            in_place: Mutex::new(Vec::new()),
             on_first_read: Mutex::new(None),
+            on_range: Mutex::new(None),
         })
     }
 }
@@ -99,6 +112,8 @@ impl Spy {
 struct Probe<'a> {
     inner: &'a mut dyn RunSource,
     hook: Option<Box<dyn FnMut() + Send>>,
+    each: Option<RangeHook>,
+    reads: usize,
 }
 
 impl RunSource for Probe<'_> {
@@ -106,6 +121,10 @@ impl RunSource for Probe<'_> {
         if let Some(mut h) = self.hook.take() {
             h();
         }
+        if let Some(f) = &self.each {
+            f(self.reads);
+        }
+        self.reads += 1;
         self.inner.read_range(offset, len, out)
     }
 }
@@ -166,9 +185,26 @@ impl ChunkIndex for Spy {
         self.inner.pending_runs()
     }
     fn adopt_run(&self, id: RunId, len: u64, src: &mut dyn RunSource) -> Result<RunRef> {
+        self.staged.lock().expect("staged").push(id);
         let hook = self.on_first_read.lock().expect("hook").take();
-        self.inner
-            .adopt_run(id, len, &mut Probe { inner: src, hook })
+        let each = self.on_range.lock().expect("hook").clone();
+        self.inner.adopt_run(
+            id,
+            len,
+            &mut Probe {
+                inner: src,
+                hook,
+                each,
+                reads: 0,
+            },
+        )
+    }
+    fn adopt_local_run(&self, id: RunId) -> Result<RunRef> {
+        let r = self.inner.adopt_local_run(id);
+        if r.is_ok() {
+            self.in_place.lock().expect("in place").push(id);
+        }
+        r
     }
     fn absorb(&self, footers: &[(SegId, FooterBody)]) -> Result<u64> {
         let entries = footers.iter().map(|(_, f)| f.entries.len()).sum();
@@ -305,19 +341,34 @@ fn warm_resumes_after_crash() {
 }
 
 #[test]
-fn warm_adopts_a_local_run_file_without_a_fetch() {
+fn warm_installs_a_leftover_run_in_place() {
     let fx = plain();
-    // The state a death between the rename and the manifest swap leaves.
+    // The state a death between the rename and the manifest swap leaves; the
+    // startup accounting has charged the file.
     let (id, e, c) = runs_in_bucket().remove(0);
+    let bytes = run_bytes(id, &e, &c);
     let name = paths::index_run(id);
     let file = name.rsplit('/').next().expect("file name");
-    std::fs::write(fx.index_dir().join(file), run_bytes(id, &e, &c)).expect("leftover run");
-    let ix = fx.open_index();
-    assert_eq!(ix.pending_runs().expect("pending"), run_ids());
+    std::fs::write(fx.index_dir().join(file), &bytes).expect("leftover run");
+    fx.space
+        .charge(SpaceKind::Index, bytes.len() as u64)
+        .expect("startup accounting");
+    let spy = Spy::new(fx.open_index());
+    assert_eq!(spy.pending_runs().expect("pending"), run_ids());
     let from = logged(&fx);
-    let s = warm_to_the_end(&fx, ix.clone());
+    let s = warm_to_the_end(&fx, spy.clone());
     assert_eq!(s.phase, WarmPhase::Done, "{s}");
-    assert_eq!(entries(&*ix), sorted(expected_entries()));
+    assert_eq!(entries(&*spy), sorted(expected_entries()));
+    assert_eq!(
+        *spy.in_place.lock().expect("in place"),
+        [id],
+        "verified where it lies"
+    );
+    assert_eq!(
+        *spy.staged.lock().expect("staged"),
+        [run_ids()[1]],
+        "no second copy of the leftover was staged"
+    );
     let touched: Vec<_> = run_ops(&fx, from, OpKind::Head)
         .into_iter()
         .chain(run_ops(&fx, from, OpKind::Get))
@@ -327,6 +378,123 @@ fn warm_adopts_a_local_run_file_without_a_fetch() {
         touched.is_empty(),
         "run {file} was read from the disk: {touched:?}"
     );
+    // The ledger matches the disk: the file the accounting counted, plus the
+    // one run the warmer fetched and reserved.
+    let (id9, e9, c9) = runs_in_bucket().remove(1);
+    assert_eq!(
+        fx.space.snapshot().by_kind[SpaceKind::Index.index()],
+        (bytes.len() + run_bytes(id9, &e9, &c9).len()) as u64
+    );
+}
+
+#[test]
+fn warm_refetches_a_leftover_run_that_fails_its_checks() {
+    let fx = plain();
+    let (id, e, c) = runs_in_bucket().remove(0);
+    let mut bad = run_bytes(id, &e, &c);
+    bad[100] ^= 1;
+    let name = paths::index_run(id);
+    let file = name.rsplit('/').next().expect("file name");
+    std::fs::write(fx.index_dir().join(file), &bad).expect("damaged leftover");
+    let ix = fx.open_index();
+    let s = warm_to_the_end(&fx, ix.clone());
+    assert_eq!(s.phase, WarmPhase::Done, "{s}");
+    assert_eq!(entries(&*ix), sorted(expected_entries()));
+}
+
+#[test]
+fn warm_window_is_the_retained_chain() {
+    // An older FULL below the newest FULL's chain_floor names segment 9; the
+    // bucket's footer for it is gone. It is not part of the window.
+    let fx = Fixture::seeded(CryptoMode::Plain, CHUNKS[0], warm::seed_with_old_full);
+    let key =
+        fx.w.vol
+            .volume_key(&paths::commit(lunix_format::CommitSeq(3)))
+            .expect("key");
+    let old = fx.w.vol.get(&key, 1 << 20).expect("commit 3").body;
+    {
+        let vol = build::open_volume(&fx.w, &fx.dir);
+        lunix_iface::store::CommitStore::put(&vol, lunix_format::CommitSeq(3), &old)
+            .expect("an old commit left in the local store");
+    }
+    let ix = fx.open_index();
+    let s = warm_to_the_end(&fx, ix.clone());
+    assert_eq!(s.phase, WarmPhase::Done, "{s}");
+    assert_eq!(ix.mode(), IndexMode::Complete);
+    assert_eq!(entries(&*ix), sorted(expected_entries()));
+}
+
+#[test]
+fn warm_stop_or_fence_ends_a_run_fetch_within_one_range() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    for fence in [false, true] {
+        let fx = plain();
+        // Run 7 is large: several windows of 256 blocks.
+        let big = big_run_bytes(run_ids()[0], 70_000);
+        fx.w.put_object(&paths::index_run(run_ids()[0]), &big);
+        let spy = Spy::new(fx.open_index());
+        let blocked = Arc::new(AtomicBool::new(false));
+        let go = Arc::new(AtomicBool::new(false));
+        {
+            // The hook holds the warmer in front of the second range until
+            // the test has asked it to stop (bounded by iterations).
+            let (blocked, go) = (blocked.clone(), go.clone());
+            *spy.on_range.lock().expect("hook") = Some(Arc::new(move |n| {
+                if n == 1 {
+                    blocked.store(true, Ordering::SeqCst);
+                    for _ in 0..200_000_000u64 {
+                        if go.load(Ordering::SeqCst) {
+                            return;
+                        }
+                        std::thread::yield_now();
+                    }
+                }
+            }));
+        }
+        let gc = |fx: &Fixture| fx.w.root.stats().requests(LaneKind::Gc, ReqKind::GetRange);
+        let before = gc(&fx);
+        let w = Warmer::start(fx.deps(spy.clone(), Arc::new(NoWarmPoints))).expect("start");
+        for _ in 0..200_000_000u64 {
+            if blocked.load(Ordering::SeqCst) {
+                break;
+            }
+            std::thread::yield_now();
+        }
+        assert!(
+            blocked.load(Ordering::SeqCst),
+            "the fetch reached its second range"
+        );
+        if fence {
+            fx.fence.set(FenceState::Fenced);
+        } else {
+            w.signal_stop();
+        }
+        go.store(true, Ordering::SeqCst);
+        let s = settle(&w, ended);
+        let want = if fence {
+            WarmStop::Fenced
+        } else {
+            WarmStop::Closed
+        };
+        assert_eq!(s.phase, WarmPhase::Stopped(want), "fence={fence}: {s}");
+        assert_eq!(
+            gc(&fx) - before,
+            2,
+            "fence={fence}: the trailer and one range, no more"
+        );
+        assert_eq!(spy.staged_bytes().expect("staged"), 0, "fence={fence}");
+        assert_eq!(
+            fx.space.snapshot().by_kind[SpaceKind::Index.index()],
+            0,
+            "fence={fence}: the reservation went back"
+        );
+        assert_eq!(
+            spy.pending_runs().expect("pending"),
+            run_ids(),
+            "fence={fence}"
+        );
+        assert_eq!(spy.mode(), IndexMode::Lazy);
+    }
 }
 
 #[test]

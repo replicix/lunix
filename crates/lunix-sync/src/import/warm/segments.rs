@@ -13,7 +13,7 @@ use std::collections::{BTreeSet, VecDeque};
 use lunix_format::commit::Commit;
 use lunix_format::index_run::ENTRIES_PER_BLOCK;
 use lunix_format::segment::FooterBody;
-use lunix_format::SegId;
+use lunix_format::{CommitSeq, SegId};
 use lunix_iface::index::ABSORB_MAX_FOOTERS;
 use lunix_iface::{Error, ErrorKind};
 
@@ -127,12 +127,23 @@ impl Worker {
         Ok(todo.into_iter().filter(|s| !done.contains(s)).collect())
     }
 
-    /// The segments the local window's FULLs introduce: the commits as they
-    /// are now (the window slides with the volume's own cuts).
+    /// The segments the local window's FULLs introduce. The window is what
+    /// `recover` calls the retained chain: the commits from the newest FULL's
+    /// `chain_floor` to the tip. Older commits that local GC has not removed
+    /// (it is off while lazy) or that a reconcile left below the window name
+    /// segments the bucket may no longer hold; the FULLs that left the window
+    /// are covered by the manifest's list (imported) or by the persist that
+    /// follows an own FULL (N13).
     fn window_segments(&self) -> Step<Vec<SegId>> {
         let commits = &self.deps.commits;
+        let infos = commits.list().map_err(halt_index)?;
         let mut out = BTreeSet::new();
-        for info in commits.list().map_err(halt_index)? {
+        // Newest first, until the commits below the floor of the newest FULL.
+        let mut floor: Option<CommitSeq> = None;
+        for info in infos.iter().rev() {
+            if floor.is_some_and(|f| info.seq < f) {
+                break;
+            }
             let bytes = commits.get(info.seq).map_err(halt_index)?;
             // A commit that does not open is a damaged volume, not a reason
             // to guess a window.
@@ -142,6 +153,7 @@ impl Worker {
                 .open_commit(info.seq, &bytes)
                 .map_err(|e| Halt::Stop(WarmStop::Failed(e.kind())))?;
             if let Commit::Full(full) = commit {
+                floor.get_or_insert(full.chain_floor);
                 out.extend(full.new_segments.iter().copied());
             }
         }

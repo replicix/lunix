@@ -36,6 +36,7 @@ const INDEX_POINTS: &[&str] = &[
     "index.adopt.after_stage",
     "index.adopt.after_rename",
     "index.adopt.after_swap",
+    "index.adopt_local.after_swap",
     "index.absorb.after_swap",
     "index.finish.before_swap",
     "index.finish.after_swap",
@@ -82,6 +83,14 @@ fn warm_points_kill_and_the_rerun_converges() {
             std::fs::remove_dir_all(&work).expect("clear");
         }
         copy_dir(&imported.dir, &work);
+        if point == "index.adopt_local.after_swap" {
+            // A run an earlier pass renamed and died before the swap.
+            let (id, e, c) = warm::runs_in_bucket().remove(0);
+            let name = lunix_format::paths::index_run(id);
+            let file = name.rsplit('/').next().expect("file name");
+            std::fs::write(work.join("index").join(file), warm::run_bytes(id, &e, &c))
+                .expect("leftover run");
+        }
         let out = child(&work, point);
         assert_eq!(
             out.status.signal(),
