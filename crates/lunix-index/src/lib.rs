@@ -227,9 +227,12 @@ thread_local! {
     /// Called by `absorb` at `"keep"` (inside the keep pass, before the first
     /// lookup) and `"after_keep"` (between the pass and the allocation of the
     /// run's id), with `committed` held.
-    pub(crate) static ABSORB_HOOK: std::cell::RefCell<Option<Box<dyn Fn(&'static str)>>> =
+    pub(crate) static ABSORB_HOOK: std::cell::RefCell<Option<AbsorbHook>> =
         const { std::cell::RefCell::new(None) };
 }
+
+#[cfg(test)]
+type AbsorbHook = Box<dyn Fn(&'static str)>;
 
 #[cfg(test)]
 fn absorb_hook(at: &'static str) {
