@@ -1,8 +1,8 @@
 //! Index contract tests. See the [`ChunkIndex`] docs.
 
-use lunix_format::{ChunkId, Hint, IdLen, IdPrefix, ObjId, SegId};
+use lunix_format::{ChunkId, Hint, IdLen, IdPrefix, ObjId, RunId, SegId};
 
-use crate::index::{ChunkIndex, Confirm};
+use crate::index::{ChunkIndex, Confirm, IndexMode, RunSource};
 use crate::store::SegmentFooters;
 
 /// An index under test, with a footer source for `catch_up` and `rebuild`.
@@ -399,4 +399,140 @@ pub fn delete_run_never_fails_a_lookup_in_flight<F: IndexFixture>(f: &mut F) {
         .expect("all_runs")
         .iter()
         .any(|r| r.id == victim.id));
+}
+
+// ---- the lazy index (M13): run the suite with `contract_index_lazy_suite!`
+
+/// An index fixture that can also say what a run of the bucket looks like for
+/// the implementation under test (the formats differ: the real index checks
+/// every block and a hash, the in-memory one its own framing).
+pub trait LazyIndexFixture: IndexFixture {
+    /// The bytes of run `id` holding `entries` and covering `covered`.
+    fn run_bytes(&self, id: RunId, entries: &[(ChunkId, Hint)], covered: &[SegId]) -> Vec<u8>;
+}
+
+/// A [`RunSource`] over bytes in memory.
+struct Bytes(Vec<u8>);
+
+impl RunSource for Bytes {
+    fn read_range(&mut self, offset: u64, len: u64, out: &mut Vec<u8>) -> crate::Result<()> {
+        let range = usize::try_from(offset)
+            .ok()
+            .zip(usize::try_from(len).ok())
+            .and_then(|(o, l)| self.0.get(o..o.checked_add(l)?));
+        match range {
+            Some(b) => {
+                out.extend_from_slice(b);
+                Ok(())
+            }
+            None => Err(crate::Error::Corrupt {
+                what: "test run source",
+                detail: "range past the end",
+            }),
+        }
+    }
+}
+
+fn run(n: u64) -> RunId {
+    ObjId::new(0, n).expect("run id")
+}
+
+fn run_ids(ix: &dyn ChunkIndex) -> Vec<RunId> {
+    ix.runs().expect("runs").iter().map(|r| r.id).collect()
+}
+
+/// A replaced index is lazy; adopting a pending run installs it in one step,
+/// its hits are hinted, and the state survives a crash.
+pub fn lazy_adopt_installs_and_clears_pending<F: LazyIndexFixture>(f: &mut F) {
+    f.index()
+        .replace_pending(&[run(3), run(5)], &[])
+        .expect("replace");
+    assert_eq!(f.index().mode(), IndexMode::Lazy);
+    assert_eq!(f.index().pending_runs().expect("pending"), [run(3), run(5)]);
+    assert!(
+        f.index().get(&id(1)).expect("get").is_none(),
+        "a miss before"
+    );
+    let bytes = f.run_bytes(
+        run(3),
+        &[(id(1), hint(9, 0)), (id(2), hint(9, 10))],
+        &[seg(9)],
+    );
+    let len = bytes.len() as u64;
+    let r = f
+        .index()
+        .adopt_run(run(3), len, &mut Bytes(bytes))
+        .expect("adopt");
+    assert_eq!((r.id, r.entries), (run(3), 2));
+    assert_eq!(f.index().pending_runs().expect("pending"), [run(5)]);
+    let hit = f
+        .index()
+        .get_for_dedup(&id(1))
+        .expect("dedup")
+        .expect("hit");
+    assert_eq!(hit.confirm, Confirm::Hinted, "a fetched run is a hint");
+    assert_eq!(hit.hint, hint(9, 0));
+    assert_eq!(
+        run_ids(f.index()),
+        [run(3), run(5)],
+        "ascending, pending listed"
+    );
+    f.reopen();
+    assert_eq!(f.index().mode(), IndexMode::Lazy);
+    assert_eq!(f.index().pending_runs().expect("pending"), [run(5)]);
+    assert!(f.index().get(&id(2)).expect("get").is_some(), "durable");
+}
+
+/// A damaged run and a run nobody named are refused and change nothing.
+pub fn lazy_adopt_refuses_damaged_and_unnamed<F: LazyIndexFixture>(f: &mut F) {
+    f.index().replace_pending(&[run(3)], &[]).expect("replace");
+    let junk = vec![0xa5u8; 300];
+    let e = f
+        .index()
+        .adopt_run(run(3), 300, &mut Bytes(junk))
+        .expect_err("junk is refused");
+    assert_eq!(e.kind(), crate::ErrorKind::Corrupt, "{e}");
+    let good = f.run_bytes(run(4), &[(id(1), hint(9, 0))], &[seg(9)]);
+    let len = good.len() as u64;
+    let e = f
+        .index()
+        .adopt_run(run(4), len, &mut Bytes(good))
+        .expect_err("not pending");
+    assert_eq!(e.kind(), crate::ErrorKind::Refused, "{e}");
+    assert_eq!(f.index().pending_runs().expect("pending"), [run(3)]);
+    assert_eq!(f.index().mode(), IndexMode::Lazy);
+    assert!(f.index().get(&id(1)).expect("get").is_none());
+}
+
+/// Runs the lazy-index contract suite:
+/// `contract_index_lazy_suite!(module_name, || fixture)`.
+#[macro_export]
+#[doc(hidden)]
+macro_rules! contract_index_lazy_suite {
+    ($m:ident, $make:expr) => {
+        mod $m {
+            use super::*;
+            $crate::__contract_index_lazy_tests!(
+                $make,
+                [
+                    lazy_adopt_installs_and_clears_pending,
+                    lazy_adopt_refuses_damaged_and_unnamed,
+                ]
+            );
+        }
+    };
+}
+
+#[macro_export]
+#[doc(hidden)]
+macro_rules! __contract_index_lazy_tests {
+    ($make:expr, [$($t:ident),* $(,)?]) => {
+        $(
+            #[test]
+            fn $t() {
+                let mut fixture = ($make)();
+                $crate::contract::index::$t(&mut fixture);
+            }
+        )*
+    };
 }

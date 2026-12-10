@@ -202,7 +202,15 @@ fn read_trailer(file: &File, len: u64, id: RunId) -> Result<Trailer> {
 impl Run {
     /// Opens and validates `dir/<id>` end to end.
     pub(crate) fn open(dir: &Path, id: RunId) -> Result<Self> {
-        let file = File::open(run_path(dir, id))?;
+        Self::open_path(&run_path(dir, id), id)
+    }
+
+    /// Opens and validates the file at `path` as run `id` end to end: every
+    /// block checksum, the run id in the trailer, the length and the entry
+    /// count it states, the block index and the `run_hash`. The handle stays
+    /// valid when the file is renamed.
+    pub(crate) fn open_path(path: &Path, id: RunId) -> Result<Self> {
+        let file = File::open(path)?;
         let size = file.metadata()?.len();
         let t = read_trailer(&file, size, id)?;
         let nb = t.nblocks as usize;
@@ -742,6 +750,52 @@ impl RunWriter {
             bloom: self.bloom,
             covered: covered.to_vec(),
         }))
+    }
+}
+
+/// Writes run `id` of `len` bytes, read through `src` in windows of
+/// [`WINDOW_BLOCKS`] blocks, to `<dir>/<id>.tmp`, syncs it and validates it end
+/// to end ([`Run::open_path`]); the staged file is left in place for the caller
+/// to rename. On any failure the staged file is removed. Nothing is trusted
+/// but the bytes' checksums: the source answers for neither the length nor
+/// the content.
+pub(crate) fn stage_remote(
+    dir: &Path,
+    id: RunId,
+    len: u64,
+    src: &mut dyn lunix_iface::index::RunSource,
+) -> Result<(Run, PathBuf)> {
+    if len < TRAILER_LEN as u64 {
+        return Err(corrupt("shorter than a trailer"));
+    }
+    let tmp = dir.join(format!("{id}.tmp"));
+    let staged = (|| {
+        let mut f = File::create(&tmp)?;
+        let window = (WINDOW_BLOCKS * BLOCK_LEN) as u64;
+        let mut buf = Vec::new();
+        let mut off = 0u64;
+        while off < len {
+            let n = window.min(len - off);
+            buf.clear();
+            src.read_range(off, n, &mut buf)?;
+            if buf.len() as u64 != n {
+                return Err(corrupt("a range came back with the wrong length"));
+            }
+            f.write_all(&buf)?;
+            off += n;
+        }
+        f.sync_all()?;
+        drop(f);
+        lunix_iface::crashpoint!("index.adopt.after_stage");
+        Run::open_path(&tmp, id)
+    })();
+    match staged {
+        Ok(run) => Ok((run, tmp)),
+        Err(e) => {
+            // The error is what matters; a leftover `.tmp` is swept at open.
+            let _ = fs::remove_file(&tmp);
+            Err(e)
+        }
     }
 }
 

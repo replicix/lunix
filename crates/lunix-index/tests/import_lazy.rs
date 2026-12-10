@@ -235,6 +235,18 @@ fn rebuild_clears_a_remembered_loss() {
     assert!(!ix.lost_state(), "a rebuilt index lost nothing");
 }
 
+/// Whether a run is staged (`<id>.tmp`) in the index directory.
+fn staged_file(root: &Path) -> bool {
+    std::fs::read_dir(index_dir(root))
+        .expect("read_dir")
+        .any(|e| {
+            e.expect("entry")
+                .file_name()
+                .to_string_lossy()
+                .ends_with(".tmp")
+        })
+}
+
 /// Ids of `runs()` as raw numbers.
 fn run_ids(ix: &LsmIndex) -> Vec<u64> {
     ix.runs()
@@ -309,4 +321,202 @@ fn no_purge_while_pending() {
         3,
         "a pending run keeps the dropped entry: an older copy may come"
     );
+}
+
+// ---- adopt_run (A3)
+
+/// The bytes of run `id` holding `entries` (id, segment, offset), covering
+/// `covered`, as the bucket would serve them.
+fn run_bytes(id: u64, entries: &[(u64, u64, u32)], covered: &[u64]) -> Vec<u8> {
+    use lunix_format::index_run::IndexEntry;
+    let mut es: Vec<IndexEntry> = entries
+        .iter()
+        .map(|(c, s, off)| IndexEntry {
+            chunk_id: cid(*c),
+            seg: seg(*s),
+            off: *off,
+            clen: 500,
+        })
+        .collect();
+    es.sort_by_key(|e| e.chunk_id);
+    let covered: Vec<SegId> = covered.iter().map(|s| seg(*s)).collect();
+    let run = lunix_format::index_run::IndexRun::seal(self::run(id), es, covered, |b| {
+        *blake3::hash(b).as_bytes()
+    })
+    .expect("seal");
+    let mut out = Vec::new();
+    run.encode(&mut out).expect("encode");
+    out
+}
+
+/// Ranged reads over bytes in memory; `calls` counts them.
+struct Bytes {
+    bytes: Vec<u8>,
+    calls: usize,
+}
+
+impl Bytes {
+    fn new(bytes: Vec<u8>) -> Self {
+        Self { bytes, calls: 0 }
+    }
+}
+
+impl lunix_iface::index::RunSource for Bytes {
+    fn read_range(&mut self, offset: u64, len: u64, out: &mut Vec<u8>) -> lunix_iface::Result<()> {
+        self.calls += 1;
+        let (o, l) = (offset as usize, len as usize);
+        match self.bytes.get(o..o + l) {
+            Some(b) => {
+                out.extend_from_slice(b);
+                Ok(())
+            }
+            None => Err(lunix_iface::Error::Corrupt {
+                what: "test run source",
+                detail: "range past the end",
+            }),
+        }
+    }
+}
+
+fn adopt(ix: &LsmIndex, id: u64, bytes: &[u8]) -> lunix_iface::Result<lunix_iface::index::RunRef> {
+    ix.adopt_run(run(id), bytes.len() as u64, &mut Bytes::new(bytes.to_vec()))
+}
+
+#[test]
+fn adopt_run_installs_and_clears_pending() {
+    let dir = tempfile::tempdir().expect("tmp");
+    let ids = Ids::new();
+    let ix = seeded(dir.path(), &ids, &[3, 5], &[]);
+    let bytes = run_bytes(3, &[(1, 9, 0), (2, 9, 600)], &[9]);
+    assert!(
+        ix.get(&cid(1)).expect("get").is_none(),
+        "a lazy index misses before the run is here"
+    );
+    let r = adopt(&ix, 3, &bytes).expect("adopt");
+    assert_eq!(
+        (r.id, r.entries, r.size_bytes),
+        (run(3), 2, bytes.len() as u64)
+    );
+    assert_eq!(ix.pending_runs().expect("pending"), vec![run(5)]);
+    let hit = ix.get_for_dedup(&cid(1)).expect("dedup").expect("a hit");
+    assert_eq!(hit.confirm, lunix_iface::index::Confirm::Hinted);
+    assert_eq!(hit.hint, hint(9, 0));
+    assert_eq!(
+        run_ids(&ix),
+        vec![3, 5],
+        "installed 3 and pending 5, ascending"
+    );
+    assert!(index_dir(dir.path()).join(run(3).to_string()).exists());
+    assert!(!index_dir(dir.path())
+        .join(format!("{}.tmp", run(3)))
+        .exists());
+    assert!(!staged_file(dir.path()), "nothing is left staged");
+    // Adopting again is a no-op that reports the run.
+    assert_eq!(adopt(&ix, 3, &bytes).expect("again").entries, 2);
+    drop(ix);
+    let ix = open(dir.path(), &ids);
+    assert_eq!(ix.pending_runs().expect("pending"), vec![run(5)]);
+    assert!(ix.get(&cid(2)).expect("get").is_some(), "durable");
+    assert_eq!(ix.mode(), IndexMode::Lazy, "5 is still to come");
+}
+
+#[test]
+fn adopt_run_goes_below_newer_runs() {
+    let dir = tempfile::tempdir().expect("tmp");
+    let ids = Ids::new();
+    let ix = seeded(dir.path(), &ids, &[3], &[]);
+    // Written here, newer than the bucket's run: id above 3.
+    ix.insert(cid(1), hint(20, 0)).expect("insert");
+    let own = ix.persist(seg(20)).expect("persist")[0].id.raw();
+    assert!(own > 3);
+    adopt(&ix, 3, &run_bytes(3, &[(1, 9, 0), (2, 9, 600)], &[9])).expect("adopt");
+    assert_eq!(run_ids(&ix), vec![3, own], "by id, not pushed");
+    assert_eq!(
+        ix.get(&cid(1)).expect("get").expect("hit").hint,
+        hint(20, 0),
+        "the newer run wins over the older one"
+    );
+    assert_eq!(
+        ix.get(&cid(2)).expect("get").expect("hit").hint,
+        hint(9, 600)
+    );
+}
+
+#[test]
+fn adopt_run_refuses_bad_crc_hash_id_len() {
+    let good = run_bytes(3, &[(1, 9, 0), (2, 9, 600)], &[9]);
+    let nblocks = 1usize;
+    let trailer_at = good.len() - 64;
+    let mut bad_crc = good.clone();
+    bad_crc[10] ^= 0xff; // inside block 0's entries
+    let mut bad_hash = good.clone();
+    bad_hash[trailer_at + 24] ^= 0xff; // the run_hash field of the trailer
+    let other_id = run_bytes(4, &[(1, 9, 0), (2, 9, 600)], &[9]);
+    let cases: Vec<(&str, Vec<u8>, u64)> = vec![
+        ("block checksum", bad_crc, good.len() as u64),
+        ("run hash", bad_hash, good.len() as u64),
+        (
+            "run id of the trailer",
+            other_id.clone(),
+            other_id.len() as u64,
+        ),
+        (
+            "length longer than the object",
+            good.clone(),
+            good.len() as u64 + 4096,
+        ),
+        (
+            "length shorter than the object",
+            good.clone(),
+            good.len() as u64 - 8,
+        ),
+        ("shorter than a trailer", good[..40].to_vec(), 40),
+    ];
+    assert_eq!(nblocks, 1);
+    for (what, bytes, len) in cases {
+        let dir = tempfile::tempdir().expect("tmp");
+        let ids = Ids::new();
+        let ix = seeded(dir.path(), &ids, &[3, 5], &[]);
+        let e = ix
+            .adopt_run(run(3), len, &mut Bytes::new(bytes))
+            .expect_err(what);
+        assert_eq!(e.kind(), ErrorKind::Corrupt, "{what}: {e}");
+        assert_eq!(
+            ix.pending_runs().expect("pending"),
+            vec![run(3), run(5)],
+            "{what}"
+        );
+        assert!(
+            !staged_file(dir.path()),
+            "{what}: the staged file is removed"
+        );
+        assert!(
+            !index_dir(dir.path()).join(run(3).to_string()).exists(),
+            "{what}"
+        );
+        assert!(
+            ix.get(&cid(1)).expect("get").is_none(),
+            "{what}: nothing installed"
+        );
+    }
+    // A run that is not pending is not taken.
+    let dir = tempfile::tempdir().expect("tmp");
+    let ix = seeded(dir.path(), &Ids::new(), &[5], &[]);
+    let e = adopt(&ix, 3, &good).expect_err("not pending");
+    assert_eq!(e.kind(), ErrorKind::Refused);
+}
+
+#[test]
+fn adopt_run_reads_in_windows() {
+    // 25 000 entries make a 295-block run: more than one 1 MiB window.
+    let entries: Vec<(u64, u64, u32)> = (0..25_000).map(|n| (n, 9, 0)).collect();
+    let bytes = run_bytes(3, &entries, &[9]);
+    let dir = tempfile::tempdir().expect("tmp");
+    let ix = seeded(dir.path(), &Ids::new(), &[3], &[]);
+    let mut src = Bytes::new(bytes.clone());
+    let r = ix
+        .adopt_run(run(3), bytes.len() as u64, &mut src)
+        .expect("adopt");
+    assert_eq!(r.entries, 25_000);
+    assert_eq!(src.calls, 2, "two windows of at most 256 blocks");
 }

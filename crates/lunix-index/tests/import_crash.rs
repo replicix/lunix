@@ -20,6 +20,35 @@ fn run(n: u64) -> RunId {
     ObjId::new(0, n).expect("run id")
 }
 
+/// The bytes of run 3, holding two entries of segment 9.
+fn run3_bytes() -> Vec<u8> {
+    use lunix_format::index_run::{IndexEntry, IndexRun};
+    let mut es: Vec<IndexEntry> = (1..=2u64)
+        .map(|c| IndexEntry {
+            chunk_id: cid(c),
+            seg: seg(9),
+            off: 0,
+            clen: 500,
+        })
+        .collect();
+    es.sort_by_key(|e| e.chunk_id);
+    let run =
+        IndexRun::seal(run(3), es, vec![seg(9)], |b| *blake3::hash(b).as_bytes()).expect("seal");
+    let mut out = Vec::new();
+    run.encode(&mut out).expect("encode");
+    out
+}
+
+struct Bytes(Vec<u8>);
+
+impl lunix_iface::index::RunSource for Bytes {
+    fn read_range(&mut self, offset: u64, len: u64, out: &mut Vec<u8>) -> lunix_iface::Result<()> {
+        let (o, l) = (offset as usize, len as usize);
+        out.extend_from_slice(self.0.get(o..o + l).expect("in range"));
+        Ok(())
+    }
+}
+
 /// The child: the operation named by `LUNIX_IMPORT_OP` on the directory
 /// `LUNIX_IMPORT_DIR`.
 #[test]
@@ -40,6 +69,12 @@ fn child_body() {
             let ix = open(&dir, &ids);
             ix.replace_pending(&[run(4), run(6)], &[seg(7)])
                 .expect("replace");
+        }
+        "adopt" => {
+            let ix = open(&dir, &ids);
+            let bytes = run3_bytes();
+            let len = bytes.len() as u64;
+            ix.adopt_run(run(3), len, &mut Bytes(bytes)).expect("adopt");
         }
         other => panic!("unknown op {other}"),
     }
@@ -124,4 +159,64 @@ fn replace_killed_after_the_swap_is_lazy_with_orphans_at_most() {
     // The old run file may still be on disk: no manifest names it.
     let listed = ix.all_runs().expect("all_runs");
     assert!(listed.iter().all(|r| r.id == old), "{listed:?}");
+}
+
+fn seeded_dir() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().expect("tmp");
+    LsmIndex::seed_pending(dir.path(), &[run(3), run(5)], &[]).expect("seed");
+    dir
+}
+
+/// The staged file or the renamed one may be left, never a half-installed
+/// run: the manifest decides.
+fn adopt_state(dir: &Path) -> (LsmIndex, bool, bool) {
+    let ix = open(dir, &Ids::new());
+    let named = ix
+        .runs()
+        .expect("runs")
+        .iter()
+        .any(|r| r.id == run(3) && r.size_bytes > 0);
+    let file = dir.join("index").join(run(3).to_string()).exists();
+    (ix, named, file)
+}
+
+#[test]
+fn adopt_run_after_crash_after_stage() {
+    let dir = seeded_dir();
+    kill_at(dir.path(), "adopt", "index.adopt.after_stage");
+    let (ix, named, file) = adopt_state(dir.path());
+    assert!(!named && !file, "only a staged file existed, now swept");
+    assert_eq!(ix.pending_runs().expect("pending"), vec![run(3), run(5)]);
+    assert!(!dir.path().join("index/0000000000000003.tmp").exists());
+    // And the run can be adopted after the kill.
+    let bytes = run3_bytes();
+    let len = bytes.len() as u64;
+    ix.adopt_run(run(3), len, &mut Bytes(bytes))
+        .expect("adopt again");
+}
+
+#[test]
+fn adopt_run_after_crash_between_rename_and_swap() {
+    let dir = seeded_dir();
+    kill_at(dir.path(), "adopt", "index.adopt.after_rename");
+    let (ix, named, file) = adopt_state(dir.path());
+    assert!(file, "the renamed file is on disk");
+    assert!(!named, "but no manifest names it: still pending");
+    assert_eq!(ix.pending_runs().expect("pending"), vec![run(3), run(5)]);
+    assert_eq!(ix.mode(), IndexMode::Lazy);
+    let bytes = run3_bytes();
+    let len = bytes.len() as u64;
+    ix.adopt_run(run(3), len, &mut Bytes(bytes))
+        .expect("adopt over the file");
+    assert_eq!(ix.pending_runs().expect("pending"), vec![run(5)]);
+}
+
+#[test]
+fn adopt_run_after_crash_after_swap() {
+    let dir = seeded_dir();
+    kill_at(dir.path(), "adopt", "index.adopt.after_swap");
+    let (ix, named, file) = adopt_state(dir.path());
+    assert!(named && file);
+    assert_eq!(ix.pending_runs().expect("pending"), vec![run(5)]);
+    assert!(ix.get(&cid(1)).expect("get").is_some());
 }

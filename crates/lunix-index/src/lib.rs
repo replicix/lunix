@@ -78,14 +78,14 @@ use lunix_format::{ChunkId, Hint, IdLen, IdPrefix, ObjId, RunId, SegId};
 use lunix_iface::crashpoint;
 use lunix_iface::index::{
     ensure_ascending, ensure_prefixes_ascending, CatchUpReport, ChunkIndex, Confirm, DedupHit,
-    IndexMode, IndexReadStats, IndexedChunk, RunRef,
+    IndexMode, IndexReadStats, IndexedChunk, RunRef, RunSource,
 };
 use lunix_iface::store::{IdAllocator, SegmentFooters};
 use lunix_iface::{Error, ErrorKind, Result};
 
 use manifest::{Manifest, RunMeta};
 use merge::{Merge, Source};
-use run::{prefix_bounds, run_path, sync_dir, Reads, Run, RunWriter};
+use run::{prefix_bounds, run_path, stage_remote, sync_dir, Reads, Run, RunWriter};
 
 /// Tuning that tests lower; the defaults are the documented ones.
 #[derive(Clone, Copy, Debug)]
@@ -979,6 +979,46 @@ impl ChunkIndex for LsmIndex {
 
     fn lost_state(&self) -> bool {
         self.rd().lost
+    }
+
+    fn adopt_run(&self, id: RunId, len: u64, src: &mut dyn RunSource) -> Result<RunRef> {
+        {
+            let g = self.rd();
+            if let Some(r) = g.runs.iter().find(|r| r.id == id) {
+                return Ok(run_ref(r));
+            }
+            if g.pending.binary_search(&id).is_err() {
+                return Err(Error::Refused {
+                    why: "adopt_run: the run is not pending",
+                });
+            }
+        }
+        // Staged with no lock held: the fetch is slow and nothing else needs
+        // the index meanwhile.
+        let (run, tmp) = stage_remote(&self.dir, id, len, src)?;
+        let mut c = self.writer();
+        if c.pending.binary_search(&id).is_err() {
+            // `replace_pending` ran while the run was fetched: the run
+            // belongs to a timeline that is gone.
+            fs::remove_file(&tmp)?;
+            return Err(Error::Refused {
+                why: "adopt_run: the run is no longer pending",
+            });
+        }
+        fs::rename(&tmp, run_path(&self.dir, id))?;
+        sync_dir(&self.dir)?;
+        crashpoint!("index.adopt.after_rename");
+        let run = Arc::new(run);
+        let mut next = c.clone();
+        next.pending.retain(|p| *p != id);
+        insert_by_id(&mut next.runs, meta_of(&run), |m| m.id);
+        swap_manifest(&self.dir, &mut c, next)?;
+        crashpoint!("index.adopt.after_swap");
+        let out = run_ref(&run);
+        let mut g = self.wr();
+        g.pending.retain(|p| *p != id);
+        insert_by_id(&mut g.runs, run, |r| r.id);
+        Ok(out)
     }
 
     fn replace_pending(&self, pending: &[RunId], absorb: &[SegId]) -> Result<()> {
