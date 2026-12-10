@@ -167,7 +167,7 @@ fn backlog(
     }
 }
 
-fn publish_error(e: PublishError) -> ReconcileError {
+pub(crate) fn publish_error(e: PublishError) -> ReconcileError {
     match e {
         PublishError::Raced { slot, epoch } => ReconcileError::Raced { slot, epoch },
         PublishError::Fenced => ReconcileError::Fenced(FenceState::Fenced),

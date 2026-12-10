@@ -6,6 +6,7 @@
 //! | `engine` | [`ReconcileEngine`]: what the online path needs of the engine |
 //! | `online` | [`apply_online`]: (a), (b), (c) with the engine open and held |
 //! | `offline` | [`apply_offline`]: (d), (e), the six destructive steps |
+//! | `attach` | [`attach`]: the driver, P1 to P6 |
 //! | `audit` | [`Audit`]: what an offline run discarded, and the lines about it |
 //!
 //! # The decision comes before the engine opens
@@ -28,6 +29,7 @@
 
 pub mod plan;
 
+mod attach;
 mod audit;
 mod engine;
 mod offline;
@@ -37,9 +39,14 @@ use lunix_format::CommitSeq;
 use lunix_iface::sync::{AuthorityState, FenceState};
 use lunix_iface::Error;
 
-use crate::chain::ChainError;
+use crate::chain::{ChainError, ClaimError};
+use crate::import::ImportError;
+use crate::lease::AcquireError;
 use crate::publish::PublishError;
 
+pub use attach::{
+    attach, AttachDeps, AttachHost, Attached, Opened, LEASE_CALL_CAP_MAX, MAX_ROUNDS,
+};
 pub use audit::{AsideCommit, Audit, JournalScan};
 pub use engine::ReconcileEngine;
 pub use offline::{apply_offline, Offline, OfflineOutcome};
@@ -192,6 +199,16 @@ pub enum ReconcileError {
         /// Which one.
         why: &'static str,
     },
+    /// The lease could not be taken (P2).
+    #[error("lease: {0}")]
+    Lease(#[source] AcquireError),
+    /// The EPOCH claim failed.
+    #[error("EPOCH claim: {0}")]
+    Claim(#[source] ClaimError),
+    /// The authority check on the newest CONFIG refused (detached, or another
+    /// authority URL).
+    #[error(transparent)]
+    Authority(#[from] ImportError),
     /// A chain operation of the driver failed.
     #[error(transparent)]
     Chain(#[from] ChainError),
