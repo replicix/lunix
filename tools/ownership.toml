@@ -1387,6 +1387,8 @@ paths = [
   "crates/lunix-sync/src/chain/claim.rs",
   "crates/lunix-sync/src/chain/mod.rs",
   "crates/lunix-sync/tests/chain_claim.rs",
+  # Fix round 2 (review 37 S2): the gc test double Failing forwards has_remote_tier.
+  "crates/lunix-gc/src/mark.rs",
 ]
 
 [remotegc]
