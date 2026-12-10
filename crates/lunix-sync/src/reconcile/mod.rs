@@ -215,10 +215,10 @@ pub enum ReconcileError {
     /// The EPOCH claim failed.
     #[error("the EPOCH claim failed")]
     Claim(#[source] ClaimError),
-    /// The authority check on the newest CONFIG refused (detached, or another
-    /// authority URL).
+    /// The newest CONFIG could not be read, or its authority check refused
+    /// (detached, or another authority URL): the error is the import's own.
     #[error(transparent)]
-    Authority(#[from] ImportError),
+    Config(#[from] ImportError),
     /// A chain operation of the driver failed.
     #[error(transparent)]
     Chain(#[from] ChainError),
