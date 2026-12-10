@@ -24,6 +24,9 @@ lunix-format.workspace = true
 lunix-iface.workspace = true
 lunix-crypto.workspace = true
 lunix-s3.workspace = true
+# import builds a local volume directory and seeds its lazy index.
+lunix-store.workspace = true
+lunix-index.workspace = true
 bytes.workspace = true
 futures.workspace = true
 tokio.workspace = true
@@ -38,6 +41,8 @@ blake3.workspace = true
 # cycle on itself is how cargo turns a feature on for the crate's own tests).
 lunix-sync = { path = ".", features = ["testsupport"] }
 lunix-s3fault.workspace = true
+# The import tests open the engine over the tier (TieredSegments).
+lunix-cache.workspace = true
 lunix-testkit.workspace = true
 lunix-gc.workspace = true
 lunix-map.workspace = true
