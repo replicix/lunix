@@ -520,3 +520,165 @@ fn adopt_run_reads_in_windows() {
     assert_eq!(r.entries, 25_000);
     assert_eq!(src.calls, 2, "two windows of at most 256 blocks");
 }
+
+// ---- absorb (A4)
+
+fn footer(
+    f: &Footers,
+    s: u64,
+    entries: &[(u64, u32)],
+) -> (SegId, lunix_format::segment::FooterBody) {
+    let es: Vec<_> = entries
+        .iter()
+        .map(|(c, off)| (cid(*c), hint(s, *off)))
+        .collect();
+    f.add(seg(s), &es);
+    (seg(s), f.segment_footer(seg(s)).expect("footer"))
+}
+
+#[test]
+fn absorbed_entry_is_hinted_and_remote_hit_is_a_miss() {
+    use lunix_iface::index::Confirm;
+    let dir = tempfile::tempdir().expect("tmp");
+    let ids = Ids::new();
+    let ix = seeded(dir.path(), &ids, &[], &[7]);
+    let f = Footers::default();
+    let n = ix
+        .absorb(&[footer(&f, 7, &[(1, 0), (2, 600)])])
+        .expect("absorb");
+    assert_eq!(n, 2);
+    assert_eq!(
+        ix.memtable_len(),
+        0,
+        "an absorbed entry never enters the memtable"
+    );
+    let hit = ix.get_for_dedup(&cid(1)).expect("dedup").expect("a hit");
+    assert_eq!(
+        hit.confirm,
+        Confirm::Hinted,
+        "nobody read the extent: the caller must confirm it, an unconfirmed hit is a miss"
+    );
+    assert_eq!(hit.hint, hint(7, 0));
+    // It is a run, so it is named, durable and not Verified after a reopen.
+    assert_eq!(ix.runs().expect("runs").len(), 1);
+    drop(ix);
+    let ix = open(dir.path(), &ids);
+    let hit = ix.get_for_dedup(&cid(2)).expect("dedup").expect("a hit");
+    assert_eq!((hit.confirm, hit.hint), (Confirm::Hinted, hint(7, 600)));
+}
+
+#[test]
+fn absorb_bad_extent_good_footer_write_is_stored() {
+    use lunix_iface::index::Confirm;
+    // The footer is intact and the extent it names is not (a bucket writer
+    // in plain mode). The index answers a hint; a new write of the same chunk
+    // lands in the memtable at its own segment and is the answer from then
+    // on, and a persist keeps it ahead of the absorbed copy.
+    let dir = tempfile::tempdir().expect("tmp");
+    let ix = seeded(dir.path(), &Ids::new(), &[], &[7]);
+    let f = Footers::default();
+    ix.absorb(&[footer(&f, 7, &[(1, 0)])]).expect("absorb");
+    let before = ix.get_for_dedup(&cid(1)).expect("dedup").expect("hit");
+    assert_eq!(
+        before.confirm,
+        Confirm::Hinted,
+        "to be confirmed, and it fails"
+    );
+    ix.insert(cid(1), hint(20, 0)).expect("the write is stored");
+    let after = ix.get_for_dedup(&cid(1)).expect("dedup").expect("hit");
+    assert_eq!(
+        (after.confirm, after.hint),
+        (Confirm::Verified, hint(20, 0))
+    );
+    ix.persist(seg(20)).expect("persist");
+    let after = ix.get_for_dedup(&cid(1)).expect("dedup").expect("hit");
+    assert_eq!(
+        after.hint,
+        hint(20, 0),
+        "the newer run wins over the absorbed one"
+    );
+}
+
+#[test]
+fn absorb_newest_segment_wins() {
+    let dir = tempfile::tempdir().expect("tmp");
+    let ix = seeded(dir.path(), &Ids::new(), &[], &[3, 5, 8]);
+    let f = Footers::default();
+    // Both name chunk 1; the batch order does not matter, the segment id does.
+    let n = ix
+        .absorb(&[
+            footer(&f, 8, &[(1, 80)]),
+            footer(&f, 5, &[(1, 50), (2, 51)]),
+        ])
+        .expect("absorb");
+    assert_eq!(n, 2, "chunk 1 once, chunk 2");
+    assert_eq!(
+        ix.get(&cid(1)).expect("get").expect("hit").hint,
+        hint(8, 80)
+    );
+    // An older segment absorbed later is skipped for chunk 1 and adds chunk 3.
+    let n = ix
+        .absorb(&[footer(&f, 3, &[(1, 30), (3, 31)])])
+        .expect("absorb");
+    assert_eq!(n, 1);
+    assert_eq!(
+        ix.get(&cid(1)).expect("get").expect("hit").hint,
+        hint(8, 80)
+    );
+    assert_eq!(
+        ix.get(&cid(3)).expect("get").expect("hit").hint,
+        hint(3, 31)
+    );
+    // Nothing left to write: no run, and the segments leave the absorb list.
+    let runs_before = ix.runs().expect("runs").len();
+    let n = ix.absorb(&[footer(&f, 3, &[(1, 30)])]).expect("absorb");
+    assert_eq!(n, 0);
+    assert_eq!(ix.runs().expect("runs").len(), runs_before, "no empty run");
+}
+
+#[test]
+fn absorb_refuses_what_it_must() {
+    let dir = tempfile::tempdir().expect("tmp");
+    let ix = seeded(dir.path(), &Ids::new(), &[], &[]);
+    let f = Footers::default();
+    let many: Vec<_> = (1..=33).map(|s| footer(&f, s, &[(s, 0)])).collect();
+    let e = ix.absorb(&many).expect_err("33 footers");
+    assert_eq!(e.kind(), ErrorKind::Invalid, "{e}");
+    assert_eq!(ix.absorb(&many[..32]).expect("32 are fine"), 32);
+    let twice = [footer(&f, 40, &[(40, 0)]), footer(&f, 40, &[(41, 0)])];
+    assert!(ix.absorb(&twice).is_err(), "one segment twice");
+    // A footer that is not its segment's.
+    let (_, fb) = footer(&f, 50, &[(50, 0)]);
+    let e = ix.absorb(&[(seg(51), fb)]).expect_err("wrong object id");
+    assert_eq!(e.kind(), ErrorKind::Corrupt, "{e}");
+    assert_eq!(ix.absorb(&[]).expect("empty"), 0);
+}
+
+#[test]
+fn absorb_many_small_footers_bounds_the_run_count() {
+    // 100 batches of 32 one-entry footers: one run per batch, then merged by
+    // the level policy of `persist`. Never one run per footer, never a run
+    // count anywhere near the format's limit.
+    let dir = tempfile::tempdir().expect("tmp");
+    let ix = seeded(dir.path(), &Ids::new(), &[], &[]);
+    let f = Footers::default();
+    for b in 0..100u64 {
+        let batch: Vec<_> = (0..32u64)
+            .map(|i| {
+                let s = b * 32 + i + 1;
+                footer(&f, s, &[(s, 0)])
+            })
+            .collect();
+        assert_eq!(ix.absorb(&batch).expect("absorb"), 32);
+    }
+    let runs = ix.runs().expect("runs");
+    let entries: u64 = runs.iter().map(|r| r.entries).sum();
+    assert_eq!(entries, 3_200, "every entry is in some run");
+    assert!(
+        runs.len() <= 16,
+        "{} runs after 100 batches ({} footers)",
+        runs.len(),
+        3_200
+    );
+    assert!(runs.windows(2).all(|w| w[0].id < w[1].id));
+}

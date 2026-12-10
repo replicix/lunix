@@ -27,9 +27,11 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
+use lunix_format::segment::FooterBody;
 use lunix_format::{ChunkId, Hint, IdPrefix, RunId, SegId};
 use lunix_iface::index::{
     CatchUpReport, ChunkIndex, Confirm, DedupHit, IndexMode, IndexedChunk, RunRef, RunSource,
+    ABSORB_MAX_FOOTERS,
 };
 use lunix_iface::store::{IdAllocator, SegmentFooters};
 use lunix_iface::{Error, ErrorKind, Result};
@@ -333,6 +335,67 @@ impl ChunkIndex for MemIndex {
         st.image.files.insert(id.raw(), file);
         insert_ascending(&mut st.image.manifest, id.raw());
         Ok(run)
+    }
+
+    fn absorb(&self, footers: &[(SegId, FooterBody)]) -> Result<u64> {
+        self.faults.alive()?;
+        if footers.is_empty() {
+            return Ok(0);
+        }
+        if footers.len() > ABSORB_MAX_FOOTERS {
+            return Err(Error::invalid("absorb takes at most 32 footers"));
+        }
+        let mut order: Vec<&(SegId, FooterBody)> = footers.iter().collect();
+        order.sort_unstable_by_key(|(s, _)| *s);
+        if order.windows(2).any(|w| w[0].0 == w[1].0) {
+            return Err(Error::invalid("absorb names a segment twice"));
+        }
+        let mut picks: BTreeMap<ChunkId, Hint> = BTreeMap::new();
+        for (seg, fb) in &order {
+            if fb.object_id != *seg {
+                return Err(Error::Corrupt {
+                    what: "segment footer",
+                    detail: "object id differs from the segment",
+                });
+            }
+            for e in &fb.entries {
+                picks.insert(
+                    e.chunk_id,
+                    Hint {
+                        seg: *seg,
+                        off: e.off,
+                        clen: e.clen,
+                    },
+                );
+            }
+        }
+        let segs: BTreeSet<u64> = order.iter().map(|(s, _)| s.raw()).collect();
+        let mut st = lock(&self.state);
+        picks.retain(|id, h| st.live.get(id).is_none_or(|l| l.hint.seg < h.seg));
+        if picks.is_empty() {
+            for s in &segs {
+                st.image.absorb.remove(s);
+            }
+            return Ok(0);
+        }
+        drop(st);
+        let id = self.ids.allocate()?;
+        let entries: Vec<(ChunkId, Hint)> = picks.into_iter().collect();
+        let n = entries.len() as u64;
+        let mut st = lock(&self.state);
+        for (cid, hint) in &entries {
+            st.live.insert(
+                *cid,
+                Live {
+                    hint: *hint,
+                    confirm: Confirm::Hinted,
+                    dirty: false,
+                },
+            );
+        }
+        st.image.files.insert(id.raw(), RunFile { entries });
+        insert_ascending(&mut st.image.manifest, id.raw());
+        Ok(n)
     }
 
     fn replace_pending(&self, pending: &[RunId], absorb: &[lunix_format::SegId]) -> Result<()> {

@@ -54,6 +54,13 @@ pub trait RunSource: Send {
     fn read_range(&mut self, offset: u64, len: u64, out: &mut Vec<u8>) -> Result<()>;
 }
 
+/// The most footers one [`ChunkIndex::absorb`] call takes: the memory one call
+/// holds is bounded by it (the same 32 footers the GC's mark reads together,
+/// gc.md). A caller collects footers until their entries fill at least one run
+/// block (one run is written per call) or the work is done, never one run per
+/// footer.
+pub const ABSORB_MAX_FOOTERS: usize = 32;
+
 /// A dedup candidate.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct DedupHit {
@@ -325,13 +332,20 @@ pub trait ChunkIndex: Send + Sync {
     }
 
     /// Writes one run from the entries of `footers` (each pair a segment and
-    /// its verified footer) and installs it in one manifest swap. The entries
-    /// are [`Confirm::Hinted`], never `Verified`, and an id already resolved
-    /// to the same or a newer segment is skipped. Returns the entries written.
-    /// The default refuses.
+    /// its verified footer, at most [`ABSORB_MAX_FOOTERS`]) and installs it in
+    /// one manifest swap, then compacts like `persist`, so the run count stays
+    /// inside the level policy. The run `covers` every segment of the batch.
+    /// The entries are [`Confirm::Hinted`], never `Verified`: an entry of a
+    /// footer nobody read the extent of must be confirmed at the extent before
+    /// use. In a batch the newest segment wins, and an id already resolved to
+    /// the same or a newer segment is skipped. When nothing is left to write
+    /// the segments leave the `absorb` list in one swap instead. Returns the
+    /// entries written. The default refuses.
     ///
     /// # Errors
-    /// `Unsupported` by default.
+    /// `Unsupported` by default; `Invalid` for more than [`ABSORB_MAX_FOOTERS`]
+    /// footers or one segment twice; `Corrupt` for a footer whose object id is
+    /// not its segment.
     fn absorb(&self, footers: &[(SegId, FooterBody)]) -> Result<u64> {
         let _ = footers;
         Err(Error::Unsupported {

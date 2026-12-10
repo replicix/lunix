@@ -504,6 +504,74 @@ pub fn lazy_adopt_refuses_damaged_and_unnamed<F: LazyIndexFixture>(f: &mut F) {
     assert!(f.index().get(&id(1)).expect("get").is_none());
 }
 
+/// An absorbed entry is a hint, written as a run: it is not a memtable hit,
+/// the newest segment of a batch wins, and an id that already resolves to the
+/// same or a newer segment is skipped.
+pub fn lazy_absorb_writes_hinted_entries_newest_wins<F: LazyIndexFixture>(f: &mut F) {
+    f.index()
+        .replace_pending(&[], &[seg(5), seg(8)])
+        .expect("replace");
+    f.add_segment(seg(8), &[(id(1), hint(8, 80))]);
+    f.add_segment(seg(5), &[(id(1), hint(5, 50)), (id(2), hint(5, 51))]);
+    let fb8 = f.footers().segment_footer(seg(8)).expect("footer 8");
+    let fb5 = f.footers().segment_footer(seg(5)).expect("footer 5");
+    let n = f
+        .index()
+        .absorb(&[(seg(8), fb8), (seg(5), fb5)])
+        .expect("absorb");
+    assert_eq!(n, 2, "chunk 1 once (the newest segment), chunk 2");
+    let hit = f
+        .index()
+        .get_for_dedup(&id(1))
+        .expect("dedup")
+        .expect("hit");
+    assert_eq!(hit.confirm, Confirm::Hinted, "never Verified");
+    assert_eq!(hit.hint, hint(8, 80));
+    assert_eq!(
+        f.index().runs().expect("runs").len(),
+        1,
+        "one run, not one per footer"
+    );
+    // Resolved to a newer segment already: skipped, nothing to write.
+    f.add_segment(seg(3), &[(id(1), hint(3, 30))]);
+    let fb3 = f.footers().segment_footer(seg(3)).expect("footer 3");
+    assert_eq!(f.index().absorb(&[(seg(3), fb3)]).expect("absorb"), 0);
+    assert_eq!(f.index().runs().expect("runs").len(), 1);
+    assert_eq!(
+        f.index().get(&id(1)).expect("get").expect("hit").hint,
+        hint(8, 80)
+    );
+    f.reopen();
+    let hit = f
+        .index()
+        .get_for_dedup(&id(2))
+        .expect("dedup")
+        .expect("durable");
+    assert_eq!(hit.confirm, Confirm::Hinted);
+}
+
+/// More than 32 footers, one segment twice, a footer that is not its
+/// segment's: refused.
+pub fn lazy_absorb_refuses_what_it_must<F: LazyIndexFixture>(f: &mut F) {
+    f.index().replace_pending(&[], &[]).expect("replace");
+    let mut many = Vec::new();
+    for n in 1..=33u64 {
+        f.add_segment(seg(n), &[(id(u8::try_from(n).expect("small")), hint(n, 0))]);
+        many.push((seg(n), f.footers().segment_footer(seg(n)).expect("footer")));
+    }
+    let e = f.index().absorb(&many).expect_err("33 footers");
+    assert_eq!(e.kind(), crate::ErrorKind::Invalid, "{e}");
+    let twice = vec![many[0].clone(), many[0].clone()];
+    assert!(f.index().absorb(&twice).is_err());
+    let wrong = vec![(seg(40), many[0].1.clone())];
+    let e = f.index().absorb(&wrong).expect_err("not its segment's");
+    assert_eq!(e.kind(), crate::ErrorKind::Corrupt, "{e}");
+    assert!(
+        f.index().get(&id(1)).expect("get").is_none(),
+        "nothing written"
+    );
+}
+
 /// Runs the lazy-index contract suite:
 /// `contract_index_lazy_suite!(module_name, || fixture)`.
 #[macro_export]
@@ -517,6 +585,8 @@ macro_rules! contract_index_lazy_suite {
                 [
                     lazy_adopt_installs_and_clears_pending,
                     lazy_adopt_refuses_damaged_and_unnamed,
+                    lazy_absorb_writes_hinted_entries_newest_wins,
+                    lazy_absorb_refuses_what_it_must,
                 ]
             );
         }

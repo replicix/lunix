@@ -74,11 +74,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use lunix_format::index_run::IndexEntry;
+use lunix_format::segment::FooterBody;
 use lunix_format::{ChunkId, Hint, IdLen, IdPrefix, ObjId, RunId, SegId};
 use lunix_iface::crashpoint;
 use lunix_iface::index::{
     ensure_ascending, ensure_prefixes_ascending, CatchUpReport, ChunkIndex, Confirm, DedupHit,
-    IndexMode, IndexReadStats, IndexedChunk, RunRef, RunSource,
+    IndexMode, IndexReadStats, IndexedChunk, RunRef, RunSource, ABSORB_MAX_FOOTERS,
 };
 use lunix_iface::store::{IdAllocator, SegmentFooters};
 use lunix_iface::{Error, ErrorKind, Result};
@@ -1019,6 +1020,77 @@ impl ChunkIndex for LsmIndex {
         g.pending.retain(|p| *p != id);
         insert_by_id(&mut g.runs, run, |r| r.id);
         Ok(out)
+    }
+
+    fn absorb(&self, footers: &[(SegId, FooterBody)]) -> Result<u64> {
+        if footers.is_empty() {
+            return Ok(0);
+        }
+        if footers.len() > ABSORB_MAX_FOOTERS {
+            return Err(Error::invalid("absorb takes at most 32 footers"));
+        }
+        let mut order: Vec<&(SegId, FooterBody)> = footers.iter().collect();
+        order.sort_unstable_by_key(|(s, _)| *s);
+        if order.windows(2).any(|w| w[0].0 == w[1].0) {
+            return Err(Error::invalid("absorb names a segment twice"));
+        }
+        // Ascending segment order: the newest copy of an id overwrites.
+        let mut picks: BTreeMap<ChunkId, Hint> = BTreeMap::new();
+        for (seg, fb) in &order {
+            if fb.object_id != *seg {
+                return Err(Error::Corrupt {
+                    what: "segment footer",
+                    detail: "object id differs from the segment",
+                });
+            }
+            for e in &fb.entries {
+                let hint = Hint {
+                    seg: *seg,
+                    off: e.off,
+                    clen: e.clen,
+                };
+                picks.insert(e.chunk_id, hint);
+            }
+        }
+        let mut c = self.writer();
+        // Skipped: an id that already resolves to the same or a newer segment.
+        let keep: Vec<(ChunkId, Hint)> = {
+            let g = self.rd();
+            let mut keep = Vec::with_capacity(picks.len());
+            for (id, hint) in picks {
+                if resolve(&g, &id)?.is_none_or(|(cur, _)| cur.seg < hint.seg) {
+                    keep.push((id, hint));
+                }
+            }
+            keep
+        };
+        let segs: Vec<SegId> = order.iter().map(|(s, _)| *s).collect();
+        if keep.is_empty() {
+            // Every entry is superseded: the work is done, and the list says so.
+            let mut next = c.clone();
+            next.absorb.retain(|s| !segs.contains(s));
+            if next.absorb != c.absorb {
+                swap_manifest(&self.dir, &mut c, next)?;
+            }
+            return Ok(0);
+        }
+        let id = self.ids.allocate()?;
+        let mut w = RunWriter::create(&self.dir, id, keep.len() as u64)?;
+        for (cid, hint) in &keep {
+            w.push(&entry_of(*cid, *hint))?;
+        }
+        // Covered: every segment of the batch, the ones whose entries were all
+        // superseded included (their work is done too).
+        let run = w
+            .finish(&segs)?
+            .ok_or(Error::invalid("absorb produced an empty run"))?;
+        let mut next = c.clone();
+        insert_by_id(&mut next.runs, meta_of(&run), |m| m.id);
+        swap_manifest(&self.dir, &mut c, next)?;
+        crashpoint!("index.absorb.after_swap");
+        insert_by_id(&mut self.wr().runs, Arc::new(run), |r| r.id);
+        self.compact_locked(&mut c)?;
+        Ok(keep.len() as u64)
     }
 
     fn replace_pending(&self, pending: &[RunId], absorb: &[SegId]) -> Result<()> {

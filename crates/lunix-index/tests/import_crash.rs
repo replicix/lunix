@@ -10,10 +10,10 @@ use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
 use std::process::Command;
 
-use common::{cid, hint, open, seg, Ids};
+use common::{cid, hint, open, seg, Footers, Ids};
 use lunix_format::{ObjId, RunId};
 use lunix_iface::index::{ChunkIndex, IndexMode};
-use lunix_iface::store::IdAllocator;
+use lunix_iface::store::{IdAllocator, SegmentFooters};
 use lunix_index::LsmIndex;
 
 fn run(n: u64) -> RunId {
@@ -69,6 +69,13 @@ fn child_body() {
             let ix = open(&dir, &ids);
             ix.replace_pending(&[run(4), run(6)], &[seg(7)])
                 .expect("replace");
+        }
+        "absorb" => {
+            let ix = open(&dir, &ids);
+            let f = Footers::default();
+            f.add(seg(7), &[(cid(1), hint(7, 0))]);
+            let fb = f.segment_footer(seg(7)).expect("footer");
+            ix.absorb(&[(seg(7), fb)]).expect("absorb");
         }
         "adopt" => {
             let ix = open(&dir, &ids);
@@ -219,4 +226,30 @@ fn adopt_run_after_crash_after_swap() {
     assert!(named && file);
     assert_eq!(ix.pending_runs().expect("pending"), vec![run(5)]);
     assert!(ix.get(&cid(1)).expect("get").is_some());
+}
+
+#[test]
+fn absorb_killed_after_the_swap_keeps_the_run() {
+    let dir = tempfile::tempdir().expect("tmp");
+    LsmIndex::seed_pending(dir.path(), &[], &[seg(7)]).expect("seed");
+    kill_at(dir.path(), "absorb", "index.absorb.after_swap");
+    let ix = open(dir.path(), &Ids::new());
+    assert_eq!(ix.mode(), IndexMode::Lazy);
+    let hit = ix.get_for_dedup(&cid(1)).expect("dedup").expect("durable");
+    assert_eq!(hit.confirm, lunix_iface::index::Confirm::Hinted);
+    assert_eq!(ix.runs().expect("runs").len(), 1);
+}
+
+#[test]
+fn absorb_killed_before_the_swap_keeps_nothing() {
+    let dir = tempfile::tempdir().expect("tmp");
+    LsmIndex::seed_pending(dir.path(), &[], &[seg(7)]).expect("seed");
+    kill_at(dir.path(), "absorb", "index.before_manifest_swap");
+    let ix = open(dir.path(), &Ids::new());
+    assert!(
+        ix.get(&cid(1)).expect("get").is_none(),
+        "not named, not served"
+    );
+    assert!(ix.runs().expect("runs").is_empty());
+    assert_eq!(ix.mode(), IndexMode::Lazy);
 }
