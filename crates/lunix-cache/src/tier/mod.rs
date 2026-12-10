@@ -714,13 +714,33 @@ impl SegmentStore for TieredSegments {
     }
 
     fn delete(&self, seg: SegId) -> Result<u64> {
+        // Retire the cache, then unlink: the order every delete had. The mark
+        // stays set (nothing here removes the object from the bucket), so
+        // `clear_delete_mark` is a separate call that only a caller that
+        // knows the object is gone makes.
+        self.retire_cache(seg)?;
+        self.unlink_local(seg)
+    }
+}
+
+impl TieredSegments {
+    /// The first half of [`delete`](SegmentStore::delete): everything the
+    /// tier cached for `seg`, and nothing of the local file. The mark comes
+    /// first (late inserts of fetches that started before this are dropped,
+    /// N11), then the slab, the cache policy's notice, the footer sidecar and
+    /// the inventory record (durable). Every step is tried; the first failure
+    /// is returned, and then nothing was removed from the bucket and the local
+    /// file is untouched, so the caller retries (the call is idempotent) or
+    /// undoes the mark with [`cancel_delete`](Self::cancel_delete). A tier
+    /// without a bucket has no cache to retire: `Ok`.
+    ///
+    /// # Errors
+    /// The host error of the sidecar removal or the inventory rewrite.
+    pub fn retire_cache(&self, seg: SegId) -> Result<()> {
         let core = &self.shared.core;
         let Some(r) = &core.remote else {
-            return core.local.delete(seg);
+            return Ok(());
         };
-        // Late inserts of fetches that started before this are dropped (N11):
-        // the bump comes first, then the cache's steps, and the local delete
-        // last.
         {
             let _w = core::write(&core.gate);
             core.gens.bump((Kind::Data, seg.raw()));
@@ -736,14 +756,94 @@ impl SegmentStore for TieredSegments {
             slab,
             "tier: the cache of a deleted segment was dropped"
         );
-        // Every cache step was tried; a failure is reported before the local
-        // file goes, so the caller retries (the delete is idempotent) and the
-        // retry still frees the bytes the caller must release (review 30 S3).
-        // A crash between the steps leaves a local segment with no record,
-        // which is harmless.
+        // A failure is reported before the local file goes, so the retry still
+        // frees the bytes the caller must release (review 30 S3). A crash
+        // between the steps leaves a local segment with no record, which is
+        // harmless.
         side?;
         inv?;
-        core.local.delete(seg)
+        Ok(())
+    }
+
+    /// The second half of [`delete`](SegmentStore::delete): the local file.
+    /// Returns the bytes freed (0 when there was none).
+    ///
+    /// # Errors
+    /// The local store's.
+    pub fn unlink_local(&self, seg: SegId) -> Result<u64> {
+        self.shared.core.local.delete(seg)
+    }
+
+    /// Undoes the mark of [`retire_cache`](Self::retire_cache) for a segment
+    /// that stays: its old flights may insert again. The caller guarantees
+    /// that no DELETE of the object was sent (after an ambiguous one the mark
+    /// stays). The inventory record `retire_cache` dropped is not restored.
+    pub fn cancel_delete(&self, seg: SegId) {
+        self.shared.core.gens.cancel((Kind::Data, seg.raw()));
+    }
+
+    /// Removes the mark of a segment whose object is gone from the bucket, so
+    /// the set of marks stays bounded by the condemned list. It removes it
+    /// only when no fetch of the segment is alive: a token taken before the
+    /// mark would turn current again and its late insert would persist what
+    /// nobody drops. Returns whether no mark of `seg` remains (`false`: try
+    /// again later). A tier without a bucket has no marks: `true`.
+    pub fn clear_delete_mark(&self, seg: SegId) -> bool {
+        let core = &self.shared.core;
+        core.remote.is_none() || core.gens.clear((Kind::Data, seg.raw()))
+    }
+
+    /// [`rebuild_inventory_once`](Self::rebuild_inventory_once) without the
+    /// "needed" test: one paged LIST of `segments/` replaces the inventory
+    /// (`Evicted` records are kept as `rebuild` does). A segment that is
+    /// marked deleted, or whose mark was cleared since the LIST began, is not
+    /// recorded: a page read before its DELETE landed would bring it back.
+    /// A tier without a bucket has no inventory: `Ok`.
+    ///
+    /// # Errors
+    /// As the inventory's rebuild: a failed or cut-short LIST, `Closed` after
+    /// shutdown, the host error of the rewrite.
+    pub fn rebuild_inventory_now(&self) -> Result<()> {
+        match &self.shared.core.remote {
+            Some(r) => self.rebuild_inventory(r, true),
+            None => Ok(()),
+        }
+    }
+
+    /// [`read_batch`](Self::read_batch) for GC's compaction of a source that
+    /// is only in the bucket: always class `Gc` (never hedged, not inserted in
+    /// the slab), no local or slab lookup, one result per hint in order.
+    pub fn read_extents_gc(&self, hints: &[Hint]) -> Vec<Result<Bytes>> {
+        let mut out: Vec<Option<Result<Bytes>>> = hints.iter().map(|_| None).collect();
+        let mut asked: Vec<usize> = Vec::new();
+        let mut keys: Vec<Key> = Vec::new();
+        for (i, h) in hints.iter().enumerate() {
+            match self.hint_ok(h) {
+                Ok(()) => {
+                    asked.push(i);
+                    keys.push(Key::data(h));
+                }
+                Err(e) => out[i] = Some(Err(e)),
+            }
+        }
+        if !keys.is_empty() {
+            match self.shared.fetch_blocking(&keys, ReadClass::Gc) {
+                Ok(results) => {
+                    for (i, r) in asked.iter().zip(results) {
+                        out[*i] = Some(r);
+                    }
+                }
+                Err(e) => {
+                    let fe = flight::FlightError::from(&e);
+                    for &i in &asked {
+                        out[i] = Some(Err(fe.into()));
+                    }
+                }
+            }
+        }
+        out.into_iter()
+            .map(|o| o.unwrap_or_else(|| Err(fetch::remote_failed())))
+            .collect()
     }
 }
 
@@ -765,7 +865,12 @@ impl TieredSegments {
     /// complete runs one paged LIST of `segments/` and stores it (S6c: a LIST
     /// that fails or is cut short is an error, never a local-only answer).
     fn rebuild_inventory_once(&self, r: &Remote) -> Result<()> {
-        if !r.inventory.needs_rebuild() {
+        self.rebuild_inventory(r, false)
+    }
+
+    /// The rebuild LIST; `force` runs it although the inventory is complete.
+    fn rebuild_inventory(&self, r: &Remote, force: bool) -> Result<()> {
+        if !force && !r.inventory.needs_rebuild() {
             return Ok(());
         }
         let core = &self.shared.core;
@@ -773,7 +878,7 @@ impl TieredSegments {
             return Err(Error::Closed);
         }
         let _one = lock(&core.rebuild);
-        if !r.inventory.needs_rebuild() {
+        if !force && !r.inventory.needs_rebuild() {
             return Ok(());
         }
         let local: BTreeSet<ObjId> = core
@@ -782,13 +887,17 @@ impl TieredSegments {
             .into_iter()
             .map(|s| s.seg)
             .collect();
-        let report = r.inventory.rebuild(&local, &mut |after| {
-            self.shared.block(r.fetch.list_segments(after))?
-        })?;
+        let _span = core.gens.begin_rebuild();
+        let report = r.inventory.rebuild_skipping(
+            &local,
+            &mut |after| self.shared.block(r.fetch.list_segments(after))?,
+            &|id| core.gens.skip_in_rebuild((Kind::Data, id.raw())),
+        )?;
         tracing::info!(
             listed = report.listed,
             junk = report.junk,
             kept = report.kept,
+            skipped = report.skipped,
             "tier: the inventory was rebuilt from the bucket"
         );
         Ok(())
@@ -922,6 +1031,29 @@ impl TieredPacks {
                 detail: "location length is out of range",
             });
         }
+        Ok(())
+    }
+
+    /// Drops what the tier cached for the map pack `pack`: its node entries in
+    /// the slab and its footer sidecar (a pack has no inventory record, D6),
+    /// before the object is deleted from the bucket. Local files are not
+    /// touched. Every step is tried; the first failure is returned and the
+    /// call may be repeated. A tier without a bucket caches nothing: `Ok`.
+    ///
+    /// # Errors
+    /// The host error of the sidecar removal.
+    pub fn retire_pack(&self, pack: PackId) -> Result<()> {
+        let Some(r) = &self.shared.core.remote else {
+            return Ok(());
+        };
+        let slab = r.slab.remove_segment(pack.raw());
+        let side = r.sidecars.remove(pack);
+        tracing::debug!(
+            pack = pack.raw(),
+            slab,
+            "tier: the cache of a deleted map pack was dropped"
+        );
+        side?;
         Ok(())
     }
 

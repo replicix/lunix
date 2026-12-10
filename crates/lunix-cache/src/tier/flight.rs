@@ -142,6 +142,11 @@ struct GenState {
     /// never blocks a live segment. One entry per deleted segment of this
     /// tier's life; carry item 12 of the report (M14) names the bound.
     deleted: HashSet<SegKey>,
+    /// Marks cleared since the running inventory rebuild began (`Some` only
+    /// while one runs). A LIST page read before the object's DELETE landed
+    /// must not give the rebuild a record of it, and by the time the rebuild
+    /// persists, the mark may be gone.
+    cleared_in_rebuild: Option<HashSet<SegKey>>,
 }
 
 /// Per-segment delete marks, and the claims of the flights that hold a
@@ -177,9 +182,68 @@ impl SegGens {
         lock(&self.m).deleted.contains(&key)
     }
 
+    /// Removes the mark of `key` after its object is gone from the bucket,
+    /// and only when no token of `key` is alive. The mark is set membership:
+    /// a token is current when `key` is not in the set, so removing it while
+    /// a token taken before (or after) the bump lives would make that flight
+    /// current again and let its late insert persist. Returns whether no mark
+    /// of `key` remains; `false` leaves it for a later call.
+    pub(crate) fn clear(&self, key: SegKey) -> bool {
+        let mut m = lock(&self.m);
+        if m.refs.contains_key(&key) {
+            return false;
+        }
+        if m.deleted.remove(&key) {
+            if let Some(c) = m.cleared_in_rebuild.as_mut() {
+                c.insert(key);
+            }
+        }
+        true
+    }
+
+    /// Removes the mark of `key` for a segment that stays: nothing was sent to
+    /// the bucket, so its old flights may insert again. The caller guarantees
+    /// that no DELETE of the object was ever sent.
+    pub(crate) fn cancel(&self, key: SegKey) {
+        lock(&self.m).deleted.remove(&key);
+    }
+
+    /// Starts the record of marks cleared during one inventory rebuild; the
+    /// record ends when the scope drops. Rebuilds are serialised by the caller.
+    pub(crate) fn begin_rebuild(self: &Arc<Self>) -> RebuildScope {
+        lock(&self.m).cleared_in_rebuild = Some(HashSet::new());
+        RebuildScope {
+            gens: Arc::clone(self),
+        }
+    }
+
+    /// True when a rebuild that read its LIST before now must not record
+    /// `key`: the segment is marked, or its mark was cleared since the
+    /// rebuild began.
+    pub(crate) fn skip_in_rebuild(&self, key: SegKey) -> bool {
+        let m = lock(&self.m);
+        m.deleted.contains(&key)
+            || m.cleared_in_rebuild
+                .as_ref()
+                .is_some_and(|c| c.contains(&key))
+    }
+
     #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         lock(&self.m).refs.len()
+    }
+}
+
+/// The span of one inventory rebuild in [`SegGens`] (see
+/// [`SegGens::begin_rebuild`]).
+#[derive(Debug)]
+pub(crate) struct RebuildScope {
+    gens: Arc<SegGens>,
+}
+
+impl Drop for RebuildScope {
+    fn drop(&mut self) {
+        lock(&self.gens.m).cleared_in_rebuild = None;
     }
 }
 

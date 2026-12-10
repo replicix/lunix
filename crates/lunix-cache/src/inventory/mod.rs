@@ -135,6 +135,9 @@ pub struct Rebuilt {
     pub local: u64,
     /// Records the inventory holds now.
     pub kept: u64,
+    /// Listed segments left out because the caller's `skip` named them
+    /// (a delete is under way or finished since the LIST began).
+    pub skipped: u64,
 }
 
 /// The inventory's figures at one moment.
@@ -458,6 +461,23 @@ impl Inventory {
         local: &BTreeSet<ObjId>,
         list: &mut dyn FnMut(Option<&str>) -> Result<ListPage>,
     ) -> Result<Rebuilt> {
+        self.rebuild_skipping(local, list, &|_| false)
+    }
+
+    /// [`rebuild`](Self::rebuild) that leaves out every listed segment `skip`
+    /// names. `skip` is asked once per record, after the last page was read and
+    /// with the write lock held, so the answer is at least as new as the LIST:
+    /// a segment whose delete began (or finished) while the pages were read is
+    /// not recorded from a page that may predate the DELETE (M14).
+    ///
+    /// # Errors
+    /// As `rebuild`.
+    pub fn rebuild_skipping(
+        &self,
+        local: &BTreeSet<ObjId>,
+        list: &mut dyn FnMut(Option<&str>) -> Result<ListPage>,
+        skip: &dyn Fn(ObjId) -> bool,
+    ) -> Result<Rebuilt> {
         let w = lock(&self.write);
         let old = lock(&self.state).clone();
         let mut report = Rebuilt::default();
@@ -503,6 +523,9 @@ impl Inventory {
             }
             after = Some(next);
         }
+        let before = entries.len();
+        entries.retain(|id, _| !skip(*id));
+        report.skipped = u64::try_from(before.saturating_sub(entries.len())).unwrap_or(u64::MAX);
         report.kept = u64::try_from(entries.len()).unwrap_or(u64::MAX);
         self.persist(
             Inner {
