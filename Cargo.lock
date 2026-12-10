@@ -2375,6 +2375,7 @@ dependencies = [
  "lunix-format",
  "lunix-gc",
  "lunix-iface",
+ "lunix-index",
  "lunix-map",
  "lunix-model",
  "lunix-s3",
