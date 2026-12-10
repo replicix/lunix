@@ -888,3 +888,28 @@ fn absorb_is_not_skipped_for_a_memtable_hit() {
         "the old location survives the crash"
     );
 }
+
+#[test]
+fn a_merge_never_shadows_a_pending_run() {
+    // Installed foreign runs 3 and 5, pending 6, local runs above: a merge may
+    // take only runs above the highest pending id, so run 6, once adopted,
+    // stays newer than 3 and 5.
+    let dir = tempfile::tempdir().expect("tmp");
+    let ids = Ids::new();
+    LsmIndex::seed_pending(dir.path(), &[run(3), run(5), run(6)], &[]).expect("seed");
+    let ix = common::open_with(dir.path(), &ids, 2);
+    adopt(&ix, 3, &run_bytes(3, &[(1, 8, 0)], &[8])).expect("adopt 3");
+    adopt(&ix, 5, &run_bytes(5, &[(2, 8, 0)], &[8])).expect("adopt 5");
+    for n in 0..6u64 {
+        ix.insert(cid(100 + n), hint(30 + n, 0)).expect("insert");
+        ix.persist(seg(30 + n)).expect("persist");
+    }
+    let got = run_ids(&ix);
+    assert!(got.contains(&3) && got.contains(&5) && got.contains(&6), "{got:?}");
+    assert!(got.len() < 9, "local runs were merged: {got:?}");
+    // Run 6 arrives: its entry for chunk 1 is newer than run 3's.
+    adopt(&ix, 6, &run_bytes(6, &[(1, 9, 5)], &[9])).expect("adopt 6");
+    assert_eq!(ix.get(&cid(1)).expect("get").expect("hit").hint, hint(9, 5));
+    let got = run_ids(&ix);
+    assert!(got.windows(2).all(|w| w[0] < w[1]), "{got:?}");
+}

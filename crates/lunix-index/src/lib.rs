@@ -864,6 +864,17 @@ impl LsmIndex {
             let Some((i, j)) = window else {
                 return Ok(made);
             };
+            // A merged run takes the newest id, so it would shadow a pending
+            // run once that arrives, though the pending run is newer than the
+            // older runs it merged. While runs are pending a window starts
+            // above the highest pending id; local runs always qualify.
+            if let Some(&top) = committed.pending.last() {
+                let lo = runs.partition_point(|r| r.id < top);
+                i = i.max(lo);
+                if runs.len().saturating_sub(i) < 2 {
+                    return Ok(made);
+                }
+            }
             // Fail closed: a merge that is not a newest suffix, or whose run
             // would not carry the newest id, is a failed persist (it retries),
             // not a manifest the commit path cannot list.
