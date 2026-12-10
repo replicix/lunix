@@ -1161,6 +1161,8 @@ with segment-granular eviction and Lunix's own traces. Evidence:
 *Gate:* a trace-driven cache simulation (S3-FIFO against SIEVE and
 W-TinyLFU) in phase 0.
 
+**Gate outcome (phase 2, M12 study (a), 2026-12-09):** segment-granular replay of 30 (16 KiB chunks) and 31 (64 KiB chunks) MSR Cambridge volumes, re-segmented by write order into 16 MiB segments; Alibaba and Tencent were never obtained, and Lunix's own traces (M17) are pending. Median byte miss ratios at 1 / 5 / 10 % of the distinct read segments, 16 KiB chunks: LRU 0.0244 / 0.0107 / 0.0076, S3-FIFO 0.0258 / 0.0111 / 0.0075, SIEVE 0.0225 / 0.0111 / 0.0075, W-TinyLFU 0.0276 / 0.0137 / 0.0083; 64 KiB chunks: LRU 0.0335 / 0.0117 / 0.0086, S3-FIFO 0.0396 / 0.0120 / 0.0083, SIEVE 0.0331 / 0.0112 / 0.0080, W-TinyLFU 0.0403 / 0.0150 / 0.0095. S3-FIFO loses to LRU on 80 % (16 KiB) and 77 % (64 KiB) of volumes at 1 %, by more than 0.005 on 9 of 30 and 8 of 31, and fails one scan test (0.5 % cache, 0.021 and 0.031 worse than LRU). The fixed rule (a candidate at least 5 % better at two sizes, and S3-FIFO failing one of its rules): no candidate qualifies at 16 KiB chunks; SIEVE qualifies at 64 KiB chunks (0.836 and 0.937 of S3-FIFO at 1 and 5 %). Promotion above 1 is not better than promotion above 0. Maintainer decision (2026-12-09): S3-FIFO with promotion above 0 stays the working default; the final call comes after part (b), Lunix's own traces from M17. Evidence: [segsim](../../bench/phase2/evict/RESULTS.md).
+
 ## ADR-15: Multiple backends: one authority, byte-identical mirrors, a per-backend cursor
 
 **Decision:**
