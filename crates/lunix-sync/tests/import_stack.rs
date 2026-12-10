@@ -6,6 +6,7 @@ mod import_common;
 mod miss_common;
 
 use import_common::stack::{pattern, Bench, Evict};
+use lunix_iface::store::SegmentStore;
 use miss_common::real::cells;
 use miss_common::tier::Opts;
 
@@ -15,6 +16,10 @@ fn the_engine_reads_evicted_segments_through_the_tier() {
         let cs = usize::try_from(f.chunk_size).expect("chunk size");
         let b = Bench::new(&f, 16, 3, Opts::default());
         let mut r = b.open();
+        assert!(
+            SegmentStore::has_remote_tier(&b.parts.tier()),
+            "the real tier says its segments live in a bucket too ({f:?})"
+        );
         for c in 0..4u64 {
             assert!(r
                 .write(0, c * u64::from(f.chunk_size), &pattern(100 + c, cs), false)
