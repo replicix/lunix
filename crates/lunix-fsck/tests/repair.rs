@@ -196,7 +196,7 @@ fn truncate_tip_makes_the_previous_commit_the_tip() {
         assert!(r.repairs.iter().any(|a| a.action == "lower_floor"));
         assert_eq!(r.tip, Some(b.known.tip - 1));
         // The damaged object is kept aside, never deleted.
-        let aside = format!("{tip}.damaged");
+        let aside = format!("{tip}.aside");
         assert!(has(&aside, &b));
         assert_eq!(b.read(&aside), damaged);
         assert!(!has(&tip, &b));
@@ -272,7 +272,7 @@ fn truncate_tip_refuses_without_a_previous_commit_that_authenticates() {
         ),
         before
     );
-    assert!(!has(&format!("{tip}.damaged"), &b));
+    assert!(!has(&format!("{tip}.aside"), &b));
     // An absent previous commit.
     std::fs::remove_file(b.path(&prev)).expect("remove");
     let r = b.fsck(&Options {
@@ -490,7 +490,7 @@ fn truncate_tip_with_retain_last_1_and_a_damaged_tip_goes_ahead_when_the_previou
         .find(|a| a.action == "truncate_tip")
         .unwrap_or_else(|| panic!("{}", r.render_text()));
     assert!(a.detail.contains("retain_last is below 2"), "{}", a.detail);
-    assert!(has(&format!("{tip}.damaged"), &b));
+    assert!(has(&format!("{tip}.aside"), &b));
     assert_eq!(r.tip, Some(b.known.tip - 1));
 }
 
@@ -509,7 +509,7 @@ fn truncate_tip_walks_the_previous_root_before_changing_anything() {
     let f = r.with_code(code::REPAIR_REFUSED).next().expect("refused");
     assert!(f.message.contains("does not resolve"), "{}", f.message);
     assert!(has(&tip, &b));
-    assert!(!has(&format!("{tip}.damaged"), &b));
+    assert!(!has(&format!("{tip}.aside"), &b));
     assert_eq!(b.read("state/checkpoint"), before);
 }
 

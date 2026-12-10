@@ -390,7 +390,7 @@ fn check(op: &str, point: &str, vol: &LocalVolume) {
                 Some(CommitSeq(if step == "before_rename" { 2 } else { 1 })),
                 "{ctx}"
             );
-            let aside = vol.dir().join("state/commits/0000000000000002.damaged");
+            let aside = vol.dir().join("state/commits/0000000000000002.aside");
             assert_eq!(aside.exists(), step != "before_rename", "{ctx}");
         }
         "leftovers" => {

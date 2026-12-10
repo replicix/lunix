@@ -1087,7 +1087,9 @@ TRANSFER:
   decode or authenticate is a typed mount error. Falling back would reuse
   the create-only name `commits/<tip>` and lose journal records already
   reclaimed. The repair is offline: `lunix fsck --repair --truncate-tip`
-  moves the damaged object aside and makes `tip − 1` the tip. It also
+  moves the damaged object aside, as `state/commits/<seq:016x>.aside`
+  (`.aside.<n>` when that name is taken; kept, never deleted, local only),
+  and makes `tip − 1` the tip. It also
   zeroes both checkpoint slots ([§18](#18-checkpoint-freeze-item-14)) and
   lowers the rollback anchor in `state/pins` to the new tip
   ([§20](#20-local-pins-file-freeze-item-14)); the

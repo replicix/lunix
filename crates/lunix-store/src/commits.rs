@@ -100,8 +100,8 @@ impl CommitStore for LocalVolume {
             });
         }
         let from = self.inner.path(&lpath::commit(seq));
-        // A damaged file is never deleted: pick a name that is free.
-        let mut to = self.inner.path(&format!("{}.damaged", lpath::commit(seq)));
+        // A set-aside file is never deleted: pick a name that is free.
+        let mut to = self.inner.path(&format!("{}.aside", lpath::commit(seq)));
         let mut n = 0u32;
         loop {
             lunix_iface::crashpoint!("store.set_aside.before_rename");
@@ -111,7 +111,7 @@ impl CommitStore for LocalVolume {
                     n += 1;
                     to = self
                         .inner
-                        .path(&format!("{}.damaged.{n}", lpath::commit(seq)));
+                        .path(&format!("{}.aside.{n}", lpath::commit(seq)));
                 }
                 Err(e) => return Err(io_or_missing(e, "commit")),
             }

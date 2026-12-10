@@ -384,8 +384,8 @@ pub trait CommitStore: Send + Sync {
     fn delete(&self, seq: CommitSeq, chain_floor: CommitSeq) -> Result<u64>;
 
     /// `fsck --repair --truncate-tip`: renames the current tip aside as
-    /// `<seq>.damaged` (durable, never deleted) so that the previous commit
-    /// becomes the tip.
+    /// `<seq>.aside` (durable, never deleted; `<seq>.aside.<n>` when that name
+    /// is taken) so that the previous commit becomes the tip.
     ///
     /// # Errors
     /// `Refused` when `seq` is not the tip; `NotFound`.
