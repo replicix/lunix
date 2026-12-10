@@ -1,1 +1,143 @@
 //! Attach reconcile: local state against the bucket's chain, cases (a) to (e) (M13).
+//!
+//! | module | what |
+//! |---|---|
+//! | [`plan`] | [`decide`]: the case table, a pure function of the two commit stores |
+//!
+//! # The decision comes before the engine opens
+//!
+//! [`decide`] reads the local and the bucket's commit stores and nothing else:
+//! no journal, no engine state, no floor in `k`. `k` is the highest height
+//! where the **bytes** of the local commit hash equal the bucket's. A host
+//! that is behind, diverged or empty then goes offline and runs all six steps
+//! of the offline path without ever opening an engine on a state that may not
+//! open. Every step is repeatable, so an interrupted run is decided again from
+//! the commit stores and converges.
+//!
+//! | case | condition | path |
+//! |---|---|---|
+//! | (a) [`Case::Same`] | no bucket commit above `k`, no local commit above `k` | online |
+//! | (b) [`Case::Backlog`] | nothing above `k` in the bucket, local commits above it | online: publish, then claim |
+//! | (c) [`Case::Adopt`] | control commits only above `k` in the bucket, nothing local above it | online: adopt, journal kept |
+//! | (d) [`Case::Diverged`] | a FULL above `k` in the bucket, or commits above `k` on both sides, or no common commit with something local to set aside | offline |
+//! | (e) [`Case::Stale`] | as (d) with nothing local to set aside | offline |
+
+pub mod plan;
+
+use lunix_format::CommitSeq;
+use lunix_iface::sync::FenceState;
+use lunix_iface::Error;
+
+use crate::chain::ChainError;
+pub use plan::{decide, BelowConfig, Case, Decision};
+
+/// Every crash point of a reconcile, in protocol order. The six offline points
+/// are those of design 8.4; `reconcile.after_adopt` is the adopt loop of (c).
+pub const POINTS: &[&str] = &[
+    "reconcile.after_adopt",
+    "reconcile.after_journal",
+    "reconcile.after_cache_wipe",
+    "reconcile.after_index",
+    "reconcile.after_segments",
+    "reconcile.after_aside",
+    "reconcile.after_window",
+];
+
+/// A test hook at each durable step, as `ImportPoints` is for an import: the
+/// process-level `crashpoint!` of the same name is compiled out unless the
+/// `crashpoints` feature is on. `Err` ends the reconcile at once, as if the
+/// process had been killed there.
+pub trait ReconcilePoints: Send + Sync {
+    /// Called at the named point.
+    ///
+    /// # Errors
+    /// Whatever the injected fault is.
+    fn hit(&self, name: &'static str) -> Result<(), Error>;
+}
+
+/// The hook of a real run: never fails.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct NoReconcilePoints;
+
+impl ReconcilePoints for NoReconcilePoints {
+    fn hit(&self, _name: &'static str) -> Result<(), Error> {
+        Ok(())
+    }
+}
+
+/// Why a reconcile stopped. Every refusal leaves the local volume as it was
+/// or in a state the next attach decides again.
+#[derive(Debug, thiserror::Error)]
+pub enum ReconcileError {
+    /// A read or write of the local side failed.
+    #[error("{op}: {source}")]
+    Local {
+        /// What was attempted.
+        op: &'static str,
+        /// The store's error.
+        #[source]
+        source: Error,
+    },
+    /// A local or bucket commit that the decision needs does not open.
+    #[error("commit {} does not open: {source}", seq.0)]
+    Open {
+        /// The commit.
+        seq: CommitSeq,
+        /// The codec's error.
+        #[source]
+        source: Error,
+    },
+    /// The window the decision was given has a hole: a caller bug, never a
+    /// state to repair.
+    #[error("the verified window has no commit {}", seq.0)]
+    WindowHole {
+        /// The missing height.
+        seq: CommitSeq,
+    },
+    /// A local commit at the height of a bucket commit differs in bytes where
+    /// a step may only create or find an equal one.
+    #[error("fork: local commit {} differs from the bucket's", seq.0)]
+    Fork {
+        /// The height.
+        seq: CommitSeq,
+    },
+    /// The volume's local store is `store` tier: the bucket is a copy there,
+    /// and a local store that needs offline work is stale beyond repair
+    /// here. Nothing was changed.
+    #[error(
+        "the local store is the primary copy (tier store) and is stale: refused, nothing changed"
+    )]
+    KeepStoreStale,
+    /// The lease is not held: no destructive step runs (I12).
+    #[error("the lease is not held ({0:?}): no destructive step runs")]
+    Fenced(FenceState),
+    /// Another user of the local volume holds its `LOCK`: a user of the tier
+    /// was not joined first (a driver bug, never a normal result).
+    #[error("the volume is in use: {0}")]
+    Busy(#[source] Error),
+    /// P3 to P3.6 ran more rounds than the bound.
+    #[error("attach reconcile did not converge in {rounds} rounds")]
+    NotConverging {
+        /// The bound.
+        rounds: u32,
+    },
+    /// A precondition of the attach driver does not hold.
+    #[error("attach precondition: {why}")]
+    Precondition {
+        /// Which one.
+        why: &'static str,
+    },
+    /// A chain operation of the driver failed.
+    #[error(transparent)]
+    Chain(#[from] ChainError),
+    /// The crash hook ended the run.
+    #[error("injected: {0}")]
+    Point(#[source] Error),
+}
+
+impl ReconcileError {
+    /// A failed local read or write.
+    pub(crate) fn local(op: &'static str) -> impl FnOnce(Error) -> Self {
+        move |source| Self::Local { op, source }
+    }
+}
