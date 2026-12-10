@@ -41,6 +41,7 @@ mod atomic;
 mod codec;
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -87,6 +88,42 @@ struct Inner {
     listed: bool,
 }
 
+/// What [`load`] found in the file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Loaded {
+    /// There is no file.
+    Missing,
+    /// The file is there and does not decode (or is over its limit); the
+    /// text names why.
+    Bad(String),
+    /// The file decodes.
+    Good {
+        /// The rebuild LIST had completed when it was written.
+        listed: bool,
+        /// The records.
+        entries: BTreeMap<ObjId, Entry>,
+    },
+}
+
+/// Reads `cache/inventory` of `volume_dir` and changes nothing: no directory
+/// is created and no temp file is removed. For tests and for a checker that
+/// must not disturb a volume.
+///
+/// # Errors
+/// The host error of the read; an unreadable file is not a bad one.
+pub fn load(io: &dyn SlabIo, volume_dir: &Path) -> Result<Loaded> {
+    let path = volume_dir.join(CACHE_DIR).join(INVENTORY_FILE);
+    match atomic::read_all(io, &path, MAX_FILE_BYTES) {
+        Ok(None) => Ok(Loaded::Missing),
+        Ok(Some(bytes)) => Ok(match codec::decode(&bytes) {
+            Ok((listed, entries)) => Loaded::Good { listed, entries },
+            Err(e) => Loaded::Bad(e.to_string()),
+        }),
+        Err(e) if e.kind() == io::ErrorKind::InvalidData => Ok(Loaded::Bad(e.to_string())),
+        Err(e) => Err(e.into()),
+    }
+}
+
 /// What one [`Inventory::rebuild`] saw.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Rebuilt {
@@ -113,6 +150,11 @@ pub struct InventoryStats {
     pub write_failures: u64,
     /// The file was found missing or bad at open (this process started empty).
     pub bad_at_open: bool,
+    /// Opens that found no file (0 or 1: it counts this handle's open).
+    pub open_missing: u64,
+    /// Opens that found a file that does not decode or is over its limit
+    /// (0 or 1).
+    pub open_undecodable: u64,
 }
 
 #[derive(Debug, Default)]
@@ -134,6 +176,8 @@ pub struct Inventory {
     /// accessor is advisory, so `Relaxed` is enough.
     disk_unknown: AtomicBool,
     bad_at_open: bool,
+    open_missing: u64,
+    open_undecodable: u64,
     counters: Counters,
 }
 
@@ -160,36 +204,54 @@ impl Inventory {
     /// Opens the inventory of the volume directory `volume_dir`
     /// (`cache/inventory` there), removing a temp file a crash left (F11).
     ///
-    /// A missing or bad file is an empty inventory that needs a rebuild.
+    /// A missing file, or one that does not decode, is an empty inventory
+    /// that needs a rebuild (the file is a hint). Any other host error of the
+    /// read is returned: starting empty over a file that was not read would
+    /// make the next rewrite replace it with the new records only.
     ///
     /// # Errors
-    /// The host error when `cache/` cannot be created, synced or listed.
+    /// The host error when `cache/` cannot be created, synced or listed, or
+    /// when the file exists and cannot be read.
     pub fn open(io: Arc<dyn SlabIo>, volume_dir: &Path) -> Result<Self> {
         let dir = volume_dir.join(CACHE_DIR);
         io.create_dir_all(&dir)?;
         // So that the name `cache` itself survives a power loss before the
         // first rewrite relies on it.
         io.sync_dir(volume_dir)?;
-        if io.list(&dir)?.iter().any(|n| n == INVENTORY_TMP) {
+        let names = io.list(&dir)?;
+        if names.iter().any(|n| n == INVENTORY_TMP) {
             if let Err(e) = io.remove(&dir.join(INVENTORY_TMP)) {
                 tracing::warn!(error = %e, "inventory: cannot remove a stale temp file");
             }
         }
         let path = dir.join(INVENTORY_FILE);
-        let (inner, bad_at_open) = match atomic::read_all(&*io, &path, MAX_FILE_BYTES) {
-            Ok(None) => (Inner::default(), true),
+        let (mut open_missing, mut open_undecodable) = (0, 0);
+        let inner = match atomic::read_all(&*io, &path, MAX_FILE_BYTES) {
+            Ok(None) => {
+                open_missing = 1;
+                // Another name in `cache/` means it existed before this open.
+                if !names.is_empty() {
+                    tracing::info!(path = %path.display(), "inventory: no file; starting empty");
+                }
+                Inner::default()
+            }
             Ok(Some(bytes)) => match codec::decode(&bytes) {
-                Ok((listed, entries)) => (Inner { entries, listed }, false),
+                Ok((listed, entries)) => Inner { entries, listed },
                 Err(e) => {
                     tracing::warn!(error = %e, "inventory: the file is bad; starting empty");
-                    (Inner::default(), true)
+                    open_undecodable = 1;
+                    Inner::default()
                 }
             },
-            Err(e) => {
-                tracing::warn!(error = %e, "inventory: the file cannot be read; starting empty");
-                (Inner::default(), true)
+            // Over the length limit: the file cannot be a good one.
+            Err(e) if e.kind() == io::ErrorKind::InvalidData => {
+                tracing::warn!(error = %e, "inventory: the file is bad; starting empty");
+                open_undecodable = 1;
+                Inner::default()
             }
+            Err(e) => return Err(e.into()),
         };
+        let bad_at_open = open_missing + open_undecodable > 0;
         Ok(Self {
             io,
             dir,
@@ -197,6 +259,8 @@ impl Inventory {
             write: Mutex::new(()),
             disk_unknown: AtomicBool::new(false),
             bad_at_open,
+            open_missing,
+            open_undecodable,
             counters: Counters::default(),
         })
     }
@@ -246,6 +310,8 @@ impl Inventory {
             writes: self.counters.writes.load(Ordering::Relaxed),
             write_failures: self.counters.write_failures.load(Ordering::Relaxed),
             bad_at_open: self.bad_at_open,
+            open_missing: self.open_missing,
+            open_undecodable: self.open_undecodable,
         }
     }
 

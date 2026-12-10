@@ -231,12 +231,15 @@ fn a_bad_file_is_an_empty_inventory_that_needs_a_rebuild() {
     let empty = MemDisk::new();
     let inv = open(&empty);
     assert!(inv.stats().bad_at_open && inv.needs_rebuild());
-    // A read error is no worse.
+    // A read error is not a bad file: the open fails (review 39 H1) and the
+    // good file is still there for the next open.
     disk.damage(INVENTORY_FILE, |v| *v = good.clone());
     disk.fail_reads(true);
-    let inv = open(&disk);
+    Inventory::open(Arc::new(disk.clone()), vol()).expect_err("a read error fails the open");
     disk.fail_reads(false);
-    assert!(inv.entries().is_empty() && inv.needs_rebuild());
+    let inv = open(&disk);
+    assert_eq!(inv.entries().len(), 5, "the file was not replaced");
+    assert!(!inv.stats().bad_at_open);
 }
 
 #[test]

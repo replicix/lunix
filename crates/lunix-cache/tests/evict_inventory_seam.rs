@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use lunix_cache::inventory::sidecar::Sidecars;
-use lunix_cache::inventory::{Entry, Inventory, State};
+use lunix_cache::inventory::{load, Entry, Inventory, Loaded, State, INVENTORY_FILE};
 use lunix_cache::slab::io::{OpenMode, SlabFile, SlabIo};
 use lunix_cache::tier::footer::parse_trailer;
 use lunix_format::segment::ContainerKind;
@@ -263,4 +263,143 @@ fn a_forget_after_a_failed_directory_sync_reaches_the_disk() {
     let ops = disk.ops();
     assert!(!inv.forget(obj(7)).expect("forget"));
     assert_eq!(disk.ops(), ops);
+}
+
+// ---- an unreadable file is not an empty one (review 39 H1) -----------------
+
+/// A disk whose next open of a path ending in `inventory` fails once with EIO.
+#[derive(Debug)]
+struct FailInventoryOpenOnce {
+    disk: MemDisk,
+    armed: AtomicBool,
+}
+
+impl SlabIo for FailInventoryOpenOnce {
+    fn create_dir_all(&self, dir: &Path) -> io::Result<()> {
+        self.disk.create_dir_all(dir)
+    }
+    fn list(&self, dir: &Path) -> io::Result<Vec<String>> {
+        self.disk.list(dir)
+    }
+    fn open(&self, path: &Path, mode: OpenMode) -> io::Result<Arc<dyn SlabFile>> {
+        if mode == OpenMode::Existing
+            && path.file_name().is_some_and(|n| n == "inventory")
+            && self.armed.swap(false, Ordering::SeqCst)
+        {
+            return Err(io::Error::from_raw_os_error(5));
+        }
+        self.disk.open(path, mode)
+    }
+    fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+        self.disk.rename(from, to)
+    }
+    fn remove(&self, path: &Path) -> io::Result<()> {
+        self.disk.remove(path)
+    }
+    fn sync_dir(&self, dir: &Path) -> io::Result<()> {
+        self.disk.sync_dir(dir)
+    }
+}
+
+#[test]
+fn a_read_error_of_the_file_fails_the_open_and_loses_no_record() {
+    let disk = MemDisk::new();
+    let first = open(&disk);
+    for i in 1..=3 {
+        first.mark_evicted(obj(i), i * 10).expect("record");
+    }
+    assert_eq!(first.entries().len(), 3, "the three records are written");
+
+    let flaky = Arc::new(FailInventoryOpenOnce {
+        disk: disk.clone(),
+        armed: AtomicBool::new(true),
+    });
+    let err = Inventory::open(flaky.clone(), vol()).expect_err("an EIO is not an empty file");
+    assert_eq!(err.kind(), ErrorKind::Io, "{err}");
+
+    // The retry reads the file; the earlier failure changed nothing on disk.
+    let again = Inventory::open(flaky, vol()).expect("the retry opens");
+    assert_eq!(again.entries().len(), 3);
+    again.mark_evicted(obj(4), 40).expect("fourth");
+    let got: Vec<_> = open(&disk).entries().iter().map(|(s, _)| *s).collect();
+    assert_eq!(got, (1..=4).map(obj).collect::<Vec<_>>(), "no record lost");
+}
+
+#[test]
+fn a_mark_after_a_failed_read_does_not_wipe_the_old_records() {
+    let disk = MemDisk::new();
+    let first = open(&disk);
+    for i in 1..=3 {
+        first.mark_evicted(obj(i), i * 10).expect("record");
+    }
+    let flaky = Arc::new(FailInventoryOpenOnce {
+        disk: disk.clone(),
+        armed: AtomicBool::new(true),
+    });
+    // A daemon that went on with whatever the open gave it.
+    if let Ok(inv) = Inventory::open(flaky, vol()) {
+        inv.mark_evicted(obj(4), 40).expect("fourth");
+    }
+    let got: Vec<_> = open(&disk).entries().iter().map(|(s, _)| *s).collect();
+    assert!(
+        (1..=3).map(obj).all(|s| got.contains(&s)),
+        "the first three records survive: {got:?}"
+    );
+}
+
+#[test]
+fn a_missing_and_an_undecodable_file_open_empty_and_are_counted() {
+    let disk = MemDisk::new();
+    let none = open(&disk);
+    let st = none.stats();
+    assert!(st.bad_at_open && none.entries().is_empty());
+    assert_eq!((st.open_missing, st.open_undecodable), (1, 0));
+
+    none.mark_evicted(obj(1), 10).expect("record");
+    let good = open(&disk).stats();
+    assert!(!good.bad_at_open, "the file is good");
+    assert_eq!((good.open_missing, good.open_undecodable), (0, 0));
+
+    disk.damage(INVENTORY_FILE, |v| v.truncate(v.len() - 1));
+    let bad = open(&disk);
+    assert!(bad.entries().is_empty(), "an undecodable file is empty");
+    let st = bad.stats();
+    assert!(st.bad_at_open);
+    assert_eq!((st.open_missing, st.open_undecodable), (0, 1));
+}
+
+#[test]
+fn the_strict_loader_names_what_it_found_and_changes_nothing() {
+    let disk = MemDisk::new();
+    assert_eq!(load(&disk, vol()).expect("load"), Loaded::Missing);
+    assert!(disk.names().is_empty(), "a load created {:?}", disk.names());
+
+    let inv = open(&disk);
+    inv.mark_evicted(obj(1), 10).expect("record");
+    let names = disk.names();
+    disk.open(
+        &vol().join("cache").join("inventory.tmp"),
+        OpenMode::Truncate,
+    )
+    .expect("a stale temp");
+    let with_tmp = disk.names();
+    assert_eq!(with_tmp.len(), names.len() + 1, "{with_tmp:?}");
+    match load(&disk, vol()).expect("load") {
+        Loaded::Good { listed, entries } => {
+            assert!(!listed);
+            assert_eq!(entries.get(&obj(1)), Some(&ev(10)));
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(disk.names(), with_tmp, "a load removed or made a file");
+
+    disk.damage(INVENTORY_FILE, |v| v.truncate(v.len() - 1));
+    assert!(matches!(load(&disk, vol()), Ok(Loaded::Bad(_))));
+
+    let flaky = FailInventoryOpenOnce {
+        disk: disk.clone(),
+        armed: AtomicBool::new(true),
+    };
+    let err = load(&flaky, vol()).expect_err("an EIO is an error, not a bad file");
+    assert_eq!(err.kind(), ErrorKind::Io, "{err}");
 }

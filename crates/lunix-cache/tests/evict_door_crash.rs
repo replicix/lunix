@@ -11,6 +11,7 @@ mod evict_common;
 mod miss_common;
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::io::Write;
 use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
@@ -227,6 +228,112 @@ fn read_progress(dir: &Path) -> Progress {
     Progress { segs, started }
 }
 
+/// A scratch directory that is kept, and its path printed, when the test
+/// panics while it is alive: a red run leaves its evidence behind.
+struct Scratch(Option<tempfile::TempDir>);
+
+impl Scratch {
+    fn new() -> Self {
+        Self(Some(scratch()))
+    }
+
+    fn path(&self) -> &Path {
+        self.0.as_ref().expect("kept only on drop").path()
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        if let Some(d) = self.0.take() {
+            if std::thread::panicking() {
+                eprintln!("scratch directory kept at {}", d.keep().display());
+            }
+        }
+    }
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().fold(String::new(), |mut s, b| {
+        let _ = write!(s, "{b:02x}");
+        s
+    })
+}
+
+fn names(dir: &Path) -> String {
+    match std::fs::read_dir(dir) {
+        Ok(rd) => {
+            let mut v: Vec<String> = rd
+                .flatten()
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect();
+            v.sort();
+            format!("{v:?}")
+        }
+        Err(e) => format!("unreadable: {e}"),
+    }
+}
+
+fn file_line(path: &Path) -> String {
+    match std::fs::metadata(path) {
+        Ok(m) => format!("exists, {} bytes", m.len()),
+        Err(e) => format!("absent or unreadable: {e}"),
+    }
+}
+
+/// What the parent can see of the inventory, for a failure message: the
+/// handle's figures, the files, the raw bytes, and a second open.
+fn inventory_report(root: &Path, inv: &Inventory) -> String {
+    let cache = root.join("cache");
+    let file = cache.join("inventory");
+    let mut r = String::new();
+    let _ = writeln!(r, "stats of the open: {:?}", inv.stats());
+    let _ = writeln!(r, "entries of the open: {:?}", inv.entries());
+    let _ = writeln!(r, "cache/: {}", file_line(&cache));
+    let _ = writeln!(r, "cache/inventory: {}", file_line(&file));
+    let _ = writeln!(
+        r,
+        "cache/inventory.tmp: {} (the open removes a stale one)",
+        file_line(&cache.join("inventory.tmp"))
+    );
+    let _ = writeln!(r, "names in cache/: {}", names(&cache));
+    let _ = writeln!(r, "names in vol/: {}", names(root));
+    if let Some(parent) = root.parent() {
+        let _ = writeln!(r, "names in the scratch directory: {}", names(parent));
+    }
+    match std::fs::read(&file) {
+        Ok(b) => {
+            let _ = writeln!(
+                r,
+                "raw cache/inventory: {} bytes, first 64: {}",
+                b.len(),
+                hex(&b[..b.len().min(64)])
+            );
+        }
+        Err(e) => {
+            let _ = writeln!(r, "raw cache/inventory: read failed: {e}");
+        }
+    }
+    let _ = writeln!(
+        r,
+        "read-only load: {:?}",
+        lunix_cache::inventory::load(&OsIo, root)
+    );
+    match Inventory::open(Arc::new(OsIo), root) {
+        Ok(again) => {
+            let _ = writeln!(
+                r,
+                "second open: stats {:?}, entries {:?}",
+                again.stats(),
+                again.entries()
+            );
+        }
+        Err(e) => {
+            let _ = writeln!(r, "second open failed: {e}");
+        }
+    }
+    r
+}
+
 /// The evict invariant and the order rule, on what a kill left.
 fn check_invariant(f: &Fixture, root: &Path, p: &Progress, at: &str) {
     let inv = Inventory::open(Arc::new(OsIo), root).expect("the inventory opens");
@@ -235,9 +342,18 @@ fn check_invariant(f: &Fixture, root: &Path, p: &Progress, at: &str) {
     for (seg, size) in &p.segs {
         let file = root.join(lunix_format::paths::local::segment_sealed(*seg));
         if !file.exists() {
-            let rec = inv
-                .get(*seg)
-                .unwrap_or_else(|| panic!("{at}: {seg} is not local and has no record"));
+            // "No inventory" and "no record" are different failures.
+            assert!(
+                !inv.stats().bad_at_open,
+                "{at}: {seg} is not local and the inventory was missing or bad at open\n{}",
+                inventory_report(root, &inv)
+            );
+            let rec = inv.get(*seg).unwrap_or_else(|| {
+                panic!(
+                    "{at}: {seg} is not local and has no record\n{}",
+                    inventory_report(root, &inv)
+                )
+            });
             assert_eq!(
                 (rec.state, rec.size),
                 (State::Evicted, *size),
@@ -342,7 +458,7 @@ fn a_kill_at_any_evict_point_leaves_a_volume_that_is_right() {
                 "{f:?}: {point} is hit as often as the model says (all of it is covered)"
             );
             for hit in 1..=total {
-                let dir = scratch();
+                let dir = Scratch::new();
                 let at = format!("{f:?} {point}:{hit}");
                 let spec = format!("{point}:{hit}");
                 let out = spawn(dir.path(), cell_ix, &[("LUNIX_CRASH_AT", &spec)]);
@@ -370,6 +486,22 @@ fn a_kill_at_any_evict_point_leaves_a_volume_that_is_right() {
                 // from the kill. The model: exactly the segments that have
                 // both a file and a record, and none that lost its file.
                 let inv = b.tier.inventory().expect("inventory");
+                // Which open read empty: the tier's (here) or the checker's.
+                let opened = b.tier.status().inventory.expect("inventory stats");
+                let exp_records = expect(point, hit_n).records.len();
+                if exp_records > 0 {
+                    assert!(
+                        !opened.bad_at_open,
+                        "{at}: the tier's inventory was missing or bad at open\n{}",
+                        inventory_report(&root, inv)
+                    );
+                    assert_eq!(
+                        usize::try_from(opened.entries).expect("small"),
+                        exp_records,
+                        "{at}: the tier's inventory has the model's records\n{}",
+                        inventory_report(&root, inv)
+                    );
+                }
                 let mut model: Vec<_> = p
                     .segs
                     .iter()
@@ -400,6 +532,14 @@ fn a_kill_at_any_evict_point_leaves_a_volume_that_is_right() {
                         assert!(matches!(r, EvictOutcome::Evicted { .. }), "{at}: {r:?}");
                     }
                 }
+                // Every segment is evicted by now, each with its record.
+                let end = b.tier.status().inventory.expect("inventory stats");
+                assert_eq!(
+                    end.entries,
+                    3,
+                    "{at}: the tier's inventory at the end\n{}",
+                    inventory_report(&root, inv)
+                );
                 drop(b);
                 check_invariant(&f, &root, &p, &format!("{at} (after going on)"));
             }
