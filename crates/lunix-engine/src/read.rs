@@ -582,6 +582,9 @@ mod lazy_tests {
         let lazy = Arc::new(MemIndex::new(ids));
         lazy.replace_pending(&[], &[]).expect("lazy");
         let r = reader(lazy);
+        // The counter is process-wide (the engine's counter slots are a frozen
+        // layout): compare with its value before this read.
+        let before = STALE_HINT_WHILE_LAZY.load(Ordering::Relaxed);
         let e = r.read_entry(&stale_entry(), &mut out).expect_err("gone");
         assert_eq!(e.kind(), ErrorKind::Refused, "{e}");
         assert!(
@@ -589,7 +592,7 @@ mod lazy_tests {
             "{e}"
         );
         assert!(
-            STALE_HINT_WHILE_LAZY.load(Ordering::Relaxed) >= 1,
+            STALE_HINT_WHILE_LAZY.load(Ordering::Relaxed) > before,
             "counted"
         );
         // Not a stale hint: an authentication failure is never rewritten.
