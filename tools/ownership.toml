@@ -1330,7 +1330,36 @@ paths = [
 ]
 
 [import]
-paths = ["crates/lunix-sync/src/import/**", "crates/lunix-sync/src/reconcile/**", "crates/lunix-sync/tests/import_*.rs", "crates/lunix-engine/src/recover.rs", "tools/ownership.toml"]
+paths = [
+  "crates/lunix-sync/src/import/**",
+  "crates/lunix-sync/src/reconcile/**",
+  "crates/lunix-sync/tests/import_*.rs",
+  "crates/lunix-engine/src/recover.rs",
+  "tools/ownership.toml",
+  # M13 design L1 (additions):
+  "crates/lunix-sync/tests/import_common/**",
+  "crates/lunix-sync/Cargo.toml",
+  "docs/plans/v1/reports/p2-import.md",
+  "crates/lunix-index/src/lib.rs",
+  "crates/lunix-index/src/manifest.rs",
+  "crates/lunix-index/src/run.rs",
+  "crates/lunix-index/tests/import_*.rs",
+  "crates/lunix-iface/src/index.rs",
+  "crates/lunix-iface/src/store.rs",
+  "crates/lunix-iface/src/contract/index.rs",
+  "crates/lunix-testkit/src/index.rs",
+  "crates/lunix-testkit/src/store.rs",
+  "crates/lunix-engine/src/gc.rs",
+  "crates/lunix-engine/src/read.rs",
+  "crates/lunix-engine/tests/import_*.rs",
+  # L2 FZ2 keys:
+  "crates/lunix-format/src/local.rs",
+  # L5 set-aside files named .aside:
+  "crates/lunix-store/src/commits.rs",
+  "crates/lunix-store/src/tests/crash.rs",
+  "crates/lunix-cli/tests/fsck_key.rs",
+  "docs/reference/on-disk-formats.md",
+]
 
 [remotegc]
 paths = [
