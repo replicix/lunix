@@ -416,10 +416,14 @@ fn evict_role_store_never() {
         // set_role is idempotent and arms the evictor.
         ev.set_role(Role::Cache);
         ev.set_role(Role::Cache);
-        assert!(
-            cache.run(r.e, Urgency::Urgent).expect("step").0 > 0,
-            "{f:?}"
-        );
+        // Arming also wakes the trickle, which may hold the pass at the very
+        // moment the step runs (the step then frees nothing and says so), so
+        // the test waits for the first of the two to free something.
+        let step = std::cell::RefCell::new(cache);
+        wait_until("an armed evictor evicts", || {
+            let _ = step.borrow_mut().run(r.e, Urgency::Urgent).expect("step");
+            r.used() < used
+        });
         ev.shutdown();
     }
 }
