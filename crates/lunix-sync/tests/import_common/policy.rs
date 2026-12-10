@@ -52,6 +52,9 @@ pub struct World {
     pub url: String,
     /// The data directory of the import.
     pub dir: tempfile::TempDir,
+    /// A real bucket's client (not scoped to a volume), when the world is on
+    /// one instead of the fault store (the MinIO cells of run G).
+    pub external: Option<Backend>,
 }
 
 fn lean(id_len: IdLen) -> IdLen {
@@ -72,7 +75,22 @@ impl World {
         Self::build(mode, chunk, lean(id_len), false)
     }
 
+    /// A world on a real bucket: `root` reaches it, `url` is the import URL.
+    pub fn on_backend(mode: CryptoMode, chunk: u32, root: Backend, url: String) -> Self {
+        Self::build_on(mode, chunk, IdLen::ThirtyTwo, false, Some((root, url)))
+    }
+
     fn build(mode: CryptoMode, chunk: u32, id_len: IdLen, tamper_mac: bool) -> Self {
+        Self::build_on(mode, chunk, id_len, tamper_mac, None)
+    }
+
+    fn build_on(
+        mode: CryptoMode,
+        chunk: u32,
+        id_len: IdLen,
+        tamper_mac: bool,
+        external: Option<(Backend, String)>,
+    ) -> Self {
         let family = FamilyId([0x45; 16]);
         let mut desc = VolumeDescriptor {
             crypto_mode: mode,
@@ -135,14 +153,21 @@ impl World {
         let rt = shared_rt();
         let bucket = Bucket::new();
         let handle = bucket.handle("owner");
-        let root = Backend::from_store(
-            "import",
-            PREFIX,
-            handle.clone(),
-            rt.handle().clone(),
-            fast_config(),
-        )
-        .expect("backend");
+        let (root, url, external) = match external {
+            Some((root, url)) => (root.clone(), url, Some(root)),
+            None => (
+                Backend::from_store(
+                    "import",
+                    PREFIX,
+                    handle.clone(),
+                    rt.handle().clone(),
+                    fast_config(),
+                )
+                .expect("backend"),
+                format!("s3://test-bucket/{PREFIX}"),
+                None,
+            ),
+        };
         let vol = root.for_volume(&volume_uuid());
         let world = Self {
             mode,
@@ -156,8 +181,9 @@ impl World {
             keyring,
             key_file,
             crypto,
-            url: format!("s3://test-bucket/{PREFIX}"),
+            url,
             dir: tempfile::tempdir().expect("tempdir"),
+            external,
         };
         world.put_object(&paths::volume(), &world.volume_bytes);
         if let Some(kr) = &world.keyring {

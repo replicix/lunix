@@ -251,14 +251,17 @@ pub struct DiskHost<'w> {
 impl<'w> DiskHost<'w> {
     pub fn new(w: &'w Bucket, dir: &Path, name: &str, clock: Arc<ManualClock>) -> Self {
         let handle = w.bucket.handle(name);
-        let backend = Backend::from_store(
-            "import",
-            PREFIX,
-            handle.clone(),
-            shared_rt().handle().clone(),
-            fast_config(),
-        )
-        .expect("backend")
+        let backend = match &w.external {
+            Some(real) => real.clone(),
+            None => Backend::from_store(
+                "import",
+                PREFIX,
+                handle.clone(),
+                shared_rt().handle().clone(),
+                fast_config(),
+            )
+            .expect("backend"),
+        }
         .for_volume(&w.uuid());
         Self {
             w,
