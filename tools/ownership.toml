@@ -1368,6 +1368,8 @@ paths = [
   "crates/lunix-engine/src/coord.rs",
   # TieredSegments answers has_remote_tier (additive):
   "crates/lunix-cache/src/tier/mod.rs",
+  # The engine test bench index forwards the lazy index methods (run A/B):
+  "crates/lunix-engine/tests/common/mod.rs",
 ]
 
 [remotegc]
