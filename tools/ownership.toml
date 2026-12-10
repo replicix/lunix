@@ -1327,6 +1327,8 @@ paths = [
   "crates/lunix-iface/src/store.rs",
   # LocalVolume's SegmentStore impl forwards segment_tail (run C, additive):
   "crates/lunix-store/src/container.rs",
+  # H1 (Fable 39): the miss test now expects a read error to fail the inventory open.
+  "crates/lunix-cache/tests/miss_inventory.rs",
 ]
 
 [import]
