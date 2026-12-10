@@ -158,8 +158,8 @@ impl ChunkIndex for Fwd {
             .push(segs.to_vec());
         self.inner.catch_up_local(segs, footers)
     }
-    fn staged_bytes(&self) -> u64 {
-        self.staged.load(Ordering::SeqCst)
+    fn staged_bytes(&self) -> Result<u64> {
+        Ok(self.staged.load(Ordering::SeqCst))
     }
 }
 

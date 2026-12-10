@@ -415,8 +415,13 @@ pub trait ChunkIndex: Send + Sync {
     }
 
     /// Bytes of run files being staged (`index/<id>.tmp`) that `all_runs` does
-    /// not list, so the space ledger can count them. The default is 0.
-    fn staged_bytes(&self) -> u64 {
-        0
+    /// not list, so the space ledger can count them: the whole length a run
+    /// will have, from the first byte. The default is 0.
+    ///
+    /// # Errors
+    /// Whatever listing the directory reports; the caller then leaves the
+    /// ledger alone.
+    fn staged_bytes(&self) -> Result<u64> {
+        Ok(0)
     }
 }

@@ -813,7 +813,7 @@ impl ChunkIndex for GIndex {
         not_on_queue("index catch_up_local");
         self.0.catch_up_local(segments, footers)
     }
-    fn staged_bytes(&self) -> u64 {
+    fn staged_bytes(&self) -> Result<u64> {
         self.0.staged_bytes()
     }
 }

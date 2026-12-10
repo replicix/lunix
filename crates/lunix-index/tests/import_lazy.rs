@@ -799,7 +799,7 @@ fn staged_bytes_counts_a_run_being_staged() {
     let bytes = run_bytes(3, &entries, &[9]);
     let dir = tempfile::tempdir().expect("tmp");
     let ix = std::sync::Arc::new(seeded(dir.path(), &Ids::new(), &[3], &[]));
-    assert_eq!(ix.staged_bytes(), 0);
+    assert_eq!(ix.staged_bytes().expect("staged"), 0);
     struct Spy {
         ix: std::sync::Arc<LsmIndex>,
         inner: Bytes,
@@ -808,7 +808,7 @@ fn staged_bytes_counts_a_run_being_staged() {
     }
     impl lunix_iface::index::RunSource for Spy {
         fn read_range(&mut self, o: u64, l: u64, out: &mut Vec<u8>) -> lunix_iface::Result<()> {
-            self.seen.push(self.ix.staged_bytes());
+            self.seen.push(self.ix.staged_bytes().expect("staged"));
             self.listed.push(self.ix.all_runs()?.len());
             self.inner.read_range(o, l, out)
         }
@@ -823,11 +823,12 @@ fn staged_bytes_counts_a_run_being_staged() {
         .expect("adopt");
     assert_eq!(
         spy.seen,
-        vec![0, 256 * 4096],
-        "the first window is staged, counted"
+        vec![whole, whole],
+        "the whole run is reserved from the first byte, counted"
     );
+    let whole = bytes.len() as u64;
     assert_eq!(spy.listed, vec![0, 0], "and all_runs does not list it");
-    assert_eq!(ix.staged_bytes(), 0, "renamed: counted as a run now");
+    assert_eq!(ix.staged_bytes().expect("staged"), 0, "renamed: counted as a run now");
     assert_eq!(ix.all_runs().expect("all_runs").len(), 1);
 }
 
@@ -912,4 +913,15 @@ fn a_merge_never_shadows_a_pending_run() {
     assert_eq!(ix.get(&cid(1)).expect("get").expect("hit").hint, hint(9, 5));
     let got = run_ids(&ix);
     assert!(got.windows(2).all(|w| w[0] < w[1]), "{got:?}");
+}
+
+#[test]
+fn adopt_refuses_a_length_no_run_can_have() {
+    let dir = tempfile::tempdir().expect("tmp");
+    let ix = seeded(dir.path(), &Ids::new(), &[3], &[]);
+    let e = ix
+        .adopt_run(run(3), u64::MAX, &mut Bytes::new(Vec::new()))
+        .expect_err("absurd length");
+    assert_eq!(e.kind(), ErrorKind::Corrupt, "{e}");
+    assert!(!staged_file(dir.path()), "nothing was reserved");
 }

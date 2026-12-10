@@ -1520,11 +1520,18 @@ impl Inner {
         };
         // A run being fetched is staged as `<id>.tmp`, which `all_runs` does
         // not list; its reservation is part of the charge (R3).
+        let staged = match self.index.staged_bytes() {
+            Ok(n) => n,
+            Err(e) => {
+                tracing::warn!(error = %e, "staged index bytes not listed; the Index charge is trued up later");
+                return;
+            }
+        };
         let total: u64 = runs
             .iter()
             .map(|r| r.size_bytes)
             .sum::<u64>()
-            .saturating_add(self.index.staged_bytes());
+            .saturating_add(staged);
         let charged = self.space.snapshot().by_kind[SpaceKind::Index.index()];
         match acct {
             Some(acct) if total > charged => {

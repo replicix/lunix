@@ -1188,20 +1188,26 @@ impl ChunkIndex for LsmIndex {
         Ok(())
     }
 
-    fn staged_bytes(&self) -> u64 {
-        let Ok(rd) = fs::read_dir(&self.dir) else {
-            return 0;
-        };
-        rd.filter_map(std::result::Result::ok)
-            .filter(|ent| {
-                ent.file_name()
-                    .to_str()
-                    .and_then(|n| n.strip_suffix(".tmp"))
-                    .is_some_and(|stem| stem.parse::<ObjId>().is_ok())
-            })
-            // A file that went away since the listing is no longer staged.
-            .filter_map(|ent| ent.metadata().ok())
-            .fold(0u64, |sum, m| sum.saturating_add(m.len()))
+    fn staged_bytes(&self) -> Result<u64> {
+        let mut sum = 0u64;
+        for ent in fs::read_dir(&self.dir)? {
+            let ent = ent?;
+            let staged = ent
+                .file_name()
+                .to_str()
+                .and_then(|n| n.strip_suffix(".tmp"))
+                .is_some_and(|stem| stem.parse::<ObjId>().is_ok());
+            if !staged {
+                continue;
+            }
+            match ent.metadata() {
+                Ok(m) => sum = sum.saturating_add(m.len()),
+                // Renamed or removed since the listing: no longer staged.
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(sum)
     }
 
     fn catch_up_local(

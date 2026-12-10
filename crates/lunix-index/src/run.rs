@@ -768,9 +768,22 @@ pub(crate) fn stage_remote(
     if len < TRAILER_LEN as u64 {
         return Err(corrupt("shorter than a trailer"));
     }
+    // Nothing the source says is believed before the file is written: a length
+    // no run of the format can have is refused before a byte is reserved.
+    let most = u64::from(MAX_BLOCKS)
+        .saturating_mul((BLOCK_LEN + 32) as u64)
+        .saturating_add(u64::from(MAX_COVERED) * 8)
+        .saturating_add(TRAILER_LEN as u64);
+    if len > most {
+        return Err(corrupt("longer than a run can be"));
+    }
     let tmp = dir.join(format!("{id}.tmp"));
     let staged = (|| {
         let mut f = File::create(&tmp)?;
+        // The whole reservation from the first byte: the ledger counts the
+        // staged file (`staged_bytes`), and a true-up in the middle of a
+        // fetch must not release what has not arrived yet.
+        f.set_len(len)?;
         let window = (WINDOW_BLOCKS * BLOCK_LEN) as u64;
         let mut buf = Vec::new();
         let mut off = 0u64;
