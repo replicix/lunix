@@ -25,7 +25,7 @@ use lunix_sync::import::{ImportError, POINTS};
 
 use build::{
     commit_seqs, final_dir, open_volume, run_import, scratch_dir, seed_indexed, tree_digest, Hook,
-    MemRegistry, Quiet,
+    MemRegistry, Quiet, Rec,
 };
 use policy::{World, CHUNKS, MODES};
 
@@ -41,6 +41,13 @@ fn volumes_in(dir: &Path) -> BTreeSet<String> {
         .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
         .filter(|n| VolumeUuid::from_str(n).is_ok())
         .collect()
+}
+
+fn position(point: &str) -> usize {
+    POINTS
+        .iter()
+        .position(|p| *p == point)
+        .expect("a listed point")
 }
 
 fn clear(dir: &Path) {
@@ -123,8 +130,8 @@ fn import_crash_points_leave_nothing_usable_or_complete() {
                 // Exact state. Before the rename (points 0 to 4) the volume
                 // exists only as `<uuid>.importing`: no entry of `D` is a
                 // volume to a scan, and the registry is empty.
-                let renamed = i >= 5;
-                let registered = i >= 6;
+                let renamed = i >= position("import.after_rename");
+                let registered = i >= position("import.after_registry");
                 assert_eq!(
                     volumes_in(w.dir.path()).len(),
                     usize::from(renamed),
@@ -149,7 +156,7 @@ fn import_crash_points_leave_nothing_usable_or_complete() {
                     "{tag}"
                 );
                 let keyring = w.local_keyring_path();
-                let has_keyring = w.keyed() && i >= 1;
+                let has_keyring = w.keyed() && i >= position("import.after_keyring");
                 assert_eq!(keyring.exists(), has_keyring, "{tag}: the family keyring");
                 if has_keyring {
                     assert_eq!(
@@ -170,19 +177,27 @@ fn import_crash_points_leave_nothing_usable_or_complete() {
                     .count();
                 assert_eq!(
                     commits,
-                    if i >= 2 { window.len() } else { 0 },
+                    if i >= position("import.after_commits") {
+                        window.len()
+                    } else {
+                        0
+                    },
                     "{tag}: commits"
                 );
                 let pins = root.join("state/pins");
-                assert_eq!(pins.exists(), i >= 3, "{tag}: state/pins");
-                if i >= 3 {
+                assert_eq!(
+                    pins.exists(),
+                    i >= position("import.after_pins"),
+                    "{tag}: state/pins"
+                );
+                if i >= position("import.after_pins") {
                     let file = LocalPinsFile::decode(&std::fs::read(&pins).expect("pins"))
                         .expect("decode pins");
                     assert!(file.floor.is_none(), "{tag}: a floor was recorded");
                 }
                 assert_eq!(
                     root.join("index/manifest").exists(),
-                    i >= 4,
+                    i >= position("import.after_index"),
                     "{tag}: index manifest"
                 );
                 assert!(
@@ -206,7 +221,11 @@ fn import_crash_points_leave_nothing_usable_or_complete() {
                     );
                 } else {
                     let done = again.unwrap_or_else(|e| panic!("{tag}: {e}"));
-                    assert_eq!(done.resumed, i == 5, "{tag}: finishing a renamed volume");
+                    assert_eq!(
+                        done.resumed,
+                        i == position("import.after_rename"),
+                        "{tag}: finishing a renamed volume"
+                    );
                 }
                 assert_eq!(reg.len(), 1, "{tag}: registered once");
                 assert_eq!(
@@ -215,6 +234,50 @@ fn import_crash_points_leave_nothing_usable_or_complete() {
                     "{tag}: converged state"
                 );
             }
+        }
+    }
+}
+
+/// Death between the rename and the fsync of `D/`: the rename may be only in
+/// memory, so the next run must fsync `D/` before it makes the registry entry.
+#[test]
+fn import_crash_between_rename_and_data_directory_fsync_converges() {
+    use build::Ev;
+    for mode in MODES {
+        for chunk in CHUNKS {
+            let w = World::new(mode, chunk);
+            seed_indexed(&w);
+            let label = w.label();
+            let rec = Rec::new(w.dir.path());
+            rec.fail_data_dir_fsync_after_rename();
+            let reg = MemRegistry::new();
+            reg.with_rec(&rec);
+            let failed = run_import(&w, &Quiet, rec.clone(), &reg);
+            assert!(
+                matches!(failed, Err(ImportError::Io { .. })),
+                "{label}: {failed:?}"
+            );
+            assert!(
+                final_dir(&w).is_dir() && !scratch_dir(&w).exists(),
+                "{label}"
+            );
+            assert_eq!(reg.len(), 0, "{label}: registered before the fsync");
+            rec.take();
+
+            let done = run_import(&w, &Quiet, rec.clone(), &reg)
+                .unwrap_or_else(|e| panic!("{label}: {e}"));
+            assert!(done.resumed, "{label}");
+            let events = rec.take();
+            let sync = events
+                .iter()
+                .position(|e| *e == Ev::FsyncDir(".".to_owned()))
+                .unwrap_or_else(|| panic!("{label}: D/ is not fsynced: {events:?}"));
+            let register = events
+                .iter()
+                .position(|e| *e == Ev::Mark("register".to_owned()))
+                .unwrap_or_else(|| panic!("{label}: not registered: {events:?}"));
+            assert!(sync < register, "{label}: the entry came before the fsync");
+            assert_eq!(reg.len(), 1, "{label}");
         }
     }
 }

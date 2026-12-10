@@ -7,9 +7,11 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+use lunix_crypto::keyring::{self, KeyFile, NewSlot, Unlock, UnlockOptions};
 use lunix_format::commit::{Commit, CommitKind, Full};
+use lunix_format::keyring::{Keyring, RootKind};
 use lunix_format::local::{LocalPinsFile, VolumeJson};
-use lunix_format::{paths, CommitSeq, ObjId, VolumeUuid, WriteSeq};
+use lunix_format::{paths, CommitSeq, CryptoMode, ObjId, Profile, VolumeUuid, WriteSeq};
 use lunix_iface::store::{CommitStore, VolumeDir};
 use lunix_iface::Error;
 use lunix_store::{FsOps, LocalVolume, RealFs, StoreOptions};
@@ -20,20 +22,41 @@ use lunix_sync::import::{
 use crate::chain_common::Builder;
 use crate::policy::{push, World};
 
+/// A relative directory and what to run at its first fsync.
+type FsyncHook = (String, Box<dyn FnOnce() + Send>);
+
 /// One durability call, with paths relative to the data directory.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Ev {
     Fdatasync,
-    Rename { from: String, to: String },
+    Rename {
+        from: String,
+        to: String,
+    },
     FsyncDir(String),
     Unlink(String),
+    /// A marker the test put in the stream (the registry entry).
+    Mark(String),
 }
 
 /// Records the durability calls the import makes, then does them for real.
-#[derive(Debug)]
 pub struct Rec {
     root: PathBuf,
     events: Mutex<Vec<Ev>>,
+    /// Fail the next `fsync_dir` of the data directory that follows the
+    /// rename of a scratch directory (a death between the two).
+    fail_data_dir_fsync: Mutex<bool>,
+    renamed: Mutex<bool>,
+    /// Run once at the first `fsync_dir` of this relative path.
+    on_fsync: Mutex<Option<FsyncHook>>,
+}
+
+impl std::fmt::Debug for Rec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Rec")
+            .field("root", &self.root)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Rec {
@@ -41,7 +64,25 @@ impl Rec {
         Arc::new(Self {
             root: root.to_path_buf(),
             events: Mutex::new(Vec::new()),
+            fail_data_dir_fsync: Mutex::new(false),
+            renamed: Mutex::new(false),
+            on_fsync: Mutex::new(None),
         })
+    }
+
+    pub fn fail_data_dir_fsync_after_rename(&self) {
+        *self.fail_data_dir_fsync.lock().expect("flag") = true;
+    }
+
+    /// Runs `f` at the first `fsync_dir` of `rel` (relative to the data
+    /// directory): the moment between the admission and the family lock when
+    /// `rel` is `families`.
+    pub fn on_fsync_dir(&self, rel: &str, f: impl FnOnce() + Send + 'static) {
+        *self.on_fsync.lock().expect("hook") = Some((rel.to_owned(), Box::new(f)));
+    }
+
+    pub fn mark(&self, what: &str) {
+        self.push(Ev::Mark(what.to_owned()));
     }
 
     pub fn take(&self) -> Vec<Ev> {
@@ -71,10 +112,32 @@ impl FsOps for Rec {
             from: self.rel(from),
             to: self.rel(to),
         });
-        RealFs.rename(from, to, noreplace)
+        let done = RealFs.rename(from, to, noreplace);
+        if done.is_ok() && from.to_string_lossy().ends_with(".importing") {
+            *self.renamed.lock().expect("flag") = true;
+        }
+        done
     }
     fn fsync_dir(&self, dir: &Path) -> std::io::Result<()> {
-        self.push(Ev::FsyncDir(self.rel(dir)));
+        let rel = self.rel(dir);
+        self.push(Ev::FsyncDir(rel.clone()));
+        let hook = {
+            let mut slot = self.on_fsync.lock().expect("hook");
+            if slot.as_ref().is_some_and(|(r, _)| *r == rel) {
+                slot.take()
+            } else {
+                None
+            }
+        };
+        if let Some((_, f)) = hook {
+            f();
+        }
+        if rel == "."
+            && *self.renamed.lock().expect("flag")
+            && std::mem::take(&mut *self.fail_data_dir_fsync.lock().expect("flag"))
+        {
+            return Err(std::io::Error::other("injected: the fsync of D/ failed"));
+        }
         RealFs.fsync_dir(dir)
     }
     fn unlink(&self, path: &Path) -> std::io::Result<()> {
@@ -109,11 +172,23 @@ pub struct MemRegistry {
     /// At each `register`: was `entry.dir` a whole volume (its `volume` file
     /// there) and the scratch directory gone?
     whole: Mutex<Vec<bool>>,
+    rec: Mutex<Option<Arc<Rec>>>,
+    /// Another volume takes this name right after the next `name_taken`.
+    steal: Mutex<Option<(String, VolumeUuid)>>,
 }
 
 impl MemRegistry {
     pub fn new() -> Arc<Self> {
         Arc::new(Self::default())
+    }
+
+    /// Puts a marker in `rec`'s stream at each `register`.
+    pub fn with_rec(&self, rec: &Arc<Rec>) {
+        *self.rec.lock().expect("rec") = Some(rec.clone());
+    }
+
+    pub fn steal_after_name_check(&self, name: &str, volume: VolumeUuid) {
+        *self.steal.lock().expect("steal") = Some((name.to_owned(), volume));
     }
 
     pub fn complete_at_register(&self) -> Vec<bool> {
@@ -139,12 +214,17 @@ impl MemRegistry {
 
 impl Registrar for MemRegistry {
     fn name_taken(&self, name: &str) -> Result<bool, Error> {
-        Ok(self
+        let taken = self
             .entries
             .lock()
             .expect("entries")
             .iter()
-            .any(|e| e.0 == name))
+            .any(|e| e.0 == name);
+        let stolen = self.steal.lock().expect("steal").take();
+        if let Some((n, v)) = stolen {
+            self.add(&n, v, Path::new("/stolen"));
+        }
+        Ok(taken)
     }
     fn uuid_registered(&self, volume: &VolumeUuid) -> Result<bool, Error> {
         Ok(self
@@ -155,6 +235,9 @@ impl Registrar for MemRegistry {
             .any(|e| e.1 == *volume))
     }
     fn register(&self, entry: &Registration<'_>) -> Result<(), Error> {
+        if let Some(rec) = self.rec.lock().expect("rec").as_ref() {
+            rec.mark("register");
+        }
         let mut scratch = entry.dir.as_os_str().to_owned();
         scratch.push(".importing");
         self.whole
@@ -246,6 +329,11 @@ pub fn final_dir(w: &World) -> PathBuf {
     ))
 }
 
+/// `<dir>/<uuid>`.
+pub fn final_dir_of(dir: &Path, uuid: &VolumeUuid) -> PathBuf {
+    PathBuf::from(paths::local_volume_dir(dir.to_str().expect("utf-8"), uuid))
+}
+
 /// `D/<uuid>.importing`.
 pub fn scratch_dir(w: &World) -> PathBuf {
     let mut p = final_dir(w).into_os_string();
@@ -316,7 +404,8 @@ pub fn tree_digest(dir: &Path) -> std::collections::BTreeMap<String, (u64, [u8; 
                 .to_string();
             let ty = e.file_type().expect("file type");
             // The scratch lock file is created by any import, even a refused one.
-            if rel.ends_with(".importing.lock") {
+            // The `LOCK` of a volume holds the pid of the process that took it.
+            if rel.ends_with(".importing.lock") || rel.ends_with("/LOCK") {
                 continue;
             }
             if ty.is_dir() {
@@ -381,4 +470,36 @@ pub fn traffic(ops: &[lunix_s3fault::OpRecord]) -> Traffic {
         }
     }
     t
+}
+
+/// The keyring of `w` with one more slot: sequence 2.
+pub fn newer_keyring(w: &World) -> Vec<u8> {
+    let bytes = w.keyring.as_deref().expect("keyed");
+    let kr = Keyring::decode(bytes).expect("decode");
+    let u = keyring::unlock(
+        bytes,
+        Profile::Default,
+        &w.family(),
+        &Unlock::KeyFile(&w.key_file),
+        0,
+        &UnlockOptions::default(),
+    )
+    .expect("unlock");
+    let extra = KeyFile::generate().expect("key file");
+    let (kr2, _) =
+        keyring::add_slot(&kr, Profile::Default, &u.root, &NewSlot::KeyFile(&extra)).expect("add");
+    keyring::encode(&kr2).expect("encode")
+}
+
+/// A decodable keyring of the same family and sequence 1 that is not `w`'s.
+pub fn other_keyring(w: &World) -> Vec<u8> {
+    let kind = if w.mode == CryptoMode::Encrypted {
+        RootKind::Kmk
+    } else {
+        RootKind::Ik
+    };
+    let kf = KeyFile::generate().expect("key file");
+    keyring::create(Profile::Default, w.family(), kind, &NewSlot::KeyFile(&kf))
+        .expect("keyring")
+        .bytes
 }

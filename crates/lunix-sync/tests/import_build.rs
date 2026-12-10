@@ -21,9 +21,9 @@ use lunix_store::{IdCounter, RealFs};
 use lunix_sync::import::{ImportError, ImportPorts};
 
 use build::{
-    commit_seqs, crash_at, died, final_dir, open_volume, pins_file, run_ids, run_import,
-    scratch_dir, seed_indexed, store_options, traffic, tree_digest, Ev, Hook, MemRegistry, Quiet,
-    Rec,
+    commit_seqs, crash_at, died, final_dir, newer_keyring, open_volume, other_keyring, pins_file,
+    run_ids, run_import, scratch_dir, seed_indexed, store_options, traffic, tree_digest, Ev, Hook,
+    MemRegistry, Quiet, Rec,
 };
 use policy::{config, World, CHUNKS, MODES};
 
@@ -719,5 +719,234 @@ fn import_index_is_lazy_with_the_pending_runs() {
             !final_dir(&w).join("index/manifest.prev").exists(),
             "{label}"
         );
+    }
+}
+
+/// The path of `p` relative to the data directory, as `Rec` records it.
+fn rel(w: &World, p: &Path) -> String {
+    p.strip_prefix(w.dir.path())
+        .expect("under the data directory")
+        .display()
+        .to_string()
+}
+
+fn scratch_rename(w: &World) -> Ev {
+    Ev::Rename {
+        from: format!("{}.importing", w.uuid()),
+        to: w.uuid().to_string(),
+    }
+}
+
+#[test]
+fn import_keyring_below_the_buckets_is_replaced() {
+    use std::os::unix::fs::PermissionsExt;
+    for w in worlds().into_iter().filter(World::keyed) {
+        let label = w.label();
+        seed_indexed(&w);
+        // The host holds sequence 1 (mode 0640); the bucket moved on to 2.
+        let newer = newer_keyring(&w);
+        w.put_local_keyring(w.keyring.as_deref().expect("keyed"));
+        let path = w.local_keyring_path();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).expect("chmod");
+        w.put_keyring(&newer);
+        let rec = Rec::new(w.dir.path());
+        run_import(&w, &Quiet, rec.clone(), &MemRegistry::new())
+            .unwrap_or_else(|e| panic!("{label}: {e}"));
+        assert_eq!(std::fs::read(&path).expect("keyring"), newer, "{label}");
+        // The mode of the file replaced is kept, and no temporary is left.
+        let mode = std::fs::metadata(&path).expect("meta").permissions().mode() & 0o777;
+        assert_eq!(mode, 0o640, "{label}");
+        let left: Vec<_> = std::fs::read_dir(path.parent().expect("dir"))
+            .expect("read dir")
+            .map(|e| e.expect("entry").file_name())
+            .collect();
+        assert_eq!(left.len(), 1, "{label}: {left:?}");
+        // fdatasync, rename over, directory fsync, all before the rename of the
+        // scratch directory.
+        let events = rec.take();
+        let target = rel(&w, &path);
+        let parent = rel(&w, path.parent().expect("dir"));
+        let at = events
+            .iter()
+            .position(|e| matches!(e, Ev::Rename { to, .. } if *to == target))
+            .unwrap_or_else(|| panic!("{label}: no rename of the keyring: {events:?}"));
+        assert!(
+            matches!(events[at - 1], Ev::Fdatasync),
+            "{label}: {events:?}"
+        );
+        let last = events
+            .iter()
+            .position(|e| *e == scratch_rename(&w))
+            .expect("scratch rename");
+        assert!(
+            events[at + 1..last].contains(&Ev::FsyncDir(parent)),
+            "{label}: the family directory is not fsynced: {events:?}"
+        );
+    }
+}
+
+#[test]
+fn import_keyring_new_file_is_private_and_a_stale_temp_is_not_followed() {
+    use std::os::unix::fs::PermissionsExt;
+    for w in worlds().into_iter().filter(World::keyed) {
+        let label = w.label();
+        seed_indexed(&w);
+        // A symlink left at the temporary name by an earlier import.
+        let path = w.local_keyring_path();
+        std::fs::create_dir_all(path.parent().expect("dir")).expect("mkdir");
+        let victim = w.dir.path().join("victim");
+        std::fs::write(&victim, b"keep").expect("write");
+        let tmp = path.with_file_name(format!("keyring.tmp.{}", std::process::id()));
+        std::os::unix::fs::symlink(&victim, &tmp).expect("symlink");
+        imported(&w, &MemRegistry::new());
+        assert_eq!(std::fs::read(&victim).expect("victim"), b"keep", "{label}");
+        assert!(
+            !tmp.exists() && std::fs::symlink_metadata(&tmp).is_err(),
+            "{label}"
+        );
+        let mode = std::fs::metadata(&path).expect("meta").permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "{label}: a new keyring is private");
+    }
+}
+
+/// Runs an import that, between its admission and its family lock, finds that
+/// another process wrote the local family keyring `raced`.
+fn raced_import(w: &World, raced: Vec<u8>) -> (ImportError, std::path::PathBuf) {
+    let path = w.local_keyring_path();
+    let rec = Rec::new(w.dir.path());
+    let at = path.clone();
+    rec.on_fsync_dir("families", move || {
+        std::fs::create_dir_all(at.parent().expect("dir")).expect("mkdir");
+        std::fs::write(&at, &raced).expect("race");
+    });
+    let reg = MemRegistry::new();
+    let e = run_import(w, &Quiet, rec, &reg).expect_err("the race is refused");
+    assert_eq!(reg.len(), 0, "{}", w.label());
+    assert!(!final_dir(w).exists(), "{}: a volume was made", w.label());
+    (e, path)
+}
+
+#[test]
+fn import_keyring_raised_under_the_lock_is_a_rollback() {
+    for w in worlds().into_iter().filter(World::keyed) {
+        let label = w.label();
+        seed_indexed(&w);
+        // The bucket holds sequence 1; a key change wrote 2 after admission.
+        let newer = newer_keyring(&w);
+        let (e, path) = raced_import(&w, newer.clone());
+        assert!(
+            matches!(
+                e,
+                ImportError::Attach(lunix_crypto::AttachError::KeyringRollback)
+            ),
+            "{label}: {e:?}"
+        );
+        assert_eq!(
+            std::fs::read(&path).expect("keyring"),
+            newer,
+            "{label}: lowered"
+        );
+    }
+}
+
+#[test]
+fn import_keyring_forked_under_the_lock_is_refused() {
+    for w in worlds().into_iter().filter(World::keyed) {
+        let label = w.label();
+        seed_indexed(&w);
+        let other = other_keyring(&w);
+        let (e, path) = raced_import(&w, other.clone());
+        assert!(matches!(e, ImportError::KeyringFork), "{label}: {e:?}");
+        assert_eq!(
+            std::fs::read(&path).expect("keyring"),
+            other,
+            "{label}: replaced"
+        );
+    }
+}
+
+#[test]
+fn import_syncs_every_entry_before_the_scratch_rename() {
+    for w in worlds() {
+        let label = w.label();
+        let tip = seed_indexed(&w);
+        let rec = Rec::new(w.dir.path());
+        imported_with(&w, &rec);
+        let events = rec.take();
+        let last = events
+            .iter()
+            .position(|e| *e == scratch_rename(&w))
+            .unwrap_or_else(|| panic!("{label}: {events:?}"));
+        let uuid = w.uuid().to_string();
+        let mut renames = 0;
+        let mut commit_renames = 0;
+        for (k, e) in events[..last].iter().enumerate() {
+            let Ev::Rename { to, .. } = e else { continue };
+            renames += 1;
+            if to.contains("state/commits/") {
+                commit_renames += 1;
+            }
+            let parent = Path::new(to).parent().map_or(".".to_owned(), |p| {
+                if p.as_os_str().is_empty() {
+                    ".".to_owned()
+                } else {
+                    p.display().to_string()
+                }
+            });
+            assert!(
+                events[k + 1..last].contains(&Ev::FsyncDir(parent.clone())),
+                "{label}: {to} is renamed and {parent} is not fsynced before the scratch rename"
+            );
+        }
+        assert_eq!(commit_renames, tip, "{label}: one rename per window commit");
+        assert!(
+            renames >= tip + 3,
+            "{label}: volume.json, volume, pins and the commits"
+        );
+        // Each directory the import creates is fsynced in its parent.
+        assert!(
+            events[..last].contains(&Ev::FsyncDir(".".to_owned())),
+            "{label}"
+        );
+        let _ = &uuid;
+        if w.keyed() {
+            assert!(
+                events[..last].contains(&Ev::FsyncDir("families".to_owned())),
+                "{label}: families/ is not fsynced"
+            );
+            let fid = rel(&w, w.local_keyring_path().parent().expect("dir"));
+            assert!(
+                events[..last].contains(&Ev::FsyncDir(fid)),
+                "{label}: families/<fid> is not fsynced after the keyring"
+            );
+        }
+    }
+}
+
+fn imported_with(w: &World, rec: &Arc<Rec>) {
+    run_import(w, &Quiet, rec.clone(), &MemRegistry::new())
+        .unwrap_or_else(|e| panic!("{}: {e}", w.label()));
+}
+
+#[test]
+fn import_name_taken_after_the_rename_names_the_directory() {
+    for w in worlds() {
+        let label = w.label();
+        seed_indexed(&w);
+        let reg = MemRegistry::new();
+        reg.steal_after_name_check("vol", other_uuid());
+        let e = refused(&w, &reg);
+        let ImportError::RegisteredMeanwhile { dir } = &e else {
+            panic!("{label}: {e:?}");
+        };
+        assert_eq!(*dir, final_dir(&w), "{label}");
+        assert!(
+            e.to_string().contains(dir.to_str().expect("utf-8")),
+            "{label}: {e}"
+        );
+        // The directory is whole and unregistered; volume.json is untouched.
+        let vol = open_volume(&w, dir);
+        assert_eq!(build::volume_json(&vol).name, "vol", "{label}");
+        assert_eq!(reg.len(), 1, "{label}: only the other volume");
     }
 }
