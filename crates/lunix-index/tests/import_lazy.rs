@@ -860,3 +860,31 @@ fn catch_up_local_inserts_uncovered_and_never_drops() {
         "the run's entry stays"
     );
 }
+
+// ---- review round
+
+#[test]
+fn absorb_is_not_skipped_for_a_memtable_hit() {
+    // The guest wrote chunk 1 into segment 20 while lazy: a memtable entry no
+    // durable FULL names yet. Absorbing old segment 7 must still write its
+    // location: after a crash the memtable is gone and the orphan sweep takes
+    // segment 20.
+    let dir = tempfile::tempdir().expect("tmp");
+    let ids = Ids::new();
+    let ix = seeded(dir.path(), &ids, &[], &[7]);
+    ix.insert(cid(1), hint(20, 0)).expect("insert");
+    let f = Footers::default();
+    assert_eq!(ix.absorb(&[footer(&f, 7, &[(1, 0)])]).expect("absorb"), 1);
+    assert_eq!(
+        ix.get(&cid(1)).expect("get").expect("hit").hint,
+        hint(20, 0),
+        "the memtable still wins at lookup"
+    );
+    drop(ix);
+    let ix = open(dir.path(), &ids);
+    assert_eq!(
+        ix.get(&cid(1)).expect("get").expect("durable").hint,
+        hint(7, 0),
+        "the old location survives the crash"
+    );
+}

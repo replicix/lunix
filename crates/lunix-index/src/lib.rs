@@ -420,6 +420,23 @@ fn resolve(inner: &Inner, id: &ChunkId) -> Result<Option<(Hint, Confirm)>> {
     Ok(None)
 }
 
+/// The newest location of `id` in the **runs** alone, the memtable not looked
+/// at: what `absorb` compares against. A memtable entry may name a segment no
+/// durable FULL names yet (a crash drops it and the orphan sweep deletes the
+/// segment), so it is no reason to leave an older, durable location out of a
+/// run. The memtable still wins at lookup.
+fn resolve_runs(inner: &Inner, id: &ChunkId) -> Result<Option<Hint>> {
+    for run in inner.runs.iter().rev() {
+        if let Some(e) = run.lookup(id)? {
+            if inner.dropped.contains(&e.seg) {
+                return Ok(None);
+            }
+            return Ok(Some(hint_of(&e)));
+        }
+    }
+    Ok(None)
+}
+
 /// Records `id` at `hint`; a different previous memtable location becomes a
 /// persist fallback.
 fn put(inner: &mut Inner, id: ChunkId, hint: Hint) {
@@ -1053,12 +1070,13 @@ impl ChunkIndex for LsmIndex {
             }
         }
         let mut c = self.writer();
-        // Skipped: an id that already resolves to the same or a newer segment.
+        // Skipped: an id that a run already holds in the same or a newer
+        // segment (never because of a memtable hit: it may not be durable).
         let keep: Vec<(ChunkId, Hint)> = {
             let g = self.rd();
             let mut keep = Vec::with_capacity(picks.len());
             for (id, hint) in picks {
-                if resolve(&g, &id)?.is_none_or(|(cur, _)| cur.seg < hint.seg) {
+                if resolve_runs(&g, &id)?.is_none_or(|cur| cur.seg < hint.seg) {
                     keep.push((id, hint));
                 }
             }
@@ -1066,7 +1084,8 @@ impl ChunkIndex for LsmIndex {
         };
         let segs: Vec<SegId> = order.iter().map(|(s, _)| *s).collect();
         if keep.is_empty() {
-            // Every entry is superseded: the work is done, and the list says so.
+            // Every entry is superseded by a run: the work is done, and the
+            // list says so.
             let mut next = c.clone();
             next.absorb.retain(|s| !segs.contains(s));
             if next.absorb != c.absorb {
