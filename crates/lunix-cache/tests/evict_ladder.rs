@@ -650,3 +650,53 @@ fn a_deleted_segment_leaves_the_cache_policy() {
     assert_eq!(ev.cache_tracked(), 5, "its keys left the policy at once");
     ev.shutdown();
 }
+
+#[test]
+fn dropping_the_evictor_never_waits_for_the_trickle() {
+    // Opus R-S1: a last owner can be a thread inside a feed callback that
+    // holds a tier lock the trickle waits for, so `Drop` must not join. Here
+    // the trickle itself is parked in its pin read (its own tick, interval
+    // 5 ms) when the test drops every handle from another thread: the drop
+    // returns at once, and when the pass is released the thread ends on its
+    // own and the evictor is gone.
+    let f = &cells()[0];
+    let tiny = MemSpace::new(
+        MemSpaceConfig::new(1 << 10),
+        Arc::new(ManualClock::new(TimeMs(0))),
+    );
+    let r = rig(f, tiny);
+    for i in 1..=3 {
+        let s = r.b.seal(f, i, 2);
+        r.b.upload(s);
+    }
+    let (etx, erx) = mpsc::channel();
+    let (rtx, rrx) = mpsc::channel();
+    let parking = Arc::new(Parking {
+        inner: r.c.store.clone(),
+        entered: Mutex::new(Some(etx)),
+        release: Mutex::new(rrx),
+    });
+    let evidence = Evidence::new(
+        r.b.tier.clone(),
+        r.b.auth.clone(),
+        Arc::new(r.c.store.clone()),
+        parking,
+        Arc::new(r.c.codec),
+    );
+    let (ev, guard) = r.evictor_over(Role::Cache, Duration::from_millis(5), evidence);
+    let weak = Arc::downgrade(&ev);
+    erx.recv_timeout(Duration::from_secs(30))
+        .expect("the trickle's own tick is parked in its pin read");
+    let (tx, rx) = mpsc::channel();
+    let dropper = std::thread::spawn(move || {
+        drop(ev);
+        drop(guard);
+        tx.send(()).ok();
+    });
+    let returned = rx.recv_timeout(Duration::from_secs(10));
+    // Release first: a failing run must not hang the test.
+    rtx.send(()).ok();
+    assert!(returned.is_ok(), "dropping the evictor waited for the trickle");
+    dropper.join().expect("dropper");
+    wait_until("the evictor is gone", || weak.strong_count() == 0);
+}

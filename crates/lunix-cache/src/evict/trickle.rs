@@ -82,10 +82,18 @@ impl Trickle {
         self.sig.cv.notify_all();
     }
 
-    /// Stops the thread and joins it. Idempotent.
-    pub(super) fn stop(&self) {
+    /// Asks the thread to end and wakes it; does not wait. This is all a
+    /// `Drop` may do: it can run on a thread that holds a tier lock the
+    /// trickle waits for (Opus R-S1).
+    pub(super) fn signal_stop(&self) {
         lock(&self.sig.flags).stop = true;
         self.sig.cv.notify_all();
+    }
+
+    /// Stops the thread and joins it. Idempotent. Only an explicit
+    /// `Evictor::shutdown` calls it.
+    pub(super) fn stop(&self) {
+        self.signal_stop();
         let handle = lock(&self.handle).take();
         if let Some(h) = handle {
             // A thread that panicked has nothing more to say here: its panic

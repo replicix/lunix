@@ -142,9 +142,12 @@ pub struct Evictor {
 
 impl Drop for Evictor {
     fn drop(&mut self) {
-        // The last owner ends the trickle: its Weak no longer upgrades, and
-        // the flag wakes the sleep. A drop on the thread itself does not join.
-        self.trickle.stop();
+        // The last owner may be a thread inside a feed callback that holds the
+        // tier's persist gate, which the trickle can be waiting for in the
+        // door: joining here could stop both for good (Opus R-S1). So the
+        // drop only signals; the thread ends by itself, and only an explicit
+        // `shutdown` waits for it.
+        self.trickle.signal_stop();
     }
 }
 

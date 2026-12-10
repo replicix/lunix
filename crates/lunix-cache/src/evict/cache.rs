@@ -171,6 +171,9 @@ impl CacheEvictor {
     /// announced keeps its place, lane and heat: this only fills the gaps.
     pub fn adopt_slab(&self) {
         let Some(slab) = self.tier.slab() else { return };
+        // A `removed` event that lands between this listing and the lock below
+        // is undone: the key is tracked again and a later pass pops it as
+        // `victim_gone`. Harmless, once per open (Opus R-N2).
         let rows = slab.entries_by_age();
         let mut policy = lock(&self.policy);
         for (key, bytes) in rows {
