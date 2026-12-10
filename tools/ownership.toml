@@ -1426,6 +1426,7 @@ paths = [
   "crates/lunix-sync/Cargo.toml",
   "crates/lunix-sync/tests/reap_*.rs",
   "crates/lunix-sync/tests/chain_find_tip.rs",
+  "crates/lunix-sync/tests/chain_tip.rs",
   "crates/lunix-fsck/src/repair.rs",
   "crates/lunix-fsck/tests/repair.rs",
   "docs/reference/on-disk-formats.md",
