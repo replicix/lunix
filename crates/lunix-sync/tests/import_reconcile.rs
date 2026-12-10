@@ -402,15 +402,20 @@ mod policy;
 mod build;
 #[path = "import_common/reconcile.rs"]
 mod fx;
+#[path = "import_common/attach.rs"]
+mod host;
 
 use lunix_format::local::Tier;
 use lunix_format::CryptoMode;
-use lunix_iface::index::IndexMode;
+use lunix_iface::index::{ChunkIndex, IndexMode};
+use lunix_format::volume::VolumeDescriptor;
+use std::path::{Path, PathBuf};
 use lunix_iface::store::{SegmentStore, VolumeDir};
 use lunix_store::RealFs;
 use lunix_sync::reconcile::{apply_offline, Offline, OfflineOutcome, POINTS};
 
 use fx::*;
+use host::*;
 
 /// Offline points a scene must hit at least once.
 fn must_hit(point: &str, s: &Setup) -> bool {
@@ -956,4 +961,471 @@ fn reconcile_segments_kept_only_when_named_and_sound() {
         assert_eq!(mode_, IndexMode::Lazy);
         assert_eq!(pending.len(), 2);
     }
+}
+
+// ================================================================ attach (E5)
+//
+// The driver on the real publisher and lease over a real volume directory.
+// Approximation, stated: the engine is the control-commit part of the real one
+// (`DiskEngine`); the tests of the full engine over the tier are G1's.
+
+fn commits_of(dir: &Path) -> Vec<u64> {
+    snap(dir).commits
+}
+
+fn aside_seqs(a: &lunix_sync::reconcile::Audit) -> Vec<u64> {
+    a.aside.iter().map(|c| c.seq.0).collect()
+}
+
+/// A first attach of an imported volume that is the bucket's chain: case (a),
+/// no offline step, no quiesce, the EPOCH is claimed and the floor follows.
+#[test]
+fn reconcile_attach_same_chain_claims_the_epoch() {
+    for mode in policy::MODES {
+        let w = Bucket::new(mode, CHUNK);
+        standard(&w);
+        let dir = import_into(&w, w.dir.path());
+        let mut h = DiskHost::new(&w, &dir, "a", new_clock());
+        let a = attach_host(&mut h, &NoPts).expect("attach");
+        assert_eq!((a.case, a.rounds), (Case::Same, 1), "{mode:?}");
+        assert!(a.audits.is_empty());
+        assert_eq!(a.claimed.seq(), CommitSeq(4));
+        assert_eq!(h.events(), ["acquire", "open"], "no offline step");
+        let e4 = w
+            .codec()
+            .open_commit(CommitSeq(4), &chain_from_bucket(&w).items[4].bytes)
+            .expect("opens");
+        assert_eq!(e4.common().kind, CommitKind::Epoch);
+        drop(a);
+        let vol = build::open_volume(&w, &dir);
+        let floor = VolumeDir::rollback_floor(&vol).expect("floor").expect("a floor");
+        assert_eq!(floor.max_commit_seq, CommitSeq(4));
+        assert_eq!(commits_of(&dir), [0, 1, 2, 3, 4]);
+    }
+}
+
+/// The preconditions fail closed before the lease is taken: nothing is asked
+/// of the host and the bucket is not touched.
+#[test]
+fn reconcile_refuses_zero_unsynced_max_and_the_other_preconditions() {
+    let w = Bucket::new(CryptoMode::Plain, CHUNK);
+    standard(&w);
+    let dir = import_into(&w, w.dir.path());
+    for (what, set) in [
+        ("zero unsynced_max", 0u8),
+        ("two clocks", 1),
+        ("a long lease call cap", 2),
+    ] {
+        let mut h = DiskHost::new(&w, &dir, "a", new_clock());
+        match set {
+            0 => h.unsynced_max = 0,
+            1 => h.one_clock = false,
+            _ => h.call_cap = Duration::from_secs(11),
+        }
+        let ops = w.ops_len();
+        let err = attach_host(&mut h, &NoPts).expect_err(what);
+        assert!(matches!(err, ReconcileError::Precondition { .. }), "{what}: {err}");
+        assert!(h.events().is_empty(), "{what}: the host was not asked for anything");
+        assert!(w.ops_since(ops).is_empty(), "{what}: the bucket was not read");
+    }
+}
+
+/// The decision is made before the engine opens: a stale volume goes
+/// offline, with the tier users joined, and only then is the engine opened.
+#[test]
+fn reconcile_decides_before_the_engine_opens() {
+    for mode in policy::MODES {
+        let w = Bucket::new(mode, CHUNK);
+        let s = setup(&w, w.dir.path(), Scene::StaleFull);
+        let mut h = DiskHost::new(&w, &s.dir, "a", new_clock());
+        let a = attach_host(&mut h, &NoPts).expect("attach");
+        assert_eq!(h.events(), ["acquire", "quiesce", "open"], "{mode:?}");
+        assert_eq!((a.rounds, a.audits.len()), (2, 1), "{mode:?}");
+        assert_eq!(a.case, Case::Same);
+        drop(a);
+        assert_eq!(commits_of(&s.dir), [0, 1, 2, 3, 4, 5, 6]);
+    }
+
+    // A state the offline steps leave (a prefix of the window with no FULL) is
+    // one the engine cannot open: the attach repairs it first.
+    let w = Bucket::new(CryptoMode::Plain, CHUNK);
+    let s = setup(&w, w.dir.path(), Scene::NoCommon);
+    let v = window(&w);
+    let kill = Watch::new(&s.dir, Some(("reconcile.after_aside", 4)));
+    assert!(run_offline(&w, &s.dir, &v, &s.below, &kill).is_err());
+    {
+        let vol = build::open_volume(&w, &s.dir);
+        let (seq, bytes) = s.below.clone().expect("a CONFIG below the floor");
+        CommitStore::put(&vol, seq, &bytes).expect("the CONFIG");
+        CommitStore::put(&vol, CommitSeq(7), &v.window[&CommitSeq(7)]).expect("7");
+    }
+    let mut h = DiskHost::new(&w, &s.dir, "a", new_clock());
+    let a = attach_host(&mut h, &NoPts).expect("the attach repairs it");
+    assert_eq!(h.events(), ["acquire", "quiesce", "open"]);
+    drop(a);
+    assert_eq!(commits_of(&s.dir), [2, 7, 8, 9, 10]);
+}
+
+/// The local store is empty: no common commit, the whole window is `S`, the
+/// decision is offline and the window is written.
+#[test]
+fn reconcile_empty_local_store_decides_offline_in_the_driver() {
+    let w = Bucket::new(CryptoMode::Integrity, CHUNK);
+    standard(&w);
+    let dir = import_into(&w, w.dir.path());
+    for e in std::fs::read_dir(dir.join("state/commits")).expect("commits") {
+        std::fs::remove_file(e.expect("entry").path()).expect("remove");
+    }
+    assert_eq!(commits_of(&dir), Vec::<u64>::new());
+    let mut h = DiskHost::new(&w, &dir, "a", new_clock());
+    let a = attach_host(&mut h, &NoPts).expect("attach");
+    assert_eq!(h.events(), ["acquire", "quiesce", "open"]);
+    assert_eq!(a.audits.len(), 1);
+    assert!(a.audits[0].aside.is_empty(), "nothing local to set aside");
+    drop(a);
+    assert_eq!(commits_of(&dir), [0, 1, 2, 3, 4]);
+}
+
+/// A floor below the local tip (this host verified commit 1 and went on to
+/// hold commits 2 and 3), and a bucket whose window starts far above: no
+/// common commit. P1 raises the floor to the bucket's tip before the decision;
+/// every local commit is still set aside (no floor in the rule), and the
+/// `.aside` files are there.
+#[test]
+fn reconcile_no_common_commit_sets_aside() {
+    for mode in policy::MODES {
+        let w = Bucket::new(mode, CHUNK);
+        let s = setup(&w, w.dir.path(), Scene::NoCommon);
+        {
+            let vol = build::open_volume(&w, &s.dir);
+            let one = CommitStore::get(&vol, CommitSeq(1)).expect("commit 1");
+            VolumeDir::raise_rollback_floor(
+                &vol,
+                &lunix_format::local::RollbackFloor {
+                    max_commit_seq: CommitSeq(1),
+                    tip_hash: w.codec().object_hash(&one),
+                },
+            )
+            .expect("a floor below the local tip");
+        }
+        let seen = FloorProbe::new(&s.dir);
+        let mut h = DiskHost::new(&w, &s.dir, "a", new_clock());
+        let a = attach_host(&mut h, &seen).expect("attach");
+        // The floor was the bucket's tip (9) when the first asides ran.
+        assert_eq!(seen.floors(), vec![CommitSeq(9); seen.floors().len()], "{mode:?}");
+        assert!(!seen.floors().is_empty());
+        assert_eq!(a.audits.len(), 1);
+        assert_eq!(aside_seqs(&a.audits[0]), [3, 2, 1, 0], "{mode:?}");
+        drop(a);
+        let f = snap(&s.dir);
+        assert_eq!(f.asides.len(), 4, "{:?}", f.asides);
+        assert_eq!(f.commits, [2, 7, 8, 9, 10]);
+    }
+}
+
+/// Reads the floor from `state/pins` at every point (the volume is locked by
+/// the run, the file is not).
+struct FloorProbe {
+    dir: PathBuf,
+    seen: std::sync::Mutex<Vec<CommitSeq>>,
+}
+
+impl FloorProbe {
+    fn new(dir: &Path) -> Self {
+        Self {
+            dir: dir.to_path_buf(),
+            seen: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+
+    fn floors(&self) -> Vec<CommitSeq> {
+        self.seen.lock().expect("lock").clone()
+    }
+}
+
+impl ReconcilePoints for FloorProbe {
+    fn hit(&self, _name: &'static str) -> Result<()> {
+        let file = build::pins_file(&self.dir);
+        self.seen
+            .lock()
+            .expect("lock")
+            .push(file.floor.expect("P1 raised the floor").max_commit_seq);
+        Ok(())
+    }
+}
+
+/// A kill at every hit of every offline point after P1 raised the floor: the
+/// next attach starts with the raised floor and a half-done state, decides
+/// the same way and ends where a clean attach ends.
+#[test]
+fn reconcile_crash_between_p1_and_aside_converges() {
+    let offline: Vec<&'static str> = POINTS
+        .iter()
+        .copied()
+        .filter(|p| *p != "reconcile.after_adopt")
+        .collect();
+    for mode in policy::MODES {
+        let one = |kill: Option<(&'static str, u64)>| {
+            let w = Bucket::new(mode, CHUNK);
+            let s = setup(&w, w.dir.path(), Scene::NoCommon);
+            seed_state(&w, &s.dir);
+            let mut h = DiskHost::new(&w, &s.dir, "a", new_clock());
+            let killed = match kill {
+                Some(k) => {
+                    let pts = KillAt::new(k.0, k.1);
+                    match attach_host(&mut h, &pts) {
+                        Err(ReconcileError::Point(_)) => true,
+                        Ok(a) => {
+                            drop(a);
+                            false
+                        }
+                        Err(e) => panic!("{mode:?} {kill:?}: {e}"),
+                    }
+                }
+                None => false,
+            };
+            if killed {
+                // The floor is the bucket's tip already; the state is half done.
+                let pins = build::pins_file(&s.dir);
+                assert_eq!(pins.floor.expect("raised at P1").max_commit_seq, CommitSeq(9));
+                let a = attach_host(&mut h, &NoPts)
+                    .unwrap_or_else(|e| panic!("{mode:?} {kill:?}: rerun: {e}"));
+                drop(a);
+            } else if kill.is_none() {
+                let a = attach_host(&mut h, &NoPts).expect("a clean attach");
+                drop(a);
+            }
+            (killed, finals(&w, &s.dir))
+        };
+        let (_, reference) = one(None);
+        assert_eq!(reference.snap.commits, [2, 7, 8, 9, 10], "{mode:?}");
+        for point in &offline {
+            for nth in 1u64.. {
+                let (killed, got) = one(Some((point, nth)));
+                if !killed {
+                    assert!(nth > 1, "{mode:?}: {point} never fired");
+                    break;
+                }
+                assert_eq!(got, reference, "{mode:?} kill {point} #{nth}");
+            }
+        }
+    }
+}
+
+/// `store` tier: the local store is the primary copy and cannot be replaced
+/// by the bucket's: refused, and the volume is as it was (the pins the attach
+/// raises at P1 are the one thing R4 writes before the decision).
+#[test]
+fn reconcile_keep_store_refused_or_downgraded() {
+    for scene in [Scene::StaleFull, Scene::DivergedFull] {
+        let w = Bucket::new(CryptoMode::Plain, CHUNK);
+        let s = setup(&w, w.dir.path(), scene);
+        seed_state(&w, &s.dir);
+        {
+            let vol = build::open_volume(&w, &s.dir);
+            let mut json = VolumeDir::volume_json(&vol).expect("volume.json");
+            json.tier = Tier::Store;
+            VolumeDir::store_volume_json(&vol, &json).expect("tier store");
+        }
+        let mut before = build::tree_digest(&s.dir);
+        let mut h = DiskHost::new(&w, &s.dir, "a", new_clock());
+        let err = attach_host(&mut h, &NoPts).expect_err("refused");
+        assert!(matches!(err, ReconcileError::KeepStoreStale), "{scene:?}: {err}");
+        assert!(!h.events().contains(&"open"), "no engine was opened");
+        let mut after = build::tree_digest(&s.dir);
+        before.remove("state/pins");
+        after.remove("state/pins");
+        assert_eq!(after, before, "{scene:?}: nothing but the pins changed");
+        assert_seeded(&s.dir);
+        assert!(w.vol.get(
+            &w.vol.volume_key(&lunix_format::paths::commit(CommitSeq(6))).expect("key"),
+            1 << 20
+        ).is_err(), "no EPOCH was claimed");
+    }
+}
+
+/// A host that was fenced comes back: the other owner took the lease and
+/// wrote its EPOCH, and this host holds two commits it never published.
+/// They are set aside, the bucket's commits are the local chain, a new EPOCH
+/// is claimed.
+#[test]
+fn fenced_host_reattach_sets_aside_and_adopts() {
+    for mode in policy::MODES {
+        let w = Bucket::new(mode, CHUNK);
+        standard(&w);
+        let dir_a = import_into(&w, w.dir.path());
+        let other = tempfile::tempdir().expect("tempdir");
+        let dir_b = import_into(&w, other.path());
+        let clock = new_clock();
+
+        // A attaches (EPOCH at 4) and then works: two commits that stay local.
+        let mut ha = DiskHost::new(&w, &dir_a, "a", clock.clone());
+        drop(attach_host(&mut ha, &NoPts).expect("A attaches"));
+        let mut f = chain_from_bucket(&w);
+        f.full_salted(2, 0, 5);
+        f.full_salted(2, 0, 6);
+        put_local(&w, &dir_a, &f, 5..=6);
+        assert_eq!(commits_of(&dir_a), [0, 1, 2, 3, 4, 5, 6]);
+
+        // B takes the lease later and claims its EPOCH after A's: it adopts
+        // A's EPOCH (4) and writes 5.
+        clock.advance(Duration::from_secs(200));
+        let mut hb = DiskHost::new(&w, &dir_b, "b", clock.clone());
+        let b = attach_host(&mut hb, &NoPts).expect("B attaches");
+        assert_eq!((b.case, b.claimed.seq()), (Case::Adopt, CommitSeq(5)), "{mode:?}");
+        drop(b);
+
+        // A returns.
+        clock.advance(Duration::from_secs(200));
+        let mut ha2 = DiskHost::new(&w, &dir_a, "a2", clock.clone());
+        let a = attach_host(&mut ha2, &NoPts).expect("A returns");
+        assert_eq!((a.rounds, a.case), (2, Case::Same), "{mode:?}");
+        assert_eq!(a.audits.len(), 1);
+        assert_eq!(aside_seqs(&a.audits[0]), [6, 5], "{mode:?}");
+        assert_eq!(a.claimed.seq(), CommitSeq(6));
+        assert!(a.audits[0].lines().iter().any(|l| l.contains("cannot be replayed")));
+        drop(a);
+        let s = snap(&dir_a);
+        assert_eq!(
+            s.asides,
+            ["0000000000000005.aside", "0000000000000006.aside"],
+            "{mode:?}"
+        );
+        assert_eq!(s.commits, [0, 1, 2, 3, 4, 5, 6]);
+        let bucket = chain_from_bucket(&w);
+        let vol = build::open_volume(&w, &dir_a);
+        for seq in 0..=6u64 {
+            assert_eq!(
+                CommitStore::get(&vol, CommitSeq(seq)).expect("local"),
+                bucket.items[usize::try_from(seq).expect("small")].bytes,
+                "{mode:?}: commit {seq} is the bucket's"
+            );
+        }
+    }
+}
+
+/// The lazy index of a returning host never names a segment the foreign tenure
+/// may have deleted: the offline run replaced it, and the local segment that
+/// no window FULL names is gone, so dedup cannot target either.
+#[test]
+fn return_after_foreign_tenure_dedup_never_targets_deleted() {
+    use lunix_format::{ChunkId, Codec, ExtentKind, Level};
+    use lunix_iface::crypto::EncodingDesc;
+    use lunix_iface::store::SegmentStore;
+    for mode in policy::MODES {
+        let w = Bucket::new(mode, CHUNK);
+        let mut b = standard(&w);
+        let dir = import_into(&w, w.dir.path());
+        // A local segment with one chunk, indexed and persisted.
+        let id = ChunkId([9; 32]);
+        let seg = {
+            let vol = build::open_volume(&w, &dir);
+            let mut sw = vol.open_segment().expect("segment");
+            let mut ext = Vec::new();
+            w.crypto
+                .extents()
+                .seal(
+                    ExtentKind::Data,
+                    &id,
+                    &EncodingDesc { codec: Codec::Raw, level: Level(0), ulen: 64, dict_id: None },
+                    &[9u8; 64],
+                    &mut ext,
+                )
+                .expect("seal");
+            let hint = sw.append_extent(&id, None, &ext).expect("append");
+            let seg = sw.seal(None).expect("seal").seg;
+            let desc = VolumeDescriptor::decode(&VolumeDir::volume_bytes(&vol).expect("descriptor")).expect("decodes");
+            let idx = lunix_index::LsmIndex::open(&dir, VolumeDir::ids(&vol), desc.id_len).expect("index");
+            idx.insert(id, hint).expect("insert");
+            idx.persist(seg).expect("persist");
+            seg
+        };
+        let known = |dir: &Path| {
+            let vol = build::open_volume(&w, dir);
+            let desc = VolumeDescriptor::decode(&VolumeDir::volume_bytes(&vol).expect("descriptor")).expect("decodes");
+            let idx = lunix_index::LsmIndex::open(dir, VolumeDir::ids(&vol), desc.id_len).expect("index");
+            (idx.get_for_dedup(&id).expect("lookup").is_some(), idx.mode())
+        };
+        assert!(known(&dir).0, "{mode:?}: the chunk is indexed before the foreign tenure");
+        // The foreign tenure: a FULL that names other segments only.
+        b.epoch(2);
+        full(&mut b, 2, 0);
+        w.put_commits(&b, 4..=5);
+
+        let mut h = DiskHost::new(&w, &dir, "a", new_clock());
+        let a = attach_host(&mut h, &NoPts).expect("attach");
+        assert_eq!(a.audits[0].segments_deleted, [seg], "{mode:?}");
+        drop(a);
+        let (dedup_hit, mode_now) = known(&dir);
+        assert!(!dedup_hit, "{mode:?}: dedup cannot target the deleted segment");
+        assert_eq!(mode_now, IndexMode::Lazy);
+        let vol = build::open_volume(&w, &dir);
+        assert!(!SegmentStore::list_local(&vol).expect("list").iter().any(|s| s.seg == seg));
+    }
+}
+
+/// A backlog that meets a rival goes back to P3: the chain is refreshed, the
+/// rival's commit is seen, and the local commit is set aside. Not back to
+/// the decision with the facts it had (that would publish into the same
+/// rival again until the rounds run out).
+#[test]
+fn reconcile_raced_backlog_goes_back_to_p3() {
+    for mode in policy::MODES {
+        let w = Bucket::new(mode, CHUNK);
+        standard(&w);
+        let dir = import_into(&w, w.dir.path());
+        let mut l = chain_from_bucket(&w);
+        l.full(1, 0);
+        put_local(&w, &dir, &l, [4]);
+        let mut h = DiskHost::new(&w, &dir, "a", new_clock());
+        let mut planted = false;
+        let wref = &w;
+        h.on_open = Some(Box::new(move || {
+            if !planted {
+                planted = true;
+                // The rival lands after the decision and before the backlog.
+                let mut r = chain_from_bucket(wref);
+                r.full_salted(1, 0, 9);
+                wref.put_commits(&r, [4]);
+            }
+        }));
+        let a = attach_host(&mut h, &NoPts).expect("attach");
+        assert_eq!(
+            h.events(),
+            ["acquire", "open", "abandon", "quiesce", "open"],
+            "{mode:?}"
+        );
+        assert_eq!((a.rounds, a.case), (3, Case::Same), "{mode:?}");
+        assert_eq!(aside_seqs(&a.audits[0]), [4]);
+        assert_eq!(a.claimed.seq(), CommitSeq(5));
+        drop(a);
+        assert_eq!(snap(&dir).asides, ["0000000000000004.aside"]);
+        assert_eq!(commits_of(&dir), [0, 1, 2, 3, 4, 5]);
+    }
+}
+
+/// A bucket that moves on every round: after four rounds the attach stops.
+#[test]
+fn reconcile_rounds_are_bounded() {
+    let w = Bucket::new(CryptoMode::Plain, CHUNK);
+    let s = setup(&w, w.dir.path(), Scene::StaleFull);
+    let mut h = DiskHost::new(&w, &s.dir, "a", new_clock());
+    let wref = &w;
+    h.on_quiesce = Some(Box::new(move || {
+        let mut c = chain_from_bucket(wref);
+        c.epoch(2);
+        let at = c.items.len() as u64 - 1;
+        wref.put_commits(&c, [at]);
+        c.full(2, 0);
+        let at = c.items.len() as u64 - 1;
+        wref.put_commits(&c, [at]);
+    }));
+    let err = attach_host(&mut h, &NoPts).expect_err("never converges");
+    assert!(matches!(err, ReconcileError::NotConverging { rounds: 4 }), "{err}");
+    assert_eq!(
+        h.events().iter().filter(|e| **e == "quiesce").count(),
+        4,
+        "four rounds, no fifth"
+    );
+    assert!(!h.events().contains(&"open"), "no engine was opened");
 }

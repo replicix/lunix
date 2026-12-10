@@ -437,3 +437,34 @@ pub fn assert_seeded(dir: &Path) {
         "{s:?}"
     );
 }
+
+/// The bucket's commits `0..` as a builder (to continue or fork the chain);
+/// stops at the first hole, so it needs a bucket with no gap.
+pub fn chain_from_bucket(w: &Bucket) -> Builder<'_> {
+    let codec = w.codec();
+    let mut b = Builder {
+        codec,
+        items: Vec::new(),
+    };
+    for s in 0u64.. {
+        let key = w
+            .vol
+            .volume_key(&lunix_format::paths::commit(CommitSeq(s)))
+            .expect("key");
+        let bytes = match w.vol.get(&key, 1 << 22) {
+            Ok(g) => g.body.to_vec(),
+            Err(e) if e.kind() == lunix_iface::ErrorKind::NotFound => break,
+            Err(e) => panic!("reading commit {s}: {e}"),
+        };
+        let commit = codec
+            .open_commit(CommitSeq(s), &bytes)
+            .expect("a bucket commit opens");
+        let hash = codec.object_hash(&bytes);
+        b.items.push(crate::chain_common::Item {
+            commit,
+            bytes,
+            hash,
+        });
+    }
+    b
+}
