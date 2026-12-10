@@ -21,6 +21,7 @@
 //! cannot revalidate and must accept `NotFound`.
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -30,7 +31,7 @@ use lunix_format::{ChunkId, ExtentKind, Hint, IdLen, IdPrefix};
 use lunix_iface::block::Tag;
 use lunix_iface::clock::Clock;
 use lunix_iface::crypto::{ExtentCodec, OpenExpect, OpenOutput};
-use lunix_iface::index::ChunkIndex;
+use lunix_iface::index::{ChunkIndex, IndexMode};
 use lunix_iface::map::{entry_hint, BlockMap, ChunkNo};
 use lunix_iface::store::SegmentStore;
 use lunix_iface::{Error, ErrorKind, Result};
@@ -88,6 +89,31 @@ pub(crate) struct ExtentReader {
 
 fn stale(e: &Error) -> bool {
     matches!(e.kind(), ErrorKind::NotFound | ErrorKind::Corrupt)
+}
+
+/// Reads whose stale hint could not be resolved because the index is lazy
+/// (`stale_hint_while_lazy`), reported in the debug event of each. The
+/// engine's counter slots are a frozen checkpoint layout, so this one is not
+/// among them.
+static STALE_HINT_WHILE_LAZY: AtomicU64 = AtomicU64::new(0);
+
+impl ExtentReader {
+    /// The error a read ends with once its entry is known to be the block's
+    /// (nothing changed under it). While the index is lazy a stale hint is not
+    /// proof of damage: gc.md lets a segment go while stale hints still point
+    /// into it, and the index is then the only path to the current copy, a
+    /// path a lazy index may not have loaded yet. So the failure is typed,
+    /// `Refused`, and counted, never `Corrupt` or `NotFound`.
+    fn final_error(&self, err: Error) -> Error {
+        if stale(&err) && self.index.mode() == IndexMode::Lazy {
+            let n = STALE_HINT_WHILE_LAZY.fetch_add(1, Ordering::Relaxed) + 1;
+            tracing::debug!(error = %err, count = n, "stale hint while the index is lazy");
+            return Error::Refused {
+                why: "stale hint while the index is lazy",
+            };
+        }
+        err
+    }
 }
 
 /// Failures after which a guest read looks the block up again (C7): the
@@ -217,7 +243,7 @@ impl ChunkReader for ExtentReader {
         let mut auth = 0;
         let r = self.read_entry_deferred(entry, out, &mut auth);
         self.count_auth(auth);
-        r
+        r.map_err(|e| self.final_error(e))
     }
 
     fn confirm(&self, hint: &Hint, id: &ChunkId) -> Result<bool> {
@@ -339,7 +365,7 @@ impl ReadCtx {
                 }
                 None => {
                     self.reader.stats.note_read_retries(retries);
-                    return Err(err);
+                    return Err(self.reader.final_error(err));
                 }
             }
         }
@@ -488,5 +514,68 @@ fn helper(shared: &PoolShared, ctx: &ReadCtx) {
             req_off: job.req_off,
             result,
         });
+    }
+}
+
+#[cfg(test)]
+mod lazy_tests {
+    use super::*;
+
+    use lunix_format::node::DataEntry;
+    use lunix_format::{ChunkId, LineageIdx, ObjId};
+    use lunix_testkit::{MemIds, MemIndex, MemStore, PlainCodec};
+
+    /// A reader over an empty store: any entry is a stale hint.
+    fn reader(index: Arc<dyn ChunkIndex>) -> ExtentReader {
+        ExtentReader {
+            segments: Arc::new(MemStore::new()),
+            index,
+            codec: Arc::new(PlainCodec::new()),
+            chunk_size: 16 << 10,
+            verify_reads: false,
+            stats: Arc::new(Counters::default()),
+        }
+    }
+
+    fn stale_entry() -> DataEntry {
+        DataEntry {
+            lineage: LineageIdx(0),
+            seg: ObjId::new(0, 9).expect("seg"),
+            off: 0,
+            clen: 100,
+            prefix: IdPrefix::of(&ChunkId([7; 32]), IdLen::Sixteen),
+        }
+    }
+
+    /// The segment the hint names is gone and the index has no other copy:
+    /// complete, that is a plain `NotFound`; lazy, the index may simply not
+    /// know yet, so the error says so and is not `Corrupt`.
+    #[test]
+    fn lazy_read_stale_hint_is_typed_not_corrupt() {
+        let ids = Arc::new(MemIds::new());
+        let whole = reader(Arc::new(MemIndex::new(ids.clone())));
+        let mut out = Vec::new();
+        let e = whole
+            .read_entry(&stale_entry(), &mut out)
+            .expect_err("gone");
+        assert_eq!(e.kind(), ErrorKind::NotFound, "control: {e}");
+        let lazy = Arc::new(MemIndex::new(ids));
+        lazy.replace_pending(&[], &[]).expect("lazy");
+        let r = reader(lazy);
+        let e = r.read_entry(&stale_entry(), &mut out).expect_err("gone");
+        assert_eq!(e.kind(), ErrorKind::Refused, "{e}");
+        assert!(
+            e.to_string().contains("stale hint while the index is lazy"),
+            "{e}"
+        );
+        assert!(
+            STALE_HINT_WHILE_LAZY.load(Ordering::Relaxed) >= 1,
+            "counted"
+        );
+        // Not a stale hint: an authentication failure is never rewritten.
+        assert_eq!(
+            r.final_error(Error::Auth { what: "extent" }).kind(),
+            ErrorKind::Auth
+        );
     }
 }
