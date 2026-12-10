@@ -1093,6 +1093,128 @@ impl ChunkIndex for LsmIndex {
         Ok(keep.len() as u64)
     }
 
+    fn ensure_pending(&self, pending: &[RunId], absorb: &[SegId]) -> Result<()> {
+        check_lazy_lists(pending, absorb)?;
+        let mut c = self.writer();
+        let mut next = c.clone();
+        for &id in pending {
+            if next.runs.iter().all(|r| r.id != id) && next.pending.binary_search(&id).is_err() {
+                insert_by_id(&mut next.pending, id, |x| *x);
+            }
+        }
+        for &seg in absorb {
+            if next.absorb.binary_search(&seg).is_err() {
+                insert_by_id(&mut next.absorb, seg, |x| *x);
+            }
+        }
+        next.lazy = true;
+        // The caller re-derived what a damaged manifest may have lost.
+        next.lost = false;
+        if next == *c {
+            return Ok(());
+        }
+        // No older generation: it may be a manifest from before the state.
+        swap_manifest_fresh(&self.dir, &mut c, next)?;
+        let mut g = self.wr();
+        g.pending = c.pending.clone();
+        g.lazy = true;
+        g.lost = false;
+        Ok(())
+    }
+
+    fn finish_lazy(&self) -> Result<()> {
+        let mut c = self.writer();
+        if !c.lazy {
+            return Ok(());
+        }
+        if c.lost {
+            return Err(Error::Refused {
+                why: "finish_lazy: the lazy state may have been lost",
+            });
+        }
+        if !c.pending.is_empty() {
+            return Err(Error::Refused {
+                why: "finish_lazy: runs are still pending",
+            });
+        }
+        let covered: BTreeSet<SegId> = self
+            .rd()
+            .runs
+            .iter()
+            .flat_map(|r| r.covered.iter().copied())
+            .collect();
+        if c.absorb.iter().any(|s| !covered.contains(s)) {
+            return Err(Error::Refused {
+                why: "finish_lazy: segments are not indexed yet",
+            });
+        }
+        let mut next = c.clone();
+        next.lazy = false;
+        next.absorb.clear();
+        crashpoint!("index.finish.before_swap");
+        swap_manifest(&self.dir, &mut c, next)?;
+        crashpoint!("index.finish.after_swap");
+        self.wr().lazy = false;
+        Ok(())
+    }
+
+    fn staged_bytes(&self) -> u64 {
+        let Ok(rd) = fs::read_dir(&self.dir) else {
+            return 0;
+        };
+        rd.filter_map(std::result::Result::ok)
+            .filter(|ent| {
+                ent.file_name()
+                    .to_str()
+                    .and_then(|n| n.strip_suffix(".tmp"))
+                    .is_some_and(|stem| stem.parse::<ObjId>().is_ok())
+            })
+            // A file that went away since the listing is no longer staged.
+            .filter_map(|ent| ent.metadata().ok())
+            .fold(0u64, |sum, m| sum.saturating_add(m.len()))
+    }
+
+    fn catch_up_local(
+        &self,
+        segments: &[SegId],
+        footers: &dyn SegmentFooters,
+    ) -> Result<CatchUpReport> {
+        let covered: BTreeSet<SegId> = self
+            .rd()
+            .runs
+            .iter()
+            .flat_map(|r| r.covered.iter().copied())
+            .collect();
+        let named: BTreeSet<SegId> = segments.iter().copied().collect();
+        let mut report = CatchUpReport::default();
+        for &seg in named.iter().filter(|s| !covered.contains(s)) {
+            // No lock across the footer read (it may be a bucket GET), and
+            // `NotFound` is the caller's error: with a remote tier a footer
+            // not found is not proof that the segment is gone, so nothing is
+            // dropped or retired here.
+            let fb = footers.segment_footer(seg)?;
+            if fb.object_id != seg {
+                return Err(Error::Corrupt {
+                    what: "segment footer",
+                    detail: "object id differs from the segment",
+                });
+            }
+            let mut g = self.wr();
+            for e in &fb.entries {
+                let hint = Hint {
+                    seg,
+                    off: e.off,
+                    clen: e.clen,
+                };
+                if resolve(&g, &e.chunk_id)?.is_none_or(|(h, _)| h.seg < seg) {
+                    put(&mut g, e.chunk_id, hint);
+                    report.inserted += 1;
+                }
+            }
+        }
+        Ok(report)
+    }
+
     fn replace_pending(&self, pending: &[RunId], absorb: &[SegId]) -> Result<()> {
         check_lazy_lists(pending, absorb)?;
         let mut c = self.writer();

@@ -77,6 +77,7 @@ fn child_body() {
             let fb = f.segment_footer(seg(7)).expect("footer");
             ix.absorb(&[(seg(7), fb)]).expect("absorb");
         }
+        "finish" => open(&dir, &ids).finish_lazy().expect("finish"),
         "adopt" => {
             let ix = open(&dir, &ids);
             let bytes = run3_bytes();
@@ -252,4 +253,28 @@ fn absorb_killed_before_the_swap_keeps_nothing() {
     );
     assert!(ix.runs().expect("runs").is_empty());
     assert_eq!(ix.mode(), IndexMode::Lazy);
+}
+
+fn finish_dir() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().expect("tmp");
+    LsmIndex::seed_pending(dir.path(), &[], &[]).expect("seed: nothing to fetch");
+    dir
+}
+
+#[test]
+fn crash_in_finish_stays_lazy() {
+    let dir = finish_dir();
+    kill_at(dir.path(), "finish", "index.finish.before_swap");
+    let ix = open(dir.path(), &Ids::new());
+    assert_eq!(ix.mode(), IndexMode::Lazy, "the swap never happened");
+    ix.finish_lazy().expect("finish after the kill");
+    assert_eq!(ix.mode(), IndexMode::Complete);
+}
+
+#[test]
+fn crash_after_finish_swap_is_complete() {
+    let dir = finish_dir();
+    kill_at(dir.path(), "finish", "index.finish.after_swap");
+    let ix = open(dir.path(), &Ids::new());
+    assert_eq!(ix.mode(), IndexMode::Complete, "the swap is durable");
 }

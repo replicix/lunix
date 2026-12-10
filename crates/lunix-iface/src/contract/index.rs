@@ -572,6 +572,82 @@ pub fn lazy_absorb_refuses_what_it_must<F: LazyIndexFixture>(f: &mut F) {
     );
 }
 
+/// The mode ends only when nothing is pending and every segment of the absorb
+/// list is covered by a run; a state re-derived with `ensure_pending` adds what
+/// is missing and never shrinks.
+pub fn lazy_ensure_then_finish<F: LazyIndexFixture>(f: &mut F) {
+    use crate::ErrorKind;
+    f.index()
+        .ensure_pending(&[run(3)], &[seg(7)])
+        .expect("ensure");
+    assert_eq!(f.index().mode(), IndexMode::Lazy);
+    f.index()
+        .ensure_pending(&[run(2), run(3)], &[])
+        .expect("superset");
+    assert_eq!(f.index().pending_runs().expect("pending"), [run(2), run(3)]);
+    f.index().ensure_pending(&[run(3)], &[]).expect("subset");
+    assert_eq!(f.index().pending_runs().expect("pending"), [run(2), run(3)]);
+    let refused = |f: &F, why: &str| {
+        let e = f.index().finish_lazy().expect_err(why);
+        assert_eq!(e.kind(), ErrorKind::Refused, "{why}: {e}");
+        assert_eq!(f.index().mode(), IndexMode::Lazy, "{why}");
+    };
+    refused(f, "runs pending");
+    for n in [2, 3] {
+        let bytes = f.run_bytes(
+            run(n),
+            &[(id(u8::try_from(n).expect("small")), hint(9, 0))],
+            &[seg(9)],
+        );
+        let len = bytes.len() as u64;
+        f.index()
+            .adopt_run(run(n), len, &mut Bytes(bytes))
+            .expect("adopt");
+    }
+    refused(f, "segment 7 is not indexed");
+    f.add_segment(seg(7), &[(id(70), hint(7, 0))]);
+    let fb = f.footers().segment_footer(seg(7)).expect("footer");
+    f.index().absorb(&[(seg(7), fb)]).expect("absorb");
+    f.index().finish_lazy().expect("finish");
+    assert_eq!(f.index().mode(), IndexMode::Complete);
+    f.reopen();
+    assert_eq!(f.index().mode(), IndexMode::Complete);
+    assert!(f.index().pending_runs().expect("pending").is_empty());
+    f.index()
+        .finish_lazy()
+        .expect("finishing a whole index is a no-op");
+}
+
+/// `catch_up_local` inserts the footers of uncovered named segments and
+/// nothing else: a footer that is not found is the caller's error, and no
+/// entry is dropped for it.
+pub fn lazy_catch_up_local_never_drops<F: LazyIndexFixture>(f: &mut F) {
+    f.add_segment(seg(1), &[(id(1), hint(1, 0))]);
+    f.add_segment(seg(2), &[(id(2), hint(2, 0))]);
+    f.index().insert(id(1), hint(1, 0)).expect("insert");
+    f.index().persist(seg(1)).expect("persist");
+    let e = f
+        .index()
+        .catch_up_local(&[seg(1), seg(3)], f.footers())
+        .expect_err("segment 3 has no footer");
+    assert_eq!(e.kind(), crate::ErrorKind::NotFound, "{e}");
+    assert!(
+        f.index().get(&id(1)).expect("get").is_some(),
+        "nothing dropped"
+    );
+    let r = f
+        .index()
+        .catch_up_local(&[seg(1), seg(2)], f.footers())
+        .expect("local");
+    assert_eq!(
+        (r.inserted, r.dropped),
+        (1, 0),
+        "only the uncovered segment 2"
+    );
+    assert!(f.index().get(&id(2)).expect("get").is_some());
+    assert!(f.index().get(&id(1)).expect("get").is_some());
+}
+
 /// Runs the lazy-index contract suite:
 /// `contract_index_lazy_suite!(module_name, || fixture)`.
 #[macro_export]
@@ -587,6 +663,8 @@ macro_rules! contract_index_lazy_suite {
                     lazy_adopt_refuses_damaged_and_unnamed,
                     lazy_absorb_writes_hinted_entries_newest_wins,
                     lazy_absorb_refuses_what_it_must,
+                    lazy_ensure_then_finish,
+                    lazy_catch_up_local_never_drops,
                 ]
             );
         }

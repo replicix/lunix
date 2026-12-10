@@ -55,6 +55,9 @@ struct Live {
 #[derive(Clone, Debug)]
 struct RunFile {
     entries: Vec<(ChunkId, Hint)>,
+    /// Segments the run accounts for: what its entries name, plus the
+    /// segments of an absorb batch (also those whose entries were superseded).
+    covered: BTreeSet<u64>,
 }
 
 impl RunFile {
@@ -147,7 +150,8 @@ fn parse_run(bytes: &[u8]) -> Result<RunFile> {
         }
         entries.push((ChunkId(id), hint));
     }
-    Ok(RunFile { entries })
+    let covered = entries.iter().map(|(_, h)| h.seg.raw()).collect();
+    Ok(RunFile { entries, covered })
 }
 
 impl MemIndex {
@@ -393,9 +397,105 @@ impl ChunkIndex for MemIndex {
                 },
             );
         }
-        st.image.files.insert(id.raw(), RunFile { entries });
+        st.image.files.insert(
+            id.raw(),
+            RunFile {
+                entries,
+                covered: segs,
+            },
+        );
         insert_ascending(&mut st.image.manifest, id.raw());
         Ok(n)
+    }
+
+    fn ensure_pending(&self, pending: &[RunId], absorb: &[SegId]) -> Result<()> {
+        self.faults.alive()?;
+        if pending.windows(2).any(|w| w[0] >= w[1]) || absorb.windows(2).any(|w| w[0] >= w[1]) {
+            return Err(Error::invalid("lazy lists must strictly ascend"));
+        }
+        let mut st = lock(&self.state);
+        let installed: BTreeSet<u64> = st.image.manifest.iter().copied().collect();
+        for r in pending {
+            if !installed.contains(&r.raw()) {
+                st.image.pending.insert(r.raw());
+            }
+        }
+        st.image.absorb.extend(absorb.iter().map(|s| s.raw()));
+        st.image.lazy = true;
+        st.image.lost = false;
+        Ok(())
+    }
+
+    fn finish_lazy(&self) -> Result<()> {
+        self.faults.alive()?;
+        let mut st = lock(&self.state);
+        if !st.image.lazy {
+            return Ok(());
+        }
+        if st.image.lost || !st.image.pending.is_empty() {
+            return Err(Error::Refused {
+                why: "finish_lazy: runs are pending or the state may be lost",
+            });
+        }
+        let covered: BTreeSet<u64> = st
+            .image
+            .manifest
+            .iter()
+            .filter_map(|r| st.image.files.get(r))
+            .flat_map(|f| f.covered.iter().copied())
+            .collect();
+        if st.image.absorb.iter().any(|s| !covered.contains(s)) {
+            return Err(Error::Refused {
+                why: "finish_lazy: segments are not indexed yet",
+            });
+        }
+        st.image.lazy = false;
+        st.image.absorb.clear();
+        Ok(())
+    }
+
+    fn catch_up_local(
+        &self,
+        segments: &[SegId],
+        footers: &dyn SegmentFooters,
+    ) -> Result<CatchUpReport> {
+        self.faults.alive()?;
+        let covered: BTreeSet<u64> = {
+            let st = lock(&self.state);
+            st.image
+                .manifest
+                .iter()
+                .filter_map(|r| st.image.files.get(r))
+                .flat_map(|f| f.covered.iter().copied())
+                .collect()
+        };
+        let mut order: Vec<SegId> = segments.to_vec();
+        order.sort_unstable();
+        order.dedup();
+        let mut report = CatchUpReport::default();
+        for seg in order.into_iter().filter(|s| !covered.contains(&s.raw())) {
+            // `NotFound` is the caller's error: nothing is dropped here.
+            let footer = footers.segment_footer(seg)?;
+            let mut st = lock(&self.state);
+            for e in &footer.entries {
+                if st.live.get(&e.chunk_id).is_none_or(|l| l.hint.seg < seg) {
+                    st.live.insert(
+                        e.chunk_id,
+                        Live {
+                            hint: Hint {
+                                seg,
+                                off: e.off,
+                                clen: e.clen,
+                            },
+                            confirm: Confirm::Verified,
+                            dirty: true,
+                        },
+                    );
+                    report.inserted += 1;
+                }
+            }
+        }
+        Ok(report)
     }
 
     fn replace_pending(&self, pending: &[RunId], absorb: &[lunix_format::SegId]) -> Result<()> {
@@ -572,7 +672,8 @@ impl ChunkIndex for MemIndex {
         drop(st);
         self.faults.point("index.persist.before_run")?;
         let id = self.ids.allocate()?;
-        let file = RunFile { entries };
+        let covered = entries.iter().map(|(_, h)| h.seg.raw()).collect();
+        let file = RunFile { entries, covered };
         let run = RunRef {
             id,
             size_bytes: file.size(),
@@ -740,10 +841,11 @@ impl ChunkIndex for MemIndex {
             None
         } else {
             let id = self.ids.allocate()?;
+            let covered = entries.iter().map(|(_, h)| h.seg.raw()).collect();
             lock(&self.state)
                 .image
                 .files
-                .insert(id.raw(), RunFile { entries });
+                .insert(id.raw(), RunFile { entries, covered });
             Some(id.raw())
         };
         let mut st = lock(&self.state);

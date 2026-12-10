@@ -682,3 +682,181 @@ fn absorb_many_small_footers_bounds_the_run_count() {
     );
     assert!(runs.windows(2).all(|w| w[0].id < w[1].id));
 }
+
+// ---- ensure_pending, finish, staged bytes, catch_up_local (A5)
+
+#[test]
+fn finish_requires_pending_and_absorb_covered() {
+    use lunix_iface::ErrorKind;
+    // A run still to fetch alone keeps the index lazy: nothing is left to
+    // absorb, so only the pending list can refuse.
+    let only = tempfile::tempdir().expect("tmp");
+    let ix = seeded(only.path(), &Ids::new(), &[3], &[]);
+    let e = ix.finish_lazy().expect_err("a run is pending");
+    assert_eq!(e.kind(), ErrorKind::Refused, "{e}");
+    assert_eq!(ix.mode(), IndexMode::Lazy);
+    drop(ix);
+    let dir = tempfile::tempdir().expect("tmp");
+    let ids = Ids::new();
+    let ix = seeded(dir.path(), &ids, &[3], &[7]);
+    let refused = |ix: &LsmIndex, why: &str| {
+        let e = ix.finish_lazy().expect_err(why);
+        assert_eq!(e.kind(), ErrorKind::Refused, "{why}: {e}");
+        assert_eq!(ix.mode(), IndexMode::Lazy, "{why}");
+    };
+    refused(&ix, "a run is pending");
+    adopt(&ix, 3, &run_bytes(3, &[(1, 9, 0)], &[9])).expect("adopt");
+    refused(
+        &ix,
+        "segment 7 is not indexed: the adopted run does not cover it",
+    );
+    let f = Footers::default();
+    ix.absorb(&[footer(&f, 7, &[(2, 0)])]).expect("absorb");
+    ix.finish_lazy().expect("everything is done");
+    assert_eq!(ix.mode(), IndexMode::Complete);
+    drop(ix);
+    let ix = open(dir.path(), &ids);
+    assert_eq!(ix.mode(), IndexMode::Complete, "durable");
+    ix.finish_lazy()
+        .expect("finishing a whole index is a no-op");
+    assert!(ix.pending_runs().expect("pending").is_empty());
+}
+
+#[test]
+fn finish_refuses_while_the_state_may_be_lost() {
+    let dir = tempfile::tempdir().expect("tmp");
+    let ids = Ids::new();
+    let ix = seeded(dir.path(), &ids, &[], &[]);
+    ix.mark_condemned(seg(1)).expect("swap");
+    drop(ix);
+    damage(&index_dir(dir.path()).join("manifest"));
+    let ix = open(dir.path(), &ids);
+    assert_eq!(ix.mode(), IndexMode::Lazy);
+    assert!(ix.lost_state());
+    assert!(
+        ix.finish_lazy().is_err(),
+        "an empty list proves nothing here"
+    );
+    // Re-deriving the state clears the doubt.
+    ix.ensure_pending(&[], &[]).expect("ensure");
+    assert!(!ix.lost_state());
+    ix.finish_lazy().expect("now it may finish");
+}
+
+#[test]
+fn ensure_pending_adds_only_what_is_missing() {
+    let dir = tempfile::tempdir().expect("tmp");
+    let ids = Ids::new();
+    let ix = open(dir.path(), &ids);
+    ix.insert(cid(1), hint(1, 0)).expect("insert");
+    let own = ix.persist(seg(1)).expect("persist")[0].id.raw();
+    assert_eq!(ix.mode(), IndexMode::Complete);
+    // The chain names run 3, the installed run and run 5.
+    let named = [run(3), run(5), ObjId::from_raw(own).expect("own")];
+    let mut named = named.to_vec();
+    named.sort();
+    ix.ensure_pending(&named, &[seg(2)]).expect("ensure");
+    assert_eq!(ix.mode(), IndexMode::Lazy);
+    assert_eq!(
+        ix.pending_runs().expect("pending"),
+        vec![run(3), run(5)],
+        "the installed run is not pending"
+    );
+    assert!(
+        !index_dir(dir.path()).join("manifest.prev").exists(),
+        "no older generation"
+    );
+    assert!(
+        ix.get(&cid(1)).expect("get").is_some(),
+        "installed state untouched"
+    );
+    // A superset is safe, a repeat is a no-op, and a subset never shrinks it.
+    ix.ensure_pending(&[run(7)], &[seg(1)]).expect("more");
+    assert_eq!(
+        ix.pending_runs().expect("pending"),
+        vec![run(3), run(5), run(7)]
+    );
+    ix.ensure_pending(&[run(3)], &[]).expect("subset");
+    assert_eq!(
+        ix.pending_runs().expect("pending"),
+        vec![run(3), run(5), run(7)]
+    );
+    assert!(
+        ix.ensure_pending(&[run(5), run(3)], &[]).is_err(),
+        "out of order"
+    );
+    drop(ix);
+    let ix = open(dir.path(), &ids);
+    assert_eq!(ix.mode(), IndexMode::Lazy, "durable");
+    assert_eq!(ix.pending_runs().expect("pending").len(), 3);
+}
+
+#[test]
+fn staged_bytes_counts_a_run_being_staged() {
+    // 25 000 entries need two windows: between them the first is on disk in
+    // `<id>.tmp`, which `all_runs` does not list.
+    let entries: Vec<(u64, u64, u32)> = (0..25_000).map(|n| (n, 9, 0)).collect();
+    let bytes = run_bytes(3, &entries, &[9]);
+    let dir = tempfile::tempdir().expect("tmp");
+    let ix = std::sync::Arc::new(seeded(dir.path(), &Ids::new(), &[3], &[]));
+    assert_eq!(ix.staged_bytes(), 0);
+    struct Spy {
+        ix: std::sync::Arc<LsmIndex>,
+        inner: Bytes,
+        seen: Vec<u64>,
+        listed: Vec<usize>,
+    }
+    impl lunix_iface::index::RunSource for Spy {
+        fn read_range(&mut self, o: u64, l: u64, out: &mut Vec<u8>) -> lunix_iface::Result<()> {
+            self.seen.push(self.ix.staged_bytes());
+            self.listed.push(self.ix.all_runs()?.len());
+            self.inner.read_range(o, l, out)
+        }
+    }
+    let mut spy = Spy {
+        ix: ix.clone(),
+        inner: Bytes::new(bytes.clone()),
+        seen: Vec::new(),
+        listed: Vec::new(),
+    };
+    ix.adopt_run(run(3), bytes.len() as u64, &mut spy)
+        .expect("adopt");
+    assert_eq!(
+        spy.seen,
+        vec![0, 256 * 4096],
+        "the first window is staged, counted"
+    );
+    assert_eq!(spy.listed, vec![0, 0], "and all_runs does not list it");
+    assert_eq!(ix.staged_bytes(), 0, "renamed: counted as a run now");
+    assert_eq!(ix.all_runs().expect("all_runs").len(), 1);
+}
+
+#[test]
+fn catch_up_local_inserts_uncovered_and_never_drops() {
+    let dir = tempfile::tempdir().expect("tmp");
+    let ix = open(dir.path(), &Ids::new());
+    // Segment 1 is in a persisted run, referenced by no footer source.
+    ix.insert(cid(1), hint(1, 0)).expect("insert");
+    ix.persist(seg(1)).expect("persist");
+    let f = Footers::default();
+    f.add(seg(2), &[(cid(2), hint(2, 0))]);
+    // Segment 3 is named and its footer is not found (a bucket's, not here).
+    let e = ix
+        .catch_up_local(&[seg(1), seg(2), seg(3)], &Remote(Footers::default()))
+        .expect_err("a footer that is not found is the caller's error");
+    assert_eq!(e.kind(), ErrorKind::NotFound, "{e}");
+    assert!(
+        ix.get(&cid(1)).expect("get").is_some(),
+        "nothing was retired"
+    );
+    let r = ix
+        .catch_up_local(&[seg(1), seg(2)], &Remote(f))
+        .expect("local");
+    assert_eq!(r.inserted, 1, "only the uncovered segment 2");
+    assert_eq!(r.dropped, 0);
+    assert!(ix.get(&cid(2)).expect("get").is_some());
+    assert!(
+        ix.get(&cid(1)).expect("get").is_some(),
+        "the run's entry stays"
+    );
+}
