@@ -48,6 +48,8 @@ lunix-gc.workspace = true
 lunix-map.workspace = true
 # The backendadd tests run the real engine as the local volume (M9).
 lunix-engine.workspace = true
+# G1: the destage rig over the real LsmIndex (Fable F review NIT).
+lunix-destage.workspace = true
 lunix-space.workspace = true
 # F4 and F5 of the model replay on the real code (tests/lease_trace.rs).
 lunix-model.workspace = true

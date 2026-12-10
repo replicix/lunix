@@ -963,6 +963,9 @@ pub struct Vol {
     /// Do not install the EPOCH of the lease epoch after an unheld open
     /// (see `own_epoch`).
     pub no_auto_epoch: bool,
+    /// An index to open instead of the testkit's, made from the store of
+    /// each open (the real `LsmIndex`, M13 run G).
+    pub index_override: Option<IndexMaker>,
 }
 
 /// Review S-3: the engine refuses to cut a FULL of the lease epoch before an
@@ -1028,6 +1031,8 @@ pub type TierHook =
     Arc<dyn Fn(&GStore) -> (Arc<dyn SegmentStore>, Arc<dyn PackRead>) + Send + Sync>;
 
 /// A closure that adjusts the engine's settings.
+pub type IndexMaker = Arc<dyn Fn(&MemStore) -> Arc<dyn ChunkIndex> + Send + Sync>;
+
 pub type Tweak = Arc<dyn Fn(&mut EngineConfig) + Send + Sync>;
 
 /// The rollback floor of the volume directory, as the engine's seam.
@@ -1199,6 +1204,7 @@ impl Vol {
             extra_pins: None,
             tweak_more: None,
             no_auto_epoch: false,
+            index_override: None,
         }
     }
 
@@ -1276,7 +1282,10 @@ impl Vol {
                 checks: Arc::clone(&self.checks),
             }),
             overlay: Arc::new(FlatOverlay::new(u64::from(self.cs) / BLOCK)),
-            index: Arc::new(GIndex(Arc::clone(&index), Arc::clone(&self.persist_faults))),
+            index: match &self.index_override {
+                Some(make) => make(&store),
+                None => Arc::new(GIndex(Arc::clone(&index), Arc::clone(&self.persist_faults))),
+            },
             extents: Arc::clone(&ext),
             commit_codec: Arc::clone(&self.commit_codec),
             space: self.gate.clone().unwrap_or_else(|| space.clone()),
@@ -1300,7 +1309,7 @@ impl Vol {
         match Engine::open(self.config(), deps) {
             Ok(engine) => {
                 let mut r = Running {
-                    engine,
+                    engine: EngineBox(Arc::new(engine)),
                     store,
                     journal,
                     index,
@@ -1435,8 +1444,80 @@ pub struct Pieces {
     pub journal: Arc<MemJournal>,
 }
 
+/// The engine of a running bench, shared so that a host can hand the control
+/// calls to the attach driver and keep the queues (M13 run G). It derefs to
+/// the engine; `abandon` is the engine's, once no other handle lives.
+pub struct EngineBox(Arc<Engine>);
+
+impl EngineBox {
+    /// A second handle to the engine.
+    pub fn shared(&self) -> Arc<Engine> {
+        Arc::clone(&self.0)
+    }
+
+    /// `Engine::abandon`.
+    ///
+    /// # Errors
+    /// `Busy` when another handle still lives; the engine's own errors.
+    pub fn abandon(self, hold: lunix_iface::sync::ControlHold) -> Result<()> {
+        match Arc::try_unwrap(self.0) {
+            Ok(e) => e.abandon(hold),
+            Err(_) => Err(lunix_iface::Error::Busy {
+                what: "another handle to the engine lives",
+            }),
+        }
+    }
+}
+
+impl lunix_iface::sync::ControlCommits for EngineBox {
+    fn hold(&self) -> Result<lunix_iface::sync::ControlHold> {
+        self.0.hold()
+    }
+    fn seal(
+        &self,
+        hold: &lunix_iface::sync::ControlHold,
+        kind: lunix_iface::sync::ControlKind,
+    ) -> Result<lunix_iface::sync::SealedControl> {
+        self.0.seal(hold, kind)
+    }
+    fn install(
+        &self,
+        hold: &lunix_iface::sync::ControlHold,
+        sealed: &lunix_iface::sync::SealedControl,
+    ) -> Result<CommitSeq> {
+        self.0.install(hold, sealed)
+    }
+    fn adopt(
+        &self,
+        hold: &lunix_iface::sync::ControlHold,
+        seq: CommitSeq,
+        bytes: &[u8],
+    ) -> Result<CommitSeq> {
+        self.0.adopt(hold, seq, bytes)
+    }
+}
+
+impl lunix_iface::gc::GcControl for EngineBox {
+    fn run_pass(&self, dry_run: bool) -> Result<lunix_iface::gc::GcPassSummary> {
+        self.0.run_pass(dry_run)
+    }
+    fn run_urgent(&self, want_bytes: u64) -> Result<u64> {
+        self.0.run_urgent(want_bytes)
+    }
+    fn status(&self) -> lunix_iface::gc::GcStatusSnapshot {
+        self.0.status()
+    }
+}
+
+impl std::ops::Deref for EngineBox {
+    type Target = Engine;
+    fn deref(&self) -> &Engine {
+        &self.0
+    }
+}
+
 pub struct Running {
-    pub engine: Engine,
+    pub engine: EngineBox,
     pub store: MemStore,
     pub journal: Arc<MemJournal>,
     pub index: Arc<MemIndex>,
