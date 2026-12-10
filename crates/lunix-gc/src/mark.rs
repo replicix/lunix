@@ -2539,6 +2539,9 @@ mod tests {
         fn list_local(&self) -> Result<Vec<SegmentInfo>> {
             self.inner.list_local()
         }
+        fn has_remote_tier(&self) -> bool {
+            self.inner.has_remote_tier()
+        }
         fn open_segment(&self) -> Result<Box<dyn SegmentWriter>> {
             self.inner.open_segment()
         }
