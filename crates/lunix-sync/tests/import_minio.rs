@@ -268,9 +268,11 @@ fn import_minio() {
             median(runs.iter().map(Timing::second_total).collect()),
         ));
     }
-    // Times of a few tens of milliseconds are noise: the ratio is taken
-    // against a floor of 50 ms.
-    let ratio = |a: Duration, b: Duration| b.as_secs_f64().max(0.05) / a.as_secs_f64().max(0.05);
+    // The real ratio, with no floor: a floor makes a pair of small times equal
+    // by construction. Only the equal-data pair is asserted, and it measures
+    // address-space independence on the bench map; the data-size gate is not
+    // met here (see the report).
+    let ratio = |a: Duration, b: Duration| b.as_secs_f64() / a.as_secs_f64();
     let (first, second) = (ratio(meds[0].0, meds[1].0), ratio(meds[0].1, meds[1].1));
     println!(
         "import_minio medians, same data: first attach+read 8 GiB {} 32 GiB {} ratio {first:.2}; second 8 GiB {} 32 GiB {} ratio {second:.2}",
