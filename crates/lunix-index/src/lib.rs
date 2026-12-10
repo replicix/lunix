@@ -368,6 +368,16 @@ fn meta_of(r: &Run) -> RunMeta {
     }
 }
 
+/// Inserts `item` at the place its run id belongs. Runs and their manifest
+/// entries are kept in `RunId` order: a fetched run is older than the runs
+/// written here, and the commit format refuses an `index_packs` list that does
+/// not ascend (`commit.rs`), so nothing may be pushed at the end by habit.
+fn insert_by_id<T>(v: &mut Vec<T>, item: T, id_of: impl Fn(&T) -> RunId) {
+    let id = id_of(&item);
+    let at = v.partition_point(|x| id_of(x) < id);
+    v.insert(at, item);
+}
+
 fn run_ref(r: &Run) -> RunRef {
     RunRef {
         id: r.id,
@@ -846,8 +856,10 @@ impl LsmIndex {
             }
             let all = i == 0 && j == runs.len();
             // Dropped entries are purged only when no older run can hold an
-            // older copy of the same id that the purge would resurrect.
-            let purge = i == 0;
+            // older copy of the same id that the purge would resurrect. A run
+            // still to be fetched is such a run, however old its id: no purge
+            // and no clearing of `dropped` while one is pending.
+            let purge = i == 0 && committed.pending.is_empty();
             let dropped = committed.dropped.clone();
             let mut covered = BTreeSet::new();
             let mut expected = 0u64;
@@ -883,13 +895,13 @@ impl LsmIndex {
             let new_run = w.finish(&covered)?.map(Arc::new);
             let mut next = committed.clone();
             next.runs.splice(i..j, new_run.iter().map(|r| meta_of(r)));
-            if all {
+            if all && purge {
                 next.dropped.clear();
             }
             swap_manifest(&self.dir, committed, next)?;
             let mut g = self.wr();
             g.runs.splice(i..j, new_run.iter().cloned());
-            if all {
+            if all && purge {
                 g.dropped.clear();
             }
             drop(g);
@@ -1296,10 +1308,10 @@ impl ChunkIndex for LsmIndex {
                 .finish(&covered)?
                 .ok_or(Error::invalid("persist produced an empty run"))?;
             let mut next = committed.clone();
-            next.runs.push(meta_of(&run));
+            insert_by_id(&mut next.runs, meta_of(&run), |m| m.id);
             swap_manifest(&self.dir, &mut committed, next)?;
             let mut g = self.wr();
-            g.runs.push(Arc::new(run));
+            insert_by_id(&mut g.runs, Arc::new(run), |r| r.id);
             for p in picks {
                 let unchanged = g.mem.get(&p.id) == Some(&p.cur)
                     && g.shadow.get(&p.id).map_or(0, Vec::len) == p.chain_len;
@@ -1334,7 +1346,25 @@ impl ChunkIndex for LsmIndex {
     }
 
     fn runs(&self) -> Result<Vec<RunRef>> {
-        Ok(self.rd().runs.iter().map(|r| run_ref(r)).collect())
+        // The ids the next FULL will name: the installed runs and the ones
+        // still to be fetched (they are in the bucket and must stay named),
+        // merged by id so the list is strictly ascending.
+        let g = self.rd();
+        let mut out: Vec<RunRef> = g.runs.iter().map(|r| run_ref(r)).collect();
+        for &id in &g.pending {
+            if out.iter().all(|r| r.id != id) {
+                insert_by_id(
+                    &mut out,
+                    RunRef {
+                        id,
+                        size_bytes: 0,
+                        entries: 0,
+                    },
+                    |r| r.id,
+                );
+            }
+        }
+        Ok(out)
     }
 
     fn all_runs(&self) -> Result<Vec<RunRef>> {
@@ -1561,5 +1591,41 @@ impl ChunkIndex for LsmIndex {
             });
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod lazy_tests {
+    use super::*;
+
+    fn mk(dir: &Path, n: u64) -> Arc<Run> {
+        let id = ObjId::new(0, n).expect("id");
+        let mut w = RunWriter::create(dir, id, 1).expect("create");
+        let seg = ObjId::new(0, 1).expect("seg");
+        w.push(&IndexEntry {
+            chunk_id: ChunkId([u8::try_from(n % 251).expect("small"); 32]),
+            seg,
+            off: 0,
+            clen: 1,
+        })
+        .expect("push");
+        Arc::new(w.finish(&[seg]).expect("finish").expect("one entry"))
+    }
+
+    /// A fetched run is older than the runs written here: it goes where its
+    /// id belongs, at the front, in the middle or at the end, never pushed.
+    #[test]
+    fn adopt_inserts_by_id() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let mut v = vec![mk(dir.path(), 10), mk(dir.path(), 30)];
+        insert_by_id(&mut v, mk(dir.path(), 20), |r| r.id);
+        insert_by_id(&mut v, mk(dir.path(), 5), |r| r.id);
+        insert_by_id(&mut v, mk(dir.path(), 40), |r| r.id);
+        let ids: Vec<u64> = v.iter().map(|r| r.id.raw()).collect();
+        assert!(ids.windows(2).all(|w| w[0] < w[1]), "ascending: {ids:?}");
+        assert_eq!(ids.len(), 5);
+        let mut metas = vec![meta_of(&v[0]), meta_of(&v[4])];
+        insert_by_id(&mut metas, meta_of(&v[2]), |m| m.id);
+        assert_eq!(metas[1].id, v[2].id, "manifest entries too");
     }
 }

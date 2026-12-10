@@ -234,3 +234,79 @@ fn rebuild_clears_a_remembered_loss() {
     ix.rebuild(&[seg(1)], &f).expect("fsck repair still works");
     assert!(!ix.lost_state(), "a rebuilt index lost nothing");
 }
+
+/// Ids of `runs()` as raw numbers.
+fn run_ids(ix: &LsmIndex) -> Vec<u64> {
+    ix.runs()
+        .expect("runs")
+        .iter()
+        .map(|r| r.id.raw())
+        .collect()
+}
+
+#[test]
+fn runs_are_strictly_ascending_with_pending() {
+    let dir = tempfile::tempdir().expect("tmp");
+    let ids = Ids::new();
+    // Bucket runs have small ids; the runs written here are above them,
+    // and one pending id is above an installed one (a bucket from a later
+    // tenure is possible too).
+    let ix = seeded(dir.path(), &ids, &[3, 5, 2_000_000], &[]);
+    ix.insert(cid(1), hint(1, 0)).expect("insert");
+    ix.persist(seg(1)).expect("persist");
+    ix.insert(cid(2), hint(2, 0)).expect("insert");
+    ix.persist(seg(2)).expect("persist");
+    let got = run_ids(&ix);
+    assert_eq!(got.len(), 5, "installed and pending: {got:?}");
+    assert!(
+        got.windows(2).all(|w| w[0] < w[1]),
+        "strictly ascending: {got:?}"
+    );
+    assert_eq!(&got[..2], &[3, 5], "pending first by id");
+    assert_eq!(got[4], 2_000_000, "and last by id");
+    let listed = ix.runs().expect("runs");
+    assert!(
+        listed[0].size_bytes == 0 && listed[0].entries == 0,
+        "pending has no size"
+    );
+    assert!(listed[2].size_bytes > 0, "an installed run has one");
+    // Durable: the same after a reopen.
+    drop(ix);
+    assert_eq!(run_ids(&open(dir.path(), &ids)), got);
+}
+
+#[test]
+fn no_purge_while_pending() {
+    // Three runs over the merge threshold of two make one merge of all of
+    // them (window from the oldest), which purges dropped entries and clears
+    // `dropped`: unless a run is still to be fetched.
+    let entries_after_merge = |pending: &[u64]| {
+        let dir = tempfile::tempdir().expect("tmp");
+        let ids = Ids::new();
+        let p: Vec<RunId> = pending.iter().map(|n| run(*n)).collect();
+        if !p.is_empty() {
+            LsmIndex::seed_pending(dir.path(), &p, &[]).expect("seed");
+        }
+        let ix = common::open_with(dir.path(), &ids, 2);
+        ix.insert(cid(1), hint(1, 0)).expect("insert");
+        ix.persist(seg(1)).expect("persist");
+        ix.insert(cid(2), hint(2, 0)).expect("insert");
+        ix.persist(seg(2)).expect("persist");
+        ix.drop_segment(seg(1)).expect("drop");
+        ix.insert(cid(3), hint(3, 0)).expect("insert");
+        let made = ix.persist(seg(3)).expect("persist");
+        let merged = made.last().expect("a merged run");
+        assert_eq!(ix.runs().expect("runs").len(), 1 + p.len(), "merged to one");
+        merged.entries
+    };
+    assert_eq!(
+        entries_after_merge(&[]),
+        2,
+        "control: the dropped entry is purged"
+    );
+    assert_eq!(
+        entries_after_merge(&[3]),
+        3,
+        "a pending run keeps the dropped entry: an older copy may come"
+    );
+}
