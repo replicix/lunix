@@ -435,7 +435,8 @@ impl Worker {
 /// An error of the index itself (not of a run or a footer).
 fn halt_index(e: Error) -> Halt {
     match e.kind() {
-        ErrorKind::Io | ErrorKind::Busy | ErrorKind::NoSpace => Halt::Retry(Retry::Io),
+        ErrorKind::Io | ErrorKind::Busy => Halt::Retry(Retry::Io),
+        ErrorKind::NoSpace => Halt::Retry(Retry::Space),
         ErrorKind::Closed => Halt::Stop(WarmStop::Closed),
         kind => Halt::Stop(WarmStop::Failed(kind)),
     }
