@@ -224,6 +224,20 @@ thread_local! {
     /// Called between the two guards of the `Torn` mutant.
     pub(crate) static TEAR: std::cell::RefCell<Option<Box<dyn Fn()>>> =
         const { std::cell::RefCell::new(None) };
+    /// Called by `absorb` at `"keep"` (inside the keep pass, before the first
+    /// lookup) and `"after_keep"` (between the pass and the allocation of the
+    /// run's id), with `committed` held.
+    pub(crate) static ABSORB_HOOK: std::cell::RefCell<Option<Box<dyn Fn(&'static str)>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn absorb_hook(at: &'static str) {
+    ABSORB_HOOK.with(|h| {
+        if let Some(f) = h.borrow().as_ref() {
+            f(at);
+        }
+    });
 }
 
 /// A consistent copy of what a batched lookup needs besides the memtable.
@@ -448,10 +462,10 @@ fn resolve(inner: &Inner, id: &ChunkId) -> Result<Option<(Hint, Confirm)>> {
 /// durable FULL names yet (a crash drops it and the orphan sweep deletes the
 /// segment), so it is no reason to leave an older, durable location out of a
 /// run. The memtable still wins at lookup.
-fn resolve_runs(inner: &Inner, id: &ChunkId) -> Result<Option<Hint>> {
-    for run in inner.runs.iter().rev() {
+fn resolve_runs(snap: &Snap, id: &ChunkId) -> Result<Option<Hint>> {
+    for run in snap.runs.iter().rev() {
         if let Some(e) = run.lookup(id)? {
-            if inner.dropped.contains(&e.seg) {
+            if snap.dropped.contains(&e.seg) {
                 return Ok(None);
             }
             return Ok(Some(hint_of(&e)));
@@ -1117,7 +1131,9 @@ impl ChunkIndex for LsmIndex {
             return Ok(0);
         }
         if footers.len() > ABSORB_MAX_FOOTERS {
-            return Err(Error::invalid("absorb takes more footers than ABSORB_MAX_FOOTERS"));
+            return Err(Error::invalid(
+                "absorb takes more footers than ABSORB_MAX_FOOTERS",
+            ));
         }
         let mut order: Vec<&(SegId, FooterBody)> = footers.iter().collect();
         order.sort_unstable_by_key(|(s, _)| *s);
@@ -1142,19 +1158,34 @@ impl ChunkIndex for LsmIndex {
                 picks.insert(e.chunk_id, hint);
             }
         }
+        // `committed` is held from here to the end, merge included, and that
+        // is deliberate: the keep pass compares against the run set and the
+        // run takes the id allocated after it. A persist or a merge that
+        // landed in between would give a run with a lower id and a newer
+        // segment, or a merged run with a higher id, that the absorb run then
+        // shadows or is shadowed by: the newer segment must win. A cut's
+        // `persist` therefore waits for one batch plus any merge it starts.
         let mut c = self.writer();
         // Skipped: an id that a run already holds in the same or a newer
         // segment (never because of a memtable hit: it may not be durable).
+        // The lookups run on a snapshot, with no `inner` guard held (a waiting
+        // `insert` would stop every reader behind a cold lookup). It is exact:
+        // every change of the run set needs `committed`.
+        let snap = snapshot(&self.rd());
         let keep: Vec<(ChunkId, Hint)> = {
-            let g = self.rd();
             let mut keep = Vec::with_capacity(picks.len());
+            #[cfg(test)]
+            absorb_hook("keep");
             for (id, hint) in picks {
-                if resolve_runs(&g, &id)?.is_none_or(|cur| cur.seg < hint.seg) {
+                if resolve_runs(&snap, &id)?.is_none_or(|cur| cur.seg < hint.seg) {
                     keep.push((id, hint));
                 }
             }
             keep
         };
+        drop(snap);
+        #[cfg(test)]
+        absorb_hook("after_keep");
         let segs: Vec<SegId> = order.iter().map(|(s, _)| *s).collect();
         if keep.is_empty() {
             // Every entry is superseded by a run: the work is done, and the
@@ -2027,5 +2058,170 @@ mod lazy_tests {
             log.len() - 1,
             "nothing durable follows the last fsync: {log:?}"
         );
+    }
+
+    #[derive(Debug)]
+    struct TestIds(AtomicU64);
+
+    impl IdAllocator for TestIds {
+        fn allocate(&self) -> Result<ObjId> {
+            Ok(ObjId::new(0, self.0.fetch_add(1, Ordering::SeqCst) + 1)?)
+        }
+        fn high_water(&self) -> u64 {
+            self.0.load(Ordering::SeqCst)
+        }
+        fn observe(&self, raw: u64) {
+            self.0.fetch_max(raw & ObjId::MAX_COUNTER, Ordering::SeqCst);
+        }
+    }
+
+    fn open_test(dir: &Path) -> Arc<LsmIndex> {
+        Arc::new(
+            LsmIndex::open(
+                dir,
+                Arc::new(TestIds(AtomicU64::new(1_000_000))),
+                IdLen::Sixteen,
+            )
+            .expect("open"),
+        )
+    }
+
+    fn cid_of(n: u64) -> ChunkId {
+        ChunkId(*blake3::hash(&n.to_le_bytes()).as_bytes())
+    }
+
+    fn hint_at(s: u64) -> Hint {
+        Hint {
+            seg: ObjId::new(0, s).expect("seg"),
+            off: 0,
+            clen: 500,
+        }
+    }
+
+    fn footer_of(s: u64, id: ChunkId) -> (SegId, FooterBody) {
+        use lunix_format::segment::{ContainerKind, FooterEntry};
+        use lunix_format::{Codec, WriteSeq};
+        let seg = ObjId::new(0, s).expect("seg");
+        (
+            seg,
+            FooterBody {
+                container_kind: ContainerKind::Segment,
+                object_id: seg,
+                extents_len: 0,
+                write_seq_lo: WriteSeq(0),
+                write_seq_hi: WriteSeq(0),
+                seg_hash: [0; 32],
+                entries: vec![FooterEntry {
+                    chunk_id: id,
+                    off: 0,
+                    clen: 500,
+                    ulen: 16384,
+                    codec: Codec::Raw,
+                }],
+                dict_ids: Vec::new(),
+            },
+        )
+    }
+
+    /// Runs `f` on a new thread and polls up to `limit` for it to finish:
+    /// whether it did, and the handle to join. A bounded wait, never a hang.
+    fn finishes_within(
+        limit: std::time::Duration,
+        f: impl FnOnce() + Send + 'static,
+    ) -> (bool, std::thread::JoinHandle<()>) {
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = done.clone();
+        let h = std::thread::spawn(move || {
+            f();
+            flag.store(true, Ordering::SeqCst);
+        });
+        let end = std::time::Instant::now() + limit;
+        while !done.load(Ordering::SeqCst) && std::time::Instant::now() < end {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        (done.load(Ordering::SeqCst), h)
+    }
+
+    /// `absorb` keeps `committed` from the keep pass to the swap: a `persist`
+    /// that starts in between (a cut) waits for it, so its run, which holds
+    /// the newer segment of the chunk, gets the higher id. Without the hold
+    /// the persist run gets the lower id, and the absorb run, which names the
+    /// older segment, shadows it.
+    #[test]
+    fn absorb_and_persist_keep_the_newer_segment() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let ix = open_test(dir.path());
+        let x = cid_of(1);
+        ix.insert(x, hint_at(9)).expect("insert");
+        let inside = Arc::new(Mutex::new(None));
+        let (ix2, slot) = (ix.clone(), inside.clone());
+        ABSORB_HOOK.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move |at| {
+                if at != "after_keep" {
+                    return;
+                }
+                let ix3 = ix2.clone();
+                let (done, handle) =
+                    finishes_within(std::time::Duration::from_millis(500), move || {
+                        ix3.persist(ObjId::new(0, 9).expect("seg"))
+                            .expect("persist");
+                    });
+                *slot.lock().expect("slot") = Some((done, handle));
+            }));
+        });
+        let (s5, fb) = footer_of(5, x);
+        let n = ix.absorb(&[(s5, fb)]).expect("absorb");
+        ABSORB_HOOK.with(|h| *h.borrow_mut() = None);
+        assert_eq!(n, 1, "the entry was kept: no run held X yet");
+        let (done, handle) = inside.lock().expect("slot").take().expect("the hook ran");
+        assert!(
+            !done,
+            "persist finished while absorb held `committed` between the keep pass and the swap"
+        );
+        handle.join().expect("persist thread");
+        let got = ix.get(&x).expect("get").expect("X is indexed");
+        assert_eq!(
+            got.hint.seg,
+            ObjId::new(0, 9).expect("seg"),
+            "the newer segment wins"
+        );
+        assert_eq!(ix.runs().expect("runs").len(), 2, "both runs exist");
+    }
+
+    /// `absorb` looks its entries up on a snapshot, with no `inner` guard
+    /// held: a writer (a cut's `insert`) and the readers behind it are not
+    /// stopped by the lookups of a batch.
+    #[test]
+    fn absorb_lookups_do_not_hold_the_inner_guard() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let ix = open_test(dir.path());
+        let x = cid_of(1);
+        let ix2 = ix.clone();
+        let inside = Arc::new(Mutex::new(None));
+        let slot = inside.clone();
+        ABSORB_HOOK.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move |at| {
+                if at != "keep" {
+                    return;
+                }
+                let ix3 = ix2.clone();
+                let r = finishes_within(std::time::Duration::from_secs(2), move || {
+                    let y = cid_of(2);
+                    ix3.insert(y, hint_at(9)).expect("insert");
+                    let got = ix3.get_many(&[y]).expect("get_many");
+                    assert!(got[0].is_some(), "the insert is visible");
+                });
+                *slot.lock().expect("slot") = Some(r);
+            }));
+        });
+        let (s5, fb) = footer_of(5, x);
+        ix.absorb(&[(s5, fb)]).expect("absorb");
+        ABSORB_HOOK.with(|h| *h.borrow_mut() = None);
+        let (done, handle) = inside.lock().expect("slot").take().expect("the hook ran");
+        assert!(
+            done,
+            "an insert and a read were stopped while absorb ran its lookups"
+        );
+        handle.join().expect("writer thread");
     }
 }
