@@ -1431,6 +1431,18 @@ paths = [
   "crates/lunix-fsck/tests/repair.rs",
   "docs/reference/on-disk-formats.md",
   "docs/plans/v1/reports/p2-remotegc.md",
+  # L2 follow-up: test doubles implement the new ChunkIndex methods; the id
+  # allocators latch the open floor; the dedup suite joins the contract list.
+  "crates/lunix-iface/tests/trivial/index.rs",
+  "crates/lunix-iface/src/contract/mod.rs",
+  "crates/lunix-gc/src/tests/sim.rs",
+  "crates/lunix-gc/src/tests/scale.rs",
+  "crates/lunix-gc/src/tests/scenarios.rs",
+  "crates/lunix-engine/tests/common/mod.rs",
+  "crates/lunix-engine/tests/import_recover.rs",
+  "crates/lunix-sync/tests/import_warm.rs",
+  "crates/lunix-store/src/volume.rs",
+  "crates/lunix-testkit/src/store.rs",
 ]
 
 # M2b: the widening of the model (same crate as `model`, plus its report).
