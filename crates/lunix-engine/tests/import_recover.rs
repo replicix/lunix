@@ -758,6 +758,42 @@ fn recover_complete_unchanged() {
     assert_eq!(index.mode(), IndexMode::Complete);
 }
 
+#[test]
+fn recover_reinstates_pending_from_below_the_window() {
+    // The publisher is behind by more than the window: every retained FULL is
+    // above the rollback floor, so the FULL at the floor is found in the
+    // commit store below the window, not in the retained chain.
+    let v = written(6);
+    let store = store_of(&v);
+    let tip = tip_full(&v, &store);
+    let below = lunix_format::CommitSeq(tip.chain_floor.0 - 1);
+    let bytes = CommitStore::get(&store, below).expect("commit below the window");
+    let Commit::Full(older) = v.codec.open_commit(below, &bytes).expect("open") else {
+        panic!("a FULL expected below the window");
+    };
+    assert!(!older.index_packs.is_empty());
+    *lock(&v.floor.floor) = Some(lunix_format::local::RollbackFloor {
+        max_commit_seq: below,
+        tip_hash: v.codec.object_hash(&bytes),
+    });
+    let index = Arc::new(MemIndex::new(store.mem_ids()));
+    index.mark_lost();
+    open_over(
+        &v,
+        store,
+        &Setup {
+            index: Arc::clone(&index),
+            remote: true,
+            collector: None,
+            no_footer: Vec::new(),
+        },
+    )
+    .map_err(|e| e.to_string())
+    .expect("the open finds the FULL at the floor below the window");
+    assert_eq!(index.mode(), IndexMode::Lazy);
+    assert_eq!(index.pending_runs().expect("pending"), older.index_packs);
+}
+
 // ------------------------------------------------------------------ B1b
 
 #[test]

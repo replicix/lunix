@@ -354,7 +354,32 @@ fn reinstate_lazy_state(
         Commit::Full(f) if verified.is_some_and(|v| f.common.commit_seq <= v) => Some(f),
         _ => None,
     });
-    let pending: Vec<_> = match candidate {
+    // A backlog deeper than the window leaves every retained FULL above the
+    // floor; the commits below the window are kept for the floor, so walk the
+    // commit store down from the floor to the first FULL (a commit that does
+    // not open ends the open).
+    let older = match (candidate, verified) {
+        (None, Some(v)) => {
+            let mut below: Vec<_> = d
+                .commits
+                .list()?
+                .into_iter()
+                .filter(|i| i.seq <= v)
+                .collect();
+            below.sort_unstable_by_key(|i| std::cmp::Reverse(i.seq));
+            let mut found = None;
+            for info in below {
+                let bytes = d.commits.get(info.seq)?;
+                if let Commit::Full(f) = d.commit_codec.open_commit(info.seq, &bytes)? {
+                    found = Some(f);
+                    break;
+                }
+            }
+            found
+        }
+        _ => None,
+    };
+    let pending: Vec<_> = match candidate.or(older.as_ref()) {
         Some(f) => f.index_packs.clone(),
         None => {
             let names_runs = retained
