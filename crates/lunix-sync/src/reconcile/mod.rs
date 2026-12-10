@@ -5,6 +5,8 @@
 //! | [`plan`] | [`decide`]: the case table, a pure function of the two commit stores |
 //! | `engine` | [`ReconcileEngine`]: what the online path needs of the engine |
 //! | `online` | [`apply_online`]: (a), (b), (c) with the engine open and held |
+//! | `offline` | [`apply_offline`]: (d), (e), the six destructive steps |
+//! | `audit` | [`Audit`]: what an offline run discarded, and the lines about it |
 //!
 //! # The decision comes before the engine opens
 //!
@@ -26,7 +28,9 @@
 
 pub mod plan;
 
+mod audit;
 mod engine;
+mod offline;
 mod online;
 
 use lunix_format::CommitSeq;
@@ -36,7 +40,9 @@ use lunix_iface::Error;
 use crate::chain::ChainError;
 use crate::publish::PublishError;
 
+pub use audit::{AsideCommit, Audit, JournalScan};
 pub use engine::ReconcileEngine;
+pub use offline::{apply_offline, Offline, OfflineOutcome};
 pub use online::{apply_online, Online};
 pub use plan::{decide, BelowConfig, Case, Decision};
 

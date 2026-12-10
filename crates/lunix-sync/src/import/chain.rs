@@ -42,6 +42,27 @@ pub(crate) fn discover(
 ) -> Result<Chained, ImportError> {
     let store = RemoteCommitStore::new(backend.clone());
     let (found, verified) = discover_and_verify(&store, codec, volume_hash)?;
+    let (pending, absorb) = index_lists(codec, &verified)?;
+    Ok(Chained {
+        store,
+        found,
+        verified,
+        pending,
+        absorb,
+    })
+}
+
+/// The index work a verified window implies: the runs the newest FULL names
+/// (to fetch), ascending, and every segment a window FULL introduced (whose
+/// footers the index must absorb), ascending. Import seeds them and an offline
+/// reconcile replaces the index with them.
+///
+/// # Errors
+/// [`ChainError`] for a window commit that does not open.
+pub(crate) fn index_lists(
+    codec: &dyn CommitCodec,
+    verified: &Verified,
+) -> Result<(Vec<RunId>, Vec<SegId>), ChainError> {
     let mut pending = Vec::new();
     let mut absorb = BTreeSet::new();
     for (seq, bytes) in &verified.window {
@@ -59,11 +80,5 @@ pub(crate) fn discover(
     }
     pending.sort_unstable();
     pending.dedup();
-    Ok(Chained {
-        store,
-        found,
-        verified,
-        pending,
-        absorb: absorb.into_iter().collect(),
-    })
+    Ok((pending, absorb.into_iter().collect()))
 }

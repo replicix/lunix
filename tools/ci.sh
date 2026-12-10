@@ -67,9 +67,9 @@ step "lunix-index with crashpoints: clippy and the rebuild kill tests (lead, M17
 cargo clippy -j "$jobs" -p lunix-index --all-targets --features crashpoints -- -D warnings
 cargo test -j "$jobs" -p lunix-index --features crashpoints --test rebuild_crash --test batch_crash --test merge_crash --test import_crash
 
-step "lunix-sync with crashpoints: clippy and the import kill tests (lead, M13 run D review S4)"
+step "lunix-sync with crashpoints: clippy and the import and reconcile kill tests (lead, M13 run D review S4, run E)"
 cargo clippy -j "$jobs" -p lunix-sync --all-targets --features crashpoints -- -D warnings
-cargo test -j "$jobs" -p lunix-sync --features crashpoints --test import_kill
+cargo test -j "$jobs" -p lunix-sync --features crashpoints --test import_kill --test import_reconcile_kill
 
 step "lunix-gc with crashpoints: clippy (lead, M17.A)"
 cargo clippy -j "$jobs" -p lunix-gc --all-targets --features crashpoints -- -D warnings

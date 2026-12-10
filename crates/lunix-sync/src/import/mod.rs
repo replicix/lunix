@@ -29,10 +29,10 @@ macro_rules! point {
     }};
 }
 
-mod authority;
+pub(crate) mod authority;
 mod build;
-mod chain;
-mod config;
+pub(crate) mod chain;
+pub(crate) mod config;
 pub mod error;
 mod exists;
 mod hint;
