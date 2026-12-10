@@ -363,7 +363,9 @@ impl ChunkIndex for MemIndex {
             return Ok(0);
         }
         if footers.len() > ABSORB_MAX_FOOTERS {
-            return Err(Error::invalid("absorb takes more footers than ABSORB_MAX_FOOTERS"));
+            return Err(Error::invalid(
+                "absorb takes more footers than ABSORB_MAX_FOOTERS",
+            ));
         }
         let mut order: Vec<&(SegId, FooterBody)> = footers.iter().collect();
         order.sort_unstable_by_key(|(s, _)| *s);

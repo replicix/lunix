@@ -677,13 +677,15 @@ impl RealHost<'_> {
             (Arc::new(tier.clone()), Arc::new(tier.packs()))
         }));
         let image_store = MemStore::from_image(&v.store);
-        let r = v.open_with(image_store).map_err(|e| ReconcileError::Local {
-            op: "the engine cannot open this state",
-            source: Error::Corrupt {
-                what: "engine open",
-                detail: Box::leak(e.0.to_string().into_boxed_str()),
-            },
-        })?;
+        let r = v
+            .open_with(image_store)
+            .map_err(|e| ReconcileError::Local {
+                op: "the engine cannot open this state",
+                source: Error::Corrupt {
+                    what: "engine open",
+                    detail: Box::leak(e.0.to_string().into_boxed_str()),
+                },
+            })?;
         r.store.mem_ids().observe(self.ids_high);
         Ok(r)
     }
