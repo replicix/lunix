@@ -818,7 +818,8 @@ impl ChunkIndex for MemIndex {
 
     fn rebuild(&self, segments: &[SegId], footers: &dyn SegmentFooters) -> Result<()> {
         self.faults.alive()?;
-        if lock(&self.state).image.lazy || footers.has_remote_tier() {
+        if lock(&self.state).image.lazy || lock(&self.state).image.lost || footers.has_remote_tier()
+        {
             return Err(Error::Unsupported {
                 what: "rebuild of a lazy index or of a volume with a remote tier",
             });

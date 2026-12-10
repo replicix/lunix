@@ -861,7 +861,7 @@ impl LsmIndex {
                     g.runs.clone(),
                 )
             };
-            let Some((i, j)) = window else {
+            let Some((mut i, j)) = window else {
                 return Ok(made);
             };
             // A merged run takes the newest id, so it would shadow a pending
@@ -1756,9 +1756,11 @@ impl ChunkIndex for LsmIndex {
         // A rebuild from the footers this host can read would call a partial
         // volume whole: refuse on a lazy index and on a volume with a remote
         // tier (the same predicate), until phase 5 defines it (M3.4).
-        if self.mode() == IndexMode::Lazy || footers.has_remote_tier() {
+        // The same for a lost state: a rebuild would clear it and call the
+        // index whole. A whole local volume repairs it with `catch_up` first.
+        if self.mode() == IndexMode::Lazy || footers.has_remote_tier() || self.lost_state() {
             return Err(Error::Unsupported {
-                what: "rebuild of a lazy index or of a volume with a remote tier",
+                what: "rebuild of a lazy or lost index or of a volume with a remote tier",
             });
         }
         let mut committed = self.writer();

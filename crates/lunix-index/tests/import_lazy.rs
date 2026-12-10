@@ -219,7 +219,7 @@ fn rebuild_refused_with_a_remote_tier() {
 }
 
 #[test]
-fn rebuild_clears_a_remembered_loss() {
+fn rebuild_refused_while_lost_and_catch_up_repairs() {
     let dir = tempfile::tempdir().expect("tmp");
     let ids = Ids::new();
     let first = open(dir.path(), &ids);
@@ -231,8 +231,13 @@ fn rebuild_clears_a_remembered_loss() {
     assert!(ix.lost_state());
     let f = Footers::default();
     f.add(seg(1), &[(cid(1), hint(1, 0))]);
-    ix.rebuild(&[seg(1)], &f).expect("fsck repair still works");
-    assert!(!ix.lost_state(), "a rebuilt index lost nothing");
+    let e = ix.rebuild(&[seg(1)], &f).expect_err("lost refuses");
+    assert_eq!(e.kind(), ErrorKind::Unsupported);
+    assert!(ix.lost_state(), "and nothing changed");
+    // A whole local index repairs itself from the footers it is given.
+    ix.catch_up(&[seg(1)], &f).expect("catch up");
+    assert!(!ix.lost_state(), "a whole index lost nothing any more");
+    ix.rebuild(&[seg(1)], &f).expect("now a rebuild is allowed");
 }
 
 /// Whether a run is staged (`<id>.tmp`) in the index directory.
@@ -821,12 +826,12 @@ fn staged_bytes_counts_a_run_being_staged() {
     };
     ix.adopt_run(run(3), bytes.len() as u64, &mut spy)
         .expect("adopt");
+    let whole = bytes.len() as u64;
     assert_eq!(
         spy.seen,
         vec![whole, whole],
         "the whole run is reserved from the first byte, counted"
     );
-    let whole = bytes.len() as u64;
     assert_eq!(spy.listed, vec![0, 0], "and all_runs does not list it");
     assert_eq!(ix.staged_bytes().expect("staged"), 0, "renamed: counted as a run now");
     assert_eq!(ix.all_runs().expect("all_runs").len(), 1);
