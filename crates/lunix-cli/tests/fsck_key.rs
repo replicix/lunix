@@ -123,8 +123,8 @@ fn truncate_tip_through_the_cli_makes_the_previous_commit_the_tip() {
         let aside = std::fs::read_dir(b.path("state/commits"))
             .unwrap()
             .filter_map(|e| e.ok())
-            .any(|e| e.file_name().to_string_lossy().ends_with(".damaged"));
-        assert!(aside, "the damaged commit is kept aside");
+            .any(|e| e.file_name().to_string_lossy().ends_with(".aside"));
+        assert!(aside, "the set-aside commit is kept");
     }
 }
 

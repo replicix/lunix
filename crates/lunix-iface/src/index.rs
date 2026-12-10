@@ -16,9 +16,10 @@
 //! it; an unconfirmed hit is a miss. A hit from the in-process table built from
 //! verified footers is [`Confirm::Verified`].
 
+use lunix_format::segment::FooterBody;
 use lunix_format::{ChunkId, Hint, IdPrefix, RunId, SegId};
 
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::store::SegmentFooters;
 
 /// How far an index hit can be trusted.
@@ -29,6 +30,36 @@ pub enum Confirm {
     /// Read from a persisted run: confirm before use (D17).
     Hinted,
 }
+
+/// Whether the index covers every segment its volume names.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum IndexMode {
+    /// Every run of the volume is installed and every segment is indexed.
+    Complete,
+    /// A volume imported from a bucket whose runs and segment footers are
+    /// still being fetched: a miss proves nothing, and nothing that relies on
+    /// the index being whole (GC, rebuild) may run.
+    Lazy,
+}
+
+/// Ranged reads of one index run that lives in a bucket (or any other remote
+/// place), for [`ChunkIndex::adopt_run`]. The run is checksummed block by
+/// block by the reader, so the source is trusted for bytes and nothing else.
+pub trait RunSource: Send {
+    /// Appends exactly `len` bytes starting at `offset` to `out`.
+    ///
+    /// # Errors
+    /// `NotFound` when the run is gone, `Corrupt` for a range past its end,
+    /// and whatever the transport reports otherwise.
+    fn read_range(&mut self, offset: u64, len: u64, out: &mut Vec<u8>) -> Result<()>;
+}
+
+/// The most footers one [`ChunkIndex::absorb`] call takes: the memory one call
+/// holds is bounded by it (the same 32 footers the GC's mark reads together,
+/// gc.md). A caller collects footers until their entries fill at least one run
+/// block (one run is written per call) or the work is done, never one run per
+/// footer.
+pub const ABSORB_MAX_FOOTERS: usize = 32;
 
 /// A dedup candidate.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -259,4 +290,172 @@ pub trait ChunkIndex: Send + Sync {
 
     /// Calls `f` for every entry (fsck equality checks, tests). Blocking.
     fn iter_entries(&self, f: &mut dyn FnMut(&IndexedChunk)) -> Result<()>;
+
+    /// Whether the index is [`IndexMode::Complete`]. The default is `Complete`:
+    /// an index with no lazy state is always whole.
+    fn mode(&self) -> IndexMode {
+        IndexMode::Complete
+    }
+
+    /// Whether the index may have lost its lazy state: an open found the
+    /// manifest damaged or a run gone (so `pending` may be short). A manifest
+    /// that does not exist at all is not reported: a new volume has none. The caller
+    /// with a remote tier re-derives the state from the chain
+    /// ([`ensure_pending`](Self::ensure_pending), which clears the flag). The
+    /// default is false.
+    fn lost_state(&self) -> bool {
+        false
+    }
+
+    /// The runs the volume names that are not installed yet, ascending. The
+    /// default is none.
+    ///
+    /// # Errors
+    /// Whatever reading the lazy state reports.
+    fn pending_runs(&self) -> Result<Vec<RunId>> {
+        Ok(Vec::new())
+    }
+
+    /// Installs run `id` of `len` bytes read through `src`: staged, verified
+    /// (every block checksum, the run id, the entry count, the run hash),
+    /// renamed, then one manifest swap that also removes `id` from the pending
+    /// list. A run that fails a check is refused and nothing is installed.
+    /// The default refuses.
+    ///
+    /// # Errors
+    /// `Unsupported` by default; `Corrupt` for a run that fails a check.
+    fn adopt_run(&self, id: RunId, len: u64, src: &mut dyn RunSource) -> Result<RunRef> {
+        let _ = (id, len, src);
+        Err(Error::Unsupported {
+            what: "adopt_run: this index is never lazy",
+        })
+    }
+
+    /// Installs the run file `index/<id>` that is already on this host (an
+    /// earlier pass renamed it and died before the manifest swap), verified in
+    /// place: every block checksum, the run id, the entry count and the run
+    /// hash, with no second copy staged. Then one manifest swap that also
+    /// removes `id` from the pending list. A run already installed is
+    /// returned as it is. The default refuses.
+    ///
+    /// # Errors
+    /// `Unsupported` by default; `NotFound` when there is no such file;
+    /// `Corrupt` for a file that fails a check (it is left as it is);
+    /// `Refused` when `id` is not pending.
+    fn adopt_local_run(&self, id: RunId) -> Result<RunRef> {
+        let _ = id;
+        Err(Error::Unsupported {
+            what: "adopt_local_run: this index is never lazy",
+        })
+    }
+
+    /// Writes one run from the entries of `footers` (each pair a segment and
+    /// its verified footer, at most [`ABSORB_MAX_FOOTERS`]) and installs it in
+    /// one manifest swap, then compacts like `persist`, so the run count stays
+    /// inside the level policy. The run `covers` every segment of the batch.
+    /// The entries are [`Confirm::Hinted`], never `Verified`: an entry of a
+    /// footer nobody read the extent of must be confirmed at the extent before
+    /// use. In a batch the newest segment wins, and an id already resolved to
+    /// the same or a newer segment is skipped. When nothing is left to write
+    /// the segments leave the `absorb` list in one swap instead. Returns the
+    /// entries written. The default refuses.
+    ///
+    /// # Errors
+    /// `Unsupported` by default; `Invalid` for more than [`ABSORB_MAX_FOOTERS`]
+    /// footers or one segment twice; `Corrupt` for a footer whose object id is
+    /// not its segment.
+    fn absorb(&self, footers: &[(SegId, FooterBody)]) -> Result<u64> {
+        let _ = footers;
+        Err(Error::Unsupported {
+            what: "absorb: this index is never lazy",
+        })
+    }
+
+    /// The segments whose footers the lazy index still has to absorb:
+    /// those of `window` (the segments the volume's local commits name) and of
+    /// the `absorb` list that no installed run covers, ascending. A segment an
+    /// [`absorb`](Self::absorb) call found fully superseded leaves the list
+    /// without being covered; a caller that passes `window` remembers what it
+    /// absorbed itself. The default refuses.
+    ///
+    /// # Errors
+    /// `Unsupported` by default.
+    fn absorb_todo(&self, window: &[SegId]) -> Result<Vec<SegId>> {
+        let _ = window;
+        Err(Error::Unsupported {
+            what: "absorb_todo: this index is never lazy",
+        })
+    }
+
+    /// Replaces the whole index by the lazy state: `pending` (strictly
+    /// ascending) are the runs to fetch and `absorb` (strictly ascending) the
+    /// segments whose footers must be indexed. The mode becomes
+    /// [`IndexMode::Lazy`]. The old timeline goes: installed runs (their files
+    /// are removed), the memtable, and the condemned and dropped flags. No
+    /// older manifest generation is left to fall back to. The default refuses.
+    ///
+    /// # Errors
+    /// `Unsupported` by default; `Invalid` for lists out of order.
+    fn replace_pending(&self, pending: &[RunId], absorb: &[SegId]) -> Result<()> {
+        let _ = (pending, absorb);
+        Err(Error::Unsupported {
+            what: "replace_pending: this index is never lazy",
+        })
+    }
+
+    /// Adds to the lazy state what is missing from it: every run of `pending`
+    /// that is neither installed nor pending, and every segment of `absorb`
+    /// not already listed, then sets the mode to [`IndexMode::Lazy`]. A
+    /// superset is safe. The default refuses.
+    ///
+    /// # Errors
+    /// `Unsupported` by default; `Invalid` for lists out of order.
+    fn ensure_pending(&self, pending: &[RunId], absorb: &[SegId]) -> Result<()> {
+        let _ = (pending, absorb);
+        Err(Error::Unsupported {
+            what: "ensure_pending: this index is never lazy",
+        })
+    }
+
+    /// Ends the lazy state in one manifest swap. Allowed only when no run is
+    /// pending and every segment of the `absorb` list is covered by an
+    /// installed run; otherwise `Refused`. The default refuses.
+    ///
+    /// # Errors
+    /// `Unsupported` by default; `Refused` while work is outstanding.
+    fn finish_lazy(&self) -> Result<()> {
+        Err(Error::Unsupported {
+            what: "finish_lazy: this index is never lazy",
+        })
+    }
+
+    /// [`catch_up`](Self::catch_up) for a volume whose segments may live in a
+    /// bucket: it inserts the entries of the footers of `segments` that the
+    /// manifest does not cover and nothing else. It never drops an entry and
+    /// never retires a segment, and a `NotFound` footer is an error to the
+    /// caller. The default refuses.
+    ///
+    /// # Errors
+    /// `Unsupported` by default; `NotFound` from `footers`.
+    fn catch_up_local(
+        &self,
+        segments: &[SegId],
+        footers: &dyn SegmentFooters,
+    ) -> Result<CatchUpReport> {
+        let _ = (segments, footers);
+        Err(Error::Unsupported {
+            what: "catch_up_local: this index has no remote tier",
+        })
+    }
+
+    /// Bytes of run files being staged (`index/<id>.tmp`) that `all_runs` does
+    /// not list, so the space ledger can count them: the whole length a run
+    /// will have, from the first byte. The default is 0.
+    ///
+    /// # Errors
+    /// Whatever listing the directory reports; the caller then leaves the
+    /// ledger alone.
+    fn staged_bytes(&self) -> Result<u64> {
+        Ok(0)
+    }
 }

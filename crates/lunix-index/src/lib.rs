@@ -15,6 +15,17 @@
 //!   order, the condemned segments and the dropped segments, replaced
 //!   atomically. It is local only and not a frozen format.
 //!
+//! # Lazy state
+//!
+//! A volume imported from a bucket starts with no runs: the manifest names
+//! the runs to fetch (`pending`), the segments to index (`absorb`) and says
+//! `lazy` ([`ChunkIndex::mode`]). A miss proves nothing while it is set. No
+//! door may turn it off by accident: every fallback of `open` keeps the state
+//! of the newest manifest that decodes, `seed_pending` and `replace_pending`
+//! leave no older generation behind, a damaged manifest is remembered in
+//! the durable `lost` bit ([`ChunkIndex::lost_state`]) until the engine
+//! re-derives the state from the chain, and `rebuild` refuses.
+//!
 //! # The persist rule
 //!
 //! `persist(upto)` writes a run with, for every id, its newest known location
@@ -63,18 +74,21 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use lunix_format::index_run::IndexEntry;
+use lunix_format::segment::FooterBody;
 use lunix_format::{ChunkId, Hint, IdLen, IdPrefix, ObjId, RunId, SegId};
 use lunix_iface::crashpoint;
 use lunix_iface::index::{
     ensure_ascending, ensure_prefixes_ascending, CatchUpReport, ChunkIndex, Confirm, DedupHit,
-    IndexReadStats, IndexedChunk, RunRef,
+    IndexMode, IndexReadStats, IndexedChunk, RunRef, RunSource, ABSORB_MAX_FOOTERS,
 };
 use lunix_iface::store::{IdAllocator, SegmentFooters};
 use lunix_iface::{Error, ErrorKind, Result};
 
 use manifest::{Manifest, RunMeta};
 use merge::{Merge, Source};
-use run::{prefix_bounds, run_path, sync_dir, Reads, Run, RunWriter};
+use run::{prefix_bounds, run_path, stage_remote, sync_dir, Reads, Run, RunWriter};
+
+pub use run::check_remote_trailer;
 
 /// Tuning that tests lower; the defaults are the documented ones.
 #[derive(Clone, Copy, Debug)]
@@ -105,6 +119,11 @@ pub struct OpenReport {
     pub fell_back: bool,
     /// Runs that were named but failed validation.
     pub discarded_runs: Vec<RunId>,
+    /// The open could not tell whether the lazy state (`pending`, `lazy`) of
+    /// the newest manifest survived: it did not decode, or none did. The
+    /// state of the newest manifest that decodes is kept; the engine
+    /// re-derives the rest from the chain (`ChunkIndex::lost_state`).
+    pub lazy_unknown: bool,
 }
 
 /// Hashes a chunk id with `xxh3`: ids are already hashes, but a volume with a
@@ -136,6 +155,11 @@ struct Inner {
     runs: Vec<Arc<Run>>,
     condemned: BTreeSet<SegId>,
     dropped: BTreeSet<SegId>,
+    /// The lazy state of the manifest (`manifest.rs`), mirrored so that
+    /// readers need not take `committed`. Ascending.
+    pending: Vec<RunId>,
+    lazy: bool,
+    lost: bool,
 }
 
 /// The index over a directory. See the crate docs.
@@ -200,6 +224,23 @@ thread_local! {
     /// Called between the two guards of the `Torn` mutant.
     pub(crate) static TEAR: std::cell::RefCell<Option<Box<dyn Fn()>>> =
         const { std::cell::RefCell::new(None) };
+    /// Called by `absorb` at `"keep"` (inside the keep pass, before the first
+    /// lookup) and `"after_keep"` (between the pass and the allocation of the
+    /// run's id), with `committed` held.
+    pub(crate) static ABSORB_HOOK: std::cell::RefCell<Option<AbsorbHook>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+type AbsorbHook = Box<dyn Fn(&'static str)>;
+
+#[cfg(test)]
+fn absorb_hook(at: &'static str) {
+    ABSORB_HOOK.with(|h| {
+        if let Some(f) = h.borrow().as_ref() {
+            f(at);
+        }
+    });
 }
 
 /// A consistent copy of what a batched lookup needs besides the memtable.
@@ -261,29 +302,102 @@ impl std::fmt::Debug for LsmIndex {
     }
 }
 
+// What the durable steps did, in order (tests only): the power-loss model of
+// `seed_pending_is_durable_before_it_returns` reads it.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static IO_LOG: std::cell::RefCell<Vec<String>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Records one durable step (compiled out of a release or non-test build).
+pub(crate) fn note(_event: impl FnOnce() -> String) {
+    #[cfg(test)]
+    IO_LOG.with(|l| l.borrow_mut().push(_event()));
+}
+
+fn base_name(p: &Path) -> String {
+    p.file_name()
+        .map_or_else(String::new, |n| n.to_string_lossy().into_owned())
+}
+
 fn write_synced(path: &Path, bytes: &[u8]) -> Result<()> {
     let mut f = fs::File::create(path)?;
     f.write_all(bytes)?;
     f.sync_all()?;
+    note(|| format!("fsync file {}", base_name(path)));
     Ok(())
+}
+
+/// What happens to the generation a swap replaces.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Prev {
+    /// It becomes `manifest.prev`, one generation to fall back to.
+    Keep,
+    /// No older generation is left to fall back to (M3.1): `manifest.prev` is
+    /// removed before the new manifest is renamed into place, so a crash never
+    /// brings the old timeline back after the new manifest is in place. Used
+    /// where the old generation belongs to another timeline or predates the
+    /// lazy state. A crash after the removal leaves the old manifest alone (a
+    /// state the caller's next attempt replaces again), a crash before it
+    /// leaves both.
+    Drop,
 }
 
 /// Replaces the manifest durably, keeping the generation it replaces as
 /// `manifest.prev`.
-fn swap_manifest(dir: &Path, committed: &mut Manifest, mut new: Manifest) -> Result<()> {
+fn swap_manifest(dir: &Path, committed: &mut Manifest, new: Manifest) -> Result<()> {
+    swap_manifest_with(dir, committed, new, Prev::Keep)
+}
+
+/// [`swap_manifest`] that leaves no older generation (`Prev::Drop`).
+fn swap_manifest_fresh(dir: &Path, committed: &mut Manifest, new: Manifest) -> Result<()> {
+    swap_manifest_with(dir, committed, new, Prev::Drop)
+}
+
+fn swap_manifest_with(
+    dir: &Path,
+    committed: &mut Manifest,
+    mut new: Manifest,
+    prev: Prev,
+) -> Result<()> {
     new.generation = committed.generation.checked_add(1).ok_or(Error::Refused {
         why: "manifest generation exhausted",
     })?;
     let tmp = dir.join("manifest.tmp");
     write_synced(&tmp, &new.encode())?;
     crashpoint!("index.before_manifest_swap");
-    let prev_tmp = dir.join("manifest.prev.tmp");
-    write_synced(&prev_tmp, &committed.encode())?;
-    fs::rename(&prev_tmp, dir.join("manifest.prev"))?;
+    match prev {
+        Prev::Keep => {
+            let prev_tmp = dir.join("manifest.prev.tmp");
+            write_synced(&prev_tmp, &committed.encode())?;
+            fs::rename(&prev_tmp, dir.join("manifest.prev"))?;
+        }
+        Prev::Drop => {
+            match fs::remove_file(dir.join("manifest.prev")) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
+            sync_dir(dir)?;
+        }
+    }
     fs::rename(&tmp, dir.join("manifest"))?;
+    note(|| "rename manifest.tmp -> manifest".to_owned());
     sync_dir(dir)?;
     crashpoint!("index.after_manifest_swap");
     *committed = new;
+    Ok(())
+}
+
+/// The lists of the lazy state must be strictly ascending.
+fn check_lazy_lists(pending: &[RunId], absorb: &[SegId]) -> Result<()> {
+    if pending.windows(2).any(|w| w[0] >= w[1]) {
+        return Err(Error::invalid("pending runs must strictly ascend"));
+    }
+    if absorb.windows(2).any(|w| w[0] >= w[1]) {
+        return Err(Error::invalid("absorb segments must strictly ascend"));
+    }
     Ok(())
 }
 
@@ -293,6 +407,16 @@ fn meta_of(r: &Run) -> RunMeta {
         size: r.size,
         entries: r.entries,
     }
+}
+
+/// Inserts `item` at the place its run id belongs. Runs and their manifest
+/// entries are kept in `RunId` order: a fetched run is older than the runs
+/// written here, and the commit format refuses an `index_packs` list that does
+/// not ascend (`commit.rs`), so nothing may be pushed at the end by habit.
+fn insert_by_id<T>(v: &mut Vec<T>, item: T, id_of: impl Fn(&T) -> RunId) {
+    let id = id_of(&item);
+    let at = v.partition_point(|x| id_of(x) < id);
+    v.insert(at, item);
 }
 
 fn run_ref(r: &Run) -> RunRef {
@@ -331,6 +455,23 @@ fn resolve(inner: &Inner, id: &ChunkId) -> Result<Option<(Hint, Confirm)>> {
                 return Ok(None);
             }
             return Ok(Some((hint_of(&e), Confirm::Hinted)));
+        }
+    }
+    Ok(None)
+}
+
+/// The newest location of `id` in the **runs** alone, the memtable not looked
+/// at: what `absorb` compares against. A memtable entry may name a segment no
+/// durable FULL names yet (a crash drops it and the orphan sweep deletes the
+/// segment), so it is no reason to leave an older, durable location out of a
+/// run. The memtable still wins at lookup.
+fn resolve_runs(snap: &Snap, id: &ChunkId) -> Result<Option<Hint>> {
+    for run in snap.runs.iter().rev() {
+        if let Some(e) = run.lookup(id)? {
+            if snap.dropped.contains(&e.seg) {
+                return Ok(None);
+            }
+            return Ok(Some(hint_of(&e)));
         }
     }
     Ok(None)
@@ -484,13 +625,21 @@ impl LsmIndex {
             }
         }
         let mut manifest_files_bad = false;
+        let mut newest_bad = false;
+        let mut newest_present = false;
         let mut cands: Vec<Manifest> = Vec::new();
         for name in ["manifest", "manifest.prev"] {
             match fs::read(dir.join(name)) {
-                Ok(b) => match Manifest::decode(&b) {
-                    Ok(m) => cands.push(m),
-                    Err(_) => manifest_files_bad = true,
-                },
+                Ok(b) => {
+                    newest_present |= name == "manifest";
+                    match Manifest::decode(&b) {
+                        Ok(m) => cands.push(m),
+                        Err(_) => {
+                            manifest_files_bad = true;
+                            newest_bad |= name == "manifest";
+                        }
+                    }
+                }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => return Err(e.into()),
             }
@@ -498,9 +647,13 @@ impl LsmIndex {
         cands.sort_by_key(|m| std::cmp::Reverse(m.generation));
         cands.dedup_by_key(|m| m.generation);
 
+        // `manifest` itself is damaged or missing while an older one decodes:
+        // its lazy state is unknown, what follows is the older one's.
+        let unknown = newest_bad || (!newest_present && !cands.is_empty());
         let mut report = OpenReport {
             manifest_found: !cands.is_empty(),
-            fell_back: manifest_files_bad,
+            fell_back: manifest_files_bad || unknown,
+            lazy_unknown: unknown,
             ..OpenReport::default()
         };
         let (committed, runs) = match cands.first() {
@@ -533,6 +686,11 @@ impl LsmIndex {
                             runs: good.iter().map(|r| meta_of(r)).collect(),
                             condemned: newest.condemned.clone(),
                             dropped,
+                            // No fallback door loses the lazy state (M3.2).
+                            pending: newest.pending.clone(),
+                            absorb: newest.absorb.clone(),
+                            lazy: newest.lazy,
+                            lost: newest.lost,
                         },
                         good,
                     )
@@ -540,17 +698,28 @@ impl LsmIndex {
             }
         };
         let mut committed = committed;
+        // Runs that were named and are gone, or a manifest whose lazy state
+        // is unknown: the pending list may be short. Durable, so that a crash
+        // before the engine's re-derivation does not forget it (the next open
+        // would see a clean manifest).
+        if !report.discarded_runs.is_empty() || report.lazy_unknown {
+            committed.lost = true;
+        }
         if report.fell_back {
             // Put a clean manifest on disk at once so that the damaged one can
             // never become `manifest.prev` of a later swap.
             let same = committed.clone();
             swap_manifest(&dir, &mut committed, same)?;
         }
+        report.lazy_unknown |= committed.lost;
         report.generation = committed.generation;
         let inner = Inner {
             condemned: committed.condemned.clone(),
             dropped: committed.dropped.clone(),
             runs,
+            pending: committed.pending.clone(),
+            lazy: committed.lazy,
+            lost: committed.lost,
             ..Inner::default()
         };
         Ok(Self {
@@ -563,6 +732,37 @@ impl LsmIndex {
             report,
             stats: ReadCounters::default(),
         })
+    }
+
+    /// Writes the first manifest of a volume imported from a bucket: no runs,
+    /// the runs to fetch (`pending`, strictly ascending) and the segments to
+    /// index (`absorb`, strictly ascending), mode [`IndexMode::Lazy`]. No older
+    /// generation is left (`manifest.prev` is removed). Open the index after.
+    ///
+    /// # Errors
+    /// `Refused` when `root/index/` already holds a manifest (an import starts
+    /// from nothing); `Invalid` for lists out of order; `Io`.
+    pub fn seed_pending(root: &Path, pending: &[RunId], absorb: &[SegId]) -> Result<()> {
+        check_lazy_lists(pending, absorb)?;
+        let dir = root.join("index");
+        fs::create_dir_all(&dir)?;
+        // The new `index/` entry must survive a power loss too.
+        sync_dir(root)?;
+        for name in ["manifest", "manifest.prev"] {
+            if dir.join(name).exists() {
+                return Err(Error::Refused {
+                    why: "seed_pending: the index already has a manifest",
+                });
+            }
+        }
+        let mut committed = Manifest::default();
+        let next = Manifest {
+            pending: pending.to_vec(),
+            absorb: absorb.to_vec(),
+            lazy: true,
+            ..Manifest::default()
+        };
+        swap_manifest_fresh(&dir, &mut committed, next)
     }
 
     /// What `open` found.
@@ -703,9 +903,20 @@ impl LsmIndex {
                     g.runs.clone(),
                 )
             };
-            let Some((i, j)) = window else {
+            let Some((mut i, j)) = window else {
                 return Ok(made);
             };
+            // A merged run takes the newest id, so it would shadow a pending
+            // run once that arrives, though the pending run is newer than the
+            // older runs it merged. While runs are pending a window starts
+            // above the highest pending id; local runs always qualify.
+            if let Some(&top) = committed.pending.last() {
+                let lo = runs.partition_point(|r| r.id < top);
+                i = i.max(lo);
+                if runs.len().saturating_sub(i) < 2 {
+                    return Ok(made);
+                }
+            }
             // Fail closed: a merge that is not a newest suffix, or whose run
             // would not carry the newest id, is a failed persist (it retries),
             // not a manifest the commit path cannot list.
@@ -716,8 +927,10 @@ impl LsmIndex {
             }
             let all = i == 0 && j == runs.len();
             // Dropped entries are purged only when no older run can hold an
-            // older copy of the same id that the purge would resurrect.
-            let purge = i == 0;
+            // older copy of the same id that the purge would resurrect. A run
+            // still to be fetched is such a run, however old its id: no purge
+            // and no clearing of `dropped` while one is pending.
+            let purge = i == 0 && committed.pending.is_empty();
             let dropped = committed.dropped.clone();
             let mut covered = BTreeSet::new();
             let mut expected = 0u64;
@@ -753,13 +966,13 @@ impl LsmIndex {
             let new_run = w.finish(&covered)?.map(Arc::new);
             let mut next = committed.clone();
             next.runs.splice(i..j, new_run.iter().map(|r| meta_of(r)));
-            if all {
+            if all && purge {
                 next.dropped.clear();
             }
             swap_manifest(&self.dir, committed, next)?;
             let mut g = self.wr();
             g.runs.splice(i..j, new_run.iter().cloned());
-            if all {
+            if all && purge {
                 g.dropped.clear();
             }
             drop(g);
@@ -823,6 +1036,376 @@ impl LsmIndex {
 }
 
 impl ChunkIndex for LsmIndex {
+    fn mode(&self) -> IndexMode {
+        if self.rd().lazy {
+            IndexMode::Lazy
+        } else {
+            IndexMode::Complete
+        }
+    }
+
+    fn pending_runs(&self) -> Result<Vec<RunId>> {
+        Ok(self.rd().pending.clone())
+    }
+
+    fn lost_state(&self) -> bool {
+        self.rd().lost
+    }
+
+    fn adopt_run(&self, id: RunId, len: u64, src: &mut dyn RunSource) -> Result<RunRef> {
+        {
+            let g = self.rd();
+            if let Some(r) = g.runs.iter().find(|r| r.id == id) {
+                return Ok(run_ref(r));
+            }
+            if g.pending.binary_search(&id).is_err() {
+                return Err(Error::Refused {
+                    why: "adopt_run: the run is not pending",
+                });
+            }
+        }
+        // Staged with no lock held: the fetch is slow and nothing else needs
+        // the index meanwhile.
+        let (run, tmp) = stage_remote(&self.dir, id, len, src)?;
+        let mut c = self.writer();
+        if c.pending.binary_search(&id).is_err() {
+            // `replace_pending` ran while the run was fetched: the run
+            // belongs to a timeline that is gone.
+            fs::remove_file(&tmp)?;
+            return Err(Error::Refused {
+                why: "adopt_run: the run is no longer pending",
+            });
+        }
+        fs::rename(&tmp, run_path(&self.dir, id))?;
+        sync_dir(&self.dir)?;
+        crashpoint!("index.adopt.after_rename");
+        let run = Arc::new(run);
+        let mut next = c.clone();
+        next.pending.retain(|p| *p != id);
+        insert_by_id(&mut next.runs, meta_of(&run), |m| m.id);
+        swap_manifest(&self.dir, &mut c, next)?;
+        crashpoint!("index.adopt.after_swap");
+        let out = run_ref(&run);
+        let mut g = self.wr();
+        g.pending.retain(|p| *p != id);
+        insert_by_id(&mut g.runs, run, |r| r.id);
+        Ok(out)
+    }
+
+    fn adopt_local_run(&self, id: RunId) -> Result<RunRef> {
+        {
+            let g = self.rd();
+            if let Some(r) = g.runs.iter().find(|r| r.id == id) {
+                return Ok(run_ref(r));
+            }
+            if g.pending.binary_search(&id).is_err() {
+                return Err(Error::Refused {
+                    why: "adopt_local_run: the run is not pending",
+                });
+            }
+        }
+        let path = run_path(&self.dir, id);
+        if !path.exists() {
+            return Err(Error::not_found("index run"));
+        }
+        // Verified where it lies: the file was fsynced and renamed by the
+        // pass that left it, and `open_path` checks it end to end.
+        let run = Arc::new(Run::open_path(&path, id)?);
+        let mut c = self.writer();
+        if c.pending.binary_search(&id).is_err() {
+            return Err(Error::Refused {
+                why: "adopt_local_run: the run is no longer pending",
+            });
+        }
+        let mut next = c.clone();
+        next.pending.retain(|p| *p != id);
+        insert_by_id(&mut next.runs, meta_of(&run), |m| m.id);
+        swap_manifest(&self.dir, &mut c, next)?;
+        crashpoint!("index.adopt_local.after_swap");
+        let out = run_ref(&run);
+        let mut g = self.wr();
+        g.pending.retain(|p| *p != id);
+        insert_by_id(&mut g.runs, run, |r| r.id);
+        Ok(out)
+    }
+
+    fn absorb(&self, footers: &[(SegId, FooterBody)]) -> Result<u64> {
+        if footers.is_empty() {
+            return Ok(0);
+        }
+        if footers.len() > ABSORB_MAX_FOOTERS {
+            return Err(Error::invalid(
+                "absorb takes more footers than ABSORB_MAX_FOOTERS",
+            ));
+        }
+        let mut order: Vec<&(SegId, FooterBody)> = footers.iter().collect();
+        order.sort_unstable_by_key(|(s, _)| *s);
+        if order.windows(2).any(|w| w[0].0 == w[1].0) {
+            return Err(Error::invalid("absorb names a segment twice"));
+        }
+        // Ascending segment order: the newest copy of an id overwrites.
+        let mut picks: BTreeMap<ChunkId, Hint> = BTreeMap::new();
+        for (seg, fb) in &order {
+            if fb.object_id != *seg {
+                return Err(Error::Corrupt {
+                    what: "segment footer",
+                    detail: "object id differs from the segment",
+                });
+            }
+            for e in &fb.entries {
+                let hint = Hint {
+                    seg: *seg,
+                    off: e.off,
+                    clen: e.clen,
+                };
+                picks.insert(e.chunk_id, hint);
+            }
+        }
+        // `committed` is held from here to the end, merge included, and that
+        // is deliberate: the keep pass compares against the run set and the
+        // run takes the id allocated after it. A persist or a merge that
+        // landed in between would give a run with a lower id and a newer
+        // segment, or a merged run with a higher id, that the absorb run then
+        // shadows or is shadowed by: the newer segment must win. A cut's
+        // `persist` therefore waits for one batch plus any merge it starts.
+        let mut c = self.writer();
+        // Skipped: an id that a run already holds in the same or a newer
+        // segment (never because of a memtable hit: it may not be durable).
+        // The lookups run on a snapshot, with no `inner` guard held (a waiting
+        // `insert` would stop every reader behind a cold lookup). It is exact:
+        // every change of the run set needs `committed`.
+        let snap = snapshot(&self.rd());
+        let keep: Vec<(ChunkId, Hint)> = {
+            let mut keep = Vec::with_capacity(picks.len());
+            #[cfg(test)]
+            absorb_hook("keep");
+            for (id, hint) in picks {
+                if resolve_runs(&snap, &id)?.is_none_or(|cur| cur.seg < hint.seg) {
+                    keep.push((id, hint));
+                }
+            }
+            keep
+        };
+        drop(snap);
+        #[cfg(test)]
+        absorb_hook("after_keep");
+        let segs: Vec<SegId> = order.iter().map(|(s, _)| *s).collect();
+        if keep.is_empty() {
+            // Every entry is superseded by a run: the work is done, and the
+            // list says so.
+            let mut next = c.clone();
+            next.absorb.retain(|s| !segs.contains(s));
+            if next.absorb != c.absorb {
+                swap_manifest(&self.dir, &mut c, next)?;
+            }
+            return Ok(0);
+        }
+        let id = self.ids.allocate()?;
+        let mut w = RunWriter::create(&self.dir, id, keep.len() as u64)?;
+        for (cid, hint) in &keep {
+            w.push(&entry_of(*cid, *hint))?;
+        }
+        // Covered: every segment of the batch, the ones whose entries were all
+        // superseded included (their work is done too).
+        let run = w
+            .finish(&segs)?
+            .ok_or(Error::invalid("absorb produced an empty run"))?;
+        let mut next = c.clone();
+        insert_by_id(&mut next.runs, meta_of(&run), |m| m.id);
+        swap_manifest(&self.dir, &mut c, next)?;
+        crashpoint!("index.absorb.after_swap");
+        insert_by_id(&mut self.wr().runs, Arc::new(run), |r| r.id);
+        self.compact_locked(&mut c)?;
+        Ok(keep.len() as u64)
+    }
+
+    fn absorb_todo(&self, window: &[SegId]) -> Result<Vec<SegId>> {
+        let c = self.writer();
+        let covered: BTreeSet<SegId> = self
+            .rd()
+            .runs
+            .iter()
+            .flat_map(|r| r.covered.iter().copied())
+            .collect();
+        Ok(window
+            .iter()
+            .chain(c.absorb.iter())
+            .copied()
+            .filter(|s| !covered.contains(s))
+            .collect::<BTreeSet<SegId>>()
+            .into_iter()
+            .collect())
+    }
+
+    fn ensure_pending(&self, pending: &[RunId], absorb: &[SegId]) -> Result<()> {
+        check_lazy_lists(pending, absorb)?;
+        let mut c = self.writer();
+        let mut next = c.clone();
+        for &id in pending {
+            if next.runs.iter().all(|r| r.id != id) && next.pending.binary_search(&id).is_err() {
+                insert_by_id(&mut next.pending, id, |x| *x);
+            }
+        }
+        for &seg in absorb {
+            if next.absorb.binary_search(&seg).is_err() {
+                insert_by_id(&mut next.absorb, seg, |x| *x);
+            }
+        }
+        next.lazy = true;
+        // The caller re-derived what a damaged manifest may have lost.
+        next.lost = false;
+        if next == *c {
+            return Ok(());
+        }
+        // No older generation: it may be a manifest from before the state.
+        swap_manifest_fresh(&self.dir, &mut c, next)?;
+        let mut g = self.wr();
+        g.pending = c.pending.clone();
+        g.lazy = true;
+        g.lost = false;
+        Ok(())
+    }
+
+    fn finish_lazy(&self) -> Result<()> {
+        let mut c = self.writer();
+        if !c.lazy {
+            return Ok(());
+        }
+        if c.lost {
+            return Err(Error::Refused {
+                why: "finish_lazy: the lazy state may have been lost",
+            });
+        }
+        if !c.pending.is_empty() {
+            return Err(Error::Refused {
+                why: "finish_lazy: runs are still pending",
+            });
+        }
+        let covered: BTreeSet<SegId> = self
+            .rd()
+            .runs
+            .iter()
+            .flat_map(|r| r.covered.iter().copied())
+            .collect();
+        if c.absorb.iter().any(|s| !covered.contains(s)) {
+            return Err(Error::Refused {
+                why: "finish_lazy: segments are not indexed yet",
+            });
+        }
+        let mut next = c.clone();
+        next.lazy = false;
+        next.absorb.clear();
+        crashpoint!("index.finish.before_swap");
+        swap_manifest(&self.dir, &mut c, next)?;
+        crashpoint!("index.finish.after_swap");
+        self.wr().lazy = false;
+        Ok(())
+    }
+
+    fn staged_bytes(&self) -> Result<u64> {
+        let mut sum = 0u64;
+        for ent in fs::read_dir(&self.dir)? {
+            let ent = ent?;
+            let staged = ent
+                .file_name()
+                .to_str()
+                .and_then(|n| n.strip_suffix(".tmp"))
+                .is_some_and(|stem| stem.parse::<ObjId>().is_ok());
+            if !staged {
+                continue;
+            }
+            match ent.metadata() {
+                Ok(m) => sum = sum.saturating_add(m.len()),
+                // Renamed or removed since the listing: no longer staged.
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(sum)
+    }
+
+    fn catch_up_local(
+        &self,
+        segments: &[SegId],
+        footers: &dyn SegmentFooters,
+    ) -> Result<CatchUpReport> {
+        let covered: BTreeSet<SegId> = self
+            .rd()
+            .runs
+            .iter()
+            .flat_map(|r| r.covered.iter().copied())
+            .collect();
+        let named: BTreeSet<SegId> = segments.iter().copied().collect();
+        let mut report = CatchUpReport::default();
+        for &seg in named.iter().filter(|s| !covered.contains(s)) {
+            // No lock across the footer read (it may be a bucket GET), and
+            // `NotFound` is the caller's error: with a remote tier a footer
+            // not found is not proof that the segment is gone, so nothing is
+            // dropped or retired here.
+            let fb = footers.segment_footer(seg)?;
+            if fb.object_id != seg {
+                return Err(Error::Corrupt {
+                    what: "segment footer",
+                    detail: "object id differs from the segment",
+                });
+            }
+            let mut g = self.wr();
+            for e in &fb.entries {
+                let hint = Hint {
+                    seg,
+                    off: e.off,
+                    clen: e.clen,
+                };
+                if resolve(&g, &e.chunk_id)?.is_none_or(|(h, _)| h.seg < seg) {
+                    put(&mut g, e.chunk_id, hint);
+                    report.inserted += 1;
+                }
+            }
+        }
+        Ok(report)
+    }
+
+    fn replace_pending(&self, pending: &[RunId], absorb: &[SegId]) -> Result<()> {
+        check_lazy_lists(pending, absorb)?;
+        let mut c = self.writer();
+        let old: Vec<RunId> = c.runs.iter().map(|r| r.id).collect();
+        // The old timeline goes: its runs, memtable, and the flags that
+        // belong to it (condemned, dropped). Nothing of it may answer a
+        // lookup or be named by the next FULL.
+        let next = Manifest {
+            generation: c.generation,
+            runs: Vec::new(),
+            condemned: BTreeSet::new(),
+            dropped: BTreeSet::new(),
+            pending: pending.to_vec(),
+            absorb: absorb.to_vec(),
+            lazy: true,
+            lost: false,
+        };
+        swap_manifest_fresh(&self.dir, &mut c, next)?;
+        {
+            let mut g = self.wr();
+            g.mem.clear();
+            g.shadow.clear();
+            g.runs.clear();
+            g.condemned.clear();
+            g.dropped.clear();
+            g.pending = pending.to_vec();
+            g.lazy = true;
+            g.lost = false;
+        }
+        // Unreferenced now; a crash before the unlink leaves files no
+        // manifest names.
+        for id in old {
+            match fs::remove_file(run_path(&self.dir, id)) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        sync_dir(&self.dir)
+    }
+
     fn get_for_dedup(&self, id: &ChunkId) -> Result<Option<DedupHit>> {
         let g = self.rd();
         Ok(resolve(&g, id)?
@@ -1109,10 +1692,10 @@ impl ChunkIndex for LsmIndex {
                 .finish(&covered)?
                 .ok_or(Error::invalid("persist produced an empty run"))?;
             let mut next = committed.clone();
-            next.runs.push(meta_of(&run));
+            insert_by_id(&mut next.runs, meta_of(&run), |m| m.id);
             swap_manifest(&self.dir, &mut committed, next)?;
             let mut g = self.wr();
-            g.runs.push(Arc::new(run));
+            insert_by_id(&mut g.runs, Arc::new(run), |r| r.id);
             for p in picks {
                 let unchanged = g.mem.get(&p.id) == Some(&p.cur)
                     && g.shadow.get(&p.id).map_or(0, Vec::len) == p.chain_len;
@@ -1147,7 +1730,25 @@ impl ChunkIndex for LsmIndex {
     }
 
     fn runs(&self) -> Result<Vec<RunRef>> {
-        Ok(self.rd().runs.iter().map(|r| run_ref(r)).collect())
+        // The ids the next FULL will name: the installed runs and the ones
+        // still to be fetched (they are in the bucket and must stay named),
+        // merged by id so the list is strictly ascending.
+        let g = self.rd();
+        let mut out: Vec<RunRef> = g.runs.iter().map(|r| run_ref(r)).collect();
+        for &id in &g.pending {
+            if out.iter().all(|r| r.id != id) {
+                insert_by_id(
+                    &mut out,
+                    RunRef {
+                        id,
+                        size_bytes: 0,
+                        entries: 0,
+                    },
+                    |r| r.id,
+                );
+            }
+        }
+        Ok(out)
     }
 
     fn all_runs(&self) -> Result<Vec<RunRef>> {
@@ -1253,10 +1854,29 @@ impl ChunkIndex for LsmIndex {
         };
         report.dropped = self.count_entries(&gone)?;
         self.retire_locked(&mut committed, &gone, false)?;
+        // A whole index is re-derived from the footers named, which repairs
+        // what a damaged manifest lost; a lazy one is repaired by the engine
+        // from the chain (`ensure_pending`), never here.
+        if committed.lost && !committed.lazy && committed.pending.is_empty() {
+            let mut next = committed.clone();
+            next.lost = false;
+            swap_manifest(&self.dir, &mut committed, next)?;
+            self.wr().lost = false;
+        }
         Ok(report)
     }
 
     fn rebuild(&self, segments: &[SegId], footers: &dyn SegmentFooters) -> Result<()> {
+        // A rebuild from the footers this host can read would call a partial
+        // volume whole: refuse on a lazy index and on a volume with a remote
+        // tier (the same predicate), until phase 5 defines it (M3.4).
+        // The same for a lost state: a rebuild would clear it and call the
+        // index whole. A whole local volume repairs it with `catch_up` first.
+        if self.mode() == IndexMode::Lazy || footers.has_remote_tier() || self.lost_state() {
+            return Err(Error::Unsupported {
+                what: "rebuild of a lazy or lost index or of a volume with a remote tier",
+            });
+        }
         let mut committed = self.writer();
         let ordered: BTreeSet<SegId> = segments.iter().copied().collect();
         let mut mem: BTreeMap<ChunkId, Hint> = BTreeMap::new();
@@ -1302,12 +1922,15 @@ impl ChunkIndex for LsmIndex {
         let mut next = committed.clone();
         next.runs = new_runs.iter().map(meta_of).collect();
         next.dropped.clear();
+        // The whole index is now derived from footers: nothing is lost any more.
+        next.lost = false;
         swap_manifest(&self.dir, &mut committed, next)?;
         let mut g = self.wr();
         g.mem.clear();
         g.shadow.clear();
         g.runs = new_runs.into_iter().map(Arc::new).collect();
         g.dropped.clear();
+        g.lost = false;
         Ok(())
     }
 
@@ -1354,5 +1977,258 @@ impl ChunkIndex for LsmIndex {
             });
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod lazy_tests {
+    use super::*;
+
+    fn mk(dir: &Path, n: u64) -> Arc<Run> {
+        let id = ObjId::new(0, n).expect("id");
+        let mut w = RunWriter::create(dir, id, 1).expect("create");
+        let seg = ObjId::new(0, 1).expect("seg");
+        w.push(&IndexEntry {
+            chunk_id: ChunkId([u8::try_from(n % 251).expect("small"); 32]),
+            seg,
+            off: 0,
+            clen: 1,
+        })
+        .expect("push");
+        Arc::new(w.finish(&[seg]).expect("finish").expect("one entry"))
+    }
+
+    /// A fetched run is older than the runs written here: it goes where its
+    /// id belongs, at the front, in the middle or at the end, never pushed.
+    #[test]
+    fn adopt_inserts_by_id() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let mut v = vec![mk(dir.path(), 10), mk(dir.path(), 30)];
+        insert_by_id(&mut v, mk(dir.path(), 20), |r| r.id);
+        insert_by_id(&mut v, mk(dir.path(), 5), |r| r.id);
+        insert_by_id(&mut v, mk(dir.path(), 40), |r| r.id);
+        let ids: Vec<u64> = v.iter().map(|r| r.id.raw()).collect();
+        assert!(ids.windows(2).all(|w| w[0] < w[1]), "ascending: {ids:?}");
+        assert_eq!(ids.len(), 5);
+        let mut metas = vec![meta_of(&v[0]), meta_of(&v[4])];
+        insert_by_id(&mut metas, meta_of(&v[2]), |m| m.id);
+        assert_eq!(metas[1].id, v[2].id, "manifest entries too");
+    }
+
+    /// A power-loss model of the seed: every step the new volume's index
+    /// depends on is fsynced, in the order that makes it durable, before
+    /// `seed_pending` returns: the `index/` entry in its parent, the staged
+    /// manifest file, and (after the rename into place) the directory that
+    /// holds it. A kill cannot show a missing fsync; the log can.
+    #[test]
+    fn seed_pending_is_durable_before_it_returns() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let root = base_name(dir.path());
+        IO_LOG.with(|l| l.borrow_mut().clear());
+        LsmIndex::seed_pending(
+            dir.path(),
+            &[ObjId::new(0, 3).expect("run")],
+            &[ObjId::new(0, 1).expect("seg")],
+        )
+        .expect("seed");
+        let log = IO_LOG.with(|l| l.borrow().clone());
+        let at = |what: &str| {
+            log.iter()
+                .position(|e| e == what)
+                .unwrap_or_else(|| panic!("{what:?} missing from {log:?}"))
+        };
+        let parent = at(&format!("fsync dir {root}"));
+        let file = at("fsync file manifest.tmp");
+        let rename = at("rename manifest.tmp -> manifest");
+        let index = log
+            .iter()
+            .rposition(|e| e == "fsync dir index")
+            .unwrap_or_else(|| panic!("no fsync of index/ in {log:?}"));
+        assert!(
+            parent < file,
+            "the index/ entry is durable before the file: {log:?}"
+        );
+        assert!(
+            file < rename,
+            "the file is fsynced before it is renamed: {log:?}"
+        );
+        assert!(
+            rename < index,
+            "the rename is fsynced (dir) before seed returns: {log:?}"
+        );
+        assert_eq!(
+            index,
+            log.len() - 1,
+            "nothing durable follows the last fsync: {log:?}"
+        );
+    }
+
+    #[derive(Debug)]
+    struct TestIds(AtomicU64);
+
+    impl IdAllocator for TestIds {
+        fn allocate(&self) -> Result<ObjId> {
+            Ok(ObjId::new(0, self.0.fetch_add(1, Ordering::SeqCst) + 1)?)
+        }
+        fn high_water(&self) -> u64 {
+            self.0.load(Ordering::SeqCst)
+        }
+        fn observe(&self, raw: u64) {
+            self.0.fetch_max(raw & ObjId::MAX_COUNTER, Ordering::SeqCst);
+        }
+    }
+
+    fn open_test(dir: &Path) -> Arc<LsmIndex> {
+        Arc::new(
+            LsmIndex::open(
+                dir,
+                Arc::new(TestIds(AtomicU64::new(1_000_000))),
+                IdLen::Sixteen,
+            )
+            .expect("open"),
+        )
+    }
+
+    fn cid_of(n: u64) -> ChunkId {
+        ChunkId(*blake3::hash(&n.to_le_bytes()).as_bytes())
+    }
+
+    fn hint_at(s: u64) -> Hint {
+        Hint {
+            seg: ObjId::new(0, s).expect("seg"),
+            off: 0,
+            clen: 500,
+        }
+    }
+
+    fn footer_of(s: u64, id: ChunkId) -> (SegId, FooterBody) {
+        use lunix_format::segment::{ContainerKind, FooterEntry};
+        use lunix_format::{Codec, WriteSeq};
+        let seg = ObjId::new(0, s).expect("seg");
+        (
+            seg,
+            FooterBody {
+                container_kind: ContainerKind::Segment,
+                object_id: seg,
+                extents_len: 0,
+                write_seq_lo: WriteSeq(0),
+                write_seq_hi: WriteSeq(0),
+                seg_hash: [0; 32],
+                entries: vec![FooterEntry {
+                    chunk_id: id,
+                    off: 0,
+                    clen: 500,
+                    ulen: 16384,
+                    codec: Codec::Raw,
+                }],
+                dict_ids: Vec::new(),
+            },
+        )
+    }
+
+    /// Runs `f` on a new thread and polls up to `limit` for it to finish:
+    /// whether it did, and the handle to join. A bounded wait, never a hang.
+    fn finishes_within(
+        limit: std::time::Duration,
+        f: impl FnOnce() + Send + 'static,
+    ) -> (bool, std::thread::JoinHandle<()>) {
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = done.clone();
+        let h = std::thread::spawn(move || {
+            f();
+            flag.store(true, Ordering::SeqCst);
+        });
+        let end = std::time::Instant::now() + limit;
+        while !done.load(Ordering::SeqCst) && std::time::Instant::now() < end {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        (done.load(Ordering::SeqCst), h)
+    }
+
+    /// A timed negative: the persist thread is given 500 ms and must not finish
+    /// in it; a correct `absorb` makes that always true, a dropped lock makes it
+    /// false at once, so the test never fails by luck on correct code.
+    ///
+    /// `absorb` keeps `committed` from the keep pass to the swap: a `persist`
+    /// that starts in between (a cut) waits for it, so its run, which holds
+    /// the newer segment of the chunk, gets the higher id. Without the hold
+    /// the persist run gets the lower id, and the absorb run, which names the
+    /// older segment, shadows it.
+    #[test]
+    fn absorb_and_persist_keep_the_newer_segment() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let ix = open_test(dir.path());
+        let x = cid_of(1);
+        ix.insert(x, hint_at(9)).expect("insert");
+        let inside = Arc::new(Mutex::new(None));
+        let (ix2, slot) = (ix.clone(), inside.clone());
+        ABSORB_HOOK.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move |at| {
+                if at != "after_keep" {
+                    return;
+                }
+                let ix3 = ix2.clone();
+                let (done, handle) =
+                    finishes_within(std::time::Duration::from_millis(500), move || {
+                        ix3.persist(ObjId::new(0, 9).expect("seg"))
+                            .expect("persist");
+                    });
+                *slot.lock().expect("slot") = Some((done, handle));
+            }));
+        });
+        let (s5, fb) = footer_of(5, x);
+        let n = ix.absorb(&[(s5, fb)]).expect("absorb");
+        ABSORB_HOOK.with(|h| *h.borrow_mut() = None);
+        assert_eq!(n, 1, "the entry was kept: no run held X yet");
+        let (done, handle) = inside.lock().expect("slot").take().expect("the hook ran");
+        assert!(
+            !done,
+            "persist finished while absorb held `committed` between the keep pass and the swap"
+        );
+        handle.join().expect("persist thread");
+        let got = ix.get(&x).expect("get").expect("X is indexed");
+        assert_eq!(
+            got.hint.seg,
+            ObjId::new(0, 9).expect("seg"),
+            "the newer segment wins"
+        );
+        assert_eq!(ix.runs().expect("runs").len(), 2, "both runs exist");
+    }
+
+    /// `absorb` looks its entries up on a snapshot, with no `inner` guard
+    /// held: a writer (a cut's `insert`) and the readers behind it are not
+    /// stopped by the lookups of a batch.
+    #[test]
+    fn absorb_lookups_do_not_hold_the_inner_guard() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let ix = open_test(dir.path());
+        let x = cid_of(1);
+        let ix2 = ix.clone();
+        let inside = Arc::new(Mutex::new(None));
+        let slot = inside.clone();
+        ABSORB_HOOK.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move |at| {
+                if at != "keep" {
+                    return;
+                }
+                let ix3 = ix2.clone();
+                let r = finishes_within(std::time::Duration::from_secs(2), move || {
+                    let y = cid_of(2);
+                    ix3.insert(y, hint_at(9)).expect("insert");
+                    let got = ix3.get_many(&[y]).expect("get_many");
+                    assert!(got[0].is_some(), "the insert is visible");
+                });
+                *slot.lock().expect("slot") = Some(r);
+            }));
+        });
+        let (s5, fb) = footer_of(5, x);
+        ix.absorb(&[(s5, fb)]).expect("absorb");
+        ABSORB_HOOK.with(|h| *h.borrow_mut() = None);
+        let (done, handle) = inside.lock().expect("slot").take().expect("the hook ran");
+        assert!(
+            done,
+            "an insert and a read were stopped while absorb ran its lookups"
+        );
+        handle.join().expect("writer thread");
     }
 }

@@ -697,6 +697,13 @@ impl SegmentStore for TieredSegments {
         self.shared.core.local.list_local()
     }
 
+    /// True when the tier has a bucket behind its local store: segments it can
+    /// read are then not all on this disk, so "not listed here" is not "gone".
+    /// A tier built with no backend reads the local store only.
+    fn has_remote_tier(&self) -> bool {
+        self.shared.core.remote.is_some()
+    }
+
     /// The size of the **local** sealed segment: `None` for one that is only in
     /// the bucket, evicted segments included. The callers (GC's expedite
     /// proposal, a failed compaction seal) read it as bytes a delete frees on

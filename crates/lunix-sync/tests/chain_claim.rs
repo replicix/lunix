@@ -10,7 +10,7 @@ use lunix_iface::sync::{ControlCommits, FenceState};
 use lunix_iface::ErrorKind;
 use lunix_s3fault::{Calls, Fault, OpKind, Select};
 use lunix_sync::chain::{
-    discover_and_verify, ClaimError, ClaimPoints, EpochClaim, NoPoints, TokenError,
+    discover_and_verify, ClaimError, ClaimPoints, EpochClaim, NoPoints, Occupants, TokenError,
     MAX_CLAIM_ROUNDS,
 };
 use lunix_testkit::MemStore;
@@ -224,6 +224,50 @@ fn claim_epoch_zombie_full_returns_needs_reconcile() {
         let claimed = c.claim(&hold, &eng.tip()).expect("claimed");
         assert_eq!(claimed.seq(), CommitSeq(5), "{mode:?}");
         assert_eq!(c.rounds(), 2);
+    }
+}
+
+/// In `Occupants::Reconcile` mode (the attach driver's: its publisher began at
+/// the tip) a lower-epoch EPOCH or CONFIG in the slot is handed back, adopted
+/// nowhere, and nothing of ours is written; after the caller adopts it the
+/// claim goes on at the next slot.
+#[test]
+fn claim_epoch_reconcile_mode_hands_back_a_lower_epoch_occupant() {
+    for mode in MODES {
+        for config in [false, true] {
+            let vol = Vol::new(mode, 6);
+            let (env, mut b, eng) = setup(&vol);
+            if config {
+                b.config(1);
+            } else {
+                b.epoch(1);
+            }
+            zombie_put(&env, 4, &b.get(4).bytes);
+            let hold = eng.hold().expect("hold");
+            let mut c =
+                claimer(&eng, &env, &vol, &NoPoints, LEASE).with_occupants(Occupants::Reconcile);
+            let err = c.claim(&hold, &eng.tip()).expect_err("an occupant");
+            assert!(
+                matches!(err, ClaimError::NeedsReconcile { slot, occupant_epoch } if slot == CommitSeq(4) && occupant_epoch == Epoch(1)),
+                "{mode:?} config={config}: {err:?}"
+            );
+            assert_eq!(eng.local_tip(), 3, "{mode:?}: nothing installed or adopted");
+            assert_eq!(
+                env.stored(5),
+                None,
+                "{mode:?}: nothing of ours written above it"
+            );
+            let counts = epoch_commits_per_epoch(&env, vol.codec(), 4);
+            assert_eq!(
+                counts.get(&LEASE),
+                None,
+                "{mode:?}: our EPOCH was not written"
+            );
+            // The driver adopts the occupant (reconcile case (c)) and claims again.
+            eng.push_local(4, &b.get(4).bytes);
+            let claimed = c.claim(&hold, &eng.tip()).expect("claimed");
+            assert_eq!(claimed.seq(), CommitSeq(5), "{mode:?}");
+        }
     }
 }
 

@@ -27,8 +27,12 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
+use lunix_format::segment::FooterBody;
 use lunix_format::{ChunkId, Hint, IdPrefix, RunId, SegId};
-use lunix_iface::index::{CatchUpReport, ChunkIndex, Confirm, DedupHit, IndexedChunk, RunRef};
+use lunix_iface::index::{
+    CatchUpReport, ChunkIndex, Confirm, DedupHit, IndexMode, IndexedChunk, RunRef, RunSource,
+    ABSORB_MAX_FOOTERS,
+};
 use lunix_iface::store::{IdAllocator, SegmentFooters};
 use lunix_iface::{Error, ErrorKind, Result};
 
@@ -51,6 +55,9 @@ struct Live {
 #[derive(Clone, Debug)]
 struct RunFile {
     entries: Vec<(ChunkId, Hint)>,
+    /// Segments the run accounts for: what its entries name, plus the
+    /// segments of an absorb batch (also those whose entries were superseded).
+    covered: BTreeSet<u64>,
 }
 
 impl RunFile {
@@ -63,9 +70,15 @@ impl RunFile {
 #[derive(Clone, Debug, Default)]
 pub struct IndexImage {
     files: BTreeMap<u64, RunFile>,
+    /// Ascending by id.
     manifest: Vec<u64>,
     condemned: BTreeSet<u64>,
     dropped: BTreeSet<u64>,
+    /// The lazy state of an imported volume, as the real manifest keeps it.
+    pending: BTreeSet<u64>,
+    absorb: BTreeSet<u64>,
+    lazy: bool,
+    lost: bool,
 }
 
 #[derive(Default)]
@@ -103,8 +116,42 @@ impl std::fmt::Debug for MemIndex {
     }
 }
 
+fn insert_ascending(v: &mut Vec<u64>, raw: u64) {
+    let at = v.partition_point(|x| *x < raw);
+    v.insert(at, raw);
+}
+
 fn run_id(raw: u64) -> Result<RunId> {
     Ok(RunId::from_raw(raw)?)
+}
+
+/// Reads a run in the format of [`MemIndex::run_bytes`].
+fn parse_run(bytes: &[u8]) -> Result<RunFile> {
+    let bad = |detail: &'static str| Error::Corrupt {
+        what: "testkit run",
+        detail,
+    };
+    let magic = b"lunix-testkit-run";
+    if bytes.len() < 64 || &bytes[..magic.len()] != magic {
+        return Err(bad("header"));
+    }
+    let n = u64::from_le_bytes(bytes[56..64].try_into().map_err(|_| bad("count"))?);
+    let n = usize::try_from(n).map_err(|_| bad("count"))?;
+    if n.checked_mul(48).and_then(|b| b.checked_add(64)) != Some(bytes.len()) {
+        return Err(bad("length differs from the count"));
+    }
+    let mut entries: Vec<(ChunkId, Hint)> = Vec::with_capacity(n);
+    let (recs, _) = bytes[64..].as_chunks::<48>();
+    for rec in recs {
+        let id: [u8; 32] = rec[..32].try_into().map_err(|_| bad("id"))?;
+        let hint = Hint::decode(&rec[32..]).map_err(|_| bad("hint"))?;
+        if entries.last().is_some_and(|(p, _)| p.as_bytes() >= &id) {
+            return Err(bad("ids must strictly ascend"));
+        }
+        entries.push((ChunkId(id), hint));
+    }
+    let covered = entries.iter().map(|(_, h)| h.seg.raw()).collect();
+    Ok(RunFile { entries, covered })
 }
 
 impl MemIndex {
@@ -114,15 +161,21 @@ impl MemIndex {
     pub fn run_bytes(&self, id: RunId) -> Option<Vec<u8>> {
         let st = lock(&self.state);
         let f = st.image.files.get(&id.raw())?;
-        let mut out = Vec::with_capacity(usize::try_from(f.size()).unwrap_or(0));
+        Some(Self::encode_run(&f.entries))
+    }
+
+    /// `entries` (ascending by id) in the format of [`run_bytes`](Self::run_bytes),
+    /// for the tests that serve a run from a fake bucket.
+    pub fn encode_run(entries: &[(ChunkId, Hint)]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(64 + 48 * entries.len());
         out.extend_from_slice(b"lunix-testkit-run");
         out.resize(56, 0);
-        out.extend_from_slice(&(f.entries.len() as u64).to_le_bytes());
-        for (id, hint) in &f.entries {
+        out.extend_from_slice(&(entries.len() as u64).to_le_bytes());
+        for (id, hint) in entries {
             out.extend_from_slice(id.as_bytes());
             hint.encode(&mut out);
         }
-        Some(out)
+        out
     }
 }
 
@@ -205,6 +258,22 @@ impl MemIndex {
         );
     }
 
+    /// Marks the lazy state as possibly lost, as an open that found a damaged
+    /// manifest does (`ChunkIndex::lost_state`).
+    pub fn mark_lost(&self) {
+        lock(&self.state).image.lost = true;
+    }
+
+    /// The segments still to be indexed (the `absorb` list), ascending.
+    pub fn absorb_list(&self) -> Vec<SegId> {
+        lock(&self.state)
+            .image
+            .absorb
+            .iter()
+            .filter_map(|&r| SegId::from_raw(r).ok())
+            .collect()
+    }
+
     /// The fault points of this index.
     pub fn faults(&self) -> &Faults {
         &self.faults
@@ -225,6 +294,268 @@ impl MemIndex {
 }
 
 impl ChunkIndex for MemIndex {
+    fn mode(&self) -> IndexMode {
+        if lock(&self.state).image.lazy {
+            IndexMode::Lazy
+        } else {
+            IndexMode::Complete
+        }
+    }
+
+    fn pending_runs(&self) -> Result<Vec<RunId>> {
+        lock(&self.state)
+            .image
+            .pending
+            .iter()
+            .map(|&r| run_id(r))
+            .collect()
+    }
+
+    fn lost_state(&self) -> bool {
+        lock(&self.state).image.lost
+    }
+
+    fn adopt_run(&self, id: RunId, len: u64, src: &mut dyn RunSource) -> Result<RunRef> {
+        self.faults.alive()?;
+        if !lock(&self.state).image.pending.contains(&id.raw()) {
+            return Err(Error::Refused {
+                why: "adopt_run: the run is not pending",
+            });
+        }
+        let mut bytes = Vec::new();
+        src.read_range(0, len, &mut bytes)?;
+        if bytes.len() as u64 != len {
+            return Err(Error::Corrupt {
+                what: "testkit run",
+                detail: "a range came back with the wrong length",
+            });
+        }
+        let file = parse_run(&bytes)?;
+        let run = RunRef {
+            id,
+            size_bytes: file.size(),
+            entries: file.entries.len() as u64,
+        };
+        let mut st = lock(&self.state);
+        if !st.image.pending.remove(&id.raw()) {
+            return Err(Error::Refused {
+                why: "adopt_run: the run is no longer pending",
+            });
+        }
+        // An older run: it fills what no newer entry holds, never overrides.
+        for (cid, hint) in &file.entries {
+            if !st.image.dropped.contains(&hint.seg.raw()) {
+                st.live.entry(*cid).or_insert(Live {
+                    hint: *hint,
+                    confirm: Confirm::Hinted,
+                    dirty: false,
+                });
+            }
+        }
+        st.image.files.insert(id.raw(), file);
+        insert_ascending(&mut st.image.manifest, id.raw());
+        Ok(run)
+    }
+
+    fn absorb(&self, footers: &[(SegId, FooterBody)]) -> Result<u64> {
+        self.faults.alive()?;
+        if footers.is_empty() {
+            return Ok(0);
+        }
+        if footers.len() > ABSORB_MAX_FOOTERS {
+            return Err(Error::invalid(
+                "absorb takes more footers than ABSORB_MAX_FOOTERS",
+            ));
+        }
+        let mut order: Vec<&(SegId, FooterBody)> = footers.iter().collect();
+        order.sort_unstable_by_key(|(s, _)| *s);
+        if order.windows(2).any(|w| w[0].0 == w[1].0) {
+            return Err(Error::invalid("absorb names a segment twice"));
+        }
+        let mut picks: BTreeMap<ChunkId, Hint> = BTreeMap::new();
+        for (seg, fb) in &order {
+            if fb.object_id != *seg {
+                return Err(Error::Corrupt {
+                    what: "segment footer",
+                    detail: "object id differs from the segment",
+                });
+            }
+            for e in &fb.entries {
+                picks.insert(
+                    e.chunk_id,
+                    Hint {
+                        seg: *seg,
+                        off: e.off,
+                        clen: e.clen,
+                    },
+                );
+            }
+        }
+        let segs: BTreeSet<u64> = order.iter().map(|(s, _)| s.raw()).collect();
+        let mut st = lock(&self.state);
+        picks.retain(|id, h| st.live.get(id).is_none_or(|l| l.hint.seg < h.seg));
+        if picks.is_empty() {
+            for s in &segs {
+                st.image.absorb.remove(s);
+            }
+            return Ok(0);
+        }
+        drop(st);
+        let id = self.ids.allocate()?;
+        let entries: Vec<(ChunkId, Hint)> = picks.into_iter().collect();
+        let n = entries.len() as u64;
+        let mut st = lock(&self.state);
+        for (cid, hint) in &entries {
+            st.live.insert(
+                *cid,
+                Live {
+                    hint: *hint,
+                    confirm: Confirm::Hinted,
+                    dirty: false,
+                },
+            );
+        }
+        st.image.files.insert(
+            id.raw(),
+            RunFile {
+                entries,
+                covered: segs,
+            },
+        );
+        insert_ascending(&mut st.image.manifest, id.raw());
+        Ok(n)
+    }
+
+    fn absorb_todo(&self, window: &[SegId]) -> Result<Vec<SegId>> {
+        self.faults.alive()?;
+        let st = lock(&self.state);
+        let covered: BTreeSet<u64> = st
+            .image
+            .manifest
+            .iter()
+            .filter_map(|r| st.image.files.get(r))
+            .flat_map(|f| f.covered.iter().copied())
+            .collect();
+        Ok(window
+            .iter()
+            .map(|s| s.raw())
+            .chain(st.image.absorb.iter().copied())
+            .filter(|s| !covered.contains(s))
+            .collect::<BTreeSet<u64>>()
+            .into_iter()
+            .filter_map(|r| SegId::from_raw(r).ok())
+            .collect())
+    }
+
+    fn ensure_pending(&self, pending: &[RunId], absorb: &[SegId]) -> Result<()> {
+        self.faults.alive()?;
+        if pending.windows(2).any(|w| w[0] >= w[1]) || absorb.windows(2).any(|w| w[0] >= w[1]) {
+            return Err(Error::invalid("lazy lists must strictly ascend"));
+        }
+        let mut st = lock(&self.state);
+        let installed: BTreeSet<u64> = st.image.manifest.iter().copied().collect();
+        for r in pending {
+            if !installed.contains(&r.raw()) {
+                st.image.pending.insert(r.raw());
+            }
+        }
+        st.image.absorb.extend(absorb.iter().map(|s| s.raw()));
+        st.image.lazy = true;
+        st.image.lost = false;
+        Ok(())
+    }
+
+    fn finish_lazy(&self) -> Result<()> {
+        self.faults.alive()?;
+        let mut st = lock(&self.state);
+        if !st.image.lazy {
+            return Ok(());
+        }
+        if st.image.lost || !st.image.pending.is_empty() {
+            return Err(Error::Refused {
+                why: "finish_lazy: runs are pending or the state may be lost",
+            });
+        }
+        let covered: BTreeSet<u64> = st
+            .image
+            .manifest
+            .iter()
+            .filter_map(|r| st.image.files.get(r))
+            .flat_map(|f| f.covered.iter().copied())
+            .collect();
+        if st.image.absorb.iter().any(|s| !covered.contains(s)) {
+            return Err(Error::Refused {
+                why: "finish_lazy: segments are not indexed yet",
+            });
+        }
+        st.image.lazy = false;
+        st.image.absorb.clear();
+        Ok(())
+    }
+
+    fn catch_up_local(
+        &self,
+        segments: &[SegId],
+        footers: &dyn SegmentFooters,
+    ) -> Result<CatchUpReport> {
+        self.faults.alive()?;
+        let covered: BTreeSet<u64> = {
+            let st = lock(&self.state);
+            st.image
+                .manifest
+                .iter()
+                .filter_map(|r| st.image.files.get(r))
+                .flat_map(|f| f.covered.iter().copied())
+                .collect()
+        };
+        let mut order: Vec<SegId> = segments.to_vec();
+        order.sort_unstable();
+        order.dedup();
+        let mut report = CatchUpReport::default();
+        for seg in order.into_iter().filter(|s| !covered.contains(&s.raw())) {
+            // `NotFound` is the caller's error: nothing is dropped here.
+            let footer = footers.segment_footer(seg)?;
+            let mut st = lock(&self.state);
+            for e in &footer.entries {
+                if st.live.get(&e.chunk_id).is_none_or(|l| l.hint.seg < seg) {
+                    st.live.insert(
+                        e.chunk_id,
+                        Live {
+                            hint: Hint {
+                                seg,
+                                off: e.off,
+                                clen: e.clen,
+                            },
+                            confirm: Confirm::Verified,
+                            dirty: true,
+                        },
+                    );
+                    report.inserted += 1;
+                }
+            }
+        }
+        Ok(report)
+    }
+
+    fn replace_pending(&self, pending: &[RunId], absorb: &[lunix_format::SegId]) -> Result<()> {
+        self.faults.alive()?;
+        if pending.windows(2).any(|w| w[0] >= w[1]) || absorb.windows(2).any(|w| w[0] >= w[1]) {
+            return Err(Error::invalid("lazy lists must strictly ascend"));
+        }
+        let mut st = lock(&self.state);
+        for raw in std::mem::take(&mut st.image.manifest) {
+            st.image.files.remove(&raw);
+        }
+        st.live.clear();
+        st.image.condemned.clear();
+        st.image.dropped.clear();
+        st.image.pending = pending.iter().map(|r| r.raw()).collect();
+        st.image.absorb = absorb.iter().map(|s| s.raw()).collect();
+        st.image.lazy = true;
+        st.image.lost = false;
+        Ok(())
+    }
+
     fn get_for_dedup(&self, id: &ChunkId) -> Result<Option<DedupHit>> {
         self.faults.alive()?;
         let st = lock(&self.state);
@@ -380,7 +711,8 @@ impl ChunkIndex for MemIndex {
         drop(st);
         self.faults.point("index.persist.before_run")?;
         let id = self.ids.allocate()?;
-        let file = RunFile { entries };
+        let covered = entries.iter().map(|(_, h)| h.seg.raw()).collect();
+        let file = RunFile { entries, covered };
         let run = RunRef {
             id,
             size_bytes: file.size(),
@@ -391,7 +723,7 @@ impl ChunkIndex for MemIndex {
         drop(st);
         self.faults.point("index.persist.before_manifest")?;
         st = lock(&self.state);
-        st.image.manifest.push(id.raw());
+        insert_ascending(&mut st.image.manifest, id.raw());
         for (cid, hint) in st
             .image
             .files
@@ -413,15 +745,24 @@ impl ChunkIndex for MemIndex {
     fn runs(&self) -> Result<Vec<RunRef>> {
         self.faults.alive()?;
         let st = lock(&self.state);
-        st.image
+        // Installed runs and pending ids, strictly ascending (a FULL names
+        // both).
+        let mut all: BTreeMap<u64, (u64, u64)> = st
+            .image
             .manifest
             .iter()
             .filter_map(|raw| st.image.files.get(raw).map(|f| (raw, f)))
-            .map(|(&raw, f)| {
+            .map(|(&raw, f)| (raw, (f.size(), f.entries.len() as u64)))
+            .collect();
+        for &raw in &st.image.pending {
+            all.entry(raw).or_insert((0, 0));
+        }
+        all.into_iter()
+            .map(|(raw, (size_bytes, entries))| {
                 Ok(RunRef {
                     id: run_id(raw)?,
-                    size_bytes: f.size(),
-                    entries: f.entries.len() as u64,
+                    size_bytes,
+                    entries,
                 })
             })
             .collect()
@@ -500,6 +841,12 @@ impl ChunkIndex for MemIndex {
 
     fn rebuild(&self, segments: &[SegId], footers: &dyn SegmentFooters) -> Result<()> {
         self.faults.alive()?;
+        if lock(&self.state).image.lazy || lock(&self.state).image.lost || footers.has_remote_tier()
+        {
+            return Err(Error::Unsupported {
+                what: "rebuild of a lazy index or of a volume with a remote tier",
+            });
+        }
         let mut order: Vec<SegId> = segments.to_vec();
         order.sort_unstable();
         order.dedup();
@@ -534,10 +881,11 @@ impl ChunkIndex for MemIndex {
             None
         } else {
             let id = self.ids.allocate()?;
+            let covered = entries.iter().map(|(_, h)| h.seg.raw()).collect();
             lock(&self.state)
                 .image
                 .files
-                .insert(id.raw(), RunFile { entries });
+                .insert(id.raw(), RunFile { entries, covered });
             Some(id.raw())
         };
         let mut st = lock(&self.state);
@@ -568,4 +916,97 @@ impl ChunkIndex for MemIndex {
         }
         Ok(())
     }
+}
+
+#[cfg(test)]
+mod lazy_contract {
+    use super::*;
+    use lunix_format::segment::{ContainerKind, FooterBody, FooterEntry};
+    use lunix_format::{Codec, WriteSeq};
+    use lunix_iface::contract::index::{IndexFixture, LazyIndexFixture};
+
+    use crate::MemIds;
+
+    #[derive(Default)]
+    struct Footers(HashMap<SegId, FooterBody>);
+
+    impl SegmentFooters for Footers {
+        fn segment_footer(&self, seg: SegId) -> Result<FooterBody> {
+            self.0.get(&seg).cloned().ok_or(Error::not_found("segment"))
+        }
+    }
+
+    struct Fix {
+        ids: Arc<MemIds>,
+        index: MemIndex,
+        footers: Footers,
+    }
+
+    impl Fix {
+        fn new() -> Self {
+            let ids = Arc::new(MemIds::new());
+            Self {
+                index: MemIndex::new(ids.clone()),
+                ids,
+                footers: Footers::default(),
+            }
+        }
+    }
+
+    impl IndexFixture for Fix {
+        fn index(&self) -> &dyn ChunkIndex {
+            &self.index
+        }
+
+        fn footers(&self) -> &dyn SegmentFooters {
+            &self.footers
+        }
+
+        fn add_segment(&mut self, seg: SegId, entries: &[(ChunkId, Hint)]) {
+            let mut es: Vec<FooterEntry> = entries
+                .iter()
+                .map(|(id, h)| FooterEntry {
+                    chunk_id: *id,
+                    off: h.off,
+                    clen: h.clen,
+                    ulen: h.clen,
+                    codec: Codec::Raw,
+                })
+                .collect();
+            es.sort_by_key(|e| (e.chunk_id, e.off));
+            self.footers.0.insert(
+                seg,
+                FooterBody {
+                    container_kind: ContainerKind::Segment,
+                    object_id: seg,
+                    extents_len: 1 << 20,
+                    write_seq_lo: WriteSeq(0),
+                    write_seq_hi: WriteSeq(0),
+                    seg_hash: [0; 32],
+                    entries: es,
+                    dict_ids: Vec::new(),
+                },
+            );
+        }
+
+        fn reopen(&mut self) {
+            let image = self.index.image();
+            self.index = MemIndex::from_image(self.ids.clone() as Arc<dyn IdAllocator>, &image);
+        }
+    }
+
+    impl LazyIndexFixture for Fix {
+        fn run_bytes(
+            &self,
+            _id: RunId,
+            entries: &[(ChunkId, Hint)],
+            _covered: &[SegId],
+        ) -> Vec<u8> {
+            let mut es = entries.to_vec();
+            es.sort_by_key(|e| e.0);
+            MemIndex::encode_run(&es)
+        }
+    }
+
+    lunix_iface::contract_index_lazy_suite!(contract_index_lazy, Fix::new);
 }

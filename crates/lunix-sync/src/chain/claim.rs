@@ -18,7 +18,7 @@
 //! | 412, occupant authentic, a child of the tip, kind TRANSFER | [`ClaimError::AuthorityMoved`] |
 //! | 412, occupant kind DELTA | [`ClaimError::Unsupported`] |
 //! | 412, occupant epoch equal or higher, not ours | [`ClaimError::Fenced`] |
-//! | 412, lower-epoch EPOCH or CONFIG | `adopt`, advance the tip, next slot |
+//! | 412, lower-epoch EPOCH or CONFIG | [`Occupants::Adopt`]: `adopt`, advance the tip, next slot; [`Occupants::Reconcile`]: [`ClaimError::NeedsReconcile`], nothing adopted |
 //! | 412, lower-epoch FULL | [`ClaimError::NeedsReconcile`] (the caller runs reconcile (d) or (e) and calls `claim` again) |
 //! | 412, occupant not a child of the tip, or not authentic | [`ClaimError::OccupantNotChild`], [`ClaimError::OccupantUnauthenticated`] |
 //! | timeout, 5xx, 409 that outlasts its retries, a lost response | [`ClaimError::Ambiguous`]: nothing installed, the first bytes kept |
@@ -147,8 +147,9 @@ pub enum ClaimError {
         /// The tip.
         tip: CommitSeq,
     },
-    /// A lower-epoch FULL holds the slot: run attach reconcile (d) or (e),
-    /// then call `claim` again with the new reconciled tip.
+    /// A lower-epoch FULL holds the slot (or, in [`Occupants::Reconcile`] mode,
+    /// a lower-epoch EPOCH or CONFIG): run attach reconcile, then call `claim`
+    /// again with the new reconciled tip.
     #[error("the slot {} holds a FULL of epoch {}: reconcile first", slot.0, occupant_epoch.0)]
     NeedsReconcile {
         /// The slot.
@@ -382,6 +383,19 @@ impl Claimed {
     }
 }
 
+/// What a claim does with a lower-epoch EPOCH or CONFIG in its slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Occupants {
+    /// Adopt it and take the next slot (the claim on its own).
+    Adopt,
+    /// Hand it back as [`ClaimError::NeedsReconcile`], adopting nothing: the
+    /// attach driver began its publisher at the reconciled tip, which only
+    /// confirms an EPOCH in the slot right above it, so a claim that moved
+    /// past an occupant would land where the publisher cannot confirm. The
+    /// driver goes back to P3, which adopts the occupant and begins again.
+    Reconcile,
+}
+
 /// The claim of one attach: holds the seal of the slot it works on and the
 /// round budget.
 pub struct EpochClaim<'a> {
@@ -391,6 +405,7 @@ pub struct EpochClaim<'a> {
     points: &'a dyn ClaimPoints,
     volume: VolumeUuid,
     epoch: Epoch,
+    occupants: Occupants,
     rounds: u32,
     sealed: Option<SealedControl>,
     adopted: Option<Link>,
@@ -433,12 +448,21 @@ impl<'a> EpochClaim<'a> {
             points,
             volume,
             epoch: lease_epoch,
+            occupants: Occupants::Adopt,
             rounds: 0,
             sealed: None,
             adopted: None,
             unknown_put_at: None,
             done: None,
         }
+    }
+
+    /// Sets what the claim does with a lower-epoch EPOCH or CONFIG in its slot
+    /// (default [`Occupants::Adopt`]).
+    #[must_use]
+    pub fn with_occupants(mut self, occupants: Occupants) -> Self {
+        self.occupants = occupants;
+        self
     }
 
     /// PUT attempts spent so far.
@@ -683,6 +707,12 @@ impl<'a> EpochClaim<'a> {
                 slot,
                 occupant_epoch: their,
             }),
+            Commit::Epoch(_) | Commit::Config(_) if self.occupants == Occupants::Reconcile => {
+                Err(ClaimError::NeedsReconcile {
+                    slot,
+                    occupant_epoch: their,
+                })
+            }
             Commit::Epoch(_) | Commit::Config(_) => {
                 self.ctl
                     .adopt(hold, slot, &bytes)

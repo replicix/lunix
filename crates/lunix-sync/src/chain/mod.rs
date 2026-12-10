@@ -46,8 +46,8 @@ use lunix_format::{CommitSeq, Epoch};
 use lunix_iface::{Error, ErrorKind};
 
 pub use claim::{
-    ClaimError, ClaimPoints, Claimed, EpochClaim, EpochConfirmed, NoPoints, ReconciledTip,
-    TokenError, MAX_CLAIM_ROUNDS,
+    ClaimError, ClaimPoints, Claimed, EpochClaim, EpochConfirmed, NoPoints, Occupants,
+    ReconciledTip, TokenError, MAX_CLAIM_ROUNDS,
 };
 pub use head::{parse_head, publish_head};
 pub use r4::{

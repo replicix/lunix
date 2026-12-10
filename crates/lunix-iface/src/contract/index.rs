@@ -1,8 +1,8 @@
 //! Index contract tests. See the [`ChunkIndex`] docs.
 
-use lunix_format::{ChunkId, Hint, IdLen, IdPrefix, ObjId, SegId};
+use lunix_format::{ChunkId, Hint, IdLen, IdPrefix, ObjId, RunId, SegId};
 
-use crate::index::{ChunkIndex, Confirm};
+use crate::index::{ChunkIndex, Confirm, IndexMode, RunSource};
 use crate::store::SegmentFooters;
 
 /// An index under test, with a footer source for `catch_up` and `rebuild`.
@@ -399,4 +399,317 @@ pub fn delete_run_never_fails_a_lookup_in_flight<F: IndexFixture>(f: &mut F) {
         .expect("all_runs")
         .iter()
         .any(|r| r.id == victim.id));
+}
+
+// ---- the lazy index (M13): run the suite with `contract_index_lazy_suite!`
+
+/// An index fixture that can also say what a run of the bucket looks like for
+/// the implementation under test (the formats differ: the real index checks
+/// every block and a hash, the in-memory one its own framing).
+pub trait LazyIndexFixture: IndexFixture {
+    /// The bytes of run `id` holding `entries` and covering `covered`.
+    fn run_bytes(&self, id: RunId, entries: &[(ChunkId, Hint)], covered: &[SegId]) -> Vec<u8>;
+}
+
+/// A [`RunSource`] over bytes in memory.
+struct Bytes(Vec<u8>);
+
+impl RunSource for Bytes {
+    fn read_range(&mut self, offset: u64, len: u64, out: &mut Vec<u8>) -> crate::Result<()> {
+        let range = usize::try_from(offset)
+            .ok()
+            .zip(usize::try_from(len).ok())
+            .and_then(|(o, l)| self.0.get(o..o.checked_add(l)?));
+        match range {
+            Some(b) => {
+                out.extend_from_slice(b);
+                Ok(())
+            }
+            None => Err(crate::Error::Corrupt {
+                what: "test run source",
+                detail: "range past the end",
+            }),
+        }
+    }
+}
+
+fn run(n: u64) -> RunId {
+    ObjId::new(0, n).expect("run id")
+}
+
+fn run_ids(ix: &dyn ChunkIndex) -> Vec<RunId> {
+    ix.runs().expect("runs").iter().map(|r| r.id).collect()
+}
+
+/// A replaced index is lazy; adopting a pending run installs it in one step,
+/// its hits are hinted, and the state survives a crash.
+pub fn lazy_adopt_installs_and_clears_pending<F: LazyIndexFixture>(f: &mut F) {
+    f.index()
+        .replace_pending(&[run(3), run(5)], &[])
+        .expect("replace");
+    assert_eq!(f.index().mode(), IndexMode::Lazy);
+    assert_eq!(f.index().pending_runs().expect("pending"), [run(3), run(5)]);
+    assert!(
+        f.index().get(&id(1)).expect("get").is_none(),
+        "a miss before"
+    );
+    let bytes = f.run_bytes(
+        run(3),
+        &[(id(1), hint(9, 0)), (id(2), hint(9, 10))],
+        &[seg(9)],
+    );
+    let len = bytes.len() as u64;
+    let r = f
+        .index()
+        .adopt_run(run(3), len, &mut Bytes(bytes))
+        .expect("adopt");
+    assert_eq!((r.id, r.entries), (run(3), 2));
+    assert_eq!(f.index().pending_runs().expect("pending"), [run(5)]);
+    let hit = f
+        .index()
+        .get_for_dedup(&id(1))
+        .expect("dedup")
+        .expect("hit");
+    assert_eq!(hit.confirm, Confirm::Hinted, "a fetched run is a hint");
+    assert_eq!(hit.hint, hint(9, 0));
+    assert_eq!(
+        run_ids(f.index()),
+        [run(3), run(5)],
+        "ascending, pending listed"
+    );
+    f.reopen();
+    assert_eq!(f.index().mode(), IndexMode::Lazy);
+    assert_eq!(f.index().pending_runs().expect("pending"), [run(5)]);
+    assert!(f.index().get(&id(2)).expect("get").is_some(), "durable");
+}
+
+/// A damaged run and a run nobody named are refused and change nothing.
+pub fn lazy_adopt_refuses_damaged_and_unnamed<F: LazyIndexFixture>(f: &mut F) {
+    f.index().replace_pending(&[run(3)], &[]).expect("replace");
+    let junk = vec![0xa5u8; 300];
+    let e = f
+        .index()
+        .adopt_run(run(3), 300, &mut Bytes(junk))
+        .expect_err("junk is refused");
+    assert_eq!(e.kind(), crate::ErrorKind::Corrupt, "{e}");
+    let good = f.run_bytes(run(4), &[(id(1), hint(9, 0))], &[seg(9)]);
+    let len = good.len() as u64;
+    let e = f
+        .index()
+        .adopt_run(run(4), len, &mut Bytes(good))
+        .expect_err("not pending");
+    assert_eq!(e.kind(), crate::ErrorKind::Refused, "{e}");
+    assert_eq!(f.index().pending_runs().expect("pending"), [run(3)]);
+    assert_eq!(f.index().mode(), IndexMode::Lazy);
+    assert!(f.index().get(&id(1)).expect("get").is_none());
+}
+
+/// An absorbed entry is a hint, written as a run: it is not a memtable hit,
+/// the newest segment of a batch wins, and an id that already resolves to the
+/// same or a newer segment is skipped.
+pub fn lazy_absorb_writes_hinted_entries_newest_wins<F: LazyIndexFixture>(f: &mut F) {
+    f.index()
+        .replace_pending(&[], &[seg(5), seg(8)])
+        .expect("replace");
+    f.add_segment(seg(8), &[(id(1), hint(8, 80))]);
+    f.add_segment(seg(5), &[(id(1), hint(5, 50)), (id(2), hint(5, 51))]);
+    let fb8 = f.footers().segment_footer(seg(8)).expect("footer 8");
+    let fb5 = f.footers().segment_footer(seg(5)).expect("footer 5");
+    let n = f
+        .index()
+        .absorb(&[(seg(8), fb8), (seg(5), fb5)])
+        .expect("absorb");
+    assert_eq!(n, 2, "chunk 1 once (the newest segment), chunk 2");
+    let hit = f
+        .index()
+        .get_for_dedup(&id(1))
+        .expect("dedup")
+        .expect("hit");
+    assert_eq!(hit.confirm, Confirm::Hinted, "never Verified");
+    assert_eq!(hit.hint, hint(8, 80));
+    assert_eq!(
+        f.index().runs().expect("runs").len(),
+        1,
+        "one run, not one per footer"
+    );
+    // Resolved to a newer segment already: skipped, nothing to write.
+    f.add_segment(seg(3), &[(id(1), hint(3, 30))]);
+    let fb3 = f.footers().segment_footer(seg(3)).expect("footer 3");
+    assert_eq!(f.index().absorb(&[(seg(3), fb3)]).expect("absorb"), 0);
+    assert_eq!(f.index().runs().expect("runs").len(), 1);
+    assert_eq!(
+        f.index().get(&id(1)).expect("get").expect("hit").hint,
+        hint(8, 80)
+    );
+    f.reopen();
+    let hit = f
+        .index()
+        .get_for_dedup(&id(2))
+        .expect("dedup")
+        .expect("durable");
+    assert_eq!(hit.confirm, Confirm::Hinted);
+}
+
+/// More than 32 footers, one segment twice, a footer that is not its
+/// segment's: refused.
+pub fn lazy_absorb_refuses_what_it_must<F: LazyIndexFixture>(f: &mut F) {
+    f.index().replace_pending(&[], &[]).expect("replace");
+    let mut many = Vec::new();
+    for n in 1..=33u64 {
+        f.add_segment(seg(n), &[(id(u8::try_from(n).expect("small")), hint(n, 0))]);
+        many.push((seg(n), f.footers().segment_footer(seg(n)).expect("footer")));
+    }
+    let e = f.index().absorb(&many).expect_err("33 footers");
+    assert_eq!(e.kind(), crate::ErrorKind::Invalid, "{e}");
+    let twice = vec![many[0].clone(), many[0].clone()];
+    assert!(f.index().absorb(&twice).is_err());
+    let wrong = vec![(seg(40), many[0].1.clone())];
+    let e = f.index().absorb(&wrong).expect_err("not its segment's");
+    assert_eq!(e.kind(), crate::ErrorKind::Corrupt, "{e}");
+    assert!(
+        f.index().get(&id(1)).expect("get").is_none(),
+        "nothing written"
+    );
+}
+
+/// The mode ends only when nothing is pending and every segment of the absorb
+/// list is covered by a run; a state re-derived with `ensure_pending` adds what
+/// is missing and never shrinks.
+pub fn lazy_ensure_then_finish<F: LazyIndexFixture>(f: &mut F) {
+    use crate::ErrorKind;
+    f.index()
+        .ensure_pending(&[run(3)], &[seg(7)])
+        .expect("ensure");
+    assert_eq!(f.index().mode(), IndexMode::Lazy);
+    f.index()
+        .ensure_pending(&[run(2), run(3)], &[])
+        .expect("superset");
+    assert_eq!(f.index().pending_runs().expect("pending"), [run(2), run(3)]);
+    f.index().ensure_pending(&[run(3)], &[]).expect("subset");
+    assert_eq!(f.index().pending_runs().expect("pending"), [run(2), run(3)]);
+    let refused = |f: &F, why: &str| {
+        let e = f.index().finish_lazy().expect_err(why);
+        assert_eq!(e.kind(), ErrorKind::Refused, "{why}: {e}");
+        assert_eq!(f.index().mode(), IndexMode::Lazy, "{why}");
+    };
+    refused(f, "runs pending");
+    for n in [2, 3] {
+        let bytes = f.run_bytes(
+            run(n),
+            &[(id(u8::try_from(n).expect("small")), hint(9, 0))],
+            &[seg(9)],
+        );
+        let len = bytes.len() as u64;
+        f.index()
+            .adopt_run(run(n), len, &mut Bytes(bytes))
+            .expect("adopt");
+    }
+    refused(f, "segment 7 is not indexed");
+    f.add_segment(seg(7), &[(id(70), hint(7, 0))]);
+    let fb = f.footers().segment_footer(seg(7)).expect("footer");
+    f.index().absorb(&[(seg(7), fb)]).expect("absorb");
+    f.index().finish_lazy().expect("finish");
+    assert_eq!(f.index().mode(), IndexMode::Complete);
+    f.reopen();
+    assert_eq!(f.index().mode(), IndexMode::Complete);
+    assert!(f.index().pending_runs().expect("pending").is_empty());
+    f.index()
+        .finish_lazy()
+        .expect("finishing a whole index is a no-op");
+}
+
+/// The segments still to absorb are those of the window and of the `absorb`
+/// list that no run covers: covering one removes it, a segment of the window
+/// that is not in the list is reported, and the answer ascends.
+pub fn lazy_absorb_todo_lists_the_uncovered<F: LazyIndexFixture>(f: &mut F) {
+    f.index()
+        .replace_pending(&[], &[seg(5), seg(8)])
+        .expect("replace");
+    assert_eq!(
+        f.index().absorb_todo(&[seg(9), seg(5)]).expect("todo"),
+        [seg(5), seg(8), seg(9)],
+        "the list and the window, once each, ascending"
+    );
+    f.add_segment(seg(5), &[(id(1), hint(5, 50))]);
+    let fb = f.footers().segment_footer(seg(5)).expect("footer");
+    f.index().absorb(&[(seg(5), fb)]).expect("absorb");
+    assert_eq!(
+        f.index().absorb_todo(&[seg(9), seg(5)]).expect("todo"),
+        [seg(8), seg(9)],
+        "segment 5 is covered by the run"
+    );
+    f.reopen();
+    assert_eq!(
+        f.index().absorb_todo(&[]).expect("todo"),
+        [seg(8)],
+        "and stays covered after a restart"
+    );
+}
+
+/// `catch_up_local` inserts the footers of uncovered named segments and
+/// nothing else: a footer that is not found is the caller's error, and no
+/// entry is dropped for it.
+pub fn lazy_catch_up_local_never_drops<F: LazyIndexFixture>(f: &mut F) {
+    f.add_segment(seg(1), &[(id(1), hint(1, 0))]);
+    f.add_segment(seg(2), &[(id(2), hint(2, 0))]);
+    f.index().insert(id(1), hint(1, 0)).expect("insert");
+    f.index().persist(seg(1)).expect("persist");
+    let e = f
+        .index()
+        .catch_up_local(&[seg(1), seg(3)], f.footers())
+        .expect_err("segment 3 has no footer");
+    assert_eq!(e.kind(), crate::ErrorKind::NotFound, "{e}");
+    assert!(
+        f.index().get(&id(1)).expect("get").is_some(),
+        "nothing dropped"
+    );
+    let r = f
+        .index()
+        .catch_up_local(&[seg(1), seg(2)], f.footers())
+        .expect("local");
+    assert_eq!(
+        (r.inserted, r.dropped),
+        (1, 0),
+        "only the uncovered segment 2"
+    );
+    assert!(f.index().get(&id(2)).expect("get").is_some());
+    assert!(f.index().get(&id(1)).expect("get").is_some());
+}
+
+/// Runs the lazy-index contract suite:
+/// `contract_index_lazy_suite!(module_name, || fixture)`.
+#[macro_export]
+#[doc(hidden)]
+macro_rules! contract_index_lazy_suite {
+    ($m:ident, $make:expr) => {
+        mod $m {
+            use super::*;
+            $crate::__contract_index_lazy_tests!(
+                $make,
+                [
+                    lazy_adopt_installs_and_clears_pending,
+                    lazy_adopt_refuses_damaged_and_unnamed,
+                    lazy_absorb_writes_hinted_entries_newest_wins,
+                    lazy_absorb_refuses_what_it_must,
+                    lazy_ensure_then_finish,
+                    lazy_absorb_todo_lists_the_uncovered,
+                    lazy_catch_up_local_never_drops,
+                ]
+            );
+        }
+    };
+}
+
+#[macro_export]
+#[doc(hidden)]
+macro_rules! __contract_index_lazy_tests {
+    ($make:expr, [$($t:ident),* $(,)?]) => {
+        $(
+            #[test]
+            fn $t() {
+                let mut fixture = ($make)();
+                $crate::contract::index::$t(&mut fixture);
+            }
+        )*
+    };
 }

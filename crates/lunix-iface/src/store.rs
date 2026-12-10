@@ -212,6 +212,14 @@ pub trait SegmentStore: Send + Sync {
     /// As [`list`](Self::list).
     fn list_local(&self) -> Result<Vec<SegmentInfo>>;
 
+    /// Whether this store reads segments from a bucket as well as from this
+    /// host. A volume with a remote tier has segments no local listing shows,
+    /// so an index must not treat a segment it cannot list as gone. The
+    /// default is false.
+    fn has_remote_tier(&self) -> bool {
+        false
+    }
+
     /// The size of one sealed segment, `None` when it does not exist (an
     /// `.open` file is not sealed). A failed read is an error, never `None`.
     /// The default lists the whole store; a store that can look one segment up
@@ -262,6 +270,12 @@ pub trait SegmentStore: Send + Sync {
 /// Footers by segment, as the index needs them for `catch_up` and `rebuild`.
 /// Implemented for every [`SegmentStore`].
 pub trait SegmentFooters {
+    /// Whether the segments this reads from live in a bucket as well as on
+    /// this host (see [`SegmentStore::has_remote_tier`]). The default is false.
+    fn has_remote_tier(&self) -> bool {
+        false
+    }
+
     /// The footer of `seg`.
     ///
     /// # Errors
@@ -270,6 +284,10 @@ pub trait SegmentFooters {
 }
 
 impl<T: SegmentStore + ?Sized> SegmentFooters for T {
+    fn has_remote_tier(&self) -> bool {
+        SegmentStore::has_remote_tier(self)
+    }
+
     fn segment_footer(&self, seg: SegId) -> Result<FooterBody> {
         self.footer(seg)
     }
@@ -376,8 +394,8 @@ pub trait CommitStore: Send + Sync {
     fn delete(&self, seq: CommitSeq, chain_floor: CommitSeq) -> Result<u64>;
 
     /// `fsck --repair --truncate-tip`: renames the current tip aside as
-    /// `<seq>.damaged` (durable, never deleted) so that the previous commit
-    /// becomes the tip.
+    /// `<seq>.aside` (durable, never deleted; `<seq>.aside.<n>` when that name
+    /// is taken) so that the previous commit becomes the tip.
     ///
     /// # Errors
     /// `Refused` when `seq` is not the tip; `NotFound`.

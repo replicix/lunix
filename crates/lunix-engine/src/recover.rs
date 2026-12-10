@@ -19,7 +19,7 @@ use lunix_format::commit::{Commit, Full};
 use lunix_format::journal::RecordKind;
 use lunix_format::local::RollbackFloor;
 use lunix_format::{CommitSeq, SegId, WriteSeq};
-use lunix_iface::index::CatchUpReport;
+use lunix_iface::index::{CatchUpReport, IndexMode};
 use lunix_iface::journal::{record_bytes, DamagedRange, WriteSeqRange};
 use lunix_iface::map::BlockMap;
 use lunix_iface::overlay::BlockRange;
@@ -121,6 +121,37 @@ pub(crate) fn high_water(commits: &[Commit]) -> u64 {
         })
         .max()
         .unwrap_or(0)
+}
+
+/// Footers for the catch-up of a store with a remote tier: those of segments on
+/// this disk as they are, those of the others kept aside (and answered empty)
+/// so that they go through `absorb`.
+struct RemoteAside<'a> {
+    store: &'a dyn SegmentStore,
+    local: &'a HashSet<SegId>,
+    aside: std::sync::Mutex<Vec<(SegId, lunix_format::segment::FooterBody)>>,
+}
+
+impl SegmentFooters for RemoteAside<'_> {
+    fn has_remote_tier(&self) -> bool {
+        true
+    }
+
+    fn segment_footer(&self, seg: SegId) -> Result<lunix_format::segment::FooterBody> {
+        let fb = self.store.footer(seg)?;
+        if self.local.contains(&seg) {
+            return Ok(fb);
+        }
+        let empty = lunix_format::segment::FooterBody {
+            entries: Vec::new(),
+            ..fb.clone()
+        };
+        self.aside
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push((seg, fb));
+        Ok(empty)
+    }
 }
 
 struct Footers<'a>(&'a dyn SegmentStore);
@@ -331,6 +362,79 @@ fn names_backend(config: &lunix_format::commit::ConfigCommit) -> bool {
     !config.detached && !config.backends.is_empty()
 }
 
+/// Step 5a: re-derives the lazy state of an index that lost it. The runs come
+/// from the newest FULL **at or below the rollback floor** (the floor is the
+/// bucket's verified tip, so every run that FULL names is in the bucket); a
+/// FULL above it may name a run only this host ever held. The segments come from
+/// the local window. A superset of either is safe, so nothing is subtracted
+/// here: the index leaves out what it has installed.
+///
+/// With no such FULL a state that cannot be re-derived must not be guessed: when
+/// any retained FULL names a run the open fails, otherwise there is nothing
+/// to fetch.
+fn reinstate_lazy_state(
+    d: &EngineDeps,
+    retained: &[Commit],
+    tip_seq: CommitSeq,
+    chain_floor: CommitSeq,
+    floor: Option<&RollbackFloor>,
+    segs: &[SegId],
+) -> std::result::Result<(), OpenError> {
+    let verified = floor.map(|f| f.max_commit_seq);
+    let candidate = retained.iter().rev().find_map(|c| match c {
+        Commit::Full(f) if verified.is_some_and(|v| f.common.commit_seq <= v) => Some(f),
+        _ => None,
+    });
+    // A backlog deeper than the window leaves every retained FULL above the
+    // floor; the commits below the window are kept for the floor, so walk the
+    // commit store down from the floor to the first FULL (a commit that does
+    // not open ends the open).
+    let older = match (candidate, verified) {
+        (None, Some(v)) => {
+            let mut below: Vec<_> = d
+                .commits
+                .list()?
+                .into_iter()
+                .filter(|i| i.seq <= v)
+                .collect();
+            below.sort_unstable_by_key(|i| std::cmp::Reverse(i.seq));
+            let mut found = None;
+            for info in below {
+                let bytes = d.commits.get(info.seq)?;
+                if let Commit::Full(f) = d.commit_codec.open_commit(info.seq, &bytes)? {
+                    found = Some(f);
+                    break;
+                }
+            }
+            found
+        }
+        _ => None,
+    };
+    let pending: Vec<_> = match candidate.or(older.as_ref()) {
+        Some(f) => f.index_packs.clone(),
+        None => {
+            let names_runs = retained
+                .iter()
+                .any(|c| matches!(c, Commit::Full(f) if !f.index_packs.is_empty()));
+            if names_runs {
+                return Err(OpenError::Config(
+                    "the index lost its state and no FULL at or below the rollback floor names its runs",
+                ));
+            }
+            Vec::new()
+        }
+    };
+    tracing::warn!(
+        tip = tip_seq.0,
+        chain_floor = chain_floor.0,
+        runs = pending.len(),
+        segments = segs.len(),
+        "the index lost its lazy state: re-derived from the chain"
+    );
+    d.index.ensure_pending(&pending, segs)?;
+    Ok(())
+}
+
 pub(crate) fn recover(
     cfg: &EngineConfig,
     d: &EngineDeps,
@@ -477,7 +581,73 @@ pub(crate) fn recover(
     // 5. The index catch-up from the segments the chain names.
     let mut segs: Vec<SegId> = named_segments.iter().copied().collect();
     segs.sort_unstable();
-    let catch_up = d.index.catch_up(&segs, &Footers(&*d.segments))?;
+    let remote_tier = d.segments.has_remote_tier();
+    // 5a. Lost state (M3.3, R1). Only when the index says it lost its lazy
+    // state (a damaged or missing manifest) and the segments live in a bucket
+    // as well. On an ordinary restart this does nothing: the engine persists
+    // the index after the FULL is durable and `persist` ends with a merge, so
+    // runs the tip FULL names are normally merged away, which is no loss.
+    // Lost state is what the index reports (`fell_back`, an undecodable
+    // manifest), or no run at all while a FULL names some (no manifest).
+    if remote_tier {
+        let names_runs = retained
+            .iter()
+            .any(|c| matches!(c, Commit::Full(f) if !f.index_packs.is_empty()));
+        if d.index.lost_state() || (names_runs && d.index.runs()?.is_empty()) {
+            reinstate_lazy_state(
+                d,
+                &retained,
+                tip_seq,
+                tip.chain_floor,
+                floor.as_ref(),
+                &segs,
+            )?;
+        }
+    }
+    // 5b. Catch-up by the index's mode, exhaustive: a new mode must choose.
+    // A remote tier means "not on this disk" is not "does not exist": no
+    // existence pass, no retire, and a footer that is not found is an error
+    // (G16), never a dropped entry. A lazy index also skips every footer that
+    // is not on this disk (they are the warmer's, one batch at a time).
+    let catch_up = match d.index.mode() {
+        IndexMode::Complete if remote_tier => {
+            // "Verified means the bytes are on this disk": a segment that is
+            // not is indexed through `absorb` (a run, so a `Hinted` entry),
+            // never as a memtable hit. The adapter hands `catch_up_local` an
+            // empty footer for such a segment and keeps the real one.
+            let local: HashSet<SegId> = d
+                .segments
+                .list_local()?
+                .into_iter()
+                .map(|s| s.seg)
+                .collect();
+            let footers = RemoteAside {
+                store: &*d.segments,
+                local: &local,
+                aside: std::sync::Mutex::new(Vec::new()),
+            };
+            let report = d.index.catch_up_local(&segs, &footers)?;
+            let aside = footers
+                .aside
+                .into_inner()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for batch in aside.chunks(lunix_iface::index::ABSORB_MAX_FOOTERS) {
+                d.index.absorb(batch)?;
+            }
+            report
+        }
+        IndexMode::Complete => d.index.catch_up(&segs, &Footers(&*d.segments))?,
+        IndexMode::Lazy => {
+            let local: HashSet<SegId> = d
+                .segments
+                .list_local()?
+                .into_iter()
+                .map(|s| s.seg)
+                .collect();
+            let own: Vec<SegId> = segs.iter().copied().filter(|s| local.contains(s)).collect();
+            d.index.catch_up_local(&own, &Footers(&*d.segments))?
+        }
+    };
     // Persisted now (N13, M12b F2): every segment it covers is named by a
     // retained FULL, and an idle volume may not cut before that FULL leaves
     // the retained window (or before the next crash). A failure is retried

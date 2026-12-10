@@ -43,6 +43,13 @@ pub(crate) fn run_path(dir: &Path, id: RunId) -> PathBuf {
 /// Fsyncs a directory so that a rename in it is durable.
 pub(crate) fn sync_dir(dir: &Path) -> Result<()> {
     File::open(dir)?.sync_all()?;
+    crate::note(|| {
+        format!(
+            "fsync dir {}",
+            dir.file_name()
+                .map_or_else(String::new, |n| n.to_string_lossy().into_owned())
+        )
+    });
     Ok(())
 }
 
@@ -165,7 +172,32 @@ fn read_trailer(file: &File, len: u64, id: RunId) -> Result<Trailer> {
     }
     let mut t = [0u8; TRAILER_LEN];
     file.read_exact_at(&mut t, len - tl)?;
-    let mut r = Reader::new(&t, WHAT);
+    parse_trailer(&t, len, id)
+}
+
+/// Checks the last [`TRAILER_LEN`] bytes of run `id`, which is `len` bytes
+/// long, before any of the run is fetched: the magic, the run id, the counts
+/// and the length they imply. A caller about to reserve space for a run it
+/// reads from a bucket calls it with the trailer it fetched and the length a
+/// HEAD gave, so a length the trailer does not state is refused before a byte
+/// is reserved. The run is still checked end to end by `adopt_run`.
+///
+/// # Errors
+/// `Corrupt` when the bytes are not the trailer of a run of `len` bytes named
+/// `id`.
+pub fn check_remote_trailer(id: RunId, len: u64, tail: &[u8]) -> Result<()> {
+    let t: &[u8; TRAILER_LEN] = tail
+        .try_into()
+        .map_err(|_| corrupt("the trailer has the wrong length"))?;
+    parse_trailer(t, len, id).map(|_| ())
+}
+
+fn parse_trailer(t: &[u8; TRAILER_LEN], len: u64, id: RunId) -> Result<Trailer> {
+    let tl = TRAILER_LEN as u64;
+    if len < tl {
+        return Err(corrupt("shorter than a trailer"));
+    }
+    let mut r = Reader::new(t, WHAT);
     let entries = r.u64()?;
     let run_id = r.u64()?;
     let nblocks = r.u32()?;
@@ -202,7 +234,15 @@ fn read_trailer(file: &File, len: u64, id: RunId) -> Result<Trailer> {
 impl Run {
     /// Opens and validates `dir/<id>` end to end.
     pub(crate) fn open(dir: &Path, id: RunId) -> Result<Self> {
-        let file = File::open(run_path(dir, id))?;
+        Self::open_path(&run_path(dir, id), id)
+    }
+
+    /// Opens and validates the file at `path` as run `id` end to end: every
+    /// block checksum, the run id in the trailer, the length and the entry
+    /// count it states, the block index and the `run_hash`. The handle stays
+    /// valid when the file is renamed.
+    pub(crate) fn open_path(path: &Path, id: RunId) -> Result<Self> {
+        let file = File::open(path)?;
         let size = file.metadata()?.len();
         let t = read_trailer(&file, size, id)?;
         let nb = t.nblocks as usize;
@@ -742,6 +782,65 @@ impl RunWriter {
             bloom: self.bloom,
             covered: covered.to_vec(),
         }))
+    }
+}
+
+/// Writes run `id` of `len` bytes, read through `src` in windows of
+/// [`WINDOW_BLOCKS`] blocks, to `<dir>/<id>.tmp`, syncs it and validates it end
+/// to end ([`Run::open_path`]); the staged file is left in place for the caller
+/// to rename. On any failure the staged file is removed. Nothing is trusted
+/// but the bytes' checksums: the source answers for neither the length nor
+/// the content.
+pub(crate) fn stage_remote(
+    dir: &Path,
+    id: RunId,
+    len: u64,
+    src: &mut dyn lunix_iface::index::RunSource,
+) -> Result<(Run, PathBuf)> {
+    if len < TRAILER_LEN as u64 {
+        return Err(corrupt("shorter than a trailer"));
+    }
+    // Nothing the source says is believed before the file is written: a length
+    // no run of the format can have is refused before a byte is reserved.
+    let most = u64::from(MAX_BLOCKS)
+        .saturating_mul((BLOCK_LEN + 32) as u64)
+        .saturating_add(u64::from(MAX_COVERED) * 8)
+        .saturating_add(TRAILER_LEN as u64);
+    if len > most {
+        return Err(corrupt("longer than a run can be"));
+    }
+    let tmp = dir.join(format!("{id}.tmp"));
+    let staged = (|| {
+        let mut f = File::create(&tmp)?;
+        // The whole reservation from the first byte: the ledger counts the
+        // staged file (`staged_bytes`), and a true-up in the middle of a
+        // fetch must not release what has not arrived yet.
+        f.set_len(len)?;
+        let window = (WINDOW_BLOCKS * BLOCK_LEN) as u64;
+        let mut buf = Vec::new();
+        let mut off = 0u64;
+        while off < len {
+            let n = window.min(len - off);
+            buf.clear();
+            src.read_range(off, n, &mut buf)?;
+            if buf.len() as u64 != n {
+                return Err(corrupt("a range came back with the wrong length"));
+            }
+            f.write_all(&buf)?;
+            off += n;
+        }
+        f.sync_all()?;
+        drop(f);
+        lunix_iface::crashpoint!("index.adopt.after_stage");
+        Run::open_path(&tmp, id)
+    })();
+    match staged {
+        Ok(run) => Ok((run, tmp)),
+        Err(e) => {
+            // The error is what matters; a leftover `.tmp` is swept at open.
+            let _ = fs::remove_file(&tmp);
+            Err(e)
+        }
     }
 }
 

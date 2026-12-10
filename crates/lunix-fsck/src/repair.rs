@@ -401,7 +401,7 @@ fn truncate_tip(
     actions.push(RepairAction {
         action: "truncate_tip",
         detail: format!(
-            "commit {} moved aside as {:016x}.damaged, commit {} is the tip, both checkpoint slots zeroed; {lost}{}",
+            "commit {} moved aside as {:016x}.aside, commit {} is the tip, both checkpoint slots zeroed; {lost}{}",
             tip.seq.0,
             tip.seq.0,
             prev.seq.0,

@@ -13,6 +13,15 @@
 # (`impl<T: A<B>> SegmentStore for X`) is found like any other. The end of an
 # impl is found by counting braces outside strings and `//` comments, so a
 # one-line impl or a closing `} // comment` is closed too.
+#
+# A spec may carry a third field, a marker: the methods are then required only
+# of an impl whose body matches it, i.e. of a wrapper or adapter that forwards
+# to another instance of the trait. The trait defaults of `has_remote_tier`
+# (false), `mode` (Complete) and `lost_state` (false) are the unsafe answer, so
+# a wrapper that forgets to forward them would tell GC an index is whole or
+# retire a segment over a tier. A leaf impl may keep the default. The line is
+# drawn by the forward of one seam: `.list_local()` for a store (a leaf lists
+# itself), `.iter_entries(` for an index.
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -23,6 +32,8 @@ cd "$root"
 
 seams=(
   "SegmentStore:read_extent_cached list_local reject_extent"
+  "SegmentStore:has_remote_tier:[.]list_local[(]"
+  "ChunkIndex:mode lost_state:[.]iter_entries[(]"
   "PackRead:reject_node"
   "NodeSource:reject_node"
   "SpaceGate:try_charge"
@@ -30,10 +41,14 @@ seams=(
 bad=0
 for spec in "${seams[@]}"; do
   trait="${spec%%:*}"
+  rest="${spec#*:}"
+  methods="${rest%%:*}"
+  marker=""
+  case "$rest" in *:*) marker="${rest#*:}" ;; esac
   starts="^[[:space:]]*(unsafe[[:space:]]+)?impl(<.*>)?[[:space:]]+([A-Za-z_0-9]+::)*$trait(<.*>)?[[:space:]]+for[[:space:]]"
   files="$(grep -rlE "$starts" crates --include=*.rs | grep -vE '/tests?/' || true)"
   for f in $files; do
-    awk -v trait="$trait" -v methods="${spec#*:}" -v starts="$starts" '
+    awk -v trait="$trait" -v methods="$methods" -v marker="$marker" -v starts="$starts" '
       BEGIN { n = split(methods, want, " "); inimpl = 0 }
       !inimpl {
         if ($0 !~ starts) next
@@ -50,7 +65,7 @@ for spec in "${seams[@]}"; do
         if (opens > 0) opened = 1
         if (opened && depth <= 0) {
           for (k = 1; k <= n; k++)
-            if (body !~ ("fn " want[k] "[(<]")) {
+            if ((marker == "" || body ~ marker) && body !~ ("fn " want[k] "[(<]")) {
               printf "%s:%d: impl %s does not define %s\n", FILENAME, first, trait, want[k] > "/dev/stderr"
               bad = 1
             }

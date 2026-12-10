@@ -612,6 +612,10 @@ pub struct CommitSettings {
     pub interval_ms: u64,
     /// Dirty bytes `B` (at least 1 MiB).
     pub dirty_bytes: u64,
+    /// `B_max`: the most bytes admitted after the authority tip's cut before
+    /// writes stall (FZ2). At least 1: zero would leave the attached volume
+    /// uncapped.
+    pub unsynced_max: u64,
 }
 
 impl Default for CommitSettings {
@@ -619,7 +623,46 @@ impl Default for CommitSettings {
         Self {
             interval_ms: 30_000,
             dirty_bytes: 1 << 30,
+            unsynced_max: 4 << 30,
         }
+    }
+}
+
+/// The `lease` object of `volume.json` (FZ2: the one per-volume lease key).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct LeaseSettings {
+    /// How long a renewal keeps the lease (at least 1).
+    pub ttl_ms: u64,
+}
+
+impl Default for LeaseSettings {
+    fn default() -> Self {
+        Self { ttl_ms: 90_000 }
+    }
+}
+
+/// The role of the local store (FZ2 `tier` key).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Tier {
+    /// The local store keeps every object (the default of a created volume).
+    #[default]
+    Store,
+    /// The local store is a cache of the bucket (an imported volume).
+    Cache,
+}
+
+impl<'de> Deserialize<'de> for Tier {
+    /// Any value but `"cache"` reads as `Store`, the side that never lets the
+    /// evictor drop an object.
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        let v = serde_json::Value::deserialize(d)?;
+        Ok(if v.as_str() == Some("cache") {
+            Self::Cache
+        } else {
+            Self::Store
+        })
     }
 }
 
@@ -633,10 +676,14 @@ pub struct VolumeJson {
     pub name: String,
     /// Absolute path.
     pub directory: String,
+    /// Local store role; absent or unknown reads as `store` (FZ2).
+    pub tier: Tier,
     /// Space policy.
     pub space: SpaceSettings,
     /// Commit cadence.
     pub commit: CommitSettings,
+    /// Lease timing.
+    pub lease: LeaseSettings,
     /// FULL commits kept, 1 ..= 1000.
     pub retain_last: u32,
     /// GC grace, at least `10_000 + 2 * read_timeout_ms`.
@@ -671,8 +718,10 @@ impl Default for VolumeJson {
             version: 1,
             name: String::new(),
             directory: String::new(),
+            tier: Tier::default(),
             space: SpaceSettings::default(),
             commit: CommitSettings::default(),
+            lease: LeaseSettings::default(),
             retain_last: 2,
             gc_grace_ms: 60_000,
             read_timeout_ms: 10_000,
@@ -744,6 +793,12 @@ impl VolumeJson {
         }
         if self.commit.dirty_bytes < 1 << 20 {
             return Err(bad("commit.dirty_bytes"));
+        }
+        if self.commit.unsynced_max == 0 {
+            return Err(bad("commit.unsynced_max"));
+        }
+        if self.lease.ttl_ms == 0 {
+            return Err(bad("lease.ttl_ms"));
         }
         if !(1..=1000).contains(&self.retain_last) {
             return Err(bad("retain_last"));
