@@ -1370,6 +1370,8 @@ paths = [
   "crates/lunix-cache/src/tier/mod.rs",
   # The engine test bench index forwards the lazy index methods (run A/B):
   "crates/lunix-engine/tests/common/mod.rs",
+  # The index crashpoints step lists import_crash (lead):
+  "tools/ci.sh",
 ]
 
 [remotegc]
