@@ -88,6 +88,8 @@ use manifest::{Manifest, RunMeta};
 use merge::{Merge, Source};
 use run::{prefix_bounds, run_path, stage_remote, sync_dir, Reads, Run, RunWriter};
 
+pub use run::check_remote_trailer;
+
 /// Tuning that tests lower; the defaults are the documented ones.
 #[derive(Clone, Copy, Debug)]
 pub struct IndexOptions {

@@ -172,7 +172,32 @@ fn read_trailer(file: &File, len: u64, id: RunId) -> Result<Trailer> {
     }
     let mut t = [0u8; TRAILER_LEN];
     file.read_exact_at(&mut t, len - tl)?;
-    let mut r = Reader::new(&t, WHAT);
+    parse_trailer(&t, len, id)
+}
+
+/// Checks the last [`TRAILER_LEN`] bytes of run `id`, which is `len` bytes
+/// long, before any of the run is fetched: the magic, the run id, the counts
+/// and the length they imply. A caller about to reserve space for a run it
+/// reads from a bucket calls it with the trailer it fetched and the length a
+/// HEAD gave, so a length the trailer does not state is refused before a byte
+/// is reserved. The run is still checked end to end by `adopt_run`.
+///
+/// # Errors
+/// `Corrupt` when the bytes are not the trailer of a run of `len` bytes named
+/// `id`.
+pub fn check_remote_trailer(id: RunId, len: u64, tail: &[u8]) -> Result<()> {
+    let t: &[u8; TRAILER_LEN] = tail
+        .try_into()
+        .map_err(|_| corrupt("the trailer has the wrong length"))?;
+    parse_trailer(t, len, id).map(|_| ())
+}
+
+fn parse_trailer(t: &[u8; TRAILER_LEN], len: u64, id: RunId) -> Result<Trailer> {
+    let tl = TRAILER_LEN as u64;
+    if len < tl {
+        return Err(corrupt("shorter than a trailer"));
+    }
+    let mut r = Reader::new(t, WHAT);
     let entries = r.u64()?;
     let run_id = r.u64()?;
     let nblocks = r.u32()?;

@@ -14,6 +14,7 @@
 //! | [`registrar`] | [`Registrar`], the registry port |
 //! | `hint` | the notice and the index size hint |
 //! | `build` | step 6: the local half, renamed into place |
+//! | [`warm`] | the index warmer: runs, footers, `finish_lazy` |
 //!
 //! [`admit`] runs steps 0 to 3: everything an import decides from the bucket
 //! before it writes a byte locally. It reads the bucket only: no write, no
@@ -41,6 +42,7 @@ mod policy;
 pub mod registrar;
 pub mod request;
 mod scratch;
+pub mod warm;
 
 use std::path::PathBuf;
 
@@ -56,6 +58,9 @@ pub use hint::{RunHint, NOTICE};
 pub use points::{ImportPoints, NoImportPoints, POINTS};
 pub use registrar::{Registrar, Registration};
 pub use request::{ImportCredential, ImportPorts, ImportRequest};
+pub use warm::{
+    NoWarmPoints, Retry, WarmDeps, WarmPhase, WarmPoints, WarmStatus, WarmStop, Warmer, WARM_POINTS,
+};
 
 use crate::backendadd::url::normalise;
 use crate::chain::{TipFound, Verified};
