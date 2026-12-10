@@ -188,14 +188,14 @@ pub enum ReconcileError {
         target: CommitSeq,
     },
     /// The publisher refused or failed.
-    #[error("publisher: {0}")]
+    #[error("the publisher refused or failed")]
     Publish(#[source] PublishError),
     /// The lease is not held: no destructive step runs (I12).
     #[error("the lease is not held ({0:?}): no destructive step runs")]
     Fenced(FenceState),
     /// Another user of the local volume holds its `LOCK`: a user of the tier
     /// was not joined first (a driver bug, never a normal result).
-    #[error("the volume is in use: {0}")]
+    #[error("the volume is in use")]
     Busy(#[source] Error),
     /// P3 to P3.6 ran more rounds than the bound.
     #[error("attach reconcile did not converge in {rounds} rounds")]
@@ -210,10 +210,10 @@ pub enum ReconcileError {
         why: &'static str,
     },
     /// The lease could not be taken (P2).
-    #[error("lease: {0}")]
+    #[error("the lease could not be taken")]
     Lease(#[source] AcquireError),
     /// The EPOCH claim failed.
-    #[error("EPOCH claim: {0}")]
+    #[error("the EPOCH claim failed")]
     Claim(#[source] ClaimError),
     /// The authority check on the newest CONFIG refused (detached, or another
     /// authority URL).
@@ -223,7 +223,7 @@ pub enum ReconcileError {
     #[error(transparent)]
     Chain(#[from] ChainError),
     /// The crash hook ended the run.
-    #[error("injected: {0}")]
+    #[error("the crash hook ended the run")]
     Point(#[source] Error),
 }
 
