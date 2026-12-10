@@ -58,7 +58,19 @@ impl ScratchLock {
     /// [`ImportError::Io`].
     pub(crate) fn take(dir: &Path, uuid: &VolumeUuid) -> Result<Self, ImportError> {
         let text = utf8(dir, "locate the data directory")?;
-        std::fs::create_dir_all(dir).map_err(io("create the data directory"))?;
+        // A mistyped data directory is not made by a refused import.
+        if !std::fs::metadata(dir)
+            .map_err(io("look at the data directory"))?
+            .is_dir()
+        {
+            return Err(ImportError::Io {
+                op: "look at the data directory",
+                source: std::io::Error::new(
+                    std::io::ErrorKind::NotADirectory,
+                    "the data directory is not a directory",
+                ),
+            });
+        }
         let final_dir = PathBuf::from(paths::local_volume_dir(text, uuid));
         let mut importing = final_dir.clone().into_os_string();
         importing.push(".importing");

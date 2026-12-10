@@ -126,6 +126,18 @@ pub enum ImportError {
     /// failed. The directory stays; the same command finishes it.
     #[error("imported, not registered; run the same command again: {0}")]
     Register(#[source] Error),
+    /// The directory is built and renamed, but the registry took the name or
+    /// the uuid in the meantime. The directory is whole and unregistered; the
+    /// same command cannot claim it while the name is taken.
+    #[error(
+        "imported into {} but the registry took the name or uuid meanwhile; \
+         remove that directory, or run the import again under the same name once it is free",
+        dir.display()
+    )]
+    RegisteredMeanwhile {
+        /// The finished directory.
+        dir: std::path::PathBuf,
+    },
     /// Another process holds a lock the import needs: the scratch lock (an
     /// import of this uuid is running) or the family lock (a key change).
     #[error("busy: {what}")]

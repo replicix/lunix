@@ -188,7 +188,8 @@ pub struct Imported {
     /// Its directory, `D/<uuid>`.
     pub dir: PathBuf,
     /// An earlier run had already renamed the directory; this run finished
-    /// it by registering (Q11).
+    /// it by registering (Q11). Nothing was rebuilt: `req.json` is not
+    /// applied and `index` is zero.
     pub resumed: bool,
     /// The size of the index the warmer will fetch (zero when `resumed`).
     pub index: RunHint,
@@ -258,35 +259,59 @@ pub fn import(req: &ImportRequest<'_>, ports: &ImportPorts<'_>) -> Result<Import
         index,
     };
 
-    if let exists::Existing::Finished(vol) = exists::check(req, &admitted, ports, &scratch)? {
-        // The volume `LOCK` stays held until the entry is made.
-        ports.registrar.register(&entry).map_err(register_error)?;
-        drop(vol);
-        point!(ports.points, "import.after_registry")?;
-        return Ok(imported(true, RunHint::default()));
-    }
-    scratch.remove_leftover(ports.store.fs.as_ref())?;
+    let (resumed, index) = match exists::check(req, &admitted, ports, &scratch)? {
+        exists::Existing::Finished(vol) => {
+            // The rename may be only in memory (the earlier run died or failed
+            // before its own fsync of `D/`): the entry is last, so make it
+            // durable first.
+            ports
+                .store
+                .fs
+                .fsync_dir(scratch.root())
+                .map_err(|source| ImportError::Io {
+                    op: "sync the data directory",
+                    source,
+                })?;
+            // The volume `LOCK` stays held until the entry is made.
+            ports
+                .registrar
+                .register(&entry)
+                .map_err(|e| register_error(e, entry.dir))?;
+            drop(vol);
+            (true, RunHint::default())
+        }
+        exists::Existing::Nothing => {
+            scratch.remove_leftover(ports.store.fs.as_ref())?;
 
-    tracing::warn!(volume = %req.volume, "{NOTICE}");
-    let index = hint::size_runs(ports.backend, &req.volume, admitted.pending_runs());
-    tracing::info!(
-        volume = %req.volume,
-        bytes = index.bytes,
-        unsized_runs = index.unsized_runs,
-        "the warm will fetch the index runs"
-    );
+            tracing::warn!(volume = %req.volume, "{NOTICE}");
+            let index = hint::size_runs(ports.backend, &req.volume, admitted.pending_runs());
+            tracing::info!(
+                volume = %req.volume,
+                bytes = index.bytes,
+                unsized_runs = index.unsized_runs,
+                "the warm will fetch the index runs"
+            );
 
-    build::build(req, &admitted, ports, &scratch, &json)?;
-    ports.registrar.register(&entry).map_err(register_error)?;
+            build::build(req, &admitted, ports, &scratch, &json)?;
+            ports
+                .registrar
+                .register(&entry)
+                .map_err(|e| register_error(e, entry.dir))?;
+            (false, index)
+        }
+    };
+    // One site for both paths: a crash point name is declared once.
     point!(ports.points, "import.after_registry")?;
-    Ok(imported(false, index))
+    Ok(imported(resumed, index))
 }
 
 /// The directory is renamed; a registry that says the name or uuid is taken
-/// is `VolumeExists`, anything else is "imported, not registered".
-fn register_error(e: lunix_iface::Error) -> ImportError {
+/// leaves a finished directory no rerun can claim, so the error names it.
+fn register_error(e: lunix_iface::Error, dir: &std::path::Path) -> ImportError {
     if e.kind() == lunix_iface::ErrorKind::AlreadyExists {
-        exists("the registry took the name or uuid meanwhile")
+        ImportError::RegisteredMeanwhile {
+            dir: dir.to_path_buf(),
+        }
     } else {
         ImportError::Register(e)
     }

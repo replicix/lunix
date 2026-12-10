@@ -3,6 +3,7 @@
 
 use std::sync::Arc;
 
+use lunix_format::local::LocalPinsFile;
 use lunix_iface::crypto::MetaCodec;
 use lunix_iface::store::VolumeDir;
 use lunix_iface::ErrorKind;
@@ -69,6 +70,33 @@ pub(crate) fn check(
         }
         Err(e) => return Err(ImportError::store("read the existing descriptor", e)),
     }
+    // The pins are read without the volume `LOCK`: a volume that has been
+    // attached (a floor) is refused untouched, and held or not is no matter.
+    // A rejected file is an error, never "no floor" (§20).
+    match std::fs::read(dir.join("state/pins")) {
+        Ok(bytes) => {
+            let file = LocalPinsFile::decode(&bytes).map_err(|e| {
+                ImportError::store("read the existing pins", lunix_iface::Error::Format(e))
+            })?;
+            if file.floor.is_some() {
+                return Err(exists("a rollback floor is recorded"));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(exists("the directory has no pins"))
+        }
+        Err(source) => {
+            return Err(ImportError::Io {
+                op: "read the existing pins",
+                source,
+            })
+        }
+    }
+    // A finished import has its lazy index; one restored without `index/`
+    // leans on recovery alone.
+    if !dir.join("index/manifest").is_file() {
+        return Err(exists("the directory has no index manifest"));
+    }
     let meta: Arc<dyn MetaCodec> = adm.crypto().meta().clone();
     let vol = match LocalVolume::open(dir, meta, ports.store.clone()) {
         Ok(v) => v,
@@ -79,7 +107,7 @@ pub(crate) fn check(
         }
         Err(e) => return Err(ImportError::store("open the existing volume", e)),
     };
-    // A rejected pins file is an error here, never "no floor".
+    // Again under the lock: the proof that nothing else uses the directory.
     let floor = vol
         .rollback_floor()
         .map_err(|e| ImportError::store("read the existing rollback floor", e))?;

@@ -33,8 +33,10 @@ pub trait Registrar: Send + Sync {
     /// The registry could not be read.
     fn uuid_registered(&self, volume: &VolumeUuid) -> Result<bool, Error>;
 
-    /// Records the volume, durably. `AlreadyExists` when the name or the uuid
-    /// was registered in the meantime; the entry is all or nothing.
+    /// Records the volume, durably. The import may hold the volume's `LOCK`
+    /// while it calls this: an implementation must not open the volume.
+    /// `AlreadyExists` when the name or the uuid was registered in the
+    /// meantime; the entry is all or nothing.
     ///
     /// # Errors
     /// `AlreadyExists`, or the registry could not be written.

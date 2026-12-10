@@ -77,16 +77,58 @@ pub(crate) fn settings(req: &ImportRequest<'_>, dir: &Path) -> Result<VolumeJson
 }
 
 /// Writes `bytes` to `path` as a whole file or not at all: a temporary
-/// sibling, `fdatasync`, rename over, then the directory.
+/// sibling `<name>.tmp.<pid>` (the name `lunix key` sweeps), `fdatasync`,
+/// rename over, then the directory.
+///
+/// The temporary file is created exclusively, so a symlink left at its name is
+/// never followed (a stale one is removed first, as a link, not through it),
+/// and with the mode of the file it replaces or 0600: the keyring holds the
+/// wrapped slots and must not become readable by a umask.
 fn replace_file(fs: &dyn FsOps, path: &Path, bytes: &[u8]) -> Result<(), ImportError> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
     let parent = path.parent().ok_or_else(|| ImportError::Io {
         op: "locate the directory of a file",
         source: std::io::Error::new(std::io::ErrorKind::InvalidInput, "no parent"),
     })?;
-    let mut tmp = path.as_os_str().to_owned();
-    tmp.push(".tmp");
-    let tmp = PathBuf::from(tmp);
-    let mut file = std::fs::File::create(&tmp).map_err(io("create a temporary file"))?;
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| ImportError::Io {
+            op: "locate the name of a file",
+            source: std::io::Error::new(std::io::ErrorKind::InvalidInput, "no file name"),
+        })?;
+    let tmp = parent.join(format!("{name}.tmp.{}", std::process::id()));
+    let mode = match std::fs::symlink_metadata(path) {
+        Ok(m) if m.file_type().is_file() => m.permissions().mode() & 0o777,
+        Ok(_) => 0o600,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0o600,
+        Err(source) => {
+            return Err(ImportError::Io {
+                op: "look at the file to replace",
+                source,
+            })
+        }
+    };
+    match std::fs::remove_file(&tmp) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(source) => {
+            return Err(ImportError::Io {
+                op: "remove a stale temporary file",
+                source,
+            })
+        }
+    }
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(mode)
+        .open(&tmp)
+        .map_err(io("create a temporary file"))?;
+    // The umask may have taken bits off the mode of the file replaced.
+    file.set_permissions(std::fs::Permissions::from_mode(mode))
+        .map_err(io("set the mode of a temporary file"))?;
     file.write_all(bytes)
         .map_err(io("write a temporary file"))?;
     fs.fdatasync(&file).map_err(io("sync a temporary file"))?;
