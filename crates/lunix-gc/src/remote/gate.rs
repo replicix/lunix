@@ -3,8 +3,11 @@
 //! An object is deleted from the bucket only when **every** [`Condition`]
 //! holds. [`decide`] checks them in a fixed order and names the first that
 //! does not; the order does not change the answer, only the name reported.
-//! Each input is an enum or a typed value from the other pure modules, so a
-//! caller cannot pass "true" for a condition it did not evaluate.
+//! Each input is an enum or a typed value from the other pure modules. A
+//! fact the caller does not have is a value that defers ([`Hints::Unknown`],
+//! a [`CommitVerdict::Wait`]), never the value that passes, and the object
+//! kind is part of the type ([`Subject`]): a commit cannot be decided without
+//! a verdict and a segment cannot be decided without a hint state.
 
 use std::time::Duration;
 
@@ -36,6 +39,8 @@ pub enum Condition {
     CommitRule,
     /// (R8) No root of the mark has a hint into the segment.
     StaleHint,
+    /// (R8) The hint state of the segment is not known: no decision.
+    HintsUnknown,
 }
 
 impl Condition {
@@ -52,7 +57,8 @@ impl Condition {
             | Self::Recheck
             | Self::AboveMark
             | Self::IndexComplete
-            | Self::CommitRule => false,
+            | Self::CommitRule
+            | Self::HintsUnknown => false,
         }
     }
 }
@@ -76,6 +82,10 @@ pub enum GraceState {
 }
 
 /// Condition (b).
+///
+/// `BeganAfterGraceEnd` only for a mark that began after the grace ended,
+/// **after this tenure's token was confirmed**, and that judged this object
+/// dead; on a tenure change every recheck is `None` (caller obligation C11).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Recheck {
     /// No recheck mark yet.
@@ -121,10 +131,36 @@ impl Authority {
 /// Condition (R8).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Hints {
-    /// `deps[seg]` is empty.
+    /// `deps[seg]` is empty over every root of the mark (C2).
     Free,
     /// Some root of the mark has a hint into the segment.
     HintedByRoot,
+    /// The mark did not judge the segment, or a root could not be read.
+    Unknown,
+}
+
+/// The object being decided, with the facts its kind needs.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Subject {
+    /// A segment: above-the-mark class and R8.
+    Segment {
+        /// Condition (c).
+        above: AboveMark,
+        /// Condition (R8).
+        hints: Hints,
+    },
+    /// A map pack: above-the-mark class.
+    Pack {
+        /// Condition (c).
+        above: AboveMark,
+    },
+    /// An index run: above-the-mark class.
+    Run {
+        /// Condition (c).
+        above: AboveMark,
+    },
+    /// A commit object: condition (f).
+    Commit(CommitVerdict),
 }
 
 /// Every fact one decision reads.
@@ -138,15 +174,10 @@ pub struct Inputs {
     pub grace: GraceState,
     /// Condition (b).
     pub recheck: Recheck,
-    /// Condition (c), from [`OrphanRule::classify`](super::epoch::OrphanRule::classify);
-    /// [`AboveMark::NotAbove`] for a commit.
-    pub above_mark: AboveMark,
     /// Condition (e).
     pub index: IndexMode,
-    /// Condition (f): `Some` for a commit object, `None` for every other kind.
-    pub commit: Option<CommitVerdict>,
-    /// Condition (R8): [`Hints::Free`] for every kind but a segment.
-    pub hints: Hints,
+    /// The object and its kind-specific facts.
+    pub subject: Subject,
 }
 
 /// The decision.
@@ -159,6 +190,11 @@ pub enum Decision {
 }
 
 /// Decides one object.
+///
+/// `Delete` queues; it deletes nothing, and it is **not** a fence check: the
+/// facts are the recheck mark's and minutes old when the DELETE leaves. The
+/// fence is checked per key by the reaper (B1); [`Authority`] here is only a
+/// first filter (C14).
 pub fn decide(i: &Inputs) -> Decision {
     match i.authority {
         Authority::Confirmed => {}
@@ -179,205 +215,226 @@ pub fn decide(i: &Inputs) -> Decision {
         Recheck::BeganAfterGraceEnd => {}
         Recheck::None | Recheck::BeganBeforeGraceEnd => return Decision::Defer(Condition::Recheck),
     }
-    if i.above_mark.keeps() {
+    let above = match i.subject {
+        Subject::Segment { above, .. } | Subject::Pack { above } | Subject::Run { above } => {
+            Some(above)
+        }
+        Subject::Commit(_) => None,
+    };
+    if above.is_some_and(AboveMark::keeps) {
         return Decision::Defer(Condition::AboveMark);
     }
     match i.index {
         IndexMode::Complete => {}
         IndexMode::Lazy => return Decision::Defer(Condition::IndexComplete),
     }
-    match i.commit {
-        None | Some(CommitVerdict::Deletable) => {}
-        Some(CommitVerdict::Keep(_) | CommitVerdict::Wait(_)) => {
-            return Decision::Defer(Condition::CommitRule)
-        }
+    match i.subject {
+        Subject::Pack { .. } | Subject::Run { .. } => Decision::Delete,
+        Subject::Segment { hints, .. } => match hints {
+            Hints::Free => Decision::Delete,
+            Hints::HintedByRoot => Decision::Defer(Condition::StaleHint),
+            Hints::Unknown => Decision::Defer(Condition::HintsUnknown),
+        },
+        Subject::Commit(v) => match v {
+            CommitVerdict::Deletable => Decision::Delete,
+            CommitVerdict::Keep(_) | CommitVerdict::Wait(_) => {
+                Decision::Defer(Condition::CommitRule)
+            }
+        },
     }
-    match i.hints {
-        Hints::Free => Decision::Delete,
-        Hints::HintedByRoot => Decision::Defer(Condition::StaleHint),
-    }
+}
+
+/// Whether an object may be in the bucket.
+///
+/// With a remote half the value is always [`Tier::Remote`]: there is no
+/// "present" set (ruling Q2), so "not uploaded as far as I know" is still
+/// `Remote`. [`Tier::LocalOnly`] is for a volume without a remote tier.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Tier {
+    /// The volume has no remote tier.
+    LocalOnly,
+    /// The volume has a remote tier.
+    Remote,
 }
 
 /// The grace in force for one object (R13, plan rule 3a).
 ///
-/// An object that may exist in the bucket waits `max(grace, remote_grace)`
-/// whatever the pressure; a local-only object may take the shorter
-/// `pressure` grace (ADR-32) when one is set.
+/// On a [`Tier::Remote`] volume every object kind waits
+/// `max(grace, remote_grace)` whatever the pressure. A [`Tier::LocalOnly`]
+/// volume may take the shorter `pressure` grace (ADR-32), which is a segment
+/// rule: `pressure` is `Some` for segments only.
 pub fn grace_in_force(
     grace: Duration,
     remote_grace: Duration,
     pressure: Option<Duration>,
-    may_exist_in_bucket: bool,
+    tier: Tier,
 ) -> Duration {
-    if may_exist_in_bucket {
-        grace.max(remote_grace)
-    } else {
-        pressure.unwrap_or(grace)
+    match tier {
+        Tier::Remote => grace.max(remote_grace),
+        Tier::LocalOnly => pressure.unwrap_or(grace),
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use lunix_format::ObjId;
+
     use super::super::commits::{CommitKeep, ControlKind, Wait};
-    use super::super::epoch::Protect;
+    use super::super::epoch::{OpenFloor, OrphanRule, Protect};
     use super::*;
 
-    fn ok() -> Inputs {
-        Inputs {
-            authority: Authority::Confirmed,
-            listing: Listing::Condemned,
-            grace: GraceState::Done,
-            recheck: Recheck::BeganAfterGraceEnd,
-            above_mark: AboveMark::NotAbove,
-            index: IndexMode::Complete,
-            commit: None,
-            hints: Hints::Free,
-        }
-    }
+    const FENCES: [FenceState; 3] = [
+        FenceState::Claiming,
+        FenceState::Fencing {
+            since: Duration::from_secs(1),
+        },
+        FenceState::Fenced,
+    ];
 
-    #[test]
-    fn eligibility_each_condition_alone() {
-        // Existence: all conditions satisfied is a delete.
-        assert_eq!(decide(&ok()), Decision::Delete);
-        // Remove one condition at a time: the verdict flips and names it.
-        let cases = [
-            (
-                Inputs {
-                    authority: Authority::NoToken,
-                    ..ok()
-                },
-                Condition::EpochToken,
-            ),
-            (
-                Inputs {
-                    authority: Authority::EpochChanged,
-                    ..ok()
-                },
-                Condition::EpochToken,
-            ),
-            (
-                Inputs {
-                    authority: Authority::NotLive(FenceState::Claiming),
-                    ..ok()
-                },
-                Condition::LeaseLive,
-            ),
-            (
-                Inputs {
-                    authority: Authority::NotLive(FenceState::Fencing {
-                        since: Duration::from_secs(1),
-                    }),
-                    ..ok()
-                },
-                Condition::LeaseLive,
-            ),
-            (
-                Inputs {
-                    authority: Authority::NotLive(FenceState::Fenced),
-                    ..ok()
-                },
-                Condition::LeaseLive,
-            ),
-            (
-                Inputs {
-                    listing: Listing::NotListed,
-                    ..ok()
-                },
-                Condition::Condemned,
-            ),
-            (
-                Inputs {
-                    grace: GraceState::Pending,
-                    ..ok()
-                },
-                Condition::RemoteGrace,
-            ),
-            (
-                Inputs {
-                    recheck: Recheck::None,
-                    ..ok()
-                },
-                Condition::Recheck,
-            ),
-            (
-                Inputs {
-                    recheck: Recheck::BeganBeforeGraceEnd,
-                    ..ok()
-                },
-                Condition::Recheck,
-            ),
-            (
-                Inputs {
-                    above_mark: AboveMark::Protected(Protect::CurrentEpoch),
-                    ..ok()
-                },
-                Condition::AboveMark,
-            ),
-            (
-                Inputs {
-                    above_mark: AboveMark::Protected(Protect::OwnOpen),
-                    ..ok()
-                },
-                Condition::AboveMark,
-            ),
-            (
-                Inputs {
-                    index: IndexMode::Lazy,
-                    ..ok()
-                },
-                Condition::IndexComplete,
-            ),
-            (
-                Inputs {
-                    commit: Some(CommitVerdict::Keep(CommitKeep::AtOrAboveFloor)),
-                    ..ok()
-                },
-                Condition::CommitRule,
-            ),
-            (
-                Inputs {
-                    commit: Some(CommitVerdict::Keep(CommitKeep::Control(ControlKind::Epoch))),
-                    ..ok()
-                },
-                Condition::CommitRule,
-            ),
-            (
-                Inputs {
-                    commit: Some(CommitVerdict::Wait(Wait::UnpublishedConfig)),
-                    ..ok()
-                },
-                Condition::CommitRule,
-            ),
-            (
-                Inputs {
-                    hints: Hints::HintedByRoot,
-                    ..ok()
-                },
-                Condition::StaleHint,
-            ),
+    fn authorities() -> Vec<Authority> {
+        let mut v = vec![
+            Authority::Confirmed,
+            Authority::NoToken,
+            Authority::EpochChanged,
         ];
-        for (inputs, why) in cases {
-            assert_eq!(decide(&inputs), Decision::Defer(why), "{inputs:?}");
+        v.extend(FENCES.map(Authority::NotLive));
+        v
+    }
+
+    fn aboves() -> [AboveMark; 5] {
+        [
+            AboveMark::NotAbove,
+            AboveMark::Orphan,
+            AboveMark::Protected(Protect::CurrentEpoch),
+            AboveMark::Protected(Protect::LaterEpoch),
+            AboveMark::Protected(Protect::OwnOpen),
+        ]
+    }
+
+    fn verdicts() -> Vec<CommitVerdict> {
+        vec![
+            CommitVerdict::Deletable,
+            CommitVerdict::Keep(CommitKeep::AtOrAboveFloor),
+            CommitVerdict::Keep(CommitKeep::RollbackFloor),
+            CommitVerdict::Keep(CommitKeep::RollbackUnreadable),
+            CommitVerdict::Keep(CommitKeep::Control(ControlKind::Epoch)),
+            CommitVerdict::Keep(CommitKeep::Control(ControlKind::Transfer)),
+            CommitVerdict::Keep(CommitKeep::Control(ControlKind::NewestConfig)),
+            CommitVerdict::Keep(CommitKeep::Control(ControlKind::Undecodable)),
+            CommitVerdict::Wait(Wait::NoAuthorityWindow),
+            CommitVerdict::Wait(Wait::UnpublishedConfig),
+            CommitVerdict::Wait(Wait::ConfigUnknown),
+            CommitVerdict::Wait(Wait::KindUnread),
+        ]
+    }
+
+    fn subjects() -> Vec<Subject> {
+        let mut v = Vec::new();
+        for above in aboves() {
+            for hints in [Hints::Free, Hints::HintedByRoot, Hints::Unknown] {
+                v.push(Subject::Segment { above, hints });
+            }
+            v.push(Subject::Pack { above });
+            v.push(Subject::Run { above });
         }
+        v.extend(verdicts().into_iter().map(Subject::Commit));
+        v
+    }
+
+    /// The independent oracle: the conditions that fail, in the order
+    /// `decide` reports them.
+    fn failing(i: &Inputs) -> Vec<Condition> {
+        let mut f = Vec::new();
+        match i.authority {
+            Authority::Confirmed => {}
+            Authority::NoToken | Authority::EpochChanged => f.push(Condition::EpochToken),
+            Authority::NotLive(_) => f.push(Condition::LeaseLive),
+        }
+        if i.listing != Listing::Condemned {
+            f.push(Condition::Condemned);
+        }
+        if i.grace != GraceState::Done {
+            f.push(Condition::RemoteGrace);
+        }
+        if i.recheck != Recheck::BeganAfterGraceEnd {
+            f.push(Condition::Recheck);
+        }
+        let above = match i.subject {
+            Subject::Segment { above, .. } | Subject::Pack { above } | Subject::Run { above } => {
+                Some(above)
+            }
+            Subject::Commit(_) => None,
+        };
+        if matches!(above, Some(AboveMark::Protected(_))) {
+            f.push(Condition::AboveMark);
+        }
+        if i.index != IndexMode::Complete {
+            f.push(Condition::IndexComplete);
+        }
+        match i.subject {
+            Subject::Segment {
+                hints: Hints::HintedByRoot,
+                ..
+            } => f.push(Condition::StaleHint),
+            Subject::Segment {
+                hints: Hints::Unknown,
+                ..
+            } => f.push(Condition::HintsUnknown),
+            Subject::Commit(v) if v != CommitVerdict::Deletable => f.push(Condition::CommitRule),
+            Subject::Segment { .. }
+            | Subject::Pack { .. }
+            | Subject::Run { .. }
+            | Subject::Commit(_) => {}
+        }
+        f
     }
 
     #[test]
-    fn what_passes_each_condition() {
-        // An orphan passes (c); a deletable commit passes (f).
-        assert_eq!(
-            decide(&Inputs {
-                above_mark: AboveMark::Orphan,
-                ..ok()
-            }),
-            Decision::Delete
-        );
-        assert_eq!(
-            decide(&Inputs {
-                commit: Some(CommitVerdict::Deletable),
-                ..ok()
-            }),
-            Decision::Delete
-        );
+    fn decide_product_only_the_all_ok_tuple_deletes() {
+        let mut total = 0usize;
+        let mut deletes = 0usize;
+        for authority in authorities() {
+            for listing in [Listing::Condemned, Listing::NotListed] {
+                for grace in [GraceState::Pending, GraceState::Done] {
+                    for recheck in [
+                        Recheck::None,
+                        Recheck::BeganBeforeGraceEnd,
+                        Recheck::BeganAfterGraceEnd,
+                    ] {
+                        for index in [IndexMode::Complete, IndexMode::Lazy] {
+                            for subject in subjects() {
+                                let i = Inputs {
+                                    authority,
+                                    listing,
+                                    grace,
+                                    recheck,
+                                    index,
+                                    subject,
+                                };
+                                let bad = failing(&i);
+                                total += 1;
+                                match decide(&i) {
+                                    Decision::Delete => {
+                                        deletes += 1;
+                                        assert!(bad.is_empty(), "deleted with {bad:?}: {i:?}");
+                                    }
+                                    Decision::Defer(c) => {
+                                        assert_eq!(Some(&c), bad.first(), "{i:?}");
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Existence: the product is large and the delete cases are present.
+        // Only one tuple of the other facts is all-ok, and it has 7 ok
+        // subjects: 2 passing classes of a Free segment, a pack and a run each,
+        // and the deletable commit.
+        assert_eq!(subjects().len(), 37);
+        assert_eq!(total, 6 * 2 * 2 * 3 * 2 * 37);
+        assert_eq!(deletes, 7);
     }
 
     #[test]
@@ -392,6 +449,7 @@ mod tests {
             AboveMark,
             IndexComplete,
             CommitRule,
+            HintsUnknown,
         ] {
             assert!(!c.asks_for_cut(), "{c:?}");
         }
@@ -413,14 +471,9 @@ mod tests {
             Authority::read(Some(Epoch(3)), e, FenceState::Live),
             Authority::EpochChanged
         );
-        assert_eq!(
-            Authority::read(Some(e), e, FenceState::Claiming),
-            Authority::NotLive(FenceState::Claiming)
-        );
-        assert_eq!(
-            Authority::read(Some(e), e, FenceState::Fenced),
-            Authority::NotLive(FenceState::Fenced)
-        );
+        for f in FENCES {
+            assert_eq!(Authority::read(Some(e), e, f), Authority::NotLive(f));
+        }
     }
 
     #[test]
@@ -428,15 +481,41 @@ mod tests {
         let g = Duration::from_secs(30);
         let r = Duration::from_secs(240);
         let p = Duration::from_secs(5);
-        // May be in the bucket: max(grace, remote), pressure ignored.
-        assert_eq!(grace_in_force(g, r, Some(p), true), r);
-        assert_eq!(grace_in_force(g, r, None, true), r);
+        assert_eq!(grace_in_force(g, r, Some(p), Tier::Remote), r);
+        assert_eq!(grace_in_force(g, r, None, Tier::Remote), r);
         assert_eq!(
-            grace_in_force(Duration::from_secs(600), r, Some(p), true),
+            grace_in_force(Duration::from_secs(600), r, Some(p), Tier::Remote),
             Duration::from_secs(600)
         );
-        // Local only: the pressure grace applies, else the regular one.
-        assert_eq!(grace_in_force(g, r, Some(p), false), p);
-        assert_eq!(grace_in_force(g, r, None, false), g);
+        assert_eq!(grace_in_force(g, r, Some(p), Tier::LocalOnly), p);
+        assert_eq!(grace_in_force(g, r, None, Tier::LocalOnly), g);
+    }
+
+    #[test]
+    fn orphan_rule_feeds_the_subject() {
+        // An orphan passes (c); an own pre-flip id does not.
+        let rule = OrphanRule::new(
+            Epoch(1),
+            OpenFloor::new(ObjId::new(0, 100).expect("id")),
+            super::super::epoch::HighWaterMark::from(0),
+        );
+        let ok = |id: ObjId| Inputs {
+            authority: Authority::Confirmed,
+            listing: Listing::Condemned,
+            grace: GraceState::Done,
+            recheck: Recheck::BeganAfterGraceEnd,
+            index: IndexMode::Complete,
+            subject: Subject::Pack {
+                above: rule.classify(id),
+            },
+        };
+        assert_eq!(
+            decide(&ok(ObjId::new(0, 50).expect("id"))),
+            Decision::Delete
+        );
+        assert_eq!(
+            decide(&ok(ObjId::new(0, 150).expect("id"))),
+            Decision::Defer(Condition::AboveMark)
+        );
     }
 }

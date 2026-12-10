@@ -121,7 +121,7 @@ mod tests {
     }
 
     #[test]
-    fn vouch_scope_tip_live() {
+    fn vouch_scope_tip_hinted() {
         let scope = Epoch(3);
         let old_hinted = seg(1, 5);
         let old_unconfirmed = seg(1, 6);
@@ -183,5 +183,18 @@ mod tests {
         assert_eq!(dedup_gate(scope, seg(3, 1), &none), Dedup::HitCurrent);
         // No backend: scope 0 gates nothing.
         assert_eq!(dedup_gate(Epoch(0), seg(0, 1), &none), Dedup::HitCurrent);
+    }
+
+    #[test]
+    fn one_confirmed_entry_vouches_the_segment() {
+        // Two entries hint into one segment; only one footer check holds.
+        let x = seg(1, 5);
+        let tip = [
+            hint(x, FooterCheck::NotConfirmed),
+            hint(x, FooterCheck::Confirmed),
+        ];
+        let v = Vouched::from_tip(Epoch(3), MarkStart::AfterEpochConfirmed, tip);
+        assert!(v.contains(x));
+        assert_eq!(v.len(), 1);
     }
 }

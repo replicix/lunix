@@ -2,8 +2,9 @@
 //!
 //! Three pure pieces:
 //!
-//! * [`CommitRule::judge`]: keep, wait or delete one commit, by kind and
-//!   floors. EPOCH, TRANSFER, the newest CONFIG and any commit that does not
+//! * [`CommitRule::judge`]: keep, wait or delete one commit: floors first
+//!   ([`CommitRule::needs_probe`] says whether the bucket must be read at
+//!   all), then kind, then the CONFIG anchor. EPOCH, TRANSFER, the newest CONFIG and any commit that does not
 //!   decode are kept for good and never enter the condemned list.
 //! * [`KindMemo`]: the kind of each candidate, read once per tenure from the
 //!   **bucket's** bytes (a returning host can hold another commit at the same
@@ -60,8 +61,12 @@ pub enum Wait {
     /// The newest CONFIG is above the authority tip: the one at or below it
     /// is not known, and it must not be deleted.
     UnpublishedConfig,
-    /// The bucket-only search for the newest CONFIG did not finish.
+    /// The newest CONFIG is not established: no anchor, an anchor the bucket
+    /// does not confirm, or a CONFIG above the anchor.
     ConfigUnknown,
+    /// The bucket read of the commit failed or did not happen. Never a
+    /// "kept" state: the ascending rule must hold the higher commits.
+    KindUnread,
 }
 
 /// The verdict for one commit object.
@@ -89,14 +94,25 @@ pub enum ConfigAnchor {
 }
 
 impl ConfigAnchor {
-    /// Derives the anchor from `TipInfo::newest_config` and the authority
-    /// tip. `None` for the authority tip means nothing is confirmed: the
-    /// anchor is [`ConfigAnchor::Unknown`] unless the chain holds no CONFIG.
-    pub fn from_tip(newest_config: Option<CommitSeq>, authority_tip: Option<CommitSeq>) -> Self {
+    /// Derives the anchor from `TipInfo::newest_config` (read from the
+    /// **local** store), the authority tip, and the bucket's probe of the
+    /// anchor commit (`anchor_probe`, `None` when unread or a 404).
+    ///
+    /// The anchor is [`ConfigAnchor::Newest`] only when the bucket's commit at
+    /// that seq is a CONFIG: a returning host can hold another commit there.
+    /// Any doubt is [`ConfigAnchor::Unknown`] (caller obligation C7).
+    pub fn from_tip(
+        newest_config: Option<CommitSeq>,
+        authority_tip: Option<CommitSeq>,
+        anchor_probe: Option<Probe>,
+    ) -> Self {
         match (newest_config, authority_tip) {
             (None, _) => Self::NoneBelowTip,
             (Some(_), None) => Self::Unknown,
-            (Some(c), Some(t)) if c <= t => Self::Newest(c),
+            (Some(c), Some(t)) if c <= t => match anchor_probe {
+                Some(Probe::Kind(CommitKind::Config)) => Self::Newest(c),
+                Some(Probe::Kind(_) | Probe::Undecodable) | None => Self::Unknown,
+            },
             (Some(_), Some(_)) => Self::AboveAuthorityTip,
         }
     }
@@ -139,13 +155,47 @@ impl CommitRule {
         }
     }
 
-    /// Judges commit `seq`, whose bucket bytes probed as `probe`.
-    pub fn judge(&self, seq: CommitSeq, probe: Probe) -> CommitVerdict {
+    /// The floor step of [`CommitRule::judge`]: everything decidable without
+    /// reading the commit.
+    fn floor_step(&self, seq: CommitSeq) -> Result<(), CommitVerdict> {
+        let Some(window) = self.window_floor else {
+            return Err(CommitVerdict::Wait(Wait::NoAuthorityWindow));
+        };
+        if seq >= window.min(self.keep_floor) {
+            return Err(CommitVerdict::Keep(CommitKeep::AtOrAboveFloor));
+        }
+        match self.rollback {
+            RollbackState::Unreadable => Err(CommitVerdict::Keep(CommitKeep::RollbackUnreadable)),
+            RollbackState::Floor(f) if seq >= f => {
+                Err(CommitVerdict::Keep(CommitKeep::RollbackFloor))
+            }
+            RollbackState::Floor(_) | RollbackState::NoFloor => Ok(()),
+        }
+    }
+
+    /// True when `seq` is below every floor, so its kind decides and the
+    /// caller must read it from the bucket. At or above a floor, in the
+    /// rollback window or with unreadable pins no GET is made (R14).
+    pub fn needs_probe(&self, seq: CommitSeq) -> bool {
+        self.floor_step(seq).is_ok()
+    }
+
+    /// Judges commit `seq`. `probe` is the bucket's answer: `None` when it
+    /// was not read (`needs_probe` was false) or the read failed or the
+    /// object is gone.
+    ///
+    /// Order: floors, then kind, then the CONFIG anchor. A kept or waiting
+    /// commit never enters the condemned list (C9).
+    pub fn judge(&self, seq: CommitSeq, probe: Option<Probe>) -> CommitVerdict {
+        if let Err(v) = self.floor_step(seq) {
+            return v;
+        }
         let kind = match probe {
-            Probe::Undecodable => {
+            None => return CommitVerdict::Wait(Wait::KindUnread),
+            Some(Probe::Undecodable) => {
                 return CommitVerdict::Keep(CommitKeep::Control(ControlKind::Undecodable))
             }
-            Probe::Kind(k) => k,
+            Some(Probe::Kind(k)) => k,
         };
         match kind {
             CommitKind::Epoch => {
@@ -156,36 +206,30 @@ impl CommitRule {
             }
             CommitKind::Full | CommitKind::Delta | CommitKind::Config => {}
         }
-        // Full, Delta and Config from here on. An unresolved CONFIG anchor
-        // holds every one of them back: the commit may be the CONFIG a
-        // restarting daemon needs.
+        let is_config = kind == CommitKind::Config;
         match self.config {
             ConfigAnchor::Newest(c) if c == seq => {
-                return CommitVerdict::Keep(CommitKeep::Control(ControlKind::NewestConfig))
+                CommitVerdict::Keep(CommitKeep::Control(ControlKind::NewestConfig))
             }
-            ConfigAnchor::AboveAuthorityTip => return CommitVerdict::Wait(Wait::UnpublishedConfig),
-            ConfigAnchor::Unknown => return CommitVerdict::Wait(Wait::ConfigUnknown),
-            ConfigAnchor::Newest(_) | ConfigAnchor::NoneBelowTip => {}
-        }
-        let Some(window) = self.window_floor else {
-            return CommitVerdict::Wait(Wait::NoAuthorityWindow);
-        };
-        if seq >= window.min(self.keep_floor) {
-            return CommitVerdict::Keep(CommitKeep::AtOrAboveFloor);
-        }
-        match self.rollback {
-            RollbackState::Unreadable => CommitVerdict::Keep(CommitKeep::RollbackUnreadable),
-            RollbackState::Floor(f) if seq >= f => CommitVerdict::Keep(CommitKeep::RollbackFloor),
-            RollbackState::Floor(_) | RollbackState::NoFloor => CommitVerdict::Deletable,
+            // A CONFIG above the anchor contradicts it.
+            ConfigAnchor::Newest(c) if is_config && seq > c => {
+                CommitVerdict::Wait(Wait::ConfigUnknown)
+            }
+            ConfigAnchor::Newest(_) => CommitVerdict::Deletable,
+            // No anchor, yet the bucket holds a CONFIG.
+            ConfigAnchor::NoneBelowTip if is_config => CommitVerdict::Wait(Wait::ConfigUnknown),
+            ConfigAnchor::NoneBelowTip => CommitVerdict::Deletable,
+            ConfigAnchor::AboveAuthorityTip => CommitVerdict::Wait(Wait::UnpublishedConfig),
+            ConfigAnchor::Unknown => CommitVerdict::Wait(Wait::ConfigUnknown),
         }
     }
 }
 
 /// Per-tenure memo of commit kinds, filled from the bucket's bytes.
 ///
-/// Each candidate is opened at most once per tenure. The memo has no way to
-/// take a kind from a local copy: [`KindMemo::resolve`] runs the caller's
-/// bucket read, nothing else.
+/// Each candidate is opened at most once per tenure, and only a successful
+/// read is memoized. The memo has no way to take a kind from a local copy:
+/// [`KindMemo::resolve`] runs the caller's bucket read, nothing else.
 #[derive(Debug, Default)]
 pub struct KindMemo {
     kinds: BTreeMap<CommitSeq, Probe>,
@@ -198,12 +242,26 @@ impl KindMemo {
     }
 
     /// The kind of `seq`: the memoized one, or the result of `open_bucket`,
-    /// which is memoized and called at most once per `seq`.
-    pub fn resolve(&mut self, seq: CommitSeq, open_bucket: impl FnOnce() -> Probe) -> Probe {
-        *self.kinds.entry(seq).or_insert_with(open_bucket)
+    /// called at most once per success. An `Err` is returned as it is and not
+    /// memoized: the caller turns it into [`Wait::KindUnread`].
+    ///
+    /// # Errors
+    /// Whatever `open_bucket` returns.
+    pub fn resolve<E>(
+        &mut self,
+        seq: CommitSeq,
+        open_bucket: impl FnOnce() -> Result<Probe, E>,
+    ) -> Result<Probe, E> {
+        if let Some(p) = self.kinds.get(&seq) {
+            return Ok(*p);
+        }
+        let p = open_bucket()?;
+        self.kinds.insert(seq, p);
+        Ok(p)
     }
 
-    /// Forgets `seq` once its object is deleted.
+    /// Forgets `seq`. Called when its DELETE is `Deleted` and when the
+    /// bucket answers 404, never on `Ambiguous`: the object may still exist.
     pub fn forget(&mut self, seq: CommitSeq) {
         self.kinds.remove(&seq);
     }
@@ -263,7 +321,17 @@ pub enum Next {
 ///
 /// `items` is keyed by `seq`, so iteration is ascending and a `seq` cannot
 /// repeat. Kept commits are skipped: a kept or undecodable commit between two
-/// deletable ones does not block the higher one (review 40 S7).
+/// deletable ones does not block the higher one (review 40 S7). One DELETE at
+/// a time: a deletable commit in flight or ambiguous **anywhere** in the map,
+/// also above the lowest open one, stops the sequence, and a `Deleted` row
+/// above an open one is an order violation. Nothing is queued in those cases.
+///
+/// Caller obligations (C10): the `commits/` listing is complete (all pages,
+/// no error) before any commit delete of the pass, the map holds every listed
+/// deletable commit and keeps its `Deleted` rows for the tenure, only the
+/// seq of [`Next::Queue`] is admitted, and if `decide` defers that one no
+/// higher commit is queued. `Ambiguous` returns to `NotSent` only at a later
+/// pass. The local commit delete comes after the remote one.
 pub fn next_delete(items: &BTreeMap<CommitSeq, CommitItem>) -> Next {
     if let Some(w) = items.values().find_map(|i| match i.verdict {
         CommitVerdict::Wait(w) => Some(w),
@@ -271,26 +339,46 @@ pub fn next_delete(items: &BTreeMap<CommitSeq, CommitItem>) -> Next {
     }) {
         return Next::Hold(w);
     }
-    let mut open: Option<(CommitSeq, DeleteState)> = None;
+    let mut lowest_open: Option<CommitSeq> = None;
+    let mut violated: Option<CommitSeq> = None;
+    let mut ambiguous: Option<CommitSeq> = None;
+    let mut in_flight: Option<CommitSeq> = None;
     for (&seq, item) in items {
         match item.verdict {
             CommitVerdict::Keep(_) | CommitVerdict::Wait(_) => continue,
             CommitVerdict::Deletable => {}
         }
-        match (open, item.state) {
-            (None, DeleteState::Deleted) => {}
-            (None, _) => open = Some((seq, item.state)),
-            (Some(_), DeleteState::Deleted) => return Next::OrderViolated(seq),
-            (Some(_), DeleteState::NotSent | DeleteState::InFlight | DeleteState::Ambiguous) => {}
+        match item.state {
+            DeleteState::Deleted => {
+                if lowest_open.is_some() {
+                    violated.get_or_insert(seq);
+                }
+            }
+            DeleteState::NotSent => {
+                lowest_open.get_or_insert(seq);
+            }
+            DeleteState::InFlight => {
+                lowest_open.get_or_insert(seq);
+                in_flight.get_or_insert(seq);
+            }
+            DeleteState::Ambiguous => {
+                lowest_open.get_or_insert(seq);
+                ambiguous.get_or_insert(seq);
+            }
         }
     }
-    match open {
+    if let Some(seq) = violated {
+        return Next::OrderViolated(seq);
+    }
+    if let Some(seq) = ambiguous {
+        return Next::Ambiguous(seq);
+    }
+    if let Some(seq) = in_flight {
+        return Next::InFlight(seq);
+    }
+    match lowest_open {
+        Some(seq) => Next::Queue(seq),
         None => Next::Done,
-        Some((seq, DeleteState::NotSent)) => Next::Queue(seq),
-        Some((seq, DeleteState::InFlight)) => Next::InFlight(seq),
-        Some((seq, DeleteState::Ambiguous)) => Next::Ambiguous(seq),
-        // `open` is only set from a state other than `Deleted`.
-        Some((seq, DeleteState::Deleted)) => Next::OrderViolated(seq),
     }
 }
 
@@ -300,6 +388,10 @@ mod tests {
 
     fn s(n: u64) -> CommitSeq {
         CommitSeq(n)
+    }
+
+    fn kind(k: CommitKind) -> Option<Probe> {
+        Some(Probe::Kind(k))
     }
 
     /// Floors: window 40, keep 50 (so 40 is the cut), no rollback floor, the
@@ -313,18 +405,17 @@ mod tests {
         )
     }
 
-    fn kind(k: CommitKind) -> Probe {
-        Probe::Kind(k)
+    fn with_anchor(a: ConfigAnchor) -> CommitRule {
+        CommitRule::new(Some(s(40)), s(40), RollbackState::NoFloor, a)
     }
 
     #[test]
     fn commit_kind_rule() {
         let r = rule();
-        // The deletable kinds below the floors go.
         for k in [CommitKind::Full, CommitKind::Delta, CommitKind::Config] {
+            // Config at 5 is below the anchor 12.
             assert_eq!(r.judge(s(5), kind(k)), CommitVerdict::Deletable, "{k:?}");
         }
-        // EPOCH and TRANSFER stay below every floor, for good.
         assert_eq!(
             r.judge(s(5), kind(CommitKind::Epoch)),
             CommitVerdict::Keep(CommitKeep::Control(ControlKind::Epoch))
@@ -333,7 +424,6 @@ mod tests {
             r.judge(s(5), kind(CommitKind::Transfer)),
             CommitVerdict::Keep(CommitKeep::Control(ControlKind::Transfer))
         );
-        // The newest CONFIG stays, an older one goes.
         assert_eq!(
             r.judge(s(12), kind(CommitKind::Config)),
             CommitVerdict::Keep(CommitKeep::Control(ControlKind::NewestConfig))
@@ -342,42 +432,57 @@ mod tests {
             r.judge(s(11), kind(CommitKind::Config)),
             CommitVerdict::Deletable
         );
-        // A commit that does not decode stays.
         assert_eq!(
-            r.judge(s(5), Probe::Undecodable),
+            r.judge(s(5), Some(Probe::Undecodable)),
             CommitVerdict::Keep(CommitKeep::Control(ControlKind::Undecodable))
         );
     }
 
     #[test]
-    fn epoch_commit_is_never_deleted_whatever_the_floors() {
-        // Even with no authority window and an unresolved anchor the kind
-        // rule keeps EPOCH, TRANSFER and undecodable commits: they must not
-        // wait either, or they would sit in a hold forever.
-        let r = CommitRule::new(
-            None,
-            s(50),
-            RollbackState::Unreadable,
+    fn epoch_commit_is_never_deletable_whatever_the_floors() {
+        let anchors = [
+            ConfigAnchor::Newest(s(12)),
+            ConfigAnchor::NoneBelowTip,
+            ConfigAnchor::AboveAuthorityTip,
             ConfigAnchor::Unknown,
-        );
+        ];
+        let rollbacks = [
+            RollbackState::Unreadable,
+            RollbackState::NoFloor,
+            RollbackState::Floor(s(3)),
+        ];
+        let mut judged = 0;
+        for a in anchors {
+            for rb in rollbacks {
+                for window in [None, Some(s(40))] {
+                    let r = CommitRule::new(window, s(50), rb, a);
+                    for p in [
+                        kind(CommitKind::Epoch),
+                        kind(CommitKind::Transfer),
+                        Some(Probe::Undecodable),
+                    ] {
+                        judged += 1;
+                        assert_ne!(r.judge(s(1), p), CommitVerdict::Deletable, "{p:?} {r:?}");
+                    }
+                }
+            }
+        }
+        assert_eq!(judged, 72);
+        // Below every floor the kind keeps for good.
         for p in [
             kind(CommitKind::Epoch),
             kind(CommitKind::Transfer),
-            Probe::Undecodable,
+            Some(Probe::Undecodable),
         ] {
-            assert!(
-                matches!(
-                    r.judge(s(1), p),
-                    CommitVerdict::Keep(CommitKeep::Control(_))
-                ),
-                "{p:?}"
-            );
+            assert!(matches!(
+                rule().judge(s(1), p),
+                CommitVerdict::Keep(CommitKeep::Control(_))
+            ));
         }
     }
 
     #[test]
     fn floors_keep_commits_at_or_above_the_lower_floor() {
-        // window 40 < keep 50: 40 and up stay, 39 goes.
         let r = rule();
         assert_eq!(
             r.judge(s(39), kind(CommitKind::Full)),
@@ -387,7 +492,6 @@ mod tests {
             r.judge(s(40), kind(CommitKind::Full)),
             CommitVerdict::Keep(CommitKeep::AtOrAboveFloor)
         );
-        // keep 30 < window 40: 30 is the cut.
         let r = CommitRule::new(
             Some(s(40)),
             s(30),
@@ -402,6 +506,44 @@ mod tests {
             r.judge(s(30), kind(CommitKind::Delta)),
             CommitVerdict::Keep(CommitKeep::AtOrAboveFloor)
         );
+    }
+
+    #[test]
+    fn commit_at_or_above_the_floor_is_kept_without_a_probe() {
+        let r = rule();
+        assert!(r.needs_probe(s(39)));
+        assert!(!r.needs_probe(s(40)));
+        assert!(!r.needs_probe(s(1000)));
+        // No probe given: still kept, no wait, even with an unresolved anchor.
+        let r = with_anchor(ConfigAnchor::Unknown);
+        assert_eq!(
+            r.judge(s(40), None),
+            CommitVerdict::Keep(CommitKeep::AtOrAboveFloor)
+        );
+        // Rollback window and unreadable pins need no probe either.
+        let rb = CommitRule::new(
+            Some(s(40)),
+            s(40),
+            RollbackState::Floor(s(20)),
+            ConfigAnchor::NoneBelowTip,
+        );
+        assert!(rb.needs_probe(s(19)));
+        assert!(!rb.needs_probe(s(20)));
+        let un = CommitRule::new(
+            Some(s(40)),
+            s(40),
+            RollbackState::Unreadable,
+            ConfigAnchor::NoneBelowTip,
+        );
+        assert!(!un.needs_probe(s(1)));
+        // No authority window: nothing is decidable, no GET either way.
+        let nw = CommitRule::new(
+            None,
+            s(40),
+            RollbackState::NoFloor,
+            ConfigAnchor::NoneBelowTip,
+        );
+        assert!(!nw.needs_probe(s(1)));
     }
 
     #[test]
@@ -435,12 +577,7 @@ mod tests {
     #[test]
     fn unresolved_config_or_window_makes_every_deletable_kind_wait() {
         let full = kind(CommitKind::Full);
-        let r = CommitRule::new(
-            Some(s(40)),
-            s(40),
-            RollbackState::NoFloor,
-            ConfigAnchor::AboveAuthorityTip,
-        );
+        let r = with_anchor(ConfigAnchor::AboveAuthorityTip);
         assert_eq!(
             r.judge(s(1), full),
             CommitVerdict::Wait(Wait::UnpublishedConfig)
@@ -449,12 +586,7 @@ mod tests {
             r.judge(s(1), kind(CommitKind::Config)),
             CommitVerdict::Wait(Wait::UnpublishedConfig)
         );
-        let r = CommitRule::new(
-            Some(s(40)),
-            s(40),
-            RollbackState::NoFloor,
-            ConfigAnchor::Unknown,
-        );
+        let r = with_anchor(ConfigAnchor::Unknown);
         assert_eq!(
             r.judge(s(1), full),
             CommitVerdict::Wait(Wait::ConfigUnknown)
@@ -472,31 +604,84 @@ mod tests {
     }
 
     #[test]
+    fn unread_commit_below_the_floors_waits() {
+        assert_eq!(
+            rule().judge(s(5), None),
+            CommitVerdict::Wait(Wait::KindUnread)
+        );
+    }
+
+    #[test]
+    fn config_above_the_anchor_is_never_deletable() {
+        // Anchor 12; the bucket's commit 30 is a CONFIG below the floors.
+        let r = rule();
+        assert_eq!(
+            r.judge(s(30), kind(CommitKind::Config)),
+            CommitVerdict::Wait(Wait::ConfigUnknown)
+        );
+        // A FULL at 30 is fine.
+        assert_eq!(
+            r.judge(s(30), kind(CommitKind::Full)),
+            CommitVerdict::Deletable
+        );
+    }
+
+    #[test]
+    fn config_with_no_anchor_is_never_deletable() {
+        let r = with_anchor(ConfigAnchor::NoneBelowTip);
+        assert_eq!(
+            r.judge(s(5), kind(CommitKind::Config)),
+            CommitVerdict::Wait(Wait::ConfigUnknown)
+        );
+        assert_eq!(
+            r.judge(s(5), kind(CommitKind::Full)),
+            CommitVerdict::Deletable
+        );
+    }
+
+    #[test]
     fn config_anchor_from_tip() {
+        let cfg = Some(Probe::Kind(CommitKind::Config));
         assert_eq!(
-            ConfigAnchor::from_tip(None, Some(s(9))),
+            ConfigAnchor::from_tip(None, Some(s(9)), None),
             ConfigAnchor::NoneBelowTip
         );
         assert_eq!(
-            ConfigAnchor::from_tip(None, None),
+            ConfigAnchor::from_tip(None, None, None),
             ConfigAnchor::NoneBelowTip
         );
         assert_eq!(
-            ConfigAnchor::from_tip(Some(s(3)), Some(s(9))),
+            ConfigAnchor::from_tip(Some(s(3)), Some(s(9)), cfg),
             ConfigAnchor::Newest(s(3))
         );
         assert_eq!(
-            ConfigAnchor::from_tip(Some(s(9)), Some(s(9))),
+            ConfigAnchor::from_tip(Some(s(9)), Some(s(9)), cfg),
             ConfigAnchor::Newest(s(9))
         );
         assert_eq!(
-            ConfigAnchor::from_tip(Some(s(10)), Some(s(9))),
+            ConfigAnchor::from_tip(Some(s(10)), Some(s(9)), None),
             ConfigAnchor::AboveAuthorityTip
         );
         assert_eq!(
-            ConfigAnchor::from_tip(Some(s(3)), None),
+            ConfigAnchor::from_tip(Some(s(3)), None, cfg),
             ConfigAnchor::Unknown
         );
+    }
+
+    #[test]
+    fn anchor_that_is_not_a_config_in_the_bucket_is_unknown() {
+        for p in [
+            None,
+            Some(Probe::Undecodable),
+            Some(Probe::Kind(CommitKind::Full)),
+            Some(Probe::Kind(CommitKind::Epoch)),
+        ] {
+            assert_eq!(
+                ConfigAnchor::from_tip(Some(s(3)), Some(s(9)), p),
+                ConfigAnchor::Unknown,
+                "{p:?}"
+            );
+        }
     }
 
     #[test]
@@ -504,21 +689,18 @@ mod tests {
         let mut memo = KindMemo::new();
         assert!(memo.is_empty());
         let mut calls = 0;
-        // The bucket says EPOCH; a local copy at the same seq would say FULL
-        // but the memo has no door for it.
-        let first = memo.resolve(s(7), || {
+        let first = memo.resolve::<()>(s(7), || {
             calls += 1;
-            kind(CommitKind::Epoch)
+            Ok(Probe::Kind(CommitKind::Epoch))
         });
-        let again = memo.resolve(s(7), || {
+        let again = memo.resolve::<()>(s(7), || {
             calls += 1;
-            kind(CommitKind::Full)
+            Ok(Probe::Kind(CommitKind::Full))
         });
         assert_eq!(memo.len(), 1);
-        assert_eq!(
-            (first, again, calls),
-            (kind(CommitKind::Epoch), kind(CommitKind::Epoch), 1)
-        );
+        assert_eq!(first, Ok(Probe::Kind(CommitKind::Epoch)));
+        assert_eq!(again, Ok(Probe::Kind(CommitKind::Epoch)));
+        assert_eq!(calls, 1);
         memo.forget(s(7));
         assert!(memo.is_empty());
     }
@@ -543,29 +725,50 @@ mod tests {
     }
 
     #[test]
+    fn read_error_is_not_memoized_and_holds_higher_deletes() {
+        let mut memo = KindMemo::new();
+        let r = memo.resolve(s(5), || Err("timeout"));
+        assert_eq!(r, Err("timeout"));
+        assert!(memo.is_empty());
+        // The next call reads again and a success is memoized.
+        let mut calls = 0;
+        let r = memo.resolve::<&str>(s(5), || {
+            calls += 1;
+            Ok(Probe::Kind(CommitKind::Full))
+        });
+        assert_eq!(
+            (r, calls, memo.len()),
+            (Ok(Probe::Kind(CommitKind::Full)), 1, 1)
+        );
+        // The caller maps the failed read to Wait(KindUnread): 6 must not go.
+        use DeleteState::*;
+        let unread = item(CommitVerdict::Wait(Wait::KindUnread), NotSent);
+        let m = map(&[(5, unread), (6, del(NotSent))]);
+        assert_eq!(next_delete(&m), Next::Hold(Wait::KindUnread));
+    }
+
+    #[test]
     fn ascending_commit_order() {
         use DeleteState::*;
-        // Existence: the sequence has deletable commits to order.
         let m = map(&[(1, del(NotSent)), (2, del(NotSent)), (3, del(NotSent))]);
         assert_eq!(m.len(), 3);
-        // Lowest first, one at a time.
         assert_eq!(next_delete(&m), Next::Queue(s(1)));
-        // In flight: no second one.
         let m = map(&[(1, del(InFlight)), (2, del(NotSent))]);
         assert_eq!(next_delete(&m), Next::InFlight(s(1)));
-        // After the first is confirmed the next is queued.
         let m = map(&[(1, del(Deleted)), (2, del(NotSent)), (3, del(NotSent))]);
         assert_eq!(next_delete(&m), Next::Queue(s(2)));
-        // Ambiguous stops the sequence.
         let m = map(&[(1, del(Deleted)), (2, del(Ambiguous)), (3, del(NotSent))]);
         assert_eq!(next_delete(&m), Next::Ambiguous(s(2)));
-        // All done.
         let m = map(&[(1, del(Deleted)), (2, del(Deleted))]);
         assert_eq!(next_delete(&m), Next::Done);
         assert_eq!(next_delete(&BTreeMap::new()), Next::Done);
-        // A higher commit gone while a lower one is open: refuse.
         let m = map(&[(1, del(NotSent)), (2, del(Deleted))]);
         assert_eq!(next_delete(&m), Next::OrderViolated(s(2)));
+        // A higher commit in flight or ambiguous queues nothing below it.
+        let m = map(&[(1, del(NotSent)), (2, del(InFlight))]);
+        assert_eq!(next_delete(&m), Next::InFlight(s(2)));
+        let m = map(&[(1, del(NotSent)), (2, del(Ambiguous))]);
+        assert_eq!(next_delete(&m), Next::Ambiguous(s(2)));
     }
 
     #[test]
@@ -575,14 +778,11 @@ mod tests {
             CommitVerdict::Keep(CommitKeep::Control(ControlKind::Undecodable)),
             NotSent,
         );
-        // 1 deleted, 2 kept for good, 3 deletable: 3 is next.
         let m = map(&[(1, del(Deleted)), (2, undecodable), (3, del(NotSent))]);
         assert_eq!(m.len(), 3);
         assert_eq!(next_delete(&m), Next::Queue(s(3)));
-        // A kept commit below the lowest deletable one changes nothing.
         let m = map(&[(1, kept()), (2, del(NotSent))]);
         assert_eq!(next_delete(&m), Next::Queue(s(2)));
-        // A kept one does not hide an ambiguous lower one.
         let m = map(&[(1, del(Ambiguous)), (2, kept()), (3, del(NotSent))]);
         assert_eq!(next_delete(&m), Next::Ambiguous(s(1)));
     }
@@ -591,7 +791,6 @@ mod tests {
     fn any_waiting_commit_holds_the_whole_sequence() {
         use DeleteState::*;
         let wait = item(CommitVerdict::Wait(Wait::UnpublishedConfig), NotSent);
-        // The waiting commit is above the deletable one; still no delete.
         let m = map(&[(1, del(NotSent)), (2, wait)]);
         assert_eq!(next_delete(&m), Next::Hold(Wait::UnpublishedConfig));
     }

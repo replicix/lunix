@@ -41,6 +41,10 @@ impl TryFrom<u64> for OpenFloor {
 /// Raw value of the highest object id any retained commit names
 /// (`TipInfo::high_water_mark`). GC never condemns an object above it unless
 /// [`OrphanRule`] releases it.
+///
+/// The comparison is on the raw `u64`, across epochs, as `collector.rs` does:
+/// the first FULL after an epoch flip puts every older-epoch id below the
+/// mark.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub struct HighWaterMark(u64);
 
@@ -133,6 +137,8 @@ pub enum LiveCopy {
     Dead,
     /// At least one live extent.
     Live,
+    /// The last complete mark did not list the segment: nothing is known.
+    NotJudged,
 }
 
 /// Whether a retained or window FULL names the segment.
@@ -174,14 +180,33 @@ pub enum Absence {
     /// Dead, unnamed, of an earlier epoch and authenticated absent: its index
     /// entries may be retired.
     Retire,
+    /// Nothing is known or the id is this engine's own in-flight output:
+    /// retire nothing, and not an integrity event.
+    NotJudged,
     /// Absent although something needs it: report, retire nothing.
     Integrity(AbsenceFault),
 }
 
 /// The guard of `absence.rs` (review 40 S8): retiring the index entries of a
 /// segment that a root still needs would make that root unreadable.
-pub fn absence(current: Epoch, seg: SegId, live: LiveCopy, named: Named, head: Head) -> Absence {
+///
+/// `above` is the [`OrphanRule`] class of the id: a protected id (this
+/// tenure's output, a later epoch's, or this process's own pre-flip output)
+/// is never judged, whatever its epoch says. The caller makes no call at all
+/// after a HEAD error (B5).
+pub fn absence(
+    current: Epoch,
+    seg: SegId,
+    above: AboveMark,
+    live: LiveCopy,
+    named: Named,
+    head: Head,
+) -> Absence {
+    if matches!(above, AboveMark::Protected(_)) {
+        return Absence::NotJudged;
+    }
     let fault = match (live, named) {
+        (LiveCopy::NotJudged, _) => return Absence::NotJudged,
         (LiveCopy::Live, _) => Some(AbsenceFault::LiveCopy),
         (LiveCopy::Dead, Named::ByFull) => Some(AbsenceFault::NamedByFull),
         (LiveCopy::Dead, Named::Unnamed) if seg.epoch() >= current.0 => {
@@ -292,30 +317,148 @@ mod tests {
         let now = id(2, 5);
         // The one retire case.
         assert_eq!(
-            absence(cur, old, LiveCopy::Dead, Named::Unnamed, Head::Absent),
+            absence(
+                cur,
+                old,
+                AboveMark::NotAbove,
+                LiveCopy::Dead,
+                Named::Unnamed,
+                Head::Absent
+            ),
             Absence::Retire
         );
         // Each other precondition alone turns the retire into an error.
         assert_eq!(
-            absence(cur, old, LiveCopy::Live, Named::Unnamed, Head::Absent),
+            absence(
+                cur,
+                old,
+                AboveMark::NotAbove,
+                LiveCopy::Live,
+                Named::Unnamed,
+                Head::Absent
+            ),
             Absence::Integrity(AbsenceFault::LiveCopy)
         );
         assert_eq!(
-            absence(cur, old, LiveCopy::Dead, Named::ByFull, Head::Absent),
+            absence(
+                cur,
+                old,
+                AboveMark::NotAbove,
+                LiveCopy::Dead,
+                Named::ByFull,
+                Head::Absent
+            ),
             Absence::Integrity(AbsenceFault::NamedByFull)
         );
         assert_eq!(
-            absence(cur, now, LiveCopy::Dead, Named::Unnamed, Head::Absent),
+            absence(
+                cur,
+                now,
+                AboveMark::NotAbove,
+                LiveCopy::Dead,
+                Named::Unnamed,
+                Head::Absent
+            ),
             Absence::Integrity(AbsenceFault::CurrentOrLaterEpoch)
         );
         assert_eq!(
-            absence(cur, id(3, 1), LiveCopy::Dead, Named::Unnamed, Head::Absent),
+            absence(
+                cur,
+                id(3, 1),
+                AboveMark::NotAbove,
+                LiveCopy::Dead,
+                Named::Unnamed,
+                Head::Absent
+            ),
             Absence::Integrity(AbsenceFault::CurrentOrLaterEpoch)
         );
         // A present object is never retired, whatever else holds.
         assert_eq!(
-            absence(cur, old, LiveCopy::Dead, Named::Unnamed, Head::Present),
+            absence(
+                cur,
+                old,
+                AboveMark::NotAbove,
+                LiveCopy::Dead,
+                Named::Unnamed,
+                Head::Present
+            ),
             Absence::Present
         );
+    }
+
+    #[test]
+    fn absent_own_preflip_segment_is_not_retired() {
+        // Live flip: token epoch 1, engine opened at (0, 100). The segment
+        // (0, 150) is this process's own output, not yet uploaded: a 404.
+        let rule = OrphanRule::new(
+            Epoch(1),
+            OpenFloor::new(id(0, 100)),
+            HighWaterMark::from(id(0, 10).raw()),
+        );
+        let own = id(0, 150);
+        let above = rule.classify(own);
+        assert_eq!(above, AboveMark::Protected(Protect::OwnOpen));
+        assert_eq!(
+            absence(
+                Epoch(1),
+                own,
+                above,
+                LiveCopy::Dead,
+                Named::Unnamed,
+                Head::Absent
+            ),
+            Absence::NotJudged
+        );
+        // The same state for an id below the floor retires (the state exists).
+        let old = id(0, 50);
+        assert_eq!(
+            absence(
+                Epoch(1),
+                old,
+                rule.classify(old),
+                LiveCopy::Dead,
+                Named::Unnamed,
+                Head::Absent
+            ),
+            Absence::Retire
+        );
+    }
+
+    #[test]
+    fn absent_segment_the_mark_did_not_list_is_not_retired() {
+        let old = id(1, 5);
+        assert_eq!(
+            absence(
+                Epoch(2),
+                old,
+                AboveMark::NotAbove,
+                LiveCopy::NotJudged,
+                Named::Unnamed,
+                Head::Absent
+            ),
+            Absence::NotJudged
+        );
+        assert_eq!(
+            absence(
+                Epoch(2),
+                old,
+                AboveMark::NotAbove,
+                LiveCopy::Dead,
+                Named::Unnamed,
+                Head::Absent
+            ),
+            Absence::Retire
+        );
+    }
+
+    #[test]
+    fn mark_is_compared_raw_across_epochs() {
+        // After a flip the mark is in epoch 2: older-epoch ids are below it.
+        let r = OrphanRule::new(
+            Epoch(2),
+            OpenFloor::new(id(2, 1)),
+            HighWaterMark::from(id(2, 5).raw()),
+        );
+        assert_eq!(r.classify(id(1, 900)), AboveMark::NotAbove);
     }
 }

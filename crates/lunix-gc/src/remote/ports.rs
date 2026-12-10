@@ -58,6 +58,11 @@ pub struct ListPage {
 pub trait Bucket: Send + Sync {
     /// One page of `dir` after `after`.
     ///
+    /// A listing that did not finish (an error on any page) is usable for
+    /// candidates (R11) but **not** for `commits/`: the ascending rule needs
+    /// every lower deletable commit in the map, so an incomplete `commits/`
+    /// listing allows no commit delete in that pass (C10, B6).
+    ///
     /// # Errors
     /// The backend's error; the scan stops and keeps what it has.
     fn list_page(&self, dir: BucketDir, after: Option<&str>) -> Result<ListPage>;
@@ -71,13 +76,16 @@ pub trait Bucket: Send + Sync {
 
 /// Opens a commit object of the **bucket** and reports what it is.
 pub trait CommitKinds: Send + Sync {
-    /// The kind of commit `seq` as the bucket holds it.
+    /// The kind of commit `seq` as the bucket holds it: `Ok(None)` for an
+    /// authenticated 404 (the caller drops the id from the scan set and
+    /// forgets the memo entry), `Ok(Some(Probe::Undecodable))` for bytes that
+    /// were read but do not authenticate or decode.
     ///
     /// # Errors
-    /// A read failure. The caller keeps the commit for this pass and does not
-    /// memoize the failure; an object that was read but does not decode is
-    /// `Ok(Probe::Undecodable)`.
-    fn probe(&self, seq: CommitSeq) -> Result<Probe>;
+    /// A transport or status failure. The commit waits
+    /// ([`Wait::KindUnread`](super::commits::Wait::KindUnread)) and the
+    /// failure is not memoized (B4).
+    fn probe(&self, seq: CommitSeq) -> Result<Option<Probe>>;
 }
 
 /// What [`RemoteHalf::admit`] did with a verdict `Delete`.
@@ -119,8 +127,8 @@ pub enum Admit {
 ///     fn authority(&self) -> Authority {
 ///         Authority::Confirmed
 ///     }
-///     fn orphan_rule(&self, mark: HighWaterMark) -> OrphanRule {
-///         OrphanRule::new(Epoch(1), self.floor, mark)
+///     fn orphan_rule(&self, mark: HighWaterMark) -> Option<OrphanRule> {
+///         Some(OrphanRule::new(Epoch(1), self.floor, mark))
 ///     }
 ///     fn admit(&self, _obj: ObjectRef, inputs: &Inputs) -> Admit {
 ///         match decide(inputs) {
@@ -136,7 +144,7 @@ pub enum Admit {
 /// let floor = OpenFloor::new(ObjId::new(1, 1)?);
 /// let half = Eager { floor };
 /// assert_eq!(half.config().remote_grace(), Duration::from_secs(240));
-/// let rule = half.orphan_rule(HighWaterMark::from(0));
+/// let rule = half.orphan_rule(HighWaterMark::from(0)).expect("token held");
 /// assert_eq!(rule.classify(ObjId::new(0, 3)?), AboveMark::Orphan);
 /// # Ok::<(), lunix_format::FormatError>(())
 /// ```
@@ -147,8 +155,10 @@ pub trait RemoteHalf: Send + Sync {
     /// The owner's authority, read now (R6, P1).
     fn authority(&self) -> Authority;
 
-    /// The above-the-mark rule of a pass with tip mark `mark` (R10).
-    fn orphan_rule(&self, mark: HighWaterMark) -> OrphanRule;
+    /// The above-the-mark rule of a pass with tip mark `mark` (R10). `None`
+    /// without a confirmed token: the phase 1 rule applies and everything
+    /// above the mark is kept (C4).
+    fn orphan_rule(&self, mark: HighWaterMark) -> Option<OrphanRule>;
 
     /// Applies the extra conditions of rule 3 to a verdict `Delete` and
     /// queues the object when every one holds.
