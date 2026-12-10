@@ -23,6 +23,8 @@
 //! where a new variant must keep an object.
 
 pub mod commits;
+pub mod config;
 pub mod epoch;
 pub mod gate;
+pub mod ports;
 pub mod vouch;
