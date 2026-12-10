@@ -819,7 +819,11 @@ fn recover_complete_tier_absorbs_remote_footers_as_hinted() {
     )
     .map_err(|e| e.to_string())
     .expect("open");
-    assert_eq!(index.dirty_entries(), 0, "nothing remote entered the memtable");
+    assert_eq!(
+        index.dirty_entries(),
+        0,
+        "nothing remote entered the memtable"
+    );
     let hit = index.get_for_dedup(&id).expect("dedup").expect("indexed");
     assert_eq!(hit.confirm, lunix_iface::index::Confirm::Hinted);
     assert_eq!(hit.hint.seg, last);

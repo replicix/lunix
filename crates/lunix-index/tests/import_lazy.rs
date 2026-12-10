@@ -833,7 +833,11 @@ fn staged_bytes_counts_a_run_being_staged() {
         "the whole run is reserved from the first byte, counted"
     );
     assert_eq!(spy.listed, vec![0, 0], "and all_runs does not list it");
-    assert_eq!(ix.staged_bytes().expect("staged"), 0, "renamed: counted as a run now");
+    assert_eq!(
+        ix.staged_bytes().expect("staged"),
+        0,
+        "renamed: counted as a run now"
+    );
     assert_eq!(ix.all_runs().expect("all_runs").len(), 1);
 }
 
@@ -911,7 +915,10 @@ fn a_merge_never_shadows_a_pending_run() {
         ix.persist(seg(30 + n)).expect("persist");
     }
     let got = run_ids(&ix);
-    assert!(got.contains(&3) && got.contains(&5) && got.contains(&6), "{got:?}");
+    assert!(
+        got.contains(&3) && got.contains(&5) && got.contains(&6),
+        "{got:?}"
+    );
     assert!(got.len() < 9, "local runs were merged: {got:?}");
     // Run 6 arrives: its entry for chunk 1 is newer than run 3's.
     adopt(&ix, 6, &run_bytes(6, &[(1, 9, 5)], &[9])).expect("adopt 6");

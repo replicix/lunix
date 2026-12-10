@@ -33,8 +33,12 @@ fn rebuild(b: &Built) -> Options {
 
 fn open_index(b: &Built) -> LsmIndex {
     let store = b.open_store();
-    LsmIndex::open(&b.dir, lunix_iface::store::VolumeDir::ids(&store), b.desc.id_len)
-        .expect("open index")
+    LsmIndex::open(
+        &b.dir,
+        lunix_iface::store::VolumeDir::ids(&store),
+        b.desc.id_len,
+    )
+    .expect("open index")
 }
 
 /// A CONFIG that names a backend at `tip + 1`.
@@ -77,11 +81,16 @@ fn rebuild_index_refuses_when_a_config_names_a_backend() {
     let r = b.fsck(&rebuild(&b));
     assert!(r.has(code::REPAIR_REFUSED), "{}", r.render_text());
     assert!(
-        r.render_text().contains("the index repairs itself from the chain"),
+        r.render_text()
+            .contains("the index repairs itself from the chain"),
         "{}",
         r.render_text()
     );
-    assert_eq!(b.read("index/manifest"), before, "the index was not touched");
+    assert_eq!(
+        b.read("index/manifest"),
+        before,
+        "the index was not touched"
+    );
 }
 
 #[test]
