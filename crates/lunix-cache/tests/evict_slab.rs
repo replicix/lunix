@@ -395,6 +395,9 @@ fn adopting_the_slab_keeps_what_the_events_already_announced() {
     ce.adopt_slab();
     assert_eq!(ce.tracked(), 18, "adopted without a duplicate");
     ce.evict(r.e, &no_sidecars).expect("pass");
-    assert!(!r.slab().contains(&key(5)), "the announced prefetch went first");
+    assert!(
+        !r.slab().contains(&key(5)),
+        "the announced prefetch went first"
+    );
     assert!(r.slab().contains(&key(0)));
 }

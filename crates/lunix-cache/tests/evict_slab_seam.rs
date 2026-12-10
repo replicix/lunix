@@ -177,7 +177,10 @@ fn forced_step_with_nothing_needed_copies_nothing() {
     assert!(s.remove(&k(0)));
     assert!(s.remove(&k(6)));
     let before = s.stats();
-    assert_eq!(s.maintain_step_forced(0, u64::MAX).expect("forced"), Maintained::Idle);
+    assert_eq!(
+        s.maintain_step_forced(0, u64::MAX).expect("forced"),
+        Maintained::Idle
+    );
     let after = s.stats();
     assert_eq!(after.rewrites, 0);
     assert_eq!(after.payload_reads, before.payload_reads);
@@ -223,7 +226,10 @@ fn forced_step_takes_the_sparsest_file_first() {
         ),
         "{second:?}"
     );
-    assert_eq!(s.maintain_step_forced(1, u64::MAX).expect("third"), Maintained::Idle);
+    assert_eq!(
+        s.maintain_step_forced(1, u64::MAX).expect("third"),
+        Maintained::Idle
+    );
 }
 
 #[test]
@@ -253,7 +259,10 @@ fn forced_step_never_touches_the_file_that_takes_appends() {
     // File 2 takes the appends; both its entries go.
     assert!(s.remove(&k(6)));
     assert!(s.remove(&k(7)));
-    assert_eq!(s.maintain_step_forced(1, u64::MAX).expect("forced"), Maintained::Idle);
+    assert_eq!(
+        s.maintain_step_forced(1, u64::MAX).expect("forced"),
+        Maintained::Idle
+    );
     assert_eq!(s.file_numbers().len(), 2, "nothing was deleted");
 }
 
