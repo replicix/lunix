@@ -701,6 +701,9 @@ fn warm_gives_way_to_space_pressure_and_resumes() {
 
 // ---- the reservation
 
+/// The true-up arithmetic is done here, not by the engine: this test would
+/// pass if `coord.rs` `true_up_index` lost its `staged_bytes` term. The engine
+/// side is `true_up_counts_staged_run_bytes` (`lunix-engine`).
 #[test]
 fn warm_reservation_survives_true_up() {
     let fx = plain();

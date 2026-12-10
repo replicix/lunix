@@ -168,6 +168,11 @@ fn import_points_kill_leaves_nothing_usable_and_reruns_converge() {
             if let Some(reference) = &reference {
                 // Same bucket bytes in this process: finish it here.
                 let done = run(&w, &dir).unwrap_or_else(|e| panic!("{tag}: rerun: {e}"));
+                // At `import.after_registry` the registry lives in the child's
+                // memory, so the rerun finds it empty and resumes: this point
+                // tests the resume, not the state after the registry. The real
+                // case, a registry that holds the volume, is `import_crash`'s
+                // (in process).
                 let resumed_point =
                     *point == "import.after_rename" || *point == "import.after_registry";
                 assert_eq!(done.resumed, resumed_point, "{tag}");
