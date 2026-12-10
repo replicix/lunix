@@ -794,6 +794,37 @@ fn recover_reinstates_pending_from_below_the_window() {
     assert_eq!(index.pending_runs().expect("pending"), older.index_packs);
 }
 
+#[test]
+fn recover_complete_tier_absorbs_remote_footers_as_hinted() {
+    // Complete over a remote tier: a segment that is not on this disk is
+    // indexed through `absorb` (a run, Hinted), never as a memtable hit that
+    // destage would adopt without confirming.
+    let v = written(3);
+    let store = store_of(&v);
+    let segs = named(&v, &store);
+    let (&last, rest) = segs.split_last().expect("segments");
+    let index = index_of(&v, &store);
+    index.rebuild(rest, &store).expect("covers all but one");
+    let id = SegmentStore::footer(&store, last).expect("footer").entries[0].chunk_id;
+    lock(&v.read_faults.not_local).insert(last);
+    open_over(
+        &v,
+        store,
+        &Setup {
+            index: Arc::clone(&index),
+            remote: true,
+            collector: None,
+            no_footer: Vec::new(),
+        },
+    )
+    .map_err(|e| e.to_string())
+    .expect("open");
+    assert_eq!(index.dirty_entries(), 0, "nothing remote entered the memtable");
+    let hit = index.get_for_dedup(&id).expect("dedup").expect("indexed");
+    assert_eq!(hit.confirm, lunix_iface::index::Confirm::Hinted);
+    assert_eq!(hit.hint.seg, last);
+}
+
 // ------------------------------------------------------------------ B1b
 
 #[test]

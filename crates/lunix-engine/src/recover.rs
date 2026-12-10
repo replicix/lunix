@@ -123,6 +123,37 @@ pub(crate) fn high_water(commits: &[Commit]) -> u64 {
         .unwrap_or(0)
 }
 
+/// Footers for the catch-up of a store with a remote tier: those of segments on
+/// this disk as they are, those of the others kept aside (and answered empty)
+/// so that they go through `absorb`.
+struct RemoteAside<'a> {
+    store: &'a dyn SegmentStore,
+    local: &'a HashSet<SegId>,
+    aside: std::sync::Mutex<Vec<(SegId, lunix_format::segment::FooterBody)>>,
+}
+
+impl SegmentFooters for RemoteAside<'_> {
+    fn has_remote_tier(&self) -> bool {
+        true
+    }
+
+    fn segment_footer(&self, seg: SegId) -> Result<lunix_format::segment::FooterBody> {
+        let fb = self.store.footer(seg)?;
+        if self.local.contains(&seg) {
+            return Ok(fb);
+        }
+        let empty = lunix_format::segment::FooterBody {
+            entries: Vec::new(),
+            ..fb.clone()
+        };
+        self.aside
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push((seg, fb));
+        Ok(empty)
+    }
+}
+
 struct Footers<'a>(&'a dyn SegmentStore);
 
 impl SegmentFooters for Footers<'_> {
@@ -580,7 +611,30 @@ pub(crate) fn recover(
     // is not on this disk (they are the warmer's, one batch at a time).
     let catch_up = match d.index.mode() {
         IndexMode::Complete if remote_tier => {
-            d.index.catch_up_local(&segs, &Footers(&*d.segments))?
+            // "Verified means the bytes are on this disk": a segment that is
+            // not is indexed through `absorb` (a run, so a `Hinted` entry),
+            // never as a memtable hit. The adapter hands `catch_up_local` an
+            // empty footer for such a segment and keeps the real one.
+            let local: HashSet<SegId> = d
+                .segments
+                .list_local()?
+                .into_iter()
+                .map(|s| s.seg)
+                .collect();
+            let footers = RemoteAside {
+                store: &*d.segments,
+                local: &local,
+                aside: std::sync::Mutex::new(Vec::new()),
+            };
+            let report = d.index.catch_up_local(&segs, &footers)?;
+            let aside = footers
+                .aside
+                .into_inner()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for batch in aside.chunks(lunix_iface::index::ABSORB_MAX_FOOTERS) {
+                d.index.absorb(batch)?;
+            }
+            report
         }
         IndexMode::Complete => d.index.catch_up(&segs, &Footers(&*d.segments))?,
         IndexMode::Lazy => {
