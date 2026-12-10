@@ -188,6 +188,8 @@ macro_rules! contract_index_suite {
                     batch_updates_equal_the_single_calls,
                     catch_up_ingests_only_named_segments,
                     rebuild_equals_incremental,
+                    dedup_scope_starts_at_zero_and_only_rises,
+                    dedup_scope_does_not_touch_reads,
                 ]
             );
         }

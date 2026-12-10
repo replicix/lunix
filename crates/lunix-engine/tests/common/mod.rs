@@ -706,6 +706,15 @@ impl lunix_engine::Destager for FaultyDestager {
 pub struct GIndex(pub Arc<MemIndex>, pub Arc<AtomicU64>);
 
 impl ChunkIndex for GIndex {
+    fn set_dedup_scope(&self, epoch: u64) {
+        self.0.set_dedup_scope(epoch)
+    }
+    fn vouch_for_dedup(&self, segs: &[lunix_format::SegId]) {
+        self.0.vouch_for_dedup(segs)
+    }
+    fn dedup_scope(&self) -> u64 {
+        self.0.dedup_scope()
+    }
     fn get_for_dedup(&self, id: &ChunkId) -> Result<Option<DedupHit>> {
         not_on_queue("index get_for_dedup");
         self.0.get_for_dedup(id)

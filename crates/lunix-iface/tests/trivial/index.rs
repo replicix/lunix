@@ -21,6 +21,8 @@ pub struct Persisted {
 pub struct TIndex {
     persisted: Arc<Mutex<Persisted>>,
     mem: Mutex<HashMap<ChunkId, Hint>>,
+    scope: std::sync::atomic::AtomicU64,
+    vouched: Mutex<HashSet<SegId>>,
 }
 
 impl TIndex {
@@ -28,6 +30,8 @@ impl TIndex {
         Self {
             persisted,
             mem: Mutex::new(HashMap::new()),
+            scope: std::sync::atomic::AtomicU64::new(0),
+            vouched: Mutex::new(HashSet::new()),
         }
     }
 
@@ -62,6 +66,16 @@ impl TIndex {
 }
 
 impl ChunkIndex for TIndex {
+    fn set_dedup_scope(&self, epoch: u64) {
+        self.scope
+            .fetch_max(epoch, std::sync::atomic::Ordering::SeqCst);
+    }
+    fn vouch_for_dedup(&self, segs: &[SegId]) {
+        lock(&self.vouched).extend(segs.iter().copied());
+    }
+    fn dedup_scope(&self) -> u64 {
+        self.scope.load(std::sync::atomic::Ordering::SeqCst)
+    }
     fn get_for_dedup(&self, id: &ChunkId) -> Result<Option<DedupHit>> {
         Ok(self
             .current(id)
