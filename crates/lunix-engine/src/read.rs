@@ -98,16 +98,35 @@ fn stale(e: &Error) -> bool {
 static STALE_HINT_WHILE_LAZY: AtomicU64 = AtomicU64::new(0);
 
 impl ExtentReader {
+    /// Whether the footer of the entry's segment lists an extent at its offset
+    /// with its id prefix. A footer that cannot be read says no.
+    fn extent_listed(&self, e: &DataEntry) -> bool {
+        self.segments.footer(e.seg).is_ok_and(|fb| {
+            fb.entries
+                .iter()
+                .any(|x| x.off == e.off && e.prefix.matches(&x.chunk_id))
+        })
+    }
+
     /// The error a read ends with once its entry is known to be the block's
     /// (nothing changed under it). While the index is lazy a stale hint is not
     /// proof of damage: gc.md lets a segment go while stale hints still point
     /// into it, and the index is then the only path to the current copy, a
     /// path a lazy index may not have loaded yet. So the failure is typed,
-    /// `Refused`, and counted, never `Corrupt` or `NotFound`.
-    fn final_error(&self, err: Error) -> Error {
+    /// `Refused` and counted, not `NotFound`.
+    ///
+    /// Real damage is not hidden: when the hinted segment's footer is readable
+    /// and holds this extent, the hint is not stale and the error stays
+    /// (`Corrupt`), logged at warn. Only a gone segment or id is rewritten, and
+    /// the original is logged at warn too.
+    fn final_error(&self, err: Error, entry: &DataEntry) -> Error {
         if stale(&err) && self.index.mode() == IndexMode::Lazy {
+            if err.kind() == ErrorKind::Corrupt && self.extent_listed(entry) {
+                tracing::warn!(error = %err, seg = entry.seg.raw(), off = entry.off, "damaged extent in a segment that holds it");
+                return err;
+            }
             let n = STALE_HINT_WHILE_LAZY.fetch_add(1, Ordering::Relaxed) + 1;
-            tracing::debug!(error = %err, count = n, "stale hint while the index is lazy");
+            tracing::warn!(error = %err, seg = entry.seg.raw(), off = entry.off, count = n, "stale hint while the index is lazy");
             return Error::Refused {
                 why: "stale hint while the index is lazy",
             };
@@ -243,7 +262,7 @@ impl ChunkReader for ExtentReader {
         let mut auth = 0;
         let r = self.read_entry_deferred(entry, out, &mut auth);
         self.count_auth(auth);
-        r.map_err(|e| self.final_error(e))
+        r.map_err(|err| self.final_error(err, entry))
     }
 
     fn confirm(&self, hint: &Hint, id: &ChunkId) -> Result<bool> {
@@ -365,7 +384,7 @@ impl ReadCtx {
                 }
                 None => {
                     self.reader.stats.note_read_retries(retries);
-                    return Err(self.reader.final_error(err));
+                    return Err(self.reader.final_error(err, &e));
                 }
             }
         }
@@ -523,6 +542,7 @@ mod lazy_tests {
 
     use lunix_format::node::DataEntry;
     use lunix_format::{ChunkId, LineageIdx, ObjId};
+    use lunix_iface::store::SegmentStore;
     use lunix_testkit::{MemIds, MemIndex, MemStore, PlainCodec};
 
     /// A reader over an empty store: any entry is a stale hint.
@@ -574,8 +594,68 @@ mod lazy_tests {
         );
         // Not a stale hint: an authentication failure is never rewritten.
         assert_eq!(
-            r.final_error(Error::Auth { what: "extent" }).kind(),
+            r.final_error(Error::Auth { what: "extent" }, &stale_entry())
+                .kind(),
             ErrorKind::Auth
         );
+        // A gone segment: a corrupt read of it is a stale hint too.
+        let e = r.final_error(
+            Error::Corrupt {
+                what: "extent",
+                detail: "x",
+            },
+            &stale_entry(),
+        );
+        assert_eq!(e.kind(), ErrorKind::Refused);
+    }
+
+    /// Real damage is not hidden: the segment exists and lists the extent.
+    #[test]
+    fn lazy_read_keeps_corrupt_when_the_segment_holds_the_extent() {
+        let ids = Arc::new(MemIds::new());
+        let store = MemStore::new();
+        let codec = PlainCodec::new();
+        let data = vec![5u8; 16 << 10];
+        let id = codec.chunk_id(ExtentKind::Data, &data);
+        let mut ext = Vec::new();
+        codec
+            .seal(
+                ExtentKind::Data,
+                &id,
+                &lunix_iface::crypto::EncodingDesc {
+                    codec: lunix_format::Codec::Raw,
+                    level: lunix_format::Level(0),
+                    ulen: 16 << 10,
+                    dict_id: None,
+                },
+                &data,
+                &mut ext,
+            )
+            .expect("seal");
+        let mut w = store.open_segment().expect("open");
+        let hint = w.append_extent(&id, None, &ext).expect("append");
+        w.seal(None).expect("seal");
+        let lazy = Arc::new(MemIndex::new(ids));
+        lazy.replace_pending(&[], &[]).expect("lazy");
+        let r = ExtentReader {
+            segments: Arc::new(store),
+            index: lazy,
+            codec: Arc::new(PlainCodec::new()),
+            chunk_size: 16 << 10,
+            verify_reads: false,
+            stats: Arc::new(Counters::default()),
+        };
+        let entry = DataEntry {
+            lineage: LineageIdx(0),
+            seg: hint.seg,
+            off: hint.off,
+            clen: hint.clen,
+            prefix: IdPrefix::of(&id, IdLen::Sixteen),
+        };
+        let damaged = Error::Corrupt {
+            what: "extent",
+            detail: "bad bytes",
+        };
+        assert_eq!(r.final_error(damaged, &entry).kind(), ErrorKind::Corrupt);
     }
 }
