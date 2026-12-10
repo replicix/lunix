@@ -562,15 +562,26 @@ fn kick(clock: &ManualClock) {
     }
 }
 
-/// Runs `f` (a publisher shutdown) while a helper moves the clock for the
-/// sleepers of the threads it joins.
+/// Runs `f` (a publisher shutdown or a drain) while a helper moves the clock
+/// for the sleepers of the threads it joins, only while they are idle.
 pub fn with_clock_kick<T>(clock: &Arc<ManualClock>, f: impl FnOnce() -> T) -> T {
     let done = std::sync::atomic::AtomicBool::new(false);
     std::thread::scope(|s| {
         s.spawn(|| {
+            // Virtual time moves only when the sleepers have been asleep for a
+            // stretch of *real* time (everyone else is idle), not once per
+            // scheduler turn: a loop of turns burned a 60 s drain bound in 30
+            // of them and raced the publisher's real work (stat, PUTs).
+            let mut asleep_since: Option<Instant> = None;
             while !done.load(Ordering::SeqCst) {
                 if clock.sleepers() > 0 {
-                    clock.advance(Duration::from_secs(2));
+                    let since = *asleep_since.get_or_insert_with(Instant::now);
+                    if since.elapsed() >= Duration::from_millis(5) {
+                        clock.advance(Duration::from_secs(2));
+                        asleep_since = None;
+                    }
+                } else {
+                    asleep_since = None;
                 }
                 std::thread::yield_now();
             }
