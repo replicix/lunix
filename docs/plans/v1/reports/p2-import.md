@@ -95,7 +95,7 @@ Results (passed tests, no failure in any green step): tool tests, `fmt` and the 
 | item | what it became | commit |
 |---|---|---|
 | Opus S1 | the five dead engine copies in `import/` are deleted; the live `SealStamp` forwards `has_remote_tier`; `seal_stamp_forwards_the_cache_seams` asserts it and fails without the forward | `72eb8d9d`, `f12d235d` |
-| Opus S2 | **not done**: the fix needs paths `import` does not own (`tools/check-seams.sh`, `tools/tests/**`, `crates/lunix-store/src/container.rs`, `crates/lunix-gc/src/mark.rs`, `crates/lunix-gc/src/tests/{scale,sim,scenarios}.rs`, `crates/lunix-iface/tests/trivial/{index,store}.rs`, and more test doubles in `lunix-cache`, `lunix-destage`, `lunixd`). Left for the lead | |
+| Opus S2 | round 2: wrappers must define the seams in `check-seams` (commit held back, see Carries). Round 1: not done, the fix needed paths `import` does not own (`tools/check-seams.sh`, `tools/tests/**`, `crates/lunix-store/src/container.rs`, `crates/lunix-gc/src/mark.rs`, `crates/lunix-gc/src/tests/{scale,sim,scenarios}.rs`, `crates/lunix-iface/tests/trivial/{index,store}.rs`, and more test doubles in `lunix-cache`, `lunix-destage`, `lunixd`). Granted in `d04c709d` | |
 | Opus S3 | the 50 ms floor is gone, the real ratios are printed; the gate row says "not met"; carry added | `1a1be37c` |
 | Opus S4 | the full gate was re-run on the fix tip (CI section) | |
 | Opus S5 | `import_lazy_writes_roundtrip`: write while lazy, 12 cuts (merge happens), publish, import on a third host, oracle and `Hinted` hits | `bab0bc1f` |
@@ -130,7 +130,7 @@ Mutation evidence (temporary, not committed):
 
 Two notes. The S4 tests, and the warmer test, are coverage and pass on the code before the round too. The S5 test first tried a mutation of `LsmIndex::runs` itself; that broke the attach (the lost-state check), so the mutation above is at the cut.
 
-The claim mode asked for (a mode of `EpochClaim` that returns `NeedsReconcile` for any lower-epoch occupant) needs `crates/lunix-sync/src/chain/claim.rs` and `chain/mod.rs`, which `import` does not own. The refusal of `adopt` in the driver does the same job inside `reconcile/attach.rs`; if the lead prefers the mode, those two paths must be granted.
+The late lower-epoch EPOCH is handled by `EpochClaim` mode `Occupants::Reconcile` (`a7c35e89`, `d6bc804d`), used by the driver (`d9478ae3`); `claim_epoch_reconcile_mode_hands_back_a_lower_epoch_occupant` tests the mode at claim level. Mutations: `Occupants::Adopt` in the driver turns `attach_survives_a_late_lower_epoch_epoch` red; the mode ignored in `claim.rs` turns the claim-level test red.
 
 ## Review rounds, and where each item landed
 
@@ -157,7 +157,7 @@ Run deviations:
 - **D-G7** `import_op_budget` allows up to two GETs per window commit (`get_commits <= 2 * 4`), not the plan's "at most 6 + window commits + one LIST" GETs. D9 covers only the second LIST. The double read is M5's `discover_and_verify`: the chain walk reads the tip's ancestors and the window fetch reads them again (the shared cache holds only the newest). It is not M13 code, and it is a deviation from the plan's number.
 - **D-G8** The plan's "Not to touch: the engine beyond the named step; `lunix-store`" is crossed, by lead approval (L1 and L5): `lunix-engine` `gc.rs`, `read.rs`, `coord.rs` and `recover.rs`, and `lunix-store` `commits.rs` (the set-aside files named `.aside`), with `lunix-format`, `lunix-fsck`, `lunix-cache` `tier/mod.rs` and `lunix-destage` additions listed in `tools/ownership.toml`.
 - **D-G9** The test named `import_index_lazy` checks the lazy state and the HEAD total only. The plan's other parts of that item (dedup after completion, GC after completion, the oracle) are in `gc_runs_after_finish`, `import_roundtrip` and `import_lazy_writes_roundtrip`. The name is not the whole item.
-- **D-G10** The attach driver stops the claim from adopting a lower-epoch occupant by refusing `adopt` on a wrapper of the engine's control commits (see "Fix round"), because the claim itself is not in `import`'s ownership.
+- **D-G10** `EpochClaim` has a mode `Occupants::Reconcile` (default `Adopt`): a lower-epoch EPOCH or CONFIG in the slot is handed back as `NeedsReconcile`, adopting nothing. The attach driver claims in this mode and goes back to P3 (round 2 of the fix round; an earlier driver-side wrapper of `adopt` was replaced).
 - **D-G6** `import_latency` lets the map packs and the window's commits vary with the history of the volume; every other request count is held equal (segments within one hedge).
 
 ## M14 requirements
@@ -189,6 +189,6 @@ Other carries:
 - The five dead engine copies in `lunix-sync/src/import/` were deleted (`72eb8d9d`).
 - N9: `with_clock_kick` (`lunix-engine/tests/async_common/stack.rs`) waits 5 ms of real time with sleepers before it moves virtual time. That narrows the race and keeps it: on a loaded host the publisher's real work can take longer. Add it to the carry on unbounded virtual-time pumps.
 - M17 runs 8 and 32 GiB of address space at 1x and 4x the data with the production map and the retention policy, and asserts a ratio of at most 1.5 across the data (the plan's size gate; D-G4). In M13, `import_latency` can then assert that the map requests of the first read stay within the map's depth.
-- Opus S2 (not done, ownership): the new trait defaults fail open (`ChunkIndex::mode`, `lost_state`, `SegmentStore::has_remote_tier`). The fix is to remove the defaults or to add the methods to `tools/check-seams.sh` with a `tools/tests` fixture; both need paths `import` does not own (see the fix round table).
+- Opus S2: `tools/check-seams.sh` now requires `has_remote_tier` of every `SegmentStore` impl that forwards `.list_local()` and `mode` and `lost_state` of every `ChunkIndex` impl that forwards `.iter_entries(` (leaf impls keep the defaults), with tool tests. On the tree it finds one wrapper that does not forward: the test double `Failing` in `crates/lunix-gc/src/mark.rs:2532` (`lunix-gc`, not owned). Until that file gets the one-line forward, the check is red on the tree, so the check commit is held back unpushed.
 - The cut waits behind an `absorb` batch and any merge it starts: one batch plus the merge, with the coordinator lock held. Carry to the performance milestone: merge off the lock with a generation check before the swap, and a test that a cut during a merge of a large run finishes within a stated bound.
 - `lunix-cache` `evict_door_crash` failed once in the gate (CI section) and was not reproduced in 13 further runs.
