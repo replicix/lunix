@@ -64,7 +64,7 @@ A 256 MiB volume, a 32 MiB cache, six cells (plain, integrity, encrypted, each a
   4. The cache files are on a real disk: the in-memory disk of the other tests keeps every file it ever made.
 - **Phases:** write the volume a cut at a time with a trickle tick after each publish; scan the whole volume; 6000 skewed reads (a hot fifth takes 80 %); partial overwrites of data that only the bucket holds (the cut reads its base remotely); a segment pass that asks for everything while the new segment is unpublished (it must stay, and the evidence counts a pin); publish; a last full scan. Every read is compared with the oracle (the bytes written).
 - **Asserted:** the ledger never exceeds 32 MiB at the checks; local segments fit the cache; the scans read from the bucket; slab entries and whole segments were evicted (counters); no failed pass; the evict invariant (a segment that is not local has a record and the bucket holds it at the recorded size) over every segment created, and that the number of absent segments equals the evicted counter.
-- **Figures (one run, release of the test profile `opt-level 1`):** at 16 KiB 33 segments, 31 evicted, about 34 200 slab entries evicted, 7 100 to 7 500 slab hits, about 36 000 GETs, 22 to 24 s a cell. At 64 KiB 17 segments, all 17 evicted, about 6 650 slab entries evicted, 94 000 to 104 000 slab hits, 27 000 to 34 500 GETs, about 31 s a cell. The whole test 164 s. The test re-runs itself in a child process with one malloc arena: with the default arenas the process grew to 30 GiB for this volume (the kernel killed it), with one arena the peak is 2.3 GiB (`536754ee`).
+- **Figures (one run, release of the test profile `opt-level 1`):** at 16 KiB 33 segments, 31 evicted, about 34 200 slab entries evicted, 7 100 to 7 500 slab hits, about 36 000 GETs, 22 to 24 s a cell. At 64 KiB 17 segments, all 17 evicted, about 6 650 slab entries evicted, 94 000 to 104 000 slab hits, 27 000 to 34 500 GETs, about 31 s a cell. The whole test 164 s. The test re-runs itself in a child process with one malloc arena: with the default arenas the process grew to 30 GiB for this volume (the kernel killed it), with one arena the peak is 2.3 GiB (`536754ee`), and with one arena plus a fixed mmap threshold 1.5 GiB (fix round, S6 below).
 - **Mutation:** the pin check skipping every commit (`pin_set` treating all commits as published) turns the test red at "an unpublished segment was evicted".
 
 ### E2: `evict_integrity_requests`
@@ -83,6 +83,8 @@ All six cells, each with a segment batch of 1 and of 3. Five uploaded segments, 
 Measured by `policy_bytes_per_entry` (500 000 and 300 000 resident entries, the ghost included): **71.3 B per resident entry at 500 000 entries (4.46 MiB per GiB of tracked data at 16 KiB entries), worst 104.9 B at 300 000 entries (6.55 MiB per GiB)**. The ceiling in the test is 116 B. Layout change in `93be580a` ("compact S3-FIFO layout") brought it down from the first version. The design note guessed about 100 B (Q10); the worst case is within it.
 
 ## The trace study (ADR-14 revisit)
+
+**Scope: the segment policy only.** The study replays whole segments. The slab-entry policy (entry granularity, the prefetch origin of D13) has no trace evidence; it uses the same S3-FIFO code and the plan's constants, and part (b) (M17) is the first place it can be measured.
 
 Part (a): the 36 MSR Cambridge files, replayed at segment granularity (16 MiB segments, re-segmented by write order) at 16 and 64 KiB chunks, 1, 5 and 10 % of the working set. Full tables, the scan tests and the reproduction are in `bench/phase2/evict/RESULTS.md`. The rule was fixed before the run (design section 11) and applied as written.
 
@@ -151,6 +153,24 @@ S1 (the gate across the unlink: now held for reading, counter `evict_waited_ms`)
 | D-N4 sidecars of `Remote` records are never reclaimed | **carry** |
 | D-N5 a commit written after `named` was read can lose a sidecar | carry, with C-S2 (cost: one GET at open) |
 
+### Opus review (35), fix round: 1 MUST, 6 SHOULD, 10 NIT
+
+| item | where it landed | mutation that turns a test red |
+|---|---|---|
+| M1 the trickle gave way to paced writes | `trickle.rs`: it gives way only to `throttle.space_waiters`; `the_trickle_works_under_paced_writes` (real gate, band on, a paced write); `the_trickle_gives_way_to_a_parked_write` asserts a space waiter | `snap.waiters` back: red |
+| S1 gate and evictor held each other | the steps hold a `Weak<Evictor>`, `Evictor::drop` ends the trickle; `the_gate_and_the_evictor_do_not_keep_each_other_alive` (real gate, `register`, drop, no `shutdown`) | a strong reference kept in `register`: red |
+| S2 a deleted segment's slab keys stayed in the policy | `S3Fifo::remove_where`, `CacheEvictor::removed_segment` (one scan under the policy lock, at the pace of deletes), the feed forwards it; `a_deleted_segment_leaves_the_cache_policy` | the forward removed: red |
+| S3 the forced copy could copy a whole file | rule below; `the_forced_copy_stays_proportional_to_the_batch_with_realistic_files` (64 MiB files, 1 MiB batch, ten slices: bytes copied at most the bytes freed; it was about 60 times) | copy bound removed: red |
+| S4 the passes were reachable around the guard | `Evictor::cache()` and `segments()` removed; counters and tracked sizes only (`cache_tracked`, `segments_tracked`, `evidence_stats`). The standalone pass types stay public for their own tests; the daemon builds only an `Evictor`. Type-level, no mutation. | none (no grep rule: `tools/check-seams.sh` is outside the `[evict]` block) |
+| S5 the slab policy was built before the feed | the evictor installs the feed first and `adopt_slab` fills gaps only; `adopting_the_slab_keeps_what_the_events_already_announced` | adoption that rebuilds the policy: red. The order in `Evictor::open` itself has no test (the window is not reachable without a hook). |
+| S6 the memory finding and the report | below | n/a |
+| N1 N2 N4 N5 N6 N7 N8 N9 N10 | N1 a poisoned lock still serves a hit; N2 the idle test wakes the thread after `shutdown`; N4 the cache bytes of a slice stay counted when the segment pass fails; N5 comment; N6 the thread starts before the feed; N7 comment on `Normal`; N8 a Store volume's tick is not a refusal; N9 doc; N10 wording | none |
+| N3 | not taken: a lowered `RING_RENUMBER_AT` and an order model for `S3Fifo` (a test-only change to run A's file) | |
+
+**The S3 rule.** `Slab::maintain_step_forced(need, max_copy)` copies only a file whose live part is at most `max_copy`, choosing among those the lowest live share (the most freed per byte copied). `CacheEvictor` passes two batches (`FORCED_COPY_MULTIPLE = 2`), makes at most `need / batch + 1` forced steps per pass, and, when no file qualifies, takes more victims (at most one file's worth beyond `need`) until the plain 25 % rule frees a file, which copies at most a quarter of it. So a pass copies at most about two batches per batch it frees, plus the quarter of a file the plain rule always allowed. M16 passes a batch of at least a few MiB.
+
+**S6, the memory growth of the stack test.** Measured on the first cell (Plain, 16 KiB, 256 MiB volume), peak RSS of the test process: **7.2 GiB with the default malloc settings, 2.3 GiB with one arena, 1.5 GiB with a fixed mmap threshold of 256 KiB** (one arena plus the threshold: 1.49 GiB). The harness itself holds about 1 GiB (the oracle, the engine's store and the bucket each hold the volume). So the growth is glibc keeping freed 16 MiB containers in arenas (the dynamic mmap threshold rises, and buffers freed on other threads are not returned). The evictor's own allocations are small (policy tables, HEAD requests, tails); I did not find growth that eviction itself causes, and I could not turn eviction off in the stack to prove it. The daemon allocates and frees the same container sizes on many threads, so it may show the same pattern: **carry for M16 and M18** (below), not fixed here. The test child now sets both the arena count and the threshold, and prints its peak with `LUNIX_EVICT_STACK_RSS=1`.
+
 ## Deviations (D1 to D20 as built)
 
 - **D1** `Policy` has `requeue`, `clear`, `len`, `bytes` besides insert, touch, evict, remove, and is generic over the key.
@@ -191,6 +211,12 @@ S1 (the gate across the unlink: now held for reading, counter `evict_waited_ms`)
 | N5 | M13 | commits that reconcile moves aside no longer pin their segments; if kept for salvage, their segments must not be evicted. |
 | N7 | M18 | a partial-chunk write into an evicted chunk needs a GET inside the cut, so a bucket outage can stall cuts. M18 measures it. |
 | study (b) | after M17 | rerun the rule on the X4 and pgbench traces (`segsim --fmt lunix`). The final decision between S3-FIFO and SIEVE is taken then. |
+| memory (Opus S6) | M16, M18 | measure `lunixd` RSS under the stack pattern (writes, scans, skewed reads, overwrites of evicted data) with the default allocator. If it grows like the test (7.2 GiB against 1.5 GiB for a 256 MiB volume), reuse container buffers, or set `M_MMAP_THRESHOLD` (or the arena count) in the daemon. A release-mode check of `VmHWM` on the test host belongs with it. |
+| shutdown (Opus S1) | M16 | the steps no longer keep the evictor alive, but `LunixSpace::shutdown` is still what stops the gate's threads: call it before dropping the gate, and `Evictor::shutdown` (or drop the evictor) before the tier. |
+| open order (Opus S5) | M16 | `Evictor::open` installs the feed and then adopts the slab, so it may be called while the tier serves reads. A test hook between the two would pin the order; none exists. |
+| standalone passes (Opus S4) | M16 | `CacheEvictor` and `SegmentEvictor` stay public with public `evict` for their own tests. The daemon must build only an `Evictor`; add a grep rule to `tools/check-seams.sh` (outside the `[evict]` block) that no `src/` file outside `evict/` names them. |
+| batch size (Opus S3) | M16 | `CacheConfig.batch_bytes` a few MiB at least, so a pass's forced copy and the plain rewrite stay small against the 64 MiB slab file. |
+| N3 (Opus) | any | an order model proptest for `S3Fifo` and a lowerable `RING_RENUMBER_AT` (the 2^31 renumbering is never reached by a test). |
 | remaining NITs | any | C-N3 (a root whose commit cannot be read fails every pass, counted only in `failed_passes`), C-N9 (a 200 with another size has no counter of its own), C-N5 (a sidecar whose directory sync failed is not in `sizes`), C-N6 (`prove` and `remote_has` are public; grep rule: only `evict/evidence.rs` calls `prove`), C-N10. |
 
 ## CI
