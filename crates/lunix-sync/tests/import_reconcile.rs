@@ -160,7 +160,13 @@ fn local(w: &World) -> FeedCommits {
     FeedCommits(w.eng.clone())
 }
 
-fn online<'a>(w: &'a World, eng: &'a Eng, hold: &'a ControlHold, pts: &'a dyn ReconcilePoints, local: &'a FeedCommits) -> Online<'a> {
+fn online<'a>(
+    w: &'a World,
+    eng: &'a Eng,
+    hold: &'a ControlHold,
+    pts: &'a dyn ReconcilePoints,
+    local: &'a FeedCommits,
+) -> Online<'a> {
     Online {
         engine: eng,
         hold,
@@ -200,7 +206,11 @@ fn restart_with_backlog_publishes_then_epoch() {
             let hold = eng.hold().expect("hold");
             let tip = apply_online(&d, &v, &online(&w, &eng, &hold, &NoPts, &store))
                 .expect("the backlog is published");
-            assert_eq!(tip.link().seq, CommitSeq(6), "the EPOCH follows the backlog");
+            assert_eq!(
+                tip.link().seq,
+                CommitSeq(6),
+                "the EPOCH follows the backlog"
+            );
             assert_eq!(w.publisher().state(), PublishState::Backlog);
             assert!(w.rig.env.stored(6).is_some() && w.rig.env.stored(7).is_none());
             assert!(eng.adopted().is_empty(), "nothing is adopted in (b)");
@@ -302,7 +312,10 @@ fn reconcile_adopt_control_only_keeps_journal() {
                     w.assert_chains_equal();
                     continue;
                 }
-                let err = first.expect_err(&format!("kill {nth}, hits {}", pts.hits.load(Ordering::SeqCst)));
+                let err = first.expect_err(&format!(
+                    "kill {nth}, hits {}",
+                    pts.hits.load(Ordering::SeqCst)
+                ));
                 assert!(matches!(err, ReconcileError::Point(_)), "{err}");
                 // The next attach decides again from the commit stores.
                 let adopted = eng.adopted().len();
@@ -368,7 +381,10 @@ fn reconcile_online_refuses_a_fenced_lease_and_an_offline_decision() {
         let mut on = online(&w, &eng, &hold, &NoPts, &store);
         on.auth = &fence;
         let err = apply_online(&d, &v, &on).expect_err("not held");
-        assert!(matches!(err, ReconcileError::Fenced(s) if s == state), "{err}");
+        assert!(
+            matches!(err, ReconcileError::Fenced(s) if s == state),
+            "{err}"
+        );
         assert!(eng.adopted().is_empty(), "nothing was adopted");
     }
     // Claiming is the state of a reconcile in progress: allowed.
@@ -396,23 +412,23 @@ fn reconcile_online_refuses_a_fenced_lease_and_an_offline_decision() {
 // local side diverges, and `apply_offline` runs on the directory. The scenes
 // and the probes are in `import_common/reconcile.rs`.
 
-#[path = "import_common/policy.rs"]
-mod policy;
 #[path = "import_common/build.rs"]
 mod build;
 #[path = "import_common/reconcile.rs"]
 mod fx;
 #[path = "import_common/attach.rs"]
 mod host;
+#[path = "import_common/policy.rs"]
+mod policy;
 
 use lunix_format::local::Tier;
+use lunix_format::volume::VolumeDescriptor;
 use lunix_format::CryptoMode;
 use lunix_iface::index::{ChunkIndex, IndexMode};
-use lunix_format::volume::VolumeDescriptor;
-use std::path::{Path, PathBuf};
 use lunix_iface::store::{SegmentStore, VolumeDir};
 use lunix_store::RealFs;
 use lunix_sync::reconcile::{apply_offline, Offline, OfflineOutcome, POINTS};
+use std::path::{Path, PathBuf};
 
 use fx::*;
 use host::*;
@@ -431,7 +447,11 @@ fn reconcile_diverged_discards_journal_before_aside() {
         assert_seeded(&s.dir);
         let v = window(&w);
         let d = redecide(&w, &s.dir, &v, &s.below);
-        assert_eq!((d.case(), d.k()), (Case::Diverged, Some(CommitSeq(3))), "{mode:?}");
+        assert_eq!(
+            (d.case(), d.k()),
+            (Case::Diverged, Some(CommitSeq(3))),
+            "{mode:?}"
+        );
         assert!(d.is_offline() && d.bucket_has_full());
         assert_eq!(d.aside(), [CommitSeq(5), CommitSeq(4)]);
 
@@ -460,9 +480,16 @@ fn reconcile_diverged_discards_journal_before_aside() {
         let at = |i: usize| &log[i].1;
         // 1: the journal, the checkpoint and the flags are gone, the cache is
         // still there and nothing is set aside yet.
-        assert_eq!((at(0).journal, at(0).condemned, at(0).checkpoint_live), (0, false, false));
+        assert_eq!(
+            (at(0).journal, at(0).condemned, at(0).checkpoint_live),
+            (0, false, false)
+        );
         assert!(at(0).cache >= 3 && at(0).asides.is_empty(), "{:?}", at(0));
-        assert_eq!(at(0).commits, [0, 1, 2, 3, 4, 5], "the old commits are still there");
+        assert_eq!(
+            at(0).commits,
+            [0, 1, 2, 3, 4, 5],
+            "the old commits are still there"
+        );
         // 2: the cache is empty.
         assert_eq!((at(1).cache, at(1).asides.len()), (0, 0));
         // 5: the journal went before the first aside, the commits go tip first.
@@ -475,16 +502,29 @@ fn reconcile_diverged_discards_journal_before_aside() {
 
         // What it kept, discarded and said.
         let f = finals(&w, &s.dir);
-        assert_eq!(f.snap.asides, ["0000000000000004.aside", "0000000000000005.aside"]);
+        assert_eq!(
+            f.snap.asides,
+            ["0000000000000004.aside", "0000000000000005.aside"]
+        );
         assert_eq!(f.index, (IndexMode::Lazy, build::run_ids()));
         assert_eq!(audit.journal.files, 3);
-        assert_eq!(audit.aside.iter().map(|a| a.seq.0).collect::<Vec<_>>(), [5, 4]);
+        assert_eq!(
+            audit.aside.iter().map(|a| a.seq.0).collect::<Vec<_>>(),
+            [5, 4]
+        );
         let lines = audit.lines();
         assert!(
-            lines.iter().any(|l| l.contains("cannot be replayed") && l.contains("above the commit")),
+            lines
+                .iter()
+                .any(|l| l.contains("cannot be replayed") && l.contains("above the commit")),
             "{lines:?}"
         );
-        assert!(lines.iter().any(|l| l.contains("journal") && l.contains("lost")), "{lines:?}");
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("journal") && l.contains("lost")),
+            "{lines:?}"
+        );
         // The bucket's commits are what is local now, byte for byte.
         let vol = build::open_volume(&w, &s.dir);
         for (seq, bytes) in &v.window {
@@ -492,7 +532,6 @@ fn reconcile_diverged_discards_journal_before_aside() {
         }
     }
 }
-
 
 /// Every crash point, every hit, every case: the run ends there as if the
 /// process died, the next attach decides again from the commit stores (still
@@ -554,8 +593,8 @@ fn reconcile_crash_points_converge() {
                     }
                     // The next attach decides again, from the commit stores.
                     let d = redecide(&w, &dir, &v, &s.below);
-                    let last_aside = *point == "reconcile.after_aside"
-                        && nth == s.aside.len() as u64;
+                    let last_aside =
+                        *point == "reconcile.after_aside" && nth == s.aside.len() as u64;
                     match (*point == "reconcile.after_window", last_aside) {
                         // The window is whole: nothing is left to do.
                         (true, _) => assert_eq!(d.case(), Case::Same, "{tag}"),
@@ -592,7 +631,10 @@ fn reconcile_crash_points_converge() {
             }
         }
     }
-    assert_eq!(kills, expected_kills, "every hit of every point was killed once");
+    assert_eq!(
+        kills, expected_kills,
+        "every hit of every point was killed once"
+    );
 }
 
 /// A crash in the middle of the window write leaves a prefix of the bucket's
@@ -607,13 +649,21 @@ fn reconcile_crash_in_window_put_with_gap_converges() {
         let s = setup(&w, w.dir.path(), Scene::NoCommon);
         let v = window(&w);
         assert_eq!((v.chain_floor, v.newest_full), (CommitSeq(7), CommitSeq(8)));
-        assert_eq!(snap(&s.dir).commits, [0, 1, 2, 3], "local tip + 1 < chain_floor");
+        assert_eq!(
+            snap(&s.dir).commits,
+            [0, 1, 2, 3],
+            "local tip + 1 < chain_floor"
+        );
         // Steps 1 to 5 done, step 6 not started.
         let (_t, base) = clone_dir(&s.dir);
         seed_state(&w, &base);
         let kill = Watch::new(&base, Some(("reconcile.after_aside", 4)));
         assert!(run_offline(&w, &base, &v, &s.below, &kill).is_err());
-        assert_eq!(snap(&base).commits, Vec::<u64>::new(), "{mode:?}: all set aside");
+        assert_eq!(
+            snap(&base).commits,
+            Vec::<u64>::new(),
+            "{mode:?}: all set aside"
+        );
         let (below_seq, below_bytes) = s.below.clone().expect("a CONFIG below the floor");
         let all: Vec<(u64, Vec<u8>)> = std::iter::once((below_seq.0, below_bytes))
             .chain(v.window.iter().map(|(k, b)| (k.0, b.clone())))
@@ -626,12 +676,19 @@ fn reconcile_crash_in_window_put_with_gap_converges() {
                     CommitStore::put(&vol, CommitSeq(*seq), bytes).expect("a prefix commit");
                 }
             }
-            let tag = format!("{mode:?} prefix {:?}", all[..prefix].iter().map(|(s, _)| *s).collect::<Vec<_>>());
+            let tag = format!(
+                "{mode:?} prefix {:?}",
+                all[..prefix].iter().map(|(s, _)| *s).collect::<Vec<_>>()
+            );
             let d = redecide(&w, &dir, &v, &s.below);
             // The prefix that includes the newest FULL (8) opens.
             let includes_full = all[..prefix].iter().any(|(s, _)| *s == 8);
             if includes_full {
-                assert!(matches!(d.case(), Case::Adopt | Case::Same), "{tag}: {:?}", d.case());
+                assert!(
+                    matches!(d.case(), Case::Adopt | Case::Same),
+                    "{tag}: {:?}",
+                    d.case()
+                );
                 assert!(!d.is_offline() && !d.local_unopenable(), "{tag}");
             } else {
                 assert!(d.is_offline(), "{tag}: {:?}", d.case());
@@ -694,7 +751,10 @@ fn reconcile_stale_root_pack_gone_converges() {
         rooted(&mut b, 1, 0);
         w.put_commits(&b, 0..=3);
         let dir = import_into(&w, w.dir.path());
-        assert!(!dir.join("map").read_dir().expect("map dir").any(|_| true), "no pack is local");
+        assert!(
+            !dir.join("map").read_dir().expect("map dir").any(|_| true),
+            "no pack is local"
+        );
         // The bucket moves on; retention and the foreign GC took 4..=6 and
         // the pack.
         for _ in 0..3 {
@@ -709,14 +769,21 @@ fn reconcile_stale_root_pack_gone_converges() {
         assert_eq!((v.chain_floor, v.tip.seq), (CommitSeq(7), CommitSeq(8)));
         let ops = w.ops_len();
         let d = redecide(&w, &dir, &v, &below);
-        assert!(d.is_offline() && d.k().is_none(), "{mode:?}: {:?}", d.case());
+        assert!(
+            d.is_offline() && d.k().is_none(),
+            "{mode:?}: {:?}",
+            d.case()
+        );
         run_offline(&w, &dir, &v, &below, &Watch::new(&dir, None)).expect("converges");
         assert_eq!(redecide(&w, &dir, &v, &below).case(), Case::Same);
         let f = finals(&w, &dir);
         assert_eq!(f.snap.commits, [2, 7, 8], "{mode:?}");
         assert_eq!(f.snap.asides.len(), 4, "{:?}", f.snap.asides);
         // Nothing was read from the bucket, least of all a map pack.
-        assert!(w.ops_since(ops).is_empty(), "reconcile reads the commit stores only");
+        assert!(
+            w.ops_since(ops).is_empty(),
+            "reconcile reads the commit stores only"
+        );
     }
 }
 
@@ -743,7 +810,12 @@ fn reconcile_aside_is_never_deleted() {
         let first: Vec<(String, Vec<u8>)> = snap(&dir)
             .asides
             .iter()
-            .map(|n| (n.clone(), std::fs::read(dir.join("state/commits").join(n)).expect("aside")))
+            .map(|n| {
+                (
+                    n.clone(),
+                    std::fs::read(dir.join("state/commits").join(n)).expect("aside"),
+                )
+            })
             .collect();
         assert_eq!(first.len(), 2, "{mode:?}");
         assert_eq!(
@@ -781,8 +853,16 @@ fn reconcile_aside_is_never_deleted() {
             );
         }
         let vol = build::open_volume(&w, &dir);
-        let listed: Vec<u64> = CommitStore::list(&vol).expect("list").iter().map(|c| c.seq.0).collect();
-        assert_eq!(listed, [0, 1, 2, 3, 4, 5], "the collector's listing has no aside");
+        let listed: Vec<u64> = CommitStore::list(&vol)
+            .expect("list")
+            .iter()
+            .map(|c| c.seq.0)
+            .collect();
+        assert_eq!(
+            listed,
+            [0, 1, 2, 3, 4, 5],
+            "the collector's listing has no aside"
+        );
     }
 }
 
@@ -790,7 +870,12 @@ fn reconcile_aside_is_never_deleted() {
 /// directory changes, not a byte.
 #[test]
 fn reconcile_keep_store_changes_nothing() {
-    for scene in [Scene::StaleFull, Scene::DivergedFull, Scene::DivergedControl, Scene::NoCommon] {
+    for scene in [
+        Scene::StaleFull,
+        Scene::DivergedFull,
+        Scene::DivergedControl,
+        Scene::NoCommon,
+    ] {
         let w = Bucket::new(CryptoMode::Plain, CHUNK);
         let s = setup(&w, w.dir.path(), scene);
         seed_state(&w, &s.dir);
@@ -806,9 +891,16 @@ fn reconcile_keep_store_changes_nothing() {
         assert!(d.is_offline(), "{scene:?}: {:?}", d.case());
         let probe = Watch::new(&s.dir, None);
         let err = run_offline(&w, &s.dir, &v, &s.below, &probe).expect_err("refused");
-        assert!(matches!(err, ReconcileError::KeepStoreStale), "{scene:?}: {err}");
+        assert!(
+            matches!(err, ReconcileError::KeepStoreStale),
+            "{scene:?}: {err}"
+        );
         assert!(probe.log().is_empty(), "no step ran: {scene:?}");
-        assert_eq!(build::tree_digest(&s.dir), before, "{scene:?}: nothing changed");
+        assert_eq!(
+            build::tree_digest(&s.dir),
+            before,
+            "{scene:?}: nothing changed"
+        );
         assert_seeded(&s.dir);
     }
 }
@@ -826,11 +918,16 @@ fn reconcile_offline_refuses_a_busy_volume_a_fenced_lease_and_an_online_decision
     {
         // A user of the tier that was not joined: the volume `LOCK` is taken.
         let _user = build::open_volume(&w, &s.dir);
-        let err = run_offline(&w, &s.dir, &v, &s.below, &Watch::new(&s.dir, None))
-            .expect_err("busy");
+        let err =
+            run_offline(&w, &s.dir, &v, &s.below, &Watch::new(&s.dir, None)).expect_err("busy");
         assert!(matches!(err, ReconcileError::Busy(_)), "{err}");
     }
-    for state in [FenceState::Fenced, FenceState::Fencing { since: Duration::from_secs(1) }] {
+    for state in [
+        FenceState::Fenced,
+        FenceState::Fencing {
+            since: Duration::from_secs(1),
+        },
+    ] {
         let err = apply_offline(&Offline {
             dir: &s.dir,
             meta: w.crypto.meta().clone(),
@@ -842,7 +939,10 @@ fn reconcile_offline_refuses_a_busy_volume_a_fenced_lease_and_an_online_decision
             points: &NoPts,
         })
         .expect_err("fenced");
-        assert!(matches!(err, ReconcileError::Fenced(s) if s == state), "{err}");
+        assert!(
+            matches!(err, ReconcileError::Fenced(s) if s == state),
+            "{err}"
+        );
     }
     assert_eq!(build::tree_digest(&s.dir), before, "nothing changed");
 
@@ -872,7 +972,10 @@ fn reconcile_cache_wipe_leaves_no_evicted_record() {
         inv.mark_evicted_many(&evicted.iter().map(|o| (*o, 4096)).collect::<Vec<_>>())
             .expect("mark");
         assert_eq!(
-            inv.entries().iter().filter(|(_, e)| e.state == State::Evicted).count(),
+            inv.entries()
+                .iter()
+                .filter(|(_, e)| e.state == State::Evicted)
+                .count(),
             3
         );
     }
@@ -886,7 +989,10 @@ fn reconcile_cache_wipe_leaves_no_evicted_record() {
     assert!(run_offline(&w, &dir, &v, &s.below, &probe).is_err());
     assert_eq!(snap(&dir).cache, 0, "the cache is empty");
     let inv = Inventory::open(Arc::new(OsIo), &dir).expect("reopens");
-    assert!(inv.entries().is_empty(), "no Evicted record survives the wipe");
+    assert!(
+        inv.entries().is_empty(),
+        "no Evicted record survives the wipe"
+    );
     assert!(inv.needs_rebuild(), "the next start lists the bucket again");
     drop(inv);
 
@@ -919,7 +1025,12 @@ fn reconcile_segments_kept_only_when_named_and_sound() {
                 .seal(
                     ExtentKind::Data,
                     &id,
-                    &EncodingDesc { codec: Codec::Raw, level: Level(0), ulen: 64, dict_id: None },
+                    &EncodingDesc {
+                        codec: Codec::Raw,
+                        level: Level(0),
+                        ulen: 64,
+                        dict_id: None,
+                    },
                     &[tag; 64],
                     &mut ext,
                 )
@@ -928,9 +1039,8 @@ fn reconcile_segments_kept_only_when_named_and_sound() {
             sw.seal(None).expect("seal").seg
         };
         let (sound, damaged, stray) = (make(1), make(2), make(3));
-        let path = |seg: lunix_format::ObjId| {
-            dir.join(lunix_format::paths::local::segment_sealed(seg))
-        };
+        let path =
+            |seg: lunix_format::ObjId| dir.join(lunix_format::paths::local::segment_sealed(seg));
         {
             // Flip a byte inside the footer envelope (before the 64-byte trailer).
             let p = path(damaged);
@@ -939,7 +1049,9 @@ fn reconcile_segments_kept_only_when_named_and_sound() {
             bytes[at] ^= 0xff;
             std::fs::write(&p, bytes).expect("damage");
         }
-        let pack = dir.join(lunix_format::paths::local::map_pack_sealed(build::obj(0, 90)));
+        let pack = dir.join(lunix_format::paths::local::map_pack_sealed(build::obj(
+            0, 90,
+        )));
         std::fs::create_dir_all(pack.parent().expect("parent")).expect("mkdir");
         std::fs::write(&pack, b"a map pack").expect("pack");
         let _ = ContainerKind::Segment;
@@ -954,7 +1066,9 @@ fn reconcile_segments_kept_only_when_named_and_sound() {
         };
         assert_eq!(audit.segments_kept, [sound], "{mode:?}");
         assert_eq!(audit.segments_deleted.len(), 2, "{mode:?}");
-        assert!(audit.segments_deleted.contains(&damaged) && audit.segments_deleted.contains(&stray));
+        assert!(
+            audit.segments_deleted.contains(&damaged) && audit.segments_deleted.contains(&stray)
+        );
         assert!(path(sound).exists() && !path(damaged).exists() && !path(stray).exists());
         assert!(pack.exists(), "map packs are left to GC");
         let (mode_, pending) = index_of(&w, &dir);
@@ -998,7 +1112,9 @@ fn reconcile_attach_same_chain_claims_the_epoch() {
         assert_eq!(e4.common().kind, CommitKind::Epoch);
         drop(a);
         let vol = build::open_volume(&w, &dir);
-        let floor = VolumeDir::rollback_floor(&vol).expect("floor").expect("a floor");
+        let floor = VolumeDir::rollback_floor(&vol)
+            .expect("floor")
+            .expect("a floor");
         assert_eq!(floor.max_commit_seq, CommitSeq(4));
         assert_eq!(commits_of(&dir), [0, 1, 2, 3, 4]);
     }
@@ -1024,9 +1140,18 @@ fn reconcile_refuses_zero_unsynced_max_and_the_other_preconditions() {
         }
         let ops = w.ops_len();
         let err = attach_host(&mut h, &NoPts).expect_err(what);
-        assert!(matches!(err, ReconcileError::Precondition { .. }), "{what}: {err}");
-        assert!(h.events().is_empty(), "{what}: the host was not asked for anything");
-        assert!(w.ops_since(ops).is_empty(), "{what}: the bucket was not read");
+        assert!(
+            matches!(err, ReconcileError::Precondition { .. }),
+            "{what}: {err}"
+        );
+        assert!(
+            h.events().is_empty(),
+            "{what}: the host was not asked for anything"
+        );
+        assert!(
+            w.ops_since(ops).is_empty(),
+            "{what}: the bucket was not read"
+        );
     }
 }
 
@@ -1112,7 +1237,11 @@ fn reconcile_no_common_commit_sets_aside() {
         let mut h = DiskHost::new(&w, &s.dir, "a", new_clock());
         let a = attach_host(&mut h, &seen).expect("attach");
         // The floor was the bucket's tip (9) when the first asides ran.
-        assert_eq!(seen.floors(), vec![CommitSeq(9); seen.floors().len()], "{mode:?}");
+        assert_eq!(
+            seen.floors(),
+            vec![CommitSeq(9); seen.floors().len()],
+            "{mode:?}"
+        );
         assert!(!seen.floors().is_empty());
         assert_eq!(a.audits.len(), 1);
         assert_eq!(aside_seqs(&a.audits[0]), [3, 2, 1, 0], "{mode:?}");
@@ -1187,7 +1316,10 @@ fn reconcile_crash_between_p1_and_aside_converges() {
             if killed {
                 // The floor is the bucket's tip already; the state is half done.
                 let pins = build::pins_file(&s.dir);
-                assert_eq!(pins.floor.expect("raised at P1").max_commit_seq, CommitSeq(9));
+                assert_eq!(
+                    pins.floor.expect("raised at P1").max_commit_seq,
+                    CommitSeq(9)
+                );
                 let a = attach_host(&mut h, &NoPts)
                     .unwrap_or_else(|e| panic!("{mode:?} {kill:?}: rerun: {e}"));
                 drop(a);
@@ -1230,17 +1362,27 @@ fn reconcile_keep_store_refused_or_downgraded() {
         let mut before = build::tree_digest(&s.dir);
         let mut h = DiskHost::new(&w, &s.dir, "a", new_clock());
         let err = attach_host(&mut h, &NoPts).expect_err("refused");
-        assert!(matches!(err, ReconcileError::KeepStoreStale), "{scene:?}: {err}");
+        assert!(
+            matches!(err, ReconcileError::KeepStoreStale),
+            "{scene:?}: {err}"
+        );
         assert!(!h.events().contains(&"open"), "no engine was opened");
         let mut after = build::tree_digest(&s.dir);
         before.remove("state/pins");
         after.remove("state/pins");
         assert_eq!(after, before, "{scene:?}: nothing but the pins changed");
         assert_seeded(&s.dir);
-        assert!(w.vol.get(
-            &w.vol.volume_key(&lunix_format::paths::commit(CommitSeq(6))).expect("key"),
-            1 << 20
-        ).is_err(), "no EPOCH was claimed");
+        assert!(
+            w.vol
+                .get(
+                    &w.vol
+                        .volume_key(&lunix_format::paths::commit(CommitSeq(6)))
+                        .expect("key"),
+                    1 << 20
+                )
+                .is_err(),
+            "no EPOCH was claimed"
+        );
     }
 }
 
@@ -1272,7 +1414,11 @@ fn fenced_host_reattach_sets_aside_and_adopts() {
         clock.advance(Duration::from_secs(200));
         let mut hb = DiskHost::new(&w, &dir_b, "b", clock.clone());
         let b = attach_host(&mut hb, &NoPts).expect("B attaches");
-        assert_eq!((b.case, b.claimed.seq()), (Case::Adopt, CommitSeq(5)), "{mode:?}");
+        assert_eq!(
+            (b.case, b.claimed.seq()),
+            (Case::Adopt, CommitSeq(5)),
+            "{mode:?}"
+        );
         drop(b);
 
         // A returns.
@@ -1283,7 +1429,10 @@ fn fenced_host_reattach_sets_aside_and_adopts() {
         assert_eq!(a.audits.len(), 1);
         assert_eq!(aside_seqs(&a.audits[0]), [6, 5], "{mode:?}");
         assert_eq!(a.claimed.seq(), CommitSeq(6));
-        assert!(a.audits[0].lines().iter().any(|l| l.contains("cannot be replayed")));
+        assert!(a.audits[0]
+            .lines()
+            .iter()
+            .any(|l| l.contains("cannot be replayed")));
         drop(a);
         let s = snap(&dir_a);
         assert_eq!(
@@ -1327,26 +1476,43 @@ fn return_after_foreign_tenure_dedup_never_targets_deleted() {
                 .seal(
                     ExtentKind::Data,
                     &id,
-                    &EncodingDesc { codec: Codec::Raw, level: Level(0), ulen: 64, dict_id: None },
+                    &EncodingDesc {
+                        codec: Codec::Raw,
+                        level: Level(0),
+                        ulen: 64,
+                        dict_id: None,
+                    },
                     &[9u8; 64],
                     &mut ext,
                 )
                 .expect("seal");
             let hint = sw.append_extent(&id, None, &ext).expect("append");
             let seg = sw.seal(None).expect("seal").seg;
-            let desc = VolumeDescriptor::decode(&VolumeDir::volume_bytes(&vol).expect("descriptor")).expect("decodes");
-            let idx = lunix_index::LsmIndex::open(&dir, VolumeDir::ids(&vol), desc.id_len).expect("index");
+            let desc =
+                VolumeDescriptor::decode(&VolumeDir::volume_bytes(&vol).expect("descriptor"))
+                    .expect("decodes");
+            let idx = lunix_index::LsmIndex::open(&dir, VolumeDir::ids(&vol), desc.id_len)
+                .expect("index");
             idx.insert(id, hint).expect("insert");
             idx.persist(seg).expect("persist");
             seg
         };
         let known = |dir: &Path| {
             let vol = build::open_volume(&w, dir);
-            let desc = VolumeDescriptor::decode(&VolumeDir::volume_bytes(&vol).expect("descriptor")).expect("decodes");
-            let idx = lunix_index::LsmIndex::open(dir, VolumeDir::ids(&vol), desc.id_len).expect("index");
-            (idx.get_for_dedup(&id).expect("lookup").is_some(), idx.mode())
+            let desc =
+                VolumeDescriptor::decode(&VolumeDir::volume_bytes(&vol).expect("descriptor"))
+                    .expect("decodes");
+            let idx =
+                lunix_index::LsmIndex::open(dir, VolumeDir::ids(&vol), desc.id_len).expect("index");
+            (
+                idx.get_for_dedup(&id).expect("lookup").is_some(),
+                idx.mode(),
+            )
         };
-        assert!(known(&dir).0, "{mode:?}: the chunk is indexed before the foreign tenure");
+        assert!(
+            known(&dir).0,
+            "{mode:?}: the chunk is indexed before the foreign tenure"
+        );
         // The foreign tenure: a FULL that names other segments only.
         b.epoch(2);
         full(&mut b, 2, 0);
@@ -1357,10 +1523,16 @@ fn return_after_foreign_tenure_dedup_never_targets_deleted() {
         assert_eq!(a.audits[0].segments_deleted, [seg], "{mode:?}");
         drop(a);
         let (dedup_hit, mode_now) = known(&dir);
-        assert!(!dedup_hit, "{mode:?}: dedup cannot target the deleted segment");
+        assert!(
+            !dedup_hit,
+            "{mode:?}: dedup cannot target the deleted segment"
+        );
         assert_eq!(mode_now, IndexMode::Lazy);
         let vol = build::open_volume(&w, &dir);
-        assert!(!SegmentStore::list_local(&vol).expect("list").iter().any(|s| s.seg == seg));
+        assert!(!SegmentStore::list_local(&vol)
+            .expect("list")
+            .iter()
+            .any(|s| s.seg == seg));
     }
 }
 
@@ -1421,7 +1593,10 @@ fn reconcile_rounds_are_bounded() {
         wref.put_commits(&c, [at]);
     }));
     let err = attach_host(&mut h, &NoPts).expect_err("never converges");
-    assert!(matches!(err, ReconcileError::NotConverging { rounds: 4 }), "{err}");
+    assert!(
+        matches!(err, ReconcileError::NotConverging { rounds: 4 }),
+        "{err}"
+    );
     assert_eq!(
         h.events().iter().filter(|e| **e == "quiesce").count(),
         4,

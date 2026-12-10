@@ -123,10 +123,14 @@ fn one_case(mode: CryptoMode, s: &Shape, floor_above: bool) -> Result<(), TestCa
         }
     }
     // The floor is a check only: wherever it is, the answer is the same.
-    let floors = [None, Some(floor_of(&v)), Some(RollbackFloor {
-        max_commit_seq: CommitSeq(v.tip.seq.0 + 40),
-        tip_hash: [0xee; 32],
-    })];
+    let floors = [
+        None,
+        Some(floor_of(&v)),
+        Some(RollbackFloor {
+            max_commit_seq: CommitSeq(v.tip.seq.0 + 40),
+            tip_hash: [0xee; 32],
+        }),
+    ];
     let mut decisions: Vec<Decision> = Vec::new();
     for f in floors.iter().take(if floor_above { 3 } else { 2 }) {
         decisions.push(decide(&store, &v, vol.codec(), f.as_ref(), None).expect("decides"));
@@ -289,8 +293,8 @@ fn reconcile_no_common_commit_sets_aside_all_but_the_config() {
             bytes: bytes(&w, 1),
         };
         for floor in [None, Some(floor_of(&v))] {
-            let d = decide(&store, &v, w.vol.codec(), floor.as_ref(), Some(&below))
-                .expect("decides");
+            let d =
+                decide(&store, &v, w.vol.codec(), floor.as_ref(), Some(&below)).expect("decides");
             assert_eq!(d.k(), None, "{mode:?}");
             assert!(d.is_offline());
             assert_eq!(

@@ -11,13 +11,13 @@
 //! the in-process hook test of `import_reconcile.rs`.)
 #![cfg(feature = "crashpoints")]
 
-mod chain_common;
 #[path = "import_common/build.rs"]
 mod build;
-#[path = "import_common/policy.rs"]
-mod policy;
+mod chain_common;
 #[path = "import_common/reconcile.rs"]
 mod fx;
+#[path = "import_common/policy.rs"]
+mod policy;
 
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
