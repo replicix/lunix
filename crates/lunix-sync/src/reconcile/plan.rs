@@ -31,10 +31,19 @@
 //! | (c) `Adopt` | `S` not empty, no FULL in `S`, `L` empty | online |
 //! | (d) `Diverged` / (e) `Stale` | a FULL in `S`, or `S` and `L` not empty, or `k` is `None` | offline |
 //!
-//! One more input takes any case offline: a local chain that cannot open
-//! (no FULL, or a commit missing between the newest local FULL's
-//! `chain_floor` and the tip, as a crash in the middle of the window write
-//! leaves it). Opening an engine on it would fail at `recover`.
+//! A local chain that cannot open (no FULL, or a commit missing between the
+//! newest local FULL's `chain_floor` and the tip) is **not** a reason to go
+//! offline: every state a crashed window write leaves is offline for another
+//! reason already, so what remains is local damage, and discarding a journal
+//! and a backlog for a missing file would make the tool the cause of the loss.
+//! The decision reports it ([`Decision::local_chain`]); [`repair_local_chain`]
+//! fills the holes at or below `k` from the verified window and decides again,
+//! and anything it cannot fill is [`ReconcileError::LocalChainDamaged`] with
+//! nothing changed.
+//!
+//! The same error stops a decision with no common commit when every local
+//! commit is above the bucket's tip: the local copy of the published tip is
+//! gone, and "set it all aside" would lose a backlog.
 //!
 //! The journal is not an input. It only decides what the offline steps find
 //! to discard.
@@ -87,7 +96,21 @@ pub struct Decision {
     s: Vec<CommitSeq>,
     l: Vec<CommitSeq>,
     s_full: bool,
-    unopenable: bool,
+    chain: LocalChain,
+}
+
+/// Whether the local chain reaches from its tip to the `chain_floor` of its
+/// newest FULL, which `recover` needs.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum LocalChain {
+    /// Every commit from the newest FULL's `chain_floor` to the tip is there
+    /// (or the store is empty).
+    Sound,
+    /// These heights between the newest FULL's `chain_floor` and the tip are
+    /// missing, ascending.
+    Holes(Vec<CommitSeq>),
+    /// The store holds commits and no FULL.
+    NoFull,
 }
 
 impl Decision {
@@ -137,10 +160,15 @@ impl Decision {
         self.s_full
     }
 
-    /// The local chain cannot open an engine: no FULL, or a gap above the
-    /// newest FULL's `chain_floor`.
+    /// What the local chain looks like to `recover`.
+    pub fn local_chain(&self) -> &LocalChain {
+        &self.chain
+    }
+
+    /// The local chain cannot open an engine: no FULL, or a hole above the
+    /// newest FULL's `chain_floor`. It does not change the case.
     pub fn local_unopenable(&self) -> bool {
-        self.unopenable
+        self.chain != LocalChain::Sound
     }
 
     /// Cases (d) and (e): the six offline steps, always.
@@ -186,6 +214,17 @@ pub fn decide(
     let bucket_tip = remote.tip.seq;
 
     let k = find_k(local_store, remote, codec, &seqs)?;
+    if let (None, Some(&lowest)) = (k, seqs.first()) {
+        // No common commit and every local commit above the bucket's tip: the
+        // local copy of the published tip is gone. A pure backlog looks like
+        // this, and setting it all aside would lose it.
+        if lowest > bucket_tip {
+            return Err(ReconcileError::LocalChainDamaged {
+                seq: lowest,
+                why: "every local commit is above the bucket's tip and the commit at the tip is not local",
+            });
+        }
+    }
     let above = |s: &CommitSeq| k.is_none_or(|k| *s > k);
     let s: Vec<CommitSeq> = remote.window.keys().copied().filter(above).collect();
     let mut l: Vec<CommitSeq> = seqs.iter().copied().filter(above).collect();
@@ -197,10 +236,10 @@ pub fn decide(
     }
 
     let s_full = has_full(remote, codec, &s)?;
-    let unopenable = local_unopenable(local_store, codec, &seqs)?;
+    let chain = local_chain(local_store, codec, &seqs)?;
 
     let case = match (k, s.is_empty(), l.is_empty()) {
-        _ if unopenable || s_full || k.is_none() => offline_case(k, floor, &l),
+        _ if s_full || k.is_none() => offline_case(k, floor, &l),
         (_, true, true) => Case::Same,
         (_, true, false) => Case::Backlog,
         (_, false, true) => Case::Adopt,
@@ -214,7 +253,7 @@ pub fn decide(
         s,
         l,
         s_full,
-        unopenable,
+        chain,
     })
 }
 
@@ -294,16 +333,16 @@ fn has_full(
     Ok(false)
 }
 
-/// True when `recover` could not open the local chain: no FULL, or a commit
-/// missing from the newest FULL's `chain_floor` to the tip. An empty store is
-/// not asked (it has no common commit and goes offline anyway).
-fn local_unopenable(
+/// What `recover` would find: no FULL, or the heights missing from the newest
+/// FULL's `chain_floor` to the tip. An empty store is sound (it has no common
+/// commit and goes offline anyway).
+fn local_chain(
     local_store: &dyn CommitStore,
     codec: &dyn CommitCodec,
     seqs: &[CommitSeq],
-) -> Result<bool, ReconcileError> {
+) -> Result<LocalChain, ReconcileError> {
     let Some(&tip) = seqs.last() else {
-        return Ok(false);
+        return Ok(LocalChain::Sound);
     };
     let present: BTreeSet<CommitSeq> = seqs.iter().copied().collect();
     for &seq in seqs.iter().rev() {
@@ -312,15 +351,80 @@ fn local_unopenable(
             .open_commit(seq, &bytes)
             .map_err(|source| ReconcileError::Open { seq, source })?;
         if let Commit::Full(full) = commit {
-            let from = full.chain_floor;
-            let want = tip
-                .0
-                .checked_sub(from.0)
-                .and_then(|d| d.checked_add(1))
-                .and_then(|n| usize::try_from(n).ok());
-            let have = present.range(from..=tip).count();
-            return Ok(want != Some(have));
+            let holes: Vec<CommitSeq> = (full.chain_floor.0..=tip.0)
+                .map(CommitSeq)
+                .filter(|s| !present.contains(s))
+                .collect();
+            return Ok(if holes.is_empty() {
+                LocalChain::Sound
+            } else {
+                LocalChain::Holes(holes)
+            });
         }
     }
-    Ok(true)
+    Ok(LocalChain::NoFull)
+}
+
+/// Fills the holes of a local chain that is otherwise online ((a), (b), (c))
+/// from the verified window, create-only, and decides again. Only heights at
+/// or below `k` and inside the window are filled: they are the bucket's own
+/// commits, linked to `k` by hash, so nothing is invented and nothing is
+/// discarded.
+///
+/// Anything else (a hole above `k`, below the window, or a store with no
+/// FULL) is [`ReconcileError::LocalChainDamaged`] and nothing has been
+/// written. A decision that is offline is returned as it is: the offline
+/// steps write the window themselves.
+///
+/// # Errors
+/// [`ReconcileError::LocalChainDamaged`], and those of [`decide`].
+pub fn repair_local_chain(
+    local_store: &dyn CommitStore,
+    remote: &Verified,
+    codec: &dyn CommitCodec,
+    floor: Option<&RollbackFloor>,
+    below_config: Option<&BelowConfig<'_>>,
+    decision: Decision,
+) -> Result<Decision, ReconcileError> {
+    if decision.is_offline() {
+        return Ok(decision);
+    }
+    let holes = match decision.local_chain() {
+        LocalChain::Sound => return Ok(decision),
+        LocalChain::NoFull => {
+            return Err(ReconcileError::LocalChainDamaged {
+                seq: decision.local_tip().unwrap_or(CommitSeq(0)),
+                why: "the local store has no FULL",
+            })
+        }
+        LocalChain::Holes(h) => h.clone(),
+    };
+    let k = decision.k().ok_or(ReconcileError::LocalChainDamaged {
+        seq: holes[0],
+        why: "a hole and no common commit",
+    })?;
+    // Check every hole before writing any.
+    let mut fill = Vec::new();
+    for h in &holes {
+        match remote.window.get(h) {
+            Some(bytes) if *h <= k => fill.push((*h, bytes)),
+            _ => {
+                return Err(ReconcileError::LocalChainDamaged {
+                    seq: *h,
+                    why: "a missing local commit the verified window cannot supply",
+                })
+            }
+        }
+    }
+    for (seq, bytes) in fill {
+        local("refill a missing local commit", local_store.put(seq, bytes))?;
+    }
+    let again = decide(local_store, remote, codec, floor, below_config)?;
+    if again.local_unopenable() && !again.is_offline() {
+        return Err(ReconcileError::LocalChainDamaged {
+            seq: holes[0],
+            why: "the local chain still cannot open after the refill",
+        });
+    }
+    Ok(again)
 }

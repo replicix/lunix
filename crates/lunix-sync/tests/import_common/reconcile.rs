@@ -295,6 +295,11 @@ pub fn run_offline(
         codec: w.codec(),
         remote: v,
         below_config: b,
+        // A host that attached before: its journal may hold records.
+        floor_before: Some(lunix_format::local::RollbackFloor {
+            max_commit_seq: CommitSeq(0),
+            tip_hash: [0; 32],
+        }),
         auth: &Claiming,
         points,
     })

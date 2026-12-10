@@ -18,7 +18,7 @@
 
 use std::time::Duration;
 
-use lunix_format::CommitSeq;
+use lunix_format::{CommitSeq, Epoch};
 use lunix_iface::crypto::CommitCodec;
 use lunix_iface::store::CommitStore;
 use lunix_iface::sync::{AuthorityState, ControlHold, FenceState};
@@ -28,7 +28,22 @@ use super::engine::ReconcileEngine;
 use super::plan::{Case, Decision};
 use super::{point, require_held, ReconcileError, ReconcilePoints};
 use crate::chain::{ReconciledTip, Verified};
+use crate::lease::Authority;
 use crate::publish::{Drained, PublishError, Publisher};
+
+/// The lease's ear for a rival: an occupant of an epoch at or above ours
+/// fences this owner at once (`Authority::note_commit_lost`), as the EPOCH
+/// claim does, so the renewer does not go on until its next CAS fails.
+pub trait CommitLost: Send + Sync {
+    /// A commit of `epoch` was met where this owner's commits go.
+    fn note_commit_lost(&self, epoch: Epoch);
+}
+
+impl CommitLost for Authority {
+    fn note_commit_lost(&self, epoch: Epoch) {
+        Authority::note_commit_lost(self, epoch);
+    }
+}
 
 /// What the online path works with.
 pub struct Online<'a> {
@@ -44,6 +59,8 @@ pub struct Online<'a> {
     pub codec: &'a dyn CommitCodec,
     /// The lease state: the fence is read before each step.
     pub auth: &'a dyn AuthorityState,
+    /// Told when `adopt` meets a rival.
+    pub lease: &'a dyn CommitLost,
     /// The crash hook.
     pub points: &'a dyn ReconcilePoints,
     /// How long the backlog may take to reach the bucket.
@@ -142,7 +159,10 @@ fn adopt_refused(
     source: lunix_iface::Error,
 ) -> ReconcileError {
     match on.codec.open_commit(seq, bytes) {
-        Ok(c) if c.common().epoch >= on.auth.epoch() => ReconcileError::Fenced(FenceState::Fenced),
+        Ok(c) if c.common().epoch >= on.auth.epoch() => {
+            on.lease.note_commit_lost(c.common().epoch);
+            ReconcileError::Fenced(FenceState::Fenced)
+        }
         _ => ReconcileError::Adopt { seq, source },
     }
 }

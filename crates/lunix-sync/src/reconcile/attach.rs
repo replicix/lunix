@@ -52,7 +52,7 @@ use super::audit::Audit;
 use super::engine::ReconcileEngine;
 use super::offline::{apply_offline, Offline, OfflineOutcome};
 use super::online::{apply_online, publish_error, Online};
-use super::plan::{decide, BelowConfig, Case, Decision};
+use super::plan::{decide, repair_local_chain, BelowConfig, Case, Decision};
 use super::{ReconcileError, ReconcilePoints};
 use crate::chain::{
     attach_checks, discover_and_verify, raise_pins, refresh, ClaimError, ClaimPoints, Claimed,
@@ -86,6 +86,13 @@ pub struct Opened {
 }
 
 /// What the driver asks of the host: the pieces only the stack can build.
+///
+/// **On every `Err` of [`attach`] after P2 the host stops the lease's renewer
+/// and releases the lease** (`Authority::stop_renewer`, then `release`), or
+/// drops the `Authority` it holds. The driver returns with the renewer
+/// running: a host that keeps it renews the lease for ever while it serves
+/// nothing, and every other host then needs a steal. (G1 tests it for
+/// `NotConverging`, `KeepStoreStale` and `Fenced`; M16's daemon carries it.)
 pub trait AttachHost {
     /// The volume's `commit.unsynced_max`.
     fn unsynced_max(&self) -> u64;
@@ -295,12 +302,22 @@ pub fn attach(
         });
         let decision = {
             let vol = open_local(deps)?;
-            decide(
+            let first = decide(
                 &vol,
                 &verified,
                 deps.codec,
                 floor_at_start.as_ref(),
                 below.as_ref(),
+            )?;
+            // A hole in the local chain of an online case is refilled from
+            // the window or refused: never a reason to discard.
+            repair_local_chain(
+                &vol,
+                &verified,
+                deps.codec,
+                floor_at_start.as_ref(),
+                below.as_ref(),
+                first,
             )?
         };
         if decision.is_offline() {
@@ -313,6 +330,7 @@ pub fn attach(
                 codec: deps.codec,
                 remote: &verified,
                 below_config: below,
+                floor_before: floor_at_start,
                 auth: &auth,
                 points: deps.points,
             })?;
@@ -365,6 +383,7 @@ fn online(
                 local: opened.local.as_ref(),
                 codec: deps.codec,
                 auth,
+                lease: auth,
                 points: deps.points,
                 drain_bound: deps.drain_bound,
             },

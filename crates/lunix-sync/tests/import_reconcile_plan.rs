@@ -11,7 +11,9 @@ use lunix_format::local::RollbackFloor;
 use lunix_format::{CommitSeq, CryptoMode};
 use lunix_iface::store::CommitStore;
 use lunix_sync::chain::{discover_and_verify, Verified};
-use lunix_sync::reconcile::{decide, BelowConfig, Case, Decision};
+use lunix_sync::reconcile::{
+    decide, repair_local_chain, BelowConfig, Case, Decision, LocalChain, ReconcileError,
+};
 use lunix_testkit::{MemStore, MemStoreConfig};
 use proptest::prelude::*;
 
@@ -336,10 +338,10 @@ fn reconcile_no_common_commit_sets_aside_all_but_the_config() {
 }
 
 /// A local chain that cannot open (a FULL whose `chain_floor` commits are not
-/// all there, as a crash in the middle of the window write leaves it) is
-/// offline even when it looks like the bucket's.
+/// all there) is reported, never a reason to go offline: it is local damage,
+/// and the case is the table's.
 #[test]
-fn reconcile_unopenable_local_chain_is_offline() {
+fn reconcile_unopenable_local_chain_is_reported_not_offline() {
     for mode in MODES {
         let (w, v) = windowed(mode);
         // Local: 6 and 7 only. 6 is the FULL whose floor is 5, which is
@@ -349,18 +351,99 @@ fn reconcile_unopenable_local_chain_is_offline() {
         store.put(CommitSeq(7), bytes(&w, 7)).expect("put");
         let d = decide(&store, &v, w.vol.codec(), None, None).expect("decides");
         assert_eq!(d.k(), Some(CommitSeq(7)), "the bytes agree");
-        assert!(d.local_unopenable(), "{mode:?}");
-        assert!(d.is_offline(), "{mode:?}: {:?}", d.case());
-        // With the missing commit back it is the same chain.
-        store.put(CommitSeq(5), bytes(&w, 5)).expect("put");
-        let d = decide(&store, &v, w.vol.codec(), None, None).expect("decides");
-        assert!(!d.local_unopenable());
+        assert_eq!(
+            *d.local_chain(),
+            LocalChain::Holes(vec![CommitSeq(5)]),
+            "{mode:?}"
+        );
+        assert!(d.local_unopenable());
+        assert_eq!(d.case(), Case::Same, "{mode:?}: not offline for a hole");
+        // The refill: the bucket's own commit, create-only.
+        let d = repair_local_chain(&store, &v, w.vol.codec(), None, None, d).expect("refilled");
+        assert_eq!(*d.local_chain(), LocalChain::Sound);
         assert_eq!(d.case(), Case::Same, "{mode:?}");
-        // No FULL at all: unopenable.
+        assert_eq!(store.get(CommitSeq(5)).expect("refilled"), bytes(&w, 5));
+        // No FULL at all: damaged, and nothing written.
         let ctl = local_store();
         ctl.put(CommitSeq(7), bytes(&w, 7)).expect("put");
         let d = decide(&ctl, &v, w.vol.codec(), None, None).expect("decides");
-        assert!(d.local_unopenable() && d.is_offline(), "{mode:?}");
+        assert_eq!(*d.local_chain(), LocalChain::NoFull);
+        assert_eq!(d.case(), Case::Same);
+        let err = repair_local_chain(&ctl, &v, w.vol.codec(), None, None, d).expect_err("damaged");
+        assert!(
+            matches!(err, ReconcileError::LocalChainDamaged { .. }),
+            "{err}"
+        );
+        assert_eq!(ctl.list().expect("list").len(), 1, "nothing written");
+    }
+}
+
+/// A hole above `k`, or one the window cannot supply, is `LocalChainDamaged`
+/// with nothing written; a hole when another reason already goes offline is
+/// left to the offline steps.
+#[test]
+fn reconcile_hole_the_window_cannot_fill_is_damaged() {
+    for mode in MODES {
+        let (w, v) = windowed(mode);
+        // Local 6 (FULL, floor 5), 7 and a commit above the bucket's tip:
+        // 5 is missing (below k: fillable) -- and 9 sits above 8 with 8
+        // missing (above k: not).
+        let mut other = Builder::new(w.vol.codec());
+        for _ in 0..9 {
+            other.epoch(2);
+        }
+        let store = local_store();
+        store.put(CommitSeq(6), bytes(&w, 6)).expect("put");
+        store.put(CommitSeq(7), bytes(&w, 7)).expect("put");
+        store.put(CommitSeq(9), &other.get(9).bytes).expect("put");
+        let d = decide(&store, &v, w.vol.codec(), None, None).expect("decides");
+        assert_eq!(d.k(), Some(CommitSeq(7)));
+        assert_eq!(d.case(), Case::Backlog, "{mode:?}");
+        // The newest local FULL is 6 (floor 5): hole 5 only; 8 is above the
+        // FULL's range too, so the chain scan names [5, 8].
+        let LocalChain::Holes(h) = d.local_chain().clone() else {
+            panic!("holes")
+        };
+        assert!(
+            h.contains(&CommitSeq(5)) && h.contains(&CommitSeq(8)),
+            "{h:?}"
+        );
+        let before = store.list().expect("list").len();
+        let err =
+            repair_local_chain(&store, &v, w.vol.codec(), None, None, d).expect_err("damaged");
+        assert!(
+            matches!(err, ReconcileError::LocalChainDamaged { seq, .. } if seq == CommitSeq(8)),
+            "{mode:?}: {err}"
+        );
+        assert_eq!(store.list().expect("list").len(), before, "nothing written");
+    }
+}
+
+/// S1: every local commit above the bucket's tip and the commit at the tip
+/// not local: a backlog whose base is lost. Not "set it all aside".
+#[test]
+fn reconcile_local_copy_of_the_published_tip_lost_fails_closed() {
+    for mode in MODES {
+        let (w, v) = windowed(mode);
+        let mut other = Builder::new(w.vol.codec());
+        for _ in 0..9 {
+            other.epoch(2);
+        }
+        let store = local_store();
+        store.put(CommitSeq(8), &other.get(8).bytes).expect("put");
+        store.put(CommitSeq(9), &other.get(9).bytes).expect("put");
+        let err = decide(&store, &v, w.vol.codec(), None, None).expect_err("fails closed");
+        assert!(
+            matches!(err, ReconcileError::LocalChainDamaged { seq, .. } if seq == CommitSeq(8)),
+            "{mode:?}: {err}"
+        );
+        // A local commit at or below the tip with nothing common is still the
+        // stale case (a copy of an older window).
+        let old = local_store();
+        old.put(CommitSeq(4), &other.get(4).bytes).expect("put");
+        let d = decide(&old, &v, w.vol.codec(), None, None).expect("decides");
+        assert_eq!(d.k(), None);
+        assert!(d.is_offline());
     }
 }
 

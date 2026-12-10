@@ -50,8 +50,8 @@ pub use attach::{
 pub use audit::{AsideCommit, Audit, JournalScan};
 pub use engine::ReconcileEngine;
 pub use offline::{apply_offline, Offline, OfflineOutcome};
-pub use online::{apply_online, Online};
-pub use plan::{decide, BelowConfig, Case, Decision};
+pub use online::{apply_online, CommitLost, Online};
+pub use plan::{decide, repair_local_chain, BelowConfig, Case, Decision, LocalChain};
 
 /// Every crash point of a reconcile, in protocol order. The six offline points
 /// are those of design 8.4; `reconcile.after_adopt` is the adopt loop of (c).
@@ -129,6 +129,16 @@ pub enum ReconcileError {
         /// The codec's error.
         #[source]
         source: Error,
+    },
+    /// The local chain is damaged in a way the bucket cannot repair, or the
+    /// local copy of the published tip is gone. Nothing was changed: the
+    /// journal, the backlog and the cache are as they were.
+    #[error("the local chain is damaged at commit {}: {why}; nothing was changed", seq.0)]
+    LocalChainDamaged {
+        /// The first commit that cannot be repaired.
+        seq: CommitSeq,
+        /// What is wrong.
+        why: &'static str,
     },
     /// The window the decision was given has a hole: a caller bug, never a
     /// state to repair.

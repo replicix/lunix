@@ -19,7 +19,7 @@
 //! | 3 | the index | `replace_pending(index_packs of the newest window FULL, the segments the window's FULLs name)` | `reconcile.after_index` |
 //! | 4 | the segments | keep a local segment only if a window FULL names it and its footer opens with its own id; else delete it. Map packs are left to GC (D13) | `reconcile.after_segments` |
 //! | 5 | the asides | `set_aside` each local commit above `k`, tip first (with `k` none: every one but the CONFIG that is byte-equal to the bucket's below the floor) | `reconcile.after_aside` (each) |
-//! | 6 | the window | every commit of `[chain_floor .. tip]` and the CONFIG below the floor that is not local yet, ascending, create-only; one that exists must be byte-equal or the run is `Fork` | `reconcile.after_window` (once) |
+//! | 6 | the window | every commit of `[chain_floor .. tip]` and the CONFIG below the floor that is not local yet, ascending, create-only; one that exists must be byte-equal or the run is `Fork` | `reconcile.after_window` (once; the fence is read once for the whole window) |
 //!
 //! # Why this order
 //!
@@ -46,7 +46,7 @@ use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::Arc;
 
-use lunix_format::local::Tier;
+use lunix_format::local::{RollbackFloor, Tier};
 use lunix_format::paths::local as lpath;
 use lunix_format::volume::VolumeDescriptor;
 use lunix_format::{CommitSeq, SegId};
@@ -78,6 +78,12 @@ pub struct Offline<'a> {
     pub remote: &'a Verified,
     /// The bucket's newest CONFIG when the window does not hold one.
     pub below_config: Option<BelowConfig<'a>>,
+    /// The rollback floor as it was **before** this attach raised it: `None`
+    /// for a volume that was never attached (an import). It names the case
+    /// and decides whether a journal is worth a loss line; it never changes
+    /// what is set aside. One source for the driver and this call (the floor
+    /// on disk is always present by now).
+    pub floor_before: Option<RollbackFloor>,
     /// The lease: read before each destructive step (I12).
     pub auth: &'a dyn AuthorityState,
     /// The crash hook.
@@ -132,12 +138,11 @@ pub fn apply_offline(on: &Offline<'_>) -> Result<OfflineOutcome, ReconcileError>
         }
     })?;
     let fs = on.store.fs.as_ref();
-    let floor = local("read the rollback floor", vol.rollback_floor())?;
     let decision = decide(
         &vol,
         on.remote,
         on.codec,
-        floor.as_ref(),
+        on.floor_before.as_ref(),
         on.below_config.as_ref(),
     )?;
     if !decision.is_offline() {
@@ -151,6 +156,7 @@ pub fn apply_offline(on: &Offline<'_>) -> Result<OfflineOutcome, ReconcileError>
     let (pending, absorb) = index_lists(on.codec, on.remote)?;
     let mut audit = Audit {
         compared: decision.k().is_some(),
+        attached_before: on.floor_before.is_some(),
         ..Audit::default()
     };
 
@@ -180,6 +186,7 @@ fn step_journal(
     audit::remove_journal(on.dir, fs)?;
     remove_condemned(on.dir, fs)?;
     audit.journal = scan;
+    audit.stray_journal = audit::stray_journal(on.dir)?;
     point!(on.points, "reconcile.after_journal")
 }
 
@@ -202,7 +209,7 @@ fn remove_condemned(dir: &Path, fs: &dyn FsOps) -> Result<(), ReconcileError> {
 /// Step 2.
 fn step_cache(on: &Offline<'_>, fs: &dyn FsOps, audit: &mut Audit) -> Result<(), ReconcileError> {
     require_held(on.auth)?;
-    audit.cache_entries = wipe_cache(on.dir, fs)?;
+    (audit.cache_entries, audit.cache_bytes) = wipe_cache(on.dir, fs)?;
     point!(on.points, "reconcile.after_cache_wipe")
 }
 
@@ -212,7 +219,7 @@ fn step_cache(on: &Offline<'_>, fs: &dyn FsOps, audit: &mut Audit) -> Result<(),
 /// forgets a record only when its segment is still local), and the slab and
 /// sidecars heal themselves. A missing `cache/` is nothing to wipe; a link or
 /// a file in its place is refused.
-fn wipe_cache(dir: &Path, fs: &dyn FsOps) -> Result<u32, ReconcileError> {
+fn wipe_cache(dir: &Path, fs: &dyn FsOps) -> Result<(u32, u64), ReconcileError> {
     let cache = dir.join("cache");
     match std::fs::symlink_metadata(&cache) {
         Ok(m) if m.file_type().is_dir() => {}
@@ -224,7 +231,7 @@ fn wipe_cache(dir: &Path, fs: &dyn FsOps) -> Result<u32, ReconcileError> {
                 },
             })
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((0, 0)),
         Err(e) => return Err(io("look at cache/")(e)),
     }
     let mut names = Vec::new();
@@ -235,9 +242,11 @@ fn wipe_cache(dir: &Path, fs: &dyn FsOps) -> Result<u32, ReconcileError> {
     // The inventory (and its temporary) first, then the rest in name order.
     names.sort_by_key(|n| (!n.to_string_lossy().starts_with("inventory"), n.clone()));
     let mut removed = 0u32;
+    let mut bytes = 0u64;
     for name in names {
         let path = cache.join(&name);
         let meta = std::fs::symlink_metadata(&path).map_err(io("look at a cache entry"))?;
+        bytes = bytes.saturating_add(tree_bytes(&path, &meta));
         let r = if meta.file_type().is_dir() {
             std::fs::remove_dir_all(&path)
         } else {
@@ -250,7 +259,25 @@ fn wipe_cache(dir: &Path, fs: &dyn FsOps) -> Result<u32, ReconcileError> {
         }
     }
     fs.fsync_dir(&cache).map_err(io("sync cache/"))?;
-    Ok(removed)
+    Ok((removed, bytes))
+}
+
+/// The bytes of a file, or of the files under a directory; links count for
+/// themselves and are never followed. For the audit line only: a failed look
+/// counts nothing.
+fn tree_bytes(path: &Path, meta: &std::fs::Metadata) -> u64 {
+    if !meta.file_type().is_dir() {
+        return meta.len();
+    }
+    let Ok(rd) = std::fs::read_dir(path) else {
+        return 0;
+    };
+    rd.flatten()
+        .filter_map(|e| {
+            let m = std::fs::symlink_metadata(e.path()).ok()?;
+            Some(tree_bytes(&e.path(), &m))
+        })
+        .fold(0u64, u64::saturating_add)
 }
 
 /// Step 3.

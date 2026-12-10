@@ -174,6 +174,7 @@ fn online<'a>(
         local,
         codec: w.codec(),
         auth: w.auth(),
+        lease: w.auth(),
         points: pts,
         drain_bound: Duration::from_secs(3600),
     }
@@ -935,6 +936,7 @@ fn reconcile_offline_refuses_a_busy_volume_a_fenced_lease_and_an_online_decision
             codec: w.codec(),
             remote: &v,
             below_config: None,
+            floor_before: None,
             auth: &Fence(state),
             points: &NoPts,
         })
@@ -1603,4 +1605,181 @@ fn reconcile_rounds_are_bounded() {
         "four rounds, no fifth"
     );
     assert!(!h.events().contains(&"open"), "no engine was opened");
+}
+
+// ================================================================ run E review fixes
+
+/// A volume with a journal and a published commit file gone (a bad sector),
+/// whose case is a backlog: the hole is refilled from the bucket's window and
+/// the backlog is published. Nothing is discarded (M1 of the run E review).
+#[test]
+fn reconcile_missing_published_commit_is_refilled_not_discarded() {
+    for mode in policy::MODES {
+        let w = Bucket::new(mode, CHUNK);
+        standard(&w);
+        let dir = import_into(&w, w.dir.path());
+        let mut l = chain_from_bucket(&w);
+        l.full(1, 0);
+        put_local(&w, &dir, &l, [4]);
+        seed_state(&w, &dir);
+        // The published commit 1 is gone from the local store.
+        std::fs::remove_file(dir.join("state/commits/0000000000000001")).expect("remove");
+        assert_eq!(commits_of(&dir), [0, 2, 3, 4]);
+        let mut h = DiskHost::new(&w, &dir, "a", new_clock());
+        let a = attach_host(&mut h, &NoPts).expect("attach");
+        // The backlog (4) was published, then the EPOCH; no offline step ran.
+        assert_eq!(
+            (a.case, a.rounds, a.audits.len()),
+            (Case::Backlog, 1, 0),
+            "{mode:?}"
+        );
+        assert_eq!(h.events(), ["acquire", "open"], "{mode:?}");
+        assert_eq!(a.claimed.seq(), CommitSeq(5));
+        assert_eq!(
+            chain_from_bucket(&w).items.len(),
+            6,
+            "4 and the EPOCH are on the bucket"
+        );
+        drop(a);
+        let s = snap(&dir);
+        assert_eq!(s.commits, [0, 1, 2, 3, 4, 5], "the hole is filled");
+        assert_eq!(s.journal, 3, "{mode:?}: the journal is kept");
+        assert!(
+            s.condemned && s.checkpoint_live && s.asides.is_empty(),
+            "{s:?}"
+        );
+        assert_eq!(
+            CommitStore::get(&build::open_volume(&w, &dir), CommitSeq(1)).expect("commit 1"),
+            chain_from_bucket(&w).items[1].bytes,
+            "the bucket's own bytes"
+        );
+    }
+}
+
+/// A hole the bucket cannot fill (above `k`), or no local copy of the
+/// published tip: a typed error, and not a byte of the volume changes (the
+/// journal, the backlog and the cache stay).
+#[test]
+fn reconcile_local_damage_the_bucket_cannot_repair_changes_nothing() {
+    for which in ["hole above k", "published tip lost"] {
+        let w = Bucket::new(CryptoMode::Integrity, CHUNK);
+        standard(&w);
+        let dir = import_into(&w, w.dir.path());
+        let mut l = chain_from_bucket(&w);
+        l.full(1, 0);
+        l.full(1, 0);
+        // `hole above k`: 5 is local, 4 is not. `published tip lost`: 4 and 5
+        // are local and nothing at or below 3 is.
+        put_local(&w, &dir, &l, [5]);
+        if which == "published tip lost" {
+            put_local(&w, &dir, &l, [4]);
+            for s in 0..=3u64 {
+                std::fs::remove_file(dir.join(format!("state/commits/{s:016x}"))).expect("remove");
+            }
+        }
+        seed_state(&w, &dir);
+        let mut before = build::tree_digest(&dir);
+        let mut h = DiskHost::new(&w, &dir, "a", new_clock());
+        let err = attach_host(&mut h, &NoPts).expect_err(which);
+        assert!(
+            matches!(err, ReconcileError::LocalChainDamaged { .. }),
+            "{which}: {err}"
+        );
+        assert!(
+            !h.events().contains(&"open") && !h.events().contains(&"quiesce"),
+            "{which}"
+        );
+        let mut after = build::tree_digest(&dir);
+        before.remove("state/pins");
+        after.remove("state/pins");
+        assert_eq!(after, before, "{which}: nothing changed");
+        assert_seeded(&dir);
+    }
+}
+
+/// S5: `adopt` meets a commit of an epoch at or above the lease's: the caller
+/// is fenced and the lease is told at once, as the claim path does.
+#[test]
+fn reconcile_adopt_rival_tells_the_lease() {
+    let mut w = World::new(lunix_format::CryptoMode::Integrity, 16_384);
+    w.open();
+    // A rival's EPOCH of a higher epoch lands after this host took the lease.
+    let mut b = bucket_chain(&w);
+    b.epoch(9);
+    w.rig.env.put(4, &b.get(4).bytes);
+    let v = verified(&w);
+    let store = local(&w);
+    let d = decide(&store, &v, w.codec(), None, None).expect("decides");
+    assert_eq!(d.case(), Case::Adopt);
+    let eng = Eng::new(w.eng.clone());
+    let hold = eng.hold().expect("hold");
+    assert_ne!(w.auth().fence(), FenceState::Fenced);
+    let err = apply_online(&d, &v, &online(&w, &eng, &hold, &NoPts, &store)).expect_err("rival");
+    assert!(
+        matches!(err, ReconcileError::Fenced(FenceState::Fenced)),
+        "{err}"
+    );
+    assert_eq!(w.auth().fence(), FenceState::Fenced, "the lease was told");
+}
+
+/// S3 and N6: the journal line speaks of what was discarded, only for a
+/// volume that attached before; a file that is not a ring file is reported and
+/// left alone.
+#[test]
+fn reconcile_journal_line_is_honest_and_stray_files_stay() {
+    let w = Bucket::new(CryptoMode::Plain, CHUNK);
+    let s = setup(&w, w.dir.path(), Scene::StaleFull);
+    seed_state(&w, &s.dir);
+    std::fs::write(s.dir.join("journal/notes.txt"), b"mine").expect("stray");
+    std::fs::write(s.dir.join("journal/q00-0000000.j"), b"short ordinal").expect("stray");
+    let v = window(&w);
+    // Never attached: ring files, no loss line.
+    let (_t, never) = clone_dir(&s.dir);
+    let out = apply_offline(&Offline {
+        dir: &never,
+        meta: w.crypto.meta().clone(),
+        store: build::store_options(Arc::new(RealFs)),
+        codec: w.codec(),
+        remote: &v,
+        below_config: None,
+        floor_before: None,
+        auth: &Fence(FenceState::Claiming),
+        points: &NoPts,
+    })
+    .expect("offline");
+    let OfflineOutcome::Done { audit, .. } = out else {
+        panic!("offline")
+    };
+    assert!(
+        !audit.lines().iter().any(|l| l.contains("journal file")),
+        "{:?}",
+        audit.lines()
+    );
+    assert_eq!(audit.journal.files, 3);
+    // Attached before: the line says what was discarded.
+    let out = run_offline(&w, &s.dir, &v, &None, &NoPts).expect("offline");
+    let OfflineOutcome::Done { audit, .. } = out else {
+        panic!("offline")
+    };
+    let lines = audit.lines();
+    let j = lines
+        .iter()
+        .find(|l| l.contains("journal file"))
+        .expect("a journal line");
+    assert!(
+        j.contains("up to") && j.contains("if there were any"),
+        "{j}"
+    );
+    assert_eq!(audit.stray_journal, ["notes.txt", "q00-0000000.j"]);
+    assert!(lines.iter().any(|l| l.contains("not ring files")));
+    assert!(
+        s.dir.join("journal/notes.txt").exists(),
+        "a stray file stays"
+    );
+    assert!(s.dir.join("journal/q00-0000000.j").exists());
+    assert!(
+        !s.dir.join("journal/q00-00000000.j").exists(),
+        "a ring file goes"
+    );
+    assert!(audit.cache_bytes > 0, "the wipe counts bytes");
 }

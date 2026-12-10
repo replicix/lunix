@@ -38,6 +38,14 @@ pub struct Audit {
     pub journal: JournalScan,
     /// Entries removed from `cache/`.
     pub cache_entries: u32,
+    /// Their bytes.
+    pub cache_bytes: u64,
+    /// The volume had been attached before (a floor was recorded): its
+    /// journal may hold records, so the journal line is written.
+    pub attached_before: bool,
+    /// Files of `journal/` that are not ring files by the format's name rule:
+    /// reported and left where they are.
+    pub stray_journal: Vec<String>,
     /// Local segments kept: named by a window FULL, footer opened.
     pub segments_kept: Vec<SegId>,
     /// Local segments deleted.
@@ -55,11 +63,27 @@ impl Audit {
     /// no journal and no local commit to set aside no loss line is written.
     pub fn lines(&self) -> Vec<String> {
         let mut out = Vec::new();
-        if self.journal.files > 0 {
+        // Ring files exist on any volume that ever attached, with or without
+        // records above the last commit: the line says what was discarded, not
+        // what was lost. A volume that never attached has no journal to speak of.
+        if self.journal.files > 0 && self.attached_before {
             out.push(format!(
-                "reconcile: discarded {} journal file(s), {} bytes: writes acknowledged \
-                 and not yet in a commit are lost",
+                "reconcile: discarded {} journal file(s), up to {} bytes; records above \
+                 the last commit, if there were any, are lost",
                 self.journal.files, self.journal.bytes
+            ));
+        }
+        if !self.stray_journal.is_empty() {
+            out.push(format!(
+                "reconcile: left {} file(s) in journal/ that are not ring files: {}",
+                self.stray_journal.len(),
+                self.stray_journal.join(", ")
+            ));
+        }
+        if self.cache_entries > 0 {
+            out.push(format!(
+                "reconcile: wiped {} cache entr(ies), {} bytes",
+                self.cache_entries, self.cache_bytes
             ));
         }
         if !self.aside.is_empty() {
@@ -91,9 +115,25 @@ impl Audit {
     }
 }
 
-/// True for a file of the journal directory: a ring file or its temporary.
+/// True for a ring file of the journal directory by the format's rule
+/// (`q<lane:02x>-<ordinal:08x>.j`, the mark ring `m00-<ordinal:08x>.j`) or its
+/// temporary (`.j.tmp`).
 fn is_journal_file(name: &str) -> bool {
-    name.ends_with(".j") || name.ends_with(".j.tmp")
+    let Some(stem) = name
+        .strip_suffix(".j.tmp")
+        .or_else(|| name.strip_suffix(".j"))
+    else {
+        return false;
+    };
+    let hex = |s: &str, n: usize| s.len() == n && s.bytes().all(|b| b.is_ascii_hexdigit());
+    let Some((lane, ord)) = stem
+        .strip_prefix('q')
+        .or_else(|| stem.strip_prefix('m'))
+        .and_then(|rest| rest.split_once('-'))
+    else {
+        return false;
+    };
+    hex(lane, 2) && hex(ord, 8)
 }
 
 fn io(op: &'static str) -> impl FnOnce(std::io::Error) -> ReconcileError {
@@ -103,29 +143,46 @@ fn io(op: &'static str) -> impl FnOnce(std::io::Error) -> ReconcileError {
     }
 }
 
+/// What `dir/journal/` holds: the ring files as `(name, bytes)`, and the names
+/// of everything else.
+type JournalListing = (Vec<(String, u64)>, Vec<String>);
+
 /// The ring files of `dir/journal/`, as `(name, bytes)`, never following a
 /// link (a link is listed with the length of the link itself).
-fn journal_files(dir: &Path) -> Result<Vec<(String, u64)>, ReconcileError> {
+fn journal_listing(dir: &Path) -> Result<JournalListing, ReconcileError> {
     let jdir = dir.join("journal");
     let rd = match std::fs::read_dir(&jdir) {
         Ok(rd) => rd,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((Vec::new(), Vec::new())),
         Err(e) => return Err(io("list the journal directory")(e)),
     };
     let mut out = Vec::new();
+    let mut stray = Vec::new();
     for ent in rd {
         let ent = ent.map_err(io("list the journal directory"))?;
         let Some(name) = ent.file_name().to_str().map(str::to_owned) else {
             continue;
         };
         if !is_journal_file(&name) {
+            stray.push(name);
             continue;
         }
         let meta = std::fs::symlink_metadata(ent.path()).map_err(io("look at a journal file"))?;
         out.push((name, meta.len()));
     }
     out.sort();
-    Ok(out)
+    stray.sort();
+    Ok((out, stray))
+}
+
+/// The ring files of `dir/journal/`.
+fn journal_files(dir: &Path) -> Result<Vec<(String, u64)>, ReconcileError> {
+    Ok(journal_listing(dir)?.0)
+}
+
+/// What is in `journal/` and is not a ring file: reported, never removed.
+pub(crate) fn stray_journal(dir: &Path) -> Result<Vec<String>, ReconcileError> {
+    Ok(journal_listing(dir)?.1)
 }
 
 /// Counts the ring files of the journal.
