@@ -408,6 +408,187 @@ fn reconcile_gap_prefixes_converge_over_the_engine() {
     assert!(tried >= 18, "{tried}");
 }
 
+// ------------------------------------------------- writes while the index is lazy
+
+use lunix_format::commit::Commit;
+use lunix_format::RunId;
+use lunix_testkit::MemStore;
+
+/// The FULLs of `store` above commit `above`, as (seq, `index_packs`).
+fn fulls_above(o: &Origin, store: &MemStore, above: u64) -> Vec<(u64, Vec<RunId>)> {
+    let codec = o.w.crypto.meta().clone();
+    let mut out = Vec::new();
+    for info in CommitStore::list(store).expect("list commits") {
+        if info.seq.0 <= above {
+            continue;
+        }
+        let b = CommitStore::get(store, info.seq).expect("a commit");
+        if let Commit::Full(f) =
+            lunix_iface::crypto::CommitCodec::open_commit(&*codec, info.seq, &b).expect("opens")
+        {
+            out.push((info.seq.0, f.index_packs));
+        }
+    }
+    out
+}
+
+const LAZY_CUTS: u64 = 12;
+
+/// Host B attaches an imported volume and writes (new chunks, rewrites of
+/// imported chunks, copies of imported data) while its index is lazy, cutting
+/// a FULL after every few writes (enough for `persist` to merge); host C
+/// imports what B published and warms. F1: every FULL B cut names the runs
+/// B had not fetched, strictly ascending; C's index then holds the entries of
+/// those runs, and C reads what the guest wrote. B's publication is the
+/// harness's (`Origin::publish_from`), as the origin's is.
+fn lazy_writes(mode: lunix_format::CryptoMode, chunk: u32, seed: u64) {
+    let label = format!("{mode:?}/{chunk}/seed {seed}");
+    let cs = chunk as usize;
+    let mut o = Origin::new(mode, chunk, CHUNKS);
+    for s in 0..3 {
+        o.step(seed * 10 + s + 1);
+    }
+    let dir = o.import();
+    let (exp, pending, fulls, local_runs, b_store) = {
+        let mut h = host_for(&o, &dir, "b");
+        let at = attach_real(&mut h, &NoReconcilePoints)
+            .unwrap_or_else(|e| panic!("{label}: attach: {e}"));
+        let ix = h.engine_index();
+        assert_eq!(ix.mode(), IndexMode::Lazy, "{label}: lazy at the attach");
+        let pending = ix.pending_runs().expect("pending runs");
+        assert!(!pending.is_empty(), "{label}: runs to fetch at the attach");
+        let b_store = real::lock(&h.store).clone().expect("the engine's store");
+        let before = CommitStore::list(&b_store)
+            .expect("list commits")
+            .iter()
+            .map(|c| c.seq.0)
+            .max()
+            .expect("commits");
+        let mut exp = o.oracle.clone();
+        let imported: Vec<u64> = (0..CHUNKS)
+            .filter(|c| {
+                let a = usize::try_from(*c).expect("chunk") * cs;
+                exp[a..a + cs].iter().any(|b| *b != 0)
+            })
+            .collect();
+        assert!(!imported.is_empty(), "{label}: imported data");
+        let mut rng = real::Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+        let n_imported = u64::try_from(imported.len()).expect("count");
+        let idx = |n: u64| usize::try_from(n).expect("index");
+        {
+            let mut g = real::lock(&h.run);
+            let r = g.as_mut().expect("an engine is open");
+            for i in 0..LAZY_CUTS {
+                for k in 0..3u64 {
+                    let (target, data) = match (i + k) % 3 {
+                        // New data.
+                        0 => (
+                            rng.below(CHUNKS),
+                            common::pattern(seed * 1000 + i * 10 + k + 500, cs),
+                        ),
+                        // A rewrite of an imported chunk.
+                        1 => (
+                            imported[idx(rng.below(n_imported))],
+                            common::pattern(seed * 1000 + i * 10 + k + 700, cs),
+                        ),
+                        // A copy of imported data elsewhere.
+                        _ => {
+                            let from = idx(imported[idx(rng.below(n_imported))]);
+                            (rng.below(CHUNKS), exp[from * cs..(from + 1) * cs].to_vec())
+                        }
+                    };
+                    let off = target * u64::from(chunk);
+                    let q = usize::from(k % 2 == 1);
+                    assert!(
+                        r.write(q, off, &data, false).is_ok(),
+                        "{label}: write {i}/{k}"
+                    );
+                    let a = idx(target) * cs;
+                    exp[a..a + cs].copy_from_slice(&data);
+                }
+                r.engine.commit_now(false).expect("a cut while lazy");
+            }
+            assert_eq!(
+                r.read_all(),
+                exp,
+                "{label}: B reads what it wrote while lazy"
+            );
+        }
+        assert_eq!(ix.mode(), IndexMode::Lazy, "{label}: still lazy");
+        assert_eq!(
+            ix.pending_runs().expect("pending runs"),
+            pending,
+            "{label}: nothing was fetched"
+        );
+        let local_runs = ix.runs().expect("runs").len() - pending.len();
+        let fulls = fulls_above(&o, &b_store, before);
+        h.give_up_lease();
+        let lunix_sync::reconcile::Attached { publisher, .. } = at;
+        publisher.shutdown();
+        h.close();
+        (exp, pending, fulls, local_runs, b_store)
+    };
+    assert!(fulls.len() >= 6, "{label}: B cut FULLs: {}", fulls.len());
+    assert!(
+        local_runs < LAZY_CUTS as usize,
+        "{label}: persist merged B's runs: {local_runs} local runs after {LAZY_CUTS} cuts"
+    );
+    for (seq, packs) in &fulls {
+        assert!(
+            packs.windows(2).all(|w| w[0] < w[1]),
+            "{label}: FULL {seq}: index_packs ascend strictly: {packs:?}"
+        );
+        for id in &pending {
+            assert!(
+                packs.contains(id),
+                "{label}: FULL {seq} names the pending run {id:?}: {packs:?}"
+            );
+        }
+    }
+    o.publish_from(&b_store, &dir.join("index"));
+
+    // Host C imports what B published, attaches, reads, warms.
+    let at_dir = tempfile::tempdir().expect("tmp");
+    let dir_c = fx::import_into(&o.w, at_dir.path());
+    let mut c = host_for(&o, &dir_c, "c");
+    let at =
+        attach_real(&mut c, &NoReconcilePoints).unwrap_or_else(|e| panic!("{label}: C: {e}"));
+    assert_eq!(
+        c.engine_index().mode(),
+        IndexMode::Lazy,
+        "{label}: C is lazy"
+    );
+    assert_eq!(c.read_all(), exp, "{label}: C before the warm");
+    let status = c.warm(&at.auth).wait();
+    assert!(done(&status), "{label}: C's warm ended {status:?}");
+    let ix = c.engine_index();
+    assert_eq!(ix.mode(), IndexMode::Complete, "{label}");
+    assert_eq!(c.read_all(), exp, "{label}: C after the warm");
+    let ext = o.w.crypto.extents().clone();
+    let mut known = 0;
+    for ch in exp.chunks(cs).filter(|c| c.iter().any(|b| *b != 0)) {
+        let id = ext.chunk_id(lunix_format::ExtentKind::Data, ch);
+        let hit = ix
+            .get_for_dedup(&id)
+            .expect("dedup lookup")
+            .unwrap_or_else(|| panic!("{label}: a written chunk is in C's warmed index"));
+        assert_eq!(hit.confirm, lunix_iface::index::Confirm::Hinted, "{label}");
+        known += 1;
+    }
+    assert!(known > 0, "{label}");
+    c.give_up_lease();
+    c.close();
+}
+
+#[test]
+fn import_lazy_writes_roundtrip() {
+    for (mode, chunk) in cells() {
+        for seed in 0..3 {
+            lazy_writes(mode, chunk, seed);
+        }
+    }
+}
+
 // ------------------------------------------------------------------ S2
 
 use lunix_iface::clock::ManualClock;

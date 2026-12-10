@@ -37,7 +37,7 @@ use lunix_iface::block::IoOp;
 use lunix_iface::clock::SystemClock;
 use lunix_iface::crypto::{CommitCodec, ExtentCodec, MetaCodec};
 use lunix_iface::index::ChunkIndex;
-use lunix_iface::store::{CommitStore, PackRead, SegmentStore, VolumeDir};
+use lunix_iface::store::{CommitStore, IdAllocator, PackRead, SegmentStore, VolumeDir};
 use lunix_iface::sync::{ControlCommits, ControlHold, ControlKind, SealedControl};
 use lunix_iface::{Error, Result};
 use lunix_index::LsmIndex;
@@ -208,6 +208,8 @@ pub struct Origin {
     epoch: u64,
     idx: tempfile::TempDir,
     put: HashSet<String>,
+    /// The highest object id the bucket holds (segments, packs, runs).
+    high: u64,
 }
 
 impl Origin {
@@ -244,6 +246,7 @@ impl Origin {
             epoch: 1,
             idx,
             put: HashSet::new(),
+            high: 0,
         };
         // The first open installs the lease's EPOCH.
         let r = o.vol.open().map_err(|e| e.0).expect("first open");
@@ -382,27 +385,42 @@ impl Origin {
     /// sealed segments and packs, index runs.
     pub fn publish(&mut self) {
         let store = MemStore::from_image(&self.vol.store);
+        let runs = self.idx.path().join("index");
+        self.publish_from(&store, &runs);
+    }
+
+    /// The highest object id in the bucket: a host that writes next must
+    /// allocate above it (the real allocator reads it from the directory).
+    pub fn id_high(&self) -> u64 {
+        self.high
+    }
+
+    /// As `publish`, for the commits, sealed segments and packs of `store`
+    /// and the run files of `runs_dir`: what a host that attached the volume
+    /// made. This is the harness's publication, not the publisher's.
+    pub fn publish_from(&mut self, store: &MemStore, runs_dir: &std::path::Path) {
         let meta = self.w.crypto.meta().clone();
-        for info in CommitStore::list(&store).expect("list commits") {
-            let bytes = CommitStore::get(&store, info.seq).expect("a commit");
+        for info in CommitStore::list(store).expect("list commits") {
+            let bytes = CommitStore::get(store, info.seq).expect("a commit");
             self.upload(paths::commit(info.seq), &bytes);
         }
-        for s in SegmentStore::list(&store).expect("list segments") {
+        for s in SegmentStore::list(store).expect("list segments") {
+            self.high = self.high.max(s.seg.raw());
             let file = store
                 .container_file(ContainerKind::Segment, s.seg)
                 .expect("the segment file");
             let bytes = reseal(meta.as_ref(), ContainerKind::Segment, s.seg, &file);
             self.upload(object_name(ContainerKind::Segment, s.seg), &bytes);
         }
-        for p in PackRead::list_packs(&store).expect("list packs") {
+        for p in PackRead::list_packs(store).expect("list packs") {
+            self.high = self.high.max(p.pack.raw());
             let file = store
                 .container_file(ContainerKind::MapPack, p.pack)
                 .expect("the pack file");
             let bytes = reseal(meta.as_ref(), ContainerKind::MapPack, p.pack, &file);
             self.upload(object_name(ContainerKind::MapPack, p.pack), &bytes);
         }
-        let runs = self.idx.path().join("index");
-        if let Ok(rd) = std::fs::read_dir(&runs) {
+        if let Ok(rd) = std::fs::read_dir(runs_dir) {
             for e in rd.flatten() {
                 let name = e.file_name().to_string_lossy().into_owned();
                 let Some(raw) = (name.len() == 16)
@@ -412,6 +430,7 @@ impl Origin {
                     continue;
                 };
                 let id = ObjId::from_raw(raw).expect("a run id");
+                self.high = self.high.max(raw);
                 let bytes = std::fs::read(e.path()).expect("a run file");
                 self.upload(paths::index_run(id), &bytes);
             }
@@ -476,6 +495,8 @@ pub struct RealHost<'w> {
     pub auth: Option<Authority>,
     chunks: u64,
     hint: Arc<MemSyncHint>,
+    /// The engine's id allocator starts above this (the bucket's highest id).
+    pub ids_high: u64,
 }
 
 impl<'w> RealHost<'w> {
@@ -489,6 +510,7 @@ impl<'w> RealHost<'w> {
             auth: None,
             chunks,
             hint: Arc::new(MemSyncHint::new()),
+            ids_high: 0,
         }
     }
 
@@ -632,13 +654,15 @@ impl RealHost<'_> {
             (Arc::new(tier.clone()), Arc::new(tier.packs()))
         }));
         let image_store = MemStore::from_image(&v.store);
-        v.open_with(image_store).map_err(|e| ReconcileError::Local {
+        let r = v.open_with(image_store).map_err(|e| ReconcileError::Local {
             op: "the engine cannot open this state",
             source: Error::Corrupt {
                 what: "engine open",
                 detail: Box::leak(e.0.to_string().into_boxed_str()),
             },
-        })
+        })?;
+        r.store.mem_ids().observe(self.ids_high);
+        Ok(r)
     }
 
     /// Whether the engine opens on the directory as it is (no lease, no
@@ -786,7 +810,9 @@ pub fn attach_real(
 /// The standard way a cell runs: a host B on a fresh directory.
 pub fn host_for<'w>(o: &'w Origin, dir: &std::path::Path, name: &str) -> RealHost<'w> {
     let clock = crate::host::new_clock();
-    RealHost::new(DiskHost::new(&o.w, dir, name, clock), o.chunks)
+    let mut h = RealHost::new(DiskHost::new(&o.w, dir, name, clock), o.chunks);
+    h.ids_high = o.id_high();
+    h
 }
 
 pub fn done(status: &WarmStatus) -> bool {
