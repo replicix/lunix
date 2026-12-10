@@ -869,3 +869,41 @@ fn warm_counts_what_it_did() {
         "one footer read per segment"
     );
 }
+
+/// A window segment whose entries a run already holds in the same or a newer
+/// segment is absorbed without writing a run, so no run covers it and a new
+/// warmer names it again: it reads that footer once more, no more, and ends
+/// `Done` (the thread's `done` list ends the loop, and nothing is retried
+/// without end).
+#[test]
+fn warm_restart_reads_superseded_footers_once() {
+    let fx = plain();
+    // Both footers hold only entries that run 9 already has at segment 4 or
+    // newer: nothing is kept, so no run covers either segment.
+    fx.footers.add(seg_ids()[0], &[(cid(6), hint(2, 0))]);
+    fx.footers.add(seg_ids()[1], &[(cid(6), hint(4, 0))]);
+    let ix = fx.open_index();
+    let w = Warmer::start(fx.deps(ix.clone(), warm_crash_at("warm.after_absorb"))).expect("start");
+    let s = settle(&w, ended);
+    assert_eq!(
+        s.phase,
+        WarmPhase::Stopped(WarmStop::Point("warm.after_absorb")),
+        "{s}"
+    );
+    drop(w);
+    let first = fx.footers.calls();
+    assert_eq!(first, 2, "each footer was read once by the first warmer");
+    assert_eq!(
+        ix.absorb_todo(&seg_ids()).expect("todo"),
+        seg_ids(),
+        "nothing covers the superseded segments: the window still names them"
+    );
+    let s = warm_to_the_end(&fx, ix.clone());
+    assert_eq!(s.phase, WarmPhase::Done, "{s}");
+    assert_eq!(ix.mode(), IndexMode::Complete);
+    assert_eq!(
+        fx.footers.calls() - first,
+        2,
+        "the second warmer read each footer exactly once"
+    );
+}

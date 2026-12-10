@@ -23,6 +23,12 @@ use super::{halt_index, Halt, Retry, Step, WarmPhase, WarmStop, Worker};
 /// absorbed already. A segment whose entries were all superseded by a run
 /// leaves the manifest's list without being covered by a run, so the window
 /// would name it again; `done` is what ends that.
+///
+/// `done` is a per-thread cache, not a durable fact: a new warmer starts with
+/// it empty and reads those footers once more (a fully superseded segment of
+/// the window, once per warmer). It is cleared whenever a step retries, so a
+/// stale entry can never hold a retry loop if something adds to the
+/// manifest's list under a live warmer.
 #[derive(Default)]
 pub(super) struct Todo {
     queue: Option<VecDeque<SegId>>,
@@ -33,6 +39,12 @@ impl Todo {
     /// Drops the queue (a step failed: the list is derived again).
     pub(super) fn forget(&mut self) {
         self.queue = None;
+    }
+
+    /// Drops what this thread remembers having absorbed (the lazy state
+    /// changed under it, or may have been lost: derive everything again).
+    pub(super) fn forget_done(&mut self) {
+        self.done.clear();
     }
 }
 

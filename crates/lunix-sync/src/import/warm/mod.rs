@@ -392,7 +392,14 @@ impl Worker {
             warm_point!(self, "warm.after_absorb")?;
             return Ok(false);
         }
-        self.finish()?;
+        if let Err(h) = self.finish() {
+            // `finish_lazy` found work the index still counts: whatever this
+            // thread remembers having absorbed is derived again.
+            if matches!(h, Halt::Retry(_)) {
+                todo.forget_done();
+            }
+            return Err(h);
+        }
         warm_point!(self, "warm.after_finish")?;
         Ok(true)
     }
