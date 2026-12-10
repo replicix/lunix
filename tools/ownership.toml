@@ -1359,6 +1359,15 @@ paths = [
   "crates/lunix-store/src/tests/crash.rs",
   "crates/lunix-cli/tests/fsck_key.rs",
   "docs/reference/on-disk-formats.md",
+  # L2/L5 follow-on files (format golden and tests, fsck .aside text):
+  "crates/lunix-format/tests/f14_local.rs",
+  "crates/lunix-format/tests/golden/14-volume.json",
+  "crates/lunix-fsck/src/repair.rs",
+  "crates/lunix-fsck/tests/repair.rs",
+  # B1b true_up_index counts staged bytes (revision 3, R3):
+  "crates/lunix-engine/src/coord.rs",
+  # TieredSegments answers has_remote_tier (additive):
+  "crates/lunix-cache/src/tier/mod.rs",
 ]
 
 [remotegc]
