@@ -7,7 +7,7 @@ use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use lunix_format::ids::hex_lower;
 use lunix_format::local::{DeviceRecord, LocalPins, LocalPinsFile, RollbackFloor, VolumeJson};
@@ -92,10 +92,36 @@ impl Default for StoreOptions {
 
 /// The shared object-id counter (segments, map packs and index runs).
 #[derive(Debug, Default)]
-pub struct IdCounter(AtomicU64);
+pub struct IdCounter(AtomicU64, OnceLock<u64>);
+
+impl IdCounter {
+    /// The raw id the next `allocate` would issue after `cur`; 0 (which
+    /// releases nothing) when it cannot be told.
+    fn next_raw(cur: u64) -> u64 {
+        let next = if cur == 0 {
+            ObjId::new(0, 1)
+        } else {
+            ObjId::from_raw(cur).and_then(ObjId::next)
+        };
+        next.map_or(0, ObjId::raw)
+    }
+
+    /// Latches the open floor once, from the counter as it stands.
+    fn floor(&self) -> u64 {
+        *self
+            .1
+            .get_or_init(|| Self::next_raw(self.0.load(Ordering::SeqCst)))
+    }
+}
 
 impl IdAllocator for IdCounter {
+    fn open_floor(&self) -> u64 {
+        self.floor()
+    }
+
     fn allocate(&self) -> Result<ObjId> {
+        // Before any id is issued: the latch reads the counter first.
+        self.floor();
         let mut cur = self.0.load(Ordering::SeqCst);
         loop {
             let next = if cur == 0 {
@@ -1026,5 +1052,26 @@ impl Inner {
             ContainerKind::Segment => lpath::segment_open(id),
             ContainerKind::MapPack => lpath::map_pack_open(id),
         })
+    }
+}
+
+#[cfg(test)]
+mod open_floor_tests {
+    use super::*;
+
+    #[test]
+    fn open_floor_is_latched_before_the_first_allocate() {
+        let ids = IdCounter::default();
+        ids.observe(ObjId::new(0, 5).expect("id").raw());
+        let first = ObjId::new(0, 6).expect("id").raw();
+        let a = ids.allocate().expect("a");
+        assert_eq!(a.raw(), first);
+        ids.allocate().expect("b");
+        assert_eq!(ids.open_floor(), first, "the floor moved with the counter");
+        // Read before any allocation: the same latch.
+        let ids = IdCounter::default();
+        assert_eq!(ids.open_floor(), ObjId::new(0, 1).expect("id").raw());
+        ids.allocate().expect("a");
+        assert_eq!(ids.open_floor(), ObjId::new(0, 1).expect("id").raw());
     }
 }
