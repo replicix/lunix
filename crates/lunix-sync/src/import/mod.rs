@@ -5,9 +5,11 @@
 //! | [`request`] | [`ImportRequest`], [`ImportPorts`], [`ImportCredential`] |
 //! | [`error`] | [`ImportError`] |
 //! | [`points`] | [`POINTS`], [`ImportPoints`] |
+//! | `policy` | step 1: the descriptor, the keyrings, the attach check |
 
 pub mod error;
 pub mod points;
+mod policy;
 pub mod request;
 
 pub use error::{ImportError, LocalKeyringFault};
