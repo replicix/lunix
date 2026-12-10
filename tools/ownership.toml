@@ -1379,6 +1379,14 @@ paths = [
   "crates/lunix-engine/tests/async_common/stack.rs",
   # Destage half of the absorbed-hit rule (Fable A+B S7):
   "crates/lunix-destage/tests/import_*.rs",
+  # Fix round 2 (review 37 S2, Fable pass-on S3): the trait-default seams in
+  # check-seams with its tool test, and the EpochClaim mode for the attach driver.
+  "tools/check-seams.sh",
+  "tools/tests/run.sh",
+  "tools/tests/fixtures/**",
+  "crates/lunix-sync/src/chain/claim.rs",
+  "crates/lunix-sync/src/chain/mod.rs",
+  "crates/lunix-sync/tests/chain_claim.rs",
 ]
 
 [remotegc]
