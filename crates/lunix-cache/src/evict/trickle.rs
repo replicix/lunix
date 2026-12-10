@@ -22,6 +22,7 @@ use lunix_iface::{Error, Result};
 
 use super::marks::Marks;
 use super::steps::{bump, pass_guard, Evictor};
+use super::Role;
 
 #[derive(Debug, Default)]
 struct Flags {
@@ -107,7 +108,7 @@ fn run(sig: &Signal, ev: &Weak<Evictor>, interval: Duration) {
 
 impl Evictor {
     /// One idle-trickle tick, to completion: when the used bytes are above the
-    /// high mark and no request is parked, slices of one batch go to the cache
+    /// high mark and no request waits for space, slices of one batch go to the cache
     /// pass, then to the segment pass, until the used bytes are at or below
     /// LOW, a slice frees nothing, a request parks or a step holds the pass.
     /// Returns the bytes freed.
@@ -125,12 +126,20 @@ impl Evictor {
         let mut total = 0u64;
         let mut started = false;
         while !stop() {
+            // An idle tick of a volume that is not a cache is not a refusal:
+            // it would count at 1 Hz forever (Opus N8).
+            if !self.enabled() || self.role() == Role::Store {
+                break;
+            }
             if self.refused() {
                 break;
             }
             let snap = self.gate.snapshot();
-            if snap.waiters > 0 {
-                // A parked write is the ladder's: its steps do the work.
+            // Only a request that waits for space is the ladder's: its steps
+            // do the work. A paced write fits and kicks no step, and the band
+            // is exactly where the trickle must work (Opus M1); a stalled one
+            // waits for the unsynced source, not for room.
+            if snap.throttle.space_waiters > 0 {
                 bump(&self.counters.trickle_waiter_skips);
                 break;
             }
@@ -150,10 +159,24 @@ impl Evictor {
             };
             bump(&self.counters.trickle_slices);
             let mut freed = self.cache.evict(slice, &|| self.keep())?.0;
-            if freed < slice {
-                freed = freed.saturating_add(self.segments.evict(slice - freed)?.0);
-            }
+            let synced = if freed < slice {
+                self.segments.evict(slice - freed)
+            } else {
+                Ok(Freed(0))
+            };
             drop(pass);
+            // What the cache pass freed counts also when the segment pass
+            // fails (Opus N4).
+            let synced = match synced {
+                Ok(Freed(n)) => n,
+                Err(e) => {
+                    self.counters
+                        .trickle_freed
+                        .fetch_add(freed, Ordering::Relaxed);
+                    return Err(e);
+                }
+            };
+            freed = freed.saturating_add(synced);
             if freed == 0 {
                 break;
             }

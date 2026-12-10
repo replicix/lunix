@@ -42,7 +42,7 @@ use lunix_cache::tier::TieredSegments;
 use lunix_format::node::NodeLoc;
 use lunix_format::segment::{split_container, ContainerKind, FooterBody, TRAILER_LEN};
 use lunix_format::{Hint, ObjId, SegId};
-use lunix_iface::space::{SpaceGate, SpaceKind};
+use lunix_iface::space::{LadderStep, SpaceGate, SpaceKind};
 use lunix_iface::store::{
     CommitStore, ExtentLocation, PackInfo, PackRead, SegmentInfo, SegmentStore, SegmentWriter,
 };
@@ -553,8 +553,8 @@ fn cell(f: &Fixture) {
     assert!(!fresh.is_empty(), "{f:?}: the overwrites made a segment");
     // A pass that asks for everything it can get: it reaches the new segment
     // as a victim and must be refused by the pin.
-    s.ev.segments()
-        .evict(u64::MAX)
+    lunix_cache::evict::EvictSyncedStep::new(&s.ev)
+        .run(u64::MAX, lunix_iface::space::Urgency::Urgent)
         .expect("a pass over every victim");
     for seg in &fresh {
         assert!(
@@ -565,7 +565,7 @@ fn cell(f: &Fixture) {
         );
     }
     assert!(
-        s.ev.segments().evidence().stats().pinned_above_tip > 0,
+        s.ev.evidence_stats().pinned_above_tip > 0,
         "{f:?}: the pin was what kept it"
     );
     for &c in &seen {
@@ -632,28 +632,54 @@ fn cell(f: &Fixture) {
     s.ev.shutdown();
 }
 
-/// The test runs in a child process with one malloc arena. With the default
-/// arenas the many threads of the stack (engine helpers, runtime workers,
-/// the evictor) leave freed 16 MiB containers in arenas that are never
-/// trimmed, and the process grows to 30 GiB for a 256 MiB volume (measured:
-/// 2.4 GiB with one arena). The same binary is run again for the one test,
-/// and its status is the test's.
+/// The test runs in a child process with one malloc arena and a fixed mmap
+/// threshold of 256 KiB. With glibc's defaults the 16 MiB containers that the
+/// engine, the tier and the harness allocate and free on different threads
+/// stay in the arenas, and the process grew to 30 GiB for a 256 MiB volume.
+/// Measured on the first cell (Plain, 16 KiB), peak RSS: 7.2 GiB with the
+/// defaults, 2.3 GiB with one arena, 1.5 GiB with the fixed threshold (the
+/// live set of the harness itself is about 1 GiB: the oracle, the engine's
+/// store and the bucket each hold the volume). So the growth is the
+/// allocator's retention of large buffers, not the evictor's own allocations,
+/// which are small; whether the daemon has the same pattern is a carry for
+/// M16 (see the report). The same binary is run again for the one test, and
+/// its status is the test's.
 const CHILD: &str = "LUNIX_EVICT_STACK_CHILD";
 
 #[test]
 fn stack_cache_smaller_than_data() {
     if std::env::var_os(CHILD).is_none() {
         let exe = std::env::current_exe().expect("the test binary");
-        let st = std::process::Command::new(exe)
-            .args(["stack_cache_smaller_than_data", "--exact", "--nocapture"])
-            .env(CHILD, "1")
-            .env("MALLOC_ARENA_MAX", "1")
+        let mut cmd = std::process::Command::new(exe);
+        cmd.args(["stack_cache_smaller_than_data", "--exact", "--nocapture"])
+            .env(CHILD, "1");
+        // One arena and a fixed threshold, unless the probe asks for the
+        // allocator's own choice.
+        if std::env::var_os("LUNIX_EVICT_STACK_DEFAULT_ARENAS").is_none() {
+            cmd.env("MALLOC_ARENA_MAX", "1")
+                .env("MALLOC_MMAP_THRESHOLD_", "262144");
+        }
+        let st = cmd
             .status()
             .expect("run the test in a child process");
         assert!(st.success(), "the stack test failed in its child: {st:?}");
         return;
     }
-    for f in cells() {
+    // Memory probe (Opus S6): `LUNIX_EVICT_STACK_CELLS=n` runs the first n
+    // cells, `LUNIX_EVICT_STACK_RSS=1` prints the process's peak after each.
+    let only = std::env::var("LUNIX_EVICT_STACK_CELLS")
+        .ok()
+        .and_then(|n| n.parse::<usize>().ok())
+        .unwrap_or(usize::MAX);
+    for f in cells().into_iter().take(only) {
         cell(&f);
+        if std::env::var_os("LUNIX_EVICT_STACK_RSS").is_some() {
+            let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+            let peak = status
+                .lines()
+                .find(|l| l.starts_with("VmHWM"))
+                .unwrap_or("VmHWM: ?");
+            eprintln!("rss-probe {f:?}: {peak}");
+        }
     }
 }

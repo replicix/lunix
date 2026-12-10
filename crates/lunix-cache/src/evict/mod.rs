@@ -72,7 +72,8 @@ impl<K: Copy> Victim<K> {
     }
 }
 
-/// A cache replacement policy over keys of one granularity. It tracks sizes
+/// A cache replacement policy over keys of one granularity. ([`S3Fifo`] also
+/// needs `Hash` and `Send` of its key; the order bound is the trait's.) It tracks sizes
 /// and heat only; it never touches the data.
 pub trait Policy<K: Copy + Ord>: Send {
     /// Start tracking `k` with `bytes` (a zero size counts as one byte).

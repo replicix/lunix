@@ -91,7 +91,7 @@ pub struct EvictStats {
     pub trickle_ticks: u64,
     /// Trickle slices run.
     pub trickle_slices: u64,
-    /// Ticks that stopped because a waiter is parked (the ladder works).
+    /// Ticks that stopped because a request waits for space (the ladder works).
     pub trickle_waiter_skips: u64,
     /// Ticks that stopped because a step held the pass mutex.
     pub trickle_busy_skips: u64,
@@ -140,6 +140,14 @@ pub struct Evictor {
     pub(super) counters: Counters,
 }
 
+impl Drop for Evictor {
+    fn drop(&mut self) {
+        // The last owner ends the trickle: its Weak no longer upgrades, and
+        // the flag wakes the sleep. A drop on the thread itself does not join.
+        self.trickle.stop();
+    }
+}
+
 impl std::fmt::Debug for Evictor {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Evictor")
@@ -182,6 +190,7 @@ impl CacheEvents for Feed {
     }
     fn removed_segment(&self, seg: SegId) {
         if let Some(ev) = self.0.upgrade() {
+            ev.cache.removed_segment(seg);
             ev.segments.removed_segment(seg);
         }
     }
@@ -234,7 +243,7 @@ impl Evictor {
             cfg.segments,
             cfg.role,
         )?;
-        let cache = CacheEvictor::new(Arc::clone(&tier), cfg.cache)?;
+        let cache = CacheEvictor::unadopted(Arc::clone(&tier), cfg.cache)?;
         let enabled = tier.inventory().is_some();
         let ev = Arc::new(Self {
             tier,
@@ -248,9 +257,15 @@ impl Evictor {
             counters: Counters::default(),
         });
         if enabled {
-            ev.tier.set_events(Arc::new(Feed(Arc::downgrade(&ev))))?;
+            // The thread first: a failed spawn then leaves no feed behind on
+            // the tier (Opus N6), and a failed `set_events` drops `ev`, whose
+            // `Drop` ends the thread.
             ev.trickle
                 .start(Arc::downgrade(&ev), cfg.trickle_interval)?;
+            ev.tier.set_events(Arc::new(Feed(Arc::downgrade(&ev))))?;
+            // The feed is live: entries stored from now on are announced.
+            // The slab's entries up to now are added to the gaps (Opus S5).
+            ev.cache.adopt_slab();
         }
         Ok(ev)
     }
@@ -260,11 +275,11 @@ impl Evictor {
     pub fn register(self: &Arc<Self>, ladder: &dyn Ladder) {
         ladder.register(
             LadderStepKind::EvictCache,
-            Box::new(EvictCacheStep(Arc::clone(self))),
+            Box::new(EvictCacheStep(Arc::downgrade(self))),
         );
         ladder.register(
             LadderStepKind::EvictSynced,
-            Box::new(EvictSyncedStep(Arc::clone(self))),
+            Box::new(EvictSyncedStep(Arc::downgrade(self))),
         );
     }
 
@@ -307,14 +322,21 @@ impl Evictor {
         }
     }
 
-    /// The slab-entry pass.
-    pub fn cache(&self) -> &CacheEvictor {
-        &self.cache
+    /// Slab entries the cache policy tracks.
+    pub fn cache_tracked(&self) -> usize {
+        self.cache.tracked()
     }
 
-    /// The segment pass.
-    pub fn segments(&self) -> &SegmentEvictor {
-        &self.segments
+    /// Segments the segment policy tracks (resident, not in flight).
+    pub fn segments_tracked(&self) -> usize {
+        self.segments.tracked()
+    }
+
+    /// The evidence's counters. The passes themselves are not reachable from
+    /// here: every eviction goes through the steps and the trickle, which
+    /// apply the role, the guard and the pass mutex (Opus S4).
+    pub fn evidence_stats(&self) -> super::EvidenceStats {
+        self.segments.evidence().stats()
     }
 
     /// Stops the trickle thread and joins it. Idempotent. The steps stay
@@ -363,6 +385,9 @@ impl Evictor {
         bump(&self.counters.cache_steps);
         // The urgent pass frees what was asked and one batch, not down to
         // LOW (Fable S5): a parked 1 MiB write must not start an 8 GiB pass.
+        // `Normal` never arrives today (the gate's ladder always passes
+        // `Urgent`, design F4); it is the trickle's rule, kept so a gate that
+        // sends it does the same. Do not tune it.
         let need = match urgency {
             Urgency::Urgent => want.saturating_add(self.cache.batch_bytes()),
             Urgency::Normal => want.max(self.to_low()),
@@ -390,7 +415,7 @@ impl Evictor {
 }
 
 /// The `EvictCache` rung: frees clean slab entries.
-pub struct EvictCacheStep(Arc<Evictor>);
+pub struct EvictCacheStep(Weak<Evictor>);
 
 impl std::fmt::Debug for EvictCacheStep {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -400,19 +425,25 @@ impl std::fmt::Debug for EvictCacheStep {
 
 impl EvictCacheStep {
     /// The step over `ev`.
-    pub fn new(ev: Arc<Evictor>) -> Self {
-        Self(ev)
+    pub fn new(ev: &Arc<Evictor>) -> Self {
+        Self(Arc::downgrade(ev))
     }
 }
 
 impl LadderStep for EvictCacheStep {
     fn run(&mut self, want_bytes: u64, urgency: Urgency) -> Result<Freed> {
-        self.0.cache_step(want_bytes, urgency)
+        // The gate owns the step and the evictor owns the gate: a strong
+        // reference here would be a cycle that only `LunixSpace::shutdown`
+        // breaks (Opus S1).
+        match self.0.upgrade() {
+            Some(ev) => ev.cache_step(want_bytes, urgency),
+            None => Ok(Freed(0)),
+        }
     }
 }
 
 /// The `EvictSynced` rung: frees cold local segments the bucket holds.
-pub struct EvictSyncedStep(Arc<Evictor>);
+pub struct EvictSyncedStep(Weak<Evictor>);
 
 impl std::fmt::Debug for EvictSyncedStep {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -422,13 +453,16 @@ impl std::fmt::Debug for EvictSyncedStep {
 
 impl EvictSyncedStep {
     /// The step over `ev`.
-    pub fn new(ev: Arc<Evictor>) -> Self {
-        Self(ev)
+    pub fn new(ev: &Arc<Evictor>) -> Self {
+        Self(Arc::downgrade(ev))
     }
 }
 
 impl LadderStep for EvictSyncedStep {
     fn run(&mut self, want_bytes: u64, urgency: Urgency) -> Result<Freed> {
-        self.0.synced_step(want_bytes, urgency)
+        match self.0.upgrade() {
+            Some(ev) => ev.synced_step(want_bytes, urgency),
+            None => Ok(Freed(0)),
+        }
     }
 }

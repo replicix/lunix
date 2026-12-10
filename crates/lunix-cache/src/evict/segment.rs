@@ -253,9 +253,12 @@ impl SegmentEvictor {
     /// is only tried: a hit lost to contention costs one frequency step, and
     /// a read helper never waits on the pass.
     pub fn local_hit(&self, seg: SegId) {
-        if let Ok(mut st) = self.state.try_lock() {
-            let _ = st.policy.touch(&seg);
-        }
+        let mut st = match self.state.try_lock() {
+            Ok(st) => st,
+            Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return,
+        };
+        let _tracked = st.policy.touch(&seg);
     }
 
     /// The segment was deleted: forget it.
