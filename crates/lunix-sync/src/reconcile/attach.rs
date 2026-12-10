@@ -444,7 +444,10 @@ fn online(
             return Ok(Attempt::Again);
         }
         Err(ClaimError::Local { .. }) if gate.met_occupant() => {
-            tracing::warn!(round, "a lower-epoch commit holds the EPOCH slot: back to P3");
+            tracing::warn!(
+                round,
+                "a lower-epoch commit holds the EPOCH slot: back to P3"
+            );
             host.abandon(opened);
             return Ok(Attempt::Again);
         }
