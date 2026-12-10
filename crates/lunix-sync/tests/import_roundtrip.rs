@@ -592,6 +592,145 @@ fn import_lazy_writes_roundtrip() {
     }
 }
 
+// ------------------------------------------- a failure after the EPOCH landed
+
+use lunix_iface::sync::{AuthorityState, FenceState};
+use lunix_sync::chain::ClaimError;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Next {
+    /// The same directory, a new process.
+    SameHost,
+    /// A host whose directory was imported before the failed attach.
+    SecondHost,
+}
+
+/// An attach that fails after its EPOCH is in the bucket and in the local
+/// store (`epoch.after_local_write`, `epoch.after_floor`, or a refused
+/// confirmation of the lease): the host gives the lease up, and the next
+/// attach, from the same directory or from another host, converges: one EPOCH
+/// per epoch in the bucket, a higher epoch, the next slot, the oracle, the
+/// floor and `max_epoch` at the new EPOCH.
+///
+/// This harness approximates the engine's local store (a `MemStore` seeded
+/// from the directory at each open): the EPOCH the claim installs, and the
+/// floor and pins it raises, live in that store and do not reach the
+/// directory. So the next attach finds the failed EPOCH only in the bucket and
+/// adopts it (case (c)) from either directory; `chain_crash.rs` covers the
+/// local-write points at the claim level, where the local copy is kept.
+fn failed_attach_converges(point: &'static str, next: Next) {
+    for (mode, chunk) in cells() {
+        let label = format!("{mode:?}/{chunk}/{point}/{next:?}");
+        let mut o = Origin::new(mode, chunk, CHUNKS);
+        o.step(31);
+        o.step(32);
+        let dir = o.import();
+        let other = tempfile::tempdir().expect("tmp");
+        let dir_c = fx::import_into(&o.w, other.path());
+        let top = |o: &Origin| u64::try_from(chain_from_bucket(&o.w).items.len()).expect("small") - 1;
+        let t = top(&o);
+
+        let mut h = host_for(&o, &dir, "b");
+        let slot = h.auth_slot.clone();
+        let hook = host::FnClaim(|name| {
+            if point == "confirm" {
+                if name == "epoch.after_local_write" {
+                    let a = real::lock(&slot).clone().expect("the lease is taken");
+                    a.note_commit_lost(AuthorityState::epoch(&a));
+                }
+                return Ok(());
+            }
+            if name == point {
+                return Err(lunix_iface::Error::Refused { why: "injected" });
+            }
+            Ok(())
+        });
+        let err = attach_real_with(&mut h, &NoReconcilePoints, &hook).expect_err(&label);
+        if point == "confirm" {
+            assert!(
+                matches!(err, ReconcileError::Fenced(FenceState::Fenced)),
+                "{label}: {err:?}"
+            );
+        } else {
+            assert!(
+                matches!(err, ReconcileError::Claim(ClaimError::Injected(_))),
+                "{label}: {err:?}"
+            );
+        }
+        let failed = real::lock(&slot).clone().expect("the lease was taken");
+        assert_eq!(
+            AuthorityState::fence(&failed),
+            FenceState::Fenced,
+            "{label}: the lease was given up"
+        );
+        assert_eq!(top(&o), t + 1, "{label}: the EPOCH landed in the bucket");
+        h.close();
+
+        let mut r = match next {
+            Next::SameHost => host_for(&o, &dir, "b2"),
+            Next::SecondHost => host_for(&o, &dir_c, "c"),
+        };
+        if point == "confirm" {
+            // A latched fence says a successor holds the lease, so the host
+            // does not release it: the next attach waits for the deadline.
+            r.inner.clock.advance(std::time::Duration::from_secs(300));
+        }
+        let at = attach_real(&mut r, &NoReconcilePoints)
+            .unwrap_or_else(|e| panic!("{label}: the next attach: {e:?}"));
+        assert_eq!(at.case, Case::Adopt, "{label}");
+        assert_eq!(at.claimed.seq().0, t + 2, "{label}: the next slot");
+        let epoch = AuthorityState::epoch(&at.auth).0;
+        assert!(
+            epoch > AuthorityState::epoch(&failed).0,
+            "{label}: a higher epoch"
+        );
+        assert_eq!(r.read_all(), o.oracle, "{label}: the oracle");
+        let codec = o.w.crypto.meta().clone();
+        let mut per_epoch = std::collections::BTreeMap::new();
+        for (i, it) in chain_from_bucket(&o.w).items.iter().enumerate() {
+            let c = lunix_iface::crypto::CommitCodec::open_commit(
+                &*codec,
+                CommitSeq(u64::try_from(i).expect("small")),
+                &it.bytes,
+            )
+            .expect("authentic");
+            if c.common().kind == lunix_format::commit::CommitKind::Epoch {
+                *per_epoch.entry(c.common().epoch.0).or_insert(0u32) += 1;
+            }
+        }
+        assert!(per_epoch.contains_key(&epoch), "{label}: {per_epoch:?}");
+        assert!(
+            per_epoch.values().all(|n| *n == 1),
+            "{label}: one EPOCH per epoch: {per_epoch:?}"
+        );
+        r.give_up_lease();
+        r.close();
+        drop(at);
+        let store = real::lock(&r.store).clone().expect("the engine's store");
+        let pins = lunix_iface::store::VolumeDir::local_pins(&store)
+            .expect("pins")
+            .expect("pins were stored");
+        assert_eq!(pins.max_epoch, epoch, "{label}: max_epoch");
+        assert_eq!(
+            lunix_iface::store::VolumeDir::rollback_floor(&store)
+                .expect("floor")
+                .expect("a floor")
+                .max_commit_seq,
+            CommitSeq(t + 2),
+            "{label}: the floor is at the new EPOCH"
+        );
+    }
+}
+
+#[test]
+fn attach_after_a_failed_confirm_converges() {
+    for point in ["epoch.after_local_write", "epoch.after_floor", "confirm"] {
+        for next in [Next::SameHost, Next::SecondHost] {
+            failed_attach_converges(point, next);
+        }
+    }
+}
+
 // ------------------------------------------------------------------ S2
 
 use lunix_iface::clock::ManualClock;
