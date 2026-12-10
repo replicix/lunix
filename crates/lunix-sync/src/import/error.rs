@@ -111,6 +111,13 @@ pub enum ImportError {
         #[source]
         source: std::io::Error,
     },
+    /// Another process holds a lock the import needs: the scratch lock (an
+    /// import of this uuid is running) or the family lock (a key change).
+    #[error("busy: {what}")]
+    Busy {
+        /// The lock.
+        what: &'static str,
+    },
     /// An injected crash point.
     #[error("crash point: {0}")]
     Point(#[source] Error),

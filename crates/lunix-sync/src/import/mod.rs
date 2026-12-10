@@ -9,24 +9,40 @@
 //! | `chain` | step 2: discover and verify the window |
 //! | `config` | step 3: the newest CONFIG |
 //! | `authority` | step 3: the authority check |
+//! | `scratch` | the scratch lock and the family lock |
+//! | `build` | step 6: the local half, renamed into place |
 //!
 //! [`admit`] runs steps 0 to 3: everything an import decides from the bucket
 //! before it writes a byte locally. It reads the bucket only: no write, no
 //! `lease`, no segment or map read, and two LISTs of `commits/` at most (D9).
 
+/// A crash point: the process-level `crashpoint!` (compiled out unless the
+/// `crashpoints` feature is on), then the test hook, whose `Err` is the
+/// process death.
+macro_rules! point {
+    ($pts:expr, $name:literal) => {{
+        lunix_iface::crashpoint!($name);
+        $pts.hit($name).map_err($crate::import::ImportError::Point)
+    }};
+}
+
 mod authority;
+mod build;
 mod chain;
 mod config;
 pub mod error;
 pub mod points;
 mod policy;
 pub mod request;
+mod scratch;
 
 use lunix_crypto::VolumeCrypto;
 use lunix_format::commit::ConfigCommit;
 use lunix_format::local::Pin;
 use lunix_format::volume::VolumeDescriptor;
-use lunix_format::{CommitSeq, RunId, SegId};
+use std::path::PathBuf;
+
+use lunix_format::{CommitSeq, RunId, SegId, VolumeUuid};
 
 pub use error::{ImportError, LocalKeyringFault};
 pub use points::{ImportPoints, NoImportPoints, POINTS};
@@ -152,5 +168,41 @@ pub fn admit(req: &ImportRequest<'_>, ports: &ImportPorts<'_>) -> Result<Admitte
         policy,
         chained,
         config,
+    })
+}
+
+/// What an import made.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Imported {
+    /// The volume.
+    pub volume: VolumeUuid,
+    /// Its directory, `D/<uuid>`.
+    pub dir: PathBuf,
+    /// An earlier run had already renamed the directory; this run finished
+    /// it (Q11).
+    pub resumed: bool,
+}
+
+/// Imports `req.volume` from the bucket: admits it, then builds the local
+/// half under the scratch lock, which is held until the function returns
+/// (S6). Runs on a plain thread (rule 1).
+///
+/// # Errors
+/// [`ImportError`]. Before the rename an error leaves at most a scratch
+/// directory and the family keyring; nothing is a volume.
+pub fn import(req: &ImportRequest<'_>, ports: &ImportPorts<'_>) -> Result<Imported, ImportError> {
+    if req.at_commit.is_some() {
+        return Err(ImportError::Unsupported {
+            what: "import at a commit (phase 4)",
+        });
+    }
+    let scratch = scratch::ScratchLock::take(req.dir, &req.volume)?;
+    let json = build::settings(req, scratch.final_dir())?;
+    let admitted = admit(req, ports)?;
+    build::build(req, &admitted, ports, &scratch, &json)?;
+    Ok(Imported {
+        volume: req.volume,
+        dir: scratch.final_dir().to_path_buf(),
+        resumed: false,
     })
 }

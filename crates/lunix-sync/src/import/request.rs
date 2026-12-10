@@ -6,6 +6,7 @@ use lunix_crypto::keyring::Unlock;
 use lunix_format::local::{Pin, VolumeJson};
 use lunix_format::{CommitSeq, VolumeUuid};
 use lunix_s3::Backend;
+use lunix_store::StoreOptions;
 
 use super::points::ImportPoints;
 
@@ -53,4 +54,10 @@ pub struct ImportPorts<'a> {
     pub backend: &'a Backend,
     /// The crash-point hook.
     pub points: &'a dyn ImportPoints,
+    /// The options the new local volume is created with. Its [`FsOps`]
+    /// (`StoreOptions::fs`) also carries every durability call the build
+    /// makes itself, so a test sees them in order.
+    ///
+    /// [`FsOps`]: lunix_store::FsOps
+    pub store: StoreOptions,
 }

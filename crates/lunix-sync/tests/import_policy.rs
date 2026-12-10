@@ -36,6 +36,7 @@ fn run(w: &World, req: &ImportRequest<'_>) -> Result<Admitted, ImportError> {
         &ImportPorts {
             backend: &w.root,
             points: &NoImportPoints,
+            store: lunix_store::StoreOptions::default(),
         },
     )
 }

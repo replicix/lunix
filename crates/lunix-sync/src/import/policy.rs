@@ -98,7 +98,7 @@ fn mode_name(mode: CryptoMode) -> &'static str {
 /// The local family keyring of `desc`: `Ok(None)` only when the file does not
 /// exist. A file that exists and does not decode is
 /// [`ImportError::LocalKeyringRejected`], never absent (S7).
-fn local_keyring(
+pub(crate) fn local_keyring(
     dir: &Path,
     desc: &VolumeDescriptor,
 ) -> Result<Option<(Vec<u8>, u64)>, ImportError> {
