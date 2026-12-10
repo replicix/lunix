@@ -20,10 +20,10 @@ use lunix_cache::slab::{InsertOutcome, Origin};
 use lunix_format::local::OnFull;
 use lunix_format::{SegId, TimeMs};
 use lunix_iface::clock::ManualClock;
-use lunix_iface::store::SegmentStore;
 use lunix_iface::space::{
     Freed, LadderStep, LadderStepKind, ReserveOutcome, SpaceGate, SpaceKind, Urgency, WaiterState,
 };
+use lunix_iface::store::SegmentStore;
 use lunix_s3fault::OpKind;
 use lunix_space::{LunixSpace, SimFs, SpaceConfig};
 use lunix_testkit::space::{MemSpace, MemSpaceConfig};
@@ -258,17 +258,11 @@ fn register_logged(
     };
     gate.register(
         LadderStepKind::EvictCache,
-        mk(
-            "evict_cache",
-            Some(Box::new(EvictCacheStep::new(ev))),
-        ),
+        mk("evict_cache", Some(Box::new(EvictCacheStep::new(ev)))),
     );
     gate.register(
         LadderStepKind::EvictSynced,
-        mk(
-            "evict_synced",
-            Some(Box::new(EvictSyncedStep::new(ev))),
-        ),
+        mk("evict_synced", Some(Box::new(EvictSyncedStep::new(ev)))),
     );
     gate.register(LadderStepKind::Compact, mk("compact", None));
     (log, rx)
@@ -585,7 +579,10 @@ fn the_trickle_works_under_paced_writes() {
     };
     assert_eq!(w.state(), WaiterState::Pending);
     let snap = gate.snapshot();
-    assert!(snap.waiters > 0 && snap.throttle.space_waiters == 0, "{snap:?}");
+    assert!(
+        snap.waiters > 0 && snap.throttle.space_waiters == 0,
+        "{snap:?}"
+    );
     let (ev, _g) = r.evictor(Role::Cache, SLEEPY);
     let Freed(got) = ev.trickle_tick().expect("tick");
     assert!(got > 0, "the trickle gave way to a paced write");
@@ -602,7 +599,8 @@ fn the_gate_and_the_evictor_do_not_keep_each_other_alive() {
     // without `LunixSpace::shutdown`, and its trickle thread would live on.
     use lunix_iface::space::Ladder;
     let f = &cells()[0];
-    let gate = real_gate(20 * (PER_FILE * (EH + u64::from(f.mode.extent_ovh()) + u64::from(CLEN)) + FH));
+    let gate =
+        real_gate(20 * (PER_FILE * (EH + u64::from(f.mode.extent_ovh()) + u64::from(CLEN)) + FH));
     let r = rig(f, gate.clone());
     let (ev, guard) = r.evictor(Role::Cache, Duration::from_millis(5));
     ev.register(&*gate as &dyn Ladder);
@@ -614,7 +612,9 @@ fn the_gate_and_the_evictor_do_not_keep_each_other_alive() {
         weak.strong_count() == 0
     });
     // The gate is still up and its steps are dead letters.
-    let _w = gate.reserve(SpaceKind::Segments, 1 << 40, None).expect("reserve");
+    let _w = gate
+        .reserve(SpaceKind::Segments, 1 << 40, None)
+        .expect("reserve");
     gate.shutdown();
 }
 
@@ -696,7 +696,10 @@ fn dropping_the_evictor_never_waits_for_the_trickle() {
     let returned = rx.recv_timeout(Duration::from_secs(10));
     // Release first: a failing run must not hang the test.
     rtx.send(()).ok();
-    assert!(returned.is_ok(), "dropping the evictor waited for the trickle");
+    assert!(
+        returned.is_ok(),
+        "dropping the evictor waited for the trickle"
+    );
     dropper.join().expect("dropper");
     wait_until("the evictor is gone", || weak.strong_count() == 0);
 }

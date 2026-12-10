@@ -659,9 +659,7 @@ fn stack_cache_smaller_than_data() {
             cmd.env("MALLOC_ARENA_MAX", "1")
                 .env("MALLOC_MMAP_THRESHOLD_", "262144");
         }
-        let st = cmd
-            .status()
-            .expect("run the test in a child process");
+        let st = cmd.status().expect("run the test in a child process");
         assert!(st.success(), "the stack test failed in its child: {st:?}");
         return;
     }
