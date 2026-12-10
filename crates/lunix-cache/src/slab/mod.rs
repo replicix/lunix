@@ -299,7 +299,7 @@ fn bump(c: &AtomicU64) {
 }
 
 /// Length of the entry a key implies, header included.
-fn entry_len(key: &Key, ovh: u32) -> Option<u64> {
+pub(crate) fn entry_len(key: &Key, ovh: u32) -> Option<u64> {
     key.payload_len(ovh)
         .map(|p| ENTRY_HEADER_LEN as u64 + u64::from(p))
 }
@@ -604,6 +604,12 @@ impl Slab {
             // slow.
             if let Err(e) = slab.checkpoint() {
                 tracing::warn!(error = %e, "slab: no checkpoint after recovery");
+                // The old checkpoint stays on disk, and it may name bytes the
+                // recovery just cut off. Later appends would then put entries
+                // where it says an entry ends, and the next open would start
+                // its tail scan inside one (review 30 N6). With no checkpoint
+                // the next open scans every file from its start.
+                slab.drop_stale_checkpoint();
             }
         }
         Ok(slab)
@@ -935,6 +941,26 @@ impl Slab {
         self.dir.join(file_name(n))
     }
 
+    /// Every indexed entry with the bytes it takes in its file (header
+    /// included), oldest first: by file number, then by offset. File numbers
+    /// are never reused and appends go to the newest file, so this is the order
+    /// of insertion; a rewrite gives the entries it keeps the age of the copy.
+    /// Eviction rebuilds its policy from it at start (M12).
+    pub fn entries_by_age(&self) -> Vec<(Key, u64)> {
+        let ovh = self.cfg.ovh;
+        let mut rows: Vec<(u32, u64, Key, u64)> = {
+            let st = lock(&self.state);
+            // The index holds only keys whose length was valid when they were
+            // inserted, so `entry_len` always answers.
+            st.index
+                .iter()
+                .filter_map(|(k, loc)| entry_len(k, ovh).map(|len| (loc.file, loc.off, *k, len)))
+                .collect()
+        };
+        rows.sort_unstable_by_key(|(file, off, _, _)| (*file, *off));
+        rows.into_iter().map(|(_, _, k, len)| (k, len)).collect()
+    }
+
     /// The figures.
     pub fn stats(&self) -> SlabStats {
         let mut s = SlabStats::default();
@@ -973,6 +999,94 @@ impl Slab {
             let st = lock(&self.state);
             self.plan(&st, active)
         };
+        self.run_plan(plan)
+    }
+
+    /// Reclaims the space of at most one file even when it is above the 25 %
+    /// line, for eviction (M12): the eviction step removes entries by policy
+    /// order, and a file that still holds a quarter or more live entries is
+    /// never rewritten by [`maintain_step`](Self::maintain_step), so the bytes
+    /// of the entries removed from it do not come back.
+    ///
+    /// Call it when the removed bytes reached `need` and the bytes released
+    /// stayed below it, not before: the plain step already deletes every file
+    /// with no live entry. `need` is the bytes still wanted; `max_copy` bounds the
+    /// live bytes of the file to copy (a file above it is skipped, Opus S3). The
+    /// step deletes a file no entry names (as `maintain_step` does), else it copies the file
+    /// with the lowest share of live bytes (the most freed per byte copied),
+    /// and a file is a candidate only when its dead part is at least the
+    /// smallest entry (the entry header and the extent overhead): a file that
+    /// frees less is not copied at all. Nothing is copied for `need == 0`. The
+    /// caller repeats while it needs more, so the copying stops when `need` is
+    /// reached. Everything else is as for `maintain_step`: the newest file that
+    /// takes appends is never touched, and a crash leaves both files or one.
+    ///
+    /// # Errors
+    /// The host error or the gate's; the slab stays consistent.
+    pub fn maintain_step_forced(&self, need: u64, max_copy: u64) -> Result<Maintained> {
+        if need == 0 {
+            return Ok(Maintained::Idle);
+        }
+        let _one = lock(&self.maint);
+        let plan = {
+            let app = lock(&self.append);
+            let active = app.active_file();
+            let st = lock(&self.state);
+            self.plan_forced(&st, active, max_copy)
+        };
+        self.run_plan(plan)
+    }
+
+    /// The forced plan: a file no entry names goes first (it costs nothing),
+    /// then the file with the lowest live share among those whose dead part
+    /// is at least one entry and whose live part is at most `max_copy`.
+    fn plan_forced(&self, st: &State, active: Option<u32>, max_copy: u64) -> Plan {
+        let first = self.plan(st, active);
+        if matches!(first, Plan::Delete(_)) {
+            return first;
+        }
+        let smallest = u64::try_from(ENTRY_HEADER_LEN)
+            .unwrap_or(u64::MAX)
+            .saturating_add(u64::from(self.cfg.ovh));
+        let mut sparsest: Option<(u32, u64, u64)> = None;
+        for (n, f) in &st.files {
+            if Some(*n) == active {
+                continue;
+            }
+            let kept = f.live.saturating_add(FILE_HEADER_LEN);
+            // A file whose live part is above the copy bound is not worth
+            // its copy now: its dead part grows with the next removals.
+            if f.len.saturating_sub(kept) < smallest || f.live > max_copy {
+                continue;
+            }
+            let sparser = sparsest.is_none_or(|(_, live, len)| {
+                u128::from(f.live) * u128::from(len) < u128::from(live) * u128::from(f.len)
+            });
+            if sparser {
+                sparsest = Some((*n, f.live, f.len));
+            }
+        }
+        sparsest.map_or(Plan::Idle, |(n, _, _)| Plan::Rewrite(n))
+    }
+
+    /// Removes the checkpoint file after a recovery whose own checkpoint could
+    /// not be written. Best effort: a removal that fails is logged, and the
+    /// next open then finds the old checkpoint as before.
+    fn drop_stale_checkpoint(&self) {
+        match self.io.remove(&self.dir.join(INDEX_FILE)) {
+            Ok(()) => {
+                if let Err(e) = self.io.sync_dir(&self.dir) {
+                    tracing::warn!(error = %e, "slab: cannot sync the directory after removing a stale checkpoint");
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                tracing::warn!(error = %e, "slab: cannot remove a stale checkpoint");
+            }
+        }
+    }
+
+    fn run_plan(&self, plan: Plan) -> Result<Maintained> {
         match plan {
             Plan::Idle => Ok(Maintained::Idle),
             Plan::Delete(file) => {

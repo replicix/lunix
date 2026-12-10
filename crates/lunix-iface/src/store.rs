@@ -31,10 +31,10 @@ use std::sync::Arc;
 use lunix_format::gcfile::Condemned;
 use lunix_format::local::{CheckpointSlot, DeviceRecord, LocalPins, RollbackFloor, VolumeJson};
 use lunix_format::node::NodeLoc;
-use lunix_format::segment::FooterBody;
+use lunix_format::segment::{FooterBody, TRAILER_LEN};
 use lunix_format::{ChunkId, CommitSeq, Hint, ObjId, PackId, SegId, TimeMs, VolumeUuid};
 
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::journal::WriteSeqRange;
 
 /// Allocates object ids (segments, map packs, index runs share one counter,
@@ -239,6 +239,24 @@ pub trait SegmentStore: Send + Sync {
     /// `NotFound`. The short grace of condemned segments under pressure
     /// (ADR-32 amendment) relies on this.
     fn delete(&self, seg: SegId) -> Result<u64>;
+
+    /// The raw 64-byte trailer and the raw footer envelope of a sealed local
+    /// segment, as the file holds them (checked only for length bounds; the
+    /// caller authenticates them as a footer). Eviction writes them as the
+    /// segment's footer sidecar before it unlinks the file.
+    ///
+    /// The default is `Unsupported`: a store that cannot say falls back to the
+    /// caller's other way (reading through an extent's file). A store whose
+    /// segment is not sealed here answers `NotFound`.
+    ///
+    /// # Errors
+    /// `Unsupported` (the default), `NotFound`, `Corrupt`, `Io`.
+    fn segment_tail(&self, seg: SegId) -> Result<([u8; TRAILER_LEN], Vec<u8>)> {
+        let _ = seg;
+        Err(Error::Unsupported {
+            what: "segment_tail",
+        })
+    }
 }
 
 /// Footers by segment, as the index needs them for `catch_up` and `rebuild`.

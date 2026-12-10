@@ -568,6 +568,9 @@ impl SegmentStore for LocalVolume {
     fn list_local(&self) -> Result<Vec<SegmentInfo>> {
         SegmentStore::list(self)
     }
+    fn segment_tail(&self, seg: ObjId) -> Result<([u8; TRAILER_LEN], Vec<u8>)> {
+        LocalVolume::segment_tail(self, seg)
+    }
     fn open_segment(&self) -> Result<Box<dyn SegmentWriter>> {
         let w = ContainerWriter::start(self.inner.clone(), ContainerKind::Segment)?;
         Ok(Box::new(SegWriter(w)))

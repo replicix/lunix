@@ -11,12 +11,14 @@
 //! Lock order: the persist gate, then the flight map, then a slab / inventory
 //! / sidecar lock (the slab `state`, the `SegGens` mutex), then the space
 //! gate's mutex, which is a leaf. The inserts call `try_charge` with
-//! the persist gate held for reading (never with a slab lock held); that is
-//! safe because the gate's `try_charge` and `release` take its state mutex for
-//! a ledger edit only and call nothing while they hold it, and its ladder
-//! steps run with that mutex dropped. So a step that takes the persist gate
-//! for writing (M12's `EvictCache` through `delete` or `reset`) cannot close a
-//! cycle with an insert. That property of `lunix-space` must stay: a step is
+//! the persist gate held for reading (never with a slab lock held), and the
+//! sidecar put of an eviction calls `charge` the same way; that is
+//! safe because the gate's `try_charge`, `charge` and `release` take its state
+//! mutex for a ledger edit only and call nothing while they hold it, and its
+//! ladder steps run with that mutex dropped. So a step that takes the persist
+//! gate (M12's evict door holds it for reading across its writes and the
+//! unlink; `delete` and `reset` take it for writing) cannot close a cycle with
+//! an insert. The door releases space after it dropped the gate. That property of `lunix-space` must stay: a step is
 //! never called from inside `reserve`, `charge`, `try_charge` or `release`.
 //! `reject_key` takes the flight map under the persist gate held for writing,
 //! and `join_or_create` takes the slab `state` lock and the `SegGens` mutex
@@ -35,7 +37,9 @@
 //! stops it instead of finding nothing to remove.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{
+    Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard,
+};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -43,8 +47,9 @@ use lunix_format::segment::ContainerKind;
 use lunix_format::{Hint, ObjId};
 use lunix_iface::clock::Clock;
 use lunix_iface::crypto::{ExtentCodec, MetaCodec};
+use lunix_iface::space::SpaceGate;
 use lunix_iface::store::{PackRead, SegmentStore};
-use lunix_iface::sync::AuthorityState;
+use lunix_iface::sync::{AuthorityState, FenceState};
 use lunix_iface::{Error, Result};
 use tokio::runtime::Handle;
 use tokio::sync::mpsc;
@@ -59,7 +64,7 @@ use super::fetch::{timeout_error, Fetcher};
 use super::flight::{FlightMap, Item, Join, SegGens, SegToken};
 use super::stats::{bump, Counters};
 use super::verify::{check_data, check_node, VerifyError};
-use super::TierConfig;
+use super::{CacheEvents, TierConfig};
 
 pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
@@ -162,6 +167,20 @@ impl Grace {
         past
     }
 
+    /// True while this owner's lease is `Live` and its own clock is before
+    /// `valid_until`. The clock is compared here and not left to the fence
+    /// state, which another thread sets only after it wakes (the write path
+    /// does the same). A missing `valid_until` is not live: eviction fails
+    /// closed. The door calls it with the persist gate held, so an
+    /// `AuthorityState` implementation must never wait on a tier lock.
+    pub(crate) fn lease_live(&self) -> bool {
+        matches!(self.state.fence(), FenceState::Live)
+            && self
+                .state
+                .valid_until()
+                .is_some_and(|v| self.clock.monotonic() < v)
+    }
+
     pub(crate) fn remote_trusted(&self) -> bool {
         self.trusted.load(Ordering::Acquire)
     }
@@ -187,6 +206,8 @@ pub(crate) struct Core {
     pub(crate) rebuild: Mutex<()>,
     pub(crate) gate: RwLock<()>,
     pub(crate) reset_gen: AtomicU64,
+    pub(crate) events: OnceLock<Arc<dyn CacheEvents>>,
+    pub(crate) space: Arc<dyn SpaceGate>,
     pub(crate) grace: Grace,
     pub(crate) rt: Handle,
 }
@@ -213,6 +234,9 @@ impl Core {
         match self.local.read_extent(hint, out) {
             Ok(()) => {
                 bump(&self.counters.local_hits);
+                if let Some(ev) = self.events.get() {
+                    ev.local_hit(hint.seg);
+                }
                 return Ok(true);
             }
             Err(Error::NotFound { .. }) => {}
@@ -238,6 +262,9 @@ impl Core {
         };
         if hit {
             bump(&self.counters.slab_hits);
+            if let Some(ev) = self.events.get() {
+                ev.slab_hit(key);
+            }
         }
         hit
     }
@@ -279,7 +306,14 @@ impl Core {
         } else {
             crate::slab::Origin::Demand
         };
-        let _outcome = r.slab.insert_as(*f.key(), bytes, origin);
+        let outcome = r.slab.insert_as(*f.key(), bytes, origin);
+        if outcome == crate::slab::InsertOutcome::Stored {
+            if let (Some(ev), Some(len)) =
+                (self.events.get(), crate::slab::entry_len(f.key(), self.ovh))
+            {
+                ev.inserted(f.key(), len, origin);
+            }
+        }
     }
 
     /// A reader refused the bytes of `key` (R1, R2): stops an insert of them
@@ -293,7 +327,11 @@ impl Core {
         self.flights.reject(key);
         // Best effort: a copy that stays is refused again by the same check
         // on its next read.
-        let _removed = r.slab.remove(key);
+        if r.slab.remove(key) {
+            if let Some(ev) = self.events.get() {
+                ev.removed(key);
+            }
+        }
     }
 
     /// True while a flight that started in reset generation `reset_gen` with

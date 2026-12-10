@@ -97,6 +97,41 @@ counters! {
     prefetch_used_bytes,
     /// Bytes of `prefetch_wasted`.
     prefetch_wasted_bytes,
+    /// Local segments evicted (M12): sidecar and record durable, file unlinked.
+    evicted_segments,
+    /// Bytes the unlinks of `evicted_segments` freed.
+    evicted_bytes,
+    /// Evictions skipped: the segment has no local file.
+    evict_skipped_not_local,
+    /// Evictions skipped: the local footer or the raw tail could not be read or
+    /// did not authenticate, or the segment has no extent to locate it by.
+    evict_skipped_footer,
+    /// Evictions refused: a sidecar that opens holds other bytes than the
+    /// local file's footer (M12, Fable S4).
+    evict_refused_footer_mismatch,
+    /// Evictions stopped: the segment was deleted since the ticket.
+    evict_skipped_condemned,
+    /// Evictions stopped: the tier was reset since the ticket.
+    evict_skipped_reset,
+    /// Evictions stopped: the lease was not `Live`, or past `valid_until`.
+    evict_skipped_lease,
+    /// Evictions skipped: the bucket is not trusted (past the fence grace).
+    evict_skipped_untrusted,
+    /// Sidecar or inventory writes of an eviction that failed (the file stays).
+    evict_write_failures,
+    /// Evictions skipped: a host error on this segment alone (the batch went on).
+    evict_skipped_io,
+    /// Evictions skipped: the ticket carries no proof of the local size.
+    evict_skipped_unproven,
+    /// Evictions stopped: the segment's `Evicted` record was gone at the unlink.
+    evict_skipped_no_record,
+    /// Unlinks that failed with the file still there.
+    evict_unlink_failures,
+    /// Unlinks whose directory sync failed after the file was gone: the bytes
+    /// were released, the removal may not be durable.
+    evict_unlink_unsynced,
+    /// Milliseconds the door waited for the persist gate.
+    evict_waited_ms,
 }
 
 /// Counts one event.

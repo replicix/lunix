@@ -1,0 +1,2 @@
+web_0 chunk 16384: 2029945 lines (0 unparsable), 620075 events, 983 sealed segments
+web_0 chunk 65536: 2029945 lines (0 unparsable), 600052 events, 2122 sealed segments
