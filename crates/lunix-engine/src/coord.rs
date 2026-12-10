@@ -366,6 +366,9 @@ impl SegmentStore for SealStamp<'_> {
     fn list_local(&self) -> Result<Vec<SegmentInfo>> {
         self.inner.list_local()
     }
+    fn has_remote_tier(&self) -> bool {
+        self.inner.has_remote_tier()
+    }
     fn open_segment(&self) -> Result<Box<dyn SegmentWriter>> {
         let inner = self.inner.open_segment()?;
         Ok(Box::new(StampedWriter {
@@ -1889,6 +1892,9 @@ mod seal_stamp_tests {
                 size_bytes: 10,
             }])
         }
+        fn has_remote_tier(&self) -> bool {
+            true
+        }
         fn size(&self, _seg: SegId) -> Result<Option<u64>> {
             Ok(None)
         }
@@ -1928,6 +1934,10 @@ mod seal_stamp_tests {
             stamped.list_local().expect("list_local").len(),
             1,
             "the local listing must not be the full one"
+        );
+        assert!(
+            stamped.has_remote_tier(),
+            "the stamped store must report the tier of the store it wraps"
         );
         stamped.reject_extent(&hint);
         assert_eq!(*probe.rejected.lock().expect("probe lock"), vec![hint]);
