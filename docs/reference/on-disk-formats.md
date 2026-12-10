@@ -1569,6 +1569,7 @@ set, ADR-24); it is replaced atomically.
 | `version` | integer | 1 | 1 | |
 | `name` | string | — | 1 ..= 64 of `[A-Za-z0-9._-]` | |
 | `directory` | string | — | absolute path | |
+| `tier` | string | `"store"` | `store`, `cache` | FZ2: the role of the local store. A created volume is `store`, an imported one `cache`. An absent key or any other value reads as `store` |
 | `space.free_floor` | integer (bytes) or string `"N%"` | `"10%"` | | DESIGN §2 |
 | `space.on_full` | string | `"wait"` | `wait`, `error` | |
 | `space.full_timeout_ms` | integer or null | null | ≥ 1 | the longest a write waits at the limit before `ENOSPC`; null means the daemon's `full_timeout_ms` (60 000 by default), never "for ever" (ADR-32, FREEZE rule change F1) |
@@ -1577,6 +1578,8 @@ set, ADR-24); it is replaced atomically.
 | `space.headroom` | integer | 268 435 456 | bytes | plan M8 |
 | `commit.interval_ms` | integer | 30 000 | ≥ 1 000 | `T` |
 | `commit.dirty_bytes` | integer | 1 073 741 824 | ≥ 1 MiB | `B` |
+| `commit.unsynced_max` | integer | 4 294 967 296 | ≥ 1 | FZ2: `B_max` in bytes, the unsynced cap (plan 02 G2); 0 is refused |
+| `lease.ttl_ms` | integer | 90 000 | ≥ 1 | FZ2: the lease TTL of this volume (plan 02 G6) |
 | `retain_last` | integer | 2 | 1 ..= 1 000 | D15; 1 leaves nothing for `--truncate-tip` |
 | `gc_grace_ms` | integer | 60 000 | ≥ 10 000 + 2 × `read_timeout_ms` | M17, review 2 N6 |
 | `read_timeout_ms` | integer | 10 000 | ≥ 1 000 | review 2 N6 |

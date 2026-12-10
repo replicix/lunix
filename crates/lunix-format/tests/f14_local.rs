@@ -597,3 +597,93 @@ fn version_is_required_in_both_json_files() {
     let reg = common::golden_text_read("14-volumes.json");
     assert!(VolumesJson::from_json(&reg.replace("  \"version\": 1,\n", "")).is_err());
 }
+
+// ---------------------------------------------------------------------------
+// FZ2 keys: tier, commit.unsynced_max, lease.ttl_ms
+
+fn vj_text_with(edit: impl Fn(&mut serde_json::Value)) -> String {
+    let mut v: serde_json::Value =
+        serde_json::from_str(&vj().to_json_pretty().unwrap()).expect("canonical json");
+    edit(&mut v);
+    v.to_string()
+}
+
+#[test]
+fn fz2_keys_defaults_and_roundtrip() {
+    let v = vj();
+    assert_eq!(v.tier, Tier::Store);
+    assert_eq!(v.commit.unsynced_max, 4 << 30);
+    assert_eq!(v.lease.ttl_ms, 90_000);
+    let text = v.to_json_pretty().unwrap();
+    assert!(text.contains("\"tier\": \"store\""));
+    assert!(text.contains("\"unsynced_max\": 4294967296"));
+    assert!(text.contains("\"ttl_ms\": 90000"));
+    let mut c = vj();
+    c.tier = Tier::Cache;
+    c.commit.unsynced_max = 1;
+    c.lease.ttl_ms = 5;
+    let t = c.to_json_pretty().unwrap();
+    assert!(t.contains("\"tier\": \"cache\""));
+    assert_eq!(VolumeJson::from_json(&t).unwrap(), c);
+}
+
+#[test]
+fn fz2_tier_absent_or_unknown_reads_as_store() {
+    let absent = vj_text_with(|v| {
+        v.as_object_mut().unwrap().remove("tier");
+    });
+    assert_eq!(VolumeJson::from_json(&absent).unwrap().tier, Tier::Store);
+    for odd in [
+        serde_json::json!("Cache"),
+        serde_json::json!("future"),
+        serde_json::json!(""),
+        serde_json::json!(7),
+        serde_json::json!(null),
+    ] {
+        let t = vj_text_with(|v| v["tier"] = odd.clone());
+        assert_eq!(
+            VolumeJson::from_json(&t).expect("unknown tier parses").tier,
+            Tier::Store,
+            "{odd}"
+        );
+    }
+    let cache = vj_text_with(|v| v["tier"] = serde_json::json!("cache"));
+    assert_eq!(VolumeJson::from_json(&cache).unwrap().tier, Tier::Cache);
+}
+
+#[test]
+fn fz2_keys_absent_take_defaults_and_bad_values_are_refused() {
+    let old = vj_text_with(|v| {
+        v["commit"].as_object_mut().unwrap().remove("unsynced_max");
+        v.as_object_mut().unwrap().remove("lease");
+    });
+    let parsed = VolumeJson::from_json(&old).expect("absent FZ2 keys default");
+    assert_eq!(parsed.commit.unsynced_max, 4 << 30);
+    assert_eq!(parsed.lease.ttl_ms, 90_000);
+
+    let refuse = |what: &str, edit: &dyn Fn(&mut serde_json::Value)| {
+        assert!(
+            VolumeJson::from_json(&vj_text_with(edit)).is_err(),
+            "{what}"
+        );
+    };
+    refuse("unsynced_max 0", &|v| {
+        v["commit"]["unsynced_max"] = 0.into()
+    });
+    refuse("unsynced_max negative", &|v| {
+        v["commit"]["unsynced_max"] = (-1).into()
+    });
+    refuse("unsynced_max text", &|v| {
+        v["commit"]["unsynced_max"] = "4G".into()
+    });
+    refuse("ttl_ms 0", &|v| v["lease"]["ttl_ms"] = 0.into());
+    refuse("ttl_ms text", &|v| v["lease"]["ttl_ms"] = "90s".into());
+    refuse("unknown lease key", &|v| v["lease"]["renew_ms"] = 1.into());
+    refuse("unknown root key", &|v| v["tiers"] = 1.into());
+    let mut v = vj();
+    v.commit.unsynced_max = 0;
+    assert!(v.to_json_pretty().is_err(), "writer refuses 0 too");
+    let mut v = vj();
+    v.lease.ttl_ms = 0;
+    assert!(v.validate().is_err());
+}

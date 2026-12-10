@@ -2,6 +2,7 @@
   "version": 1,
   "name": "vol-1.test",
   "directory": "/var/lib/lunix",
+  "tier": "store",
   "space": {
     "free_floor": "10%",
     "on_full": "wait",
@@ -12,7 +13,11 @@
   },
   "commit": {
     "interval_ms": 30000,
-    "dirty_bytes": 1073741824
+    "dirty_bytes": 1073741824,
+    "unsynced_max": 4294967296
+  },
+  "lease": {
+    "ttl_ms": 90000
   },
   "retain_last": 2,
   "gc_grace_ms": 60000,
