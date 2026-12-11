@@ -451,6 +451,7 @@ fn oracle_with_index(
 #[test]
 fn returning_host_floor_below_deleted_commits_is_notice_or_refusal() {
     use lunix_iface::chain::{hash_at_floor, FloorCause, Link};
+    use lunix_iface::crypto::CommitCodec;
     use lunix_iface::store::CommitStore;
     use remote_common::oracle::commit_key;
     let mut w = World::new(4);

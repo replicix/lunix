@@ -22,7 +22,7 @@ use lunix_format::{
 };
 use lunix_gc::{Gc, GcConfig};
 use lunix_iface::clock::{Clock, ManualClock};
-use lunix_iface::crypto::{EncodingDesc, ExtentCodec};
+use lunix_iface::crypto::{CommitCodec, EncodingDesc, ExtentCodec, MetaCodec, SealedCommit};
 use lunix_iface::gc::{Collector, GcBudget, GcParams, GcProgress, GcState, GcView, Moved, TipInfo};
 use lunix_iface::index::ChunkIndex;
 use lunix_iface::map::{entry_hint, BlockMap, ChunkNo, NodeSource};
@@ -50,6 +50,44 @@ impl Default for Shape {
             chunk: CHUNK,
             mode: CryptoMode::Integrity,
         }
+    }
+}
+
+/// The commit codec of a rig volume: the testkit's or the real keyed one,
+/// behind one concrete type (a caller names the trait to use it, as it did
+/// with the testkit codec before the rig had modes).
+pub struct RigCommitCodec(Arc<dyn CommitCodec>);
+
+impl MetaCodec for RigCommitCodec {
+    fn mode(&self) -> CryptoMode {
+        self.0.mode()
+    }
+    fn seal(&self, kind: lunix_format::ObjectKind, name: &str, body: &[u8]) -> Result<Vec<u8>> {
+        self.0.seal(kind, name, body)
+    }
+    fn open(&self, kind: lunix_format::ObjectKind, name: &str, bytes: &[u8]) -> Result<Vec<u8>> {
+        self.0.open(kind, name, bytes)
+    }
+}
+
+impl CommitCodec for RigCommitCodec {
+    fn seal_commit(&self, commit: &Commit) -> Result<SealedCommit> {
+        self.0.seal_commit(commit)
+    }
+    fn open_commit(&self, seq: CommitSeq, bytes: &[u8]) -> Result<Commit> {
+        self.0.open_commit(seq, bytes)
+    }
+    fn object_hash(&self, bytes: &[u8]) -> [u8; 32] {
+        self.0.object_hash(bytes)
+    }
+    fn verify_chain(
+        &self,
+        store: &dyn CommitStore,
+        tip: CommitSeq,
+        floor: CommitSeq,
+        volume_hash: &[u8; 32],
+    ) -> Result<Commit> {
+        self.0.verify_chain(store, tip, floor, volume_hash)
     }
 }
 
@@ -141,7 +179,7 @@ pub struct Vol {
     pub index: Arc<MemIndex>,
     pub map: Arc<dyn BlockMap>,
     pub codec: Arc<dyn ExtentCodec>,
-    pub commit_codec: Arc<dyn lunix_iface::crypto::CommitCodec>,
+    pub commit_codec: Arc<RigCommitCodec>,
     /// The chunk size and crypto mode of this volume.
     pub shape: Shape,
     pub space: Arc<MemSpace>,
@@ -186,6 +224,7 @@ impl Vol {
             ..MemStoreConfig::default()
         });
         let (codec, commit_codec) = codecs(shape.mode, shape.chunk);
+        let commit_codec = Arc::new(RigCommitCodec(commit_codec));
         let index = Arc::new(MemIndex::new(store.mem_ids()));
         let source: Arc<dyn NodeSource> = Arc::new(store.clone());
         let map: Arc<dyn BlockMap> = Arc::new(

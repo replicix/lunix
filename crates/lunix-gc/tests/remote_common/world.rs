@@ -35,7 +35,7 @@ use lunix_gc::remote::gate::Authority;
 use lunix_gc::remote::ports::WindowFacts;
 use lunix_gc::Gc;
 use lunix_iface::clock::Clock;
-use lunix_iface::crypto::EncodingDesc;
+use lunix_iface::crypto::{CommitCodec, EncodingDesc};
 use lunix_iface::index::ChunkIndex;
 use lunix_iface::map::{entry_hint, ChunkNo};
 use lunix_iface::space::{SpaceGate, SpaceKind};

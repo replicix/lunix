@@ -2917,6 +2917,12 @@ mod tests {
         fn iter_entries(&self, f: &mut dyn FnMut(&IndexedChunk)) -> Result<()> {
             self.inner.iter_entries(f)
         }
+        fn mode(&self) -> lunix_iface::index::IndexMode {
+            self.inner.mode()
+        }
+        fn lost_state(&self) -> bool {
+            self.inner.lost_state()
+        }
     }
 
     /// Review 50: an `Unsupported` answer to a prefix lookup on a volume that

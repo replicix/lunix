@@ -17,6 +17,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use lunix_format::commit::Commit;
 use lunix_format::{CommitSeq, CryptoMode, Epoch, ObjId, TimeMs};
+use lunix_iface::crypto::CommitCodec;
 use lunix_iface::store::{CommitStore, GcStateStore, PackRead, SegmentStore};
 use lunix_iface::sync::CommitPublished;
 use lunix_iface::{Error, Result};
