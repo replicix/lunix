@@ -1087,19 +1087,31 @@ impl TieredPacks {
         Ok(())
     }
 
-    /// Drops what the tier cached for the map pack `pack`: its node entries in
-    /// the slab and its footer sidecar (a pack has no inventory record, D6),
-    /// before the object is deleted from the bucket. Local files are not
-    /// touched. Every step is tried; the first failure is returned and the
-    /// call may be repeated. A tier without a bucket caches nothing: `Ok`.
+    /// Drops what the tier cached for the map pack `pack`, before the object
+    /// is deleted from the bucket: the mark first (under the persist gate, so
+    /// a node or footer fetch that started earlier or starts before the
+    /// object is gone persists nothing), then the node entries in the slab,
+    /// the policy's notice and the footer sidecar. A pack has no inventory
+    /// record, no local file here and no cancel: a failed call leaves the
+    /// mark, and the pack's cache is bypassed until a restart. Every step is
+    /// tried; the first failure is returned and the call may be repeated. A
+    /// tier without a bucket caches nothing: `Ok`.
     ///
     /// # Errors
     /// The host error of the sidecar removal.
     pub fn retire_pack(&self, pack: PackId) -> Result<()> {
-        let Some(r) = &self.shared.core.remote else {
+        let core = &self.shared.core;
+        let Some(r) = &core.remote else {
             return Ok(());
         };
+        {
+            let _w = core::write(&core.gate);
+            core.gens.bump((Kind::Node, pack.raw()));
+        }
         let slab = r.slab.remove_segment(pack.raw());
+        if let Some(ev) = core.events.get() {
+            ev.removed_segment(pack);
+        }
         let side = r.sidecars.remove(pack);
         tracing::debug!(
             pack = pack.raw(),
@@ -1108,6 +1120,15 @@ impl TieredPacks {
         );
         side?;
         Ok(())
+    }
+
+    /// Removes the mark [`retire_pack`](Self::retire_pack) set, once the pack
+    /// is gone from the bucket and no fetch of it is alive; the rule of
+    /// [`TieredSegments::clear_delete_mark`]. `false`: ask again later.
+    #[must_use]
+    pub fn clear_pack_mark(&self, pack: PackId) -> bool {
+        let core = &self.shared.core;
+        core.remote.is_none() || core.gens.clear((Kind::Node, pack.raw()))
     }
 
     /// [`PackRead::read_node`] for a caller on the tier's runtime.

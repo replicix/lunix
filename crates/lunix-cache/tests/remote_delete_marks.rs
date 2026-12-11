@@ -114,3 +114,77 @@ fn ticket_across_retire_and_cancel_is_not_evicted() {
     ));
 }
 
+/// A node fetch that started before `retire_pack` persists nothing, and the
+/// pack's mark is cleared only when no fetch is alive.
+#[tokio::test(start_paused = true)]
+async fn late_node_insert_after_retire_pack_persists_nothing() {
+    let f = fixture(CryptoMode::Integrity, 16 << 10, 3);
+    let bed = Bed::here(&f, Opts::patient());
+    let p = build(&f, ContainerKind::MapPack, obj(5), 5, 3);
+    bed.put(&p).await;
+    bed.fault
+        .script(Select::AnyGet, "", Calls::Every, Fault::Hold);
+    let e = &p.extents[1];
+    let loc = NodeLoc {
+        pack: p.id,
+        off: e.off,
+        len: u32::try_from(e.len).expect("len"),
+    };
+    let t = bed.tier.clone();
+    let read = tokio::spawn(async move { t.packs().read_node_async(loc).await });
+    for _ in 0..100 {
+        if !bed.bucket.held().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    assert!(!bed.bucket.held().is_empty(), "the fetch did not start");
+    let (t, id) = (bed.tier.clone(), p.id);
+    on_thread(move || t.packs().retire_pack(id))
+        .await
+        .expect("retire the pack");
+    assert!(
+        !bed.tier.packs().clear_pack_mark(id),
+        "cleared under a fetch"
+    );
+    bed.fault.release_all();
+    read.await.expect("task").expect("the reader is answered");
+    bed.settle_async().await;
+    assert_eq!(
+        bed.tier.status().slab.expect("slab").entries,
+        0,
+        "a late node insert put the retired pack back"
+    );
+    assert!(bed.tier.packs().clear_pack_mark(id));
+}
+
+#[derive(Debug, Default)]
+struct Gone(Mutex<Vec<SegId>>);
+
+impl CacheEvents for Gone {
+    fn inserted(&self, _: &Key, _: u64, _: lunix_cache::slab::Origin) {}
+    fn slab_hit(&self, _: &Key) {}
+    fn local_hit(&self, _: SegId) {}
+    fn removed(&self, _: &Key) {}
+    fn removed_segment(&self, seg: SegId) {
+        self.0.lock().expect("events").push(seg);
+    }
+    fn reset(&self) {}
+}
+
+/// `retire_pack` tells the policy, as `retire_cache` does.
+#[test]
+fn retire_pack_tells_the_policy() {
+    let f = fixture(CryptoMode::Integrity, 16 << 10, 3);
+    let bed = Bed::sync(&f, Opts::default());
+    let rec = Arc::new(Gone::default());
+    bed.tier.set_events(rec.clone()).expect("events");
+    let p = build(&f, ContainerKind::MapPack, obj(1), 1, 2);
+    bed.put_sync(&p);
+    bed.tier.packs().retire_pack(p.id).expect("retire");
+    assert_eq!(*rec.0.lock().expect("events"), vec![p.id]);
+    let s = build(&f, ContainerKind::Segment, obj(2), 2, 2);
+    bed.put_sync(&s);
+    bed.tier.retire_cache(s.id).expect("retire");
+    assert_eq!(*rec.0.lock().expect("events"), vec![p.id, s.id]);
+}
