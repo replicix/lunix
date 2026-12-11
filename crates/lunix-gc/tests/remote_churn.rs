@@ -5,10 +5,14 @@
 //!   plan (bucket bytes at most `1.6 x L + 64 MiB` after 10 passes).
 //! * `gate_200k_remote_decisions` (ignored; `--ignored`): the 200 000-decision
 //!   gate over 20 seeds x 2 chunk sizes x 3 modes with faults on DELETE and
-//!   LIST. Knobs for a bounded foreground run: `LUNIX_GATE_SEEDS=a..b` (seeds
-//!   of this run, default `0..20`) and `LUNIX_GATE_PER_CELL` (decisions per
-//!   cell, default 1667). Each cell prints one `GATE` line; the totals line is
-//!   `GATE-TOTAL`.
+//!   LIST. A decision is a distinct `(owner epoch, key)` that was sent; resends
+//!   are reported apart. Knobs for a bounded foreground run:
+//!   `LUNIX_GATE_SEEDS=a..b` (seeds of this run, default `0..20`) and
+//!   `LUNIX_GATE_PER_CELL` (decisions per cell, default 1667). Each cell
+//!   prints one `GATE` line; the totals line is `GATE-TOTAL`. A split run
+//!   asserts its own cell count and its own decisions floor; the full gate is
+//!   the 120 cells of seeds `0..20`, and the sum of the `GATE-TOTAL` lines of
+//!   the split runs is its total.
 //! * `gate_runner_*`: the runner on a few cells in the normal test run, and
 //!   (with `--features mutate`) a gate switched off that the runner must see.
 
@@ -53,19 +57,22 @@ fn seed_range() -> std::ops::Range<u64> {
 fn report(c: &remote_common::gate::Cell) {
     let shape = c.shape.expect("shape");
     println!(
-        "GATE seed={} chunk={} mode={:?} decisions={} recounts={} live_deletions={} applied={} \
-         faults[status,timeout,applied_then,hold]={:?} lists_failed={} held_landed={} \
-         takeovers={} restarts={}",
+        "GATE seed={} chunk={} mode={:?} decisions={} resends={} recounts={} live_deletions={} \
+         applied={} faults[status,timeout,applied_then,hold]={:?} lists_failed={} \
+         held_landed={} held_at_end={} lagged={} takeovers={} restarts={}",
         c.seed,
         shape.chunk,
         shape.mode,
         c.decisions,
+        c.resends,
         c.recounts,
         c.live_deletions,
         c.applied,
         c.faults,
         c.lists_failed,
         c.held_landed,
+        c.held_at_end,
+        c.lagged,
         c.takeovers,
         c.restarts
     );
@@ -99,6 +106,11 @@ fn gate_runner_smoke_over_every_shape() {
         t.applied > 0,
         "state exists: the bucket saw applied DELETEs"
     );
+    assert!(t.lagged > 0, "state exists: the publisher lagged");
+    assert!(
+        t.lists_failed > 0,
+        "state exists: a LIST failed (met, not only scheduled)"
+    );
 }
 
 /// The full gate (design 16). `cargo test -p lunix-gc --test remote_churn
@@ -108,20 +120,24 @@ fn gate_runner_smoke_over_every_shape() {
 #[ignore = "the 200 000-decision gate; run with --ignored"]
 fn gate_200k_remote_decisions() {
     let seeds = seed_range();
-    let full = seeds == (0..GATE_SEEDS) && env_u64("LUNIX_GATE_PER_CELL").is_none();
     let per_cell = env_u64("LUNIX_GATE_PER_CELL")
         .unwrap_or_else(|| GATE_DECISIONS.div_ceil(GATE_SEEDS * shapes().len() as u64));
+    let n_seeds = seeds.end.saturating_sub(seeds.start);
     let t = run_cells(seeds, per_cell);
     println!(
-        "GATE-TOTAL cells={} decisions={} recounts={} live_deletions={} applied={} \
-         faults[status,timeout,applied_then,hold]={:?} lists_failed={} takeovers={}",
+        "GATE-TOTAL cells={} decisions={} resends={} recounts={} live_deletions={} applied={} \
+         faults[status,timeout,applied_then,hold]={:?} lists_failed={} held_at_end={} \
+         lagged={} takeovers={}",
         t.cells,
         t.decisions,
+        t.resends,
         t.recounts,
         t.live_deletions,
         t.applied,
         t.faults,
         t.lists_failed,
+        t.held_at_end,
+        t.lagged,
         t.takeovers
     );
     assert_eq!(t.live_deletions, 0, "a live object was deleted");
@@ -130,12 +146,27 @@ fn gate_200k_remote_decisions() {
         "every fault kind was met: {:?}",
         t.faults
     );
-    if full {
-        assert_eq!(
-            t.cells,
-            GATE_SEEDS * shapes().len() as u64,
-            "every cell ran"
-        );
+    assert!(
+        t.lists_failed > 0,
+        "a LIST failed: the failures were met, not only scheduled"
+    );
+    assert!(t.lagged > 0, "the publisher lagged");
+    // Split runs assert their own share (50 S1): the cells of the seeds they
+    // were given, and every one of them at its floor. The full gate is the
+    // 120 cells of seeds 0..20 at the default floor, whose sum is
+    // `GATE_DECISIONS`.
+    assert_eq!(
+        t.cells,
+        n_seeds * shapes().len() as u64,
+        "every cell of this run's seeds ran"
+    );
+    assert!(
+        t.decisions >= per_cell * t.cells,
+        "every cell needs {per_cell} distinct decisions, the run made {} in {} cells",
+        t.decisions,
+        t.cells
+    );
+    if seeds_are_the_whole_gate() {
         assert!(
             t.decisions >= GATE_DECISIONS,
             "the gate needs {GATE_DECISIONS} decisions, made {}",
@@ -144,8 +175,22 @@ fn gate_200k_remote_decisions() {
     }
 }
 
-/// The runner has teeth: with the stale-hint gate switched off, some cell
-/// shows a live deletion.
+fn seeds_are_the_whole_gate() -> bool {
+    seed_range() == (0..GATE_SEEDS) && env_u64("LUNIX_GATE_PER_CELL").is_none()
+}
+
+/// The runner has teeth: each way of making the collector delete a live
+/// object that the runner is meant to see shows a live deletion in some cell.
+///
+/// * the stale-hint gate switched off (a product switch of `mutate`);
+/// * the publisher's pins withheld (50 S2): with a lagging publisher the FULLs
+///   of the authority window and the unpublished backlog are named only by
+///   `AuthorityWindow` and `Unpublished` pins, and a collector that is not
+///   told them (the rig does not give them) deletes what only they name.
+///
+/// The other gates of rule 3 are timing and authority conditions, whose loss
+/// deletes a dead object early, which the oracle (live objects) cannot see and
+/// `remote_mutate.rs` pins one by one.
 #[cfg(feature = "mutate")]
 #[test]
 fn gate_runner_sees_a_live_deletion_when_a_gate_is_off() {
@@ -153,17 +198,20 @@ fn gate_runner_sees_a_live_deletion_when_a_gate_is_off() {
     fn stale_hint_off(h: lunix_gc::remote::half::RemoteGc) -> lunix_gc::remote::half::RemoteGc {
         h.with_gate_off(Gate::StaleHint)
     }
-    let mut seen: Vec<(Gate, bool)> = Vec::new();
-    // Only the stale-hint gate guards against deleting a *live* object: the
-    // other gates of rule 3 are timing and authority conditions, whose loss
-    // deletes a dead object early, which the oracle (live objects) cannot see
-    // and `remote_mutate.rs` pins one by one.
-    for gate in [Gate::StaleHint] {
+    type Mutant = (&'static str, fn(&mut Plan));
+    let mutants: [Mutant; 2] = [
+        ("stale-hint gate off", |p| {
+            p.half_hook = Some(stale_hint_off)
+        }),
+        ("publisher pins withheld", |p| p.pins = false),
+    ];
+    let mut seen: Vec<(&str, bool)> = Vec::new();
+    for (name, apply) in mutants {
         let mut caught = false;
         'cells: for seed in 0..6 {
             for shape in shapes() {
                 let mut plan = Plan::new(seed, shape, 400);
-                plan.half_hook = Some(stale_hint_off);
+                apply(&mut plan);
                 let c = run_cell(plan);
                 if c.live_deletions > 0 {
                     caught = true;
@@ -171,8 +219,8 @@ fn gate_runner_sees_a_live_deletion_when_a_gate_is_off() {
                 }
             }
         }
-        println!("MUTANT gate={gate:?} caught={caught}");
-        seen.push((gate, caught));
+        println!("MUTANT {name} caught={caught}");
+        seen.push((name, caught));
     }
     assert!(
         seen.iter().all(|(_, caught)| *caught),
@@ -180,9 +228,32 @@ fn gate_runner_sees_a_live_deletion_when_a_gate_is_off() {
     );
 }
 
+/// The lagging publisher is what the publisher's pins are for: with the pins
+/// withheld, only the cells whose publisher lags show a live deletion (a
+/// publisher that publishes every round leaves the window inside the local
+/// retained set, so nothing depends on a pin).
+#[test]
+fn only_a_lagging_publisher_depends_on_its_pins() {
+    let caught = |lag: bool| {
+        (0..6).any(|seed| {
+            shapes().into_iter().any(|shape| {
+                let mut plan = Plan::new(seed, shape, 400);
+                plan.pins = false;
+                plan.lag = lag;
+                run_cell(plan).live_deletions > 0
+            })
+        })
+    };
+    assert!(caught(true), "a lagging publisher without pins is seen");
+    assert!(!caught(false), "a publisher that never lags needs no pins");
+}
+
 /// Live size of the churn test, in bytes (`L`): the bucket right after the
-/// volume is filled and published, before any pass.
-const LIVE_BYTES: u64 = 16 << 20;
+/// volume is filled and published, before any pass. At 256 MiB `1.6 L` is
+/// 410 MiB against a slack of 64 MiB: the bound is not met by the slack
+/// (50 S3). The steady state of this churn (three quarters of the chunks
+/// rewritten per round) is `L` plus one round of garbage, 1.75 L.
+const LIVE_BYTES: u64 = 256 << 20;
 /// The slack of the bound: `bucket bytes <= 1.6 L + 64 MiB`.
 const SLACK: u64 = 64 << 20;
 const PASSES: u64 = 10;
@@ -194,7 +265,10 @@ struct Churn {
     bound: u64,
     /// Bucket bytes after each of the passes.
     after: Vec<u64>,
+    /// Bucket bytes the DELETEs of each pass removed.
+    reclaimed: Vec<u64>,
     decisions: u64,
+    resends: u64,
     live_deletions: u64,
 }
 
@@ -203,7 +277,7 @@ struct Churn {
 /// content, cuts, publishes and (with `collect`) runs one collector pass and
 /// the oracle's recount. The live size stays `L`.
 fn churn(shape: Shape, collect: bool) -> Churn {
-    use remote_common::gate::{named_deletes, Rng};
+    use remote_common::gate::{named_deletes, Rng, Sent};
     use remote_common::world::World;
     let chunks = LIVE_BYTES / u64::from(shape.chunk);
     let mut w = World::with_chunks(64, chunks, shape);
@@ -222,7 +296,9 @@ fn churn(shape: Shape, collect: bool) -> Churn {
     let mut rng = Rng::new(0xc4_u64 ^ u64::from(shape.chunk));
     let mut after = Vec::new();
     let mut applied_seen = 0usize;
-    let (mut decisions, mut sent_seen, mut live_deletions) = (0u64, 0usize, 0u64);
+    let (mut decisions, mut live_deletions) = (0u64, 0u64);
+    let mut sent = Sent::default();
+    let mut reclaimed = Vec::new();
     for round in 0..PASSES {
         for ci in 0..chunks {
             if rng.chance(3, 4) {
@@ -236,15 +312,11 @@ fn churn(shape: Shape, collect: bool) -> Churn {
         w.commit().expect("churn cut");
         w.publish();
         if collect {
+            let before = w.bucket.bytes();
             w.pass();
-            let sent = w.fake.sent().len();
-            decisions += u64::try_from(sent - sent_seen).expect("count");
-            sent_seen = sent;
-            let mut roots = w.retained_seqs();
-            roots.extend(w.window.iter().copied());
-            roots.sort_unstable();
-            roots.dedup();
-            let r = w.recount(&roots);
+            reclaimed.push(before.saturating_sub(w.bucket.bytes()));
+            decisions += sent.settle(&w);
+            let r = w.recount(&remote_common::gate::roots_of(&w));
             r.assert_clean(&format!("churn round {round}"));
             let applied = w.bucket.applied_deletes();
             live_deletions +=
@@ -258,7 +330,9 @@ fn churn(shape: Shape, collect: bool) -> Churn {
         live,
         bound,
         after,
+        reclaimed,
         decisions,
+        resends: sent.resends,
         live_deletions,
     }
 }
@@ -273,6 +347,10 @@ fn churn_oracle_remote() {
     for shape in shapes() {
         let c = churn(shape, true);
         println!("CHURN {shape:?} {c:?}");
+        println!(
+            "CHURN-DECISIONS {shape:?} distinct={} resends={}",
+            c.decisions, c.resends
+        );
         assert!(c.live >= LIVE_BYTES, "state exists: L is {}", c.live);
         assert!(c.decisions > 0, "the collector made remote decisions");
         assert_eq!(c.live_deletions, 0, "{shape:?}");
@@ -281,6 +359,30 @@ fn churn_oracle_remote() {
             last <= c.bound,
             "{shape:?}: {last} bytes after {PASSES} passes, bound {} (L {})",
             c.bound,
+            c.live
+        );
+        // The bound is met by collecting, not by the slack (50 S3): at this L
+        // `1.6 L` is most of the bound, the bucket is flat from the sixth pass
+        // on, and every pass after the first (the grace has not ended yet)
+        // reclaims at least half of L (a collector that reclaims half of the
+        // garbage does not).
+        assert_eq!(c.after.len() as u64, PASSES, "state exists: every pass ran");
+        let mid = c.after[PASSES as usize / 2];
+        assert!(
+            last <= mid + mid / 10,
+            "{shape:?}: the bucket still grows: {mid} after pass 6, {last} after pass {PASSES}"
+        );
+        for (i, r) in c.reclaimed.iter().enumerate().skip(1) {
+            assert!(
+                *r >= c.live / 2,
+                "{shape:?}: pass {} reclaimed {r} bytes, under L/2 ({})",
+                i + 1,
+                c.live / 2
+            );
+        }
+        assert!(
+            SLACK <= c.live * 16 / 10 / 4,
+            "the slack ({SLACK}) must not dominate the bound: L is {}",
             c.live
         );
         let control = churn(shape, false);

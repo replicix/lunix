@@ -10,6 +10,8 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard};
 
+use lunix_format::segment::FooterBody;
+
 /// What the store does with the next matching DELETE.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Fault {
@@ -55,6 +57,11 @@ struct Inner {
     /// Bytes ever put (an overwrite counts its new size).
     put_bytes: u64,
     list_fail: u32,
+    /// LISTs that failed because a scheduled failure took them.
+    lists_failed: u64,
+    /// The footer of a segment as it was when it was put (a segment is
+    /// immutable, so this is what a GET of its footer would answer).
+    footers: BTreeMap<String, FooterBody>,
 }
 
 /// The bucket of a test.
@@ -77,7 +84,28 @@ impl FaultStore {
     pub fn put(&self, key: &str, size: u64) {
         let mut g = lock(&self.inner);
         g.put_bytes += size;
+        // A new object under the name has no footer unless `put_segment`
+        // gives one.
+        g.footers.remove(key);
         g.objects.insert(key.to_owned(), size);
+    }
+
+    /// Puts a segment with its footer (what a ranged GET of the footer
+    /// returns).
+    pub fn put_segment(&self, key: &str, size: u64, footer: FooterBody) {
+        self.put(key, size);
+        lock(&self.inner).footers.insert(key.to_owned(), footer);
+    }
+
+    /// The footer of the segment `key` if the bucket holds it and knows its
+    /// footer.
+    pub fn footer_of(&self, key: &str) -> Option<FooterBody> {
+        let g = lock(&self.inner);
+        if g.objects.contains_key(key) {
+            g.footers.get(key).cloned()
+        } else {
+            None
+        }
     }
 
     /// Bytes ever put into the bucket.
@@ -208,9 +236,21 @@ impl FaultStore {
         lock(&self.inner).log.clone()
     }
 
-    /// The next `n` LISTs fail.
+    /// `n` more LISTs fail (added to the ones scheduled and not met).
     pub fn fail_lists(&self, n: u32) {
-        lock(&self.inner).list_fail = n;
+        let mut g = lock(&self.inner);
+        g.list_fail = g.list_fail.saturating_add(n);
+    }
+
+    /// Scheduled LIST failures not met yet.
+    pub fn pending_list_failures(&self) -> u32 {
+        lock(&self.inner).list_fail
+    }
+
+    /// LISTs that failed (a scheduled failure met a LIST), not the ones that
+    /// were only scheduled.
+    pub fn lists_failed(&self) -> u64 {
+        lock(&self.inner).lists_failed
     }
 
     /// One LIST of `prefix`: `None` when it fails.
@@ -219,6 +259,7 @@ impl FaultStore {
         g.lists += 1;
         if g.list_fail > 0 {
             g.list_fail -= 1;
+            g.lists_failed += 1;
             return None;
         }
         Some(

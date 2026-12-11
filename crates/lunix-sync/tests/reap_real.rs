@@ -15,6 +15,8 @@ mod reap_common;
 
 #[path = "../../lunix-gc/tests/common/mod.rs"]
 mod common;
+#[path = "../../lunix-gc/tests/remote_common/fault.rs"]
+mod fault;
 #[path = "../../lunix-gc/tests/remote_common/oracle.rs"]
 mod oracle;
 #[path = "../../lunix-gc/tests/remote_common/volume.rs"]

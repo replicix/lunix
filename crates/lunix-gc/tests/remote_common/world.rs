@@ -59,9 +59,6 @@ pub struct World {
     pub fake: Arc<Fake>,
     pub epoch: u64,
     pending: BTreeMap<u64, Option<u64>>,
-    /// Every index run persisted so far: a FULL names the whole manifest, so
-    /// a host that imports the tip can derive the whole index (49 S8).
-    runs: Vec<ObjId>,
     /// Index runs made and not published: only this host has them.
     local_runs: BTreeSet<String>,
     /// What the current owner found in the local store when it took over.
@@ -131,7 +128,6 @@ impl World {
             fake,
             epoch: 1,
             pending: BTreeMap::new(),
-            runs: Vec::new(),
             local_runs: BTreeSet::new(),
             inherited: BTreeSet::new(),
             run_sizes: BTreeMap::new(),
@@ -294,7 +290,10 @@ impl World {
             heat: None,
             map_packs,
             new_segments: new_segments.clone(),
-            index_packs: self.runs.clone(),
+            // The manifest as it is when the cut is sealed: a FULL names every
+            // run the index holds, so a host that imports the tip derives the
+            // whole index (49 S8), and a run the index has dropped is not named.
+            index_packs: v.index.runs()?.into_iter().map(|r| r.id).collect(),
         };
         let sealed = v.commit_codec.seal_commit(&Commit::Full(full.clone()))?;
         v.store.put(seq, &sealed.bytes)?;
@@ -316,7 +315,6 @@ impl World {
         if let Some(upto) = self.upto {
             for r in v.index.persist(upto)? {
                 v.space.charge(SpaceKind::Index, r.size_bytes)?;
-                self.runs.push(r.id);
                 self.local_runs.insert(oracle::run_key(r.id));
                 self.run_sizes.insert(oracle::run_key(r.id), r.size_bytes);
             }
@@ -354,11 +352,20 @@ impl World {
     /// the retained FULLs.
     pub fn publish(&mut self) {
         let store = &self.v.store;
-        let mut keys: Vec<(String, u64)> = SegmentStore::list(store)
-            .expect("segments")
-            .into_iter()
-            .map(|s| (oracle::segment_key(s.seg), s.size_bytes))
-            .collect();
+        // A segment is immutable: its footer goes into the bucket model with it
+        // (a ranged GET of the footer answers it, 49 S6).
+        let mut footers: BTreeMap<String, lunix_format::segment::FooterBody> = BTreeMap::new();
+        let mut keys: Vec<(String, u64)> = Vec::new();
+        for s in SegmentStore::list(store).expect("segments") {
+            let key = oracle::segment_key(s.seg);
+            if !self.published.contains(&key) {
+                footers.insert(
+                    key.clone(),
+                    SegmentStore::footer(store, s.seg).expect("the footer of a listed segment"),
+                );
+            }
+            keys.push((key, s.size_bytes));
+        }
         keys.extend(
             lunix_iface::store::PackRead::list_packs(store)
                 .expect("packs")
@@ -368,19 +375,19 @@ impl World {
         for c in CommitStore::list(store).expect("commits") {
             keys.push((oracle::commit_key(c.seq), c.size_bytes));
         }
-        let size_of_run =
-            |sizes: &BTreeMap<String, u64>, k: &String| sizes.get(k).copied().unwrap_or(0);
         for k in std::mem::take(&mut self.local_runs) {
-            let n = size_of_run(&self.run_sizes, &k);
+            let n = self.run_size(&k);
             keys.push((k, n));
         }
-        // Runs the retained FULLs name that a `Vol` commit made (its own runs
-        // are not tracked here).
+        // Runs the retained FULLs name (a takeover's index may have made none
+        // of its own).
         for f in self.retained_fulls() {
             for r in &f.index_packs {
                 let k = oracle::run_key(*r);
-                let n = size_of_run(&self.run_sizes, &k);
-                keys.push((k, n));
+                if !self.published.contains(&k) {
+                    let n = self.run_size(&k);
+                    keys.push((k, n));
+                }
             }
         }
         for c in CommitStore::list(store).expect("commits") {
@@ -388,10 +395,49 @@ impl World {
         }
         for (k, n) in keys {
             if self.published.insert(k.clone()) {
-                self.bucket.put(&k, n);
+                match footers.remove(&k) {
+                    Some(f) => self.bucket.put_segment(&k, n, f),
+                    None => self.bucket.put(&k, n),
+                }
             }
         }
         self.announce();
+    }
+
+    /// The size of the index run `key`: what the world recorded when it
+    /// persisted the run, else what the index lists for it (a `Vol` commit of
+    /// a phase 1 history made runs the world did not see). A run neither
+    /// knows has no known size, and a size defaulted to 0 would undercount
+    /// the bucket bytes the churn bound is checked against: it is a failure of
+    /// the rig.
+    pub fn run_size(&self, key: &str) -> u64 {
+        if let Some(n) = self.run_sizes.get(key) {
+            return *n;
+        }
+        self.v
+            .index
+            .all_runs()
+            .expect("the index lists its runs")
+            .into_iter()
+            .find(|r| oracle::run_key(r.id) == key)
+            .map(|r| r.size_bytes)
+            .unwrap_or_else(|| panic!("the world does not know the size of the run {key}"))
+    }
+
+    /// The FULLs this owner cut and has not published: above the authority
+    /// tip of the last publication.
+    pub fn backlog(&self) -> Vec<CommitSeq> {
+        let published = self.window.last().copied().unwrap_or(CommitSeq(0));
+        (published.0 + 1..=self.tip_seq().0)
+            .map(CommitSeq)
+            .collect()
+    }
+
+    /// The pins of a publisher at this moment: `Unpublished` for the FULLs of
+    /// the backlog, `AuthorityWindow` for the published window. A publisher
+    /// that lags keeps the collector from the objects these name only by them.
+    pub fn pin_publisher(&self) {
+        self.set_pins(&self.backlog(), &self.window);
     }
 
     /// The window facts and the commit kinds of the bucket, to the ports of
@@ -667,14 +713,14 @@ impl World {
         self.v.map = Arc::new(map);
         self.pending.clear();
         self.set_pins(&[], &[]);
-        let image = self.runs_only(&self.published_index);
+        let image = self.runs_only(&self.published_index, &self.v.tip);
         self.swap_owner(&image, true)
     }
 
     /// A takeover by a host whose index is derived from the tip's runs.
     pub fn takeover(&mut self) -> Arc<Fake> {
         self.assert_no_backlog();
-        let image = self.runs_only(&self.tip_index);
+        let image = self.runs_only(&self.tip_index, &self.v.tip);
         self.swap_owner(&image, true)
     }
 
@@ -706,23 +752,65 @@ impl World {
         p
     }
 
-    /// The image a new host derives from the runs of the tip: every persisted
-    /// run file, none of the old host's drop, condemn or lazy state (49 S8).
-    fn runs_only(&self, image: &IndexImage) -> IndexImage {
-        image.of_runs(&image.run_ids())
+    /// The image a new host derives from the runs `tip` names: those run
+    /// files and no other, none of the old host's drop, condemn or lazy state
+    /// (49 S8).
+    fn runs_only(&self, image: &IndexImage, tip: &Full) -> IndexImage {
+        let named: Vec<u64> = tip.index_packs.iter().map(|r| r.raw()).collect();
+        image.of_runs(&named)
     }
 
-    /// The oracle's own index: this host's persisted runs read afresh, with
-    /// none of the collector's flags, scope, vouches or memtable (49 S6).
-    pub fn oracle_index(&self) -> MemIndex {
+    /// The oracle's own index: the run files **the roots name** (the union of
+    /// their `index_packs`), read afresh from what the index persisted, with
+    /// none of the collector's flags, scope, vouches or memtable and none of
+    /// the runs it persisted after the last cut (49 S6, 50 M4). Also returns
+    /// the runs a root names that the index no longer holds.
+    pub fn oracle_index(&self, roots: &[CommitSeq]) -> (MemIndex, Vec<String>) {
         let image = self.v.index.image();
-        let all = image.run_ids();
-        MemIndex::from_image(self.v.store.mem_ids(), &image.of_runs(&all))
+        let held: BTreeSet<u64> = image.run_ids().into_iter().collect();
+        let mut named: BTreeSet<u64> = BTreeSet::new();
+        for seq in roots {
+            let f = oracle::full_of(&self.v.store, &*self.v.commit_codec, *seq);
+            named.extend(f.index_packs.iter().map(|r| r.raw()));
+        }
+        let gone: Vec<String> = named
+            .iter()
+            .filter(|r| !held.contains(r))
+            .map(|r| format!("a root names the index run {r:#x}, which the index no longer holds"))
+            .collect();
+        let named: Vec<u64> = named.into_iter().collect();
+        let index = MemIndex::from_image(self.v.store.mem_ids(), &image.of_runs(&named));
+        (index, gone)
     }
 
-    /// The oracle over `roots` (FULL commits).
+    /// The oracle over `roots` (FULL commits). A root whose commit the local
+    /// store no longer holds is a finding (`missing`), not a root the oracle
+    /// skips; any other read failure of a root is an oracle error.
     pub fn recount(&self, roots: &[CommitSeq]) -> Report {
-        let index = self.oracle_index();
-        oracle::recount(&self.v, &self.v.store, roots, &self.present(), Some(&index))
+        let mut readable = Vec::new();
+        let (mut lost, mut failed) = (Vec::new(), Vec::new());
+        for seq in roots {
+            match CommitStore::get(&self.v.store, *seq) {
+                Ok(_) => readable.push(*seq),
+                Err(e) if e.kind() == lunix_iface::ErrorKind::NotFound => {
+                    lost.push(oracle::commit_key(*seq));
+                }
+                Err(e) => failed.push(format!("root {seq:?} could not be read: {e}")),
+            }
+        }
+        let (index, gone) = self.oracle_index(&readable);
+        let mut report = oracle::recount(
+            &self.v,
+            &self.v.store,
+            &readable,
+            &self.present(),
+            Some(&index),
+            Some(&self.bucket),
+        );
+        report.roots += lost.len() + failed.len();
+        report.missing.extend(lost);
+        report.errors.extend(gone);
+        report.errors.extend(failed);
+        report
     }
 }

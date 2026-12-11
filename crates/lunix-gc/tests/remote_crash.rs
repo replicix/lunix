@@ -208,7 +208,14 @@ fn compact_fetch_crash_sweep_keeps_every_named_object() {
         assert!(died.is_err() && stop.fired(), "{point} was reached");
         assert_eq!(w.fake.source_requests().len(), 1, "the bytes had come back");
         let roots = w.retained_seqs();
-        let r = oracle::recount(&w.v, &w.v.store, &roots, &present(&w), Some(&*w.v.index));
+        let r = oracle::recount(
+            &w.v,
+            &w.v.store,
+            &roots,
+            &present(&w),
+            Some(&*w.v.index),
+            Some(&w.bucket),
+        );
         r.assert_clean(&format!("{point}: after the kill"));
         // The restart, then the cut that applies the moves.
         w.restart_gc(Arc::new(NoHooks));
@@ -221,7 +228,14 @@ fn compact_fetch_crash_sweep_keeps_every_named_object() {
         w.v.commit().expect("the cut that names the outputs");
         w.publish();
         let roots = w.retained_seqs();
-        let r = oracle::recount(&w.v, &w.v.store, &roots, &present(&w), Some(&*w.v.index));
+        let r = oracle::recount(
+            &w.v,
+            &w.v.store,
+            &roots,
+            &present(&w),
+            Some(&*w.v.index),
+            Some(&w.bucket),
+        );
         r.assert_clean(&format!("{point}: after the restart and the cut"));
     }
 }

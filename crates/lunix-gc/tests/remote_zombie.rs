@@ -386,8 +386,13 @@ fn phase1_history_two_takeovers_orphan_entries_resolve() {
         "phase 1 deleted S"
     );
     assert_eq!(w.hint(0).seg, s, "the tip still hints the gone segment");
-    // The volume gets a backend: the tip is published, a half is built.
+    // The volume gets a backend: a half is built, and the first cut of the
+    // engine that has one names every run of the manifest (D3), where the
+    // phase 1 FULLs of this history named only what each cut added; the tip
+    // is published.
     w.restart_gc(std::sync::Arc::new(lunix_gc::config::NoHooks));
+    w.write(11, 1_000);
+    w.commit().expect("the first cut with a backend");
     w.publish();
     let mut roots = vec![w.tip_seq()];
     let r = w.recount(&roots);
@@ -436,7 +441,14 @@ fn oracle_with_index(
     roots: &[lunix_format::CommitSeq],
     index: &dyn ChunkIndex,
 ) -> remote_common::oracle::Report {
-    remote_common::oracle::recount(&w.v, &w.v.store, roots, &w.present(), Some(index))
+    remote_common::oracle::recount(
+        &w.v,
+        &w.v.store,
+        roots,
+        &w.present(),
+        Some(index),
+        Some(&w.bucket),
+    )
 }
 
 /// Design 8, G4 for a returning host (review 40 N6): a host whose rollback

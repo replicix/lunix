@@ -91,9 +91,11 @@ fn requests_per_gib_reclaimed() {
 /// Bytes GET per byte reclaimed by compaction, and footer reads per pass, with
 /// every segment evicted (the sources are only in the bucket): ten rounds of
 /// churn, a pass per round. The reclaim of a source is its whole size less
-/// the bytes of the outputs it fed. The fetched bytes are the ranged GETs
-/// the compactor asked for, a counter of the rig's port, so this is an upper
-/// bound on the real GETs only if the tier fetches no more than it is asked.
+/// the bytes of the outputs it fed. The fetched bytes are the ranged GETs the compactor
+/// asked for, a counter of the rig's port: a real tier fetches at least what
+/// it is asked, so the ratio is a **lower** bound on the real GET bytes per
+/// byte reclaimed. `footer_reads_per_pass` is a **worst case**: every segment
+/// is evicted before every pass, so every footer is read from the bucket.
 #[test]
 fn bytes_get_per_byte_reclaimed_by_compaction() {
     // 1 MiB and 4 MiB segments: the merge slack of a group is 1 MiB, so the
@@ -163,8 +165,9 @@ fn compaction_gets(eps: u64, chunks: u64) {
     let reclaimed = gone - out_bytes;
     println!(
         "FIG bytes_get_per_byte_reclaimed_by_compaction segment_mib={} fetched={fetched} \
-         sources={} source_bytes_deleted={gone} output_bytes={out_bytes} reclaimed={reclaimed} \
-         ratio={:.3} footer_reads_total={} footer_reads_per_pass={:.1} passes={passes}",
+         sources={} source_bytes_deleted={gone} output_bytes={out_bytes} \
+         reclaimed={reclaimed} ratio_lower_bound={:.3} footer_reads_total={} \
+         footer_reads_per_pass_worst_case={:.1} passes={passes}",
         (eps * u64::from(CHUNK)) >> 20,
         sources.len(),
         fetched as f64 / reclaimed as f64,
@@ -176,7 +179,9 @@ fn compaction_gets(eps: u64, chunks: u64) {
 /// The delay of local deletes caused by the remote grace (R13) and the
 /// stale-hint wait (R8): the same churn history on a phase 1 volume and on a
 /// volume with the half, and for every segment the oracle calls dead (no
-/// retained FULL names it) the rounds until its local file is gone. A round
+/// retained FULL names it) the rounds until its local file is gone. The dead
+/// set is taken right after the cut and **before** the round's pass, so a
+/// segment that dies and goes in the same round counts (delay 0). A round
 /// is 100 s of rig time; the local grace is 60 s and the remote grace 240 s.
 #[test]
 fn delay_of_local_deletes_by_r8_and_r13() {
@@ -190,17 +195,14 @@ fn delay_of_local_deletes_by_r8_and_r13() {
         }
         v.commit().expect("cut");
     }
-    fn dead_now(v: &Vol) -> Vec<lunix_format::SegId> {
+    fn named_now(v: &Vol) -> std::collections::BTreeSet<String> {
         let mut named = std::collections::BTreeSet::new();
         for c in &v.retained {
             if let lunix_format::commit::Commit::Full(f) = c {
                 named.extend(oracle::named_by(v, f).keys);
             }
         }
-        v.segments()
-            .into_iter()
-            .filter(|s| !named.contains(&oracle::segment_key(*s)))
-            .collect()
+        named
     }
     let run = |remote: bool| -> (Vec<u64>, u64, u64) {
         let (mut v, fake) = if remote {
@@ -211,10 +213,28 @@ fn delay_of_local_deletes_by_r8_and_r13() {
         };
         let mut rng = Rng::new(0x18);
         let mut dead_since: BTreeMap<u64, u64> = BTreeMap::new();
+        // Segments some retained FULL has named: a segment dies only after.
+        let mut named_once: std::collections::BTreeSet<u64> = std::collections::BTreeSet::new();
         let mut delays = Vec::new();
         for round in 1..=ROUNDS {
             history(&mut v, round, &mut rng);
             v.clock.advance(ROUND);
+            // What died with this cut, before the pass can delete it. A segment
+            // is dead only after a retained FULL named it: a compaction output
+            // of the last pass is unnamed until this cut, and counting it from
+            // its birth (as a snapshot after the pass does) inflates the delay.
+            let named = named_now(&v);
+            for s in v.segments() {
+                if named.contains(&oracle::segment_key(s)) {
+                    named_once.insert(s.raw());
+                } else {
+                    assert!(
+                        named_once.contains(&s.raw()),
+                        "round {round}: segment {s:?} is counted dead and was never named"
+                    );
+                    dead_since.entry(s.raw()).or_insert(round);
+                }
+            }
             if let Some(f) = &fake {
                 pass_with(&mut v, ROUND);
                 f.pump(Policy::Deleted);
@@ -223,10 +243,6 @@ fn delay_of_local_deletes_by_r8_and_r13() {
                 v.pass().expect("phase 1 pass");
             }
             let live: Vec<u64> = v.segments().iter().map(|s| s.raw()).collect();
-            let dead = dead_now(&v);
-            for s in &dead {
-                dead_since.entry(s.raw()).or_insert(round);
-            }
             let gone: Vec<u64> = dead_since
                 .keys()
                 .copied()
@@ -253,10 +269,12 @@ fn delay_of_local_deletes_by_r8_and_r13() {
         r.len()
     );
     let mean = |d: &[u64]| d.iter().sum::<u64>() as f64 / d.len() as f64;
+    let same_round = |d: &[u64]| d.iter().filter(|&&n| n == 0).count();
     println!(
         "FIG local_delete_delay round_s=100 local_grace_s=60 remote_grace_s=240 \
          phase1_deleted={} phase1_mean_rounds={:.2} phase1_max={} \
          remote_deleted={} remote_mean_rounds={:.2} remote_max={} \
+         phase1_same_round={} remote_same_round={} \
          r8_deferrals={stale} r8_cuts_asked={cuts}",
         p.len(),
         mean(&p),
@@ -264,6 +282,8 @@ fn delay_of_local_deletes_by_r8_and_r13() {
         r.len(),
         mean(&r),
         r.iter().max().unwrap_or(&0),
+        same_round(&p),
+        same_round(&r),
     );
 }
 
