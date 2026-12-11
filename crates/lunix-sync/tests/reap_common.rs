@@ -143,8 +143,7 @@ impl ReapRig {
 
     /// DELETE requests the owner's handle has made.
     pub fn deletes(&self) -> usize {
-        self.host.handle.calls(OpKind::Delete, "")
-            + self.host.handle.calls(OpKind::DeleteBatch, "")
+        self.host.handle.calls(OpKind::Delete, "") + self.host.handle.calls(OpKind::DeleteBatch, "")
     }
 
     /// The monotonic time the lease is valid until.
@@ -171,10 +170,7 @@ impl RecPrep {
     }
 
     pub fn count(&self, what: &str) -> usize {
-        self.events()
-            .iter()
-            .filter(|e| e.starts_with(what))
-            .count()
+        self.events().iter().filter(|e| e.starts_with(what)).count()
     }
 
     pub fn fail_key(&self, rel: &str) {

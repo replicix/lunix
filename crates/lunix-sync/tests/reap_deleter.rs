@@ -62,8 +62,14 @@ fn delete_without_epoch_token() {
         assert!(rig.exists(&seg(1)));
         assert_eq!(r.stats().unsent_fence, 1);
         rig.auth.confirm(rig.claimed.token()).expect("confirm");
-        let report = r.delete_batch(&fence_of(&rig), &keys_of(&[seg(1)])).expect("report");
-        assert_eq!(report.deleted, keys_of(&[seg(1)]), "{mode:?}: confirmed owner");
+        let report = r
+            .delete_batch(&fence_of(&rig), &keys_of(&[seg(1)]))
+            .expect("report");
+        assert_eq!(
+            report.deleted,
+            keys_of(&[seg(1)]),
+            "{mode:?}: confirmed owner"
+        );
         assert!(!rig.exists(&seg(1)));
         drop(r);
 
@@ -129,15 +135,25 @@ fn delete_while_fencing() {
             "{mode:?}"
         );
         let report = r.delete_batch(&old, &keys_of(&[seg(2)])).expect("report");
-        assert_eq!(report.unsent, keys_of(&[seg(2)]), "{mode:?}: fencing sends nothing");
+        assert_eq!(
+            report.unsent,
+            keys_of(&[seg(2)]),
+            "{mode:?}: fencing sends nothing"
+        );
         // `Fenced` by a successor's commit.
         let rig2 = ReapRig::new(mode);
         rig2.put(&seg(1));
         let r2 = rig2.reaper();
         let fence = fence_of(&rig2);
         rig2.auth.note_commit_lost(Epoch(rig2.auth.epoch().0 + 1));
-        let report = r2.delete_batch(&fence, &keys_of(&[seg(1)])).expect("report");
-        assert_eq!(report.unsent, keys_of(&[seg(1)]), "{mode:?}: fenced sends nothing");
+        let report = r2
+            .delete_batch(&fence, &keys_of(&[seg(1)]))
+            .expect("report");
+        assert_eq!(
+            report.unsent,
+            keys_of(&[seg(1)]),
+            "{mode:?}: fenced sends nothing"
+        );
         assert_eq!(rig2.deletes(), 0);
         assert!(rig2.exists(&seg(1)));
         assert_eq!(rig.deletes(), 1, "{mode:?}: one request in all");
@@ -157,7 +173,10 @@ fn delete_after_fence_time() {
         let fence = fence_of(&rig);
         let margin = rig.backend.asynch().config().delete_margin;
         let edge = fence.valid_until - margin;
-        assert!(edge > Duration::ZERO, "existence: the lease outlives the margin");
+        assert!(
+            edge > Duration::ZERO,
+            "existence: the lease outlives the margin"
+        );
         rig.manual.advance(edge - Duration::from_millis(1));
         let report = r.delete_batch(&fence, &keys_of(&[seg(1)])).expect("report");
         assert_eq!(report.deleted.len(), 1, "{mode:?}: 1 ms before the edge");
@@ -221,9 +240,12 @@ fn ambiguous_delete_not_resent_after_fence() {
     let rig = ReapRig::new(lunix_format::CryptoMode::Integrity);
     rig.put(&seg(1));
     rig.put(&seg(2));
-    rig.host
-        .handle
-        .script(OpKind::Delete, "segments/", Calls::Nth(1), Fault::AppliedThenTimeout);
+    rig.host.handle.script(
+        OpKind::Delete,
+        "segments/",
+        Calls::Nth(1),
+        Fault::AppliedThenTimeout,
+    );
     let r = rig.reaper();
     let fence = fence_of(&rig);
     let report = r.delete_batch(&fence, &keys_of(&[seg(1)])).expect("report");
@@ -238,9 +260,12 @@ fn ambiguous_delete_not_resent_after_fence() {
     // Within the fence a second call is a new decision with its own checks.
     let rig = ReapRig::new(lunix_format::CryptoMode::Integrity);
     rig.put(&seg(1));
-    rig.host
-        .handle
-        .script(OpKind::Delete, "segments/", Calls::Nth(1), Fault::AppliedThenTimeout);
+    rig.host.handle.script(
+        OpKind::Delete,
+        "segments/",
+        Calls::Nth(1),
+        Fault::AppliedThenTimeout,
+    );
     let r = rig.reaper();
     let fence = fence_of(&rig);
     let first = r.delete_batch(&fence, &keys_of(&[seg(1)])).expect("report");
@@ -259,9 +284,12 @@ fn batch_stops_at_first_ambiguous() {
     for rel in &rels {
         rig.put(rel);
     }
-    rig.host
-        .handle
-        .script(OpKind::Delete, "segments/", Calls::Nth(2), Fault::AppliedThenTimeout);
+    rig.host.handle.script(
+        OpKind::Delete,
+        "segments/",
+        Calls::Nth(2),
+        Fault::AppliedThenTimeout,
+    );
     let r = rig.reaper();
     let report = r
         .delete_batch(&fence_of(&rig), &keys_of(&rels))
@@ -356,9 +384,12 @@ fn fenced_during_prep_sends_nothing() {
 fn no_cancel_after_a_sent_delete() {
     let rig = ReapRig::new(lunix_format::CryptoMode::Plain);
     rig.put(&seg(1));
-    rig.host
-        .handle
-        .script(OpKind::Delete, "segments/", Calls::Nth(1), Fault::AppliedThenTimeout);
+    rig.host.handle.script(
+        OpKind::Delete,
+        "segments/",
+        Calls::Nth(1),
+        Fault::AppliedThenTimeout,
+    );
     let prep = Arc::new(RecPrep::default());
     let r = rig.builder().prep(prep.clone()).build().expect("reaper");
     let fence = fence_of(&rig);
@@ -386,9 +417,12 @@ fn err_after_send_is_ambiguous() {
     for rel in &rels {
         rig.put(rel);
     }
-    rig.host
-        .handle
-        .script(OpKind::Delete, "segments/", Calls::First(2), Fault::Status(403));
+    rig.host.handle.script(
+        OpKind::Delete,
+        "segments/",
+        Calls::First(2),
+        Fault::Status(403),
+    );
     // Existence: the backend itself answers `Err` (not an `Ambiguous`) here,
     // so the reaper's mapping is what the test shows.
     let probe = rig.backend.volume_key(&seg(9)).expect("key");
@@ -408,14 +442,7 @@ fn err_after_send_is_ambiguous() {
 #[test]
 fn report_accounts_every_key() {
     let rig = ReapRig::new(lunix_format::CryptoMode::Plain);
-    let rels: Vec<String> = vec![
-        seg(1),
-        seg(2),
-        "lease".into(),
-        seg(3),
-        seg(4),
-        run_key(1),
-    ];
+    let rels: Vec<String> = vec![seg(1), seg(2), "lease".into(), seg(3), seg(4), run_key(1)];
     for rel in rels.iter().filter(|r| r.as_str() != "lease") {
         rig.put(rel);
     }
@@ -447,15 +474,19 @@ fn report_accounts_every_key() {
 fn real_client_200_for_missing_key_is_deleted() {
     let rig = ReapRig::new(lunix_format::CryptoMode::Plain);
     // S3 answers 200 with the key listed as deleted, existing or not.
-    let full = rig.backend.volume_key(&seg(77)).expect("key").full().to_owned();
+    let full = rig
+        .backend
+        .volume_key(&seg(77))
+        .expect("key")
+        .full()
+        .to_owned();
     let xml = format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
         <DeleteResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">\
         <Deleted><Key>{full}</Key></Deleted></DeleteResult>"
     );
-    let (endpoint, seen) = chain_common::shared_rt().block_on(scripted_s3_replies(vec![
-        Reply::with_body(200, xml),
-    ]));
+    let (endpoint, seen) =
+        chain_common::shared_rt().block_on(scripted_s3_replies(vec![Reply::with_body(200, xml)]));
     let store = real_s3(&endpoint).expect("real client");
     let backend = lunix_s3::Backend::from_store(
         "chain",
@@ -494,14 +525,23 @@ fn real_client_200_for_missing_key_is_deleted() {
 fn refuses_keys_outside_the_five_directories() {
     let rig = ReapRig::new(lunix_format::CryptoMode::Plain);
     let r = rig.reaper();
-    let bad = ["lease", "volume", "head", "commits/tmp/0000000000000001", "gc/space/0000000000000001"];
+    let bad = [
+        "lease",
+        "volume",
+        "head",
+        "commits/tmp/0000000000000001",
+        "gc/space/0000000000000001",
+    ];
     let report = r
         .delete_batch(&fence_of(&rig), &keys_of(&bad.map(String::from)))
         .expect("report");
     assert_eq!(report.unsent.len(), bad.len());
     assert_eq!(rig.deletes(), 0);
     assert!(rig.exists("lease"));
-    assert_eq!(r.submit(rk("lease")).unwrap_err(), SubmitError::NotDeletable);
+    assert_eq!(
+        r.submit(rk("lease")).unwrap_err(),
+        SubmitError::NotDeletable
+    );
     assert!(keys::classify(&seg(1)).is_some());
 }
 
@@ -512,14 +552,9 @@ fn clock_mismatch_is_refused() {
     // The backend is built on another clock than the lease's.
     let other_clock: Arc<dyn Clock> = Arc::new(lunix_iface::clock::SystemClock);
     let other = ReapRig::backend_on(&rig.host, &other_clock);
-    let err = Reaper::builder(
-        volume_uuid(),
-        other,
-        rig.auth.clone(),
-        rig.claimed.clone(),
-    )
-    .build()
-    .expect_err("another clock");
+    let err = Reaper::builder(volume_uuid(), other, rig.auth.clone(), rig.claimed.clone())
+        .build()
+        .expect_err("another clock");
     assert!(matches!(err, ReapError::ClockMismatch), "{err}");
     // The right clock builds (existence).
     assert!(rig.builder().build().is_ok());
@@ -555,7 +590,11 @@ fn caller_fence_cannot_widen_the_authority_fence() {
             &keys_of(&[seg(2)]),
         )
         .expect("report");
-    assert_eq!(report.unsent.len(), 1, "10 s minus the margin is before 6 s");
+    assert_eq!(
+        report.unsent.len(),
+        1,
+        "10 s minus the margin is before 6 s"
+    );
     let report = r
         .delete_batch(
             &DeleteFence {
@@ -565,7 +604,11 @@ fn caller_fence_cannot_widen_the_authority_fence() {
             &keys_of(&[seg(3)]),
         )
         .expect("report");
-    assert_eq!(report.deleted.len(), 1, "a longer caller fence is the authority's own");
+    assert_eq!(
+        report.deleted.len(),
+        1,
+        "a longer caller fence is the authority's own"
+    );
     assert_eq!(rig.deletes(), 1);
 }
 
@@ -710,7 +753,10 @@ fn worker_settles_every_key_once() {
     // The worker is inside the first prep: the key is unsettled, so a second
     // entry for it is refused (O10).
     enter_rx.recv_timeout(WAIT).expect("the worker is in prep");
-    assert_eq!(r.submit(rk(&rels[0])).unwrap_err(), SubmitError::AlreadyQueued);
+    assert_eq!(
+        r.submit(rk(&rels[0])).unwrap_err(),
+        SubmitError::AlreadyQueued
+    );
     assert_eq!(r.pending(), 5);
     go_tx.send(()).expect("release");
     assert!(r.wait_idle(WAIT));
@@ -721,7 +767,8 @@ fn worker_settles_every_key_once() {
     assert!(r.drain().is_empty(), "a result is taken once");
     assert_eq!(r.stats().deleted, 5);
     // Settled keys can be queued again.
-    r.submit(rk(&rels[0])).expect("queued after its result was taken");
+    r.submit(rk(&rels[0]))
+        .expect("queued after its result was taken");
     assert!(r.wait_idle(WAIT));
 }
 
@@ -739,10 +786,10 @@ fn cancel_flag_binds_a_key_to_its_verdict() {
     prep.on_prepare(move |_| {
         enter_tx.lock().expect("tx").send(()).expect("signal");
         go_rx
-                .lock()
-                .expect("rx")
-                .recv_timeout(WAIT)
-                .expect("the test releases the prep");
+            .lock()
+            .expect("rx")
+            .recv_timeout(WAIT)
+            .expect("the test releases the prep");
     });
     let r = rig.builder().prep(prep.clone()).build().expect("reaper");
     let flag = r.submit(rk(&seg(1))).expect("queued");
@@ -811,7 +858,9 @@ fn commit_at_or_above_the_rollback_floor_is_not_sent() {
     let r = rig.builder().prep(Arc::new(guard)).build().expect("reaper");
     let fence = fence_of(&rig);
     // No floor yet: the commit goes (existence of the path).
-    let report = r.delete_batch(&fence, &keys_of(&[commit_key(5)])).expect("report");
+    let report = r
+        .delete_batch(&fence, &keys_of(&[commit_key(5)]))
+        .expect("report");
     assert_eq!(report.deleted.len(), 1);
     // The floor appears after the keys were queued.
     dir.raise_rollback_floor(&RollbackFloor {

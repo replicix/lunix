@@ -56,7 +56,13 @@ impl CommitStore for MapCommits {
     }
 
     fn tip(&self) -> Result<Option<CommitSeq>> {
-        Ok(self.map.lock().expect("map").keys().next_back().map(|&s| CommitSeq(s)))
+        Ok(self
+            .map
+            .lock()
+            .expect("map")
+            .keys()
+            .next_back()
+            .map(|&s| CommitSeq(s)))
     }
 
     fn delete(&self, _seq: CommitSeq, _chain_floor: CommitSeq) -> Result<u64> {
@@ -281,7 +287,11 @@ fn window_and_unpublished_cover_a_commit_published_between_reads() {
         w.seed(&b, 0, 7, &[]);
         let pr = w.roots();
         let roots = pr.roots().expect("roots");
-        assert_eq!(sim.order(), vec!["pins", "tip"], "{mode:?}: the order is the rule");
+        assert_eq!(
+            sim.order(),
+            vec!["pins", "tip"],
+            "{mode:?}: the order is the rule"
+        );
         assert!(
             sim.tip.lock().expect("tip").is_some_and(|t| t == 7)
                 && sim.pins.lock().expect("pins").is_empty(),
@@ -307,7 +317,10 @@ fn window_pin_unreadable_commit_fails_the_mark() {
         let faults = [
             Fault::Status(500),
             Fault::Timeout,
-            Fault::Corrupt { offset: 20, mask: 0x40 },
+            Fault::Corrupt {
+                offset: 20,
+                mask: 0x40,
+            },
             Fault::Truncated(10),
         ];
         for fault in faults {
@@ -324,7 +337,10 @@ fn window_pin_unreadable_commit_fails_the_mark() {
             assert!(pr.latest().is_none(), "{mode:?} {fault:?}: no window");
             w.env.handle.clear();
             let ok = pr.read().expect("the store healed");
-            assert!(ok.window.is_some(), "{mode:?} {fault:?}: failure not memoized");
+            assert!(
+                ok.window.is_some(),
+                "{mode:?} {fault:?}: failure not memoized"
+            );
             assert!(pr.latest().is_some());
         }
     }
@@ -375,7 +391,10 @@ fn no_authority_tip_gives_no_window_but_the_pins_pass() {
     assert_eq!(read.window, None);
     assert_eq!(read.authority_tip, None);
     assert_eq!(seqs(&read.roots(), PinKind::Unpublished), vec![4, 5]);
-    assert_eq!(seqs(&read.roots(), PinKind::AuthorityWindow), Vec::<u64>::new());
+    assert_eq!(
+        seqs(&read.roots(), PinKind::AuthorityWindow),
+        Vec::<u64>::new()
+    );
     assert_eq!(w.bucket_gets(), 0, "no tip, no commit is read");
 }
 
@@ -387,7 +406,11 @@ fn unreadable_pins_fail_the_call() {
     let w = World::new(CryptoMode::Plain, sim.clone());
     let err = w.roots().read().expect_err("pins");
     assert_eq!(err.kind(), ErrorKind::Corrupt);
-    assert_eq!(sim.order(), vec!["pins"], "the tip is not read after a failed pin read");
+    assert_eq!(
+        sim.order(),
+        vec!["pins"],
+        "the tip is not read after a failed pin read"
+    );
 }
 
 /// N4: local commits are read first, the bucket only for what is absent, and a

@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use chain_common::MODES;
 use lunix_format::{CommitSeq, CryptoMode, Epoch, ObjId, SegId, TimeMs};
-use lunix_gc::remote::epoch::{AbsenceFault, AboveMark, LiveCopy, Named, Protect};
+use lunix_gc::remote::epoch::{AboveMark, AbsenceFault, LiveCopy, Named, Protect};
 use lunix_iface::clock::{Clock, ManualClock};
 use lunix_iface::gc::{RemoteDir, RemoteEntry, RemoteKey, RemoteObjects, RemotePage};
 use lunix_iface::store::GcStateStore;
@@ -175,10 +175,15 @@ fn unknown_keys_are_counted_never_candidates() {
     }
     let sc = Scanner::new(f.clone(), clock());
     let view = sc.run().expect("scan");
-    assert_eq!(view.packs.keys().copied().collect::<Vec<_>>(), vec![id(1), id(2)]);
+    assert_eq!(
+        view.packs.keys().copied().collect::<Vec<_>>(),
+        vec![id(1), id(2)]
+    );
     assert_eq!(view.runs.keys().copied().collect::<Vec<_>>(), vec![id(3)]);
     assert_eq!(
-        view.commits.as_ref().map(|c| c.keys().copied().collect::<Vec<_>>()),
+        view.commits
+            .as_ref()
+            .map(|c| c.keys().copied().collect::<Vec<_>>()),
         Some(vec![CommitSeq(7)])
     );
     assert_eq!(view.evidence, vec![5]);
@@ -260,7 +265,10 @@ fn scan_stamp_is_a_hint() {
     assert!(stamp
         .due(TimeMs(1_000_000 + 7 * 24 * 3600 * 1000), week)
         .expect("due"));
-    assert!(stamp.due(TimeMs(5), week).expect("due"), "a stamp in the future");
+    assert!(
+        stamp.due(TimeMs(5), week).expect("due"),
+        "a stamp in the future"
+    );
     let path = dir.path().join("state/gc/remote-scan");
     let mut bytes = std::fs::read(&path).expect("read");
     bytes[3] ^= 1;
@@ -380,7 +388,10 @@ fn absent_but_named_segment_is_an_error_not_a_retire() {
     );
     assert_eq!(report.not_judged, vec![own, unjudged]);
     assert!(report.retired.is_empty());
-    assert!(ret.calls.lock().expect("calls").is_empty(), "nothing retired");
+    assert!(
+        ret.calls.lock().expect("calls").is_empty(),
+        "nothing retired"
+    );
     assert_eq!(
         f.head_calls.load(Ordering::SeqCst),
         3,
@@ -414,9 +425,14 @@ fn evidence_bound_remote() {
         .auth
         .delete_fence(fenced.claimed.token())
         .expect("fence");
-    fenced.auth.note_commit_lost(Epoch(fenced.auth.epoch().0 + 1));
+    fenced
+        .auth
+        .note_commit_lost(Epoch(fenced.auth.epoch().0 + 1));
     let out = evidence::prune(&view.evidence, &freaper, &ffence).expect("prune");
-    assert!(out.deleted.is_empty() && out.kept.len() == PER_PASS, "{out:?}");
+    assert!(
+        out.deleted.is_empty() && out.kept.len() == PER_PASS,
+        "{out:?}"
+    );
     assert_eq!(fenced.deletes(), 0);
 
     let mut rounds = 0;
@@ -435,7 +451,10 @@ fn evidence_bound_remote() {
     assert_eq!(rounds, 5, "76 over, 16 per call");
     assert_eq!(passes.len(), KEEP);
     assert_eq!(passes.first().copied(), Some(77), "the oldest went first");
-    assert_eq!(passes.last().copied(), Some(u64::try_from(total).expect("small")));
+    assert_eq!(
+        passes.last().copied(),
+        Some(u64::try_from(total).expect("small"))
+    );
     // The bucket agrees, and the pass floor did not move.
     let view = sc.run().expect("rescan");
     assert_eq!(view.evidence, passes);
@@ -474,7 +493,11 @@ fn pass_floor_seeded_no_collision() {
             .handle
             .script(OpKind::List, "/gc", Calls::Every, Fault::Status(500));
         assert!(passfloor::seed(&rig.backend, &store2).is_err(), "{mode:?}");
-        assert_eq!(store2.next_pass().expect("next"), 1, "{mode:?}: nothing seeded");
+        assert_eq!(
+            store2.next_pass().expect("next"),
+            1,
+            "{mode:?}: nothing seeded"
+        );
     }
 }
 
@@ -502,7 +525,10 @@ fn bucket_reader_lists_pages_and_heads() {
         reader.head(&rk(&rel("map", id(1).raw()))).expect("head"),
         Some(6)
     );
-    assert_eq!(reader.head(&rk(&rel("map", id(99).raw()))).expect("head"), None);
+    assert_eq!(
+        reader.head(&rk(&rel("map", id(99).raw()))).expect("head"),
+        None
+    );
     rig.host
         .handle
         .script(OpKind::Head, "map/", Calls::Every, Fault::Bodiless(500));

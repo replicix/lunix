@@ -36,7 +36,11 @@ fn world(mode: lunix_format::CryptoMode) -> World {
     let codec: Arc<dyn CommitCodec> = vol.crypto.meta().clone();
     let kinds = BucketKinds::new(env.fresh_store(), codec);
     let b_bytes = b.items.iter().map(|i| i.bytes.clone()).collect();
-    World { env, kinds, b_bytes }
+    World {
+        env,
+        kinds,
+        b_bytes,
+    }
 }
 
 fn probe(w: &World, seq: u64) -> lunix_iface::Result<Option<Probe>> {
@@ -52,7 +56,11 @@ fn replace(w: &World, seq: u64, bytes: &[u8]) {
     let k = w.env.backend.volume_key(&key(seq)).expect("key");
     w.env
         .backend
-        .put_plain(&k, bytes::Bytes::copy_from_slice(bytes), lunix_s3::Lane::Bulk)
+        .put_plain(
+            &k,
+            bytes::Bytes::copy_from_slice(bytes),
+            lunix_s3::Lane::Bulk,
+        )
         .expect("overwrite");
 }
 
@@ -112,7 +120,10 @@ fn a_transport_error_is_err_not_undecodable() {
 fn a_damaged_first_read_is_repaired_by_the_second() {
     for mode in MODES {
         for fault in [
-            Fault::Corrupt { offset: 12, mask: 0x08 },
+            Fault::Corrupt {
+                offset: 12,
+                mask: 0x08,
+            },
             Fault::Truncated(9),
         ] {
             let w = world(mode);
@@ -139,13 +150,19 @@ fn bad_reads_that_disagree_are_err() {
             OpKind::Get,
             &key(3),
             Calls::Nth(1),
-            Fault::Corrupt { offset: 12, mask: 0x08 },
+            Fault::Corrupt {
+                offset: 12,
+                mask: 0x08,
+            },
         );
         w.env.handle.script(
             OpKind::Get,
             &key(3),
             Calls::Nth(2),
-            Fault::Corrupt { offset: 14, mask: 0x01 },
+            Fault::Corrupt {
+                offset: 14,
+                mask: 0x01,
+            },
         );
         let err = probe(&w, 3).expect_err("two different damaged reads");
         assert!(
@@ -161,12 +178,9 @@ fn bad_reads_that_disagree_are_err() {
         );
         // A bad read, then a server error on the second read.
         let w = world(mode);
-        w.env.handle.script(
-            OpKind::Get,
-            &key(4),
-            Calls::Nth(1),
-            Fault::Truncated(7),
-        );
+        w.env
+            .handle
+            .script(OpKind::Get, &key(4), Calls::Nth(1), Fault::Truncated(7));
         w.env
             .handle
             .script(OpKind::Get, &key(4), Calls::Nth(2), Fault::Status(403));
