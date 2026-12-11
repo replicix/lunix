@@ -44,7 +44,7 @@ impl Stats {
         c.fetch_add(1, Ordering::Relaxed);
     }
 
-    fn count(&self, outcome: Outcome) {
+    pub(crate) fn count(&self, outcome: Outcome) {
         match outcome {
             Outcome::Deleted => Self::bump(&self.deleted),
             Outcome::AlreadyGone => Self::bump(&self.already_gone),
@@ -59,7 +59,8 @@ impl Stats {
                 Unsent::NotDeletable
                 | Unsent::OneCommitPerBatch
                 | Unsent::BatchStopped
-                | Unsent::Closed => Self::bump(&self.unsent_other),
+                | Unsent::Closed
+                | Unsent::InFlight => Self::bump(&self.unsent_other),
             },
         }
     }

@@ -4,9 +4,16 @@
 //! is a leaf (nothing is called while it is held, and the worker never holds
 //! it across a request). The queue has the condemned list's own bound, so it
 //! can be full only when the list is, and a full queue refuses (fail closed:
-//! the object stays listed and is queued again by a later step).
+//! the object stays listed and is queued again by a later step). Results that
+//! nobody has taken count against the same bound, so an undrained result list
+//! cannot grow without limit.
+//!
+//! The set of unsettled keys is shared by both entry paths ([`Queue::submit`]
+//! and [`Queue::hold`], the latter for `delete_batch`): a key is in at most
+//! one path at a time, and at most **one commit key** is unsettled in all
+//! (review 45 S2; the commit sequence of design 8 is one at a time).
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::Duration;
@@ -14,6 +21,7 @@ use std::time::Duration;
 use lunix_iface::gc::RemoteKey;
 
 use super::deleter::{Deleter, Item};
+use super::keys::{self, Kind};
 use super::{CancelFlag, Outcome, Settled, SubmitError, Unsent};
 
 struct Job {
@@ -25,8 +33,34 @@ struct State {
     queue: VecDeque<Job>,
     /// Every key that is queued or running, with its flag.
     unsettled: HashMap<RemoteKey, CancelFlag>,
+    /// How many of `unsettled` are commit keys.
+    commits: usize,
+    /// The keys of `unsettled` that a synchronous batch holds (not the
+    /// worker's): a dying worker leaves them to their own call.
+    batch_held: HashSet<RemoteKey>,
     results: Vec<Settled>,
     closed: bool,
+}
+
+fn is_commit(key: &RemoteKey) -> bool {
+    keys::classify(key.as_str()).is_some_and(|p| p.kind == Kind::Commit)
+}
+
+impl State {
+    fn register(&mut self, key: &RemoteKey) -> CancelFlag {
+        let flag = CancelFlag::default();
+        self.unsettled.insert(key.clone(), flag.clone());
+        if is_commit(key) {
+            self.commits = self.commits.saturating_add(1);
+        }
+        flag
+    }
+
+    fn unregister(&mut self, key: &RemoteKey) {
+        if self.unsettled.remove(key).is_some() && is_commit(key) {
+            self.commits = self.commits.saturating_sub(1);
+        }
+    }
 }
 
 pub(crate) struct Queue {
@@ -48,6 +82,8 @@ impl Queue {
             state: Mutex::new(State {
                 queue: VecDeque::new(),
                 unsettled: HashMap::new(),
+                commits: 0,
+                batch_held: HashSet::new(),
                 results: Vec::new(),
                 closed: false,
             }),
@@ -67,11 +103,13 @@ impl Queue {
         if st.unsettled.contains_key(&key) {
             return Err(SubmitError::AlreadyQueued);
         }
-        if st.queue.len() >= self.cap {
+        if is_commit(&key) && st.commits > 0 {
+            return Err(SubmitError::CommitInFlight);
+        }
+        if st.queue.len().saturating_add(st.results.len()) >= self.cap {
             return Err(SubmitError::QueueFull);
         }
-        let cancel = CancelFlag::default();
-        st.unsettled.insert(key.clone(), cancel.clone());
+        let cancel = st.register(&key);
         st.queue.push_back(Job {
             key,
             cancel: cancel.clone(),
@@ -79,6 +117,39 @@ impl Queue {
         drop(st);
         self.work.notify_one();
         Ok(cancel)
+    }
+
+    /// Registers the keys of one synchronous batch as unsettled for the length
+    /// of the call. A key already unsettled (queued, running, or earlier in the
+    /// same batch), and a commit key while another commit key is unsettled,
+    /// gets `None`: the caller reports it unsent. Release the `Some` keys with
+    /// [`release`](Self::release).
+    pub(crate) fn hold(&self, keys: &[RemoteKey]) -> Vec<Option<CancelFlag>> {
+        let mut st = lock(&self.state);
+        keys.iter()
+            .map(|key| {
+                if st.closed
+                    || st.unsettled.contains_key(key)
+                    || (is_commit(key) && st.commits > 0)
+                {
+                    None
+                } else {
+                    st.batch_held.insert(key.clone());
+                    Some(st.register(key))
+                }
+            })
+            .collect()
+    }
+
+    /// Ends a [`hold`](Self::hold) for the keys that were held.
+    pub(crate) fn release<'a>(&self, keys: impl IntoIterator<Item = &'a RemoteKey>) {
+        let mut st = lock(&self.state);
+        for key in keys {
+            st.batch_held.remove(key);
+            st.unregister(key);
+        }
+        drop(st);
+        self.settled.notify_all();
     }
 
     /// Sets the key's flag; true when the key is queued or running.
@@ -118,6 +189,17 @@ impl Queue {
         !timeout.timed_out()
     }
 
+    /// The unsettled keys that belong to the worker (queued or running), not
+    /// to a synchronous batch.
+    fn worker_keys(&self) -> Vec<RemoteKey> {
+        let st = lock(&self.state);
+        st.unsettled
+            .keys()
+            .filter(|k| !st.batch_held.contains(*k))
+            .cloned()
+            .collect()
+    }
+
     pub(crate) fn is_closed(&self) -> bool {
         self.closing.load(Ordering::SeqCst)
     }
@@ -132,7 +214,7 @@ impl Queue {
 
     fn settle(&self, key: RemoteKey, outcome: Outcome) {
         let mut st = lock(&self.state);
-        st.unsettled.remove(&key);
+        st.unregister(&key);
         st.results.push(Settled { key, outcome });
         drop(st);
         self.settled.notify_all();
@@ -146,7 +228,7 @@ impl Queue {
         st.closed = true;
         let drained: Vec<Job> = st.queue.drain(..).collect();
         for job in drained {
-            st.unsettled.remove(&job.key);
+            st.unregister(&job.key);
             st.results.push(Settled {
                 key: job.key,
                 outcome: Outcome::Unsent(Unsent::Closed),
@@ -184,8 +266,7 @@ struct Ending {
 impl Drop for Ending {
     fn drop(&mut self) {
         self.queue.close();
-        let left: Vec<RemoteKey> = lock(&self.queue.state).unsettled.keys().cloned().collect();
-        for key in left {
+        for key in self.queue.worker_keys() {
             let outcome = if self.deleter.may_have_sent(&key) {
                 Outcome::Ambiguous
             } else {
@@ -225,6 +306,11 @@ mod tests {
     use super::*;
 
     fn key(n: u64) -> RemoteKey {
+        let raw = lunix_format::ObjId::new(1, n).expect("id").raw();
+        RemoteKey::new(format!("segments/{raw:016x}")).expect("key")
+    }
+
+    fn ckey(n: u64) -> RemoteKey {
         RemoteKey::new(format!("commits/{n:016x}")).expect("key")
     }
 
@@ -273,5 +359,56 @@ mod tests {
             q.cancel_and_wait(&key(7), Duration::from_millis(20)),
             "never queued: nothing to wait for"
         );
+    }
+
+    /// N5: results nobody took count against the bound.
+    #[test]
+    fn undrained_results_are_bounded() {
+        let q = Queue::new(2);
+        q.submit(key(1)).expect("room");
+        q.submit(key(2)).expect("room");
+        assert_eq!(q.submit(key(3)).unwrap_err(), SubmitError::QueueFull);
+        let jobs = q.next_batch().expect("two jobs");
+        assert_eq!(jobs.len(), 2);
+        for job in jobs {
+            q.settle(job.key, Outcome::Deleted);
+        }
+        assert_eq!(
+            q.submit(key(3)).unwrap_err(),
+            SubmitError::QueueFull,
+            "two results nobody took are the bound"
+        );
+        assert_eq!(q.drain().len(), 2);
+        q.submit(key(3)).expect("room again once the results were taken");
+    }
+
+    /// A dying worker settles its own keys only, never a batch's.
+    #[test]
+    fn the_worker_owns_only_its_keys() {
+        let q = Queue::new(8);
+        q.submit(key(1)).expect("queued");
+        let held = q.hold(&[key(2)]);
+        assert!(held[0].is_some(), "existence: the batch holds its key");
+        assert_eq!(q.worker_keys(), vec![key(1)]);
+    }
+
+    /// S2: one commit key unsettled in all, across `submit` and `hold`.
+    #[test]
+    fn one_commit_key_in_flight_in_all() {
+        let q = Queue::new(8);
+        q.submit(ckey(1)).expect("the first commit");
+        assert_eq!(q.submit(ckey(2)).unwrap_err(), SubmitError::CommitInFlight);
+        let held = q.hold(&[ckey(2), ckey(1)]);
+        assert!(held.iter().all(Option::is_none), "held by the queue");
+        q.settle(ckey(1), Outcome::Deleted);
+        let held = q.hold(&[ckey(2), ckey(2)]);
+        assert_eq!(
+            held.iter().map(Option::is_some).collect::<Vec<_>>(),
+            vec![true, false],
+            "the second occurrence of a key is not held"
+        );
+        assert_eq!(q.submit(ckey(3)).unwrap_err(), SubmitError::CommitInFlight);
+        q.release([&ckey(2)]);
+        q.submit(ckey(3)).expect("free again");
     }
 }

@@ -864,6 +864,63 @@ fn sending_refused_sends_nothing() {
     assert_eq!(prep.count(&format!("cancel:{}", seg(1))), 0);
 }
 
+/// S2: the worker and `delete_batch` share one set of unsettled keys: a key the
+/// worker holds, a repeated key and a second commit key are unsent, and at
+/// most one commit key is in flight in all.
+#[test]
+fn delete_batch_refuses_a_key_the_worker_holds() {
+    let rig = ReapRig::new(lunix_format::CryptoMode::Plain);
+    for rel in [seg(1), seg(2), commit_key(5), commit_key(6)] {
+        rig.put(&rel);
+    }
+    let (enter_tx, enter_rx) = mpsc::channel::<()>();
+    let (go_tx, go_rx) = mpsc::channel::<()>();
+    let (enter_tx, go_rx) = (Mutex::new(enter_tx), Mutex::new(go_rx));
+    let prep = Arc::new(RecPrep::default());
+    let blocked = AtomicBool::new(false);
+    prep.on_prepare(move |_| {
+        if !blocked.swap(true, Ordering::SeqCst) {
+            enter_tx.lock().expect("tx").send(()).expect("signal");
+            go_rx
+                .lock()
+                .expect("rx")
+                .recv_timeout(WAIT)
+                .expect("the test releases the prep");
+        }
+    });
+    let r = rig.builder().prep(prep.clone()).build().expect("reaper");
+    // The worker holds commit 5 (blocked in its prep).
+    r.submit(rk(&commit_key(5))).expect("queued");
+    enter_rx.recv_timeout(WAIT).expect("the worker is in prep");
+    let fence = fence_of(&rig);
+    // The same key, another commit key and a repeated key, through the sync path.
+    let report = r
+        .delete_batch(&fence, &keys_of(&[commit_key(5), commit_key(6)]))
+        .expect("report");
+    assert_eq!(
+        report.unsent,
+        keys_of(&[commit_key(5), commit_key(6)]),
+        "held by the worker, and one commit key in flight in all"
+    );
+    assert_eq!(
+        r.submit(rk(&commit_key(6))).unwrap_err(),
+        SubmitError::CommitInFlight
+    );
+    let report = r
+        .delete_batch(&fence, &keys_of(&[seg(1), seg(1), seg(2)]))
+        .expect("report");
+    assert_eq!(report.deleted, keys_of(&[seg(1), seg(2)]));
+    assert_eq!(report.unsent, keys_of(&[seg(1)]), "the repeat");
+    assert!(report.accounts_for(&keys_of(&[seg(1), seg(1), seg(2)])));
+    go_tx.send(()).expect("release");
+    assert!(r.wait_idle(WAIT));
+    assert_eq!(r.drain().len(), 1);
+    // The commit slot is free again once the first one settled.
+    assert!(r.submit(rk(&commit_key(6))).is_ok());
+    assert!(r.wait_idle(WAIT));
+    assert!(!rig.exists(&commit_key(5)) && !rig.exists(&commit_key(6)));
+}
+
 /// ADR-31 (review 42 R2 note): the rollback floor is read again right before a
 /// commit DELETE, so a floor that appears after the key was queued stops it.
 /// Other keys are not asked.

@@ -27,6 +27,7 @@
 //! | S2 (design) a cancel flag binds a key to its verdict | [`CancelFlag`], [`Reaper::cancel_and_wait`] |
 //! | N3 (design) one clock for the lease side and the backend | [`ReaperBuilder::build`] |
 //! | S1 `Prep::sending` false sends nothing | `Deleter::one` |
+//! | S2 one set of unsettled keys for both entry paths, one commit key in flight in all | `Queue::submit`, `Queue::hold` |
 //!
 //! The rest of run B is in the sibling modules: `window` (B3, R17), `scan`,
 //! `absence`, `evidence` and `passfloor` (B5 to B7).
@@ -180,6 +181,9 @@ pub enum Unsent {
     BatchStopped,
     /// The reaper was closed.
     Closed,
+    /// The key is in the other entry path, or earlier in this batch, or
+    /// another commit key is in flight (review 45 S2).
+    InFlight,
 }
 
 /// What became of one key.
@@ -221,6 +225,9 @@ pub enum SubmitError {
     /// The key is not one the reaper may delete.
     #[error("the key is not a deletable object name")]
     NotDeletable,
+    /// Another commit key is unsettled: commits go one at a time.
+    #[error("another commit key is in flight")]
+    CommitInFlight,
 }
 
 /// One counter per distinct cause, incremented after the effect.
@@ -457,21 +464,69 @@ impl Drop for Reaper {
     }
 }
 
+/// The keys a synchronous batch holds, released on drop.
+struct HeldKeys<'a> {
+    queue: &'a Queue,
+    keys: Vec<RemoteKey>,
+}
+
+impl Drop for HeldKeys<'_> {
+    fn drop(&mut self) {
+        self.queue.release(&self.keys);
+    }
+}
+
 impl RemoteDeleter for Reaper {
     /// Runs on the caller's thread with the same checks as the worker. The
     /// fence is the authority's own, narrowed by `fence`: a caller cannot
     /// widen it, and an epoch other than the token's refuses the batch.
+    ///
+    /// The keys are registered as unsettled for the length of the call, as the
+    /// worker's are: a key the worker holds, a repeated key and a second
+    /// commit key (one is in flight in all) are reported unsent. Use it for
+    /// `gc/` evidence; object keys go through [`Reaper::submit`].
     fn delete_batch(&self, fence: &DeleteFence, keys: &[RemoteKey]) -> Result<DeleteReport> {
         if self.queue.is_closed() {
             return Err(Error::Closed);
         }
-        let items: Vec<Item<'_>> = keys.iter().map(|key| Item { key, cancel: None }).collect();
+        let held = self.queue.hold(keys);
+        // Released on every exit, a panic of a `Prep` included.
+        let _release = HeldKeys {
+            queue: &self.queue,
+            keys: held
+                .iter()
+                .zip(keys)
+                .filter(|(h, _)| h.is_some())
+                .map(|(_, k)| k.clone())
+                .collect(),
+        };
         let mut report = DeleteReport::default();
+        let mut run: Vec<(usize, &CancelFlag)> = Vec::new();
+        for (i, (key, flag)) in keys.iter().zip(&held).enumerate() {
+            match flag {
+                Some(flag) => run.push((i, flag)),
+                None => {
+                    report.unsent.push(key.clone());
+                    self.stats.count(Outcome::Unsent(Unsent::InFlight));
+                }
+            }
+        }
+        let items: Vec<Item<'_>> = run
+            .iter()
+            .filter_map(|&(i, flag)| {
+                keys.get(i).map(|key| Item {
+                    key,
+                    cancel: Some(flag),
+                })
+            })
+            .collect();
         let batch = self.deleter.batch_fence(Some(fence));
         let stop = || self.queue.is_closed();
         self.deleter
             .run_batch(batch, &items, &stop, &mut |i, outcome| {
-                let Some(key) = keys.get(i) else { return };
+                let Some(key) = items.get(i).map(|it| it.key) else {
+                    return;
+                };
                 let list = match outcome {
                     Outcome::Deleted => &mut report.deleted,
                     Outcome::AlreadyGone => &mut report.already_gone,

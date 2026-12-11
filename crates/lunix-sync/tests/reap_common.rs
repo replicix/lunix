@@ -152,7 +152,7 @@ impl ReapRig {
     }
 }
 
-type KeyHook = Box<dyn Fn(&RemoteKey) + Send>;
+type KeyHook = Arc<dyn Fn(&RemoteKey) + Send + Sync>;
 type PointHook = Box<dyn Fn(&'static str) + Send>;
 
 /// A `Prep` that records what it is asked, can fail one key and can run a
@@ -179,8 +179,8 @@ impl RecPrep {
         self.fail.lock().expect("fail").insert(rel.to_owned());
     }
 
-    pub fn on_prepare(&self, f: impl Fn(&RemoteKey) + Send + 'static) {
-        *self.hook.lock().expect("hook") = Some(Box::new(f));
+    pub fn on_prepare(&self, f: impl Fn(&RemoteKey) + Send + Sync + 'static) {
+        *self.hook.lock().expect("hook") = Some(Arc::new(f));
     }
 }
 
@@ -190,7 +190,9 @@ impl Prep for RecPrep {
             .lock()
             .expect("log")
             .push(format!("prepare:{}", key.as_str()));
-        if let Some(hook) = self.hook.lock().expect("hook").as_ref() {
+        // Cloned out: a hook that blocks must not hold the lock.
+        let hook = self.hook.lock().expect("hook").clone();
+        if let Some(hook) = hook {
             hook(key);
         }
         if self.fail.lock().expect("fail").contains(key.as_str()) {
