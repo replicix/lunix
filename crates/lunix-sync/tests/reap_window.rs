@@ -395,7 +395,8 @@ fn no_authority_tip_is_an_error_not_a_pin_only_answer() {
     // `read` is the diagnostic form.
     let read = pr.read().expect("the pins are readable");
     assert_eq!(read.window, None);
-    assert_eq!(seqs(&read.roots(), PinKind::Unpublished), vec![4, 5]);
+    assert_eq!(seqs(&read.pins, PinKind::Unpublished), vec![4, 5]);
+    assert!(read.roots().is_empty(), "no window, no roots (N10)");
     // With a tip the same source answers.
     let w = World::new(CryptoMode::Plain, Sim::new(Some(6), &[]));
     let b = two_level_chain(w.vol.codec());

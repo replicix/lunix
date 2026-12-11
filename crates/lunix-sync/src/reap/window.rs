@@ -100,16 +100,22 @@ impl RootsRead {
     /// The roots GC takes: the pins, then one `AuthorityWindow` pin per window
     /// FULL. A FULL both pinned and in the window appears twice; GC treats a
     /// repeated root as one.
+    ///
+    /// Fails closed: without a window (no authority tip) this is empty, never
+    /// the pins alone. A mark takes its roots from `PublishRoots` as a
+    /// `PinSource`, not from here (review 46 N10); the pins of a read without a
+    /// window are in [`RootsRead::pins`] for diagnosis.
     pub fn roots(&self) -> Vec<PinRoot> {
+        let Some(w) = &self.window else {
+            return Vec::new();
+        };
         let mut out = self.pins.clone();
-        if let Some(w) = &self.window {
-            out.extend(w.fulls.iter().map(|&seq| PinRoot {
-                kind: PinKind::AuthorityWindow,
-                name: seq.to_string(),
-                commit_seq: seq,
-                deadline: None,
-            }));
-        }
+        out.extend(w.fulls.iter().map(|&seq| PinRoot {
+            kind: PinKind::AuthorityWindow,
+            name: seq.to_string(),
+            commit_seq: seq,
+            deadline: None,
+        }));
         out
     }
 }

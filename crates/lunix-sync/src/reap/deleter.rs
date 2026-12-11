@@ -164,6 +164,15 @@ impl Deleter {
         lock(&self.sent).contains(key)
     }
 
+    /// True while a DELETE of a **commit** key other than `key` may have gone
+    /// out and has no definite answer: the commit slot stays taken until a
+    /// later pass settles it (review 46 N12). The same key may go again.
+    pub(crate) fn other_commit_sent(&self, key: &RemoteKey) -> bool {
+        lock(&self.sent)
+            .iter()
+            .any(|k| k != key && keys::classify(k.as_str()).is_some_and(|p| p.kind == Kind::Commit))
+    }
+
     /// The caller learned elsewhere (an authenticated 404) that `key` is gone.
     pub(crate) fn forget_sent(&self, key: &RemoteKey) {
         lock(&self.sent).remove(key);

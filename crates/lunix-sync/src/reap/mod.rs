@@ -417,8 +417,12 @@ impl Reaper {
     /// # Errors
     /// [`SubmitError`]; the key stays with the collector.
     pub fn submit(&self, key: RemoteKey) -> std::result::Result<CancelFlag, SubmitError> {
-        if keys::classify(key.as_str()).is_none() {
+        let Some(parsed) = keys::classify(key.as_str()) else {
             return Err(SubmitError::NotDeletable);
+        };
+        // An ambiguous commit keeps the slot until it is settled (N12).
+        if parsed.kind == keys::Kind::Commit && self.deleter.other_commit_sent(&key) {
+            return Err(SubmitError::CommitInFlight);
         }
         self.queue.submit(key)
     }
@@ -521,6 +525,9 @@ impl RemoteDeleter for Reaper {
             return Err(Error::Closed);
         }
         let held = self.queue.hold(keys);
+        // The queue may have closed between the check above and the hold: every
+        // key would read as held by another path. Say what happened (N11).
+        let closed = self.queue.is_closed();
         // Released on every exit, a panic of a `Prep` included.
         let _release = HeldKeys {
             queue: &self.queue,
@@ -531,12 +538,18 @@ impl RemoteDeleter for Reaper {
                 .map(|(_, k)| k.clone())
                 .collect(),
         };
+        if closed {
+            return Err(Error::Closed);
+        }
         let mut report = DeleteReport::default();
         let mut run: Vec<(usize, &CancelFlag)> = Vec::new();
         for (i, (key, flag)) in keys.iter().zip(&held).enumerate() {
+            let commit_taken = keys::classify(key.as_str())
+                .is_some_and(|p| p.kind == keys::Kind::Commit)
+                && self.deleter.other_commit_sent(key);
             match flag {
-                Some(flag) => run.push((i, flag)),
-                None => {
+                Some(flag) if !commit_taken => run.push((i, flag)),
+                _ => {
                     report.unsent.push(key.clone());
                     self.stats.count(Outcome::Unsent(Unsent::InFlight));
                 }

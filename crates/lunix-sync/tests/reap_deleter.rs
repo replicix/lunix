@@ -1151,3 +1151,43 @@ fn worker_panic_settles_every_key() {
         assert!(r.cancel_and_wait(&rk(&rels[2]), WAIT));
     }
 }
+
+/// N12 (review 46): an ambiguous commit keeps the commit slot until a later
+/// pass settles it, in both entry paths. The same key may go again.
+#[test]
+fn ambiguous_commit_keeps_the_commit_slot() {
+    let rig = ReapRig::new(lunix_format::CryptoMode::Plain);
+    for seq in [5, 6] {
+        rig.put(&commit_key(seq));
+    }
+    rig.host.handle.script(
+        OpKind::Delete,
+        "commits/",
+        Calls::Nth(1),
+        Fault::AppliedThenTimeout,
+    );
+    let r = rig.reaper();
+    let fence = fence_of(&rig);
+    let first = r
+        .delete_batch(&fence, &keys_of(&[commit_key(5)]))
+        .expect("report");
+    assert_eq!(first.ambiguous.len(), 1, "existence: commit 5 is ambiguous");
+    assert_eq!(
+        r.submit(rk(&commit_key(6))).unwrap_err(),
+        SubmitError::CommitInFlight
+    );
+    let report = r
+        .delete_batch(&fence, &keys_of(&[commit_key(6)]))
+        .expect("report");
+    assert_eq!(report.unsent, keys_of(&[commit_key(6)]));
+    assert!(rig.exists(&commit_key(6)));
+    // The same key settles it, and then the slot is free.
+    r.submit(rk(&commit_key(5)))
+        .expect("the same key may go again");
+    assert!(r.wait_idle(WAIT));
+    assert_eq!(r.drain().len(), 1);
+    r.submit(rk(&commit_key(6)))
+        .expect("free once 5 is settled");
+    assert!(r.wait_idle(WAIT));
+    assert!(!rig.exists(&commit_key(6)));
+}
