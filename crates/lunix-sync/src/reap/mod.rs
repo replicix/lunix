@@ -53,6 +53,7 @@ macro_rules! point {
 pub mod absence;
 mod deleter;
 pub mod evidence;
+pub mod half;
 pub mod keys;
 pub mod kinds;
 pub mod passfloor;
@@ -80,7 +81,11 @@ use crate::lease::Authority;
 
 /// Every crash point of the reaper, in order. `tests/reap_deleter.rs` checks
 /// the list against the `point!` sites of this directory.
-pub const POINTS: &[&str] = &["reap.before_send", "reap.after_send"];
+pub const POINTS: &[&str] = &[
+    "reap.before_send",
+    "reap.after_send",
+    "gc.remote.after_forget",
+];
 
 /// Failure injection at the named points, as the lease and the publisher do.
 /// An `Err` is a crash: nothing after the point runs.
@@ -276,6 +281,15 @@ pub enum ReapError {
     /// The worker thread did not start.
     #[error("the reaper worker did not start: {0}")]
     Spawn(#[source] std::io::Error),
+    /// The index of the volume dedups below the token's epoch (E-a): a
+    /// reaper must not start on an index opened at scope 0.
+    #[error("the index dedup scope {scope} is below the token's epoch {epoch}")]
+    DedupScope {
+        /// The scope in force.
+        scope: u64,
+        /// The token's epoch.
+        epoch: u64,
+    },
 }
 
 /// Builds a [`Reaper`].

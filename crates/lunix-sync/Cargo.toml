@@ -38,6 +38,8 @@ lunix-index.workspace = true
 # reap implements the gc ports (CommitKinds, OwnEpoch) and sizes its queue by
 # the condemned list's own bound; lunix-gc itself stays free of lunix-sync.
 lunix-gc.workspace = true
+# the prep and stage C of a delete call the tier's delete seams (RC1).
+lunix-cache.workspace = true
 bytes.workspace = true
 futures.workspace = true
 tokio.workspace = true
@@ -52,8 +54,6 @@ blake3.workspace = true
 # cycle on itself is how cargo turns a feature on for the crate's own tests).
 lunix-sync = { path = ".", features = ["testsupport"] }
 lunix-s3fault.workspace = true
-# The import tests open the engine over the tier (TieredSegments).
-lunix-cache.workspace = true
 lunix-testkit.workspace = true
 lunix-map.workspace = true
 # The backendadd tests run the real engine as the local volume (M9).
