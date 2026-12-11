@@ -45,9 +45,14 @@ macro_rules! point {
     }};
 }
 
+pub mod absence;
 mod deleter;
+pub mod evidence;
 pub mod floor;
 pub mod keys;
+pub mod kinds;
+pub mod passfloor;
+pub mod scan;
 pub mod window;
 mod worker;
 
