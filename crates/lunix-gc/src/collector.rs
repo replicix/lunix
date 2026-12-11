@@ -840,6 +840,7 @@ struct RemoteState {
     /// Bytes compaction asked the bucket for, and remote sources it skipped.
     source_bytes_fetched: u64,
     sources_skipped: u64,
+    source_answer_faults: u64,
     /// A commit kind was not read yet (or failed): another pass is wanted.
     kinds_pending: bool,
     /// The previous mark had a kind still being read.
@@ -1076,6 +1077,7 @@ impl Gc {
             unlisted_dropped: 0,
             source_bytes_fetched: 0,
             sources_skipped: 0,
+            source_answer_faults: 0,
             kinds_pending: false,
             kinds_last_pending: false,
             closed_logged: false,
@@ -1098,6 +1100,7 @@ impl Gc {
         s.unlisted_dropped = st.unlisted_dropped;
         s.source_bytes_fetched = st.source_bytes_fetched;
         s.sources_skipped = st.sources_skipped;
+        s.source_answer_faults = st.source_answer_faults;
         Some(s)
     }
 
@@ -1471,6 +1474,10 @@ impl Gc {
         if self.scanned.is_some_and(|s| s >= last) {
             return Ok(());
         }
+        // A commit not read yet (`Busy`) does not stop the others from being
+        // asked for: the pass fails at the end, and the memo is full by the
+        // next one (S15).
+        let mut unread: Option<Error> = None;
         for c in view.commits.list()? {
             if c.seq > last || self.scanned.is_some_and(|s| c.seq <= s) {
                 continue;
@@ -1478,6 +1485,10 @@ impl Gc {
             let bytes = match view.commits.get(c.seq) {
                 Ok(b) => b,
                 Err(e) if e.kind() == ErrorKind::NotFound => continue,
+                Err(e) if e.kind() == ErrorKind::Busy => {
+                    unread.get_or_insert(e);
+                    continue;
+                }
                 Err(e) => return Err(e),
             };
             if let Commit::Full(f) = view.commit_codec.open_commit(c.seq, &bytes)? {
@@ -1494,6 +1505,9 @@ impl Gc {
                     self.outputs.remove(s);
                 }
             }
+        }
+        if let Some(e) = unread {
+            return Err(e);
         }
         self.scanned = Some(last);
         Ok(())
@@ -2982,12 +2996,10 @@ impl Gc {
         if segs.is_empty() {
             return None;
         }
-        let rate = st
-            .half
-            .config()
-            .remote_get_rate()
-            .resolve(view.params.rate_bytes_per_s);
+        let get_rate = st.half.config().remote_get_rate();
+        let rate = get_rate.resolve(view.params.rate_bytes_per_s);
         Some(RemoteSources {
+            get_rate,
             segs,
             fetcher: crate::remote::source::Fetcher::new(
                 st.half.source_reads(),
@@ -2999,8 +3011,18 @@ impl Gc {
         })
     }
 
-    /// Moves the compactor's skipped sources into `bad_sources`.
+    /// Moves the compactor's skipped sources into `bad_sources`, and reports a
+    /// remote source skipped for this pass.
     fn note_bad(&mut self, view: &GcView<'_>, c: &mut Compactor) {
+        for seg in std::mem::take(&mut c.skipped) {
+            self.evidence(
+                view,
+                Action::Skip,
+                ObjectRef::Segment(seg),
+                0,
+                "remote source not read; skipped for this pass",
+            );
+        }
         for seg in std::mem::take(&mut c.bad) {
             if self.bad_sources.insert(seg) {
                 self.evidence(
@@ -3120,7 +3142,10 @@ impl Gc {
     }
 
     fn compaction_done(&mut self, view: &GcView<'_>, c: &Compactor) {
-        for src in &c.sources {
+        // Only the sources this compaction finished are recorded (S3): one
+        // that was skipped or did not open moved nothing.
+        let finished = c.finished();
+        for src in &finished {
             self.evidence(
                 view,
                 Action::Compact,
@@ -3129,17 +3154,18 @@ impl Gc {
                 "live fraction below the threshold",
             );
         }
-        self.stats.segments_compacted += c.sources.len() as u64;
-        self.last_compacted.clone_from(&c.sources);
+        self.stats.segments_compacted += finished.len() as u64;
+        self.last_compacted.clone_from(&finished);
         self.stats.compaction_read += c.bytes_read;
         self.stats.compaction_written += c.bytes_written;
         if let Some(st) = &mut self.remote {
             st.source_bytes_fetched = st.source_bytes_fetched.saturating_add(c.fetched());
             st.sources_skipped = st.sources_skipped.saturating_add(c.skipped_remote);
+            st.source_answer_faults = st.source_answer_faults.saturating_add(c.answer_faults);
         }
         if let Some(ctx) = &mut self.ctx {
-            ctx.summary.segments_compacted += c.sources.len() as u64;
-            ctx.summary.bytes_moved += c.sources.iter().map(|x| x.live).sum::<u64>();
+            ctx.summary.segments_compacted += finished.len() as u64;
+            ctx.summary.bytes_moved += finished.iter().map(|x| x.live).sum::<u64>();
         }
     }
 
@@ -3799,7 +3825,7 @@ impl Gc {
         // The extra pass is for a kind still being read, and for a read that
         // failed (it may work at the next interval). A thread that is gone
         // never answers: no pass is asked for it (S14).
-        let thread_gone = st.half.stats().kinds_closed > 0;
+        let thread_gone = st.half.kinds_closed();
         st.kinds_pending = kinds_pending || st.kinds_last_pending || (kinds_failed && !thread_gone);
         st.kinds_last_pending = kinds_pending;
         st.bucket_gone = gone;
@@ -3938,7 +3964,7 @@ impl Gc {
         if let ObjectRef::Commit(c) = obj {
             if st.bucket_gone.contains(&c) {
                 return match gate::decide(&inputs) {
-                    gate::Decision::Delete => self.remote_finish(
+                    gate::Decision::Delete => self.remote_finish_kept(
                         view,
                         obj,
                         Queued {
@@ -4057,16 +4083,17 @@ impl Gc {
                     st.half.cancel(obj);
                     Some("remote delete: cancelling, the result is pending")
                 } else if st.finish_later.remove(&obj).is_some() {
-                    // The bucket copy is gone and the local half has not run:
-                    // the local copy is the last one and is never unlinked
-                    // (S13).
+                    // The bucket copy is gone and the local half has not
+                    // finished: it is stopped here, so whatever the local
+                    // side still holds is the last copy (S13).
+                    st.local_failed.remove(&obj);
                     st.ambiguous.insert(obj, passes);
                     if st.integrity.insert(obj) {
                         st.uncondemn_after_send = st.uncondemn_after_send.saturating_add(1);
                         tracing::error!(
                             obj = ?obj,
                             reason = keep.reason(),
-                            "gc: an object whose bucket copy is deleted was found referenced; the local copy is the last and is kept"
+                            "gc: an object whose bucket copy is deleted was found referenced; its local half is stopped and what is left locally is the last copy"
                         );
                     }
                     Some("remote delete: un-condemn after a send")
@@ -4254,31 +4281,16 @@ impl Gc {
             st.finish_later.iter().map(|(o, q)| (*o, *q)).collect();
         let mut changed = false;
         for (obj, q) in pending {
-            match self.remote_finish(view, obj, q) {
-                Ok(n) => {
-                    *freed = freed.saturating_add(n);
-                    changed = true;
-                    if let Some(st) = &mut self.remote {
-                        st.local_failed.remove(&obj);
-                    }
-                }
-                // A failing local half stays in `finish_later` and is
-                // retried at every drain; it never stops the pass, the
-                // urgent pass or the ladder (N15). The point of a crash hook
-                // is not a failure.
-                Err(e) => {
-                    self.points.alive()?;
-                    if let Some(st) = &mut self.remote {
-                        st.local_half_failed = st.local_half_failed.saturating_add(1);
-                        if st.local_failed.insert(obj) {
-                            tracing::warn!(
-                                obj = ?obj,
-                                error = %e,
-                                "gc: the local half of a confirmed remote delete failed; it is retried at every step"
-                            );
-                        }
-                    }
-                }
+            let n = self.remote_finish_kept(view, obj, q)?;
+            *freed = freed.saturating_add(n);
+            // An object that stays in `finish_later` (a failing or refused
+            // local half) changed nothing to store (N20).
+            if self
+                .remote
+                .as_ref()
+                .is_some_and(|st| !st.finish_later.contains_key(&obj))
+            {
+                changed = true;
             }
         }
         if changed {
@@ -4286,6 +4298,35 @@ impl Gc {
             self.store_list(view)?;
         }
         Ok(())
+    }
+
+    /// [`remote_finish`](Self::remote_finish) with a failing local half left
+    /// to the drain: it stays in `finish_later`, is logged once and counted,
+    /// and never stops the pass, the urgent pass or the ladder (N15, N21). The
+    /// stop of a crash hook is not a failure and is returned.
+    fn remote_finish_kept(&mut self, view: &GcView<'_>, obj: ObjectRef, q: Queued) -> Result<u64> {
+        match self.remote_finish(view, obj, q) {
+            Ok(n) => {
+                if let Some(st) = &mut self.remote {
+                    st.local_failed.remove(&obj);
+                }
+                Ok(n)
+            }
+            Err(e) => {
+                self.points.alive()?;
+                if let Some(st) = &mut self.remote {
+                    st.local_half_failed = st.local_half_failed.saturating_add(1);
+                    if st.local_failed.insert(obj) {
+                        tracing::warn!(
+                            obj = ?obj,
+                            error = %e,
+                            "gc: the local half of a confirmed remote delete failed; it is retried at every step"
+                        );
+                    }
+                }
+                Ok(0)
+            }
+        }
     }
 
     /// The local half of a confirmed remote delete (the tail of `delete`).

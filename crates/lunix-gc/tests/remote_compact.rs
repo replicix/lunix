@@ -165,6 +165,13 @@ fn a_remote_source_that_does_not_read_is_skipped_and_counted() {
         pass_over(&mut v, &ev, SMALL).expect("a pass");
         assert_eq!(fake.source_requests().len(), 1, "{kind:?}: state exists");
         assert_eq!(moved_from(&v, s), 0, "{kind:?}");
+        // S3: a skipped source is not recorded as compacted.
+        assert_eq!(
+            lunix_iface::gc::Collector::stats(&v.gc).segments_compacted,
+            0,
+            "{kind:?}: nothing was compacted"
+        );
+        assert!(v.gc.last_compacted().is_empty(), "{kind:?}");
         assert!(v.gc.skipped_sources().is_empty(), "{kind:?}: not bad");
         assert_eq!(v.gc.remote_stats().expect("stats").sources_skipped, 1);
         // The next pass tries again, and now it reads.
@@ -335,4 +342,208 @@ fn urgent_pass_does_not_compact_a_source_only_in_the_bucket() {
     );
     assert!(fake.source_requests().is_empty(), "nothing was fetched");
     assert_eq!(ev.slow_reads(), 0, "and nothing was read one by one");
+}
+
+/// Steps over `ev` until the first request for the source reaches the fake
+/// (the fetch is in flight), at most `max` steps.
+fn until_asked(v: &mut Vol, ev: &Evicting, fake: &Fake) {
+    for _ in 0..100_000 {
+        let p = step_over(v, ev).expect("step");
+        assert!(!p.done, "the pass ended before the source was asked for");
+        if !fake.source_requests().is_empty() {
+            return;
+        }
+        v.clock
+            .advance(if p.state == lunix_iface::gc::GcState::Compacting {
+                SMALL
+            } else {
+                Duration::from_secs(300)
+            });
+    }
+    panic!("the source was never asked for");
+}
+
+/// S6: a fetch whose answer is not there yet yields the pass and resumes: one
+/// request, the pass ends, the extents move. A full queue of the port waits
+/// the same way.
+#[test]
+fn remote_fetch_wait_yields_and_resumes() {
+    for (hold, full) in [(5u32, 0u32), (0, 3)] {
+        let (mut v, fake) = remote_vol(8);
+        let s = aged_source(&mut v);
+        fake.hold_source(hold);
+        fake.full_source(full);
+        let ev = Evicting::new(v.store.clone());
+        ev.evict(s);
+        v.clock.advance(Duration::from_secs(300));
+        let mut waits = 0;
+        for _ in 0..100_000 {
+            let p = step_over(&mut v, &ev).expect("step");
+            if p.done {
+                break;
+            }
+            if p.state == lunix_iface::gc::GcState::Compacting && v.moved.is_empty() {
+                waits += 1;
+            }
+            v.clock.advance(SMALL);
+        }
+        assert_eq!(fake.source_requests().len(), 1, "hold {hold} full {full}");
+        assert!(waits >= 3, "the pass yielded while waiting: {waits}");
+        assert!(moved_from(&v, s) > 0, "it resumed and compacted");
+        assert_eq!(fake.source_pending(), 0, "nothing is left in the port");
+    }
+}
+
+/// M2: an urgent pass aborts a regular pass in the middle of a fetch. The
+/// request is forgotten (no answer is left in the port), and the next pass,
+/// after the source's liveness changed, asks again and compacts it with its
+/// own answer, not the stale one; the source is not reported bad.
+#[test]
+fn aborted_pass_mid_fetch_leaves_no_answer() {
+    use remote_common::compact::urgent_over;
+    let (mut v, fake) = remote_vol(8);
+    let s = aged_source(&mut v);
+    let tip = v.tip.common.commit_seq;
+    fake.set_window(Some(lunix_gc::remote::ports::WindowFacts {
+        authority_tip: tip,
+        floor: tip,
+    }));
+    fake.hold_source(u32::MAX);
+    let ev = Evicting::new(v.store.clone());
+    ev.evict(s);
+    v.clock.advance(Duration::from_secs(300));
+    until_asked(&mut v, &ev, &fake);
+    assert_eq!(fake.source_pending(), 1, "the fetch is in flight");
+    urgent_over(&mut v, &ev, 1).expect("the urgent pass aborts the regular one");
+    assert_eq!(fake.source_pending(), 0, "the aborted fetch was given up");
+    assert_eq!(fake.source_forgets(), vec![s.raw()]);
+    // The host overwrites a live chunk of the source, and the old FULLs go.
+    fake.hold_source(0);
+    for seed in [7_777, 7_778] {
+        v.write(0, seed);
+        v.commit().expect("commit");
+    }
+    v.clock.advance(Duration::from_secs(300));
+    pass_over(&mut v, &ev, SMALL).expect("the next pass");
+    assert_eq!(fake.source_requests().len(), 2, "asked again");
+    assert!(v.gc.skipped_sources().is_empty(), "not marked bad");
+    assert!(moved_from(&v, s) > 0, "compacted from its own answer");
+    assert_eq!(fake.source_pending(), 0);
+}
+
+/// S5: a fetch that never answers is given up after its deadline (the tier's
+/// read timeout per range and one for the footer): the source is skipped for
+/// the pass and counted, the request is forgotten, the pass ends.
+#[test]
+fn a_fetch_past_its_deadline_is_skipped_and_forgotten() {
+    let (mut v, fake) = remote_vol(8);
+    let s = aged_source(&mut v);
+    fake.hold_source(u32::MAX);
+    let ev = Evicting::new(v.store.clone());
+    ev.evict(s);
+    v.clock.advance(Duration::from_secs(300));
+    pass_over(&mut v, &ev, Duration::from_secs(1)).expect("a pass");
+    assert_eq!(moved_from(&v, s), 0);
+    assert_eq!(v.gc.remote_stats().expect("stats").sources_skipped, 1);
+    assert_eq!(fake.source_forgets(), vec![s.raw()]);
+    assert!(v.gc.skipped_sources().is_empty(), "not bad");
+}
+
+/// S1: an answer of the wrong length is a fault of the port: the source is
+/// skipped for the pass, counted apart, and not marked bad for good.
+#[test]
+fn a_wrong_answer_count_skips_the_source_without_marking_it_bad() {
+    let (mut v, fake) = remote_vol(8);
+    let s = aged_source(&mut v);
+    fake.short_source(true);
+    let ev = Evicting::new(v.store.clone());
+    ev.evict(s);
+    v.clock.advance(Duration::from_secs(300));
+    pass_over(&mut v, &ev, SMALL).expect("a pass");
+    assert_eq!(moved_from(&v, s), 0);
+    assert!(v.gc.skipped_sources().is_empty(), "not bad");
+    let st = v.gc.remote_stats().expect("stats");
+    assert_eq!((st.source_answer_faults, st.sources_skipped), (1, 1));
+    fake.short_source(false);
+    v.write(255, 9_100);
+    v.commit().expect("a new tip makes a pass due");
+    v.clock.advance(Duration::from_secs(300));
+    pass_over(&mut v, &ev, SMALL).expect("the next pass");
+    assert!(moved_from(&v, s) > 0, "compacted by the next pass");
+}
+
+/// S2: the footer of a remote source comes with its extents, off the
+/// coordinator thread: the compaction phase reads no footer of it inline.
+#[test]
+fn the_footer_of_a_remote_source_is_not_read_under_the_step() {
+    let (mut v, fake) = remote_vol(8);
+    let s = aged_source(&mut v);
+    let ev = Evicting::new(v.store.clone());
+    ev.watch(&fake);
+    ev.evict(s);
+    v.clock.advance(Duration::from_secs(300));
+    pass_over(&mut v, &ev, SMALL).expect("a pass");
+    assert!(moved_from(&v, s) > 0, "state exists: it was compacted");
+    assert_eq!(fake.source_requests().len(), 1);
+    assert_eq!(ev.footer_reads(), 0, "no inline footer read");
+}
+
+/// M1: the bytes the tier says it fetched are what the counter and the rate
+/// charge, not the plan's spans.
+#[test]
+fn source_bytes_fetched_are_what_the_tier_fetched() {
+    let (mut v, fake) = remote_vol(8);
+    let s = aged_source(&mut v);
+    fake.set_source_fetch_factor(3);
+    let ev = Evicting::new(v.store.clone());
+    ev.evict(s);
+    v.clock.advance(Duration::from_secs(300));
+    pass_over(&mut v, &ev, SMALL).expect("a pass");
+    let planned: u64 = request_spans(&fake).iter().sum();
+    assert!(planned > 0, "state exists");
+    assert_eq!(
+        v.gc.remote_stats().expect("stats").source_bytes_fetched,
+        3 * planned
+    );
+}
+
+/// M1, the rate: a tier that fetches more than the plan is charged for it.
+#[test]
+fn the_rate_charges_what_the_tier_fetched() {
+    const RATE: u64 = 100_000;
+    let rate = RemoteGetRate::BytesPerSecond(std::num::NonZeroU64::new(RATE).expect("nonzero"));
+    let (mut v, fake) = remote_vol_sized(40, 256, config_with_rate(rate));
+    let sources = three_sources(&mut v);
+    fake.set_source_fetch_factor(4);
+    let ev = Evicting::new(v.store.clone());
+    for s in &sources {
+        ev.evict(*s);
+    }
+    v.clock.advance(Duration::from_secs(300));
+    let mut began: Option<Duration> = None;
+    for _ in 0..100_000 {
+        let p = step_over(&mut v, &ev).expect("step");
+        let now = v.clock.monotonic();
+        if p.state == lunix_iface::gc::GcState::Compacting {
+            began.get_or_insert(now);
+        }
+        if let Some(b) = began {
+            let ms = now.saturating_sub(b).as_millis();
+            let spans = request_spans(&fake);
+            let max = 4 * spans.iter().copied().max().unwrap_or(0);
+            let got: u64 = 4 * spans.iter().sum::<u64>();
+            let allowed = u128::from(RATE) * ms / 1000 + u128::from(RATE) + u128::from(max);
+            assert!(u128::from(got) <= allowed, "fetched {got} in {ms} ms");
+        }
+        if p.done {
+            break;
+        }
+        v.clock
+            .advance(if p.state == lunix_iface::gc::GcState::Compacting {
+                SMALL
+            } else {
+                Duration::from_secs(300)
+            });
+    }
+    assert_eq!(request_spans(&fake).len(), sources.len(), "state exists");
 }

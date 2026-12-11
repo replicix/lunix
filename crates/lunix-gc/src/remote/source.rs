@@ -23,7 +23,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use lunix_format::{Hint, SegId};
+use lunix_format::{ChunkId, Hint, SegId};
 use lunix_iface::ErrorKind;
 
 use super::ports::{Asked, SourceReads};
@@ -120,16 +120,22 @@ pub fn plan(extents: &[LiveExtent], ovh: u64) -> Vec<Group> {
 }
 
 /// The bytes of one source's live extents, as fetched: at most one source
-/// segment.
+/// segment, with the chunk id the source's footer gives for each.
 #[derive(Debug, Default)]
 pub struct Scratch {
-    parts: BTreeMap<u32, Vec<u8>>,
+    parts: BTreeMap<(u32, u32), Vec<u8>>,
+    ids: BTreeMap<(u32, u32), ChunkId>,
 }
 
 impl Scratch {
     /// The stored bytes of the extent at `hint` (`OVH + clen` of them).
     pub fn get(&self, hint: &Hint) -> Option<&[u8]> {
-        self.parts.get(&hint.off).map(Vec::as_slice)
+        self.parts.get(&(hint.off, hint.clen)).map(Vec::as_slice)
+    }
+
+    /// The chunk id the footer holds at exactly `hint`.
+    pub fn id_at(&self, hint: &Hint) -> Option<ChunkId> {
+        self.ids.get(&(hint.off, hint.clen)).copied()
     }
 
     /// Bytes held.
@@ -144,7 +150,10 @@ fn len64(n: usize) -> u64 {
     u64::try_from(n).unwrap_or(u64::MAX)
 }
 
-/// A byte token bucket on the monotonic clock.
+const NANOS: i128 = 1_000_000_000;
+
+/// A byte token bucket on the monotonic clock. Tokens are kept in
+/// nano-bytes, so no time is lost at small rates or short polls.
 #[derive(Debug)]
 pub struct GetBudget {
     rate: u64,
@@ -158,9 +167,16 @@ impl GetBudget {
     pub fn new(rate: u64, now: Duration) -> Self {
         Self {
             rate,
-            tokens: i128::from(rate),
+            tokens: i128::from(rate).saturating_mul(NANOS),
             at: now,
         }
+    }
+
+    /// Follows a change of the rate (write pressure comes and goes); the
+    /// tokens already earned stay.
+    pub fn set_rate(&mut self, rate: u64) {
+        self.rate = rate;
+        self.tokens = self.tokens.min(i128::from(rate).saturating_mul(NANOS));
     }
 
     /// Whether a request may be made at `now`: the bucket is not in debt. A
@@ -169,19 +185,20 @@ impl GetBudget {
         if self.rate == 0 {
             return false;
         }
-        let dt = now.saturating_sub(self.at).as_millis();
-        if dt > 0 {
-            let add = i128::try_from(u128::from(self.rate).saturating_mul(dt) / 1000)
-                .unwrap_or(i128::MAX);
-            self.tokens = self.tokens.saturating_add(add).min(i128::from(self.rate));
-            self.at = now;
-        }
+        let dt = i128::try_from(now.saturating_sub(self.at).as_nanos()).unwrap_or(i128::MAX);
+        self.at = self.at.max(now);
+        self.tokens = self
+            .tokens
+            .saturating_add(i128::from(self.rate).saturating_mul(dt))
+            .min(i128::from(self.rate).saturating_mul(NANOS));
         self.tokens >= 0
     }
 
-    /// Charges the bytes of a request that was made.
+    /// Charges the bytes a request really fetched.
     pub fn charge(&mut self, bytes: u64) {
-        self.tokens = self.tokens.saturating_sub(i128::from(bytes));
+        self.tokens = self
+            .tokens
+            .saturating_sub(i128::from(bytes).saturating_mul(NANOS));
     }
 }
 
@@ -192,9 +209,13 @@ pub enum Skip {
     /// `Unsupported`, or bytes of the wrong length): reported and never
     /// picked again by this process, as for a local source.
     Bad,
-    /// The bucket has no such source, the fetch failed or the thread of the
-    /// port is gone: counted, tried again by a later pass.
+    /// The bucket has no such source, the fetch failed, its deadline passed
+    /// or the thread of the port is gone: counted, tried again by a later
+    /// pass.
     Failed,
+    /// The port answered something that is not what was asked (a fault of the
+    /// port, not a property of the segment): counted apart, tried again.
+    Fault,
 }
 
 /// What the fetch of the current source says.
@@ -211,9 +232,26 @@ pub enum Poll {
     Skipped(Skip),
 }
 
+/// What a failed read says about its source: bytes that do not authenticate
+/// or are malformed are the source's (`Bad`); everything else may work at
+/// another pass, `NotFound` included, which is "skip this source", never
+/// "nothing to move" (O14). A kind added later is retried, not condemned.
+fn skip_for(e: &lunix_iface::Error) -> Skip {
+    match e.kind() {
+        ErrorKind::Corrupt | ErrorKind::Auth | ErrorKind::Unsupported => Skip::Bad,
+        _ => Skip::Failed,
+    }
+}
+
 enum State {
     Idle,
-    Asked(SegId),
+    /// Asked: the hints that were sent (the answer is matched to these, never
+    /// to a fresh plan) and when the fetch gives up.
+    Asked {
+        seg: SegId,
+        hints: Vec<Hint>,
+        deadline: Duration,
+    },
     Ready(SegId, Scratch),
 }
 
@@ -224,6 +262,9 @@ pub struct Fetcher {
     ovh: u64,
     state: State,
     fetched: u64,
+    /// Since when a full queue of the port has kept the request from being
+    /// taken.
+    full_since: Option<Duration>,
 }
 
 impl std::fmt::Debug for Fetcher {
@@ -234,8 +275,15 @@ impl std::fmt::Debug for Fetcher {
     }
 }
 
+impl Drop for Fetcher {
+    fn drop(&mut self) {
+        // A pass that is abandoned in the middle of a fetch gives it up.
+        self.reset();
+    }
+}
+
 impl Fetcher {
-    /// A fetcher at `rate` bytes per second, started at `now`; `ovh` is the
+    /// A fetcher started at `now`; `rate` is bytes per second and `ovh` the
     /// extent overhead of the volume's mode.
     pub fn new(reads: Arc<dyn SourceReads>, rate: u64, now: Duration, ovh: u64) -> Self {
         Self {
@@ -244,48 +292,76 @@ impl Fetcher {
             ovh,
             state: State::Idle,
             fetched: 0,
+            full_since: None,
         }
     }
 
-    /// Bytes asked for so far (spans of the merged ranges).
+    /// Bytes the tier fetched for the answers taken so far.
     pub fn fetched(&self) -> u64 {
         self.fetched
     }
 
-    /// Drops the scratch: the source is done (or skipped).
+    /// Drops the scratch, and a fetch that is still asked: the source is done
+    /// (or skipped, or the pass is abandoned).
     pub fn reset(&mut self) {
+        if let State::Asked { seg, .. } = &self.state {
+            self.reads.forget(*seg);
+        }
         self.state = State::Idle;
+        self.full_since = None;
     }
 
     /// The scratch of `seg`, once [`Poll::Ready`].
     pub fn scratch(&self, seg: SegId) -> Option<&Scratch> {
         match &self.state {
             State::Ready(s, scratch) if *s == seg => Some(scratch),
-            State::Idle | State::Asked(_) | State::Ready(..) => None,
+            State::Idle | State::Asked { .. } | State::Ready(..) => None,
         }
     }
 
     /// One step of the fetch of `seg`, whose live extents are `extents`.
-    pub fn poll(&mut self, seg: SegId, extents: &[LiveExtent], now: Duration) -> Poll {
-        match &self.state {
-            State::Ready(s, _) if *s == seg => return Poll::Ready,
-            State::Idle | State::Asked(_) | State::Ready(..) => {}
+    /// `rate` is the GET rate now; `timeout` is the tier's read timeout (a
+    /// fetch is given up after one per range plus one for the footer).
+    pub fn poll(
+        &mut self,
+        seg: SegId,
+        extents: &[LiveExtent],
+        now: Duration,
+        rate: u64,
+        timeout: Duration,
+    ) -> Poll {
+        if matches!(&self.state, State::Ready(s, _) if *s == seg) {
+            return Poll::Ready;
         }
-        if !matches!(&self.state, State::Asked(s) if *s == seg) {
+        self.budget.set_rate(rate);
+        if !matches!(&self.state, State::Asked { seg: s, .. } if *s == seg) {
+            // A fetch of another source cannot be waiting: drop it.
+            self.reset();
             if !self.budget.ready(now) {
                 return Poll::Wait;
             }
             let groups = plan(extents, self.ovh);
             if groups.is_empty() {
-                // Nothing live to fetch: an empty scratch.
                 self.state = State::Ready(seg, Scratch::default());
                 return Poll::Got;
             }
-            let span = groups.iter().fold(0u64, |a, g| a.saturating_add(g.span));
-            let hints: Vec<Vec<Hint>> = groups.into_iter().map(|g| g.hints).collect();
-            match self.reads.request(seg, hints) {
+            let ranges = u32::try_from(groups.len()).unwrap_or(u32::MAX);
+            let hints: Vec<Hint> = groups
+                .iter()
+                .flat_map(|g| g.hints.iter().copied())
+                .collect();
+            let asked: Vec<Vec<Hint>> = groups.into_iter().map(|g| g.hints).collect();
+            match self.reads.request(seg, asked) {
                 Asked::Taken => {}
-                Asked::Full => return Poll::Wait,
+                Asked::Full => {
+                    let since = *self.full_since.get_or_insert(now);
+                    if now.saturating_sub(since) >= timeout {
+                        tracing::warn!(seg = seg.raw(), "gc compaction: the remote read queue stayed full; the source is skipped");
+                        self.full_since = None;
+                        return Poll::Skipped(Skip::Failed);
+                    }
+                    return Poll::Wait;
+                }
                 Asked::Closed => {
                     tracing::warn!(
                         seg = seg.raw(),
@@ -294,29 +370,43 @@ impl Fetcher {
                     return Poll::Skipped(Skip::Failed);
                 }
             }
-            self.budget.charge(span);
-            self.fetched = self.fetched.saturating_add(span);
-            self.state = State::Asked(seg);
+            self.full_since = None;
+            let deadline = now.saturating_add(timeout.saturating_mul(ranges.saturating_add(1)));
+            self.state = State::Asked {
+                seg,
+                hints,
+                deadline,
+            };
         }
-        let Some(results) = self.reads.take(seg) else {
+        let Some(answer) = self.reads.take(seg) else {
+            if let State::Asked { deadline, .. } = &self.state {
+                if now >= *deadline {
+                    tracing::warn!(
+                        seg = seg.raw(),
+                        "gc compaction: a remote read passed its deadline; the source is skipped"
+                    );
+                    self.reset();
+                    return Poll::Skipped(Skip::Failed);
+                }
+            }
             return Poll::Wait;
         };
-        self.state = State::Idle;
-        let wanted: Vec<Hint> = plan(extents, self.ovh)
-            .into_iter()
-            .flat_map(|g| g.hints)
-            .collect();
-        if results.len() != wanted.len() {
-            tracing::warn!(
+        let State::Asked { hints, .. } = std::mem::replace(&mut self.state, State::Idle) else {
+            return Poll::Skipped(Skip::Fault);
+        };
+        self.budget.charge(answer.fetched);
+        self.fetched = self.fetched.saturating_add(answer.fetched);
+        if answer.results.len() != hints.len() {
+            tracing::error!(
                 seg = seg.raw(),
-                asked = wanted.len(),
-                got = results.len(),
-                "gc compaction: a remote read answered the wrong number of extents; the source is skipped"
+                asked = hints.len(),
+                got = answer.results.len(),
+                "gc compaction: a remote read answered the wrong number of extents; the source is skipped for this pass"
             );
-            return Poll::Skipped(Skip::Bad);
+            return Poll::Skipped(Skip::Fault);
         }
         let mut scratch = Scratch::default();
-        for (h, r) in wanted.iter().zip(results) {
+        for (h, r) in hints.iter().zip(answer.results) {
             match r {
                 Ok(bytes) => {
                     let want = self.ovh.saturating_add(u64::from(h.clen));
@@ -324,22 +414,23 @@ impl Fetcher {
                         tracing::warn!(seg = seg.raw(), off = h.off, "gc compaction: a remote extent has the wrong length; the source is skipped");
                         return Poll::Skipped(Skip::Bad);
                     }
-                    scratch.parts.insert(h.off, bytes);
+                    scratch.parts.insert((h.off, h.clen), bytes);
                 }
                 Err(e) => {
-                    return match e.kind() {
-                        ErrorKind::Corrupt | ErrorKind::Auth | ErrorKind::Unsupported => {
-                            tracing::warn!(seg = seg.raw(), error = %e, "gc compaction: a remote extent did not verify; the source is skipped");
-                            Poll::Skipped(Skip::Bad)
-                        }
-                        // NotFound is "skip this source", never "nothing to
-                        // move" (O14).
-                        _ => {
-                            tracing::warn!(seg = seg.raw(), error = %e, "gc compaction: a remote source did not read; skipped for this pass");
-                            Poll::Skipped(Skip::Failed)
-                        }
-                    };
+                    tracing::warn!(seg = seg.raw(), error = %e, "gc compaction: a remote extent did not read; the source is skipped");
+                    return Poll::Skipped(skip_for(&e));
                 }
+            }
+        }
+        match answer.footer {
+            Ok(body) => {
+                for e in &body.entries {
+                    scratch.ids.insert((e.off, e.clen), e.chunk_id);
+                }
+            }
+            Err(e) => {
+                tracing::warn!(seg = seg.raw(), error = %e, "gc compaction: the footer of a remote source did not read; the source is skipped");
+                return Poll::Skipped(skip_for(&e));
             }
         }
         self.state = State::Ready(seg, scratch);
@@ -436,5 +527,28 @@ mod tests {
         assert!(b.ready(Duration::from_secs(3600)));
         b.charge(1000 + 10);
         assert!(!b.ready(Duration::from_secs(3600)), "no hoarding");
+    }
+
+    /// S4: at 500 B/s polled every millisecond, `rate x dt` is under 1 byte;
+    /// the time is not thrown away and the debt is paid in the expected time.
+    #[test]
+    fn a_small_rate_polled_every_millisecond_still_refills() {
+        let mut b = GetBudget::new(500, Duration::ZERO);
+        assert!(b.ready(Duration::ZERO));
+        b.charge(1500); // 500 B of burst, so 1000 B in debt: two seconds
+        let first = (1..=3000u64)
+            .map(Duration::from_millis)
+            .find(|t| b.ready(*t))
+            .expect("out of debt");
+        assert_eq!(first, Duration::from_millis(2000));
+    }
+
+    #[test]
+    fn the_rate_can_change_between_polls() {
+        let mut b = GetBudget::new(1000, Duration::ZERO);
+        b.charge(2500);
+        assert!(!b.ready(Duration::from_secs(1)));
+        b.set_rate(10_000);
+        assert!(b.ready(Duration::from_secs(1) + Duration::from_millis(200)));
     }
 }

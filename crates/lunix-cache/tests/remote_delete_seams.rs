@@ -278,7 +278,7 @@ fn read_extents_gc_reads_the_bucket_and_caches_nothing() {
         let mut bad = hint(&b, 0);
         bad.clen = 0;
         let hints = [hint(&b, 3), bad, hint(&b, 1)];
-        let got = bed.tier.read_extents_gc(&hints);
+        let got = bed.tier.read_extents_gc(&[hints.to_vec()]);
         assert_eq!(got.len(), 3, "{f:?}");
         assert_eq!(
             got[0].as_ref().expect("first").as_ref(),
@@ -321,7 +321,7 @@ fn read_extents_gc_refuses_a_tampered_extent() {
                 mask: 0x10,
             },
         );
-        let got = bed.tier.read_extents_gc(&[hint(&b, 1)]);
+        let got = bed.tier.read_extents_gc(&[vec![hint(&b, 1)]]);
         assert_eq!(got.len(), 1, "{f:?}");
         assert!(got[0].is_err(), "{f:?}: a corrupt extent was served");
         assert!(bed.tier.stats().remote_verify_failures >= 1, "{f:?}");
@@ -379,4 +379,67 @@ fn stage_c_takes_no_inventory_lock() {
         u64::try_from(gone.object.len()).expect("len")
     );
     assert!(cleared);
+}
+
+/// M1: each group the caller hands to `read_extents_gc` is one ranged request
+/// of its own. Eight live extents, each pair just under 1 MiB apart: the
+/// groups of four requests that fetch at most their live bytes plus 1 MiB. A
+/// planner that merged them would make one range of about 7 MiB for 128 KiB.
+/// Measured from the bucket's op log and the tier's byte counter.
+#[test]
+fn read_extents_gc_makes_one_ranged_request_per_group() {
+    let f = fixture(CryptoMode::Integrity, 16 << 10, 3);
+    let bed = Bed::sync(&f, Opts::default());
+    let b = build(&f, ContainerKind::Segment, obj(1), 1, 430);
+    bed.put_sync(&b);
+    let groups: Vec<Vec<_>> = [0usize, 120, 240, 360]
+        .iter()
+        .map(|s| vec![hint(&b, *s), hint(&b, *s + 60)])
+        .collect();
+    let live: u64 = groups
+        .iter()
+        .flatten()
+        .map(|h| 56 + u64::from(h.clen))
+        .sum();
+    let before = bed.tier.stats().remote_bytes;
+    let gets = bed.count(OpKind::GetRange);
+    let got = bed.tier.read_extents_gc(&groups);
+    assert_eq!(got.len(), 8);
+    for (r, h) in got.iter().zip(groups.iter().flatten()) {
+        let i = (0..430).find(|i| hint(&b, *i) == *h).expect("index");
+        assert_eq!(r.as_ref().expect("read").as_ref(), sealed(&b, i).as_slice());
+    }
+    assert_eq!(
+        bed.count(OpKind::GetRange) - gets,
+        4,
+        "one ranged GET per group"
+    );
+    let fetched = bed.tier.stats().remote_bytes - before;
+    assert!(
+        fetched <= live + 4 * (1 << 20),
+        "at most live bytes plus 1 MiB per group: fetched {fetched}, live {live}"
+    );
+    assert!(fetched >= live, "state exists: something was fetched");
+}
+
+/// M1: a group that wants more than half of a segment is not turned into a
+/// whole-object GET (which would fetch more than live + 1 MiB): it is read by
+/// ranges only.
+#[test]
+fn read_extents_gc_never_turns_a_group_into_a_whole_object_read() {
+    let f = fixture(CryptoMode::Integrity, 16 << 10, 3);
+    let bed = Bed::sync(&f, Opts::default());
+    let b = build(&f, ContainerKind::Segment, obj(2), 2, 40);
+    bed.put_sync(&b);
+    // The inventory knows the size, as for an evicted segment.
+    bed.tier
+        .inventory()
+        .expect("inventory")
+        .mark_remote(b.id, u64::try_from(b.object.len()).expect("len"))
+        .expect("record");
+    let group: Vec<_> = (0..30).map(|i| hint(&b, i)).collect();
+    let got = bed.tier.read_extents_gc(&[group]);
+    assert!(got.iter().all(Result::is_ok), "state exists: read");
+    assert_eq!(bed.count(OpKind::Get), 0, "no whole-object GET");
+    assert!(bed.count(OpKind::GetRange) >= 2, "ranges, split under half");
 }

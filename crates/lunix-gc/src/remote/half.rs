@@ -216,6 +216,10 @@ impl RemoteHalf for RemoteGc {
         self.parts.auth.commits_listed()
     }
 
+    fn kinds_closed(&self) -> bool {
+        self.parts.kinds.is_closed()
+    }
+
     fn commit_kind(&self, seq: CommitSeq) -> KindAnswer {
         if let Some(p) = lock(&self.memo).get(seq) {
             return KindAnswer::Known(p);

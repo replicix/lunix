@@ -24,6 +24,7 @@
 //! (RC1); stage C does, through [`TierLocal`].
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{sync_channel, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
@@ -40,11 +41,13 @@ use lunix_gc::remote::half::{DedupProof, HalfParts, RemoteGc};
 use lunix_gc::remote::packs::ScannedPacks;
 use lunix_gc::remote::ports::{
     Asked, AuthorityRead, CommitKinds, HeadAnswer, Heads, KindAnswer, KindReads, LocalSide,
-    OwnEpoch, Sender, Settle, Settled, SourceReads, SubmitFail, Unsent as GcUnsent, WindowFacts,
+    OwnEpoch, Sender, Settle, Settled, SourceAnswer, SourceReads, SubmitFail, Unsent as GcUnsent,
+    WindowFacts,
 };
 use lunix_gc::remote::queue::key_of;
 use lunix_iface::gc::{RemoteKey, RemoteObjects};
 use lunix_iface::index::ChunkIndex;
+use lunix_iface::store::CommitStore;
 use lunix_iface::sync::AuthorityState;
 use lunix_iface::{Error, Result};
 
@@ -52,7 +55,7 @@ use super::keys::{classify, Kind};
 use super::scan::Scanner;
 use super::window::PublishRoots;
 use super::{Outcome, Prep, ReapError, ReapPoints, Reaper, SubmitError, Unsent};
-use crate::chain::{Claimed, RemoteCommitStore};
+use crate::chain::Claimed;
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|p| p.into_inner())
@@ -89,9 +92,11 @@ pub trait TierSeams: Send + Sync {
     /// # Errors
     /// The inventory's.
     fn mark_remote(&self, seg: SegId, size: u64) -> Result<()>;
-    /// `TieredSegments::read_extents_gc`: one result per hint, in order.
-    /// Blocking; only for a source that is not on this disk.
-    fn read_extents_gc(&self, hints: &[Hint]) -> Vec<Result<Vec<u8>>>;
+    /// Reads a source that is not on this disk for compaction: the extents
+    /// of `groups` (one ranged request per group, as planned) through
+    /// `TieredSegments::read_extents_gc`, the bytes the tier fetched for them,
+    /// and the source's footer. Blocking.
+    fn read_source(&self, seg: SegId, groups: &[Vec<Hint>]) -> SourceAnswer;
 }
 
 /// The real tier.
@@ -133,12 +138,24 @@ impl TierSeams for RealTier {
             })?
             .mark_remote(seg, size)
     }
-    fn read_extents_gc(&self, hints: &[Hint]) -> Vec<Result<Vec<u8>>> {
-        self.segs
-            .read_extents_gc(hints)
+    fn read_source(&self, seg: SegId, groups: &[Vec<Hint>]) -> SourceAnswer {
+        use lunix_iface::store::SegmentStore;
+        // What the tier counted as fetched over this call: gaps, the
+        // whole-object reads it may still choose and the footer included.
+        let before = self.segs.stats().remote_bytes;
+        let footer = SegmentStore::footer(&*self.segs, seg);
+        let results = self
+            .segs
+            .read_extents_gc(groups)
             .into_iter()
             .map(|r| r.map(|b| b.to_vec()))
-            .collect()
+            .collect();
+        let fetched = self.segs.stats().remote_bytes.saturating_sub(before);
+        SourceAnswer {
+            results,
+            fetched,
+            footer,
+        }
     }
 }
 
@@ -574,13 +591,18 @@ pub fn build_half(
     }))
 }
 
-/// One source and the extents to read from it.
-type SourceJob = (SegId, Vec<Hint>);
+/// One source, the ticket of its request and the groups to read from it.
+type SourceJob = (SegId, u64, Vec<Vec<Hint>>);
 
+/// What the source thread holds: the ticket of each request not answered yet
+/// and the answers not taken yet. A request that was forgotten has no ticket,
+/// so its answer is dropped when it arrives; at most one source (the
+/// compactor asks for one at a time) is ever held.
 #[derive(Default)]
 struct SourceState {
-    asked: BTreeSet<u64>,
-    answers: BTreeMap<u64, Vec<Result<Vec<u8>>>>,
+    next: u64,
+    asked: BTreeMap<u64, u64>,
+    answers: BTreeMap<u64, SourceAnswer>,
 }
 
 /// The ranged reads of compaction on one thread of their own (design 10,
@@ -610,11 +632,19 @@ impl SourceWorker {
         let join = std::thread::Builder::new()
             .name("gc-source-reads".into())
             .spawn(move || {
-                for (seg, hints) in rx {
-                    let results = tier.read_extents_gc(&hints);
+                for (seg, ticket, groups) in rx {
+                    // A request forgotten while it waited in the queue is not
+                    // read at all.
+                    if lock(&st).asked.get(&seg.raw()) != Some(&ticket) {
+                        continue;
+                    }
+                    let answer = tier.read_source(seg, &groups);
                     let mut g = lock(&st);
-                    g.asked.remove(&seg.raw());
-                    g.answers.insert(seg.raw(), results);
+                    // Forgotten (or replaced) while it ran: dropped.
+                    if g.asked.get(&seg.raw()) == Some(&ticket) {
+                        g.asked.remove(&seg.raw());
+                        g.answers.insert(seg.raw(), answer);
+                    }
                 }
             })
             .map_err(Error::Io)?;
@@ -631,16 +661,18 @@ impl SourceReads for SourceWorker {
         if finished(&self.join) {
             return Asked::Closed;
         }
-        {
+        let ticket = {
             let mut g = lock(&self.state);
-            if g.asked.contains(&seg.raw()) || g.answers.contains_key(&seg.raw()) {
+            if g.asked.contains_key(&seg.raw()) || g.answers.contains_key(&seg.raw()) {
                 return Asked::Taken;
             }
-            g.asked.insert(seg.raw());
-        }
-        let hints: Vec<Hint> = groups.into_iter().flatten().collect();
+            g.next = g.next.wrapping_add(1);
+            let t = g.next;
+            g.asked.insert(seg.raw(), t);
+            t
+        };
         let sent = match lock(&self.tx).as_ref() {
-            Some(tx) => tx.try_send((seg, hints)),
+            Some(tx) => tx.try_send((seg, ticket, groups)),
             None => return Asked::Closed,
         };
         match sent {
@@ -652,8 +684,14 @@ impl SourceReads for SourceWorker {
         }
     }
 
-    fn take(&self, seg: SegId) -> Option<Vec<Result<Vec<u8>>>> {
+    fn take(&self, seg: SegId) -> Option<SourceAnswer> {
         lock(&self.state).answers.remove(&seg.raw())
+    }
+
+    fn forget(&self, seg: SegId) {
+        let mut g = lock(&self.state);
+        g.asked.remove(&seg.raw());
+        g.answers.remove(&seg.raw());
     }
 }
 
@@ -758,6 +796,10 @@ impl KindReads for KindWorker {
     fn take(&self, seq: CommitSeq) -> Option<KindAnswer> {
         lock(&self.state).answers.remove(&seq.0)
     }
+
+    fn is_closed(&self) -> bool {
+        finished(&self.join)
+    }
 }
 
 impl Drop for KindWorker {
@@ -787,12 +829,13 @@ struct CommitMemo {
 /// the tenure (commits are immutable): what `RemoteCommits::get` serves for a
 /// commit only the bucket holds (RC22, M2). A commit not read yet is asked
 /// for on a thread of its own, like the kinds (S12); a 404 is remembered as
-/// absent.
+/// absent. A thread that is gone is `Closed`, never "not read" (S16).
 pub struct CachedCommits {
-    store: Arc<RemoteCommitStore>,
+    store: Arc<dyn CommitStore>,
     memo: Arc<Mutex<CommitMemo>>,
     tx: Mutex<Option<SyncSender<CommitSeq>>>,
     join: Mutex<Option<JoinHandle<()>>>,
+    closed: AtomicU64,
 }
 
 impl std::fmt::Debug for CachedCommits {
@@ -803,8 +846,8 @@ impl std::fmt::Debug for CachedCommits {
 
 /// Reads commit `seq` and records what the bucket said. An error other than
 /// a 404 records nothing: the commit stays "not read".
-fn read_into(store: &RemoteCommitStore, memo: &Mutex<CommitMemo>, seq: CommitSeq) -> Result<()> {
-    let slot = match lunix_iface::store::CommitStore::get(store, seq) {
+fn read_into(store: &dyn CommitStore, memo: &Mutex<CommitMemo>, seq: CommitSeq) -> Result<()> {
+    let slot = match store.get(seq) {
         Ok(bytes) => Slot::Read(bytes),
         Err(e) if e.kind() == lunix_iface::ErrorKind::NotFound => Slot::Absent,
         Err(e) => return Err(e),
@@ -818,16 +861,16 @@ impl CachedCommits {
     ///
     /// # Errors
     /// The thread could not start.
-    pub fn start(store: RemoteCommitStore) -> Result<Self> {
+    pub fn start<S: CommitStore + 'static>(store: S) -> Result<Self> {
         let (tx, rx) = sync_channel::<CommitSeq>(MAX_ENTRIES as usize);
         let memo = Arc::new(Mutex::new(CommitMemo::default()));
-        let store = Arc::new(store);
+        let store: Arc<dyn CommitStore> = Arc::new(store);
         let (m, st) = (Arc::clone(&memo), Arc::clone(&store));
         let join = std::thread::Builder::new()
             .name("gc-commit-reads".into())
             .spawn(move || {
                 for seq in rx {
-                    if let Err(e) = read_into(&st, &m, seq) {
+                    if let Err(e) = read_into(&*st, &m, seq) {
                         tracing::warn!(seq = seq.0, error = %e, "gc: a commit did not read from the bucket");
                     }
                     lock(&m).asked.remove(&seq.0);
@@ -839,7 +882,15 @@ impl CachedCommits {
             memo,
             tx: Mutex::new(Some(tx)),
             join: Mutex::new(Some(join)),
+            closed: AtomicU64::new(0),
         })
+    }
+
+    /// Lookups that met a dead read thread (`commit_reads_closed`): the
+    /// wiring polls it with `kinds_closed` and `heads_closed` and rebuilds
+    /// (RC15, S16).
+    pub fn commit_reads_closed(&self) -> u64 {
+        self.closed.load(Ordering::Relaxed)
     }
 
     /// Reads commit `seq` from the bucket and keeps it (a 404 is kept as
@@ -853,19 +904,25 @@ impl CachedCommits {
         if lock(&self.memo).slots.contains_key(&seq.0) {
             return Ok(());
         }
-        read_into(&self.store, &self.memo, seq)
+        read_into(&*self.store, &self.memo, seq)
     }
 }
 
 impl BucketCommits for CachedCommits {
     fn lookup(&self, seq: CommitSeq) -> BucketRead {
         {
-            let mut g = lock(&self.memo);
+            let g = lock(&self.memo);
             match g.slots.get(&seq.0) {
                 Some(Slot::Read(b)) => return BucketRead::Read(b.clone()),
                 Some(Slot::Absent) => return BucketRead::Absent,
                 None => {}
             }
+        }
+        if finished(&self.join) {
+            return self.note_closed();
+        }
+        {
+            let mut g = lock(&self.memo);
             if !g.asked.insert(seq.0) {
                 return BucketRead::NotRead;
             }
@@ -874,12 +931,29 @@ impl BucketCommits for CachedCommits {
             Some(tx) => tx.try_send(seq),
             None => Err(TrySendError::Disconnected(seq)),
         };
-        if sent.is_err() {
-            // Asked again by a later mark; a dead thread is the wiring's to
-            // rebuild (the kind and HEAD threads report it, S14).
-            lock(&self.memo).asked.remove(&seq.0);
+        match sent {
+            Ok(()) => BucketRead::NotRead,
+            Err(e) => {
+                lock(&self.memo).asked.remove(&seq.0);
+                match e {
+                    // Asked again by a later mark.
+                    TrySendError::Full(_) => BucketRead::NotRead,
+                    TrySendError::Disconnected(_) => self.note_closed(),
+                }
+            }
         }
-        BucketRead::NotRead
+    }
+}
+
+impl CachedCommits {
+    /// One count and, the first time, one `error!`.
+    fn note_closed(&self) -> BucketRead {
+        if self.closed.fetch_add(1, Ordering::Relaxed) == 0 {
+            tracing::error!(
+                "gc: the thread that reads commits from the bucket is gone; no mark can read a commit only the bucket holds until the wiring builds a new one"
+            );
+        }
+        BucketRead::Closed
     }
 }
 

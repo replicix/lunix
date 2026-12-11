@@ -22,7 +22,7 @@ use lunix_gc::remote::half::DedupProof;
 use lunix_gc::remote::half::{HalfParts, RemoteGc};
 use lunix_gc::remote::ports::{
     Asked, AuthorityRead, HeadAnswer, Heads, KindAnswer, KindReads, LocalSide, OwnEpoch, Sender,
-    Settle, Settled, SourceReads, SubmitFail, Unsent, WindowFacts,
+    Settle, Settled, SourceAnswer, SourceReads, SubmitFail, Unsent, WindowFacts,
 };
 use lunix_gc::remote::queue::key_of;
 use lunix_gc::Gc;
@@ -81,8 +81,20 @@ struct Inner {
     /// Every ranged read asked for, in order: the source and its groups.
     source_requests: Vec<(u64, Vec<Vec<Hint>>)>,
     /// Requests whose answer was not taken yet.
-    source_pending: BTreeMap<u64, Vec<Hint>>,
+    source_pending: BTreeMap<u64, Vec<Vec<Hint>>>,
     source_closed: bool,
+    /// The next `take`s that answer nothing yet (the bytes are on their way).
+    source_hold: u32,
+    /// The next `request`s refused as `Full`.
+    source_full: u32,
+    /// Sources whose request was forgotten, in order.
+    source_forgets: Vec<u64>,
+    /// What the tier "fetched" is the spans asked for times this (1: exact).
+    source_fetch_factor: u64,
+    /// Answers one result too few (a port fault).
+    source_short: bool,
+    /// Answers taken so far.
+    source_answers: u64,
     /// Sources whose read fails with this kind.
     source_fail: BTreeMap<u64, lunix_iface::ErrorKind>,
     /// Rewrites the bytes the bucket serves (a tampered or swapped extent).
@@ -261,6 +273,42 @@ impl Fake {
     /// groups.
     pub fn source_requests(&self) -> Vec<(u64, Vec<Vec<Hint>>)> {
         lock(&self.inner).source_requests.clone()
+    }
+
+    /// Answers of the source thread taken so far.
+    pub fn source_answers(&self) -> u64 {
+        lock(&self.inner).source_answers
+    }
+
+    /// The port answers one result fewer than it was asked for.
+    pub fn short_source(&self, on: bool) {
+        lock(&self.inner).source_short = on;
+    }
+
+    /// The next `n` takes answer nothing: the fetch stays in flight.
+    pub fn hold_source(&self, n: u32) {
+        lock(&self.inner).source_hold = n;
+    }
+
+    /// The next `n` requests are refused as full.
+    pub fn full_source(&self, n: u32) {
+        lock(&self.inner).source_full = n;
+    }
+
+    /// Requests not answered and not forgotten.
+    pub fn source_pending(&self) -> usize {
+        lock(&self.inner).source_pending.len()
+    }
+
+    /// Sources whose request was forgotten.
+    pub fn source_forgets(&self) -> Vec<u64> {
+        lock(&self.inner).source_forgets.clone()
+    }
+
+    /// The bytes the fake says it fetched for a request: its spans times
+    /// `factor` (the tier may fetch more than the plan).
+    pub fn set_source_fetch_factor(&self, factor: u64) {
+        lock(&self.inner).source_fetch_factor = factor;
     }
 
     /// The ranged-read thread is gone: every request is `Closed`.
@@ -490,52 +538,88 @@ impl SourceReads for Fake {
         if g.source_closed {
             return Asked::Closed;
         }
+        if g.source_full > 0 {
+            g.source_full -= 1;
+            return Asked::Full;
+        }
         if g.source_pending.contains_key(&seg.raw()) {
             return Asked::Taken;
         }
-        let flat: Vec<Hint> = groups.iter().flatten().copied().collect();
-        g.source_requests.push((seg.raw(), groups));
-        g.source_pending.insert(seg.raw(), flat);
+        g.source_requests.push((seg.raw(), groups.clone()));
+        g.source_pending.insert(seg.raw(), groups);
         Asked::Taken
     }
 
-    /// An answer comes only after a request, as from a thread of its own.
-    fn take(&self, seg: SegId) -> Option<Vec<Result<Vec<u8>>>> {
-        let (hints, fail, rewrite) = {
+    /// An answer comes only after a request, as from a thread of its own, and
+    /// not before `hold_source` takes have passed.
+    fn take(&self, seg: SegId) -> Option<SourceAnswer> {
+        let (groups, fail, rewrite, factor, short) = {
             let mut g = lock(&self.inner);
-            let hints = g.source_pending.remove(&seg.raw())?;
+            if !g.source_pending.contains_key(&seg.raw()) {
+                return None;
+            }
+            if g.source_hold > 0 {
+                g.source_hold -= 1;
+                return None;
+            }
+            let groups = g.source_pending.remove(&seg.raw())?;
+            g.source_answers += 1;
             (
-                hints,
+                groups,
                 g.source_fail.get(&seg.raw()).copied(),
                 g.source_rewrite.clone(),
+                g.source_fetch_factor.max(1),
+                g.source_short,
             )
         };
-        Some(
-            hints
-                .iter()
-                .map(|h| {
-                    match fail {
-                        Some(lunix_iface::ErrorKind::NotFound) => {
-                            return Err(Error::not_found("segment"))
-                        }
-                        Some(lunix_iface::ErrorKind::Corrupt) => {
-                            return Err(Error::Corrupt {
-                                what: "segment",
-                                detail: "injected",
-                            })
-                        }
-                        Some(_) => return Err(Error::Io(std::io::Error::other("injected"))),
-                        None => {}
+        let ovh = u64::from(lunix_format::CryptoMode::Integrity.extent_ovh());
+        let spans: u64 = groups
+            .iter()
+            .map(|g| match (g.first(), g.last()) {
+                (Some(f), Some(l)) => u64::from(l.off) + ovh + u64::from(l.clen) - u64::from(f.off),
+                _ => 0,
+            })
+            .sum();
+        let mut results: Vec<Result<Vec<u8>>> = groups
+            .iter()
+            .flatten()
+            .map(|h| {
+                match fail {
+                    Some(lunix_iface::ErrorKind::NotFound) => {
+                        return Err(Error::not_found("segment"))
                     }
-                    let mut out = Vec::new();
-                    SegmentStore::read_extent(&self.store, h, &mut out)?;
-                    Ok(match &rewrite {
-                        Some(f) => f(h, out),
-                        None => out,
-                    })
+                    Some(lunix_iface::ErrorKind::Corrupt) => {
+                        return Err(Error::Corrupt {
+                            what: "segment",
+                            detail: "injected",
+                        })
+                    }
+                    Some(_) => return Err(Error::Io(std::io::Error::other("injected"))),
+                    None => {}
+                }
+                let mut out = Vec::new();
+                SegmentStore::read_extent(&self.store, h, &mut out)?;
+                Ok(match &rewrite {
+                    Some(f) => f(h, out),
+                    None => out,
                 })
-                .collect(),
-        )
+            })
+            .collect();
+        if short {
+            results.pop();
+        }
+        Some(SourceAnswer {
+            results,
+            fetched: spans.saturating_mul(factor),
+            footer: SegmentStore::footer(&self.store, seg),
+        })
+    }
+
+    fn forget(&self, seg: SegId) {
+        let mut g = lock(&self.inner);
+        if g.source_pending.remove(&seg.raw()).is_some() {
+            g.source_forgets.push(seg.raw());
+        }
     }
 }
 
@@ -551,6 +635,10 @@ impl KindReads for Fake {
     }
 
     /// An answer comes only after a request, as from a thread of its own.
+    fn is_closed(&self) -> bool {
+        lock(&self.inner).kinds_closed
+    }
+
     fn take(&self, seq: CommitSeq) -> Option<KindAnswer> {
         let mut g = lock(&self.inner);
         if g.mute_kinds || !g.kind_asked.remove(&seq.0) {

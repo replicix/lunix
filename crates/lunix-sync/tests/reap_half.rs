@@ -19,7 +19,7 @@ use lunix_gc::remote::epoch::OpenFloor;
 use lunix_gc::remote::gate::Authority as GateAuthority;
 use lunix_gc::remote::ports::{
     Asked, AuthorityRead, CommitKinds, HeadAnswer, Heads, KindAnswer, KindReads, LocalSide,
-    OwnEpoch, Sender, Settle, SubmitFail, Unsent as GcUnsent,
+    OwnEpoch, Sender, Settle, SourceAnswer, SubmitFail, Unsent as GcUnsent,
 };
 use lunix_iface::clock::SystemClock;
 use lunix_iface::gc::{RemoteDir, RemoteEntry, RemoteKey, RemoteObjects, RemotePage};
@@ -44,6 +44,8 @@ struct RecTier {
     log: Mutex<Vec<String>>,
     mark: Mutex<bool>,
     fail_retire: Mutex<bool>,
+    read_gate: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+    read_done: Mutex<Option<std::sync::mpsc::Sender<()>>>,
 }
 
 impl RecTier {
@@ -96,13 +98,26 @@ impl TierSeams for RecTier {
         self.note(format!("mark_remote {} {size}", seg.raw()));
         Ok(())
     }
-    fn read_extents_gc(&self, hints: &[Hint]) -> Vec<Result<Vec<u8>>> {
-        self.note(format!("read_extents_gc {}", hints.len()));
+    fn read_source(&self, seg: SegId, groups: &[Vec<Hint>]) -> SourceAnswer {
+        // A test holds the read here until it opens the gate.
+        if let Some(gate) = self.read_gate.lock().expect("gate").as_ref() {
+            gate.recv().expect("the gate is opened");
+        }
+        let hints: Vec<&Hint> = groups.iter().flatten().collect();
+        self.note(format!("read_source {} {}", seg.raw(), hints.len()));
         // The offset is the payload: the test can tell which came back.
-        hints
-            .iter()
-            .map(|h| Ok(h.off.to_le_bytes().to_vec()))
-            .collect()
+        let answer = SourceAnswer {
+            results: hints
+                .iter()
+                .map(|h| Ok(h.off.to_le_bytes().to_vec()))
+                .collect(),
+            fetched: 7,
+            footer: Err(Error::not_found("footer (not modelled)")),
+        };
+        if let Some(done) = self.read_done.lock().expect("done").as_ref() {
+            done.send(()).expect("the test listens");
+        }
+        answer
     }
 }
 
@@ -469,31 +484,45 @@ fn cached_commits_ask_for_the_read_and_answer_later() {
     assert_eq!(poll(9_999_999), BucketRead::Absent);
 }
 
+/// Takes the answer of `seg` once the thread has stored it.
+fn take_source(w: &SourceWorker, seg: SegId) -> SourceAnswer {
+    use lunix_gc::remote::ports::SourceReads;
+    for _ in 0..50_000_000u64 {
+        if let Some(a) = w.take(seg) {
+            return a;
+        }
+        std::thread::yield_now();
+    }
+    panic!("no answer");
+}
+
+fn hint_at(seg: SegId, off: u32) -> Hint {
+    Hint { seg, off, clen: 10 }
+}
+
 /// Design 10, RC10: the ranged reads run on the worker's thread; the answer has
-/// one result per hint, the groups in order, and a second request while the
-/// answer waits is not queued again.
+/// one result per hint, the groups in order, the bytes the tier fetched and
+/// the footer's result, and a second request while the answer waits is not
+/// queued again.
 #[test]
 fn source_worker_reads_off_thread_one_result_per_hint_in_order() {
     use lunix_gc::remote::ports::SourceReads;
     let tier = RecTier::new();
+    let (open, gate) = std::sync::mpsc::channel();
+    let (done_tx, done) = std::sync::mpsc::channel();
+    *tier.read_gate.lock().expect("gate") = Some(gate);
+    *tier.read_done.lock().expect("done") = Some(done_tx);
     let w = SourceWorker::start(tier.clone()).expect("start");
-    let h = |off: u32| Hint {
-        seg: id(5),
-        off,
-        clen: 10,
-    };
+    let h = |off: u32| hint_at(id(5), off);
     assert!(w.take(id(5)).is_none(), "no answer before a request");
-    assert_eq!(
-        w.request(id(5), vec![vec![h(0), h(100)], vec![h(9_000)]]),
-        Asked::Taken
-    );
-    let got = (0..50_000_000u64)
-        .find_map(|_| {
-            std::thread::yield_now();
-            w.take(id(5))
-        })
-        .expect("an answer");
-    let offs: Vec<Vec<u8>> = got.into_iter().map(|r| r.expect("ok")).collect();
+    let groups = vec![vec![h(0), h(100)], vec![h(9_000)]];
+    assert_eq!(w.request(id(5), groups.clone()), Asked::Taken);
+    // Asked again while the read runs: the same request, not a second one.
+    assert_eq!(w.request(id(5), groups), Asked::Taken);
+    open.send(()).expect("open");
+    done.recv().expect("the read finished");
+    let got = take_source(&w, id(5));
+    let offs: Vec<Vec<u8>> = got.results.into_iter().map(|r| r.expect("ok")).collect();
     assert_eq!(
         offs,
         vec![
@@ -502,12 +531,117 @@ fn source_worker_reads_off_thread_one_result_per_hint_in_order() {
             9_000u32.to_le_bytes().to_vec()
         ]
     );
+    assert_eq!(got.fetched, 7);
+    assert!(got.footer.is_err(), "the footer's result travels with it");
     assert_eq!(
         tier.events(),
-        vec!["read_extents_gc 3".to_owned()],
+        vec![format!("read_source {} 3", id(5).raw())],
         "one tier call for the whole source"
     );
     drop(w);
+}
+
+/// M2: a request that is forgotten while its read runs (or waits) leaves no
+/// answer, and a later request for the same source gets its own answer, never
+/// the stale one. An answer already stored is dropped by the forget too.
+#[test]
+fn source_worker_forget_drops_the_answer_of_a_running_read() {
+    use lunix_gc::remote::ports::SourceReads;
+    let tier = RecTier::new();
+    let (open, gate) = std::sync::mpsc::channel();
+    *tier.read_gate.lock().expect("gate") = Some(gate);
+    // One opening per read that can happen: the first may be skipped.
+    for _ in 0..3 {
+        open.send(()).expect("open");
+    }
+    let w = SourceWorker::start(tier.clone()).expect("start");
+    assert_eq!(
+        w.request(id(5), vec![vec![hint_at(id(5), 1)]]),
+        Asked::Taken
+    );
+    w.forget(id(5));
+    // The queue holds one job: the new request is `Full` until the thread
+    // has taken the forgotten one.
+    let again = (0..50_000_000u64).any(|_| {
+        std::thread::yield_now();
+        w.request(id(5), vec![vec![hint_at(id(5), 2), hint_at(id(5), 3)]]) == Asked::Taken
+    });
+    assert!(again, "the new request was taken");
+    let got = take_source(&w, id(5));
+    assert_eq!(got.results.len(), 2, "the answer of the new request");
+    assert!(w.take(id(5)).is_none(), "and nothing else is held");
+    // Forgotten after the read ran: no answer, whether or not it was stored.
+    let asked6 = (0..50_000_000u64).any(|_| {
+        std::thread::yield_now();
+        w.request(id(6), vec![vec![hint_at(id(6), 1)]]) == Asked::Taken
+    });
+    assert!(asked6, "taken");
+    let want = format!("read_source {} 1", id(6).raw());
+    for _ in 0..50_000_000u64 {
+        if tier.events().contains(&want) {
+            break;
+        }
+        std::thread::yield_now();
+    }
+    assert!(tier.events().contains(&want), "the read ran");
+    w.forget(id(6));
+    for _ in 0..1_000_000u64 {
+        assert!(w.take(id(6)).is_none(), "a forgotten answer came back");
+    }
+    drop(w);
+}
+
+/// S16: a commit-read thread that died is `Closed` (not "not read"), once
+/// logged and counted; the commit store maps it to an error that is not
+/// `Busy`, so the engine does not take it for "nothing to do".
+#[test]
+fn a_dead_commit_read_thread_is_reported_and_is_not_busy() {
+    use lunix_gc::remote::commit_store::{BucketCommits, BucketRead, RemoteCommits};
+    use lunix_iface::store::{CommitInfo, CommitStore};
+    use lunix_iface::ErrorKind;
+    struct Boom;
+    impl CommitStore for Boom {
+        fn put(&self, _s: CommitSeq, _o: &[u8]) -> Result<()> {
+            Ok(())
+        }
+        fn get(&self, _s: CommitSeq) -> Result<Vec<u8>> {
+            panic!("the read panics (the test kills the thread)");
+        }
+        fn list(&self) -> Result<Vec<CommitInfo>> {
+            Ok(Vec::new())
+        }
+        fn tip(&self) -> Result<Option<CommitSeq>> {
+            Ok(None)
+        }
+        fn delete(&self, _s: CommitSeq, _f: CommitSeq) -> Result<u64> {
+            Ok(0)
+        }
+        fn set_aside(&self, _s: CommitSeq) -> Result<()> {
+            Ok(())
+        }
+    }
+    struct NoScan;
+    impl lunix_gc::remote::commit_store::ScannedCommits for NoScan {
+        fn commits(&self) -> Option<BTreeMap<CommitSeq, u64>> {
+            None
+        }
+    }
+    let c = Arc::new(lunix_sync::reap::half::CachedCommits::start(Boom).expect("start"));
+    assert_eq!(c.lookup(CommitSeq(1)), BucketRead::NotRead, "asked");
+    let closed = (0..50_000_000u64).any(|_| {
+        std::thread::yield_now();
+        c.lookup(CommitSeq(2)) == BucketRead::Closed
+    });
+    assert!(closed, "a dead thread must be seen");
+    assert_eq!(c.commit_reads_closed(), 1, "counted once");
+    let rc = RemoteCommits::new(
+        Arc::new(lunix_testkit::MemStore::new()),
+        Arc::new(NoScan),
+        c.clone(),
+    );
+    let e = rc.get(CommitSeq(3)).expect_err("a commit nobody can read");
+    assert_ne!(e.kind(), ErrorKind::Busy);
+    assert_eq!(e.kind(), ErrorKind::Refused);
 }
 
 /// S14: a kind thread that died answers `Closed`, not "queued".

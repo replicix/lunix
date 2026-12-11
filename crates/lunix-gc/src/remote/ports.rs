@@ -14,6 +14,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use lunix_format::segment::FooterBody;
 use lunix_format::{CommitSeq, Epoch, Hint, PackId, SegId};
 use lunix_iface::gc::RemoteKey;
 use lunix_iface::Result;
@@ -237,23 +238,44 @@ pub trait Heads: Send + Sync {
     fn take(&self, seg: SegId) -> Option<HeadAnswer>;
 }
 
+/// What the thread of [`SourceReads`] read for one source.
+#[derive(Debug)]
+pub struct SourceAnswer {
+    /// One result per hint asked for, the groups in order.
+    pub results: Vec<Result<Vec<u8>>>,
+    /// The bytes the bucket was asked for by this read (what the tier counted
+    /// as fetched, gaps and the footer included): the rate and the report
+    /// charge these, not the plan.
+    pub fetched: u64,
+    /// The authenticated footer of the source, read on the same thread so the
+    /// compactor never reads it from the bucket under the mutex (RC10).
+    pub footer: Result<FooterBody>,
+}
+
 /// The ranged reads of compaction from a source that is only in the bucket
 /// (design 10, O14), on a thread of their own: the collector never waits for
 /// a request under the coordinator mutex (RC10), so it asks and takes the
 /// answer at a later step, like the HEADs and the commit kinds.
 ///
-/// The real adapter calls `TieredSegments::read_extents_gc`: class `Gc`, never
-/// hedged, never persisted, every extent verified by the tier.
+/// The real adapter calls `TieredSegments::read_extents_gc` once per group:
+/// class `Gc`, never hedged, never persisted, every extent verified by the
+/// tier, and the tier makes one ranged request per group as planned.
 pub trait SourceReads: Send + Sync {
     /// Asks for the extents of `groups` (merged ranges, in order) of the
     /// source `seg`. One request per source: asked again while its answer
     /// has not been taken, it is not queued twice.
     fn request(&self, seg: SegId, groups: Vec<Vec<Hint>>) -> Asked;
 
-    /// Takes the answer of the last request for `seg`: one result per hint,
-    /// the groups in order. A source the bucket does not have gives
-    /// `NotFound`, which means "skip this source", never "nothing to move".
-    fn take(&self, seg: SegId) -> Option<Vec<Result<Vec<u8>>>>;
+    /// Takes the answer of the last request for `seg`. A source the bucket
+    /// does not have gives `NotFound` results, which mean "skip this
+    /// source", never "nothing to move".
+    fn take(&self, seg: SegId) -> Option<SourceAnswer>;
+
+    /// Drops the request for `seg` and its answer, whether still running or
+    /// waiting to be taken: the caller gave the fetch up (an aborted pass, a
+    /// deadline). An answer that arrives later for a request that was
+    /// dropped is discarded, so a later `request` never gets a stale one.
+    fn forget(&self, seg: SegId);
 }
 
 /// The facts of the authority window of the mark that just ended (C6).
@@ -305,6 +327,10 @@ pub trait KindReads: Send + Sync {
 
     /// Takes the answer of the last request for `seq`, if it came.
     fn take(&self, seq: CommitSeq) -> Option<KindAnswer>;
+
+    /// Whether the thread is gone now (the state, not its history: a thread
+    /// the wiring rebuilt is not closed).
+    fn is_closed(&self) -> bool;
 }
 
 /// What [`RemoteHalf::admit`] did with a verdict `Delete`.
@@ -379,6 +405,9 @@ pub trait RemoteHalf: Send + Sync {
     /// True when the `commits/` listing is complete; see
     /// [`AuthorityRead::commits_listed`].
     fn commits_listed(&self) -> bool;
+
+    /// Whether the commit-kind thread is gone now (S14, N8).
+    fn kinds_closed(&self) -> bool;
 
     /// The kind of commit `seq` as the **bucket** holds it, memoized for the
     /// tenure (C8). Never reads the bucket itself: an unread kind is
@@ -492,9 +521,12 @@ pub struct RemoteStats {
     /// for, gaps included).
     pub source_bytes_fetched: u64,
     /// Remote sources compaction skipped for this pass (not found, a failed
-    /// fetch or a dead thread); a source whose extent did not open is counted
-    /// in `GcStats` as skipped for good.
+    /// fetch, a deadline or a dead thread); a source whose extent did not open
+    /// is counted in `GcStats` as skipped for good.
     pub sources_skipped: u64,
+    /// Answers of the source-read thread that did not match the request (a
+    /// port fault): the source is skipped for the pass.
+    pub source_answer_faults: u64,
     /// Local halves of a confirmed delete that failed and wait for a retry
     /// (N15); one per failed attempt.
     pub local_half_failed: u64,

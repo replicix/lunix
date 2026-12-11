@@ -36,10 +36,15 @@ pub trait ScannedCommits: Send + Sync {
 pub enum BucketRead {
     /// The commit's bytes, read off the mutex.
     Read(Vec<u8>),
-    /// The bucket answered 404: there is no such commit.
+    /// The bucket answered 404: there is no such commit. GC asks only for a
+    /// commit that was published before it was named (a listing names it, a
+    /// roots read names it, or it lies below the tip's `chain_floor`), so a
+    /// 404 is a fact and the memo keeps it for the tenure (N18).
     Absent,
     /// Nothing was read yet (or the read failed): no answer either way.
     NotRead,
+    /// The thread that reads is gone: no answer will ever come (S16).
+    Closed,
 }
 
 /// The bucket's commit objects by seq, already read (commits are immutable).
@@ -92,6 +97,11 @@ impl CommitStore for RemoteCommits {
                 // would leave its root out (S12).
                 BucketRead::NotRead => Err(lunix_iface::Error::Busy {
                     what: "commit not read from the bucket yet",
+                }),
+                // Not `Busy` (which the engine takes for "nothing to do"):
+                // this is a fault the operator must see (S16).
+                BucketRead::Closed => Err(lunix_iface::Error::Refused {
+                    why: "the thread that reads commits from the bucket is gone",
                 }),
             },
             other => other,

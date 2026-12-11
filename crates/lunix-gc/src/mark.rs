@@ -380,6 +380,10 @@ pub fn retained_fulls(view: &GcView<'_>) -> Result<Vec<Full>> {
     let have: BTreeSet<CommitSeq> = out.iter().map(|f| f.common.commit_seq).collect();
     let low = keep_floor(view);
     let mut seq = view.tip.chain_floor;
+    // A commit that was not read yet (`Busy`: the memo asked for it) does not
+    // end the walk: the rest is asked for too, so a cold memo fills in one
+    // pass, and the call fails at the end (S15).
+    let mut unread: Option<Error> = None;
     while seq > low {
         seq = CommitSeq(seq.0 - 1);
         if have.contains(&seq) {
@@ -388,11 +392,18 @@ pub fn retained_fulls(view: &GcView<'_>) -> Result<Vec<Full>> {
         let bytes = match view.commits.get(seq) {
             Ok(b) => b,
             Err(e) if e.kind() == ErrorKind::NotFound => break,
+            Err(e) if e.kind() == ErrorKind::Busy => {
+                unread.get_or_insert(e);
+                continue;
+            }
             Err(e) => return Err(e),
         };
         if let Commit::Full(f) = view.commit_codec.open_commit(seq, &bytes)? {
             out.push(f);
         }
+    }
+    if let Some(e) = unread {
+        return Err(e);
     }
     out.sort_by_key(|f| f.common.commit_seq);
     Ok(out)
@@ -434,6 +445,9 @@ pub(crate) fn root_set_named(
     roots.sort_by_key(|r| std::cmp::Reverse(r.seq));
     let mut pinned = BTreeSet::new();
     let mut pin_names = BTreeSet::new();
+    // As in `retained_fulls`: an unread pinned commit does not stop the
+    // others from being asked for (S15).
+    let mut unread: Option<Error> = None;
     for pin in view.pins.roots()? {
         pinned.insert(pin.commit_seq);
         // Test control: the commit stays, its map is not a root.
@@ -444,7 +458,14 @@ pub(crate) fn root_set_named(
         if roots.iter().any(|r| r.seq == pin.commit_seq) {
             continue;
         }
-        let bytes = view.commits.get(pin.commit_seq)?;
+        let bytes = match view.commits.get(pin.commit_seq) {
+            Ok(b) => b,
+            Err(e) if e.kind() == ErrorKind::Busy => {
+                unread.get_or_insert(e);
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
         match view.commit_codec.open_commit(pin.commit_seq, &bytes)? {
             Commit::Full(f) => {
                 if names {
@@ -468,6 +489,9 @@ pub(crate) fn root_set_named(
                 })
             }
         }
+    }
+    if let Some(e) = unread {
+        return Err(e);
     }
     Ok((roots, pinned, pin_names))
 }

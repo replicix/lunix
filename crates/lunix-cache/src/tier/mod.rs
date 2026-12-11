@@ -859,11 +859,63 @@ impl TieredSegments {
 
     /// [`read_batch`](Self::read_batch) for GC's compaction of a source that
     /// is only in the bucket: always class `Gc` (never hedged, not inserted in
-    /// the slab), no local lookup, one result per hint in order. A flight can
-    /// still be answered from a slab entry another read made. Every part is
-    /// verified like any read (`verify_id`); a source that gives `NotFound` is
-    /// skipped by the caller, not read as "nothing to move".
-    pub fn read_extents_gc(&self, hints: &[Hint]) -> Vec<Result<Bytes>> {
+    /// the slab), no local lookup, one result per hint in order, the groups
+    /// flattened. A flight can still be answered from a slab entry another
+    /// read made. Every part is verified like any read (`verify_id`); a source
+    /// that gives `NotFound` is skipped by the caller, not read as "nothing to
+    /// move".
+    ///
+    /// Each group is **one ranged request**: the caller cut it so that it
+    /// fetches at most its live bytes plus 1 MiB, and the tier neither merges
+    /// two groups nor turns one into a whole-object read. A group is handed to
+    /// the planner alone (so groups are never merged), and one whose wanted
+    /// bytes reach half of the object's known size is split into parts that
+    /// stay under it (so the planner's whole-object rule cannot fire). The
+    /// bytes actually fetched are in [`stats`](Self::stats) (`remote_bytes`).
+    pub fn read_extents_gc(&self, groups: &[Vec<Hint>]) -> Vec<Result<Bytes>> {
+        let mut out = Vec::new();
+        for g in groups {
+            for part in self.split_for_ranges(g) {
+                out.extend(self.read_part_gc(part));
+            }
+        }
+        out
+    }
+
+    /// `group` cut where the planner's whole-object rule (wanted bytes at
+    /// least half of a known size that fits one request) would fire for the
+    /// part. A single extent above the bound stays alone.
+    fn split_for_ranges<'a>(&self, group: &'a [Hint]) -> Vec<&'a [Hint]> {
+        let core = &self.shared.core;
+        let (Some(first), Some(remote)) = (group.first(), &core.remote) else {
+            return vec![group];
+        };
+        let Some(size) = remote
+            .inventory
+            .size(first.seg)
+            .filter(|s| *s <= remote.fetch.range_max())
+        else {
+            return vec![group];
+        };
+        let len = |h: &Hint| u64::from(core.ovh).saturating_add(u64::from(h.clen));
+        let mut parts = Vec::new();
+        let (mut from, mut wanted) = (0usize, 0u64);
+        for (i, h) in group.iter().enumerate() {
+            let w = wanted.saturating_add(len(h));
+            if i > from && w.saturating_mul(2) >= size {
+                parts.push(&group[from..i]);
+                from = i;
+                wanted = len(h);
+            } else {
+                wanted = w;
+            }
+        }
+        parts.push(&group[from..]);
+        parts
+    }
+
+    /// One planner call: the part's extents, one result each.
+    fn read_part_gc(&self, hints: &[Hint]) -> Vec<Result<Bytes>> {
         let mut out: Vec<Option<Result<Bytes>>> = hints.iter().map(|_| None).collect();
         let mut asked: Vec<usize> = Vec::new();
         let mut keys: Vec<Key> = Vec::new();

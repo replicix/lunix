@@ -26,6 +26,8 @@ pub struct Evicting {
     inner: lunix_testkit::MemStore,
     evicted: Mutex<BTreeSet<u64>>,
     slow: AtomicU64,
+    watch: Mutex<Option<Arc<Fake>>>,
+    footers: AtomicU64,
 }
 
 impl Evicting {
@@ -35,7 +37,21 @@ impl Evicting {
             inner,
             evicted: Mutex::new(BTreeSet::new()),
             slow: AtomicU64::new(0),
+            watch: Mutex::new(None),
+            footers: AtomicU64::new(0),
         }
+    }
+
+    /// Counts the footer reads of evicted segments made after the first
+    /// answer of `fake`'s source port was taken: the mark's own footer reads
+    /// come before, the compactor's copy after.
+    pub fn watch(&self, fake: &Arc<Fake>) {
+        *self.watch.lock().expect("watch") = Some(Arc::clone(fake));
+    }
+
+    /// Footer reads of evicted segments since the first answer.
+    pub fn footer_reads(&self) -> u64 {
+        self.footers.load(Ordering::Relaxed)
     }
 
     /// `seg` has no local file from now on.
@@ -76,6 +92,15 @@ impl SegmentStore for Evicting {
         self.inner.locate(hint)
     }
     fn footer(&self, seg: SegId) -> Result<FooterBody> {
+        let after_answer = self
+            .watch
+            .lock()
+            .expect("watch")
+            .as_ref()
+            .is_some_and(|f| f.source_answers() > 0);
+        if after_answer && self.is_evicted(seg) {
+            self.footers.fetch_add(1, Ordering::Relaxed);
+        }
         self.inner.footer(seg)
     }
     fn list(&self) -> Result<Vec<SegmentInfo>> {

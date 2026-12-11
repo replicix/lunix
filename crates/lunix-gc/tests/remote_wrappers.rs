@@ -185,3 +185,62 @@ fn a_mark_with_an_unwarmed_bucket_only_full_fails_closed() {
     assert_eq!(e.kind(), ErrorKind::Busy);
     assert!(gc.condemned().is_empty(), "nothing is condemned");
 }
+
+/// S15: every reader asks for every commit the memo lacks before it fails, so
+/// a cold memo fills in one pass and the second pass completes (it was one
+/// commit per failed pass).
+#[test]
+fn a_cold_memo_is_asked_for_every_listed_commit_in_one_pass() {
+    use lunix_iface::gc::{Collector, GcBudget};
+    let mut v = remote_common::Vol::new(4);
+    for seed in 0..8 {
+        v.write(0, 400 + seed);
+        v.commit().expect("commit");
+    }
+    let tip = v.tip.common.commit_seq.0;
+    let mut kept = Vec::new();
+    for seq in 1..=4u64 {
+        kept.push((
+            seq,
+            CommitStore::get(&v.store, CommitSeq(seq)).expect("bytes"),
+        ));
+        CommitStore::delete(&v.store, CommitSeq(seq), v.tip.chain_floor).expect("local delete");
+    }
+    let scan = Arc::new(Scan::default());
+    *scan.commits.lock().expect("commits") = Some(
+        (0..=tip)
+            .map(|s| (CommitSeq(s), 100))
+            .collect::<BTreeMap<_, _>>(),
+    );
+    let rc = RemoteCommits::new(Arc::new(v.store.clone()), scan.clone(), scan.clone());
+    let budget = GcBudget {
+        max_duration: std::time::Duration::from_millis(50),
+        max_bytes: 4 << 20,
+    };
+    let mut gc = lunix_gc::Gc::new(Arc::new(v.store.clone()), v.cfg);
+    let run = |gc: &mut lunix_gc::Gc| -> Result<(), lunix_iface::Error> {
+        for _ in 0..200 {
+            let p = remote_common::with_view_over(&v, &v.store, &rc, None, |view| {
+                gc.step(view, budget)
+            })?;
+            if p.done {
+                return Ok(());
+            }
+            v.clock.advance(std::time::Duration::from_secs(300));
+        }
+        panic!("a pass did not finish");
+    };
+    let e = run(&mut gc).expect_err("the memo is cold");
+    assert_eq!(e.kind(), ErrorKind::Busy);
+    let asked = scan.asked.lock().expect("asked").clone();
+    for (seq, _) in &kept {
+        assert!(
+            asked.contains(seq),
+            "commit {seq} was not asked for: {asked:?}"
+        );
+    }
+    for (seq, bytes) in kept {
+        scan.bucket.lock().expect("bucket").insert(seq, bytes);
+    }
+    run(&mut gc).expect("the second pass completes");
+}
