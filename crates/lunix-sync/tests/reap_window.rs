@@ -381,21 +381,26 @@ fn window_hole_and_misplaced_commit_fail_closed() {
     assert_eq!(err.kind(), ErrorKind::NotFound, "{err}");
 }
 
-/// C6: without an authority tip there is no window and no floor; the pins
-/// still pass.
+/// M1 (review 45): without an authority tip there is no window, and no
+/// window means no roots: `roots()` is an error, no commit is read and
+/// `latest()` is empty. `read()` still shows why (the pins, no window).
 #[test]
-fn no_authority_tip_gives_no_window_but_the_pins_pass() {
+fn no_authority_tip_is_an_error_not_a_pin_only_answer() {
     let w = World::new(CryptoMode::Plain, Sim::new(None, &[4, 5]));
     let pr = w.roots();
-    let read = pr.read().expect("pins only");
-    assert_eq!(read.window, None);
-    assert_eq!(read.authority_tip, None);
-    assert_eq!(seqs(&read.roots(), PinKind::Unpublished), vec![4, 5]);
-    assert_eq!(
-        seqs(&read.roots(), PinKind::AuthorityWindow),
-        Vec::<u64>::new()
-    );
+    let err = pr.roots().expect_err("no tip, no window, no roots");
+    assert_eq!(err.kind(), ErrorKind::Refused, "{err}");
+    assert!(pr.latest().is_none());
     assert_eq!(w.bucket_gets(), 0, "no tip, no commit is read");
+    // `read` is the diagnostic form.
+    let read = pr.read().expect("the pins are readable");
+    assert_eq!(read.window, None);
+    assert_eq!(seqs(&read.roots(), PinKind::Unpublished), vec![4, 5]);
+    // With a tip the same source answers.
+    let w = World::new(CryptoMode::Plain, Sim::new(Some(6), &[]));
+    let b = two_level_chain(w.vol.codec());
+    w.seed(&b, 0, 6, &[]);
+    assert!(w.roots().roots().is_ok(), "existence: a tip gives roots");
 }
 
 /// A pin source that fails fails the call, before the tip is looked at.

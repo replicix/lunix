@@ -29,6 +29,14 @@
 //! immutable, so a good read is memoized by seq for the tenure; an error is
 //! never memoized.
 //!
+//! No confirmed authority tip means no window, and no window means no roots:
+//! [`PinSource::roots`] answers `Err` (review 45 M1). The tip is set only by the
+//! publisher, so before it began (or when `begin` failed) the bucket's FULLs
+//! between the two-level floor and the local retained set would not be roots
+//! and what only they name could be condemned and deleted. [`PublishRoots::read`]
+//! still returns the pins with `window: None` for a caller that wants to see
+//! why.
+//!
 //! Commits are read below `c1` only down to the floor, and a missing commit in
 //! `[floor, T]` is an error here (stricter than GC's local walk, which stops at
 //! a hole): the bucket keeps every commit at or above the floor (R9), so a hole
@@ -244,8 +252,17 @@ impl PublishRoots {
 
 impl PinSource for PublishRoots {
     /// The `Unpublished` pins first, then the window's FULLs. One failing part
-    /// fails the call: GC must not run past a root it cannot read.
+    /// fails the call: GC must not run past a root it cannot read. No
+    /// confirmed authority tip is a failure too: without a window the mark
+    /// would run on the local retained set alone (M1).
     fn roots(&self) -> Result<Vec<PinRoot>> {
-        Ok(self.read()?.roots())
+        let read = self.read()?;
+        if read.window.is_none() {
+            lock(&self.inner).last = None;
+            return Err(Error::Refused {
+                why: "no confirmed authority tip: no window",
+            });
+        }
+        Ok(read.roots())
     }
 }
