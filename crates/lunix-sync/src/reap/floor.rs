@@ -59,8 +59,8 @@ impl Prep for FloorGuard {
         self.inner.prepare(key)
     }
 
-    fn sending(&self, key: &RemoteKey) {
-        self.inner.sending(key);
+    fn sending(&self, key: &RemoteKey) -> bool {
+        self.inner.sending(key)
     }
 
     fn cancel(&self, key: &RemoteKey) {

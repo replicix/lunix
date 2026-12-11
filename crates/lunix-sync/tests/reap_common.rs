@@ -161,6 +161,8 @@ type PointHook = Box<dyn Fn(&'static str) + Send>;
 pub struct RecPrep {
     pub log: Mutex<Vec<String>>,
     pub fail: Mutex<HashSet<String>>,
+    /// Keys whose `sending` answers false (the tier's mark is gone).
+    pub refuse_sending: Mutex<HashSet<String>>,
     pub hook: Mutex<Option<KeyHook>>,
 }
 
@@ -197,11 +199,16 @@ impl Prep for RecPrep {
         Ok(())
     }
 
-    fn sending(&self, key: &RemoteKey) {
+    fn sending(&self, key: &RemoteKey) -> bool {
         self.log
             .lock()
             .expect("log")
             .push(format!("sending:{}", key.as_str()));
+        !self
+            .refuse_sending
+            .lock()
+            .expect("refuse")
+            .contains(key.as_str())
     }
 
     fn cancel(&self, key: &RemoteKey) {

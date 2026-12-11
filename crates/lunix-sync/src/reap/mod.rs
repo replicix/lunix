@@ -26,6 +26,7 @@
 //! | O15 `reap.before_send` after the second check, `reap.after_send` before the result is stored | [`POINTS`] |
 //! | S2 (design) a cancel flag binds a key to its verdict | [`CancelFlag`], [`Reaper::cancel_and_wait`] |
 //! | N3 (design) one clock for the lease side and the backend | [`ReaperBuilder::build`] |
+//! | S1 `Prep::sending` false sends nothing | `Deleter::one` |
 //!
 //! The rest of run B is in the sibling modules: `window` (B3, R17), `scan`,
 //! `absence`, `evidence` and `passfloor` (B5 to B7).
@@ -110,7 +111,10 @@ pub trait Prep: Send + Sync {
 
     /// Called just before the request is sent, and after the second set of
     /// checks. The tier raises its delete mark to "sent" here (`delete_sent`).
-    fn sending(&self, key: &RemoteKey);
+    /// `false` means no mark stands (it was cancelled in between): the request
+    /// is **not** sent and the key is unsent (review 45 S1).
+    #[must_use = "false means the request must not be sent"]
+    fn sending(&self, key: &RemoteKey) -> bool;
 
     /// The key was prepared and will not be sent in this process: undo the
     /// mark. Never called for a key a DELETE may have been sent for (O2).
@@ -126,7 +130,9 @@ impl Prep for NoPrep {
         Ok(())
     }
 
-    fn sending(&self, _key: &RemoteKey) {}
+    fn sending(&self, _key: &RemoteKey) -> bool {
+        true
+    }
 
     fn cancel(&self, _key: &RemoteKey) {}
 }

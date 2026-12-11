@@ -307,7 +307,14 @@ impl Deleter {
             };
         }
         let first_send = lock(&self.sent).insert(key.clone());
-        self.prep.sending(key);
+        if !self.prep.sending(key) {
+            // No mark stands: the request is not sent, and the tier is not told
+            // to cancel what it no longer holds (review 45 S1).
+            if first_send {
+                self.forget_sent(key);
+            }
+            return Step::go(Outcome::Unsent(Unsent::PrepFailed));
+        }
         let result = self.backend.delete(&object, &send_fence);
         let crashed = point!(self.points, "reap.after_send").is_err();
         let outcome = match result {

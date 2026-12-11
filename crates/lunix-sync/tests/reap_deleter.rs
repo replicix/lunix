@@ -840,6 +840,30 @@ fn points_trait_is_object_safe() {
     takes(None);
 }
 
+/// S1: `sending` answering false (no mark stands) sends nothing, and the tier
+/// is not told to cancel a mark it no longer holds.
+#[test]
+fn sending_refused_sends_nothing() {
+    let rig = ReapRig::new(lunix_format::CryptoMode::Plain);
+    rig.put(&seg(1));
+    rig.put(&seg(2));
+    let prep = Arc::new(RecPrep::default());
+    prep.refuse_sending
+        .lock()
+        .expect("refuse")
+        .insert(seg(1));
+    let r = rig.builder().prep(prep.clone()).build().expect("reaper");
+    let report = r
+        .delete_batch(&fence_of(&rig), &keys_of(&[seg(1), seg(2)]))
+        .expect("report");
+    assert_eq!(report.unsent, keys_of(&[seg(1)]));
+    assert_eq!(report.deleted, keys_of(&[seg(2)]));
+    assert!(rig.exists(&seg(1)));
+    assert_eq!(rig.deletes(), 1);
+    assert!(!r.may_have_sent(&rk(&seg(1))), "it was never sent");
+    assert_eq!(prep.count(&format!("cancel:{}", seg(1))), 0);
+}
+
 /// ADR-31 (review 42 R2 note): the rollback floor is read again right before a
 /// commit DELETE, so a floor that appears after the key was queued stops it.
 /// Other keys are not asked.
