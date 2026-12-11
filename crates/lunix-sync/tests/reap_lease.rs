@@ -141,8 +141,20 @@ fn lease_view_reads_the_window_tip_and_floor_each_on_its_own() {
 /// condemned, and once the memo has read it the mark passes and **roots** it:
 /// the segment only that FULL names is not condemned, while the dead ones
 /// are.
+/// 49 M2: the same host, but the bucket answers 404 for the window FULL: the
+/// mark fails with `NotFound`, and keeps failing; nothing is condemned and the
+/// segment only that FULL names stays.
+#[test]
+fn a_mark_on_a_host_whose_window_full_is_a_404_fails_closed_for_good() {
+    rc22(false);
+}
+
 #[test]
 fn a_mark_on_a_host_without_a_local_window_full_fails_closed_then_roots_it() {
+    rc22(true);
+}
+
+fn rc22(window_in_bucket: bool) {
     use gcvol::{Vol as GcVol, GRACE};
     use lunix_format::{Epoch as E, ObjId};
     use lunix_gc::condemned::ObjectRef;
@@ -182,6 +194,9 @@ fn a_mark_on_a_host_without_a_local_window_full_fails_closed_then_roots_it() {
     // Every commit is in the bucket; the host's own store lacks the window
     // FULL (it set it aside long ago).
     for n in 0..=tip.0 {
+        if !window_in_bucket && n == tip.0 - 2 {
+            continue;
+        }
         let bytes = v.store.get(CommitSeq(n)).expect("commit");
         Env::put_with(&env.backend, n, &bytes);
     }
@@ -254,6 +269,52 @@ fn a_mark_on_a_host_without_a_local_window_full_fails_closed_then_roots_it() {
         };
         gc.step(&view, budget)
     };
+    if !window_in_bucket {
+        // Cold, the memo asks and the pass fails closed with `Busy`; once the
+        // thread has the 404 the mark fails with `NotFound` at every pass, for
+        // the tenure.
+        let first = step(&mut gc).expect_err("a root nobody read");
+        assert!(
+            matches!(
+                first.kind(),
+                lunix_iface::ErrorKind::Busy | lunix_iface::ErrorKind::NotFound
+            ),
+            "{first}"
+        );
+        let started = std::time::Instant::now();
+        while lunix_gc::remote::commit_store::BucketCommits::lookup(&*cached, window_only)
+            != lunix_gc::remote::commit_store::BucketRead::Absent
+        {
+            assert!(
+                started.elapsed() < Duration::from_secs(20),
+                "the 404 never came"
+            );
+            let _ = step(&mut gc);
+            std::thread::yield_now();
+        }
+        for round in 0..4 {
+            for _ in 0..3 {
+                // A failed pass waits out the pass interval.
+                v.clock.advance(Duration::from_secs(10));
+                let err = step(&mut gc).expect_err("a root the bucket does not have");
+                assert_eq!(
+                    err.kind(),
+                    lunix_iface::ErrorKind::NotFound,
+                    "round {round}: {err}"
+                );
+            }
+            v.clock.advance(GRACE * 2);
+        }
+        assert!(gc.condemned().is_empty(), "nothing is condemned");
+        assert!(
+            SegmentStore::list(&v.store)
+                .expect("list")
+                .iter()
+                .any(|s| s.seg == named_only_by_window),
+            "the segment only the window FULL names stays"
+        );
+        return;
+    }
     // The cold memo: the pass fails closed, with `Busy`, and nothing is
     // condemned.
     let first = step(&mut gc);

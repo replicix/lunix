@@ -1,18 +1,23 @@
-//! M14 run F2, the M13 half of `phase1_history_two_takeovers_orphan_entries_resolve`
-//! (design 4 P5, residue): "a host that adopts a foreign tip resolves through
-//! an index derived from that tip's `index_packs` and footers". An entry whose
-//! hinted segment is gone is found by the **prefix of its id**. Two hosts
-//! import the same bucket one after the other (two takeovers), each warms its
-//! own real `LsmIndex` from the runs and the footers of the window, and on
-//! both of them every id the window holds resolves by prefix to the copy that
-//! the bucket still has, whatever the (stale) hint of an older entry says.
+//! M14 run F2, item 4 of review 49: what the real `LsmIndex` gives a mark.
 //!
-//! The collector's side, a mark over such an entry, is in `lunix-gc`
-//! (`tests/remote_zombie.rs`).
+//! * `two_warms_of_one_tip_derive_the_same_index`: two hosts import the same
+//!   bucket one after the other (two takeovers), warm their own real
+//!   `LsmIndex` from the runs and the footers of the window, and end with the
+//!   same index in which every window id resolves by the prefix of its id.
+//!   The fixture has no map, so no entry here has a gone segment.
+//! * `a_real_mark_over_a_real_lsm_index_keeps_the_copy_an_orphan_entry_names`:
+//!   a phase 1 history (the real collector deleted `S`, and `T` is referenced
+//!   only through chunk 0's stale hint) marked by the real collector over a
+//!   real `LsmIndex` (filled through its own API, persisted and reopened). It
+//!   is the replacement for the real-import test of review 49 item 4, which no
+//!   path of the current engine can produce (see the hand-back): the join with
+//!   the M13 import and warm stays an M16 gate.
 
 #[path = "import_common/build.rs"]
 mod build;
 mod chain_common;
+#[path = "../../lunix-gc/tests/common/mod.rs"]
+mod gcvol;
 #[path = "import_common/policy.rs"]
 mod policy;
 #[path = "import_common/warm.rs"]
@@ -40,7 +45,7 @@ fn warmed_host(mode: CryptoMode, chunk: u32) -> (Fixture, Arc<lunix_index::LsmIn
 }
 
 #[test]
-fn warmed_index_of_a_foreign_tip_resolves_orphan_ids_on_two_hosts() {
+fn two_warms_of_one_tip_derive_the_same_index() {
     for mode in [
         CryptoMode::Plain,
         CryptoMode::Integrity,
@@ -54,8 +59,7 @@ fn warmed_index_of_a_foreign_tip_resolves_orphan_ids_on_two_hosts() {
         for (n, (_fx, ix)) in hosts.iter().enumerate() {
             assert_eq!(entries(&**ix), want, "{mode:?} host {n}: the whole window");
             for (id, hint) in &want {
-                // The entry of an older FULL hints a segment that is gone;
-                // the prefix of its id still finds the copy the index holds.
+                // The prefix of an id finds the copy the index holds.
                 let found = ix
                     .get_by_prefix(&IdPrefix::of(id, id_len))
                     .expect("prefix lookup");
@@ -71,4 +75,142 @@ fn warmed_index_of_a_foreign_tip_resolves_orphan_ids_on_two_hosts() {
             "{mode:?}: the two takeovers derive the same index"
         );
     }
+}
+
+/// The collector marks a volume whose tip hints a segment the phase 1
+/// collector deleted, with a real `LsmIndex` as the index: the extent of `T` is
+/// live through the index only, so a mark that did not resolve the stale hint
+/// would condemn it and the delete would lose chunk 0.
+#[test]
+fn a_real_mark_over_a_real_lsm_index_keeps_the_copy_an_orphan_entry_names() {
+    use gcvol::{Vol, GRACE};
+    use lunix_format::IdLen;
+    use lunix_gc::condemned::ObjectRef;
+    use lunix_gc::Gc;
+    use lunix_iface::gc::{Collector, GcBudget, GcState, GcView, TipInfo};
+    use lunix_iface::map::ChunkNo;
+    use lunix_iface::store::SegmentStore;
+    let mut v = Vol::new(4);
+    v.write(0, 5);
+    v.commit().expect("commit");
+    let s = v.hint(0).seg;
+    v.write(10, 5);
+    v.commit().expect("commit");
+    let t = v.hint(10).seg;
+    v.write(10, 77);
+    v.commit().expect("commit");
+    for seed in 6..10 {
+        v.write(11, seed);
+        v.commit().expect("commit");
+    }
+    v.passes(6).expect("phase 1 passes");
+    let listed = |v: &Vol| -> Vec<_> {
+        SegmentStore::list(&v.store)
+            .expect("list")
+            .into_iter()
+            .map(|x| x.seg)
+            .collect()
+    };
+    assert!(!listed(&v).contains(&s), "phase 1 deleted S");
+    assert!(listed(&v).contains(&t), "state exists: T is there");
+    assert_eq!(v.hint(0).seg, s, "the tip still hints the gone segment");
+    // A real LsmIndex with the same entries, through its own API.
+    let dir = tempfile::tempdir().expect("dir");
+    let mut entries = Vec::new();
+    v.index
+        .iter_entries(&mut |c| entries.push((c.id, c.hint)))
+        .expect("entries");
+    assert!(!entries.is_empty());
+    let upto = entries.iter().map(|(_, h)| h.seg).max().expect("a segment");
+    {
+        let ix = lunix_index::LsmIndex::open(dir.path(), v.store.mem_ids(), IdLen::Sixteen)
+            .expect("open");
+        for (id, h) in &entries {
+            ix.insert(*id, *h).expect("insert");
+        }
+        ix.persist(upto).expect("persist");
+    }
+    let ix =
+        lunix_index::LsmIndex::open(dir.path(), v.store.mem_ids(), IdLen::Sixteen).expect("reopen");
+    let want = v.hint(0);
+    let id5 = v.id_of(5);
+    assert_eq!(
+        ix.get(&id5).expect("get").map(|c| c.hint.seg),
+        Some(t),
+        "the real index names the later copy"
+    );
+    // The real collector marks and deletes over that index.
+    let mut gc = Gc::new(std::sync::Arc::new(v.store.clone()), v.cfg);
+    let budget = GcBudget {
+        max_duration: std::time::Duration::from_millis(50),
+        max_bytes: 4 << 20,
+    };
+    let high = v
+        .retained
+        .iter()
+        .filter_map(|c| match c {
+            lunix_format::commit::Commit::Full(f) => Some(f),
+            _ => None,
+        })
+        .flat_map(|f| {
+            f.new_segments
+                .iter()
+                .chain(&f.map_packs)
+                .chain(&f.index_packs)
+                .chain(f.map_root.pack.iter())
+                .map(|i| i.raw())
+                .collect::<Vec<_>>()
+        })
+        .max()
+        .unwrap_or(0);
+    for _ in 0..6 {
+        for _ in 0..20_000 {
+            let view = GcView {
+                retained: &v.retained,
+                tip: TipInfo {
+                    commit_seq: v.tip.common.commit_seq,
+                    map_root: v.tip.map_root,
+                    chain_floor: v.tip.chain_floor,
+                    high_water_mark: high,
+                    newest_config: None,
+                },
+                pins: &v.store,
+                map: &*v.map,
+                index: &ix,
+                segments: &v.store,
+                packs: &v.store,
+                commits: &v.store,
+                commit_codec: &*v.commit_codec,
+                extents: &*v.codec,
+                state: &v.store,
+                space: &*v.space,
+                clock: &*v.clock,
+                params: v.params(),
+            };
+            let p = gc.step(&view, budget).expect("a mark over the real index");
+            if p.done || p.state == GcState::Idle {
+                break;
+            }
+            v.clock.advance(if p.state == GcState::Grace {
+                GRACE
+            } else {
+                std::time::Duration::from_secs(5)
+            });
+        }
+        v.clock.advance(GRACE * 2);
+    }
+    assert!(gc.stats().passes >= 1, "a pass completed");
+    assert!(listed(&v).contains(&t), "T is kept");
+    assert!(
+        !gc.condemned().contains(&ObjectRef::Segment(t)),
+        "and never condemned"
+    );
+    // Chunk 0 reads back: its hint is gone, the index names the copy.
+    let entry = v.map.get(ChunkNo(0)).expect("get").expect("populated");
+    let cands = ix.get_by_prefix(&entry.prefix).expect("prefix");
+    let copy = cands.iter().find(|c| c.id == id5).expect("the copy");
+    let mut out = Vec::new();
+    SegmentStore::read_extent(&v.store, &copy.hint, &mut out).expect("the extent reads");
+    assert_eq!(copy.hint.seg, t);
+    assert_ne!(copy.hint.seg, want.seg);
 }

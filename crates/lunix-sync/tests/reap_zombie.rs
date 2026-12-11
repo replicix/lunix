@@ -76,7 +76,8 @@ fn commit_seqs(keys: &std::collections::HashSet<String>) -> Vec<u64> {
 fn zombie_publisher_stops_at_epoch_slot() {
     for mode in [CryptoMode::Integrity, CryptoMode::Plain] {
         let mut w = World::new(mode, 16_384);
-        let _ = w.attach_live();
+        // The claim is not needed: the test drives the publisher the attach started.
+        let _claimed = w.attach_live();
         let e = w.epoch();
         let epoch_bytes = successor_epoch(&w, 4, e + 1);
         {
@@ -110,7 +111,10 @@ fn zombie_publisher_stops_at_epoch_slot() {
 /// floor and the tip's: a FULL never records a floor below an earlier one's,
 /// whatever `retain_last` the tenure runs with. Tenures that run with 2, then
 /// 6, then 3 retained FULLs write a chain whose floors only rise; the rule the
-/// bucket's commit deletes and the window rest on.
+/// bucket's commit deletes and the window rest on. The test pins the output of
+/// the engine, not the guard: no mutant removes `.max(co.tip.chain_floor)`
+/// alone, because the retained history already bounds the floor from below
+/// (the mutant that makes floors stay put is killed).
 #[test]
 fn retain_floor_monotone_assumption() {
     let mut o = Origin::new(CryptoMode::Plain, 16_384, 24);
