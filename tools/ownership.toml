@@ -1453,6 +1453,9 @@ paths = [
   # Run F: the committed fixture for the mutate refusal (review 47 N8).
   "tools/tests/run.sh",
   "tools/tests/fixtures/**",
+  # Review 50: stale lookup fails closed on Unsupported (mark and fsck recount).
+  "crates/lunix-fsck/src/gc.rs",
+  "crates/lunix-fsck/tests/stale_unsupported.rs",
 ]
 
 # M2b: the widening of the model (same crate as `model`, plus its report).
