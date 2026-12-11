@@ -87,6 +87,7 @@ fn delete_without_epoch_token() {
             rig.backend.clone(),
             second,
             rig.claimed.clone(),
+            rig.dir.clone(),
         )
         .build()
         .expect_err("a token of another epoch");
@@ -102,6 +103,7 @@ fn delete_without_epoch_token() {
             rig.backend.clone(),
             rig.auth.clone(),
             rig.claimed.clone(),
+            rig.dir.clone(),
         )
         .build()
         .expect_err("a token of another volume");
@@ -505,6 +507,7 @@ fn real_client_200_for_missing_key_is_deleted() {
         backend,
         rig.auth.clone(),
         rig.claimed.clone(),
+        rig.dir.clone(),
     )
     .build()
     .expect("reaper");
@@ -552,7 +555,13 @@ fn clock_mismatch_is_refused() {
     // The backend is built on another clock than the lease's.
     let other_clock: Arc<dyn Clock> = Arc::new(lunix_iface::clock::SystemClock);
     let other = ReapRig::backend_on(&rig.host, &other_clock);
-    let err = Reaper::builder(volume_uuid(), other, rig.auth.clone(), rig.claimed.clone())
+    let err = Reaper::builder(
+        volume_uuid(),
+        other,
+        rig.auth.clone(),
+        rig.claimed.clone(),
+        rig.dir.clone(),
+    )
         .build()
         .expect_err("another clock");
     assert!(matches!(err, ReapError::ClockMismatch), "{err}");
@@ -840,6 +849,104 @@ fn points_trait_is_object_safe() {
     takes(None);
 }
 
+/// A reaper whose volume directory has `floor` as its rollback floor (none
+/// when `None`).
+fn with_floor(rig: &ReapRig, floor: Option<u64>) -> (Reaper, Arc<lunix_testkit::store::MemStore>) {
+    let dir = Arc::new(lunix_testkit::store::MemStore::new());
+    if let Some(f) = floor {
+        floor_at(&dir, f);
+    }
+    (rig.builder_dir(dir.clone()).build().expect("reaper"), dir)
+}
+
+/// ADR-31 and review 45 S3: the deleter reads the rollback floor itself, for a
+/// commit key, and a commit at or above it is unsent. No floor opt-in exists.
+#[test]
+fn commit_at_or_above_the_rollback_floor_is_not_sent() {
+    let rig = ReapRig::new(lunix_format::CryptoMode::Plain);
+    for seq in [5, 6, 7] {
+        rig.put(&commit_key(seq));
+    }
+    rig.put(&seg(1));
+    let (r, _dir) = with_floor(&rig, Some(6));
+    let fence = fence_of(&rig);
+    // Below the floor the commit goes (existence of the path).
+    let report = r
+        .delete_batch(&fence, &keys_of(&[commit_key(5)]))
+        .expect("report");
+    assert_eq!(report.deleted.len(), 1);
+    for seq in [6, 7] {
+        let report = r
+            .delete_batch(&fence, &keys_of(&[commit_key(seq)]))
+            .expect("report");
+        assert_eq!(report.unsent, keys_of(&[commit_key(seq)]), "commit {seq}");
+        assert!(rig.exists(&commit_key(seq)));
+    }
+    let report = r.delete_batch(&fence, &keys_of(&[seg(1)])).expect("report");
+    assert_eq!(report.deleted.len(), 1, "a segment is not asked");
+    assert_eq!(rig.deletes(), 2);
+    assert_eq!(r.stats().unsent_floor, 2);
+}
+
+/// S3: a confirmed owner has raised its floor at the claim, so no floor
+/// recorded is refused, not allowed.
+#[test]
+fn commit_delete_with_no_floor_recorded_is_unsent() {
+    let rig = ReapRig::new(lunix_format::CryptoMode::Plain);
+    rig.put(&commit_key(5));
+    let (r, _dir) = with_floor(&rig, None);
+    let report = r
+        .delete_batch(&fence_of(&rig), &keys_of(&[commit_key(5)]))
+        .expect("report");
+    assert_eq!(report.unsent, keys_of(&[commit_key(5)]));
+    assert!(rig.exists(&commit_key(5)));
+    assert_eq!(rig.deletes(), 0);
+}
+
+/// S3: the floor is read again after the prep. An operator reset that lowers
+/// the floor during a long prep stops the commit and undoes the mark.
+#[test]
+fn rollback_floor_lowered_during_prep_stops_the_commit() {
+    use lunix_format::local::RollbackFloor;
+    use lunix_iface::store::{CommitStore, FloorReset, VolumeDir};
+    use lunix_testkit::store::{MemStore, MemStoreConfig};
+    let rig = ReapRig::new(lunix_format::CryptoMode::Plain);
+    rig.put(&commit_key(5));
+    let dir = Arc::new(MemStore::with_config(MemStoreConfig {
+        allow_floor_reset: true,
+        ..MemStoreConfig::default()
+    }));
+    let body: &[u8] = b"local commit five";
+    dir.put(lunix_format::CommitSeq(5), body).expect("commit");
+    floor_at(&dir, 100);
+    let prep = Arc::new(RecPrep::default());
+    let (d2, hash) = (dir.clone(), *blake3::hash(body).as_bytes());
+    prep.on_prepare(move |_| {
+        d2.reset_rollback_floor(
+            &RollbackFloor {
+                max_commit_seq: lunix_format::CommitSeq(5),
+                tip_hash: hash,
+            },
+            FloorReset::OperatorReset,
+        )
+        .expect("reset");
+    });
+    let r = rig
+        .builder_dir(dir.clone())
+        .prep(prep.clone())
+        .build()
+        .expect("reaper");
+    let report = r
+        .delete_batch(&fence_of(&rig), &keys_of(&[commit_key(5)]))
+        .expect("report");
+    assert_eq!(report.unsent, keys_of(&[commit_key(5)]));
+    assert!(rig.exists(&commit_key(5)));
+    assert_eq!(prep.count("prepare:"), 1, "the read before the prep passed");
+    assert_eq!(prep.count("cancel:"), 1, "the prepared, unsent key is undone");
+    assert_eq!(prep.count("sending:"), 0);
+    assert_eq!(rig.deletes(), 0);
+}
+
 /// S1: `sending` answering false (no mark stands) sends nothing, and the tier
 /// is not told to cancel a mark it no longer holds.
 #[test]
@@ -919,49 +1026,4 @@ fn delete_batch_refuses_a_key_the_worker_holds() {
     assert!(r.submit(rk(&commit_key(6))).is_ok());
     assert!(r.wait_idle(WAIT));
     assert!(!rig.exists(&commit_key(5)) && !rig.exists(&commit_key(6)));
-}
-
-/// ADR-31 (review 42 R2 note): the rollback floor is read again right before a
-/// commit DELETE, so a floor that appears after the key was queued stops it.
-/// Other keys are not asked.
-#[test]
-fn commit_at_or_above_the_rollback_floor_is_not_sent() {
-    use lunix_format::local::RollbackFloor;
-    use lunix_iface::store::VolumeDir;
-    let rig = ReapRig::new(lunix_format::CryptoMode::Plain);
-    let dir = Arc::new(lunix_testkit::store::MemStore::new());
-    for seq in [5, 6, 7] {
-        rig.put(&commit_key(seq));
-    }
-    rig.put(&seg(1));
-    let inner = Arc::new(RecPrep::default());
-    let guard = lunix_sync::reap::floor::FloorGuard::new(dir.clone(), inner.clone());
-    let r = rig.builder().prep(Arc::new(guard)).build().expect("reaper");
-    let fence = fence_of(&rig);
-    // No floor yet: the commit goes (existence of the path).
-    let report = r
-        .delete_batch(&fence, &keys_of(&[commit_key(5)]))
-        .expect("report");
-    assert_eq!(report.deleted.len(), 1);
-    // The floor appears after the keys were queued.
-    dir.raise_rollback_floor(&RollbackFloor {
-        max_commit_seq: lunix_format::CommitSeq(6),
-        tip_hash: [1; 32],
-    })
-    .expect("floor");
-    for seq in [6, 7] {
-        let report = r
-            .delete_batch(&fence, &keys_of(&[commit_key(seq)]))
-            .expect("report");
-        assert_eq!(report.unsent, keys_of(&[commit_key(seq)]), "commit {seq}");
-        assert!(rig.exists(&commit_key(seq)));
-    }
-    let report = r.delete_batch(&fence, &keys_of(&[seg(1)])).expect("report");
-    assert_eq!(report.deleted.len(), 1, "a segment is not asked");
-    assert_eq!(rig.deletes(), 2);
-    assert_eq!(
-        inner.count("sending:commits/"),
-        1,
-        "only commit 5 was sent; a refused commit never is"
-    );
 }

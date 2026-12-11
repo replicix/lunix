@@ -12,6 +12,7 @@ use std::time::Duration;
 use lunix_format::VolumeUuid;
 use lunix_iface::clock::Clock;
 use lunix_iface::gc::{DeleteFence, RemoteKey};
+use lunix_iface::store::VolumeDir;
 use lunix_iface::sync::{AuthorityState, FenceState};
 use lunix_s3::{Backend, DeleteOutcome};
 
@@ -35,6 +36,7 @@ pub(crate) struct Stats {
     unsent_fence: AtomicU64,
     unsent_prep: AtomicU64,
     unsent_cancel: AtomicU64,
+    unsent_floor: AtomicU64,
     unsent_other: AtomicU64,
 }
 
@@ -56,6 +58,7 @@ impl Stats {
                 | Unsent::FenceExpired => Self::bump(&self.unsent_fence),
                 Unsent::PrepFailed => Self::bump(&self.unsent_prep),
                 Unsent::Cancelled => Self::bump(&self.unsent_cancel),
+                Unsent::RollbackFloor => Self::bump(&self.unsent_floor),
                 Unsent::NotDeletable
                 | Unsent::OneCommitPerBatch
                 | Unsent::BatchStopped
@@ -74,6 +77,7 @@ impl Stats {
             unsent_fence: get(&self.unsent_fence),
             unsent_prep: get(&self.unsent_prep),
             unsent_cancel: get(&self.unsent_cancel),
+            unsent_floor: get(&self.unsent_floor),
             unsent_other: get(&self.unsent_other),
         }
     }
@@ -107,6 +111,7 @@ pub(crate) struct Deleter {
     backend: Backend,
     auth: Authority,
     claimed: Arc<Claimed>,
+    dir: Arc<dyn VolumeDir>,
     clock: Arc<dyn Clock>,
     margin: Duration,
     prep: Arc<dyn Prep>,
@@ -124,6 +129,7 @@ pub(crate) struct DeleterParts {
     pub backend: Backend,
     pub auth: Authority,
     pub claimed: Arc<Claimed>,
+    pub dir: Arc<dyn VolumeDir>,
     pub clock: Arc<dyn Clock>,
     pub prep: Arc<dyn Prep>,
     pub points: Arc<dyn ReapPoints>,
@@ -142,6 +148,7 @@ impl Deleter {
             backend: p.backend,
             auth: p.auth,
             claimed: p.claimed,
+            dir: p.dir,
             clock: p.clock,
             margin,
             prep: p.prep,
@@ -221,6 +228,28 @@ impl Deleter {
         Ok(narrowed)
     }
 
+    /// ADR-31: a commit DELETE is read against the rollback floor again right
+    /// before the request, after the collector judged it long ago. The floor is
+    /// raise-only, so a normal raise never newly protects a queued commit; it
+    /// can appear or move (the first floor, an operator reset, `fsck
+    /// --repair --truncate-tip`). A confirmed owner has raised its floor at the
+    /// claim, so no floor, an unreadable one and a commit at or above it all
+    /// refuse the key (review 45 S3).
+    fn commit_floor(&self, seq: u64) -> Result<(), Unsent> {
+        match self.dir.rollback_floor() {
+            Ok(Some(f)) if seq < f.max_commit_seq.0 => Ok(()),
+            Ok(Some(_)) => Err(Unsent::RollbackFloor),
+            Ok(None) => {
+                tracing::error!(seq, "no rollback floor is recorded for a confirmed owner");
+                Err(Unsent::RollbackFloor)
+            }
+            Err(error) => {
+                tracing::warn!(seq, %error, "the rollback floor is unreadable: commit not sent");
+                Err(Unsent::RollbackFloor)
+            }
+        }
+    }
+
     /// Undoes a prep whose key was never sent (O2): the tier's delete mark
     /// goes, so a live segment is not left marked after a failed delete.
     fn cancel_unsent(&self, key: &RemoteKey) {
@@ -288,10 +317,18 @@ impl Deleter {
         if let Err(why) = self.check(fence, item.cancel) {
             return Step::go(Outcome::Unsent(why));
         }
+        let floor_seq = (parsed.kind == Kind::Commit).then_some(parsed.raw);
+        if let Some(why) = floor_seq.and_then(|seq| self.commit_floor(seq).err()) {
+            return Step::go(Outcome::Unsent(why));
+        }
         if let Err(error) = self.prep.prepare(key) {
             tracing::warn!(key = key.as_str(), %error, "remote delete prep failed: nothing sent");
             self.cancel_unsent(key);
             return Step::go(Outcome::Unsent(Unsent::PrepFailed));
+        }
+        if let Some(why) = floor_seq.and_then(|seq| self.commit_floor(seq).err()) {
+            self.cancel_unsent(key);
+            return Step::go(Outcome::Unsent(why));
         }
         let send_fence = match self.check(fence, item.cancel) {
             Ok(f) => f,

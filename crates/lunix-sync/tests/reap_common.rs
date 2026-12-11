@@ -20,6 +20,7 @@ use lunix_s3fault::{Bucket, OpKind};
 use lunix_sync::chain::Claimed;
 use lunix_sync::lease::{AcquireMode, Authority};
 use lunix_sync::reap::{Prep, ReapPoints, Reaper, ReaperBuilder};
+use lunix_testkit::store::MemStore;
 
 use crate::chain_common::{fast_config, shared_rt, volume_uuid, Env, Vol, PREFIX};
 use crate::lease_common::{floor, Host, Rig, BASE_WALL};
@@ -55,6 +56,9 @@ pub struct ReapRig {
     pub clock: Arc<dyn Clock>,
     pub manual: Arc<ManualClock>,
     pub bucket: Arc<Bucket>,
+    /// The volume directory whose rollback floor the deleter reads. The floor
+    /// stands at commit 1000, as a claim leaves it (`floor_at` moves it).
+    pub dir: Arc<MemStore>,
 }
 
 impl ReapRig {
@@ -83,7 +87,10 @@ impl ReapRig {
             rig.claim(&host, &auth)
         });
         let backend = Self::backend_on(&host, &clock);
+        let dir = Arc::new(MemStore::new());
+        floor_at(&dir, 1000);
         Self {
+            dir,
             rig,
             host,
             auth,
@@ -117,6 +124,29 @@ impl ReapRig {
             self.backend.clone(),
             self.auth.clone(),
             self.claimed.clone(),
+            self.dir.clone(),
+        )
+    }
+
+    /// A builder over another volume directory (a floor of its own).
+    pub fn builder_dir(&self, dir: Arc<dyn lunix_iface::store::VolumeDir>) -> ReaperBuilder {
+        Reaper::builder(
+            volume_uuid(),
+            self.backend.clone(),
+            self.auth.clone(),
+            self.claimed.clone(),
+            dir,
+        )
+    }
+
+    /// A builder over another backend.
+    pub fn builder_with_backend(&self, backend: Backend) -> ReaperBuilder {
+        Reaper::builder(
+            volume_uuid(),
+            backend,
+            self.auth.clone(),
+            self.claimed.clone(),
+            self.dir.clone(),
         )
     }
 
@@ -262,4 +292,15 @@ impl ReapPoints for CrashAt {
         }
         Ok(())
     }
+}
+
+/// Records a rollback floor at commit `seq` in `dir` (raise-only).
+pub fn floor_at(dir: &MemStore, seq: u64) {
+    use lunix_format::local::RollbackFloor;
+    use lunix_iface::store::VolumeDir;
+    dir.raise_rollback_floor(&RollbackFloor {
+        max_commit_seq: CommitSeq(seq),
+        tip_hash: [1; 32],
+    })
+    .expect("floor");
 }

@@ -26,6 +26,7 @@
 //! | O15 `reap.before_send` after the second check, `reap.after_send` before the result is stored | [`POINTS`] |
 //! | S2 (design) a cancel flag binds a key to its verdict | [`CancelFlag`], [`Reaper::cancel_and_wait`] |
 //! | N3 (design) one clock for the lease side and the backend | [`ReaperBuilder::build`] |
+//! | ADR-31 / review 45 S3 a commit DELETE is read against the rollback floor, before and after prep; no floor refuses | `Deleter::commit_floor` |
 //! | S1 `Prep::sending` false sends nothing | `Deleter::one` |
 //! | S2 one set of unsettled keys for both entry paths, one commit key in flight in all | `Queue::submit`, `Queue::hold` |
 //!
@@ -50,7 +51,6 @@ macro_rules! point {
 pub mod absence;
 mod deleter;
 pub mod evidence;
-pub mod floor;
 pub mod keys;
 pub mod kinds;
 pub mod passfloor;
@@ -66,6 +66,7 @@ use std::time::Duration;
 use lunix_format::VolumeUuid;
 use lunix_gc::condemned::MAX_ENTRIES;
 use lunix_iface::gc::{DeleteFence, DeleteReport, RemoteDeleter, RemoteKey};
+use lunix_iface::store::VolumeDir;
 use lunix_iface::sync::AuthorityState;
 use lunix_iface::{Error, Result};
 use lunix_s3::Backend;
@@ -184,6 +185,9 @@ pub enum Unsent {
     /// The key is in the other entry path, or earlier in this batch, or
     /// another commit key is in flight (review 45 S2).
     InFlight,
+    /// A commit key at or above the rollback floor, or the floor is missing or
+    /// unreadable (ADR-31; review 45 S3).
+    RollbackFloor,
 }
 
 /// What became of one key.
@@ -245,6 +249,9 @@ pub struct ReapStats {
     pub unsent_prep: u64,
     /// `remote_unsent_cancel`.
     pub unsent_cancel: u64,
+    /// `remote_unsent_floor`: a commit at or above the rollback floor, or no
+    /// readable floor.
+    pub unsent_floor: u64,
     /// Everything else unsent: a refused key, a stopped batch, a close.
     pub unsent_other: u64,
 }
@@ -272,6 +279,7 @@ pub struct ReaperBuilder {
     backend: Backend,
     auth: Authority,
     claimed: Arc<Claimed>,
+    dir: Arc<dyn VolumeDir>,
     prep: Arc<dyn Prep>,
     points: Arc<dyn ReapPoints>,
 }
@@ -319,6 +327,7 @@ impl ReaperBuilder {
             backend: self.backend,
             auth: self.auth,
             claimed: self.claimed,
+            dir: self.dir,
             clock,
             prep: self.prep,
             points: self.points,
@@ -369,7 +378,9 @@ impl std::fmt::Debug for Reaper {
 
 impl Reaper {
     /// A reaper for `volume` over `backend` (scoped to the volume), the
-    /// authority `auth` and the claim `claimed`.
+    /// authority `auth` and the claim `claimed`. `dir` is the volume
+    /// directory whose rollback floor every commit DELETE is checked against
+    /// (ADR-31): the deleter reads it itself, before and after the prep.
     ///
     /// [`ReaperBuilder::build`] refuses a `backend` whose config clock is not
     /// the authority's clock (`Authority::clock`).
@@ -378,12 +389,14 @@ impl Reaper {
         backend: Backend,
         auth: Authority,
         claimed: Arc<Claimed>,
+        dir: Arc<dyn VolumeDir>,
     ) -> ReaperBuilder {
         ReaperBuilder {
             volume,
             backend,
             auth,
             claimed,
+            dir,
             prep: Arc::new(NoPrep),
             points: Arc::new(NoPoints),
         }
