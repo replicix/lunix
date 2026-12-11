@@ -11,9 +11,14 @@
 //! What this approximates: the local store stays the one `MemStore` across
 //! owners (a real host starts from the import), and a "publication" is the
 //! harness copying the names of what the local store holds into the bucket,
-//! not the publisher. The index, the dedup gate, the vouch, the collector,
-//! the remote half and its gate are the real ones.
-#![allow(dead_code)]
+//! not the publisher. What a new owner finds in that store when it takes over
+//! is *inherited*: the oracle counts it only while the bucket has it too (49
+//! M1), because a real importer has no other copy. The collector, the remote
+//! half and its gate are the real ones. The index is the testkit's
+//! `MemIndex`, with the dedup gate of `lunix-testkit/src/index.rs`; the
+//! contract test `gate_allows` (`lunix-iface/src/contract/index.rs`) ties
+//! `LsmIndex` to the same rule.
+#![allow(dead_code, reason = "each test binary uses part of the rig")]
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -57,6 +62,10 @@ pub struct World {
     runs: Vec<ObjId>,
     /// Index runs made and not published: only this host has them.
     local_runs: BTreeSet<String>,
+    /// What the current owner found in the local store when it took over.
+    inherited: BTreeSet<String>,
+    /// Commit numbers published (every commit of this world is a FULL).
+    commit_kinds: BTreeSet<u64>,
     upto: Option<SegId>,
     published: BTreeSet<String>,
     /// The index as the last commit left it: what a new host derives its own
@@ -85,6 +94,7 @@ impl World {
         v.index.set_dedup_scope(1);
         let fake = Fake::with_bucket(v.store.clone(), bucket.clone(), 1);
         fake.answer_heads_from_bucket(true);
+        fake.answer_kinds_from_bucket(true);
         let half = half_with_floor(&fake, Duration::ZERO, ObjId::new(1, 1).expect("id"));
         v.gc = Gc::new(Arc::new(v.store.clone()), v.cfg).with_remote(Arc::new(half));
         let tip_index = v.index.image();
@@ -97,6 +107,8 @@ impl World {
             pending: BTreeMap::new(),
             runs: Vec::new(),
             local_runs: BTreeSet::new(),
+            inherited: BTreeSet::new(),
+            commit_kinds: BTreeSet::new(),
             upto: None,
             published: BTreeSet::new(),
             tip_index,
@@ -331,10 +343,25 @@ impl World {
         for f in self.retained_fulls() {
             keys.extend(f.index_packs.iter().map(|r| oracle::run_key(*r)));
         }
+        for c in CommitStore::list(store).expect("commits") {
+            self.commit_kinds.insert(c.seq.0);
+        }
         for k in keys {
             if self.published.insert(k.clone()) {
                 self.bucket.put(&k, 1);
             }
+        }
+        self.announce();
+    }
+
+    /// The window facts and the commit kinds of the bucket, to the ports of
+    /// the owner that runs; nothing is uploaded.
+    fn announce(&mut self) {
+        for s in &self.commit_kinds {
+            self.fake.set_kind(
+                *s,
+                lunix_gc::remote::commits::Probe::Kind(lunix_format::commit::CommitKind::Full),
+            );
         }
         let tip = self.tip_seq();
         let floor = self
@@ -348,7 +375,6 @@ impl World {
             authority_tip: tip,
             floor,
         }));
-        self.fake.mirror_commits();
         self.published_index = self.v.index.image();
         self.tip_index = self.published_index.clone();
     }
@@ -444,6 +470,7 @@ impl World {
         self.v.index = Arc::new(ix);
         let fake = Fake::with_bucket(self.v.store.clone(), self.bucket.clone(), self.epoch);
         fake.answer_heads_from_bucket(true);
+        fake.answer_kinds_from_bucket(true);
         let half = half_with_floor(
             &fake,
             Duration::ZERO,
@@ -451,7 +478,12 @@ impl World {
         );
         self.v.gc = Gc::new(Arc::new(self.v.store.clone()), self.v.cfg).with_remote(Arc::new(half));
         self.fake = fake;
-        self.publish();
+        // Nothing is uploaded here: what the old owner left unpublished is
+        // not the successor's to publish (49 M1).
+        self.inherited = oracle::local_keys(&self.v);
+        self.published.extend(self.inherited.iter().cloned());
+        self.local_runs.clear();
+        self.announce();
         old
     }
 
@@ -527,13 +559,26 @@ impl World {
 
     /// A takeover by a host whose index is derived from the tip's runs.
     pub fn takeover(&mut self) -> Arc<Fake> {
+        let unpublished: Vec<String> = oracle::local_keys(&self.v)
+            .into_iter()
+            .filter(|k| !self.published.contains(k))
+            .collect();
+        assert!(
+            unpublished.is_empty() && self.local_runs.is_empty(),
+            "a takeover with a backlog: use `takeover_adopting`: {unpublished:?}"
+        );
         let image = self.tip_index.clone();
         self.takeover_with_index(&image)
     }
 
-    /// Everything present: the local store and the bucket.
+    /// Everything present: the bucket, and what the current owner holds
+    /// locally **of its own making**. An inherited local key counts only while
+    /// the bucket has it too.
     pub fn present(&self) -> BTreeSet<String> {
-        let mut p = oracle::local_keys(&self.v);
+        let mut p: BTreeSet<String> = oracle::local_keys(&self.v)
+            .into_iter()
+            .filter(|k| !self.inherited.contains(k))
+            .collect();
         p.extend(self.bucket.keys());
         p.extend(self.local_runs.iter().cloned());
         p

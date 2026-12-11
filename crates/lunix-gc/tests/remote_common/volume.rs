@@ -6,7 +6,7 @@
 //! before it returns**: the flock is the kernel's, it goes with the last
 //! `LocalVolume` clone, so a caller that opens the directory the next moment
 //! (a restart, `fsck`) never meets a busy lock. [`open`] takes it again.
-#![allow(dead_code)]
+#![allow(dead_code, reason = "each test binary uses part of the rig")]
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;

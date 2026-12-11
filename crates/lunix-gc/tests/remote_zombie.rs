@@ -66,9 +66,15 @@ fn held_delete_across_two_takeovers_removes_nothing_named() {
         copy.hint.seg, x,
         "the new host's index still answers the old copy"
     );
+    // The successor's own marks run first (it vouches what its tip hints) while
+    // the DELETE is still in flight: the held segment is not hinted, so it is
+    // not vouched (49 S1).
+    for _ in 0..3 {
+        w.pass();
+    }
     assert!(
         w.v.index.get_for_dedup(&id).expect("dedup").is_none(),
-        "and the gate refuses it"
+        "and the gate refuses it, after the successor's marks too"
     );
     w.write(10, 1);
     w.commit().expect("commit");
@@ -78,18 +84,35 @@ fn held_delete_across_two_takeovers_removes_nothing_named() {
     roots.push(w.tip_seq());
     w.publish();
 
-    // Takeover 2.
+    // Takeover 2: its index answers B's copy, which its tip hints and its mark
+    // vouched, so sharing it is allowed; the held segment is still refused.
     w.takeover();
+    for _ in 0..3 {
+        w.pass();
+    }
+    let hit = w.v.index.get_for_dedup(&id).expect("dedup");
+    assert_eq!(
+        hit.map(|h| h.hint.seg),
+        Some(b),
+        "the vouched copy of the tip is shared"
+    );
     w.write(11, 1);
     w.commit().expect("commit");
     let c = w.hint(11).seg;
-    assert_ne!(c, b, "an unvouched copy of an earlier epoch is a miss");
-    assert_eq!(c.epoch(), 3);
+    assert_eq!(c, b, "the vouched live copy is reused");
+    assert_ne!(c, x);
     roots.push(w.tip_seq());
     w.publish();
 
     // The returning host: A's own index of the old moment, a new epoch.
     w.takeover_with_index(&stale);
+    for _ in 0..3 {
+        w.pass();
+    }
+    assert!(
+        w.v.index.get_for_dedup(&id).expect("dedup").is_none(),
+        "the stale index's copy is the held segment: refused after a mark too"
+    );
     w.write(12, 1);
     w.commit().expect("commit");
     let d = w.hint(12).seg;
@@ -112,7 +135,7 @@ fn held_delete_across_two_takeovers_removes_nothing_named() {
     );
     w.recount(&roots)
         .assert_clean("after the late DELETE landed");
-    assert!(w.dedup_misses >= 3);
+    assert!(w.dedup_misses >= 2 && w.dedup_hits >= 1);
 }
 
 /// The F5(d) scenario in both orders: the late DELETE lands before the new
@@ -129,6 +152,17 @@ fn zombie_late_delete_lands_after_takeover() {
         if release_first {
             assert_eq!(w.bucket.release_held(), vec![key.clone()]);
         }
+        // The successor's marks run between the takeover and its write.
+        for _ in 0..3 {
+            w.pass();
+        }
+        assert!(
+            w.v.index
+                .get_for_dedup(&w.chunk_id(1))
+                .expect("dedup")
+                .is_none(),
+            "release_first={release_first}: not vouched"
+        );
         w.write(10, 1);
         w.commit().expect("commit");
         let b = w.hint(10).seg;
@@ -145,6 +179,14 @@ fn zombie_late_delete_lands_after_takeover() {
             tip.0 - a_tip.0 + 1,
             "the chain is whole"
         );
+        // The stand-in for `fsck --bucket` (M15): every commit of the walk is
+        // in the bucket, not only in the local store (49 S4).
+        for seq in &walked {
+            assert!(
+                w.bucket.has(&remote_common::oracle::commit_key(*seq)),
+                "release_first={release_first}: commit {seq:?} is not in the bucket"
+            );
+        }
         w.recount(&walked)
             .assert_clean(&format!("release_first={release_first}"));
         assert!(w.bucket.has(&seg_key(b)), "the new copy is in the bucket");
@@ -170,6 +212,7 @@ fn divergent_index_successor_never_references_held_delete() {
     let live_a = w.hint(6).seg;
     assert_ne!(live_a, x);
     let divergent = w.tip_index.clone();
+    w.publish();
     let id9 = w.chunk_id(9);
     // Owner B: the same content again, in Y (the tip hints it), and then X
     // dies; B's DELETE of X is held.

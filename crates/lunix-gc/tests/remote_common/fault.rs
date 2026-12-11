@@ -5,7 +5,7 @@
 //! It has no thread and no gate: a held DELETE is a request that is on the
 //! wire and has not landed yet, and `release_held` is the moment it lands. A
 //! test that has to be deterministic about "late" never sleeps.
-#![allow(dead_code)]
+#![allow(dead_code, reason = "each test binary uses part of the rig")]
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard};

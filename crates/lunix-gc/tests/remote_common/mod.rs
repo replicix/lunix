@@ -82,6 +82,8 @@ struct Inner {
     submit_fail: Option<SubmitFail>,
     /// A HEAD nobody scripted is answered from the bucket's object set.
     heads_from_bucket: bool,
+    /// Commit kinds are answered from the bucket's object set (49 S3).
+    kinds_from_bucket: bool,
     head_unanswered: BTreeSet<u64>,
     cancels: u64,
     remote_only: BTreeSet<u64>,
@@ -156,6 +158,13 @@ impl Fake {
     /// The bucket this owner sends to.
     pub fn bucket(&self) -> &Arc<fault::FaultStore> {
         &self.bucket
+    }
+
+    /// Commit-kind probes are answered from the bucket's object set: a key
+    /// that is not there is `Gone`, a key with no recorded kind is `Failed`
+    /// (never a default `Full`), and only the kinds the test set are `Known`.
+    pub fn answer_kinds_from_bucket(&self, on: bool) {
+        lock(&self.inner).kinds_from_bucket = on;
     }
 
     /// A HEAD that nobody scripted is answered from the bucket's own object
@@ -736,6 +745,15 @@ impl KindReads for Fake {
         }
         if g.kind_errors.contains(&seq.0) {
             return Some(KindAnswer::Failed);
+        }
+        if g.kinds_from_bucket {
+            if !self.bucket.has(&lunix_format::paths::commit(seq)) {
+                return Some(KindAnswer::Gone);
+            }
+            return Some(match g.kinds.get(&seq.0) {
+                Some(p) => KindAnswer::Known(*p),
+                None => KindAnswer::Failed,
+            });
         }
         if let Some(p) = g.kinds.get(&seq.0) {
             return Some(KindAnswer::Known(*p));

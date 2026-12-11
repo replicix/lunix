@@ -108,3 +108,69 @@ fn the_volume_builder_leaves_no_lock() {
     let reopened = volume::open(&built.dir);
     drop(reopened);
 }
+
+/// 49 M1: what a successor finds in the local store is *inherited*, and a real
+/// importer has no copy of it besides the bucket. After a takeover the oracle
+/// names a segment the successor's tip hints when the bucket loses it, although
+/// the shared local store still holds a file; a segment the successor wrote
+/// itself still counts as local.
+#[test]
+fn the_oracle_does_not_count_an_inherited_local_copy_after_a_takeover() {
+    let mut w = World::new(4);
+    w.write(0, 1);
+    w.commit().expect("commit");
+    let inherited = w.hint(0).seg;
+    w.publish();
+    w.takeover();
+    w.write(1, 2);
+    w.commit().expect("commit");
+    let own = w.hint(1).seg;
+    w.publish();
+    let roots = [w.tip_seq()];
+    w.recount(&roots).assert_clean("a whole volume");
+    assert!(
+        oracle::local_keys(&w.v).contains(&segment_key(inherited)),
+        "state exists: the shared store still holds the inherited file"
+    );
+    assert!(w.bucket.remove(&segment_key(inherited)));
+    let r = w.recount(&roots);
+    assert_eq!(r.missing, vec![segment_key(inherited)], "{r:?}");
+    // The successor's own file is its own copy.
+    assert!(w.bucket.remove(&segment_key(own)));
+    let r = w.recount(&roots);
+    assert_eq!(r.missing, vec![segment_key(inherited)], "{r:?}");
+}
+
+/// 49 M1 (c): a takeover does not publish what the old owner left unpublished.
+#[test]
+#[should_panic(expected = "a takeover with a backlog")]
+fn a_takeover_with_an_unpublished_backlog_is_refused() {
+    let mut w = World::new(4);
+    w.write(0, 1);
+    w.commit().expect("commit");
+    w.takeover();
+}
+
+/// 49 S3: commit-kind probes are answered from the bucket's object set: a
+/// commit the fault store has lost is `Gone`, a published commit is `Known`,
+/// and a key with no recorded kind is `Failed`, never a default `Full`.
+#[test]
+fn kind_probes_are_answered_from_the_bucket() {
+    use lunix_gc::remote::ports::{KindAnswer, KindReads};
+    use remote_common::oracle::commit_key;
+    let mut w = World::new(4);
+    w.write(0, 1);
+    w.commit().expect("commit");
+    w.publish();
+    let ask = |w: &World, seq: u64| {
+        let s = lunix_format::CommitSeq(seq);
+        let _ = w.fake.request(s);
+        w.fake.take(s).expect("an answer after a request")
+    };
+    assert!(matches!(ask(&w, 1), KindAnswer::Known(_)), "published");
+    assert!(w.bucket.remove(&commit_key(lunix_format::CommitSeq(1))));
+    assert_eq!(ask(&w, 1), KindAnswer::Gone, "the bucket lost it");
+    // A key the bucket holds and no test recorded a kind for.
+    w.bucket.put(&commit_key(lunix_format::CommitSeq(99)), 1);
+    assert_eq!(ask(&w, 99), KindAnswer::Failed, "no default Full");
+}

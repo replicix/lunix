@@ -21,12 +21,34 @@ use lunix_iface::gc::GcState;
 use remote_common::compact::{aged_source, pass_over, Evicting};
 use remote_common::{half_over, seg_key, Policy};
 
-/// Stops the collector at one crash point, as a kill would.
-struct StopAt(&'static str);
+/// Stops the collector at one crash point, as a kill would, and remembers
+/// that it did (49 S2: an error from anywhere else is not "the point was
+/// reached").
+struct StopAt {
+    point: &'static str,
+    fired: std::sync::atomic::AtomicBool,
+}
+
+impl StopAt {
+    fn new(point: &'static str) -> Arc<Self> {
+        Arc::new(Self {
+            point,
+            fired: std::sync::atomic::AtomicBool::new(false),
+        })
+    }
+
+    fn fired(&self) -> bool {
+        self.fired.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
 
 impl GcHooks for StopAt {
     fn crash_at(&self, point: &'static str) -> bool {
-        point == self.0
+        let hit = point == self.point;
+        if hit {
+            self.fired.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        hit
     }
 }
 
@@ -35,7 +57,8 @@ impl GcHooks for StopAt {
 /// the collector was stopped at its crash point.
 fn cycle(w: &mut World) -> lunix_iface::Result<()> {
     w.v.clock.advance(Duration::from_secs(300));
-    for _ in 0..200 {
+    // A cap far above the need: the units of a pass are cut by wall-clock time.
+    for _ in 0..20_000 {
         let p = w.v.step()?;
         if p.done || p.state == GcState::Idle {
             break;
@@ -93,15 +116,24 @@ fn remote_first_then_local() {
                 before.len() >= 8,
                 "state exists before the property: {before:?}"
             );
-            w.restart_gc(Arc::new(StopAt(point)));
+            let stop = StopAt::new(point);
+            w.restart_gc(stop.clone());
             let mut crashed = false;
-            for _ in 0..60 {
-                if cycle(&mut w).is_err() {
+            for _ in 0..200 {
+                if let Err(e) = cycle(&mut w) {
+                    assert!(
+                        stop.fired(),
+                        "{what}: the pass failed before the point: {e}"
+                    );
+                    assert!(
+                        e.to_string().contains("crash point"),
+                        "{what}: not the crash error: {e}"
+                    );
                     crashed = true;
                     break;
                 }
             }
-            assert!(crashed, "{what}: the point was reached");
+            assert!(crashed && stop.fired(), "{what}: the point was reached");
             let sent = w.fake.sent();
             for gone in before.difference(&oracle::local_keys(&w.v)) {
                 assert!(
@@ -114,7 +146,7 @@ fn remote_first_then_local() {
                 .assert_clean(&format!("{what}: after the kill"));
             // The restart.
             w.restart_gc(Arc::new(NoHooks));
-            for _ in 0..40 {
+            for _ in 0..200 {
                 cycle(&mut w).expect("a restarted pass");
             }
             let sent = w.fake.sent();
@@ -162,15 +194,12 @@ fn compact_fetch_crash_sweep_keeps_every_named_object() {
             p
         };
         assert!(w.bucket.has(&hidden.iter().next().expect("one").clone()));
-        w.v.gc = lunix_gc::Gc::with_hooks(
-            Arc::new(w.v.store.clone()),
-            w.v.cfg,
-            Arc::new(StopAt(point)),
-        )
-        .with_remote(Arc::new(half_over(&w.fake, Duration::ZERO)));
+        let stop = StopAt::new(point);
+        w.v.gc = lunix_gc::Gc::with_hooks(Arc::new(w.v.store.clone()), w.v.cfg, stop.clone())
+            .with_remote(Arc::new(half_over(&w.fake, Duration::ZERO)));
         w.v.clock.advance(Duration::from_secs(300));
         let died = pass_over(&mut w.v, &ev, Duration::from_millis(100));
-        assert!(died.is_err(), "{point} was reached");
+        assert!(died.is_err() && stop.fired(), "{point} was reached");
         assert_eq!(w.fake.source_requests().len(), 1, "the bytes had come back");
         let roots = w.retained_seqs();
         let r = oracle::recount(&w.v, &w.v.store, &roots, &present(&w), Some(&*w.v.index));

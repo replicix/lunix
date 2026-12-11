@@ -11,7 +11,7 @@
 //! entry** (a hint into a segment that is gone, resolved through the index by
 //! prefix, phase 1 history): the caller gives the host's own index and the
 //! oracle accepts the entry only if a candidate of the prefix is present.
-#![allow(dead_code)]
+#![allow(dead_code, reason = "each test binary uses part of the rig")]
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
