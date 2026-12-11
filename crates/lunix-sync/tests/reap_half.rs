@@ -192,7 +192,10 @@ fn an_open_reaper_is_visible_and_a_cancel_of_nothing_is_true() {
     let reaper = Arc::new(rig.reaper());
     let sender = ReaperSender::new(reaper.clone(), WAIT);
     assert!(!sender.is_closed());
-    assert!(sender.cancel(&rk(&seg(9))), "nothing queued, nothing to send");
+    assert!(
+        sender.cancel(&rk(&seg(9))),
+        "nothing queued, nothing to send"
+    );
 }
 
 /// A fake bucket for the HEAD thread.
@@ -248,7 +251,11 @@ fn head_worker_answers_off_thread_and_a_404_retires_the_cache_first() {
     assert_eq!(tier.events().len(), 1, "only a 404 retires");
     *tier.fail_retire.lock().expect("fail") = true;
     h.request(a);
-    assert_eq!(wait_for(&h, a), HeadAnswer::Failed, "a failed retire is not Absent");
+    assert_eq!(
+        wait_for(&h, a),
+        HeadAnswer::Failed,
+        "a failed retire is not Absent"
+    );
     drop(h);
 }
 
@@ -284,7 +291,10 @@ fn tier_local_calls_the_two_stage_c_seams_and_forgets_the_scan_key() {
     assert!(local.clear_pack_mark(id(4)));
     local.mark_remote(id(1), 5).expect("mark_remote");
     local.forget_scanned(ObjectRef::Pack(id(4)));
-    assert!(scanner.view().packs.is_empty(), "the scan set lost the pack");
+    assert!(
+        scanner.view().packs.is_empty(),
+        "the scan set lost the pack"
+    );
     assert_eq!(
         tier.events(),
         vec![

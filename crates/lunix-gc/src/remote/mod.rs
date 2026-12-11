@@ -121,6 +121,20 @@
 //!   test compares `get_for_dedup` with it. Scope 0 is legal only with
 //!   `NoAuthority`.
 
+/// The crash points of the remote half, in the order a delete reaches them
+/// (design 12). `gc.remote.after_forget` is hit by the tier prep in
+/// `lunix-sync` (`reap::half`); the others by the collector. A separate list
+/// from [`crate::CRASH_POINTS`]: a collector without a half never reaches
+/// them.
+pub const CRASH_POINTS: &[&str] = &[
+    "gc.remote.after_condemn",
+    "gc.remote.before_delete_batch",
+    "gc.remote.after_forget",
+    "gc.remote.after_delete_batch",
+    "gc.remote.commit_delete.after",
+    "gc.remote.after_evidence_put",
+];
+
 pub mod commits;
 pub mod config;
 pub mod confirm;

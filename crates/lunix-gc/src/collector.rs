@@ -796,6 +796,8 @@ struct RemoteState {
     local: BTreeSet<SegId>,
     uncondemn_after_send: u64,
     commit_kept_undecodable: u64,
+    deferred_stale_hint: u64,
+    r8_cuts: u64,
 }
 
 /// The phase-1 collector (`lunix-gc`).
@@ -1013,6 +1015,8 @@ impl Gc {
             local: BTreeSet::new(),
             uncondemn_after_send: 0,
             commit_kept_undecodable: 0,
+            deferred_stale_hint: 0,
+            r8_cuts: 0,
         });
         self
     }
@@ -1024,6 +1028,8 @@ impl Gc {
         let mut s = st.half.stats();
         s.uncondemn_after_send = st.uncondemn_after_send;
         s.commit_kept_undecodable = st.commit_kept_undecodable;
+        s.deferred_stale_hint = st.deferred_stale_hint;
+        s.r8_cuts = st.r8_cuts;
         Some(s)
     }
 
@@ -2327,6 +2333,9 @@ impl Gc {
         }
         self.store_list(view)?;
         point!(self.points, "gc.condemn.after_list_write");
+        if self.remote.is_some() {
+            point!(self.points, "gc.remote.after_condemn");
+        }
         Ok(())
     }
 
@@ -3006,6 +3015,9 @@ impl Gc {
         };
         if pass != 0 {
             point!(self.points, "gc.evidence.after_put");
+            if self.remote.is_some() {
+                point!(self.points, "gc.remote.after_evidence_put");
+            }
         }
         // Nothing is queued when a pass ends: the delete phase (or the urgent
         // pass) flushed, and a recheck-only pass ends right after its deletes.
@@ -3696,10 +3708,18 @@ impl Gc {
                 Ok(0)
             }
             Admit::Deferred(c) => {
+                if c == gate::Condition::StaleHint {
+                    if let Some(st) = &mut self.remote {
+                        st.deferred_stale_hint = st.deferred_stale_hint.saturating_add(1);
+                    }
+                }
                 if c.asks_for_cut() && self.cut_asked_at != Some(view.tip.commit_seq) {
                     self.cut_wanted = true;
                     self.cut_asked_at = Some(view.tip.commit_seq);
                     self.reclaim.cuts_requested += 1;
+                    if let Some(st) = &mut self.remote {
+                        st.r8_cuts = st.r8_cuts.saturating_add(1);
+                    }
                 }
                 self.defer(view, obj, condition_reason(c), Deferral::Retry);
                 Ok(0)
@@ -4450,5 +4470,139 @@ mod config_guard {
         };
         assert_eq!(judge.commit_kept(CommitSeq(3)), None);
         assert_eq!(judge.commit_kept(CommitSeq(6)), Some(Keep::ChainFloor));
+    }
+}
+
+#[cfg(test)]
+mod remote_judge {
+    use lunix_format::Epoch;
+
+    use super::*;
+    use crate::remote::commits::{CommitKeep, ControlKind};
+    use crate::remote::epoch::OpenFloor;
+
+    fn id(epoch: u64, n: u64) -> ObjId {
+        ObjId::new(epoch, n).expect("id")
+    }
+
+    fn facts(hwm: ObjId, orphan: Option<OrphanRule>) -> Facts {
+        Facts {
+            named: BTreeSet::new(),
+            manifest: BTreeSet::new(),
+            retained: BTreeSet::new(),
+            hwm: hwm.raw(),
+            named_high: 0,
+            keep_floor: CommitSeq(100),
+            newest_config: None,
+            tip: CommitSeq(200),
+            tip_named: BTreeSet::new(),
+            floor: Some(None),
+            orphan,
+        }
+    }
+
+    fn judge<'a>(
+        f: &'a Facts,
+        l: &'a Liveness,
+        outputs: &'a BTreeSet<SegId>,
+        commits: Option<&'a BTreeMap<CommitSeq, CommitVerdict>>,
+    ) -> Judge<'a> {
+        Judge {
+            f,
+            l,
+            outputs,
+            commits,
+        }
+    }
+
+    /// K2, R10: with the token's rule an earlier-epoch id above the mark and
+    /// below this engine's open floor is released; one the engine may still
+    /// be writing, one of this epoch and every id without a token stay.
+    #[test]
+    fn k2_above_the_mark_follows_the_orphan_rule() {
+        let hwm = id(0, 10);
+        let rule = OrphanRule::new(
+            Epoch(2),
+            OpenFloor::new(id(0, 100)),
+            HighWaterMark::from(hwm.raw()),
+        );
+        let (l, out) = (Liveness::default(), BTreeSet::new());
+        let with = facts(hwm, Some(rule));
+        let without = facts(hwm, None);
+        let (w, wo) = (
+            judge(&with, &l, &out, None),
+            judge(&without, &l, &out, None),
+        );
+        let orphan = id(0, 50);
+        assert_eq!(w.container_kept(orphan.raw()), None, "released");
+        assert_eq!(
+            wo.container_kept(orphan.raw()),
+            Some(Keep::AboveMark),
+            "no token: kept"
+        );
+        for kept in [id(0, 150), id(2, 1), id(3, 1)] {
+            assert_eq!(
+                w.container_kept(kept.raw()),
+                Some(Keep::AboveMark),
+                "{kept:?}"
+            );
+        }
+        assert_eq!(
+            w.container_kept(id(0, 10).raw()),
+            None,
+            "at the mark is not above"
+        );
+        assert_eq!(
+            w.container_kept(0),
+            Some(Keep::AboveMark),
+            "an invalid id stays"
+        );
+    }
+
+    /// K3 (`never_deletes_named_by_window`, `never_deletes_unpublished_named`
+    /// at the judge): what a pinned FULL names stays, whatever the retained
+    /// set says.
+    #[test]
+    fn k3_the_names_of_a_pinned_full_keep_the_container() {
+        let hwm = id(0, 100);
+        let f = facts(hwm, None);
+        let out = BTreeSet::new();
+        let mut l = Liveness::default();
+        let plain = judge(&f, &l, &out, None);
+        assert_eq!(plain.container_kept(id(0, 5).raw()), None);
+        l.pin_names.insert(id(0, 5).raw());
+        let named = judge(&f, &l, &out, None);
+        assert_eq!(named.container_kept(id(0, 5).raw()), Some(Keep::Named));
+        assert_eq!(named.container_kept(id(0, 6).raw()), None);
+    }
+
+    /// C5: only a `Deletable` verdict lets a commit the local rules would
+    /// delete go; a missing or waiting verdict keeps it.
+    #[test]
+    fn c5_only_a_deletable_verdict_releases_a_commit() {
+        let f = facts(id(0, 1), None);
+        let (l, out) = (Liveness::default(), BTreeSet::new());
+        let map = BTreeMap::from([
+            (CommitSeq(1), CommitVerdict::Deletable),
+            (
+                CommitSeq(2),
+                CommitVerdict::Keep(CommitKeep::Control(ControlKind::Epoch)),
+            ),
+            (CommitSeq(3), CommitVerdict::Wait(Wait::KindUnread)),
+        ]);
+        let j = judge(&f, &l, &out, Some(&map));
+        assert_eq!(j.commit_kept(CommitSeq(1)), None);
+        assert_eq!(j.commit_kept(CommitSeq(2)), Some(Keep::ControlKind));
+        assert_eq!(j.commit_kept(CommitSeq(3)), Some(Keep::RemoteWait));
+        assert_eq!(
+            j.commit_kept(CommitSeq(4)),
+            Some(Keep::RemoteWait),
+            "no verdict"
+        );
+        // Phase 1: no map, no extra rule.
+        let p = judge(&f, &l, &out, None);
+        assert_eq!(p.commit_kept(CommitSeq(4)), None);
+        // A local keep still wins.
+        assert_eq!(j.commit_kept(CommitSeq(150)), Some(Keep::ChainFloor));
     }
 }

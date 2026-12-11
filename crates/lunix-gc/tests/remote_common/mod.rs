@@ -62,6 +62,7 @@ struct Inner {
     unlinked: Vec<u64>,
     submit_fail: Option<SubmitFail>,
     cancels: u64,
+    remote_only: BTreeSet<u64>,
 }
 
 /// The fake world behind every port of the half.
@@ -84,6 +85,18 @@ impl Fake {
             }),
             store,
         })
+    }
+
+    /// Marks a segment as evicted: its unlink frees no local bytes.
+    pub fn set_remote_only(&self, seg: SegId) {
+        lock(&self.inner).remote_only.insert(seg.raw());
+    }
+
+    /// What a dead process loses: the queue and the answers nobody took.
+    pub fn forget_inflight(&self) {
+        let mut g = lock(&self.inner);
+        g.queue.clear();
+        g.settled.clear();
     }
 
     /// How many queued keys the collector cancelled before they were sent.
@@ -253,8 +266,14 @@ impl Sender for Fake {
 
 impl LocalSide for Fake {
     fn unlink_segment(&self, seg: SegId) -> Result<u64> {
-        lock(&self.inner).unlinked.push(seg.raw());
-        SegmentStore::delete(&self.store, seg)
+        let remote_only = {
+            let mut g = lock(&self.inner);
+            g.unlinked.push(seg.raw());
+            g.remote_only.contains(&seg.raw())
+        };
+        let n = SegmentStore::delete(&self.store, seg)?;
+        // An evicted segment has no local bytes: `unlink_local` frees 0.
+        Ok(if remote_only { 0 } else { n })
     }
 
     fn clear_segment_mark(&self, seg: SegId) -> bool {
@@ -326,6 +345,11 @@ pub fn remote_vol(extents_per_segment: u64) -> (Vol, Arc<Fake>) {
 
 /// A half over `fake` whose token was confirmed at `confirmed_at`.
 pub fn half_over(fake: &Arc<Fake>, confirmed_at: Duration) -> RemoteGc {
+    half_with_floor(fake, confirmed_at, ObjId::new(1, 1).expect("id"))
+}
+
+/// As [`half_over`], for an engine whose first id of this instance is `floor`.
+pub fn half_with_floor(fake: &Arc<Fake>, confirmed_at: Duration, floor: ObjId) -> RemoteGc {
     RemoteGc::new(HalfParts {
         config: RemoteConfig::new(
             REMOTE_GRACE,
@@ -334,7 +358,7 @@ pub fn half_over(fake: &Arc<Fake>, confirmed_at: Duration) -> RemoteGc {
         )
         .expect("config"),
         auth: fake.clone(),
-        open_floor: OpenFloor::new(ObjId::new(1, 1).expect("id")),
+        open_floor: OpenFloor::new(floor),
         confirmed_at,
         sender: fake.clone(),
         local: fake.clone(),
@@ -432,4 +456,47 @@ pub fn urgent(v: &mut Vol, want: u64) -> Result<lunix_iface::gc::GcProgress> {
     let r = with_view(v, |view| gc.urgent(view, want));
     v.gc = gc;
     r
+}
+
+/// A sealed segment no commit names and no entry points into: an output of an
+/// earlier owner (or of a retry of this process), above the volume's mark.
+pub fn orphan_segment(v: &Vol) -> SegId {
+    use lunix_format::{Codec, ExtentKind, Level};
+    use lunix_iface::crypto::EncodingDesc;
+    let data = common::data_of(9_999);
+    let id = v.codec.chunk_id(ExtentKind::Data, &data);
+    let mut ext = Vec::new();
+    v.codec
+        .seal(
+            ExtentKind::Data,
+            &id,
+            &EncodingDesc {
+                codec: Codec::Raw,
+                level: Level(0),
+                ulen: common::CHUNK,
+                dict_id: None,
+            },
+            &data,
+            &mut ext,
+        )
+        .expect("seal");
+    let mut w = v.store.open_segment().expect("open");
+    w.append_extent(&id, None, &ext).expect("append");
+    w.seal(None).expect("seal segment").seg
+}
+
+/// As [`remote_vol`], with one condition of rule 3 switched off (the `mutate`
+/// feature, `tests/remote_mutate.rs`).
+#[cfg(feature = "mutate")]
+pub fn remote_vol_gate_off(
+    extents_per_segment: u64,
+    gate: lunix_gc::remote::gate::Gate,
+    confirmed_at: Duration,
+    floor: ObjId,
+) -> (Vol, Arc<Fake>) {
+    let mut v = Vol::new(extents_per_segment);
+    let fake = Fake::new(v.store.clone());
+    let half = half_with_floor(&fake, confirmed_at, floor).with_gate_off(gate);
+    v.gc = Gc::new(Arc::new(v.store.clone()), v.cfg).with_remote(Arc::new(half));
+    (v, fake)
 }

@@ -403,6 +403,11 @@ pub struct RemoteStats {
     pub commit_kept_undecodable: u64,
     /// Admits refused because the reaper queue was full.
     pub queue_full: u64,
+    /// Admits deferred because a root of the mark still hints into the
+    /// segment (R8, FZ-R3).
+    pub deferred_stale_hint: u64,
+    /// Cuts asked for because of such a deferral (S6).
+    pub r8_cuts: u64,
 }
 
 #[cfg(test)]

@@ -2535,6 +2535,90 @@ mod tests {
         assert_eq!(m.orphan_ids.get(&id), Some(&y), "y is above named_high 0");
     }
 
+    /// K3, K4 (run C): a mark told to record for the remote half names every
+    /// pinned FULL's objects (the pin's FULL is below the retained set) and
+    /// the tip root's hints into earlier-epoch segments, footer-confirmed; a
+    /// mark that is not told records nothing, so phase 1 is unchanged.
+    #[test]
+    fn a_remote_mark_records_pin_names_and_confirmed_tip_hints() {
+        use crate::remote::vouch::FooterCheck;
+        use lunix_iface::crypto::CommitCodec;
+        use lunix_iface::store::{CommitStore, PinKind, PinRoot};
+        const CS: u32 = 16 << 10;
+        let mut cfg = SimCfg::new(CS, IdLen::Sixteen);
+        cfg.segment_target = u64::from(CS) * 2;
+        let mut s = Sim::new(cfg);
+        s.set_retain(1);
+        for i in 0..5 {
+            s.write(i, 300 + i);
+            s.commit().expect("commit");
+        }
+        let pinned = CommitSeq(1);
+        s.store.set_pins(vec![PinRoot {
+            kind: PinKind::Unpublished,
+            name: pinned.to_string(),
+            commit_seq: pinned,
+            deadline: None,
+        }]);
+        let bytes = CommitStore::get(&s.store, pinned).expect("the pinned commit exists");
+        let Commit::Full(f) = s.commit_codec.open_commit(pinned, &bytes).expect("open") else {
+            panic!("the pinned commit is a FULL");
+        };
+        assert!(
+            !s.retained.iter().any(|c| c.common().commit_seq == pinned),
+            "the pin is below the retained set"
+        );
+        let named: BTreeSet<u64> = f
+            .new_segments
+            .iter()
+            .chain(&f.map_packs)
+            .chain(&f.index_packs)
+            .chain(f.map_root.pack.iter())
+            .map(|id| id.raw())
+            .collect();
+        assert!(!named.is_empty(), "the pinned FULL names objects");
+
+        let mut plain = Mark::new(s.cfg.gc, 0, BTreeSet::new());
+        s.with_view(|v| plain.run(v)).expect("plain mark");
+        let l = plain.into_liveness();
+        assert!(
+            l.pin_names.is_empty() && l.tip_hinted.is_empty(),
+            "phase 1 records nothing"
+        );
+
+        let mut m = Mark::new(s.cfg.gc, 0, BTreeSet::new()).with_remote(RemoteMark {
+            pin_names: true,
+            tip_hints_below: Some(1),
+        });
+        s.with_view(|v| m.run(v)).expect("remote mark");
+        let l = m.into_liveness();
+        assert!(
+            named.is_subset(&l.pin_names),
+            "{named:?} in {:?}",
+            l.pin_names
+        );
+        let tip_segs: BTreeSet<SegId> = (0..5)
+            .map(|ci| {
+                let e = s.map.get(ChunkNo(ci)).expect("get").expect("populated");
+                lunix_iface::map::entry_hint(&e).seg
+            })
+            .collect();
+        let got: BTreeSet<SegId> = l.tip_hinted.iter().map(|h| h.seg).collect();
+        assert_eq!(got, tip_segs, "one entry per segment the tip hints into");
+        assert!(l
+            .tip_hinted
+            .iter()
+            .all(|h| h.footer == FooterCheck::Confirmed));
+
+        // Epoch 0 ids are not below epoch 0: nothing is sampled.
+        let mut m = Mark::new(s.cfg.gc, 0, BTreeSet::new()).with_remote(RemoteMark {
+            pin_names: false,
+            tip_hints_below: Some(0),
+        });
+        s.with_view(|v| m.run(v)).expect("remote mark");
+        assert!(m.into_liveness().tip_hinted.is_empty());
+    }
+
     /// What the delete rule reads of a mark's stale-hint decisions, sorted.
     fn decided(m: &Mark) -> String {
         let live: BTreeSet<(SegId, u32, u32, u64)> = m
