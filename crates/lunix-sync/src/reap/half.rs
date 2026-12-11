@@ -8,6 +8,7 @@
 //! | `LocalSide` | [`TierLocal`]: `unlink_local`, the two mark clears, `mark_remote`, the scan set | O5 to O7, RC14, S4 |
 //! | `Heads` | [`HeadWorker`]: one HEAD thread; a 404 retires the tier's cache first (O12), a 200 re-records the segment there (S3) | K5, RC10 |
 //! | `KindReads` | [`KindWorker`]: the commit-kind GETs on one thread, stopping at the first error (M2) | C8, RC10 |
+//! | `SourceReads` | [`SourceWorker`]: the ranged reads of compaction from a source only in the bucket, one source at a time (`read_extents_gc`) | design 10, O14, RC10 |
 //! | `BucketCommits` | [`CachedCommits`]: the bucket's commits read off the mutex, served from a memo | RC22, M2 |
 //! | `AuthorityRead` | [`LeaseView`]: the token, the lease, the window of the last `PublishRoots` read, the scan's `commits` | RC4, RC8, RC9 |
 //!
@@ -29,7 +30,7 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use lunix_cache::tier::{TieredPacks, TieredSegments};
-use lunix_format::{CommitSeq, Epoch, ObjId, PackId, SegId};
+use lunix_format::{CommitSeq, Epoch, Hint, ObjId, PackId, SegId};
 use lunix_gc::condemned::{ObjectRef, MAX_ENTRIES};
 use lunix_gc::remote::commit_store::{BucketCommits, BucketRead, ScannedCommits};
 use lunix_gc::remote::config::RemoteConfig;
@@ -39,7 +40,7 @@ use lunix_gc::remote::half::{DedupProof, HalfParts, RemoteGc};
 use lunix_gc::remote::packs::ScannedPacks;
 use lunix_gc::remote::ports::{
     Asked, AuthorityRead, CommitKinds, HeadAnswer, Heads, KindAnswer, KindReads, LocalSide,
-    OwnEpoch, Sender, Settle, Settled, SubmitFail, Unsent as GcUnsent, WindowFacts,
+    OwnEpoch, Sender, Settle, Settled, SourceReads, SubmitFail, Unsent as GcUnsent, WindowFacts,
 };
 use lunix_gc::remote::queue::key_of;
 use lunix_iface::gc::{RemoteKey, RemoteObjects};
@@ -88,6 +89,9 @@ pub trait TierSeams: Send + Sync {
     /// # Errors
     /// The inventory's.
     fn mark_remote(&self, seg: SegId, size: u64) -> Result<()>;
+    /// `TieredSegments::read_extents_gc`: one result per hint, in order.
+    /// Blocking; only for a source that is not on this disk.
+    fn read_extents_gc(&self, hints: &[Hint]) -> Vec<Result<Vec<u8>>>;
 }
 
 /// The real tier.
@@ -128,6 +132,13 @@ impl TierSeams for RealTier {
                 what: "mark_remote on a tier without a bucket",
             })?
             .mark_remote(seg, size)
+    }
+    fn read_extents_gc(&self, hints: &[Hint]) -> Vec<Result<Vec<u8>>> {
+        self.segs
+            .read_extents_gc(hints)
+            .into_iter()
+            .map(|r| r.map(|b| b.to_vec()))
+            .collect()
     }
 }
 
@@ -527,6 +538,8 @@ pub struct HalfWiring {
     pub heads: Arc<HeadWorker>,
     /// The commit-kind reads ([`KindWorker`]).
     pub kinds: Arc<KindWorker>,
+    /// The ranged reads of compaction ([`SourceWorker`]).
+    pub source: Arc<SourceWorker>,
 }
 
 /// Builds the remote half. It **checks** that the index dedups at exactly
@@ -557,7 +570,102 @@ pub fn build_half(
         local: w.local,
         heads: w.heads,
         kinds: w.kinds,
+        source: w.source,
     }))
+}
+
+/// One source and the extents to read from it.
+type SourceJob = (SegId, Vec<Hint>);
+
+#[derive(Default)]
+struct SourceState {
+    asked: BTreeSet<u64>,
+    answers: BTreeMap<u64, Vec<Result<Vec<u8>>>>,
+}
+
+/// The ranged reads of compaction on one thread of their own (design 10,
+/// RC10). One source is read at a time (the compactor asks for the next one
+/// only after it took the answer), so the queue holds one request.
+pub struct SourceWorker {
+    tx: Mutex<Option<SyncSender<SourceJob>>>,
+    state: Arc<Mutex<SourceState>>,
+    join: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl std::fmt::Debug for SourceWorker {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SourceWorker").finish_non_exhaustive()
+    }
+}
+
+impl SourceWorker {
+    /// Starts the thread over `tier`.
+    ///
+    /// # Errors
+    /// The thread could not start.
+    pub fn start(tier: Arc<dyn TierSeams>) -> Result<Self> {
+        let (tx, rx) = sync_channel::<SourceJob>(1);
+        let state = Arc::new(Mutex::new(SourceState::default()));
+        let st = Arc::clone(&state);
+        let join = std::thread::Builder::new()
+            .name("gc-source-reads".into())
+            .spawn(move || {
+                for (seg, hints) in rx {
+                    let results = tier.read_extents_gc(&hints);
+                    let mut g = lock(&st);
+                    g.asked.remove(&seg.raw());
+                    g.answers.insert(seg.raw(), results);
+                }
+            })
+            .map_err(Error::Io)?;
+        Ok(Self {
+            tx: Mutex::new(Some(tx)),
+            state,
+            join: Mutex::new(Some(join)),
+        })
+    }
+}
+
+impl SourceReads for SourceWorker {
+    fn request(&self, seg: SegId, groups: Vec<Vec<Hint>>) -> Asked {
+        if finished(&self.join) {
+            return Asked::Closed;
+        }
+        {
+            let mut g = lock(&self.state);
+            if g.asked.contains(&seg.raw()) || g.answers.contains_key(&seg.raw()) {
+                return Asked::Taken;
+            }
+            g.asked.insert(seg.raw());
+        }
+        let hints: Vec<Hint> = groups.into_iter().flatten().collect();
+        let sent = match lock(&self.tx).as_ref() {
+            Some(tx) => tx.try_send((seg, hints)),
+            None => return Asked::Closed,
+        };
+        match sent {
+            Ok(()) => Asked::Taken,
+            Err(e) => {
+                lock(&self.state).asked.remove(&seg.raw());
+                asked_after(&e)
+            }
+        }
+    }
+
+    fn take(&self, seg: SegId) -> Option<Vec<Result<Vec<u8>>>> {
+        lock(&self.state).answers.remove(&seg.raw())
+    }
+}
+
+impl Drop for SourceWorker {
+    fn drop(&mut self) {
+        lock(&self.tx).take();
+        if let Some(j) = lock(&self.join).take() {
+            if j.join().is_err() {
+                tracing::error!("gc: the source-read thread panicked");
+            }
+        }
+    }
 }
 
 #[derive(Default)]

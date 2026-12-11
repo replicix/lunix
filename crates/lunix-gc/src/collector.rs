@@ -79,7 +79,7 @@ use lunix_iface::gc::{
 use lunix_iface::space::{SpaceKind, ThrottleState};
 use lunix_iface::{Error, ErrorKind, Result};
 
-use crate::compact::{self, Compactor};
+use crate::compact::{self, Compactor, RemoteSources};
 use crate::condemned::{CondemnedEntry, CondemnedList, GraceStarts, ObjectRef, MAX_ENTRIES};
 use crate::config::{self, FloorSource, GcConfig, GcHooks, NoHooks};
 use crate::evidence::{Action, Deferral, Evidence};
@@ -837,6 +837,9 @@ struct RemoteState {
     /// copy is deleted with no remote request (S6).
     bucket_gone: BTreeSet<CommitSeq>,
     unlisted_dropped: u64,
+    /// Bytes compaction asked the bucket for, and remote sources it skipped.
+    source_bytes_fetched: u64,
+    sources_skipped: u64,
     /// A commit kind was not read yet (or failed): another pass is wanted.
     kinds_pending: bool,
     /// The previous mark had a kind still being read.
@@ -1071,6 +1074,8 @@ impl Gc {
             listed_before: std::cell::Cell::new(false),
             bucket_gone: BTreeSet::new(),
             unlisted_dropped: 0,
+            source_bytes_fetched: 0,
+            sources_skipped: 0,
             kinds_pending: false,
             kinds_last_pending: false,
             closed_logged: false,
@@ -1091,6 +1096,8 @@ impl Gc {
         s.deferred_stale_hint = st.deferred_stale_hint;
         s.r8_cuts = st.r8_cuts;
         s.unlisted_dropped = st.unlisted_dropped;
+        s.source_bytes_fetched = st.source_bytes_fetched;
+        s.sources_skipped = st.sources_skipped;
         Some(s)
     }
 
@@ -2869,11 +2876,21 @@ impl Gc {
             return Vec::new();
         }
         let young = compact::tip_segments(view);
+        // The urgent pass is the call with no headroom cap. With a half it
+        // compacts only what it can read at once: not a source that is only
+        // in the bucket, whose ranged fetch is not waited for there (design
+        // 10; the regular pass fetches it, a step at a time).
+        let urgent_remote = !headroom_capped && self.remote.is_some();
         let exclude = |s: SegId| {
             young.contains(&s)
                 || self.outputs.contains(&s)
                 || self.bad_sources.contains(&s)
                 || self.list.entries.contains_key(&ObjectRef::Segment(s))
+                || (urgent_remote
+                    && self
+                        .remote
+                        .as_ref()
+                        .is_some_and(|st| !st.local.contains(&s)))
         };
         let cands = compact::candidates(
             l,
@@ -2948,6 +2965,40 @@ impl Gc {
         compact::pick(&cands, budget.min(hard), hard)
     }
 
+    /// The sources of a compaction that are only in the bucket (design 10):
+    /// those with no local file at the last mark. `None` without a half or
+    /// without such a source.
+    fn remote_sources(
+        &self,
+        view: &GcView<'_>,
+        sources: &[compact::Candidate],
+    ) -> Option<RemoteSources> {
+        let st = self.remote.as_ref()?;
+        let segs: BTreeSet<SegId> = sources
+            .iter()
+            .map(|c| c.seg)
+            .filter(|s| !st.local.contains(s))
+            .collect();
+        if segs.is_empty() {
+            return None;
+        }
+        let rate = st
+            .half
+            .config()
+            .remote_get_rate()
+            .resolve(view.params.rate_bytes_per_s);
+        Some(RemoteSources {
+            segs,
+            fetcher: crate::remote::source::Fetcher::new(
+                st.half.source_reads(),
+                rate,
+                view.clock.monotonic(),
+                u64::from(view.extents.mode().extent_ovh()),
+            ),
+            verify_id: st.half.verify_source_ids(),
+        })
+    }
+
     /// Moves the compactor's skipped sources into `bad_sources`.
     fn note_bad(&mut self, view: &GcView<'_>, c: &mut Compactor) {
         for seg in std::mem::take(&mut c.bad) {
@@ -2978,13 +3029,18 @@ impl Gc {
                 let sources = match self.ctx.as_ref().and_then(|x| x.liveness.as_ref()) {
                     Some(l) => {
                         let s = self.compaction_sources(view, l, self.cfg.compact_per_pass, true);
+                        let remote = self.remote_sources(view, &s);
                         (!s.is_empty()).then(|| {
-                            Compactor::new(
+                            let c = Compactor::new(
                                 s,
                                 view.clock.monotonic(),
                                 COMPACT_QUEUE,
                                 CacheBytes::new(self.cfg.footer_cache_bytes),
-                            )
+                            );
+                            match remote {
+                                Some(r) => c.with_remote(r),
+                                None => c,
+                            }
                         })
                     }
                     None => None,
@@ -3034,6 +3090,12 @@ impl Gc {
         };
         *step_bytes += c.bytes_read - before;
         self.note_bad(view, &mut c);
+        if c.waiting() {
+            // A fetch or its rate is pending: nothing was done, the pass
+            // yields and the next step looks again (RC10).
+            self.phase = Phase::Compacting(Some(c));
+            return Flow::Yield;
+        }
         match res {
             Ok(Some((seg, bytes))) => {
                 self.evidence(
@@ -3071,6 +3133,10 @@ impl Gc {
         self.last_compacted.clone_from(&c.sources);
         self.stats.compaction_read += c.bytes_read;
         self.stats.compaction_written += c.bytes_written;
+        if let Some(st) = &mut self.remote {
+            st.source_bytes_fetched = st.source_bytes_fetched.saturating_add(c.fetched());
+            st.sources_skipped = st.sources_skipped.saturating_add(c.skipped_remote);
+        }
         if let Some(ctx) = &mut self.ctx {
             ctx.summary.segments_compacted += c.sources.len() as u64;
             ctx.summary.bytes_moved += c.sources.iter().map(|x| x.live).sum::<u64>();
@@ -3566,7 +3632,12 @@ impl Gc {
     }
 
     /// With a half, compaction only uses space until a delete can land: not
-    /// while the lease is not live or the authority window is unknown (S6).
+    /// while the lease is not live or the authority window is unknown (S6,
+    /// design 10a). A window is known only after a confirmed authority tip,
+    /// so a publisher that never confirmed one is this case. The two other
+    /// causes 10a names have no fact to read here: a source with a live
+    /// extent has no `deps` (the mark drops them), so "every source held by
+    /// R8" is decided after the compaction, at the delete.
     fn remote_cannot_free(&self) -> bool {
         match &self.remote {
             None => false,

@@ -6,11 +6,13 @@
 #[path = "../common/mod.rs"]
 pub mod common;
 
+pub mod compact;
+
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
-use lunix_format::{CommitSeq, Epoch, ObjId, PackId, SegId};
+use lunix_format::{CommitSeq, Epoch, Hint, ObjId, PackId, SegId};
 use lunix_gc::condemned::ObjectRef;
 use lunix_gc::remote::commits::Probe;
 use lunix_gc::remote::config::{RemoteConfig, RemoteGetRate};
@@ -20,7 +22,7 @@ use lunix_gc::remote::half::DedupProof;
 use lunix_gc::remote::half::{HalfParts, RemoteGc};
 use lunix_gc::remote::ports::{
     Asked, AuthorityRead, HeadAnswer, Heads, KindAnswer, KindReads, LocalSide, OwnEpoch, Sender,
-    Settle, Settled, SubmitFail, Unsent, WindowFacts,
+    Settle, Settled, SourceReads, SubmitFail, Unsent, WindowFacts,
 };
 use lunix_gc::remote::queue::key_of;
 use lunix_gc::Gc;
@@ -76,7 +78,19 @@ struct Inner {
     remote_only: BTreeSet<u64>,
     kinds_closed: bool,
     heads_closed: bool,
+    /// Every ranged read asked for, in order: the source and its groups.
+    source_requests: Vec<(u64, Vec<Vec<Hint>>)>,
+    /// Requests whose answer was not taken yet.
+    source_pending: BTreeMap<u64, Vec<Hint>>,
+    source_closed: bool,
+    /// Sources whose read fails with this kind.
+    source_fail: BTreeMap<u64, lunix_iface::ErrorKind>,
+    /// Rewrites the bytes the bucket serves (a tampered or swapped extent).
+    source_rewrite: Option<SourceRewrite>,
 }
+
+/// What a test makes of the bytes of one extent before the fake serves it.
+pub type SourceRewrite = Arc<dyn Fn(&Hint, Vec<u8>) -> Vec<u8> + Send + Sync>;
 
 /// The fake world behind every port of the half.
 pub struct Fake {
@@ -241,6 +255,35 @@ impl Fake {
     /// The HEAD thread is gone: every request is `Closed` (S14).
     pub fn close_heads(&self, on: bool) {
         lock(&self.inner).heads_closed = on;
+    }
+
+    /// Every ranged read of compaction, in order: the source and its merged
+    /// groups.
+    pub fn source_requests(&self) -> Vec<(u64, Vec<Vec<Hint>>)> {
+        lock(&self.inner).source_requests.clone()
+    }
+
+    /// The ranged-read thread is gone: every request is `Closed`.
+    pub fn close_source(&self, on: bool) {
+        lock(&self.inner).source_closed = on;
+    }
+
+    /// The read of `seg` fails with `kind`, until `None`.
+    pub fn fail_source(&self, seg: SegId, kind: Option<lunix_iface::ErrorKind>) {
+        let mut g = lock(&self.inner);
+        match kind {
+            Some(k) => {
+                g.source_fail.insert(seg.raw(), k);
+            }
+            None => {
+                g.source_fail.remove(&seg.raw());
+            }
+        }
+    }
+
+    /// The bytes the bucket serves are rewritten by `f` (or not, with `None`).
+    pub fn rewrite_source(&self, f: Option<SourceRewrite>) {
+        lock(&self.inner).source_rewrite = f;
     }
 
     /// Kinds asked for and not taken yet.
@@ -441,6 +484,61 @@ impl Heads for Fake {
     }
 }
 
+impl SourceReads for Fake {
+    fn request(&self, seg: SegId, groups: Vec<Vec<Hint>>) -> Asked {
+        let mut g = lock(&self.inner);
+        if g.source_closed {
+            return Asked::Closed;
+        }
+        if g.source_pending.contains_key(&seg.raw()) {
+            return Asked::Taken;
+        }
+        let flat: Vec<Hint> = groups.iter().flatten().copied().collect();
+        g.source_requests.push((seg.raw(), groups));
+        g.source_pending.insert(seg.raw(), flat);
+        Asked::Taken
+    }
+
+    /// An answer comes only after a request, as from a thread of its own.
+    fn take(&self, seg: SegId) -> Option<Vec<Result<Vec<u8>>>> {
+        let (hints, fail, rewrite) = {
+            let mut g = lock(&self.inner);
+            let hints = g.source_pending.remove(&seg.raw())?;
+            (
+                hints,
+                g.source_fail.get(&seg.raw()).copied(),
+                g.source_rewrite.clone(),
+            )
+        };
+        Some(
+            hints
+                .iter()
+                .map(|h| {
+                    match fail {
+                        Some(lunix_iface::ErrorKind::NotFound) => {
+                            return Err(Error::not_found("segment"))
+                        }
+                        Some(lunix_iface::ErrorKind::Corrupt) => {
+                            return Err(Error::Corrupt {
+                                what: "segment",
+                                detail: "injected",
+                            })
+                        }
+                        Some(_) => return Err(Error::Io(std::io::Error::other("injected"))),
+                        None => {}
+                    }
+                    let mut out = Vec::new();
+                    SegmentStore::read_extent(&self.store, h, &mut out)?;
+                    Ok(match &rewrite {
+                        Some(f) => f(h, out),
+                        None => out,
+                    })
+                })
+                .collect(),
+        )
+    }
+}
+
 impl KindReads for Fake {
     fn request(&self, seq: CommitSeq) -> Asked {
         let mut g = lock(&self.inner);
@@ -495,6 +593,27 @@ pub fn remote_vol_scope0(extents_per_segment: u64) -> (Vol, Arc<Fake>) {
     (v, fake)
 }
 
+/// As [`remote_vol`], over a volume of `chunks` chunks and with `config` for
+/// the half (compaction from the bucket: a segment of 200 extents needs 256
+/// chunks).
+pub fn remote_vol_sized(
+    extents_per_segment: u64,
+    chunks: u64,
+    config: RemoteConfig,
+) -> (Vol, Arc<Fake>) {
+    let mut v = Vol::sized(extents_per_segment, chunks);
+    v.index.set_dedup_scope(1);
+    let fake = Fake::new(v.store.clone());
+    let half = half_with_config(&fake, Duration::ZERO, ObjId::new(1, 1).expect("id"), config);
+    v.gc = Gc::new(Arc::new(v.store.clone()), v.cfg).with_remote(Arc::new(half));
+    (v, fake)
+}
+
+/// The config of the rig with an explicit `gc_remote_get_rate`.
+pub fn config_with_rate(rate: RemoteGetRate) -> RemoteConfig {
+    RemoteConfig::new(REMOTE_GRACE, Duration::from_secs(3600), rate).expect("config")
+}
+
 /// A half over `fake` whose token was confirmed at `confirmed_at`.
 pub fn half_over(fake: &Arc<Fake>, confirmed_at: Duration) -> RemoteGc {
     half_with_floor(fake, confirmed_at, ObjId::new(1, 1).expect("id"))
@@ -502,18 +621,28 @@ pub fn half_over(fake: &Arc<Fake>, confirmed_at: Duration) -> RemoteGc {
 
 /// As [`half_over`], for an engine whose first id of this instance is `floor`.
 pub fn half_with_floor(fake: &Arc<Fake>, confirmed_at: Duration, floor: ObjId) -> RemoteGc {
+    half_with_config(
+        fake,
+        confirmed_at,
+        floor,
+        config_with_rate(RemoteGetRate::SameAsGc),
+    )
+}
+
+/// As [`half_with_floor`], with `config`.
+pub fn half_with_config(
+    fake: &Arc<Fake>,
+    confirmed_at: Duration,
+    floor: ObjId,
+    config: RemoteConfig,
+) -> RemoteGc {
     // The proof comes from an index at the token's scope, as `build_half`
     // takes it.
     let proof_index = lunix_testkit::MemIndex::new(fake.store.mem_ids());
     proof_index.set_dedup_scope(1);
     RemoteGc::new(HalfParts {
         scope: DedupProof::check(&proof_index, Epoch(1)).expect("scope 1 is the token's"),
-        config: RemoteConfig::new(
-            REMOTE_GRACE,
-            Duration::from_secs(3600),
-            RemoteGetRate::SameAsGc,
-        )
-        .expect("config"),
+        config,
         auth: fake.clone(),
         open_floor: OpenFloor::new(floor),
         confirmed_at,
@@ -521,6 +650,7 @@ pub fn half_with_floor(fake: &Arc<Fake>, confirmed_at: Duration, floor: ObjId) -
         local: fake.clone(),
         heads: fake.clone(),
         kinds: fake.clone(),
+        source: fake.clone(),
     })
 }
 

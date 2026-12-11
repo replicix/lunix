@@ -228,3 +228,34 @@ fn gates_above_mark_condemned_remote_grace_commit_rule_and_hints_unknown() {
         );
     }
 }
+
+/// R1, design 10: the extents a compaction reads from the bucket are opened
+/// with `verify_id`. With the gate on, an extent that does not hash to its id
+/// skips and reports its source; with it off the extent is accepted and moved.
+#[test]
+fn gate_source_verify_id() {
+    use remote_common::compact::{aged_source, pass_over, swap_content, Evicting};
+    let run = |off: bool| -> (usize, usize) {
+        let g = if off { Gate::SourceVerifyId } else { Gate::CommitRule };
+        let (mut v, fake) = remote_vol_gate_off(8, g, Duration::ZERO, floor());
+        let s = aged_source(&mut v);
+        swap_content(&v, &fake);
+        let ev = Evicting::new(v.store.clone());
+        ev.evict(s);
+        v.clock.advance(Duration::from_secs(300));
+        pass_over(&mut v, &ev, Duration::from_millis(100)).expect("a pass");
+        assert!(!fake.source_requests().is_empty(), "state exists: it was read");
+        let swapped = v.id_of(200);
+        (
+            v.moved.iter().filter(|m| m.id == swapped).count(),
+            v.gc.skipped_sources().len(),
+        )
+    };
+    let (moved_on, skipped_on) = run(false);
+    assert_eq!((moved_on, skipped_on), (0, 1), "on: reported, not moved");
+    let (moved_off, skipped_off) = run(true);
+    assert!(
+        moved_off > 0 && skipped_off == 0,
+        "off: the extent is accepted ({moved_off} moved, {skipped_off} skipped): the gate is the barrier"
+    );
+}

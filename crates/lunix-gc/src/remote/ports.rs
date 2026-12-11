@@ -11,9 +11,10 @@
 //! it. `PinKind::AuthorityWindow` is not used here: the window pin reaches
 //! the collector as an ordinary `PinSource`.
 
+use std::sync::Arc;
 use std::time::Duration;
 
-use lunix_format::{CommitSeq, Epoch, PackId, SegId};
+use lunix_format::{CommitSeq, Epoch, Hint, PackId, SegId};
 use lunix_iface::gc::RemoteKey;
 use lunix_iface::Result;
 
@@ -236,6 +237,25 @@ pub trait Heads: Send + Sync {
     fn take(&self, seg: SegId) -> Option<HeadAnswer>;
 }
 
+/// The ranged reads of compaction from a source that is only in the bucket
+/// (design 10, O14), on a thread of their own: the collector never waits for
+/// a request under the coordinator mutex (RC10), so it asks and takes the
+/// answer at a later step, like the HEADs and the commit kinds.
+///
+/// The real adapter calls `TieredSegments::read_extents_gc`: class `Gc`, never
+/// hedged, never persisted, every extent verified by the tier.
+pub trait SourceReads: Send + Sync {
+    /// Asks for the extents of `groups` (merged ranges, in order) of the
+    /// source `seg`. One request per source: asked again while its answer
+    /// has not been taken, it is not queued twice.
+    fn request(&self, seg: SegId, groups: Vec<Vec<Hint>>) -> Asked;
+
+    /// Takes the answer of the last request for `seg`: one result per hint,
+    /// the groups in order. A source the bucket does not have gives
+    /// `NotFound`, which means "skip this source", never "nothing to move".
+    fn take(&self, seg: SegId) -> Option<Vec<Result<Vec<u8>>>>;
+}
+
 /// The facts of the authority window of the mark that just ended (C6).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct WindowFacts {
@@ -324,6 +344,14 @@ pub enum Admit {
 pub trait RemoteHalf: Send + Sync {
     /// The settings in force.
     fn config(&self) -> RemoteConfig;
+
+    /// The reads of compaction from sources only in the bucket (design 10).
+    fn source_reads(&self) -> Arc<dyn SourceReads>;
+
+    /// Whether an extent read from the bucket is opened with `verify_id`, as
+    /// a scan does (R1). Always true in a shipped build; only the mutation
+    /// gate switches it off.
+    fn verify_source_ids(&self) -> bool;
 
     /// The owner's authority, read now (R6, P1).
     fn authority(&self) -> Authority;
@@ -460,6 +488,13 @@ pub struct RemoteStats {
     pub kinds_closed: u64,
     /// HEAD requests that met a dead worker thread (S14).
     pub heads_closed: u64,
+    /// Bytes fetched from the bucket by compaction (the merged ranges asked
+    /// for, gaps included).
+    pub source_bytes_fetched: u64,
+    /// Remote sources compaction skipped for this pass (not found, a failed
+    /// fetch or a dead thread); a source whose extent did not open is counted
+    /// in `GcStats` as skipped for good.
+    pub sources_skipped: u64,
     /// Local halves of a confirmed delete that failed and wait for a retry
     /// (N15); one per failed attempt.
     pub local_half_failed: u64,

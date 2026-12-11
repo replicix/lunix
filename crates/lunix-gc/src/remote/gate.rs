@@ -214,6 +214,9 @@ pub enum Gate {
     /// No root has a hint into the segment ([`Condition::StaleHint`] and
     /// [`Condition::HintsUnknown`]).
     StaleHint,
+    /// Extents read from the bucket for compaction are opened with
+    /// `verify_id`, as a scan opens them (`remote::source`, R1).
+    SourceVerifyId,
 }
 
 /// Decides one object.

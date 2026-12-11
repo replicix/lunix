@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use lunix_format::{CommitSeq, CryptoMode, ObjId, PackId, SegId};
+use lunix_format::{CommitSeq, CryptoMode, Hint, ObjId, PackId, SegId};
 use lunix_gc::condemned::ObjectRef;
 use lunix_gc::remote::commits::Probe;
 use lunix_gc::remote::config::RemoteConfig;
@@ -28,8 +28,8 @@ use lunix_iface::index::ChunkIndex;
 use lunix_iface::sync::FenceState;
 use lunix_iface::{Error, Result};
 use lunix_sync::reap::half::{
-    build_half, HalfWiring, HeadWorker, KindWorker, LeaseView, RealTier, ReaperSender, TierLocal,
-    TierPrep, TierSeams,
+    build_half, HalfWiring, HeadWorker, KindWorker, LeaseView, RealTier, ReaperSender,
+    SourceWorker, TierLocal, TierPrep, TierSeams,
 };
 use lunix_sync::reap::scan::Scanner;
 use lunix_sync::reap::window::PublishRoots;
@@ -96,6 +96,14 @@ impl TierSeams for RecTier {
     fn mark_remote(&self, seg: SegId, size: u64) -> Result<()> {
         self.note(format!("mark_remote {} {size}", seg.raw()));
         Ok(())
+    }
+    fn read_extents_gc(&self, hints: &[Hint]) -> Vec<Result<Vec<u8>>> {
+        self.note(format!("read_extents_gc {}", hints.len()));
+        // The offset is the payload: the test can tell which came back.
+        hints
+            .iter()
+            .map(|h| Ok(h.off.to_le_bytes().to_vec()))
+            .collect()
     }
 }
 
@@ -458,6 +466,47 @@ fn cached_commits_ask_for_the_read_and_answer_later() {
     assert_eq!(poll(9_999_999), BucketRead::Absent);
 }
 
+/// Design 10, RC10: the ranged reads run on the worker's thread; the answer has
+/// one result per hint, the groups in order, and a second request while the
+/// answer waits is not queued again.
+#[test]
+fn source_worker_reads_off_thread_one_result_per_hint_in_order() {
+    use lunix_gc::remote::ports::SourceReads;
+    let tier = RecTier::new();
+    let w = SourceWorker::start(tier.clone()).expect("start");
+    let h = |off: u32| Hint {
+        seg: id(5),
+        off,
+        clen: 10,
+    };
+    assert!(w.take(id(5)).is_none(), "no answer before a request");
+    assert_eq!(
+        w.request(id(5), vec![vec![h(0), h(100)], vec![h(9_000)]]),
+        Asked::Taken
+    );
+    let got = (0..50_000_000u64)
+        .find_map(|_| {
+            std::thread::yield_now();
+            w.take(id(5))
+        })
+        .expect("an answer");
+    let offs: Vec<Vec<u8>> = got.into_iter().map(|r| r.expect("ok")).collect();
+    assert_eq!(
+        offs,
+        vec![
+            0u32.to_le_bytes().to_vec(),
+            100u32.to_le_bytes().to_vec(),
+            9_000u32.to_le_bytes().to_vec()
+        ]
+    );
+    assert_eq!(
+        tier.events(),
+        vec!["read_extents_gc 3".to_owned()],
+        "one tier call for the whole source"
+    );
+    drop(w);
+}
+
 /// S14: a kind thread that died answers `Closed`, not "queued".
 #[test]
 fn a_dead_kind_thread_answers_closed() {
@@ -562,6 +611,7 @@ fn wiring(rig: &ReapRig) -> (HalfWiring, Arc<RecTier>, Arc<Reaper>) {
         local: Arc::new(TierLocal::new(tier.clone(), scanner)),
         heads: Arc::new(HeadWorker::start(Arc::new(NoObjs), tier.clone()).expect("heads")),
         kinds: Arc::new(KindWorker::start(Arc::new(NoKinds)).expect("kinds")),
+        source: Arc::new(SourceWorker::start(tier.clone()).expect("source")),
     };
     (w, tier, reaper)
 }

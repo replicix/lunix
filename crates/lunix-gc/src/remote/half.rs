@@ -26,7 +26,7 @@ use super::epoch::{HighWaterMark, OpenFloor, OrphanRule};
 use super::gate::{self, Authority, Decision, Inputs};
 use super::ports::{
     Admit, Asked, AuthorityRead, Drained, Gone, Heads, KindAnswer, KindReads, LocalSide,
-    RemoteHalf, RemoteStats, Sender, Settle, SubmitFail, Unsent, WindowFacts,
+    RemoteHalf, RemoteStats, Sender, Settle, SourceReads, SubmitFail, Unsent, WindowFacts,
 };
 use super::queue::{key_of, InFlight};
 use super::vouch::MarkStart;
@@ -91,6 +91,8 @@ pub struct HalfParts {
     pub heads: Arc<dyn Heads>,
     /// The commit-kind reads, on a thread of their own (M2).
     pub kinds: Arc<dyn KindReads>,
+    /// The ranged reads of compaction from sources only in the bucket.
+    pub source: Arc<dyn SourceReads>,
 }
 
 /// The remote half.
@@ -163,6 +165,18 @@ impl RemoteGc {
 impl RemoteHalf for RemoteGc {
     fn config(&self) -> RemoteConfig {
         self.parts.config
+    }
+
+    fn source_reads(&self) -> Arc<dyn SourceReads> {
+        Arc::clone(&self.parts.source)
+    }
+
+    fn verify_source_ids(&self) -> bool {
+        #[cfg(feature = "mutate")]
+        if self.off == Some(gate::Gate::SourceVerifyId) {
+            return false;
+        }
+        true
     }
 
     fn authority(&self) -> Authority {
