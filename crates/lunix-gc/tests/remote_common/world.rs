@@ -1,0 +1,546 @@
+//! A volume with owners that follow one another (M14 run F).
+//!
+//! One `Vol` is the volume's content; the **bucket** is a [`FaultStore`] that
+//! every owner shares. A takeover gives the volume a new lease epoch, a new
+//! collector with its own half, a new `Fake` of the ports and an index built
+//! as a new host builds it: from the runs the tip's `index_packs` name, with
+//! none of the old owner's flags, at the new dedup scope. The old owner's
+//! `Fake` is still there (a zombie): what it sent is in the bucket's log, and
+//! a `Hold` it met lands when the test says so.
+//!
+//! What this approximates: the local store stays the one `MemStore` across
+//! owners (a real host starts from the import), and a "publication" is the
+//! harness copying the names of what the local store holds into the bucket,
+//! not the publisher. The index, the dedup gate, the vouch, the collector,
+//! the remote half and its gate are the real ones.
+#![allow(dead_code)]
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+use std::time::Duration;
+
+use lunix_format::commit::{Commit, CommitKind, CommonHeader, Full};
+use lunix_format::local::RollbackFloor;
+use lunix_format::node::DataEntry;
+use lunix_format::{
+    ChunkId, Codec, CommitSeq, Epoch, ExtentKind, Hint, IdLen, IdPrefix, Level, LineageIdx, ObjId,
+    SegId, WriteSeq,
+};
+use lunix_gc::remote::gate::Authority;
+use lunix_gc::remote::ports::WindowFacts;
+use lunix_gc::Gc;
+use lunix_iface::clock::Clock;
+use lunix_iface::crypto::{CommitCodec, EncodingDesc};
+use lunix_iface::index::ChunkIndex;
+use lunix_iface::map::{entry_hint, ChunkNo};
+use lunix_iface::space::{SpaceGate, SpaceKind};
+use lunix_iface::store::{
+    CommitStore, IdAllocator, PackStore, PinKind, PinRoot, SegmentStore, SegmentWriter, VolumeDir,
+};
+use lunix_iface::Result;
+use lunix_testkit::{IndexImage, MemIndex};
+
+use super::fault::FaultStore;
+use super::oracle::{self, Report};
+use super::{common, half_with_floor, pass_with, Fake, Vol};
+
+const STEP: Duration = Duration::from_secs(100);
+
+/// One volume, its owners and the shared bucket.
+pub struct World {
+    pub v: Vol,
+    pub bucket: Arc<FaultStore>,
+    /// The ports of the owner that runs now.
+    pub fake: Arc<Fake>,
+    pub epoch: u64,
+    pending: BTreeMap<u64, Option<u64>>,
+    runs: Vec<ObjId>,
+    /// Index runs made and not published: only this host has them.
+    local_runs: BTreeSet<String>,
+    upto: Option<SegId>,
+    published: BTreeSet<String>,
+    /// The index as the last commit left it: what a new host derives its own
+    /// from (the runs of the tip).
+    pub tip_index: IndexImage,
+    /// The index as it was when the bucket last received a publication.
+    pub published_index: IndexImage,
+    /// The FULLs of the authority window at the last publication: from the
+    /// two-level floor to the tip (G30, S1 of review 40).
+    pub window: Vec<CommitSeq>,
+    /// Dedup lookups that hit / missed in `commit`.
+    pub dedup_hits: u64,
+    pub dedup_misses: u64,
+}
+
+impl World {
+    /// A volume whose first owner has lease epoch 1. `eps` extents per
+    /// segment.
+    pub fn new(eps: u64) -> Self {
+        let mut v = Vol::new(eps);
+        let bucket = FaultStore::new();
+        // The ids of this owner's tenure are of its epoch.
+        v.store
+            .mem_ids()
+            .observe(ObjId::new(1, 1).expect("id").raw());
+        v.index.set_dedup_scope(1);
+        let fake = Fake::with_bucket(v.store.clone(), bucket.clone(), 1);
+        fake.answer_heads_from_bucket(true);
+        let half = half_with_floor(&fake, Duration::ZERO, ObjId::new(1, 1).expect("id"));
+        v.gc = Gc::new(Arc::new(v.store.clone()), v.cfg).with_remote(Arc::new(half));
+        let tip_index = v.index.image();
+        let published_index = tip_index.clone();
+        let mut w = Self {
+            v,
+            bucket,
+            fake,
+            epoch: 1,
+            pending: BTreeMap::new(),
+            runs: Vec::new(),
+            local_runs: BTreeSet::new(),
+            upto: None,
+            published: BTreeSet::new(),
+            tip_index,
+            published_index,
+            window: Vec::new(),
+            dedup_hits: 0,
+            dedup_misses: 0,
+        };
+        w.publish();
+        w
+    }
+
+    pub fn write(&mut self, ci: u64, seed: u64) {
+        self.pending.insert(ci % self.v.chunks, Some(seed));
+    }
+
+    pub fn discard(&mut self, ci: u64) {
+        self.pending.insert(ci % self.v.chunks, None);
+    }
+
+    /// The hint of chunk `ci` at the tip.
+    pub fn hint(&self, ci: u64) -> Hint {
+        self.v.hint(ci)
+    }
+
+    pub fn chunk_id(&self, seed: u64) -> ChunkId {
+        self.v.id_of(seed)
+    }
+
+    /// A cut and FULL of this owner's epoch. A write whose id the index
+    /// answers for dedup (`get_for_dedup`, the gate included) names the hit's
+    /// extent and writes nothing; any other write makes a new extent.
+    pub fn commit(&mut self) -> Result<()> {
+        let v = &mut self.v;
+        let mut writer: Option<Box<dyn SegmentWriter>> = None;
+        let mut new_segments: Vec<SegId> = Vec::new();
+        let mut inserts: Vec<(ChunkId, Hint)> = Vec::new();
+        let mut sets: Vec<(u64, Option<DataEntry>)> = Vec::new();
+        let pending = std::mem::take(&mut self.pending);
+        for (&ci, op) in &pending {
+            let Some(seed) = *op else {
+                sets.push((ci, None));
+                continue;
+            };
+            let data = common::data_of(seed);
+            let id = v.codec.chunk_id(ExtentKind::Data, &data);
+            if let Some(hit) = v.index.get_for_dedup(&id)? {
+                self.dedup_hits += 1;
+                sets.push((
+                    ci,
+                    Some(DataEntry {
+                        lineage: LineageIdx(0),
+                        seg: hit.hint.seg,
+                        off: hit.hint.off,
+                        clen: hit.hint.clen,
+                        prefix: IdPrefix::of(&id, IdLen::Sixteen),
+                    }),
+                ));
+                continue;
+            }
+            self.dedup_misses += 1;
+            if writer.as_ref().is_some_and(|w| w.is_full()) {
+                let s = writer.take().expect("writer").seal(None)?;
+                v.space.charge(SpaceKind::Segments, s.size_bytes)?;
+                new_segments.push(s.seg);
+            }
+            let w = match &mut writer {
+                Some(w) => w,
+                None => writer.insert(v.store.open_segment()?),
+            };
+            let mut ext = Vec::new();
+            v.codec.seal(
+                ExtentKind::Data,
+                &id,
+                &EncodingDesc {
+                    codec: Codec::Raw,
+                    level: Level(0),
+                    ulen: common::CHUNK,
+                    dict_id: None,
+                },
+                &data,
+                &mut ext,
+            )?;
+            let h = w.append_extent(&id, None, &ext)?;
+            inserts.push((id, h));
+            sets.push((
+                ci,
+                Some(DataEntry {
+                    lineage: LineageIdx(0),
+                    seg: h.seg,
+                    off: h.off,
+                    clen: h.clen,
+                    prefix: IdPrefix::of(&id, IdLen::Sixteen),
+                }),
+            ));
+        }
+        if let Some(w) = writer.take() {
+            let s = w.seal(None)?;
+            v.space.charge(SpaceKind::Segments, s.size_bytes)?;
+            new_segments.push(s.seg);
+        }
+        let mut rehints = Vec::new();
+        if !v.moved.is_empty() {
+            let olds: std::collections::HashMap<Hint, Hint> =
+                v.moved.iter().map(|m| (m.old, m.new)).collect();
+            let root = v.tip.map_root;
+            v.map.walk_leaves(&root, &mut |ci, e| {
+                if let Some(&new) = olds.get(&entry_hint(e)) {
+                    rehints.push((ci, entry_hint(e), new));
+                }
+            })?;
+            new_segments.extend(v.moved.iter().map(|m| m.new.seg));
+            v.moved.clear();
+        }
+        {
+            let mut txn = v.map.begin_update()?;
+            for (ci, e) in &sets {
+                match e {
+                    Some(e) => txn.set(ChunkNo(*ci), *e)?,
+                    None => txn.set_hole(ChunkNo(*ci))?,
+                }
+            }
+            for (ci, old, new) in &rehints {
+                txn.rehint(*ci, *old, *new)?;
+            }
+            txn.commit()?;
+        }
+        let mut pack = v.store.open_pack()?;
+        let res = v.map.seal(&mut *pack)?;
+        let mut map_packs = Vec::new();
+        if !pack.is_empty() {
+            let sp = pack.seal()?;
+            v.space.charge(SpaceKind::Map, sp.size_bytes)?;
+            map_packs.push(sp.pack);
+        }
+        let seq = CommitSeq(v.tip.common.commit_seq.0 + 1);
+        let chain_floor = CommitSeq(seq.0.saturating_sub(1)).max(v.tip.chain_floor);
+        new_segments.sort_unstable();
+        new_segments.dedup();
+        let tip_bytes = v.store.get(v.tip.common.commit_seq)?;
+        let full = Full {
+            common: CommonHeader {
+                kind: CommitKind::Full,
+                commit_seq: seq,
+                epoch: Epoch(self.epoch),
+                parent_hash: v.commit_codec.object_hash(&tip_bytes),
+                created_at: v.clock.now(),
+            },
+            cut_seq: WriteSeq(seq.0),
+            size: v.tip.size,
+            chain_floor,
+            map_root: res.root,
+            heat: None,
+            map_packs,
+            new_segments: new_segments.clone(),
+            index_packs: std::mem::take(&mut self.runs),
+        };
+        let sealed = v.commit_codec.seal_commit(&Commit::Full(full.clone()))?;
+        v.store.put(seq, &sealed.bytes)?;
+        v.space
+            .charge(SpaceKind::Commits, sealed.bytes.len() as u64)?;
+        v.tip = full.clone();
+        v.retained.push(Commit::Full(full));
+        v.retained.retain(|r| r.common().commit_seq >= chain_floor);
+        v.store.raise_rollback_floor(&RollbackFloor {
+            max_commit_seq: seq,
+            tip_hash: sealed.hash,
+        })?;
+        if let Some(&m) = new_segments.iter().max() {
+            self.upto = Some(self.upto.map_or(m, |u| u.max(m)));
+        }
+        for (id, h) in inserts {
+            v.index.insert(id, h)?;
+        }
+        if let Some(upto) = self.upto {
+            for r in v.index.persist(upto)? {
+                v.space.charge(SpaceKind::Index, r.size_bytes)?;
+                self.runs.push(r.id);
+                self.local_runs.insert(oracle::run_key(r.id));
+            }
+        }
+        self.tip_index = v.index.image();
+        Ok(())
+    }
+
+    /// Writes and cuts `n` FULLs of overwrites of chunk 0 (`from..from + n`
+    /// as seeds): what makes older extents dead.
+    pub fn overwrite(&mut self, from: u64, n: u64) {
+        for seed in from..from + n {
+            self.write(0, seed);
+            self.commit().expect("commit");
+        }
+    }
+
+    /// The tip's FULL.
+    pub fn tip_seq(&self) -> CommitSeq {
+        self.v.tip.common.commit_seq
+    }
+
+    /// The FULLs the local store retains, ascending.
+    pub fn retained_seqs(&self) -> Vec<CommitSeq> {
+        self.v
+            .retained
+            .iter()
+            .map(|c| c.common().commit_seq)
+            .collect()
+    }
+
+    /// Puts the names of everything the local store holds that was never put
+    /// before into the bucket (the publisher's job), moves the authority tip
+    /// to the local tip and the window floor to the least `chain_floor` of
+    /// the retained FULLs.
+    pub fn publish(&mut self) {
+        let store = &self.v.store;
+        let mut keys: Vec<String> = SegmentStore::list(store)
+            .expect("segments")
+            .into_iter()
+            .map(|s| oracle::segment_key(s.seg))
+            .collect();
+        keys.extend(
+            lunix_iface::store::PackRead::list_packs(store)
+                .expect("packs")
+                .into_iter()
+                .map(|p| oracle::pack_key(p.pack)),
+        );
+        for c in CommitStore::list(store).expect("commits") {
+            keys.push(oracle::commit_key(c.seq));
+        }
+        keys.extend(std::mem::take(&mut self.local_runs));
+        for k in keys {
+            if self.published.insert(k.clone()) {
+                self.bucket.put(&k, 1);
+            }
+        }
+        let tip = self.tip_seq();
+        let floor = self
+            .retained_fulls()
+            .iter()
+            .map(|f| f.chain_floor)
+            .min()
+            .unwrap_or(tip);
+        self.window = (floor.0..=tip.0).map(CommitSeq).collect();
+        self.fake.set_window(Some(WindowFacts {
+            authority_tip: tip,
+            floor,
+        }));
+        self.fake.mirror_commits();
+        self.published_index = self.v.index.image();
+    }
+
+    fn retained_fulls(&self) -> Vec<Full> {
+        self.v
+            .retained
+            .iter()
+            .filter_map(|c| match c {
+                Commit::Full(f) => Some(f.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The pins of a publisher: `Unpublished` for each FULL in `unpublished`,
+    /// `AuthorityWindow` for each in `window`.
+    pub fn set_pins(&self, unpublished: &[CommitSeq], window: &[CommitSeq]) {
+        let mk = |kind: PinKind, seq: &CommitSeq| PinRoot {
+            kind,
+            name: seq.to_string(),
+            commit_seq: *seq,
+            deadline: None,
+        };
+        let mut roots: Vec<PinRoot> = unpublished
+            .iter()
+            .map(|s| mk(PinKind::Unpublished, s))
+            .collect();
+        roots.extend(window.iter().map(|s| mk(PinKind::AuthorityWindow, s)));
+        self.v.store.set_pins(roots);
+    }
+
+    /// One collector pass with time between passes, then the reaper's answers
+    /// by the bucket's own script, then stage C.
+    pub fn pass(&mut self) {
+        self.v.clock.advance(Duration::from_secs(300));
+        pass_with(&mut self.v, STEP);
+        self.fake.pump(super::Policy::Store);
+        self.v.step().expect("stage C");
+    }
+
+    /// Passes until `done` holds, at most `max`.
+    pub fn until(&mut self, max: usize, mut done: impl FnMut(&World) -> bool) -> bool {
+        for _ in 0..max {
+            if done(self) {
+                return true;
+            }
+            self.pass();
+        }
+        done(self)
+    }
+
+    /// Passes until `key` is queued for the reaper (not pumped), then returns.
+    pub fn until_queued(&mut self, key: &str, max: usize) -> bool {
+        for _ in 0..max {
+            self.v.clock.advance(Duration::from_secs(300));
+            pass_with(&mut self.v, STEP);
+            if self.fake.queued().iter().any(|k| k == key) {
+                return true;
+            }
+            self.fake.pump(super::Policy::Store);
+            self.v.step().expect("stage C");
+        }
+        false
+    }
+
+    /// A process restart of the collector: nothing in memory but the files
+    /// and the list; the reaper's queue and answers are lost. `hooks` stop it
+    /// at a crash point when they say so.
+    pub fn restart_gc(&mut self, hooks: Arc<dyn lunix_gc::config::GcHooks>) {
+        self.fake.forget_inflight();
+        let half = half_with_floor(
+            &self.fake,
+            Duration::ZERO,
+            ObjId::new(self.epoch, 1).expect("id"),
+        );
+        self.v.gc = Gc::with_hooks(Arc::new(self.v.store.clone()), self.v.cfg, hooks)
+            .with_remote(Arc::new(half));
+    }
+
+    /// The old owner stops being the owner and a new one begins: epoch + 1,
+    /// the new host's index (`image`, at the new scope), a collector with a
+    /// half of its own. Returns the old owner's ports.
+    pub fn takeover_with_index(&mut self, image: &IndexImage) -> Arc<Fake> {
+        let old = Arc::clone(&self.fake);
+        old.set_authority(Authority::EpochChanged);
+        self.become_a_fresh_host();
+        self.epoch += 1;
+        let ids = self.v.store.mem_ids();
+        ids.observe(ObjId::new(self.epoch, 1).expect("id").raw());
+        let ix = MemIndex::from_image(ids, image);
+        ix.set_dedup_scope(self.epoch);
+        self.v.index = Arc::new(ix);
+        let fake = Fake::with_bucket(self.v.store.clone(), self.bucket.clone(), self.epoch);
+        fake.answer_heads_from_bucket(true);
+        let half = half_with_floor(
+            &fake,
+            Duration::ZERO,
+            ObjId::new(self.epoch, 1).expect("id"),
+        );
+        self.v.gc = Gc::new(Arc::new(self.v.store.clone()), self.v.cfg).with_remote(Arc::new(half));
+        self.fake = fake;
+        self.publish();
+        old
+    }
+
+    /// The new host's local store holds what the import brings: the segments
+    /// the retained FULLs name, not what the old owner kept for itself (a
+    /// dead segment whose DELETE was in doubt). Without this the oracle's
+    /// "present" would count the old owner's local copy.
+    fn become_a_fresh_host(&mut self) {
+        let mut named = BTreeSet::new();
+        for f in self.retained_fulls() {
+            let n = oracle::named_by(&self.v, &f);
+            named.extend(n.keys);
+            named.extend(n.entries.into_iter().map(|(k, _)| k));
+        }
+        for s in SegmentStore::list(&self.v.store).expect("segments") {
+            if !named.contains(&oracle::segment_key(s.seg)) {
+                SegmentStore::delete(&self.v.store, s.seg).expect("the old owner's own copy");
+            }
+        }
+        // The new host has no condemned list of its own yet.
+        lunix_iface::store::GcStateStore::store_condemned(
+            &self.v.store,
+            &lunix_gc::condemned::CondemnedList::default()
+                .to_file()
+                .expect("an empty list encodes"),
+        )
+        .expect("the list is replaced");
+    }
+
+    /// The successor adopts the chain **as the bucket has it** at `tip`: the
+    /// local commits above it (the old owner's unpublished backlog) are set
+    /// aside, the tip, the retained FULLs and the map are those of `tip`, and
+    /// the index is the one published with it. Then a takeover as usual.
+    pub fn takeover_adopting(&mut self, tip: CommitSeq) -> Arc<Fake> {
+        let store = self.v.store.clone();
+        let f = oracle::full_of(&store, &*self.v.commit_codec, tip);
+        // Only the tip can be set aside: newest first.
+        let mut above: Vec<CommitSeq> = CommitStore::list(&store)
+            .expect("commits")
+            .into_iter()
+            .map(|c| c.seq)
+            .filter(|s| *s > tip)
+            .collect();
+        above.sort_unstable_by(|a, b| b.cmp(a));
+        for seq in above {
+            CommitStore::set_aside(&store, seq).expect("set aside");
+        }
+        let source: Arc<dyn lunix_iface::map::NodeSource> = Arc::new(store.clone());
+        let map = lunix_map::RadixMap::open(
+            self.v.codec.clone(),
+            source,
+            &f.map_root,
+            self.v.chunks,
+            lunix_map::MapConfig::new(256, IdLen::Sixteen),
+        )
+        .expect("the map of the adopted tip opens from the packs that are left");
+        let mut retained = Vec::new();
+        for n in f.chain_floor.0..=tip.0 {
+            retained.push(Commit::Full(oracle::full_of(
+                &store,
+                &*self.v.commit_codec,
+                CommitSeq(n),
+            )));
+        }
+        self.v.tip = f;
+        self.v.retained = retained;
+        self.v.map = Arc::new(map);
+        self.pending.clear();
+        self.set_pins(&[], &[]);
+        let image = self.published_index.clone();
+        self.takeover_with_index(&image)
+    }
+
+    /// A takeover by a host whose index is derived from the tip's runs.
+    pub fn takeover(&mut self) -> Arc<Fake> {
+        let image = self.tip_index.clone();
+        self.takeover_with_index(&image)
+    }
+
+    /// Everything present: the local store and the bucket.
+    pub fn present(&self) -> BTreeSet<String> {
+        let mut p = oracle::local_keys(&self.v);
+        p.extend(self.bucket.keys());
+        p.extend(self.local_runs.iter().cloned());
+        p
+    }
+
+    /// The oracle over `roots` (FULL commits).
+    pub fn recount(&self, roots: &[CommitSeq]) -> Report {
+        oracle::recount(
+            &self.v,
+            &self.v.store,
+            roots,
+            &self.present(),
+            Some(&*self.v.index),
+        )
+    }
+}

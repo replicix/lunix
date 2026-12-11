@@ -7,6 +7,10 @@
 pub mod common;
 
 pub mod compact;
+pub mod fault;
+pub mod oracle;
+pub mod volume;
+pub mod world;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -43,6 +47,8 @@ pub enum Policy {
     AlreadyGone,
     Ambiguous,
     Unsent,
+    /// The bucket's own answer (`FaultStore`: a script of faults).
+    Store,
 }
 
 #[derive(Default)]
@@ -54,7 +60,7 @@ struct Inner {
     settled: Vec<Settled>,
     /// Every key a DELETE was "sent" for, in order.
     sent: Vec<String>,
-    bucket: BTreeSet<String>,
+    epoch: u64,
     kinds: BTreeMap<u64, Probe>,
     kind_errors: BTreeSet<u64>,
     heads: BTreeMap<u64, HeadAnswer>,
@@ -74,6 +80,9 @@ struct Inner {
     listed_script: VecDeque<bool>,
     unlinked: Vec<u64>,
     submit_fail: Option<SubmitFail>,
+    /// A HEAD nobody scripted is answered from the bucket's object set.
+    heads_from_bucket: bool,
+    head_unanswered: BTreeSet<u64>,
     cancels: u64,
     remote_only: BTreeSet<u64>,
     kinds_closed: bool,
@@ -114,6 +123,7 @@ pub type SourceRewrite = Arc<dyn Fn(&Hint, Vec<u8>) -> Vec<u8> + Send + Sync>;
 pub struct Fake {
     inner: Mutex<Inner>,
     store: lunix_testkit::MemStore,
+    bucket: Arc<fault::FaultStore>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -122,14 +132,41 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 
 impl Fake {
     fn new(store: lunix_testkit::MemStore) -> Arc<Self> {
+        Self::with_bucket(store, fault::FaultStore::new(), 1)
+    }
+
+    /// An owner of lease epoch `epoch` over `store`, on the shared `bucket`.
+    pub fn with_bucket(
+        store: lunix_testkit::MemStore,
+        bucket: Arc<fault::FaultStore>,
+        epoch: u64,
+    ) -> Arc<Self> {
         Arc::new(Self {
             inner: Mutex::new(Inner {
                 authority: Some(Authority::Confirmed),
                 listed: true,
+                epoch,
                 ..Inner::default()
             }),
             store,
+            bucket,
         })
+    }
+
+    /// The bucket this owner sends to.
+    pub fn bucket(&self) -> &Arc<fault::FaultStore> {
+        &self.bucket
+    }
+
+    /// A HEAD that nobody scripted is answered from the bucket's own object
+    /// set (the fault store), as the bucket would.
+    pub fn answer_heads_from_bucket(&self, on: bool) {
+        lock(&self.inner).heads_from_bucket = on;
+    }
+
+    /// The lease epoch of this owner's token.
+    pub fn token_epoch(&self) -> u64 {
+        lock(&self.inner).epoch
     }
 
     /// Marks a segment as evicted: its unlink frees no local bytes.
@@ -205,11 +242,11 @@ impl Fake {
     }
 
     pub fn in_bucket(&self, key: &str) -> bool {
-        lock(&self.inner).bucket.contains(key)
+        self.bucket.has(key)
     }
 
     pub fn put_in_bucket(&self, key: &str) {
-        lock(&self.inner).bucket.insert(key.to_owned());
+        self.bucket.put(key, 1);
     }
 
     pub fn cleared(&self) -> Vec<ObjectRef> {
@@ -399,7 +436,7 @@ impl Fake {
                 match policy {
                     Policy::Deleted => {
                         g.sent.push(name.clone());
-                        g.bucket.remove(&name);
+                        self.bucket.remove(&name);
                         if let Some(seq) = name
                             .strip_prefix("commits/")
                             .and_then(|h| u64::from_str_radix(h, 16).ok())
@@ -419,6 +456,14 @@ impl Fake {
                         Settle::Ambiguous
                     }
                     Policy::Unsent => Settle::Unsent(Unsent::Fence),
+                    Policy::Store => {
+                        g.sent.push(name.clone());
+                        match self.bucket.delete(&name) {
+                            fault::Deleted::Applied => Settle::Deleted,
+                            fault::Deleted::Missing => Settle::AlreadyGone,
+                            fault::Deleted::Ambiguous => Settle::Ambiguous,
+                        }
+                    }
                 }
             };
             g.settled.push(Settled { key, settle });
@@ -430,7 +475,7 @@ impl Fake {
 
 impl OwnEpoch for Fake {
     fn epoch(&self) -> Epoch {
-        Epoch(1)
+        Epoch(lock(&self.inner).epoch)
     }
 }
 
@@ -449,7 +494,7 @@ impl AuthorityRead for Fake {
         let mut g = lock(&self.inner);
         match g.listed_script.pop_front() {
             Some(b) => b,
-            None => g.listed,
+            None => g.listed && self.bucket.list("commits/").is_some(),
         }
     }
 }
@@ -535,11 +580,23 @@ impl Heads for Fake {
             return Asked::Closed;
         }
         g.head_requests.push(seg.raw());
+        g.head_unanswered.insert(seg.raw());
         Asked::Taken
     }
 
     fn take(&self, seg: SegId) -> Option<HeadAnswer> {
-        lock(&self.inner).heads.remove(&seg.raw())
+        let mut g = lock(&self.inner);
+        if let Some(a) = g.heads.remove(&seg.raw()) {
+            return Some(a);
+        }
+        if g.heads_from_bucket && g.head_unanswered.remove(&seg.raw()) {
+            return Some(if self.bucket.has(&seg_key(seg)) {
+                HeadAnswer::Present
+            } else {
+                HeadAnswer::Absent
+            });
+        }
+        None
     }
 }
 
@@ -760,9 +817,10 @@ pub fn half_with_config(
     // The proof comes from an index at the token's scope, as `build_half`
     // takes it.
     let proof_index = lunix_testkit::MemIndex::new(fake.store.mem_ids());
-    proof_index.set_dedup_scope(1);
+    let epoch = fake.token_epoch();
+    proof_index.set_dedup_scope(epoch);
     RemoteGc::new(HalfParts {
-        scope: DedupProof::check(&proof_index, Epoch(1)).expect("scope 1 is the token's"),
+        scope: DedupProof::check(&proof_index, Epoch(epoch)).expect("the scope is the token's"),
         config,
         auth: fake.clone(),
         open_floor: OpenFloor::new(floor),
@@ -808,7 +866,7 @@ pub fn pass_with(v: &mut Vol, dt: Duration) {
     panic!("a pass did not finish");
 }
 
-fn high_water(commits: &[lunix_format::commit::Commit]) -> u64 {
+pub fn high_water(commits: &[lunix_format::commit::Commit]) -> u64 {
     use lunix_format::commit::Commit;
     commits
         .iter()

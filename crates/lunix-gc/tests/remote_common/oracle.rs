@@ -1,0 +1,240 @@
+//! The independent oracle of the M14 run F rig.
+//!
+//! It recounts reachability **from the roots** over the object set of the
+//! bucket and the local store, and shares no code with the collector: a FULL
+//! commit is opened through the commit codec, its map is walked from a fresh
+//! `RadixMap` over the stored packs, and every name that falls out is a key
+//! (`segments/…`, `map/…`, `index/…`) that must be present. It never asks the
+//! collector, the condemned list or the half what is live.
+//!
+//! The one thing a hinted entry may need from an index is the **orphan
+//! entry** (a hint into a segment that is gone, resolved through the index by
+//! prefix, phase 1 history): the caller gives the host's own index and the
+//! oracle accepts the entry only if a candidate of the prefix is present.
+#![allow(dead_code)]
+
+use std::collections::BTreeSet;
+use std::sync::Arc;
+
+use lunix_format::commit::{Commit, Full};
+use lunix_format::node::DataEntry;
+use lunix_format::{CommitSeq, IdLen, ObjId};
+use lunix_iface::crypto::CommitCodec;
+use lunix_iface::index::ChunkIndex;
+use lunix_iface::map::{BlockMap, NodeSource};
+use lunix_iface::store::{CommitStore, PackRead, SegmentStore};
+
+use super::common::Vol;
+
+pub fn segment_key(id: ObjId) -> String {
+    format!("segments/{:016x}", id.raw())
+}
+
+pub fn pack_key(id: ObjId) -> String {
+    format!("map/{:016x}", id.raw())
+}
+
+pub fn run_key(id: ObjId) -> String {
+    format!("index/{:016x}", id.raw())
+}
+
+pub fn commit_key(seq: CommitSeq) -> String {
+    lunix_format::paths::commit(seq)
+}
+
+/// Everything the local store holds, as bucket-style keys.
+pub fn local_keys(v: &Vol) -> BTreeSet<String> {
+    let mut keys: BTreeSet<String> = SegmentStore::list(&v.store)
+        .expect("segments")
+        .into_iter()
+        .map(|s| segment_key(s.seg))
+        .collect();
+    keys.extend(
+        PackRead::list_packs(&v.store)
+            .expect("packs")
+            .into_iter()
+            .map(|p| pack_key(p.pack)),
+    );
+    keys.extend(
+        CommitStore::list(&v.store)
+            .expect("commits")
+            .into_iter()
+            .map(|c| commit_key(c.seq)),
+    );
+    keys
+}
+
+/// What one root names.
+#[derive(Debug, Default)]
+pub struct Named {
+    /// Keys named outright: the FULL's own lists, the packs of its map nodes
+    /// and the segments its entries hint into.
+    pub keys: BTreeSet<String>,
+    /// Entries that carry the key of their hinted segment: for a hint into
+    /// a segment that is absent, the index decides.
+    pub entries: Vec<(String, DataEntry)>,
+}
+
+/// Opens FULL `seq` from `store` through `codec`.
+pub fn full_of(store: &dyn CommitStore, codec: &dyn CommitCodec, seq: CommitSeq) -> Full {
+    let bytes = store.get(seq).expect("the commit is there");
+    match codec.open_commit(seq, &bytes).expect("it opens") {
+        Commit::Full(f) => f,
+        other => panic!("commit {seq:?} is not a FULL: {other:?}"),
+    }
+}
+
+/// What `full` names, recounted from its map.
+pub fn named_by(v: &Vol, full: &Full) -> Named {
+    let mut out = Named::default();
+    for s in &full.new_segments {
+        out.keys.insert(segment_key(*s));
+    }
+    for p in full.map_packs.iter().chain(full.map_root.pack.iter()) {
+        out.keys.insert(pack_key(*p));
+    }
+    for r in &full.index_packs {
+        out.keys.insert(run_key(*r));
+    }
+    let source: Arc<dyn NodeSource> = Arc::new(v.store.clone());
+    let map = lunix_map::RadixMap::open(
+        v.codec.clone(),
+        source,
+        &full.map_root,
+        v.chunks,
+        lunix_map::MapConfig::new(256, IdLen::Sixteen),
+    )
+    .expect("the map opens from the stored packs");
+    map.walk_nodes(&full.map_root, &mut |n| {
+        out.keys.insert(pack_key(n.loc.pack));
+    })
+    .expect("the nodes walk");
+    let mut entries = Vec::new();
+    map.walk_leaves(&full.map_root, &mut |_ci, e| entries.push(*e))
+        .expect("the leaves walk");
+    for e in entries {
+        out.entries.push((segment_key(e.seg), e));
+    }
+    out
+}
+
+/// What the oracle found.
+#[derive(Debug, Default)]
+pub struct Report {
+    /// Roots counted.
+    pub roots: usize,
+    /// Distinct keys the roots name (hinted segments included).
+    pub named: usize,
+    /// Entries resolved through an index because their segment is absent.
+    pub resolved_by_index: usize,
+    /// Named keys present in neither the local store nor the bucket.
+    pub missing: Vec<String>,
+}
+
+impl Report {
+    /// The invariant of design 12: nothing a root names is missing from both
+    /// the local store and the bucket. The state must exist first.
+    pub fn assert_clean(&self, what: &str) {
+        assert!(
+            self.roots > 0 && self.named > 0,
+            "{what}: the oracle saw no roots or named nothing: {self:?}"
+        );
+        assert!(
+            self.missing.is_empty(),
+            "{what}: roots name objects that are gone from both sides: {:?}",
+            self.missing
+        );
+    }
+}
+
+/// Recounts `roots` (FULL commit numbers read from `commits`) over `present`
+/// (the keys of the local store and the bucket together).
+pub fn recount(
+    v: &Vol,
+    commits: &dyn CommitStore,
+    roots: &[CommitSeq],
+    present: &BTreeSet<String>,
+    index: Option<&dyn ChunkIndex>,
+) -> Report {
+    let mut report = Report {
+        roots: roots.len(),
+        ..Report::default()
+    };
+    let mut names: BTreeSet<String> = BTreeSet::new();
+    for seq in roots {
+        let full = full_of(commits, &*v.commit_codec, *seq);
+        let named = named_by(v, &full);
+        names.insert(commit_key(*seq));
+        for k in named.keys {
+            names.insert(k);
+        }
+        for (key, entry) in named.entries {
+            if present.contains(&key) {
+                names.insert(key);
+                continue;
+            }
+            // An orphan entry: its segment is gone. The host's index must
+            // name a present copy of the id by prefix.
+            let ok = index.is_some_and(|ix| {
+                ix.get_by_prefix(&entry.prefix).is_ok_and(|cands| {
+                    cands
+                        .iter()
+                        .any(|c| present.contains(&segment_key(c.hint.seg)))
+                })
+            });
+            if ok {
+                report.resolved_by_index += 1;
+            } else {
+                names.insert(key);
+            }
+        }
+    }
+    report.named = names.len();
+    report.missing = names.difference(present).cloned().collect();
+    report
+}
+
+/// The chain-walk check of `fsck --bucket` before M15 exists: from the FULL
+/// `tip`, follow `parent_hash` down to `floor` through `commits`, and return
+/// the sequence numbers walked. Panics on a broken link.
+pub fn chain_walk(
+    commits: &dyn CommitStore,
+    codec: &dyn CommitCodec,
+    tip: CommitSeq,
+    floor: CommitSeq,
+) -> Vec<CommitSeq> {
+    let mut seq = tip;
+    let mut out = vec![seq];
+    while seq > floor {
+        let bytes = commits.get(seq).expect("a commit of the chain");
+        let parent = seq.0.checked_sub(1).map(CommitSeq).expect("seq above 0");
+        let pb = commits
+            .get(parent)
+            .unwrap_or_else(|e| panic!("the chain breaks at {parent:?}: {e}"));
+        let c = codec.open_commit(seq, &bytes).expect("it opens");
+        assert_eq!(
+            c.common().parent_hash,
+            codec.object_hash(&pb),
+            "commit {seq:?} is not the child of {parent:?}"
+        );
+        out.push(parent);
+        seq = parent;
+    }
+    out
+}
+
+/// The M12 invariant at the tier (O11): every segment of the bucket is
+/// local, or has an inventory record, or is **condemned**. Nothing else is
+/// exempt. Returns the segments that break it.
+pub fn tier_invariant(
+    bucket_segments: &BTreeSet<ObjId>,
+    local: &BTreeSet<ObjId>,
+    recorded: &BTreeSet<ObjId>,
+    condemned: &BTreeSet<ObjId>,
+) -> Vec<ObjId> {
+    bucket_segments
+        .iter()
+        .filter(|s| !local.contains(s) && !recorded.contains(s) && !condemned.contains(s))
+        .copied()
+        .collect()
+}
