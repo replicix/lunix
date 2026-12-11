@@ -48,6 +48,7 @@ macro_rules! point {
 mod deleter;
 pub mod floor;
 pub mod keys;
+pub mod window;
 mod worker;
 
 use std::sync::atomic::{AtomicBool, Ordering};
