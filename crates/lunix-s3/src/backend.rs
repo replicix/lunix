@@ -193,6 +193,13 @@ impl AsyncBackend {
         })
     }
 
+    /// The volume this backend is scoped to; `None` for an unscoped backend.
+    /// A caller that deletes relative keys checks it against the volume it
+    /// means (M14 review 45 S6).
+    pub fn volume(&self) -> Option<VolumeUuid> {
+        self.scope.volume.as_ref().map(|(uuid, _)| *uuid)
+    }
+
     /// The same backend (lanes, windows, counters) scoped to one volume.
     pub fn for_volume(&self, uuid: &VolumeUuid) -> Self {
         Self {
@@ -755,6 +762,11 @@ impl Backend {
     /// The async twin, for `lunix-sync`'s own tasks.
     pub fn asynch(&self) -> &AsyncBackend {
         &self.inner
+    }
+
+    /// See [`AsyncBackend::volume`].
+    pub fn volume(&self) -> Option<VolumeUuid> {
+        self.inner.volume()
     }
 
     /// The same backend scoped to one volume.
