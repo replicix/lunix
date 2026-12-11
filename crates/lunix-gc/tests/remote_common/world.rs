@@ -326,6 +326,11 @@ impl World {
             keys.push(oracle::commit_key(c.seq));
         }
         keys.extend(std::mem::take(&mut self.local_runs));
+        // Runs the retained FULLs name that a `Vol` commit made (its own runs
+        // are not tracked here).
+        for f in self.retained_fulls() {
+            keys.extend(f.index_packs.iter().map(|r| oracle::run_key(*r)));
+        }
         for k in keys {
             if self.published.insert(k.clone()) {
                 self.bucket.put(&k, 1);
@@ -345,6 +350,7 @@ impl World {
         }));
         self.fake.mirror_commits();
         self.published_index = self.v.index.image();
+        self.tip_index = self.published_index.clone();
     }
 
     fn retained_fulls(&self) -> Vec<Full> {
