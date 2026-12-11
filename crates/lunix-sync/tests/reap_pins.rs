@@ -71,6 +71,9 @@ fn real_roots(v: &Vol, auth: Arc<TipAuth>) -> PublishRoots {
     )
 }
 
+/// The most steps a pass may take.
+const PASS_STEPS: u32 = 10_000;
+
 /// One pass: the window facts of this mark are the real read's, the clock
 /// moves, steps run to the end of the pass, the fake reaper answers and stage
 /// C settles.
@@ -82,13 +85,17 @@ fn pass(v: &mut Vol, fake: &Fake, roots: &PublishRoots) {
         authority_tip: window.tip,
         floor: window.floor,
     }));
-    for _ in 0..10_000 {
+    let mut finished = false;
+    for _ in 0..PASS_STEPS {
         let p = remote_common::step_over(v, Some(roots), None).expect("a step over the real roots");
         if p.done || p.state == lunix_iface::gc::GcState::Idle {
+            finished = true;
             break;
         }
         v.clock.advance(Duration::from_secs(100));
     }
+    // The cap is a bound on the test, never a silent end of the pass (49 N5).
+    assert!(finished, "a pass needed more than {PASS_STEPS} steps");
     fake.pump(Policy::Deleted);
     remote_common::step_over(v, Some(roots), None).expect("stage C over the real roots");
 }
@@ -198,7 +205,9 @@ fn never_deletes_unpublished_named() {
 
 /// R8: a segment the collector compacted is still hinted by a window root, so
 /// the remote delete waits and asks for cuts, until the window slides past it
-/// (the authority tip moves). Phase 1 deletes it meanwhile.
+/// (the authority tip moves). Phase 1 deletes it meanwhile (the control below
+/// runs the same script without the half), and the held segment is still local
+/// while the wait lasts.
 #[test]
 fn r8_deferral_requests_cuts_until_window_slides() {
     fn script(v: &mut Vol) -> SegId {
@@ -219,6 +228,18 @@ fn r8_deferral_requests_cuts_until_window_slides() {
         v.commit().expect("the moves are applied");
         s
     }
+    // Control: phase 1 deletes the compacted segment locally.
+    let mut p1 = Vol::new(8);
+    let s1 = script(&mut p1);
+    for _ in 0..8 {
+        p1.clock.advance(Duration::from_secs(300));
+        p1.pass().expect("phase 1 pass");
+        p1.commit().expect("commit");
+    }
+    assert!(
+        !p1.segments().contains(&s1),
+        "control: phase 1 deleted the compacted segment"
+    );
     let (mut r, fake) = remote_vol(8);
     let s = script(&mut r);
     let key = seg_key(s);
@@ -226,11 +247,18 @@ fn r8_deferral_requests_cuts_until_window_slides() {
     // window is [4, 5], and the mark has moved on (the index names the copy).
     let auth = TipAuth::at(5);
     let roots = real_roots(&r, auth.clone());
-    let mut held = false;
+    // `deferred_stale_hint` is cumulative: a pass holds the segment when the
+    // count grew in that pass and the key is not queued.
+    let (mut held, mut seen) = (false, 0);
     for _ in 0..8 {
         pass(&mut r, &fake, &roots);
         let stale = r.gc.remote_stats().expect("stats").deferred_stale_hint;
-        held |= stale > 0 && !fake.queued().contains(&key);
+        held |= stale > seen && !fake.queued().contains(&key);
+        seen = stale;
+        assert!(
+            r.segments().contains(&s) || fake.sent().contains(&key),
+            "the segment is local while the wait lasts"
+        );
         r.commit().expect("commit");
     }
     assert!(held, "a window root with a hint into the segment held it");
