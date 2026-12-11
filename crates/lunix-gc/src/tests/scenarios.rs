@@ -558,8 +558,8 @@ impl ChunkIndex for SealedFirst {
     fn set_dedup_scope(&self, epoch: u64) {
         self.inner.set_dedup_scope(epoch)
     }
-    fn vouch_for_dedup(&self, segs: &[lunix_format::SegId]) {
-        self.inner.vouch_for_dedup(segs)
+    fn vouch_for_dedup(&self, scope: u64, segs: &[lunix_format::SegId]) {
+        self.inner.vouch_for_dedup(scope, segs)
     }
     fn dedup_scope(&self) -> u64 {
         self.inner.dedup_scope()

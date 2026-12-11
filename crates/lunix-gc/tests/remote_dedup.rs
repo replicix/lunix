@@ -175,7 +175,7 @@ fn dedup_into_vouched_tip_live_segment_allowed() {
         );
         assert_eq!(v.len(), 1);
         let segs: Vec<SegId> = v.iter().collect();
-        r.ix().vouch_for_dedup(&segs);
+        r.ix().vouch_for_dedup(r.ix().dedup_scope(), &segs);
         assert_eq!(dedup_gate(Epoch(3), hinted, &v), Dedup::HitVouched);
         assert!(r.hit(1), "{}: a vouched segment must dedup", r.name);
         assert!(!r.hit(2), "{}: an unvouched segment stays a miss", r.name);
@@ -204,12 +204,14 @@ fn dedup_into_segment_live_only_in_old_full_is_miss() {
         // A mark that began before the own EPOCH vouches nothing at all.
         let early = Vouched::from_tip(Epoch(3), MarkStart::Before, tip);
         assert!(early.is_empty());
-        r.ix().vouch_for_dedup(&early.iter().collect::<Vec<_>>());
+        r.ix()
+            .vouch_for_dedup(r.ix().dedup_scope(), &early.iter().collect::<Vec<_>>());
         assert!(!r.hit(3), "{}: a mark before the EPOCH vouched", r.name);
         // The mark after it vouches the confirmed hint target only.
         let v = Vouched::from_tip(Epoch(3), MarkStart::AfterEpochConfirmed, tip);
         assert_eq!(v.len(), 1);
-        r.ix().vouch_for_dedup(&v.iter().collect::<Vec<_>>());
+        r.ix()
+            .vouch_for_dedup(r.ix().dedup_scope(), &v.iter().collect::<Vec<_>>());
         assert!(r.hit(3), "{}", r.name);
         assert!(!r.hit(1), "{}: live only in an old FULL", r.name);
         assert!(!r.hit(2), "{}: footer not confirmed", r.name);
@@ -231,7 +233,7 @@ fn vouch_is_by_tip_hint_not_by_index_copy() {
         // The index prefers Y (the newest insert): allowed.
         r.put(1, x);
         r.put(1, y);
-        r.ix().vouch_for_dedup(&segs);
+        r.ix().vouch_for_dedup(r.ix().dedup_scope(), &segs);
         let got = r.ix().get_for_dedup(&cid(1)).expect("dedup");
         assert_eq!(got.map(|h| h.hint.seg), Some(y), "{}", r.name);
 
@@ -260,7 +262,8 @@ fn restart_resets_the_scope() {
         let x = seg(1, 2);
         r.put(1, x);
         let v = Vouched::from_tip(Epoch(3), MarkStart::AfterEpochConfirmed, [confirmed(x)]);
-        r.ix().vouch_for_dedup(&v.iter().collect::<Vec<_>>());
+        r.ix()
+            .vouch_for_dedup(r.ix().dedup_scope(), &v.iter().collect::<Vec<_>>());
         assert!(r.hit(1), "{}: vouched before the restart", r.name);
         r.restart(x, 3);
         // The restarted open is scoped again, and the vouch of the earlier
@@ -299,5 +302,100 @@ fn index_open_with_backend_is_gated_before_any_call() {
             let plain = LsmIndex::open(r.dir.path(), r.ids.clone(), IdLen::Sixteen).expect("open");
             assert_eq!(plain.dedup_scope(), 0);
         }
+    }
+}
+
+/// Every point of a grid (scopes 0 to 4, copy epochs 0 to 3, four tip hint
+/// sets) answers as `dedup_gate` says, so the contract mirror is pinned at
+/// every point, scope 0 included.
+#[test]
+fn both_indexes_match_dedup_gate_on_a_grid() {
+    for r in Rig::both(0) {
+        let copies: Vec<(u8, SegId)> = (0..4u64)
+            .flat_map(|e| (1..=2u64).map(move |n| (e, n)))
+            .enumerate()
+            .map(|(i, (e, n))| (u8::try_from(i).expect("small") + 1, seg(e, n)))
+            .collect();
+        for (n, s) in &copies {
+            r.put(*n, *s);
+        }
+        let tips: [Vec<TipHint>; 4] = [
+            vec![],
+            vec![confirmed(seg(0, 1))],
+            vec![confirmed(seg(1, 2)), confirmed(seg(2, 1))],
+            copies.iter().map(|(_, s)| confirmed(*s)).collect(),
+        ];
+        let (mut hits, mut misses) = (0, 0);
+        for scope in 0..=4u64 {
+            r.ix().set_dedup_scope(scope);
+            for tip in &tips {
+                let v = Vouched::from_tip(
+                    Epoch(scope),
+                    MarkStart::AfterEpochConfirmed,
+                    tip.iter().copied(),
+                );
+                r.ix().vouch_for_dedup(scope, &v.iter().collect::<Vec<_>>());
+                assert_matches_gate(&r, scope, &copies, &v);
+                for (n, _) in &copies {
+                    if r.hit(*n) {
+                        hits += 1;
+                    } else {
+                        misses += 1;
+                    }
+                }
+            }
+        }
+        assert!(hits > 0 && misses > 0, "{}: both answers reached", r.name);
+    }
+}
+
+/// A lookup racing a raise and a vouch swap never sees the new scope with the
+/// old set. The writer vouches only at even scopes; at an odd scope the set
+/// is empty, so a lookup that saw one odd scope before and after must miss.
+/// The assertion is deterministic; whether a broken lock order is caught on
+/// a run is not.
+#[test]
+fn lookup_racing_a_raise_never_sees_the_old_set() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    for r in Rig::both(0) {
+        let x = seg(1, 1);
+        r.put(1, x);
+        let stop = AtomicBool::new(false);
+        let ix = r.ix();
+        std::thread::scope(|sc| {
+            sc.spawn(|| {
+                for s in 2..4000u64 {
+                    ix.set_dedup_scope(s);
+                    if s % 2 == 0 {
+                        ix.vouch_for_dedup(s, &[x]);
+                    }
+                }
+                stop.store(true, Ordering::SeqCst);
+            });
+            while !stop.load(Ordering::SeqCst) {
+                let before = ix.dedup_scope();
+                let hit = ix.get_for_dedup(&cid(1)).expect("dedup").is_some();
+                let after = ix.dedup_scope();
+                if before == after && before % 2 == 1 {
+                    assert!(!hit, "{}: scope {before} was never vouched", r.name);
+                }
+            }
+        });
+    }
+}
+
+/// A vouch of an earlier scope delivered after a raise installs nothing.
+#[test]
+fn stale_scope_vouch_after_a_raise_is_dropped() {
+    for r in Rig::both(3) {
+        let x = seg(1, 1);
+        r.put(1, x);
+        let v = Vouched::from_tip(Epoch(3), MarkStart::AfterEpochConfirmed, [confirmed(x)]);
+        let segs: Vec<SegId> = v.iter().collect();
+        r.ix().vouch_for_dedup(3, &segs);
+        assert!(r.hit(1), "{}", r.name);
+        r.ix().set_dedup_scope(5);
+        r.ix().vouch_for_dedup(3, &segs);
+        assert!(!r.hit(1), "{}: a stale vouch passed", r.name);
     }
 }

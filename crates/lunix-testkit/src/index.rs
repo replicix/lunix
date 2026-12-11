@@ -316,9 +316,13 @@ impl ChunkIndex for MemIndex {
         }
     }
 
-    fn vouch_for_dedup(&self, segs: &[SegId]) {
-        // Replace, not add (see `LsmIndex`).
-        *lock(&self.vouched) = segs.iter().copied().collect();
+    fn vouch_for_dedup(&self, scope: u64, segs: &[SegId]) {
+        // Replace, and drop a mark of another scope (see `LsmIndex`).
+        let mut vouched = lock(&self.vouched);
+        if self.scope.load(Ordering::SeqCst) != scope {
+            return;
+        }
+        *vouched = segs.iter().copied().collect();
     }
 
     fn dedup_scope(&self) -> u64 {

@@ -190,6 +190,12 @@ macro_rules! contract_index_suite {
                     rebuild_equals_incremental,
                     dedup_scope_starts_at_zero_and_only_rises,
                     dedup_scope_does_not_touch_reads,
+                    dedup_follows_the_gate,
+                    vouch_replaces_the_previous_mark,
+                    raising_the_scope_drops_the_vouch,
+                    vouch_is_by_the_answered_copy,
+                    condemned_beats_the_vouch,
+                    stale_scope_vouch_is_dropped,
                 ]
             );
         }

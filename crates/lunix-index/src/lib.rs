@@ -1075,11 +1075,16 @@ impl ChunkIndex for LsmIndex {
         }
     }
 
-    fn vouch_for_dedup(&self, segs: &[SegId]) {
+    fn vouch_for_dedup(&self, scope: u64, segs: &[SegId]) {
         // Replace, not add: the set is what one tip root hinted into at one
         // mark. A later tip that stopped hinting into a segment is no
-        // evidence for it, and the mark may then judge it dead.
+        // evidence for it, and the mark may then judge it dead. A mark of
+        // another scope is dropped: the check and the swap are under the one
+        // lock `set_dedup_scope` raises under.
         let mut vouched = self.vouched.lock().unwrap_or_else(|p| p.into_inner());
+        if self.scope.load(Ordering::SeqCst) != scope {
+            return;
+        }
         *vouched = segs.iter().copied().collect();
     }
 

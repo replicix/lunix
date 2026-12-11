@@ -7,7 +7,7 @@ use lunix_gc::remote::gate::{
     decide, Authority, Condition, Decision, GraceState, Hints, Inputs, Listing, Recheck, Subject,
 };
 use lunix_gc::remote::orphan::{above_mark, orphans};
-use lunix_gc::remote::runs::{judge, Installed, Keep, NamedByFull, RunVerdict};
+use lunix_gc::remote::runs::{judge, InFlight, Installed, Keep, NamedByFull, RunVerdict};
 use lunix_iface::index::IndexMode;
 
 fn id(epoch: u64, counter: u64) -> ObjId {
@@ -174,28 +174,54 @@ fn bucket_only_run_is_a_candidate_only_when_unreferenced() {
     let orphan = above_mark(Some(&r), mark(), id(0, 50));
     let current = above_mark(Some(&r), mark(), id(2, 3));
     assert_eq!(
-        judge(Installed::No, NamedByFull::No, below),
+        judge(Installed::No, NamedByFull::No, InFlight::No, below),
         RunVerdict::Candidate(Subject::Run { above: below })
     );
     assert_eq!(
-        judge(Installed::No, NamedByFull::No, orphan),
+        judge(Installed::No, NamedByFull::No, InFlight::No, orphan),
         RunVerdict::Candidate(Subject::Run { above: orphan })
     );
     // Each reason to keep alone.
     assert_eq!(
-        judge(Installed::Yes, NamedByFull::No, below),
+        judge(Installed::Yes, NamedByFull::No, InFlight::No, below),
         RunVerdict::Keep(Keep::Installed)
     );
     assert_eq!(
-        judge(Installed::No, NamedByFull::Yes, below),
+        judge(Installed::No, NamedByFull::Yes, InFlight::No, below),
         RunVerdict::Keep(Keep::Named)
     );
     assert_eq!(
-        judge(Installed::No, NamedByFull::No, current),
+        judge(Installed::No, NamedByFull::No, InFlight::No, current),
         RunVerdict::Keep(Keep::AboveMark)
     );
+    // This engine's own output, not installed yet: kept whatever the mark
+    // says, also at or below it (a commit raised the mark past its id).
+    for class in [below, orphan, current] {
+        assert_eq!(
+            judge(Installed::No, NamedByFull::No, InFlight::Yes, class),
+            RunVerdict::Keep(Keep::InFlight)
+        );
+    }
+    // The state exists: without the in-flight fact it is a candidate.
+    assert!(matches!(
+        judge(Installed::No, NamedByFull::No, InFlight::No, below),
+        RunVerdict::Candidate(_)
+    ));
+    // A FULL that did not read: no verdict, for every class.
+    for class in [below, orphan, current] {
+        assert_eq!(
+            judge(Installed::No, NamedByFull::Unread, InFlight::No, class),
+            RunVerdict::Wait
+        );
+    }
+    // An installed run is kept even when the FULLs did not read.
+    assert_eq!(
+        judge(Installed::Yes, NamedByFull::Unread, InFlight::No, below),
+        RunVerdict::Keep(Keep::Installed)
+    );
     // A candidate still has to pass the grace and recheck.
-    let RunVerdict::Candidate(s) = judge(Installed::No, NamedByFull::No, orphan) else {
+    let RunVerdict::Candidate(s) = judge(Installed::No, NamedByFull::No, InFlight::No, orphan)
+    else {
         panic!("a candidate");
     };
     assert_eq!(

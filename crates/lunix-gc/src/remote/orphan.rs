@@ -18,6 +18,12 @@ use super::epoch::{AboveMark, HighWaterMark, OrphanRule};
 /// `None` is "no confirmed token" ([`RemoteHalf::orphan_rule`] is `None`): the
 /// phase 1 rule applies, nothing above the mark is released (C4).
 ///
+/// `mark` is read only without a rule. With a rule, the rule's own mark
+/// decides: `RemoteHalf::orphan_rule(mark)` builds the rule from the same
+/// mark the caller passes, so the two agree by construction (a rule built
+/// from another mark would be the caller's bug, and the rule is the one in
+/// force).
+///
 /// [`RemoteHalf::orphan_rule`]: super::ports::RemoteHalf::orphan_rule
 pub fn above_mark(rule: Option<&OrphanRule>, mark: HighWaterMark, id: ObjId) -> AboveMark {
     match rule {

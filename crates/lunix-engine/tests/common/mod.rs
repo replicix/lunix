@@ -709,8 +709,8 @@ impl ChunkIndex for GIndex {
     fn set_dedup_scope(&self, epoch: u64) {
         self.0.set_dedup_scope(epoch)
     }
-    fn vouch_for_dedup(&self, segs: &[lunix_format::SegId]) {
-        self.0.vouch_for_dedup(segs)
+    fn vouch_for_dedup(&self, scope: u64, segs: &[lunix_format::SegId]) {
+        self.0.vouch_for_dedup(scope, segs)
     }
     fn dedup_scope(&self) -> u64 {
         self.0.dedup_scope()

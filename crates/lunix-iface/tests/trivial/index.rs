@@ -67,11 +67,20 @@ impl TIndex {
 
 impl ChunkIndex for TIndex {
     fn set_dedup_scope(&self, epoch: u64) {
-        self.scope
-            .fetch_max(epoch, std::sync::atomic::Ordering::SeqCst);
+        let mut vouched = lock(&self.vouched);
+        if self
+            .scope
+            .fetch_max(epoch, std::sync::atomic::Ordering::SeqCst)
+            < epoch
+        {
+            vouched.clear();
+        }
     }
-    fn vouch_for_dedup(&self, segs: &[SegId]) {
-        lock(&self.vouched).extend(segs.iter().copied());
+    fn vouch_for_dedup(&self, scope: u64, segs: &[SegId]) {
+        let mut vouched = lock(&self.vouched);
+        if self.scope.load(std::sync::atomic::Ordering::SeqCst) == scope {
+            *vouched = segs.iter().copied().collect();
+        }
     }
     fn dedup_scope(&self) -> u64 {
         self.scope.load(std::sync::atomic::Ordering::SeqCst)
@@ -80,6 +89,11 @@ impl ChunkIndex for TIndex {
         Ok(self
             .current(id)
             .filter(|(h, _)| !lock(&self.persisted).condemned.contains(&h.seg))
+            .filter(|(h, _)| {
+                let vouched = lock(&self.vouched);
+                h.seg.epoch() >= self.scope.load(std::sync::atomic::Ordering::SeqCst)
+                    || vouched.contains(&h.seg)
+            })
             .map(|(hint, confirm)| DedupHit { hint, confirm }))
     }
     fn get(&self, id: &ChunkId) -> Result<Option<IndexedChunk>> {

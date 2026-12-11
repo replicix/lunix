@@ -26,6 +26,18 @@ pub enum NamedByFull {
     Yes,
     /// None does.
     No,
+    /// A FULL of the roots could not be read: nothing is known, no call.
+    Unread,
+}
+
+/// Whether the run is output of this engine that the manifest has not
+/// installed yet (a merge output of the mark's `outputs`, C3).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum InFlight {
+    /// It is in `outputs`.
+    Yes,
+    /// It is not.
+    No,
 }
 
 /// Why the sweep leaves a run alone.
@@ -35,6 +47,8 @@ pub enum Keep {
     Installed,
     /// A FULL names it.
     Named,
+    /// This engine's own output, not installed yet.
+    InFlight,
     /// An id above the mark that no rule releases ([`AboveMark`]).
     AboveMark,
 }
@@ -44,17 +58,30 @@ pub enum Keep {
 pub enum RunVerdict {
     /// Leave it.
     Keep(Keep),
+    /// A FULL could not be read: decide again at a later pass.
+    Wait,
     /// It may be condemned; the normal grace, recheck and delete path judges
     /// it, [`Subject::Run`] carries the class.
     Candidate(Subject),
 }
 
-/// Judges one listed run.
-pub fn judge(installed: Installed, named: NamedByFull, above: AboveMark) -> RunVerdict {
-    match (installed, named) {
-        (Installed::Yes, _) => RunVerdict::Keep(Keep::Installed),
-        (Installed::No, NamedByFull::Yes) => RunVerdict::Keep(Keep::Named),
-        (Installed::No, NamedByFull::No) if above.keeps() => RunVerdict::Keep(Keep::AboveMark),
-        (Installed::No, NamedByFull::No) => RunVerdict::Candidate(Subject::Run { above }),
+/// Judges one listed run. `installed` and `named` are read again at the
+/// recheck (E-h).
+pub fn judge(
+    installed: Installed,
+    named: NamedByFull,
+    in_flight: InFlight,
+    above: AboveMark,
+) -> RunVerdict {
+    match (installed, in_flight) {
+        (Installed::Yes, _) => return RunVerdict::Keep(Keep::Installed),
+        (Installed::No, InFlight::Yes) => return RunVerdict::Keep(Keep::InFlight),
+        (Installed::No, InFlight::No) => {}
+    }
+    match named {
+        NamedByFull::Yes => RunVerdict::Keep(Keep::Named),
+        NamedByFull::Unread => RunVerdict::Wait,
+        NamedByFull::No if above.keeps() => RunVerdict::Keep(Keep::AboveMark),
+        NamedByFull::No => RunVerdict::Candidate(Subject::Run { above }),
     }
 }

@@ -167,12 +167,21 @@ pub trait ChunkIndex: Send + Sync {
     fn set_dedup_scope(&self, epoch: u64);
 
     /// Vouches for `segs`: a dedup hit in one of them is allowed whatever its
-    /// epoch. The caller passes only segments the tip's entries hint into,
-    /// with the id confirmed in the footer, from a mark that began after its
-    /// own EPOCH was confirmed. The set only grows within the tenure (a
-    /// segment that dies is condemned, which `get_for_dedup` filters on its
-    /// own). Memory only. No default body, as for `set_dedup_scope`.
-    fn vouch_for_dedup(&self, segs: &[SegId]);
+    /// epoch. The caller passes **the whole set of one complete mark**, never
+    /// a delta: the segments the tip root's entries hint into, with the id
+    /// confirmed in the footer, from a mark that began after its own EPOCH
+    /// was confirmed. Each call **replaces** the set of the last mark, so a
+    /// segment the later tip no longer hints into stops being vouched (a
+    /// segment that dies is also condemned, which `get_for_dedup` filters on
+    /// its own). A real raise of the scope ([`set_dedup_scope`](Self::set_dedup_scope))
+    /// clears the set.
+    ///
+    /// `scope` is the scope the mark was computed under. When it is not the
+    /// scope in force ([`dedup_scope`](Self::dedup_scope)) the call is
+    /// dropped: a vouch of an earlier tenure, delivered after a raise, must
+    /// not pass as one of the new tenure. Memory only. No default body, as
+    /// for `set_dedup_scope`.
+    fn vouch_for_dedup(&self, scope: u64, segs: &[SegId]);
 
     /// The dedup scope in force: 0 until raised.
     fn dedup_scope(&self) -> u64;
