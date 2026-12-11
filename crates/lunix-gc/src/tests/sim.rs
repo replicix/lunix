@@ -365,6 +365,15 @@ impl Shadowed<'_> {
 }
 
 impl ChunkIndex for Shadowed<'_> {
+    fn set_dedup_scope(&self, epoch: u64) {
+        self.inner.set_dedup_scope(epoch)
+    }
+    fn vouch_for_dedup(&self, scope: u64, segs: &[lunix_format::SegId]) {
+        self.inner.vouch_for_dedup(scope, segs)
+    }
+    fn dedup_scope(&self) -> u64 {
+        self.inner.dedup_scope()
+    }
     fn get_for_dedup(&self, id: &ChunkId) -> Result<Option<lunix_iface::index::DedupHit>> {
         self.inner.get_for_dedup(id)
     }

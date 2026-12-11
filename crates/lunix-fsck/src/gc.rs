@@ -537,7 +537,7 @@ fn recount(view: &GcView<'_>, facts: &Facts, roots: &[Root]) -> Result<BTreeMap<
             if failed.is_some() {
                 return;
             }
-            if let Err(err) = resolve_one(view, facts, lean, e, &mut live) {
+            if let Err(err) = resolve_one(view.index, facts, lean, e, &mut live) {
                 failed = Some(err);
             }
         })?;
@@ -558,7 +558,7 @@ fn recount(view: &GcView<'_>, facts: &Facts, roots: &[Root]) -> Result<BTreeMap<
 
 /// One entry of [`recount`]: the extents it keeps live.
 fn resolve_one(
-    view: &GcView<'_>,
+    index: &dyn ChunkIndex,
     facts: &Facts,
     lean: bool,
     e: &DataEntry,
@@ -573,15 +573,23 @@ fn resolve_one(
         return Ok(());
     }
     match footer_id(facts, &hint).filter(|id| e.prefix.matches(id)) {
-        Some(id) => match view.index.get(&id)? {
+        Some(id) => match index.get(&id)? {
             Some(c) if c.hint == hint => add(hint),
             Some(c) if footer_id(facts, &c.hint) == Some(id) => add(c.hint),
             _ => add(hint),
         },
         None => {
-            let cands = match view.index.get_by_prefix(&e.prefix) {
+            let cands = match index.get_by_prefix(&e.prefix) {
                 Ok(c) => c,
-                Err(err) if err.kind() == ErrorKind::Unsupported => Vec::new(),
+                // Not "no candidates": the recount would then agree with a
+                // mark that lost the copy. `Corrupt` is also what the engine
+                // does not drop silently.
+                Err(err) if err.kind() == ErrorKind::Unsupported => {
+                    return Err(Error::Corrupt {
+                        what: "index",
+                        detail: "prefix lookup unsupported on a volume with id prefixes",
+                    });
+                }
                 Err(err) => return Err(err),
             };
             let mut found = false;
@@ -833,5 +841,42 @@ mod tests {
             body: vec![1, 2, 3],
         };
         assert!(condemned_ids(&bad).is_empty());
+    }
+
+    /// Review 50: an index that cannot answer a prefix lookup on a volume that
+    /// has id prefixes must fail the recount. Read as "no candidates", the
+    /// recount would agree with a mark that lost the last copy of a chunk.
+    #[test]
+    fn resolve_one_fails_closed_when_the_index_cannot_answer_a_prefix() {
+        use lunix_format::IdPrefix;
+        let dir = tempfile::tempdir().expect("dir");
+        let ids = Arc::new(lunix_testkit::MemIds::new());
+        let lean = LsmIndex::open(dir.path(), ids, IdLen::Zero).expect("open");
+        let prefix = IdPrefix::of(&ChunkId([7; 32]), IdLen::Sixteen);
+        assert_eq!(
+            lean.get_by_prefix(&prefix)
+                .expect_err("state exists")
+                .kind(),
+            ErrorKind::Unsupported,
+            "the index answers Unsupported to a prefix"
+        );
+        // The hinted segment is not in the facts, so the footer cannot
+        // confirm the hint and the entry goes to the prefix lookup.
+        let e = DataEntry {
+            lineage: Default::default(),
+            seg: ObjId::from_raw(3).expect("id"),
+            off: 0,
+            clen: 10,
+            prefix,
+        };
+        let mut live = BTreeMap::new();
+        let err = resolve_one(&lean, &Facts::default(), false, &e, &mut live)
+            .expect_err("a stale hint over an index that cannot resolve it");
+        assert_eq!(err.kind(), ErrorKind::Corrupt, "{err}");
+        assert!(
+            err.to_string().contains("prefix lookup unsupported"),
+            "{err}"
+        );
+        assert!(live.is_empty(), "nothing was counted live");
     }
 }

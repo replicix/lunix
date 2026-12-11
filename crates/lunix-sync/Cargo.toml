@@ -19,6 +19,14 @@ crashpoints = ["lunix-iface/crashpoints"]
 # own tests turn it on through the dev-dependency below.
 testsupport = []
 
+# Shared fixtures of the reaper tests, included with `mod reap_common;` by the
+# reap_* test files; it is not a test binary of its own (it needs its parent's
+# chain_common and lease_common modules).
+[[test]]
+name = "reap_common"
+path = "tests/reap_common.rs"
+test = false
+
 [dependencies]
 lunix-format.workspace = true
 lunix-iface.workspace = true
@@ -27,6 +35,11 @@ lunix-s3.workspace = true
 # import builds a local volume directory and seeds its lazy index.
 lunix-store.workspace = true
 lunix-index.workspace = true
+# reap implements the gc ports (CommitKinds, OwnEpoch) and sizes its queue by
+# the condemned list's own bound; lunix-gc itself stays free of lunix-sync.
+lunix-gc.workspace = true
+# the prep and stage C of a delete call the tier's delete seams (RC1).
+lunix-cache.workspace = true
 bytes.workspace = true
 futures.workspace = true
 tokio.workspace = true
@@ -41,10 +54,7 @@ blake3.workspace = true
 # cycle on itself is how cargo turns a feature on for the crate's own tests).
 lunix-sync = { path = ".", features = ["testsupport"] }
 lunix-s3fault.workspace = true
-# The import tests open the engine over the tier (TieredSegments).
-lunix-cache.workspace = true
 lunix-testkit.workspace = true
-lunix-gc.workspace = true
 lunix-map.workspace = true
 # The backendadd tests run the real engine as the local volume (M9).
 lunix-engine.workspace = true

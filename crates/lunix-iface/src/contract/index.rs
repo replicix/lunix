@@ -401,6 +401,301 @@ pub fn delete_run_never_fails_a_lookup_in_flight<F: IndexFixture>(f: &mut F) {
         .any(|r| r.id == victim.id));
 }
 
+// ---- the dedup scope (M14): run the suite with `contract_index_dedup_suite!`
+
+/// The scope starts at 0 and only rises: a lower or equal value changes
+/// nothing, and a reopen starts again (memory only).
+pub fn dedup_scope_starts_at_zero_and_only_rises<F: IndexFixture>(f: &mut F) {
+    assert_eq!(f.index().dedup_scope(), 0);
+    f.index().set_dedup_scope(5);
+    assert_eq!(f.index().dedup_scope(), 5);
+    f.index().set_dedup_scope(3);
+    assert_eq!(f.index().dedup_scope(), 5, "a lower scope was taken");
+    f.index().set_dedup_scope(5);
+    assert_eq!(f.index().dedup_scope(), 5);
+    f.index().set_dedup_scope(9);
+    assert_eq!(f.index().dedup_scope(), 9);
+    f.reopen();
+    assert_eq!(f.index().dedup_scope(), 0, "the scope is memory only");
+}
+
+/// The scope and the vouch list gate dedup alone: lookups for reads and GC
+/// still return the entry, and vouching does not move the scope.
+pub fn dedup_scope_does_not_touch_reads<F: IndexFixture>(f: &mut F) {
+    let ix = f.index();
+    ix.insert(id(1), hint(1, 0)).expect("insert");
+    ix.insert(id(2), hint(2, 0)).expect("insert");
+    ix.set_dedup_scope(5);
+    ix.vouch_for_dedup(ix.dedup_scope(), &[]);
+    ix.vouch_for_dedup(ix.dedup_scope(), &[seg(2), seg(2)]);
+    assert_eq!(ix.dedup_scope(), 5, "vouching moved the scope");
+    for n in [1, 2] {
+        let got = ix.get(&id(n)).expect("get").expect("entry");
+        assert_eq!(got.hint, hint(u64::from(n), 0));
+    }
+    let many = ix.get_many(&[id(1), id(2)]).expect("get_many");
+    assert!(many.iter().all(Option::is_some), "get_many is not gated");
+    let p = IdPrefix::of(&id(1), IdLen::Sixteen);
+    assert_eq!(ix.get_by_prefix(&p).expect("prefix").len(), 1);
+    // A segment of the scope's epoch or later is never behind the gate.
+    let late = ObjId::new(5, 1).expect("id");
+    ix.insert(
+        id(3),
+        Hint {
+            seg: late,
+            off: 0,
+            clen: 500,
+        },
+    )
+    .expect("insert");
+    assert!(ix.get_for_dedup(&id(3)).expect("dedup").is_some());
+}
+
+/// An id of epoch `e`, counter `n`.
+fn seg_in(e: u64, n: u64) -> SegId {
+    ObjId::new(e, n).expect("id")
+}
+
+/// The reference predicate of the gate, as `lunix_gc::remote::vouch::dedup_gate`
+/// states it (that crate sits above this one; its tests run both indexes
+/// against the original, which pins this copy).
+fn gate_allows(scope: u64, copy: SegId, vouched: &[SegId]) -> bool {
+    copy.epoch() >= scope || vouched.contains(&copy)
+}
+
+/// Dedup answers what the gate says for the copy the index holds: a copy of
+/// the scope's epoch or later hits; an earlier-epoch copy hits only when
+/// vouched. Checked over every scope, copy epoch and vouch set of a small
+/// grid, with the scope rising as it may.
+pub fn dedup_follows_the_gate<F: IndexFixture>(f: &mut F) {
+    let ix = f.index();
+    // One chunk per (epoch, counter) copy: epochs 0..=3, two segments each.
+    let copies: Vec<(ChunkId, SegId)> = (0..4u64)
+        .flat_map(|e| (1..=2u64).map(move |n| (e, n)))
+        .enumerate()
+        .map(|(i, (e, n))| (id(u8::try_from(i).expect("small") + 1), seg_in(e, n)))
+        .collect();
+    for (c, s) in &copies {
+        ix.insert(
+            *c,
+            Hint {
+                seg: *s,
+                off: 0,
+                clen: 500,
+            },
+        )
+        .expect("insert");
+    }
+    let vouch_sets: [Vec<SegId>; 4] = [
+        vec![],
+        vec![seg_in(0, 1)],
+        vec![seg_in(1, 2), seg_in(2, 1)],
+        copies.iter().map(|(_, s)| *s).collect(),
+    ];
+    let mut checked_hit = false;
+    let mut checked_miss = false;
+    for scope in 0..=4u64 {
+        ix.set_dedup_scope(scope);
+        assert_eq!(ix.dedup_scope(), scope);
+        for vouched in &vouch_sets {
+            ix.vouch_for_dedup(scope, vouched);
+            for (c, s) in &copies {
+                let allowed = gate_allows(scope, *s, vouched);
+                let got = ix.get_for_dedup(c).expect("dedup");
+                assert_eq!(
+                    got.is_some(),
+                    allowed,
+                    "scope {scope} copy {s:?} vouched {vouched:?}"
+                );
+                checked_hit |= allowed;
+                checked_miss |= !allowed;
+                // Reads are never gated.
+                assert!(ix.get(c).expect("get").is_some());
+            }
+        }
+    }
+    assert!(checked_hit && checked_miss, "the grid reached both answers");
+}
+
+/// A vouch is the set of one mark: the next call replaces it, so a segment
+/// the later tip no longer hints into stops being vouched.
+pub fn vouch_replaces_the_previous_mark<F: IndexFixture>(f: &mut F) {
+    let ix = f.index();
+    let (x, y) = (seg_in(1, 1), seg_in(1, 2));
+    for (n, s) in [(1u8, x), (2, y)] {
+        ix.insert(
+            id(n),
+            Hint {
+                seg: s,
+                off: 0,
+                clen: 500,
+            },
+        )
+        .expect("insert");
+    }
+    ix.set_dedup_scope(3);
+    ix.vouch_for_dedup(ix.dedup_scope(), &[x]);
+    assert!(ix.get_for_dedup(&id(1)).expect("dedup").is_some());
+    assert!(ix.get_for_dedup(&id(2)).expect("dedup").is_none());
+    ix.vouch_for_dedup(ix.dedup_scope(), &[y]);
+    assert!(
+        ix.get_for_dedup(&id(1)).expect("dedup").is_none(),
+        "the earlier mark's vouch outlived the mark"
+    );
+    assert!(ix.get_for_dedup(&id(2)).expect("dedup").is_some());
+    ix.vouch_for_dedup(ix.dedup_scope(), &[]);
+    assert!(ix.get_for_dedup(&id(2)).expect("dedup").is_none());
+}
+
+/// A real raise of the scope starts a new tenure: the vouch of the earlier
+/// scope proves nothing and is dropped. An equal or lower call keeps it.
+pub fn raising_the_scope_drops_the_vouch<F: IndexFixture>(f: &mut F) {
+    let ix = f.index();
+    let x = seg_in(1, 1);
+    ix.insert(
+        id(1),
+        Hint {
+            seg: x,
+            off: 0,
+            clen: 500,
+        },
+    )
+    .expect("insert");
+    ix.set_dedup_scope(3);
+    ix.vouch_for_dedup(ix.dedup_scope(), &[x]);
+    assert!(ix.get_for_dedup(&id(1)).expect("dedup").is_some());
+    ix.set_dedup_scope(3);
+    ix.set_dedup_scope(2);
+    assert!(
+        ix.get_for_dedup(&id(1)).expect("dedup").is_some(),
+        "an equal or lower call dropped the vouch"
+    );
+    ix.set_dedup_scope(4);
+    assert!(
+        ix.get_for_dedup(&id(1)).expect("dedup").is_none(),
+        "the vouch survived a raise"
+    );
+}
+
+/// A vouch computed under another scope than the one in force is dropped:
+/// one delivered after a raise (an earlier tenure's mark) or one claiming a
+/// scope the index has not reached. The current scope's vouch installs.
+pub fn stale_scope_vouch_is_dropped<F: IndexFixture>(f: &mut F) {
+    let ix = f.index();
+    let x = seg_in(1, 1);
+    ix.insert(
+        id(1),
+        Hint {
+            seg: x,
+            off: 0,
+            clen: 500,
+        },
+    )
+    .expect("insert");
+    ix.set_dedup_scope(3);
+    ix.vouch_for_dedup(3, &[x]);
+    assert!(ix.get_for_dedup(&id(1)).expect("dedup").is_some());
+    ix.set_dedup_scope(5);
+    // The mark of scope 3 arrives late, after the raise.
+    ix.vouch_for_dedup(3, &[x]);
+    assert!(
+        ix.get_for_dedup(&id(1)).expect("dedup").is_none(),
+        "a vouch of an earlier scope was installed after a raise"
+    );
+    ix.vouch_for_dedup(4, &[x]);
+    ix.vouch_for_dedup(9, &[x]);
+    assert!(
+        ix.get_for_dedup(&id(1)).expect("dedup").is_none(),
+        "a vouch of a scope other than the one in force was installed"
+    );
+    // The state exists: the scope in force installs.
+    ix.vouch_for_dedup(5, &[x]);
+    assert!(ix.get_for_dedup(&id(1)).expect("dedup").is_some());
+    // A stale call does not wipe the installed set either.
+    ix.vouch_for_dedup(3, &[]);
+    assert!(
+        ix.get_for_dedup(&id(1)).expect("dedup").is_some(),
+        "a dropped call changed the set"
+    );
+}
+
+/// The vouch is by the segment of the copy the index answers, not by the
+/// chunk id: one id inserted into X then Y answers Y (the newest copy), and
+/// vouching X, which holds the same id, does not let the hit through.
+pub fn vouch_is_by_the_answered_copy<F: IndexFixture>(f: &mut F) {
+    let ix = f.index();
+    let (x, y) = (seg_in(1, 1), seg_in(2, 1));
+    for s in [x, y] {
+        ix.insert(
+            id(1),
+            Hint {
+                seg: s,
+                off: 0,
+                clen: 500,
+            },
+        )
+        .expect("insert");
+    }
+    ix.set_dedup_scope(3);
+    let answered = ix.get(&id(1)).expect("get").expect("entry").hint.seg;
+    assert_eq!(answered, y, "the newest insert answers");
+    ix.vouch_for_dedup(ix.dedup_scope(), &[x]);
+    assert!(
+        ix.get_for_dedup(&id(1)).expect("dedup").is_none(),
+        "the vouch of another copy of the id let the hit through"
+    );
+    ix.vouch_for_dedup(ix.dedup_scope(), &[y]);
+    assert_eq!(
+        ix.get_for_dedup(&id(1)).expect("dedup").map(|h| h.hint.seg),
+        Some(y)
+    );
+}
+
+/// A condemned segment stays out of dedup however it is vouched.
+pub fn condemned_beats_the_vouch<F: IndexFixture>(f: &mut F) {
+    let ix = f.index();
+    let x = seg_in(1, 1);
+    ix.insert(
+        id(1),
+        Hint {
+            seg: x,
+            off: 0,
+            clen: 500,
+        },
+    )
+    .expect("insert");
+    ix.set_dedup_scope(3);
+    ix.vouch_for_dedup(ix.dedup_scope(), &[x]);
+    assert!(ix.get_for_dedup(&id(1)).expect("dedup").is_some());
+    ix.mark_condemned(x).expect("flag");
+    assert!(ix.get_for_dedup(&id(1)).expect("dedup").is_none());
+}
+
+/// Runs the dedup-scope suite:
+/// `contract_index_dedup_suite!(module_name, || fixture)`.
+#[macro_export]
+#[doc(hidden)]
+macro_rules! contract_index_dedup_suite {
+    ($m:ident, $make:expr) => {
+        mod $m {
+            use super::*;
+            $crate::__contract_index_lazy_tests!(
+                $make,
+                [
+                    dedup_scope_starts_at_zero_and_only_rises,
+                    dedup_scope_does_not_touch_reads,
+                    dedup_follows_the_gate,
+                    vouch_replaces_the_previous_mark,
+                    raising_the_scope_drops_the_vouch,
+                    vouch_is_by_the_answered_copy,
+                    condemned_beats_the_vouch,
+                    stale_scope_vouch_is_dropped,
+                ]
+            );
+        }
+    };
+}
+
 // ---- the lazy index (M13): run the suite with `contract_index_lazy_suite!`
 
 /// An index fixture that can also say what a run of the bucket looks like for

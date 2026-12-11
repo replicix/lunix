@@ -1401,6 +1401,65 @@ paths = [
   "crates/lunix-sync/src/reap/**",
   "docs/reference/gc.md",
   "tools/ownership.toml",
+  # M14 design rev 2 (L1, L2): collector hooks K1-K6, iface ports and index
+  # dedup scope, cache delete seams (L3), fsck rebuild guard (L4), docs (L5),
+  # M5 isolated-EPOCH test (L7), the reaper and run tests.
+  "crates/lunix-gc/Cargo.toml",
+  "crates/lunix-gc/src/collector.rs",
+  "crates/lunix-gc/src/mark.rs",
+  "crates/lunix-gc/src/compact.rs",
+  "crates/lunix-gc/src/config.rs",
+  "crates/lunix-gc/src/points.rs",
+  "crates/lunix-gc/tests/remote_common/**",
+  "crates/lunix-iface/src/gc.rs",
+  "crates/lunix-iface/src/store.rs",
+  "crates/lunix-iface/src/index.rs",
+  "crates/lunix-iface/src/contract/index.rs",
+  "crates/lunix-index/src/lib.rs",
+  "crates/lunix-index/tests/remote_*.rs",
+  "crates/lunix-testkit/src/index.rs",
+  "crates/lunix-cache/src/tier/mod.rs",
+  "crates/lunix-cache/src/tier/flight.rs",
+  "crates/lunix-cache/src/tier/core.rs",
+  "crates/lunix-cache/src/inventory/mod.rs",
+  "crates/lunix-cache/tests/remote_*.rs",
+  "crates/lunix-sync/Cargo.toml",
+  "crates/lunix-sync/tests/reap_*.rs",
+  "crates/lunix-sync/tests/chain_find_tip.rs",
+  "crates/lunix-sync/tests/chain_tip.rs",
+  "crates/lunix-fsck/src/repair.rs",
+  "crates/lunix-fsck/tests/repair.rs",
+  "docs/reference/on-disk-formats.md",
+  "docs/plans/v1/reports/p2-remotegc.md",
+  # L2 follow-up: test doubles implement the new ChunkIndex methods; the id
+  # allocators latch the open floor; the dedup suite joins the contract list.
+  "crates/lunix-iface/tests/trivial/index.rs",
+  "crates/lunix-iface/src/contract/mod.rs",
+  "crates/lunix-gc/src/tests/sim.rs",
+  "crates/lunix-gc/src/tests/scale.rs",
+  "crates/lunix-gc/src/tests/scenarios.rs",
+  "crates/lunix-engine/tests/common/mod.rs",
+  "crates/lunix-engine/tests/import_recover.rs",
+  "crates/lunix-sync/tests/import_warm.rs",
+  "crates/lunix-store/src/volume.rs",
+  "crates/lunix-testkit/src/store.rs",
+  # Run B: the reaper checks the lease side shares the backend clock.
+  "crates/lunix-sync/src/lease/state.rs",
+  # Review 45 S6: the backend's volume scope, read by the reaper.
+  "crates/lunix-s3/src/backend.rs",
+  "crates/lunix-s3/src/config.rs",
+  # Review 47 N8: refuse lunix-gc/mutate in lunixd builds.
+  "tools/check-features.sh",
+  # Run F: the committed fixture for the mutate refusal (review 47 N8).
+  "tools/tests/run.sh",
+  "tools/tests/fixtures/**",
+  # Review 50: stale lookup fails closed on Unsupported (mark and fsck recount).
+  "crates/lunix-fsck/src/gc.rs",
+  "crates/lunix-fsck/tests/stale_unsupported.rs",
+  # Run G: the rig Vol takes chunk size and crypto mode for the gate cells.
+  "crates/lunix-gc/tests/common/mod.rs",
+  # Review 50 N2: fsck names the index error in an unresolved finding.
+  "crates/lunix-fsck/src/resolve.rs",
 ]
 
 # M2b: the widening of the model (same crate as `model`, plus its report).

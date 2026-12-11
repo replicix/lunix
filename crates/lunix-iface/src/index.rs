@@ -153,6 +153,39 @@ pub trait ChunkIndex: Send + Sync {
     /// the moment of `mark_condemned` (also after a reopen).
     fn get_for_dedup(&self, id: &ChunkId) -> Result<Option<DedupHit>>;
 
+    /// Raises the dedup scope to `epoch`: the lease epoch of the tenure. A
+    /// dedup hit in a segment of an earlier epoch is only safe when the
+    /// segment is vouched for ([`vouch_for_dedup`](Self::vouch_for_dedup)),
+    /// because the objects of earlier tenures may be deleted from the bucket
+    /// by a collector that never saw this index (FZ9). The scope only rises:
+    /// a lower or equal `epoch` changes nothing. Memory only; a reopen starts
+    /// again from the epoch the open was given, or 0.
+    ///
+    /// There is **no default body**: an index that ignores the scope would
+    /// dedup into data nobody vouches for, so every implementation answers
+    /// (the contract tests run against each).
+    fn set_dedup_scope(&self, epoch: u64);
+
+    /// Vouches for `segs`: a dedup hit in one of them is allowed whatever its
+    /// epoch. The caller passes **the whole set of one complete mark**, never
+    /// a delta: the segments the tip root's entries hint into, with the id
+    /// confirmed in the footer, from a mark that began after its own EPOCH
+    /// was confirmed. Each call **replaces** the set of the last mark, so a
+    /// segment the later tip no longer hints into stops being vouched (a
+    /// segment that dies is also condemned, which `get_for_dedup` filters on
+    /// its own). A real raise of the scope ([`set_dedup_scope`](Self::set_dedup_scope))
+    /// clears the set.
+    ///
+    /// `scope` is the scope the mark was computed under. When it is not the
+    /// scope in force ([`dedup_scope`](Self::dedup_scope)) the call is
+    /// dropped: a vouch of an earlier tenure, delivered after a raise, must
+    /// not pass as one of the new tenure. Memory only. No default body, as
+    /// for `set_dedup_scope`.
+    fn vouch_for_dedup(&self, scope: u64, segs: &[SegId]);
+
+    /// The dedup scope in force: 0 until raised.
+    fn dedup_scope(&self) -> u64;
+
     /// The current copy of `id`, condemned or not (read fallback, GC liveness).
     fn get(&self, id: &ChunkId) -> Result<Option<IndexedChunk>>;
 
@@ -181,7 +214,10 @@ pub trait ChunkIndex: Send + Sync {
 
     /// Candidates whose id starts with `prefix`, condemned or not (stale-hint
     /// fallback, DESIGN section 7). The caller confirms each against the full
-    /// id. Volumes with `id_len = 0` have no prefix: `Unsupported`.
+    /// id. Volumes with `id_len = 0` have no prefix: `Unsupported`. A caller on a
+    /// volume that has prefixes must not read `Unsupported` as "no
+    /// candidates" (the last copy of a chunk would look unreferenced): it
+    /// fails closed.
     fn get_by_prefix(&self, prefix: &IdPrefix) -> Result<Vec<IndexedChunk>>;
 
     /// `get_by_prefix` for many prefixes in one call (the mark's batched

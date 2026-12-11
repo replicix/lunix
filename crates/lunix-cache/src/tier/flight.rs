@@ -130,51 +130,171 @@ pub(crate) type Payload = Result<Bytes, FlightError>;
 /// Which container a flight's segment generation is of.
 type SegKey = (Kind, u64);
 
+/// How far a delete of a segment got (see [`SegGens::mark_sent`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Mark {
+    /// The cache was retired; no DELETE of the object was sent. The mark can
+    /// be cancelled.
+    Marked,
+    /// A DELETE of the object may have reached the bucket. The mark can only
+    /// be cleared, and only once the object is known to be gone.
+    Sent,
+}
+
 #[derive(Debug, Default)]
 struct GenState {
     /// Tokens alive per segment.
     refs: HashMap<SegKey, usize>,
-    /// Segments `delete` was called on. A delete marks the segment for good:
-    /// the tokens taken before it are stale, and so are the ones taken after
-    /// it, because a fetch that starts after the delete but before the object
-    /// is gone from the bucket would otherwise persist a sidecar or slab
-    /// entries nobody ever drops (review 30 S7). Ids are not reused, so a mark
-    /// never blocks a live segment. One entry per deleted segment of this
-    /// tier's life; carry item 12 of the report (M14) names the bound.
-    deleted: HashSet<SegKey>,
+    /// Segments whose cache was retired (`delete`, `retire_cache`). The
+    /// tokens taken before the mark are stale, and so are the ones taken
+    /// after it, because a fetch that starts after the retire but before the
+    /// object is gone from the bucket would otherwise persist a sidecar or
+    /// slab entries nobody ever drops (review 30 S7). `delete` leaves the
+    /// mark for the tier's life (nothing there removes the object); the
+    /// remote delete clears it after the object is gone
+    /// ([`clear`](SegGens::clear)) or cancels it before anything was sent
+    /// ([`cancel`](SegGens::cancel)). Ids are not reused, so a mark never
+    /// blocks a live segment.
+    marks: HashMap<SegKey, Mark>,
+    /// Marks put on a key since its last clear, kept while a token of the key
+    /// may be alive: a token carries the value it saw, and is stale when the
+    /// key has moved on. So a token taken before a bump stays stale after a
+    /// cancel (an evict ticket that wrote its sidecar before the retire must
+    /// not commit after the cancel). An entry is dropped when its key has no
+    /// mark and no live token.
+    gens: HashMap<SegKey, u64>,
+    /// Marks cleared since the running inventory rebuild began (`Some` only
+    /// while one runs). A LIST page read before the object's DELETE landed
+    /// must not give the rebuild a record of it, and by the time the rebuild
+    /// persists, the mark may be gone.
+    cleared_in_rebuild: Option<HashSet<SegKey>>,
 }
 
 /// Per-segment delete marks, and the claims of the flights that hold a
 /// segment. A flight's late insert checks its token under the persist gate
 /// (N11).
+///
+/// Lock order: this mutex is a leaf. The inventory's write lock may be held
+/// when it is taken (the rebuild's skip), never the other way round.
 #[derive(Debug, Default)]
 pub(crate) struct SegGens {
     m: Mutex<GenState>,
 }
 
 impl SegGens {
-    /// A token for `key`, current until the segment is [`bump`](Self::bump)ed
-    /// (and stale from the start when it already was).
+    /// A token for `key`, current until the segment is marked, and never
+    /// current again once it was ([`bump`](Self::bump)ed since the token was
+    /// taken); stale from the start when it is marked. A token taken while a
+    /// mark stands is current again after a [`cancel`](Self::cancel): it did
+    /// no work under the mark (every persist step checks it first), and the
+    /// segment stays. A token taken before the mark is not.
     pub(crate) fn token(self: &Arc<Self>, key: SegKey) -> SegToken {
-        {
+        let gen = {
             let mut m = lock(&self.m);
             let n = m.refs.entry(key).or_insert(0);
             *n = n.saturating_add(1);
-        }
+            m.gens.get(&key).copied().unwrap_or(0)
+        };
         SegToken {
             gens: Arc::clone(self),
             key,
+            gen,
         }
     }
 
-    /// Marks `key` deleted: every token of it, past and future, is stale.
+    /// Marks `key`: every token of it taken before, and every token taken
+    /// while the mark stands, is stale. A mark that already stands (also a
+    /// `Sent` one) is kept as it is.
     pub(crate) fn bump(&self, key: SegKey) {
-        lock(&self.m).deleted.insert(key);
+        let mut guard = lock(&self.m);
+        let st = &mut *guard;
+        if let std::collections::hash_map::Entry::Vacant(e) = st.marks.entry(key) {
+            e.insert(Mark::Marked);
+            let g = st.gens.entry(key).or_insert(0);
+            *g = g.saturating_add(1);
+        }
     }
 
-    /// True when `delete` was called on `key`: its tokens are stale for good.
+    /// Records that a DELETE of the object of `key` is about to be sent: the
+    /// mark becomes `Sent` and [`cancel`](Self::cancel) refuses it from now
+    /// on. Written before the send, so a crash or an ambiguous answer after
+    /// it leaves the fact in place for the life of the process. Only a
+    /// standing mark can become `Sent` (one lock for the test and the
+    /// change): with none it changes nothing and answers `false`, because a
+    /// first mark made here would skip the removals of `retire_cache`.
+    #[must_use]
+    pub(crate) fn mark_sent(&self, key: SegKey) -> bool {
+        match lock(&self.m).marks.get_mut(&key) {
+            Some(mark) => {
+                *mark = Mark::Sent;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// True while `key` is marked: its tokens are stale.
     pub(crate) fn is_deleted(&self, key: SegKey) -> bool {
-        lock(&self.m).deleted.contains(&key)
+        lock(&self.m).marks.contains_key(&key)
+    }
+
+    /// Removes the mark of `key` after its object is gone from the bucket,
+    /// and only when no token of `key` is alive. A token is current when its
+    /// key is not marked and has not moved on, so removing the mark under a
+    /// live token taken before the bump could make that flight current again
+    /// and let its late insert persist. Returns whether no mark of `key`
+    /// remains; `false` leaves it for a later call.
+    #[must_use]
+    pub(crate) fn clear(&self, key: SegKey) -> bool {
+        let mut m = lock(&self.m);
+        if m.refs.contains_key(&key) {
+            return false;
+        }
+        m.gens.remove(&key);
+        if m.marks.remove(&key).is_some() {
+            if let Some(c) = m.cleared_in_rebuild.as_mut() {
+                c.insert(key);
+            }
+        }
+        true
+    }
+
+    /// Removes the mark of `key` for a segment that stays: nothing was sent
+    /// to the bucket, so new tokens are current again. Refused (`false`, the
+    /// mark stays) once [`mark_sent`](Self::mark_sent) was called for `key`.
+    /// Tokens taken before the mark stay stale.
+    #[must_use]
+    pub(crate) fn cancel(&self, key: SegKey) -> bool {
+        let mut m = lock(&self.m);
+        if m.marks.get(&key) == Some(&Mark::Sent) {
+            return false;
+        }
+        m.marks.remove(&key);
+        // The generation is only needed while a token of the key lives.
+        if !m.refs.contains_key(&key) {
+            m.gens.remove(&key);
+        }
+        true
+    }
+
+    /// Starts the record of marks cleared during one inventory rebuild; the
+    /// record ends when the scope drops. Rebuilds are serialised by the caller.
+    pub(crate) fn begin_rebuild(self: &Arc<Self>) -> RebuildScope {
+        lock(&self.m).cleared_in_rebuild = Some(HashSet::new());
+        RebuildScope {
+            gens: Arc::clone(self),
+        }
+    }
+
+    /// True when a rebuild that read its LIST before now must not record
+    /// `key`: the segment is marked, or its mark was cleared since the
+    /// rebuild began.
+    pub(crate) fn skip_in_rebuild(&self, key: SegKey) -> bool {
+        let m = lock(&self.m);
+        m.marks.contains_key(&key)
+            || m.cleared_in_rebuild
+                .as_ref()
+                .is_some_and(|c| c.contains(&key))
     }
 
     #[cfg(test)]
@@ -183,17 +303,35 @@ impl SegGens {
     }
 }
 
+/// The span of one inventory rebuild in [`SegGens`] (see
+/// [`SegGens::begin_rebuild`]).
+#[must_use = "the record of cleared marks ends when the scope drops"]
+#[derive(Debug)]
+pub(crate) struct RebuildScope {
+    gens: Arc<SegGens>,
+}
+
+impl Drop for RebuildScope {
+    fn drop(&mut self) {
+        lock(&self.gens.m).cleared_in_rebuild = None;
+    }
+}
+
 /// A flight's claim on a segment. Dropping it releases the claim.
 #[derive(Debug)]
 pub(crate) struct SegToken {
     gens: Arc<SegGens>,
     key: SegKey,
+    /// The generation of `key` when the token was taken.
+    gen: u64,
 }
 
 impl SegToken {
-    /// True while the segment was not deleted.
+    /// True while the segment is not marked and was not marked since the
+    /// token was taken.
     pub(crate) fn is_current(&self) -> bool {
-        !lock(&self.gens.m).deleted.contains(&self.key)
+        let m = lock(&self.gens.m);
+        !m.marks.contains_key(&self.key) && m.gens.get(&self.key).copied().unwrap_or(0) == self.gen
     }
 }
 
@@ -204,6 +342,10 @@ impl Drop for SegToken {
             *n = n.saturating_sub(1);
             if *n == 0 {
                 m.refs.remove(&self.key);
+                // Nobody can compare against the generation any more.
+                if !m.marks.contains_key(&self.key) {
+                    m.gens.remove(&self.key);
+                }
             }
         }
     }
@@ -883,7 +1025,7 @@ mod tests {
     }
 
     #[test]
-    fn a_delete_invalidates_the_tokens_of_a_segment_for_good() {
+    fn a_mark_invalidates_the_tokens_of_a_segment_while_it_stands() {
         let g = Arc::new(SegGens::default());
         let a = g.token((Kind::Data, 7));
         let other = g.token((Kind::Data, 8));
@@ -901,6 +1043,33 @@ mod tests {
         drop((a, b, other));
         assert_eq!(g.len(), 0);
         assert!(!g.token((Kind::Data, 99)).is_current());
+    }
+
+    #[test]
+    fn a_cancelled_mark_never_revives_an_old_token() {
+        let g = Arc::new(SegGens::default());
+        let k = (Kind::Data, 7);
+        let a = g.token(k);
+        g.bump(k);
+        assert!(g.cancel(k));
+        assert!(!a.is_current(), "a token from before the mark revived");
+        let b = g.token(k);
+        assert!(b.is_current());
+        drop(b);
+        assert!(!a.is_current(), "dropping another token revived it");
+        let c = g.token(k);
+        assert!(c.is_current());
+        g.bump(k);
+        assert!(g.cancel(k));
+        assert!(!c.is_current());
+        assert!(!a.is_current());
+        drop((a, c));
+        assert_eq!(g.len(), 0);
+        assert!(lock(&g.m).gens.is_empty(), "a generation entry leaked");
+        // A cancel with no token alive leaves no entry either.
+        g.bump(k);
+        assert!(g.cancel(k));
+        assert!(lock(&g.m).gens.is_empty(), "a cancel left its entry");
     }
 
     #[test]

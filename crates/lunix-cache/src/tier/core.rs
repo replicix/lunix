@@ -18,7 +18,9 @@
 //! ladder steps run with that mutex dropped. So a step that takes the persist
 //! gate (M12's evict door holds it for reading across its writes and the
 //! unlink; `delete` and `reset` take it for writing) cannot close a cycle with
-//! an insert. The door releases space after it dropped the gate. That property of `lunix-space` must stay: a step is
+//! an insert. The inventory's write lock comes before the `SegGens` mutex
+//! (the rebuild's skip takes the mutex under it), and a forced rebuild holds
+//! that write lock for its whole LIST. The door releases space after it dropped the gate. That property of `lunix-space` must stay: a step is
 //! never called from inside `reserve`, `charge`, `try_charge` or `release`.
 //! `reject_key` takes the flight map under the persist gate held for writing,
 //! and `join_or_create` takes the slab `state` lock and the `SegGens` mutex
@@ -566,8 +568,7 @@ impl Core {
         if !self.persist_current(reset_gen, token) {
             return false;
         }
-        // Update only: a `forget` that M14 made directly on the inventory (it
-        // bumps no generation) must stay forgotten.
+        // Update only: a record `retire_cache` forgot must stay forgotten.
         match r.inventory.update_size(id, size) {
             Ok(changed) => changed,
             Err(e) => {

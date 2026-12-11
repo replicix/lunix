@@ -222,8 +222,11 @@ pub trait CacheEvents: Send + Sync + std::fmt::Debug {
     fn local_hit(&self, seg: SegId);
     /// The slab entry `key` was removed (a reader refused its bytes).
     fn removed(&self, key: &Key);
-    /// The segment or pack `seg` was deleted: its local file is gone and every
-    /// slab entry of it was removed.
+    /// The cache of segment or pack `seg` was retired (`delete`,
+    /// `retire_cache`, `retire_pack`): every slab entry of it was removed.
+    /// Its local file is gone after `delete`, but a remote delete sends this
+    /// before the file goes, and a cancelled one leaves the file: the policy
+    /// tracks the segment again at its next sync.
     fn removed_segment(&self, seg: SegId);
     /// The cache was reset: the slab holds nothing and no segment is known.
     fn reset(&self);
@@ -422,8 +425,9 @@ impl TieredSegments {
     }
 
     /// The tier's inventory (M12 marks a segment evicted through it before it
-    /// unlinks the file; M14 forgets one before the remote DELETE); `None`
-    /// without a backend.
+    /// unlinks the file); `None` without a backend. M14 does not forget a
+    /// record through it: it calls [`retire_cache`](Self::retire_cache), which
+    /// sets the delete mark first. A direct `forget` sets no mark.
     pub fn inventory(&self) -> Option<&Inventory> {
         self.shared.core.remote.as_ref().map(|r| &r.inventory)
     }
@@ -714,13 +718,39 @@ impl SegmentStore for TieredSegments {
     }
 
     fn delete(&self, seg: SegId) -> Result<u64> {
+        // Retire the cache, then unlink: the order every delete had. The mark
+        // stays set (nothing here removes the object from the bucket), so
+        // `clear_delete_mark` is a separate call that only a caller that
+        // knows the object is gone makes.
+        self.retire_cache(seg)?;
+        self.unlink_local(seg)
+    }
+}
+
+impl TieredSegments {
+    /// The first half of [`delete`](SegmentStore::delete): everything the
+    /// tier cached for `seg`, and nothing of the local file. The mark comes
+    /// first (late inserts of fetches that started before this are dropped,
+    /// N11), then the slab, the cache policy's notice, the footer sidecar and
+    /// the inventory record (durable). Every step is tried; the first failure
+    /// is returned, and then nothing was removed from the bucket and the local
+    /// file is untouched, so the caller retries (the call is idempotent) or
+    /// undoes the mark with [`cancel_delete`](Self::cancel_delete). A tier
+    /// without a bucket has no cache to retire: `Ok`.
+    ///
+    /// The durable inventory rewrite waits for the inventory's write lock,
+    /// which a [`rebuild_inventory_now`](Self::rebuild_inventory_now) holds
+    /// for its whole LIST. So `retire_cache` (and `delete`, which calls it)
+    /// is for the reaper's prep, never for code that holds the coordinator
+    /// mutex.
+    ///
+    /// # Errors
+    /// The host error of the sidecar removal or the inventory rewrite.
+    pub fn retire_cache(&self, seg: SegId) -> Result<()> {
         let core = &self.shared.core;
         let Some(r) = &core.remote else {
-            return core.local.delete(seg);
+            return Ok(());
         };
-        // Late inserts of fetches that started before this are dropped (N11):
-        // the bump comes first, then the cache's steps, and the local delete
-        // last.
         {
             let _w = core::write(&core.gate);
             core.gens.bump((Kind::Data, seg.raw()));
@@ -736,14 +766,196 @@ impl SegmentStore for TieredSegments {
             slab,
             "tier: the cache of a deleted segment was dropped"
         );
-        // Every cache step was tried; a failure is reported before the local
-        // file goes, so the caller retries (the delete is idempotent) and the
-        // retry still frees the bytes the caller must release (review 30 S3).
-        // A crash between the steps leaves a local segment with no record,
-        // which is harmless.
+        // A failure is reported before the local file goes, so the retry still
+        // frees the bytes the caller must release (review 30 S3). A crash
+        // between the steps leaves a local segment with no record, which is
+        // harmless.
         side?;
         inv?;
-        core.local.delete(seg)
+        Ok(())
+    }
+
+    /// The second half of [`delete`](SegmentStore::delete): the local file.
+    /// Returns the bytes freed (0 when there was none). It takes no cache,
+    /// inventory or gate lock, so stage C may call it under the coordinator
+    /// mutex while a rebuild runs (with [`clear_delete_mark`](Self::clear_delete_mark),
+    /// the only two seams stage C uses).
+    ///
+    /// # Errors
+    /// The local store's.
+    pub fn unlink_local(&self, seg: SegId) -> Result<u64> {
+        self.shared.core.local.delete(seg)
+    }
+
+    /// Records that a DELETE of the object of `seg` is about to be sent. The
+    /// reaper calls it just before the send, so the fact outlives its own
+    /// bookkeeping (a tenure change, a lost batch): from now on
+    /// [`cancel_delete`](Self::cancel_delete) refuses, and only
+    /// [`clear_delete_mark`](Self::clear_delete_mark) removes the mark.
+    ///
+    /// Returns `true` when a mark stands (it is `Sent` now, also when it was
+    /// already). With no mark it changes nothing and returns `false`: the
+    /// reaper must not send, because the cache of the segment was not
+    /// retired (or the mark was cancelled since); run `retire_cache` again
+    /// first. It takes no persist gate, so it never waits behind a rebuild.
+    #[must_use]
+    pub fn delete_sent(&self, seg: SegId) -> bool {
+        let core = &self.shared.core;
+        core.remote.is_none() || core.gens.mark_sent((Kind::Data, seg.raw()))
+    }
+
+    /// Undoes the mark of [`retire_cache`](Self::retire_cache) for a segment
+    /// that stays: tokens taken from now on are current again; a token taken
+    /// before the mark (an evict ticket, a fetch) stays stale. Returns `false`
+    /// and keeps the mark once [`delete_sent`](Self::delete_sent) was called
+    /// for `seg` (the DELETE may have landed). The inventory record
+    /// `retire_cache` dropped is not restored. A tier without a bucket has no
+    /// marks: `true`.
+    #[must_use]
+    pub fn cancel_delete(&self, seg: SegId) -> bool {
+        let core = &self.shared.core;
+        core.remote.is_none() || core.gens.cancel((Kind::Data, seg.raw()))
+    }
+
+    /// Removes the mark of a segment whose object is gone from the bucket, so
+    /// the set of marks stays bounded by the condemned list. It removes it
+    /// only when no token of the segment is alive (a fetch, a footer fetch, an
+    /// evict ticket): a token taken before the mark would turn current again
+    /// and its late insert would persist what nobody drops. Returns whether no
+    /// mark of `seg` remains (`false`: ask again at a later pass; it is never
+    /// a reason to cancel). Takes only the `SegGens` mutex. A tier without a
+    /// bucket has no marks: `true`.
+    #[must_use]
+    pub fn clear_delete_mark(&self, seg: SegId) -> bool {
+        let core = &self.shared.core;
+        core.remote.is_none() || core.gens.clear((Kind::Data, seg.raw()))
+    }
+
+    /// [`rebuild_inventory_once`](Self::rebuild_inventory_once) without the
+    /// "needed" test: one paged LIST of `segments/` replaces the inventory
+    /// (`Evicted` records are kept as `rebuild` does). A segment that is
+    /// marked deleted, or whose mark was cleared since the LIST began, is not
+    /// recorded: a page read before its DELETE landed would bring it back.
+    /// A tier without a bucket has no inventory: `Ok`.
+    ///
+    /// The rebuild holds the inventory's write lock for the whole paged LIST,
+    /// so every inventory write waits for it: `forget` (in `retire_cache` and
+    /// `delete`), `mark_evicted_many` (the evict door's step 5, which holds
+    /// the persist gate for reading) and `mark_remote`. Run it only from the
+    /// scan thread (never on a runtime thread, which answers `Refused`, never
+    /// under the coordinator mutex, never with a tier lock held), and at least
+    /// once per tenure. Stage C does not wait for it: it uses `unlink_local`
+    /// and `clear_delete_mark` only.
+    ///
+    /// # Errors
+    /// As the inventory's rebuild: a failed or cut-short LIST, `Closed` after
+    /// shutdown, the host error of the rewrite.
+    pub fn rebuild_inventory_now(&self) -> Result<()> {
+        match &self.shared.core.remote {
+            Some(r) => self.rebuild_inventory(r, true),
+            None => Ok(()),
+        }
+    }
+
+    /// [`read_batch`](Self::read_batch) for GC's compaction of a source that
+    /// is only in the bucket: always class `Gc` (never hedged, not inserted in
+    /// the slab), no local lookup, one result per hint in order, the groups
+    /// flattened. A flight can still be answered from a slab entry another
+    /// read made. Every part is verified like any read (`verify_id`); a source
+    /// that gives `NotFound` is skipped by the caller, not read as "nothing to
+    /// move".
+    ///
+    /// Each group is **one ranged request**: the caller cut it so that it
+    /// fetches at most its live bytes plus 1 MiB, and the tier neither merges
+    /// two groups nor turns one into a whole-object read. A group is handed to
+    /// the planner alone (so groups are never merged), and one whose wanted
+    /// bytes reach half of the object's known size is split into parts that
+    /// stay under it (so the planner's whole-object rule cannot fire). The
+    /// bytes actually fetched are in [`stats`](Self::stats) (`remote_bytes`).
+    ///
+    /// Limits of the bound. A single extent that is half the object or more
+    /// cannot be split, so the planner may read the whole object for it: that
+    /// fetches at most twice the extent, so the excess over the live bytes is
+    /// at most one extent, and an extent is at most `MAX_CHUNK_SIZE` (1 MiB)
+    /// plus its overhead. And `tier/run.rs` batches the wants of every caller:
+    /// a GC part can share a batch with a concurrent demand read of the same
+    /// segment, and a request that holds both takes the higher class. The
+    /// bound and the class `Gc` hold for GC's own requests, not for a request
+    /// that a demand read joined.
+    pub fn read_extents_gc(&self, groups: &[Vec<Hint>]) -> Vec<Result<Bytes>> {
+        let mut out = Vec::new();
+        for g in groups {
+            for part in self.split_for_ranges(g) {
+                out.extend(self.read_part_gc(part));
+            }
+        }
+        out
+    }
+
+    /// `group` cut where the planner's whole-object rule (wanted bytes at
+    /// least half of a known size that fits one request) would fire for the
+    /// part. A single extent above the bound stays alone.
+    fn split_for_ranges<'a>(&self, group: &'a [Hint]) -> Vec<&'a [Hint]> {
+        let core = &self.shared.core;
+        let (Some(first), Some(remote)) = (group.first(), &core.remote) else {
+            return vec![group];
+        };
+        let Some(size) = remote
+            .inventory
+            .size(first.seg)
+            .filter(|s| *s <= remote.fetch.range_max())
+        else {
+            return vec![group];
+        };
+        let len = |h: &Hint| u64::from(core.ovh).saturating_add(u64::from(h.clen));
+        let mut parts = Vec::new();
+        let (mut from, mut wanted) = (0usize, 0u64);
+        for (i, h) in group.iter().enumerate() {
+            let w = wanted.saturating_add(len(h));
+            if i > from && w.saturating_mul(2) >= size {
+                parts.push(&group[from..i]);
+                from = i;
+                wanted = len(h);
+            } else {
+                wanted = w;
+            }
+        }
+        parts.push(&group[from..]);
+        parts
+    }
+
+    /// One planner call: the part's extents, one result each.
+    fn read_part_gc(&self, hints: &[Hint]) -> Vec<Result<Bytes>> {
+        let mut out: Vec<Option<Result<Bytes>>> = hints.iter().map(|_| None).collect();
+        let mut asked: Vec<usize> = Vec::new();
+        let mut keys: Vec<Key> = Vec::new();
+        for (i, h) in hints.iter().enumerate() {
+            match self.hint_ok(h) {
+                Ok(()) => {
+                    asked.push(i);
+                    keys.push(Key::data(h));
+                }
+                Err(e) => out[i] = Some(Err(e)),
+            }
+        }
+        if !keys.is_empty() {
+            match self.shared.fetch_blocking(&keys, ReadClass::Gc) {
+                Ok(results) => {
+                    for (i, r) in asked.iter().zip(results) {
+                        out[*i] = Some(r);
+                    }
+                }
+                Err(e) => {
+                    let fe = flight::FlightError::from(&e);
+                    for &i in &asked {
+                        out[i] = Some(Err(fe.into()));
+                    }
+                }
+            }
+        }
+        out.into_iter()
+            .map(|o| o.unwrap_or_else(|| Err(fetch::remote_failed())))
+            .collect()
     }
 }
 
@@ -763,9 +975,18 @@ impl TieredSegments {
 
     /// The first `list()` of a tier whose inventory is not known to be
     /// complete runs one paged LIST of `segments/` and stores it (S6c: a LIST
-    /// that fails or is cut short is an error, never a local-only answer).
+    /// that fails or is cut short is an error, never a local-only answer). It
+    /// skips a segment that is marked deleted or whose mark was cleared
+    /// meanwhile, like the forced rebuild: a behaviour change for a tier whose
+    /// `delete` callers never remove the object from the bucket (the mark
+    /// then stays until a restart, and the object is listed again then).
     fn rebuild_inventory_once(&self, r: &Remote) -> Result<()> {
-        if !r.inventory.needs_rebuild() {
+        self.rebuild_inventory(r, false)
+    }
+
+    /// The rebuild LIST; `force` runs it although the inventory is complete.
+    fn rebuild_inventory(&self, r: &Remote, force: bool) -> Result<()> {
+        if !force && !r.inventory.needs_rebuild() {
             return Ok(());
         }
         let core = &self.shared.core;
@@ -773,7 +994,7 @@ impl TieredSegments {
             return Err(Error::Closed);
         }
         let _one = lock(&core.rebuild);
-        if !r.inventory.needs_rebuild() {
+        if !force && !r.inventory.needs_rebuild() {
             return Ok(());
         }
         let local: BTreeSet<ObjId> = core
@@ -782,13 +1003,17 @@ impl TieredSegments {
             .into_iter()
             .map(|s| s.seg)
             .collect();
-        let report = r.inventory.rebuild(&local, &mut |after| {
-            self.shared.block(r.fetch.list_segments(after))?
-        })?;
+        let _span = core.gens.begin_rebuild();
+        let report = r.inventory.rebuild_skipping(
+            &local,
+            &mut |after| self.shared.block(r.fetch.list_segments(after))?,
+            &|id| core.gens.skip_in_rebuild((Kind::Data, id.raw())),
+        )?;
         tracing::info!(
             listed = report.listed,
             junk = report.junk,
             kept = report.kept,
+            skipped = report.skipped,
             "tier: the inventory was rebuilt from the bucket"
         );
         Ok(())
@@ -923,6 +1148,54 @@ impl TieredPacks {
             });
         }
         Ok(())
+    }
+
+    /// Drops what the tier cached for the map pack `pack`, before the object
+    /// is deleted from the bucket: the mark first (under the persist gate, so
+    /// a node or footer fetch that started earlier or starts before the
+    /// object is gone persists nothing), then the node entries in the slab,
+    /// the policy's notice and the footer sidecar. A pack has no inventory
+    /// record, no local file here and no cancel: a failed call leaves the
+    /// mark, and the pack's cache is bypassed until a restart. Every step is
+    /// tried; the first failure is returned and the call may be repeated. A
+    /// tier without a bucket caches nothing: `Ok`.
+    ///
+    /// It takes the persist gate for writing, which can wait behind a step
+    /// that waits for a rebuild's whole LIST, like `retire_cache`: reaper prep
+    /// only, never under the coordinator mutex.
+    ///
+    /// # Errors
+    /// The host error of the sidecar removal.
+    pub fn retire_pack(&self, pack: PackId) -> Result<()> {
+        let core = &self.shared.core;
+        let Some(r) = &core.remote else {
+            return Ok(());
+        };
+        {
+            let _w = core::write(&core.gate);
+            core.gens.bump((Kind::Node, pack.raw()));
+        }
+        let slab = r.slab.remove_segment(pack.raw());
+        if let Some(ev) = core.events.get() {
+            ev.removed_segment(pack);
+        }
+        let side = r.sidecars.remove(pack);
+        tracing::debug!(
+            pack = pack.raw(),
+            slab,
+            "tier: the cache of a deleted map pack was dropped"
+        );
+        side?;
+        Ok(())
+    }
+
+    /// Removes the mark [`retire_pack`](Self::retire_pack) set, once the pack
+    /// is gone from the bucket and no fetch of it is alive; the rule of
+    /// [`TieredSegments::clear_delete_mark`]. `false`: ask again later.
+    #[must_use]
+    pub fn clear_pack_mark(&self, pack: PackId) -> bool {
+        let core = &self.shared.core;
+        core.remote.is_none() || core.gens.clear((Kind::Node, pack.raw()))
     }
 
     /// [`PackRead::read_node`] for a caller on the tier's runtime.

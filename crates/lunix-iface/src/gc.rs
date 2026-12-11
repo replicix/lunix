@@ -945,3 +945,58 @@ pub trait RemoteDeleter: Send + Sync {
     /// accounted for.
     fn delete_batch(&self, fence: &DeleteFence, keys: &[RemoteKey]) -> Result<DeleteReport>;
 }
+
+/// The bucket directory a listing reads (the keys GC scans for orphans).
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub enum RemoteDir {
+    /// `map/`: map packs.
+    Map,
+    /// `index/`: index runs.
+    Index,
+    /// `commits/`: commit objects.
+    Commits,
+    /// `gc/`: evidence objects.
+    Gc,
+}
+
+/// One listed object: its key and the size the bucket reports.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct RemoteEntry {
+    /// The object's key.
+    pub key: RemoteKey,
+    /// Its size in bytes.
+    pub size: u64,
+}
+
+/// One page of a listing, ascending by key.
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub struct RemotePage {
+    /// The objects of the page.
+    pub entries: Vec<RemoteEntry>,
+    /// The `after` of the next page; `None` on the last one. It must advance.
+    pub next: Option<String>,
+}
+
+/// Reads the bucket on behalf of GC and the scan (plan 02, M14), so that
+/// `lunix-gc` needs neither `lunix-s3` nor `lunix-sync`. `Reaper` and the scan
+/// implement it.
+///
+/// **Thread:** worker (the GC pass). **Blocks:** yes, network round trips,
+/// bounded by the implementation's request timeouts.
+pub trait RemoteObjects: Send + Sync {
+    /// One page of the keys under `dir`, starting after `after` (`None`: from
+    /// the start). A listing is a starting point and never proof of absence:
+    /// it may lag the bucket.
+    ///
+    /// # Errors
+    /// `Closed` after shutdown; the backend's error for a failed request.
+    fn list_page(&self, dir: RemoteDir, after: Option<&str>) -> Result<RemotePage>;
+
+    /// The size of the object `key`: `Some` for a 200, `None` only for an
+    /// authenticated 404. Any other answer is an error, never `None`.
+    ///
+    /// # Errors
+    /// `Closed` after shutdown; the backend's error for any answer but 200
+    /// and 404.
+    fn head(&self, key: &RemoteKey) -> Result<Option<u64>>;
+}

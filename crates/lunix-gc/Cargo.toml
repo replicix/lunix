@@ -14,6 +14,9 @@ workspace = true
 # Compiled out unless on (see lunix_iface::crashpoint); only lunixd's
 # crashpoints build enables it.
 crashpoints = ["lunix-iface/crashpoints"]
+# The mutation gate of M14 (`tests/remote_mutate.rs`): `RemoteGc::with_gate_off`
+# and `gate::decide_gated`. Never on in a shipped build.
+mutate = []
 
 [dependencies]
 lunix-format.workspace = true
@@ -24,6 +27,7 @@ tracing.workspace = true
 [dev-dependencies]
 proptest.workspace = true
 lunix-testkit.workspace = true
+lunix-crypto.workspace = true
 lunix-map.workspace = true
 lunix-index.workspace = true
 tempfile.workspace = true

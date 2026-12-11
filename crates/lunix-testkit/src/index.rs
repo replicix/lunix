@@ -66,6 +66,36 @@ impl RunFile {
     }
 }
 
+impl IndexImage {
+    /// The raw ids of the run files, ascending.
+    pub fn run_ids(&self) -> Vec<u64> {
+        self.manifest.clone()
+    }
+
+    /// The image a new host derives from the runs a tip names (`runs`, raw run
+    /// ids): only those run files, in the old order, with none of the old
+    /// host's `dropped`, condemned or lazy state. A hint into a segment that is
+    /// gone stays an entry, as it does in a real run (49 S8).
+    pub fn of_runs(&self, runs: &[u64]) -> IndexImage {
+        let keep: BTreeSet<u64> = runs.iter().copied().collect();
+        IndexImage {
+            files: self
+                .files
+                .iter()
+                .filter(|(id, _)| keep.contains(id))
+                .map(|(id, f)| (*id, f.clone()))
+                .collect(),
+            manifest: self
+                .manifest
+                .iter()
+                .copied()
+                .filter(|id| keep.contains(id))
+                .collect(),
+            ..IndexImage::default()
+        }
+    }
+}
+
 /// What survives a crash of a [`MemIndex`].
 #[derive(Clone, Debug, Default)]
 pub struct IndexImage {
@@ -94,6 +124,10 @@ pub struct MemIndex {
     faults: Faults,
     /// Calls of the batch updates, for tests that count them.
     batches: BatchCalls,
+    /// The dedup scope (`ChunkIndex::set_dedup_scope`); a reopen loses it.
+    scope: AtomicU64,
+    /// The segments vouched for dedup; a reopen loses them.
+    vouched: Mutex<BTreeSet<SegId>>,
 }
 
 #[derive(Default)]
@@ -235,7 +269,17 @@ impl MemIndex {
             }),
             faults: Faults::default(),
             batches: BatchCalls::default(),
+            scope: AtomicU64::new(0),
+            vouched: Mutex::new(BTreeSet::new()),
         }
+    }
+
+    /// An empty index whose dedup scope is already `epoch` (the open of a
+    /// volume with a backend).
+    pub fn new_scoped(ids: Arc<dyn IdAllocator>, epoch: u64) -> Self {
+        let index = Self::new(ids);
+        index.set_dedup_scope(epoch);
+        index
     }
 
     /// What a crash right now leaves (the memtable is lost). The index stays
@@ -294,6 +338,27 @@ impl MemIndex {
 }
 
 impl ChunkIndex for MemIndex {
+    fn set_dedup_scope(&self, epoch: u64) {
+        // As `LsmIndex`: a real raise drops the vouch of the earlier scope.
+        let mut vouched = lock(&self.vouched);
+        if self.scope.fetch_max(epoch, Ordering::SeqCst) < epoch {
+            vouched.clear();
+        }
+    }
+
+    fn vouch_for_dedup(&self, scope: u64, segs: &[SegId]) {
+        // Replace, and drop a mark of another scope (see `LsmIndex`).
+        let mut vouched = lock(&self.vouched);
+        if self.scope.load(Ordering::SeqCst) != scope {
+            return;
+        }
+        *vouched = segs.iter().copied().collect();
+    }
+
+    fn dedup_scope(&self) -> u64 {
+        self.scope.load(Ordering::SeqCst)
+    }
+
     fn mode(&self) -> IndexMode {
         if lock(&self.state).image.lazy {
             IndexMode::Lazy
@@ -558,12 +623,19 @@ impl ChunkIndex for MemIndex {
 
     fn get_for_dedup(&self, id: &ChunkId) -> Result<Option<DedupHit>> {
         self.faults.alive()?;
-        let st = lock(&self.state);
-        Ok(st.live.get(id).and_then(|l| {
-            (!st.image.condemned.contains(&l.hint.seg.raw())).then_some(DedupHit {
-                hint: l.hint,
-                confirm: l.confirm,
+        let hit = {
+            let st = lock(&self.state);
+            st.live.get(id).and_then(|l| {
+                (!st.image.condemned.contains(&l.hint.seg.raw())).then_some(DedupHit {
+                    hint: l.hint,
+                    confirm: l.confirm,
+                })
             })
+        };
+        // The gate of `LsmIndex::get_for_dedup`, on the copy answered.
+        Ok(hit.filter(|h| {
+            let vouched = lock(&self.vouched);
+            h.hint.seg.epoch() >= self.scope.load(Ordering::SeqCst) || vouched.contains(&h.hint.seg)
         }))
     }
 
@@ -993,6 +1065,16 @@ mod lazy_contract {
             let image = self.index.image();
             self.index = MemIndex::from_image(self.ids.clone() as Arc<dyn IdAllocator>, &image);
         }
+    }
+
+    lunix_iface::contract_index_dedup_suite!(contract_dedup, Fix::new);
+
+    #[test]
+    fn new_scoped_starts_at_the_epoch() {
+        let ix = MemIndex::new_scoped(Arc::new(MemIds::new()), 4);
+        assert_eq!(ix.dedup_scope(), 4);
+        ix.set_dedup_scope(2);
+        assert_eq!(ix.dedup_scope(), 4);
     }
 
     impl LazyIndexFixture for Fix {

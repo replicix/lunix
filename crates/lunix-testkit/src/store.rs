@@ -89,6 +89,7 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 #[derive(Debug, Default)]
 pub struct MemIds {
     high: AtomicU64,
+    floor: std::sync::OnceLock<u64>,
 }
 
 impl MemIds {
@@ -98,8 +99,30 @@ impl MemIds {
     }
 }
 
+impl MemIds {
+    /// Latches the open floor once, from the counter as it stands; 0 (which
+    /// releases nothing) when the next id cannot be told.
+    fn latch(&self) -> u64 {
+        *self.floor.get_or_init(|| {
+            let cur = self.high.load(Ordering::SeqCst);
+            let next = if cur == 0 {
+                ObjId::new(0, 1)
+            } else {
+                ObjId::from_raw(cur).and_then(ObjId::next)
+            };
+            next.map_or(0, ObjId::raw)
+        })
+    }
+}
+
 impl IdAllocator for MemIds {
+    fn open_floor(&self) -> u64 {
+        self.latch()
+    }
+
     fn allocate(&self) -> Result<ObjId> {
+        // Before any id is issued: the latch reads the counter first.
+        self.latch();
         let refused = || Error::Refused {
             why: "object id counter exhausted",
         };
@@ -1440,5 +1463,24 @@ impl VolumeDir for MemStore {
         report.deleted_packs = gone_packs;
         report.kept_unreferenced.sort_unstable();
         Ok(report)
+    }
+}
+
+#[cfg(test)]
+mod open_floor_tests {
+    use super::*;
+
+    #[test]
+    fn open_floor_is_latched_before_the_first_allocate() {
+        let ids = MemIds::new();
+        ids.observe(ObjId::new(0, 5).expect("id").raw());
+        let first = ObjId::new(0, 6).expect("id").raw();
+        assert_eq!(ids.allocate().expect("a").raw(), first);
+        ids.allocate().expect("b");
+        assert_eq!(ids.open_floor(), first, "the floor moved with the counter");
+        let ids = MemIds::new();
+        assert_eq!(ids.open_floor(), ObjId::new(0, 1).expect("id").raw());
+        ids.allocate().expect("a");
+        assert_eq!(ids.open_floor(), ObjId::new(0, 1).expect("id").raw());
     }
 }

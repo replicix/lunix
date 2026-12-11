@@ -248,6 +248,28 @@ pub struct Liveness {
     /// through shared leaves is in `tip_refs`, not here. The engine's shadow
     /// check asserts that no offered segment is in it.
     pub older_refs: BTreeSet<SegId>,
+    /// The object ids (raw) the FULLs of **every pin** name: new segments, map
+    /// packs, index packs and the root pack. Filled only with a remote half
+    /// ([`RemoteMark::pin_names`], K3): the objects a window or `Unpublished`
+    /// FULL names are kept whatever the retained set says, and they come from
+    /// the same `PinSource::roots()` read as the mark's roots (R17).
+    pub pin_names: BTreeSet<u64>,
+    /// The segments of an earlier epoch (below [`RemoteMark::tip_hints_below`])
+    /// that an entry of the **tip root** hints into, with the footer's answer
+    /// for one sampled entry of each (K4, FZ-R1). Filled only with a remote
+    /// half and only by a mark that ran to its end.
+    pub tip_hinted: Vec<crate::remote::vouch::TipHint>,
+}
+
+/// What a mark records for the remote half (K3, K4). The default records
+/// nothing, so a collector without a half marks exactly as in phase 1.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub(crate) struct RemoteMark {
+    /// Record the names of every pinned FULL ([`Liveness::pin_names`]).
+    pub pin_names: bool,
+    /// Record the tip root's hints into segments of an epoch below this one
+    /// ([`Liveness::tip_hinted`]); `None` records none.
+    pub tip_hints_below: Option<u64>,
 }
 
 impl Liveness {
@@ -306,7 +328,9 @@ impl Liveness {
             + self.orphan_holds.len()
             + self.unindexed.len()
             + self.tip_refs.len()
-            + self.older_refs.len())
+            + self.older_refs.len()
+            + self.pin_names.len()
+            + self.tip_hinted.len())
             * 48
             + self.live_packs.len() * 32
             + self.segments.capacity() * std::mem::size_of::<SegmentInfo>()
@@ -356,6 +380,10 @@ pub fn retained_fulls(view: &GcView<'_>) -> Result<Vec<Full>> {
     let have: BTreeSet<CommitSeq> = out.iter().map(|f| f.common.commit_seq).collect();
     let low = keep_floor(view);
     let mut seq = view.tip.chain_floor;
+    // A commit that was not read yet (`Busy`: the memo asked for it) does not
+    // end the walk: the rest is asked for too, so a cold memo fills in one
+    // pass, and the call fails at the end (S15).
+    let mut unread: Option<Error> = None;
     while seq > low {
         seq = CommitSeq(seq.0 - 1);
         if have.contains(&seq) {
@@ -364,11 +392,18 @@ pub fn retained_fulls(view: &GcView<'_>) -> Result<Vec<Full>> {
         let bytes = match view.commits.get(seq) {
             Ok(b) => b,
             Err(e) if e.kind() == ErrorKind::NotFound => break,
+            Err(e) if e.kind() == ErrorKind::Busy => {
+                unread.get_or_insert(e);
+                continue;
+            }
             Err(e) => return Err(e),
         };
         if let Commit::Full(f) = view.commit_codec.open_commit(seq, &bytes)? {
             out.push(f);
         }
+    }
+    if let Some(e) = unread {
+        return Err(e);
     }
     out.sort_by_key(|f| f.common.commit_seq);
     Ok(out)
@@ -383,6 +418,16 @@ pub fn retained_fulls(view: &GcView<'_>) -> Result<Vec<Full>> {
 /// be read or is not a FULL, fails the mark (GC never runs past a root it
 /// cannot resolve).
 pub fn root_set(view: &GcView<'_>) -> Result<(Vec<Root>, BTreeSet<CommitSeq>)> {
+    let (roots, pinned, _) = root_set_named(view, false)?;
+    Ok((roots, pinned))
+}
+
+/// [`root_set`], and with `names` the raw ids every **pinned** FULL names
+/// (K3: also those of a pin whose FULL is retained).
+pub(crate) fn root_set_named(
+    view: &GcView<'_>,
+    names: bool,
+) -> Result<(Vec<Root>, BTreeSet<CommitSeq>, BTreeSet<u64>)> {
     if !view.retained.iter().any(|c| matches!(c, Commit::Full(_))) {
         return Err(Error::invalid("the view retains no FULL commit"));
     }
@@ -399,6 +444,10 @@ pub fn root_set(view: &GcView<'_>) -> Result<(Vec<Root>, BTreeSet<CommitSeq>)> {
     // The tip first: later roots mostly share its subtrees.
     roots.sort_by_key(|r| std::cmp::Reverse(r.seq));
     let mut pinned = BTreeSet::new();
+    let mut pin_names = BTreeSet::new();
+    // As in `retained_fulls`: an unread pinned commit does not stop the
+    // others from being asked for (S15).
+    let mut unread: Option<Error> = None;
     for pin in view.pins.roots()? {
         pinned.insert(pin.commit_seq);
         // Test control: the commit stays, its map is not a root.
@@ -409,12 +458,31 @@ pub fn root_set(view: &GcView<'_>) -> Result<(Vec<Root>, BTreeSet<CommitSeq>)> {
         if roots.iter().any(|r| r.seq == pin.commit_seq) {
             continue;
         }
-        let bytes = view.commits.get(pin.commit_seq)?;
+        let bytes = match view.commits.get(pin.commit_seq) {
+            Ok(b) => b,
+            Err(e) if e.kind() == ErrorKind::Busy => {
+                unread.get_or_insert(e);
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
         match view.commit_codec.open_commit(pin.commit_seq, &bytes)? {
-            Commit::Full(f) => roots.push(Root {
-                seq: pin.commit_seq,
-                root: f.map_root,
-            }),
+            Commit::Full(f) => {
+                if names {
+                    pin_names.extend(
+                        f.new_segments
+                            .iter()
+                            .chain(&f.map_packs)
+                            .chain(&f.index_packs)
+                            .chain(f.map_root.pack.iter())
+                            .map(|id| id.raw()),
+                    );
+                }
+                roots.push(Root {
+                    seq: pin.commit_seq,
+                    root: f.map_root,
+                });
+            }
             _ => {
                 return Err(Error::Unsupported {
                     what: "a pin on a commit that is not a FULL",
@@ -422,7 +490,10 @@ pub fn root_set(view: &GcView<'_>) -> Result<(Vec<Root>, BTreeSet<CommitSeq>)> {
             }
         }
     }
-    Ok((roots, pinned))
+    if let Some(e) = unread {
+        return Err(e);
+    }
+    Ok((roots, pinned, pin_names))
 }
 
 #[derive(Debug)]
@@ -440,6 +511,11 @@ enum Stage {
     },
     /// Footers of the dead segments, read for the pending orphan ids.
     Hold {
+        segs: Vec<SegId>,
+        next: usize,
+    },
+    /// The footers of the segments the tip root hints into (K4).
+    TipHints {
         segs: Vec<SegId>,
         next: usize,
     },
@@ -633,6 +709,11 @@ pub(crate) struct Mark {
     orphan_overflow: BTreeSet<SegId>,
     /// `MAX_ORPHAN_IDS` (a field so a test can lower it).
     max_orphan_ids: usize,
+    /// What the mark records for the remote half (default: nothing).
+    remote: RemoteMark,
+    /// One sampled entry of the tip root per segment of an earlier epoch
+    /// (K4): the hint and the entry's id prefix.
+    tip_samples: BTreeMap<SegId, (Hint, IdPrefix)>,
 }
 
 /// Pending orphan ids a mark keeps (about 100 bytes each). Beyond it the
@@ -661,6 +742,8 @@ impl Mark {
             orphan_ids: BTreeMap::new(),
             orphan_overflow: BTreeSet::new(),
             max_orphan_ids: MAX_ORPHAN_IDS,
+            remote: RemoteMark::default(),
+            tip_samples: BTreeMap::new(),
             footers: FooterCache::new(CacheBytes::new(cfg.footer_cache_bytes)),
             cfg,
             stage: Stage::Init,
@@ -687,6 +770,13 @@ impl Mark {
             out: Liveness::default(),
             init_tip: None,
         }
+    }
+
+    /// Records what the remote half needs (K3, K4). Call before the first
+    /// unit.
+    pub(crate) fn with_remote(mut self, remote: RemoteMark) -> Self {
+        self.remote = remote;
+        self
     }
 
     /// The tip the mark pinned its roots at, once, after the unit that did it.
@@ -723,7 +813,9 @@ impl Mark {
                 root_hashes,
                 ..
             } => (new_leaves.capacity() + root_hashes.capacity()) * 32,
-            Stage::Finish { segs, .. } | Stage::Hold { segs, .. } => segs.capacity() * 8,
+            Stage::Finish { segs, .. }
+            | Stage::Hold { segs, .. }
+            | Stage::TipHints { segs, .. } => segs.capacity() * 8,
             _ => 0,
         };
         (self.seen.capacity() + self.skip.capacity()) * 40
@@ -820,7 +912,7 @@ impl Mark {
             (None, Stage::Nodes) => 1,
             (None, Stage::Leaves { .. }) => 2,
             (None, Stage::Finish { .. }) => 3,
-            (None, Stage::Hold { .. }) => 4,
+            (None, Stage::Hold { .. } | Stage::TipHints { .. }) => 4,
             (None, Stage::Done) => 5,
         };
         let t0 = std::time::Instant::now();
@@ -865,9 +957,10 @@ impl Mark {
         match std::mem::replace(&mut self.stage, Stage::Done) {
             Stage::Init => {
                 self.out.started = view.clock.monotonic();
-                let (roots, pinned) = root_set(view)?;
+                let (roots, pinned, pin_names) = root_set_named(view, self.remote.pin_names)?;
                 self.out.roots = roots;
                 self.out.pinned = pinned;
+                self.out.pin_names = pin_names;
                 self.out.segments = view.segments.list()?;
                 self.out.segments.sort_unstable_by_key(|x| x.seg);
                 self.out.packs = view.packs.list_packs()?;
@@ -1010,6 +1103,9 @@ impl Mark {
                             self.note_older_refs();
                         }
                     }
+                    if self.root_idx == 0 {
+                        self.sample_tip_hints();
+                    }
                     self.resolve(view)?;
                     let n = batch.len();
                     self.stage = Stage::Leaves {
@@ -1038,9 +1134,7 @@ impl Mark {
                     return Ok(false);
                 }
                 if self.orphan_ids.is_empty() && self.orphan_overflow.is_empty() {
-                    self.finish()?;
-                    self.stage = Stage::Done;
-                    return Ok(true);
+                    return self.end_or_tip_hints();
                 }
                 // The segments the judge may delete (`live_bytes == 0`); an
                 // unnamed output is kept by its own rule and needs no hold.
@@ -1064,6 +1158,19 @@ impl Mark {
                 }
                 if next < segs.len() {
                     self.stage = Stage::Hold { segs, next };
+                    return Ok(false);
+                }
+                return self.end_or_tip_hints();
+            }
+            Stage::TipHints { segs, mut next } => {
+                let end = segs.len().min(next + HOLD_FOOTERS_PER_UNIT);
+                while next < end {
+                    let seg = segs[next];
+                    next += 1;
+                    self.confirm_tip_hint(view, seg);
+                }
+                if next < segs.len() {
+                    self.stage = Stage::TipHints { segs, next };
                     return Ok(false);
                 }
                 self.finish()?;
@@ -1798,6 +1905,10 @@ impl Mark {
     /// (equal to `get_by_prefix` per prefix; compared with it in the
     /// cross-check mode, in the same unit, where nothing mutates the index).
     fn stale_lookup(&mut self, view: &GcView<'_>, mut slice: Vec<StaleRec>) -> Result<StaleCur> {
+        debug_assert!(
+            view.params.id_len != IdLen::Zero,
+            "a lean volume makes no stale records"
+        );
         slice.sort_unstable_by(|a, b| {
             a.prefix
                 .as_bytes()
@@ -1818,7 +1929,7 @@ impl Mark {
         c.index_bytes += after.bytes.saturating_sub(before.bytes);
         let answers = match got {
             Ok(a) => a,
-            Err(e) if e.kind() == ErrorKind::Unsupported => vec![Vec::new(); uniq.len()],
+            Err(e) if e.kind() == ErrorKind::Unsupported => return Err(prefix_unsupported()),
             Err(e) => return Err(e),
         };
         if answers.len() != uniq.len() {
@@ -1832,7 +1943,9 @@ impl Mark {
             for (p, a) in uniq.iter().zip(&answers) {
                 let want = match view.index.get_by_prefix(p) {
                     Ok(w) => w,
-                    Err(e) if e.kind() == ErrorKind::Unsupported => Vec::new(),
+                    Err(e) if e.kind() == ErrorKind::Unsupported => {
+                        return Err(prefix_unsupported());
+                    }
                     Err(e) => return Err(e),
                 };
                 if want != *a {
@@ -2016,13 +2129,17 @@ impl Mark {
     /// prefix lookup (the per-entry path: `resolve_batch = 0`, a block that
     /// could not be allocated; the batched path is the stale pass).
     fn stale(&mut self, view: &GcView<'_>, prefix: &IdPrefix, hint: Hint, ci: u64) -> Result<()> {
+        debug_assert!(
+            view.params.id_len != IdLen::Zero,
+            "a lean volume makes no stale lookups"
+        );
         let t0 = std::time::Instant::now();
         let got = view.index.get_by_prefix(prefix);
         self.out.costs.prefix_lookups += 1;
         self.out.costs.prefix_us = self.out.costs.prefix_us.saturating_add(micros(t0));
         let cands = match got {
             Ok(c) => c,
-            Err(e) if e.kind() == ErrorKind::Unsupported => Vec::new(),
+            Err(e) if e.kind() == ErrorKind::Unsupported => return Err(prefix_unsupported()),
             Err(e) => return Err(e),
         };
         self.stale_decide(view, hint, ci, &cands)
@@ -2116,6 +2233,62 @@ impl Mark {
         self.out.live_count = self.out.live_count.saturating_sub(n as u64) + kept;
         self.out.seg_live.insert(seg, bytes);
         n
+    }
+
+    /// Samples one entry per segment of an earlier epoch from the walked batch
+    /// of the tip root (K4). The segments are few next to the entries: the
+    /// map's cost is the walk, which the mark does anyway.
+    fn sample_tip_hints(&mut self) {
+        let Some(below) = self.remote.tip_hints_below else {
+            return;
+        };
+        for (_, e) in &self.refs {
+            let hint = entry_hint(e);
+            if hint.seg.epoch() < below {
+                self.tip_samples.entry(hint.seg).or_insert((hint, e.prefix));
+            }
+        }
+    }
+
+    /// The last unit: the tip's hints are confirmed against footers when the
+    /// half asked for them (K4), else the mark ends.
+    fn end_or_tip_hints(&mut self) -> Result<bool> {
+        if self.tip_samples.is_empty() {
+            self.finish()?;
+            self.stage = Stage::Done;
+            return Ok(true);
+        }
+        let segs: Vec<SegId> = self.tip_samples.keys().copied().collect();
+        self.stage = Stage::TipHints { segs, next: 0 };
+        Ok(false)
+    }
+
+    /// One sampled entry of the tip root against the footer of its segment:
+    /// `Confirmed` only when the authenticated footer holds an id that starts
+    /// with the entry's prefix at exactly the hinted offset. A footer that
+    /// cannot be read, or is absent, is `NotConfirmed` (the segment is then
+    /// not vouched: a cost, never a loss).
+    fn confirm_tip_hint(&mut self, view: &GcView<'_>, seg: SegId) {
+        use crate::remote::vouch::{FooterCheck, TipHint};
+        let Some((hint, prefix)) = self.tip_samples.get(&seg).copied() else {
+            return;
+        };
+        let confirmed = match self.footers.get(view.segments, seg) {
+            Ok(Some(f)) => f.id_at(&hint).is_some_and(|id| prefix.matches(&id)),
+            Ok(None) => false,
+            Err(e) => {
+                tracing::warn!(seg = seg.raw(), error = %e, "gc mark: a tip hint's footer did not read; the segment is not vouched");
+                false
+            }
+        };
+        self.out.tip_hinted.push(TipHint {
+            seg,
+            footer: if confirmed {
+                FooterCheck::Confirmed
+            } else {
+                FooterCheck::NotConfirmed
+            },
+        });
     }
 
     fn finish(&mut self) -> Result<()> {
@@ -2324,6 +2497,20 @@ fn id_bucket_bits(budget: usize) -> u32 {
     buckets.ilog2()
 }
 
+/// An index that cannot answer a prefix lookup on a volume that has id
+/// prefixes is a wiring fault, not "no candidates": reading it as empty would
+/// leave the last copy of a chunk unreferenced and delete it. `Corrupt`, not
+/// `Unsupported`: the engine drops an `Unsupported` collector error silently.
+fn prefix_unsupported() -> Error {
+    tracing::error!(
+        "gc mark: the index cannot answer a prefix lookup on a volume with id prefixes"
+    );
+    Error::Corrupt {
+        what: "index",
+        detail: "prefix lookup unsupported on a volume with id prefixes",
+    }
+}
+
 /// Real microseconds since `t0` (the B2 counters).
 fn micros(t0: std::time::Instant) -> u64 {
     u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX)
@@ -2396,6 +2583,111 @@ mod tests {
         assert_eq!(m.orphan_ids.get(&id), Some(&y), "y is above named_high 0");
     }
 
+    /// K3, K4 (run C): a mark told to record for the remote half names every
+    /// pinned FULL's objects (the pin's FULL is below the retained set) and
+    /// the tip root's hints into earlier-epoch segments, footer-confirmed; a
+    /// mark that is not told records nothing, so phase 1 is unchanged.
+    #[test]
+    fn a_remote_mark_records_pin_names_and_confirmed_tip_hints() {
+        use crate::remote::vouch::FooterCheck;
+        use lunix_iface::crypto::CommitCodec;
+        use lunix_iface::store::{CommitStore, PinKind, PinRoot};
+        const CS: u32 = 16 << 10;
+        let mut cfg = SimCfg::new(CS, IdLen::Sixteen);
+        cfg.segment_target = u64::from(CS) * 2;
+        let mut s = Sim::new(cfg);
+        s.set_retain(1);
+        for i in 0..5 {
+            s.write(i, 300 + i);
+            s.commit().expect("commit");
+        }
+        let pinned = CommitSeq(1);
+        s.store.set_pins(vec![PinRoot {
+            kind: PinKind::Unpublished,
+            name: pinned.to_string(),
+            commit_seq: pinned,
+            deadline: None,
+        }]);
+        let bytes = CommitStore::get(&s.store, pinned).expect("the pinned commit exists");
+        let Commit::Full(f) = s.commit_codec.open_commit(pinned, &bytes).expect("open") else {
+            panic!("the pinned commit is a FULL");
+        };
+        assert!(
+            !s.retained.iter().any(|c| c.common().commit_seq == pinned),
+            "the pin is below the retained set"
+        );
+        let named: BTreeSet<u64> = f
+            .new_segments
+            .iter()
+            .chain(&f.map_packs)
+            .chain(&f.index_packs)
+            .chain(f.map_root.pack.iter())
+            .map(|id| id.raw())
+            .collect();
+        assert!(!named.is_empty(), "the pinned FULL names objects");
+
+        let mut plain = Mark::new(s.cfg.gc, 0, BTreeSet::new());
+        s.with_view(|v| plain.run(v)).expect("plain mark");
+        let l = plain.into_liveness();
+        assert!(
+            l.pin_names.is_empty() && l.tip_hinted.is_empty(),
+            "phase 1 records nothing"
+        );
+
+        let mut m = Mark::new(s.cfg.gc, 0, BTreeSet::new()).with_remote(RemoteMark {
+            pin_names: true,
+            tip_hints_below: Some(1),
+        });
+        s.with_view(|v| m.run(v)).expect("remote mark");
+        let l = m.into_liveness();
+        assert!(
+            named.is_subset(&l.pin_names),
+            "{named:?} in {:?}",
+            l.pin_names
+        );
+        let tip_segs: BTreeSet<SegId> = (0..5)
+            .map(|ci| {
+                let e = s.map.get(ChunkNo(ci)).expect("get").expect("populated");
+                lunix_iface::map::entry_hint(&e).seg
+            })
+            .collect();
+        let got: BTreeSet<SegId> = l.tip_hinted.iter().map(|h| h.seg).collect();
+        assert_eq!(got, tip_segs, "one entry per segment the tip hints into");
+        assert!(l
+            .tip_hinted
+            .iter()
+            .all(|h| h.footer == FooterCheck::Confirmed));
+
+        // A hint whose offset holds no such id is `NotConfirmed`, never
+        // `Confirmed` (a lying footer or hint does not vouch a segment).
+        let seg = *tip_segs.iter().next().expect("a tip segment");
+        let e = s.map.get(ChunkNo(0)).expect("get").expect("populated");
+        let prefix = e.prefix;
+        let mut m = Mark::new(s.cfg.gc, 0, BTreeSet::new());
+        m.tip_samples.insert(
+            seg,
+            (
+                Hint {
+                    seg,
+                    off: 1,
+                    clen: 1,
+                },
+                prefix,
+            ),
+        );
+        s.with_view(|v| m.confirm_tip_hint(v, seg));
+        assert_eq!(m.out.tip_hinted.len(), 1);
+        assert_eq!(m.out.tip_hinted[0].footer, FooterCheck::NotConfirmed);
+
+        // Epoch 0 ids are not below epoch 0: nothing is sampled.
+        let mut m = Mark::new(s.cfg.gc, 0, BTreeSet::new()).with_remote(RemoteMark {
+            pin_names: false,
+            tip_hints_below: Some(0),
+        });
+        s.with_view(|v| m.run(v)).expect("remote mark");
+        assert!(m.into_liveness().tip_hinted.is_empty());
+    }
+
     /// What the delete rule reads of a mark's stale-hint decisions, sorted.
     fn decided(m: &Mark) -> String {
         let live: BTreeSet<(SegId, u32, u32, u64)> = m
@@ -2418,6 +2710,21 @@ mod tests {
     /// The stale pass over `recs` (prefix, hint; the record's `ci` is its
     /// position): buffered by prefix and drained, as the footer pass does.
     fn stale_pass(s: &Sim, existing: &[SegId], recs: &[(IdPrefix, Hint)], batch: usize) -> Mark {
+        let (m, res) = stale_pass_over(s, None, existing, recs, batch);
+        res.expect("drain unit");
+        assert_eq!(m.buffered_len(), 0, "every stale hint was decided");
+        m
+    }
+
+    /// `stale_pass` over `index` (the volume's when `None`); the mark and the
+    /// first error of the drain.
+    fn stale_pass_over(
+        s: &Sim,
+        index: Option<&dyn ChunkIndex>,
+        existing: &[SegId],
+        recs: &[(IdPrefix, Hint)],
+        batch: usize,
+    ) -> (Mark, Result<()>) {
         let mut cfg = s.cfg.gc;
         cfg.resolve_batch = batch;
         cfg.index_cross_check = true;
@@ -2434,15 +2741,19 @@ mod tests {
             m.own_bytes += m.stale_buckets[0].push(rec).expect("block");
             m.stale_n += 1;
         }
-        s.with_view(|v| {
-            m.out.runs = v.index.all_runs().expect("runs");
+        let run = |v: &GcView<'_>, m: &mut Mark| -> Result<()> {
+            m.out.runs = v.index.all_runs()?;
             m.begin_drain();
             while m.drain.is_some() {
-                m.drain_unit(v).expect("drain unit");
+                m.drain_unit(v)?;
             }
-        });
-        assert_eq!(m.buffered_len(), 0, "every stale hint was decided");
-        m
+            Ok(())
+        };
+        let res = match index {
+            Some(ix) => s.with_index_view(ix, |v| run(v, &mut m)),
+            None => s.with_view(|v| run(v, &mut m)),
+        };
+        (m, res)
     }
 
     /// The four outcomes of a stale hint (a copy confirmed whether the hinted
@@ -2512,6 +2823,205 @@ mod tests {
             FINISH_MUTANT.with(|c| c.set(FinishMutant::None));
             assert_ne!(decided(&m), want, "{mutant:?} went unseen");
         }
+    }
+
+    /// An index that delegates to `inner` but cannot answer a prefix lookup
+    /// (`Unsupported`, as `LsmIndex` does for another `id_len`): the per-prefix
+    /// lookup when `single`, the batched one when `batched`.
+    struct NoPrefix<'a> {
+        inner: &'a dyn ChunkIndex,
+        single: bool,
+        batched: bool,
+    }
+
+    fn unsupported() -> Error {
+        Error::Unsupported {
+            what: "prefix lookup",
+        }
+    }
+
+    impl ChunkIndex for NoPrefix<'_> {
+        fn set_dedup_scope(&self, epoch: u64) {
+            self.inner.set_dedup_scope(epoch)
+        }
+        fn vouch_for_dedup(&self, scope: u64, segs: &[SegId]) {
+            self.inner.vouch_for_dedup(scope, segs)
+        }
+        fn dedup_scope(&self) -> u64 {
+            self.inner.dedup_scope()
+        }
+        fn get_for_dedup(&self, id: &ChunkId) -> Result<Option<lunix_iface::index::DedupHit>> {
+            self.inner.get_for_dedup(id)
+        }
+        fn get(&self, id: &ChunkId) -> Result<Option<IndexedChunk>> {
+            self.inner.get(id)
+        }
+        fn get_by_prefix(&self, prefix: &IdPrefix) -> Result<Vec<IndexedChunk>> {
+            if self.single {
+                Err(unsupported())
+            } else {
+                self.inner.get_by_prefix(prefix)
+            }
+        }
+        fn get_by_prefixes(&self, prefixes: &[IdPrefix]) -> Result<Vec<Vec<IndexedChunk>>> {
+            if self.batched {
+                Err(unsupported())
+            } else {
+                self.inner.get_by_prefixes(prefixes)
+            }
+        }
+        fn insert(&self, id: ChunkId, hint: Hint) -> Result<()> {
+            self.inner.insert(id, hint)
+        }
+        fn relocate(&self, id: &ChunkId, old: &Hint, new: &Hint) -> Result<bool> {
+            self.inner.relocate(id, old, new)
+        }
+        fn mark_condemned(&self, seg: SegId) -> Result<()> {
+            self.inner.mark_condemned(seg)
+        }
+        fn unmark_condemned(&self, seg: SegId) -> Result<()> {
+            self.inner.unmark_condemned(seg)
+        }
+        fn condemned(&self) -> Result<Vec<SegId>> {
+            self.inner.condemned()
+        }
+        fn drop_segment(&self, seg: SegId) -> Result<()> {
+            self.inner.drop_segment(seg)
+        }
+        fn persist(&self, upto_seg: SegId) -> Result<Vec<RunRef>> {
+            self.inner.persist(upto_seg)
+        }
+        fn runs(&self) -> Result<Vec<RunRef>> {
+            self.inner.runs()
+        }
+        fn all_runs(&self) -> Result<Vec<RunRef>> {
+            self.inner.all_runs()
+        }
+        fn catch_up(
+            &self,
+            segments: &[SegId],
+            footers: &dyn lunix_iface::store::SegmentFooters,
+        ) -> Result<lunix_iface::index::CatchUpReport> {
+            self.inner.catch_up(segments, footers)
+        }
+        fn rebuild(
+            &self,
+            segments: &[SegId],
+            footers: &dyn lunix_iface::store::SegmentFooters,
+        ) -> Result<()> {
+            self.inner.rebuild(segments, footers)
+        }
+        fn delete_run(&self, _run: RunRef) -> Result<u64> {
+            // The mark never deletes a run; only the collector may (G22).
+            unreachable!("the mark does not delete index runs")
+        }
+        fn iter_entries(&self, f: &mut dyn FnMut(&IndexedChunk)) -> Result<()> {
+            self.inner.iter_entries(f)
+        }
+        fn mode(&self) -> lunix_iface::index::IndexMode {
+            self.inner.mode()
+        }
+        fn lost_state(&self) -> bool {
+            self.inner.lost_state()
+        }
+    }
+
+    /// Review 50: an `Unsupported` answer to a prefix lookup on a volume that
+    /// has prefixes is not "no candidates". The stale pass (batched, and the
+    /// cross-check against the per-prefix answer) and the per-entry `stale`
+    /// fail the mark with `Corrupt` and count nothing as unresolved: read as
+    /// empty, a hint whose segment is gone is "unresolved", the copy the
+    /// index would have named is unreferenced and the delete takes it.
+    #[test]
+    fn an_index_that_cannot_answer_a_prefix_fails_the_stale_lookup_closed() {
+        const CS: u32 = 16 << 10;
+        let mut cfg = SimCfg::new(CS, IdLen::Sixteen);
+        cfg.segment_target = u64::from(CS) * 8;
+        let mut s = Sim::new(cfg);
+        for i in 0..4 {
+            s.write(i, 200 + i);
+        }
+        s.commit().expect("commit");
+        let gone = ObjId::new(0, 999_999).expect("id");
+        // A prefix the index has no copy for: the batched answer is empty and
+        // equals the per-prefix answer the cross-check reads as empty.
+        let unknown = IdPrefix::of(&ChunkId([0x5a; 32]), IdLen::Sixteen);
+        let hint = Hint {
+            seg: gone,
+            off: 1,
+            clen: 1,
+        };
+        let recs = [(unknown, hint)];
+        // State exists: with a working index the hint is decided and counted.
+        let ok = stale_pass(&s, &[], &recs, 4);
+        assert_eq!(ok.out.unresolved, 1, "the control resolves to nothing");
+        for (name, single, batched) in [
+            ("batched lookup", false, true),
+            ("cross-check lookup", true, false),
+            ("both", true, true),
+        ] {
+            let ix = NoPrefix {
+                inner: &*s.index,
+                single,
+                batched,
+            };
+            let (m, res) = stale_pass_over(&s, Some(&ix), &[], &recs, 4);
+            let err = res.expect_err(name);
+            assert_eq!(err.kind(), ErrorKind::Corrupt, "{name}: {err}");
+            assert!(
+                err.to_string().contains("prefix lookup unsupported"),
+                "{name}: {err}"
+            );
+            assert_eq!(m.out.unresolved, 0, "{name}: nothing counted unresolved");
+        }
+        // The per-entry path.
+        let ix = NoPrefix {
+            inner: &*s.index,
+            single: true,
+            batched: false,
+        };
+        let mut m = Mark::new(s.cfg.gc, 0, BTreeSet::new());
+        let err = s
+            .with_index_view(&ix, |v| m.stale(v, &unknown, hint, 0))
+            .expect_err("per-entry stale");
+        assert_eq!(err.kind(), ErrorKind::Corrupt, "{err}");
+        assert!(
+            err.to_string().contains("prefix lookup unsupported"),
+            "{err}"
+        );
+        assert_eq!(m.out.unresolved, 0, "per-entry: nothing counted unresolved");
+    }
+
+    /// A lean volume makes no stale records, so a stale lookup there is a bug
+    /// the collector stops on in debug builds.
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "lean volume")]
+    fn a_stale_lookup_on_a_lean_volume_is_a_bug() {
+        let s = Sim::new(SimCfg::new(16 << 10, IdLen::Zero));
+        let prefix = IdPrefix::of(&ChunkId([1; 32]), IdLen::Zero);
+        let hint = Hint {
+            seg: ObjId::new(0, 1).expect("id"),
+            off: 1,
+            clen: 1,
+        };
+        let mut m = Mark::new(s.cfg.gc, 0, BTreeSet::new());
+        let _ = s.with_view(|v| m.stale(v, &prefix, hint, 0));
+    }
+
+    /// The same for the batched pass.
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "lean volume")]
+    fn a_stale_pass_on_a_lean_volume_is_a_bug() {
+        let s = Sim::new(SimCfg::new(16 << 10, IdLen::Zero));
+        let prefix = IdPrefix::of(&ChunkId([1; 32]), IdLen::Zero);
+        let hint = Hint {
+            seg: ObjId::new(0, 1).expect("id"),
+            off: 1,
+            clen: 1,
+        };
+        let _ = stale_pass_over(&s, None, &[], &[(prefix, hint)], 4);
     }
 
     // ----------------------------------------------------- the Hold stage

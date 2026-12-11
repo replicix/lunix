@@ -29,6 +29,7 @@ use lunix_iface::{ErrorKind, Result};
 use crate::footers::{CacheBytes, FooterCache};
 use crate::mark::{LiveExtent, Liveness};
 use crate::points::{point, Points};
+use crate::remote::source::{Fetcher, Poll, Skip};
 
 /// A segment compaction may rewrite.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -181,6 +182,20 @@ pub(crate) fn headroom_cap(
     (cap >= seg).then_some(cap)
 }
 
+/// The sources of a compaction that are only in the bucket and how to read
+/// them (design 10): the segments not on this disk, the fetch of the one
+/// being processed, and whether its extents are opened with `verify_id`.
+pub(crate) struct RemoteSources {
+    /// Sources with no local file.
+    pub(crate) segs: BTreeSet<SegId>,
+    /// The ranged fetch, one source at a time.
+    pub(crate) fetcher: Fetcher,
+    /// Open remote extents with `verify_id` (R1).
+    pub(crate) verify_id: bool,
+    /// `gc_remote_get_rate`, resolved against the volume's rate at every poll.
+    pub(crate) get_rate: crate::remote::config::RemoteGetRate,
+}
+
 /// A compaction in progress.
 pub(crate) struct Compactor {
     queue: VecDeque<LiveExtent>,
@@ -209,6 +224,21 @@ pub(crate) struct Compactor {
     /// `Unsupported`): skipped, reported, and never picked again by this
     /// process.
     pub(crate) bad: Vec<SegId>,
+    /// Remote sources, when the collector has a remote half.
+    remote: Option<RemoteSources>,
+    /// The remote source whose extents the queue holds (it is processed
+    /// alone, so the scratch is at most one source segment).
+    current: Option<SegId>,
+    /// The last unit waited for a fetch or for the rate: the pass yields.
+    waiting: bool,
+    /// Remote sources skipped for this pass.
+    pub(crate) skipped_remote: u64,
+    /// Answers of the port that did not match the request.
+    pub(crate) answer_faults: u64,
+    /// Remote sources skipped for this pass, not yet reported.
+    pub(crate) skipped: Vec<SegId>,
+    /// Every source skipped for this pass (reported or not).
+    skipped_all: BTreeSet<SegId>,
 }
 
 impl std::fmt::Debug for Compactor {
@@ -250,7 +280,42 @@ impl Compactor {
             stored: Vec::new(),
             sealed: Vec::new(),
             bad: Vec::new(),
+            remote: None,
+            current: None,
+            waiting: false,
+            skipped_remote: 0,
+            answer_faults: 0,
+            skipped: Vec::new(),
+            skipped_all: BTreeSet::new(),
         }
+    }
+
+    /// Reads the sources in `remote.segs` from the bucket, one at a time,
+    /// instead of through `read_extent`.
+    pub(crate) fn with_remote(mut self, remote: RemoteSources) -> Self {
+        self.remote = Some(remote);
+        self
+    }
+
+    /// The last unit made no progress because a fetch (or the rate of the
+    /// fetches) is pending.
+    pub(crate) fn waiting(&self) -> bool {
+        self.waiting
+    }
+
+    /// Bytes asked for from the bucket so far.
+    pub(crate) fn fetched(&self) -> u64 {
+        self.remote.as_ref().map_or(0, |r| r.fetcher.fetched())
+    }
+
+    /// The sources this compaction finished: not skipped for the pass and
+    /// not bad (S3). Only these are recorded as compacted.
+    pub(crate) fn finished(&self) -> Vec<Candidate> {
+        self.sources
+            .iter()
+            .filter(|c| !self.bad.contains(&c.seg) && !self.skipped_all.contains(&c.seg))
+            .copied()
+            .collect()
     }
 
     pub(crate) fn is_done(&self) -> bool {
@@ -258,10 +323,29 @@ impl Compactor {
     }
 
     fn refill(&mut self, l: &Liveness) {
+        // The queue ran dry: the scratch of the last remote source is done.
+        self.current = None;
+        if let Some(r) = &mut self.remote {
+            r.fetcher.reset();
+        }
         while self.queue.len() < self.queue_cap {
             let Some(c) = self.sources.get(self.next_source) else {
                 break;
             };
+            if self
+                .remote
+                .as_ref()
+                .is_some_and(|r| r.segs.contains(&c.seg))
+            {
+                // A remote source is processed alone.
+                if !self.queue.is_empty() {
+                    break;
+                }
+                self.current = Some(c.seg);
+                self.queue.extend(l.live_in(c.seg).iter().copied());
+                self.next_source += 1;
+                break;
+            }
             self.queue.extend(l.live_in(c.seg).iter().copied());
             self.next_source += 1;
         }
@@ -289,6 +373,10 @@ impl Compactor {
         self.pending.clear();
         self.queue.clear();
         self.next_source = self.sources.len();
+        self.current = None;
+        if let Some(r) = &mut self.remote {
+            r.fetcher.reset();
+        }
     }
 
     /// Copies one extent, or seals the output when it is full or the queue is
@@ -303,6 +391,7 @@ impl Compactor {
         outbox: &mut Vec<Moved>,
         outputs: &mut BTreeSet<SegId>,
     ) -> Result<Option<(SegId, u64)>> {
+        self.waiting = false;
         let drained = self.queue.is_empty() && self.next_source >= self.sources.len();
         let full = self.writer.as_ref().is_some_and(|w| w.is_full());
         if full || (drained && self.writer.is_some()) {
@@ -311,6 +400,32 @@ impl Compactor {
         if self.queue.is_empty() {
             self.refill(l);
             return Ok(None);
+        }
+        if let Some(seg) = self.current {
+            match self.fetch(view, l, seg) {
+                Poll::Wait => {
+                    self.waiting = true;
+                    return Ok(None);
+                }
+                Poll::Skipped(why) => {
+                    // Nothing of this source was copied: drop its extents.
+                    match why {
+                        Skip::Bad => self.bad.push(seg),
+                        Skip::Failed => self.skip(seg),
+                        Skip::Fault => {
+                            self.answer_faults += 1;
+                            self.skip(seg);
+                        }
+                    }
+                    self.queue.clear();
+                    return Ok(None);
+                }
+                Poll::Got => {
+                    // The bytes are in the scratch; nothing is written yet.
+                    point!(points, "compact.fetch.after_get");
+                }
+                Poll::Ready => {}
+            }
         }
         let Some(ext) = self.queue.pop_front() else {
             return Ok(None);
@@ -322,12 +437,43 @@ impl Compactor {
         Ok(None)
     }
 
+    fn skip(&mut self, seg: SegId) {
+        self.skipped_remote += 1;
+        if self.skipped_all.insert(seg) {
+            self.skipped.push(seg);
+        }
+    }
+
+    /// One step of the fetch of the remote source `seg`.
+    fn fetch(&mut self, view: &GcView<'_>, l: &Liveness, seg: SegId) -> Poll {
+        match &mut self.remote {
+            Some(r) => r.fetcher.poll(
+                seg,
+                l.live_in(seg),
+                view.clock.monotonic(),
+                r.get_rate.resolve(view.params.rate_bytes_per_s),
+                view.params.read_timeout,
+            ),
+            // `current` is set only with remote sources.
+            None => Poll::Skipped(Skip::Failed),
+        }
+    }
+
     fn copy(&mut self, view: &GcView<'_>, old: Hint) -> Result<()> {
-        let Some(id) = self
-            .footers
-            .get(view.segments, old.seg)?
-            .and_then(|f| f.id_at(&old))
-        else {
+        let from_bucket = self.current == Some(old.seg);
+        // A remote source's footer came with its extents, read off the
+        // coordinator thread (S2); a sidecar miss never reads inline here.
+        let id = if from_bucket {
+            self.remote
+                .as_ref()
+                .and_then(|r| r.fetcher.scratch(old.seg))
+                .and_then(|s| s.id_at(&old))
+        } else {
+            self.footers
+                .get(view.segments, old.seg)?
+                .and_then(|f| f.id_at(&old))
+        };
+        let Some(id) = id else {
             // Gone since the mark (or never there): nothing to move.
             return Ok(());
         };
@@ -337,10 +483,26 @@ impl Compactor {
             return Ok(());
         }
         self.raw.clear();
-        match view.segments.read_extent(&old, &mut self.raw) {
-            Ok(()) => {}
-            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
-            Err(e) => return Err(e),
+        if from_bucket {
+            // The fetched bytes: a remote source is never read extent by
+            // extent.
+            let Some(bytes) = self
+                .remote
+                .as_ref()
+                .and_then(|r| r.fetcher.scratch(old.seg))
+                .and_then(|s| s.get(&old))
+            else {
+                return Err(lunix_iface::Error::invalid(
+                    "a remote source's scratch lacks a live extent",
+                ));
+            };
+            self.raw.extend_from_slice(bytes);
+        } else {
+            match view.segments.read_extent(&old, &mut self.raw) {
+                Ok(()) => {}
+                Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+                Err(e) => return Err(e),
+            }
         }
         self.bytes_read += self.raw.len() as u64;
         self.stored.clear();
@@ -351,7 +513,8 @@ impl Compactor {
                 chunk_size: view.params.chunk_size,
                 chunk_id: Some(&id),
                 id_prefix: None,
-                verify_id: false,
+                // Remote bytes are verified as a scan verifies them (R1).
+                verify_id: from_bucket && self.remote.as_ref().is_some_and(|r| r.verify_id),
                 output: OpenOutput::Stored,
             },
             &mut self.stored,
@@ -537,5 +700,94 @@ mod rate_tests {
         // And the new rate holds from there.
         assert!(rate_cap(Some(w2), 1000, 3 * S, Duration::ZERO, 51_100, 100).1);
         assert!(!rate_cap(Some(w2), 1000, 3 * S, Duration::ZERO, 51_099, 100).1);
+    }
+}
+
+#[cfg(test)]
+mod remote_tests {
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::remote::ports::{Asked, SourceReads};
+    use lunix_format::ObjId;
+
+    struct Nop;
+    impl SourceReads for Nop {
+        fn request(&self, _seg: SegId, _groups: Vec<Vec<Hint>>) -> Asked {
+            Asked::Taken
+        }
+        fn take(&self, _seg: SegId) -> Option<crate::remote::ports::SourceAnswer> {
+            None
+        }
+        fn forget(&self, _seg: SegId) {}
+        fn progress(&self) -> u64 {
+            0
+        }
+        fn take_dropped(&self) -> u64 {
+            0
+        }
+    }
+
+    fn id(n: u64) -> SegId {
+        ObjId::new(1, n).expect("id")
+    }
+
+    fn live(l: &mut Liveness, seg: SegId, n: u32) {
+        l.live.insert(
+            seg,
+            (0..n)
+                .map(|i| LiveExtent {
+                    hint: Hint {
+                        seg,
+                        off: i * 100,
+                        clen: 10,
+                    },
+                    ci: u64::from(i),
+                })
+                .collect(),
+        );
+    }
+
+    /// Design 10: a remote source's extents are queued alone, so the scratch
+    /// holds one source; the local sources around it keep their groups.
+    #[test]
+    fn a_remote_source_is_queued_alone() {
+        let (a, r, b) = (id(1), id(2), id(3));
+        let mut l = Liveness::default();
+        live(&mut l, a, 2);
+        live(&mut l, r, 3);
+        live(&mut l, b, 1);
+        let cand = |seg| Candidate {
+            seg,
+            size: 1000,
+            live: 100,
+            age: 1,
+        };
+        let remote = RemoteSources {
+            segs: BTreeSet::from([r]),
+            fetcher: Fetcher::new(Arc::new(Nop), 1, Duration::ZERO, 56),
+            verify_id: true,
+            get_rate: crate::remote::config::RemoteGetRate::SameAsGc,
+        };
+        let mut c = Compactor::new(
+            vec![cand(a), cand(r), cand(b)],
+            Duration::ZERO,
+            1 << 16,
+            CacheBytes::new(1 << 20),
+        )
+        .with_remote(remote);
+        let segs =
+            |c: &Compactor| -> BTreeSet<SegId> { c.queue.iter().map(|e| e.hint.seg).collect() };
+        c.refill(&l);
+        assert_eq!(segs(&c), BTreeSet::from([a]), "the group stops before it");
+        assert_eq!(c.current, None);
+        c.queue.clear();
+        c.refill(&l);
+        assert_eq!(segs(&c), BTreeSet::from([r]), "alone");
+        assert_eq!(c.current, Some(r));
+        c.queue.clear();
+        c.refill(&l);
+        assert_eq!(segs(&c), BTreeSet::from([b]));
+        assert_eq!(c.current, None, "the scratch is dropped");
     }
 }

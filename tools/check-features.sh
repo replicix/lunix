@@ -5,6 +5,9 @@
 #   test-rng, tripwire  -> lunix-crypto
 #   crashpoints         -> lunix-iface
 #
+# `mutate` (lunix-gc, the mutation gate of M14) is on no normal or build edge
+# at all: a lunixd build never enables it.
+#
 # Dependency rule (phase 2, ADR-18): the crates the engine's queue threads run
 # through depend on neither lunix-s3 nor tokio, on a normal or build edge, so
 # the bucket reaches them only through the lunix-iface traits. fsck and lunixd
@@ -51,6 +54,10 @@ printf '%s\n' "$tree" | awk '
     name = w[1]; feats = w[3]
     nf = split(feats, f, ",")
     for (j = 1; j <= nf; j++) {
+      if (f[j] == "mutate") {
+        print "check-features: " name " enables mutate on a normal or build edge (the mutation gate is for tests only)" > "/dev/stderr"
+        bad = 1
+      }
       if ((f[j] in owner) && owner[f[j]] != name) {
         print "check-features: " name " enables " f[j] " on a normal or build edge (only " owner[f[j]] " may)" > "/dev/stderr"
         bad = 1
