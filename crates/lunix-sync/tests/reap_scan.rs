@@ -251,6 +251,22 @@ fn deleted_pack_is_not_listed_again() {
     assert!(view.packs.contains_key(&p2));
 }
 
+/// N4: a pack and a run can share a raw id; stage C removes by kind.
+#[test]
+fn forget_removes_by_kind() {
+    let f = Fake::new(10);
+    let same = id(5);
+    f.add(&rel("map", same.raw()), 10);
+    f.add(&rel("index", same.raw()), 20);
+    let sc = Scanner::new(f.clone(), clock());
+    let view = sc.run().expect("scan");
+    assert!(view.packs.contains_key(&same) && view.runs.contains_key(&same));
+    sc.forget(&rk(&rel("map", same.raw())));
+    let view = sc.view();
+    assert!(!view.packs.contains_key(&same));
+    assert!(view.runs.contains_key(&same), "the run of the same id stays");
+}
+
 /// FZ4: the stamp is a hint; damage or absence means "scan now".
 #[test]
 fn scan_stamp_is_a_hint() {

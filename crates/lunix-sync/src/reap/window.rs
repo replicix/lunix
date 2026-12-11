@@ -37,6 +37,16 @@
 //! still returns the pins with `window: None` for a caller that wants to see
 //! why.
 //!
+//! A DELTA at or below the tip fails the window with `Unsupported` (S4): GC's
+//! `root_set` refuses a pin on a commit that is not a FULL, and a published
+//! DELTA names objects that no root would cover once its pin is gone. No DELTA
+//! is written today.
+//!
+//! The local store is read first. That is right only because the attach
+//! reconcile sets aside every local commit that differs from the bucket's at or
+//! below the adopted tip (N7); `kinds.rs` does not rely on it and reads the
+//! bucket.
+//!
 //! Commits are read below `c1` only down to the floor, and a missing commit in
 //! `[floor, T]` is an error here (stricter than GC's local walk, which stops at
 //! a hole): the bucket keeps every commit at or above the floor (R9), so a hole
@@ -161,6 +171,9 @@ impl PublishRoots {
     /// authenticate; `Corrupt` when the window has no FULL. Nothing is
     /// remembered of a failed read.
     pub fn read(&self) -> Result<RootsRead> {
+        // A failed read leaves no floor behind (S5): `latest()` is the last
+        // read that succeeded **after** this point, never an older one.
+        lock(&self.inner).last = None;
         // 1. The pins. Their order against the next line is the rule.
         let pins = self.pins.roots()?;
         // 2. The tip, after the pins: a pin that is gone means this covers it.
@@ -179,9 +192,10 @@ impl PublishRoots {
         Ok(read)
     }
 
-    /// The last successful [`read`](Self::read): what the half's commit rule
-    /// takes as the window floor. Stale by the time it is used: the half asks
-    /// for it only inside a mark that called `roots()` first.
+    /// The last [`read`](Self::read) if it succeeded, `None` after one that
+    /// failed (each read clears it first). The half takes the commit floor from
+    /// the [`RootsRead`] of its own mark's call; this is a convenience, never
+    /// an older read's floor.
     pub fn latest(&self) -> Option<RootsRead> {
         lock(&self.inner).last.clone()
     }
@@ -241,9 +255,12 @@ impl PublishRoots {
             Commit::Full(f) => Entry::Full {
                 chain_floor: f.chain_floor,
             },
-            Commit::Delta(_) | Commit::Epoch(_) | Commit::Config(_) | Commit::Transfer(_) => {
-                Entry::Other
+            Commit::Delta(_) => {
+                return Err(Error::Unsupported {
+                    what: "a DELTA commit in the authority window",
+                })
             }
+            Commit::Epoch(_) | Commit::Config(_) | Commit::Transfer(_) => Entry::Other,
         };
         lock(&self.inner).memo.insert(seq.0, entry);
         Ok(entry)

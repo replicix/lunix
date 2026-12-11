@@ -716,6 +716,10 @@ fn crash_after_send_is_ambiguous_and_a_restart_converges() {
     assert_eq!(report.ambiguous, keys_of(&rels[..1]), "{report:?}");
     assert_eq!(report.unsent, keys_of(&rels[1..]));
     assert_eq!(rig.deletes(), 1);
+    assert!(
+        r.may_have_sent(&rk(&rels[0])),
+        "a crashed process did not learn the answer: the key stays unsettled (N2)"
+    );
     assert!(!rig.exists(&rels[0]), "the request landed, nobody saw it");
     assert!(rig.exists(&rels[1]) && rig.exists(&rels[2]));
     assert_eq!(at.hit_names(), vec!["reap.before_send", "reap.after_send"]);
@@ -1026,4 +1030,117 @@ fn delete_batch_refuses_a_key_the_worker_holds() {
     assert!(r.submit(rk(&commit_key(6))).is_ok());
     assert!(r.wait_idle(WAIT));
     assert!(!rig.exists(&commit_key(5)) && !rig.exists(&commit_key(6)));
+}
+
+/// S6: a backend scoped to another volume, or to none, does not build.
+#[test]
+fn backend_of_another_volume_is_refused() {
+    let rig = ReapRig::new(lunix_format::CryptoMode::Plain);
+    let other = rig.backend.for_volume(&VolumeUuid([0x77; 16]));
+    let err = rig
+        .builder_with_backend(other)
+        .build()
+        .expect_err("another volume");
+    assert!(matches!(err, ReapError::BackendScope), "{err}");
+    let unscoped = lunix_s3::Backend::from_store(
+        "chain",
+        chain_common::PREFIX,
+        rig.host.handle.clone(),
+        chain_common::shared_rt().handle().clone(),
+        lunix_s3::BackendConfig {
+            clock: rig.clock.clone(),
+            ..chain_common::fast_config()
+        },
+    )
+    .expect("backend");
+    let err = rig
+        .builder_with_backend(unscoped)
+        .build()
+        .expect_err("no volume");
+    assert!(matches!(err, ReapError::BackendScope), "{err}");
+    assert!(rig.builder().build().is_ok(), "existence: the right scope builds");
+}
+
+/// A `Prep` that panics at one step of one key.
+struct PanicPrep {
+    on: String,
+    in_sending: bool,
+    gate: Mutex<mpsc::Receiver<()>>,
+    first: AtomicBool,
+}
+
+impl lunix_sync::reap::Prep for PanicPrep {
+    fn prepare(&self, key: &lunix_iface::gc::RemoteKey) -> lunix_iface::Result<()> {
+        if !self.first.swap(true, Ordering::SeqCst) {
+            // The first key waits until the test has queued the rest.
+            self.gate
+                .lock()
+                .expect("gate")
+                .recv_timeout(WAIT)
+                .expect("released");
+        }
+        assert!(
+            self.in_sending || key.as_str() != self.on,
+            "injected panic in prepare"
+        );
+        Ok(())
+    }
+
+    fn sending(&self, key: &lunix_iface::gc::RemoteKey) -> bool {
+        assert!(
+            !(self.in_sending && key.as_str() == self.on),
+            "injected panic in sending"
+        );
+        true
+    }
+
+    fn cancel(&self, _key: &lunix_iface::gc::RemoteKey) {}
+}
+
+/// S7: a worker that dies settles every key it held: a key that may have been
+/// sent is ambiguous, the rest unsent; waiters wake, later submits are
+/// `Closed`, and `is_closed` says so.
+#[test]
+fn worker_panic_settles_every_key() {
+    for in_sending in [false, true] {
+        let rig = ReapRig::new(lunix_format::CryptoMode::Plain);
+        let rels: Vec<String> = (1..=3).map(seg).collect();
+        for rel in &rels {
+            rig.put(rel);
+        }
+        let (go_tx, go_rx) = mpsc::channel::<()>();
+        let prep = Arc::new(PanicPrep {
+            on: rels[1].clone(),
+            in_sending,
+            gate: Mutex::new(go_rx),
+            first: AtomicBool::new(false),
+        });
+        let r = rig.builder().prep(prep).build().expect("reaper");
+        for rel in &rels {
+            r.submit(rk(rel)).expect("queued");
+        }
+        go_tx.send(()).expect("release");
+        assert!(r.wait_idle(WAIT), "no waiter is left behind (sending={in_sending})");
+        let done = r.drain();
+        let outcome = |rel: &str| {
+            done.iter()
+                .find(|s| s.key.as_str() == rel)
+                .map(|s| s.outcome)
+        };
+        assert_eq!(outcome(&rels[0]), Some(Outcome::Deleted), "{in_sending}");
+        let second = if in_sending {
+            Outcome::Ambiguous
+        } else {
+            Outcome::Unsent(Unsent::Closed)
+        };
+        assert_eq!(outcome(&rels[1]), Some(second), "{in_sending}");
+        assert_eq!(
+            outcome(&rels[2]),
+            Some(Outcome::Unsent(Unsent::Closed)),
+            "{in_sending}"
+        );
+        assert!(r.is_closed());
+        assert_eq!(r.submit(rk(&seg(9))).unwrap_err(), SubmitError::Closed);
+        assert!(r.cancel_and_wait(&rk(&rels[2]), WAIT));
+    }
 }

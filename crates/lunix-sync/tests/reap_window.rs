@@ -217,7 +217,7 @@ fn two_level_chain(codec: &dyn CommitCodec) -> Builder<'_> {
     b.full(1, 1);
     b.epoch(1);
     b.full(1, 3);
-    b.delta(1);
+    b.config(1);
     b
 }
 
@@ -401,6 +401,48 @@ fn no_authority_tip_is_an_error_not_a_pin_only_answer() {
     let b = two_level_chain(w.vol.codec());
     w.seed(&b, 0, 6, &[]);
     assert!(w.roots().roots().is_ok(), "existence: a tip gives roots");
+}
+
+/// S4: a DELTA at or below the tip fails the window: GC refuses a pin on a
+/// commit that is not a FULL, and a published DELTA would name objects no root
+/// covers.
+#[test]
+fn window_with_a_delta_fails_closed() {
+    for mode in MODES {
+        let w = World::new(mode, Sim::new(Some(3), &[]));
+        let mut b = Builder::new(w.vol.codec());
+        b.full(1, 0);
+        b.delta(1);
+        b.full(1, 0);
+        w.seed(&b, 0, 3, &[]);
+        // Tip 3 is a FULL with chain_floor 0: the DELTA at 2 is in the range.
+        let err = w.roots().read().expect_err("a DELTA in the window");
+        assert_eq!(err.kind(), ErrorKind::Unsupported, "{mode:?}: {err}");
+        // A DELTA above the newest FULL, at the tip.
+        let w = World::new(mode, Sim::new(Some(2), &[]));
+        let mut b = Builder::new(w.vol.codec());
+        b.full(1, 0);
+        b.delta(1);
+        w.seed(&b, 0, 2, &[]);
+        let err = w.roots().read().expect_err("a DELTA at the tip");
+        assert_eq!(err.kind(), ErrorKind::Unsupported, "{mode:?}: {err}");
+    }
+}
+
+/// S5: a failed read leaves no floor behind: `latest()` never answers with an
+/// older read.
+#[test]
+fn latest_does_not_outlive_a_failed_read() {
+    let sim = Sim::new(Some(6), &[]);
+    let w = World::new(CryptoMode::Plain, sim.clone());
+    let b = two_level_chain(w.vol.codec());
+    w.seed(&b, 0, 6, &[]);
+    let pr = w.roots();
+    pr.read().expect("a good read");
+    assert!(pr.latest().is_some(), "existence: the good read is kept");
+    *sim.fail_pins.lock().expect("fail") = true;
+    assert!(pr.read().is_err());
+    assert!(pr.latest().is_none(), "the older floor is gone");
 }
 
 /// A pin source that fails fails the call, before the tip is looked at.

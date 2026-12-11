@@ -29,6 +29,8 @@
 //! | ADR-31 / review 45 S3 a commit DELETE is read against the rollback floor, before and after prep; no floor refuses | `Deleter::commit_floor` |
 //! | S1 `Prep::sending` false sends nothing | `Deleter::one` |
 //! | S2 one set of unsettled keys for both entry paths, one commit key in flight in all | `Queue::submit`, `Queue::hold` |
+//! | S6 the backend is scoped to the reaper's volume | [`ReaperBuilder::build`], `Backend::volume` |
+//! | S7 a dead worker settles what it held; [`Reaper::is_closed`] | `worker::Ending` |
 //!
 //! The rest of run B is in the sibling modules: `window` (B3, R17), `scan`,
 //! `absence`, `evidence` and `passfloor` (B5 to B7).
@@ -267,6 +269,10 @@ pub enum ReapError {
     /// The token does not belong to this volume and this authority's epoch.
     #[error("the token does not match the authority: {0}")]
     Token(#[source] TokenError),
+    /// The backend is not scoped to this volume (or to any volume): a relative
+    /// key would be deleted under another prefix (review 45 S6).
+    #[error("the backend is not scoped to the reaper's volume")]
+    BackendScope,
     /// The worker thread did not start.
     #[error("the reaper worker did not start: {0}")]
     Spawn(#[source] std::io::Error),
@@ -320,6 +326,9 @@ impl ReaperBuilder {
                     live: live.0,
                 }));
             }
+        }
+        if self.backend.volume() != Some(self.volume) {
+            return Err(ReapError::BackendScope);
         }
         let stats = Arc::new(Stats::default());
         let deleter = Arc::new(Deleter::new(DeleterParts {
@@ -383,7 +392,8 @@ impl Reaper {
     /// (ADR-31): the deleter reads it itself, before and after the prep.
     ///
     /// [`ReaperBuilder::build`] refuses a `backend` whose config clock is not
-    /// the authority's clock (`Authority::clock`).
+    /// the authority's clock (`Authority::clock`), and one that is not scoped
+    /// to `volume` (`Backend::volume`).
     pub fn builder(
         volume: VolumeUuid,
         backend: Backend,
@@ -430,6 +440,14 @@ impl Reaper {
     /// idle. A bounded wait, never a poll.
     pub fn wait_idle(&self, limit: Duration) -> bool {
         self.queue.wait_idle(limit)
+    }
+
+    /// True once the reaper is closed: by `Drop`, or because the worker died.
+    /// A dead worker settles what it held (`Ambiguous` for a key that may have
+    /// been sent, `Unsent(Closed)` for the rest) and every later `submit`
+    /// answers `Closed`: the owner builds a new reaper (review 45 S7).
+    pub fn is_closed(&self) -> bool {
+        self.queue.is_closed()
     }
 
     /// Takes every result so far (stage C).

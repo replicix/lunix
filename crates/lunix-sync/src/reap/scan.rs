@@ -292,9 +292,13 @@ impl Scanner {
             return;
         };
         match parsed.kind {
-            Kind::Pack | Kind::Run => {
+            Kind::Pack => {
                 if let Ok(id) = ObjId::from_raw(parsed.raw) {
                     view.packs.remove(&id);
+                }
+            }
+            Kind::Run => {
+                if let Ok(id) = ObjId::from_raw(parsed.raw) {
                     view.runs.remove(&id);
                 }
             }

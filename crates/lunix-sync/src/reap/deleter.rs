@@ -359,7 +359,10 @@ impl Deleter {
             Ok(DeleteOutcome::Deleted) => Outcome::Deleted,
             Ok(DeleteOutcome::AlreadyGone) => Outcome::AlreadyGone,
             Ok(DeleteOutcome::Fenced) => {
-                // The backend dropped it before any request existed.
+                // The backend dropped it before any request existed. `sending`
+                // already raised the tier's mark to "sent", so the tier refuses
+                // the cancel and keeps the mark (safe): `may_have_sent` is false
+                // here while the tier says `Sent`, and the tier's answer wins.
                 if first_send {
                     self.forget_sent(key);
                     self.prep.cancel(key);
@@ -373,7 +376,8 @@ impl Deleter {
                 Outcome::Ambiguous
             }
         };
-        if matches!(outcome, Outcome::Deleted | Outcome::AlreadyGone) {
+        // Not after an injected crash: that process would not have forgotten it.
+        if !crashed && matches!(outcome, Outcome::Deleted | Outcome::AlreadyGone) {
             self.forget_sent(key);
         }
         if crashed {

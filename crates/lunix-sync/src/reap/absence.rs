@@ -9,8 +9,13 @@
 //!
 //! The rule itself is `lunix_gc::remote::epoch::absence`. This module adds the
 //! I/O around it and keeps the order: judge without a request first (an id the
-//! mark did not list, a protected id, a live or named one costs no HEAD),
-//! then HEAD, then retire the confirmed ones in **one** index call.
+//! mark did not list, or a protected one, costs no HEAD), then HEAD, then
+//! retire the confirmed ones in **one** index call. A live or named segment is
+//! still HEADed: the 404 is what finds the integrity event below.
+//!
+//! Every 404 is believed, a missing bucket included (the client maps both to
+//! "not found"). That is safe because only the rule's own guard lets a retire
+//! through, and an integrity event retires nothing (review 45 N6).
 //!
 //! A 404 for a segment something still needs is an integrity event: `error!`
 //! and a counter, nothing retired (`absent_but_named_segment_is_an_error_not_a_retire`).
