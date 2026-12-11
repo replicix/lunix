@@ -264,7 +264,10 @@ fn forget_removes_by_kind() {
     sc.forget(&rk(&rel("map", same.raw())));
     let view = sc.view();
     assert!(!view.packs.contains_key(&same));
-    assert!(view.runs.contains_key(&same), "the run of the same id stays");
+    assert!(
+        view.runs.contains_key(&same),
+        "the run of the same id stays"
+    );
 }
 
 /// FZ4: the stamp is a hint; damage or absence means "scan now".

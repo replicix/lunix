@@ -128,9 +128,7 @@ impl Queue {
         let mut st = lock(&self.state);
         keys.iter()
             .map(|key| {
-                if st.closed
-                    || st.unsettled.contains_key(key)
-                    || (is_commit(key) && st.commits > 0)
+                if st.closed || st.unsettled.contains_key(key) || (is_commit(key) && st.commits > 0)
                 {
                     None
                 } else {
@@ -379,7 +377,8 @@ mod tests {
             "two results nobody took are the bound"
         );
         assert_eq!(q.drain().len(), 2);
-        q.submit(key(3)).expect("room again once the results were taken");
+        q.submit(key(3))
+            .expect("room again once the results were taken");
     }
 
     /// A dying worker settles its own keys only, never a batch's.

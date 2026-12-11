@@ -562,8 +562,8 @@ fn clock_mismatch_is_refused() {
         rig.claimed.clone(),
         rig.dir.clone(),
     )
-        .build()
-        .expect_err("another clock");
+    .build()
+    .expect_err("another clock");
     assert!(matches!(err, ReapError::ClockMismatch), "{err}");
     // The right clock builds (existence).
     assert!(rig.builder().build().is_ok());
@@ -946,7 +946,11 @@ fn rollback_floor_lowered_during_prep_stops_the_commit() {
     assert_eq!(report.unsent, keys_of(&[commit_key(5)]));
     assert!(rig.exists(&commit_key(5)));
     assert_eq!(prep.count("prepare:"), 1, "the read before the prep passed");
-    assert_eq!(prep.count("cancel:"), 1, "the prepared, unsent key is undone");
+    assert_eq!(
+        prep.count("cancel:"),
+        1,
+        "the prepared, unsent key is undone"
+    );
     assert_eq!(prep.count("sending:"), 0);
     assert_eq!(rig.deletes(), 0);
 }
@@ -959,10 +963,7 @@ fn sending_refused_sends_nothing() {
     rig.put(&seg(1));
     rig.put(&seg(2));
     let prep = Arc::new(RecPrep::default());
-    prep.refuse_sending
-        .lock()
-        .expect("refuse")
-        .insert(seg(1));
+    prep.refuse_sending.lock().expect("refuse").insert(seg(1));
     let r = rig.builder().prep(prep.clone()).build().expect("reaper");
     let report = r
         .delete_batch(&fence_of(&rig), &keys_of(&[seg(1), seg(2)]))
@@ -1058,7 +1059,10 @@ fn backend_of_another_volume_is_refused() {
         .build()
         .expect_err("no volume");
     assert!(matches!(err, ReapError::BackendScope), "{err}");
-    assert!(rig.builder().build().is_ok(), "existence: the right scope builds");
+    assert!(
+        rig.builder().build().is_ok(),
+        "existence: the right scope builds"
+    );
 }
 
 /// A `Prep` that panics at one step of one key.
@@ -1120,7 +1124,10 @@ fn worker_panic_settles_every_key() {
             r.submit(rk(rel)).expect("queued");
         }
         go_tx.send(()).expect("release");
-        assert!(r.wait_idle(WAIT), "no waiter is left behind (sending={in_sending})");
+        assert!(
+            r.wait_idle(WAIT),
+            "no waiter is left behind (sending={in_sending})"
+        );
         let done = r.drain();
         let outcome = |rel: &str| {
             done.iter()
