@@ -720,6 +720,12 @@ mod remote_tests {
             None
         }
         fn forget(&self, _seg: SegId) {}
+        fn progress(&self) -> u64 {
+            0
+        }
+        fn take_dropped(&self) -> u64 {
+            0
+        }
     }
 
     fn id(n: u64) -> SegId {

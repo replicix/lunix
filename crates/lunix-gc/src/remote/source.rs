@@ -139,15 +139,11 @@ impl Scratch {
     }
 
     /// Bytes held.
-    pub fn bytes(&self) -> u64 {
+    pub fn bytes(&self) -> usize {
         self.parts
             .values()
-            .fold(0u64, |a, p| a.saturating_add(len64(p.len())))
+            .fold(0usize, |a, p| a.saturating_add(p.len()))
     }
-}
-
-fn len64(n: usize) -> u64 {
-    u64::try_from(n).unwrap_or(u64::MAX)
 }
 
 const NANOS: i128 = 1_000_000_000;
@@ -246,11 +242,14 @@ fn skip_for(e: &lunix_iface::Error) -> Skip {
 enum State {
     Idle,
     /// Asked: the hints that were sent (the answer is matched to these, never
-    /// to a fresh plan) and when the fetch gives up.
+    /// to a fresh plan), the port's progress counter when it last grew and
+    /// when that was (the fetch gives up when it has not grown for a read
+    /// timeout).
     Asked {
         seg: SegId,
         hints: Vec<Hint>,
-        deadline: Duration,
+        progress: u64,
+        progress_at: Duration,
     },
     Ready(SegId, Scratch),
 }
@@ -333,6 +332,20 @@ impl Fetcher {
         if matches!(&self.state, State::Ready(s, _) if *s == seg) {
             return Poll::Ready;
         }
+        let dropped = self.reads.take_dropped();
+        if dropped > 0 {
+            // A fetch that was given up still cost the bucket these bytes.
+            self.budget.charge(dropped);
+            self.fetched = self.fetched.saturating_add(dropped);
+        }
+        if timeout.is_zero() {
+            // No wait can be bounded: refused, not asked (a read timeout of
+            // 0 is a setting nobody can mean).
+            tracing::warn!(
+                "gc compaction: the read timeout is zero; remote sources are not fetched"
+            );
+            return Poll::Skipped(Skip::Failed);
+        }
         self.budget.set_rate(rate);
         if !matches!(&self.state, State::Asked { seg: s, .. } if *s == seg) {
             // A fetch of another source cannot be waiting: drop it.
@@ -345,7 +358,6 @@ impl Fetcher {
                 self.state = State::Ready(seg, Scratch::default());
                 return Poll::Got;
             }
-            let ranges = u32::try_from(groups.len()).unwrap_or(u32::MAX);
             let hints: Vec<Hint> = groups
                 .iter()
                 .flat_map(|g| g.hints.iter().copied())
@@ -371,19 +383,28 @@ impl Fetcher {
                 }
             }
             self.full_since = None;
-            let deadline = now.saturating_add(timeout.saturating_mul(ranges.saturating_add(1)));
             self.state = State::Asked {
                 seg,
                 hints,
-                deadline,
+                progress: self.reads.progress(),
+                progress_at: now,
             };
         }
         let Some(answer) = self.reads.take(seg) else {
-            if let State::Asked { deadline, .. } = &self.state {
-                if now >= *deadline {
+            let seen = self.reads.progress();
+            if let State::Asked {
+                progress,
+                progress_at,
+                ..
+            } = &mut self.state
+            {
+                if seen != *progress {
+                    *progress = seen;
+                    *progress_at = now;
+                } else if now.saturating_sub(*progress_at) >= timeout {
                     tracing::warn!(
                         seg = seg.raw(),
-                        "gc compaction: a remote read passed its deadline; the source is skipped"
+                        "gc compaction: a remote read made no progress for a read timeout; the source is skipped"
                     );
                     self.reset();
                     return Poll::Skipped(Skip::Failed);
@@ -410,7 +431,9 @@ impl Fetcher {
             match r {
                 Ok(bytes) => {
                     let want = self.ovh.saturating_add(u64::from(h.clen));
-                    if len64(bytes.len()) != want {
+                    // Compared in `usize`: a length that does not fit is not
+                    // the one asked for.
+                    if !usize::try_from(want).is_ok_and(|w| w == bytes.len()) {
                         tracing::warn!(seg = seg.raw(), off = h.off, "gc compaction: a remote extent has the wrong length; the source is skipped");
                         return Poll::Skipped(Skip::Bad);
                     }
@@ -550,5 +573,40 @@ mod tests {
         assert!(!b.ready(Duration::from_secs(1)));
         b.set_rate(10_000);
         assert!(b.ready(Duration::from_secs(1) + Duration::from_millis(200)));
+    }
+
+    /// R-N5: a read timeout of zero bounds no wait, so nothing is asked.
+    #[test]
+    fn a_zero_read_timeout_asks_for_nothing() {
+        use crate::remote::ports::{Asked, SourceAnswer};
+        use std::sync::atomic::{AtomicU64, Ordering};
+        struct Count(AtomicU64);
+        impl SourceReads for Count {
+            fn request(&self, _s: SegId, _g: Vec<Vec<Hint>>) -> Asked {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                Asked::Taken
+            }
+            fn take(&self, _s: SegId) -> Option<SourceAnswer> {
+                None
+            }
+            fn forget(&self, _s: SegId) {}
+            fn progress(&self) -> u64 {
+                0
+            }
+            fn take_dropped(&self) -> u64 {
+                0
+            }
+        }
+        let port = Arc::new(Count(AtomicU64::new(0)));
+        let mut f = Fetcher::new(port.clone(), 1_000_000, Duration::ZERO, OVH);
+        let p = f.poll(
+            seg(),
+            &[ext(0, 100)],
+            Duration::ZERO,
+            1_000_000,
+            Duration::ZERO,
+        );
+        assert_eq!(p, Poll::Skipped(Skip::Failed));
+        assert_eq!(port.0.load(Ordering::Relaxed), 0);
     }
 }

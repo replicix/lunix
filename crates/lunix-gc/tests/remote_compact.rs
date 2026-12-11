@@ -547,3 +547,53 @@ fn the_rate_charges_what_the_tier_fetched() {
     }
     assert_eq!(request_spans(&fake).len(), sources.len(), "state exists");
 }
+
+/// R-S1: a bucket that is slow but alive (the port's progress grows while the
+/// answer is held) is not given up after a fixed time since the ask: the
+/// source is compacted in the end from one request.
+#[test]
+fn a_slow_bucket_that_keeps_progressing_is_not_given_up() {
+    let (mut v, fake) = remote_vol(8);
+    let s = aged_source(&mut v);
+    // 60 polls of 1 s: three times the old deadline of two read timeouts.
+    fake.hold_source(60);
+    fake.progress_while_held(true);
+    let ev = Evicting::new(v.store.clone());
+    ev.evict(s);
+    v.clock.advance(Duration::from_secs(300));
+    pass_over(&mut v, &ev, Duration::from_secs(1)).expect("a pass");
+    assert_eq!(fake.source_requests().len(), 1, "asked once");
+    assert!(fake.source_forgets().is_empty(), "never given up");
+    assert!(moved_from(&v, s) > 0, "compacted in the end");
+}
+
+/// R-S1: a fetch that is given up still fetched its bytes. They are charged
+/// by the next poll (the next pass's fetcher), so the counter never
+/// undercounts what the bucket served, and the rate slows the retry.
+#[test]
+fn a_given_up_fetch_is_charged_when_the_next_pass_polls() {
+    let (mut v, fake) = remote_vol(8);
+    let s = aged_source(&mut v);
+    fake.set_source_fetch_factor(3);
+    fake.hold_source(u32::MAX); // no progress: given up after a read timeout
+    let ev = Evicting::new(v.store.clone());
+    ev.evict(s);
+    v.clock.advance(Duration::from_secs(300));
+    pass_over(&mut v, &ev, Duration::from_secs(1)).expect("the pass that gives up");
+    assert_eq!(fake.source_forgets(), vec![s.raw()]);
+    assert_eq!(moved_from(&v, s), 0);
+    // The read ran anyway; the next pass answers and compacts.
+    fake.hold_source(0);
+    v.write(255, 9_100);
+    v.commit().expect("a new tip makes a pass due");
+    v.clock.advance(Duration::from_secs(300));
+    pass_over(&mut v, &ev, SMALL).expect("the next pass");
+    assert!(moved_from(&v, s) > 0, "compacted by the next pass");
+    let spans = request_spans(&fake);
+    assert_eq!(spans.len(), 2, "state exists: asked in both passes");
+    assert_eq!(
+        v.gc.remote_stats().expect("stats").source_bytes_fetched,
+        3 * spans.iter().sum::<u64>(),
+        "the given-up read's bytes are counted too"
+    );
+}

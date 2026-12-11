@@ -96,7 +96,10 @@ pub trait TierSeams: Send + Sync {
     /// of `groups` (one ranged request per group, as planned) through
     /// `TieredSegments::read_extents_gc`, the bytes the tier fetched for them,
     /// and the source's footer. Blocking.
-    fn read_source(&self, seg: SegId, groups: &[Vec<Hint>]) -> SourceAnswer;
+    ///
+    /// `step` is called after the footer and after each range, so the caller
+    /// can tell a slow read from a stuck one.
+    fn read_source(&self, seg: SegId, groups: &[Vec<Hint>], step: &dyn Fn()) -> SourceAnswer;
 }
 
 /// The real tier.
@@ -138,18 +141,25 @@ impl TierSeams for RealTier {
             })?
             .mark_remote(seg, size)
     }
-    fn read_source(&self, seg: SegId, groups: &[Vec<Hint>]) -> SourceAnswer {
+    fn read_source(&self, seg: SegId, groups: &[Vec<Hint>], step: &dyn Fn()) -> SourceAnswer {
         use lunix_iface::store::SegmentStore;
         // What the tier counted as fetched over this call: gaps, the
         // whole-object reads it may still choose and the footer included.
         let before = self.segs.stats().remote_bytes;
-        let footer = SegmentStore::footer(&*self.segs, seg);
-        let results = self
-            .segs
-            .read_extents_gc(groups)
-            .into_iter()
-            .map(|r| r.map(|b| b.to_vec()))
-            .collect();
+        // The footer through a `Gc`-class view, so the read is `Gc` end to
+        // end (O14).
+        let footer = SegmentStore::footer(&self.segs.gc(), seg);
+        step();
+        let mut results = Vec::new();
+        for g in groups {
+            results.extend(
+                self.segs
+                    .read_extents_gc(std::slice::from_ref(g))
+                    .into_iter()
+                    .map(|r| r.map(|b| b.to_vec())),
+            );
+            step();
+        }
         let fetched = self.segs.stats().remote_bytes.saturating_sub(before);
         SourceAnswer {
             results,
@@ -603,6 +613,8 @@ struct SourceState {
     next: u64,
     asked: BTreeMap<u64, u64>,
     answers: BTreeMap<u64, SourceAnswer>,
+    /// Bytes fetched by reads whose answer was dropped, not yet charged.
+    dropped: u64,
 }
 
 /// The ranged reads of compaction on one thread of their own (design 10,
@@ -611,6 +623,8 @@ struct SourceState {
 pub struct SourceWorker {
     tx: Mutex<Option<SyncSender<SourceJob>>>,
     state: Arc<Mutex<SourceState>>,
+    /// Steps the thread finished, ever (see `SourceReads::progress`).
+    progress: Arc<AtomicU64>,
     join: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -629,6 +643,8 @@ impl SourceWorker {
         let (tx, rx) = sync_channel::<SourceJob>(1);
         let state = Arc::new(Mutex::new(SourceState::default()));
         let st = Arc::clone(&state);
+        let progress = Arc::new(AtomicU64::new(0));
+        let pr = Arc::clone(&progress);
         let join = std::thread::Builder::new()
             .name("gc-source-reads".into())
             .spawn(move || {
@@ -638,12 +654,20 @@ impl SourceWorker {
                     if lock(&st).asked.get(&seg.raw()) != Some(&ticket) {
                         continue;
                     }
-                    let answer = tier.read_source(seg, &groups);
+                    // The start is progress too: a thread busy with a read that
+                    // was forgotten is not stuck.
+                    pr.fetch_add(1, Ordering::Relaxed);
+                    let answer = tier.read_source(seg, &groups, &|| {
+                        pr.fetch_add(1, Ordering::Relaxed);
+                    });
                     let mut g = lock(&st);
-                    // Forgotten (or replaced) while it ran: dropped.
+                    // Forgotten (or replaced) while it ran: dropped, but the
+                    // bytes were fetched all the same.
                     if g.asked.get(&seg.raw()) == Some(&ticket) {
                         g.asked.remove(&seg.raw());
                         g.answers.insert(seg.raw(), answer);
+                    } else {
+                        g.dropped = g.dropped.saturating_add(answer.fetched);
                     }
                 }
             })
@@ -651,6 +675,7 @@ impl SourceWorker {
         Ok(Self {
             tx: Mutex::new(Some(tx)),
             state,
+            progress,
             join: Mutex::new(Some(join)),
         })
     }
@@ -691,7 +716,17 @@ impl SourceReads for SourceWorker {
     fn forget(&self, seg: SegId) {
         let mut g = lock(&self.state);
         g.asked.remove(&seg.raw());
-        g.answers.remove(&seg.raw());
+        if let Some(a) = g.answers.remove(&seg.raw()) {
+            g.dropped = g.dropped.saturating_add(a.fetched);
+        }
+    }
+
+    fn progress(&self) -> u64 {
+        self.progress.load(Ordering::Relaxed)
+    }
+
+    fn take_dropped(&self) -> u64 {
+        std::mem::take(&mut lock(&self.state).dropped)
     }
 }
 

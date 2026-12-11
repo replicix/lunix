@@ -276,6 +276,18 @@ pub trait SourceReads: Send + Sync {
     /// deadline). An answer that arrives later for a request that was
     /// dropped is discarded, so a later `request` never gets a stale one.
     fn forget(&self, seg: SegId);
+
+    /// A counter that grows whenever the thread finishes a step of a read
+    /// (the footer, one range): the caller gives a fetch up when it stops
+    /// growing for a read timeout, not when a fixed time passed since the ask
+    /// (a bucket that is slow but alive keeps the fetch going).
+    fn progress(&self) -> u64;
+
+    /// The bytes fetched by reads whose answer was dropped (forgotten or
+    /// replaced before it was taken), once: they were fetched all the same
+    /// and are charged to the rate by the next poll, so a source that is
+    /// given up is not re-fetched for free.
+    fn take_dropped(&self) -> u64;
 }
 
 /// The facts of the authority window of the mark that just ended (C6).

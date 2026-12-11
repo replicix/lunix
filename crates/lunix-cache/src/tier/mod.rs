@@ -872,6 +872,16 @@ impl TieredSegments {
     /// bytes reach half of the object's known size is split into parts that
     /// stay under it (so the planner's whole-object rule cannot fire). The
     /// bytes actually fetched are in [`stats`](Self::stats) (`remote_bytes`).
+    ///
+    /// Limits of the bound. A single extent that is half the object or more
+    /// cannot be split, so the planner may read the whole object for it: that
+    /// fetches at most twice the extent, so the excess over the live bytes is
+    /// at most one extent, and an extent is at most `MAX_CHUNK_SIZE` (1 MiB)
+    /// plus its overhead. And `tier/run.rs` batches the wants of every caller:
+    /// a GC part can share a batch with a concurrent demand read of the same
+    /// segment, and a request that holds both takes the higher class. The
+    /// bound and the class `Gc` hold for GC's own requests, not for a request
+    /// that a demand read joined.
     pub fn read_extents_gc(&self, groups: &[Vec<Hint>]) -> Vec<Result<Bytes>> {
         let mut out = Vec::new();
         for g in groups {

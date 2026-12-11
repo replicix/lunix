@@ -45,6 +45,8 @@ struct RecTier {
     mark: Mutex<bool>,
     fail_retire: Mutex<bool>,
     read_gate: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+    /// Holds `retire_cache` (the prep) until the test opens it.
+    prep_gate: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
     read_done: Mutex<Option<std::sync::mpsc::Sender<()>>>,
 }
 
@@ -65,6 +67,10 @@ impl RecTier {
 impl TierSeams for RecTier {
     fn retire_cache(&self, seg: SegId) -> Result<()> {
         self.note(format!("retire_cache {}", seg.raw()));
+        if let Some(gate) = self.prep_gate.lock().expect("gate").as_ref() {
+            // A test that failed must not leave the thread held for ever.
+            gate.recv_timeout(WAIT).expect("the gate is opened");
+        }
         if *self.fail_retire.lock().expect("fail") {
             return Err(Error::Io(std::io::Error::other("retire failed")));
         }
@@ -98,11 +104,13 @@ impl TierSeams for RecTier {
         self.note(format!("mark_remote {} {size}", seg.raw()));
         Ok(())
     }
-    fn read_source(&self, seg: SegId, groups: &[Vec<Hint>]) -> SourceAnswer {
+    fn read_source(&self, seg: SegId, groups: &[Vec<Hint>], step: &dyn Fn()) -> SourceAnswer {
         // A test holds the read here until it opens the gate.
         if let Some(gate) = self.read_gate.lock().expect("gate").as_ref() {
-            gate.recv().expect("the gate is opened");
+            // A test that failed must not leave the thread held for ever.
+            gate.recv_timeout(WAIT).expect("the gate is opened");
         }
+        step();
         let hints: Vec<&Hint> = groups.iter().flatten().collect();
         self.note(format!("read_source {} {}", seg.raw(), hints.len()));
         // The offset is the payload: the test can tell which came back.
@@ -204,6 +212,38 @@ fn the_reaper_runs_the_tier_prep_and_a_refused_mark_sends_nothing() {
     // (A second submit of the key while it is unsettled is `Busy`: the queue's
     // own unit test pins it; here the worker may have settled it already.)
     assert!(sender.submit(&rk("lease")).is_err());
+}
+
+/// O10 through the adapter: a key that is queued or running is `Busy`
+/// (`AlreadyQueued`), deterministically: the prep is held on a gate, so the
+/// key cannot settle before the second submit.
+#[test]
+fn a_second_submit_of_an_unsettled_key_is_busy() {
+    let rig = ReapRig::new(CryptoMode::Plain);
+    let tier = RecTier::new();
+    let (open, gate) = std::sync::mpsc::channel();
+    *tier.prep_gate.lock().expect("gate") = Some(gate);
+    let reaper = Arc::new(
+        rig.builder()
+            .prep(Arc::new(TierPrep::new(tier.clone(), Arc::new(NoPoints))))
+            .build()
+            .expect("reaper"),
+    );
+    let sender = ReaperSender::new(reaper.clone());
+    rig.put(&seg(2));
+    sender.submit(&rk(&seg(2))).expect("submit");
+    let want = format!("retire_cache {}", id(2).raw());
+    for _ in 0..50_000_000u64 {
+        if tier.events().contains(&want) {
+            break;
+        }
+        std::thread::yield_now();
+    }
+    assert!(tier.events().contains(&want), "the prep is running, held");
+    assert_eq!(sender.submit(&rk(&seg(2))), Err(SubmitFail::Busy));
+    open.send(()).expect("open");
+    assert!(reaper.wait_idle(WAIT));
+    assert_eq!(sender.drain().len(), 1);
 }
 
 /// The fence refusal of a claim that is not confirmed is `Unsent(Fence)`.
@@ -589,6 +629,45 @@ fn source_worker_forget_drops_the_answer_of_a_running_read() {
     for _ in 0..1_000_000u64 {
         assert!(w.take(id(6)).is_none(), "a forgotten answer came back");
     }
+    drop(w);
+}
+
+/// R-S1: a read that was forgotten while it ran fetched its bytes all the
+/// same: the worker hands them out once (`take_dropped`) so the compactor can
+/// charge them, and its answer is not kept. Progress grows while it reads.
+#[test]
+fn source_worker_reports_the_bytes_of_a_dropped_read_once() {
+    use lunix_gc::remote::ports::SourceReads;
+    let tier = RecTier::new();
+    let (open, gate) = std::sync::mpsc::channel();
+    *tier.read_gate.lock().expect("gate") = Some(gate);
+    let w = SourceWorker::start(tier.clone()).expect("start");
+    assert_eq!(w.take_dropped(), 0);
+    assert_eq!(
+        w.request(id(5), vec![vec![hint_at(id(5), 1)]]),
+        Asked::Taken
+    );
+    // The thread started the read (progress) and waits on the gate.
+    for _ in 0..50_000_000u64 {
+        if w.progress() >= 1 {
+            break;
+        }
+        std::thread::yield_now();
+    }
+    assert!(w.progress() >= 1, "the read started");
+    w.forget(id(5));
+    open.send(()).expect("open");
+    let mut dropped = 0;
+    for _ in 0..50_000_000u64 {
+        dropped = w.take_dropped();
+        if dropped > 0 {
+            break;
+        }
+        std::thread::yield_now();
+    }
+    assert_eq!(dropped, 7, "the read's fetched bytes");
+    assert_eq!(w.take_dropped(), 0, "once");
+    assert!(w.take(id(5)).is_none(), "no answer is kept");
     drop(w);
 }
 
