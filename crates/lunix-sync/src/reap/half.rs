@@ -27,10 +27,12 @@ use std::time::Duration;
 use lunix_cache::tier::{TieredPacks, TieredSegments};
 use lunix_format::{Epoch, ObjId, PackId, SegId};
 use lunix_gc::condemned::{ObjectRef, MAX_ENTRIES};
+use lunix_gc::remote::commit_store::{BucketCommits, ScannedCommits};
 use lunix_gc::remote::config::RemoteConfig;
 use lunix_gc::remote::epoch::OpenFloor;
 use lunix_gc::remote::gate::Authority as GateAuthority;
 use lunix_gc::remote::half::{HalfParts, RemoteGc};
+use lunix_gc::remote::packs::ScannedPacks;
 use lunix_gc::remote::ports::{
     AuthorityRead, CommitKinds, HeadAnswer, Heads, LocalSide, OwnEpoch, Sender, Settle, Settled,
     SubmitFail, Unsent as GcUnsent, WindowFacts,
@@ -45,7 +47,7 @@ use super::keys::{classify, Kind};
 use super::scan::Scanner;
 use super::window::PublishRoots;
 use super::{Outcome, Prep, ReapError, ReapPoints, Reaper, SubmitError, Unsent};
-use crate::chain::EpochConfirmed;
+use crate::chain::{EpochConfirmed, RemoteCommitStore};
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|p| p.into_inner())
@@ -523,4 +525,23 @@ pub fn build_half(
         heads: w.heads,
         kinds: w.kinds,
     }))
+}
+
+impl ScannedPacks for Scanner {
+    fn packs(&self) -> BTreeMap<PackId, u64> {
+        self.view().packs
+    }
+}
+
+impl ScannedCommits for Scanner {
+    /// `None` when the `commits/` listing did not finish (C10, B6).
+    fn commits(&self) -> Option<BTreeMap<lunix_format::CommitSeq, u64>> {
+        self.view().commits
+    }
+}
+
+impl BucketCommits for RemoteCommitStore {
+    fn get(&self, seq: lunix_format::CommitSeq) -> Result<Vec<u8>> {
+        lunix_iface::store::CommitStore::get(self, seq)
+    }
 }

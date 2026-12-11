@@ -2610,6 +2610,27 @@ mod tests {
             .iter()
             .all(|h| h.footer == FooterCheck::Confirmed));
 
+        // A hint whose offset holds no such id is `NotConfirmed`, never
+        // `Confirmed` (a lying footer or hint does not vouch a segment).
+        let seg = *tip_segs.iter().next().expect("a tip segment");
+        let e = s.map.get(ChunkNo(0)).expect("get").expect("populated");
+        let prefix = e.prefix;
+        let mut m = Mark::new(s.cfg.gc, 0, BTreeSet::new());
+        m.tip_samples.insert(
+            seg,
+            (
+                Hint {
+                    seg,
+                    off: 1,
+                    clen: 1,
+                },
+                prefix,
+            ),
+        );
+        s.with_view(|v| m.confirm_tip_hint(v, seg));
+        assert_eq!(m.out.tip_hinted.len(), 1);
+        assert_eq!(m.out.tip_hinted[0].footer, FooterCheck::NotConfirmed);
+
         // Epoch 0 ids are not below epoch 0: nothing is sampled.
         let mut m = Mark::new(s.cfg.gc, 0, BTreeSet::new()).with_remote(RemoteMark {
             pin_names: false,

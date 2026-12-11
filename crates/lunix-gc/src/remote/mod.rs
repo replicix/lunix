@@ -135,6 +135,7 @@ pub const CRASH_POINTS: &[&str] = &[
     "gc.remote.after_evidence_put",
 ];
 
+pub mod commit_store;
 pub mod commits;
 pub mod config;
 pub mod confirm;
@@ -142,6 +143,7 @@ pub mod epoch;
 pub mod gate;
 pub mod half;
 pub mod orphan;
+pub mod packs;
 pub mod ports;
 pub mod queue;
 pub mod runs;

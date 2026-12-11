@@ -714,7 +714,7 @@ fn urgent_pass_does_not_compact_when_nothing_can_be_freed() {
         authority_tip: tip,
         floor: tip,
     }));
-    assert!(urgent(&mut v, u64::MAX / 2).expect("urgent").moved.len() > 0);
+    assert!(!urgent(&mut v, u64::MAX / 2).expect("urgent").moved.is_empty());
     // Remote, no window: nothing can be freed, nothing is compacted.
     let (mut v, fake) = remote_vol(8);
     compactable(&mut v);
@@ -786,4 +786,53 @@ fn a_vouch_under_another_scope_is_not_made() {
     pass(&mut v);
     assert!(v.index.get_for_dedup(&id).expect("dedup").is_none());
     assert_eq!(v.index.dedup_scope(), 2);
+}
+
+/// S2, design 5.1: an un-condemn of an object whose key was cancelled before
+/// the send is an ordinary un-condemn; of one whose DELETE settled
+/// `Ambiguous` it is an integrity event: the entry and the mark stay.
+#[test]
+fn uncondemn_after_a_send_is_an_integrity_event_and_before_it_is_not() {
+    use lunix_iface::store::{PinKind, PinRoot};
+    let pin_first_full = |v: &Vol| {
+        v.store.set_pins(vec![PinRoot {
+            kind: PinKind::Snapshot,
+            name: "first".into(),
+            commit_seq: CommitSeq(1),
+            deadline: None,
+        }]);
+    };
+    // Before the send: queued, then referenced again by a pin.
+    let (mut v, fake) = remote_vol(4);
+    let dead = dead_segment(&mut v);
+    let key = seg_key(dead);
+    assert!(until(&mut v, 8, |_| fake.queued().contains(&key)));
+    pin_first_full(&v);
+    for _ in 0..3 {
+        pass(&mut v);
+    }
+    assert!(fake.cancels() >= 1, "the queued key was cancelled first");
+    assert!(
+        !v.gc.condemned().contains(&ObjectRef::Segment(dead)),
+        "un-condemned"
+    );
+    assert_eq!(v.gc.remote_stats().expect("stats").uncondemn_after_send, 0);
+    assert!(fake.sent().is_empty());
+    // After an ambiguous send: kept listed, an error counted.
+    let (mut v, fake) = remote_vol(4);
+    let dead = dead_segment(&mut v);
+    let key = seg_key(dead);
+    assert!(until(&mut v, 8, |_| fake.queued().contains(&key)));
+    fake.pump(Policy::Ambiguous);
+    v.step().expect("stage C");
+    pin_first_full(&v);
+    for _ in 0..3 {
+        pass(&mut v);
+    }
+    assert!(
+        v.gc.condemned().contains(&ObjectRef::Segment(dead)),
+        "stays listed"
+    );
+    assert!(v.segments().contains(&dead));
+    assert!(v.gc.remote_stats().expect("stats").uncondemn_after_send >= 1);
 }
