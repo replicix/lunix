@@ -2,6 +2,8 @@
 //! both shipped indexes answer `get_for_dedup` as the pure reference
 //! predicate `vouch::dedup_gate` says, for the set `Vouched::from_tip` makes.
 
+mod remote_common;
+
 use std::sync::Arc;
 
 use lunix_format::{ChunkId, Epoch, Hint, IdLen, ObjId, SegId};
@@ -397,5 +399,41 @@ fn stale_scope_vouch_after_a_raise_is_dropped() {
         r.ix().set_dedup_scope(5);
         r.ix().vouch_for_dedup(3, &segs);
         assert!(!r.hit(1), "{}: a stale vouch passed", r.name);
+    }
+}
+
+// ------------------------------------------------ the collector's vouch scope
+
+/// The mark vouches only when the index's scope is the token's (`remote_mark_done`).
+/// The double takes any vouch it is given, so the check is the collector's alone:
+/// at the token's scope it receives the tip's vouch (the state exists), at
+/// another scope it receives none. Red when the collector's scope check is
+/// removed.
+#[test]
+fn a_mark_vouches_only_to_an_index_at_the_tokens_scope() {
+    use remote_common::index_double::VouchBlind;
+    use remote_common::{pass_with_index, remote_vol};
+    for (scope, expect_vouch) in [(1u64, true), (7, false)] {
+        let (mut v, _fake) = remote_vol(4);
+        v.write(0, 1);
+        v.commit().expect("commit");
+        v.write(1, 2);
+        v.commit().expect("commit");
+        let double = VouchBlind::new(v.index.clone(), scope);
+        for _ in 0..3 {
+            pass_with_index(&mut v, &double);
+        }
+        let got = double.vouches();
+        if expect_vouch {
+            assert!(
+                got.iter().any(|(sc, segs)| *sc == 1 && !segs.is_empty()),
+                "state exists: a mark at the token's scope vouches the tip's hints: {got:?}"
+            );
+        } else {
+            assert!(
+                got.is_empty(),
+                "scope {scope} is not the token's: the mark vouches nothing: {got:?}"
+            );
+        }
     }
 }

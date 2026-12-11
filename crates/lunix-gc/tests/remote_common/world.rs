@@ -35,7 +35,7 @@ use lunix_gc::remote::gate::Authority;
 use lunix_gc::remote::ports::WindowFacts;
 use lunix_gc::Gc;
 use lunix_iface::clock::Clock;
-use lunix_iface::crypto::{CommitCodec, EncodingDesc};
+use lunix_iface::crypto::EncodingDesc;
 use lunix_iface::index::ChunkIndex;
 use lunix_iface::map::{entry_hint, ChunkNo};
 use lunix_iface::space::{SpaceGate, SpaceKind};
@@ -59,11 +59,15 @@ pub struct World {
     pub fake: Arc<Fake>,
     pub epoch: u64,
     pending: BTreeMap<u64, Option<u64>>,
+    /// Every index run persisted so far: a FULL names the whole manifest, so
+    /// a host that imports the tip can derive the whole index (49 S8).
     runs: Vec<ObjId>,
     /// Index runs made and not published: only this host has them.
     local_runs: BTreeSet<String>,
     /// What the current owner found in the local store when it took over.
     inherited: BTreeSet<String>,
+    /// Sizes of the index runs this world made (the lists give the rest).
+    run_sizes: BTreeMap<String, u64>,
     /// Commit numbers published (every commit of this world is a FULL).
     commit_kinds: BTreeSet<u64>,
     upto: Option<SegId>,
@@ -79,13 +83,35 @@ pub struct World {
     /// Dedup lookups that hit / missed in `commit`.
     pub dedup_hits: u64,
     pub dedup_misses: u64,
+    /// A change of every half this world builds (the mutation check of the
+    /// gate runner switches one gate off with it).
+    half_hook: Option<HalfHook>,
+    /// The next takeover is by a lazy host: it lists every segment of the
+    /// bucket (the tier does), so the local list keeps them all.
+    lazy_next: bool,
+    /// The cross-epoch dedup gate is on (the index of a new host is at the
+    /// new scope). Off only to measure what the gate costs.
+    dedup_gate: bool,
 }
+
+/// What a test does to each half the world builds.
+pub type HalfHook = fn(lunix_gc::remote::half::RemoteGc) -> lunix_gc::remote::half::RemoteGc;
 
 impl World {
     /// A volume whose first owner has lease epoch 1. `eps` extents per
     /// segment.
     pub fn new(eps: u64) -> Self {
-        let mut v = Vol::new(eps);
+        Self::shaped(eps, common::Shape::default())
+    }
+
+    /// As [`new`](Self::new), for a volume of `shape` (chunk size and mode).
+    pub fn shaped(eps: u64, shape: common::Shape) -> Self {
+        Self::with_chunks(eps, common::CHUNKS, shape)
+    }
+
+    /// As [`shaped`](Self::shaped), for a volume of `chunks` chunks.
+    pub fn with_chunks(eps: u64, chunks: u64, shape: common::Shape) -> Self {
+        let mut v = Vol::shaped(eps, chunks, shape);
         let bucket = FaultStore::new();
         // The ids of this owner's tenure are of its epoch.
         v.store
@@ -108,6 +134,7 @@ impl World {
             runs: Vec::new(),
             local_runs: BTreeSet::new(),
             inherited: BTreeSet::new(),
+            run_sizes: BTreeMap::new(),
             commit_kinds: BTreeSet::new(),
             upto: None,
             published: BTreeSet::new(),
@@ -116,6 +143,9 @@ impl World {
             window: Vec::new(),
             dedup_hits: 0,
             dedup_misses: 0,
+            half_hook: None,
+            lazy_next: false,
+            dedup_gate: true,
         };
         w.publish();
         w
@@ -153,7 +183,7 @@ impl World {
                 sets.push((ci, None));
                 continue;
             };
-            let data = common::data_of(seed);
+            let data = v.data_of(seed);
             let id = v.codec.chunk_id(ExtentKind::Data, &data);
             if let Some(hit) = v.index.get_for_dedup(&id)? {
                 self.dedup_hits += 1;
@@ -186,7 +216,7 @@ impl World {
                 &EncodingDesc {
                     codec: Codec::Raw,
                     level: Level(0),
-                    ulen: common::CHUNK,
+                    ulen: v.shape.chunk,
                     dict_id: None,
                 },
                 &data,
@@ -264,7 +294,7 @@ impl World {
             heat: None,
             map_packs,
             new_segments: new_segments.clone(),
-            index_packs: std::mem::take(&mut self.runs),
+            index_packs: self.runs.clone(),
         };
         let sealed = v.commit_codec.seal_commit(&Commit::Full(full.clone()))?;
         v.store.put(seq, &sealed.bytes)?;
@@ -288,6 +318,7 @@ impl World {
                 v.space.charge(SpaceKind::Index, r.size_bytes)?;
                 self.runs.push(r.id);
                 self.local_runs.insert(oracle::run_key(r.id));
+                self.run_sizes.insert(oracle::run_key(r.id), r.size_bytes);
             }
         }
         self.tip_index = v.index.image();
@@ -323,32 +354,41 @@ impl World {
     /// the retained FULLs.
     pub fn publish(&mut self) {
         let store = &self.v.store;
-        let mut keys: Vec<String> = SegmentStore::list(store)
+        let mut keys: Vec<(String, u64)> = SegmentStore::list(store)
             .expect("segments")
             .into_iter()
-            .map(|s| oracle::segment_key(s.seg))
+            .map(|s| (oracle::segment_key(s.seg), s.size_bytes))
             .collect();
         keys.extend(
             lunix_iface::store::PackRead::list_packs(store)
                 .expect("packs")
                 .into_iter()
-                .map(|p| oracle::pack_key(p.pack)),
+                .map(|p| (oracle::pack_key(p.pack), p.size_bytes)),
         );
         for c in CommitStore::list(store).expect("commits") {
-            keys.push(oracle::commit_key(c.seq));
+            keys.push((oracle::commit_key(c.seq), c.size_bytes));
         }
-        keys.extend(std::mem::take(&mut self.local_runs));
+        let size_of_run =
+            |sizes: &BTreeMap<String, u64>, k: &String| sizes.get(k).copied().unwrap_or(0);
+        for k in std::mem::take(&mut self.local_runs) {
+            let n = size_of_run(&self.run_sizes, &k);
+            keys.push((k, n));
+        }
         // Runs the retained FULLs name that a `Vol` commit made (its own runs
         // are not tracked here).
         for f in self.retained_fulls() {
-            keys.extend(f.index_packs.iter().map(|r| oracle::run_key(*r)));
+            for r in &f.index_packs {
+                let k = oracle::run_key(*r);
+                let n = size_of_run(&self.run_sizes, &k);
+                keys.push((k, n));
+            }
         }
         for c in CommitStore::list(store).expect("commits") {
             self.commit_kinds.insert(c.seq.0);
         }
-        for k in keys {
+        for (k, n) in keys {
             if self.published.insert(k.clone()) {
-                self.bucket.put(&k, 1);
+                self.bucket.put(&k, n);
             }
         }
         self.announce();
@@ -441,25 +481,42 @@ impl World {
         false
     }
 
+    /// Turns the cross-epoch dedup gate off for later takeovers (a new host's
+    /// index stays at scope 0, as a phase 1 index is): the measure of what the
+    /// gate costs in dedup hits (design 16).
+    pub fn set_dedup_gate(&mut self, on: bool) {
+        self.dedup_gate = on;
+    }
+
+    /// Changes the half of the owner that runs now and of every later owner
+    /// (the mutation check of the gate runner).
+    pub fn set_half_hook(&mut self, hook: Option<HalfHook>) {
+        self.half_hook = hook;
+        self.restart_gc(Arc::new(lunix_gc::config::NoHooks));
+    }
+
+    fn gated(&self, half: lunix_gc::remote::half::RemoteGc) -> lunix_gc::remote::half::RemoteGc {
+        match self.half_hook {
+            Some(hook) => hook(half),
+            None => half,
+        }
+    }
+
     /// A process restart of the collector: nothing in memory but the files
     /// and the list; the reaper's queue and answers are lost. `hooks` stop it
     /// at a crash point when they say so.
     pub fn restart_gc(&mut self, hooks: Arc<dyn lunix_gc::config::GcHooks>) {
         self.fake.forget_inflight();
-        let half = half_with_floor(
+        let half = self.gated(half_with_floor(
             &self.fake,
             Duration::ZERO,
             ObjId::new(self.epoch, 1).expect("id"),
-        );
+        ));
         self.v.gc = Gc::with_hooks(Arc::new(self.v.store.clone()), self.v.cfg, hooks)
             .with_remote(Arc::new(half));
     }
 
-    /// The old owner stops being the owner and a new one begins: epoch + 1,
-    /// the new host's index (`image`, at the new scope), a collector with a
-    /// half of its own. Returns the old owner's ports. Nothing may be
-    /// unpublished: a test with a backlog uses `takeover_adopting`.
-    pub fn takeover_with_index(&mut self, image: &IndexImage) -> Arc<Fake> {
+    fn assert_no_backlog(&self) {
         let unpublished: Vec<String> = oracle::local_keys(&self.v)
             .into_iter()
             .filter(|k| !self.published.contains(k))
@@ -468,12 +525,24 @@ impl World {
             unpublished.is_empty() && self.local_runs.is_empty(),
             "a takeover with a backlog: use `takeover_adopting`: {unpublished:?}"
         );
-        self.swap_owner(image)
+    }
+
+    /// The old owner stops being the owner and a new one begins: epoch + 1,
+    /// the new host's index (`image`, at the new scope), a collector with a
+    /// half of its own. Returns the old owner's ports. Nothing may be
+    /// unpublished: a test with a backlog uses `takeover_adopting`.
+    pub fn takeover_with_index(&mut self, image: &IndexImage) -> Arc<Fake> {
+        self.assert_no_backlog();
+        self.swap_owner(image, false)
     }
 
     /// The takeover itself, with no backlog check (the adopting path has set
     /// the backlog aside).
-    fn swap_owner(&mut self, image: &IndexImage) -> Arc<Fake> {
+    ///
+    /// `warm`: the new host also absorbs the footers of the window's segments
+    /// into its index, as the warm of an import does (the runs of the tip do
+    /// not hold the entries of the last cuts).
+    fn swap_owner(&mut self, image: &IndexImage, warm: bool) -> Arc<Fake> {
         let old = Arc::clone(&self.fake);
         old.set_authority(Authority::EpochChanged);
         self.become_a_fresh_host();
@@ -481,16 +550,46 @@ impl World {
         let ids = self.v.store.mem_ids();
         ids.observe(ObjId::new(self.epoch, 1).expect("id").raw());
         let ix = MemIndex::from_image(ids, image);
-        ix.set_dedup_scope(self.epoch);
+        if warm {
+            let mut segs: Vec<SegId> = self
+                .retained_fulls()
+                .iter()
+                .flat_map(|f| f.new_segments.iter().copied())
+                .collect();
+            segs.sort_unstable();
+            segs.dedup();
+            for seg in segs {
+                // A window segment the local store no longer holds is a real
+                // warm's GET of the bucket's footer; the rig has none. The
+                // oracle reports the segment if it is gone from the bucket too.
+                let Ok(f) = SegmentStore::footer(&self.v.store, seg) else {
+                    continue;
+                };
+                for e in f.entries {
+                    ix.insert(
+                        e.chunk_id,
+                        Hint {
+                            seg,
+                            off: e.off,
+                            clen: e.clen,
+                        },
+                    )
+                    .expect("absorb");
+                }
+            }
+        }
+        if self.dedup_gate {
+            ix.set_dedup_scope(self.epoch);
+        }
         self.v.index = Arc::new(ix);
         let fake = Fake::with_bucket(self.v.store.clone(), self.bucket.clone(), self.epoch);
         fake.answer_heads_from_bucket(true);
         fake.answer_kinds_from_bucket(true);
-        let half = half_with_floor(
+        let half = self.gated(half_with_floor(
             &fake,
             Duration::ZERO,
             ObjId::new(self.epoch, 1).expect("id"),
-        );
+        ));
         self.v.gc = Gc::new(Arc::new(self.v.store.clone()), self.v.cfg).with_remote(Arc::new(half));
         self.fake = fake;
         // Nothing is uploaded here: what the old owner left unpublished is
@@ -514,7 +613,7 @@ impl World {
             named.extend(n.entries.into_iter().map(|(k, _)| k));
         }
         for s in SegmentStore::list(&self.v.store).expect("segments") {
-            if !named.contains(&oracle::segment_key(s.seg)) {
+            if !self.lazy_next && !named.contains(&oracle::segment_key(s.seg)) {
                 SegmentStore::delete(&self.v.store, s.seg).expect("the old owner's own copy");
             }
         }
@@ -568,14 +667,30 @@ impl World {
         self.v.map = Arc::new(map);
         self.pending.clear();
         self.set_pins(&[], &[]);
-        let image = self.published_index.clone();
-        self.swap_owner(&image)
+        let image = self.runs_only(&self.published_index);
+        self.swap_owner(&image, true)
     }
 
     /// A takeover by a host whose index is derived from the tip's runs.
     pub fn takeover(&mut self) -> Arc<Fake> {
-        let image = self.tip_index.clone();
-        self.takeover_with_index(&image)
+        self.assert_no_backlog();
+        let image = self.runs_only(&self.tip_index);
+        self.swap_owner(&image, true)
+    }
+
+    /// A takeover by a host that imported lazily: every segment it inherits
+    /// is in the bucket and not on its disk. The local file stays in the rig
+    /// (its footer reads need it), but the half sees the segment as
+    /// remote-only (an unlink frees 0 bytes: the E path of R12), and the
+    /// oracle already counts an inherited key only while the bucket has it.
+    pub fn takeover_lazy(&mut self) -> Arc<Fake> {
+        self.lazy_next = true;
+        let old = self.takeover();
+        self.lazy_next = false;
+        for s in SegmentStore::list(&self.v.store).expect("segments") {
+            self.fake.set_remote_only(s.seg);
+        }
+        old
     }
 
     /// Everything present: the bucket, and what the current owner holds
@@ -591,14 +706,23 @@ impl World {
         p
     }
 
+    /// The image a new host derives from the runs of the tip: every persisted
+    /// run file, none of the old host's drop, condemn or lazy state (49 S8).
+    fn runs_only(&self, image: &IndexImage) -> IndexImage {
+        image.of_runs(&image.run_ids())
+    }
+
+    /// The oracle's own index: this host's persisted runs read afresh, with
+    /// none of the collector's flags, scope, vouches or memtable (49 S6).
+    pub fn oracle_index(&self) -> MemIndex {
+        let image = self.v.index.image();
+        let all = image.run_ids();
+        MemIndex::from_image(self.v.store.mem_ids(), &image.of_runs(&all))
+    }
+
     /// The oracle over `roots` (FULL commits).
     pub fn recount(&self, roots: &[CommitSeq]) -> Report {
-        oracle::recount(
-            &self.v,
-            &self.v.store,
-            roots,
-            &self.present(),
-            Some(&*self.v.index),
-        )
+        let index = self.oracle_index();
+        oracle::recount(&self.v, &self.v.store, roots, &self.present(), Some(&index))
     }
 }

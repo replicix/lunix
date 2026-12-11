@@ -57,14 +57,20 @@ impl GcHooks for StopAt {
 /// the collector was stopped at its crash point.
 fn cycle(w: &mut World) -> lunix_iface::Result<()> {
     w.v.clock.advance(Duration::from_secs(300));
-    // A cap far above the need: the units of a pass are cut by wall-clock time.
-    for _ in 0..20_000 {
+    // A cap far above the need (the units of a pass are cut by wall-clock
+    // time, so the count varies by host); hitting it is a failure that names
+    // the count, never a silent end of the cycle (49 N5).
+    const CAP: u32 = 20_000;
+    let mut finished = false;
+    for _ in 0..CAP {
         let p = w.v.step()?;
         if p.done || p.state == GcState::Idle {
+            finished = true;
             break;
         }
         w.v.clock.advance(Duration::from_millis(100_000));
     }
+    assert!(finished, "a pass needed more than {CAP} steps");
     w.fake.pump(Policy::Store);
     w.v.step().map(|_| ())
 }

@@ -45,6 +45,15 @@ struct Inner {
     held: Vec<String>,
     /// Every DELETE that reached the store, in order, with its answer.
     log: Vec<(String, Deleted)>,
+    /// Every key a DELETE actually removed (answered or not, held ones at
+    /// their release), in order: the gate's log of destroyed objects.
+    applied: Vec<String>,
+    /// Scripted faults met, by kind (Status, Timeout, AppliedThen, Hold).
+    tally: [u64; 4],
+    /// LISTs that reached the store (failed ones included).
+    lists: u64,
+    /// Bytes ever put (an overwrite counts its new size).
+    put_bytes: u64,
     list_fail: u32,
 }
 
@@ -66,7 +75,19 @@ impl FaultStore {
 
     /// Puts an object (a create or an overwrite).
     pub fn put(&self, key: &str, size: u64) {
-        lock(&self.inner).objects.insert(key.to_owned(), size);
+        let mut g = lock(&self.inner);
+        g.put_bytes += size;
+        g.objects.insert(key.to_owned(), size);
+    }
+
+    /// Bytes ever put into the bucket.
+    pub fn put_bytes(&self) -> u64 {
+        lock(&self.inner).put_bytes
+    }
+
+    /// LISTs that reached the store.
+    pub fn lists(&self) -> u64 {
+        lock(&self.inner).lists
     }
 
     pub fn has(&self, key: &str) -> bool {
@@ -115,10 +136,21 @@ impl FaultStore {
             .iter()
             .position(|(k, _)| k.as_deref().is_none_or(|k| k == key));
         let fault = at.and_then(|i| g.script.remove(i)).map(|(_, f)| f);
+        if let Some(f) = fault {
+            let i = match f {
+                Fault::Status => 0,
+                Fault::Timeout => 1,
+                Fault::AppliedThen => 2,
+                Fault::Hold => 3,
+            };
+            g.tally[i] += 1;
+        }
         let out = match fault {
             Some(Fault::Status | Fault::Timeout) => Deleted::Ambiguous,
             Some(Fault::AppliedThen) => {
-                g.objects.remove(key);
+                if g.objects.remove(key).is_some() {
+                    g.applied.push(key.to_owned());
+                }
                 Deleted::Ambiguous
             }
             Some(Fault::Hold) => {
@@ -127,6 +159,7 @@ impl FaultStore {
             }
             None => {
                 if g.objects.remove(key).is_some() {
+                    g.applied.push(key.to_owned());
                     Deleted::Applied
                 } else {
                     Deleted::Missing
@@ -147,9 +180,27 @@ impl FaultStore {
     pub fn release_held(&self) -> Vec<String> {
         let mut g = lock(&self.inner);
         let held = std::mem::take(&mut g.held);
-        held.into_iter()
+        let gone: Vec<String> = held
+            .into_iter()
             .filter(|k| g.objects.remove(k).is_some())
-            .collect()
+            .collect();
+        g.applied.extend(gone.iter().cloned());
+        gone
+    }
+
+    /// Scripted faults met so far: Status, Timeout, AppliedThen, Hold.
+    pub fn fault_tally(&self) -> [u64; 4] {
+        lock(&self.inner).tally
+    }
+
+    /// Every key a DELETE removed from the bucket, in order.
+    pub fn applied_deletes(&self) -> Vec<String> {
+        lock(&self.inner).applied.clone()
+    }
+
+    /// The bytes the bucket holds.
+    pub fn bytes(&self) -> u64 {
+        lock(&self.inner).objects.values().sum()
     }
 
     /// Every DELETE that reached the store.
@@ -165,6 +216,7 @@ impl FaultStore {
     /// One LIST of `prefix`: `None` when it fails.
     pub fn list(&self, prefix: &str) -> Option<Vec<String>> {
         let mut g = lock(&self.inner);
+        g.lists += 1;
         if g.list_fail > 0 {
             g.list_fail -= 1;
             return None;

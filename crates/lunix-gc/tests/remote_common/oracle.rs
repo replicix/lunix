@@ -129,6 +129,9 @@ pub struct Report {
     pub resolved_by_index: usize,
     /// Named keys present in neither the local store nor the bucket.
     pub missing: Vec<String>,
+    /// Every key the roots name (an orphan entry counts as the key of the copy
+    /// the index resolved it to being present, not the gone segment).
+    pub names: BTreeSet<String>,
 }
 
 impl Report {
@@ -144,6 +147,19 @@ impl Report {
             "{what}: roots name objects that are gone from both sides: {:?}",
             self.missing
         );
+    }
+}
+
+/// Whether the footer of the copy's segment lists its id at its hint. A
+/// segment the local store does not hold (it lives in the bucket only) cannot
+/// be checked here and passes on the prefix.
+fn footer_lists(v: &Vol, c: &lunix_iface::index::IndexedChunk) -> bool {
+    match SegmentStore::footer(&v.store, c.hint.seg) {
+        Ok(f) => f
+            .entries
+            .iter()
+            .any(|e| e.chunk_id == c.id && e.off == c.hint.off && e.clen == c.hint.clen),
+        Err(_) => true,
     }
 }
 
@@ -173,24 +189,31 @@ pub fn recount(
                 names.insert(key);
                 continue;
             }
-            // An orphan entry: its segment is gone. The host's index must
-            // name a present copy of the id by prefix.
-            let ok = index.is_some_and(|ix| {
-                ix.get_by_prefix(&entry.prefix).is_ok_and(|cands| {
-                    cands
-                        .iter()
-                        .any(|c| present.contains(&segment_key(c.hint.seg)))
-                })
-            });
-            if ok {
-                report.resolved_by_index += 1;
-            } else {
+            // An orphan entry: its segment is gone. The index (the oracle's
+            // own, built from the runs the roots name) must name a present
+            // copy of the id by prefix, and the copy's footer must list an
+            // id with that prefix at the hint (49 S6). The copies it names are
+            // named by the roots from now on.
+            let copies: Vec<String> = index
+                .and_then(|ix| ix.get_by_prefix(&entry.prefix).ok())
+                .into_iter()
+                .flatten()
+                .filter(|c| entry.prefix.matches(&c.id))
+                .filter(|c| present.contains(&segment_key(c.hint.seg)))
+                .filter(|c| footer_lists(v, c))
+                .map(|c| segment_key(c.hint.seg))
+                .collect();
+            if copies.is_empty() {
                 names.insert(key);
+            } else {
+                report.resolved_by_index += 1;
+                names.extend(copies);
             }
         }
     }
     report.named = names.len();
     report.missing = names.difference(present).cloned().collect();
+    report.names = names;
     report
 }
 

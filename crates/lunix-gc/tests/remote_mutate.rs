@@ -17,9 +17,25 @@ use lunix_gc::remote::gate::{
     decide_gated, Authority, Condition, Decision, Gate, GraceState, Hints, Inputs, Listing,
     Recheck, Subject,
 };
-use lunix_iface::index::IndexMode;
+use lunix_iface::index::{ChunkIndex as _, IndexMode};
 use lunix_iface::sync::FenceState;
-use remote_common::{dead_segment, pass_with, remote_vol_gate_off, seg_key, Fake, Vol};
+use remote_common::{dead_segment, half_with_floor, pass_with, seg_key, Fake, Vol};
+use std::sync::Arc;
+
+/// As `remote_vol`, with one condition of rule 3 switched off.
+fn remote_vol_gate_off(
+    extents_per_segment: u64,
+    gate: Gate,
+    confirmed_at: Duration,
+    floor: ObjId,
+) -> (Vol, Arc<Fake>) {
+    let mut v = Vol::new(extents_per_segment);
+    v.index.set_dedup_scope(1);
+    let fake = Fake::with_bucket(v.store.clone(), remote_common::fault::FaultStore::new(), 1);
+    let half = half_with_floor(&fake, confirmed_at, floor).with_gate_off(gate);
+    v.gc = lunix_gc::Gc::new(Arc::new(v.store.clone()), v.cfg).with_remote(Arc::new(half));
+    (v, fake)
+}
 
 const STEP: Duration = Duration::from_secs(100);
 

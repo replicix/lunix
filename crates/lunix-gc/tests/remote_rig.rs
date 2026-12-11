@@ -7,6 +7,7 @@ mod remote_common;
 use std::collections::BTreeSet;
 
 use lunix_format::ObjId;
+use lunix_iface::index::ChunkIndex;
 use remote_common::fault::{Deleted, Fault, FaultStore};
 use remote_common::oracle::{self, segment_key};
 use remote_common::volume;
@@ -185,4 +186,182 @@ fn kind_probes_are_answered_from_the_bucket() {
     // A key the bucket holds and no test recorded a kind for.
     w.bucket.put(&commit_key(lunix_format::CommitSeq(99)), 1);
     assert_eq!(ask(&w, 99), KindAnswer::Failed, "no default Full");
+}
+
+/// 49 G carry: the gate counts an applied DELETE of a named key from the
+/// bucket's log, not only an object missing from both sides. An `AppliedThen`
+/// on a named object whose local copy survives leaves `missing` empty.
+#[test]
+fn an_applied_delete_of_a_named_key_with_a_local_copy_is_a_gate_failure() {
+    use remote_common::gate::named_deletes;
+    let mut w = World::new(4);
+    w.write(0, 1);
+    w.commit().expect("commit");
+    w.publish();
+    let key = remote_common::oracle::segment_key(w.hint(0).seg);
+    assert!(
+        w.bucket.has(&key),
+        "state exists: the segment is in the bucket"
+    );
+    w.bucket.script_delete(Some(&key), Fault::AppliedThen);
+    w.bucket.delete(&key);
+    let applied = w.bucket.applied_deletes();
+    assert_eq!(
+        applied,
+        vec![key.clone()],
+        "the bucket logged the applied DELETE"
+    );
+    let report = w.recount(&[w.tip_seq()]);
+    assert!(
+        report.missing.is_empty(),
+        "the local copy survives, so nothing is missing: {report:?}"
+    );
+    assert_eq!(
+        named_deletes(&report, &applied).len(),
+        1,
+        "and the log check still fails the gate"
+    );
+}
+
+/// 49 G carry: a lazy successor. The segments it inherits are in the bucket
+/// only (the half sees them as remote-only), so deleting a dead one frees no
+/// local bytes and the delete still goes through the bucket; the oracle stays
+/// clean with the bucket as the only copy.
+#[test]
+fn a_lazy_successor_deletes_an_inherited_dead_segment_with_no_local_bytes() {
+    use lunix_iface::space::{SpaceGate, SpaceKind};
+    use remote_common::{seg_key, Policy};
+    let mut w = World::new(4);
+    w.write(0, 1);
+    w.commit().expect("commit");
+    let dead = w.hint(0).seg;
+    w.overwrite(2, 6);
+    w.publish();
+    let key = seg_key(dead);
+    assert!(
+        w.bucket.has(&key),
+        "state exists: the dead segment is in the bucket"
+    );
+    w.takeover_lazy();
+    let seg_bytes = |w: &World| w.v.space.snapshot().by_kind[SpaceKind::Segments.index()];
+    let before = seg_bytes(&w);
+    assert!(before > 0, "state exists before the property");
+    let q = w.until_queued(&key, 60);
+    assert!(
+        q,
+        "the inherited dead segment is queued: {:?} {:?} sent={:?} listed={:?}",
+        w.v.gc.remote_stats(),
+        w.v.gc.condemned(),
+        w.fake.sent(),
+        key
+    );
+    w.fake.pump(Policy::Store);
+    w.v.step().expect("stage C");
+    assert!(!w.bucket.has(&key), "the bucket's copy is deleted");
+    assert!(w.fake.unlinked().contains(&dead.raw()), "the unlink ran");
+    assert_eq!(
+        before - seg_bytes(&w),
+        0,
+        "a remote-only segment releases no local bytes"
+    );
+    let roots = [w.tip_seq()];
+    w.recount(&roots).assert_clean("a lazy successor");
+}
+
+/// 49 S6: the oracle resolves an orphan entry only through a candidate whose
+/// segment is present **and** whose footer lists the id at the hinted extent.
+/// An index that names a present segment that does not hold the id does not
+/// save the entry.
+#[test]
+fn the_oracle_does_not_accept_an_index_candidate_the_footer_does_not_confirm() {
+    use lunix_iface::store::SegmentStore;
+    use lunix_testkit::MemIndex;
+    let mut w = World::new(1);
+    w.write(0, 1);
+    w.commit().expect("commit");
+    let a = w.hint(0).seg;
+    w.write(1, 2);
+    w.commit().expect("commit");
+    let b = w.hint(1);
+    w.publish();
+    let roots = [w.tip_seq()];
+    let r = w.recount(&roots);
+    r.assert_clean("before the loss");
+    assert_eq!(r.resolved_by_index, 0, "state exists: no orphan entry yet");
+    // `a` is gone from both sides: chunk 0's entry is an orphan entry.
+    SegmentStore::delete(&w.v.store, a).expect("local delete");
+    assert!(w.bucket.remove(&segment_key(a)), "gone from the bucket");
+    let id = w.chunk_id(1);
+    // A lying index: it names `b`'s extent (present) for the id of chunk 0.
+    let lie = MemIndex::new(w.v.store.mem_ids());
+    lie.insert(id, b).expect("insert");
+    let report = oracle::recount(&w.v, &w.v.store, &roots, &w.present(), Some(&lie));
+    assert!(
+        report.missing.contains(&segment_key(a)),
+        "the footer of `b` does not list the id of chunk 0: the entry stays unresolved: {report:?}"
+    );
+}
+
+/// 49 S8: a new host derives its index from the runs of the tip only. The
+/// entries the old host dropped when it retired a deleted segment are still in
+/// the runs, so the successor's index answers the old copy (the P5 residue the
+/// dedup gate refuses).
+#[test]
+fn a_successor_index_has_the_runs_and_none_of_the_old_hosts_drops() {
+    let mut w = World::new(4);
+    w.write(0, 1);
+    w.commit().expect("commit");
+    let x = w.hint(0).seg;
+    let id = w.chunk_id(1);
+    w.overwrite(2, 6);
+    w.publish();
+    let key = segment_key(x);
+    assert!(
+        w.until(30, |w| !w.bucket.has(&key)),
+        "state exists: the dead segment was deleted"
+    );
+    assert!(
+        w.v.index.get(&id).expect("get").is_none(),
+        "the old host retired it: its index dropped the entry"
+    );
+    w.publish();
+    w.takeover();
+    let found = w.v.index.get(&id).expect("get");
+    assert_eq!(
+        found.map(|c| c.hint.seg),
+        Some(x),
+        "the successor's index, from the runs, still names the deleted segment"
+    );
+}
+
+/// The bucket's log of destroyed objects holds a plain DELETE, an applied one
+/// whose answer was lost, and a held one at its release, and nothing for a
+/// DELETE that destroyed nothing.
+#[test]
+fn every_way_a_delete_destroys_an_object_is_in_the_applied_log() {
+    let mut w = World::new(4);
+    w.write(0, 1);
+    w.commit().expect("commit");
+    w.publish();
+    let keys: Vec<String> = w.bucket.keys().into_iter().take(4).collect();
+    assert_eq!(keys.len(), 4, "state exists: four objects");
+    assert_eq!(w.bucket.delete(&keys[0]), Deleted::Applied);
+    w.bucket.script_delete(Some(&keys[1]), Fault::AppliedThen);
+    assert_eq!(w.bucket.delete(&keys[1]), Deleted::Ambiguous);
+    w.bucket.script_delete(Some(&keys[2]), Fault::Hold);
+    assert_eq!(w.bucket.delete(&keys[2]), Deleted::Ambiguous);
+    assert_eq!(
+        w.bucket.applied_deletes().len(),
+        2,
+        "a held one has not landed"
+    );
+    assert_eq!(w.bucket.release_held(), vec![keys[2].clone()]);
+    w.bucket.script_delete(Some(&keys[3]), Fault::Status);
+    assert_eq!(w.bucket.delete(&keys[3]), Deleted::Ambiguous);
+    assert_eq!(w.bucket.delete(&keys[0]), Deleted::Missing, "already gone");
+    assert_eq!(
+        w.bucket.applied_deletes(),
+        keys[..3].to_vec(),
+        "plain, applied-then-lost and released; not the failed or the missing"
+    );
 }

@@ -22,7 +22,7 @@ use lunix_format::{
 };
 use lunix_gc::{Gc, GcConfig};
 use lunix_iface::clock::{Clock, ManualClock};
-use lunix_iface::crypto::{CommitCodec, EncodingDesc, ExtentCodec};
+use lunix_iface::crypto::{EncodingDesc, ExtentCodec};
 use lunix_iface::gc::{Collector, GcBudget, GcParams, GcProgress, GcState, GcView, Moved, TipInfo};
 use lunix_iface::index::ChunkIndex;
 use lunix_iface::map::{entry_hint, BlockMap, ChunkNo, NodeSource};
@@ -35,9 +35,76 @@ pub const GRACE: Duration = Duration::from_secs(60);
 pub const CHUNK: u32 = 16 << 10;
 pub const CHUNKS: u64 = 64;
 
+/// The chunk size and crypto mode of a volume (M14 run G: the gate runs every
+/// cell of two chunk sizes by three modes). The default is the one every
+/// phase 1 suite uses.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Shape {
+    pub chunk: u32,
+    pub mode: CryptoMode,
+}
+
+impl Default for Shape {
+    fn default() -> Self {
+        Self {
+            chunk: CHUNK,
+            mode: CryptoMode::Integrity,
+        }
+    }
+}
+
+/// The extent and commit codecs of `mode`: the testkit's for the two modes it
+/// models, the real keyed codecs for `Encrypted` (fixed test root).
+fn codecs(
+    mode: CryptoMode,
+    chunk: u32,
+) -> (
+    Arc<dyn ExtentCodec>,
+    Arc<dyn lunix_iface::crypto::CommitCodec>,
+) {
+    match mode {
+        CryptoMode::Plain => (
+            Arc::new(PlainCodec::unkeyed()),
+            Arc::new(PlainCodec::unkeyed()),
+        ),
+        CryptoMode::Integrity => (Arc::new(PlainCodec::new()), Arc::new(PlainCodec::new())),
+        CryptoMode::Encrypted => {
+            let desc = lunix_format::volume::VolumeDescriptor {
+                crypto_mode: mode,
+                profile: lunix_format::Profile::Default,
+                block_size: 4096,
+                chunk_size: chunk,
+                map_fanout: 256,
+                id_len: IdLen::Sixteen,
+                codec_policy: lunix_format::volume::CodecPolicy::Auto,
+                codec_level: 3,
+                volume_uuid: lunix_format::VolumeUuid([7; 16]),
+                family_id: lunix_format::FamilyId([9; 16]),
+                kmk_fingerprint: [0; 16],
+                created_at: TimeMs(1_700_000_000_000),
+                lineage: Vec::new(),
+                mac: [0; 32],
+            };
+            let root = lunix_crypto::secret::Root::from_bytes(
+                lunix_format::keyring::RootKind::Kmk,
+                &[0x42; 32],
+            );
+            let crypto =
+                lunix_crypto::VolumeCrypto::new(&desc, Some(root), lunix_format::DekGen(0))
+                    .expect("the keys of the encrypted rig volume");
+            (crypto.extents().clone(), crypto.meta().clone())
+        }
+    }
+}
+
 /// The bytes of a chunk with data seed `seed`.
 pub fn data_of(seed: u64) -> Vec<u8> {
-    let mut v = vec![0u8; CHUNK as usize];
+    data_of_sized(seed, CHUNK)
+}
+
+/// The bytes of a chunk of `chunk` bytes with data seed `seed`.
+pub fn data_of_sized(seed: u64, chunk: u32) -> Vec<u8> {
+    let mut v = vec![0u8; chunk as usize];
     let mut z = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
     for c in v.chunks_mut(8).take(64) {
         z ^= z << 13;
@@ -74,7 +141,9 @@ pub struct Vol {
     pub index: Arc<MemIndex>,
     pub map: Arc<dyn BlockMap>,
     pub codec: Arc<dyn ExtentCodec>,
-    pub commit_codec: Arc<PlainCodec>,
+    pub commit_codec: Arc<dyn lunix_iface::crypto::CommitCodec>,
+    /// The chunk size and crypto mode of this volume.
+    pub shape: Shape,
     pub space: Arc<MemSpace>,
     pub clock: Arc<ManualClock>,
     pub gc: Gc,
@@ -106,13 +175,17 @@ impl Vol {
     /// A volume of `chunks` chunks (the map has fanout 256: more than 256
     /// chunks make an interior root over several leaves).
     pub fn sized(extents_per_segment: u64, chunks: u64) -> Self {
+        Self::shaped(extents_per_segment, chunks, Shape::default())
+    }
+
+    /// A volume of `chunks` chunks of `shape`.
+    pub fn shaped(extents_per_segment: u64, chunks: u64, shape: Shape) -> Self {
         let store = MemStore::with_config(MemStoreConfig {
-            segment_target: u64::from(CHUNK) * extents_per_segment,
-            mode: CryptoMode::Integrity,
+            segment_target: u64::from(shape.chunk) * extents_per_segment,
+            mode: shape.mode,
             ..MemStoreConfig::default()
         });
-        let codec: Arc<dyn ExtentCodec> = Arc::new(PlainCodec::new());
-        let commit_codec = Arc::new(PlainCodec::new());
+        let (codec, commit_codec) = codecs(shape.mode, shape.chunk);
         let index = Arc::new(MemIndex::new(store.mem_ids()));
         let source: Arc<dyn NodeSource> = Arc::new(store.clone());
         let map: Arc<dyn BlockMap> = Arc::new(
@@ -128,7 +201,7 @@ impl Vol {
         let space = MemSpace::new(MemSpaceConfig::new(1 << 40), clock.clone());
         let genesis = Full::genesis(
             [0x11; 32],
-            chunks * u64::from(CHUNK),
+            chunks * u64::from(shape.chunk),
             map.root().hash,
             clock.now(),
         );
@@ -156,6 +229,7 @@ impl Vol {
             map,
             codec,
             commit_codec,
+            shape,
             space,
             clock,
             gc,
@@ -179,7 +253,7 @@ impl Vol {
             read_timeout: Duration::from_secs(10),
             rate_bytes_per_s: 64 << 20,
             live_threshold: 0.5,
-            chunk_size: CHUNK,
+            chunk_size: self.shape.chunk,
             id_len: IdLen::Sixteen,
         }
     }
@@ -273,7 +347,12 @@ impl Vol {
     }
 
     pub fn id_of(&self, seed: u64) -> ChunkId {
-        self.codec.chunk_id(ExtentKind::Data, &data_of(seed))
+        self.codec.chunk_id(ExtentKind::Data, &self.data_of(seed))
+    }
+
+    /// The bytes of the chunk of seed `seed` at this volume's chunk size.
+    pub fn data_of(&self, seed: u64) -> Vec<u8> {
+        data_of_sized(seed, self.shape.chunk)
     }
 
     /// The hint of chunk `ci` in the in-memory map (the tip after a commit).
@@ -312,7 +391,7 @@ impl Vol {
                 sets.push((ci, None));
                 continue;
             };
-            let data = data_of(seed);
+            let data = self.data_of(seed);
             let id = self.codec.chunk_id(ExtentKind::Data, &data);
             if writer.as_ref().is_some_and(|w| w.is_full()) {
                 let s = writer.take().expect("writer").seal(None)?;
@@ -330,7 +409,7 @@ impl Vol {
                 &EncodingDesc {
                     codec: Codec::Raw,
                     level: Level(0),
-                    ulen: CHUNK,
+                    ulen: self.shape.chunk,
                     dict_id: None,
                 },
                 &data,

@@ -8,6 +8,8 @@ pub mod common;
 
 pub mod compact;
 pub mod fault;
+pub mod gate;
+pub mod index_double;
 pub mod oracle;
 pub mod volume;
 pub mod world;
@@ -955,6 +957,65 @@ pub fn with_view_over<R>(
     f(&view)
 }
 
+/// One collector step as `Vol::step` makes it, over a pin source and an index
+/// of the caller's (`None`: the volume's own). Neither may borrow `v`.
+pub fn step_over(
+    v: &mut Vol,
+    pins: Option<&dyn lunix_iface::store::PinSource>,
+    index: Option<&dyn ChunkIndex>,
+) -> Result<lunix_iface::gc::GcProgress> {
+    use lunix_iface::gc::{GcBudget, GcView, TipInfo};
+    let budget = GcBudget {
+        max_duration: Duration::from_millis(50),
+        max_bytes: 4 << 20,
+    };
+    let mut gc = std::mem::replace(&mut v.gc, Gc::new(Arc::new(v.store.clone()), v.cfg));
+    let r = {
+        let view = GcView {
+            retained: &v.retained,
+            tip: TipInfo {
+                commit_seq: v.tip.common.commit_seq,
+                map_root: v.tip.map_root,
+                chain_floor: v.tip.chain_floor,
+                high_water_mark: high_water(&v.retained),
+                newest_config: None,
+            },
+            pins: pins.unwrap_or(&v.store),
+            map: &*v.map,
+            index: index.unwrap_or(&*v.index),
+            segments: &v.store,
+            packs: &v.store,
+            commits: &v.store,
+            commit_codec: &*v.commit_codec,
+            extents: &*v.codec,
+            state: &v.store,
+            space: &*v.space,
+            clock: &*v.clock,
+            params: v.params(),
+        };
+        lunix_iface::gc::Collector::step(&mut gc, &view, budget)
+    };
+    v.gc = gc;
+    let p = r?;
+    v.moved.extend(p.moved.iter().copied());
+    v.cut_requests += u64::from(p.cut_wanted);
+    Ok(p)
+}
+
+/// One pass over `index` instead of the volume's own: the clock moves, steps
+/// run to the end of the pass.
+pub fn pass_with_index(v: &mut Vol, index: &dyn ChunkIndex) {
+    v.clock.advance(Duration::from_secs(300));
+    for _ in 0..10_000 {
+        let p = step_over(v, None, Some(index)).expect("a step");
+        if p.done || p.state == lunix_iface::gc::GcState::Idle {
+            return;
+        }
+        v.clock.advance(Duration::from_secs(100));
+    }
+    panic!("a pass did not finish");
+}
+
 /// One urgent pass (it aborts the pass in progress first).
 pub fn urgent(v: &mut Vol, want: u64) -> Result<lunix_iface::gc::GcProgress> {
     use lunix_iface::gc::Collector;
@@ -982,7 +1043,7 @@ pub fn expedite(v: &mut Vol, want: u64) -> Result<lunix_iface::gc::GcProgress> {
 pub fn orphan_segment(v: &Vol) -> SegId {
     use lunix_format::{Codec, ExtentKind, Level};
     use lunix_iface::crypto::EncodingDesc;
-    let data = common::data_of(9_999);
+    let data = v.data_of(9_999);
     let id = v.codec.chunk_id(ExtentKind::Data, &data);
     let mut ext = Vec::new();
     v.codec
@@ -992,7 +1053,7 @@ pub fn orphan_segment(v: &Vol) -> SegId {
             &EncodingDesc {
                 codec: Codec::Raw,
                 level: Level(0),
-                ulen: common::CHUNK,
+                ulen: v.shape.chunk,
                 dict_id: None,
             },
             &data,
@@ -1002,23 +1063,6 @@ pub fn orphan_segment(v: &Vol) -> SegId {
     let mut w = v.store.open_segment().expect("open");
     w.append_extent(&id, None, &ext).expect("append");
     w.seal(None).expect("seal segment").seg
-}
-
-/// As [`remote_vol`], with one condition of rule 3 switched off (the `mutate`
-/// feature, `tests/remote_mutate.rs`).
-#[cfg(feature = "mutate")]
-pub fn remote_vol_gate_off(
-    extents_per_segment: u64,
-    gate: lunix_gc::remote::gate::Gate,
-    confirmed_at: Duration,
-    floor: ObjId,
-) -> (Vol, Arc<Fake>) {
-    let mut v = Vol::new(extents_per_segment);
-    v.index.set_dedup_scope(1);
-    let fake = Fake::new(v.store.clone());
-    let half = half_with_floor(&fake, confirmed_at, floor).with_gate_off(gate);
-    v.gc = Gc::new(Arc::new(v.store.clone()), v.cfg).with_remote(Arc::new(half));
-    (v, fake)
 }
 
 /// Steps until the pass is done over a view with `newest_config` (the volume

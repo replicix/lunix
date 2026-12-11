@@ -28,6 +28,7 @@ pub struct Evicting {
     slow: AtomicU64,
     watch: Mutex<Option<Arc<Fake>>>,
     footers: AtomicU64,
+    footers_all: AtomicU64,
 }
 
 impl Evicting {
@@ -39,6 +40,7 @@ impl Evicting {
             slow: AtomicU64::new(0),
             watch: Mutex::new(None),
             footers: AtomicU64::new(0),
+            footers_all: AtomicU64::new(0),
         }
     }
 
@@ -52,6 +54,11 @@ impl Evicting {
     /// Footer reads of evicted segments since the first answer.
     pub fn footer_reads(&self) -> u64 {
         self.footers.load(Ordering::Relaxed)
+    }
+
+    /// Footer reads of evicted segments, the mark's and the compactor's.
+    pub fn footer_reads_all(&self) -> u64 {
+        self.footers_all.load(Ordering::Relaxed)
     }
 
     /// `seg` has no local file from now on.
@@ -100,6 +107,9 @@ impl SegmentStore for Evicting {
             .is_some_and(|f| f.source_answers() > 0);
         if after_answer && self.is_evicted(seg) {
             self.footers.fetch_add(1, Ordering::Relaxed);
+        }
+        if self.is_evicted(seg) {
+            self.footers_all.fetch_add(1, Ordering::Relaxed);
         }
         self.inner.footer(seg)
     }
@@ -187,7 +197,8 @@ pub fn swap_content(v: &Vol, fake: &Arc<Fake>) {
     let target = v.hint(0);
     let id = v.id_of(200);
     let codec = v.codec.clone();
-    let bogus = super::common::data_of(777);
+    let bogus = v.data_of(777);
+    let chunk = v.shape.chunk;
     fake.rewrite_source(Some(Arc::new(move |h: &Hint, bytes: Vec<u8>| {
         if *h != target {
             return bytes;
@@ -200,7 +211,7 @@ pub fn swap_content(v: &Vol, fake: &Arc<Fake>) {
                 &EncodingDesc {
                     codec: Codec::Raw,
                     level: Level(0),
-                    ulen: super::common::CHUNK,
+                    ulen: chunk,
                     dict_id: None,
                 },
                 &bogus,

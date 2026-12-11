@@ -66,6 +66,36 @@ impl RunFile {
     }
 }
 
+impl IndexImage {
+    /// The raw ids of the run files, ascending.
+    pub fn run_ids(&self) -> Vec<u64> {
+        self.manifest.clone()
+    }
+
+    /// The image a new host derives from the runs a tip names (`runs`, raw run
+    /// ids): only those run files, in the old order, with none of the old
+    /// host's `dropped`, condemned or lazy state. A hint into a segment that is
+    /// gone stays an entry, as it does in a real run (49 S8).
+    pub fn of_runs(&self, runs: &[u64]) -> IndexImage {
+        let keep: BTreeSet<u64> = runs.iter().copied().collect();
+        IndexImage {
+            files: self
+                .files
+                .iter()
+                .filter(|(id, _)| keep.contains(id))
+                .map(|(id, f)| (*id, f.clone()))
+                .collect(),
+            manifest: self
+                .manifest
+                .iter()
+                .copied()
+                .filter(|id| keep.contains(id))
+                .collect(),
+            ..IndexImage::default()
+        }
+    }
+}
+
 /// What survives a crash of a [`MemIndex`].
 #[derive(Clone, Debug, Default)]
 pub struct IndexImage {

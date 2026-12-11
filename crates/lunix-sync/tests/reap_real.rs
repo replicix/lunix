@@ -489,9 +489,11 @@ fn kills_at_every_reaper_point_on_the_real_tier_converge_with_the_oracle() {
             // reopened (the lock is free).
             drop(reaper);
             bed = bed.restart();
-            if !sent {
+            if !sent || evicted {
                 // The next pass finds the segment flagged and unlisted (or
-                // listed): the HEAD says 200 and the segment is recorded.
+                // listed): the HEAD says 200 and the segment is recorded; a
+                // DELETE that landed on an evicted segment (S7 of review 49)
+                // is a 404, and nothing is recorded.
                 let objs: Arc<dyn lunix_iface::gc::RemoteObjects> =
                     Arc::new(BucketReader::new(bed.rig.backend.clone()));
                 let heads = HeadWorker::start(objs, bed.seams()).expect("heads");
@@ -504,8 +506,13 @@ fn kills_at_every_reaper_point_on_the_real_tier_converge_with_the_oracle() {
                     assert!(started.elapsed() < WAIT, "{what}: the HEAD never answered");
                     std::thread::yield_now();
                 };
-                assert_eq!(answer, HeadAnswer::Present, "{what}");
-                assert!(bed.recorded(victim), "{what}: re-recorded");
+                if sent {
+                    assert_eq!(answer, HeadAnswer::Absent, "{what}: the DELETE landed");
+                    assert!(!bed.recorded(victim), "{what}: nothing recorded for a 404");
+                } else {
+                    assert_eq!(answer, HeadAnswer::Present, "{what}");
+                    assert!(bed.recorded(victim), "{what}: re-recorded");
+                }
                 assert!(
                     bed.invariant(&[]).is_empty(),
                     "{what}: whole again, nothing exempt"
