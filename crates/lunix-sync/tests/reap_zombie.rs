@@ -152,3 +152,66 @@ fn retain_floor_monotone_assumption() {
         );
     }
 }
+
+/// The engine's FULL names the whole index manifest at its cut, not only the
+/// runs added since the previous FULL, whether or not a backend exists
+/// (`coord.rs`, C6 takes `index.runs()`). So no tip a host publishes can name
+/// fewer runs than the manifest held, and a successor derived from a tip
+/// resolves the orphan entries of a phase 1 history (the rig test
+/// `phase1_history_two_takeovers_orphan_entries_resolve` cuts once with the
+/// half before it publishes, which is what this guarantees of the engine).
+/// The manifest merges runs, so each cut is compared with the manifest the
+/// index held just before it.
+#[test]
+fn every_full_names_the_whole_index_manifest() {
+    let mut o = Origin::new(CryptoMode::Plain, 16_384, 24);
+    let codec = o.w.crypto.meta().clone();
+    // The engine's own index: the origin builds one per open; keep the latest.
+    let held: Arc<std::sync::Mutex<Option<Arc<dyn lunix_iface::index::ChunkIndex>>>> =
+        Arc::default();
+    {
+        let make = o.vol.index_override.clone().expect("the origin's index");
+        let held = Arc::clone(&held);
+        o.vol.index_override = Some(Arc::new(move |s: &lunix_testkit::MemStore| {
+            let ix = make(s);
+            *held.lock().expect("held") = Some(Arc::clone(&ix));
+            ix
+        }));
+    }
+    let mut cuts = Vec::new();
+    for seed in 1..=8u64 {
+        o.write_session(seed, |r| {
+            let index = held
+                .lock()
+                .expect("held")
+                .clone()
+                .expect("the engine opened its index");
+            for c in 0..4u64 {
+                let data = common::pattern(seed * 10 + c, 16_384);
+                assert!(r.write(0, c * 16_384, &data, false).is_ok());
+            }
+            let before: std::collections::BTreeSet<u64> = index
+                .runs()
+                .expect("runs")
+                .iter()
+                .map(|x| x.id.raw())
+                .collect();
+            r.engine.commit_now(false).expect("the cut");
+            let tip = CommitStore::tip(&r.store).expect("tip").expect("a tip");
+            let bytes = CommitStore::get(&r.store, tip).expect("bytes");
+            let Commit::Full(f) = codec.open_commit(tip, &bytes).expect("opens") else {
+                panic!("the cut's commit is a FULL");
+            };
+            let named: std::collections::BTreeSet<u64> =
+                f.index_packs.iter().map(|x| x.raw()).collect();
+            cuts.push((before, named));
+        });
+    }
+    assert!(
+        cuts.iter().any(|(b, _)| b.len() >= 2),
+        "state exists: a manifest of several runs at a cut: {cuts:?}"
+    );
+    for (n, (before, named)) in cuts.iter().enumerate() {
+        assert_eq!(named, before, "cut {n} names the manifest it had");
+    }
+}

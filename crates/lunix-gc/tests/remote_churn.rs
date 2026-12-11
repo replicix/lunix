@@ -314,7 +314,12 @@ fn churn(shape: Shape, collect: bool) -> Churn {
         if collect {
             let before = w.bucket.bytes();
             w.pass();
-            reclaimed.push(before.saturating_sub(w.bucket.bytes()));
+            let after_pass = w.bucket.bytes();
+            assert!(
+                after_pass <= before,
+                "round {round}: a pass grew the bucket from {before} to {after_pass}"
+            );
+            reclaimed.push(before - after_pass);
             decisions += sent.settle(&w);
             let r = w.recount(&remote_common::gate::roots_of(&w));
             r.assert_clean(&format!("churn round {round}"));

@@ -793,7 +793,16 @@ impl World {
             match CommitStore::get(&self.v.store, *seq) {
                 Ok(_) => readable.push(*seq),
                 Err(e) if e.kind() == lunix_iface::ErrorKind::NotFound => {
-                    lost.push(oracle::commit_key(*seq));
+                    let key = oracle::commit_key(*seq);
+                    if self.bucket.has(&key) {
+                        // The oracle reads the local store: the bucket's copy
+                        // cannot be walked here, so this is not "missing".
+                        failed.push(format!(
+                            "root {seq:?} is gone locally and held by the bucket: not walked"
+                        ));
+                    } else {
+                        lost.push(key);
+                    }
                 }
                 Err(e) => failed.push(format!("root {seq:?} could not be read: {e}")),
             }

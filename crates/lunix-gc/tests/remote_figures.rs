@@ -142,13 +142,24 @@ fn compaction_gets(eps: u64, chunks: u64) {
         passes += 1;
         for (seg, _) in fake.source_requests().iter().skip(seen) {
             let id = lunix_format::ObjId::from_raw(*seg).expect("id");
-            let size = SegmentStore::size(&v.store, id).expect("size").unwrap_or(0);
+            // The size is read before the source is deleted; an unknown one
+            // would understate the deleted bytes, so it fails the figure.
+            let size = SegmentStore::size(&v.store, id)
+                .expect("size")
+                .unwrap_or_else(|| panic!("source {seg} has no size after its pass"));
             sources.push((*seg, size));
         }
         seen = fake.source_requests().len();
         fake.pump(Policy::Deleted);
         step_over(&mut v, &ev).expect("stage C");
     }
+    // One request per source: a second request would count a source twice.
+    let distinct: std::collections::BTreeSet<u64> = sources.iter().map(|s| s.0).collect();
+    assert_eq!(
+        (sources.len(), fake.source_requests().len()),
+        (distinct.len(), distinct.len()),
+        "a source was requested more than once"
+    );
     let ovh = u64::from(CryptoMode::Integrity.extent_ovh());
     let out_bytes: u64 = v.moved.iter().map(|m| ovh + u64::from(m.new.clen)).sum();
     let gone: u64 = sources
@@ -199,7 +210,11 @@ fn delay_of_local_deletes_by_r8_and_r13() {
         let mut named = std::collections::BTreeSet::new();
         for c in &v.retained {
             if let lunix_format::commit::Commit::Full(f) = c {
-                named.extend(oracle::named_by(v, f).keys);
+                let n = oracle::named_by(v, f);
+                // A broken walk yields partial keys and would count named
+                // segments dead.
+                assert!(n.broken.is_empty(), "map walk broken: {:?}", n.broken);
+                named.extend(n.keys);
             }
         }
         named

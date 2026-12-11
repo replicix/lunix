@@ -159,8 +159,14 @@ impl Sent {
     /// the new decisions among them.
     pub fn settle(&mut self, w: &World) -> u64 {
         let sent = w.fake.sent();
+        assert!(
+            self.seen <= sent.len(),
+            "the sent list shrank ({} < {}): the fake was swapped without rebase",
+            sent.len(),
+            self.seen
+        );
         let mut new = 0;
-        for k in sent.get(self.seen..).unwrap_or_default() {
+        for k in &sent[self.seen..] {
             if self.keys.insert((w.epoch, k.clone())) {
                 new += 1;
             } else {

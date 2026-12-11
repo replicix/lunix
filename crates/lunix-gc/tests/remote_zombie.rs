@@ -388,8 +388,10 @@ fn phase1_history_two_takeovers_orphan_entries_resolve() {
     assert_eq!(w.hint(0).seg, s, "the tip still hints the gone segment");
     // The volume gets a backend: a half is built, and the first cut of the
     // engine that has one names every run of the manifest (D3), where the
-    // phase 1 FULLs of this history named only what each cut added; the tip
-    // is published.
+    // phase 1 FULLs of this history named only what each cut added (the
+    // rig's phase 1 volume lags the engine: the engine's FULL always names
+    // the whole manifest, pinned by lunix-sync reap_zombie.rs,
+    // `every_full_names_the_whole_index_manifest`); the tip is published.
     w.restart_gc(std::sync::Arc::new(lunix_gc::config::NoHooks));
     w.write(11, 1_000);
     w.commit().expect("the first cut with a backend");

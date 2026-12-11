@@ -766,3 +766,71 @@ fn a_successor_index_has_exactly_the_runs_the_tip_names() {
             .collect();
     assert_eq!(successor, named, "the runs of the tip, and no others");
 }
+
+/// 51 N2: a root commit gone from the local store but held by the bucket is
+/// not reported missing (the oracle cannot walk the bucket's copy): it is an
+/// oracle error. Gone from both sides, it is missing.
+#[test]
+fn a_root_commit_gone_locally_is_missing_only_if_the_bucket_lacks_it() {
+    use lunix_iface::store::CommitStore;
+    let mut w = World::new(4);
+    for seed in 1..=3 {
+        w.write(seed, seed);
+        w.commit().expect("commit");
+    }
+    w.publish();
+    let tip = w.tip_seq();
+    let old = *w
+        .retained_seqs()
+        .iter()
+        .find(|s| **s < tip)
+        .expect("state exists: an older FULL");
+    let key = oracle::commit_key(old);
+    assert!(w.bucket.has(&key), "state exists: the bucket holds it");
+    CommitStore::delete(&w.v.store, old, tip).expect("local delete");
+    let r = w.recount(&[old]);
+    assert!(r.missing.is_empty(), "the bucket holds it: {r:?}");
+    assert!(
+        r.errors.iter().any(|e| e.contains("held by the bucket")),
+        "{r:?}"
+    );
+    assert!(w.bucket.remove(&key));
+    let r = w.recount(&[old]);
+    assert_eq!(r.missing, vec![key], "{r:?}");
+}
+
+/// 51 S2: the rig's own helpers never LIST: a scheduled failure is met by the
+/// collector's port only, so `lists_failed` counts the collector's LISTs.
+#[test]
+fn the_rigs_helpers_do_not_list() {
+    let mut w = World::new(4);
+    w.bucket.fail_lists(1);
+    for seed in 1..=2 {
+        w.write(seed, seed);
+        w.commit().expect("commit");
+        w.publish();
+    }
+    let roots = [w.tip_seq()];
+    w.recount(&roots).assert_clean("the volume");
+    let _ = w.present();
+    assert_eq!(w.bucket.lists(), 0, "a helper LISTed");
+    assert_eq!(w.bucket.pending_list_failures(), 1);
+}
+
+/// 51 N1: a `Sent` over a fake that was swapped without `rebase` is a rig
+/// failure, not a silent zero.
+#[test]
+#[should_panic(expected = "swapped without rebase")]
+fn a_swapped_fake_without_rebase_fails_the_settle() {
+    use remote_common::gate::Sent;
+    let mut w = World::new(4);
+    w.write(0, 1);
+    w.commit().expect("commit");
+    w.overwrite(2, 6);
+    w.publish();
+    assert!(w.until(80, |w| !w.fake.sent().is_empty()), "state exists");
+    let mut sent = Sent::default();
+    assert!(sent.settle(&w) >= 1);
+    let _old = w.takeover();
+    let _ = sent.settle(&w);
+}
