@@ -4,8 +4,9 @@
 //!
 //! * [`CommitRule::judge`]: keep, wait or delete one commit: floors first
 //!   ([`CommitRule::needs_probe`] says whether the bucket must be read at
-//!   all), then kind, then the CONFIG anchor. EPOCH, TRANSFER, the newest CONFIG and any commit that does not
-//!   decode are kept for good and never enter the condemned list.
+//!   all), then kind, then the CONFIG anchor. EPOCH, TRANSFER, the newest
+//!   CONFIG and any commit that does not decode are kept for good and never
+//!   enter the condemned list.
 //! * [`KindMemo`]: the kind of each candidate, read once per tenure from the
 //!   **bucket's** bytes (a returning host can hold another commit at the same
 //!   `seq` locally).
@@ -96,7 +97,8 @@ pub enum ConfigAnchor {
 impl ConfigAnchor {
     /// Derives the anchor from `TipInfo::newest_config` (read from the
     /// **local** store), the authority tip, and the bucket's probe of the
-    /// anchor commit (`anchor_probe`, `None` when unread or a 404).
+    /// anchor commit (`anchor_probe`: the seq probed and its kind; `None` when
+    /// unread or a 404). A probe of any other seq counts as no probe.
     ///
     /// The anchor is [`ConfigAnchor::Newest`] only when the bucket's commit at
     /// that seq is a CONFIG: a returning host can hold another commit there.
@@ -104,14 +106,14 @@ impl ConfigAnchor {
     pub fn from_tip(
         newest_config: Option<CommitSeq>,
         authority_tip: Option<CommitSeq>,
-        anchor_probe: Option<Probe>,
+        anchor_probe: Option<(CommitSeq, Probe)>,
     ) -> Self {
         match (newest_config, authority_tip) {
             (None, _) => Self::NoneBelowTip,
             (Some(_), None) => Self::Unknown,
             (Some(c), Some(t)) if c <= t => match anchor_probe {
-                Some(Probe::Kind(CommitKind::Config)) => Self::Newest(c),
-                Some(Probe::Kind(_) | Probe::Undecodable) | None => Self::Unknown,
+                Some((seq, Probe::Kind(CommitKind::Config))) if seq == c => Self::Newest(c),
+                Some(_) | None => Self::Unknown,
             },
             (Some(_), Some(_)) => Self::AboveAuthorityTip,
         }
@@ -181,8 +183,8 @@ impl CommitRule {
     }
 
     /// Judges commit `seq`. `probe` is the bucket's answer: `None` when it
-    /// was not read (`needs_probe` was false) or the read failed or the
-    /// object is gone.
+    /// was not read (`needs_probe` was false) or the read failed. A 404 is
+    /// not judged at all: the caller drops the id from the scan set (C8).
     ///
     /// Order: floors, then kind, then the CONFIG anchor. A kept or waiting
     /// commit never enters the condemned list (C9).
@@ -241,22 +243,25 @@ impl KindMemo {
         Self::default()
     }
 
-    /// The kind of `seq`: the memoized one, or the result of `open_bucket`,
-    /// called at most once per success. An `Err` is returned as it is and not
-    /// memoized: the caller turns it into [`Wait::KindUnread`].
+    /// The kind of `seq`: the memoized one, or the result of `open_bucket`.
+    /// Only `Ok(Some(_))` is memoized. `Ok(None)` (a 404: the caller drops the
+    /// id from the scan set) and an `Err` (the caller turns it into
+    /// [`Wait::KindUnread`]) are returned as they are and not memoized.
     ///
     /// # Errors
     /// Whatever `open_bucket` returns.
     pub fn resolve<E>(
         &mut self,
         seq: CommitSeq,
-        open_bucket: impl FnOnce() -> Result<Probe, E>,
-    ) -> Result<Probe, E> {
+        open_bucket: impl FnOnce() -> Result<Option<Probe>, E>,
+    ) -> Result<Option<Probe>, E> {
         if let Some(p) = self.kinds.get(&seq) {
-            return Ok(*p);
+            return Ok(Some(*p));
         }
         let p = open_bucket()?;
-        self.kinds.insert(seq, p);
+        if let Some(p) = p {
+            self.kinds.insert(seq, p);
+        }
         Ok(p)
     }
 
@@ -295,7 +300,10 @@ pub enum DeleteState {
 pub struct CommitItem {
     /// The verdict of [`CommitRule::judge`].
     pub verdict: CommitVerdict,
-    /// The delete state; meaningful for [`CommitVerdict::Deletable`].
+    /// The delete state. [`DeleteState::InFlight`] and
+    /// [`DeleteState::Ambiguous`] count whatever the verdict: a row that
+    /// turned `Keep` (a new rollback floor) after its DELETE was queued
+    /// still stops the sequence.
     pub state: DeleteState,
 }
 
@@ -344,18 +352,23 @@ pub fn next_delete(items: &BTreeMap<CommitSeq, CommitItem>) -> Next {
     let mut ambiguous: Option<CommitSeq> = None;
     let mut in_flight: Option<CommitSeq> = None;
     for (&seq, item) in items {
-        match item.verdict {
-            CommitVerdict::Keep(_) | CommitVerdict::Wait(_) => continue,
-            CommitVerdict::Deletable => {}
-        }
+        // The state is read before the verdict is used to skip a row: a row
+        // whose DELETE is in flight or ambiguous stops the sequence even when
+        // it has since turned into a kept commit.
+        let deletable = match item.verdict {
+            CommitVerdict::Deletable => true,
+            CommitVerdict::Keep(_) | CommitVerdict::Wait(_) => false,
+        };
         match item.state {
             DeleteState::Deleted => {
-                if lowest_open.is_some() {
+                if deletable && lowest_open.is_some() {
                     violated.get_or_insert(seq);
                 }
             }
             DeleteState::NotSent => {
-                lowest_open.get_or_insert(seq);
+                if deletable {
+                    lowest_open.get_or_insert(seq);
+                }
             }
             DeleteState::InFlight => {
                 lowest_open.get_or_insert(seq);
@@ -641,7 +654,7 @@ mod tests {
 
     #[test]
     fn config_anchor_from_tip() {
-        let cfg = Some(Probe::Kind(CommitKind::Config));
+        let cfg = |n: u64| Some((s(n), Probe::Kind(CommitKind::Config)));
         assert_eq!(
             ConfigAnchor::from_tip(None, Some(s(9)), None),
             ConfigAnchor::NoneBelowTip
@@ -651,11 +664,11 @@ mod tests {
             ConfigAnchor::NoneBelowTip
         );
         assert_eq!(
-            ConfigAnchor::from_tip(Some(s(3)), Some(s(9)), cfg),
+            ConfigAnchor::from_tip(Some(s(3)), Some(s(9)), cfg(3)),
             ConfigAnchor::Newest(s(3))
         );
         assert_eq!(
-            ConfigAnchor::from_tip(Some(s(9)), Some(s(9)), cfg),
+            ConfigAnchor::from_tip(Some(s(9)), Some(s(9)), cfg(9)),
             ConfigAnchor::Newest(s(9))
         );
         assert_eq!(
@@ -663,7 +676,7 @@ mod tests {
             ConfigAnchor::AboveAuthorityTip
         );
         assert_eq!(
-            ConfigAnchor::from_tip(Some(s(3)), None, cfg),
+            ConfigAnchor::from_tip(Some(s(3)), None, cfg(3)),
             ConfigAnchor::Unknown
         );
     }
@@ -672,9 +685,11 @@ mod tests {
     fn anchor_that_is_not_a_config_in_the_bucket_is_unknown() {
         for p in [
             None,
-            Some(Probe::Undecodable),
-            Some(Probe::Kind(CommitKind::Full)),
-            Some(Probe::Kind(CommitKind::Epoch)),
+            Some((s(3), Probe::Undecodable)),
+            Some((s(3), Probe::Kind(CommitKind::Full))),
+            Some((s(3), Probe::Kind(CommitKind::Epoch))),
+            // A CONFIG, but of another seq.
+            Some((s(4), Probe::Kind(CommitKind::Config))),
         ] {
             assert_eq!(
                 ConfigAnchor::from_tip(Some(s(3)), Some(s(9)), p),
@@ -691,15 +706,15 @@ mod tests {
         let mut calls = 0;
         let first = memo.resolve::<()>(s(7), || {
             calls += 1;
-            Ok(Probe::Kind(CommitKind::Epoch))
+            Ok(Some(Probe::Kind(CommitKind::Epoch)))
         });
         let again = memo.resolve::<()>(s(7), || {
             calls += 1;
-            Ok(Probe::Kind(CommitKind::Full))
+            Ok(Some(Probe::Kind(CommitKind::Full)))
         });
         assert_eq!(memo.len(), 1);
-        assert_eq!(first, Ok(Probe::Kind(CommitKind::Epoch)));
-        assert_eq!(again, Ok(Probe::Kind(CommitKind::Epoch)));
+        assert_eq!(first, Ok(Some(Probe::Kind(CommitKind::Epoch))));
+        assert_eq!(again, Ok(Some(Probe::Kind(CommitKind::Epoch))));
         assert_eq!(calls, 1);
         memo.forget(s(7));
         assert!(memo.is_empty());
@@ -730,15 +745,18 @@ mod tests {
         let r = memo.resolve(s(5), || Err("timeout"));
         assert_eq!(r, Err("timeout"));
         assert!(memo.is_empty());
+        // A 404 is not memoized either.
+        assert_eq!(memo.resolve::<&str>(s(5), || Ok(None)), Ok(None));
+        assert!(memo.is_empty());
         // The next call reads again and a success is memoized.
         let mut calls = 0;
         let r = memo.resolve::<&str>(s(5), || {
             calls += 1;
-            Ok(Probe::Kind(CommitKind::Full))
+            Ok(Some(Probe::Kind(CommitKind::Full)))
         });
         assert_eq!(
             (r, calls, memo.len()),
-            (Ok(Probe::Kind(CommitKind::Full)), 1, 1)
+            (Ok(Some(Probe::Kind(CommitKind::Full))), 1, 1)
         );
         // The caller maps the failed read to Wait(KindUnread): 6 must not go.
         use DeleteState::*;
@@ -769,6 +787,25 @@ mod tests {
         assert_eq!(next_delete(&m), Next::InFlight(s(2)));
         let m = map(&[(1, del(NotSent)), (2, del(Ambiguous))]);
         assert_eq!(next_delete(&m), Next::Ambiguous(s(2)));
+    }
+
+    #[test]
+    fn kept_row_in_flight_or_ambiguous_still_stops_the_sequence() {
+        use DeleteState::*;
+        // A new rollback floor turned row 5 into a kept commit after its
+        // DELETE was queued.
+        let kept_row = |state| item(CommitVerdict::Keep(CommitKeep::RollbackFloor), state);
+        let m = map(&[(3, del(NotSent)), (5, kept_row(InFlight))]);
+        assert_eq!(next_delete(&m), Next::InFlight(s(5)));
+        let m = map(&[(3, del(NotSent)), (5, kept_row(Ambiguous))]);
+        assert_eq!(next_delete(&m), Next::Ambiguous(s(5)));
+        // A kept row that was never sent, or already deleted, blocks nothing.
+        let m = map(&[
+            (3, del(NotSent)),
+            (5, kept_row(NotSent)),
+            (6, kept_row(Deleted)),
+        ]);
+        assert_eq!(next_delete(&m), Next::Queue(s(3)));
     }
 
     #[test]

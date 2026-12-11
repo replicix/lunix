@@ -193,8 +193,8 @@ pub enum Decision {
 ///
 /// `Delete` queues; it deletes nothing, and it is **not** a fence check: the
 /// facts are the recheck mark's and minutes old when the DELETE leaves. The
-/// fence is checked per key by the reaper (B1); [`Authority`] here is only a
-/// first filter (C14).
+/// fence is checked per key by the reaper (obligation B1, see the module
+/// docs of `remote`); [`Authority`] here is only a first filter.
 pub fn decide(i: &Inputs) -> Decision {
     match i.authority {
         Authority::Confirmed => {}
@@ -301,18 +301,54 @@ mod tests {
         v
     }
 
-    fn aboves() -> [AboveMark; 5] {
-        [
-            AboveMark::NotAbove,
-            AboveMark::Orphan,
-            AboveMark::Protected(Protect::CurrentEpoch),
-            AboveMark::Protected(Protect::LaterEpoch),
-            AboveMark::Protected(Protect::OwnOpen),
-        ]
+    /// Asserts that `list` holds every variant: `idx` is an exhaustive match
+    /// (a new variant stops compiling) that numbers the variants `0..n`.
+    fn covers<T: Copy + std::fmt::Debug>(list: &[T], idx: fn(T) -> usize, n: usize) {
+        let mut seen: Vec<usize> = list.iter().map(|&t| idx(t)).collect();
+        seen.sort_unstable();
+        assert_eq!(seen, (0..n).collect::<Vec<_>>(), "{list:?}");
+    }
+
+    fn protects() -> [Protect; 4] {
+        let l = [
+            Protect::CurrentEpoch,
+            Protect::LaterEpoch,
+            Protect::OwnOpen,
+            Protect::NoToken,
+        ];
+        covers(
+            &l,
+            |p| match p {
+                Protect::CurrentEpoch => 0,
+                Protect::LaterEpoch => 1,
+                Protect::OwnOpen => 2,
+                Protect::NoToken => 3,
+            },
+            4,
+        );
+        l
+    }
+
+    fn aboves() -> Vec<AboveMark> {
+        let mut v = vec![AboveMark::NotAbove, AboveMark::Orphan];
+        v.extend(protects().map(AboveMark::Protected));
+        covers(
+            &v,
+            |a| match a {
+                AboveMark::NotAbove => 0,
+                AboveMark::Orphan => 1,
+                AboveMark::Protected(Protect::CurrentEpoch) => 2,
+                AboveMark::Protected(Protect::LaterEpoch) => 3,
+                AboveMark::Protected(Protect::OwnOpen) => 4,
+                AboveMark::Protected(Protect::NoToken) => 5,
+            },
+            6,
+        );
+        v
     }
 
     fn verdicts() -> Vec<CommitVerdict> {
-        vec![
+        let v = vec![
             CommitVerdict::Deletable,
             CommitVerdict::Keep(CommitKeep::AtOrAboveFloor),
             CommitVerdict::Keep(CommitKeep::RollbackFloor),
@@ -325,7 +361,26 @@ mod tests {
             CommitVerdict::Wait(Wait::UnpublishedConfig),
             CommitVerdict::Wait(Wait::ConfigUnknown),
             CommitVerdict::Wait(Wait::KindUnread),
-        ]
+        ];
+        covers(
+            &v,
+            |c| match c {
+                CommitVerdict::Deletable => 0,
+                CommitVerdict::Keep(CommitKeep::AtOrAboveFloor) => 1,
+                CommitVerdict::Keep(CommitKeep::RollbackFloor) => 2,
+                CommitVerdict::Keep(CommitKeep::RollbackUnreadable) => 3,
+                CommitVerdict::Keep(CommitKeep::Control(ControlKind::Epoch)) => 4,
+                CommitVerdict::Keep(CommitKeep::Control(ControlKind::Transfer)) => 5,
+                CommitVerdict::Keep(CommitKeep::Control(ControlKind::NewestConfig)) => 6,
+                CommitVerdict::Keep(CommitKeep::Control(ControlKind::Undecodable)) => 7,
+                CommitVerdict::Wait(Wait::NoAuthorityWindow) => 8,
+                CommitVerdict::Wait(Wait::UnpublishedConfig) => 9,
+                CommitVerdict::Wait(Wait::ConfigUnknown) => 10,
+                CommitVerdict::Wait(Wait::KindUnread) => 11,
+            },
+            12,
+        );
+        v
     }
 
     fn subjects() -> Vec<Subject> {
@@ -432,8 +487,8 @@ mod tests {
         // Only one tuple of the other facts is all-ok, and it has 7 ok
         // subjects: 2 passing classes of a Free segment, a pack and a run each,
         // and the deletable commit.
-        assert_eq!(subjects().len(), 37);
-        assert_eq!(total, 6 * 2 * 2 * 3 * 2 * 37);
+        assert_eq!(subjects().len(), 42);
+        assert_eq!(total, 6 * 2 * 2 * 3 * 2 * 42);
         assert_eq!(deletes, 7);
     }
 

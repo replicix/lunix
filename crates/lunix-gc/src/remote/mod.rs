@@ -42,7 +42,8 @@
 //!   the tip).
 //! * **C4.** The open floor is read once, before the first allocation of the
 //!   process. The token epoch comes from the `EpochConfirmed` only; no token
-//!   means the phase 1 rule ([`ports::RemoteHalf::orphan_rule`] is `None`).
+//!   means the phase 1 rule ([`ports::RemoteHalf::orphan_rule`] is `None`)
+//!   and the class of an id is [`epoch::AboveMark::without_token`].
 //! * **C5.** The commit verdict is an addition to `Judge::commit_kept`.
 //!   `retained`, `pinned` and `seq >= tip` still keep. `keep_floor` comes
 //!   from the same view. `f.floor == None` maps to
@@ -50,13 +51,16 @@
 //! * **C6.** The window floor is `None` when there is no confirmed authority
 //!   tip or any commit of the window did not read. It is never derived from
 //!   the local tip.
-//! * **C7.** The anchor: [`commits::ConfigAnchor::from_tip`] with the bucket
-//!   probe of that seq. Any doubt is `Unknown`.
+//! * **C7.** The anchor: [`commits::ConfigAnchor::from_tip`] with
+//!   `TipInfo::newest_config`, the confirmed authority tip, and the bucket
+//!   probe of the `newest_config` seq (this is a GET even though that commit
+//!   may lie at or above a floor, see C8). Any doubt is `Unknown`.
 //! * **C8.** Kinds come from the bucket through [`ports::CommitKinds`] only,
 //!   through [`commits::KindMemo`]. A read error is not memoized and the
 //!   commit waits ([`commits::Wait::KindUnread`]). A 404 is "gone", not
 //!   `Undecodable`. Call [`commits::CommitRule::needs_probe`] first; at or
-//!   above a floor no GET is made.
+//!   above a floor no GET is made for the commit's own judgement. The one
+//!   exception is the anchor probe of C7, which is always read.
 //! * **C9.** The kind rule and every `Wait` apply at condemn time. A kept or
 //!   waiting commit never enters the condemned list.
 //! * **C10.** Ascending ([`commits::next_delete`]): the `commits/` listing

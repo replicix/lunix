@@ -71,6 +71,9 @@ pub enum Protect {
     /// An earlier epoch, but allocated by this engine instance (at or above
     /// its open floor): output from before a live epoch change.
     OwnOpen,
+    /// No token is held, so there is no rule: nothing above the mark is
+    /// released (the phase 1 rule).
+    NoToken,
 }
 
 /// What the high-water mark says about an id.
@@ -87,11 +90,24 @@ pub enum AboveMark {
 }
 
 impl AboveMark {
+    /// The class of `id` when [`RemoteHalf::orphan_rule`](super::ports::RemoteHalf::orphan_rule)
+    /// is `None` (no confirmed token): at or below the mark it is judged by
+    /// the other rules, above it it stays.
+    pub fn without_token(id: ObjId, mark: HighWaterMark) -> Self {
+        if id.raw() <= mark.raw() {
+            Self::NotAbove
+        } else {
+            Self::Protected(Protect::NoToken)
+        }
+    }
+
     /// True when `container_kept` must answer "above the mark" for the id.
     pub fn keeps(self) -> bool {
         match self {
             Self::NotAbove | Self::Orphan => false,
-            Self::Protected(Protect::CurrentEpoch | Protect::LaterEpoch | Protect::OwnOpen) => true,
+            Self::Protected(
+                Protect::CurrentEpoch | Protect::LaterEpoch | Protect::OwnOpen | Protect::NoToken,
+            ) => true,
         }
     }
 }
@@ -460,5 +476,23 @@ mod tests {
             HighWaterMark::from(id(2, 5).raw()),
         );
         assert_eq!(r.classify(id(1, 900)), AboveMark::NotAbove);
+    }
+
+    #[test]
+    fn no_rule_keeps_everything_above_the_mark() {
+        let mark = HighWaterMark::from(id(1, 10).raw());
+        assert_eq!(
+            AboveMark::without_token(id(1, 10), mark),
+            AboveMark::NotAbove
+        );
+        assert_eq!(
+            AboveMark::without_token(id(0, 1), mark),
+            AboveMark::NotAbove
+        );
+        for i in [id(1, 11), id(1, 1 << 30), id(2, 1), id(9, 9)] {
+            let c = AboveMark::without_token(i, mark);
+            assert_eq!(c, AboveMark::Protected(Protect::NoToken), "{i:?}");
+            assert!(c.keeps());
+        }
     }
 }
