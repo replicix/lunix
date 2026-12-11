@@ -100,14 +100,14 @@ fn cancel_delete_lets_the_segment_cache_again() {
             Some(u64::try_from(b.object.len()).expect("len")),
             "{f:?}: retire_cache touched the local file"
         );
-        bed.tier.cancel_delete(b.id);
+        assert!(bed.tier.cancel_delete(b.id), "{f:?}");
         assert!(!bed.tier.is_condemned(b.id), "{f:?}");
         // The local file was never in the way of a bucket read: read a
         // segment that is only in the bucket to see the insert happen.
         let other = build(&f, ContainerKind::Segment, obj(2), 2, 3);
         bed.put_sync(&other);
         bed.tier.retire_cache(other.id).expect("retire");
-        bed.tier.cancel_delete(other.id);
+        assert!(bed.tier.cancel_delete(other.id), "{f:?}");
         let mut out = Vec::new();
         bed.tier
             .read_extent(&hint(&other, 0), &mut out)
@@ -231,8 +231,10 @@ fn rebuild_racing_a_delete_does_not_rerecord() {
     let bed = Bed::sync(&f, Opts::default());
     let gone = build(&f, ContainerKind::Segment, obj(1), 1, 3);
     bed.put_sync(&gone);
-    // More than one LIST page (1000 keys): the second is held while the
-    // first, which names `gone`, is already read.
+    // More than one LIST page (1000 keys), and one LIST request held: the
+    // rebuild is inside its LIST, holding the inventory's write lock, when the
+    // DELETE lands and the mark is cleared. (The backend gives up a held
+    // request after its timeout: the default call cap makes that 2.5 s.)
     let filler = build(&f, ContainerKind::Segment, obj(2), 2, 3);
     for i in 2..=1001 {
         let mut o = filler.object.clone();
@@ -245,7 +247,7 @@ fn rebuild_racing_a_delete_does_not_rerecord() {
 
     let t = bed.tier.clone();
     let rebuild = std::thread::spawn(move || t.rebuild_inventory_now());
-    wait_until("the second LIST page is held", || {
+    wait_until("a LIST request is held", || {
         !bed.bucket.held().is_empty()
     });
     // The DELETE lands and its caller clears the mark, mid-rebuild.
@@ -302,4 +304,57 @@ fn read_extents_gc_reads_the_bucket_and_caches_nothing() {
             .contains(&Key::data(&hint(&b, 3))));
         assert!(bed.count(OpKind::GetRange) >= 1, "{f:?}");
     }
+}
+
+/// Stage C (`unlink_local`, `clear_delete_mark`) does not wait for a rebuild
+/// that holds the inventory's write lock across its LIST (review S2, option b).
+#[test]
+fn stage_c_takes_no_inventory_lock() {
+    let f = fixture(CryptoMode::Integrity, 16 << 10, 3);
+    // A call cap that keeps the held request held for the whole test.
+    let bed = Bed::sync(
+        &f,
+        Opts {
+            call_cap: Duration::from_secs(3600),
+            ..Opts::default()
+        },
+    );
+    let gone = build(&f, ContainerKind::Segment, obj(1), 1, 3);
+    bed.install_local(&gone);
+    bed.put_sync(&gone);
+    let filler = build(&f, ContainerKind::Segment, obj(2), 2, 3);
+    for i in 2..=1001 {
+        let mut o = filler.object.clone();
+        o.truncate(16);
+        bed.put_raw(ContainerKind::Segment, obj(i), o);
+    }
+    bed.tier.retire_cache(gone.id).expect("prep");
+    bed.fault
+        .script(Select::Kind(OpKind::List), "", Calls::Nth(2), Fault::Hold);
+    let t = bed.tier.clone();
+    let rebuild = std::thread::spawn(move || t.rebuild_inventory_now());
+    wait_until("a LIST request is held", || {
+        !bed.bucket.held().is_empty()
+    });
+    // The rebuild holds the inventory's write lock now. Stage C finishes.
+    let (tx, rx) = std::sync::mpsc::channel();
+    let t = bed.tier.clone();
+    let id = gone.id;
+    let stage_c = std::thread::spawn(move || {
+        let freed = t.unlink_local(id);
+        let cleared = t.clear_delete_mark(id);
+        tx.send((freed, cleared)).expect("send");
+    });
+    // The request stays held until released below: stage C that waits for
+    // the rebuild's lock gets no answer.
+    let done = rx.recv_timeout(Duration::from_secs(10));
+    bed.fault.release_all();
+    rebuild.join().expect("thread").expect("rebuild");
+    stage_c.join().expect("stage C thread");
+    let (freed, cleared) = done.expect("stage C waited for the rebuild");
+    assert_eq!(
+        freed.expect("unlink"),
+        u64::try_from(gone.object.len()).expect("len")
+    );
+    assert!(cleared);
 }

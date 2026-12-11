@@ -1,0 +1,116 @@
+//! The delete mark of M14's remote delete (Fable review of L3): `Sent` is
+//! kept by the tier (S1), a ticket from before a cancelled delete stays stale
+//! (S3), and `retire_pack` marks, tells the policy and clears (S4).
+
+mod evict_common;
+mod miss_common;
+
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use evict_common::{Door, EvictBed};
+use lunix_cache::slab::entry::Key;
+use lunix_cache::tier::evict::{EvictOutcome, Skip};
+use lunix_cache::tier::CacheEvents;
+use lunix_format::node::NodeLoc;
+use lunix_format::segment::ContainerKind;
+use lunix_format::{CryptoMode, SegId};
+use lunix_iface::store::SegmentStore;
+use lunix_s3fault::{Calls, Fault, Select};
+use miss_common::real::{build, cells, fixture, obj};
+use miss_common::tier::{hint, Bed, Opts};
+use miss_common::MemDisk;
+
+/// Runs a blocking tier call on a plain thread.
+async fn on_thread<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+    tokio::task::spawn_blocking(move || std::thread::spawn(f).join().expect("thread"))
+        .await
+        .expect("join")
+}
+
+/// After `delete_sent` the tier keeps the mark whatever the reaper's own
+/// books say: a cancel is refused, the late insert of an old fetch still
+/// persists nothing, and `clear` takes the mark once nothing is alive.
+#[tokio::test(start_paused = true)]
+async fn cancel_after_sent_keeps_the_mark() {
+    let f = fixture(CryptoMode::Integrity, 16 << 10, 3);
+    let bed = Bed::here(&f, Opts::patient());
+    let b = build(&f, ContainerKind::Segment, obj(3), 3, 3);
+    bed.put(&b).await;
+    bed.fault
+        .script(Select::AnyGet, "", Calls::Every, Fault::Hold);
+    let t = bed.tier.clone();
+    let h = hint(&b, 1);
+    let read = tokio::spawn(async move { t.read_extent_async(&h).await });
+    for _ in 0..100 {
+        if !bed.bucket.held().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    assert!(!bed.bucket.held().is_empty(), "the fetch did not start");
+
+    let (t, id) = (bed.tier.clone(), b.id);
+    on_thread(move || t.retire_cache(id)).await.expect("retire");
+    bed.tier.delete_sent(id);
+    assert!(!bed.tier.cancel_delete(id), "a Sent mark was cancelled");
+    assert!(bed.tier.is_condemned(id));
+
+    bed.fault.release_all();
+    read.await.expect("task").expect("the reader is answered");
+    bed.settle_async().await;
+    assert_eq!(
+        bed.tier.status().slab.expect("slab").entries,
+        0,
+        "an old fetch persisted after a refused cancel"
+    );
+    assert!(bed.tier.is_condemned(id));
+    assert!(bed.tier.clear_delete_mark(id));
+    assert!(!bed.tier.is_condemned(id));
+}
+
+/// A segment that was never sent can be cancelled; one that is not marked
+/// at all answers `true` too.
+#[test]
+fn cancel_before_sent_is_accepted() {
+    let f = fixture(CryptoMode::Integrity, 16 << 10, 3);
+    let bed = Bed::sync(&f, Opts::default());
+    let b = build(&f, ContainerKind::Segment, obj(1), 1, 3);
+    bed.put_sync(&b);
+    assert!(bed.tier.cancel_delete(b.id), "nothing marked");
+    bed.tier.retire_cache(b.id).expect("retire");
+    assert!(bed.tier.cancel_delete(b.id));
+    assert!(!bed.tier.is_condemned(b.id));
+}
+
+/// An evict ticket taken before a retire stays stale after the cancel: the
+/// door must not write the sidecar and the record, and unlink, for a segment
+/// whose cache was retired in between (the sidecar `retire_cache` removed
+/// would be missing at the unlink).
+#[test]
+fn ticket_across_retire_and_cancel_is_not_evicted() {
+    let f = &cells()[0];
+    let dir = evict_common::scratch();
+    let b = EvictBed::new(f, &dir.path().join("vol"), Arc::new(MemDisk::new()));
+    let seg = b.seal(f, 1, 2);
+    b.upload(seg);
+    let ticket = b.tier.proven_ticket(seg);
+    b.tier.retire_cache(seg).expect("retire");
+    assert!(b.tier.cancel_delete(seg), "nothing was sent");
+    assert!(!b.tier.is_condemned(seg));
+
+    let batch = b.tier.evict_prepare(vec![ticket]).expect("prepare");
+    let results = b.tier.evict_commit(batch);
+    assert_eq!(results.len(), 1);
+    match &results[0].1 {
+        Ok(EvictOutcome::Skipped(Skip::Condemned)) => {}
+        other => panic!("the stale ticket evicted or was skipped for another reason: {other:?}"),
+    }
+    assert!(b.is_local(seg), "the file was unlinked");
+    // A ticket taken after the cancel works as ever.
+    assert!(matches!(
+        b.tier.evict_segment(seg),
+        Ok(EvictOutcome::Evicted { .. })
+    ));
+}
+
