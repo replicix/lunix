@@ -1448,6 +1448,8 @@ paths = [
   # Review 45 S6: the backend's volume scope, read by the reaper.
   "crates/lunix-s3/src/backend.rs",
   "crates/lunix-s3/src/config.rs",
+  # Review 47 N8: refuse lunix-gc/mutate in lunixd builds.
+  "tools/check-features.sh",
 ]
 
 # M2b: the widening of the model (same crate as `model`, plus its report).
