@@ -1456,6 +1456,8 @@ paths = [
   # Review 50: stale lookup fails closed on Unsupported (mark and fsck recount).
   "crates/lunix-fsck/src/gc.rs",
   "crates/lunix-fsck/tests/stale_unsupported.rs",
+  # Run G: the rig Vol takes chunk size and crypto mode for the gate cells.
+  "crates/lunix-gc/tests/common/mod.rs",
 ]
 
 # M2b: the widening of the model (same crate as `model`, plus its report).
