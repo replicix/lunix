@@ -2911,8 +2911,9 @@ mod tests {
         ) -> Result<()> {
             self.inner.rebuild(segments, footers)
         }
-        fn delete_run(&self, run: RunRef) -> Result<u64> {
-            self.inner.delete_run(run)
+        fn delete_run(&self, _run: RunRef) -> Result<u64> {
+            // The mark never deletes a run; only the collector may (G22).
+            unreachable!("the mark does not delete index runs")
         }
         fn iter_entries(&self, f: &mut dyn FnMut(&IndexedChunk)) -> Result<()> {
             self.inner.iter_entries(f)
