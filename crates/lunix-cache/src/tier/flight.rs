@@ -203,10 +203,11 @@ impl SegGens {
     /// while the mark stands, is stale. A mark that already stands (also a
     /// `Sent` one) is kept as it is.
     pub(crate) fn bump(&self, key: SegKey) {
-        let mut m = lock(&self.m);
-        if !m.marks.contains_key(&key) {
-            m.marks.insert(key, Mark::Marked);
-            let g = m.gens.entry(key).or_insert(0);
+        let mut guard = lock(&self.m);
+        let st = &mut *guard;
+        if let std::collections::hash_map::Entry::Vacant(e) = st.marks.entry(key) {
+            e.insert(Mark::Marked);
+            let g = st.gens.entry(key).or_insert(0);
             *g = g.saturating_add(1);
         }
     }

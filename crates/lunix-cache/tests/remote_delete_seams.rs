@@ -247,9 +247,7 @@ fn rebuild_racing_a_delete_does_not_rerecord() {
 
     let t = bed.tier.clone();
     let rebuild = std::thread::spawn(move || t.rebuild_inventory_now());
-    wait_until("a LIST request is held", || {
-        !bed.bucket.held().is_empty()
-    });
+    wait_until("a LIST request is held", || !bed.bucket.held().is_empty());
     // The DELETE lands and its caller clears the mark, mid-rebuild.
     assert!(bed.tier.clear_delete_mark(gone.id));
     assert!(!bed.tier.is_condemned(gone.id));
@@ -359,9 +357,7 @@ fn stage_c_takes_no_inventory_lock() {
         .script(Select::Kind(OpKind::List), "", Calls::Nth(2), Fault::Hold);
     let t = bed.tier.clone();
     let rebuild = std::thread::spawn(move || t.rebuild_inventory_now());
-    wait_until("a LIST request is held", || {
-        !bed.bucket.held().is_empty()
-    });
+    wait_until("a LIST request is held", || !bed.bucket.held().is_empty());
     // The rebuild holds the inventory's write lock now. Stage C finishes.
     let (tx, rx) = std::sync::mpsc::channel();
     let t = bed.tier.clone();
