@@ -201,7 +201,8 @@ fn the_reaper_runs_the_tier_prep_and_a_refused_mark_sends_nothing() {
     assert!(!sender.is_closed());
     // The key can be submitted again after its result was drained.
     sender.submit(&rk(&seg(2))).expect("again");
-    assert_eq!(sender.submit(&rk(&seg(2))), Err(SubmitFail::Busy));
+    // (A second submit of the key while it is unsettled is `Busy`: the queue's
+    // own unit test pins it; here the worker may have settled it already.)
     assert!(sender.submit(&rk("lease")).is_err());
 }
 
