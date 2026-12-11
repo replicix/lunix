@@ -15,6 +15,8 @@
 //!   ascending order over the deletable commits only (R9).
 //! * [`vouch`]: the cross-epoch dedup gate vouches by the tip root's hints,
 //!   never by the index's copy (M2, FZ-R1).
+//! * [`orphan`] and [`runs`]: the sweep of ids above the mark that an earlier
+//!   owner left (R10) and of index runs only the bucket holds.
 //! * [`gate`]: rule 3 of plan M14 as one decision over named conditions, and
 //!   the grace in force (R13).
 //!
@@ -123,5 +125,7 @@ pub mod commits;
 pub mod config;
 pub mod epoch;
 pub mod gate;
+pub mod orphan;
 pub mod ports;
+pub mod runs;
 pub mod vouch;
