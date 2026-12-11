@@ -31,15 +31,15 @@ use std::time::Duration;
 use lunix_cache::tier::{TieredPacks, TieredSegments};
 use lunix_format::{CommitSeq, Epoch, ObjId, PackId, SegId};
 use lunix_gc::condemned::{ObjectRef, MAX_ENTRIES};
-use lunix_gc::remote::commit_store::{BucketCommits, ScannedCommits};
+use lunix_gc::remote::commit_store::{BucketCommits, BucketRead, ScannedCommits};
 use lunix_gc::remote::config::RemoteConfig;
 use lunix_gc::remote::epoch::OpenFloor;
 use lunix_gc::remote::gate::Authority as GateAuthority;
 use lunix_gc::remote::half::{DedupProof, HalfParts, RemoteGc};
 use lunix_gc::remote::packs::ScannedPacks;
 use lunix_gc::remote::ports::{
-    AuthorityRead, CommitKinds, HeadAnswer, Heads, KindAnswer, KindReads, LocalSide, OwnEpoch,
-    Sender, Settle, Settled, SubmitFail, Unsent as GcUnsent, WindowFacts,
+    Asked, AuthorityRead, CommitKinds, HeadAnswer, Heads, KindAnswer, KindReads, LocalSide,
+    OwnEpoch, Sender, Settle, Settled, SubmitFail, Unsent as GcUnsent, WindowFacts,
 };
 use lunix_gc::remote::queue::key_of;
 use lunix_iface::gc::{RemoteKey, RemoteObjects};
@@ -320,6 +320,19 @@ impl LocalSide for TierLocal {
     }
 }
 
+/// The worker thread has ended (it panicked): it will never answer.
+fn finished(join: &Mutex<Option<JoinHandle<()>>>) -> bool {
+    lock(join).as_ref().is_some_and(JoinHandle::is_finished)
+}
+
+/// What a failed `try_send` means for the caller (S14).
+fn asked_after<T>(e: &TrySendError<T>) -> Asked {
+    match e {
+        TrySendError::Full(_) => Asked::Full,
+        TrySendError::Disconnected(_) => Asked::Closed,
+    }
+}
+
 #[derive(Default)]
 struct HeadState {
     asked: BTreeSet<u64>,
@@ -394,11 +407,15 @@ impl HeadWorker {
 }
 
 impl Heads for HeadWorker {
-    fn request(&self, seg: SegId) {
+    fn request(&self, seg: SegId) -> Asked {
+        // A thread that ended (a panic) never answers what it was asked.
+        if finished(&self.join) {
+            return Asked::Closed;
+        }
         {
             let mut g = lock(&self.state);
             if g.asked.contains(&seg.raw()) || g.answers.contains_key(&seg.raw()) {
-                return;
+                return Asked::Taken;
             }
             g.asked.insert(seg.raw());
         }
@@ -406,8 +423,12 @@ impl Heads for HeadWorker {
             Some(tx) => tx.try_send(seg),
             None => Err(TrySendError::Disconnected(seg)),
         };
-        if sent.is_err() {
-            lock(&self.state).asked.remove(&seg.raw());
+        match sent {
+            Ok(()) => Asked::Taken,
+            Err(e) => {
+                lock(&self.state).asked.remove(&seg.raw());
+                asked_after(&e)
+            }
         }
     }
 
@@ -602,11 +623,14 @@ impl KindWorker {
 }
 
 impl KindReads for KindWorker {
-    fn request(&self, seq: CommitSeq) {
+    fn request(&self, seq: CommitSeq) -> Asked {
+        if finished(&self.join) {
+            return Asked::Closed;
+        }
         {
             let mut g = lock(&self.state);
             if g.asked.contains(&seq.0) || g.answers.contains_key(&seq.0) {
-                return;
+                return Asked::Taken;
             }
             g.asked.insert(seq.0);
         }
@@ -614,8 +638,12 @@ impl KindReads for KindWorker {
             Some(tx) => tx.try_send(seq),
             None => Err(TrySendError::Disconnected(seq)),
         };
-        if sent.is_err() {
-            lock(&self.state).asked.remove(&seq.0);
+        match sent {
+            Ok(()) => Asked::Taken,
+            Err(e) => {
+                lock(&self.state).asked.remove(&seq.0);
+                asked_after(&e)
+            }
         }
     }
 
@@ -635,12 +663,28 @@ impl Drop for KindWorker {
     }
 }
 
+/// One commit the memo knows.
+enum Slot {
+    Read(Vec<u8>),
+    Absent,
+}
+
+#[derive(Default)]
+struct CommitMemo {
+    slots: BTreeMap<u64, Slot>,
+    asked: BTreeSet<u64>,
+}
+
 /// The bucket's commit objects, read off the coordinator mutex and kept for
 /// the tenure (commits are immutable): what `RemoteCommits::get` serves for a
-/// commit only the bucket holds (RC22, M2).
+/// commit only the bucket holds (RC22, M2). A commit not read yet is asked
+/// for on a thread of its own, like the kinds (S12); a 404 is remembered as
+/// absent.
 pub struct CachedCommits {
-    store: RemoteCommitStore,
-    memo: Mutex<BTreeMap<u64, Vec<u8>>>,
+    store: Arc<RemoteCommitStore>,
+    memo: Arc<Mutex<CommitMemo>>,
+    tx: Mutex<Option<SyncSender<CommitSeq>>>,
+    join: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl std::fmt::Debug for CachedCommits {
@@ -649,34 +693,96 @@ impl std::fmt::Debug for CachedCommits {
     }
 }
 
-impl CachedCommits {
-    /// A memo over `store`.
-    pub fn new(store: RemoteCommitStore) -> Self {
-        Self {
-            store,
-            memo: Mutex::new(BTreeMap::new()),
-        }
-    }
+/// Reads commit `seq` and records what the bucket said. An error other than
+/// a 404 records nothing: the commit stays "not read".
+fn read_into(store: &RemoteCommitStore, memo: &Mutex<CommitMemo>, seq: CommitSeq) -> Result<()> {
+    let slot = match lunix_iface::store::CommitStore::get(store, seq) {
+        Ok(bytes) => Slot::Read(bytes),
+        Err(e) if e.kind() == lunix_iface::ErrorKind::NotFound => Slot::Absent,
+        Err(e) => return Err(e),
+    };
+    lock(memo).slots.insert(seq.0, slot);
+    Ok(())
+}
 
-    /// Reads commit `seq` from the bucket and keeps it. **Blocking**: the
-    /// wiring calls it from a thread of its own, never under the coordinator
-    /// mutex, for every window commit before the first mark (RC9).
+impl CachedCommits {
+    /// A memo over `store`, with the thread that reads what is asked for.
     ///
     /// # Errors
-    /// The bucket's error; nothing is kept.
+    /// The thread could not start.
+    pub fn start(store: RemoteCommitStore) -> Result<Self> {
+        let (tx, rx) = sync_channel::<CommitSeq>(MAX_ENTRIES as usize);
+        let memo = Arc::new(Mutex::new(CommitMemo::default()));
+        let store = Arc::new(store);
+        let (m, st) = (Arc::clone(&memo), Arc::clone(&store));
+        let join = std::thread::Builder::new()
+            .name("gc-commit-reads".into())
+            .spawn(move || {
+                for seq in rx {
+                    if let Err(e) = read_into(&st, &m, seq) {
+                        tracing::warn!(seq = seq.0, error = %e, "gc: a commit did not read from the bucket");
+                    }
+                    lock(&m).asked.remove(&seq.0);
+                }
+            })
+            .map_err(Error::Io)?;
+        Ok(Self {
+            store,
+            memo,
+            tx: Mutex::new(Some(tx)),
+            join: Mutex::new(Some(join)),
+        })
+    }
+
+    /// Reads commit `seq` from the bucket and keeps it (a 404 is kept as
+    /// absent). **Blocking**: the wiring calls it from a thread of its own,
+    /// never under the coordinator mutex, for every window commit before the
+    /// first mark (RC9).
+    ///
+    /// # Errors
+    /// The bucket's error other than a 404; nothing is kept.
     pub fn warm(&self, seq: CommitSeq) -> Result<()> {
-        if lock(&self.memo).contains_key(&seq.0) {
+        if lock(&self.memo).slots.contains_key(&seq.0) {
             return Ok(());
         }
-        let bytes = lunix_iface::store::CommitStore::get(&self.store, seq)?;
-        lock(&self.memo).insert(seq.0, bytes);
-        Ok(())
+        read_into(&self.store, &self.memo, seq)
     }
 }
 
 impl BucketCommits for CachedCommits {
-    fn cached(&self, seq: CommitSeq) -> Option<Vec<u8>> {
-        lock(&self.memo).get(&seq.0).cloned()
+    fn lookup(&self, seq: CommitSeq) -> BucketRead {
+        {
+            let mut g = lock(&self.memo);
+            match g.slots.get(&seq.0) {
+                Some(Slot::Read(b)) => return BucketRead::Read(b.clone()),
+                Some(Slot::Absent) => return BucketRead::Absent,
+                None => {}
+            }
+            if !g.asked.insert(seq.0) {
+                return BucketRead::NotRead;
+            }
+        }
+        let sent = match lock(&self.tx).as_ref() {
+            Some(tx) => tx.try_send(seq),
+            None => Err(TrySendError::Disconnected(seq)),
+        };
+        if sent.is_err() {
+            // Asked again by a later mark; a dead thread is the wiring's to
+            // rebuild (the kind and HEAD threads report it, S14).
+            lock(&self.memo).asked.remove(&seq.0);
+        }
+        BucketRead::NotRead
+    }
+}
+
+impl Drop for CachedCommits {
+    fn drop(&mut self) {
+        lock(&self.tx).take();
+        if let Some(j) = lock(&self.join).take() {
+            if j.join().is_err() {
+                tracing::error!("gc: the commit-read thread panicked");
+            }
+        }
     }
 }
 

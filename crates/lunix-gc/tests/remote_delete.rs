@@ -27,6 +27,11 @@ use remote_common::{
 
 const STEP: Duration = Duration::from_secs(100);
 
+/// Passes the collector finished.
+fn passes_of(v: &Vol) -> u64 {
+    lunix_iface::gc::Collector::stats(&v.gc).passes
+}
+
 /// A pass with time between passes.
 fn pass(v: &mut Vol) {
     v.clock.advance(Duration::from_secs(300));
@@ -972,7 +977,7 @@ fn a_failing_local_unlink_does_not_lose_other_results() {
     assert!(until(&mut v, 8, |_| fake.queued().len() >= 3));
     fake.fail_unlink(dead, true);
     fake.pump(Policy::Deleted);
-    assert!(v.step().is_err(), "the first error is returned");
+    v.step().expect("a failing local half does not fail the step (N15)");
     assert!(
         fake.unlinked().len() >= 2,
         "the other results were finished: {:?}",
@@ -1303,4 +1308,180 @@ fn never_deletes_unpublished_named() {
 #[test]
 fn never_deletes_named_by_window() {
     never_deletes_pinned(lunix_iface::store::PinKind::AuthorityWindow);
+}
+
+/// N15: one local half that keeps failing stops neither the step, nor the
+/// urgent pass, nor the ladder's expedited pass: each runs its units, and the
+/// failure is counted.
+#[test]
+fn a_failing_local_half_does_not_stop_the_pass() {
+    let (mut v, fake) = remote_vol(4);
+    let dead = dead_segment(&mut v);
+    assert!(until(&mut v, 8, |_| fake.queued().len() >= 3));
+    fake.fail_unlink(dead, true);
+    fake.pump(Policy::Deleted);
+    v.step().expect("the step");
+    assert!(
+        v.gc.remote_stats().expect("stats").local_half_failed >= 1,
+        "the failure is counted"
+    );
+    let passes = passes_of(&v);
+    urgent(&mut v, 1).expect("the urgent pass runs its units");
+    assert!(
+        passes_of(&v) > passes,
+        "the urgent pass ran a whole pass"
+    );
+    let passes = passes_of(&v);
+    for _ in 0..200 {
+        v.clock.advance(STEP);
+        let p = remote_common::expedite(&mut v, 1).expect("the expedited pass");
+        if p.done && passes_of(&v) > passes {
+            break;
+        }
+    }
+    assert!(
+        passes_of(&v) > passes,
+        "the expedited pass ran a whole pass"
+    );
+    assert!(
+        !fake.unlinked().contains(&dead.raw()),
+        "the failing one is still waiting"
+    );
+}
+
+/// S13: an object that a mark finds referenced while its local half is
+/// pending is an integrity event: the bucket copy is gone, so the local copy
+/// is the last and is never unlinked, and the event is counted once.
+#[test]
+fn found_referenced_while_the_local_half_waits_keeps_the_local_copy() {
+    let (mut v, fake) = remote_vol(4);
+    let dead = dead_segment(&mut v);
+    let key = seg_key(dead);
+    assert!(until(&mut v, 8, |_| fake.queued().contains(&key)));
+    fake.fail_unlink(dead, true);
+    // Only this key: the pack that names it must stay for the pinned mark.
+    fake.pump_where(Policy::Deleted, |k| k == key);
+    drop(v.step()); // the local half fails and waits
+    pin_commit(&v, lunix_iface::store::PinKind::Snapshot, &[1]);
+    for _ in 0..4 {
+        pass(&mut v);
+    }
+    fake.fail_unlink(dead, false);
+    for _ in 0..3 {
+        v.step().expect("a step after the disk recovered");
+    }
+    assert_eq!(
+        v.gc.remote_stats().expect("stats").uncondemn_after_send,
+        1,
+        "one event, counted once however many marks saw it"
+    );
+    assert!(
+        v.segments().contains(&dead) && !fake.unlinked().contains(&dead.raw()),
+        "the local copy of an object found referenced is kept"
+    );
+    assert!(v.gc.condemned().contains(&ObjectRef::Segment(dead)));
+}
+
+/// N11: a DELETE of unknown outcome whose object a mark finds referenced is
+/// counted once per object, not once per pass.
+#[test]
+fn an_unsettled_delete_found_referenced_is_counted_once_per_object() {
+    let (mut v, fake) = remote_vol(4);
+    let dead = dead_segment(&mut v);
+    let key = seg_key(dead);
+    assert!(until(&mut v, 8, |_| fake.queued().contains(&key)));
+    fake.pump_where(Policy::Ambiguous, |k| k == key);
+    v.step().expect("stage C");
+    pin_commit(&v, lunix_iface::store::PinKind::Snapshot, &[1]);
+    for _ in 0..5 {
+        pass(&mut v);
+    }
+    assert_eq!(v.gc.remote_stats().expect("stats").uncondemn_after_send, 1);
+    assert!(v.segments().contains(&dead));
+}
+
+/// N12: a CONFIG anchor whose kind is still being read asks for another pass,
+/// even when every other kind is known.
+#[test]
+fn a_pending_config_anchor_asks_for_another_pass() {
+    let (mut v, fake) = remote_vol(4);
+    v.write(0, 800);
+    v.commit().expect("commit");
+    let tip = v.tip.common.commit_seq;
+    // No commit is below a floor: the anchor is the only kind asked for.
+    fake.set_window(Some(WindowFacts {
+        authority_tip: tip,
+        floor: CommitSeq(0),
+    }));
+    v.clock.advance(Duration::from_secs(300));
+    remote_common::pass_cfg(&mut v, Some(tip), STEP);
+    assert_eq!(fake.kinds_unread(), 1, "the anchor was asked for");
+    v.clock.advance(Duration::from_secs(300));
+    remote_common::pass_cfg(&mut v, Some(tip), STEP);
+    assert_eq!(fake.kinds_unread(), 0, "a second mark took the answer");
+}
+
+/// A volume whose commits are all live (no garbage): only the kinds drive its
+/// passes.
+fn idle_commit_vol() -> (Vol, std::sync::Arc<Fake>) {
+    let (mut v, fake) = remote_vol(4);
+    for ci in 0..5 {
+        v.write(ci, 700 + ci);
+        v.commit().expect("commit");
+    }
+    let tip = v.tip.common.commit_seq;
+    fake.set_window(Some(WindowFacts {
+        authority_tip: tip,
+        floor: tip,
+    }));
+    (v, fake)
+}
+
+/// S14: a commit-kind thread that is gone is counted, fails the kind and asks
+/// for no extra pass: an idle volume does not mark at every interval for ever.
+#[test]
+fn a_dead_kind_worker_is_reported_once_and_asks_for_no_extra_pass() {
+    let (mut v, fake) = idle_commit_vol();
+    fake.close_kinds(true);
+    // Let the garbage of the commits (old map packs) go first.
+    for _ in 0..12 {
+        pass(&mut v);
+        fake.pump(Policy::Deleted);
+        v.step().expect("stage C");
+    }
+    assert!(v.gc.condemned().is_empty(), "state exists: the list is empty");
+    assert!(
+        v.gc.remote_stats().expect("stats").kinds_closed >= 1,
+        "the dead thread was met and counted"
+    );
+    // Idle: only a kind asked for again could start a pass.
+    let before = passes_of(&v);
+    for _ in 0..8 {
+        pass(&mut v);
+    }
+    assert_eq!(passes_of(&v), before, "no extra pass for a dead thread");
+    assert!(commit_keys(&fake).is_empty() && fake.sent().iter().all(|k| !k.starts_with("commits/")));
+}
+
+/// S14: the same for the HEAD thread of the `Gone` branch.
+#[test]
+fn a_dead_head_worker_is_reported_and_keeps_the_object_listed() {
+    let (mut v, fake) = remote_vol(4);
+    fake.fail_submit(Some(SubmitFail::Busy));
+    let dead = dead_segment(&mut v);
+    for _ in 0..6 {
+        pass(&mut v);
+    }
+    assert!(
+        v.gc.condemned().contains(&ObjectRef::Segment(dead)),
+        "state exists"
+    );
+    SegmentStore::delete(&v.store, dead).expect("unlink");
+    fake.close_heads(true);
+    for _ in 0..4 {
+        pass(&mut v);
+    }
+    assert!(v.gc.remote_stats().expect("stats").heads_closed >= 1);
+    assert!(fake.head_requests().is_empty());
+    assert!(v.gc.condemned().contains(&ObjectRef::Segment(dead)));
 }

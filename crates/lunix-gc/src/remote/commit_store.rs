@@ -7,10 +7,13 @@
 //!   that pass (C10).
 //! * `get` falls back to the bucket's **memo** when the local store has no
 //!   such commit (a window FULL that only the bucket holds, RC22). The memo
-//!   is filled off the coordinator mutex ([`BucketCommits::cached`], M2); a
-//!   miss is `NotFound`, so the mark fails closed instead of reading the
-//!   bucket under the mutex. The caller authenticates the bytes through the
-//!   commit codec, as for any commit.
+//!   is filled off the coordinator mutex ([`BucketCommits::lookup`], M2) and
+//!   has three answers ([`BucketRead`], S12): read, absent (a 404) and not
+//!   read. "Not read" is an error that is **not** `NotFound` (a reader that
+//!   takes `NotFound` as "no such commit" must not take it for a commit that
+//!   was only never read), so every reader fails closed, and the read is
+//!   asked for on the memo's own thread. The caller authenticates the bytes
+//!   through the commit codec, as for any commit.
 //! * `put`, `tip`, `delete` and `set_aside` are the local store's: a commit
 //!   delete is the local delete, after the remote one.
 
@@ -28,11 +31,23 @@ pub trait ScannedCommits: Send + Sync {
     fn commits(&self) -> Option<BTreeMap<CommitSeq, u64>>;
 }
 
+/// What the memo of the bucket's commits holds for one seq (S12).
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum BucketRead {
+    /// The commit's bytes, read off the mutex.
+    Read(Vec<u8>),
+    /// The bucket answered 404: there is no such commit.
+    Absent,
+    /// Nothing was read yet (or the read failed): no answer either way.
+    NotRead,
+}
+
 /// The bucket's commit objects by seq, already read (commits are immutable).
 pub trait BucketCommits: Send + Sync {
-    /// The bytes of commit `seq` if they were read before, off the mutex; no
-    /// request is made here.
-    fn cached(&self, seq: CommitSeq) -> Option<Vec<u8>>;
+    /// The memo's answer for commit `seq`. No request is made on the calling
+    /// thread; for [`BucketRead::NotRead`] the implementation queues the read
+    /// on a thread of its own, so a later call can answer.
+    fn lookup(&self, seq: CommitSeq) -> BucketRead;
 }
 
 /// The local commit store plus the scanned commits.
@@ -70,11 +85,15 @@ impl CommitStore for RemoteCommits {
 
     fn get(&self, seq: CommitSeq) -> Result<Vec<u8>> {
         match self.local.get(seq) {
-            Err(e) if e.kind() == ErrorKind::NotFound => {
-                self.bucket.cached(seq).ok_or(lunix_iface::Error::NotFound {
-                    what: "commit (not read from the bucket yet)",
-                })
-            }
+            Err(e) if e.kind() == ErrorKind::NotFound => match self.bucket.lookup(seq) {
+                BucketRead::Read(bytes) => Ok(bytes),
+                BucketRead::Absent => Err(e),
+                // Not `NotFound`: a mark that walks past a commit nobody read
+                // would leave its root out (S12).
+                BucketRead::NotRead => Err(lunix_iface::Error::Busy {
+                    what: "commit not read from the bucket yet",
+                }),
+            },
             other => other,
         }
     }

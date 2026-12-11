@@ -12,7 +12,7 @@
 
 use lunix_format::SegId;
 
-use super::ports::{Gone, HeadAnswer, Heads};
+use super::ports::{Asked, Gone, HeadAnswer, Heads};
 
 /// One step of the confirmation of `seg`.
 ///
@@ -20,13 +20,15 @@ use super::ports::{Gone, HeadAnswer, Heads};
 ///   [`Gone::Pending`].
 /// * `Absent` (an authenticated 404, the cache retired): [`Gone::Absent`].
 /// * `Present` (a 200, the segment re-recorded as remote): [`Gone::Present`].
-/// * `Failed`: [`Gone::Failed`]; nothing changes.
+/// * `Failed`, or a HEAD thread that is gone: [`Gone::Failed`]; nothing
+///   changes.
 pub fn step(heads: &dyn Heads, seg: SegId) -> (Gone, Evidence) {
     match heads.take(seg) {
-        None => {
-            heads.request(seg);
-            (Gone::Pending, Evidence::None)
-        }
+        None => match heads.request(seg) {
+            Asked::Taken | Asked::Full => (Gone::Pending, Evidence::None),
+            // The thread is gone: no answer will come (S14).
+            Asked::Closed => (Gone::Failed, Evidence::Closed),
+        },
         Some(HeadAnswer::Absent) => (Gone::Absent, Evidence::Absent),
         Some(HeadAnswer::Present) => (Gone::Present, Evidence::Rerecorded),
         Some(HeadAnswer::Failed) => (Gone::Failed, Evidence::Failed),
@@ -44,4 +46,6 @@ pub enum Evidence {
     Rerecorded,
     /// The HEAD or the re-record failed.
     Failed,
+    /// The HEAD thread is gone (`heads_closed`).
+    Closed,
 }

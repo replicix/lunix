@@ -19,8 +19,8 @@ use lunix_gc::remote::gate::Authority;
 use lunix_gc::remote::half::DedupProof;
 use lunix_gc::remote::half::{HalfParts, RemoteGc};
 use lunix_gc::remote::ports::{
-    AuthorityRead, HeadAnswer, Heads, KindAnswer, KindReads, LocalSide, OwnEpoch, Sender, Settle,
-    Settled, SubmitFail, Unsent, WindowFacts,
+    Asked, AuthorityRead, HeadAnswer, Heads, KindAnswer, KindReads, LocalSide, OwnEpoch, Sender,
+    Settle, Settled, SubmitFail, Unsent, WindowFacts,
 };
 use lunix_gc::remote::queue::key_of;
 use lunix_gc::Gc;
@@ -74,6 +74,8 @@ struct Inner {
     submit_fail: Option<SubmitFail>,
     cancels: u64,
     remote_only: BTreeSet<u64>,
+    kinds_closed: bool,
+    heads_closed: bool,
 }
 
 /// The fake world behind every port of the half.
@@ -231,6 +233,16 @@ impl Fake {
         }
     }
 
+    /// The commit-kind thread is gone: every request is `Closed` (S14).
+    pub fn close_kinds(&self, on: bool) {
+        lock(&self.inner).kinds_closed = on;
+    }
+
+    /// The HEAD thread is gone: every request is `Closed` (S14).
+    pub fn close_heads(&self, on: bool) {
+        lock(&self.inner).heads_closed = on;
+    }
+
     /// Kinds asked for and not taken yet.
     pub fn kinds_unread(&self) -> usize {
         lock(&self.inner).kind_asked.len()
@@ -261,9 +273,20 @@ impl Fake {
     /// `Unsent(Cancelled)`, as the real reaper's worker does; a key already on
     /// the wire settles by the policy whatever the flag.
     pub fn pump(&self, policy: Policy) -> usize {
+        self.pump_where(policy, |_| true)
+    }
+
+    /// As [`pump`](Self::pump), for the queued keys `take` accepts; the
+    /// others stay queued.
+    pub fn pump_where(&self, policy: Policy, take: impl Fn(&str) -> bool) -> usize {
         let mut g = lock(&self.inner);
         let mut n = 0;
+        let mut kept = VecDeque::new();
         while let Some(key) = g.queue.pop_front() {
+            if !take(key.as_str()) {
+                kept.push_back(key);
+                continue;
+            }
             n += 1;
             let name = key.as_str().to_owned();
             let cancelled = g.cancelled.remove(&name);
@@ -298,6 +321,7 @@ impl Fake {
             };
             g.settled.push(Settled { key, settle });
         }
+        g.queue = kept;
         n
     }
 }
@@ -403,8 +427,13 @@ impl LocalSide for Fake {
 }
 
 impl Heads for Fake {
-    fn request(&self, seg: SegId) {
-        lock(&self.inner).head_requests.push(seg.raw());
+    fn request(&self, seg: SegId) -> Asked {
+        let mut g = lock(&self.inner);
+        if g.heads_closed {
+            return Asked::Closed;
+        }
+        g.head_requests.push(seg.raw());
+        Asked::Taken
     }
 
     fn take(&self, seg: SegId) -> Option<HeadAnswer> {
@@ -413,10 +442,14 @@ impl Heads for Fake {
 }
 
 impl KindReads for Fake {
-    fn request(&self, seq: CommitSeq) {
+    fn request(&self, seq: CommitSeq) -> Asked {
         let mut g = lock(&self.inner);
+        if g.kinds_closed {
+            return Asked::Closed;
+        }
         g.kind_requests.push(seq.0);
         g.kind_asked.insert(seq.0);
+        Asked::Taken
     }
 
     /// An answer comes only after a request, as from a thread of its own.
@@ -556,6 +589,19 @@ pub fn with_view_cfg<R>(
     newest_config: Option<CommitSeq>,
     f: impl FnOnce(&lunix_iface::gc::GcView<'_>) -> R,
 ) -> R {
+    with_view_over(v, &v.store, &v.store, newest_config, f)
+}
+
+/// As [`with_view_cfg`], over the given segment and commit stores in place of
+/// the volume's own (a tier with evicted segments, a commit store that reads
+/// through to the bucket).
+pub fn with_view_over<R>(
+    v: &Vol,
+    segments: &dyn lunix_iface::store::SegmentStore,
+    commits: &dyn lunix_iface::store::CommitStore,
+    newest_config: Option<CommitSeq>,
+    f: impl FnOnce(&lunix_iface::gc::GcView<'_>) -> R,
+) -> R {
     use lunix_iface::gc::{GcView, TipInfo};
     let view = GcView {
         retained: &v.retained,
@@ -569,9 +615,9 @@ pub fn with_view_cfg<R>(
         pins: &v.store,
         map: &*v.map,
         index: &*v.index,
-        segments: &v.store,
+        segments,
         packs: &v.store,
-        commits: &v.store,
+        commits,
         commit_codec: &*v.commit_codec,
         extents: &*v.codec,
         state: &v.store,
@@ -587,6 +633,19 @@ pub fn urgent(v: &mut Vol, want: u64) -> Result<lunix_iface::gc::GcProgress> {
     use lunix_iface::gc::Collector;
     let mut gc = std::mem::replace(&mut v.gc, Gc::new(Arc::new(v.store.clone()), v.cfg));
     let r = with_view(v, |view| gc.urgent(view, want));
+    v.gc = gc;
+    r
+}
+
+/// One expedited pass of the space ladder.
+pub fn expedite(v: &mut Vol, want: u64) -> Result<lunix_iface::gc::GcProgress> {
+    use lunix_iface::gc::{Collector, GcBudget};
+    let budget = GcBudget {
+        max_duration: Duration::from_millis(50),
+        max_bytes: 4 << 20,
+    };
+    let mut gc = std::mem::replace(&mut v.gc, Gc::new(Arc::new(v.store.clone()), v.cfg));
+    let r = with_view(v, |view| gc.expedite(view, want, budget));
     v.gc = gc;
     r
 }

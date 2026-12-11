@@ -816,6 +816,13 @@ struct RemoteState {
     /// Segments with a local file at the last mark (K6).
     local: BTreeSet<SegId>,
     uncondemn_after_send: u64,
+    /// Objects already counted in `uncondemn_after_send`: one count and one
+    /// `error!` per object (N11).
+    integrity: BTreeSet<ObjectRef>,
+    /// Objects whose local half failed and was logged: logged once until it
+    /// succeeds (N15).
+    local_failed: BTreeSet<ObjectRef>,
+    local_half_failed: u64,
     commit_kept_undecodable: u64,
     deferred_stale_hint: u64,
     r8_cuts: u64,
@@ -1053,6 +1060,9 @@ impl Gc {
             commit_rows: BTreeMap::new(),
             local: BTreeSet::new(),
             uncondemn_after_send: 0,
+            integrity: BTreeSet::new(),
+            local_failed: BTreeSet::new(),
+            local_half_failed: 0,
             commit_kept_undecodable: 0,
             deferred_stale_hint: 0,
             r8_cuts: 0,
@@ -1076,6 +1086,7 @@ impl Gc {
         let st = self.remote.as_ref()?;
         let mut s = st.half.stats();
         s.uncondemn_after_send = st.uncondemn_after_send;
+        s.local_half_failed = st.local_half_failed;
         s.commit_kept_undecodable = st.commit_kept_undecodable;
         s.deferred_stale_hint = st.deferred_stale_hint;
         s.r8_cuts = st.r8_cuts;
@@ -3628,6 +3639,8 @@ impl Gc {
             Some(Some(fl)) => RollbackState::Floor(fl.max_commit_seq),
         };
         let mut config_gone = false;
+        let mut kinds_pending = false;
+        let mut kinds_failed = false;
         let anchor_probe = match (newest_config, window) {
             (Some(nc), Some(w)) if nc <= w.authority_tip => match half.commit_kind(nc) {
                 KindAnswer::Known(p) => Some((nc, p)),
@@ -3635,7 +3648,16 @@ impl Gc {
                     config_gone = true;
                     None
                 }
-                KindAnswer::Pending | KindAnswer::Failed => None,
+                // The anchor is read like any kind: another mark decides
+                // once it is known (N12).
+                KindAnswer::Pending => {
+                    kinds_pending = true;
+                    None
+                }
+                KindAnswer::Failed => {
+                    kinds_failed = true;
+                    None
+                }
             },
             _ => None,
         };
@@ -3644,7 +3666,6 @@ impl Gc {
         let rule = CommitRule::new(window.map(|w| w.floor), keep_floor, rollback, anchor);
         let mut verdicts = BTreeMap::new();
         let mut gone = BTreeSet::new();
-        let mut kinds_pending = false;
         let mut undecodable = 0u64;
         // An incomplete `commits/` listing allows no commit delete (C10): no
         // verdicts at all, so every commit is kept for this mark.
@@ -3668,7 +3689,7 @@ impl Gc {
                             None
                         }
                         KindAnswer::Failed => {
-                            kinds_pending = true;
+                            kinds_failed = true;
                             tracing::warn!(
                                 seq = c.seq.0,
                                 "gc: a commit's kind did not read; it and every higher commit wait"
@@ -3704,7 +3725,11 @@ impl Gc {
         st.local = local;
         // One more pass after the last read: only a mark after the kinds are
         // known condemns the commits.
-        st.kinds_pending = kinds_pending || st.kinds_last_pending;
+        // The extra pass is for a kind still being read, and for a read that
+        // failed (it may work at the next interval). A thread that is gone
+        // never answers: no pass is asked for it (S14).
+        let thread_gone = st.half.stats().kinds_closed > 0;
+        st.kinds_pending = kinds_pending || st.kinds_last_pending || (kinds_failed && !thread_gone);
         st.kinds_last_pending = kinds_pending;
         st.bucket_gone = gone;
         st.commit_kept_undecodable = st.commit_kept_undecodable.saturating_add(undecodable);
@@ -3952,6 +3977,7 @@ impl Gc {
     /// `Ambiguous` one is the integrity event (M1). Never decided from a
     /// cancel answer.
     fn remote_may_uncondemn(&mut self, view: &GcView<'_>, obj: ObjectRef, keep: Keep) -> bool {
+        let passes = self.stats.passes;
         let reason: Option<&'static str> = match &mut self.remote {
             None => None,
             Some(st) => {
@@ -3959,15 +3985,29 @@ impl Gc {
                     q.cancel = CancelWhy::Uncondemn;
                     st.half.cancel(obj);
                     Some("remote delete: cancelling, the result is pending")
-                } else if st.finish_later.contains_key(&obj) {
-                    Some("remote delete: confirmed, the local half is pending")
+                } else if st.finish_later.remove(&obj).is_some() {
+                    // The bucket copy is gone and the local half has not run:
+                    // the local copy is the last one and is never unlinked
+                    // (S13).
+                    st.ambiguous.insert(obj, passes);
+                    if st.integrity.insert(obj) {
+                        st.uncondemn_after_send = st.uncondemn_after_send.saturating_add(1);
+                        tracing::error!(
+                            obj = ?obj,
+                            reason = keep.reason(),
+                            "gc: an object whose bucket copy is deleted was found referenced; the local copy is the last and is kept"
+                        );
+                    }
+                    Some("remote delete: un-condemn after a send")
                 } else if st.ambiguous.contains_key(&obj) {
-                    st.uncondemn_after_send = st.uncondemn_after_send.saturating_add(1);
-                    tracing::error!(
-                        obj = ?obj,
-                        reason = keep.reason(),
-                        "gc: an object with an unsettled remote DELETE was found referenced; it stays listed"
-                    );
+                    if st.integrity.insert(obj) {
+                        st.uncondemn_after_send = st.uncondemn_after_send.saturating_add(1);
+                        tracing::error!(
+                            obj = ?obj,
+                            reason = keep.reason(),
+                            "gc: an object with an unsettled remote DELETE was found referenced; it stays listed"
+                        );
+                    }
                     Some("remote delete: un-condemn after a send")
                 } else {
                     None
@@ -4071,7 +4111,8 @@ impl Gc {
 
     /// Stage C: the results of the reaper. The state of every drained result
     /// is applied first (S1); then the local halves run one by one, and a
-    /// failing one stays in `finish_later` while the others go on. Only
+    /// failing one stays in `finish_later` while the others go on; it is
+    /// logged and counted, never returned (N15). Only
     /// `Deleted` and `AlreadyGone` finish an object, and not one whose key was
     /// cancelled because a mark found it referenced: its local copy stays
     /// (M1).
@@ -4103,12 +4144,14 @@ impl Gc {
                 Settle::Deleted | Settle::AlreadyGone | Settle::Ambiguous => {
                     let deleted = d.settle != Settle::Ambiguous;
                     if q.cancel == CancelWhy::Uncondemn {
-                        st.uncondemn_after_send = st.uncondemn_after_send.saturating_add(1);
                         st.ambiguous.insert(d.obj, passes);
-                        tracing::error!(
-                            obj = ?d.obj,
-                            "gc: the DELETE of an object found referenced was already sent; the local copy and the entry stay"
-                        );
+                        if st.integrity.insert(d.obj) {
+                            st.uncondemn_after_send = st.uncondemn_after_send.saturating_add(1);
+                            tracing::error!(
+                                obj = ?d.obj,
+                                "gc: the DELETE of an object found referenced was already sent; the local copy and the entry stay"
+                            );
+                        }
                     } else if deleted {
                         st.finish_later.insert(d.obj, q);
                     } else {
@@ -4138,28 +4181,40 @@ impl Gc {
         };
         let pending: Vec<(ObjectRef, Queued)> =
             st.finish_later.iter().map(|(o, q)| (*o, *q)).collect();
-        let mut first_err: Option<Error> = None;
         let mut changed = false;
         for (obj, q) in pending {
             match self.remote_finish(view, obj, q) {
                 Ok(n) => {
                     *freed = freed.saturating_add(n);
                     changed = true;
+                    if let Some(st) = &mut self.remote {
+                        st.local_failed.remove(&obj);
+                    }
                 }
+                // A failing local half stays in `finish_later` and is
+                // retried at every drain; it never stops the pass, the
+                // urgent pass or the ladder (N15). The point of a crash hook
+                // is not a failure.
                 Err(e) => {
-                    first_err.get_or_insert(e);
+                    self.points.alive()?;
+                    if let Some(st) = &mut self.remote {
+                        st.local_half_failed = st.local_half_failed.saturating_add(1);
+                        if st.local_failed.insert(obj) {
+                            tracing::warn!(
+                                obj = ?obj,
+                                error = %e,
+                                "gc: the local half of a confirmed remote delete failed; it is retried at every step"
+                            );
+                        }
+                    }
                 }
             }
         }
         if changed {
-            if let Err(e) = self.flush_index(view).and_then(|()| self.store_list(view)) {
-                first_err.get_or_insert(e);
-            }
+            self.flush_index(view)?;
+            self.store_list(view)?;
         }
-        match first_err {
-            Some(e) => Err(e),
-            None => Ok(()),
-        }
+        Ok(())
     }
 
     /// The local half of a confirmed remote delete (the tail of `delete`).
@@ -4217,6 +4272,7 @@ impl Gc {
         if let Some(st) = &mut self.remote {
             st.finish_later.remove(&obj);
             st.ambiguous.remove(&obj);
+            st.integrity.remove(&obj);
             if !cleared {
                 st.clear_later.insert(obj);
             }

@@ -200,6 +200,19 @@ pub trait LocalSide: Send + Sync {
     fn forget_scanned(&self, obj: ObjectRef);
 }
 
+/// What a worker did with a request (the HEAD thread, the commit-kind
+/// thread).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[must_use]
+pub enum Asked {
+    /// Queued, or asked and not answered yet.
+    Taken,
+    /// The worker's queue is full: asked again at a later pass.
+    Full,
+    /// The worker is gone: no answer will ever come (S14, RC15).
+    Closed,
+}
+
 /// What a HEAD of a segment key answered.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum HeadAnswer {
@@ -217,7 +230,7 @@ pub enum HeadAnswer {
 pub trait Heads: Send + Sync {
     /// Queues one HEAD of `segments/<seg>` unless one is queued or an answer
     /// is waiting.
-    fn request(&self, seg: SegId);
+    fn request(&self, seg: SegId) -> Asked;
 
     /// Takes the answer of the last request for `seg`, if it came.
     fn take(&self, seg: SegId) -> Option<HeadAnswer>;
@@ -266,8 +279,9 @@ pub enum KindAnswer {
 /// the collector never reads the bucket under the coordinator mutex.
 pub trait KindReads: Send + Sync {
     /// Asks for the kind of `seq` unless it is asked or answered already. May
-    /// refuse when its queue is full (the commit waits).
-    fn request(&self, seq: CommitSeq);
+    /// refuse when its queue is full (the commit waits); [`Asked::Closed`]
+    /// when the thread is gone.
+    fn request(&self, seq: CommitSeq) -> Asked;
 
     /// Takes the answer of the last request for `seq`, if it came.
     fn take(&self, seq: CommitSeq) -> Option<KindAnswer>;
@@ -442,6 +456,13 @@ pub struct RemoteStats {
     pub deferred_stale_hint: u64,
     /// Cuts asked for because of such a deferral (S6).
     pub r8_cuts: u64,
+    /// Commit-kind requests that met a dead worker thread (S14).
+    pub kinds_closed: u64,
+    /// HEAD requests that met a dead worker thread (S14).
+    pub heads_closed: u64,
+    /// Local halves of a confirmed delete that failed and wait for a retry
+    /// (N15); one per failed attempt.
+    pub local_half_failed: u64,
 }
 
 #[cfg(test)]

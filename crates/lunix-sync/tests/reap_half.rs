@@ -18,7 +18,8 @@ use lunix_gc::remote::config::RemoteConfig;
 use lunix_gc::remote::epoch::OpenFloor;
 use lunix_gc::remote::gate::Authority as GateAuthority;
 use lunix_gc::remote::ports::{
-    AuthorityRead, CommitKinds, HeadAnswer, Heads, KindAnswer, KindReads, LocalSide, OwnEpoch,
+    Asked, AuthorityRead, CommitKinds, HeadAnswer, Heads, KindAnswer, KindReads, LocalSide,
+    OwnEpoch,
     Sender, Settle, SubmitFail, Unsent as GcUnsent,
 };
 use lunix_iface::clock::SystemClock;
@@ -286,21 +287,21 @@ fn head_worker_answers_off_thread_and_a_404_retires_the_cache_first() {
     });
     let h = HeadWorker::start(objs, tier.clone()).expect("start");
     assert_eq!(h.take(a), None, "no answer before a request");
-    h.request(a);
+    assert_eq!(h.request(a), Asked::Taken);
     assert_eq!(wait_for(&h, a), HeadAnswer::Absent);
     assert_eq!(tier.events(), vec![format!("retire_cache {}", a.raw())]);
-    h.request(b);
+    assert_eq!(h.request(b), Asked::Taken);
     assert_eq!(wait_for(&h, b), HeadAnswer::Present);
     assert_eq!(
         tier.events().last(),
         Some(&format!("mark_remote {} 4096", b.raw())),
         "a 200 re-records the segment on the HEAD thread"
     );
-    h.request(c);
+    assert_eq!(h.request(c), Asked::Taken);
     assert_eq!(wait_for(&h, c), HeadAnswer::Failed);
     assert_eq!(tier.events().len(), 2, "an error changes nothing");
     *tier.fail_retire.lock().expect("fail") = true;
-    h.request(a);
+    assert_eq!(h.request(a), Asked::Taken);
     assert_eq!(
         wait_for(&h, a),
         HeadAnswer::Failed,
@@ -392,14 +393,14 @@ fn kind_worker_reads_off_thread_and_stops_at_the_first_error() {
         panic!("no answer");
     };
     assert_eq!(w.take(CommitSeq(1)), None, "no answer before a request");
-    w.request(CommitSeq(1));
+    assert_eq!(w.request(CommitSeq(1)), Asked::Taken);
     assert_eq!(take(1), KindAnswer::Known(Probe::Undecodable));
-    w.request(CommitSeq(2));
+    assert_eq!(w.request(CommitSeq(2)), Asked::Taken);
     assert_eq!(take(2), KindAnswer::Gone);
     // 3 fails; 4 and 5 were queued behind it and are dropped, not answered.
-    w.request(CommitSeq(3));
-    w.request(CommitSeq(4));
-    w.request(CommitSeq(5));
+    assert_eq!(w.request(CommitSeq(3)), Asked::Taken);
+    assert_eq!(w.request(CommitSeq(4)), Asked::Taken);
+    assert_eq!(w.request(CommitSeq(5)), Asked::Taken);
     open.send(()).expect("release");
     assert_eq!(take(3), KindAnswer::Failed);
     drop(w);
@@ -411,19 +412,89 @@ fn kind_worker_reads_off_thread_and_stops_at_the_first_error() {
     );
 }
 
-/// RC22, M2: `CachedCommits` serves what `warm` read, and nothing else.
+/// RC22, M2, S12, N14: `CachedCommits` serves what `warm` read (a commit that
+/// exists, and a 404 as absent), and nothing else.
 #[test]
 fn cached_commits_serve_only_what_was_warmed() {
-    use lunix_gc::remote::commit_store::BucketCommits;
+    use lunix_gc::remote::commit_store::{BucketCommits, BucketRead};
     let rig = ReapRig::new(CryptoMode::Plain);
+    rig.put(&commit_key(7));
     let remote = lunix_sync::chain::RemoteCommitStore::new(rig.backend.clone());
-    let c = lunix_sync::reap::half::CachedCommits::new(remote);
-    assert_eq!(c.cached(CommitSeq(1)), None, "nothing is read until warm");
-    assert!(
-        c.warm(CommitSeq(9_999_999)).is_err(),
-        "the bucket has no such commit: nothing is kept"
+    let c = lunix_sync::reap::half::CachedCommits::start(remote).expect("start");
+    c.warm(CommitSeq(7)).expect("a commit that exists");
+    assert_eq!(
+        c.lookup(CommitSeq(7)),
+        BucketRead::Read(b"object".to_vec()),
+        "warm kept the bytes"
     );
-    assert_eq!(c.cached(CommitSeq(9_999_999)), None);
+    c.warm(CommitSeq(9_999_999)).expect("a 404 is an answer");
+    assert_eq!(
+        c.lookup(CommitSeq(9_999_999)),
+        BucketRead::Absent,
+        "the 404 is remembered as absent, not as unread"
+    );
+}
+
+/// S12: an unread commit is `NotRead` (never absent) and the lookup asks for
+/// the read on the memo's thread, which answers read or absent later.
+#[test]
+fn cached_commits_ask_for_the_read_and_answer_later() {
+    use lunix_gc::remote::commit_store::{BucketCommits, BucketRead};
+    let rig = ReapRig::new(CryptoMode::Plain);
+    rig.put(&commit_key(7));
+    let remote = lunix_sync::chain::RemoteCommitStore::new(rig.backend.clone());
+    let c = lunix_sync::reap::half::CachedCommits::start(remote).expect("start");
+    let poll = |seq: u64| {
+        for _ in 0..50_000_000u64 {
+            match c.lookup(CommitSeq(seq)) {
+                BucketRead::NotRead => std::thread::yield_now(),
+                answered => return answered,
+            }
+        }
+        panic!("no answer");
+    };
+    assert_eq!(c.lookup(CommitSeq(7)), BucketRead::NotRead, "asked, not yet");
+    assert_eq!(poll(7), BucketRead::Read(b"object".to_vec()));
+    assert_eq!(poll(9_999_999), BucketRead::Absent);
+}
+
+/// S14: a kind thread that died answers `Closed`, not "queued".
+#[test]
+fn a_dead_kind_thread_answers_closed() {
+    struct Boom;
+    impl CommitKinds for Boom {
+        fn probe(&self, _seq: CommitSeq) -> Result<Option<Probe>> {
+            panic!("the probe panics (the test kills the thread)");
+        }
+    }
+    let w = KindWorker::start(Arc::new(Boom)).expect("start");
+    assert_eq!(w.request(CommitSeq(1)), Asked::Taken, "alive when asked");
+    let closed = (0..50_000_000u64).any(|_| {
+        std::thread::yield_now();
+        w.request(CommitSeq(2)) == Asked::Closed
+    });
+    assert!(closed, "a dead thread must be seen");
+}
+
+/// S14: the same for the HEAD thread.
+#[test]
+fn a_dead_head_thread_answers_closed() {
+    struct Boom;
+    impl RemoteObjects for Boom {
+        fn list_page(&self, _dir: RemoteDir, _after: Option<&str>) -> Result<RemotePage> {
+            Ok(RemotePage::default())
+        }
+        fn head(&self, _key: &RemoteKey) -> Result<Option<u64>> {
+            panic!("the HEAD panics (the test kills the thread)");
+        }
+    }
+    let h = HeadWorker::start(Arc::new(Boom), RecTier::new()).expect("start");
+    assert_eq!(h.request(id(1)), Asked::Taken, "alive when asked");
+    let closed = (0..50_000_000u64).any(|_| {
+        std::thread::yield_now();
+        h.request(id(2)) == Asked::Closed
+    });
+    assert!(closed, "a dead thread must be seen");
 }
 
 /// M3, E-a: a half is built only over an index that dedups at exactly the

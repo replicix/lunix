@@ -25,8 +25,8 @@ use super::confirm::{self, Evidence};
 use super::epoch::{HighWaterMark, OpenFloor, OrphanRule};
 use super::gate::{self, Authority, Decision, Inputs};
 use super::ports::{
-    Admit, AuthorityRead, Drained, Gone, Heads, KindAnswer, KindReads, LocalSide, RemoteHalf,
-    RemoteStats, Sender, Settle, SubmitFail, Unsent, WindowFacts,
+    Admit, Asked, AuthorityRead, Drained, Gone, Heads, KindAnswer, KindReads, LocalSide,
+    RemoteHalf, RemoteStats, Sender, Settle, SubmitFail, Unsent, WindowFacts,
 };
 use super::queue::{key_of, InFlight};
 use super::vouch::MarkStart;
@@ -145,8 +145,8 @@ impl RemoteGc {
         self
     }
 
-    fn bump(&self, f: impl FnOnce(&mut RemoteStats)) {
-        f(&mut lock(&self.stats));
+    fn bump<R>(&self, f: impl FnOnce(&mut RemoteStats) -> R) -> R {
+        f(&mut lock(&self.stats))
     }
 
     #[cfg(feature = "mutate")]
@@ -219,10 +219,21 @@ impl RemoteHalf for RemoteGc {
                 KindAnswer::Gone
             }
             Some(KindAnswer::Failed) => KindAnswer::Failed,
-            Some(KindAnswer::Pending) | None => {
-                self.parts.kinds.request(seq);
-                KindAnswer::Pending
-            }
+            Some(KindAnswer::Pending) | None => match self.parts.kinds.request(seq) {
+                Asked::Taken | Asked::Full => KindAnswer::Pending,
+                // No answer will ever come: failed, not pending (S14).
+                Asked::Closed => {
+                    if self.bump(|s| {
+                        s.kinds_closed += 1;
+                        s.kinds_closed == 1
+                    }) {
+                        tracing::error!(
+                            "gc: the commit-kind thread is gone; no commit is deleted until the wiring builds a new one"
+                        );
+                    }
+                    KindAnswer::Failed
+                }
+            },
         }
     }
 
@@ -318,6 +329,16 @@ impl RemoteHalf for RemoteGc {
             Evidence::Absent => self.bump(|s| s.gone_confirmed += 1),
             Evidence::Rerecorded => self.bump(|s| s.gone_rerecorded += 1),
             Evidence::Failed => self.bump(|s| s.gone_failed += 1),
+            Evidence::Closed => {
+                if self.bump(|s| {
+                    s.heads_closed += 1;
+                    s.heads_closed == 1
+                }) {
+                    tracing::error!(
+                        "gc: the confirm-gone thread is gone; no unlisted segment is dropped until the wiring builds a new one"
+                    );
+                }
+            }
         }
         gone
     }

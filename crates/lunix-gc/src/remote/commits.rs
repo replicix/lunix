@@ -184,7 +184,10 @@ impl CommitRule {
 
     /// Judges commit `seq`. `probe` is the bucket's answer: `None` when it
     /// was not read (`needs_probe` was false) or the read failed. A 404 is
-    /// not judged at all: the caller drops the id from the scan set (C8).
+    /// judged as a FULL by the caller (S6): the bucket has no such commit, so
+    /// there is nothing to send and the local copy is deleted when the floors
+    /// allow it. The kind keep (EPOCH, TRANSFER) cannot apply to an object
+    /// the bucket never had.
     ///
     /// Order: floors, then kind, then the CONFIG anchor. A kept or waiting
     /// commit never enters the condemned list (C9).
