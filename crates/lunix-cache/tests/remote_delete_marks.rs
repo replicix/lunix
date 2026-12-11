@@ -114,6 +114,65 @@ fn ticket_across_retire_and_cancel_is_not_evicted() {
     ));
 }
 
+/// A live evict ticket holds a token: the mark is not cleared under it.
+#[test]
+fn clear_waits_for_an_evict_ticket() {
+    let f = &cells()[0];
+    let dir = evict_common::scratch();
+    let b = EvictBed::new(f, &dir.path().join("vol"), Arc::new(MemDisk::new()));
+    let seg = b.seal(f, 1, 2);
+    b.upload(seg);
+    let ticket = b.tier.evict_ticket(seg).expect("ticket");
+    b.tier.retire_cache(seg).expect("retire");
+    assert!(
+        !b.tier.clear_delete_mark(seg),
+        "cleared under a live ticket"
+    );
+    assert!(b.tier.is_condemned(seg));
+    drop(ticket);
+    assert!(b.tier.clear_delete_mark(seg));
+    assert!(!b.tier.is_condemned(seg));
+}
+
+/// A footer fetch that started before the retire persists no sidecar after
+/// the clear was asked for.
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn late_sidecar_after_clear_persists_nothing() {
+    let f = fixture(CryptoMode::Integrity, 16 << 10, 3);
+    let bed = Bed::here(&f, Opts::patient());
+    let b = build(&f, ContainerKind::Segment, obj(4), 4, 3);
+    bed.put(&b).await;
+    bed.fault
+        .script(Select::AnyGet, "", Calls::First(1), Fault::Hold);
+    let (t, id) = (bed.tier.clone(), b.id);
+    let footer = tokio::spawn(on_thread(move || t.footer(id)));
+    for _ in 0..200 {
+        if !bed.bucket.held().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    assert!(
+        !bed.bucket.held().is_empty(),
+        "the footer fetch did not start"
+    );
+    let t = bed.tier.clone();
+    on_thread(move || t.retire_cache(id)).await.expect("retire");
+    assert!(
+        !bed.tier.clear_delete_mark(id),
+        "cleared under a live footer fetch"
+    );
+    bed.fault.release_all();
+    footer.await.expect("task").expect("the reader is answered");
+    bed.settle_async().await;
+    assert!(
+        bed.tier.sidecars().expect("sidecars").ids().is_empty(),
+        "a late footer fetch persisted a sidecar of a retired segment"
+    );
+    assert_eq!(bed.used_cache(), 0);
+    assert!(bed.tier.clear_delete_mark(id));
+}
+
 /// A node fetch that started before `retire_pack` persists nothing, and the
 /// pack's mark is cleared only when no fetch is alive.
 #[tokio::test(start_paused = true)]

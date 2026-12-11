@@ -306,6 +306,32 @@ fn read_extents_gc_reads_the_bucket_and_caches_nothing() {
     }
 }
 
+/// A tampered extent is refused by `read_extents_gc` like by any read: an
+/// error, a verify failure counted, nothing in the slab.
+#[test]
+fn read_extents_gc_refuses_a_tampered_extent() {
+    for f in cells() {
+        let bed = Bed::sync(&f, Opts::default());
+        let b = build(&f, ContainerKind::Segment, obj(6), 6, 3);
+        bed.put_sync(&b);
+        bed.fault.script(
+            Select::AnyGet,
+            "",
+            Calls::Every,
+            Fault::Corrupt {
+                offset: 50,
+                mask: 0x10,
+            },
+        );
+        let got = bed.tier.read_extents_gc(&[hint(&b, 1)]);
+        assert_eq!(got.len(), 1, "{f:?}");
+        assert!(got[0].is_err(), "{f:?}: a corrupt extent was served");
+        assert!(bed.tier.stats().remote_verify_failures >= 1, "{f:?}");
+        bed.settle();
+        assert_eq!(bed.tier.status().slab.expect("slab").entries, 0, "{f:?}");
+    }
+}
+
 /// Stage C (`unlink_local`, `clear_delete_mark`) does not wait for a rebuild
 /// that holds the inventory's write lock across its LIST (review S2, option b).
 #[test]
