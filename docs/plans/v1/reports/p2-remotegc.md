@@ -33,7 +33,7 @@
 | Other events met | lagging-publisher rounds 8 527, takeovers 1 094 |
 | Live deletions | **0** |
 | Oracle | independent: it recounts reachability from the roots only, over the bucket's object set, and does not use the collector's own facts |
-| Each `remote_delete_needs_*` test red with its gate off | the `mutate` feature of `lunix-gc` has one gate value per condition; CI runs the feature step; `tools/check-features.sh` refuses the feature in `lunixd` (a fixture proves it) |
+| Each `remote_delete_needs_*` test red with its gate off | the `mutate` feature of `lunix-gc` has one gate value per check (`StaleHint` covers both hint conditions; `SourceVerifyId` gates the id check of compaction reads); CI runs the feature step; `tools/check-features.sh` refuses the feature in `lunixd` (a fixture proves it) |
 | Crash points and zombie trace | tests `remote_crash`, `remote_zombie`, `reap_zombie`: the crash points of gc.md converge; the zombie late-delete and the two-takeover hold cases remove nothing a root names |
 
 The gate decisions are keys, not attempts: a key sent twice in one epoch is one decision and one resend.
@@ -62,7 +62,7 @@ All in the test rig, virtual time. Labels say what kind of number each is.
 
 ## Deferred to M16
 
-- The real tier wiring: `build_half`, the scan driver, the reaper thread start, drain at shutdown, `gc --remote-scan`, the `gc_remote_*` keys in `lunixd.toml`.
+- The real tier wiring: the call of `build_half`, the scan driver (attach and on request), `passfloor::seed` at attach, the dedup scope raise at open, the reaper thread start, drain at shutdown, `gc --remote-scan`, the `gc_remote_*` keys in `lunixd.toml`.
 - The item-4 hard gate through real compaction (compaction that only the bucket can feed, end to end).
 - The evictor's skip set: after a restart the condemned list must be the evictor's skip set before its first eviction.
 - Carried from p2-evict: the urgent compact pass excludes sources not in `list_local()` (L2); the code here does not depend on it.

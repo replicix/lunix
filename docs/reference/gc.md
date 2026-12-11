@@ -1013,12 +1013,18 @@ Commit objects follow extra rules:
 
 - An EPOCH commit, a TRANSFER commit, the newest CONFIG at or below the
   authority tip, and any commit that does not decode are kept for good and
-  never enter the condemned list (an unknown kind is kept).
+  never enter the condemned list (an unknown kind is kept). A commit counts
+  as undecodable only when two complete reads of the bucket's copy return the
+  same bytes and neither opens; a transport error, a read that differs from
+  the next or a second read that fails is no verdict, and the commit waits.
 - A commit is deletable only below the lowest of the authority window floor,
   the keep floor and the rollback floor, and only in ascending order: the
   next deletable commit is sent after the previous one is confirmed deleted.
   An unpublished CONFIG above the authority tip holds every remote commit
   delete.
+- A commit DELETE needs a recorded, readable rollback floor. The reaper reads
+  it again before and after the prep and refuses the key when it is missing,
+  unreadable or not above the commit (`remote_unsent_floor`).
 - The kind is read from the bucket's copy of the commit, once per tenure.
 - The remote delete comes first; the local commit delete follows.
 
@@ -1028,17 +1034,18 @@ Commit objects follow extra rules:
    `Delete` for an object that may be in the bucket does not delete. The
    collector's remote half checks the extra conditions below and pushes the
    key, with a cancel flag, to a bounded queue; the object stays on the
-   condemned list. The queue holds as many keys as the list (`MAX_ENTRIES`),
-   so it is full only when the list is; a full queue defers the key to the
-   next step. Keys go in ascending commit order, and in id order within a
-   kind.
+   condemned list. The queue holds as many keys as the list (`MAX_ENTRIES`);
+   results not yet drained count against the same bound. A full queue defers
+   the key to the next step. Keys are admitted in the order of the condemned
+   list (by kind, then by id), and only one commit is in flight at a time, in
+   ascending order.
 2. **Send (the reaper thread, no engine lock).** For each key the reaper
    checks the delete fence (lease `Live`, the token's epoch, and the time
    before `valid_until - delete_margin`), runs the prep, repeats the checks,
    reads the cancel flag, and sends **one** DELETE attempt with no retry.
    The prep of a segment drops its cache state and its inventory record
    (so an evicted segment leaves every listing before the request), and of a
-   pack its slab and sidecar. If the prep fails or a check refuses, nothing is
+   pack (`retire_pack`) its slab entries and its footer sidecar. If the prep fails or a check refuses, nothing is
    sent and the key is `unsent`. The reaper never takes the coordinator mutex.
 3. **Local half (a later step, mutex held).** The step takes the results. For
    `Deleted` (and `AlreadyGone`) it runs the tail of the phase 1 delete: the
@@ -1067,7 +1074,8 @@ The collector deletes nothing in the bucket that any of these roots names:
 - the newest CONFIG at or below the authority tip.
 
 A mark fails closed when the window cannot be read or authenticated. With no
-confirmed authority tip there are no window roots and no commit is deleted.
+confirmed authority tip the roots read fails, the mark fails closed and
+nothing is deleted from the bucket.
 
 Two more conditions hold a segment. **A lease window**: a segment that any
 root of the mark still has a hint into waits (the stale-hint rule), so a
@@ -1076,12 +1084,17 @@ object. Such a deferral asks the engine for a cut until the window slides.
 **The cross-epoch dedup gate**: a write may dedup into a segment of an earlier
 epoch only after a mark of this tenure found the tip root hinting into it,
 with the id confirmed in the segment's footer. Until then a hit in an
-earlier-epoch segment is a miss and the write makes a new copy. An index of a
-volume with a backend opens with the gate already set to the lease epoch.
+earlier-epoch segment is a miss and the write makes a new copy. The remote half
+refuses to be built unless the index dedups at exactly the token's epoch;
+raising that scope at open is the engine's work (M16, see the end of this
+section).
 
 Inventory records and listing sizes choose candidates and weigh the bucket;
 they are never proof that an object exists or may go. A record is dropped
-only on the object's own authenticated 404.
+by the prep just before the DELETE (`retire_cache`), or by a `ConfirmGone`
+404, which retires it the same way; a `ConfirmGone` 200 records it again.
+A rebuild of the inventory replaces its records from one listing, which is
+only a starting point.
 
 ### Faults
 
@@ -1099,18 +1112,25 @@ once a request may have left. After an ambiguous result for a key, no cancel
 clears its delete mark.
 
 A segment that left every listing before its DELETE was confirmed is checked
-at the next pass with one HEAD of its key: 404 closes it (the "already gone"
-path), 200 records it again and it is judged from the start, an error leaves
-it as it is. An un-condemn of an object whose DELETE was sent is an integrity
+with one HEAD of its key. A pass queues the HEAD and the segment waits; the
+answer is taken at a later step. A 404 whose `retire_cache` succeeds closes it
+(the "already gone" path); a 404 whose `retire_cache` fails counts as a failed
+confirmation and changes nothing. A 200 records it again and it is judged
+from the start, and an error leaves it as it is. A pack, run or commit with
+no listing is not asked about: it leaves the condemned list without a delete
+record and the next scan decides (`unlisted_dropped`). An un-condemn of an object whose DELETE was sent is an integrity
 event: logged at error level, counted, and the object stays listed.
 
 ### Cancel and drain
 
 Each queued key carries a cancel flag. An abort of the pass, an un-condemn or
 a new verdict sets it first, and the reaper reads it after the prep and
-right before the send. Dropping the reaper stops and joins its worker; keys
-in flight stay `unsent` or `ambiguous`, and nothing is lost because the list
-is the record.
+right before the send. Dropping the reaper stops and joins its worker. Queued
+keys settle `Unsent(Closed)`; the running batch stops before its next key; a
+request already sent completes and settles `Deleted`, `AlreadyGone` or
+`Ambiguous`, and the join waits for it; a dead worker settles a key that may
+have been sent as `Ambiguous`. Nothing is lost because the condemned list is
+the record.
 
 ### Listing the bucket
 
@@ -1119,11 +1139,12 @@ inventory (its one paged LIST), packs and commits through a wrapper over the
 scanned `map/` and `commits/` pages, and runs through a sweep with the same
 judge. The scan lists `map/`, `index/`, `commits/` and `gc/` by pages. A key
 the strict parser does not know for its directory is counted and never
-becomes a candidate. The scan runs at attach when its stamp
-(`state/gc/remote-scan`, a hint) is older than `gc_remote_scan`, and on
-request. A deleted pack or commit is not listed again for the rest of the
-tenure. Incomplete multipart uploads are not objects and are left to a bucket
-lifecycle rule.
+becomes a candidate. A scan is due when its stamp
+(`state/gc/remote-scan`, a hint) is older than `gc_remote_scan`; the driver
+that scans at attach and on request is not wired yet (see the end of this
+section). A deleted pack or commit is not listed again for the rest of the
+tenure. Incomplete multipart uploads are not objects: a LIST does not return
+them and nothing here removes them.
 
 ### Compaction from bucket-only sources
 
@@ -1133,18 +1154,20 @@ merged into ranges: neighbours join while each gap is under 1 MiB, the
 group's gaps together stay under 1 MiB and the span is at most 8 MiB, so a
 group fetches at most its live bytes plus 1 MiB. The ranges are fetched with
 class `Gc` (never hedged, never persisted) into a scratch of at most one
-source segment; sources are fetched one at a time. The fetch runs on the
-tier's thread, never under the coordinator mutex. GET bytes are paced by a
+source segment; sources are fetched one at a time. The fetch runs on a
+dedicated source-read thread of the half, never under the coordinator mutex. GET bytes are paced by a
 token bucket (`gc_remote_get_rate`, default `gc_rate`) that counts bytes
 fetched, not written. Extents read this way are verified by id as a scan
 verifies them; a corrupt or unauthenticated source is skipped and reported.
-The output is a new local segment with fresh salts, published like any
-other. With a backend the urgent pass and the ladder's compact step do not
-compact while nothing could be freed (the lease is not `Live`, or there is
-no confirmed authority window), because compaction uses space and would free
-none for at least `retain_last + 1` confirmed FULLs. The order of the ladder
-is: evict (cache role), delete what is past `gc_remote_grace`, compact only
-when it can free.
+The output is a new local segment whose extents are re-sealed with fresh
+salts, published like any other. With a backend the synchronous urgent pass
+does not compact while no delete can land (the authority is not confirmed, so
+the lease is not `Live`, or there is no confirmed authority window), because
+compaction uses space and frees none. That pass also compacts only sources it
+can read at once, never one that only the bucket holds; the regular pass
+fetches those, a step at a time. The ladder's own compact step is the stepped
+urgent pass, which moves no compaction bytes (see "The space ladder"): it
+deletes what is eligible.
 
 ### Settings and counters
 
@@ -1157,12 +1180,19 @@ later, see the end of this section):
 | `gc_remote_scan` | 7 days | longest age of the last full bucket scan before an attach scans again; above zero |
 | `gc_remote_get_rate` | `gc_rate` | bytes per second compaction may GET from the bucket |
 
-Counters (one per cause; a read of `remote_stats` and the reaper's own):
-`remote_deleted`, `remote_gone`, `remote_ambiguous`, `remote_unsent_fence`,
-`remote_unsent_prep`, `remote_unsent_cancel`, `remote_unsent_floor`, other
-unsent keys, `gone_confirmed`, `gone_rerecorded`, `gone_failed`,
-`uncondemn_after_send`, `commit_kept_undecodable`, `queue_full`,
-`reaper_closed`, `unlisted_dropped`, `deferred_stale_hint`, `r8_cuts`. Bytes
+Counters, one per cause. The half's (`remote_stats`): `deleted` (`Deleted`
+and `AlreadyGone` together), `ambiguous`, `unsent_fence`, `unsent_prep`,
+`unsent_cancel`, `unsent_floor`, `unsent_busy` (a busy or closed key),
+`gone_confirmed`, `gone_rerecorded`, `gone_failed`, `uncondemn_after_send`,
+`commit_kept_undecodable`, `queue_full`, `reaper_closed`, `unlisted_dropped`,
+`deferred_stale_hint`, `r8_cuts`, `kinds_closed`, `heads_closed`,
+`source_bytes_fetched`, `sources_skipped`, `source_answer_faults`,
+`local_half_failed`. The reaper's own (`ReapStats`): `remote_deleted`,
+`remote_gone` (a 404 from the backend; the real client's bulk DELETE never
+yields it, since a missing key answers 200), `remote_ambiguous`,
+`remote_unsent_fence`, `remote_unsent_prep`, `remote_unsent_cancel`,
+`remote_unsent_floor` and `unsent_other` (a refused key, a stopped batch, a
+close). Bytes
 in the ledger are local bytes: an object that is not on the local disk weighs
 0 there, and its bucket size is reported apart.
 
@@ -1170,7 +1200,7 @@ in the ledger are local bytes: an object that is not on the local disk weighs
 
 | point | after it |
 |---|---|
-| `gc.remote.after_condemn` | the list is durable, flags may be missing: set again with a fresh grace at load |
+| `gc.remote.after_condemn` | the list is durable, flags may be missing: set again with a fresh grace at load (`reconcile`) |
 | `gc.remote.before_delete_batch` | the verdict was made, the queue is memory only: the next pass decides again |
 | `gc.remote.after_forget` | an evicted segment's record is forgotten and no DELETE was sent: the next pass finds it unlisted, the HEAD answers 200, and it is judged again |
 | `reap.before_send` | the key was checked and prepared, no request: as `gc.remote.after_forget` |
@@ -1178,7 +1208,7 @@ in the ledger are local bytes: an object that is not on the local disk weighs
 | `gc.remote.after_delete_batch` | the DELETE returned, no local step: the next pass sends again (200 for a missing key is `Deleted`) and the local half follows; an evicted segment is closed by a 404 from the HEAD |
 | `gc.remote.commit_delete.after` | the remote commit is gone, the local one may remain: ascending order keeps higher commits present, the local delete is retried |
 | `gc.remote.after_evidence_put` | the local evidence object is durable; the publisher uploads it later, and a lost one costs only evidence |
-| `compact.fetch.after_get` | the scratch bytes are in memory only; the output segment is above the mark and the open sweep removes it |
+| `compact.fetch.after_get` | the scratch is memory only and nothing is written; the next pass fetches the source again |
 
 The invariant at every point: no object a root names is missing from both
 the local store and the bucket.
@@ -1188,5 +1218,9 @@ the local store and the bucket.
 The reaper, the half and their tests run in the library and test rigs. The
 daemon wiring is not part of this milestone: starting the reaper thread, the
 drain at shutdown, `gc --remote-scan`, the `gc_remote_*` keys in `lunixd.toml`,
-the evictor's skip set after a restart, and the tier's real `build_half`.
+the evictor's skip set after a restart, and the call of the tier's
+`build_half` (the function exists; the daemon does not call it). Also M16: the
+scan driver that scans at attach and on request, `passfloor::seed` at attach,
+and the raise of the index dedup scope to the lease epoch at open and at every
+arm of the switch.
 `fsck --bucket` and the bucket orphan report come later too.
