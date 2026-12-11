@@ -184,7 +184,10 @@ pub(crate) struct SegGens {
 impl SegGens {
     /// A token for `key`, current until the segment is marked, and never
     /// current again once it was ([`bump`](Self::bump)ed since the token was
-    /// taken); stale from the start when it is marked.
+    /// taken); stale from the start when it is marked. A token taken while a
+    /// mark stands is current again after a [`cancel`](Self::cancel): it did
+    /// no work under the mark (every persist step checks it first), and the
+    /// segment stays. A token taken before the mark is not.
     pub(crate) fn token(self: &Arc<Self>, key: SegKey) -> SegToken {
         let gen = {
             let mut m = lock(&self.m);
@@ -215,10 +218,19 @@ impl SegGens {
     /// Records that a DELETE of the object of `key` is about to be sent: the
     /// mark becomes `Sent` and [`cancel`](Self::cancel) refuses it from now
     /// on. Written before the send, so a crash or an ambiguous answer after
-    /// it leaves the fact in place for the life of the process.
-    pub(crate) fn mark_sent(&self, key: SegKey) {
-        self.bump(key);
-        lock(&self.m).marks.insert(key, Mark::Sent);
+    /// it leaves the fact in place for the life of the process. Only a
+    /// standing mark can become `Sent` (one lock for the test and the
+    /// change): with none it changes nothing and answers `false`, because a
+    /// first mark made here would skip the removals of `retire_cache`.
+    #[must_use]
+    pub(crate) fn mark_sent(&self, key: SegKey) -> bool {
+        match lock(&self.m).marks.get_mut(&key) {
+            Some(mark) => {
+                *mark = Mark::Sent;
+                true
+            }
+            None => false,
+        }
     }
 
     /// True while `key` is marked: its tokens are stale.
@@ -258,6 +270,10 @@ impl SegGens {
             return false;
         }
         m.marks.remove(&key);
+        // The generation is only needed while a token of the key lives.
+        if !m.refs.contains_key(&key) {
+            m.gens.remove(&key);
+        }
         true
     }
 
@@ -1009,7 +1025,7 @@ mod tests {
     }
 
     #[test]
-    fn a_delete_invalidates_the_tokens_of_a_segment_for_good() {
+    fn a_mark_invalidates_the_tokens_of_a_segment_while_it_stands() {
         let g = Arc::new(SegGens::default());
         let a = g.token((Kind::Data, 7));
         let other = g.token((Kind::Data, 8));
@@ -1027,6 +1043,33 @@ mod tests {
         drop((a, b, other));
         assert_eq!(g.len(), 0);
         assert!(!g.token((Kind::Data, 99)).is_current());
+    }
+
+    #[test]
+    fn a_cancelled_mark_never_revives_an_old_token() {
+        let g = Arc::new(SegGens::default());
+        let k = (Kind::Data, 7);
+        let a = g.token(k);
+        g.bump(k);
+        assert!(g.cancel(k));
+        assert!(!a.is_current(), "a token from before the mark revived");
+        let b = g.token(k);
+        assert!(b.is_current());
+        drop(b);
+        assert!(!a.is_current(), "dropping another token revived it");
+        let c = g.token(k);
+        assert!(c.is_current());
+        g.bump(k);
+        assert!(g.cancel(k));
+        assert!(!c.is_current());
+        assert!(!a.is_current());
+        drop((a, c));
+        assert_eq!(g.len(), 0);
+        assert!(lock(&g.m).gens.is_empty(), "a generation entry leaked");
+        // A cancel with no token alive leaves no entry either.
+        g.bump(k);
+        assert!(g.cancel(k));
+        assert!(lock(&g.m).gens.is_empty(), "a cancel left its entry");
     }
 
     #[test]

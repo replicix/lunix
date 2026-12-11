@@ -52,7 +52,7 @@ async fn cancel_after_sent_keeps_the_mark() {
 
     let (t, id) = (bed.tier.clone(), b.id);
     on_thread(move || t.retire_cache(id)).await.expect("retire");
-    bed.tier.delete_sent(id);
+    assert!(bed.tier.delete_sent(id), "a mark stands");
     assert!(!bed.tier.cancel_delete(id), "a Sent mark was cancelled");
     assert!(bed.tier.is_condemned(id));
 
@@ -81,6 +81,26 @@ fn cancel_before_sent_is_accepted() {
     bed.tier.retire_cache(b.id).expect("retire");
     assert!(bed.tier.cancel_delete(b.id));
     assert!(!bed.tier.is_condemned(b.id));
+}
+
+/// `delete_sent` only turns a standing mark into `Sent`: with no mark (never
+/// retired, or cancelled since) it refuses, so the reaper does not send.
+#[test]
+fn delete_sent_without_a_mark_is_refused() {
+    let f = fixture(CryptoMode::Integrity, 16 << 10, 3);
+    let bed = Bed::sync(&f, Opts::default());
+    let b = build(&f, ContainerKind::Segment, obj(1), 1, 3);
+    bed.put_sync(&b);
+    assert!(!bed.tier.delete_sent(b.id), "no retire, no mark");
+    assert!(!bed.tier.is_condemned(b.id), "delete_sent made a mark");
+    bed.tier.retire_cache(b.id).expect("retire");
+    assert!(bed.tier.cancel_delete(b.id));
+    assert!(!bed.tier.delete_sent(b.id), "a cancelled mark");
+    assert!(!bed.tier.is_condemned(b.id));
+    bed.tier.retire_cache(b.id).expect("retire again");
+    assert!(bed.tier.delete_sent(b.id));
+    assert!(bed.tier.delete_sent(b.id), "Sent stays Sent");
+    assert!(!bed.tier.cancel_delete(b.id));
 }
 
 /// An evict ticket taken before a retire stays stale after the cancel: the

@@ -791,16 +791,17 @@ impl TieredSegments {
     /// reaper calls it just before the send, so the fact outlives its own
     /// bookkeeping (a tenure change, a lost batch): from now on
     /// [`cancel_delete`](Self::cancel_delete) refuses, and only
-    /// [`clear_delete_mark`](Self::clear_delete_mark) removes the mark. It
-    /// marks the segment first when it is not marked (without the persist
-    /// gate: the reaper calls `retire_cache` first).
-    pub fn delete_sent(&self, seg: SegId) {
+    /// [`clear_delete_mark`](Self::clear_delete_mark) removes the mark.
+    ///
+    /// Returns `true` when a mark stands (it is `Sent` now, also when it was
+    /// already). With no mark it changes nothing and returns `false`: the
+    /// reaper must not send, because the cache of the segment was not
+    /// retired (or the mark was cancelled since); run `retire_cache` again
+    /// first. It takes no persist gate, so it never waits behind a rebuild.
+    #[must_use]
+    pub fn delete_sent(&self, seg: SegId) -> bool {
         let core = &self.shared.core;
-        if core.remote.is_some() {
-            // No persist gate: it must not wait behind a step that waits for
-            // a rebuild, and `retire_cache` has already set the mark under it.
-            core.gens.mark_sent((Kind::Data, seg.raw()));
-        }
+        core.remote.is_none() || core.gens.mark_sent((Kind::Data, seg.raw()))
     }
 
     /// Undoes the mark of [`retire_cache`](Self::retire_cache) for a segment
@@ -1096,6 +1097,10 @@ impl TieredPacks {
     /// mark, and the pack's cache is bypassed until a restart. Every step is
     /// tried; the first failure is returned and the call may be repeated. A
     /// tier without a bucket caches nothing: `Ok`.
+    ///
+    /// It takes the persist gate for writing, which can wait behind a step
+    /// that waits for a rebuild's whole LIST, like `retire_cache`: reaper prep
+    /// only, never under the coordinator mutex.
     ///
     /// # Errors
     /// The host error of the sidecar removal.
