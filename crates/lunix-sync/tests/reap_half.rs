@@ -19,8 +19,7 @@ use lunix_gc::remote::epoch::OpenFloor;
 use lunix_gc::remote::gate::Authority as GateAuthority;
 use lunix_gc::remote::ports::{
     Asked, AuthorityRead, CommitKinds, HeadAnswer, Heads, KindAnswer, KindReads, LocalSide,
-    OwnEpoch,
-    Sender, Settle, SubmitFail, Unsent as GcUnsent,
+    OwnEpoch, Sender, Settle, SubmitFail, Unsent as GcUnsent,
 };
 use lunix_iface::clock::SystemClock;
 use lunix_iface::gc::{RemoteDir, RemoteEntry, RemoteKey, RemoteObjects, RemotePage};
@@ -461,7 +460,11 @@ fn cached_commits_ask_for_the_read_and_answer_later() {
         }
         panic!("no answer");
     };
-    assert_eq!(c.lookup(CommitSeq(7)), BucketRead::NotRead, "asked, not yet");
+    assert_eq!(
+        c.lookup(CommitSeq(7)),
+        BucketRead::NotRead,
+        "asked, not yet"
+    );
     assert_eq!(poll(7), BucketRead::Read(b"object".to_vec()));
     assert_eq!(poll(9_999_999), BucketRead::Absent);
 }

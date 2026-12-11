@@ -977,7 +977,8 @@ fn a_failing_local_unlink_does_not_lose_other_results() {
     assert!(until(&mut v, 8, |_| fake.queued().len() >= 3));
     fake.fail_unlink(dead, true);
     fake.pump(Policy::Deleted);
-    v.step().expect("a failing local half does not fail the step (N15)");
+    v.step()
+        .expect("a failing local half does not fail the step (N15)");
     assert!(
         fake.unlinked().len() >= 2,
         "the other results were finished: {:?}",
@@ -1327,10 +1328,7 @@ fn a_failing_local_half_does_not_stop_the_pass() {
     );
     let passes = passes_of(&v);
     urgent(&mut v, 1).expect("the urgent pass runs its units");
-    assert!(
-        passes_of(&v) > passes,
-        "the urgent pass ran a whole pass"
-    );
+    assert!(passes_of(&v) > passes, "the urgent pass ran a whole pass");
     let passes = passes_of(&v);
     for _ in 0..200 {
         v.clock.advance(STEP);
@@ -1449,7 +1447,10 @@ fn a_dead_kind_worker_is_reported_once_and_asks_for_no_extra_pass() {
         fake.pump(Policy::Deleted);
         v.step().expect("stage C");
     }
-    assert!(v.gc.condemned().is_empty(), "state exists: the list is empty");
+    assert!(
+        v.gc.condemned().is_empty(),
+        "state exists: the list is empty"
+    );
     assert!(
         v.gc.remote_stats().expect("stats").kinds_closed >= 1,
         "the dead thread was met and counted"
@@ -1460,7 +1461,9 @@ fn a_dead_kind_worker_is_reported_once_and_asks_for_no_extra_pass() {
         pass(&mut v);
     }
     assert_eq!(passes_of(&v), before, "no extra pass for a dead thread");
-    assert!(commit_keys(&fake).is_empty() && fake.sent().iter().all(|k| !k.starts_with("commits/")));
+    assert!(
+        commit_keys(&fake).is_empty() && fake.sent().iter().all(|k| !k.starts_with("commits/"))
+    );
 }
 
 /// S14: the same for the HEAD thread of the `Gone` branch.

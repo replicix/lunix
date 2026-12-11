@@ -236,7 +236,11 @@ fn gates_above_mark_condemned_remote_grace_commit_rule_and_hints_unknown() {
 fn gate_source_verify_id() {
     use remote_common::compact::{aged_source, pass_over, swap_content, Evicting};
     let run = |off: bool| -> (usize, usize) {
-        let g = if off { Gate::SourceVerifyId } else { Gate::CommitRule };
+        let g = if off {
+            Gate::SourceVerifyId
+        } else {
+            Gate::CommitRule
+        };
         let (mut v, fake) = remote_vol_gate_off(8, g, Duration::ZERO, floor());
         let s = aged_source(&mut v);
         swap_content(&v, &fake);
@@ -244,7 +248,10 @@ fn gate_source_verify_id() {
         ev.evict(s);
         v.clock.advance(Duration::from_secs(300));
         pass_over(&mut v, &ev, Duration::from_millis(100)).expect("a pass");
-        assert!(!fake.source_requests().is_empty(), "state exists: it was read");
+        assert!(
+            !fake.source_requests().is_empty(),
+            "state exists: it was read"
+        );
         let swapped = v.id_of(200);
         (
             v.moved.iter().filter(|m| m.id == swapped).count(),

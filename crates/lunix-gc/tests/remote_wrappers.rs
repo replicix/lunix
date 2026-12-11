@@ -172,8 +172,7 @@ fn a_mark_with_an_unwarmed_bucket_only_full_fails_closed() {
     };
     let mut failed = None;
     for _ in 0..100 {
-        match remote_common::with_view_over(&v, &v.store, &rc, None, |view| gc.step(view, budget))
-        {
+        match remote_common::with_view_over(&v, &v.store, &rc, None, |view| gc.step(view, budget)) {
             Ok(p) if p.done => break,
             Ok(_) => {}
             Err(e) => {

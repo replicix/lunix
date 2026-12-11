@@ -134,7 +134,10 @@ fn remote_source_extent_verified_as_scan() {
     ev.evict(s);
     v.clock.advance(Duration::from_secs(300));
     pass_over(&mut v, &ev, SMALL).expect("a pass");
-    assert!(!fake.source_requests().is_empty(), "state exists: it was read");
+    assert!(
+        !fake.source_requests().is_empty(),
+        "state exists: it was read"
+    );
     assert_eq!(
         v.gc.skipped_sources(),
         vec![s],
@@ -152,10 +155,7 @@ fn remote_source_extent_verified_as_scan() {
 /// pass and counted: never read as "nothing to move", never reported as bad.
 #[test]
 fn a_remote_source_that_does_not_read_is_skipped_and_counted() {
-    for kind in [
-        lunix_iface::ErrorKind::NotFound,
-        lunix_iface::ErrorKind::Io,
-    ] {
+    for kind in [lunix_iface::ErrorKind::NotFound, lunix_iface::ErrorKind::Io] {
         let (mut v, fake) = remote_vol(8);
         let s = aged_source(&mut v);
         fake.fail_source(s, Some(kind));
@@ -218,8 +218,7 @@ fn remote_compaction_rate_cap() {
             elapsed_ms = now.saturating_sub(b).as_millis();
             let spans = request_spans(&fake);
             let max = spans.iter().copied().max().unwrap_or(0);
-            let allowed =
-                u128::from(RATE) * elapsed_ms / 1000 + u128::from(RATE) + u128::from(max);
+            let allowed = u128::from(RATE) * elapsed_ms / 1000 + u128::from(RATE) + u128::from(max);
             let got: u64 = spans.iter().sum();
             assert!(
                 u128::from(got) <= allowed,
@@ -229,11 +228,12 @@ fn remote_compaction_rate_cap() {
         if p.done {
             break;
         }
-        v.clock.advance(if p.state == lunix_iface::gc::GcState::Compacting {
-            SMALL
-        } else {
-            Duration::from_secs(300)
-        });
+        v.clock
+            .advance(if p.state == lunix_iface::gc::GcState::Compacting {
+                SMALL
+            } else {
+                Duration::from_secs(300)
+            });
     }
     let spans = request_spans(&fake);
     assert_eq!(spans.len(), sources.len(), "every source was fetched");
@@ -319,7 +319,10 @@ fn urgent_pass_does_not_compact_a_source_only_in_the_bucket() {
     window(&v, &fake);
     let ev = Evicting::new(v.store.clone());
     let local = urgent_over(&mut v, &ev, u64::MAX / 2).expect("urgent");
-    assert!(local.moved.iter().any(|m| m.old.seg == s), "local: compacted");
+    assert!(
+        local.moved.iter().any(|m| m.old.seg == s),
+        "local: compacted"
+    );
     let (mut v, fake) = remote_vol(8);
     let s = aged_source(&mut v);
     window(&v, &fake);
