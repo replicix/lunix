@@ -907,6 +907,34 @@ fn commit_delete_with_no_floor_recorded_is_unsent() {
     assert_eq!(rig.deletes(), 0);
 }
 
+/// RC24 (review 46 N9): an **unreadable** floor refuses the key like a missing
+/// one. The same setup sends the commit while the floor reads; once the store
+/// cannot be read (a dead directory) the next commit is unsent, nothing goes
+/// on the wire and the counter says why.
+#[test]
+fn commit_delete_with_an_unreadable_floor_is_unsent() {
+    let rig = ReapRig::new(lunix_format::CryptoMode::Plain);
+    rig.put(&commit_key(4));
+    rig.put(&commit_key(5));
+    let (r, dir) = with_floor(&rig, Some(100));
+    let fence = fence_of(&rig);
+    // The floor reads: commit 4, below it, is sent.
+    let report = r
+        .delete_batch(&fence, &keys_of(&[commit_key(4)]))
+        .expect("report");
+    assert_eq!(report.deleted.len(), 1, "the control: a readable floor sends");
+    assert_eq!(rig.deletes(), 1);
+    // The floor does not read.
+    dir.faults().kill();
+    let report = r
+        .delete_batch(&fence, &keys_of(&[commit_key(5)]))
+        .expect("report");
+    assert_eq!(report.unsent, keys_of(&[commit_key(5)]));
+    assert!(rig.exists(&commit_key(5)), "the commit is still in the bucket");
+    assert_eq!(rig.deletes(), 1, "no second request left");
+    assert_eq!(r.stats().unsent_floor, 1);
+}
+
 /// S3: the floor is read again after the prep. An operator reset that lowers
 /// the floor during a long prep stops the commit and undoes the mark.
 #[test]
