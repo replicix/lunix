@@ -123,9 +123,12 @@
 
 pub mod commits;
 pub mod config;
+pub mod confirm;
 pub mod epoch;
 pub mod gate;
+pub mod half;
 pub mod orphan;
 pub mod ports;
+pub mod queue;
 pub mod runs;
 pub mod vouch;

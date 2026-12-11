@@ -11,14 +11,17 @@
 //! it. `PinKind::AuthorityWindow` is not used here: the window pin reaches
 //! the collector as an ordinary `PinSource`.
 
-use lunix_format::{CommitSeq, Epoch};
+use std::time::Duration;
+
+use lunix_format::{CommitSeq, Epoch, PackId, SegId};
+use lunix_iface::gc::RemoteKey;
 use lunix_iface::Result;
 
 use super::commits::Probe;
 use super::config::RemoteConfig;
 use super::epoch::{HighWaterMark, OrphanRule};
 use super::gate::{Authority, Condition, Inputs};
-use super::vouch::{MarkStart, TipHint};
+use super::vouch::MarkStart;
 use crate::condemned::ObjectRef;
 
 /// The proof that this owner's own EPOCH commit is confirmed (R6).
@@ -88,6 +91,163 @@ pub trait CommitKinds: Send + Sync {
     fn probe(&self, seq: CommitSeq) -> Result<Option<Probe>>;
 }
 
+/// Why the reaper did not send a key (counters only: every cause leaves the
+/// object listed).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Unsent {
+    /// The fence or the lease refused (`FenceDenied`, `EpochChanged`,
+    /// `NotLive`, `FenceExpired`).
+    Fence,
+    /// The tier's prep failed or refused (`PrepFailed`, a `false` from
+    /// `delete_sent`).
+    Prep,
+    /// The collector cancelled the key.
+    Cancelled,
+    /// The rollback floor holds a commit.
+    Floor,
+    /// Another key is in flight, or the batch stopped: decided again later.
+    Busy,
+    /// The reaper's worker is gone ([`Sender::is_closed`]).
+    Closed,
+}
+
+/// What the reaper answered for one key (stage B to stage C).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Settle {
+    /// The backend confirmed the delete.
+    Deleted,
+    /// The object was already gone (a 404): a success.
+    AlreadyGone,
+    /// A request may have been sent and its outcome is unknown: the object
+    /// stays condemned and the tier's mark stays set (O2).
+    Ambiguous,
+    /// No request was sent.
+    Unsent(Unsent),
+}
+
+/// One settled key.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Settled {
+    /// The key.
+    pub key: RemoteKey,
+    /// The answer.
+    pub settle: Settle,
+}
+
+/// Why [`Sender::submit`] queued nothing.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SubmitFail {
+    /// The reaper is closed.
+    Closed,
+    /// The key (or another commit key) is queued or running: later.
+    Busy,
+    /// The bounded queue is full: drain first.
+    QueueFull,
+    /// The key is not a deletable object name.
+    NotDeletable,
+}
+
+/// The reaper as the collector sees it (stage B). Implemented over
+/// `lunix_sync::reap::Reaper`.
+///
+/// **Thread:** the coordinator thread, mutex held: none of these may block on
+/// a request. `cancel` waits at most the implementation's stated bound.
+pub trait Sender: Send + Sync {
+    /// Queues the DELETE of `key`; the reaper sends it on its own thread.
+    ///
+    /// # Errors
+    /// [`SubmitFail`]: nothing was queued.
+    fn submit(&self, key: &RemoteKey) -> std::result::Result<(), SubmitFail>;
+
+    /// Sets the key's cancel flag first and waits for its result slot, for a
+    /// bounded time. `false`: the key may still be sent (it stays listed, the
+    /// un-condemn rule of design 5.1 applies).
+    fn cancel(&self, key: &RemoteKey) -> bool;
+
+    /// The results of the keys that settled since the last call.
+    fn drain(&self) -> Vec<Settled>;
+
+    /// True once the worker is gone (RC15): build a new reaper.
+    fn is_closed(&self) -> bool;
+}
+
+/// The local half of a delete as stage C needs it, over the tier (O6): only
+/// the calls that take no persist gate and no inventory lock.
+pub trait LocalSide: Send + Sync {
+    /// `unlink_local`: the local file of `seg`, answering the bytes freed.
+    ///
+    /// # Errors
+    /// The local store's.
+    fn unlink_segment(&self, seg: SegId) -> Result<u64>;
+
+    /// `clear_delete_mark` after the unlink. `false`: a token is still alive,
+    /// ask again at a later pass (never a reason to cancel).
+    #[must_use]
+    fn clear_segment_mark(&self, seg: SegId) -> bool;
+
+    /// `clear_pack_mark`, as above.
+    #[must_use]
+    fn clear_pack_mark(&self, pack: PackId) -> bool;
+
+    /// `Inventory::mark_remote` through the tier: the segment is still in the
+    /// bucket (a 200 to the `ConfirmGone` HEAD).
+    ///
+    /// # Errors
+    /// The inventory's.
+    fn mark_remote(&self, seg: SegId, size: u64) -> Result<()>;
+
+    /// Drops `obj` from the scan set and the wrappers' view (S4): a deleted
+    /// pack or commit is not listed again for the rest of the tenure.
+    fn forget_scanned(&self, obj: ObjectRef);
+}
+
+/// What a HEAD of a segment key answered.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum HeadAnswer {
+    /// An authenticated 404; the tier's cache of the segment is retired.
+    Absent,
+    /// A 200 with the object's size.
+    Present(u64),
+    /// Any other answer or an error: nothing is concluded.
+    Failed,
+}
+
+/// The `ConfirmGone` HEADs (D10, K5), asynchronous: the collector never waits
+/// for a request under the coordinator mutex (R2, RC10).
+pub trait Heads: Send + Sync {
+    /// Queues one HEAD of `segments/<seg>` unless one is queued or an answer
+    /// is waiting.
+    fn request(&self, seg: SegId);
+
+    /// Takes the answer of the last request for `seg`, if it came.
+    fn take(&self, seg: SegId) -> Option<HeadAnswer>;
+}
+
+/// The facts of the authority window of the mark that just ended (C6).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct WindowFacts {
+    /// The confirmed authority tip the window was read for.
+    pub authority_tip: CommitSeq,
+    /// The commit floor of the window: the bucket keeps every commit at or
+    /// above it.
+    pub floor: CommitSeq,
+}
+
+/// The owner's authority and window, read now.
+pub trait AuthorityRead: OwnEpoch {
+    /// The authority as read just now (R6, P1).
+    fn authority(&self) -> Authority;
+
+    /// The window of the **last** `PublishRoots::roots()` read, which is the
+    /// mark's own (RC8, RC9). `None` without a confirmed tip or when the
+    /// window did not read: no commit delete in that pass.
+    fn window(&self) -> Option<WindowFacts>;
+
+    /// True when the `commits/` listing the scan holds finished (all pages,
+    /// no error): the ascending rule needs every lower commit (C10, B6).
+    fn commits_listed(&self) -> bool;
+}
+
 /// What [`RemoteHalf::admit`] did with a verdict `Delete`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Admit {
@@ -97,6 +257,9 @@ pub enum Admit {
     Deferred(Condition),
     /// The reaper queue is full: fail closed, the object stays listed.
     QueueFull,
+    /// The key is queued or running, another commit key is in flight, the
+    /// reaper is closed or the key is not deletable: decided again later.
+    Later,
 }
 
 /// The half of the collector that deals with the bucket.
@@ -106,45 +269,13 @@ pub enum Admit {
 /// returns has to be remembered across a crash.
 ///
 /// ```
-/// use std::time::Duration;
 /// use lunix_format::{Epoch, ObjId};
-/// use lunix_gc::condemned::ObjectRef;
-/// use lunix_gc::remote::config::RemoteConfig;
 /// use lunix_gc::remote::epoch::{AboveMark, HighWaterMark, OpenFloor, OrphanRule};
-/// use lunix_gc::remote::gate::{decide, Authority, Decision, Inputs};
-/// use lunix_gc::remote::ports::{Admit, RemoteHalf};
-/// use lunix_gc::remote::vouch::{MarkStart, TipHint};
-///
-/// /// A half that queues whatever rule 3 allows (no reaper behind it).
-/// struct Eager {
-///     floor: OpenFloor,
-/// }
-///
-/// impl RemoteHalf for Eager {
-///     fn config(&self) -> RemoteConfig {
-///         RemoteConfig::default()
-///     }
-///     fn authority(&self) -> Authority {
-///         Authority::Confirmed
-///     }
-///     fn orphan_rule(&self, mark: HighWaterMark) -> Option<OrphanRule> {
-///         Some(OrphanRule::new(Epoch(1), self.floor, mark))
-///     }
-///     fn admit(&self, _obj: ObjectRef, inputs: &Inputs) -> Admit {
-///         match decide(inputs) {
-///             Decision::Delete => Admit::Queued,
-///             Decision::Defer(c) => Admit::Deferred(c),
-///         }
-///     }
-///     fn note_tip_hints(&self, _start: MarkStart, _tip: &[TipHint]) {}
-/// }
 ///
 /// // An engine opened at (epoch 1, counter 1): an epoch 0 id above the mark
 /// // is an orphan of an earlier owner.
 /// let floor = OpenFloor::new(ObjId::new(1, 1)?);
-/// let half = Eager { floor };
-/// assert_eq!(half.config().remote_grace(), Duration::from_secs(240));
-/// let rule = half.orphan_rule(HighWaterMark::from(0)).expect("token held");
+/// let rule = OrphanRule::new(Epoch(1), floor, HighWaterMark::from(0));
 /// assert_eq!(rule.classify(ObjId::new(0, 3)?), AboveMark::Orphan);
 /// # Ok::<(), lunix_format::FormatError>(())
 /// ```
@@ -164,9 +295,114 @@ pub trait RemoteHalf: Send + Sync {
     /// queues the object when every one holds.
     fn admit(&self, obj: ObjectRef, inputs: &Inputs) -> Admit;
 
-    /// Hands the half the tip root's hint targets of a finished mark; it
-    /// vouches the footer-confirmed earlier-epoch ones for dedup (M2).
-    fn note_tip_hints(&self, start: MarkStart, tip: &[TipHint]);
+    /// The epoch of the confirmed token this half was built for (the dedup
+    /// scope of its vouches, E-b).
+    fn token_epoch(&self) -> Epoch;
+
+    /// Whether a mark that began at `started` (the view's monotonic clock)
+    /// began after the token was confirmed (C11, C13).
+    fn mark_start(&self, started: Duration) -> MarkStart;
+
+    /// The window of the mark that just ended; see [`AuthorityRead::window`].
+    fn window(&self) -> Option<WindowFacts>;
+
+    /// True when the `commits/` listing is complete; see
+    /// [`AuthorityRead::commits_listed`].
+    fn commits_listed(&self) -> bool;
+
+    /// The kind of commit `seq` as the **bucket** holds it, memoized for the
+    /// tenure (C8): `Ok(None)` for an authenticated 404, an `Err` is never
+    /// memoized.
+    ///
+    /// # Errors
+    /// A transport or status failure.
+    fn commit_kind(&self, seq: CommitSeq) -> Result<Option<Probe>>;
+
+    /// Drops a commit from the memo (`Deleted` or a 404, never `Ambiguous`).
+    fn forget_commit(&self, seq: CommitSeq);
+
+    /// Sets the cancel flag of a queued object and waits, for a bounded time.
+    /// `false`: it may still be sent.
+    fn cancel(&self, obj: ObjectRef) -> bool;
+
+    /// The results of the objects that settled since the last call.
+    fn drain(&self) -> Vec<Drained>;
+
+    /// Stage C, a segment: the local file (`unlink_local`).
+    ///
+    /// # Errors
+    /// The local store's.
+    fn finish_segment(&self, seg: SegId) -> Result<u64>;
+
+    /// Stage C: clears the delete mark of `obj` once the object is gone from
+    /// the bucket and its local file is unlinked. `false`: ask again later.
+    /// Runs, commits and evidence have no mark: `true`.
+    #[must_use]
+    fn clear_mark(&self, obj: ObjectRef) -> bool;
+
+    /// K5: has the unlisted condemned segment left the bucket? The first call
+    /// queues a HEAD and answers [`Gone::Pending`]; a later call takes the
+    /// answer. A 200 re-records the segment as remote.
+    fn confirm_gone(&self, seg: SegId) -> Gone;
+
+    /// Stage C: drops a deleted or gone object from the scan set (S4).
+    fn forget_scanned(&self, obj: ObjectRef);
+
+    /// Counters of the half (one per distinct cause).
+    fn stats(&self) -> RemoteStats;
+}
+
+/// A settled object (the half maps the reaper's key back).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Drained {
+    /// The object.
+    pub obj: ObjectRef,
+    /// The answer.
+    pub settle: Settle,
+}
+
+/// The answer of [`RemoteHalf::confirm_gone`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Gone {
+    /// A HEAD is queued or running: decided at a later pass.
+    Pending,
+    /// An authenticated 404: the object is gone.
+    Absent,
+    /// A 200: the object is still in the bucket; the segment was re-recorded.
+    Present,
+    /// The HEAD failed or the re-record failed: nothing changes.
+    Failed,
+}
+
+/// Counters of the remote half, one per distinct cause (design 22).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct RemoteStats {
+    /// Requests the reaper never sent: the fence or lease refused.
+    pub unsent_fence: u64,
+    /// Requests never sent: prep failed or the tier refused.
+    pub unsent_prep: u64,
+    /// Requests never sent: the key was cancelled.
+    pub unsent_cancel: u64,
+    /// Requests never sent: the rollback floor.
+    pub unsent_floor: u64,
+    /// Requests never sent: the key waited behind another.
+    pub unsent_busy: u64,
+    /// Results with an unknown outcome.
+    pub ambiguous: u64,
+    /// Objects the backend confirmed deleted.
+    pub deleted: u64,
+    /// `ConfirmGone` answered 404.
+    pub gone_confirmed: u64,
+    /// `ConfirmGone` answered 200 and re-recorded the segment.
+    pub gone_rerecorded: u64,
+    /// `ConfirmGone` failed.
+    pub gone_failed: u64,
+    /// An un-condemn of an object whose DELETE had been sent (integrity).
+    pub uncondemn_after_send: u64,
+    /// Commit kinds kept for good that did not decode.
+    pub commit_kept_undecodable: u64,
+    /// Admits refused because the reaper queue was full.
+    pub queue_full: u64,
 }
 
 #[cfg(test)]

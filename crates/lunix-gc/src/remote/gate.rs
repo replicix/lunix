@@ -189,6 +189,33 @@ pub enum Decision {
     Defer(Condition),
 }
 
+/// One gate of [`decide`], named for the mutation gate (C3, RC20): with the
+/// `mutate` feature a test switches one off and the test of that condition
+/// must go red (`tests/remote_mutate.rs`). The shipped build never switches
+/// one off: [`decide`] passes `None`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Gate {
+    /// The token is confirmed ([`Condition::EpochToken`]).
+    EpochToken,
+    /// The lease is `Live` ([`Condition::LeaseLive`]).
+    LeaseLive,
+    /// The object is on the condemned list ([`Condition::Condemned`]).
+    Condemned,
+    /// The remote grace ended ([`Condition::RemoteGrace`]).
+    RemoteGrace,
+    /// A recheck mark began after the grace ([`Condition::Recheck`]).
+    Recheck,
+    /// Not above the mark, unless an orphan ([`Condition::AboveMark`]).
+    AboveMark,
+    /// The index is complete ([`Condition::IndexComplete`]).
+    IndexComplete,
+    /// The commit rule ([`Condition::CommitRule`]).
+    CommitRule,
+    /// No root has a hint into the segment ([`Condition::StaleHint`] and
+    /// [`Condition::HintsUnknown`]).
+    StaleHint,
+}
+
 /// Decides one object.
 ///
 /// `Delete` queues; it deletes nothing, and it is **not** a fence check: the
@@ -196,24 +223,53 @@ pub enum Decision {
 /// fence is checked per key by the reaper (obligation B1, see the module
 /// docs of `remote`); [`Authority`] here is only a first filter.
 pub fn decide(i: &Inputs) -> Decision {
+    decide_with(i, None)
+}
+
+/// [`decide`] with one gate switched off (the mutation gate only).
+#[cfg(feature = "mutate")]
+pub fn decide_gated(i: &Inputs, off: Option<Gate>) -> Decision {
+    decide_with(i, off)
+}
+
+fn decide_with(i: &Inputs, off: Option<Gate>) -> Decision {
+    let on = |g: Gate| off != Some(g);
     match i.authority {
         Authority::Confirmed => {}
         Authority::NoToken | Authority::EpochChanged => {
-            return Decision::Defer(Condition::EpochToken)
+            if on(Gate::EpochToken) {
+                return Decision::Defer(Condition::EpochToken);
+            }
         }
-        Authority::NotLive(_) => return Decision::Defer(Condition::LeaseLive),
+        Authority::NotLive(_) => {
+            if on(Gate::LeaseLive) {
+                return Decision::Defer(Condition::LeaseLive);
+            }
+        }
     }
     match i.listing {
         Listing::Condemned => {}
-        Listing::NotListed => return Decision::Defer(Condition::Condemned),
+        Listing::NotListed => {
+            if on(Gate::Condemned) {
+                return Decision::Defer(Condition::Condemned);
+            }
+        }
     }
     match i.grace {
         GraceState::Done => {}
-        GraceState::Pending => return Decision::Defer(Condition::RemoteGrace),
+        GraceState::Pending => {
+            if on(Gate::RemoteGrace) {
+                return Decision::Defer(Condition::RemoteGrace);
+            }
+        }
     }
     match i.recheck {
         Recheck::BeganAfterGraceEnd => {}
-        Recheck::None | Recheck::BeganBeforeGraceEnd => return Decision::Defer(Condition::Recheck),
+        Recheck::None | Recheck::BeganBeforeGraceEnd => {
+            if on(Gate::Recheck) {
+                return Decision::Defer(Condition::Recheck);
+            }
+        }
     }
     let above = match i.subject {
         Subject::Segment { above, .. } | Subject::Pack { above } | Subject::Run { above } => {
@@ -221,24 +277,33 @@ pub fn decide(i: &Inputs) -> Decision {
         }
         Subject::Commit(_) => None,
     };
-    if above.is_some_and(AboveMark::keeps) {
+    if above.is_some_and(AboveMark::keeps) && on(Gate::AboveMark) {
         return Decision::Defer(Condition::AboveMark);
     }
     match i.index {
         IndexMode::Complete => {}
-        IndexMode::Lazy => return Decision::Defer(Condition::IndexComplete),
+        IndexMode::Lazy => {
+            if on(Gate::IndexComplete) {
+                return Decision::Defer(Condition::IndexComplete);
+            }
+        }
     }
     match i.subject {
         Subject::Pack { .. } | Subject::Run { .. } => Decision::Delete,
         Subject::Segment { hints, .. } => match hints {
             Hints::Free => Decision::Delete,
+            Hints::HintedByRoot | Hints::Unknown if !on(Gate::StaleHint) => Decision::Delete,
             Hints::HintedByRoot => Decision::Defer(Condition::StaleHint),
             Hints::Unknown => Decision::Defer(Condition::HintsUnknown),
         },
         Subject::Commit(v) => match v {
             CommitVerdict::Deletable => Decision::Delete,
             CommitVerdict::Keep(_) | CommitVerdict::Wait(_) => {
-                Decision::Defer(Condition::CommitRule)
+                if on(Gate::CommitRule) {
+                    Decision::Defer(Condition::CommitRule)
+                } else {
+                    Decision::Delete
+                }
             }
         },
     }

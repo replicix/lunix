@@ -1,0 +1,262 @@
+//! The remote half of the collector, over ports (design sections 5 and 6).
+//!
+//! [`RemoteGc`] implements [`RemoteHalf`]. It decides nothing about liveness:
+//! the collector's mark and judge do that. It applies the extra conditions of
+//! rule 3 ([`gate::decide`](super::gate::decide)) to a verdict `Delete`, hands
+//! the key to the [`Sender`] (the reaper) and gives the settled keys back for
+//! stage C. Every dependency on the bucket, the lease, the tier and the
+//! reaper is a port, so `lunix-gc` stays free of `lunix-s3` and `lunix-sync`;
+//! the wiring (`lunix_sync::reap::half`) builds the ports.
+//!
+//! Nothing here is durable. The queue and the answers are memory only; after
+//! a crash or a new tenure the next pass derives everything again from the
+//! condemned list (R3).
+
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
+
+use lunix_format::{CommitSeq, Epoch, SegId};
+use lunix_iface::Result;
+
+use super::commits::{KindMemo, Probe};
+use super::config::RemoteConfig;
+use super::confirm::{self, Evidence};
+use super::epoch::{HighWaterMark, OpenFloor, OrphanRule};
+use super::gate::{self, Authority, Decision, Inputs};
+use super::ports::{
+    Admit, AuthorityRead, CommitKinds, Drained, Gone, Heads, LocalSide, RemoteHalf, RemoteStats,
+    Sender, Settle, SubmitFail, Unsent, WindowFacts,
+};
+use super::queue::{key_of, InFlight};
+use super::vouch::MarkStart;
+use crate::condemned::ObjectRef;
+
+/// What [`RemoteGc::new`] needs.
+pub struct HalfParts {
+    /// The settings in force.
+    pub config: RemoteConfig,
+    /// The owner's authority and window.
+    pub auth: Arc<dyn AuthorityRead>,
+    /// The first id this engine instance could allocate (C4): read once,
+    /// before the first allocation of the process.
+    pub open_floor: OpenFloor,
+    /// The view's monotonic clock when the token was confirmed: a mark that
+    /// began earlier is `MarkStart::Before` (C11, C13).
+    pub confirmed_at: Duration,
+    /// The reaper.
+    pub sender: Arc<dyn Sender>,
+    /// The tier's stage C calls.
+    pub local: Arc<dyn LocalSide>,
+    /// The `ConfirmGone` HEADs.
+    pub heads: Arc<dyn Heads>,
+    /// The commit kinds of the bucket.
+    pub kinds: Arc<dyn CommitKinds>,
+}
+
+/// The remote half.
+pub struct RemoteGc {
+    parts: HalfParts,
+    memo: Mutex<KindMemo>,
+    inflight: InFlight,
+    stats: Mutex<RemoteStats>,
+    #[cfg(feature = "mutate")]
+    off: Option<gate::Gate>,
+}
+
+impl std::fmt::Debug for RemoteGc {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RemoteGc")
+            .field("in_flight", &self.inflight.len())
+            .finish_non_exhaustive()
+    }
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    // No panic point inside the guarded sections: a poisoned lock is still
+    // consistent.
+    m.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+impl RemoteGc {
+    /// A half for one tenure.
+    pub fn new(parts: HalfParts) -> Self {
+        Self {
+            parts,
+            memo: Mutex::new(KindMemo::new()),
+            inflight: InFlight::default(),
+            stats: Mutex::new(RemoteStats::default()),
+            #[cfg(feature = "mutate")]
+            off: None,
+        }
+    }
+
+    /// The half with one condition of rule 3 switched off, for the mutation
+    /// gate (`tests/remote_mutate.rs`). Exists only under the `mutate`
+    /// feature: the shipped build has no switch.
+    #[cfg(feature = "mutate")]
+    #[must_use]
+    pub fn with_gate_off(mut self, gate: gate::Gate) -> Self {
+        self.off = Some(gate);
+        self
+    }
+
+    fn bump(&self, f: impl FnOnce(&mut RemoteStats)) {
+        f(&mut lock(&self.stats));
+    }
+
+    #[cfg(feature = "mutate")]
+    fn decide(&self, i: &Inputs) -> Decision {
+        gate::decide_gated(i, self.off)
+    }
+
+    #[cfg(not(feature = "mutate"))]
+    fn decide(&self, i: &Inputs) -> Decision {
+        gate::decide(i)
+    }
+}
+
+impl RemoteHalf for RemoteGc {
+    fn config(&self) -> RemoteConfig {
+        self.parts.config
+    }
+
+    fn authority(&self) -> Authority {
+        self.parts.auth.authority()
+    }
+
+    fn orphan_rule(&self, mark: HighWaterMark) -> Option<OrphanRule> {
+        // No rule without a confirmed, live token (C4): the phase 1 rule
+        // keeps everything above the mark.
+        match self.parts.auth.authority() {
+            Authority::Confirmed => Some(OrphanRule::new(
+                self.parts.auth.epoch(),
+                self.parts.open_floor,
+                mark,
+            )),
+            Authority::NoToken | Authority::EpochChanged | Authority::NotLive(_) => None,
+        }
+    }
+
+    fn token_epoch(&self) -> Epoch {
+        self.parts.auth.epoch()
+    }
+
+    fn mark_start(&self, started: Duration) -> MarkStart {
+        if started >= self.parts.confirmed_at {
+            MarkStart::AfterEpochConfirmed
+        } else {
+            MarkStart::Before
+        }
+    }
+
+    fn window(&self) -> Option<WindowFacts> {
+        self.parts.auth.window()
+    }
+
+    fn commits_listed(&self) -> bool {
+        self.parts.auth.commits_listed()
+    }
+
+    fn commit_kind(&self, seq: CommitSeq) -> Result<Option<Probe>> {
+        lock(&self.memo).resolve(seq, || self.parts.kinds.probe(seq))
+    }
+
+    fn forget_commit(&self, seq: CommitSeq) {
+        lock(&self.memo).forget(seq);
+    }
+
+    fn admit(&self, obj: ObjectRef, inputs: &Inputs) -> Admit {
+        if let Decision::Defer(c) = self.decide(inputs) {
+            return Admit::Deferred(c);
+        }
+        let Ok(key) = key_of(obj) else {
+            return Admit::Later;
+        };
+        // Recorded before the submit: a key that settles at once is mapped.
+        self.inflight.add(key.clone(), obj);
+        match self.parts.sender.submit(&key) {
+            Ok(()) => Admit::Queued,
+            Err(e) => {
+                self.inflight.drop_key(&key);
+                match e {
+                    SubmitFail::QueueFull => {
+                        self.bump(|s| s.queue_full += 1);
+                        Admit::QueueFull
+                    }
+                    SubmitFail::Closed | SubmitFail::Busy | SubmitFail::NotDeletable => {
+                        Admit::Later
+                    }
+                }
+            }
+        }
+    }
+
+    fn cancel(&self, obj: ObjectRef) -> bool {
+        let Ok(key) = key_of(obj) else {
+            return false;
+        };
+        let cancelled = self.parts.sender.cancel(&key);
+        if cancelled {
+            self.inflight.drop_key(&key);
+        }
+        cancelled
+    }
+
+    fn drain(&self) -> Vec<Drained> {
+        let mut out = Vec::new();
+        for s in self.parts.sender.drain() {
+            let Some(obj) = self.inflight.take(&s.key) else {
+                tracing::warn!(
+                    key = s.key.as_str(),
+                    "gc: the reaper settled a key nobody queued"
+                );
+                continue;
+            };
+            self.bump(|st| match s.settle {
+                Settle::Deleted | Settle::AlreadyGone => st.deleted += 1,
+                Settle::Ambiguous => st.ambiguous += 1,
+                Settle::Unsent(Unsent::Fence) => st.unsent_fence += 1,
+                Settle::Unsent(Unsent::Prep) => st.unsent_prep += 1,
+                Settle::Unsent(Unsent::Cancelled) => st.unsent_cancel += 1,
+                Settle::Unsent(Unsent::Floor) => st.unsent_floor += 1,
+                Settle::Unsent(Unsent::Busy | Unsent::Closed) => st.unsent_busy += 1,
+            });
+            out.push(Drained {
+                obj,
+                settle: s.settle,
+            });
+        }
+        out
+    }
+
+    fn finish_segment(&self, seg: SegId) -> Result<u64> {
+        self.parts.local.unlink_segment(seg)
+    }
+
+    fn clear_mark(&self, obj: ObjectRef) -> bool {
+        match obj {
+            ObjectRef::Segment(s) => self.parts.local.clear_segment_mark(s),
+            ObjectRef::Pack(p) => self.parts.local.clear_pack_mark(p),
+            ObjectRef::Run(_) | ObjectRef::Commit(_) => true,
+        }
+    }
+
+    fn confirm_gone(&self, seg: SegId) -> Gone {
+        let (gone, ev) = confirm::step(&*self.parts.heads, &*self.parts.local, seg);
+        match ev {
+            Evidence::None => {}
+            Evidence::Absent => self.bump(|s| s.gone_confirmed += 1),
+            Evidence::Rerecorded => self.bump(|s| s.gone_rerecorded += 1),
+            Evidence::Failed => self.bump(|s| s.gone_failed += 1),
+        }
+        gone
+    }
+
+    fn forget_scanned(&self, obj: ObjectRef) {
+        self.parts.local.forget_scanned(obj);
+    }
+
+    fn stats(&self) -> RemoteStats {
+        *lock(&self.stats)
+    }
+}

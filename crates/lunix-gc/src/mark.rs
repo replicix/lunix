@@ -248,6 +248,28 @@ pub struct Liveness {
     /// through shared leaves is in `tip_refs`, not here. The engine's shadow
     /// check asserts that no offered segment is in it.
     pub older_refs: BTreeSet<SegId>,
+    /// The object ids (raw) the FULLs of **every pin** name: new segments, map
+    /// packs, index packs and the root pack. Filled only with a remote half
+    /// ([`RemoteMark::pin_names`], K3): the objects a window or `Unpublished`
+    /// FULL names are kept whatever the retained set says, and they come from
+    /// the same `PinSource::roots()` read as the mark's roots (R17).
+    pub pin_names: BTreeSet<u64>,
+    /// The segments of an earlier epoch (below [`RemoteMark::tip_hints_below`])
+    /// that an entry of the **tip root** hints into, with the footer's answer
+    /// for one sampled entry of each (K4, FZ-R1). Filled only with a remote
+    /// half and only by a mark that ran to its end.
+    pub tip_hinted: Vec<crate::remote::vouch::TipHint>,
+}
+
+/// What a mark records for the remote half (K3, K4). The default records
+/// nothing, so a collector without a half marks exactly as in phase 1.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub(crate) struct RemoteMark {
+    /// Record the names of every pinned FULL ([`Liveness::pin_names`]).
+    pub pin_names: bool,
+    /// Record the tip root's hints into segments of an epoch below this one
+    /// ([`Liveness::tip_hinted`]); `None` records none.
+    pub tip_hints_below: Option<u64>,
 }
 
 impl Liveness {
@@ -306,7 +328,9 @@ impl Liveness {
             + self.orphan_holds.len()
             + self.unindexed.len()
             + self.tip_refs.len()
-            + self.older_refs.len())
+            + self.older_refs.len()
+            + self.pin_names.len()
+            + self.tip_hinted.len())
             * 48
             + self.live_packs.len() * 32
             + self.segments.capacity() * std::mem::size_of::<SegmentInfo>()
@@ -383,6 +407,16 @@ pub fn retained_fulls(view: &GcView<'_>) -> Result<Vec<Full>> {
 /// be read or is not a FULL, fails the mark (GC never runs past a root it
 /// cannot resolve).
 pub fn root_set(view: &GcView<'_>) -> Result<(Vec<Root>, BTreeSet<CommitSeq>)> {
+    let (roots, pinned, _) = root_set_named(view, false)?;
+    Ok((roots, pinned))
+}
+
+/// [`root_set`], and with `names` the raw ids every **pinned** FULL names
+/// (K3: also those of a pin whose FULL is retained).
+pub(crate) fn root_set_named(
+    view: &GcView<'_>,
+    names: bool,
+) -> Result<(Vec<Root>, BTreeSet<CommitSeq>, BTreeSet<u64>)> {
     if !view.retained.iter().any(|c| matches!(c, Commit::Full(_))) {
         return Err(Error::invalid("the view retains no FULL commit"));
     }
@@ -399,6 +433,7 @@ pub fn root_set(view: &GcView<'_>) -> Result<(Vec<Root>, BTreeSet<CommitSeq>)> {
     // The tip first: later roots mostly share its subtrees.
     roots.sort_by_key(|r| std::cmp::Reverse(r.seq));
     let mut pinned = BTreeSet::new();
+    let mut pin_names = BTreeSet::new();
     for pin in view.pins.roots()? {
         pinned.insert(pin.commit_seq);
         // Test control: the commit stays, its map is not a root.
@@ -411,10 +446,22 @@ pub fn root_set(view: &GcView<'_>) -> Result<(Vec<Root>, BTreeSet<CommitSeq>)> {
         }
         let bytes = view.commits.get(pin.commit_seq)?;
         match view.commit_codec.open_commit(pin.commit_seq, &bytes)? {
-            Commit::Full(f) => roots.push(Root {
-                seq: pin.commit_seq,
-                root: f.map_root,
-            }),
+            Commit::Full(f) => {
+                if names {
+                    pin_names.extend(
+                        f.new_segments
+                            .iter()
+                            .chain(&f.map_packs)
+                            .chain(&f.index_packs)
+                            .chain(f.map_root.pack.iter())
+                            .map(|id| id.raw()),
+                    );
+                }
+                roots.push(Root {
+                    seq: pin.commit_seq,
+                    root: f.map_root,
+                });
+            }
             _ => {
                 return Err(Error::Unsupported {
                     what: "a pin on a commit that is not a FULL",
@@ -422,7 +469,7 @@ pub fn root_set(view: &GcView<'_>) -> Result<(Vec<Root>, BTreeSet<CommitSeq>)> {
             }
         }
     }
-    Ok((roots, pinned))
+    Ok((roots, pinned, pin_names))
 }
 
 #[derive(Debug)]
@@ -440,6 +487,11 @@ enum Stage {
     },
     /// Footers of the dead segments, read for the pending orphan ids.
     Hold {
+        segs: Vec<SegId>,
+        next: usize,
+    },
+    /// The footers of the segments the tip root hints into (K4).
+    TipHints {
         segs: Vec<SegId>,
         next: usize,
     },
@@ -633,6 +685,11 @@ pub(crate) struct Mark {
     orphan_overflow: BTreeSet<SegId>,
     /// `MAX_ORPHAN_IDS` (a field so a test can lower it).
     max_orphan_ids: usize,
+    /// What the mark records for the remote half (default: nothing).
+    remote: RemoteMark,
+    /// One sampled entry of the tip root per segment of an earlier epoch
+    /// (K4): the hint and the entry's id prefix.
+    tip_samples: BTreeMap<SegId, (Hint, IdPrefix)>,
 }
 
 /// Pending orphan ids a mark keeps (about 100 bytes each). Beyond it the
@@ -661,6 +718,8 @@ impl Mark {
             orphan_ids: BTreeMap::new(),
             orphan_overflow: BTreeSet::new(),
             max_orphan_ids: MAX_ORPHAN_IDS,
+            remote: RemoteMark::default(),
+            tip_samples: BTreeMap::new(),
             footers: FooterCache::new(CacheBytes::new(cfg.footer_cache_bytes)),
             cfg,
             stage: Stage::Init,
@@ -687,6 +746,13 @@ impl Mark {
             out: Liveness::default(),
             init_tip: None,
         }
+    }
+
+    /// Records what the remote half needs (K3, K4). Call before the first
+    /// unit.
+    pub(crate) fn with_remote(mut self, remote: RemoteMark) -> Self {
+        self.remote = remote;
+        self
     }
 
     /// The tip the mark pinned its roots at, once, after the unit that did it.
@@ -723,7 +789,9 @@ impl Mark {
                 root_hashes,
                 ..
             } => (new_leaves.capacity() + root_hashes.capacity()) * 32,
-            Stage::Finish { segs, .. } | Stage::Hold { segs, .. } => segs.capacity() * 8,
+            Stage::Finish { segs, .. }
+            | Stage::Hold { segs, .. }
+            | Stage::TipHints { segs, .. } => segs.capacity() * 8,
             _ => 0,
         };
         (self.seen.capacity() + self.skip.capacity()) * 40
@@ -820,7 +888,7 @@ impl Mark {
             (None, Stage::Nodes) => 1,
             (None, Stage::Leaves { .. }) => 2,
             (None, Stage::Finish { .. }) => 3,
-            (None, Stage::Hold { .. }) => 4,
+            (None, Stage::Hold { .. } | Stage::TipHints { .. }) => 4,
             (None, Stage::Done) => 5,
         };
         let t0 = std::time::Instant::now();
@@ -865,9 +933,10 @@ impl Mark {
         match std::mem::replace(&mut self.stage, Stage::Done) {
             Stage::Init => {
                 self.out.started = view.clock.monotonic();
-                let (roots, pinned) = root_set(view)?;
+                let (roots, pinned, pin_names) = root_set_named(view, self.remote.pin_names)?;
                 self.out.roots = roots;
                 self.out.pinned = pinned;
+                self.out.pin_names = pin_names;
                 self.out.segments = view.segments.list()?;
                 self.out.segments.sort_unstable_by_key(|x| x.seg);
                 self.out.packs = view.packs.list_packs()?;
@@ -1010,6 +1079,9 @@ impl Mark {
                             self.note_older_refs();
                         }
                     }
+                    if self.root_idx == 0 {
+                        self.sample_tip_hints();
+                    }
                     self.resolve(view)?;
                     let n = batch.len();
                     self.stage = Stage::Leaves {
@@ -1038,9 +1110,7 @@ impl Mark {
                     return Ok(false);
                 }
                 if self.orphan_ids.is_empty() && self.orphan_overflow.is_empty() {
-                    self.finish()?;
-                    self.stage = Stage::Done;
-                    return Ok(true);
+                    return self.end_or_tip_hints();
                 }
                 // The segments the judge may delete (`live_bytes == 0`); an
                 // unnamed output is kept by its own rule and needs no hold.
@@ -1064,6 +1134,19 @@ impl Mark {
                 }
                 if next < segs.len() {
                     self.stage = Stage::Hold { segs, next };
+                    return Ok(false);
+                }
+                return self.end_or_tip_hints();
+            }
+            Stage::TipHints { segs, mut next } => {
+                let end = segs.len().min(next + HOLD_FOOTERS_PER_UNIT);
+                while next < end {
+                    let seg = segs[next];
+                    next += 1;
+                    self.confirm_tip_hint(view, seg);
+                }
+                if next < segs.len() {
+                    self.stage = Stage::TipHints { segs, next };
                     return Ok(false);
                 }
                 self.finish()?;
@@ -2116,6 +2199,62 @@ impl Mark {
         self.out.live_count = self.out.live_count.saturating_sub(n as u64) + kept;
         self.out.seg_live.insert(seg, bytes);
         n
+    }
+
+    /// Samples one entry per segment of an earlier epoch from the walked batch
+    /// of the tip root (K4). The segments are few next to the entries: the
+    /// map's cost is the walk, which the mark does anyway.
+    fn sample_tip_hints(&mut self) {
+        let Some(below) = self.remote.tip_hints_below else {
+            return;
+        };
+        for (_, e) in &self.refs {
+            let hint = entry_hint(e);
+            if hint.seg.epoch() < below {
+                self.tip_samples.entry(hint.seg).or_insert((hint, e.prefix));
+            }
+        }
+    }
+
+    /// The last unit: the tip's hints are confirmed against footers when the
+    /// half asked for them (K4), else the mark ends.
+    fn end_or_tip_hints(&mut self) -> Result<bool> {
+        if self.tip_samples.is_empty() {
+            self.finish()?;
+            self.stage = Stage::Done;
+            return Ok(true);
+        }
+        let segs: Vec<SegId> = self.tip_samples.keys().copied().collect();
+        self.stage = Stage::TipHints { segs, next: 0 };
+        Ok(false)
+    }
+
+    /// One sampled entry of the tip root against the footer of its segment:
+    /// `Confirmed` only when the authenticated footer holds an id that starts
+    /// with the entry's prefix at exactly the hinted offset. A footer that
+    /// cannot be read, or is absent, is `NotConfirmed` (the segment is then
+    /// not vouched: a cost, never a loss).
+    fn confirm_tip_hint(&mut self, view: &GcView<'_>, seg: SegId) {
+        use crate::remote::vouch::{FooterCheck, TipHint};
+        let Some((hint, prefix)) = self.tip_samples.get(&seg).copied() else {
+            return;
+        };
+        let confirmed = match self.footers.get(view.segments, seg) {
+            Ok(Some(f)) => f.id_at(&hint).is_some_and(|id| prefix.matches(&id)),
+            Ok(None) => false,
+            Err(e) => {
+                tracing::warn!(seg = seg.raw(), error = %e, "gc mark: a tip hint's footer did not read; the segment is not vouched");
+                false
+            }
+        };
+        self.out.tip_hinted.push(TipHint {
+            seg,
+            footer: if confirmed {
+                FooterCheck::Confirmed
+            } else {
+                FooterCheck::NotConfirmed
+            },
+        });
     }
 
     fn finish(&mut self) -> Result<()> {
