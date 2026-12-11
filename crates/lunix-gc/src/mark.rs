@@ -2497,18 +2497,21 @@ fn id_bucket_bits(budget: usize) -> u32 {
     buckets.ilog2()
 }
 
-/// Real microseconds since `t0` (the B2 counters).
 /// An index that cannot answer a prefix lookup on a volume that has id
 /// prefixes is a wiring fault, not "no candidates": reading it as empty would
 /// leave the last copy of a chunk unreferenced and delete it. `Corrupt`, not
 /// `Unsupported`: the engine drops an `Unsupported` collector error silently.
 fn prefix_unsupported() -> Error {
+    tracing::error!(
+        "gc mark: the index cannot answer a prefix lookup on a volume with id prefixes"
+    );
     Error::Corrupt {
         what: "index",
         detail: "prefix lookup unsupported on a volume with id prefixes",
     }
 }
 
+/// Real microseconds since `t0` (the B2 counters).
 fn micros(t0: std::time::Instant) -> u64 {
     u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX)
 }
@@ -2958,6 +2961,10 @@ mod tests {
             let (m, res) = stale_pass_over(&s, Some(&ix), &[], &recs, 4);
             let err = res.expect_err(name);
             assert_eq!(err.kind(), ErrorKind::Corrupt, "{name}: {err}");
+            assert!(
+                err.to_string().contains("prefix lookup unsupported"),
+                "{name}: {err}"
+            );
             assert_eq!(m.out.unresolved, 0, "{name}: nothing counted unresolved");
         }
         // The per-entry path.
@@ -2971,6 +2978,10 @@ mod tests {
             .with_index_view(&ix, |v| m.stale(v, &unknown, hint, 0))
             .expect_err("per-entry stale");
         assert_eq!(err.kind(), ErrorKind::Corrupt, "{err}");
+        assert!(
+            err.to_string().contains("prefix lookup unsupported"),
+            "{err}"
+        );
         assert_eq!(m.out.unresolved, 0, "per-entry: nothing counted unresolved");
     }
 

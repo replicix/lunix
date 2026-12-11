@@ -873,6 +873,10 @@ mod tests {
         let err = resolve_one(&lean, &Facts::default(), false, &e, &mut live)
             .expect_err("a stale hint over an index that cannot resolve it");
         assert_eq!(err.kind(), ErrorKind::Corrupt, "{err}");
+        assert!(
+            err.to_string().contains("prefix lookup unsupported"),
+            "{err}"
+        );
         assert!(live.is_empty(), "nothing was counted live");
     }
 }

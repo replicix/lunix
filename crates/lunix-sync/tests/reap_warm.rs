@@ -284,6 +284,10 @@ fn an_index_that_cannot_answer_a_prefix_fails_the_mark_and_loses_nothing() {
     let (gc, res) = mark_over(&mut v, &ix);
     let err = res.expect_err("the mark must not pass over an index that cannot resolve a prefix");
     assert_eq!(err.kind(), ErrorKind::Corrupt, "{err}");
+    assert!(
+        err.to_string().contains("prefix lookup unsupported"),
+        "{err}"
+    );
     assert!(listed(&v).contains(&t), "T stays listed");
     assert!(
         !gc.condemned().contains(&ObjectRef::Segment(t)),

@@ -42,9 +42,11 @@ fn by_hint(facts: &Facts, id_len: IdLen, e: &EntryRec) -> Option<Found> {
     })
 }
 
-fn by_index(facts: &Facts, view: &IndexView, e: &EntryRec) -> Option<Found> {
-    let cands = view.idx.get_by_prefix(&e.prefix).ok()?;
-    cands.into_iter().find_map(|c| {
+/// The copy the index names for the entry's prefix, confirmed against the
+/// footer; an index that cannot answer is an error, not "no copy".
+fn by_index(facts: &Facts, view: &IndexView, e: &EntryRec) -> lunix_iface::Result<Option<Found>> {
+    let cands = view.idx.get_by_prefix(&e.prefix)?;
+    Ok(cands.into_iter().find_map(|c| {
         if !e.prefix.matches(&c.id) {
             return None;
         }
@@ -60,7 +62,7 @@ fn by_index(facts: &Facts, view: &IndexView, e: &EntryRec) -> Option<Found> {
             seg: c.hint.seg,
             off: c.hint.off,
         })
-    })
+    }))
 }
 
 fn same(a: &EntryRec, b: &EntryRec) -> bool {
@@ -88,10 +90,16 @@ impl Ctx<'_> {
             return Some(f);
         }
         // A stale hint: the index, confirmed against the full id.
-        let found = if self.id_len == IdLen::Zero {
-            None
-        } else {
-            self.view.and_then(|v| by_index(self.facts, v, e))
+        let mut index_error = None;
+        let found = match self.view {
+            Some(v) if self.id_len != IdLen::Zero => match by_index(self.facts, v, e) {
+                Ok(f) => f,
+                Err(err) => {
+                    index_error = Some(err);
+                    None
+                }
+            },
+            _ => None,
         };
         let where_ = format!(
             "chunk {} names segment {:016x} offset {}",
@@ -110,7 +118,9 @@ impl Ctx<'_> {
                 let rb = self
                     .rebuilt
                     .get_or_insert_with(|| indexcheck::rebuilt(s, facts));
-                let ok = rb.as_ref().is_some_and(|v| by_index(facts, v, e).is_some());
+                let ok = rb
+                    .as_ref()
+                    .is_some_and(|v| matches!(by_index(facts, v, e), Ok(Some(_))));
                 if !ok {
                     sink.push(Finding::new(
                         code::INDEX_INVARIANT,
@@ -130,7 +140,12 @@ impl Ctx<'_> {
                 sink.push(Finding::new(
                     code::MAP_ENTRY_UNRESOLVED,
                     format!("segments/{:016x}.seg", e.seg.raw()),
-                    format!("{where_}: {why}, and the index has no copy"),
+                    match &index_error {
+                        Some(err) => {
+                            format!("{where_}: {why}, and the index cannot be asked: {err}")
+                        }
+                        None => format!("{where_}: {why}, and the index has no copy"),
+                    },
                 ));
                 None
             }
