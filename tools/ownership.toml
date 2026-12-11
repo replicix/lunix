@@ -1450,6 +1450,9 @@ paths = [
   "crates/lunix-s3/src/config.rs",
   # Review 47 N8: refuse lunix-gc/mutate in lunixd builds.
   "tools/check-features.sh",
+  # Run F: the committed fixture for the mutate refusal (review 47 N8).
+  "tools/tests/run.sh",
+  "tools/tests/fixtures/**",
 ]
 
 # M2b: the widening of the model (same crate as `model`, plus its report).
