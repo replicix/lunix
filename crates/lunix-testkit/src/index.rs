@@ -309,11 +309,16 @@ impl MemIndex {
 
 impl ChunkIndex for MemIndex {
     fn set_dedup_scope(&self, epoch: u64) {
-        self.scope.fetch_max(epoch, Ordering::SeqCst);
+        // As `LsmIndex`: a real raise drops the vouch of the earlier scope.
+        let mut vouched = lock(&self.vouched);
+        if self.scope.fetch_max(epoch, Ordering::SeqCst) < epoch {
+            vouched.clear();
+        }
     }
 
     fn vouch_for_dedup(&self, segs: &[SegId]) {
-        lock(&self.vouched).extend(segs.iter().copied());
+        // Replace, not add (see `LsmIndex`).
+        *lock(&self.vouched) = segs.iter().copied().collect();
     }
 
     fn dedup_scope(&self) -> u64 {
@@ -584,12 +589,19 @@ impl ChunkIndex for MemIndex {
 
     fn get_for_dedup(&self, id: &ChunkId) -> Result<Option<DedupHit>> {
         self.faults.alive()?;
-        let st = lock(&self.state);
-        Ok(st.live.get(id).and_then(|l| {
-            (!st.image.condemned.contains(&l.hint.seg.raw())).then_some(DedupHit {
-                hint: l.hint,
-                confirm: l.confirm,
+        let hit = {
+            let st = lock(&self.state);
+            st.live.get(id).and_then(|l| {
+                (!st.image.condemned.contains(&l.hint.seg.raw())).then_some(DedupHit {
+                    hint: l.hint,
+                    confirm: l.confirm,
+                })
             })
+        };
+        // The gate of `LsmIndex::get_for_dedup`, on the copy answered.
+        Ok(hit.filter(|h| {
+            let vouched = lock(&self.vouched);
+            h.hint.seg.epoch() >= self.scope.load(Ordering::SeqCst) || vouched.contains(&h.hint.seg)
         }))
     }
 

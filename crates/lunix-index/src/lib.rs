@@ -178,7 +178,8 @@ pub struct LsmIndex {
     /// The dedup scope (`ChunkIndex::set_dedup_scope`): memory only.
     scope: AtomicU64,
     /// The segments vouched for dedup (`ChunkIndex::vouch_for_dedup`): memory
-    /// only. A leaf lock: never held while taking another.
+    /// only, the set of the last mark. A leaf lock: never held while taking
+    /// another.
     vouched: Mutex<BTreeSet<SegId>>,
 }
 
@@ -1062,16 +1063,24 @@ impl LsmIndex {
 
 impl ChunkIndex for LsmIndex {
     fn set_dedup_scope(&self, epoch: u64) {
-        // `fetch_max` is the only writer: the scope never falls. SeqCst, as
-        // nothing here argues for less.
-        self.scope.fetch_max(epoch, Ordering::SeqCst);
+        // The vouch belongs to one scope: a mark of an earlier scope proves
+        // nothing about a later tenure, so a real raise drops it. Under the
+        // vouch lock, so a lookup sees the new scope with the emptied set,
+        // never the new scope with the old set. `fetch_max` is the only
+        // writer: the scope never falls. SeqCst, as nothing here argues for
+        // less.
+        let mut vouched = self.vouched.lock().unwrap_or_else(|p| p.into_inner());
+        if self.scope.fetch_max(epoch, Ordering::SeqCst) < epoch {
+            vouched.clear();
+        }
     }
 
     fn vouch_for_dedup(&self, segs: &[SegId]) {
-        self.vouched
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .extend(segs.iter().copied());
+        // Replace, not add: the set is what one tip root hinted into at one
+        // mark. A later tip that stopped hinting into a segment is no
+        // evidence for it, and the mark may then judge it dead.
+        let mut vouched = self.vouched.lock().unwrap_or_else(|p| p.into_inner());
+        *vouched = segs.iter().copied().collect();
     }
 
     fn dedup_scope(&self) -> u64 {
@@ -1449,10 +1458,22 @@ impl ChunkIndex for LsmIndex {
     }
 
     fn get_for_dedup(&self, id: &ChunkId) -> Result<Option<DedupHit>> {
-        let g = self.rd();
-        Ok(resolve(&g, id)?
-            .filter(|(h, _)| !g.condemned.contains(&h.seg))
-            .map(|(hint, confirm)| DedupHit { hint, confirm }))
+        let hit = {
+            let g = self.rd();
+            resolve(&g, id)?
+                .filter(|(h, _)| !g.condemned.contains(&h.seg))
+                .map(|(hint, confirm)| DedupHit { hint, confirm })
+        };
+        // The gate tests the segment of the copy this index answered, not the
+        // chunk id: a hit passes only when the copy is of the scope's epoch or
+        // later, or the tip itself hinted into that very segment (M2). The
+        // vouch lock is taken after the read guard is gone (it is a leaf).
+        Ok(hit.filter(|h| {
+            let vouched = self.vouched.lock().unwrap_or_else(|p| p.into_inner());
+            // The scope is read under the lock `set_dedup_scope` holds while
+            // it raises it and clears the set.
+            h.hint.seg.epoch() >= self.scope.load(Ordering::SeqCst) || vouched.contains(&h.hint.seg)
+        }))
     }
 
     fn get(&self, id: &ChunkId) -> Result<Option<IndexedChunk>> {
