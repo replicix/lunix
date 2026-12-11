@@ -434,6 +434,13 @@ impl Authority {
         &self.0.me
     }
 
+    /// The clock the lease runs on. A remote delete compares this timeline
+    /// with the backend's, so the reaper refuses a backend built on another
+    /// clock (M14 N3).
+    pub fn clock(&self) -> &Arc<dyn Clock> {
+        &self.0.clock
+    }
+
     /// The timing constants this authority runs with.
     pub fn config(&self) -> LeaseConfig {
         self.0.cfg
