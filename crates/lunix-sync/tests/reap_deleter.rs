@@ -922,7 +922,11 @@ fn commit_delete_with_an_unreadable_floor_is_unsent() {
     let report = r
         .delete_batch(&fence, &keys_of(&[commit_key(4)]))
         .expect("report");
-    assert_eq!(report.deleted.len(), 1, "the control: a readable floor sends");
+    assert_eq!(
+        report.deleted.len(),
+        1,
+        "the control: a readable floor sends"
+    );
     assert_eq!(rig.deletes(), 1);
     // The floor does not read.
     dir.faults().kill();
@@ -930,7 +934,10 @@ fn commit_delete_with_an_unreadable_floor_is_unsent() {
         .delete_batch(&fence, &keys_of(&[commit_key(5)]))
         .expect("report");
     assert_eq!(report.unsent, keys_of(&[commit_key(5)]));
-    assert!(rig.exists(&commit_key(5)), "the commit is still in the bucket");
+    assert!(
+        rig.exists(&commit_key(5)),
+        "the commit is still in the bucket"
+    );
     assert_eq!(rig.deletes(), 1, "no second request left");
     assert_eq!(r.stats().unsent_floor, 1);
 }

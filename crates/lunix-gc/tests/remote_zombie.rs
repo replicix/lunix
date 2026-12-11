@@ -319,6 +319,10 @@ fn phase1_history_two_takeovers_orphan_entries_resolve() {
     w.v.commit().expect("commit");
     let t = w.v.hint(10).seg;
     assert_ne!(s, t);
+    // Chunk 10 moves on: from now on T's extent is referenced only through
+    // chunk 0's stale hint, resolved by the index.
+    w.v.write(10, 77);
+    w.v.commit().expect("commit");
     // Enough FULLs that the one naming S is no root under any retention rule.
     for seed in 6..10 {
         w.v.write(11, seed);
