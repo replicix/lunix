@@ -6,12 +6,16 @@
 //! | `Prep` | [`TierPrep`]: `retire_cache` or `retire_pack` before the send, `delete_sent` at the send, `cancel_delete` for an unsent key | RC1, O1 to O5, O9, O16 |
 //! | `Sender` | [`ReaperSender`] | RC10 to RC13, RC15 |
 //! | `LocalSide` | [`TierLocal`]: `unlink_local`, the two mark clears, `mark_remote`, the scan set | O5 to O7, RC14, S4 |
-//! | `Heads` | [`HeadWorker`]: one HEAD thread; a 404 retires the tier's cache first (O12) | K5, RC10 |
+//! | `Heads` | [`HeadWorker`]: one HEAD thread; a 404 retires the tier's cache first (O12), a 200 re-records the segment there (S3) | K5, RC10 |
+//! | `KindReads` | [`KindWorker`]: the commit-kind GETs on one thread, stopping at the first error (M2) | C8, RC10 |
+//! | `BucketCommits` | [`CachedCommits`]: the bucket's commits read off the mutex, served from a memo | RC22, M2 |
 //! | `AuthorityRead` | [`LeaseView`]: the token, the lease, the window of the last `PublishRoots` read, the scan's `commits` | RC4, RC8, RC9 |
 //!
-//! [`build_half`] assembles them and refuses to build unless the index
-//! dedups at the token's epoch (E-a, RC21): no reaper starts on an index
-//! opened at scope 0.
+//! [`build_half`] assembles them and **refuses** unless the index dedups at
+//! exactly the token's epoch (E-a, RC21, review 47 M3). It never raises the
+//! scope: the engine does, at open and at every arm of the switch, before
+//! destage runs (M16). The half itself cannot be built without the
+//! [`DedupProof`] this check gives.
 //!
 //! The adapter does not own the [`Reaper`] (the worker would join itself):
 //! the wiring keeps it and gives the [`ReaperSender`] a share (RC2). The
@@ -25,17 +29,17 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use lunix_cache::tier::{TieredPacks, TieredSegments};
-use lunix_format::{Epoch, ObjId, PackId, SegId};
+use lunix_format::{CommitSeq, Epoch, ObjId, PackId, SegId};
 use lunix_gc::condemned::{ObjectRef, MAX_ENTRIES};
 use lunix_gc::remote::commit_store::{BucketCommits, ScannedCommits};
 use lunix_gc::remote::config::RemoteConfig;
 use lunix_gc::remote::epoch::OpenFloor;
 use lunix_gc::remote::gate::Authority as GateAuthority;
-use lunix_gc::remote::half::{HalfParts, RemoteGc};
+use lunix_gc::remote::half::{DedupProof, HalfParts, RemoteGc};
 use lunix_gc::remote::packs::ScannedPacks;
 use lunix_gc::remote::ports::{
-    AuthorityRead, CommitKinds, HeadAnswer, Heads, LocalSide, OwnEpoch, Sender, Settle, Settled,
-    SubmitFail, Unsent as GcUnsent, WindowFacts,
+    AuthorityRead, CommitKinds, HeadAnswer, Heads, KindAnswer, KindReads, LocalSide, OwnEpoch,
+    Sender, Settle, Settled, SubmitFail, Unsent as GcUnsent, WindowFacts,
 };
 use lunix_gc::remote::queue::key_of;
 use lunix_iface::gc::{RemoteKey, RemoteObjects};
@@ -47,7 +51,7 @@ use super::keys::{classify, Kind};
 use super::scan::Scanner;
 use super::window::PublishRoots;
 use super::{Outcome, Prep, ReapError, ReapPoints, Reaper, SubmitError, Unsent};
-use crate::chain::{EpochConfirmed, RemoteCommitStore};
+use crate::chain::{Claimed, RemoteCommitStore};
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|p| p.into_inner())
@@ -190,7 +194,12 @@ impl Prep for TierPrep {
         if let Some(p) = classify(key.as_str()) {
             if p.kind == Kind::Segment {
                 if let Ok(seg) = id_of(p.raw) {
-                    let _ = self.tier.cancel_delete(seg);
+                    if !self.tier.cancel_delete(seg) {
+                        tracing::debug!(
+                            seg = seg.raw(),
+                            "gc: a sent delete mark stays (cancel refused)"
+                        );
+                    }
                 }
             }
         }
@@ -200,7 +209,6 @@ impl Prep for TierPrep {
 /// The reaper as the collector's [`Sender`].
 pub struct ReaperSender {
     reaper: Arc<Reaper>,
-    cancel_bound: Duration,
 }
 
 impl std::fmt::Debug for ReaperSender {
@@ -210,13 +218,11 @@ impl std::fmt::Debug for ReaperSender {
 }
 
 impl ReaperSender {
-    /// A sender over `reaper`; `cancel` waits at most `cancel_bound` for the
-    /// key's result slot (RC11: the backend's `delete_timeout`).
-    pub fn new(reaper: Arc<Reaper>, cancel_bound: Duration) -> Self {
-        Self {
-            reaper,
-            cancel_bound,
-        }
+    /// A sender over `reaper`. Nothing under the coordinator mutex waits for
+    /// the reaper: `cancel` sets the flag and the key's result is drained
+    /// like any other (review 47 M1, S4).
+    pub fn new(reaper: Arc<Reaper>) -> Self {
+        Self { reaper }
     }
 }
 
@@ -248,8 +254,12 @@ impl Sender for ReaperSender {
             })
     }
 
-    fn cancel(&self, key: &RemoteKey) -> bool {
-        self.reaper.cancel_and_wait(key, self.cancel_bound)
+    fn cancel(&self, key: &RemoteKey) {
+        let _ = self.reaper.cancel(key);
+    }
+
+    fn settled_elsewhere(&self, key: &RemoteKey) {
+        self.reaper.settled_elsewhere(key);
     }
 
     fn drain(&self) -> Vec<Settled> {
@@ -301,9 +311,6 @@ impl LocalSide for TierLocal {
     }
     fn clear_pack_mark(&self, pack: PackId) -> bool {
         self.tier.clear_pack_mark(pack)
-    }
-    fn mark_remote(&self, seg: SegId, size: u64) -> Result<()> {
-        self.tier.mark_remote(seg, size)
     }
     fn forget_scanned(&self, obj: ObjectRef) {
         match key_of(obj) {
@@ -359,7 +366,13 @@ impl HeadWorker {
                                     HeadAnswer::Failed
                                 }
                             },
-                            Ok(Some(size)) => HeadAnswer::Present(size),
+                            Ok(Some(size)) => match tier.mark_remote(seg, size) {
+                                Ok(()) => HeadAnswer::Present,
+                                Err(e) => {
+                                    tracing::warn!(seg = seg.raw(), error = %e, "gc: a segment still in the bucket was not re-recorded");
+                                    HeadAnswer::Failed
+                                }
+                            },
                             Err(e) => {
                                 tracing::warn!(seg = seg.raw(), error = %e, "gc: the HEAD of an unlisted segment failed");
                                 HeadAnswer::Failed
@@ -417,7 +430,7 @@ impl Drop for HeadWorker {
 
 /// The owner's authority, the window of the last roots read and the scan.
 pub struct LeaseView {
-    token: Arc<EpochConfirmed>,
+    claimed: Arc<Claimed>,
     auth: Arc<dyn AuthorityState>,
     roots: Arc<PublishRoots>,
     scanner: Arc<Scanner>,
@@ -433,13 +446,13 @@ impl LeaseView {
     /// A view for one tenure. `roots` is the one `PublishRoots` of the tenure
     /// (RC7): its `latest()` is the mark's own read (RC8, RC9).
     pub fn new(
-        token: Arc<EpochConfirmed>,
+        claimed: Arc<Claimed>,
         auth: Arc<dyn AuthorityState>,
         roots: Arc<PublishRoots>,
         scanner: Arc<Scanner>,
     ) -> Self {
         Self {
-            token,
+            claimed,
             auth,
             roots,
             scanner,
@@ -449,14 +462,14 @@ impl LeaseView {
 
 impl OwnEpoch for LeaseView {
     fn epoch(&self) -> Epoch {
-        self.token.epoch()
+        self.claimed.token().epoch()
     }
 }
 
 impl AuthorityRead for LeaseView {
     fn authority(&self) -> GateAuthority {
         GateAuthority::read(
-            Some(self.token.epoch()),
+            Some(self.claimed.token().epoch()),
             self.auth.epoch(),
             self.auth.fence(),
         )
@@ -491,31 +504,30 @@ pub struct HalfWiring {
     pub local: Arc<TierLocal>,
     /// The confirm-gone HEADs.
     pub heads: Arc<HeadWorker>,
-    /// The commit kinds of the bucket (`BucketKinds`).
-    pub kinds: Arc<dyn CommitKinds>,
+    /// The commit-kind reads ([`KindWorker`]).
+    pub kinds: Arc<KindWorker>,
 }
 
-/// Builds the remote half. Raises the index's dedup scope to the token's
-/// epoch and refuses when it is still below it (E-a): a volume with a
-/// backend never reaches `get_for_dedup` below its lease epoch once a reaper
-/// can start.
+/// Builds the remote half. It **checks** that the index dedups at exactly
+/// the token's epoch and never raises the scope (E-a, review 44 S1, review 47
+/// M3): a volume with a backend that reached `get_for_dedup` below its lease
+/// epoch cannot be repaired by a later raise. The engine sets the scope from
+/// the lease of this open and at every arm of the switch, before destage
+/// runs (M16).
 ///
 /// # Errors
-/// [`ReapError::DedupScope`] when the index cannot dedup at the token's epoch.
+/// [`ReapError::DedupScope`] when the scope is not the token's epoch.
 pub fn build_half(
     index: &dyn ChunkIndex,
     w: HalfWiring,
 ) -> std::result::Result<RemoteGc, ReapError> {
     let epoch = w.lease.epoch();
-    index.set_dedup_scope(epoch.0);
-    let scope = index.dedup_scope();
-    if scope < epoch.0 {
-        return Err(ReapError::DedupScope {
-            scope,
-            epoch: epoch.0,
-        });
-    }
+    let scope = DedupProof::check(index, epoch).map_err(|e| ReapError::DedupScope {
+        scope: e.scope,
+        epoch: e.epoch,
+    })?;
     Ok(RemoteGc::new(HalfParts {
+        scope,
         config: w.config,
         auth: w.lease,
         open_floor: w.open_floor,
@@ -525,6 +537,147 @@ pub fn build_half(
         heads: w.heads,
         kinds: w.kinds,
     }))
+}
+
+#[derive(Default)]
+struct KindState {
+    asked: BTreeSet<u64>,
+    answers: BTreeMap<u64, KindAnswer>,
+}
+
+/// The commit-kind GETs on one thread of their own (M2, RC10). After the
+/// first failed read the requests still queued are dropped, so they can be
+/// asked again later: every higher commit waits behind the failure anyway.
+pub struct KindWorker {
+    tx: Mutex<Option<SyncSender<CommitSeq>>>,
+    state: Arc<Mutex<KindState>>,
+    join: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl std::fmt::Debug for KindWorker {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("KindWorker").finish_non_exhaustive()
+    }
+}
+
+impl KindWorker {
+    /// Starts the thread over `kinds` (`BucketKinds`).
+    ///
+    /// # Errors
+    /// The thread could not start.
+    pub fn start(kinds: Arc<dyn CommitKinds>) -> Result<Self> {
+        let (tx, rx) = sync_channel::<CommitSeq>(MAX_ENTRIES as usize);
+        let state = Arc::new(Mutex::new(KindState::default()));
+        let st = Arc::clone(&state);
+        let join = std::thread::Builder::new()
+            .name("gc-commit-kinds".into())
+            .spawn(move || {
+                for seq in rx.iter() {
+                    let answer = match kinds.probe(seq) {
+                        Ok(Some(p)) => KindAnswer::Known(p),
+                        Ok(None) => KindAnswer::Gone,
+                        Err(e) => {
+                            tracing::warn!(seq = seq.0, error = %e, "gc: a commit's kind did not read");
+                            // Every request still queued is dropped, not
+                            // answered: asked again by a later mark.
+                            let mut g = lock(&st);
+                            for later in rx.try_iter() {
+                                g.asked.remove(&later.0);
+                            }
+                            KindAnswer::Failed
+                        }
+                    };
+                    let mut g = lock(&st);
+                    g.asked.remove(&seq.0);
+                    g.answers.insert(seq.0, answer);
+                }
+            })
+            .map_err(Error::Io)?;
+        Ok(Self {
+            tx: Mutex::new(Some(tx)),
+            state,
+            join: Mutex::new(Some(join)),
+        })
+    }
+}
+
+impl KindReads for KindWorker {
+    fn request(&self, seq: CommitSeq) {
+        {
+            let mut g = lock(&self.state);
+            if g.asked.contains(&seq.0) || g.answers.contains_key(&seq.0) {
+                return;
+            }
+            g.asked.insert(seq.0);
+        }
+        let sent = match lock(&self.tx).as_ref() {
+            Some(tx) => tx.try_send(seq),
+            None => Err(TrySendError::Disconnected(seq)),
+        };
+        if sent.is_err() {
+            lock(&self.state).asked.remove(&seq.0);
+        }
+    }
+
+    fn take(&self, seq: CommitSeq) -> Option<KindAnswer> {
+        lock(&self.state).answers.remove(&seq.0)
+    }
+}
+
+impl Drop for KindWorker {
+    fn drop(&mut self) {
+        lock(&self.tx).take();
+        if let Some(j) = lock(&self.join).take() {
+            if j.join().is_err() {
+                tracing::error!("gc: the commit-kind thread panicked");
+            }
+        }
+    }
+}
+
+/// The bucket's commit objects, read off the coordinator mutex and kept for
+/// the tenure (commits are immutable): what `RemoteCommits::get` serves for a
+/// commit only the bucket holds (RC22, M2).
+pub struct CachedCommits {
+    store: RemoteCommitStore,
+    memo: Mutex<BTreeMap<u64, Vec<u8>>>,
+}
+
+impl std::fmt::Debug for CachedCommits {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CachedCommits").finish_non_exhaustive()
+    }
+}
+
+impl CachedCommits {
+    /// A memo over `store`.
+    pub fn new(store: RemoteCommitStore) -> Self {
+        Self {
+            store,
+            memo: Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    /// Reads commit `seq` from the bucket and keeps it. **Blocking**: the
+    /// wiring calls it from a thread of its own, never under the coordinator
+    /// mutex, for every window commit before the first mark (RC9).
+    ///
+    /// # Errors
+    /// The bucket's error; nothing is kept.
+    pub fn warm(&self, seq: CommitSeq) -> Result<()> {
+        if lock(&self.memo).contains_key(&seq.0) {
+            return Ok(());
+        }
+        let bytes = lunix_iface::store::CommitStore::get(&self.store, seq)?;
+        lock(&self.memo).insert(seq.0, bytes);
+        Ok(())
+    }
+}
+
+impl BucketCommits for CachedCommits {
+    fn cached(&self, seq: CommitSeq) -> Option<Vec<u8>> {
+        lock(&self.memo).get(&seq.0).cloned()
+    }
 }
 
 impl ScannedPacks for Scanner {
@@ -537,11 +690,5 @@ impl ScannedCommits for Scanner {
     /// `None` when the `commits/` listing did not finish (C10, B6).
     fn commits(&self) -> Option<BTreeMap<lunix_format::CommitSeq, u64>> {
         self.view().commits
-    }
-}
-
-impl BucketCommits for RemoteCommitStore {
-    fn get(&self, seq: lunix_format::CommitSeq) -> Result<Vec<u8>> {
-        lunix_iface::store::CommitStore::get(self, seq)
     }
 }

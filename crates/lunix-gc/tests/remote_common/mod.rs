@@ -16,15 +16,17 @@ use lunix_gc::remote::commits::Probe;
 use lunix_gc::remote::config::{RemoteConfig, RemoteGetRate};
 use lunix_gc::remote::epoch::OpenFloor;
 use lunix_gc::remote::gate::Authority;
+use lunix_gc::remote::half::DedupProof;
 use lunix_gc::remote::half::{HalfParts, RemoteGc};
 use lunix_gc::remote::ports::{
-    AuthorityRead, CommitKinds, HeadAnswer, Heads, LocalSide, OwnEpoch, Sender, Settle, Settled,
-    SubmitFail, Unsent, WindowFacts,
+    AuthorityRead, HeadAnswer, Heads, KindAnswer, KindReads, LocalSide, OwnEpoch, Sender, Settle,
+    Settled, SubmitFail, Unsent, WindowFacts,
 };
 use lunix_gc::remote::queue::key_of;
 use lunix_gc::Gc;
 use lunix_iface::gc::RemoteKey;
-use lunix_iface::store::{CommitStore, SegmentStore};
+use lunix_iface::index::ChunkIndex;
+use lunix_iface::store::SegmentStore;
 use lunix_iface::{Error, Result};
 
 pub use common::Vol;
@@ -58,7 +60,16 @@ struct Inner {
     cleared: Vec<ObjectRef>,
     clear_refused: bool,
     forgotten: Vec<ObjectRef>,
-    rerecorded: Vec<u64>,
+    cancelled: BTreeSet<String>,
+    on_wire: BTreeSet<String>,
+    settled_elsewhere: Vec<String>,
+    kind_asked: BTreeSet<u64>,
+    kind_requests: Vec<u64>,
+    bucket_commits: Option<BTreeSet<u64>>,
+    window_reads: u64,
+    fail_unlink: BTreeSet<u64>,
+    mute_kinds: bool,
+    listed_script: VecDeque<bool>,
     unlinked: Vec<u64>,
     submit_fail: Option<SubmitFail>,
     cancels: u64,
@@ -175,35 +186,115 @@ impl Fake {
         lock(&self.inner).forgotten.clone()
     }
 
-    pub fn rerecorded(&self) -> Vec<u64> {
-        lock(&self.inner).rerecorded.clone()
+    /// Keys the collector told the reaper were closed elsewhere (RC14).
+    pub fn settled_elsewhere(&self) -> Vec<String> {
+        lock(&self.inner).settled_elsewhere.clone()
+    }
+
+    /// Marks every queued key as on the wire: a cancel can no longer win.
+    pub fn put_on_wire(&self) {
+        let mut g = lock(&self.inner);
+        let keys: Vec<String> = g.queue.iter().map(|k| k.as_str().to_owned()).collect();
+        g.on_wire.extend(keys);
+    }
+
+    /// The bucket's commit objects are the store's now; a commit key it
+    /// deletes leaves the set, and a kind read of an absent one is `Gone`.
+    pub fn mirror_commits(&self) {
+        use lunix_iface::store::CommitStore;
+        let seqs: BTreeSet<u64> = CommitStore::list(&self.store)
+            .expect("commits")
+            .into_iter()
+            .map(|c| c.seq.0)
+            .collect();
+        lock(&self.inner).bucket_commits = Some(seqs);
+    }
+
+    pub fn drop_from_bucket(&self, seq: u64) {
+        if let Some(set) = &mut lock(&self.inner).bucket_commits {
+            set.remove(&seq);
+        }
+    }
+
+    /// The commit kinds asked for since the last call.
+    pub fn take_kind_requests(&self) -> Vec<u64> {
+        std::mem::take(&mut lock(&self.inner).kind_requests)
+    }
+
+    /// The unlink of `seg` fails (a host error) until switched off.
+    pub fn fail_unlink(&self, seg: SegId, on: bool) {
+        let mut g = lock(&self.inner);
+        if on {
+            g.fail_unlink.insert(seg.raw());
+        } else {
+            g.fail_unlink.remove(&seg.raw());
+        }
+    }
+
+    /// Kinds asked for and not taken yet.
+    pub fn kinds_unread(&self) -> usize {
+        lock(&self.inner).kind_asked.len()
+    }
+
+    /// The kind reads never answer (a bucket that is down).
+    pub fn mute_kinds(&self, on: bool) {
+        lock(&self.inner).mute_kinds = on;
+    }
+
+    /// How many times the collector read the window.
+    pub fn window_reads(&self) -> u64 {
+        lock(&self.inner).window_reads
+    }
+
+    /// The answers of `commits_listed`, one per call, before it settles on
+    /// the plain flag.
+    pub fn script_listed(&self, answers: &[bool]) {
+        lock(&self.inner).listed_script = answers.iter().copied().collect();
     }
 
     pub fn unlinked(&self) -> Vec<u64> {
         lock(&self.inner).unlinked.clone()
     }
 
-    /// Settles every queued key by `policy` (the reaper's thread).
+    /// Settles every queued key by `policy` (the reaper's thread). A key
+    /// whose flag was set before it was on the wire settles
+    /// `Unsent(Cancelled)`, as the real reaper's worker does; a key already on
+    /// the wire settles by the policy whatever the flag.
     pub fn pump(&self, policy: Policy) -> usize {
         let mut g = lock(&self.inner);
         let mut n = 0;
         while let Some(key) = g.queue.pop_front() {
             n += 1;
-            let settle = match policy {
-                Policy::Deleted => {
-                    g.sent.push(key.as_str().to_owned());
-                    g.bucket.remove(key.as_str());
-                    Settle::Deleted
+            let name = key.as_str().to_owned();
+            let cancelled = g.cancelled.remove(&name);
+            let wired = g.on_wire.remove(&name);
+            let settle = if cancelled && !wired {
+                Settle::Unsent(Unsent::Cancelled)
+            } else {
+                match policy {
+                    Policy::Deleted => {
+                        g.sent.push(name.clone());
+                        g.bucket.remove(&name);
+                        if let Some(seq) = name
+                            .strip_prefix("commits/")
+                            .and_then(|h| u64::from_str_radix(h, 16).ok())
+                        {
+                            if let Some(set) = &mut g.bucket_commits {
+                                set.remove(&seq);
+                            }
+                        }
+                        Settle::Deleted
+                    }
+                    Policy::AlreadyGone => {
+                        g.sent.push(name.clone());
+                        Settle::AlreadyGone
+                    }
+                    Policy::Ambiguous => {
+                        g.sent.push(name.clone());
+                        Settle::Ambiguous
+                    }
+                    Policy::Unsent => Settle::Unsent(Unsent::Fence),
                 }
-                Policy::AlreadyGone => {
-                    g.sent.push(key.as_str().to_owned());
-                    Settle::AlreadyGone
-                }
-                Policy::Ambiguous => {
-                    g.sent.push(key.as_str().to_owned());
-                    Settle::Ambiguous
-                }
-                Policy::Unsent => Settle::Unsent(Unsent::Fence),
             };
             g.settled.push(Settled { key, settle });
         }
@@ -223,11 +314,17 @@ impl AuthorityRead for Fake {
     }
 
     fn window(&self) -> Option<WindowFacts> {
-        lock(&self.inner).window
+        let mut g = lock(&self.inner);
+        g.window_reads += 1;
+        g.window
     }
 
     fn commits_listed(&self) -> bool {
-        lock(&self.inner).listed
+        let mut g = lock(&self.inner);
+        match g.listed_script.pop_front() {
+            Some(b) => b,
+            None => g.listed,
+        }
     }
 }
 
@@ -244,15 +341,18 @@ impl Sender for Fake {
         Ok(())
     }
 
-    fn cancel(&self, key: &RemoteKey) -> bool {
+    fn cancel(&self, key: &RemoteKey) {
         let mut g = lock(&self.inner);
-        let before = g.queue.len();
-        g.queue.retain(|k| k != key);
-        let removed = g.queue.len() != before;
-        if removed {
+        if g.queue.contains(key) {
+            g.cancelled.insert(key.as_str().to_owned());
             g.cancels += 1;
         }
-        removed
+    }
+
+    fn settled_elsewhere(&self, key: &RemoteKey) {
+        lock(&self.inner)
+            .settled_elsewhere
+            .push(key.as_str().to_owned());
     }
 
     fn drain(&self) -> Vec<Settled> {
@@ -268,6 +368,9 @@ impl LocalSide for Fake {
     fn unlink_segment(&self, seg: SegId) -> Result<u64> {
         let remote_only = {
             let mut g = lock(&self.inner);
+            if g.fail_unlink.contains(&seg.raw()) {
+                return Err(Error::Io(std::io::Error::other("injected unlink error")));
+            }
             g.unlinked.push(seg.raw());
             g.remote_only.contains(&seg.raw())
         };
@@ -294,11 +397,6 @@ impl LocalSide for Fake {
         true
     }
 
-    fn mark_remote(&self, seg: SegId, _size: u64) -> Result<()> {
-        lock(&self.inner).rerecorded.push(seg.raw());
-        Ok(())
-    }
-
     fn forget_scanned(&self, obj: ObjectRef) {
         lock(&self.inner).forgotten.push(obj);
     }
@@ -314,28 +412,49 @@ impl Heads for Fake {
     }
 }
 
-impl CommitKinds for Fake {
-    fn probe(&self, seq: CommitSeq) -> Result<Option<Probe>> {
-        let g = lock(&self.inner);
+impl KindReads for Fake {
+    fn request(&self, seq: CommitSeq) {
+        let mut g = lock(&self.inner);
+        g.kind_requests.push(seq.0);
+        g.kind_asked.insert(seq.0);
+    }
+
+    /// An answer comes only after a request, as from a thread of its own.
+    fn take(&self, seq: CommitSeq) -> Option<KindAnswer> {
+        let mut g = lock(&self.inner);
+        if g.mute_kinds || !g.kind_asked.remove(&seq.0) {
+            return None;
+        }
         if g.kind_errors.contains(&seq.0) {
-            return Err(Error::Io(std::io::Error::other("injected kind read error")));
+            return Some(KindAnswer::Failed);
         }
         if let Some(p) = g.kinds.get(&seq.0) {
-            return Ok(Some(*p));
+            return Some(KindAnswer::Known(*p));
         }
-        drop(g);
+        if let Some(set) = &g.bucket_commits {
+            if !set.contains(&seq.0) {
+                return Some(KindAnswer::Gone);
+            }
+        }
         // The bucket holds what the store holds: a FULL by default.
-        match CommitStore::get(&self.store, seq) {
-            Ok(_) => Ok(Some(Probe::Kind(lunix_format::commit::CommitKind::Full))),
-            Err(e) if e.kind() == lunix_iface::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(e),
-        }
+        Some(KindAnswer::Known(Probe::Kind(
+            lunix_format::commit::CommitKind::Full,
+        )))
     }
 }
 
 /// A volume whose collector has a remote half over the fakes. The token is
-/// confirmed at time 0, epoch 1; the engine opened at `(1, 1)`.
+/// confirmed at time 0, epoch 1; the engine opened at `(1, 1)`; the index
+/// dedups at the token's epoch, as the engine leaves it (M3).
 pub fn remote_vol(extents_per_segment: u64) -> (Vol, Arc<Fake>) {
+    let (v, fake) = remote_vol_scope0(extents_per_segment);
+    v.index.set_dedup_scope(1);
+    (v, fake)
+}
+
+/// As [`remote_vol`], with the index left at scope 0 (opened plain): the
+/// collector sends nothing until the scope is the token's.
+pub fn remote_vol_scope0(extents_per_segment: u64) -> (Vol, Arc<Fake>) {
     let mut v = Vol::new(extents_per_segment);
     let fake = Fake::new(v.store.clone());
     let half = half_over(&fake, Duration::ZERO);
@@ -350,7 +469,12 @@ pub fn half_over(fake: &Arc<Fake>, confirmed_at: Duration) -> RemoteGc {
 
 /// As [`half_over`], for an engine whose first id of this instance is `floor`.
 pub fn half_with_floor(fake: &Arc<Fake>, confirmed_at: Duration, floor: ObjId) -> RemoteGc {
+    // The proof comes from an index at the token's scope, as `build_half`
+    // takes it.
+    let proof_index = lunix_testkit::MemIndex::new(fake.store.mem_ids());
+    proof_index.set_dedup_scope(1);
     RemoteGc::new(HalfParts {
+        scope: DedupProof::check(&proof_index, Epoch(1)).expect("scope 1 is the token's"),
         config: RemoteConfig::new(
             REMOTE_GRACE,
             Duration::from_secs(3600),
@@ -423,6 +547,15 @@ fn high_water(commits: &[lunix_format::commit::Commit]) -> u64 {
 
 /// Runs `f` over the volume's view (the one the phase 1 `Vol` builds).
 pub fn with_view<R>(v: &Vol, f: impl FnOnce(&lunix_iface::gc::GcView<'_>) -> R) -> R {
+    with_view_cfg(v, None, f)
+}
+
+/// As [`with_view`], with the tip's `newest_config` the engine found.
+pub fn with_view_cfg<R>(
+    v: &Vol,
+    newest_config: Option<CommitSeq>,
+    f: impl FnOnce(&lunix_iface::gc::GcView<'_>) -> R,
+) -> R {
     use lunix_iface::gc::{GcView, TipInfo};
     let view = GcView {
         retained: &v.retained,
@@ -431,7 +564,7 @@ pub fn with_view<R>(v: &Vol, f: impl FnOnce(&lunix_iface::gc::GcView<'_>) -> R) 
             map_root: v.tip.map_root,
             chain_floor: v.tip.chain_floor,
             high_water_mark: high_water(&v.retained),
-            newest_config: None,
+            newest_config,
         },
         pins: &v.store,
         map: &*v.map,
@@ -495,8 +628,30 @@ pub fn remote_vol_gate_off(
     floor: ObjId,
 ) -> (Vol, Arc<Fake>) {
     let mut v = Vol::new(extents_per_segment);
+    v.index.set_dedup_scope(1);
     let fake = Fake::new(v.store.clone());
     let half = half_with_floor(&fake, confirmed_at, floor).with_gate_off(gate);
     v.gc = Gc::new(Arc::new(v.store.clone()), v.cfg).with_remote(Arc::new(half));
     (v, fake)
+}
+
+/// Steps until the pass is done over a view with `newest_config` (the volume
+/// has a CONFIG commit the engine knows of).
+pub fn pass_cfg(v: &mut Vol, newest_config: Option<CommitSeq>, dt: Duration) {
+    use lunix_iface::gc::{Collector, GcBudget, GcState};
+    let budget = GcBudget {
+        max_duration: Duration::from_millis(50),
+        max_bytes: 4 << 20,
+    };
+    for _ in 0..10_000 {
+        let mut gc = std::mem::replace(&mut v.gc, Gc::new(Arc::new(v.store.clone()), v.cfg));
+        let r = with_view_cfg(v, newest_config, |view| gc.step(view, budget));
+        v.gc = gc;
+        let p = r.expect("step");
+        if p.done || p.state == GcState::Idle {
+            return;
+        }
+        v.clock.advance(dt);
+    }
+    panic!("a pass did not finish");
 }

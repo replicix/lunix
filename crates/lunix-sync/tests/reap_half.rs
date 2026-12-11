@@ -11,17 +11,29 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use lunix_format::{CryptoMode, ObjId, PackId, SegId};
+use lunix_format::{CommitSeq, CryptoMode, ObjId, PackId, SegId};
 use lunix_gc::condemned::ObjectRef;
+use lunix_gc::remote::commits::Probe;
+use lunix_gc::remote::config::RemoteConfig;
+use lunix_gc::remote::epoch::OpenFloor;
+use lunix_gc::remote::gate::Authority as GateAuthority;
 use lunix_gc::remote::ports::{
-    HeadAnswer, Heads, LocalSide, Sender, Settle, SubmitFail, Unsent as GcUnsent,
+    AuthorityRead, CommitKinds, HeadAnswer, Heads, KindAnswer, KindReads, LocalSide, OwnEpoch,
+    Sender, Settle, SubmitFail, Unsent as GcUnsent,
 };
 use lunix_iface::clock::SystemClock;
 use lunix_iface::gc::{RemoteDir, RemoteEntry, RemoteKey, RemoteObjects, RemotePage};
+use lunix_iface::index::ChunkIndex;
+use lunix_iface::sync::FenceState;
 use lunix_iface::{Error, Result};
-use lunix_sync::reap::half::{HeadWorker, ReaperSender, TierLocal, TierPrep, TierSeams};
+use lunix_sync::reap::half::{
+    build_half, HalfWiring, HeadWorker, KindWorker, LeaseView, RealTier, ReaperSender, TierLocal,
+    TierPrep, TierSeams,
+};
 use lunix_sync::reap::scan::Scanner;
-use lunix_sync::reap::{NoPoints, Prep};
+use lunix_sync::reap::window::PublishRoots;
+use lunix_sync::reap::ReapError;
+use lunix_sync::reap::{NoPoints, Prep, Reaper};
 use reap_common::*;
 
 const WAIT: Duration = Duration::from_secs(20);
@@ -138,7 +150,7 @@ fn the_reaper_runs_the_tier_prep_and_a_refused_mark_sends_nothing() {
             .build()
             .expect("reaper"),
     );
-    let sender = ReaperSender::new(reaper.clone(), WAIT);
+    let sender = ReaperSender::new(reaper.clone());
     rig.put(&seg(1));
     rig.put(&seg(2));
     sender.submit(&rk(&seg(1))).expect("submit");
@@ -175,7 +187,7 @@ fn the_reaper_runs_the_tier_prep_and_a_refused_mark_sends_nothing() {
 fn an_unconfirmed_owner_settles_unsent_fence() {
     let rig = ReapRig::with(CryptoMode::Plain, false);
     let reaper = Arc::new(rig.reaper());
-    let sender = ReaperSender::new(reaper.clone(), WAIT);
+    let sender = ReaperSender::new(reaper.clone());
     rig.put(&seg(1));
     sender.submit(&rk(&seg(1))).expect("submit");
     assert!(reaper.wait_idle(WAIT));
@@ -184,17 +196,48 @@ fn an_unconfirmed_owner_settles_unsent_fence() {
     assert!(rig.exists(&seg(1)));
 }
 
-/// An open reaper says so (RC15), and a cancel of a key nobody queued is
-/// `true`: nothing of it can still be sent.
+/// An open reaper says so (RC15); a cancel only sets a flag and answers
+/// nothing (M1).
 #[test]
-fn an_open_reaper_is_visible_and_a_cancel_of_nothing_is_true() {
+fn an_open_reaper_is_visible_and_a_cancel_of_nothing_is_harmless() {
     let rig = ReapRig::new(CryptoMode::Plain);
     let reaper = Arc::new(rig.reaper());
-    let sender = ReaperSender::new(reaper.clone(), WAIT);
+    let sender = ReaperSender::new(reaper.clone());
     assert!(!sender.is_closed());
+    sender.cancel(&rk(&seg(9)));
+    sender.settled_elsewhere(&rk(&seg(9)));
+}
+
+/// A prep that dies in `prepare`.
+struct Dies;
+
+impl Prep for Dies {
+    fn prepare(&self, _key: &RemoteKey) -> Result<()> {
+        panic!("injected panic in prepare");
+    }
+    fn sending(&self, _key: &RemoteKey) -> bool {
+        true
+    }
+    fn cancel(&self, _key: &RemoteKey) {}
+}
+
+/// RC15, S9: a dead worker is visible through the sender and later submits
+/// are `Closed`.
+#[test]
+fn a_dead_worker_is_visible_and_submits_are_closed() {
+    let rig = ReapRig::new(CryptoMode::Plain);
+    let reaper = Arc::new(rig.builder().prep(Arc::new(Dies)).build().expect("reaper"));
+    let sender = ReaperSender::new(reaper.clone());
+    rig.put(&seg(1));
+    sender.submit(&rk(&seg(1))).expect("queued");
+    assert!(reaper.wait_idle(WAIT), "the dying worker settles its keys");
+    assert!(sender.is_closed());
+    assert_eq!(sender.submit(&rk(&seg(2))), Err(SubmitFail::Closed));
+    let got = sender.drain();
     assert!(
-        sender.cancel(&rk(&seg(9))),
-        "nothing queued, nothing to send"
+        got.iter()
+            .any(|s| matches!(s.settle, Settle::Unsent(_) | Settle::Ambiguous)),
+        "the held key was settled: {got:?}"
     );
 }
 
@@ -216,17 +259,19 @@ impl RemoteObjects for Heady {
 }
 
 fn wait_for(h: &HeadWorker, seg: SegId) -> HeadAnswer {
-    for _ in 0..2000 {
+    // The thread answers on its own; yield until it does (no wall-clock sleep).
+    for _ in 0..50_000_000u64 {
         if let Some(a) = h.take(seg) {
             return a;
         }
-        std::thread::sleep(Duration::from_millis(5));
+        std::thread::yield_now();
     }
     panic!("no answer");
 }
 
-/// K5, RC10, O12: the answer comes from a thread, a 404 retires the cache
-/// first, a 200 is `Present`, an error and a failed retire are `Failed`.
+/// K5, RC10, O12, S3: the answer comes from a thread, a 404 retires the cache
+/// first, a 200 re-records the segment there, an error and a failed retire are
+/// `Failed`.
 #[test]
 fn head_worker_answers_off_thread_and_a_404_retires_the_cache_first() {
     let tier = RecTier::new();
@@ -245,10 +290,15 @@ fn head_worker_answers_off_thread_and_a_404_retires_the_cache_first() {
     assert_eq!(wait_for(&h, a), HeadAnswer::Absent);
     assert_eq!(tier.events(), vec![format!("retire_cache {}", a.raw())]);
     h.request(b);
-    assert_eq!(wait_for(&h, b), HeadAnswer::Present(4096));
+    assert_eq!(wait_for(&h, b), HeadAnswer::Present);
+    assert_eq!(
+        tier.events().last(),
+        Some(&format!("mark_remote {} 4096", b.raw())),
+        "a 200 re-records the segment on the HEAD thread"
+    );
     h.request(c);
     assert_eq!(wait_for(&h, c), HeadAnswer::Failed);
-    assert_eq!(tier.events().len(), 1, "only a 404 retires");
+    assert_eq!(tier.events().len(), 2, "an error changes nothing");
     *tier.fail_retire.lock().expect("fail") = true;
     h.request(a);
     assert_eq!(
@@ -289,7 +339,6 @@ fn tier_local_calls_the_two_stage_c_seams_and_forgets_the_scan_key() {
     assert_eq!(local.unlink_segment(id(1)).expect("unlink"), 7);
     assert!(local.clear_segment_mark(id(1)));
     assert!(local.clear_pack_mark(id(4)));
-    local.mark_remote(id(1), 5).expect("mark_remote");
     local.forget_scanned(ObjectRef::Pack(id(4)));
     assert!(
         scanner.view().packs.is_empty(),
@@ -301,7 +350,255 @@ fn tier_local_calls_the_two_stage_c_seams_and_forgets_the_scan_key() {
             format!("unlink_local {}", id(1).raw()),
             format!("clear_delete_mark {}", id(1).raw()),
             format!("clear_pack_mark {}", id(4).raw()),
-            format!("mark_remote {} 5", id(1).raw()),
         ]
     );
+}
+
+/// M2: the commit-kind GETs run on the worker; the first failure drops the
+/// requests still queued, so they are asked again later.
+#[test]
+fn kind_worker_reads_off_thread_and_stops_at_the_first_error() {
+    struct Kinds {
+        calls: Mutex<Vec<u64>>,
+        gate: Mutex<std::sync::mpsc::Receiver<()>>,
+    }
+    impl CommitKinds for Kinds {
+        fn probe(&self, seq: CommitSeq) -> Result<Option<Probe>> {
+            self.calls.lock().expect("calls").push(seq.0);
+            match seq.0 {
+                1 => Ok(Some(Probe::Undecodable)),
+                2 => Ok(None),
+                _ => {
+                    // The read of 3 holds until 4 and 5 are queued behind it.
+                    self.gate.lock().expect("gate").recv().expect("released");
+                    Err(Error::Io(std::io::Error::other("kind read failed")))
+                }
+            }
+        }
+    }
+    let (open, gate) = std::sync::mpsc::channel();
+    let kinds = Arc::new(Kinds {
+        calls: Mutex::new(Vec::new()),
+        gate: Mutex::new(gate),
+    });
+    let w = KindWorker::start(kinds.clone()).expect("start");
+    let take = |seq: u64| {
+        for _ in 0..50_000_000u64 {
+            if let Some(a) = w.take(CommitSeq(seq)) {
+                return a;
+            }
+            std::thread::yield_now();
+        }
+        panic!("no answer");
+    };
+    assert_eq!(w.take(CommitSeq(1)), None, "no answer before a request");
+    w.request(CommitSeq(1));
+    assert_eq!(take(1), KindAnswer::Known(Probe::Undecodable));
+    w.request(CommitSeq(2));
+    assert_eq!(take(2), KindAnswer::Gone);
+    // 3 fails; 4 and 5 were queued behind it and are dropped, not answered.
+    w.request(CommitSeq(3));
+    w.request(CommitSeq(4));
+    w.request(CommitSeq(5));
+    open.send(()).expect("release");
+    assert_eq!(take(3), KindAnswer::Failed);
+    drop(w);
+    let calls = kinds.calls.lock().expect("calls").clone();
+    assert!(calls.contains(&3));
+    assert!(
+        !calls.contains(&4) && !calls.contains(&5),
+        "stopped at the error: {calls:?}"
+    );
+}
+
+/// RC22, M2: `CachedCommits` serves what `warm` read, and nothing else.
+#[test]
+fn cached_commits_serve_only_what_was_warmed() {
+    use lunix_gc::remote::commit_store::BucketCommits;
+    let rig = ReapRig::new(CryptoMode::Plain);
+    let remote = lunix_sync::chain::RemoteCommitStore::new(rig.backend.clone());
+    let c = lunix_sync::reap::half::CachedCommits::new(remote);
+    assert_eq!(c.cached(CommitSeq(1)), None, "nothing is read until warm");
+    assert!(
+        c.warm(CommitSeq(9_999_999)).is_err(),
+        "the bucket has no such commit: nothing is kept"
+    );
+    assert_eq!(c.cached(CommitSeq(9_999_999)), None);
+}
+
+/// M3, E-a: a half is built only over an index that dedups at exactly the
+/// token's epoch; the scope is never raised here.
+#[test]
+fn build_half_refuses_an_index_that_is_not_at_the_tokens_scope() {
+    let rig = ReapRig::new(CryptoMode::Plain);
+    let epoch = rig.claimed.token().epoch().0;
+    assert!(epoch > 0, "state exists: the token has an epoch");
+    let index = lunix_testkit::MemIndex::new(Arc::new(lunix_testkit::MemIds::new()));
+    let (w, _tier, _reaper) = wiring(&rig);
+    assert_eq!(index.dedup_scope(), 0, "an index opened plain");
+    let err = build_half(&index, w).expect_err("scope 0 is refused");
+    assert!(
+        matches!(err, ReapError::DedupScope { scope: 0, epoch: e } if e == epoch),
+        "{err}"
+    );
+    assert_eq!(index.dedup_scope(), 0, "and never raised by the check");
+    for scope in [epoch, epoch + 1] {
+        index.set_dedup_scope(scope);
+        let (w, _t, _r) = wiring(&rig);
+        let r = build_half(&index, w);
+        assert_eq!(r.is_ok(), scope == epoch, "scope {scope}");
+    }
+}
+
+fn wiring(rig: &ReapRig) -> (HalfWiring, Arc<RecTier>, Arc<Reaper>) {
+    struct NoObjs;
+    impl RemoteObjects for NoObjs {
+        fn list_page(&self, _d: RemoteDir, _a: Option<&str>) -> Result<RemotePage> {
+            Ok(RemotePage::default())
+        }
+        fn head(&self, _k: &RemoteKey) -> Result<Option<u64>> {
+            Ok(None)
+        }
+    }
+    struct NoKinds;
+    impl CommitKinds for NoKinds {
+        fn probe(&self, _s: CommitSeq) -> Result<Option<Probe>> {
+            Ok(None)
+        }
+    }
+    let tier = RecTier::new();
+    let reaper = Arc::new(rig.reaper());
+    let scanner = Arc::new(Scanner::new(Arc::new(NoObjs), Arc::new(SystemClock)));
+    let roots = Arc::new(PublishRoots::new(
+        Arc::new(lunix_testkit::MemStore::new()),
+        Arc::new(rig.auth.clone()),
+        Arc::new(lunix_testkit::MemStore::new()),
+        Arc::new(lunix_testkit::MemStore::new()),
+        Arc::new(lunix_testkit::PlainCodec::new()),
+    ));
+    let lease = Arc::new(LeaseView::new(
+        rig.claimed.clone(),
+        Arc::new(rig.auth.clone()),
+        roots,
+        scanner.clone(),
+    ));
+    let w = HalfWiring {
+        config: RemoteConfig::default(),
+        lease,
+        open_floor: OpenFloor::new(id(1)),
+        confirmed_at: Duration::ZERO,
+        sender: Arc::new(ReaperSender::new(reaper.clone())),
+        local: Arc::new(TierLocal::new(tier.clone(), scanner)),
+        heads: Arc::new(HeadWorker::start(Arc::new(NoObjs), tier.clone()).expect("heads")),
+        kinds: Arc::new(KindWorker::start(Arc::new(NoKinds)).expect("kinds")),
+    };
+    (w, tier, reaper)
+}
+
+/// RC4, RC8, RC9: `LeaseView` reads the token, the lease, the window of the
+/// last roots read and the scan.
+#[test]
+fn lease_view_reads_token_lease_window_and_scan() {
+    for (confirm, want) in [
+        (true, GateAuthority::Confirmed),
+        (false, GateAuthority::NotLive(FenceState::Claiming)),
+    ] {
+        let rig = ReapRig::with(CryptoMode::Plain, confirm);
+        let (w, _t, _r) = wiring(&rig);
+        let lease = w.lease.clone();
+        assert_eq!(lease.epoch(), rig.claimed.token().epoch());
+        assert_eq!(lease.authority(), want, "confirm={confirm}");
+        assert_eq!(lease.window(), None, "no roots read yet: no window");
+        assert!(
+            !lease.commits_listed(),
+            "no scan yet: no complete commit listing"
+        );
+    }
+}
+
+/// `RealTier` maps each seam to the tier (a tier with no bucket: no marks).
+#[test]
+fn real_tier_maps_every_seam_to_the_tier() {
+    use lunix_cache::slab::io::OsIo;
+    use lunix_cache::tier::{TierConfig, TierDeps, TieredSegments};
+    use lunix_format::{IdLen, TimeMs, VolumeUuid};
+    use lunix_iface::clock::ManualClock;
+    use lunix_iface::crypto::{ExtentCodec, MetaCodec};
+    use lunix_iface::store::SegmentStore;
+    use lunix_testkit::{FakeAuthority, MemSpace, MemSpaceConfig, MemStore, PlainCodec};
+    let dir = tempfile::tempdir().expect("dir");
+    let store = MemStore::new();
+    let codec = PlainCodec::new();
+    let seg = {
+        use lunix_format::{Codec, ExtentKind, Level};
+        use lunix_iface::crypto::EncodingDesc;
+        let data = vec![7u8; 16 << 10];
+        let cid = codec.chunk_id(ExtentKind::Data, &data);
+        let mut ext = Vec::new();
+        ExtentCodec::seal(
+            &codec,
+            ExtentKind::Data,
+            &cid,
+            &EncodingDesc {
+                codec: Codec::Raw,
+                level: Level(0),
+                ulen: 16 << 10,
+                dict_id: None,
+            },
+            &data,
+            &mut ext,
+        )
+        .expect("seal");
+        let mut w = store.open_segment().expect("open");
+        w.append_extent(&cid, None, &ext).expect("append");
+        w.seal(None).expect("seal segment").seg
+    };
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .expect("runtime");
+    let clock = Arc::new(ManualClock::new(TimeMs(0)));
+    let tier = TieredSegments::new(
+        TierDeps {
+            local: Arc::new(store.clone()),
+            local_packs: Arc::new(store.clone()),
+            backend: None,
+            volume: VolumeUuid([9; 16]),
+            runtime: rt.handle().clone(),
+            codec: Arc::new(codec) as Arc<dyn ExtentCodec>,
+            meta: Arc::new(codec) as Arc<dyn MetaCodec>,
+            space: MemSpace::new(MemSpaceConfig::new(1 << 40), clock.clone()),
+            authority: Arc::new(FakeAuthority::new(0)),
+            clock,
+            io: Arc::new(OsIo),
+            dir: dir.path().to_path_buf(),
+        },
+        TierConfig {
+            chunk_size: 16 << 10,
+            id_len: IdLen::ThirtyTwo,
+            read_timeout: Duration::from_secs(10),
+            remote_grace: Duration::from_secs(240),
+            pending_max: 64,
+            slab_file_len: 8 << 20,
+        },
+    )
+    .expect("a tier with no backend");
+    let real = RealTier {
+        segs: Arc::new(tier.clone()),
+        packs: Arc::new(tier.packs()),
+    };
+    assert!(real.retire_cache(seg).is_ok());
+    assert!(real.delete_sent(seg), "no bucket, no marks");
+    assert!(real.cancel_delete(seg));
+    assert!(real.retire_pack(id(77)).is_ok());
+    assert!(real.clear_pack_mark(id(77)));
+    assert!(
+        real.mark_remote(seg, 1).is_err(),
+        "no inventory without a bucket"
+    );
+    assert!(real.unlink_local(seg).expect("unlink") > 0);
+    assert!(!SegmentStore::list(&store)
+        .expect("list")
+        .iter()
+        .any(|s| s.seg == seg));
+    assert!(real.clear_delete_mark(seg));
 }

@@ -8,7 +8,7 @@ use lunix_format::{CommitSeq, ObjId, PackId};
 use lunix_gc::remote::commit_store::{BucketCommits, RemoteCommits, ScannedCommits};
 use lunix_gc::remote::packs::{RemotePacks, ScannedPacks};
 use lunix_iface::store::{CommitStore, PackRead, PackStore};
-use lunix_iface::{Error, ErrorKind, Result};
+use lunix_iface::ErrorKind;
 use lunix_testkit::MemStore;
 
 #[derive(Default)]
@@ -31,13 +31,8 @@ impl ScannedCommits for Scan {
 }
 
 impl BucketCommits for Scan {
-    fn get(&self, seq: CommitSeq) -> Result<Vec<u8>> {
-        self.bucket
-            .lock()
-            .expect("bucket")
-            .get(&seq.0)
-            .cloned()
-            .ok_or(Error::NotFound { what: "commit" })
+    fn cached(&self, seq: CommitSeq) -> Option<Vec<u8>> {
+        self.bucket.lock().expect("bucket").get(&seq.0).cloned()
     }
 }
 

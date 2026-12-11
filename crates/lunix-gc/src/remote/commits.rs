@@ -265,6 +265,16 @@ impl KindMemo {
         Ok(p)
     }
 
+    /// The memoized kind of `seq`, if any.
+    pub fn get(&self, seq: CommitSeq) -> Option<Probe> {
+        self.kinds.get(&seq).copied()
+    }
+
+    /// Memoizes a kind that was read (never an error).
+    pub fn insert(&mut self, seq: CommitSeq, p: Probe) {
+        self.kinds.insert(seq, p);
+    }
+
     /// Forgets `seq`. Called when its DELETE is `Deleted` and when the
     /// bucket answers 404, never on `Ambiguous`: the object may still exist.
     pub fn forget(&mut self, seq: CommitSeq) {

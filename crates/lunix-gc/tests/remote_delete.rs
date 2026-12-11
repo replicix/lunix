@@ -186,9 +186,14 @@ fn abort_cancels_queued_keys_before_send() {
     urgent(&mut v, 1).expect("urgent");
     assert!(
         fake.cancels() >= 1,
-        "the abort cancelled the queued key first"
+        "the abort set the cancel flag of the queued key"
     );
+    // The flag is no answer: the key's own result is (M1).
+    fake.pump(Policy::Deleted);
+    v.step().expect("stage C");
     assert!(fake.sent().is_empty(), "nothing was sent");
+    assert!(v.gc.remote_stats().expect("stats").unsent_cancel >= 1);
+    assert!(v.segments().contains(&dead), "the local file stays");
 }
 
 #[test]
@@ -230,6 +235,8 @@ fn unlisted_segment_confirm_gone_404_closes() {
     let (mut v, fake) = remote_vol(4);
     let dead = dead_segment(&mut v);
     assert!(until(&mut v, 8, |v| !v.gc.condemned().is_empty()));
+    fake.pump(Policy::Unsent); // no key is queued any more
+    v.step().expect("stage C");
     // The file leaves every listing before the DELETE is confirmed.
     SegmentStore::delete(&v.store, dead).expect("unlink");
     pass(&mut v);
@@ -246,6 +253,10 @@ fn unlisted_segment_confirm_gone_404_closes() {
     assert!(!v.gc.condemned().contains(&ObjectRef::Segment(dead)));
     assert!(fake.forgotten().contains(&ObjectRef::Segment(dead)));
     assert_eq!(v.gc.remote_stats().expect("stats").gone_confirmed, 1);
+    assert!(
+        fake.settled_elsewhere().contains(&seg_key(dead)),
+        "RC14: the reaper is told the key was closed elsewhere"
+    );
 }
 
 #[test]
@@ -253,11 +264,12 @@ fn unlisted_segment_confirm_gone_200_rerecords() {
     let (mut v, fake) = remote_vol(4);
     let dead = dead_segment(&mut v);
     assert!(until(&mut v, 8, |v| !v.gc.condemned().is_empty()));
+    fake.pump(Policy::Unsent); // no key is queued any more
+    v.step().expect("stage C");
     SegmentStore::delete(&v.store, dead).expect("unlink");
     pass(&mut v);
-    fake.set_head(dead, HeadAnswer::Present(4096));
+    fake.set_head(dead, HeadAnswer::Present);
     pass(&mut v);
-    assert_eq!(fake.rerecorded(), vec![dead.raw()]);
     assert!(
         v.gc.condemned().contains(&ObjectRef::Segment(dead)),
         "the entry stays and is judged again"
@@ -320,7 +332,7 @@ fn incomplete_commit_listing_deletes_no_commit() {
         "no commit is condemned either"
     );
     fake.set_listed(true);
-    assert!(until(&mut v, 8, |_| !commit_keys(&fake).is_empty()));
+    assert!(until(&mut v, 14, |_| !commit_keys(&fake).is_empty()));
 }
 
 #[test]
@@ -397,7 +409,7 @@ fn a_kind_read_error_holds_every_higher_commit() {
         fake.sent()
     );
     fake.fail_kind(0, false);
-    assert!(until(&mut v, 8, |_| {
+    assert!(until(&mut v, 14, |_| {
         fake.pump(Policy::Deleted);
         fake.sent().contains(&"commits/0000000000000000".to_owned())
     }));
@@ -442,6 +454,7 @@ fn remote_first_then_local_at_every_collector_point() {
             authority_tip: tip,
             floor: tip,
         }));
+        fake.mirror_commits();
         let before = local_keys(&v);
         assert!(
             before.len() >= 8,
@@ -493,10 +506,28 @@ fn remote_first_then_local_at_every_collector_point() {
                 "{point}: {gone} is gone locally and was never sent"
             );
         }
-        assert!(
-            local_keys(&v).len() < before.len(),
-            "{point}: the restarted collector converges"
-        );
+        // Converged (S6): every object whose DELETE was sent is gone locally
+        // and no condemned entry is left for an object that is gone from
+        // both sides.
+        let now = local_keys(&v);
+        for sent_key in fake.sent() {
+            assert!(
+                !now.contains(&sent_key),
+                "{point}: {sent_key} was sent and is still here"
+            );
+        }
+        assert!(now.len() < before.len(), "{point}: something was deleted");
+        for o in v.gc.condemned() {
+            let key = match o {
+                ObjectRef::Segment(s) => seg_key(s),
+                ObjectRef::Commit(c) => format!("commits/{:016x}", c.0),
+                ObjectRef::Pack(_) | ObjectRef::Run(_) => continue,
+            };
+            assert!(
+                now.contains(&key),
+                "{point}: {key} is condemned but gone from both sides"
+            );
+        }
     }
 }
 
@@ -504,6 +535,17 @@ fn remote_first_then_local_at_every_collector_point() {
 /// its remote delete (phase 1 would delete it), and the wait asks for a cut.
 #[test]
 fn stale_hint_blocks_remote_delete() {
+    r8_script_check();
+}
+
+/// `r8_deferral_requests_cuts_until_window_slides` (plan name): the same
+/// scenario, read for the cuts it asks for.
+#[test]
+fn r8_deferral_requests_cuts_until_window_slides() {
+    r8_script_check();
+}
+
+fn r8_script_check() {
     fn script(v: &mut Vol) -> lunix_format::SegId {
         for ci in 0..5 {
             v.write(ci, 200 + ci);
@@ -550,6 +592,7 @@ fn stale_hint_blocks_remote_delete() {
         "phase 1 deleted it while the hint stood"
     );
     assert!(st.r8_cuts >= 1, "the wait asked for a cut");
+    assert!(r.cut_requests >= 1, "and the engine was asked for it");
     assert!(
         fake.sent().contains(&key),
         "it goes once no root hints into it"
@@ -714,7 +757,10 @@ fn urgent_pass_does_not_compact_when_nothing_can_be_freed() {
         authority_tip: tip,
         floor: tip,
     }));
-    assert!(!urgent(&mut v, u64::MAX / 2).expect("urgent").moved.is_empty());
+    assert!(!urgent(&mut v, u64::MAX / 2)
+        .expect("urgent")
+        .moved
+        .is_empty());
     // Remote, no window: nothing can be freed, nothing is compacted.
     let (mut v, fake) = remote_vol(8);
     compactable(&mut v);
@@ -788,51 +834,473 @@ fn a_vouch_under_another_scope_is_not_made() {
     assert_eq!(v.index.dedup_scope(), 2);
 }
 
-/// S2, design 5.1: an un-condemn of an object whose key was cancelled before
-/// the send is an ordinary un-condemn; of one whose DELETE settled
-/// `Ambiguous` it is an integrity event: the entry and the mark stay.
+fn pin_commit(v: &Vol, kind: lunix_iface::store::PinKind, seqs: &[u64]) {
+    use lunix_iface::store::PinRoot;
+    v.store.set_pins(
+        seqs.iter()
+            .map(|&n| PinRoot {
+                kind,
+                name: CommitSeq(n).to_string(),
+                commit_seq: CommitSeq(n),
+                deadline: None,
+            })
+            .collect(),
+    );
+}
+
+/// M1, S2, design 5.1: a cancel flag is no answer. A key whose request is
+/// already on the wire settles `Deleted`; an un-condemn that raced it is an
+/// integrity event and the local copy and the entry stay (Scenarios 1 and 3
+/// of review 47).
 #[test]
-fn uncondemn_after_a_send_is_an_integrity_event_and_before_it_is_not() {
-    use lunix_iface::store::{PinKind, PinRoot};
-    let pin_first_full = |v: &Vol| {
-        v.store.set_pins(vec![PinRoot {
-            kind: PinKind::Snapshot,
-            name: "first".into(),
-            commit_seq: CommitSeq(1),
-            deadline: None,
-        }]);
-    };
-    // Before the send: queued, then referenced again by a pin.
+fn cancel_that_loses_the_race_is_an_integrity_event() {
     let (mut v, fake) = remote_vol(4);
     let dead = dead_segment(&mut v);
     let key = seg_key(dead);
     assert!(until(&mut v, 8, |_| fake.queued().contains(&key)));
-    pin_first_full(&v);
+    fake.put_on_wire();
+    // The first FULL names the segment again: the next mark finds it live.
+    pin_commit(&v, lunix_iface::store::PinKind::Snapshot, &[1]);
     for _ in 0..3 {
         pass(&mut v);
     }
-    assert!(fake.cancels() >= 1, "the queued key was cancelled first");
+    assert!(fake.cancels() >= 1, "the un-condemn set the flag");
+    assert!(
+        v.gc.condemned().contains(&ObjectRef::Segment(dead)),
+        "the un-condemn waits for the key's result"
+    );
+    assert!(v.gc.remote_stats().expect("stats").uncondemn_after_send == 0);
+    fake.pump(Policy::Deleted); // the request was already out
+    v.step().expect("stage C");
+    assert!(v.gc.remote_stats().expect("stats").uncondemn_after_send >= 1);
+    assert!(
+        v.segments().contains(&dead) && !fake.unlinked().contains(&dead.raw()),
+        "the local copy of an object found referenced is kept"
+    );
+    assert!(v.gc.condemned().contains(&ObjectRef::Segment(dead)));
+    assert!(
+        !fake.unlinked().is_empty(),
+        "the other dead segments were finished: the rig is alive"
+    );
+}
+
+/// M1: a cancel that wins settles `Unsent(Cancelled)`; only then is the object
+/// un-condemned, and nothing was sent.
+#[test]
+fn a_cancel_that_wins_lets_the_next_mark_uncondemn() {
+    let (mut v, fake) = remote_vol(4);
+    let dead = dead_segment(&mut v);
+    let key = seg_key(dead);
+    assert!(until(&mut v, 8, |_| fake.queued().contains(&key)));
+    pin_commit(&v, lunix_iface::store::PinKind::Snapshot, &[1]);
+    pass(&mut v);
+    assert!(
+        v.gc.condemned().contains(&ObjectRef::Segment(dead)),
+        "waits for the result"
+    );
+    fake.pump(Policy::Deleted); // the flag was first: Unsent(Cancelled)
+    v.step().expect("stage C");
+    for _ in 0..3 {
+        pass(&mut v);
+    }
+    assert!(!fake.sent().contains(&key), "nothing was sent");
     assert!(
         !v.gc.condemned().contains(&ObjectRef::Segment(dead)),
         "un-condemned"
     );
     assert_eq!(v.gc.remote_stats().expect("stats").uncondemn_after_send, 0);
-    assert!(fake.sent().is_empty());
-    // After an ambiguous send: kept listed, an error counted.
+}
+
+/// M1 scenario 2, O10: an abort and a restarted pass in one call do not
+/// submit the key a second time, and its real result is finished, not dropped.
+#[test]
+fn a_cancelled_key_is_not_resubmitted_before_its_result_is_drained() {
     let (mut v, fake) = remote_vol(4);
     let dead = dead_segment(&mut v);
     let key = seg_key(dead);
     assert!(until(&mut v, 8, |_| fake.queued().contains(&key)));
-    fake.pump(Policy::Ambiguous);
+    fake.put_on_wire();
+    urgent(&mut v, 1).expect("urgent");
+    assert_eq!(
+        fake.queued().iter().filter(|k| **k == key).count(),
+        1,
+        "one submit of the key"
+    );
+    fake.pump(Policy::Deleted);
     v.step().expect("stage C");
-    pin_first_full(&v);
+    assert!(
+        fake.unlinked().contains(&dead.raw()),
+        "the real result was finished"
+    );
+    assert!(!v.gc.condemned().contains(&ObjectRef::Segment(dead)));
+}
+
+/// S4: an abort sets every flag before it waits for anything (it does not
+/// wait at all).
+#[test]
+fn abort_sets_every_flag_before_any_wait() {
+    let (mut v, fake) = remote_vol(4);
+    let _ = dead_segment(&mut v);
+    assert!(until(&mut v, 8, |_| fake.queued().len() >= 3));
+    let queued = fake.queued().len() as u64;
+    urgent(&mut v, 1).expect("urgent");
+    assert_eq!(fake.cancels(), queued, "every queued key was flagged");
+}
+
+/// S5: a verdict that is not `Delete` binds the queued key too.
+#[test]
+fn a_deferral_cancels_the_queued_key() {
+    let (mut v, fake) = commit_vol();
+    assert!(until(&mut v, 14, |_| !commit_keys(&fake).is_empty()));
+    fake.set_window(None); // the commit rule now waits
+    for _ in 0..2 {
+        pass(&mut v);
+    }
+    assert!(fake.cancels() >= 1, "the deferral set the flag");
+    fake.pump(Policy::Deleted);
+    assert!(
+        fake.sent().iter().all(|k| !k.starts_with("commits/")),
+        "the cancelled commit key was not sent"
+    );
+}
+
+/// S1: a local half that fails does not lose the other drained results.
+#[test]
+fn a_failing_local_unlink_does_not_lose_other_results() {
+    let (mut v, fake) = remote_vol(4);
+    let dead = dead_segment(&mut v);
+    assert!(until(&mut v, 8, |_| fake.queued().len() >= 3));
+    fake.fail_unlink(dead, true);
+    fake.pump(Policy::Deleted);
+    assert!(v.step().is_err(), "the first error is returned");
+    assert!(
+        fake.unlinked().len() >= 2,
+        "the other results were finished: {:?}",
+        fake.unlinked()
+    );
+    fake.fail_unlink(dead, false);
+    v.step().expect("the failed one is retried");
+    assert!(fake.unlinked().contains(&dead.raw()));
+    assert!(!v.gc.condemned().contains(&ObjectRef::Segment(dead)));
+    // S11: it was not sent a second time meanwhile.
+    let key = seg_key(dead);
+    assert_eq!(fake.sent().iter().filter(|k| **k == key).count(), 1);
+}
+
+/// S11: an object whose local half is pending is not admitted again.
+#[test]
+fn an_object_awaiting_its_local_half_is_not_admitted_again() {
+    let (mut v, fake) = remote_vol(4);
+    let dead = dead_segment(&mut v);
+    let key = seg_key(dead);
+    assert!(until(&mut v, 8, |_| fake.queued().contains(&key)));
+    fake.fail_unlink(dead, true);
+    fake.pump(Policy::Deleted);
+    for _ in 0..4 {
+        v.clock.advance(Duration::from_secs(300));
+        for _ in 0..60 {
+            if v.step().is_err() {
+                break; // the failing unlink is retried at every step
+            }
+            v.clock.advance(STEP);
+        }
+    }
+    assert!(!fake.queued().contains(&key), "no second submit");
+    assert_eq!(fake.sent().iter().filter(|k| **k == key).count(), 1);
+}
+
+/// S2: the `Gone` branch asks no HEAD while the reaper holds the key.
+#[test]
+fn gone_branch_waits_for_a_queued_key() {
+    let (mut v, fake) = remote_vol(4);
+    let dead = dead_segment(&mut v);
+    let key = seg_key(dead);
+    assert!(until(&mut v, 8, |_| fake.queued().contains(&key)));
+    SegmentStore::delete(&v.store, dead).expect("unlink");
     for _ in 0..3 {
         pass(&mut v);
     }
     assert!(
-        v.gc.condemned().contains(&ObjectRef::Segment(dead)),
-        "stays listed"
+        !fake.head_requests().contains(&dead.raw()),
+        "no HEAD for a queued key"
     );
-    assert!(v.segments().contains(&dead));
-    assert!(v.gc.remote_stats().expect("stats").uncondemn_after_send >= 1);
+    assert!(v.gc.condemned().contains(&ObjectRef::Segment(dead)));
+}
+
+/// S7: a pack, run or commit with no listing is not recorded as deleted.
+#[test]
+fn unlisted_bucket_only_pack_is_not_recorded_as_deleted() {
+    use lunix_iface::store::PackStore;
+    let (mut v, fake) = remote_vol(4);
+    let _ = dead_segment(&mut v);
+    // Hold the packs: with no verdict `Delete` they are condemned first.
+    fake.set_authority(Authority::NoToken);
+    assert!(until(&mut v, 8, |v| v
+        .gc
+        .condemned()
+        .iter()
+        .any(|o| matches!(o, ObjectRef::Pack(_)))));
+    let pack =
+        v.gc.condemned()
+            .into_iter()
+            .find_map(|o| match o {
+                ObjectRef::Pack(p) => Some(p),
+                _ => None,
+            })
+            .expect("a condemned pack");
+    PackStore::delete_pack(&v.store, pack).expect("unlist");
+    pass(&mut v);
+    assert!(
+        !v.gc.condemned().contains(&ObjectRef::Pack(pack)),
+        "dropped from the list"
+    );
+    assert!(v.gc.remote_stats().expect("stats").unlisted_dropped >= 1);
+    assert!(fake.sent().iter().all(|k| !k.starts_with("map/")));
+}
+
+/// M2: the kind reads never answer (a bucket that is down): the collector
+/// only asks, never waits, and no commit is deleted.
+#[test]
+fn no_bucket_read_under_the_step() {
+    let (mut v, fake) = commit_vol();
+    fake.mute_kinds(true);
+    for _ in 0..4 {
+        pass(&mut v);
+    }
+    assert!(
+        !fake.take_kind_requests().is_empty(),
+        "the kinds were asked for"
+    );
+    assert!(commit_keys(&fake).is_empty());
+    assert!(fake.sent().iter().all(|k| !k.starts_with("commits/")));
+    fake.mute_kinds(false);
+    assert!(until(&mut v, 14, |_| !commit_keys(&fake).is_empty()));
+}
+
+/// M2: after the first failed kind read no further kind is asked for in that
+/// mark.
+#[test]
+fn a_kind_read_error_stops_the_probing() {
+    let (mut v, fake) = commit_vol();
+    fake.fail_kind(1, true);
+    pass(&mut v); // asks for every kind
+    let first = fake.take_kind_requests();
+    assert!(first.len() >= 3, "state exists: {first:?}");
+    // The marks of that pass took seq 0 and met the failure of seq 1: the
+    // answers of the commits above it were not even taken.
+    assert!(
+        fake.kinds_unread() > 0,
+        "the probing stopped at the failure"
+    );
+    pass(&mut v);
+    assert!(
+        fake.take_kind_requests().iter().all(|&s| s <= 1),
+        "nothing above the failed commit is asked for"
+    );
+    assert!(commit_keys(&fake).is_empty());
+}
+
+/// M3, design 9: with the index below the token's epoch nothing is sent; with
+/// the scope the token's, the object goes.
+#[test]
+fn admit_waits_while_the_index_scope_is_not_the_tokens() {
+    let (mut v, fake) = remote_common::remote_vol_scope0(4);
+    let dead = dead_segment(&mut v);
+    let key = seg_key(dead);
+    for _ in 0..6 {
+        pass(&mut v);
+    }
+    assert!(
+        fake.queued().is_empty() && fake.sent().is_empty(),
+        "scope 0 sends nothing"
+    );
+    assert!(v.gc.condemned().contains(&ObjectRef::Segment(dead)));
+    lunix_iface::index::ChunkIndex::set_dedup_scope(&*v.index, 1);
+    assert!(until(&mut v, 8, |_| fake.queued().contains(&key)));
+}
+
+/// S9: a dead worker is reported once and keeps every object listed.
+#[test]
+fn a_closed_reaper_is_counted_and_keeps_objects_listed() {
+    let (mut v, fake) = remote_vol(4);
+    let dead = dead_segment(&mut v);
+    fake.fail_submit(Some(SubmitFail::Closed));
+    for _ in 0..4 {
+        pass(&mut v);
+    }
+    assert!(v.gc.remote_stats().expect("stats").reaper_closed >= 1);
+    assert!(v.gc.condemned().contains(&ObjectRef::Segment(dead)));
+    assert!(fake.queued().is_empty());
+}
+
+/// S8: a `commits/` scan that ends during the mark allows no commit delete in
+/// that mark; the window is read once per mark.
+#[test]
+fn a_scan_that_ends_during_the_mark_allows_no_commit_delete() {
+    let (mut v, fake) = commit_vol();
+    // The scan ends between the start of each mark and its first unit.
+    fake.script_listed(&[true, false, true, false]);
+    pass(&mut v);
+    assert!(
+        fake.take_kind_requests().is_empty(),
+        "no verdict, no kind read"
+    );
+    assert!(commit_keys(&fake).is_empty());
+    assert!(until(&mut v, 14, |_| !commit_keys(&fake).is_empty()));
+}
+
+#[test]
+fn the_window_is_the_marks_own_read() {
+    let (mut v, fake) = commit_vol();
+    pass(&mut v);
+    pass(&mut v);
+    let marks = v.gc.status().mark.marks;
+    assert!(marks >= 2, "state exists: {marks}");
+    assert_eq!(
+        fake.window_reads(),
+        marks,
+        "one read per mark, none at its end"
+    );
+}
+
+/// S6: a commit that is local but not in the bucket is deleted locally with
+/// no request.
+#[test]
+fn a_commit_gone_from_the_bucket_is_deleted_locally() {
+    use lunix_iface::store::CommitStore;
+    let (mut v, fake) = commit_vol();
+    fake.mirror_commits();
+    fake.drop_from_bucket(1);
+    for _ in 0..30 {
+        pass(&mut v);
+        fake.pump(Policy::Deleted);
+        v.step().expect("stage C");
+    }
+    let local: Vec<u64> = CommitStore::list(&v.store)
+        .expect("list")
+        .into_iter()
+        .map(|c| c.seq.0)
+        .collect();
+    assert!(!local.contains(&1), "deleted locally: {local:?}");
+    assert!(
+        !fake.sent().contains(&"commits/0000000000000001".to_owned()),
+        "no request for it"
+    );
+    assert!(
+        fake.sent().iter().any(|k| k.starts_with("commits/")),
+        "the others went"
+    );
+}
+
+/// The window floor is the binding floor: a commit at or above it stays
+/// whatever the local floor says.
+#[test]
+fn the_window_floor_is_the_binding_floor() {
+    let (mut v, fake) = commit_vol();
+    let tip = v.tip.common.commit_seq;
+    fake.set_window(Some(WindowFacts {
+        authority_tip: tip,
+        floor: CommitSeq(3),
+    }));
+    for _ in 0..30 {
+        pass(&mut v);
+        fake.pump(Policy::Deleted);
+        v.step().expect("stage C");
+    }
+    let seqs: Vec<u64> = fake
+        .sent()
+        .iter()
+        .filter_map(|k| k.strip_prefix("commits/"))
+        .map(|h| u64::from_str_radix(h, 16).expect("hex"))
+        .collect();
+    assert!(!seqs.is_empty(), "state exists");
+    assert!(
+        seqs.iter().all(|&s| s < 3),
+        "only below the window floor: {seqs:?}"
+    );
+}
+
+/// C7 end to end: the newest CONFIG at or below the authority tip stays, and
+/// a bucket that does not show it as a CONFIG holds every commit delete.
+#[test]
+fn latest_config_kept_below_floor() {
+    use lunix_format::commit::CommitKind;
+    use lunix_gc::remote::commits::Probe;
+    let run = |bucket_says_config: bool| -> Vec<u64> {
+        let (mut v, fake) = commit_vol();
+        if bucket_says_config {
+            fake.set_kind(2, Probe::Kind(CommitKind::Config));
+        }
+        for _ in 0..30 {
+            v.clock.advance(Duration::from_secs(300));
+            remote_common::pass_cfg(&mut v, Some(CommitSeq(2)), STEP);
+            fake.pump(Policy::Deleted);
+        }
+        fake.sent()
+            .iter()
+            .filter_map(|k| k.strip_prefix("commits/"))
+            .map(|h| u64::from_str_radix(h, 16).expect("hex"))
+            .collect()
+    };
+    let agreed = run(true);
+    assert!(
+        agreed.contains(&0) && agreed.contains(&1),
+        "state exists: {agreed:?}"
+    );
+    assert!(!agreed.contains(&2), "the newest CONFIG stays: {agreed:?}");
+    let disagreed = run(false);
+    assert!(
+        disagreed.is_empty(),
+        "an anchor the bucket does not confirm holds everything: {disagreed:?}"
+    );
+}
+
+fn named_script(v: &mut Vol) -> Vec<lunix_format::SegId> {
+    let mut segs = Vec::new();
+    for seed in 1..=8 {
+        v.write(0, 500 + seed);
+        v.commit().expect("commit");
+        segs.push(v.hint(0).seg);
+    }
+    segs
+}
+
+fn never_deletes_pinned(kind: lunix_iface::store::PinKind) {
+    // Control: unpinned, the old segments go.
+    let (mut c, cf) = remote_vol(4);
+    let segs = named_script(&mut c);
+    for _ in 0..10 {
+        pass(&mut c);
+    }
+    assert!(
+        segs[..4].iter().any(|s| cf.queued().contains(&seg_key(*s))),
+        "control: unpinned FULLs' segments are queued"
+    );
+    // Six FULLs pinned (`retain_last` is 2): what they name stays.
+    let (mut v, fake) = remote_vol(4);
+    let segs = named_script(&mut v);
+    pin_commit(&v, kind, &[1, 2, 3, 4, 5, 6]);
+    for _ in 0..10 {
+        pass(&mut v);
+        fake.pump(Policy::Deleted);
+        v.step().expect("stage C");
+    }
+    for (i, s) in segs[..6].iter().enumerate() {
+        assert!(
+            !fake.sent().contains(&seg_key(*s)),
+            "FULL {} names {s:?}",
+            i + 1
+        );
+        assert!(v.segments().contains(s));
+    }
+}
+
+#[test]
+fn never_deletes_unpublished_named() {
+    never_deletes_pinned(lunix_iface::store::PinKind::Unpublished);
+}
+
+#[test]
+fn never_deletes_named_by_window() {
+    never_deletes_pinned(lunix_iface::store::PinKind::AuthorityWindow);
 }

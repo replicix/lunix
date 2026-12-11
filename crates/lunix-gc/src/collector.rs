@@ -86,6 +86,7 @@ use crate::evidence::{Action, Deferral, Evidence};
 use crate::footers::CacheBytes;
 use crate::mark::{Liveness, Mark, RemoteMark};
 use crate::points::{point, Points};
+use crate::remote::commits::Probe;
 use crate::remote::commits::{
     next_delete, CommitItem, CommitRule, CommitVerdict, ConfigAnchor, DeleteState, Next,
     RollbackState, Wait,
@@ -93,8 +94,9 @@ use crate::remote::commits::{
 use crate::remote::epoch::{HighWaterMark, OrphanRule};
 use crate::remote::gate::{self, GraceState, Hints, Inputs, Listing, Recheck, Subject, Tier};
 use crate::remote::orphan::above_mark;
-use crate::remote::ports::{Admit, Gone, RemoteHalf, RemoteStats, Settle};
+use crate::remote::ports::{Admit, Gone, KindAnswer, RemoteHalf, RemoteStats, Settle};
 use crate::remote::vouch::{MarkStart, Vouched};
+use lunix_format::commit::CommitKind;
 
 /// Extents a compactor queues at a time.
 const COMPACT_QUEUE: usize = 1 << 16;
@@ -771,6 +773,25 @@ impl Judge<'_> {
 struct Queued {
     /// The run's file, kept for the local delete of stage C.
     run: Option<lunix_iface::index::RunRef>,
+    /// The listed size (the evidence line of a remote-only object, D12).
+    bytes: u64,
+    /// Why the key's cancel flag was set, if it was. Only the result of the
+    /// key tells whether it was sent (M1).
+    cancel: CancelWhy,
+}
+
+/// Why a queued key was cancelled (review 47 M1, S5).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum CancelWhy {
+    /// Not cancelled.
+    No,
+    /// The pass was abandoned.
+    Abort,
+    /// A later verdict was not `Delete`.
+    Verdict,
+    /// A later mark found the object referenced: a `Deleted` or `Ambiguous`
+    /// result is an integrity event.
+    Uncondemn,
 }
 
 /// The collector's side of the remote half: the three stages of design 5.1.
@@ -798,6 +819,24 @@ struct RemoteState {
     commit_kept_undecodable: u64,
     deferred_stale_hint: u64,
     r8_cuts: u64,
+    /// The window of the mark's own roots read (S8), taken right after its
+    /// first unit.
+    mark_window: Option<crate::remote::ports::WindowFacts>,
+    /// The `commits/` listing was complete before and after that read.
+    mark_listed: bool,
+    /// The listing flag at the start of the mark.
+    listed_before: std::cell::Cell<bool>,
+    /// Commits the bucket answered 404 for, below every floor: the local
+    /// copy is deleted with no remote request (S6).
+    bucket_gone: BTreeSet<CommitSeq>,
+    unlisted_dropped: u64,
+    /// A commit kind was not read yet (or failed): another pass is wanted.
+    kinds_pending: bool,
+    /// The previous mark had a kind still being read.
+    kinds_last_pending: bool,
+    closed_logged: bool,
+    scope_logged: bool,
+    config_gone_logged: bool,
 }
 
 /// The phase-1 collector (`lunix-gc`).
@@ -1017,6 +1056,16 @@ impl Gc {
             commit_kept_undecodable: 0,
             deferred_stale_hint: 0,
             r8_cuts: 0,
+            mark_window: None,
+            mark_listed: false,
+            listed_before: std::cell::Cell::new(false),
+            bucket_gone: BTreeSet::new(),
+            unlisted_dropped: 0,
+            kinds_pending: false,
+            kinds_last_pending: false,
+            closed_logged: false,
+            scope_logged: false,
+            config_gone_logged: false,
         });
         self
     }
@@ -1030,6 +1079,7 @@ impl Gc {
         s.commit_kept_undecodable = st.commit_kept_undecodable;
         s.deferred_stale_hint = st.deferred_stale_hint;
         s.r8_cuts = st.r8_cuts;
+        s.unlisted_dropped = st.unlisted_dropped;
         Some(s)
     }
 
@@ -1342,10 +1392,29 @@ impl Gc {
         // With a remote tier the file's absence proves nothing about the
         // bucket (N2, K5): the entries are dropped only for a segment the
         // half confirmed gone with an authenticated 404; the others keep
-        // their flag and are asked again at the next pass.
+        // their flag and are asked again at the next pass. A key the reaper
+        // still holds is not asked about at all (S2).
+        let mut clear_later = Vec::new();
         if let Some(st) = &self.remote {
             let half = Arc::clone(&st.half);
-            gone.retain(|&s| half.confirm_gone(s) == Gone::Absent);
+            let mut absent = Vec::new();
+            for s in std::mem::take(&mut gone) {
+                let obj = ObjectRef::Segment(s);
+                if st.queued.contains_key(&obj) || st.finish_later.contains_key(&obj) {
+                    continue;
+                }
+                if half.confirm_gone(s) == Gone::Absent {
+                    half.settled_elsewhere(obj);
+                    if !half.clear_mark(obj) {
+                        clear_later.push(obj);
+                    }
+                    absent.push(s);
+                }
+            }
+            gone = absent;
+        }
+        if let Some(st) = &mut self.remote {
+            st.clear_later.extend(clear_later);
         }
         if !gone.is_empty() {
             view.index.retire_segments(&gone)?;
@@ -1562,6 +1631,9 @@ impl Gc {
         if self.last_tip != Some(view.tip.commit_seq)
             || (!self.list.entries.is_empty() && self.last_pass_changed)
             || !self.uncertain.is_empty()
+            // A commit kind still being read is decided by a later pass,
+            // with no trigger of its own (level-triggered, M2).
+            || self.remote.as_ref().is_some_and(|st| st.kinds_pending)
         {
             return Ok(true);
         }
@@ -1881,6 +1953,9 @@ impl Gc {
                 let done = self.mark_unit(&mut m, view)?;
                 let t = m.take_init_tip();
                 self.note_started(t);
+                if t.is_some() {
+                    self.remote_capture();
+                }
                 if done {
                     point!(self.points, "gc.mark.end");
                     let l = m.into_liveness();
@@ -2001,6 +2076,9 @@ impl Gc {
                 let done = self.mark_unit(&mut m, view)?;
                 let t = m.take_init_tip();
                 self.note_started(t);
+                if t.is_some() {
+                    self.remote_capture();
+                }
                 if done {
                     let l = m.into_liveness();
                     self.note_mark(&l);
@@ -2433,6 +2511,7 @@ impl Gc {
         match v {
             Verdict::Gone => self.remote_gone_or_forget(view, obj),
             Verdict::Defer(why, kind) => {
+                self.remote_cancel_for_verdict(obj);
                 if is_orphan_deferral(why) {
                     self.reclaim.orphan_deferrals += 1;
                 }
@@ -3302,6 +3381,7 @@ impl Gc {
         m.run(view)?;
         let t = m.take_init_tip();
         self.note_started(t);
+        self.remote_capture();
         let mark_time = view.clock.monotonic().saturating_sub(m0);
         self.prof.mark_view = mark_time;
         point!(self.points, "gc.urgent.after_mark");
@@ -3445,10 +3525,23 @@ impl Gc {
     fn remote_mark(&self) -> RemoteMark {
         match &self.remote {
             None => RemoteMark::default(),
-            Some(st) => RemoteMark {
-                pin_names: true,
-                tip_hints_below: Some(st.half.token_epoch().0),
-            },
+            Some(st) => {
+                st.listed_before.set(st.half.commits_listed());
+                RemoteMark {
+                    pin_names: true,
+                    tip_hints_below: Some(st.half.token_epoch().0),
+                }
+            }
+        }
+    }
+
+    /// Takes the window and the listing flag of the mark that just read its
+    /// roots (S8, RC8): called in the step of the mark's first unit, with the
+    /// mutex held, so no other reader of `roots()` ran in between.
+    fn remote_capture(&mut self) {
+        if let Some(st) = &mut self.remote {
+            st.mark_window = st.half.window();
+            st.mark_listed = st.listed_before.get() && st.half.commits_listed();
         }
     }
 
@@ -3467,7 +3560,7 @@ impl Gc {
         match &self.remote {
             None => false,
             Some(st) => {
-                st.half.authority() != gate::Authority::Confirmed || st.half.window().is_none()
+                st.half.authority() != gate::Authority::Confirmed || st.mark_window.is_none()
             }
         }
     }
@@ -3488,12 +3581,15 @@ impl Gc {
     }
 
     /// After a complete mark: the local-file set (K6), the commit verdicts
-    /// (C5 to C10) and the vouch of the tip's hints (K4, E-b).
+    /// (C5 to C10) and the vouch of the tip's hints (K4, E-b). No bucket read
+    /// runs here (M2): a commit kind not read yet is `Pending`, asked for on
+    /// the half's own thread, and the commit waits.
     fn remote_mark_done(&mut self, view: &GcView<'_>, l: &Liveness) -> Result<()> {
         let Some(st) = &self.remote else {
             return Ok(());
         };
         let half = Arc::clone(&st.half);
+        let (window, listed) = (st.mark_window, st.mark_listed);
         let local: BTreeSet<SegId> = view
             .segments
             .list_local()?
@@ -3526,24 +3622,20 @@ impl Gc {
                 .ok_or(Error::invalid("gc facts missing"))?;
             (f.keep_floor, f.floor, f.newest_config)
         };
-        let window = half.window();
-        let listed = half.commits_listed();
         let rollback = match floor {
             None => RollbackState::Unreadable,
             Some(None) => RollbackState::NoFloor,
             Some(Some(fl)) => RollbackState::Floor(fl.max_commit_seq),
         };
+        let mut config_gone = false;
         let anchor_probe = match (newest_config, window) {
             (Some(nc), Some(w)) if nc <= w.authority_tip => match half.commit_kind(nc) {
-                Ok(Some(p)) => Some((nc, p)),
-                Ok(None) => {
-                    half.forget_commit(nc);
+                KindAnswer::Known(p) => Some((nc, p)),
+                KindAnswer::Gone => {
+                    config_gone = true;
                     None
                 }
-                Err(e) => {
-                    tracing::warn!(seq = nc.0, error = %e, "gc: the newest CONFIG's kind did not read; commit deletes wait");
-                    None
-                }
+                KindAnswer::Pending | KindAnswer::Failed => None,
             },
             _ => None,
         };
@@ -3551,20 +3643,37 @@ impl Gc {
             ConfigAnchor::from_tip(newest_config, window.map(|w| w.authority_tip), anchor_probe);
         let rule = CommitRule::new(window.map(|w| w.floor), keep_floor, rollback, anchor);
         let mut verdicts = BTreeMap::new();
+        let mut gone = BTreeSet::new();
+        let mut kinds_pending = false;
         let mut undecodable = 0u64;
         // An incomplete `commits/` listing allows no commit delete (C10): no
         // verdicts at all, so every commit is kept for this mark.
         if listed {
+            // After the first failed read no further kind is asked for: every
+            // higher commit waits behind it anyway (`next_delete` holds on
+            // any `Wait`).
+            let mut stop = false;
             for c in &l.commits {
-                let probe = if rule.needs_probe(c.seq) {
+                let probe = if rule.needs_probe(c.seq) && !stop {
                     match half.commit_kind(c.seq) {
-                        Ok(Some(p)) => Some(p),
-                        Ok(None) => {
-                            half.forget_commit(c.seq);
-                            continue;
+                        KindAnswer::Known(p) => Some(p),
+                        // The bucket has no such commit: the local copy goes
+                        // with no remote request (S6).
+                        KindAnswer::Gone => {
+                            gone.insert(c.seq);
+                            Some(Probe::Kind(CommitKind::Full))
                         }
-                        Err(e) => {
-                            tracing::warn!(seq = c.seq.0, error = %e, "gc: a commit's kind did not read; it waits");
+                        KindAnswer::Pending => {
+                            kinds_pending = true;
+                            None
+                        }
+                        KindAnswer::Failed => {
+                            kinds_pending = true;
+                            tracing::warn!(
+                                seq = c.seq.0,
+                                "gc: a commit's kind did not read; it and every higher commit wait"
+                            );
+                            stop = true;
                             None
                         }
                     }
@@ -3588,13 +3697,25 @@ impl Gc {
         let Some(st) = &mut self.remote else {
             return Ok(());
         };
+        if config_gone && !st.config_gone_logged {
+            st.config_gone_logged = true;
+            tracing::error!("gc: the bucket has no newest CONFIG commit; no commit is deleted until it is explained");
+        }
         st.local = local;
+        // One more pass after the last read: only a mark after the kinds are
+        // known condemns the commits.
+        st.kinds_pending = kinds_pending || st.kinds_last_pending;
+        st.kinds_last_pending = kinds_pending;
+        st.bucket_gone = gone;
         st.commit_kept_undecodable = st.commit_kept_undecodable.saturating_add(undecodable);
-        // Rows: a `Deleted` row stays for the tenure; an `Ambiguous` one goes
-        // back to `NotSent` at a later pass only.
+        // Rows: a `Deleted`, `InFlight` or `Ambiguous` row stays; an
+        // `Ambiguous` one goes back to `NotSent` at a later pass only.
         st.commit_rows.retain(|seq, i| {
             verdicts.contains_key(seq)
-                || matches!(i.state, DeleteState::Deleted | DeleteState::InFlight)
+                || matches!(
+                    i.state,
+                    DeleteState::Deleted | DeleteState::InFlight | DeleteState::Ambiguous
+                )
         });
         for (seq, v) in &verdicts {
             let ambiguous_before = st
@@ -3621,11 +3742,32 @@ impl Gc {
         let Some(st) = &self.remote else {
             return Err(Error::invalid("remote admit without a half"));
         };
-        if st.queued.contains_key(&obj) {
+        if st.queued.contains_key(&obj) || st.finish_later.contains_key(&obj) {
             self.defer(view, obj, "remote delete: queued", Deferral::Retry);
             return Ok(0);
         }
         let half = Arc::clone(&st.half);
+        // Design 9, review 47 M3: the index dedups at the token's epoch, or no
+        // object is sent.
+        if view.index.dedup_scope() != half.token_epoch().0 {
+            if let Some(st) = &mut self.remote {
+                if !st.scope_logged {
+                    st.scope_logged = true;
+                    tracing::error!(
+                        scope = view.index.dedup_scope(),
+                        token = half.token_epoch().0,
+                        "gc: the index dedup scope is not the token's epoch; no remote delete"
+                    );
+                }
+            }
+            self.defer(
+                view,
+                obj,
+                "remote delete: the index dedup scope is not the token's",
+                Deferral::Retry,
+            );
+            return Ok(0);
+        }
         let (Some(f), Some(l)) = (
             self.facts.as_ref(),
             self.ctx.as_ref().and_then(|c| c.liveness.as_ref()),
@@ -3638,6 +3780,7 @@ impl Gc {
             MarkStart::AfterEpochConfirmed => Recheck::BeganAfterGraceEnd,
             MarkStart::Before => Recheck::None,
         };
+        let bytes = object_bytes(l, obj).unwrap_or(0);
         let subject = match obj {
             ObjectRef::Segment(s) => Subject::Segment {
                 above: above_mark(rule, mark, s),
@@ -3694,11 +3837,39 @@ impl Gc {
             index: view.index.mode(),
             subject,
         };
+        // A commit the bucket does not have: every condition of rule 3 still
+        // holds, but there is nothing to send (S6).
+        if let ObjectRef::Commit(c) = obj {
+            if st.bucket_gone.contains(&c) {
+                return match gate::decide(&inputs) {
+                    gate::Decision::Delete => self.remote_finish(
+                        view,
+                        obj,
+                        Queued {
+                            run,
+                            bytes,
+                            cancel: CancelWhy::No,
+                        },
+                    ),
+                    gate::Decision::Defer(cond) => {
+                        self.defer(view, obj, condition_reason(cond), Deferral::Retry);
+                        Ok(0)
+                    }
+                };
+            }
+        }
         point!(self.points, "gc.remote.before_delete_batch");
         match half.admit(obj, &inputs) {
             Admit::Queued => {
                 if let Some(st) = &mut self.remote {
-                    st.queued.insert(obj, Queued { run });
+                    st.queued.insert(
+                        obj,
+                        Queued {
+                            run,
+                            bytes,
+                            cancel: CancelWhy::No,
+                        },
+                    );
                     if let ObjectRef::Commit(c) = obj {
                         if let Some(row) = st.commit_rows.get_mut(&c) {
                             row.state = DeleteState::InFlight;
@@ -3742,75 +3913,124 @@ impl Gc {
                 );
                 Ok(0)
             }
+            Admit::Closed => {
+                if let Some(st) = &mut self.remote {
+                    if !st.closed_logged {
+                        st.closed_logged = true;
+                        tracing::error!("gc: the reaper's worker is gone; no remote delete until the wiring builds a new one");
+                    }
+                }
+                self.defer(
+                    view,
+                    obj,
+                    "remote delete: the reaper is closed",
+                    Deferral::Retry,
+                );
+                Ok(0)
+            }
+        }
+    }
+
+    /// A verdict that is not `Delete` binds a queued key (S5, design 5.1):
+    /// its cancel flag is set. The answer is the key's result, drained later.
+    fn remote_cancel_for_verdict(&mut self, obj: ObjectRef) {
+        let Some(st) = &mut self.remote else {
+            return;
+        };
+        if let Some(q) = st.queued.get_mut(&obj) {
+            if q.cancel == CancelWhy::No {
+                q.cancel = CancelWhy::Verdict;
+            }
+            st.half.cancel(obj);
         }
     }
 
     /// An un-condemn of an object whose DELETE may have been sent is an
     /// integrity event (S2): the entry and the tier's mark stay. A queued key
-    /// is cancelled first; `false` from the cancel means it may still go out.
+    /// gets its cancel flag and the un-condemn waits for the key's result: an
+    /// `Unsent` result lets the next mark un-condemn it, a `Deleted` or
+    /// `Ambiguous` one is the integrity event (M1). Never decided from a
+    /// cancel answer.
     fn remote_may_uncondemn(&mut self, view: &GcView<'_>, obj: ObjectRef, keep: Keep) -> bool {
-        let Some(st) = &mut self.remote else {
-            return true;
-        };
-        let half = Arc::clone(&st.half);
-        let was_queued = st.queued.contains_key(&obj);
-        let settled_ambiguous = st.ambiguous.contains_key(&obj);
-        if was_queued && half.cancel(obj) {
-            st.queued.remove(&obj);
-            if let ObjectRef::Commit(c) = obj {
-                if let Some(row) = st.commit_rows.get_mut(&c) {
-                    row.state = DeleteState::NotSent;
+        let reason: Option<&'static str> = match &mut self.remote {
+            None => None,
+            Some(st) => {
+                if let Some(q) = st.queued.get_mut(&obj) {
+                    q.cancel = CancelWhy::Uncondemn;
+                    st.half.cancel(obj);
+                    Some("remote delete: cancelling, the result is pending")
+                } else if st.finish_later.contains_key(&obj) {
+                    Some("remote delete: confirmed, the local half is pending")
+                } else if st.ambiguous.contains_key(&obj) {
+                    st.uncondemn_after_send = st.uncondemn_after_send.saturating_add(1);
+                    tracing::error!(
+                        obj = ?obj,
+                        reason = keep.reason(),
+                        "gc: an object with an unsettled remote DELETE was found referenced; it stays listed"
+                    );
+                    Some("remote delete: un-condemn after a send")
+                } else {
+                    None
                 }
             }
-            return true;
+        };
+        match reason {
+            Some(why) => {
+                self.defer(view, obj, why, Deferral::Retry);
+                false
+            }
+            None => true,
         }
-        if was_queued || settled_ambiguous {
-            st.uncondemn_after_send = st.uncondemn_after_send.saturating_add(1);
-            tracing::error!(
-                obj = ?obj,
-                reason = keep.reason(),
-                "gc: an object with a sent or unsettled remote DELETE was found referenced; it stays listed"
-            );
-            self.defer(
-                view,
-                obj,
-                "remote delete: un-condemn after a send",
-                Deferral::Retry,
-            );
-            return false;
-        }
-        true
     }
 
-    /// An abort of the pass binds every queued key to its verdict (S2): the
-    /// cancel flag is set first and the result slot awaited.
+    /// An abort of the pass binds every queued key to its verdict (S2): every
+    /// cancel flag is set first, with no wait (S4); the results are drained
+    /// like any other.
     fn remote_cancel_all(&mut self) {
         let Some(st) = &mut self.remote else {
             return;
         };
-        let half = Arc::clone(&st.half);
-        let objs: Vec<ObjectRef> = st.queued.keys().copied().collect();
-        for obj in objs {
-            if half.cancel(obj) {
-                st.queued.remove(&obj);
-                if let ObjectRef::Commit(c) = obj {
-                    if let Some(row) = st.commit_rows.get_mut(&c) {
-                        row.state = DeleteState::NotSent;
-                    }
-                }
+        for (obj, q) in &mut st.queued {
+            if q.cancel == CancelWhy::No {
+                q.cancel = CancelWhy::Abort;
             }
+            st.half.cancel(*obj);
         }
     }
 
     /// K5: an unlisted condemned segment is dropped only after the half
-    /// confirmed, with an authenticated 404, that it left the bucket.
+    /// confirmed, with an authenticated 404, that it left the bucket. A key
+    /// the reaper still holds is never asked about (S2). A pack, run or
+    /// commit with no listing is not known to be gone (S7): it is dropped
+    /// from the list for the next scan to find, and no delete is recorded.
     fn remote_gone_or_forget(&mut self, view: &GcView<'_>, obj: ObjectRef) -> Result<u64> {
-        let (Some(st), ObjectRef::Segment(seg)) = (&self.remote, obj) else {
+        let Some(st) = &self.remote else {
             return self.forget(view, obj);
         };
+        if st.queued.contains_key(&obj) || st.finish_later.contains_key(&obj) {
+            self.defer(view, obj, "remote delete: queued", Deferral::Retry);
+            return Ok(0);
+        }
         let half = Arc::clone(&st.half);
+        let ObjectRef::Segment(seg) = obj else {
+            if let Some(st) = &mut self.remote {
+                st.unlisted_dropped = st.unlisted_dropped.saturating_add(1);
+            }
+            self.list.entries.remove(&obj);
+            self.grace.remove(&obj);
+            self.list_dirty = true;
+            self.evidence(
+                view,
+                Action::Uncondemn,
+                obj,
+                0,
+                "not listed; left to the next scan",
+            );
+            return Ok(0);
+        };
         match half.confirm_gone(seg) {
             Gone::Absent => {
+                half.settled_elsewhere(obj);
                 half.forget_scanned(obj);
                 if !half.clear_mark(obj) {
                     if let Some(st) = &mut self.remote {
@@ -3849,9 +4069,12 @@ impl Gc {
         }
     }
 
-    /// Stage C: the results of the reaper. Only `Deleted` and `AlreadyGone`
-    /// act: the local unlink, the index follow-up, the evidence line and the
-    /// mark clear. `Ambiguous` and `Unsent` leave the entry listed.
+    /// Stage C: the results of the reaper. The state of every drained result
+    /// is applied first (S1); then the local halves run one by one, and a
+    /// failing one stays in `finish_later` while the others go on. Only
+    /// `Deleted` and `AlreadyGone` finish an object, and not one whose key was
+    /// cancelled because a mark found it referenced: its local copy stays
+    /// (M1).
     fn remote_drain(&mut self, view: &GcView<'_>, freed: &mut u64) -> Result<()> {
         let Some(st) = &mut self.remote else {
             return Ok(());
@@ -3863,34 +4086,41 @@ impl Gc {
                 st.clear_later.remove(&obj);
             }
         }
-        let retry: Vec<(ObjectRef, Queued)> =
-            st.finish_later.iter().map(|(o, q)| (*o, *q)).collect();
         let drained = half.drain();
         let passes = self.stats.passes;
-        let mut changed = false;
-        for (obj, q) in retry {
-            *freed = freed.saturating_add(self.remote_finish(view, obj, q)?);
-            changed = true;
-        }
         for d in drained {
             let Some(st) = &mut self.remote else {
                 break;
             };
-            let q = st.queued.remove(&d.obj).unwrap_or(Queued { run: None });
+            let Some(q) = st.queued.remove(&d.obj) else {
+                tracing::warn!(obj = ?d.obj, "gc: a result for an object nobody queued");
+                continue;
+            };
             // Whatever the answer, the object is decided again: a pass runs
             // even when nothing else changed (level-triggered retry).
             self.last_pass_changed = true;
             match d.settle {
-                Settle::Deleted | Settle::AlreadyGone => {
-                    st.finish_later.insert(d.obj, q);
-                    *freed = freed.saturating_add(self.remote_finish(view, d.obj, q)?);
-                    changed = true;
-                }
-                Settle::Ambiguous => {
-                    st.ambiguous.insert(d.obj, passes);
+                Settle::Deleted | Settle::AlreadyGone | Settle::Ambiguous => {
+                    let deleted = d.settle != Settle::Ambiguous;
+                    if q.cancel == CancelWhy::Uncondemn {
+                        st.uncondemn_after_send = st.uncondemn_after_send.saturating_add(1);
+                        st.ambiguous.insert(d.obj, passes);
+                        tracing::error!(
+                            obj = ?d.obj,
+                            "gc: the DELETE of an object found referenced was already sent; the local copy and the entry stay"
+                        );
+                    } else if deleted {
+                        st.finish_later.insert(d.obj, q);
+                    } else {
+                        st.ambiguous.insert(d.obj, passes);
+                    }
                     if let ObjectRef::Commit(c) = d.obj {
                         if let Some(row) = st.commit_rows.get_mut(&c) {
-                            row.state = DeleteState::Ambiguous;
+                            row.state = if deleted {
+                                DeleteState::Deleted
+                            } else {
+                                DeleteState::Ambiguous
+                            };
                         }
                     }
                 }
@@ -3903,11 +4133,33 @@ impl Gc {
                 }
             }
         }
-        if changed {
-            self.flush_index(view)?;
-            self.store_list(view)?;
+        let Some(st) = &self.remote else {
+            return Ok(());
+        };
+        let pending: Vec<(ObjectRef, Queued)> =
+            st.finish_later.iter().map(|(o, q)| (*o, *q)).collect();
+        let mut first_err: Option<Error> = None;
+        let mut changed = false;
+        for (obj, q) in pending {
+            match self.remote_finish(view, obj, q) {
+                Ok(n) => {
+                    *freed = freed.saturating_add(n);
+                    changed = true;
+                }
+                Err(e) => {
+                    first_err.get_or_insert(e);
+                }
+            }
         }
-        Ok(())
+        if changed {
+            if let Err(e) = self.flush_index(view).and_then(|()| self.store_list(view)) {
+                first_err.get_or_insert(e);
+            }
+        }
+        match first_err {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
     }
 
     /// The local half of a confirmed remote delete (the tail of `delete`).
@@ -3916,6 +4168,9 @@ impl Gc {
             return Ok(0);
         };
         let half = Arc::clone(&st.half);
+        if let Some(st) = &mut self.remote {
+            st.finish_later.insert(obj, q);
+        }
         point!(self.points, "gc.remote.after_delete_batch");
         let n = match obj {
             ObjectRef::Segment(s) => half.finish_segment(s)?,
@@ -3928,16 +4183,9 @@ impl Gc {
                 point!(self.points, "gc.remote.commit_delete.after");
                 match view.commits.delete(c, view.tip.chain_floor) {
                     Ok(n) => n,
-                    Err(e) if e.kind() == ErrorKind::Refused => {
-                        // The bucket's copy is gone; the local one stays until
-                        // the store allows its delete (retried at each drain).
-                        if let Some(st) = &mut self.remote {
-                            if let Some(row) = st.commit_rows.get_mut(&c) {
-                                row.state = DeleteState::Deleted;
-                            }
-                        }
-                        return Ok(0);
-                    }
+                    // The bucket's copy is gone; the local one stays until the
+                    // store allows its delete (retried at each drain).
+                    Err(e) if e.kind() == ErrorKind::Refused => return Ok(0),
                     Err(e) => return Err(e),
                 }
             }
@@ -3954,11 +4202,14 @@ impl Gc {
         self.grace.remove(&obj);
         self.uncertain.remove(&obj);
         half.forget_scanned(obj);
+        // A remote-only object frees no local byte; the evidence line carries
+        // its listed size (D12).
+        let shown = if n == 0 { q.bytes } else { n };
         self.remote_evidence(
             view,
             Action::Delete,
             obj,
-            n,
+            shown,
             "unreferenced after grace and recheck",
         );
         self.count_delete(obj, n);

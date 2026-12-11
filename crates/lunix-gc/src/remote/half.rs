@@ -16,23 +16,63 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use lunix_format::{CommitSeq, Epoch, SegId};
+use lunix_iface::index::ChunkIndex;
 use lunix_iface::Result;
 
-use super::commits::{KindMemo, Probe};
+use super::commits::KindMemo;
 use super::config::RemoteConfig;
 use super::confirm::{self, Evidence};
 use super::epoch::{HighWaterMark, OpenFloor, OrphanRule};
 use super::gate::{self, Authority, Decision, Inputs};
 use super::ports::{
-    Admit, AuthorityRead, CommitKinds, Drained, Gone, Heads, LocalSide, RemoteHalf, RemoteStats,
-    Sender, Settle, SubmitFail, Unsent, WindowFacts,
+    Admit, AuthorityRead, Drained, Gone, Heads, KindAnswer, KindReads, LocalSide, RemoteHalf,
+    RemoteStats, Sender, Settle, SubmitFail, Unsent, WindowFacts,
 };
 use super::queue::{key_of, InFlight};
 use super::vouch::MarkStart;
 use crate::condemned::ObjectRef;
 
+/// The index does not dedup at the token's epoch.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, thiserror::Error)]
+#[error("the index dedup scope {scope} is not the token's epoch {epoch}")]
+pub struct ScopeError {
+    /// The scope in force.
+    pub scope: u64,
+    /// The token's epoch.
+    pub epoch: u64,
+}
+
+/// Proof that the volume's index dedups at exactly the token's epoch (E-a,
+/// design section 9, review 47 M3). It can be had only from
+/// [`DedupProof::check`], so a half cannot be built over an index that was
+/// opened at scope 0 (a destage that dedups into an earlier-epoch segment
+/// with no vouch loses acknowledged data once a delete lands). The raise
+/// belongs to the engine, at open and at every arm of the switch (M16).
+#[derive(Clone, Copy, Debug)]
+pub struct DedupProof(());
+
+impl DedupProof {
+    /// Checks `index.dedup_scope() == token`; it never raises the scope.
+    ///
+    /// # Errors
+    /// [`ScopeError`] when the scope is below or above the token's epoch.
+    pub fn check(index: &dyn ChunkIndex, token: Epoch) -> std::result::Result<Self, ScopeError> {
+        let scope = index.dedup_scope();
+        if scope == token.0 {
+            Ok(Self(()))
+        } else {
+            Err(ScopeError {
+                scope,
+                epoch: token.0,
+            })
+        }
+    }
+}
+
 /// What [`RemoteGc::new`] needs.
 pub struct HalfParts {
+    /// The dedup scope is the token's (M3).
+    pub scope: DedupProof,
     /// The settings in force.
     pub config: RemoteConfig,
     /// The owner's authority and window.
@@ -49,14 +89,16 @@ pub struct HalfParts {
     pub local: Arc<dyn LocalSide>,
     /// The `ConfirmGone` HEADs.
     pub heads: Arc<dyn Heads>,
-    /// The commit kinds of the bucket.
-    pub kinds: Arc<dyn CommitKinds>,
+    /// The commit-kind reads, on a thread of their own (M2).
+    pub kinds: Arc<dyn KindReads>,
 }
 
 /// The remote half.
 pub struct RemoteGc {
     parts: HalfParts,
     memo: Mutex<KindMemo>,
+    /// Commits the bucket answered 404 for, until they are forgotten.
+    gone: Mutex<std::collections::BTreeSet<CommitSeq>>,
     inflight: InFlight,
     stats: Mutex<RemoteStats>,
     #[cfg(feature = "mutate")]
@@ -78,11 +120,14 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl RemoteGc {
-    /// A half for one tenure.
+    /// A half for one tenure. Production code builds it through
+    /// `lunix_sync::reap::half::build_half`, which checks the index; the
+    /// [`DedupProof`] in `parts` cannot be made without that check.
     pub fn new(parts: HalfParts) -> Self {
         Self {
             parts,
             memo: Mutex::new(KindMemo::new()),
+            gone: Mutex::new(std::collections::BTreeSet::new()),
             inflight: InFlight::default(),
             stats: Mutex::new(RemoteStats::default()),
             #[cfg(feature = "mutate")]
@@ -157,11 +202,32 @@ impl RemoteHalf for RemoteGc {
         self.parts.auth.commits_listed()
     }
 
-    fn commit_kind(&self, seq: CommitSeq) -> Result<Option<Probe>> {
-        lock(&self.memo).resolve(seq, || self.parts.kinds.probe(seq))
+    fn commit_kind(&self, seq: CommitSeq) -> KindAnswer {
+        if let Some(p) = lock(&self.memo).get(seq) {
+            return KindAnswer::Known(p);
+        }
+        if lock(&self.gone).contains(&seq) {
+            return KindAnswer::Gone;
+        }
+        match self.parts.kinds.take(seq) {
+            Some(KindAnswer::Known(p)) => {
+                lock(&self.memo).insert(seq, p);
+                KindAnswer::Known(p)
+            }
+            Some(KindAnswer::Gone) => {
+                lock(&self.gone).insert(seq);
+                KindAnswer::Gone
+            }
+            Some(KindAnswer::Failed) => KindAnswer::Failed,
+            Some(KindAnswer::Pending) | None => {
+                self.parts.kinds.request(seq);
+                KindAnswer::Pending
+            }
+        }
     }
 
     fn forget_commit(&self, seq: CommitSeq) {
+        lock(&self.gone).remove(&seq);
         lock(&self.memo).forget(seq);
     }
 
@@ -183,23 +249,27 @@ impl RemoteHalf for RemoteGc {
                         self.bump(|s| s.queue_full += 1);
                         Admit::QueueFull
                     }
-                    SubmitFail::Closed | SubmitFail::Busy | SubmitFail::NotDeletable => {
-                        Admit::Later
+                    SubmitFail::Closed => {
+                        self.bump(|s| s.reaper_closed += 1);
+                        Admit::Closed
                     }
+                    SubmitFail::Busy | SubmitFail::NotDeletable => Admit::Later,
                 }
             }
         }
     }
 
-    fn cancel(&self, obj: ObjectRef) -> bool {
-        let Ok(key) = key_of(obj) else {
-            return false;
-        };
-        let cancelled = self.parts.sender.cancel(&key);
-        if cancelled {
-            self.inflight.drop_key(&key);
+    fn cancel(&self, obj: ObjectRef) {
+        if let Ok(key) = key_of(obj) {
+            // Flag only: the key stays mapped until its result is drained.
+            self.parts.sender.cancel(&key);
         }
-        cancelled
+    }
+
+    fn settled_elsewhere(&self, obj: ObjectRef) {
+        if let Ok(key) = key_of(obj) {
+            self.parts.sender.settled_elsewhere(&key);
+        }
     }
 
     fn drain(&self) -> Vec<Drained> {
@@ -242,7 +312,7 @@ impl RemoteHalf for RemoteGc {
     }
 
     fn confirm_gone(&self, seg: SegId) -> Gone {
-        let (gone, ev) = confirm::step(&*self.parts.heads, &*self.parts.local, seg);
+        let (gone, ev) = confirm::step(&*self.parts.heads, seg);
         match ev {
             Evidence::None => {}
             Evidence::Absent => self.bump(|s| s.gone_confirmed += 1),

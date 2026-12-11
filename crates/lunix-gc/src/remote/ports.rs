@@ -159,10 +159,16 @@ pub trait Sender: Send + Sync {
     /// [`SubmitFail`]: nothing was queued.
     fn submit(&self, key: &RemoteKey) -> std::result::Result<(), SubmitFail>;
 
-    /// Sets the key's cancel flag first and waits for its result slot, for a
-    /// bounded time. `false`: the key may still be sent (it stays listed, the
-    /// un-condemn rule of design 5.1 applies).
-    fn cancel(&self, key: &RemoteKey) -> bool;
+    /// Sets the key's cancel flag. It does **not** wait and it does not say
+    /// whether the key was sent: the key's result is the only answer, taken by
+    /// [`drain`](Self::drain) like any other (`Unsent(Cancelled)` when the
+    /// flag won, `Deleted` or `Ambiguous` when the request was already on the
+    /// wire, review 47 M1).
+    fn cancel(&self, key: &RemoteKey);
+
+    /// An authenticated 404 of `key` closed it elsewhere (`ConfirmGone`): the
+    /// reaper forgets that it may have sent it (RC14).
+    fn settled_elsewhere(&self, key: &RemoteKey);
 
     /// The results of the keys that settled since the last call.
     fn drain(&self) -> Vec<Settled>;
@@ -189,13 +195,6 @@ pub trait LocalSide: Send + Sync {
     #[must_use]
     fn clear_pack_mark(&self, pack: PackId) -> bool;
 
-    /// `Inventory::mark_remote` through the tier: the segment is still in the
-    /// bucket (a 200 to the `ConfirmGone` HEAD).
-    ///
-    /// # Errors
-    /// The inventory's.
-    fn mark_remote(&self, seg: SegId, size: u64) -> Result<()>;
-
     /// Drops `obj` from the scan set and the wrappers' view (S4): a deleted
     /// pack or commit is not listed again for the rest of the tenure.
     fn forget_scanned(&self, obj: ObjectRef);
@@ -206,8 +205,9 @@ pub trait LocalSide: Send + Sync {
 pub enum HeadAnswer {
     /// An authenticated 404; the tier's cache of the segment is retired.
     Absent,
-    /// A 200 with the object's size.
-    Present(u64),
+    /// A 200: the HEAD thread re-recorded the segment as remote (a failed
+    /// re-record is `Failed`).
+    Present,
     /// Any other answer or an error: nothing is concluded.
     Failed,
 }
@@ -248,6 +248,31 @@ pub trait AuthorityRead: OwnEpoch {
     fn commits_listed(&self) -> bool;
 }
 
+/// What the commit-kind reads answered for one commit.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum KindAnswer {
+    /// The kind of the commit as the bucket holds it.
+    Known(Probe),
+    /// Not read yet: the read was asked for, the commit waits
+    /// ([`Wait::KindUnread`](super::commits::Wait::KindUnread)).
+    Pending,
+    /// An authenticated 404: the bucket has no such commit.
+    Gone,
+    /// The read failed (not memoized): the commit waits.
+    Failed,
+}
+
+/// The bucket reads of commit kinds, on a thread of their own (review 47 M2):
+/// the collector never reads the bucket under the coordinator mutex.
+pub trait KindReads: Send + Sync {
+    /// Asks for the kind of `seq` unless it is asked or answered already. May
+    /// refuse when its queue is full (the commit waits).
+    fn request(&self, seq: CommitSeq);
+
+    /// Takes the answer of the last request for `seq`, if it came.
+    fn take(&self, seq: CommitSeq) -> Option<KindAnswer>;
+}
+
 /// What [`RemoteHalf::admit`] did with a verdict `Delete`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Admit {
@@ -257,9 +282,12 @@ pub enum Admit {
     Deferred(Condition),
     /// The reaper queue is full: fail closed, the object stays listed.
     QueueFull,
-    /// The key is queued or running, another commit key is in flight, the
-    /// reaper is closed or the key is not deletable: decided again later.
+    /// The key is queued or running, another commit key is in flight or the
+    /// key is not deletable: decided again later.
     Later,
+    /// The reaper's worker is gone (RC15): nothing is sent until the wiring
+    /// builds a new one.
+    Closed,
 }
 
 /// The half of the collector that deals with the bucket.
@@ -311,19 +339,20 @@ pub trait RemoteHalf: Send + Sync {
     fn commits_listed(&self) -> bool;
 
     /// The kind of commit `seq` as the **bucket** holds it, memoized for the
-    /// tenure (C8): `Ok(None)` for an authenticated 404, an `Err` is never
-    /// memoized.
-    ///
-    /// # Errors
-    /// A transport or status failure.
-    fn commit_kind(&self, seq: CommitSeq) -> Result<Option<Probe>>;
+    /// tenure (C8). Never reads the bucket itself: an unread kind is
+    /// [`KindAnswer::Pending`] and is asked for on the half's own thread
+    /// (M2). A failure is never memoized.
+    fn commit_kind(&self, seq: CommitSeq) -> KindAnswer;
 
     /// Drops a commit from the memo (`Deleted` or a 404, never `Ambiguous`).
     fn forget_commit(&self, seq: CommitSeq);
 
-    /// Sets the cancel flag of a queued object and waits, for a bounded time.
-    /// `false`: it may still be sent.
-    fn cancel(&self, obj: ObjectRef) -> bool;
+    /// Sets the cancel flag of a queued object; no wait, no answer (M1). The
+    /// object's result is taken by [`drain`](Self::drain).
+    fn cancel(&self, obj: ObjectRef);
+
+    /// An authenticated 404 closed `obj` elsewhere (RC14).
+    fn settled_elsewhere(&self, obj: ObjectRef);
 
     /// The results of the objects that settled since the last call.
     fn drain(&self) -> Vec<Drained>;
@@ -403,6 +432,11 @@ pub struct RemoteStats {
     pub commit_kept_undecodable: u64,
     /// Admits refused because the reaper queue was full.
     pub queue_full: u64,
+    /// Admits refused because the reaper's worker is gone (RC15).
+    pub reaper_closed: u64,
+    /// Unlisted packs, runs and commits dropped from the list without a delete
+    /// record: the next scan decides (S7).
+    pub unlisted_dropped: u64,
     /// Admits deferred because a root of the mark still hints into the
     /// segment (R8, FZ-R3).
     pub deferred_stale_hint: u64,
