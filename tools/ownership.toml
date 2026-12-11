@@ -1445,6 +1445,9 @@ paths = [
   "crates/lunix-testkit/src/store.rs",
   # Run B: the reaper checks the lease side shares the backend clock.
   "crates/lunix-sync/src/lease/state.rs",
+  # Review 45 S6: the backend's volume scope, read by the reaper.
+  "crates/lunix-s3/src/backend.rs",
+  "crates/lunix-s3/src/config.rs",
 ]
 
 # M2b: the widening of the model (same crate as `model`, plus its report).
