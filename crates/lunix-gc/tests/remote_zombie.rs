@@ -391,3 +391,91 @@ fn oracle_with_index(
 ) -> remote_common::oracle::Report {
     remote_common::oracle::recount(&w.v, &w.v.store, roots, &w.present(), Some(index))
 }
+
+/// Design 8, G4 for a returning host (review 40 N6): a host whose rollback
+/// floor lies below the commits another tenure's collector deleted must meet a
+/// chain that the attach rules (R4: the notice of FZ8, or `ForkUnverifiable`,
+/// both decided in `lunix-sync/src/chain/r4.rs` and `tests/chain_r4.rs`) can
+/// classify: the walk from the published tip down to the **window floor**
+/// reads every commit, and the first commit it cannot read is **below** it.
+/// So the collector never leaves a hole at or above the floor (R9), however
+/// far the local retained set has moved on, and never a commit that is
+/// present and wrong.
+#[test]
+fn returning_host_floor_below_deleted_commits_is_notice_or_refusal() {
+    use lunix_iface::chain::{hash_at_floor, FloorCause, Link};
+    use lunix_iface::crypto::CommitCodec;
+    use lunix_iface::store::CommitStore;
+    use remote_common::oracle::commit_key;
+    let mut w = World::new(4);
+    w.overwrite(1, 12);
+    let codec = w.v.commit_codec.clone();
+    let mut bytes = std::collections::BTreeMap::new();
+    for c in CommitStore::list(&w.v.store).expect("commits") {
+        bytes.insert(c.seq.0, CommitStore::get(&w.v.store, c.seq).expect("bytes"));
+    }
+    w.publish();
+    let tip = w.tip_seq();
+    let window = w.window.clone();
+    let floor0 = *window.first().expect("a window");
+    assert!(
+        floor0.0 >= 4,
+        "state exists: commits below the window: {window:?}"
+    );
+    // The returning host's floor: commit 2.
+    let host_floor = lunix_format::CommitSeq(2);
+    let host_hash = codec.object_hash(&bytes[&2]);
+    // The owner goes on without publishing: its local retained set moves far
+    // above the published window, and its collector runs for a long time.
+    let mut backlog = Vec::new();
+    for k in 0..8 {
+        w.write(0, 100 + k);
+        w.commit().expect("commit");
+        backlog.push(w.tip_seq());
+    }
+    assert!(
+        w.v.tip.chain_floor > floor0,
+        "the local floor is above the window's"
+    );
+    // The commit rule alone protects the window's commit objects here: the
+    // window pins that keep their maps are left out on purpose.
+    w.set_pins(&backlog, &[]);
+    for _ in 0..24 {
+        w.pass();
+    }
+    assert!(
+        !w.bucket.has(&commit_key(lunix_format::CommitSeq(1))),
+        "state exists: the old commits were deleted from the bucket"
+    );
+    // R9: nothing from the window floor up to the published tip is gone.
+    for seq in &window {
+        assert!(
+            w.bucket.has(&commit_key(*seq)),
+            "window commit {seq:?} is gone"
+        );
+    }
+    // The returning host reads what the bucket still has.
+    let reader = lunix_testkit::MemStore::new();
+    for (seq, b) in &bytes {
+        if w.bucket.has(&commit_key(lunix_format::CommitSeq(*seq))) {
+            CommitStore::put(&reader, lunix_format::CommitSeq(*seq), b).expect("put");
+        }
+    }
+    let tip_bytes = &bytes[&tip.0];
+    let link = Link {
+        seq: tip,
+        common: *codec.open_commit(tip, tip_bytes).expect("opens").common(),
+        hash: codec.object_hash(tip_bytes),
+    };
+    assert!(
+        hash_at_floor(&reader, &*codec, &link, floor0, None).is_ok(),
+        "the walk to the window floor is whole"
+    );
+    match hash_at_floor(&reader, &*codec, &link, host_floor, None) {
+        Err(FloorCause::Missing { seq, .. }) => {
+            assert!(seq < floor0, "the hole is below the window floor: {seq:?}");
+        }
+        Err(other) => panic!("a returning host must meet a missing commit, not {other:?}"),
+        Ok(h) => panic!("deleted commits cannot be walked: {h:?} {host_hash:?}"),
+    }
+}
