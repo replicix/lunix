@@ -8,10 +8,19 @@
 //! * `a_real_mark_over_a_real_lsm_index_keeps_the_copy_an_orphan_entry_names`:
 //!   a phase 1 history (the real collector deleted `S`, and `T` is referenced
 //!   only through chunk 0's stale hint) marked by the real collector over a
-//!   real `LsmIndex` (filled through its own API, persisted and reopened). It
-//!   is the replacement for the real-import test of review 49 item 4, which no
-//!   path of the current engine can produce (see the hand-back): the join with
-//!   the M13 import and warm stays an M16 gate.
+//!   real `LsmIndex` (filled through its own API, persisted and reopened).
+//!   The collector is the phase 1 one (`Gc::new`, no remote half), so this is
+//!   the stale-hint resolution of the mark, not the half's mark. An orphan
+//!   entry comes from the phase 1 compaction path: S is compacted into T with
+//!   `retain_last` of 3 or more, the tip is rehinted to T, an older retained
+//!   FULL still hints S, the tip overwrites the chunk, and the mark deletes S.
+//!   The history here makes the same state with the rig's `Vol`; the join of
+//!   the real compaction, the M13 import, the warm and the half's mark is the
+//!   M16 gate of review 49 item 4, and this test stands in for it until then.
+//! * `an_index_that_cannot_answer_a_prefix_fails_the_mark_and_loses_nothing`:
+//!   the same state over an index opened with `IdLen::Zero` (a wiring fault:
+//!   `Unsupported` for every prefix). The mark fails closed (review 50): `T`
+//!   stays listed and is never condemned.
 
 #[path = "import_common/build.rs"]
 mod build;
@@ -25,7 +34,7 @@ mod warm;
 
 use std::sync::Arc;
 
-use lunix_format::{CryptoMode, IdPrefix};
+use lunix_format::{ChunkId, CryptoMode, IdPrefix};
 use lunix_iface::index::{ChunkIndex, IndexMode};
 use lunix_sync::import::{NoWarmPoints, WarmPhase, Warmer};
 use policy::CHUNKS;
@@ -77,19 +86,24 @@ fn two_warms_of_one_tip_derive_the_same_index() {
     }
 }
 
-/// The collector marks a volume whose tip hints a segment the phase 1
-/// collector deleted, with a real `LsmIndex` as the index: the extent of `T` is
-/// live through the index only, so a mark that did not resolve the stale hint
-/// would condemn it and the delete would lose chunk 0.
-#[test]
-fn a_real_mark_over_a_real_lsm_index_keeps_the_copy_an_orphan_entry_names() {
-    use gcvol::{Vol, GRACE};
-    use lunix_format::IdLen;
-    use lunix_gc::condemned::ObjectRef;
-    use lunix_gc::Gc;
-    use lunix_iface::gc::{Collector, GcBudget, GcState, GcView, TipInfo};
-    use lunix_iface::map::ChunkNo;
-    use lunix_iface::store::SegmentStore;
+fn listed(v: &gcvol::Vol) -> Vec<lunix_format::SegId> {
+    lunix_iface::store::SegmentStore::list(&v.store)
+        .expect("list")
+        .into_iter()
+        .map(|x| x.seg)
+        .collect()
+}
+
+/// A phase 1 history with an orphan entry: `S` is gone, `T` holds the last
+/// copy of chunk 0's content and is live through the index only, and the tip
+/// still hints `S` for chunk 0. Returns the volume, `S`, `T` and the id.
+fn orphan_entry_history() -> (
+    gcvol::Vol,
+    lunix_format::SegId,
+    lunix_format::SegId,
+    ChunkId,
+) {
+    use gcvol::Vol;
     let mut v = Vol::new(4);
     v.write(0, 5);
     v.commit().expect("commit");
@@ -104,17 +118,19 @@ fn a_real_mark_over_a_real_lsm_index_keeps_the_copy_an_orphan_entry_names() {
         v.commit().expect("commit");
     }
     v.passes(6).expect("phase 1 passes");
-    let listed = |v: &Vol| -> Vec<_> {
-        SegmentStore::list(&v.store)
-            .expect("list")
-            .into_iter()
-            .map(|x| x.seg)
-            .collect()
-    };
     assert!(!listed(&v).contains(&s), "phase 1 deleted S");
     assert!(listed(&v).contains(&t), "state exists: T is there");
     assert_eq!(v.hint(0).seg, s, "the tip still hints the gone segment");
-    // A real LsmIndex with the same entries, through its own API.
+    let id5 = v.id_of(5);
+    (v, s, t, id5)
+}
+
+/// A real `LsmIndex` of `id_len` with the volume's entries, through its own
+/// API, persisted and reopened.
+fn real_index(
+    v: &gcvol::Vol,
+    id_len: lunix_format::IdLen,
+) -> (tempfile::TempDir, lunix_index::LsmIndex) {
     let dir = tempfile::tempdir().expect("dir");
     let mut entries = Vec::new();
     v.index
@@ -123,23 +139,25 @@ fn a_real_mark_over_a_real_lsm_index_keeps_the_copy_an_orphan_entry_names() {
     assert!(!entries.is_empty());
     let upto = entries.iter().map(|(_, h)| h.seg).max().expect("a segment");
     {
-        let ix = lunix_index::LsmIndex::open(dir.path(), v.store.mem_ids(), IdLen::Sixteen)
-            .expect("open");
+        let ix = lunix_index::LsmIndex::open(dir.path(), v.store.mem_ids(), id_len).expect("open");
         for (id, h) in &entries {
             ix.insert(*id, *h).expect("insert");
         }
         ix.persist(upto).expect("persist");
     }
-    let ix =
-        lunix_index::LsmIndex::open(dir.path(), v.store.mem_ids(), IdLen::Sixteen).expect("reopen");
-    let want = v.hint(0);
-    let id5 = v.id_of(5);
-    assert_eq!(
-        ix.get(&id5).expect("get").map(|c| c.hint.seg),
-        Some(t),
-        "the real index names the later copy"
-    );
-    // The real collector marks and deletes over that index.
+    let ix = lunix_index::LsmIndex::open(dir.path(), v.store.mem_ids(), id_len).expect("reopen");
+    (dir, ix)
+}
+
+/// The phase 1 collector's passes over `ix`: up to six rounds of steps. Returns
+/// the collector and the first error, if any.
+fn mark_over(
+    v: &mut gcvol::Vol,
+    ix: &lunix_index::LsmIndex,
+) -> (lunix_gc::Gc, lunix_iface::Result<()>) {
+    use gcvol::GRACE;
+    use lunix_gc::Gc;
+    use lunix_iface::gc::{Collector, GcBudget, GcState, GcView, TipInfo};
     let mut gc = Gc::new(std::sync::Arc::new(v.store.clone()), v.cfg);
     let budget = GcBudget {
         max_duration: std::time::Duration::from_millis(50),
@@ -176,7 +194,7 @@ fn a_real_mark_over_a_real_lsm_index_keeps_the_copy_an_orphan_entry_names() {
                 },
                 pins: &v.store,
                 map: &*v.map,
-                index: &ix,
+                index: ix,
                 segments: &v.store,
                 packs: &v.store,
                 commits: &v.store,
@@ -187,7 +205,10 @@ fn a_real_mark_over_a_real_lsm_index_keeps_the_copy_an_orphan_entry_names() {
                 clock: &*v.clock,
                 params: v.params(),
             };
-            let p = gc.step(&view, budget).expect("a mark over the real index");
+            let p = match gc.step(&view, budget) {
+                Ok(p) => p,
+                Err(e) => return (gc, Err(e)),
+            };
             if p.done || p.state == GcState::Idle {
                 break;
             }
@@ -199,6 +220,30 @@ fn a_real_mark_over_a_real_lsm_index_keeps_the_copy_an_orphan_entry_names() {
         }
         v.clock.advance(GRACE * 2);
     }
+    (gc, Ok(()))
+}
+
+/// The collector marks a volume whose tip hints a segment the phase 1
+/// collector deleted, with a real `LsmIndex` as the index: the extent of `T` is
+/// live through the index only, so a mark that did not resolve the stale hint
+/// would condemn it and the delete would lose chunk 0.
+#[test]
+fn a_real_mark_over_a_real_lsm_index_keeps_the_copy_an_orphan_entry_names() {
+    use lunix_format::IdLen;
+    use lunix_gc::condemned::ObjectRef;
+    use lunix_iface::gc::Collector;
+    use lunix_iface::map::ChunkNo;
+    use lunix_iface::store::SegmentStore;
+    let (mut v, _s, t, id5) = orphan_entry_history();
+    let want = v.hint(0);
+    let (_dir, ix) = real_index(&v, IdLen::Sixteen);
+    assert_eq!(
+        ix.get(&id5).expect("get").map(|c| c.hint.seg),
+        Some(t),
+        "the real index names the later copy"
+    );
+    let (gc, res) = mark_over(&mut v, &ix);
+    res.expect("a mark over the real index");
     assert!(gc.stats().passes >= 1, "a pass completed");
     assert!(listed(&v).contains(&t), "T is kept");
     assert!(
@@ -213,4 +258,35 @@ fn a_real_mark_over_a_real_lsm_index_keeps_the_copy_an_orphan_entry_names() {
     SegmentStore::read_extent(&v.store, &copy.hint, &mut out).expect("the extent reads");
     assert_eq!(copy.hint.seg, t);
     assert_ne!(copy.hint.seg, want.seg);
+}
+
+/// The wiring fault of review 50: the index was opened with another `id_len`
+/// than the volume's, so every prefix lookup is `Unsupported`. The mark must
+/// fail (as `Corrupt`, which the engine does not drop) and never condemn `T`,
+/// the last copy of chunk 0: before the fix the answer read as "no
+/// candidates", `T` had no live extent and was deleted after its grace.
+#[test]
+fn an_index_that_cannot_answer_a_prefix_fails_the_mark_and_loses_nothing() {
+    use lunix_format::IdLen;
+    use lunix_gc::condemned::ObjectRef;
+    use lunix_iface::ErrorKind;
+    let (mut v, s, t, _id5) = orphan_entry_history();
+    let (_dir, ix) = real_index(&v, IdLen::Zero);
+    let probe = IdPrefix::of(&v.id_of(5), IdLen::Sixteen);
+    assert_eq!(
+        ix.get_by_prefix(&probe).expect_err("unsupported").kind(),
+        ErrorKind::Unsupported,
+        "state exists: the index cannot answer a prefix"
+    );
+    assert!(!listed(&v).contains(&s), "S is gone");
+    assert!(listed(&v).contains(&t), "T is listed");
+    assert_eq!(v.hint(0).seg, s, "chunk 0 hints S");
+    let (gc, res) = mark_over(&mut v, &ix);
+    let err = res.expect_err("the mark must not pass over an index that cannot resolve a prefix");
+    assert_eq!(err.kind(), ErrorKind::Corrupt, "{err}");
+    assert!(listed(&v).contains(&t), "T stays listed");
+    assert!(
+        !gc.condemned().contains(&ObjectRef::Segment(t)),
+        "and is never condemned"
+    );
 }

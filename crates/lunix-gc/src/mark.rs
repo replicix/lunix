@@ -1905,6 +1905,10 @@ impl Mark {
     /// (equal to `get_by_prefix` per prefix; compared with it in the
     /// cross-check mode, in the same unit, where nothing mutates the index).
     fn stale_lookup(&mut self, view: &GcView<'_>, mut slice: Vec<StaleRec>) -> Result<StaleCur> {
+        debug_assert!(
+            view.params.id_len != IdLen::Zero,
+            "a lean volume makes no stale records"
+        );
         slice.sort_unstable_by(|a, b| {
             a.prefix
                 .as_bytes()
@@ -1925,7 +1929,7 @@ impl Mark {
         c.index_bytes += after.bytes.saturating_sub(before.bytes);
         let answers = match got {
             Ok(a) => a,
-            Err(e) if e.kind() == ErrorKind::Unsupported => vec![Vec::new(); uniq.len()],
+            Err(e) if e.kind() == ErrorKind::Unsupported => return Err(prefix_unsupported()),
             Err(e) => return Err(e),
         };
         if answers.len() != uniq.len() {
@@ -1939,7 +1943,9 @@ impl Mark {
             for (p, a) in uniq.iter().zip(&answers) {
                 let want = match view.index.get_by_prefix(p) {
                     Ok(w) => w,
-                    Err(e) if e.kind() == ErrorKind::Unsupported => Vec::new(),
+                    Err(e) if e.kind() == ErrorKind::Unsupported => {
+                        return Err(prefix_unsupported());
+                    }
                     Err(e) => return Err(e),
                 };
                 if want != *a {
@@ -2123,13 +2129,17 @@ impl Mark {
     /// prefix lookup (the per-entry path: `resolve_batch = 0`, a block that
     /// could not be allocated; the batched path is the stale pass).
     fn stale(&mut self, view: &GcView<'_>, prefix: &IdPrefix, hint: Hint, ci: u64) -> Result<()> {
+        debug_assert!(
+            view.params.id_len != IdLen::Zero,
+            "a lean volume makes no stale lookups"
+        );
         let t0 = std::time::Instant::now();
         let got = view.index.get_by_prefix(prefix);
         self.out.costs.prefix_lookups += 1;
         self.out.costs.prefix_us = self.out.costs.prefix_us.saturating_add(micros(t0));
         let cands = match got {
             Ok(c) => c,
-            Err(e) if e.kind() == ErrorKind::Unsupported => Vec::new(),
+            Err(e) if e.kind() == ErrorKind::Unsupported => return Err(prefix_unsupported()),
             Err(e) => return Err(e),
         };
         self.stale_decide(view, hint, ci, &cands)
@@ -2488,6 +2498,17 @@ fn id_bucket_bits(budget: usize) -> u32 {
 }
 
 /// Real microseconds since `t0` (the B2 counters).
+/// An index that cannot answer a prefix lookup on a volume that has id
+/// prefixes is a wiring fault, not "no candidates": reading it as empty would
+/// leave the last copy of a chunk unreferenced and delete it. `Corrupt`, not
+/// `Unsupported`: the engine drops an `Unsupported` collector error silently.
+fn prefix_unsupported() -> Error {
+    Error::Corrupt {
+        what: "index",
+        detail: "prefix lookup unsupported on a volume with id prefixes",
+    }
+}
+
 fn micros(t0: std::time::Instant) -> u64 {
     u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX)
 }
@@ -2686,6 +2707,21 @@ mod tests {
     /// The stale pass over `recs` (prefix, hint; the record's `ci` is its
     /// position): buffered by prefix and drained, as the footer pass does.
     fn stale_pass(s: &Sim, existing: &[SegId], recs: &[(IdPrefix, Hint)], batch: usize) -> Mark {
+        let (m, res) = stale_pass_over(s, None, existing, recs, batch);
+        res.expect("drain unit");
+        assert_eq!(m.buffered_len(), 0, "every stale hint was decided");
+        m
+    }
+
+    /// `stale_pass` over `index` (the volume's when `None`); the mark and the
+    /// first error of the drain.
+    fn stale_pass_over(
+        s: &Sim,
+        index: Option<&dyn ChunkIndex>,
+        existing: &[SegId],
+        recs: &[(IdPrefix, Hint)],
+        batch: usize,
+    ) -> (Mark, Result<()>) {
         let mut cfg = s.cfg.gc;
         cfg.resolve_batch = batch;
         cfg.index_cross_check = true;
@@ -2702,15 +2738,19 @@ mod tests {
             m.own_bytes += m.stale_buckets[0].push(rec).expect("block");
             m.stale_n += 1;
         }
-        s.with_view(|v| {
-            m.out.runs = v.index.all_runs().expect("runs");
+        let run = |v: &GcView<'_>, m: &mut Mark| -> Result<()> {
+            m.out.runs = v.index.all_runs()?;
             m.begin_drain();
             while m.drain.is_some() {
-                m.drain_unit(v).expect("drain unit");
+                m.drain_unit(v)?;
             }
-        });
-        assert_eq!(m.buffered_len(), 0, "every stale hint was decided");
-        m
+            Ok(())
+        };
+        let res = match index {
+            Some(ix) => s.with_index_view(ix, |v| run(v, &mut m)),
+            None => s.with_view(|v| run(v, &mut m)),
+        };
+        (m, res)
     }
 
     /// The four outcomes of a stale hint (a copy confirmed whether the hinted
@@ -2780,6 +2820,190 @@ mod tests {
             FINISH_MUTANT.with(|c| c.set(FinishMutant::None));
             assert_ne!(decided(&m), want, "{mutant:?} went unseen");
         }
+    }
+
+    /// An index that delegates to `inner` but cannot answer a prefix lookup
+    /// (`Unsupported`, as `LsmIndex` does for another `id_len`): the per-prefix
+    /// lookup when `single`, the batched one when `batched`.
+    struct NoPrefix<'a> {
+        inner: &'a dyn ChunkIndex,
+        single: bool,
+        batched: bool,
+    }
+
+    fn unsupported() -> Error {
+        Error::Unsupported {
+            what: "prefix lookup",
+        }
+    }
+
+    impl ChunkIndex for NoPrefix<'_> {
+        fn set_dedup_scope(&self, epoch: u64) {
+            self.inner.set_dedup_scope(epoch)
+        }
+        fn vouch_for_dedup(&self, scope: u64, segs: &[SegId]) {
+            self.inner.vouch_for_dedup(scope, segs)
+        }
+        fn dedup_scope(&self) -> u64 {
+            self.inner.dedup_scope()
+        }
+        fn get_for_dedup(&self, id: &ChunkId) -> Result<Option<lunix_iface::index::DedupHit>> {
+            self.inner.get_for_dedup(id)
+        }
+        fn get(&self, id: &ChunkId) -> Result<Option<IndexedChunk>> {
+            self.inner.get(id)
+        }
+        fn get_by_prefix(&self, prefix: &IdPrefix) -> Result<Vec<IndexedChunk>> {
+            if self.single {
+                Err(unsupported())
+            } else {
+                self.inner.get_by_prefix(prefix)
+            }
+        }
+        fn get_by_prefixes(&self, prefixes: &[IdPrefix]) -> Result<Vec<Vec<IndexedChunk>>> {
+            if self.batched {
+                Err(unsupported())
+            } else {
+                self.inner.get_by_prefixes(prefixes)
+            }
+        }
+        fn insert(&self, id: ChunkId, hint: Hint) -> Result<()> {
+            self.inner.insert(id, hint)
+        }
+        fn relocate(&self, id: &ChunkId, old: &Hint, new: &Hint) -> Result<bool> {
+            self.inner.relocate(id, old, new)
+        }
+        fn mark_condemned(&self, seg: SegId) -> Result<()> {
+            self.inner.mark_condemned(seg)
+        }
+        fn unmark_condemned(&self, seg: SegId) -> Result<()> {
+            self.inner.unmark_condemned(seg)
+        }
+        fn condemned(&self) -> Result<Vec<SegId>> {
+            self.inner.condemned()
+        }
+        fn drop_segment(&self, seg: SegId) -> Result<()> {
+            self.inner.drop_segment(seg)
+        }
+        fn persist(&self, upto_seg: SegId) -> Result<Vec<RunRef>> {
+            self.inner.persist(upto_seg)
+        }
+        fn runs(&self) -> Result<Vec<RunRef>> {
+            self.inner.runs()
+        }
+        fn all_runs(&self) -> Result<Vec<RunRef>> {
+            self.inner.all_runs()
+        }
+        fn catch_up(
+            &self,
+            segments: &[SegId],
+            footers: &dyn lunix_iface::store::SegmentFooters,
+        ) -> Result<lunix_iface::index::CatchUpReport> {
+            self.inner.catch_up(segments, footers)
+        }
+        fn rebuild(
+            &self,
+            segments: &[SegId],
+            footers: &dyn lunix_iface::store::SegmentFooters,
+        ) -> Result<()> {
+            self.inner.rebuild(segments, footers)
+        }
+        fn delete_run(&self, run: RunRef) -> Result<u64> {
+            self.inner.delete_run(run)
+        }
+        fn iter_entries(&self, f: &mut dyn FnMut(&IndexedChunk)) -> Result<()> {
+            self.inner.iter_entries(f)
+        }
+    }
+
+    /// Review 50: an `Unsupported` answer to a prefix lookup on a volume that
+    /// has prefixes is not "no candidates". The stale pass (batched, and the
+    /// cross-check against the per-prefix answer) and the per-entry `stale`
+    /// fail the mark with `Corrupt` and count nothing as unresolved: read as
+    /// empty, a hint whose segment is gone is "unresolved", the copy the
+    /// index would have named is unreferenced and the delete takes it.
+    #[test]
+    fn an_index_that_cannot_answer_a_prefix_fails_the_stale_lookup_closed() {
+        const CS: u32 = 16 << 10;
+        let mut cfg = SimCfg::new(CS, IdLen::Sixteen);
+        cfg.segment_target = u64::from(CS) * 8;
+        let mut s = Sim::new(cfg);
+        for i in 0..4 {
+            s.write(i, 200 + i);
+        }
+        s.commit().expect("commit");
+        let gone = ObjId::new(0, 999_999).expect("id");
+        // A prefix the index has no copy for: the batched answer is empty and
+        // equals the per-prefix answer the cross-check reads as empty.
+        let unknown = IdPrefix::of(&ChunkId([0x5a; 32]), IdLen::Sixteen);
+        let hint = Hint {
+            seg: gone,
+            off: 1,
+            clen: 1,
+        };
+        let recs = [(unknown, hint)];
+        // State exists: with a working index the hint is decided and counted.
+        let ok = stale_pass(&s, &[], &recs, 4);
+        assert_eq!(ok.out.unresolved, 1, "the control resolves to nothing");
+        for (name, single, batched) in [
+            ("batched lookup", false, true),
+            ("cross-check lookup", true, false),
+            ("both", true, true),
+        ] {
+            let ix = NoPrefix {
+                inner: &*s.index,
+                single,
+                batched,
+            };
+            let (m, res) = stale_pass_over(&s, Some(&ix), &[], &recs, 4);
+            let err = res.expect_err(name);
+            assert_eq!(err.kind(), ErrorKind::Corrupt, "{name}: {err}");
+            assert_eq!(m.out.unresolved, 0, "{name}: nothing counted unresolved");
+        }
+        // The per-entry path.
+        let ix = NoPrefix {
+            inner: &*s.index,
+            single: true,
+            batched: false,
+        };
+        let mut m = Mark::new(s.cfg.gc, 0, BTreeSet::new());
+        let err = s
+            .with_index_view(&ix, |v| m.stale(v, &unknown, hint, 0))
+            .expect_err("per-entry stale");
+        assert_eq!(err.kind(), ErrorKind::Corrupt, "{err}");
+        assert_eq!(m.out.unresolved, 0, "per-entry: nothing counted unresolved");
+    }
+
+    /// A lean volume makes no stale records, so a stale lookup there is a bug
+    /// the collector stops on in debug builds.
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "lean volume")]
+    fn a_stale_lookup_on_a_lean_volume_is_a_bug() {
+        let s = Sim::new(SimCfg::new(16 << 10, IdLen::Zero));
+        let prefix = IdPrefix::of(&ChunkId([1; 32]), IdLen::Zero);
+        let hint = Hint {
+            seg: ObjId::new(0, 1).expect("id"),
+            off: 1,
+            clen: 1,
+        };
+        let mut m = Mark::new(s.cfg.gc, 0, BTreeSet::new());
+        let _ = s.with_view(|v| m.stale(v, &prefix, hint, 0));
+    }
+
+    /// The same for the batched pass.
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "lean volume")]
+    fn a_stale_pass_on_a_lean_volume_is_a_bug() {
+        let s = Sim::new(SimCfg::new(16 << 10, IdLen::Zero));
+        let prefix = IdPrefix::of(&ChunkId([1; 32]), IdLen::Zero);
+        let hint = Hint {
+            seg: ObjId::new(0, 1).expect("id"),
+            off: 1,
+            clen: 1,
+        };
+        let _ = stale_pass_over(&s, None, &[], &[(prefix, hint)], 4);
     }
 
     // ----------------------------------------------------- the Hold stage

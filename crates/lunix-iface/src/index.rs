@@ -214,7 +214,10 @@ pub trait ChunkIndex: Send + Sync {
 
     /// Candidates whose id starts with `prefix`, condemned or not (stale-hint
     /// fallback, DESIGN section 7). The caller confirms each against the full
-    /// id. Volumes with `id_len = 0` have no prefix: `Unsupported`.
+    /// id. Volumes with `id_len = 0` have no prefix: `Unsupported`. A caller on a
+    /// volume that has prefixes must not read `Unsupported` as "no
+    /// candidates" (the last copy of a chunk would look unreferenced): it
+    /// fails closed.
     fn get_by_prefix(&self, prefix: &IdPrefix) -> Result<Vec<IndexedChunk>>;
 
     /// `get_by_prefix` for many prefixes in one call (the mark's batched

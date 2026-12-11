@@ -151,6 +151,18 @@ fn a_takeover_with_an_unpublished_backlog_is_refused() {
     w.takeover();
 }
 
+/// 49 RN1: the returning-host path (`takeover_with_index`) refuses a backlog
+/// too, not only `takeover`.
+#[test]
+#[should_panic(expected = "a takeover with a backlog")]
+fn a_takeover_with_an_index_and_an_unpublished_backlog_is_refused() {
+    let mut w = World::new(4);
+    w.write(0, 1);
+    w.commit().expect("commit");
+    let image = w.tip_index.clone();
+    w.takeover_with_index(&image);
+}
+
 /// 49 S3: commit-kind probes are answered from the bucket's object set: a
 /// commit the fault store has lost is `Gone`, a published commit is `Known`,
 /// and a key with no recorded kind is `Failed`, never a default `Full`.

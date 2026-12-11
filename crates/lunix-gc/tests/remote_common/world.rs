@@ -457,8 +457,23 @@ impl World {
 
     /// The old owner stops being the owner and a new one begins: epoch + 1,
     /// the new host's index (`image`, at the new scope), a collector with a
-    /// half of its own. Returns the old owner's ports.
+    /// half of its own. Returns the old owner's ports. Nothing may be
+    /// unpublished: a test with a backlog uses `takeover_adopting`.
     pub fn takeover_with_index(&mut self, image: &IndexImage) -> Arc<Fake> {
+        let unpublished: Vec<String> = oracle::local_keys(&self.v)
+            .into_iter()
+            .filter(|k| !self.published.contains(k))
+            .collect();
+        assert!(
+            unpublished.is_empty() && self.local_runs.is_empty(),
+            "a takeover with a backlog: use `takeover_adopting`: {unpublished:?}"
+        );
+        self.swap_owner(image)
+    }
+
+    /// The takeover itself, with no backlog check (the adopting path has set
+    /// the backlog aside).
+    fn swap_owner(&mut self, image: &IndexImage) -> Arc<Fake> {
         let old = Arc::clone(&self.fake);
         old.set_authority(Authority::EpochChanged);
         self.become_a_fresh_host();
@@ -554,19 +569,11 @@ impl World {
         self.pending.clear();
         self.set_pins(&[], &[]);
         let image = self.published_index.clone();
-        self.takeover_with_index(&image)
+        self.swap_owner(&image)
     }
 
     /// A takeover by a host whose index is derived from the tip's runs.
     pub fn takeover(&mut self) -> Arc<Fake> {
-        let unpublished: Vec<String> = oracle::local_keys(&self.v)
-            .into_iter()
-            .filter(|k| !self.published.contains(k))
-            .collect();
-        assert!(
-            unpublished.is_empty() && self.local_runs.is_empty(),
-            "a takeover with a backlog: use `takeover_adopting`: {unpublished:?}"
-        );
         let image = self.tip_index.clone();
         self.takeover_with_index(&image)
     }
