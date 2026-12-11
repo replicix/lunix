@@ -44,8 +44,12 @@ fn by_hint(facts: &Facts, id_len: IdLen, e: &EntryRec) -> Option<Found> {
 
 /// The copy the index names for the entry's prefix, confirmed against the
 /// footer; an index that cannot answer is an error, not "no copy".
-fn by_index(facts: &Facts, view: &IndexView, e: &EntryRec) -> lunix_iface::Result<Option<Found>> {
-    let cands = view.idx.get_by_prefix(&e.prefix)?;
+fn by_index(
+    facts: &Facts,
+    idx: &dyn ChunkIndex,
+    e: &EntryRec,
+) -> lunix_iface::Result<Option<Found>> {
+    let cands = idx.get_by_prefix(&e.prefix)?;
     Ok(cands.into_iter().find_map(|c| {
         if !e.prefix.matches(&c.id) {
             return None;
@@ -63,6 +67,51 @@ fn by_index(facts: &Facts, view: &IndexView, e: &EntryRec) -> lunix_iface::Resul
             off: c.hint.off,
         })
     }))
+}
+
+/// The finding of an entry no copy was found for. An index that could not be
+/// asked says nothing about the copy: that is a fault of the index (and the
+/// entry stays unresolved, fail closed), not a lost entry.
+fn unresolved_finding(
+    e: &EntryRec,
+    where_: &str,
+    why: &str,
+    index_error: Option<&lunix_iface::Error>,
+) -> Finding {
+    match index_error {
+        Some(err) => Finding::new(
+            code::INDEX_INVARIANT,
+            "index/",
+            format!("{where_}: {why}, and the index cannot be asked: {err}"),
+        ),
+        None => Finding::new(
+            code::MAP_ENTRY_UNRESOLVED,
+            format!("segments/{:016x}.seg", e.seg.raw()),
+            format!("{where_}: {why}, and the index has no copy"),
+        ),
+    }
+}
+
+/// The finding of a stale hint that the index resolves but a rebuilt index
+/// does not; `rebuilt` is what the lookup over the rebuilt index said, `None`
+/// when no rebuilt index could be made.
+fn rebuild_finding(
+    where_: &str,
+    rebuilt: Option<lunix_iface::Result<Option<Found>>>,
+) -> Option<Finding> {
+    let why = match rebuilt {
+        Some(Ok(Some(_))) => return None,
+        Some(Ok(None)) => "resolves through the index but not after a rebuild".to_owned(),
+        Some(Err(err)) => {
+            format!("resolves through the index; the rebuilt index cannot be asked: {err}")
+        }
+        None => "resolves through the index; no index could be rebuilt from the footers".to_owned(),
+    };
+    Some(Finding::new(
+        code::INDEX_INVARIANT,
+        "index/",
+        format!("{where_}: stale hint, {why}"),
+    ))
 }
 
 fn same(a: &EntryRec, b: &EntryRec) -> bool {
@@ -92,7 +141,7 @@ impl Ctx<'_> {
         // A stale hint: the index, confirmed against the full id.
         let mut index_error = None;
         let found = match self.view {
-            Some(v) if self.id_len != IdLen::Zero => match by_index(self.facts, v, e) {
+            Some(v) if self.id_len != IdLen::Zero => match by_index(self.facts, &v.idx, e) {
                 Ok(f) => f,
                 Err(err) => {
                     index_error = Some(err);
@@ -118,15 +167,9 @@ impl Ctx<'_> {
                 let rb = self
                     .rebuilt
                     .get_or_insert_with(|| indexcheck::rebuilt(s, facts));
-                let ok = rb
-                    .as_ref()
-                    .is_some_and(|v| matches!(by_index(facts, v, e), Ok(Some(_))));
-                if !ok {
-                    sink.push(Finding::new(
-                        code::INDEX_INVARIANT,
-                        "index/",
-                        format!("{where_}: stale hint, resolves through the index but not after a rebuild"),
-                    ));
+                let rebuilt = rb.as_ref().map(|v| by_index(facts, &v.idx, e));
+                if let Some(finding) = rebuild_finding(&where_, rebuilt) {
+                    sink.push(finding);
                 }
                 Some(f)
             }
@@ -137,16 +180,7 @@ impl Ctx<'_> {
                     Some(c) if !c.good => "the segment failed its own checks",
                     Some(_) => "no extent of that length and id prefix is at that offset",
                 };
-                sink.push(Finding::new(
-                    code::MAP_ENTRY_UNRESOLVED,
-                    format!("segments/{:016x}.seg", e.seg.raw()),
-                    match &index_error {
-                        Some(err) => {
-                            format!("{where_}: {why}, and the index cannot be asked: {err}")
-                        }
-                        None => format!("{where_}: {why}, and the index has no copy"),
-                    },
-                ));
+                sink.push(unresolved_finding(e, &where_, why, index_error.as_ref()));
                 None
             }
         }
@@ -332,5 +366,73 @@ pub(crate) fn category_bytes(s: &Session, facts: &Facts) -> CategoryBytes {
         index,
         journal,
         other,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use lunix_format::{ChunkId, IdPrefix, ObjId};
+    use lunix_index::LsmIndex;
+
+    use super::*;
+
+    fn entry() -> EntryRec {
+        EntryRec {
+            chunk: 4,
+            seg: ObjId::from_raw(3).expect("id"),
+            off: 0,
+            clen: 10,
+            prefix: IdPrefix::of(&ChunkId([7; 32]), IdLen::Sixteen),
+        }
+    }
+
+    /// Review 51 S9: an index that cannot answer a prefix lookup (here a lean
+    /// `IdLen::Zero` index asked on a volume with prefixes) is an index
+    /// finding that names the error, not a map entry reported lost; an index
+    /// that answers and has no copy is the lost entry.
+    #[test]
+    fn an_index_that_cannot_be_asked_is_an_index_finding() {
+        let dir = tempfile::tempdir().expect("dir");
+        let ids = std::sync::Arc::new(lunix_testkit::MemIds::new());
+        let lean = LsmIndex::open(dir.path(), ids, IdLen::Zero).expect("open");
+        let e = entry();
+        let err = by_index(&Facts::default(), &lean, &e)
+            .expect_err("a lean index cannot answer a prefix");
+        assert_eq!(err.kind(), lunix_iface::ErrorKind::Unsupported, "{err}");
+        let f = unresolved_finding(&e, "where", "no extent", Some(&err));
+        assert_eq!(f.code, code::INDEX_INVARIANT, "{f:?}");
+        assert!(f.message.contains("cannot be asked"), "{f:?}");
+        assert!(
+            f.message.contains(&err.to_string()),
+            "names the error: {f:?}"
+        );
+        let lost = unresolved_finding(&e, "where", "no extent", None);
+        assert_eq!(lost.code, code::MAP_ENTRY_UNRESOLVED, "{lost:?}");
+        assert!(lost.message.contains("has no copy"), "{lost:?}");
+    }
+
+    /// Review 51 S9: the rebuilt-index check names what failed instead of
+    /// dropping the error.
+    #[test]
+    fn a_rebuilt_index_that_cannot_be_asked_is_named() {
+        let found = Found {
+            id: ChunkId([7; 32]),
+            clen: 1,
+            ulen: 1,
+            seg: ObjId::from_raw(3).expect("id"),
+            off: 0,
+        };
+        assert!(rebuild_finding("w", Some(Ok(Some(found)))).is_none());
+        let none = rebuild_finding("w", Some(Ok(None))).expect("a finding");
+        assert!(none.message.contains("not after a rebuild"), "{none:?}");
+        let err = lunix_iface::Error::Unsupported { what: "prefix" };
+        let bad = rebuild_finding("w", Some(Err(err))).expect("a finding");
+        assert_eq!(bad.code, code::INDEX_INVARIANT);
+        assert!(bad.message.contains("cannot be asked"), "{bad:?}");
+        let gone = rebuild_finding("w", None).expect("a finding");
+        assert!(
+            gone.message.contains("no index could be rebuilt"),
+            "{gone:?}"
+        );
     }
 }
