@@ -1087,6 +1087,7 @@ impl Daemon {
         a.wait = wait;
         a.poll = self.cfg.remote.attach_poll;
         a.detach = DetachSettings::from_config(&self.cfg);
+        a.evict = crate::stack::EvictSettings::from_config(&self.cfg);
         a.drain_bound = self.cfg.remote.detach_publish_timeout;
         a.progress = Arc::clone(progress);
         // A quiesce or an exit ends every attach at its next slice, whether

@@ -29,9 +29,12 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
+use lunix_cache::evict::Evictor;
 use lunix_cache::tier::TieredSegments;
 use lunix_engine::{DetachLink, DetachOptions, DetachOutcome, Drained, Engine, ExpireReason};
-use lunix_iface::block::{BlockEngine, QueueConfig, QueueHandler, ResizeHook};
+use lunix_iface::block::{
+    BlockEngine, Completer, IoOp, IoRequest, QueueConfig, QueueHandler, ResizeHook,
+};
 use lunix_iface::clock::Clock;
 use lunix_iface::ctl::DetachBody;
 use lunix_iface::space::PressureLevel;
@@ -45,6 +48,7 @@ use lunix_sync::reconcile::{drain_sliced, DrainCtl, SlicedDrain, LEASE_CALL_CAP_
 use crate::config::DaemonConfig;
 use crate::lock;
 
+use super::evict::ReadaheadHandle;
 use super::VolumeStack;
 
 /// The bounds of the stop, the detach and the quiesce, from `lunixd.toml`.
@@ -155,6 +159,11 @@ pub struct RemoteShared {
     /// core, so no clone of it may outlive the stop.
     tier: Mutex<Option<TieredSegments>>,
     publisher: Mutex<Option<Arc<Publisher>>>,
+    /// The evictor, once started; dropped by `post` before the tier stops
+    /// (it holds a clone of the tier).
+    evictor: Mutex<Option<Arc<Evictor>>>,
+    /// The readahead observer of the queue handlers, once started.
+    readahead: Mutex<Option<Arc<ReadaheadHandle>>>,
     /// Set once the attach succeeded: before it the driver owns the renewer
     /// across abandoned rounds.
     owns_lease: AtomicBool,
@@ -201,6 +210,8 @@ impl RemoteShared {
             authority,
             tier: Mutex::new(Some(tier)),
             publisher: Mutex::new(Some(Arc::new(publisher))),
+            evictor: Mutex::new(None),
+            readahead: Mutex::new(None),
             owns_lease: AtomicBool::new(false),
             settings,
             cancel,
@@ -231,6 +242,23 @@ impl RemoteShared {
     /// The settings.
     pub fn settings(&self) -> &DetachSettings {
         &self.settings
+    }
+
+    /// The evictor, until the stop.
+    pub fn evictor(&self) -> Option<Arc<Evictor>> {
+        lock(&self.evictor).clone()
+    }
+
+    pub(super) fn set_evictor(&self, ev: Arc<Evictor>) {
+        *lock(&self.evictor) = Some(ev);
+    }
+
+    pub(super) fn readahead(&self) -> Option<Arc<ReadaheadHandle>> {
+        lock(&self.readahead).clone()
+    }
+
+    pub(super) fn set_readahead(&self, ra: ReadaheadHandle) {
+        *lock(&self.readahead) = Some(Arc::new(ra));
     }
 
     pub(super) fn set_owns_lease(&self) {
@@ -404,6 +432,9 @@ impl RemoteShared {
         if let Some(steps) = unrun {
             self.run_steps(steps, self.settings.stop_bound);
         }
+        // The stops ran: neither holds a tier clone any more.
+        drop(lock(&self.evictor).take());
+        drop(lock(&self.readahead).take());
         // Taken into a local first: the last handle's drop joins the
         // publisher's threads, which must not happen under the mutex.
         let publisher = lock(&self.publisher).take();
@@ -694,9 +725,13 @@ impl BlockEngine for RemoteEngine {
         self.engine.size_bytes()
     }
 
-    // The readahead observer wraps the handler here (run F).
     fn queue_handler(&self, cfg: &QueueConfig) -> Result<Box<dyn QueueHandler>> {
-        self.engine.queue_handler(cfg)
+        let inner = self.engine.queue_handler(cfg)?;
+        // The readahead observes every guest read once (carry 42).
+        Ok(match self.shared.readahead() {
+            Some(ra) => Box::new(Observing { inner, ra }),
+            None => inner,
+        })
     }
 
     fn grow(&self, new_size_bytes: u64) -> Result<()> {
@@ -713,6 +748,38 @@ impl BlockEngine for RemoteEngine {
 
     fn stats(&self) -> EngineStats {
         self.engine.stats()
+    }
+}
+
+/// A queue handler that tells the readahead which chunks a guest read touches:
+/// one observation per read, however long (`observe_range` is one `try_send`,
+/// so it is safe on the queue thread).
+struct Observing {
+    inner: Box<dyn QueueHandler>,
+    ra: Arc<ReadaheadHandle>,
+}
+
+impl QueueHandler for Observing {
+    fn on_request(&mut self, req: IoRequest, buf: &mut [u8], done: &mut dyn Completer) {
+        if req.op == IoOp::Read && req.len > 0 {
+            let chunk = u64::from(self.ra.chunk_size);
+            let first = req.offset_bytes / chunk;
+            let last = req.offset_bytes.saturating_add(u64::from(req.len) - 1) / chunk;
+            // A read spans at most `i32::MAX / chunk_size` chunks; a count that
+            // does not fit is dropped like a full queue.
+            if let Ok(count) = u32::try_from(last.saturating_sub(first).saturating_add(1)) {
+                self.ra.ra.observe_range(first, count);
+            }
+        }
+        self.inner.on_request(req, buf, done);
+    }
+
+    fn poll(&mut self, done: &mut dyn Completer) {
+        self.inner.poll(done);
+    }
+
+    fn wake_fd(&self) -> std::os::fd::BorrowedFd<'_> {
+        self.inner.wake_fd()
     }
 }
 

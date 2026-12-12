@@ -160,6 +160,11 @@ pub(in crate::stack) fn world_on(
 /// A world whose volume held `cuts` cuts of 4 chunks when the add ran: the
 /// segments, the map packs and the runs are in the bucket and still local.
 pub(in crate::stack) fn world_data(name: &str) -> World {
+    world_data_on(name, None)
+}
+
+/// As [`world_data`] on the given clock.
+pub(in crate::stack) fn world_data_on(name: &str, clock: Option<Arc<dyn Clock>>) -> World {
     let fill = |stack: &VolumeStack| {
         let mut d = Driver::new(stack).expect("driver");
         for k in 0..2u64 {
@@ -171,7 +176,7 @@ pub(in crate::stack) fn world_data(name: &str) -> World {
             stack.engine.commit_now(true).expect("cut");
         }
     };
-    world_build(name, 0, false, None, Some(Arc::new(fill)))
+    world_build(name, 0, false, clock, Some(Arc::new(fill)))
 }
 
 fn world_build(

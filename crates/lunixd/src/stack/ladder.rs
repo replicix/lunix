@@ -11,6 +11,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 
+use lunix_cache::evict::EvictGuard;
 use lunix_engine::Engine;
 use lunix_iface::gc::GcControl;
 use lunix_iface::space::{Freed, LadderStep, Urgency};
@@ -24,6 +25,11 @@ pub struct CompactStep {
     pub runs: Arc<AtomicU64>,
     /// The volume's borrow gate (`VolumeStack::borrows`).
     pub borrows: Arc<Borrows>,
+    /// Required (M8 carry, design 4.9): the step frees nothing unless the
+    /// lease allows a compaction (a compaction move needs a cut, which a
+    /// fenced lease stops). A volume with no backend passes
+    /// [`LeaseGuard::compaction`](super::LeaseGuard::compaction).
+    pub guard: Arc<dyn EvictGuard>,
 }
 
 impl CompactStep {
@@ -53,6 +59,12 @@ impl CompactStep {
 
 impl LadderStep for CompactStep {
     fn run(&mut self, want_bytes: u64, urgency: Urgency) -> Result<Freed> {
+        // Before anything counts as a run: a lease that does not allow a
+        // compaction (its move needs a cut) leaves the step idle.
+        if let Err(e) = self.guard.check() {
+            tracing::debug!(error = %e, "space ladder: the lease does not allow a gc urgent pass now");
+            return Ok(Freed(0));
+        }
         let r = self.urgent(want_bytes, urgency);
         // Counted after the engine handle is gone; a failed run is counted by
         // the gate (`LunixSpace::step_errors`).

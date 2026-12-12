@@ -53,7 +53,7 @@ use lunix_sync::backendadd::{
 use lunix_sync::lease::{Authority, Waker};
 use lunix_sync::publish::{FsSyncHint, LocalObjects, NoPoints as PublishNoPoints};
 
-use super::VolumeStack;
+use super::{PersistRole, VolumeStack};
 
 /// What a resume of class B (or the attach after class C) needs **before** the
 /// engine opens: the request (for the lease's mode) and the lease step's seams.
@@ -457,7 +457,7 @@ impl VolumeStack {
                 hint: Arc::new(FsSyncHint::new(&self.voldir)),
                 publish_points: Arc::new(PublishNoPoints),
             }),
-            eviction: req.eviction,
+            eviction: Arc::new(PersistRole::new(self.store.clone(), req.eviction)),
         };
         match &st.plan {
             OpenPlan::NoAdd | OpenPlan::Unheld { .. } => Ok(BackendAdd::open(req.cfg, deps)?),

@@ -72,6 +72,7 @@ use lunix_sync::reconcile::{
 };
 
 use super::detach::{DetachSettings, RemoteShared};
+use super::evict::{start_evictor, start_readahead, EvictSettings};
 use super::{
     invalid, open_volume, unlock, AttachCredential, Borrows, EngineAdd, OpenParams, RemoteOpen,
     StackError, Switches, TierSwitches, Unlocked, VolumeStack,
@@ -258,6 +259,7 @@ impl AttachProgress {
 pub struct Remote {
     shared: Arc<RemoteShared>,
     data: Backend,
+    runtime: tokio::runtime::Handle,
     tier_switches: Arc<TierSwitches>,
 }
 
@@ -283,6 +285,16 @@ impl Remote {
     /// The volume-scoped data backend.
     pub fn data(&self) -> &Backend {
         &self.data
+    }
+
+    /// The runtime of the bucket side.
+    pub fn runtime(&self) -> &tokio::runtime::Handle {
+        &self.runtime
+    }
+
+    /// The evictor, once started (after the attach returned).
+    pub fn evictor(&self) -> Option<Arc<lunix_cache::evict::Evictor>> {
+        self.shared.evictor()
     }
 
     /// The part the engine's decorator and the detach flow share.
@@ -431,6 +443,7 @@ pub(super) fn open_remote(c: &RemoteCtx<'_>) -> Result<Remote, StackError> {
             Arc::clone(c.clock),
         )),
         data: r.data.clone(),
+        runtime: r.runtime.clone(),
         tier_switches: Arc::clone(c.tier),
     })
 }
@@ -604,6 +617,8 @@ pub struct BackendAttach {
     /// The bounds of the detach, the quiesce and the remote's stop, which the
     /// attached volume keeps.
     pub detach: DetachSettings,
+    /// The evictor's settings.
+    pub evict: EvictSettings,
     /// Reconcile crash hook (`NoReconcilePoints` outside tests).
     pub points: Arc<dyn ReconcilePoints>,
     /// EPOCH claim crash hook (`NoPoints` outside tests).
@@ -632,6 +647,7 @@ impl BackendAttach {
             progress: Arc::new(AttachProgress::new()),
             cancel: Arc::new(|| false),
             detach: DetachSettings::default(),
+            evict: EvictSettings::default(),
             points: Arc::new(NoReconcilePoints),
             claim_points: Arc::new(NoClaimPoints),
             publish_points: Arc::new(NoPublishPoints),
@@ -1425,6 +1441,17 @@ fn finish(
             )
         })
         .fold(0u64, u64::saturating_add);
+    // After the attach: the readahead, then the evictor. A start that fails
+    // tears the attach down (T1: no release); the stops are registered in the
+    // same calls that start them.
+    if let Err(e) =
+        start_readahead(&stack).and_then(|()| start_evictor(&stack, &host.p.evict).map(|_| ()))
+    {
+        auth.stop_renewer();
+        host.stack = Some(stack);
+        host.teardown();
+        return Err(e.into());
+    }
     host.p.progress.set_step(AttachStep::Device);
     tracing::info!(
         volume = %host.uuid,

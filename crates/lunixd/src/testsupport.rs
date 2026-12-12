@@ -786,11 +786,24 @@ impl Driver {
     /// # Errors
     /// The engine refused a handler.
     pub fn with_buf(stack: &VolumeStack, max_io_buf_bytes: u32) -> Result<Self, Error> {
+        Self::through(stack, &*stack.engine, max_io_buf_bytes)
+    }
+
+    /// Like [`with_buf`](Self::with_buf) with the handlers of `engine`, which
+    /// must be `stack`'s engine behind a decorator (a `RemoteEngine`).
+    ///
+    /// # Errors
+    /// The engine refused a handler.
+    pub fn through(
+        stack: &VolumeStack,
+        engine: &dyn BlockEngine,
+        max_io_buf_bytes: u32,
+    ) -> Result<Self, Error> {
         let n = stack.journal.lanes();
         let depth = 64;
         let mut queues = Vec::with_capacity(usize::from(n));
         for q in 0..n {
-            queues.push(stack.engine.queue_handler(&QueueConfig {
+            queues.push(engine.queue_handler(&QueueConfig {
                 queue: QueueId(q),
                 nr_queues: n,
                 depth,

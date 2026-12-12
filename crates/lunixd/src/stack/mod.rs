@@ -28,6 +28,7 @@ mod attach;
 mod backendadd;
 mod destage;
 mod detach;
+mod evict;
 mod floor;
 mod gcviews;
 mod ladder;
@@ -90,6 +91,7 @@ pub use detach::{
     Abandon, DetachMode, DetachSettings, PreReleaseStep, RegistryClosed, RemoteEngine,
     RemoteShared, StallWatchdog, StepEnd,
 };
+pub use evict::{EvictSettings, LeaseGuard, PersistRole};
 pub use floor::DirFloor;
 pub use gcviews::GcViews;
 pub use ladder::{Borrow, Borrows, CompactStep};
@@ -1037,7 +1039,8 @@ pub fn open_volume(mut p: OpenParams) -> Result<VolumeStack, StackError> {
         }
         | OpenPlan::Finish => {
             if plan == OpenPlan::Finish {
-                finish_resumed(&add_ports(), &plan, &*p.eviction).map_err(add_error)?;
+                let seam = PersistRole::new(store.clone(), Arc::clone(&p.eviction));
+                finish_resumed(&add_ports(), &plan, &seam).map_err(add_error)?;
             }
             match &p.add {
                 // The engine refuses a tip epoch equal to the authority's, so
@@ -1260,6 +1263,7 @@ pub fn open_volume(mut p: OpenParams) -> Result<VolumeStack, StackError> {
         .admitted
         .bind(engine.admitted_view())
         .map_err(|e| invalid(format!("binding the admission view: {e}")))?;
+    let switches_authority: Arc<dyn AuthorityState> = switches.authority.clone();
     let add = AddState::new(plan, switches, intents, lease);
     add.keep_hold(engine.take_initial_hold());
     if json.space.cache_max_percent.is_some() {
@@ -1274,6 +1278,10 @@ pub fn open_volume(mut p: OpenParams) -> Result<VolumeStack, StackError> {
             engine: Arc::downgrade(&engine),
             runs: Arc::clone(&compact_runs),
             borrows: Arc::clone(&borrows),
+            guard: Arc::new(LeaseGuard::compaction(
+                switches_authority,
+                Arc::clone(&clock),
+            )),
         }),
     );
     record_pins(&store, &desc, unlocked.record_pin, unlocked.keyring_seq)?;
