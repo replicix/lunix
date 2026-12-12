@@ -54,7 +54,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use bytes::Bytes;
 use lunix_iface::Error;
 use lunix_s3::ReadClass;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, watch, Notify};
 use tokio::task::{JoinError, JoinSet};
 
 use crate::slab::entry::{Key, Kind};
@@ -725,12 +725,21 @@ pub(crate) trait Dispatch: Send + Sync + 'static {
     fn task_failed(&self, err: &JoinError);
 }
 
-/// The collector: runs until every sender is gone, then returns, which drops
-/// (aborts) the tasks it started.
-pub(crate) async fn collect(mut rx: mpsc::Receiver<Vec<Item>>, d: Arc<dyn Dispatch>) {
+/// The collector: runs until every sender is gone or `stop` is notified, then
+/// aborts the tasks it started **and waits until they ended**: a request task
+/// owns an `Arc<Core>` (and with it the local volume and its `LOCK`), so the
+/// end of this future is the point from which the tier holds nothing.
+pub(crate) async fn collect(
+    mut rx: mpsc::Receiver<Vec<Item>>,
+    d: Arc<dyn Dispatch>,
+    stop: Arc<Notify>,
+) {
     let mut tasks: JoinSet<()> = JoinSet::new();
     loop {
         tokio::select! {
+            // `notify_one` stores a permit, so a stop sent before this future
+            // first ran is not lost.
+            () = stop.notified() => break,
             Some(done) = tasks.join_next(), if !tasks.is_empty() => {
                 if let Err(e) = done {
                     d.task_failed(&e);
@@ -745,6 +754,7 @@ pub(crate) async fn collect(mut rx: mpsc::Receiver<Vec<Item>>, d: Arc<dyn Dispat
             }
         }
     }
+    tasks.shutdown().await;
 }
 
 #[cfg(test)]
@@ -1117,7 +1127,7 @@ mod tests {
         let fake = Arc::new(Fake {
             batches: Mutex::new(Vec::new()),
         });
-        collect(rx, fake.clone()).await;
+        collect(rx, fake.clone(), Arc::new(Notify::new())).await;
         assert_eq!(*lock(&fake.batches), vec![5]);
     }
 }

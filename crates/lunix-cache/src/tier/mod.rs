@@ -76,8 +76,8 @@ use lunix_iface::store::{
 use lunix_iface::sync::AuthorityState;
 use lunix_iface::{Error, Result};
 use lunix_s3::{AsyncBackend, ReadClass};
-use tokio::runtime::Handle;
-use tokio::sync::mpsc;
+use tokio::runtime::{Handle, RuntimeFlavor};
+use tokio::sync::{mpsc, Notify};
 use tokio::task::JoinHandle;
 
 use crate::inventory::sidecar::{SidecarStats, Sidecars};
@@ -240,6 +240,8 @@ struct Shared {
     core: Arc<Core>,
     tx: Option<mpsc::Sender<Vec<Item>>>,
     task: Mutex<Option<JoinHandle<()>>>,
+    /// Ends the collector (and the request tasks it owns).
+    stop: Arc<Notify>,
 }
 
 impl Shared {
@@ -264,17 +266,45 @@ impl Shared {
         self.block(self.core.fetch_extents(tx, keys, class))
     }
 
-    fn stop(&self) {
+    /// Stops the collector and waits until it, and every request task it
+    /// started, ended: they own the core and with it the local volume, so
+    /// `LOCK` is free when this returns `true`. The wait is bounded by
+    /// `read_timeout`; `false` means the task was still running (it ends on
+    /// its own, `LOCK` follows).
+    ///
+    /// The wait polls the handle instead of blocking on it: this runs from
+    /// blocking pool threads and from `Drop`, where `block_on` is refused. On
+    /// a current-thread runtime nothing else can run while we wait, so there
+    /// the call does not wait.
+    fn stop(&self) -> bool {
         self.core.flights.close();
-        if let Some(t) = lock(&self.task).take() {
-            t.abort();
+        let Some(task) = lock(&self.task).take() else {
+            return true;
+        };
+        self.stop.notify_one();
+        let may_wait = Handle::try_current()
+            .map_or(true, |h| h.runtime_flavor() != RuntimeFlavor::CurrentThread);
+        if !may_wait {
+            task.abort();
+            return false;
         }
+        let deadline = std::time::Instant::now() + self.core.cfg.read_timeout;
+        while !task.is_finished() {
+            if std::time::Instant::now() >= deadline {
+                task.abort();
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        true
     }
 }
 
 impl Drop for Shared {
     fn drop(&mut self) {
-        self.stop();
+        if !self.stop() {
+            tracing::warn!("the tier's collector was still running at drop");
+        }
     }
 }
 
@@ -372,12 +402,16 @@ impl TieredSegments {
             grace: Grace::new(deps.authority, deps.clock, cfg.remote_grace),
             rt: deps.runtime.clone(),
         });
+        let stop = Arc::new(Notify::new());
         let (tx, task) = if has_remote {
             let (tx, rx) = mpsc::channel(cfg.pending_max);
             let d = Arc::new(Dispatcher {
                 core: Arc::clone(&core),
             });
-            (Some(tx), Some(deps.runtime.spawn(collect(rx, d))))
+            (
+                Some(tx),
+                Some(deps.runtime.spawn(collect(rx, d, Arc::clone(&stop)))),
+            )
         } else {
             (None, None)
         };
@@ -386,6 +420,7 @@ impl TieredSegments {
                 core,
                 tx,
                 task: Mutex::new(task),
+                stop,
             }),
             class: ReadClass::Demand,
         })
@@ -497,7 +532,11 @@ impl TieredSegments {
     /// # Errors
     /// The host error of the checkpoint.
     pub fn shutdown(&self) -> Result<()> {
-        self.shared.stop();
+        if !self.shared.stop() {
+            tracing::warn!(
+                "the tier's collector was still running at stop; LOCK is released when it ends"
+            );
+        }
         match &self.shared.core.remote {
             Some(r) => r.slab.shutdown(),
             None => Ok(()),
