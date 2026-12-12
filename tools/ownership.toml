@@ -1604,5 +1604,4 @@ paths = [
 ]
 exclude = [
   "crates/lunix-cli/src/doctor.rs",
-  "crates/lunix-cli/src/fsck.rs",
 ]
