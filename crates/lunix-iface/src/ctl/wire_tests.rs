@@ -380,3 +380,47 @@ fn ctl_schema_has_no_secret_field() {
     offenders(&v, "", &mut seen, &mut bad);
     assert!(bad.is_empty(), "secret-like answer fields: {bad:?}");
 }
+
+#[test]
+fn unsupported_texts_are_verbatim() {
+    use super::unsupported as u;
+    assert_eq!(u::FLOOR_OVERRIDE, "attach --floor-override: not supported yet; to attach a restored bucket, delete the stale lease object by hand (docs: reference/attach-matrix.md, restored bucket), then attach again");
+    assert_eq!(
+        u::MODE_SYNC,
+        "mode sync: not supported yet; it arrives in phase 3"
+    );
+    assert_eq!(
+        u::MODE_WRITE_THROUGH,
+        "mode write-through: not supported yet; it arrives in phase 3"
+    );
+    assert_eq!(
+        u::LOCAL_NONE,
+        "local none: not supported yet; it arrives in phase 3"
+    );
+    assert_eq!(u::MODE_LOCAL_WITH_BACKEND, "mode local on a volume with a backend means removing its last backend; it arrives in phase 5");
+    assert_eq!(
+        u::BACKEND_ROLE_MIRROR,
+        "backend role mirror: not supported yet; it arrives in phase 5"
+    );
+    assert_eq!(u::KEEP_STORE_STALE, "attach of a keep-store volume that is behind the bucket needs hydration; it arrives in phase 5; re-import it as a cache volume");
+    assert_eq!(u::GC_DRY_RUN_WITH_BACKEND, "gc --dry-run on a volume with a backend judges commits by the local rule only; use fsck --bucket");
+    assert_eq!(
+        u::IMPORT_AT_COMMIT,
+        "import --at-commit: arrives in phase 4"
+    );
+}
+
+#[test]
+fn unsupported_texts_name_what_they_refuse_and_fit_an_error() {
+    use super::unsupported as u;
+    assert_eq!(u::ALL.len(), 9);
+    for (lead, text) in u::ALL {
+        assert!(!text.is_empty());
+        assert!(text.starts_with(lead), "{text:?} must start with {lead:?}");
+        assert!(text.chars().count() <= CtlError::MAX_MESSAGE, "{lead}");
+        // Not cut by `CtlError::new`.
+        assert_eq!(CtlError::new(ErrorCode::Unsupported, text).message, text);
+    }
+    let distinct: std::collections::BTreeSet<_> = u::ALL.iter().map(|(_, t)| *t).collect();
+    assert_eq!(distinct.len(), u::ALL.len());
+}

@@ -21,6 +21,7 @@ pub mod bucket;
 pub mod frame;
 pub mod msg;
 pub mod secret;
+pub mod unsupported;
 
 pub use bucket::*;
 pub use frame::{
