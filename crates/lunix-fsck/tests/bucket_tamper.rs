@@ -285,3 +285,45 @@ fn bucket_garbage_in_gc_evidence_and_runs() {
     must_have(&r, code::BUCKET_RUN);
     exit2(&r);
 }
+
+/// The root node of FULL `seq` lives in a pack no younger root shares: damage
+/// there is found only by a walk that starts from that root.
+fn flip_root_node(f: &BucketFix, seq: u64) -> ObjId {
+    let bytes = f.get(&f.commit(seq));
+    let lunix_format::commit::Commit::Full(full) = lunix_iface::crypto::CommitCodec::open_commit(
+        &**f.built.crypto.meta(),
+        CommitSeq(seq),
+        &bytes,
+    )
+    .expect("commit") else {
+        panic!("commit {seq} is a FULL");
+    };
+    let pack = full.map_root.pack.expect("a root pack");
+    f.flip(
+        &f.pack(pack),
+        full.map_root.off as usize + f.built.ovh() + 2,
+    );
+    pack
+}
+
+#[test]
+fn bucket_walk_reaches_every_retained_root() {
+    let tip = BucketFix::dead(&spec(CryptoMode::Encrypted))
+        .built
+        .known
+        .tip;
+    // tip - 1 is in the window above chain_floor; tip - 2 is below it and
+    // kept by GC's retained set.
+    for seq in [tip, tip - 1, tip - 2] {
+        let f = BucketFix::dead(&spec(CryptoMode::Encrypted));
+        assert_eq!(f.check(&f.opts()).exit_code(), 0, "control for {seq}");
+        flip_root_node(&f, seq);
+        let r = f.check(&f.opts());
+        assert!(
+            r.has(code::MAP_NODE_AUTH) || r.has(code::MAP_NODE_ID) || r.has(code::MAP_NODE_HASH),
+            "root of commit {seq}:\n{}",
+            r.render_text()
+        );
+        exit2(&r);
+    }
+}
