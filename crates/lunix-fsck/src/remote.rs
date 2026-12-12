@@ -94,16 +94,25 @@ fn read(s: &Session) -> Evicted {
     out
 }
 
+/// What [`apply`] found, for the checks that read the disk's segments.
+#[derive(Clone, Copy, Default, Debug)]
+pub(crate) struct Applied {
+    /// Some segment a retained map names is not on disk (evicted or missing).
+    pub(crate) absent: bool,
+    /// Some of them have no footer to check against.
+    pub(crate) without_footer: bool,
+}
+
 /// Applies the cache role between the map walk and the resolution: every
 /// segment the walked entries name and the disk lacks gets a stand-in, is
 /// dropped from the resolution (evicted by inventory), or is `missing_local`.
 /// A no-op for a store-role volume.
-pub(crate) fn apply(s: &Session, sink: &mut Sink, facts: &mut Facts) {
+pub(crate) fn apply(s: &Session, sink: &mut Sink, facts: &mut Facts) -> Applied {
     if !facts.json.as_ref().is_some_and(|j| j.tier == Tier::Cache) {
-        return;
+        return Applied::default();
     }
     let Some(mut walk) = facts.walk.take() else {
-        return;
+        return Applied::default();
     };
     let wanted: BTreeSet<ObjId> = walk
         .tip_entries
@@ -114,7 +123,7 @@ pub(crate) fn apply(s: &Session, sink: &mut Sink, facts: &mut Facts) {
         .collect();
     if wanted.is_empty() {
         facts.walk = Some(walk);
-        return;
+        return Applied::default();
     }
     let evicted = read(s);
     let mut dropped: HashSet<ObjId> = HashSet::new();
@@ -153,4 +162,8 @@ pub(crate) fn apply(s: &Session, sink: &mut Sink, facts: &mut Facts) {
             .to_owned(),
     );
     facts.walk = Some(walk);
+    Applied {
+        absent: true,
+        without_footer: !dropped.is_empty(),
+    }
 }

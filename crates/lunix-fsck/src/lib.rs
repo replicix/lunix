@@ -188,11 +188,26 @@ fn run_checks(s: &session::Session, opts: &Options, sink: &mut Sink) -> Facts {
     let view = indexcheck::open_view(s, sink);
     facts.index_ok = view.is_some();
     mapwalk::walk(s, sink, &mut facts);
-    remote::apply(s, sink, &mut facts);
+    let cache = remote::apply(s, sink, &mut facts);
     resolve::run(s, view.as_ref(), sink, &mut facts);
     resolve::orphans(sink, &facts);
     if let Some(v) = &view {
-        indexcheck::compare(v, &facts, sink);
+        if cache.without_footer {
+            // Index entries of an evicted segment with no footer to check
+            // against are not extras: the segment is in the bucket.
+            let mut compared = Sink::default();
+            indexcheck::compare(v, &facts, &mut compared);
+            for f in compared.findings {
+                if f.code != code::INDEX_EXTRA && f.code != code::INDEX_STALE {
+                    sink.push(f);
+                }
+            }
+            facts.uncovered.push(
+                "cache role: index_extra and index_stale are not judged while segments are evicted without a footer".to_owned(),
+            );
+        } else {
+            indexcheck::compare(v, &facts, sink);
+        }
     }
     journal::check(s, sink, &mut facts);
     if s.desc.crypto_mode == lunix_format::CryptoMode::Plain {
@@ -202,12 +217,26 @@ fn run_checks(s: &session::Session, opts: &Options, sink: &mut Sink) -> Facts {
             "a plain volume detects corruption only: no check can detect a writer who recomputed the checksums",
         ));
     }
-    let ctx = gc::GcContext {
-        session: s,
-        facts: &facts,
-        repair: false,
+    // GC's mark reads the disk's segment footers: with segments evicted
+    // (cache role) it would count their live bytes as zero. GC of such a
+    // volume runs against the bucket, and `--bucket` is where it is checked.
+    let gc_check = if cache.absent {
+        gc::GcCheck {
+            findings: Vec::new(),
+            dry_run: None,
+        }
+    } else {
+        gc::check_gc(&gc::GcContext {
+            session: s,
+            facts: &facts,
+            repair: false,
+        })
     };
-    let gc_check = gc::check_gc(&ctx);
+    if cache.absent {
+        facts
+            .uncovered
+            .push("cache role: the GC checks are not run while segments are evicted".to_owned());
+    }
     for f in gc_check.findings {
         sink.push(f);
     }
