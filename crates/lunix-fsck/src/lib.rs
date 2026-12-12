@@ -82,6 +82,7 @@ pub mod gc;
 mod indexcheck;
 mod journal;
 mod mapwalk;
+mod remote;
 mod repair;
 mod report;
 mod resolve;
@@ -185,6 +186,7 @@ fn run_checks(s: &session::Session, opts: &Options, sink: &mut Sink) -> Facts {
     let view = indexcheck::open_view(s, sink);
     facts.index_ok = view.is_some();
     mapwalk::walk(s, sink, &mut facts);
+    remote::apply(s, sink, &mut facts);
     resolve::run(s, view.as_ref(), sink, &mut facts);
     resolve::orphans(sink, &facts);
     if let Some(v) = &view {
