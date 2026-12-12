@@ -1,0 +1,557 @@
+//! M16 run D over the fault-store bucket, without a device: the tests play the
+//! queue threads (a `Driver` that is dropped when the queues end) and call the
+//! engine's `quiesce`, the one entry the ublk layer has.
+//!
+//! `cargo test -p lunixd --features testsupport --lib stack::detach`
+
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+use lunix_engine::ExpireReason;
+use lunix_format::{paths, CommitSeq};
+use lunix_iface::block::BlockEngine;
+use lunix_iface::ctl::DetachBody;
+use lunix_s3fault::OpKind;
+
+use super::super::attach::tests::{attach_ok, request, world, world_with, World};
+use super::super::*;
+use super::*;
+use crate::testsupport::{payload, Driver, KeyKind};
+
+const CHUNK: u64 = 16 << 10;
+
+/// Acknowledged (FUA) writes through the engine's own queue handlers, which
+/// end with the driver: the ublk layer's "queues have ended".
+fn write_chunks(stack: &VolumeStack, n: u64) {
+    let mut d = Driver::new(stack).expect("driver");
+    for c in 0..n {
+        let st = d.write(0, c * CHUNK, &payload(70 + c, CHUNK as usize), true);
+        assert!(st.is_ok(), "write {c}: {st:?}");
+    }
+}
+
+fn read_chunks(stack: &VolumeStack, n: u64) {
+    let mut d = Driver::new(stack).expect("driver");
+    for c in 0..n {
+        let got = d.read(0, c * CHUNK, CHUNK as u32).expect("read");
+        assert_eq!(got, payload(70 + c, CHUNK as usize), "chunk {c}");
+    }
+}
+
+fn shared(stack: &VolumeStack) -> Arc<RemoteShared> {
+    stack.remote.as_ref().expect("a remote half").shared()
+}
+
+fn detach_mode(bound: Duration, release: bool) -> DetachMode {
+    DetachMode::Detach {
+        publish_bound: Some(bound),
+        release,
+    }
+}
+
+/// What the ublk layer does at a detach: the engine's quiesce, in `mode`.
+fn quiesce_in(stack: &VolumeStack, mode: DetachMode) -> lunix_iface::Result<()> {
+    let sh = shared(stack);
+    sh.set_mode(mode);
+    RemoteEngine::new(Arc::clone(&stack.engine), sh).quiesce()
+}
+
+/// A host whose quiesce is `attach_ok` plus settings.
+fn attach_with(w: &World, f: impl FnOnce(&mut BackendAttach)) -> crate::stack::BackendAttached {
+    let mut a = request(w, LeaseMode::Reclaim);
+    f(&mut a);
+    attach_backend(a).expect("the attach")
+}
+
+/// The lease object as the bucket holds it (the volume's `LOCK` is held by
+/// the open stack, so the stack's own backend reads it).
+fn lease_of(stack: &VolumeStack) -> lunix_format::lease::Lease {
+    let data = stack.remote.as_ref().expect("a remote half").data();
+    let key = data.volume_key(&paths::lease()).expect("the lease key");
+    let got = data.get(&key, 1024).expect("the lease object");
+    stack
+        .crypto
+        .meta()
+        .open_lease(&got.body)
+        .expect("the lease opens")
+}
+
+fn commit_put_of(w: &World, seq: CommitSeq) -> bool {
+    w.bucket
+        .ops_of(KeyKind::Commits)
+        .iter()
+        .any(|r| r.kind == OpKind::Put && r.applied && r.key.ends_with(&paths::commit(seq)))
+}
+
+fn refuse_commits_transient(w: &World) {
+    w.host.store().script(
+        OpKind::Put,
+        "commits/",
+        lunix_s3fault::Calls::Every,
+        lunix_s3fault::Fault::Status(503),
+    );
+}
+
+// ---------------------------------------------------------------- release
+
+/// The whole flow: acknowledged writes, a final cut and FULL, a publish drain
+/// and, only then, the release. The data is back after a plain (non-reclaim)
+/// attach, which the released lease allows at once.
+#[test]
+fn detach_publishes_the_final_cut_then_releases() {
+    let w = world("d-release", 0);
+    let a = attach_ok(&w);
+    write_chunks(&a.stack, 3);
+    let sh = shared(&a.stack);
+    quiesce_in(&a.stack, detach_mode(Duration::from_secs(30), true)).expect("quiesce");
+    let body = sh.take_outcome().expect("the detach answered");
+    let DetachBody::Released { final_seq } = body else {
+        panic!("{body:?}")
+    };
+    assert!(
+        commit_put_of(&w, CommitSeq(final_seq)),
+        "the final FULL is in the bucket before the release"
+    );
+    assert_eq!(final_seq, a.stack.engine.tip().0 .0, "and it is the tip");
+    assert!(lease_of(&a.stack).released, "the lease is released");
+    drop(a);
+    let freed = crate::testsupport::wait_unlocked(&w.tv.voldir);
+    eprintln!("LOCK freed after {freed:?}");
+    let b = attach_backend(request(&w, LeaseMode::Normal)).expect("a normal attach after release");
+    read_chunks(&b.stack, 3);
+}
+
+/// `release=false` publishes and leaves the lease to expire.
+#[test]
+fn detach_without_release_never_releases() {
+    let w = world("d-norelease", 0);
+    let a = attach_ok(&w);
+    write_chunks(&a.stack, 2);
+    let sh = shared(&a.stack);
+    quiesce_in(&a.stack, detach_mode(Duration::from_secs(30), false)).expect("quiesce");
+    let body = sh.take_outcome().expect("the detach answered");
+    let DetachBody::LeftToExpire { reason, .. } = body else {
+        panic!("{body:?}")
+    };
+    assert!(reason.contains("release not requested"), "{reason}");
+    assert!(!lease_of(&a.stack).released, "the lease was not released");
+}
+
+/// `--no-wait`: cut, publish nothing, release nothing.
+#[test]
+fn detach_no_wait_publishes_and_releases_nothing() {
+    let w = world("d-nowait", 0);
+    let a = attach_ok(&w);
+    write_chunks(&a.stack, 2);
+    let sh = shared(&a.stack);
+    quiesce_in(
+        &a.stack,
+        DetachMode::Detach {
+            publish_bound: None,
+            release: true,
+        },
+    )
+    .expect("quiesce");
+    let body = sh.take_outcome().expect("the detach answered");
+    let DetachBody::LeftToExpire {
+        reason,
+        unpublished_bytes,
+    } = body
+    else {
+        panic!("{body:?}")
+    };
+    assert!(reason.contains("--no-wait"), "{reason}");
+    assert!(
+        unpublished_bytes > 0 || commit_put_of(&w, a.stack.engine.tip().0),
+        "an unpublished final FULL is never reported as zero bytes"
+    );
+    assert!(!lease_of(&a.stack).released);
+    drop(a);
+    // The tail is local: a reclaim reads the data back.
+    let b = attach_ok(&w);
+    read_chunks(&b.stack, 2);
+}
+
+/// Review 52 M3: a release is refused until every stop of `pre_release`
+/// proved its part idle, and a refusal leaves the lease to expire.
+#[test]
+fn release_refused_until_reaper_idle_and_evictor_joined() {
+    for idle in [false, true] {
+        let w = world("d-notidle", 0);
+        let a = attach_ok(&w);
+        write_chunks(&a.stack, 1);
+        let sh = shared(&a.stack);
+        let ran = Arc::new(AtomicU64::new(0));
+        let r = Arc::clone(&ran);
+        sh.add_pre_release_step(
+            "reaper",
+            Box::new(move |_left| {
+                r.fetch_add(1, Ordering::SeqCst);
+                if idle {
+                    StepEnd::Idle
+                } else {
+                    StepEnd::NotIdle
+                }
+            }),
+        );
+        quiesce_in(&a.stack, detach_mode(Duration::from_secs(30), true)).expect("quiesce");
+        assert_eq!(ran.load(Ordering::SeqCst), 1, "the step ran once");
+        let body = sh.take_outcome().expect("answer");
+        if idle {
+            assert!(matches!(body, DetachBody::Released { .. }), "{body:?}");
+            assert!(lease_of(&a.stack).released);
+        } else {
+            let DetachBody::LeftToExpire { reason, .. } = body else {
+                panic!("{body:?}")
+            };
+            assert!(reason.contains("did not stop idle"), "{reason}");
+            assert!(
+                !lease_of(&a.stack).released,
+                "a half that is not idle must not release"
+            );
+        }
+    }
+}
+
+/// A quiesce that was given up by a watchdog never releases, whatever its
+/// helper thread still does.
+#[test]
+fn an_abandoned_quiesce_never_releases() {
+    let w = world("d-abandoned", 0);
+    let a = attach_ok(&w);
+    write_chunks(&a.stack, 1);
+    let sh = shared(&a.stack);
+    sh.abandon();
+    quiesce_in(&a.stack, detach_mode(Duration::from_secs(30), true)).expect("quiesce");
+    let body = sh.take_outcome().expect("answer");
+    let DetachBody::LeftToExpire { reason, .. } = body else {
+        panic!("{body:?}")
+    };
+    assert!(reason.contains("never releases"), "{reason}");
+    assert!(!lease_of(&a.stack).released);
+}
+
+/// A bucket that does not take the final commit: the drain times out, nothing
+/// is released and the data is back from the local journal after a reclaim.
+#[test]
+fn detach_with_unpublished_data_never_releases() {
+    let w = world("d-unpublished", 0);
+    let a = attach_ok(&w);
+    write_chunks(&a.stack, 2);
+    refuse_commits_transient(&w);
+    let sh = shared(&a.stack);
+    let t0 = Instant::now();
+    quiesce_in(&a.stack, detach_mode(Duration::from_millis(1500), true)).expect("quiesce");
+    assert!(
+        t0.elapsed() < Duration::from_secs(30),
+        "bounded: {:?}",
+        t0.elapsed()
+    );
+    let body = sh.take_outcome().expect("answer");
+    let DetachBody::LeftToExpire {
+        reason,
+        unpublished_bytes,
+    } = body
+    else {
+        panic!("{body:?}")
+    };
+    assert!(reason.contains("did not reach the bucket"), "{reason}");
+    assert!(unpublished_bytes > 0);
+    assert!(!lease_of(&a.stack).released);
+    drop(a);
+    crate::testsupport::wait_unlocked(&w.tv.voldir);
+    w.host.store().clear();
+    let b = attach_ok(&w);
+    read_chunks(&b.stack, 2);
+}
+
+/// A SIGTERM (the daemon's cancel flag) during a detach's publish drain ends
+/// it at the next slice, long before its bound, and releases nothing.
+#[test]
+fn sigterm_during_detach_publish_ends_at_a_slice() {
+    let w = world("d-sigterm-drain", 0);
+    let stop = Arc::new(AtomicBool::new(false));
+    let s = Arc::clone(&stop);
+    let a = attach_with(&w, |a| {
+        a.poll = Duration::from_millis(100);
+        a.detach.poll = Duration::from_millis(100);
+        a.cancel = Arc::new(move || s.load(Ordering::SeqCst));
+    });
+    write_chunks(&a.stack, 2);
+    refuse_commits_transient(&w);
+    let canceller = {
+        let stop = Arc::clone(&stop);
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(500));
+            stop.store(true, Ordering::SeqCst);
+        })
+    };
+    let sh = shared(&a.stack);
+    let t0 = Instant::now();
+    quiesce_in(&a.stack, detach_mode(Duration::from_secs(120), true)).expect("quiesce");
+    canceller.join().expect("canceller");
+    assert!(
+        t0.elapsed() < Duration::from_secs(30),
+        "the cancel ended the drain: {:?}",
+        t0.elapsed()
+    );
+    let body = sh.take_outcome().expect("answer");
+    assert!(matches!(body, DetachBody::LeftToExpire { .. }), "{body:?}");
+    assert!(!lease_of(&a.stack).released);
+}
+
+// ---------------------------------------------------------------- quiesce
+
+/// SIGTERM: the local final commit, a best-effort publish drain, no release.
+#[test]
+fn sigterm_drains_publish_within_bound_and_keeps_lease() {
+    // A bucket that answers: the final commit is published.
+    let w = world("d-quiesce-pub", 0);
+    let a = attach_ok(&w);
+    write_chunks(&a.stack, 3);
+    let sh = shared(&a.stack);
+    assert_eq!(sh.mode(), DetachMode::Quiesce, "the default is Quiesce");
+    RemoteEngine::new(Arc::clone(&a.stack.engine), Arc::clone(&sh))
+        .quiesce()
+        .expect("quiesce");
+    let tip = a.stack.engine.tip().0;
+    assert!(commit_put_of(&w, tip), "the final commit was published");
+    assert!(!lease_of(&a.stack).released, "a quiesce never releases");
+    assert!(
+        sh.take_outcome().is_none(),
+        "a quiesce has no detach answer"
+    );
+
+    // A bucket that does not: the drain gives up at its bound.
+    let w = world("d-quiesce-stuck", 0);
+    let a = attach_with(&w, |a| {
+        a.detach.quiesce_publish = Duration::from_millis(800);
+        a.detach.poll = Duration::from_millis(100);
+    });
+    write_chunks(&a.stack, 3);
+    refuse_commits_transient(&w);
+    let sh = shared(&a.stack);
+    let t0 = Instant::now();
+    RemoteEngine::new(Arc::clone(&a.stack.engine), sh)
+        .quiesce()
+        .expect("quiesce");
+    assert!(
+        t0.elapsed() < Duration::from_secs(20),
+        "the quiesce drain is bounded: {:?}",
+        t0.elapsed()
+    );
+    assert!(!lease_of(&a.stack).released);
+    drop(a);
+    w.host.store().clear();
+    let b = attach_ok(&w);
+    read_chunks(&b.stack, 3);
+}
+
+/// `pre_release` in a quiesce has what is left of `quiesce_timeout`, not the
+/// whole `remote_stop_bound`.
+#[test]
+fn quiesce_fits_quiesce_timeout() {
+    let w = world("d-quiesce-fits", 0);
+    let a = attach_with(&w, |a| {
+        a.detach.stop_bound = Duration::from_secs(30);
+        a.detach.quiesce_timeout = Duration::from_millis(300);
+    });
+    let sh = shared(&a.stack);
+    // A stop that uses the whole bound it is given.
+    sh.add_pre_release_step(
+        "slow",
+        Box::new(|left| {
+            std::thread::sleep(left);
+            StepEnd::NotIdle
+        }),
+    );
+    let t0 = Instant::now();
+    RemoteEngine::new(Arc::clone(&a.stack.engine), Arc::clone(&sh))
+        .quiesce()
+        .expect("quiesce");
+    assert!(
+        t0.elapsed() < Duration::from_secs(20),
+        "the stop used the quiesce bound: {:?}",
+        t0.elapsed()
+    );
+    assert!(!sh.pre_release_idle());
+    assert!(!lease_of(&a.stack).released);
+}
+
+/// A second quiesce after the helper of a given-up one ended answers at once.
+#[test]
+fn a_finished_detach_quiesces_again_at_once() {
+    let w = world("d-twice", 0);
+    let a = attach_ok(&w);
+    let sh = shared(&a.stack);
+    quiesce_in(&a.stack, detach_mode(Duration::from_secs(30), true)).expect("quiesce");
+    assert!(sh.detach_finished());
+    let t0 = Instant::now();
+    RemoteEngine::new(Arc::clone(&a.stack.engine), sh)
+        .quiesce()
+        .expect("the second quiesce");
+    assert!(t0.elapsed() < Duration::from_secs(2));
+}
+
+// ----------------------------------------------------------------- answers
+
+#[test]
+fn unknown_bytes_are_the_largest_figure_never_zero() {
+    use lunix_engine::DetachOutcome;
+    for o in [DetachOutcome::Claiming, DetachOutcome::Held] {
+        let DetachBody::LeftToExpire {
+            unpublished_bytes, ..
+        } = body_of(o, true, None, None)
+        else {
+            panic!("{o:?}")
+        };
+        assert_eq!(unpublished_bytes, u64::MAX, "{o:?}");
+    }
+    let o = DetachOutcome::LeftToExpire {
+        final_seq: CommitSeq(9),
+        unpublished_bytes: 4096,
+        why: ExpireReason::ReleaseFailed,
+    };
+    let DetachBody::LeftToExpire {
+        reason,
+        unpublished_bytes,
+    } = body_of(o, true, Some("a refusal"), Some(CommitSeq(9)))
+    else {
+        panic!()
+    };
+    assert_eq!((reason.as_str(), unpublished_bytes), ("a refusal", 4096));
+    // Nothing at risk is reported only when the authority has the final FULL.
+    let behind = DetachOutcome::LeftToExpire {
+        final_seq: CommitSeq(9),
+        unpublished_bytes: 0,
+        why: ExpireReason::NoWait,
+    };
+    for (tip, want) in [
+        (None, u64::MAX),
+        (Some(CommitSeq(8)), u64::MAX),
+        (Some(CommitSeq(9)), 0),
+    ] {
+        let DetachBody::LeftToExpire {
+            unpublished_bytes, ..
+        } = body_of(behind, true, None, tip)
+        else {
+            panic!()
+        };
+        assert_eq!(unpublished_bytes, want, "{tip:?}");
+    }
+    assert!(matches!(
+        body_of(
+            DetachOutcome::Released {
+                final_seq: CommitSeq(3)
+            },
+            true,
+            None,
+            None
+        ),
+        DetachBody::Released { final_seq: 3 }
+    ));
+}
+
+// ----------------------------------------------------------------- stalls
+
+/// The watchdog calls `close` once the writes are stalled, and stops with
+/// the detach.
+#[test]
+fn the_stall_watchdog_closes_once_when_stalled_and_stops() {
+    let stalled = Arc::new(AtomicBool::new(false));
+    let closes = Arc::new(AtomicU64::new(0));
+    let (s, c) = (Arc::clone(&stalled), Arc::clone(&closes));
+    let (tx, rx) = mpsc::channel();
+    let dog = StallWatchdog::start(
+        Duration::from_millis(5),
+        move || s.load(Ordering::SeqCst),
+        move || {
+            c.fetch_add(1, Ordering::SeqCst);
+            let _ = tx.send(());
+        },
+    )
+    .expect("the watchdog");
+    // Not stalled: nothing is closed.
+    assert!(rx.recv_timeout(Duration::from_millis(100)).is_err());
+    assert_eq!(closes.load(Ordering::SeqCst), 0);
+    stalled.store(true, Ordering::SeqCst);
+    rx.recv_timeout(Duration::from_secs(10))
+        .expect("the watchdog closed the stalled writes");
+    // One-way: it does not call again.
+    assert!(rx.recv_timeout(Duration::from_millis(100)).is_err());
+    dog.stop();
+    assert_eq!(closes.load(Ordering::SeqCst), 1);
+}
+
+/// Writes parked at `B_max` are failed by the watchdog (ENOSPC from the space
+/// gate), the detach goes on and ends without a release (the journal holds
+/// what was acknowledged).
+#[test]
+fn detach_with_stalled_writes_fails_them_and_deletes_the_device() {
+    let w = world_with("d-stalled", 0, false);
+    let a = attach_with(&w, |a| {
+        a.poll = Duration::from_millis(100);
+        a.detach.poll = Duration::from_millis(100);
+        a.detach.drain_probe = Duration::from_millis(50);
+        // A small `B_max`, so a few writes park.
+        a.probe.json.commit.unsynced_max = 512 << 10;
+    });
+    refuse_commits_transient(&w);
+    let stack = a.stack;
+    let b_max = 512u64 << 10;
+    // The queue: writes until the unsynced bytes reach `B_max` and one parks.
+    let engine = Arc::clone(&stack.engine);
+    let failed = std::thread::scope(|sc| {
+        let (done_tx, done_rx) = mpsc::channel();
+        let st = &stack;
+        let writer = sc.spawn(move || {
+            let mut d = Driver::new(st).expect("driver");
+            let mut c = 0u64;
+            loop {
+                let status = d.write(0, (c % 64) * CHUNK, &payload(c, CHUNK as usize), true);
+                if !status.is_ok() {
+                    let _ = done_tx.send(format!("{status:?}"));
+                    return;
+                }
+                c += 1;
+                if c > 8 * b_max / CHUNK {
+                    let _ = done_tx.send("never stalled".to_owned());
+                    return;
+                }
+            }
+        });
+        // The writer parks: wait for the level, bounded.
+        let t0 = Instant::now();
+        while engine.async_status().level != lunix_iface::space::PressureLevel::Stalled {
+            assert!(
+                t0.elapsed() < Duration::from_secs(60),
+                "the writes never stalled: {:?} (b_max {b_max})",
+                engine.async_status()
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        // The detach, as the daemon runs it: the watchdog starts once the stop
+        // got through, and the queue drain waits for the parked write.
+        let dog = StallWatchdog::for_stack(&stack, &shared(&stack)).expect("the watchdog");
+        let failed = done_rx
+            .recv_timeout(Duration::from_secs(60))
+            .expect("the parked write was failed by the watchdog");
+        writer.join().expect("writer");
+        dog.stop();
+        failed
+    });
+    assert!(!failed.contains("never stalled"), "{failed}");
+    quiesce_in(&stack, detach_mode(Duration::from_millis(500), true)).expect("quiesce");
+    let body = shared(&stack).take_outcome().expect("answer");
+    assert!(
+        matches!(body, DetachBody::LeftToExpire { .. }),
+        "an unpublished tail is left to expire: {body:?}"
+    );
+    assert!(!lease_of(&stack).released);
+    drop(engine);
+    drop(stack);
+    // `LOCK` is free: the volume attaches again.
+    w.host.store().clear();
+    drop(attach_ok(&w));
+}

@@ -1,0 +1,720 @@
+//! The remote half's stop, the detach flow and the quiesce of a backend
+//! volume (M16 run D, design 3.2 and 3.5).
+//!
+//! [`RemoteEngine`] is what `start_ublk` gets for a backend volume: the engine
+//! behind a decorator whose `quiesce()` is the one place the remote half
+//! stops. It runs in two phases around the engine's own final cut:
+//!
+//! * [`RemoteShared::pre_release`] first, in **both** modes: every user of the
+//!   bucket that could still send a DELETE or evict is stopped and proven idle
+//!   (the steps registered with [`RemoteShared::add_pre_release_step`]; the
+//!   reaper, evictor and remote driver of later runs register theirs). After
+//!   it ran idle nothing in the process can delete or evict.
+//! * [`RemoteShared::post`] last: the publisher, the renewer and the tier.
+//!
+//! The mode cell decides what runs between them. It defaults to
+//! [`DetachMode::Quiesce`] (the SIGTERM path: a local final commit, a short
+//! best-effort publish drain, **no release**); the daemon sets
+//! [`DetachMode::Detach`] only after `TRY_STOP_DEV` succeeded, so a detach that
+//! answered `Busy` and a later SIGTERM never reach the release path.
+//!
+//! **Nothing releases except [`PubLink::release`]**, which the engine calls
+//! only after the final FULL covers the journal and is on the authority, and
+//! which answers `Err` (the lease is left to expire) unless `pre_release`
+//! proved the half idle, the release was asked for, and no watchdog gave the
+//! detach up. A quiesce timeout never releases.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+use lunix_cache::tier::TieredSegments;
+use lunix_engine::{DetachLink, DetachOptions, DetachOutcome, Drained, Engine, ExpireReason};
+use lunix_iface::block::{BlockEngine, QueueConfig, QueueHandler, ResizeHook};
+use lunix_iface::clock::Clock;
+use lunix_iface::ctl::DetachBody;
+use lunix_iface::space::PressureLevel;
+use lunix_iface::stats::EngineStats;
+use lunix_iface::sync::{AuthorityState, FenceState};
+use lunix_iface::{Error, Result};
+use lunix_sync::lease::{Authority, Released};
+use lunix_sync::publish::{PublishStatus, Publisher};
+use lunix_sync::reconcile::{drain_sliced, DrainCtl, SlicedDrain};
+
+use crate::config::DaemonConfig;
+use crate::lock;
+
+use super::VolumeStack;
+
+/// The bounds of the stop, the detach and the quiesce, from `lunixd.toml`.
+#[derive(Clone, Debug)]
+pub struct DetachSettings {
+    /// `detach_publish_timeout_ms`: the publish drain of a detach.
+    pub publish_bound: Duration,
+    /// `detach_drain_probe_ms`: how often the stall watchdog looks.
+    pub drain_probe: Duration,
+    /// `remote_stop_bound_ms`: the whole `pre_release` of a detach.
+    pub stop_bound: Duration,
+    /// `quiesce_publish_ms`: the best-effort drain at a quiesce, 0 = off.
+    pub quiesce_publish: Duration,
+    /// `quiesce_timeout_ms`: what a quiesce has in all.
+    pub quiesce_timeout: Duration,
+    /// `attach_poll_ms`: the slice of every drain (a cancel waits one).
+    pub poll: Duration,
+}
+
+impl Default for DetachSettings {
+    fn default() -> Self {
+        Self::from_config(&DaemonConfig::default())
+    }
+}
+
+impl DetachSettings {
+    /// The settings of a daemon configuration.
+    #[must_use]
+    pub fn from_config(cfg: &DaemonConfig) -> Self {
+        Self {
+            publish_bound: cfg.remote.detach_publish_timeout,
+            drain_probe: cfg.remote.detach_drain_probe,
+            stop_bound: cfg.remote.remote_stop_bound,
+            quiesce_publish: cfg.remote.quiesce_publish,
+            quiesce_timeout: cfg.quiesce_timeout,
+            poll: cfg.remote.attach_poll,
+        }
+    }
+}
+
+/// What the engine's `quiesce()` does after `pre_release`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DetachMode {
+    /// SIGTERM, upgrade, or a detach that has not passed `TRY_STOP_DEV`: the
+    /// local final commit, a best-effort publish drain, no release.
+    Quiesce,
+    /// A detach past `TRY_STOP_DEV`.
+    Detach {
+        /// How long the final commit may take to reach the bucket; `None` is
+        /// `--no-wait`: publish nothing, release nothing.
+        publish_bound: Option<Duration>,
+        /// The operator asked for the lease to be released.
+        release: bool,
+    },
+}
+
+/// How a pre-release step ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StepEnd {
+    /// The part is stopped and cannot send a bucket write or evict any more.
+    Idle,
+    /// It could not be proven stopped within its bound.
+    NotIdle,
+}
+
+/// One stop of `pre_release`; the argument is what is left of the bound.
+pub type PreReleaseStep = Box<dyn FnOnce(Duration) -> StepEnd + Send>;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PreState {
+    NotRun,
+    Idle,
+    NotIdle,
+}
+
+struct Pre {
+    steps: Vec<(&'static str, PreReleaseStep)>,
+    state: PreState,
+}
+
+/// What the engine's quiesce, the detach flow and the remote's drop share.
+/// Held by [`super::Remote`] and by [`RemoteEngine`].
+pub struct RemoteShared {
+    authority: Authority,
+    /// Dropped by `post`: the tier holds the volume's `LOCK` through its
+    /// core, so no clone of it may outlive the stop.
+    tier: Mutex<Option<TieredSegments>>,
+    publisher: Mutex<Option<Arc<Publisher>>>,
+    /// Set once the attach succeeded: before it the driver owns the renewer
+    /// across abandoned rounds.
+    owns_lease: AtomicBool,
+    settings: DetachSettings,
+    /// True once the daemon is quiescing or exiting (a SIGTERM ends a detach
+    /// drain at the next slice).
+    cancel: Arc<dyn Fn() -> bool + Send + Sync>,
+    clock: Arc<dyn Clock>,
+    mode: Mutex<DetachMode>,
+    pre: Mutex<Pre>,
+    /// A watchdog gave the quiesce up: whatever the helper still does, it
+    /// never releases.
+    abandoned: AtomicBool,
+    /// Why the last release was refused.
+    refusal: Mutex<Option<&'static str>>,
+    /// The detach's answer, written once by the thread that ran it.
+    mailbox: Mutex<Option<DetachBody>>,
+    ended: Condvar,
+    /// `post` ran.
+    stopped: AtomicBool,
+}
+
+impl std::fmt::Debug for RemoteShared {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RemoteShared")
+            .field("mode", &*lock(&self.mode))
+            .finish_non_exhaustive()
+    }
+}
+
+impl RemoteShared {
+    /// A shared remote half over the pieces the open built.
+    pub(super) fn new(
+        authority: Authority,
+        tier: TieredSegments,
+        publisher: Publisher,
+        settings: DetachSettings,
+        cancel: Arc<dyn Fn() -> bool + Send + Sync>,
+        clock: Arc<dyn Clock>,
+    ) -> Self {
+        Self {
+            authority,
+            tier: Mutex::new(Some(tier)),
+            publisher: Mutex::new(Some(Arc::new(publisher))),
+            owns_lease: AtomicBool::new(false),
+            settings,
+            cancel,
+            clock,
+            mode: Mutex::new(DetachMode::Quiesce),
+            pre: Mutex::new(Pre {
+                steps: Vec::new(),
+                state: PreState::NotRun,
+            }),
+            abandoned: AtomicBool::new(false),
+            refusal: Mutex::new(None),
+            mailbox: Mutex::new(None),
+            ended: Condvar::new(),
+            stopped: AtomicBool::new(false),
+        }
+    }
+
+    /// The lease.
+    pub fn authority(&self) -> &Authority {
+        &self.authority
+    }
+
+    /// The tier, until the stop.
+    pub fn tier(&self) -> Option<TieredSegments> {
+        lock(&self.tier).clone()
+    }
+
+    /// The settings.
+    pub fn settings(&self) -> &DetachSettings {
+        &self.settings
+    }
+
+    pub(super) fn set_owns_lease(&self) {
+        self.owns_lease.store(true, Ordering::Release);
+    }
+
+    /// The publisher's status, `None` while the driver holds it or after the
+    /// stop.
+    pub fn publish_status(&self) -> Option<PublishStatus> {
+        self.publisher().map(|p| p.status())
+    }
+
+    fn publisher(&self) -> Option<Arc<Publisher>> {
+        lock(&self.publisher).clone()
+    }
+
+    /// The attach driver takes the publisher for its rounds (`None` when it is
+    /// shared, which only a bug causes).
+    pub(super) fn take_publisher(&self) -> Option<Publisher> {
+        let arc = lock(&self.publisher).take()?;
+        Arc::try_unwrap(arc).ok()
+    }
+
+    pub(super) fn put_publisher(&self, publisher: Publisher) {
+        *lock(&self.publisher) = Some(Arc::new(publisher));
+    }
+
+    /// The mode cell.
+    pub fn mode(&self) -> DetachMode {
+        *lock(&self.mode)
+    }
+
+    /// Sets the mode cell. The daemon calls it with [`DetachMode::Detach`]
+    /// only after `TRY_STOP_DEV` succeeded.
+    pub fn set_mode(&self, mode: DetachMode) {
+        *lock(&self.mode) = mode;
+    }
+
+    /// Registers a stop that `pre_release` runs (the reaper, the evictor, the
+    /// remote driver of later runs). Steps run in registration order.
+    pub fn add_pre_release_step(&self, name: &'static str, step: PreReleaseStep) {
+        lock(&self.pre).steps.push((name, step));
+    }
+
+    /// True when `pre_release` ran and every step proved its part idle.
+    pub fn pre_release_idle(&self) -> bool {
+        lock(&self.pre).state == PreState::Idle
+    }
+
+    /// Stops every user of the bucket that could delete or evict, and proves
+    /// it, within `bound` in all (a step that finds the bound used up is
+    /// asked to stop at once and counted as not idle when it cannot).
+    /// Idempotent: the second call answers what the first found. Returns
+    /// whether the half is idle.
+    pub fn pre_release(&self, bound: Duration) -> bool {
+        let steps = {
+            let mut pre = lock(&self.pre);
+            if pre.state != PreState::NotRun {
+                return pre.state == PreState::Idle;
+            }
+            std::mem::take(&mut pre.steps)
+        };
+        let started = self.clock.monotonic();
+        let mut idle = true;
+        for (name, step) in steps {
+            let left = bound.saturating_sub(self.clock.monotonic().saturating_sub(started));
+            if step(left) == StepEnd::NotIdle {
+                tracing::warn!(step = name, "the remote half did not stop idle: no release");
+                idle = false;
+            }
+        }
+        if self.clock.monotonic().saturating_sub(started) > bound {
+            tracing::warn!("the remote half's stop passed its bound: no release");
+            idle = false;
+        }
+        lock(&self.pre).state = if idle {
+            PreState::Idle
+        } else {
+            PreState::NotIdle
+        };
+        idle
+    }
+
+    /// A watchdog gave the quiesce up: the helper thread may still run and
+    /// may still publish, but it never releases.
+    pub fn abandon(&self) {
+        self.abandoned.store(true, Ordering::SeqCst);
+    }
+
+    fn refuse(&self, why: &'static str) -> Error {
+        *lock(&self.refusal) = Some(why);
+        tracing::warn!(why, "detach: the lease is not released");
+        Error::Refused { why }
+    }
+
+    /// Stops the publisher, the renewer (once owned) and the tier; never
+    /// releases the lease. Idempotent. After a detach the engine has stopped
+    /// cutting (the write latch), after a quiesce the process exits.
+    pub fn post(&self) {
+        if self.stopped.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        // Taken into a local first: the last handle's drop joins the
+        // publisher's threads, which must not happen under the mutex.
+        let publisher = lock(&self.publisher).take();
+        drop(publisher);
+        if self.owns_lease.load(Ordering::Acquire) {
+            self.authority.stop_renewer();
+        }
+        let tier = lock(&self.tier).take();
+        if let Some(tier) = tier {
+            if let Err(e) = tier.shutdown() {
+                tracing::warn!(error = %e, "the tier did not checkpoint at stop");
+            }
+        }
+    }
+
+    fn deliver(&self, body: DetachBody) {
+        *lock(&self.mailbox) = Some(body);
+        self.ended.notify_all();
+    }
+
+    /// The detach's answer, once the thread that ran it has written it.
+    pub fn take_outcome(&self) -> Option<DetachBody> {
+        lock(&self.mailbox).take()
+    }
+
+    /// True once the detach's thread wrote its answer (it has ended).
+    pub fn detach_finished(&self) -> bool {
+        lock(&self.mailbox).is_some()
+    }
+
+    /// Waits up to `timeout` for the detach's answer.
+    pub fn wait_outcome(&self, timeout: Duration) -> Option<DetachBody> {
+        let mut g = lock(&self.mailbox);
+        if g.is_none() {
+            g = self
+                .ended
+                .wait_timeout(g, timeout)
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .0;
+        }
+        g.take()
+    }
+
+    /// The engine's `quiesce()` for a backend volume: `pre_release` in both
+    /// modes, then the mode's own steps, then `post`. See the module
+    /// documentation.
+    ///
+    /// # Errors
+    /// The engine's final commit failing (`Quiesce`), or the final cut
+    /// failing (`Detach`: the answer is still delivered).
+    pub fn run_quiesce(&self, engine: &Engine) -> Result<()> {
+        if self.detach_finished() {
+            // The helper of an earlier call finished after a watchdog gave
+            // it up; everything below ran.
+            return Ok(());
+        }
+        let mode = self.mode();
+        let bound = match mode {
+            DetachMode::Quiesce => self.settings.stop_bound.min(self.settings.quiesce_timeout),
+            DetachMode::Detach { .. } => self.settings.stop_bound,
+        };
+        self.pre_release(bound);
+        match mode {
+            DetachMode::Quiesce => {
+                engine.quiesce()?;
+                self.quiesce_drain(engine);
+                self.post();
+                Ok(())
+            }
+            DetachMode::Detach {
+                publish_bound,
+                release,
+            } => {
+                let link = PubLink {
+                    sh: self,
+                    release: release && publish_bound.is_some(),
+                };
+                let result = engine.detach_async(&link, DetachOptions { publish_bound });
+                let (body, failed) = match result {
+                    Ok(o) => (
+                        body_of(
+                            o,
+                            release,
+                            lock(&self.refusal).as_deref(),
+                            engine.async_status().authority_tip,
+                        ),
+                        None,
+                    ),
+                    Err(e) => {
+                        tracing::warn!(error = %e, "detach: the final cut failed; the lease is left to expire");
+                        (
+                            DetachBody::LeftToExpire {
+                                reason: format!("the final cut failed: {e}"),
+                                unpublished_bytes: u64::MAX,
+                            },
+                            Some(e),
+                        )
+                    }
+                };
+                self.post();
+                self.deliver(body);
+                failed.map_or(Ok(()), Err)
+            }
+        }
+    }
+
+    /// The best-effort publish drain of a quiesce: what is cut locally is
+    /// safe either way, so a failure only logs.
+    fn quiesce_drain(&self, engine: &Engine) {
+        let bound = self.settings.quiesce_publish;
+        if bound.is_zero() {
+            return;
+        }
+        let Some(p) = self.publisher() else {
+            return;
+        };
+        let target = engine.tip().0;
+        let never = || false;
+        let ctl = DrainCtl {
+            slice: Some(self.settings.poll),
+            cancel: &never,
+        };
+        match drain_sliced(&p, target, bound, &ctl) {
+            Ok(SlicedDrain::Done) => {}
+            Ok(SlicedDrain::TimedOut { tip }) => {
+                tracing::warn!(
+                    tip = tip.0,
+                    target = target.0,
+                    "quiesce: the final commit is not published; the next attach publishes it"
+                );
+            }
+            Ok(SlicedDrain::Cancelled) => {}
+            Err(e) => {
+                tracing::warn!(error = %e, "quiesce: publication stopped; the next attach publishes the rest");
+            }
+        }
+    }
+}
+
+/// What the engine's outcome says to the operator. A figure that is not known
+/// (nothing was cut) is `u64::MAX`, never 0: zero would claim that nothing is
+/// at risk.
+#[must_use]
+pub fn body_of(
+    o: DetachOutcome,
+    release_asked: bool,
+    refusal: Option<&str>,
+    authority_tip: Option<lunix_format::CommitSeq>,
+) -> DetachBody {
+    match o {
+        DetachOutcome::Released { final_seq } => DetachBody::Released {
+            final_seq: final_seq.0,
+        },
+        DetachOutcome::LeftToExpire {
+            final_seq,
+            unpublished_bytes,
+            why,
+        } => DetachBody::LeftToExpire {
+            reason: reason(why, release_asked, refusal),
+            // A final FULL the authority does not have is not "0 bytes at
+            // risk" whatever the pressure view says: its size is not known.
+            unpublished_bytes: if unpublished_bytes == 0
+                && authority_tip.is_none_or(|t| t < final_seq)
+            {
+                u64::MAX
+            } else {
+                unpublished_bytes
+            },
+        },
+        DetachOutcome::Fenced { .. } => DetachBody::Fenced,
+        DetachOutcome::Claiming => DetachBody::LeftToExpire {
+            reason: "the attach was not confirmed: nothing was cut or published".to_owned(),
+            unpublished_bytes: u64::MAX,
+        },
+        DetachOutcome::Held => DetachBody::LeftToExpire {
+            reason: "a control hold keeps cuts out: nothing was cut or published".to_owned(),
+            unpublished_bytes: u64::MAX,
+        },
+    }
+}
+
+fn reason(why: ExpireReason, release_asked: bool, refusal: Option<&str>) -> String {
+    match why {
+        ExpireReason::NoWait => "--no-wait: the final commit was not published".to_owned(),
+        ExpireReason::TimedOut => {
+            "the final commit did not reach the bucket within the publish bound".to_owned()
+        }
+        ExpireReason::DrainFailed => {
+            "publication stopped before the final commit reached the bucket".to_owned()
+        }
+        ExpireReason::ReleaseFailed => refusal.map_or_else(
+            || {
+                if release_asked {
+                    "the lease release was not confirmed".to_owned()
+                } else {
+                    "release not requested".to_owned()
+                }
+            },
+            str::to_owned,
+        ),
+        ExpireReason::JournalNotCovered => "the final cut did not cover the journal".to_owned(),
+        ExpireReason::TipMoved => "the chain moved after the final cut".to_owned(),
+    }
+}
+
+/// The publisher and the lease as the engine's detach needs them.
+struct PubLink<'a> {
+    sh: &'a RemoteShared,
+    /// The operator asked for a release (and for a publish).
+    release: bool,
+}
+
+impl DetachLink for PubLink<'_> {
+    fn drain(&self, target: lunix_format::CommitSeq, bound: Duration) -> Result<Drained> {
+        let Some(p) = self.sh.publisher() else {
+            return Err(Error::Closed);
+        };
+        let cancel = || (self.sh.cancel)();
+        let ctl = DrainCtl {
+            slice: Some(self.sh.settings.poll),
+            cancel: &cancel,
+        };
+        match drain_sliced(&p, target, bound, &ctl) {
+            Ok(SlicedDrain::Done) => Ok(Drained::Done),
+            Ok(SlicedDrain::TimedOut { .. }) => Ok(Drained::TimedOut),
+            Ok(SlicedDrain::Cancelled) => Err(Error::Refused {
+                why: "the daemon is shutting down",
+            }),
+            Err(e) => {
+                tracing::warn!(error = %e, "detach: the publisher stopped");
+                Err(Error::Closed)
+            }
+        }
+    }
+
+    fn release(&self) -> Result<()> {
+        // Every guard answers `Err`, which the engine reports as
+        // `ReleaseFailed`: the lease expires on its own.
+        if !self.release {
+            return Err(self.sh.refuse("release not requested"));
+        }
+        if self.sh.abandoned.load(Ordering::SeqCst) {
+            return Err(self
+                .sh
+                .refuse("the quiesce passed its watchdog: the helper never releases"));
+        }
+        if !self.sh.pre_release_idle() {
+            return Err(self.sh.refuse(
+                "the remote half did not stop idle (reaper, evictor or driver): not released",
+            ));
+        }
+        match self.sh.authority.release() {
+            Released::Confirmed => Ok(()),
+            Released::NotConfirmed => Err(self.sh.refuse("the lease release was not confirmed")),
+        }
+    }
+}
+
+/// The engine of a backend volume as the ublk layer sees it: every call goes
+/// to the engine except `quiesce`, which runs the remote half's stop around
+/// the engine's own final cut ([`RemoteShared::run_quiesce`]).
+pub struct RemoteEngine {
+    engine: Arc<Engine>,
+    shared: Arc<RemoteShared>,
+}
+
+impl RemoteEngine {
+    /// The decorator over `engine`.
+    #[must_use]
+    pub fn new(engine: Arc<Engine>, shared: Arc<RemoteShared>) -> Self {
+        Self { engine, shared }
+    }
+}
+
+impl std::fmt::Debug for RemoteEngine {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RemoteEngine").finish_non_exhaustive()
+    }
+}
+
+impl BlockEngine for RemoteEngine {
+    fn size_bytes(&self) -> u64 {
+        self.engine.size_bytes()
+    }
+
+    // The readahead observer wraps the handler here (run F).
+    fn queue_handler(&self, cfg: &QueueConfig) -> Result<Box<dyn QueueHandler>> {
+        self.engine.queue_handler(cfg)
+    }
+
+    fn grow(&self, new_size_bytes: u64) -> Result<()> {
+        self.engine.grow(new_size_bytes)
+    }
+
+    fn set_on_resize(&self, hook: Arc<dyn ResizeHook>) {
+        self.engine.set_on_resize(hook);
+    }
+
+    fn quiesce(&self) -> Result<()> {
+        self.shared.run_quiesce(&self.engine)
+    }
+
+    fn stats(&self) -> EngineStats {
+        self.engine.stats()
+    }
+}
+
+/// The stall watchdog of a detach (design 3.5, S5). A write parked at `B_max`
+/// has no deadline and a write parked for the fence ends only when the fence
+/// resolves, so a queue drain behind them would never finish. After
+/// `TRY_STOP_DEV` succeeded the watchdog probes every `probe` until it is
+/// stopped (the detach returned): when the writes are stalled or the lease is
+/// not `Live` it calls `close`, which fails the parked writes (ENOSPC for the
+/// space gate's waiters, EIO for the engine's). Only unacknowledged writes
+/// fail, and the latch is one-way: the detach is already committed.
+pub struct StallWatchdog {
+    stop: Arc<(Mutex<bool>, Condvar)>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl StallWatchdog {
+    /// Starts probing every `probe`.
+    ///
+    /// # Errors
+    /// The thread could not be spawned.
+    pub fn start(
+        probe: Duration,
+        stalled: impl Fn() -> bool + Send + 'static,
+        close: impl Fn() + Send + 'static,
+    ) -> std::io::Result<Self> {
+        let stop = Arc::new((Mutex::new(false), Condvar::new()));
+        let s = Arc::clone(&stop);
+        let thread = std::thread::Builder::new()
+            .name("lunixd-stall".into())
+            .spawn(move || {
+                let (flag, cv) = &*s;
+                let mut closed = false;
+                loop {
+                    let g = lock(flag);
+                    let (g, _) = cv
+                        .wait_timeout_while(g, probe, |done| !*done)
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if *g {
+                        return;
+                    }
+                    drop(g);
+                    if !closed && stalled() {
+                        tracing::warn!("detach: writes are stalled or the lease is not live; failing the parked writes");
+                        close();
+                        closed = true;
+                    }
+                }
+            })?;
+        Ok(Self {
+            stop,
+            thread: Some(thread),
+        })
+    }
+
+    /// The watchdog of a detach of `stack`: stalled when the unsynced bytes
+    /// are at `B_max` or the lease is not `Live`; closing fails the space
+    /// gate's waiters (ENOSPC) and the engine's parked writes (EIO).
+    ///
+    /// # Errors
+    /// The thread could not be spawned.
+    pub fn for_stack(stack: &VolumeStack, shared: &RemoteShared) -> std::io::Result<Self> {
+        let probed = Arc::clone(&stack.engine);
+        let closed = Arc::clone(&stack.engine);
+        let space = Arc::clone(&stack.space);
+        let authority = shared.authority().clone();
+        Self::start(
+            shared.settings().drain_probe,
+            move || {
+                probed.async_status().level == PressureLevel::Stalled
+                    || AuthorityState::fence(&authority) != FenceState::Live
+            },
+            move || {
+                space.begin_close();
+                closed.begin_close(Duration::ZERO);
+            },
+        )
+    }
+
+    /// Stops the probe and joins its thread.
+    pub fn stop(mut self) {
+        self.end();
+    }
+
+    fn end(&mut self) {
+        let (flag, cv) = &*self.stop;
+        *lock(flag) = true;
+        cv.notify_all();
+        if let Some(t) = self.thread.take() {
+            if t.join().is_err() {
+                tracing::error!("the stall watchdog panicked");
+            }
+        }
+    }
+}
+
+impl Drop for StallWatchdog {
+    fn drop(&mut self) {
+        self.end();
+    }
+}
+
+#[cfg(all(test, feature = "testsupport"))]
+#[path = "detach_tests.rs"]
+mod tests;

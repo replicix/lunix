@@ -113,7 +113,7 @@ impl Clock for CountingClock {
 
 /// A short lease so that a renewer's life shows in a test: a renewal every
 /// 500 ms, a validity of 15 s.
-fn lease_constants() -> LeaseConfig {
+pub(in crate::stack) fn lease_constants() -> LeaseConfig {
     LeaseConfig {
         ttl: Duration::from_secs(20),
         renew: Duration::from_millis(500),
@@ -125,30 +125,30 @@ fn lease_constants() -> LeaseConfig {
 /// A volume whose backend add ran on host 0 and whose stack was dropped: the
 /// lease is still in the bucket (nothing released it) and host 0's own record
 /// proves it is the host's.
-struct World {
-    _scratch: Scratch,
-    bucket: TestBucket,
-    tv: TestVolume,
-    host: HostBucket,
-    clock: Arc<dyn Clock>,
+pub(in crate::stack) struct World {
+    pub(in crate::stack) _scratch: Scratch,
+    pub(in crate::stack) bucket: TestBucket,
+    pub(in crate::stack) tv: TestVolume,
+    pub(in crate::stack) host: HostBucket,
+    pub(in crate::stack) clock: Arc<dyn Clock>,
     /// The CONFIG's slot.
-    slot: CommitSeq,
+    pub(in crate::stack) slot: CommitSeq,
 }
 
 /// `unpublished_chunks` acknowledged writes are left in the journal.
-fn world(name: &str, unpublished_chunks: u64) -> World {
+pub(in crate::stack) fn world(name: &str, unpublished_chunks: u64) -> World {
     world_with(name, unpublished_chunks, false)
 }
 
 /// As [`world`]; with `backlog` the writes are cut into a commit that the
 /// bucket refused (a publisher that could not reach it), so the volume has a
 /// local commit above the bucket's tip (reconcile case (b)).
-fn world_with(name: &str, unpublished_chunks: u64, backlog: bool) -> World {
+pub(in crate::stack) fn world_with(name: &str, unpublished_chunks: u64, backlog: bool) -> World {
     world_on(name, unpublished_chunks, backlog, None)
 }
 
 /// As [`world_with`] on the given clock (`None`: the system's).
-fn world_on(
+pub(in crate::stack) fn world_on(
     name: &str,
     unpublished_chunks: u64,
     backlog: bool,
@@ -202,7 +202,7 @@ fn world_on(
 }
 
 /// The host's commit PUTs are refused (403, not transient).
-fn refuse_commits(host: &HostBucket) {
+pub(in crate::stack) fn refuse_commits(host: &HostBucket) {
     host.store().script(
         OpKind::Put,
         "commits/",
@@ -211,7 +211,7 @@ fn refuse_commits(host: &HostBucket) {
     );
 }
 
-fn request(w: &World, mode: LeaseMode) -> BackendAttach {
+pub(in crate::stack) fn request(w: &World, mode: LeaseMode) -> BackendAttach {
     let probe = probe_volume(&w.tv.voldir, &w.tv.credential()).expect("probe");
     let mut op = w.tv.params();
     op.clock = Some(Arc::clone(&w.clock));
@@ -227,11 +227,11 @@ fn request(w: &World, mode: LeaseMode) -> BackendAttach {
     a
 }
 
-fn attach_ok(w: &World) -> BackendAttached {
+pub(in crate::stack) fn attach_ok(w: &World) -> BackendAttached {
     attach_backend(request(w, LeaseMode::Reclaim)).expect("the attach")
 }
 
-fn lease_puts(w: &World) -> usize {
+pub(in crate::stack) fn lease_puts(w: &World) -> usize {
     w.bucket
         .ops_of(KeyKind::Lease)
         .iter()
@@ -240,7 +240,7 @@ fn lease_puts(w: &World) -> usize {
 }
 
 /// The lease object as the bucket holds it, decoded.
-fn lease_now(w: &World) -> lunix_format::lease::Lease {
+pub(in crate::stack) fn lease_now(w: &World) -> lunix_format::lease::Lease {
     let meta = probe_volume(&w.tv.voldir, &w.tv.credential())
         .expect("probe")
         .unlocked
@@ -262,11 +262,14 @@ fn lease_now(w: &World) -> lunix_format::lease::Lease {
     meta.open_lease(&got.body).expect("the lease opens")
 }
 
-fn code_of(e: &AttachBackendError) -> ErrorCode {
+pub(in crate::stack) fn code_of(e: &AttachBackendError) -> ErrorCode {
     e.ctl().code
 }
 
-fn expect_err(r: Result<BackendAttached, AttachBackendError>, what: &str) -> AttachBackendError {
+pub(in crate::stack) fn expect_err(
+    r: Result<BackendAttached, AttachBackendError>,
+    what: &str,
+) -> AttachBackendError {
     match r {
         Ok(_) => panic!("{what}: the attach succeeded"),
         Err(e) => e,
@@ -369,9 +372,9 @@ fn the_open_arms_the_wrappers_in_order() {
         "the dedup scope is the lease's epoch"
     );
     let remote = a.stack.remote.as_ref().expect("remote");
-    assert!(lunix_iface::store::SegmentStore::has_remote_tier(
-        remote.tier()
-    ));
+    assert!(remote
+        .tier()
+        .is_some_and(|t| lunix_iface::store::SegmentStore::has_remote_tier(&t)));
     assert!(
         remote.tier_is_armed(),
         "the engine's segment and pack readers forward to the tier"

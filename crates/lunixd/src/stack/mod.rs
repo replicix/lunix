@@ -27,6 +27,7 @@
 mod attach;
 mod backendadd;
 mod destage;
+mod detach;
 mod floor;
 mod ladder;
 mod live;
@@ -81,6 +82,9 @@ pub use attach::{
 };
 pub use backendadd::{AddOpen, AddRequest, AddRunError, AddState, EngineAdd, Switches};
 pub use destage::{map_error, map_outcome, retry_of, PipelineDestager, PressureThresholds};
+pub use detach::{
+    DetachMode, DetachSettings, PreReleaseStep, RemoteEngine, RemoteShared, StallWatchdog, StepEnd,
+};
 pub use floor::DirFloor;
 pub use ladder::{Borrow, Borrows, CompactStep};
 pub use live::StackLiveSet;
@@ -536,6 +540,10 @@ pub struct RemoteOpen {
     pub unsynced_max: u64,
     /// The publisher's test hook (`NoPoints` outside tests).
     pub publish_points: Arc<dyn PublishPoints>,
+    /// The bounds of the detach and the quiesce.
+    pub detach: DetachSettings,
+    /// True once the daemon is quiescing or exiting.
+    pub cancel: Arc<dyn Fn() -> bool + Send + Sync>,
 }
 
 impl std::fmt::Debug for RemoteOpen {

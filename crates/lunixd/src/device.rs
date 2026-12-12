@@ -27,7 +27,6 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use lunix_engine::Engine;
 use lunix_format::local::DeviceRecord;
 use lunix_iface::block::{BlockEngine, QueueConfig, QueueId};
 use lunix_iface::store::VolumeDir;
@@ -164,23 +163,45 @@ impl Device {
     /// [`DeviceError::Busy`], or the layer's error (the engine's final commit
     /// failing still deletes the device).
     pub fn detach(&self, busy_retry: Duration) -> Result<(), DeviceError> {
+        self.detach_after_stop(busy_retry, &|| {})
+    }
+
+    /// [`Device::detach`] with `after_stop` run once the stop got through
+    /// (`TRY_STOP_DEV` succeeded, or the null device's busy marker is absent)
+    /// and before the engine's final commit. The backend flow sets its mode
+    /// cell there: **never before**, so a detach that answered `Busy` leaves
+    /// the cell at `Quiesce` (design 3.5, S2). It is not run again for a
+    /// device already stopping (a retried call).
+    ///
+    /// # Errors
+    /// As [`Device::detach`].
+    pub fn detach_after_stop(
+        &self,
+        busy_retry: Duration,
+        after_stop: &dyn Fn(),
+    ) -> Result<(), DeviceError> {
         match self {
             Self::Ublk(d) => {
                 let start = Instant::now();
-                loop {
-                    match d.detach() {
-                        Ok(()) => return Ok(()),
-                        Err(UblkError::Busy { .. }) => {
-                            if start.elapsed() >= busy_retry {
-                                return Err(DeviceError::Busy);
+                if matches!(d.lifecycle(), DeviceLifecycle::Serving) {
+                    loop {
+                        match d.try_stop() {
+                            Ok(()) => break,
+                            Err(UblkError::Busy { .. }) => {
+                                if start.elapsed() >= busy_retry {
+                                    return Err(DeviceError::Busy);
+                                }
+                                std::thread::sleep(Duration::from_millis(200));
                             }
-                            std::thread::sleep(Duration::from_millis(200));
+                            Err(e) => return Err(e.into()),
                         }
-                        Err(e) => return Err(e.into()),
                     }
+                    after_stop();
                 }
+                // The device is `Stopping` now: `detach` skips the stop.
+                Ok(d.detach()?)
             }
-            Self::Null(n) => n.detach(),
+            Self::Null(n) => n.detach(after_stop),
         }
     }
 
@@ -224,7 +245,10 @@ impl Device {
 
 /// The device of `device = "none"`: queue handlers on one parked thread.
 pub struct NullDevice {
-    engine: Arc<Engine>,
+    engine: Arc<dyn BlockEngine>,
+    /// `timeouts.engine`: the watchdog of the engine's final commit, as the
+    /// ublk layer has it.
+    engine_timeout: Duration,
     voldir: PathBuf,
     queues: u16,
     depth: u16,
@@ -238,7 +262,7 @@ impl NullDevice {
     /// # Errors
     /// A handler that could not be built (bad lane count, journal error).
     pub fn start(
-        engine: Arc<Engine>,
+        engine: Arc<dyn BlockEngine>,
         voldir: &Path,
         p: &DeviceParams,
     ) -> Result<Self, DeviceError> {
@@ -284,6 +308,7 @@ impl NullDevice {
         }
         Ok(Self {
             engine,
+            engine_timeout: p.timeouts.engine,
             voldir: voldir.to_path_buf(),
             queues,
             depth,
@@ -305,21 +330,49 @@ impl NullDevice {
         if self.voldir.join("null-device-quiesce-fails").exists() {
             return Err(DeviceError::Ublk(UblkError::QuiesceTimeout));
         }
-        Ok(self.engine.quiesce().err().map(|e| e.to_string()))
+        Ok(self.engine_quiesce()?.map(|e| e.to_string()))
     }
 
-    fn detach(&self) -> Result<(), DeviceError> {
+    /// The engine's final commit under the watchdog of `timeouts.engine`, as
+    /// `UblkDevice` runs it: on expiry the helper thread is left running and
+    /// the caller gets `UblkError::Timeout`.
+    fn engine_quiesce(&self) -> Result<Option<lunix_iface::Error>, DeviceError> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        let e = Arc::clone(&self.engine);
+        std::thread::Builder::new()
+            .name("null-engine-quiesce".into())
+            .spawn(move || {
+                // The receiver is gone after a timeout; the value is dropped.
+                let _ = tx.send(e.quiesce());
+            })
+            .map_err(|e| DeviceError::Other(e.to_string()))?;
+        match rx.recv_timeout(self.engine_timeout) {
+            Ok(r) => Ok(r.err()),
+            Err(mpsc::RecvTimeoutError::Timeout) => Err(DeviceError::Ublk(UblkError::Timeout {
+                op: "engine quiesce",
+                after: self.engine_timeout,
+            })),
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                Err(DeviceError::Other("the engine quiesce thread died".into()))
+            }
+        }
+    }
+
+    fn detach(&self, after_stop: &dyn Fn()) -> Result<(), DeviceError> {
         if self.voldir.join("null-device-busy").exists() {
             return Err(DeviceError::Busy);
         }
+        after_stop();
         if let Some(tx) = crate::lock(&self.stop).take() {
             let _ = tx.send(());
         }
         if let Some(t) = crate::lock(&self.thread).take() {
             let _ = t.join();
         }
-        self.engine.quiesce()?;
-        Ok(())
+        match self.engine_quiesce()? {
+            None => Ok(()),
+            Some(e) => Err(e.into()),
+        }
     }
 }
 
@@ -388,12 +441,12 @@ fn delete_dead_own_device(rec: &DeviceRecord, timeouts: Timeouts) {
 /// The layer's error. `UblkError::Busy` (a live server still runs) is passed
 /// on; an identity refusal falls back to a new device.
 pub fn start_ublk(
-    engine: &Arc<Engine>,
+    engine: Arc<dyn BlockEngine>,
     store: &LocalVolume,
     p: &DeviceParams,
 ) -> Result<Started, DeviceError> {
     let cfg = ublk_config(store, p);
-    let dyn_engine: Arc<dyn BlockEngine> = engine.clone();
+    let dyn_engine = engine;
     if let Some(rec) = store.device_record()? {
         let same_boot = current_boot_id().is_ok_and(|b| b == rec.boot_id);
         if rec.volume_uuid == store.uuid() && same_boot {

@@ -32,8 +32,10 @@
 //! The library has no cancel hook, so this module owns every wait loop it
 //! can: the lease wait (`Wait{max <= attach_poll}` per call) and the retry of
 //! an unreachable bucket at P1 are cut into slices that look at the cancel
-//! flag. The backlog drain of case (b) is one library call bounded by
-//! `drain_bound`; it cannot be cut (carried to the lead).
+//! flag. The backlog drains of case (b) and P6 are cut into slices of
+//! `attach_poll` by the library's sliced drain
+//! ([`lunix_sync::reconcile::drain_sliced`]), which asks the host's cancel
+//! flag between slices.
 
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -69,6 +71,7 @@ use lunix_sync::reconcile::{
     ReconcileError, ReconcilePoints,
 };
 
+use super::detach::{DetachSettings, RemoteShared};
 use super::{
     invalid, open_volume, unlock, AttachCredential, Borrows, EngineAdd, OpenParams, RemoteOpen,
     StackError, SwitchPacks, SwitchSegments, Switches, Unlocked, VolumeStack,
@@ -189,24 +192,20 @@ impl AttachProgress {
 // ------------------------------------------------------------------- remote
 
 /// What an attach keeps alive for a backend volume: the lease, the tier and
-/// the publisher. Dropping it stops them and **never releases the lease**.
+/// the publisher, in a [`RemoteShared`] that the engine's decorator
+/// ([`super::RemoteEngine`]) shares. Dropping it stops them and **never
+/// releases the lease**.
 pub struct Remote {
-    authority: Authority,
-    tier: TieredSegments,
-    publisher: Mutex<Option<Publisher>>,
+    shared: Arc<RemoteShared>,
     data: Backend,
     segments: Arc<SwitchSegments>,
     packs: Arc<SwitchPacks>,
-    /// Set once the attach succeeded: before it, the driver owns the renewer
-    /// across abandoned rounds.
-    owns_lease: bool,
 }
 
 impl std::fmt::Debug for Remote {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Remote")
-            .field("authority", &self.authority)
-            .field("owns_lease", &self.owns_lease)
+            .field("authority", self.shared.authority())
             .finish_non_exhaustive()
     }
 }
@@ -214,17 +213,22 @@ impl std::fmt::Debug for Remote {
 impl Remote {
     /// The lease.
     pub fn authority(&self) -> &Authority {
-        &self.authority
+        self.shared.authority()
     }
 
     /// The tier (the engine's segment store, behind the wrapper).
-    pub fn tier(&self) -> &TieredSegments {
-        &self.tier
+    pub fn tier(&self) -> Option<TieredSegments> {
+        self.shared.tier()
     }
 
     /// The volume-scoped data backend.
     pub fn data(&self) -> &Backend {
         &self.data
+    }
+
+    /// The part the engine's decorator and the detach flow share.
+    pub fn shared(&self) -> Arc<RemoteShared> {
+        Arc::clone(&self.shared)
     }
 
     /// True when the engine's segment and pack readers forward to the tier.
@@ -234,33 +238,22 @@ impl Remote {
 
     /// The publisher's status, `None` while the driver holds it.
     pub fn publish_status(&self) -> Option<lunix_sync::publish::PublishStatus> {
-        lock(&self.publisher).as_ref().map(Publisher::status)
+        self.shared.publish_status()
     }
 
     fn take_publisher(&self) -> Option<Publisher> {
-        lock(&self.publisher).take()
+        self.shared.take_publisher()
     }
 
     fn finish(&mut self, publisher: Publisher) {
-        *lock(&self.publisher) = Some(publisher);
-        self.owns_lease = true;
+        self.shared.put_publisher(publisher);
+        self.shared.set_owns_lease();
     }
 
     /// Stops the publisher, the renewer (once owned) and the tier. It never
     /// releases the lease: only the detach flow does (Fable M2).
     pub fn stop(&mut self) {
-        // Taken into a local first: the guard of a `take()` in the `if let`
-        // would live across the publisher's join.
-        let publisher = lock(&self.publisher).take();
-        if let Some(p) = publisher {
-            p.shutdown();
-        }
-        if self.owns_lease {
-            self.authority.stop_renewer();
-        }
-        if let Err(e) = self.tier.shutdown() {
-            tracing::warn!(error = %e, "the tier did not checkpoint at stop");
-        }
+        self.shared.post();
     }
 }
 
@@ -376,13 +369,17 @@ pub(super) fn open_remote(c: &RemoteCtx<'_>) -> Result<Remote, StackError> {
         .arm_last(&r.authority, &sw.pins, &sw.pressure, &sw.observer)
         .map_err(|e| invalid(e.to_string()))?;
     Ok(Remote {
-        authority: r.authority.clone(),
-        tier,
-        publisher: Mutex::new(Some(publisher)),
+        shared: Arc::new(RemoteShared::new(
+            r.authority.clone(),
+            tier,
+            publisher,
+            r.detach.clone(),
+            Arc::clone(&r.cancel),
+            Arc::clone(c.clock),
+        )),
         data: r.data.clone(),
         segments: Arc::clone(c.segments),
         packs: Arc::clone(c.packs),
-        owns_lease: false,
     })
 }
 
@@ -549,6 +546,9 @@ pub struct BackendAttach {
     pub progress: Arc<AttachProgress>,
     /// True once the attach must stop (a quiesce, an exit, a cancel).
     pub cancel: Arc<dyn Fn() -> bool + Send + Sync>,
+    /// The bounds of the detach, the quiesce and the remote's stop, which the
+    /// attached volume keeps.
+    pub detach: DetachSettings,
     /// Reconcile crash hook (`NoReconcilePoints` outside tests).
     pub points: Arc<dyn ReconcilePoints>,
     /// EPOCH claim crash hook (`NoPoints` outside tests).
@@ -576,6 +576,7 @@ impl BackendAttach {
             drain_bound: Duration::from_secs(120),
             progress: Arc::new(AttachProgress::new()),
             cancel: Arc::new(|| false),
+            detach: DetachSettings::default(),
             points: Arc::new(NoReconcilePoints),
             claim_points: Arc::new(NoClaimPoints),
             publish_points: Arc::new(NoPublishPoints),
@@ -683,12 +684,12 @@ impl AttachBackendError {
             Self::Reconcile(e) => match e {
                 ReconcileError::Lease(a) => match a {
                     AcquireError::LeaseHeld { host, .. } => {
-                        // A detach does not release the lease yet (run D), and
-                        // a stopped daemon never does: the holder is often
-                        // this very host.
+                        // A stopped daemon never releases and a detach releases
+                        // only with a proof: the holder is often this very
+                        // host.
                         let own = crate::daemon::lease_host().is_ok_and(|h| &h == host);
                         let text = if own {
-                            format!("{e}; this host holds it (a detach or a stop leaves the lease to expire): attach with --reclaim to take it back")
+                            format!("{e}; this host holds it (a daemon stop, or a detach that did not release, leaves the lease to expire): attach with --reclaim to take it back")
                         } else {
                             e.to_string()
                         };
@@ -1024,6 +1025,8 @@ impl AttachHost for BackendHost<'_> {
             runtime: self.runtime.clone(),
             unsynced_max: self.unsynced_max,
             publish_points: Arc::clone(&self.p.publish_points),
+            detach: self.p.detach.clone(),
+            cancel: Arc::clone(&self.p.cancel),
         });
         let stack = match open_volume(op) {
             Ok(s) => s,
@@ -1395,4 +1398,4 @@ impl ReconcileEngine for EngineAdd {
 
 #[cfg(all(test, feature = "testsupport"))]
 #[path = "attach_tests.rs"]
-mod tests;
+pub(in crate::stack) mod tests;

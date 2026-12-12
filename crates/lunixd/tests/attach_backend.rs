@@ -58,6 +58,10 @@ fn fixture(name: &str) -> Fx {
 }
 
 fn fixture_with(name: &str, startup_attach_wait: Duration) -> Fx {
+    fixture_cfg(name, |r| r.startup_attach_wait = startup_attach_wait)
+}
+
+fn fixture_cfg(name: &str, tune: impl FnOnce(&mut RemoteConfig)) -> Fx {
     let scratch = Scratch::new(name);
     let bucket = TestBucket::new();
     let tv = VolumeBuilder::new(scratch.path().join("vols"))
@@ -102,10 +106,13 @@ fn fixture_with(name: &str, startup_attach_wait: Duration) -> Fx {
         dev_dir: scratch.path().join("dev"),
         device: DeviceKind::None,
         harden: false,
-        remote: RemoteConfig {
-            attach_poll: Duration::from_millis(200),
-            startup_attach_wait,
-            ..RemoteConfig::default()
+        remote: {
+            let mut r = RemoteConfig {
+                attach_poll: Duration::from_millis(200),
+                ..RemoteConfig::default()
+            };
+            tune(&mut r);
+            r
         },
         ..DaemonConfig::default()
     };
@@ -152,8 +159,8 @@ fn a_backend_volume_attaches_over_the_control_call_and_reports_it() {
         panic!("{st:?}")
     };
     assert_eq!(s.state, VolumeState::Attached);
-    // A detach in this run only stops the stack: the lease is left to expire
-    // (the release path is run D's). The same host takes it back.
+    // `--no-wait` publishes and releases nothing: the lease is left to
+    // expire, and the same host takes it back.
     call(
         &fx.daemon,
         Request::Detach(Detach {
@@ -272,9 +279,8 @@ fn steal_and_reclaim_exclude_each_other() {
     assert_eq!(e.code, ErrorCode::Invalid);
 }
 
-/// M1 (Fable 54): until run D wires the detach flow the stack is dropped with
-/// no drain and no release, so the answer must say the lease was left to
-/// expire (the CLI's `detach --release` then exits 10).
+/// `--no-wait` cuts and publishes nothing, so the answer says the lease was
+/// left to expire (the CLI's `detach --release` then exits 10).
 #[test]
 fn detach_of_a_backend_volume_is_left_to_expire() {
     let fx = fixture("c-ctl-detach-left");
@@ -461,4 +467,219 @@ fn the_quiesce_flag_alone_ends_a_waiting_attach() {
     });
     let e = r.expect_err("cancelled by the flag");
     assert_eq!(e.code, ErrorCode::Busy, "{e:?}");
+}
+
+// ------------------------------------------------------------------ run D
+
+fn detach_req(release: bool, no_wait: bool) -> Request {
+    Request::Detach(Detach {
+        name: NAME.into(),
+        release,
+        no_wait,
+    })
+}
+
+/// The lease object as the bucket holds it, read without the volume's `LOCK`
+/// (the volume may be attached).
+fn lease_released(fx: &Fx) -> bool {
+    use lunix_format::paths;
+    use lunixd::bucket::{BackendFactory, BackendKind};
+    let bytes = lunix_store::read_volume_file(&fx.voldir).expect("volume file");
+    let desc = lunix_format::volume::VolumeDescriptor::decode(&bytes).expect("descriptor");
+    let ok = lunixd::stack::unlock(
+        &fx.voldir,
+        &desc,
+        &lunixd::stack::AttachCredential::default(),
+    )
+    .expect("unlock");
+    let data = fx
+        .host
+        .open(
+            "main",
+            "s3://test-bucket/vol",
+            BackendKind::Data,
+            Arc::new(lunix_iface::clock::SystemClock),
+        )
+        .expect("backend")
+        .for_volume(&desc.volume_uuid);
+    let key = data.volume_key(&paths::lease()).expect("lease key");
+    let got = data.get(&key, 1024).expect("the lease object");
+    ok.crypto
+        .meta()
+        .open_lease(&got.body)
+        .expect("the lease opens")
+        .released
+}
+
+fn state_of(fx: &Fx) -> VolumeState {
+    let st = call(
+        &fx.daemon,
+        Request::VolumeStatus(NameParam { name: NAME.into() }),
+    )
+    .expect("status");
+    let Response::VolumeStatus(s) = st else {
+        panic!("{st:?}")
+    };
+    s.state
+}
+
+/// Carry 52: the volume's `LOCK` is free the moment `Detached` is answered
+/// (no wait loop), because no handle of the tier, the publisher or the remote
+/// half outlives the release; the lease is released, so a plain attach works.
+#[test]
+fn detach_frees_the_volume_lock_at_once() {
+    let fx = fixture("d-lock");
+    let r = call(&fx.daemon, attach_req(|a| a.reclaim = true)).expect("attach");
+    assert!(matches!(r, Response::Attached(_)), "{r:?}");
+    let r = call(&fx.daemon, detach_req(true, false)).expect("detach");
+    let Response::Detached { outcome } = r else {
+        panic!("{r:?}")
+    };
+    assert!(
+        matches!(outcome, Some(DetachBody::Released { .. })),
+        "{outcome:?}"
+    );
+    // At once: no wait, no retry.
+    lunixd::stack::probe_volume(&fx.voldir, &lunixd::stack::AttachCredential::default())
+        .expect("LOCK is free right after the answer");
+    assert!(lease_released(&fx));
+    let again = call(&fx.daemon, attach_req(|_| {})).expect("a plain attach after the release");
+    assert!(matches!(again, Response::Attached(_)), "{again:?}");
+}
+
+/// `release=false` publishes and leaves the lease to expire; the answer says so.
+#[test]
+fn detach_without_release_answers_left_to_expire() {
+    let fx = fixture("d-norel");
+    call(&fx.daemon, attach_req(|a| a.reclaim = true)).expect("attach");
+    let r = call(&fx.daemon, detach_req(false, false)).expect("detach");
+    let Response::Detached { outcome } = r else {
+        panic!("{r:?}")
+    };
+    let Some(DetachBody::LeftToExpire { reason, .. }) = outcome else {
+        panic!("{outcome:?}")
+    };
+    assert!(reason.contains("release not requested"), "{reason}");
+    assert!(!lease_released(&fx));
+    let e = call(&fx.daemon, attach_req(|_| {})).expect_err("the lease is still held");
+    assert_eq!(e.code, ErrorCode::LeaseHeld, "{e:?}");
+}
+
+/// Design S2: a `Busy` detach leaves the mode cell at `Quiesce`, so a SIGTERM
+/// after it never runs the release path.
+#[test]
+fn busy_detach_then_sigterm_keeps_the_lease() {
+    let fx = fixture("d-busy-term");
+    call(&fx.daemon, attach_req(|a| a.reclaim = true)).expect("attach");
+    let sh = fx.daemon.remote_of(NAME).expect("the remote half");
+    std::fs::write(fx.voldir.join("null-device-busy"), b"").expect("marker");
+    let e = call(&fx.daemon, detach_req(true, false)).expect_err("busy");
+    assert_eq!(e.code, ErrorCode::Busy, "{e:?}");
+    assert_eq!(
+        sh.mode(),
+        lunixd::stack::DetachMode::Quiesce,
+        "a detach that answered Busy never sets the detach mode"
+    );
+    std::fs::remove_file(fx.voldir.join("null-device-busy")).expect("marker");
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    fx.daemon.set_exit_sender(tx);
+    let (q, _) = fx.daemon.quiesce_all();
+    q.expect("quiesce");
+    assert!(
+        !lease_released(&fx),
+        "a SIGTERM is not a handoff: the lease is kept"
+    );
+}
+
+/// Design M5: the engine quiesce passed its watchdog while a stop was stuck.
+/// The slot goes terminal (`Detaching`: no attach, no second detach), the
+/// helper thread's later work never releases, and the slot is free once the
+/// helper ended.
+#[test]
+fn engine_quiesce_timeout_never_releases() {
+    let fx = fixture_cfg("d-timeout", |r| {
+        r.engine_timeout = Some(Duration::from_millis(300));
+    });
+    call(&fx.daemon, attach_req(|a| a.reclaim = true)).expect("attach");
+    let sh = fx.daemon.remote_of(NAME).expect("the remote half");
+    let (tx, rx) = std::sync::mpsc::channel::<()>();
+    sh.add_pre_release_step(
+        "held",
+        Box::new(move |_| {
+            let _ = rx.recv_timeout(Duration::from_secs(60));
+            lunixd::stack::StepEnd::Idle
+        }),
+    );
+    let e = call(&fx.daemon, detach_req(true, false)).expect_err("the watchdog fired");
+    assert_eq!(e.code, ErrorCode::Busy, "{e:?}");
+    assert!(e.message.contains("did not stop in time"), "{}", e.message);
+    assert_eq!(state_of(&fx), VolumeState::Detaching);
+    let e = call(&fx.daemon, detach_req(true, false)).expect_err("still detaching");
+    assert_eq!(e.code, ErrorCode::Busy, "{e:?}");
+    assert!(e.message.contains("detaching"), "{}", e.message);
+    let e = call(&fx.daemon, attach_req(|a| a.reclaim = true)).expect_err("not reusable");
+    assert_eq!(e.code, ErrorCode::Busy, "{e:?}");
+    // The stuck stop ends: the helper goes on, publishes and is refused the
+    // release.
+    tx.send(()).expect("release the stop");
+    let t0 = Instant::now();
+    while state_of(&fx) == VolumeState::Detaching {
+        assert!(
+            t0.elapsed() < Duration::from_secs(60),
+            "the slot was never freed"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(state_of(&fx), VolumeState::Detached);
+    assert!(
+        !lease_released(&fx),
+        "a detach given up by its watchdog never releases"
+    );
+    let again = call(&fx.daemon, attach_req(|a| a.reclaim = true)).expect("attach again");
+    assert!(matches!(again, Response::Attached(_)), "{again:?}");
+}
+
+/// Design 3.5 (Startup): a volume with a bucket is recovered on its own
+/// thread, so the call that starts it returns at once; a bucket that does not
+/// answer leaves the volume detached with "attach needed", no engine started.
+#[test]
+fn startup_recovery_of_a_backend_volume_does_not_block_and_says_attach_needed() {
+    // The recovery waits 4 s for the bucket: started in line it would hold
+    // this call that long.
+    let fx = fixture_with("d-startup", Duration::from_secs(4));
+    fx.host.hold_all(true);
+    let d = Arc::clone(&fx.daemon);
+    let t0 = Instant::now();
+    assert!(d.recover_start_for_test(NAME), "recovery was not stopped");
+    assert!(
+        t0.elapsed() < Duration::from_secs(2),
+        "starting the recovery returned at once: {:?}",
+        t0.elapsed()
+    );
+    fx.daemon.join_recovery();
+    fx.host.hold_all(false);
+    assert!(fx.daemon.attached().is_empty(), "nothing was started");
+    let st = call(
+        &fx.daemon,
+        Request::VolumeStatus(NameParam { name: NAME.into() }),
+    )
+    .expect("status");
+    let Response::VolumeStatus(s) = st else {
+        panic!("{st:?}")
+    };
+    assert_eq!(s.state, VolumeState::Detached);
+    let note = s.backend.expect("the attach-needed note").lease.state;
+    assert!(note.contains("attach needed: bucket unreachable"), "{note}");
+    // The operator's attach (Reclaim: this host's own lease) works.
+    let again = call(&fx.daemon, attach_req(|a| a.reclaim = true)).expect("attach");
+    assert!(matches!(again, Response::Attached(_)), "{again:?}");
+    let s = call(
+        &fx.daemon,
+        Request::VolumeStatus(NameParam { name: NAME.into() }),
+    )
+    .expect("status");
+    let Response::VolumeStatus(s) = s else {
+        panic!("{s:?}")
+    };
+    assert!(s.backend.is_none(), "the note is gone after an attach");
 }
