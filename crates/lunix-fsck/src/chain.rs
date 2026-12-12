@@ -2,7 +2,8 @@
 //! the rollback floor and the fork walk.
 
 use lunix_format::commit::{check_child, check_genesis, Commit, CommitKind, Full};
-use lunix_format::local::RollbackFloor;
+use lunix_format::local::{LocalPinsFile, RollbackFloor};
+use lunix_format::paths::local as lpath;
 use lunix_format::CommitSeq;
 use lunix_iface::chain::{expected_chain_floor, hash_at_floor, FloorCause, Link};
 use lunix_iface::store::CommitStore;
@@ -84,6 +85,7 @@ pub(crate) fn check(s: &Session, sink: &mut Sink, facts: &mut Facts) {
         return;
     }
 
+    let tip_epoch = tip_commit.common().epoch.0;
     // The chain, tip first.
     let mut child_common = *tip_commit.common();
     let mut chain = vec![Retained {
@@ -162,6 +164,7 @@ pub(crate) fn check(s: &Session, sink: &mut Sink, facts: &mut Facts) {
             format!("created_at of commit {at} is below its parent's"),
         ));
     }
+    epoch_pin(s, sink, tip_epoch);
     chain.reverse();
     facts.chain_ok = complete;
     facts.retained = chain;
@@ -248,6 +251,28 @@ pub(crate) fn check(s: &Session, sink: &mut Sink, facts: &mut Facts) {
 
     gc_window(sink, facts, floor_seq, below);
     rollback(s, sink, facts, tip_seq, &tip_hash);
+}
+
+/// `pins.max_epoch` against the chain's newest epoch (p1 M14 review item 8):
+/// a pin above the tip's epoch means this host has seen a newer owner than
+/// the chain shows, so the chain is older than what was attached before
+/// (attach refuses it as `EpochBelowPin`). A pins file that does not decode
+/// is the state check's finding, not this one.
+fn epoch_pin(s: &Session, sink: &mut Sink, tip_epoch: u64) {
+    let Ok(bytes) = std::fs::read(s.dir.join(lpath::state_pins())) else {
+        return;
+    };
+    let Ok(file) = LocalPinsFile::decode(&bytes) else {
+        return;
+    };
+    let pin = file.pins.max_epoch;
+    if pin > tip_epoch {
+        sink.push(Finding::new(
+            code::EPOCH_BELOW_PIN,
+            "state/pins",
+            format!("the chain's newest epoch is {tip_epoch}, below the epoch {pin} this host has seen (max_epoch)"),
+        ));
+    }
 }
 
 /// The newest FULL at or below the chain tip `tip` (at `tip_seq`): the tip
