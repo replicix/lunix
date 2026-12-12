@@ -346,6 +346,7 @@ fn attach_maps_every_option() {
             credential: None,
             on_journal_damage: Some(JournalDamagePolicy::Refuse),
             allow_unverifiable_fork: true,
+            ..Attach::default()
         })]
     );
 }
@@ -366,6 +367,7 @@ fn attach_with_no_options_sends_none() {
             credential: None,
             on_journal_damage: None,
             allow_unverifiable_fork: false,
+            ..Attach::default()
         })]
     );
 }
@@ -457,7 +459,7 @@ fn attach_range_errors_are_usage_errors() {
 #[test]
 fn detach_and_resize() {
     let env = Env::new();
-    env.ok("Detach", Response::Detached);
+    env.ok("Detach", Response::Detached { outcome: None });
     env.ok(
         "Resize",
         Response::Resized {
@@ -474,9 +476,12 @@ fn detach_and_resize() {
     assert_eq!(
         env.server.requests(),
         vec![
-            Request::Detach(NameParam {
-                name: "vol1".into()
-            }),
+            Request::Detach(
+                NameParam {
+                    name: "vol1".into()
+                }
+                .into()
+            ),
             Request::Resize(Resize {
                 name: "vol1".into(),
                 size_bytes: 300 << 30
@@ -815,14 +820,16 @@ fn gc_pass_dry_run_and_status() {
         reqs[0],
         Request::Gc(GcRequest {
             name: "vol1".into(),
-            dry_run: false
+            dry_run: false,
+            remote_scan: false,
         })
     );
     assert_eq!(
         reqs[1],
         Request::Gc(GcRequest {
             name: "vol1".into(),
-            dry_run: true
+            dry_run: true,
+            remote_scan: false,
         })
     );
 }

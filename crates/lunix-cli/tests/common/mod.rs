@@ -151,5 +151,9 @@ pub fn attached() -> Attached {
         depth: 128,
         recovered: false,
         first_attach: false,
+        lease_epoch: None,
+        case: None,
+        set_aside_bytes: 0,
+        rounds: 0,
     }
 }

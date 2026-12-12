@@ -109,6 +109,12 @@ fn attach() -> impl Strategy<Value = Attach> {
             Just(JournalDamagePolicy::Refuse)
         ]),
         any::<bool>(),
+        (
+            proptest::option::of(any::<u64>()),
+            any::<bool>(),
+            any::<bool>(),
+            any::<bool>(),
+        ),
     )
         .prop_map(
             |(
@@ -120,6 +126,7 @@ fn attach() -> impl Strategy<Value = Attach> {
                 credential,
                 on_journal_damage,
                 allow_unverifiable_fork,
+                (wait_ms, steal, reclaim, floor_override),
             )| Attach {
                 name,
                 queues,
@@ -129,6 +136,10 @@ fn attach() -> impl Strategy<Value = Attach> {
                 credential,
                 on_journal_damage,
                 allow_unverifiable_fork,
+                wait_ms,
+                steal,
+                reclaim,
+                floor_override,
             },
         )
 }
@@ -162,13 +173,24 @@ fn request() -> impl Strategy<Value = Request> {
         Just(Request::VolumeList),
         name().prop_map(|name| Request::VolumeStatus(NameParam { name })),
         attach().prop_map(Request::Attach),
-        name().prop_map(|name| Request::Detach(NameParam { name })),
+        (name(), any::<bool>(), any::<bool>()).prop_map(
+            |(name, release, no_wait)| Request::Detach(Detach {
+                name,
+                release,
+                no_wait
+            })
+        ),
         (name(), any::<u64>())
             .prop_map(|(name, size_bytes)| Request::Resize(Resize { name, size_bytes })),
         space_req().prop_map(Request::Space),
         Just(Request::QuiesceAll),
-        (name(), any::<bool>())
-            .prop_map(|(name, dry_run)| Request::Gc(GcRequest { name, dry_run })),
+        (name(), any::<bool>(), any::<bool>()).prop_map(
+            |(name, dry_run, remote_scan)| Request::Gc(GcRequest {
+                name,
+                dry_run,
+                remote_scan
+            })
+        ),
         name().prop_map(|name| Request::GcStatus(NameParam { name })),
     ]
 }
@@ -246,9 +268,31 @@ fn throttle() -> impl Strategy<Value = ThrottleStatus> {
         )
 }
 
+fn scan() -> impl Strategy<Value = Option<ScanSummary>> {
+    proptest::option::of(
+        (
+            proptest::collection::vec(any::<u64>(), 4),
+            proptest::option::of(any::<u64>()),
+            any::<bool>(),
+        )
+            .prop_map(|(v, commits, complete)| ScanSummary {
+                packs: v[0],
+                runs: v[1],
+                commits,
+                evidence: v[2],
+                unknown: v[3],
+                complete,
+            }),
+    )
+}
+
 fn summary() -> impl Strategy<Value = GcPassSummary> {
-    (proptest::collection::vec(any::<u64>(), 9), any::<bool>()).prop_map(|(v, dry_run)| {
-        GcPassSummary {
+    (
+        proptest::collection::vec(any::<u64>(), 9),
+        any::<bool>(),
+        scan(),
+    )
+        .prop_map(|(v, dry_run, scan)| GcPassSummary {
             pass: v[0],
             dry_run,
             segments_condemned: v[1],
@@ -259,8 +303,8 @@ fn summary() -> impl Strategy<Value = GcPassSummary> {
             segments_compacted: v[6],
             bytes_freed: v[7],
             bytes_moved: v[8],
-        }
-    })
+            scan,
+        })
 }
 
 fn gc_state() -> impl Strategy<Value = Option<GcState>> {
@@ -587,19 +631,57 @@ fn response() -> impl Strategy<Value = Response> {
             any::<u16>(),
             any::<u16>(),
             any::<bool>(),
-            any::<bool>()
+            any::<bool>(),
+            proptest::option::of(any::<u64>()),
+            proptest::option::of(prop_oneof![
+                Just(AttachCase::Same),
+                Just(AttachCase::Backlog),
+                Just(AttachCase::Adopt),
+                Just(AttachCase::Diverged),
+                Just(AttachCase::Stale)
+            ]),
+            any::<u64>(),
+            any::<u32>(),
         )
-            .prop_map(|(device, dev_id, queues, depth, recovered, first_attach)| {
-                Response::Attached(Attached {
+            .prop_map(
+                |(
                     device,
                     dev_id,
                     queues,
                     depth,
                     recovered,
                     first_attach,
-                })
+                    lease_epoch,
+                    case,
+                    set_aside_bytes,
+                    rounds,
+                )| {
+                    Response::Attached(Attached {
+                        device,
+                        dev_id,
+                        queues,
+                        depth,
+                        recovered,
+                        first_attach,
+                        lease_epoch,
+                        case,
+                        set_aside_bytes,
+                        rounds,
+                    })
+                }
+            ),
+        proptest::option::of(prop_oneof![
+            any::<u64>().prop_map(|final_seq| DetachBody::Released { final_seq }),
+            ("[a-z ]{0,20}", any::<u64>()).prop_map(|(reason, unpublished_bytes)| {
+                DetachBody::LeftToExpire {
+                    reason,
+                    unpublished_bytes,
+                }
             }),
-        Just(Response::Detached),
+            Just(DetachBody::Fenced),
+            Just(DetachBody::Held),
+        ])
+        .prop_map(|outcome| Response::Detached { outcome }),
         any::<u64>().prop_map(|size_bytes| Response::Resized { size_bytes }),
         (
             figures(),
@@ -728,12 +810,12 @@ fn wire_shape_is_the_documented_one() {
         serde_json::from_slice(&to_payload(&RequestFrame::new(7, Request::Ping)).expect("p"))
             .expect("json");
     assert_eq!(v, json!({"v": 1, "id": 7, "method": "ping"}));
-    let req = Request::Detach(NameParam { name: "a".into() });
+    let req = Request::Detach(NameParam { name: "a".into() }.into());
     let v: Value =
         serde_json::from_slice(&to_payload(&RequestFrame::new(8, req)).expect("p")).expect("json");
     assert_eq!(
         v,
-        json!({"v": 1, "id": 8, "method": "detach", "params": {"name": "a"}})
+        json!({"v": 1, "id": 8, "method": "detach", "params": {"name": "a", "release": true, "no_wait": false}})
     );
     let err = ResponseFrame::err(3, CtlError::new(ErrorCode::Busy, "in use"));
     let v: Value = serde_json::from_slice(&to_payload(&err).expect("p")).expect("json");
@@ -741,7 +823,7 @@ fn wire_shape_is_the_documented_one() {
         v,
         json!({"v": 1, "id": 3, "err": {"code": "busy", "message": "in use"}})
     );
-    let ok = ResponseFrame::ok(4, Response::Detached);
+    let ok = ResponseFrame::ok(4, Response::Detached { outcome: None });
     let v: Value = serde_json::from_slice(&to_payload(&ok).expect("p")).expect("json");
     assert_eq!(v, json!({"v": 1, "id": 4, "ok": {"type": "detached"}}));
 }
@@ -785,6 +867,7 @@ fn validation_bounds() {
             credential: None,
             on_journal_damage: None,
             allow_unverifiable_fork: false,
+            ..Attach::default()
         };
         f(&mut a);
         Request::Attach(a)
@@ -868,6 +951,7 @@ fn secrets_never_print() {
         }),
         on_journal_damage: None,
         allow_unverifiable_fork: false,
+        ..Attach::default()
     });
     assert!(!format!("{req:?}").contains("hunter2"));
     assert_eq!(s, Secret::from_text("hunter2-canary"));
@@ -928,6 +1012,7 @@ fn newer_daemon_codes_and_mode_conversions() {
         credential: None,
         on_journal_damage: None,
         allow_unverifiable_fork: false,
+        ..Attach::default()
     });
     assert!(big.validate().is_err());
 }
@@ -951,5 +1036,107 @@ fn optional_request_fields_default_when_absent() {
     assert_eq!(
         serde_json::to_value(ErrorCode::JournalDamage).unwrap(),
         json!("journal_damage")
+    );
+}
+
+fn decode_request(text: &str) -> Request {
+    from_payload::<RequestFrame>(text.as_bytes())
+        .unwrap_or_else(|e| panic!("{text}: {e}"))
+        .call
+}
+
+#[test]
+fn old_requests_decode_with_the_new_fields_at_their_defaults() {
+    let Request::Detach(d) =
+        decode_request(r#"{"v":1,"id":1,"method":"detach","params":{"name":"a"}}"#)
+    else {
+        panic!("not a detach");
+    };
+    assert_eq!(
+        d,
+        Detach {
+            name: "a".into(),
+            release: true,
+            no_wait: false
+        }
+    );
+    let Request::Attach(a) =
+        decode_request(r#"{"v":1,"id":1,"method":"attach","params":{"name":"a","queues":2}}"#)
+    else {
+        panic!("not an attach");
+    };
+    assert_eq!(
+        (a.wait_ms, a.steal, a.reclaim, a.floor_override),
+        (None, false, false, false)
+    );
+    let Request::Gc(g) =
+        decode_request(r#"{"v":1,"id":1,"method":"gc","params":{"name":"a","dry_run":true}}"#)
+    else {
+        panic!("not a gc");
+    };
+    assert!(g.dry_run && !g.remote_scan);
+    let bad = r#"{"v":1,"id":1,"method":"detach","params":{"name":"a","force":true}}"#;
+    assert!(from_payload::<RequestFrame>(bad.as_bytes()).is_err());
+}
+
+#[test]
+fn old_answers_decode_with_the_new_fields_at_their_defaults() {
+    let ok = |body: &str| -> Response {
+        let text = format!(r#"{{"v":1,"id":1,"ok":{body}}}"#);
+        match from_payload::<ResponseFrame>(text.as_bytes())
+            .unwrap_or_else(|e| panic!("{text}: {e}"))
+            .result
+        {
+            Outcome::Ok(r) => r,
+            Outcome::Err(e) => panic!("{e:?}"),
+        }
+    };
+    assert_eq!(
+        ok(r#"{"type":"detached"}"#),
+        Response::Detached { outcome: None }
+    );
+    let Response::Attached(a) = ok(
+        r#"{"type":"attached","device":"/dev/lunix/a","dev_id":1,"queues":1,"depth":8,"recovered":false,"first_attach":false}"#,
+    ) else {
+        panic!("not attached");
+    };
+    assert_eq!(
+        (a.lease_epoch, a.case, a.set_aside_bytes, a.rounds),
+        (None, None, 0, 0)
+    );
+    let Response::Gc(s) = ok(
+        r#"{"type":"gc","pass":1,"dry_run":false,"segments_condemned":0,"segments_deleted":0,"packs_deleted":0,"runs_deleted":0,"commits_deleted":0,"segments_compacted":0,"bytes_freed":0,"bytes_moved":0}"#,
+    ) else {
+        panic!("not a gc answer");
+    };
+    assert_eq!(s.scan, None);
+}
+
+#[test]
+fn the_new_options_have_their_documented_names() {
+    let a = Attach {
+        name: "a".into(),
+        wait_ms: Some(5),
+        steal: true,
+        reclaim: true,
+        floor_override: true,
+        ..Attach::default()
+    };
+    let v = serde_json::to_value(&a).expect("attach");
+    for (k, want) in [
+        ("wait_ms", json!(5)),
+        ("steal", json!(true)),
+        ("reclaim", json!(true)),
+        ("floor_override", json!(true)),
+    ] {
+        assert_eq!(v[k], want, "{k}");
+    }
+    let d = serde_json::to_value(Response::Detached {
+        outcome: Some(DetachBody::Released { final_seq: 9 }),
+    })
+    .expect("detached");
+    assert_eq!(
+        d,
+        json!({"type": "detached", "outcome": {"released": {"final_seq": 9}}})
     );
 }

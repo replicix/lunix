@@ -347,12 +347,21 @@ fn ctl_schema_has_no_secret_field() {
         credential: Some(Credential::default()),
         on_journal_damage: Some(JournalDamagePolicy::Wipe),
         allow_unverifiable_fork: true,
+        wait_ms: Some(1),
+        steal: true,
+        reclaim: true,
+        floor_override: true,
     }));
     calls.push(Request::Gc(GcRequest {
         name: "v".into(),
         dry_run: true,
+        remote_scan: true,
     }));
-    calls.push(Request::Detach(NameParam { name: "v".into() }));
+    calls.push(Request::Detach(Detach {
+        name: "v".into(),
+        release: false,
+        no_wait: true,
+    }));
     let mut seen = 0;
     let mut out = Vec::new();
     for call in &calls {

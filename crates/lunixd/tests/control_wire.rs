@@ -1,0 +1,77 @@
+//! M16 L0b/A over the control socket: the options of the bucket backend that
+//! a volume without a backend refuses, and `floor_override` answered before
+//! any lookup or I/O.
+
+mod common;
+
+use common::{scratch, Daemon};
+use lunix_iface::ctl::unsupported;
+use lunix_iface::ctl::{Attach, Detach, ErrorCode, GcRequest, Outcome, Request, Response};
+
+#[track_caller]
+fn err(o: Outcome) -> (ErrorCode, String) {
+    match o {
+        Outcome::Err(e) => (e.code, e.message),
+        Outcome::Ok(r) => panic!("expected an error, got {r:?}"),
+    }
+}
+
+fn attach(name: &str, f: impl FnOnce(&mut Attach)) -> Request {
+    let mut a = Attach {
+        name: name.into(),
+        ..Attach::default()
+    };
+    f(&mut a);
+    Request::Attach(a)
+}
+
+#[test]
+fn floor_override_is_unsupported_before_any_lookup() {
+    let Some(t) = scratch("floor") else { return };
+    let mut d = Daemon::start(t.path(), "");
+    // The volume does not exist: the answer is still `unsupported`, so the
+    // check ran before the registry lookup (and before any I/O).
+    let (code, msg) = err(d.call(attach("nope", |a| a.floor_override = true)));
+    assert_eq!(code, ErrorCode::Unsupported);
+    assert_eq!(msg, unsupported::FLOOR_OVERRIDE);
+}
+
+#[test]
+fn lease_options_need_a_backend() {
+    let Some(t) = scratch("leaseopts") else {
+        return;
+    };
+    let mut d = Daemon::start(t.path(), "");
+    for f in [(|a: &mut Attach| a.steal = true) as fn(&mut Attach), |a| {
+        a.reclaim = true
+    }] {
+        let (code, _) = err(d.call(attach("nope", f)));
+        assert_eq!(code, ErrorCode::Invalid);
+    }
+    let (code, _) = err(d.call(Request::Gc(GcRequest {
+        name: "nope".into(),
+        dry_run: false,
+        remote_scan: true,
+    })));
+    assert_eq!(code, ErrorCode::Invalid);
+}
+
+#[test]
+fn the_new_detach_struct_reaches_the_handler() {
+    let Some(t) = scratch("detachstruct") else {
+        return;
+    };
+    let mut d = Daemon::start(t.path(), "");
+    // No such volume: the handler ran (a typed `not_found`, not a decode
+    // error).
+    let (code, _) = err(d.call(Request::Detach(Detach {
+        name: "nope".into(),
+        release: false,
+        no_wait: true,
+    })));
+    assert_eq!(code, ErrorCode::NotFound);
+    assert!(matches!(
+        d.call(Request::Ping),
+        Outcome::Ok(Response::Pong { .. })
+    ));
+}

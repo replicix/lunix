@@ -22,11 +22,12 @@ use lunix_format::{CommitSeq, CryptoMode, IdLen};
 use lunix_iface::block::BlockEngine;
 use lunix_iface::clock::{Clock, SystemClock};
 use lunix_iface::crypto::CommitCodec;
+use lunix_iface::ctl::unsupported;
 use lunix_iface::ctl::{
-    Attach, Attached, Compress, CtlError, ErrorCode, GcPressure, GcRequest, JournalDamagePolicy,
-    NameParam, Request, Resize, Response, RollbackFloorView, SpaceBody, SpaceFigures, SpaceRequest,
-    ThrottleStatus, VolumeCreate, VolumeCreated, VolumeMode, VolumeState, VolumeStatusBody,
-    VolumeSummary, WritePathStatus, PROTOCOL_VERSION,
+    Attach, Attached, Compress, CtlError, Detach, ErrorCode, GcPressure, GcRequest,
+    JournalDamagePolicy, NameParam, Request, Resize, Response, RollbackFloorView, SpaceBody,
+    SpaceFigures, SpaceRequest, ThrottleStatus, VolumeCreate, VolumeCreated, VolumeMode,
+    VolumeState, VolumeStatusBody, VolumeSummary, WritePathStatus, PROTOCOL_VERSION,
 };
 use lunix_iface::gc::GcControl;
 use lunix_iface::space::{SpaceEvents, SpaceGate};
@@ -812,6 +813,18 @@ impl Daemon {
     // ------------------------------------------------------------ attach
 
     fn attach(&self, a: Attach) -> Result<Response, CtlError> {
+        // Answered before any I/O (M1): no lease waiver exists in phase 2.
+        if a.floor_override {
+            return Err(err(ErrorCode::Unsupported, unsupported::FLOOR_OVERRIDE));
+        }
+        // A volume has no backend until `backend add` is wired (run E); the
+        // lease options name one.
+        if a.steal || a.reclaim {
+            return Err(err(
+                ErrorCode::Invalid,
+                "--steal and --reclaim need a volume with a backend",
+            ));
+        }
         let e = self.entry(&a.name)?;
         let name = a.name.clone();
         let opts = AttachOpts::from_request(a)?;
@@ -842,6 +855,10 @@ impl Daemon {
                     depth,
                     recovered,
                     first_attach,
+                    lease_epoch: None,
+                    case: None,
+                    set_aside_bytes: 0,
+                    rounds: 0,
                 };
                 tracing::info!(
                     volume = %name,
@@ -1101,7 +1118,7 @@ impl Daemon {
 
     // ------------------------------------------------------------ detach
 
-    fn detach(&self, p: &NameParam) -> Result<Response, CtlError> {
+    fn detach(&self, p: &Detach) -> Result<Response, CtlError> {
         self.entry(&p.name)?;
         let slot = self.slot(&p.name);
         let mut g = lock(&slot);
@@ -1142,7 +1159,7 @@ impl Daemon {
         lock(&self.gc_status).remove(&p.name);
         Self::release(&p.name, *live);
         match res {
-            Ok(()) => Ok(Response::Detached),
+            Ok(()) => Ok(Response::Detached { outcome: None }),
             Err(e) => Err(device_error(&e)),
         }
     }
@@ -1328,6 +1345,12 @@ impl Daemon {
     /// it; the call holds a borrow (`stack::Borrows`) the detach waits for. One
     /// non-dry call per volume at a time: a second one answers `Busy`.
     fn gc(&self, g: &GcRequest) -> Result<Response, CtlError> {
+        if g.remote_scan {
+            return Err(err(
+                ErrorCode::Invalid,
+                "--remote-scan needs a volume with a backend",
+            ));
+        }
         self.entry(&g.name)?;
         let (engine, borrows) = {
             let slot = self.slot(&g.name);

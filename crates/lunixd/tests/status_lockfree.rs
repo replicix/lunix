@@ -64,6 +64,7 @@ fn status_and_gc_status_return_while_the_coordinator_mutex_is_held() {
             credential: None,
             on_journal_damage: None,
             allow_unverifiable_fork: false,
+            ..Attach::default()
         }),
     );
     assert!(matches!(r, Response::Attached(_)), "{r:?}");

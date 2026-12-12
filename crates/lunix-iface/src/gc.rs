@@ -22,6 +22,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::clock::Clock;
 use crate::crypto::{CommitCodec, ExtentCodec};
+use crate::ctl::ScanSummary;
 use crate::error::{Error, Result};
 use crate::index::ChunkIndex;
 use crate::map::BlockMap;
@@ -208,6 +209,9 @@ pub struct GcPassSummary {
     pub bytes_freed: u64,
     /// Bytes compaction rewrote (dry run: would rewrite).
     pub bytes_moved: u64,
+    /// `gc --remote-scan`: what the bucket listing found; absent otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scan: Option<ScanSummary>,
 }
 
 /// The collector, driven by the coordinator.

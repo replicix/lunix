@@ -4,8 +4,8 @@ use lunix_format::local::{FreeFloor, OnFull, SpaceSettings};
 use serde::{Deserialize, Serialize};
 
 use super::bucket::{
-    BackendAdd, BackendAdded, BackendRow, ModeApplied, ModeKind, ModeRequest, VolumeImport,
-    VolumeImported,
+    AttachCase, BackendAdd, BackendAdded, BackendRow, Detach, DetachBody, ModeApplied, ModeKind,
+    ModeRequest, VolumeImport, VolumeImported,
 };
 use super::secret::Secret;
 use super::PROTOCOL_VERSION;
@@ -65,7 +65,7 @@ pub enum Request {
     /// Attach (create or recover the device).
     Attach(Attach),
     /// Detach.
-    Detach(NameParam),
+    Detach(Detach),
     /// Grow.
     Resize(Resize),
     /// Read or change the space policy.
@@ -227,7 +227,7 @@ pub enum JournalDamagePolicy {
 }
 
 /// `attach`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Attach {
     /// The volume.
@@ -255,6 +255,19 @@ pub struct Attach {
     /// chain from the tip back to the floor cannot be walked. Audited.
     #[serde(default)]
     pub allow_unverifiable_fork: bool,
+    /// Backend volume: wait up to this many milliseconds for a held lease or
+    /// an unreachable bucket (none when absent).
+    #[serde(default)]
+    pub wait_ms: Option<u64>,
+    /// Backend volume: take the lease from a live holder. Audited.
+    #[serde(default)]
+    pub steal: bool,
+    /// Backend volume: retake this host's own lease after a crash. Audited.
+    #[serde(default)]
+    pub reclaim: bool,
+    /// Reserved: the daemon answers `unsupported` before any I/O (M1).
+    #[serde(default)]
+    pub floor_override: bool,
 }
 
 /// `resize`.
@@ -296,6 +309,9 @@ pub struct GcRequest {
     /// Change nothing; report what a pass would do.
     #[serde(default)]
     pub dry_run: bool,
+    /// Backend volume: list the bucket and report what it holds by kind.
+    #[serde(default)]
+    pub remote_scan: bool,
 }
 
 fn valid_name(s: &str) -> bool {
@@ -334,9 +350,8 @@ impl Request {
     pub fn validate(&self) -> Result<(), RequestInvalid> {
         match self {
             Self::Ping | Self::VolumeList | Self::QuiesceAll => Ok(()),
-            Self::VolumeStatus(p) | Self::Detach(p) | Self::GcStatus(p) | Self::BackendList(p) => {
-                name_ok(&p.name)
-            }
+            Self::VolumeStatus(p) | Self::GcStatus(p) | Self::BackendList(p) => name_ok(&p.name),
+            Self::Detach(d) => name_ok(&d.name),
             Self::BackendAdd(a) => {
                 name_ok(&a.name)?;
                 a.validate()
@@ -624,7 +639,11 @@ pub enum Response {
     /// Answer to `attach`.
     Attached(Attached),
     /// Answer to `detach`.
-    Detached,
+    Detached {
+        /// How it ended on the bucket side; absent for a local volume.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        outcome: Option<DetachBody>,
+    },
     /// Answer to `resize`.
     Resized {
         /// The size now.
@@ -911,6 +930,19 @@ pub struct Attached {
     /// No rollback floor existed on this host: a rollback of history before
     /// this attach cannot be detected (ADR-31). The floor is recorded now.
     pub first_attach: bool,
+    /// The lease epoch held; absent for a local volume.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lease_epoch: Option<u64>,
+    /// How the attach reconciled local state with the bucket; absent for a
+    /// local volume.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub case: Option<AttachCase>,
+    /// Bytes the reconcile set aside.
+    #[serde(default)]
+    pub set_aside_bytes: u64,
+    /// Reconcile rounds the attach took.
+    #[serde(default)]
+    pub rounds: u32,
 }
 
 /// The rollback floor of `state/pins` (ADR-31) as the socket reports it.

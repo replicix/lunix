@@ -10,7 +10,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::msg::{Credential, RequestInvalid, VolumeMode};
+use super::msg::{Credential, NameParam, RequestInvalid, VolumeMode};
 
 /// Longest backend URL in a request, bytes.
 pub const MAX_URL: usize = 2048;
@@ -198,6 +198,50 @@ pub enum ModeApplied {
     NextAttach,
 }
 
+fn default_true() -> bool {
+    true
+}
+
+/// `detach`. A bare `{"name":..}` is a releasing, waiting detach.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Detach {
+    /// The volume.
+    pub name: String,
+    /// Release the lease after the last publish.
+    #[serde(default = "default_true")]
+    pub release: bool,
+    /// Do not wait for the publish: cut, then leave the lease to expire.
+    #[serde(default)]
+    pub no_wait: bool,
+}
+
+impl From<NameParam> for Detach {
+    fn from(p: NameParam) -> Self {
+        Self {
+            name: p.name,
+            release: true,
+            no_wait: false,
+        }
+    }
+}
+
+/// How an `attach` reconciled local state with the bucket (reconcile cases).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AttachCase {
+    /// Local and bucket agree.
+    Same,
+    /// Local commits wait to be published.
+    Backlog,
+    /// The bucket is ahead and was adopted.
+    Adopt,
+    /// Both moved; the local tail was set aside.
+    Diverged,
+    /// The local state is stale.
+    Stale,
+}
+
 /// How a `detach` ended on the bucket side.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -381,7 +425,8 @@ fn valid_url(u: &str) -> bool {
     !u.is_empty() && u.len() <= MAX_URL && !u.chars().any(char::is_control)
 }
 
-fn valid_backend_id(id: &str) -> bool {
+/// True for a backend id: `[a-z0-9._-]`, 1 to [`MAX_BACKEND_ID`] bytes.
+pub fn valid_backend_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= MAX_BACKEND_ID
         && id.bytes().all(|b| {

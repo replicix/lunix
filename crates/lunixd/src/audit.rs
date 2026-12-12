@@ -66,10 +66,8 @@ pub fn volume(req: &Request) -> Option<&str> {
     match req {
         Request::Ping | Request::VolumeList | Request::QuiesceAll => None,
         Request::VolumeCreate(c) => Some(&c.name),
-        Request::VolumeStatus(p)
-        | Request::Detach(p)
-        | Request::GcStatus(p)
-        | Request::BackendList(p) => Some(&p.name),
+        Request::Detach(d) => Some(&d.name),
+        Request::VolumeStatus(p) | Request::GcStatus(p) | Request::BackendList(p) => Some(&p.name),
         Request::BackendAdd(a) => Some(&a.name),
         Request::VolumeImport(i) => Some(&i.name),
         Request::Mode(m) => Some(&m.name),

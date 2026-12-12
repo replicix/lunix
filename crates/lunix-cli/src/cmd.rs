@@ -90,9 +90,14 @@ fn dispatch(
         },
         Command::Attach(a) => attach(&mut c, a, out, err),
         Command::Detach(a) => {
-            expect_detached(c.call(Request::Detach(NameParam {
-                name: a.name.clone(),
-            }))?)?;
+            expect_detached(
+                c.call(Request::Detach(
+                    NameParam {
+                        name: a.name.clone(),
+                    }
+                    .into(),
+                ))?,
+            )?;
             writeln!(out, "detached {}", crate::error::sanitize(&a.name))?;
             Ok(())
         }
@@ -110,7 +115,7 @@ fn unexpected(what: &str) -> CliError {
 
 fn expect_detached(r: Response) -> Result<(), CliError> {
     match r {
-        Response::Detached => Ok(()),
+        Response::Detached { .. } => Ok(()),
         _ => Err(unexpected("detach")),
     }
 }
@@ -226,6 +231,7 @@ fn attach(
         credential: None,
         on_journal_damage: a.on_journal_damage.map(Into::into),
         allow_unverifiable_fork: a.allow_unverifiable_fork,
+        ..Attach::default()
     };
     let wants_cred = key_file.is_some()
         || a.pass.wanted()
@@ -369,6 +375,7 @@ fn gc(c: &mut Client, a: &GcArgs, out: &mut dyn Write) -> Result<(), Failure> {
     match c.call(Request::Gc(GcRequest {
         name: a.name.clone(),
         dry_run: a.dry_run,
+        remote_scan: false,
     }))? {
         Response::Gc(g) => {
             if a.json {

@@ -56,6 +56,7 @@ fn gc(d: &mut Daemon, dry_run: bool) -> GcPassSummary {
     match ok(d.call(Request::Gc(GcRequest {
         name: "g".into(),
         dry_run,
+        remote_scan: false,
     }))) {
         Response::Gc(s) => s,
         r => panic!("{r:?}"),
@@ -135,6 +136,7 @@ fn attach() -> Request {
         credential: None,
         on_journal_damage: None,
         allow_unverifiable_fork: false,
+        ..Attach::default()
     })
 }
 
@@ -193,6 +195,7 @@ fn gc_on_request_frees_space_dry_run_deletes_nothing_status_reports() {
     match d.call(Request::Gc(GcRequest {
         name: "g".into(),
         dry_run: true,
+        remote_scan: false,
     })) {
         Outcome::Err(e) => assert_eq!(e.code, ErrorCode::Invalid, "{e:?}"),
         o => panic!("{o:?}"),
@@ -226,6 +229,7 @@ fn gc_on_request_frees_space_dry_run_deletes_nothing_status_reports() {
             Request::Gc(GcRequest {
                 name: "g".into(),
                 dry_run: false,
+                remote_scan: false,
             }),
         )
     });
@@ -243,13 +247,14 @@ fn gc_on_request_frees_space_dry_run_deletes_nothing_status_reports() {
     match d.call(Request::Gc(GcRequest {
         name: "g".into(),
         dry_run: false,
+        remote_scan: false,
     })) {
         Outcome::Err(e) => assert_eq!(e.code, ErrorCode::Busy, "{e:?}"),
         o => panic!("a second gc call: {o:?}"),
     }
     assert!(matches!(
-        ok(d.call(Request::Detach(NameParam { name: "g".into() }))),
-        Response::Detached
+        ok(d.call(Request::Detach(NameParam { name: "g".into() }.into()))),
+        Response::Detached { outcome: None }
     ));
     ok(d.call(attach()));
     // The waiting call needed at least one more grace: it ended `Busy`.
@@ -287,8 +292,8 @@ fn gc_on_request_frees_space_dry_run_deletes_nothing_status_reports() {
 
     // Detached: the data is the last round's, fsck finds no error.
     assert!(matches!(
-        ok(d.call(Request::Detach(NameParam { name: "g".into() }))),
-        Response::Detached
+        ok(d.call(Request::Detach(NameParam { name: "g".into() }.into()))),
+        Response::Detached { outcome: None }
     ));
     if let Some(f) = fsck(&vol) {
         assert!(f.no_errors(), "lunix-fsck:\n{}", f.text);
