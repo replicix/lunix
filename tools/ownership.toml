@@ -1601,6 +1601,16 @@ paths = [
   "crates/lunix-iface/tests/ctl.rs",
   "crates/lunix-testkit/tests/fake_ctl.rs",
   "crates/lunix-iface/src/gc.rs",
+  # Fable 54: tier stop frees LOCK at once (S1); stop item 1: the clock probe
+  # through the volume's own Backend (server time from a signed HEAD); stop
+  # item 2: a cancel hook in attach reconcile for the sliced drain (run D).
+  "crates/lunix-cache/src/tier/**",
+  "crates/lunix-cache/tests/tier_*.rs",
+  "crates/lunix-s3/src/backend.rs",
+  "crates/lunix-s3/src/exec.rs",
+  "crates/lunix-s3/tests/server_time_*.rs",
+  "crates/lunix-sync/src/reconcile/**",
+  "crates/lunix-sync/tests/reconcile_cancel*.rs",
 ]
 exclude = [
   "crates/lunix-cli/src/doctor.rs",
