@@ -10,7 +10,7 @@ use futures::StreamExt;
 use lunix_format::ids::{FamilyId, VolumeUuid};
 use lunix_iface::gc::{DeleteFence, RemoteKey};
 use lunix_iface::{Error, Result};
-use object_store::aws::AwsCredential;
+use object_store::aws::{AmazonS3, AwsCredential};
 use object_store::path::Path;
 use object_store::{
     ClientOptions, CredentialProvider, ObjectStore, ObjectStoreExt, PutMode, PutOptions,
@@ -22,6 +22,7 @@ use tokio::runtime::Handle;
 use crate::config::BackendConfig;
 use crate::error::{io_failure, transient};
 use crate::exec::{boxed_all, boxed_range, fetch_all, Call, Core, Fail, LaneStores, Pool, RunErr};
+use crate::skew::{ServerTimeError, TimeProbe};
 use crate::spec::{BackendSpec, S3Credentials};
 use crate::stats::BackendStats;
 use crate::types::{
@@ -42,6 +43,9 @@ const HEDGE_GET_MAX: u64 = 1 << 20;
 pub struct AsyncBackend {
     pub(crate) core: Arc<Core>,
     pub(crate) scope: Arc<Scope>,
+    /// What the clock probe signs with: the spec and the credential provider
+    /// this backend opened with (`None` for a backend over a given store).
+    pub(crate) probe: Option<Arc<TimeProbe>>,
 }
 
 fn pool_of(lane: Lane) -> Pool {
@@ -65,16 +69,31 @@ impl AsyncBackend {
         runtime: Handle,
         cfg: BackendConfig,
     ) -> Result<Self> {
-        cfg.validate()?;
-        let supplied = creds.map(|c| {
+        let provider = creds.map(|c| {
             let provider: Arc<dyn CredentialProvider<Credential = AwsCredential>> =
                 Arc::new(StaticCredentialProvider::new(AwsCredential {
                     key_id: c.access_key_id,
                     secret_key: c.secret_access_key,
                     token: c.session_token,
                 }));
-            (provider, "supplied".to_string())
+            provider
         });
+        Self::open_with(id, spec, provider, runtime, cfg).await
+    }
+
+    /// As [`Self::open`] with the credentials from `provider` (asked again
+    /// whenever what it gave expires); `None` leaves them to the AWS chain.
+    /// The provider in force, supplied or the chain's, signs the clock probe
+    /// ([`Self::server_time_ms`]) too.
+    pub async fn open_with(
+        id: &str,
+        spec: &BackendSpec,
+        provider: Option<Arc<dyn CredentialProvider<Credential = AwsCredential>>>,
+        runtime: Handle,
+        cfg: BackendConfig,
+    ) -> Result<Self> {
+        cfg.validate()?;
+        let supplied = provider.map(|p| (p, "supplied".to_string()));
         let (builder, _resolution) =
             replicix_objcas::amazon_s3_builder_resolved_with(&spec.bucket, supplied)
                 .await
@@ -102,7 +121,7 @@ impl AsyncBackend {
         let big = cfg
             .request_timeout
             .saturating_add(Duration::from_secs(cfg.range_max / cfg.min_rate));
-        let build = |conns: usize, timeout: Duration| -> Result<Arc<dyn ObjectStore>> {
+        let build_s3 = |conns: usize, timeout: Duration| -> Result<AmazonS3> {
             // `with_client_options` replaces the builder's options, so `allow_http`
             // is set here again.
             let opts = ClientOptions::new()
@@ -123,7 +142,10 @@ impl AsyncBackend {
                         false,
                     )
                 })?;
-            Ok(Arc::new(store))
+            Ok(store)
+        };
+        let build = |conns: usize, timeout: Duration| -> Result<Arc<dyn ObjectStore>> {
+            Ok(Arc::new(build_s3(conns, timeout)?))
         };
         // DELETE goes through a client with no retry layer and a short timeout:
         // the call makes one attempt and drops it at the fence, and a resend
@@ -157,15 +179,35 @@ impl AsyncBackend {
                 })?;
             Ok(Arc::new(store))
         };
+        // The provider the clients sign with (the chain's adapter when none was
+        // supplied): the clock probe signs with the same one.
+        let flush = build_s3(cfg.flush_conns, cfg.request_timeout)?;
+        let probe = Arc::new(TimeProbe::new(spec.clone(), flush.credentials().clone()));
         let stores = LaneStores {
-            flush: build(cfg.flush_conns, cfg.request_timeout)?,
+            flush: Arc::new(flush),
             bulk: build(cfg.window_max, big)?,
             delete: build_no_retry(cfg.window_max)?,
             demand: build(cfg.window_max, big)?,
             prefetch: build(cfg.window_max, big)?,
             gc: build(cfg.window_max, big)?,
         };
-        Self::from_stores(id, &spec.prefix, stores, runtime, cfg)
+        let mut backend = Self::from_stores(id, &spec.prefix, stores, runtime, cfg)?;
+        backend.probe = Some(probe);
+        Ok(backend)
+    }
+
+    /// The bucket's own clock in Unix milliseconds (second resolution): the
+    /// `Date` of one signed HEAD of the bucket, signed with the credentials
+    /// this backend opened with, on the backend's clock. One request, no
+    /// retry; the caller decides what a failure means.
+    ///
+    /// # Errors
+    /// [`ServerTimeError`]: no probe (a backend over a given store), no
+    /// credentials, the bucket does not answer, the answer has no readable
+    /// `Date`.
+    pub async fn server_time_ms(&self) -> std::result::Result<i64, ServerTimeError> {
+        let probe = self.probe.as_ref().ok_or(ServerTimeError::NoProbe)?;
+        probe.read(Arc::clone(&self.core.cfg.clock)).await
     }
 
     /// A backend over one store behind every pool (tests, fault store).
@@ -190,6 +232,7 @@ impl AsyncBackend {
         Ok(Self {
             core: Core::new(id, runtime, stores, cfg)?,
             scope: Arc::new(Scope::new(prefix)),
+            probe: None,
         })
     }
 
@@ -205,6 +248,7 @@ impl AsyncBackend {
         Self {
             core: self.core.clone(),
             scope: Arc::new(self.scope.with_volume(uuid)),
+            probe: self.probe.clone(),
         }
     }
 
@@ -757,6 +801,17 @@ impl Backend {
         Ok(Self {
             inner: AsyncBackend::from_store(id, prefix, store, runtime, cfg)?,
         })
+    }
+
+    /// See [`AsyncBackend::server_time_ms`]; blocking.
+    ///
+    /// # Errors
+    /// As the async twin, and [`ServerTimeError::OnRuntimeThread`].
+    pub fn server_time_ms(&self) -> std::result::Result<i64, ServerTimeError> {
+        if Handle::try_current().is_ok() {
+            return Err(ServerTimeError::OnRuntimeThread);
+        }
+        self.inner.core.handle.block_on(self.inner.server_time_ms())
     }
 
     /// The async twin, for `lunix-sync`'s own tasks.
