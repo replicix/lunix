@@ -232,6 +232,33 @@ mkseam ixleaf "impl ChunkIndex for L {
 }"
 expect 0 "seams: a leaf index may keep the defaults" seams "$sm/ixleaf"
 
+# --- the evict surface (p2-evict S4, p2-miss S7)
+mkfile() { # <tree> <path> <body>
+  mkdir -p "$sm/$1/$(dirname "$2")"
+  printf '%s\n' "$3" > "$sm/$1/$2"
+}
+mkfile evok crates/lunix-cache/src/evict/cache.rs 'pub struct CacheEvictor; pub struct SegmentEvictor;'
+mkfile evok crates/lunix-cache/tests/t.rs 'use lunix_cache::evict::CacheEvictor;'
+mkfile evok crates/lunixd/src/a.rs 'use lunix_cache::tier::{TierConfig, TierDeps, TieredSegments};
+// a comment may name SegmentEvictor and tier::fetch::Fetcher
+use lunix_cache::evict::{EvictConfig, Evictor};'
+expect 0 "seams: evictors under evict/ and a narrow lunixd pass" seams "$sm/evok"
+mkfile evout crates/lunix-sync/src/x.rs 'use lunix_cache::evict::CacheEvictor;'
+expect 1 "seams: CacheEvictor named outside evict/ fails" seams "$sm/evout"
+mkfile evseg crates/lunixd/src/x.rs 'fn f(e: &lunix_cache::evict::SegmentEvictor) {}'
+expect 1 "seams: SegmentEvictor named in lunixd fails" seams "$sm/evseg"
+mkfile evtier crates/lunixd/src/x.rs 'use lunix_cache::tier::fetch::Fetcher;'
+expect 1 "seams: lunixd naming tier::fetch fails" seams "$sm/evtier"
+mkfile evbrace crates/lunixd/src/x.rs 'use lunix_cache::tier::{
+    TierDeps,
+    plan,
+};'
+expect 1 "seams: lunixd naming a hidden tier module in a brace list fails" seams "$sm/evbrace"
+mkfile evslab crates/lunixd/src/x.rs 'use lunix_cache::slab::file;'
+expect 1 "seams: lunixd naming slab::file fails" seams "$sm/evslab"
+mkfile evid crates/lunixd/src/x.rs 'fn g() { let _ = MERGE_MAX; }'
+expect 1 "seams: lunixd naming a hidden tier constant fails" seams "$sm/evid"
+
 # --- the ownership base is origin/main, not a stale local main
 repo="$tmp/repo"
 mkdir -p "$repo"
