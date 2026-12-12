@@ -2374,6 +2374,7 @@ dependencies = [
  "futures",
  "lunix-cache",
  "lunix-crypto",
+ "lunix-destage",
  "lunix-engine",
  "lunix-format",
  "lunix-gc",
