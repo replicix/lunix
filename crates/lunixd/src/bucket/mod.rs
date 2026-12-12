@@ -138,6 +138,13 @@ pub trait BackendFactory: Send + Sync + fmt::Debug {
         clock: Arc<dyn Clock>,
     ) -> Result<Backend, FactoryError>;
 
+    /// The runtime the bucket clients run on (the tier's request tasks run on
+    /// it too).
+    ///
+    /// # Errors
+    /// [`FactoryError::Runtime`] when it cannot start.
+    fn runtime(&self) -> Result<tokio::runtime::Handle, FactoryError>;
+
     /// The bucket's own clock, Unix milliseconds at second resolution (the
     /// `Date` of one signed request), for the skew check of an attach.
     ///
@@ -273,6 +280,10 @@ impl BackendFactory for ConfigBackends {
             id: id.to_owned(),
             source,
         })
+    }
+
+    fn runtime(&self) -> Result<tokio::runtime::Handle, FactoryError> {
+        Ok(self.runtime.handle()?)
     }
 
     fn server_time_ms(

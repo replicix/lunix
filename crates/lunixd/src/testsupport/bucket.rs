@@ -356,6 +356,10 @@ impl BackendFactory for HostBucket {
         })
     }
 
+    fn runtime(&self) -> Result<tokio::runtime::Handle, FactoryError> {
+        Ok(self.rt.handle().clone())
+    }
+
     /// The host's clock (`clock`) less the offset the host was given: a host
     /// ahead of the bucket by `d` reads the bucket `d` behind itself.
     fn server_time_ms(
