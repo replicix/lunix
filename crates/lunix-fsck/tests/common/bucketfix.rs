@@ -48,7 +48,12 @@ impl BucketFix {
     /// Builds the local volume and mirrors it; the lease is live until
     /// `deadline_ms` and has epoch `lease_epoch`.
     pub fn with_lease(spec: &Spec, lease_epoch: u64, deadline_ms: u64, released: bool) -> Self {
-        let built = build(spec);
+        Self::from_built(build(spec), lease_epoch, deadline_ms, released)
+    }
+
+    /// [`with_lease`](Self::with_lease) over a volume the caller built (and
+    /// maybe changed, for instance by a real `--repair --gc`).
+    pub fn from_built(built: Built, lease_epoch: u64, deadline_ms: u64, released: bool) -> Self {
         let rt = runtime();
         let bucket = Bucket::new();
         let arrange = Backend::from_store(
@@ -79,7 +84,11 @@ impl BucketFix {
     }
 
     fn mirror(&self) {
-        for sub in ["state/commits", "segments", "map", "index"] {
+        for sub in ["state/commits", "segments", "map", "index", "gc"] {
+            // A volume that never ran GC has no evidence directory.
+            if sub == "gc" && !self.built.dir.join(sub).is_dir() {
+                continue;
+            }
             for name in common::list(&self.built.dir, sub) {
                 let rel = format!("{sub}/{name}");
                 // The local index directory also holds files that are not runs.
@@ -257,6 +266,56 @@ impl BucketFix {
         .expect("fsck backend");
         let report = check_bucket(&backend, self.uuid, opts);
         self.assert_read_only();
+        report
+    }
+
+    /// [`check_with`](Self::check_with), and `between` runs (a fixture
+    /// committing a new tip, say) while the check's second HEAD of `probe`
+    /// is parked: after the first pass, before the second reads the tip.
+    /// Bounded: a check that never reaches the second probe fails the test.
+    pub fn check_between_rounds(
+        &self,
+        opts: &BucketOptions,
+        probe: &str,
+        first: impl FnOnce(&lunix_s3fault::FaultyStore),
+        between: impl FnOnce(&Self) + Send,
+    ) -> Report {
+        use lunix_s3fault::{Calls, Fault, Select};
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let reached = std::sync::atomic::AtomicBool::new(false);
+        let report = std::thread::scope(|sc| {
+            let watcher = sc.spawn(|| {
+                for _ in 0..1200 {
+                    if stop.load(std::sync::atomic::Ordering::SeqCst) {
+                        return;
+                    }
+                    if self.bucket.held().iter().any(|h| h.key.ends_with(probe)) {
+                        reached.store(true, std::sync::atomic::Ordering::SeqCst);
+                        between(self);
+                        self.bucket.release_all();
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                self.bucket.release_all();
+            });
+            let report = self.check_with(opts, |h| {
+                first(h);
+                h.script(
+                    Select::Kind(OpKind::Head),
+                    probe,
+                    Calls::Nth(2),
+                    Fault::Hold,
+                );
+            });
+            stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            watcher.join().expect("watcher");
+            report
+        });
+        assert!(
+            reached.load(std::sync::atomic::Ordering::SeqCst),
+            "the check never probed the tip a second time"
+        );
         report
     }
 

@@ -134,10 +134,16 @@ readable, chain verified), the pass is thrown away and run again from tip discov
 times (`MAX_CLAIM_ROUNDS`); the retry stops early when the tip did not move since the round before,
 because no GC deletes what an unchanged tip names. A retry opens extents (`--deep`) only for the
 objects the round before held apart. What persists is the error: a loss named by the tip the pass
-read at is real whoever holds the lease, a commit at or above `chain_floor` included. Only a loss
-of an earlier round that the last pass did not reproduce is the warning `bucket_live_race`, and
-only when the tip advanced since and no longer names the object. With a dead lease every such
-loss is an error. Only absence is excused: a footer that does not authenticate is an error whoever
+read at is real whoever holds the lease, a commit at or above `chain_floor` included. Every loss of
+an earlier round that the last pass did not reproduce is judged, whether or not the last pass is
+clean, and none vanishes: when the last pass is complete (a verified chain and a map walk that
+reached every reference) and its tip still names the object, the pass read it and the 404 was
+transient; when the lease is live, the tip advanced since the round and no longer names the object,
+it is the warning `bucket_live_race`; in every other case (an incomplete last pass, a tip that did
+not advance or went back, a dead lease) it stays the original error. The last round is not
+re-checked at a final tip: on a volume whose tip keeps moving for all 16 rounds a 404 of the last
+pass is an error that a further read might have cleared (a false exit 2, never a false clean); run
+again. Only absence is excused: a footer that does not authenticate is an error whoever
 holds the lease. A lease whose chain did not load is never live (its freshness is judged against
 `max_epoch`); an unreadable system clock is the finding `io` and makes no lease live. `import`
 follows the same rule: warn, retry at the new tip.

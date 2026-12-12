@@ -40,11 +40,15 @@
 //! [`MAX_CLAIM_ROUNDS`] times and not again when the tip did not move (no GC
 //! deletes what an unchanged tip names). A retry opens extents (`--deep`) only
 //! for the objects the round before held apart. What the last pass still
-//! finds missing is an error: the tip it read at names it. Only a loss of an
-//! earlier round that the last pass did not reproduce is the warning
-//! `bucket_live_race`, and only when the tip advanced since and no longer
-//! names the object. With no live lease, no verified chain or no readable
-//! clock every such loss is an error.
+//! finds missing is an error: the tip it read at names it. Every loss of an
+//! earlier round that the last pass did not reproduce is judged, clean last
+//! pass or not: read again by a complete pass whose tip names it (transient,
+//! dropped); the warning `bucket_live_race` when the lease is live and the
+//! tip advanced and no longer names it; otherwise its original error (an
+//! incomplete last pass, a tip that did not advance or went back, no live
+//! lease). The last round is not re-checked at a final tip: on a volume whose
+//! tip moves through all rounds a 404 of the last pass is an error a further
+//! read might have cleared (a false exit 2, never a false clean).
 //!
 //! # Not covered
 //!
@@ -231,6 +235,10 @@ struct Pass {
     lease_live: bool,
     /// What the pass's tip names (to judge a held-apart object later).
     named: orphans::Named,
+    /// A verified chain and a map walk that reached every reference: only
+    /// then does `named` say what the tip names, and only then is an object
+    /// that was not lost again known to have been read.
+    complete: bool,
 }
 
 /// What every check of one run reads from.
@@ -319,6 +327,7 @@ fn pass(cx: &Ctx<'_>, scan: Scan<'_>) -> Pass {
         tip,
         lease_live: lease.live,
         named,
+        complete: chain.is_some() && walked_all,
     }
 }
 
@@ -329,57 +338,141 @@ struct Held {
     findings: Vec<Finding>,
 }
 
-/// A 404 of an object a retained root named is the owner's GC (`bucket_live_race`)
-/// only when the tip has advanced since it was read and the new tip no longer
-/// names the object. At an unchanged tip, or for an object the tip still
-/// names (a commit at or above `chain_floor` included), no GC deletes it:
-/// the loss is real whoever holds the lease.
-fn excused(
-    read_at: Option<u64>,
-    now: Option<u64>,
-    named_now: &orphans::Named,
-    object: &str,
-) -> bool {
-    match (read_at, now) {
-        (Some(then), Some(now)) => now > then && !named_now.names(object),
-        _ => false,
+/// What the last pass says about an object an earlier round lost.
+#[derive(Debug, PartialEq, Eq)]
+enum Verdict {
+    /// The tip names it and the pass read it: the 404 was transient.
+    ReadAgain,
+    /// The owner's GC: see [`verdict`].
+    Race,
+    /// Neither: the loss stands.
+    Lost,
+}
+
+/// A 404 of an object a retained root named is the owner's GC
+/// (`bucket_live_race`) only when the last pass is complete, the lease is
+/// live, the tip has advanced since the round read it and the new tip no
+/// longer names the object. When the last pass is complete and the tip still
+/// names the object, the pass read it and the loss was transient. Anything
+/// else (an incomplete walk, an unchanged or regressed tip, a dead lease)
+/// leaves the loss standing: a pass that did not see everything proves
+/// nothing.
+fn verdict(read_at: Option<u64>, last: &Pass, live: bool, object: &str) -> Verdict {
+    if !last.complete {
+        return Verdict::Lost;
+    }
+    if last.named.names(object) {
+        return Verdict::ReadAgain;
+    }
+    match (read_at, last.tip) {
+        (Some(then), Some(now)) if live && now > then => Verdict::Race,
+        _ => Verdict::Lost,
     }
 }
 
 /// Settles the held-apart findings of the last pass and of the rounds before
-/// it into `out.sink`.
+/// it into `out.sink`. Every earlier finding the last pass did not reproduce
+/// is dropped (read again), a warning (the owner's GC) or its original error;
+/// none disappears unexplained.
 fn settle(last: Pass, earlier: Vec<Held>) -> Out {
-    let mut out = last.out;
     let live = last.lease_live;
-    let race = std::mem::take(&mut out.race);
+    let mut last = last;
+    let race = std::mem::take(&mut last.out.race);
     let reproduced: HashSet<String> = race.findings.iter().map(|f| f.object.clone()).collect();
     for f in race.findings {
         // Named at the tip this pass read: a real loss.
-        out.sink.push(f);
+        last.out.sink.push(f);
     }
-    if !live {
-        return out;
-    }
-    // Findings of earlier rounds that the last pass did not reproduce: the
-    // owner's GC, when the tip moved on and no longer names the object.
+    let mut kept: Vec<Finding> = Vec::new();
     for held in earlier {
         for f in held.findings {
-            if reproduced.contains(&f.object)
-                || !excused(held.tip, last.tip, &last.named, &f.object)
-            {
+            // The same object lost in several rounds is one finding.
+            if reproduced.contains(&f.object) || kept.iter().any(|k| k.object == f.object) {
                 continue;
             }
-            out.sink.push(Finding::new(
-                code::BUCKET_LIVE_RACE,
-                f.object.clone(),
-                format!(
-                    "{} while the owner's lease is live; the tip advanced and no longer names the object (the owner's GC): {}",
-                    f.code, f.message
-                ),
-            ));
+            match verdict(held.tip, &last, live, &f.object) {
+                Verdict::ReadAgain => {}
+                Verdict::Race => kept.push(Finding::new(
+                    code::BUCKET_LIVE_RACE,
+                    f.object.clone(),
+                    format!(
+                        "{} while the owner's lease is live; the tip advanced and no longer names the object (the owner's GC): {}",
+                        f.code, f.message
+                    ),
+                )),
+                Verdict::Lost => kept.push(f),
+            }
         }
     }
-    out
+    for f in kept {
+        last.out.sink.push(f);
+    }
+    last.out
+}
+
+/// Runs passes until the result can be judged and settles the held-apart
+/// findings of every round. Returns the settled output and the last tip.
+fn run_rounds(opts: &BucketOptions, mut run: impl FnMut(Scan<'_>) -> Pass) -> (Out, Option<u64>) {
+    let mut rounds = 0u32;
+    let mut held_apart: HashSet<String> = HashSet::new();
+    let mut earlier: Vec<Held> = Vec::new();
+    let mut deep_findings: Vec<Finding> = Vec::new();
+    let mut extents = 0u64;
+    let mut retried_deep = false;
+    let mut prev_tip: Option<Option<u64>> = None;
+    let result = loop {
+        // The first round opens what `--deep` says; a retry opens again only
+        // what the round before held apart.
+        let scan = match (opts.deep, rounds) {
+            (false, _) => Scan::Off,
+            (true, 0) => Scan::All,
+            (true, _) => Scan::Only(&held_apart),
+        };
+        let mut p = run(scan);
+        rounds += 1;
+        match scan {
+            Scan::All => deep_findings.clear(),
+            Scan::Only(set) => deep_findings.retain(|f| !set.contains(&f.object)),
+            Scan::Off => {}
+        }
+        deep_findings.extend(std::mem::take(&mut p.out.deep.findings));
+        extents = extents.saturating_add(p.out.stats.extents);
+        // Another round only helps while the owner can still be moving: at
+        // the tip of the round before, the same loss is not GC's.
+        let moved = prev_tip.is_none_or(|t| t != p.tip);
+        if p.out.has_race() && p.lease_live && rounds < MAX_CLAIM_ROUNDS && moved {
+            held_apart = p
+                .out
+                .race
+                .findings
+                .iter()
+                .map(|f| f.object.clone())
+                .collect();
+            retried_deep |= opts.deep;
+            prev_tip = Some(p.tip);
+            earlier.push(Held {
+                tip: p.tip,
+                findings: std::mem::take(&mut p.out.race.findings),
+            });
+            continue;
+        }
+        break p;
+    };
+    let tip = result.tip;
+    // Every earlier round's loss is judged, whether or not the last pass
+    // still sees a race: a clean last pass is what reads them again.
+    let mut out = settle(result, earlier);
+    for f in deep_findings {
+        out.sink.push(f);
+    }
+    out.stats.extents = extents;
+    if retried_deep {
+        out.uncovered.push(
+            "--deep: after a retry the extents were opened again only for the objects held apart"
+                .to_owned(),
+        );
+    }
+    (out, tip)
 }
 
 /// Checks the bucket of `volume`. `backend` is the unscoped backend of the
@@ -406,65 +499,7 @@ pub fn check_bucket(backend: &Backend, volume: VolumeUuid, opts: &BucketOptions)
                 volume_hash: u.volume_hash,
                 opts,
             };
-            let mut rounds = 0u32;
-            let mut held_apart: HashSet<String> = HashSet::new();
-            let mut earlier: Vec<Held> = Vec::new();
-            let mut deep_findings: Vec<Finding> = Vec::new();
-            let mut extents = 0u64;
-            let mut retried_deep = false;
-            let mut prev_tip: Option<Option<u64>> = None;
-            let result = loop {
-                // The first round opens what `--deep` says; a retry opens
-                // again only what the round before held apart.
-                let scan = match (opts.deep, rounds) {
-                    (false, _) => Scan::Off,
-                    (true, 0) => Scan::All,
-                    (true, _) => Scan::Only(&held_apart),
-                };
-                let mut p = pass(&cx, scan);
-                rounds += 1;
-                match scan {
-                    Scan::All => deep_findings.clear(),
-                    Scan::Only(set) => deep_findings.retain(|f| !set.contains(&f.object)),
-                    Scan::Off => {}
-                }
-                deep_findings.extend(std::mem::take(&mut p.out.deep.findings));
-                extents = extents.saturating_add(p.out.stats.extents);
-                // Another round only helps while the owner can still be
-                // moving: at the tip of the round before, the same loss
-                // is not GC's.
-                let moved = prev_tip.is_none_or(|t| t != p.tip);
-                if p.out.has_race() && p.lease_live && rounds < MAX_CLAIM_ROUNDS && moved {
-                    held_apart = p
-                        .out
-                        .race
-                        .findings
-                        .iter()
-                        .map(|f| f.object.clone())
-                        .collect();
-                    retried_deep |= opts.deep;
-                    prev_tip = Some(p.tip);
-                    earlier.push(Held {
-                        tip: p.tip,
-                        findings: std::mem::take(&mut p.out.race.findings),
-                    });
-                    continue;
-                }
-                break p;
-            };
-            let tip = result.tip;
-            let had_race = result.out.has_race();
-            let mut out = settle(result, if had_race { earlier } else { Vec::new() });
-            for f in deep_findings {
-                out.sink.push(f);
-            }
-            out.stats.extents = extents;
-            if retried_deep {
-                out.uncovered.push(
-                    "--deep: after a retry the extents were opened again only for the objects held apart"
-                        .to_owned(),
-                );
-            }
+            let (mut out, tip) = run_rounds(opts, |scan| pass(&cx, scan));
             for f in head.sink.findings {
                 out.sink.push(f);
             }
@@ -524,6 +559,19 @@ mod tests {
             tip: Some(tip),
             lease_live: live,
             named,
+            complete: true,
+        }
+    }
+
+    fn incomplete(mut p: Pass) -> Pass {
+        p.complete = false;
+        p
+    }
+
+    fn held(tip: u64, findings: Vec<Finding>) -> Held {
+        Held {
+            tip: Some(tip),
+            findings,
         }
     }
 
@@ -535,21 +583,40 @@ mod tests {
             .collect()
     }
 
+    fn s(n: u64) -> String {
+        lunix_format::paths::segment(seg(n))
+    }
+
     #[test]
     fn a_loss_is_gc_only_when_the_tip_moved_and_no_longer_names_it() {
-        let named = orphans::Named::of(&[seg(2)], 3..=9);
-        let gone = lunix_format::paths::segment(seg(1));
-        let kept = lunix_format::paths::segment(seg(2));
-        assert!(excused(Some(5), Some(6), &named, &gone));
-        assert!(!excused(Some(5), Some(5), &named, &gone), "tip stood still");
-        assert!(!excused(Some(5), Some(6), &named, &kept), "still named");
-        assert!(!excused(None, Some(6), &named, &gone), "no tip then");
-        assert!(!excused(Some(5), None, &named, &gone), "no tip now");
+        let named = || orphans::Named::of(&[seg(2)], 3..=9);
+        let gone = s(1);
+        let kept = s(2);
+        let v = |then, now, live, obj: &str| {
+            let mut p = pass_of(now, named(), live, &[]);
+            p.tip = Some(now);
+            verdict(Some(then), &p, live, obj)
+        };
+        assert_eq!(v(5, 6, true, &gone), Verdict::Race);
+        assert_eq!(v(5, 5, true, &gone), Verdict::Lost, "tip stood still");
+        assert_eq!(v(5, 4, true, &gone), Verdict::Lost, "tip regressed");
+        assert_eq!(v(5, 6, false, &gone), Verdict::Lost, "no live lease");
+        assert_eq!(v(5, 6, true, &kept), Verdict::ReadAgain, "still named");
+        let none = pass_of(6, named(), true, &[]);
+        assert_eq!(verdict(None, &none, true, &gone), Verdict::Lost);
         // A commit is named from the lowest retained chain_floor up.
         let commit = |n: u64| lunix_format::paths::commit(lunix_format::CommitSeq(n));
-        assert!(!excused(Some(5), Some(6), &named, &commit(3)));
-        assert!(!excused(Some(5), Some(6), &named, &commit(9)));
-        assert!(excused(Some(5), Some(6), &named, &commit(2)));
+        assert_eq!(v(5, 6, true, &commit(3)), Verdict::ReadAgain);
+        assert_eq!(v(5, 6, true, &commit(9)), Verdict::ReadAgain);
+        assert_eq!(v(5, 6, true, &commit(2)), Verdict::Race);
+    }
+
+    #[test]
+    fn an_incomplete_last_pass_excuses_and_clears_nothing() {
+        // N3: `named` of a walk that stopped short says nothing.
+        let last = incomplete(pass_of(6, orphans::Named::of(&[seg(2)], 0..=9), true, &[]));
+        assert_eq!(verdict(Some(5), &last, true, &s(1)), Verdict::Lost);
+        assert_eq!(verdict(Some(5), &last, true, &s(2)), Verdict::Lost);
     }
 
     #[test]
@@ -558,13 +625,8 @@ mod tests {
         // names segment 2 and still finds segment 3 missing.
         let named = orphans::Named::of(&[seg(2), seg(3)], 0..=9);
         let last = pass_of(6, named, true, &[missing(seg(3))]);
-        let earlier = vec![Held {
-            tip: Some(5),
-            findings: vec![missing(seg(1)), missing(seg(2))],
-        }];
-        let out = settle(last, earlier);
+        let out = settle(last, vec![held(5, vec![missing(seg(1)), missing(seg(2))])]);
         let got = codes(&out);
-        let s = |n| lunix_format::paths::segment(seg(n));
         assert!(
             got.contains(&(code::BUCKET_MISSING_OBJECT, s(3))),
             "{got:?}"
@@ -574,18 +636,73 @@ mod tests {
     }
 
     #[test]
-    fn settle_excuses_nothing_without_a_live_lease_or_a_moved_tip() {
+    fn settle_keeps_an_earlier_loss_as_its_error_when_nothing_explains_it() {
         let named = || orphans::Named::of(&[seg(3)], 0..=9);
-        let held = |tip| {
-            vec![Held {
-                tip: Some(tip),
+        // The tip stood still, regressed, or the lease is dead; the walk was
+        // incomplete; nothing was known of the tip then: the error stands.
+        for (then, now, live, complete) in [
+            (Some(6), 6, true, true),
+            (Some(6), 5, true, true),
+            (Some(5), 6, false, true),
+            (Some(5), 6, true, false),
+            (None, 6, true, true),
+        ] {
+            let mut last = pass_of(now, named(), live, &[]);
+            last.complete = complete;
+            let held = vec![Held {
+                tip: then,
                 findings: vec![missing(seg(1))],
-            }]
-        };
-        let dead = settle(pass_of(6, named(), false, &[missing(seg(3))]), held(5));
-        assert_eq!(codes(&dead).len(), 1, "{:?}", codes(&dead));
-        let still = settle(pass_of(6, named(), true, &[missing(seg(3))]), held(6));
-        assert_eq!(codes(&still).len(), 1, "{:?}", codes(&still));
+            }];
+            let got = codes(&settle(last, held));
+            assert_eq!(
+                got,
+                vec![(code::BUCKET_MISSING_OBJECT, s(1))],
+                "{then:?} {now} {live} {complete}"
+            );
+        }
+    }
+
+    /// Plays `passes` as the rounds of a check.
+    fn rounds(passes: Vec<Pass>) -> Out {
+        let n = passes.len();
+        let mut it = passes.into_iter();
+        let mut calls = 0;
+        let (out, _) = run_rounds(&BucketOptions::default(), |_| {
+            calls += 1;
+            it.next().expect("a pass was scripted")
+        });
+        assert_eq!(calls, n, "every scripted pass ran");
+        out
+    }
+
+    #[test]
+    fn a_clean_last_pass_still_judges_the_rounds_before_it() {
+        // N2: the owner's GC deleted segment 1 and moved the tip; the last
+        // pass is clean. The warning is the finding, not silence.
+        let first = pass_of(
+            5,
+            orphans::Named::of(&[seg(1)], 0..=5),
+            true,
+            &[missing(seg(1))],
+        );
+        let last = pass_of(6, orphans::Named::of(&[seg(2)], 0..=6), true, &[]);
+        let got = codes(&rounds(vec![first, last]));
+        assert_eq!(got, vec![(code::BUCKET_LIVE_RACE, s(1))]);
+    }
+
+    #[test]
+    fn a_regressed_tip_does_not_make_a_loss_vanish() {
+        // N1: the tip went from 6 back to 5 (commit 6 deleted); the walk of
+        // the last pass stopped short. Segment 1 is not reported clean.
+        let first = pass_of(
+            6,
+            orphans::Named::of(&[seg(1)], 0..=6),
+            true,
+            &[missing(seg(1))],
+        );
+        let last = incomplete(pass_of(5, orphans::Named::default(), true, &[]));
+        let got = codes(&rounds(vec![first, last]));
+        assert_eq!(got, vec![(code::BUCKET_MISSING_OBJECT, s(1))]);
     }
 
     #[test]

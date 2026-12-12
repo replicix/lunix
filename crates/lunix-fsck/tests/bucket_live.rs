@@ -159,3 +159,69 @@ fn bucket_live_retry_opens_extents_only_for_what_was_held_apart() {
         "y: one deep pass and one shallow retry"
     );
 }
+
+/// The key of the commit above the tip, which every pass probes by HEAD.
+fn probe_of(f: &BucketFix) -> String {
+    f.commit(f.built.known.tip + 1)
+}
+
+#[test]
+fn bucket_live_a_new_tip_between_rounds_clears_a_transient_404() {
+    // Round 1 (tip T) loses a segment to one 404; the fixture commits T+1
+    // while round 2 is about to read the tip; round 2 reads the segment.
+    let f = BucketFix::new(&spec());
+    let id = *f.built.known.segments.first().expect("segment");
+    let r = f.check_between_rounds(
+        &f.opts(),
+        &probe_of(&f),
+        |h| {
+            h.script(
+                Select::AnyGet,
+                &format!("segments/{}", hex(id)),
+                Calls::First(1),
+                Fault::Status(404),
+            );
+        },
+        |f| {
+            f.append_epoch(1);
+        },
+    );
+    assert_eq!(r.tip, Some(f.built.known.tip + 1), "round 2 read at T+1");
+    assert!(!r.has(code::BUCKET_MISSING_OBJECT), "{}", r.render_text());
+    assert!(lists_of_segments(&f) >= 2, "the pass was repeated");
+}
+
+#[test]
+fn bucket_live_a_regressed_tip_does_not_make_the_loss_disappear() {
+    // Round 1 loses a segment (404); before round 2 the tip commit is gone
+    // (the tip regresses to T-1) and no longer names the segment. Nothing
+    // read it again and the tip did not advance: the loss of round 1 is
+    // reported as what it was, never dropped as clean.
+    let f = BucketFix::new(&spec());
+    let tip = f.built.known.tip;
+    // A segment only the tip commit names: at T-1 it is not named at all.
+    let id = *f.built.known.segments.last().expect("segment");
+    let r = f.check_between_rounds(
+        &f.opts(),
+        &probe_of(&f),
+        |h| {
+            h.script(
+                Select::AnyGet,
+                &format!("segments/{}", hex(id)),
+                Calls::First(1),
+                Fault::Status(404),
+            );
+        },
+        |f| f.delete(&f.commit(tip)),
+    );
+    let seg = f.seg(id);
+    assert!(
+        r.findings
+            .iter()
+            .any(|x| x.code == code::BUCKET_MISSING_OBJECT && x.object == seg),
+        "{}",
+        r.render_text()
+    );
+    assert!(!r.has(code::BUCKET_LIVE_RACE), "{}", r.render_text());
+    assert_eq!(r.exit_code(), 2, "{}", r.render_text());
+}

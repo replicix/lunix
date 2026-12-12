@@ -249,10 +249,12 @@ fn redact_userinfo(text: &str) -> String {
     while let Some(i) = rest.find("://") {
         let (head, tail) = rest.split_at(i + 3);
         out.push_str(head);
-        let end = tail
-            .find(|c: char| c == '/' || c.is_whitespace())
-            .unwrap_or(tail.len());
-        match tail.get(..end).and_then(|auth| auth.rfind('@')) {
+        // A secret may contain `/` (AWS secret keys do), so the authority is
+        // not cut at the first `/`: it ends at the last `@` of the word. A
+        // `@` in a path then costs the host its text, never a secret its
+        // redaction.
+        let end = tail.find(char::is_whitespace).unwrap_or(tail.len());
+        match tail.get(..end).and_then(|word| word.rfind('@')) {
             Some(at) => {
                 out.push_str("<redacted>@");
                 rest = tail.get(at + 1..).unwrap_or_default();
@@ -306,9 +308,14 @@ mod tests {
             redact_userinfo("bad url s3://AKIA:s3cret@bucket/pre fix: no"),
             "bad url s3://<redacted>@bucket/pre fix: no"
         );
+        // A secret with `/` is redacted whole.
+        let out = redact_userinfo("bad s3://AK:se/cret+x@bucket/p q");
+        assert_eq!(out, "bad s3://<redacted>@bucket/p q");
+        assert!(!out.contains("cret"));
+        // Fail closed: an `@` in a path is taken for userinfo.
         assert_eq!(
             redact_userinfo("bad url s3://bucket/a@b"),
-            "bad url s3://bucket/a@b"
+            "bad url s3://<redacted>@b"
         );
         assert_eq!(redact_userinfo("no url"), "no url");
     }

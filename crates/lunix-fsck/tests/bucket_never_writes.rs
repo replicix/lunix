@@ -196,21 +196,25 @@ fn the_binary_refuses_sample_without_deep_and_prints_no_url_userinfo() {
         "50%",
     ]);
     assert_eq!(out.status.code(), Some(64), "--sample needs --deep");
-    // A URL that does not parse: whatever the message says, not its secret.
-    let out = run(&[
-        "--bucket",
-        "ftp://AKIAUSER:s3cretpw@host/bucket",
-        "--volume",
-        vol,
-    ]);
-    let all = format!(
-        "{}{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
-    assert_eq!(out.status.code(), Some(64), "{all}");
-    assert!(
-        !all.contains("s3cretpw") && !all.contains("AKIAUSER"),
-        "{all}"
-    );
+    // A URL that does not parse: whatever the message says, not its secret;
+    // a secret with `/` included (AWS secret keys have them).
+    for (url, secrets) in [
+        ("ftp://AKIAUSER:s3cretpw@host/bucket", ["s3cretpw", "AKIAUSER"]),
+        ("ftp://AKIAUSER:s3cr/etpw@host/bucket", ["etpw", "AKIAUSER"]),
+    ] {
+        let out = run(&["--bucket", url, "--volume", vol]);
+        let all = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(out.status.code(), Some(64), "{all}");
+        // The backend's messages are fixed sentences and do not echo the URL
+        // today; the redaction itself is proven on its text in the binary's
+        // unit test, so this only guards against an error that starts to.
+        assert!(all.contains("backend spec must start with s3://"), "{all}");
+        for secret in secrets {
+            assert!(!all.contains(secret), "{secret} leaked: {all}");
+        }
+    }
 }

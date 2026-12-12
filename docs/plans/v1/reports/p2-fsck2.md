@@ -61,7 +61,7 @@ Roots are every FULL from `chain_floor` to the tip plus the FULLs below it down 
 | `bucket_missing_commit_in_window_gap` | `commit_missing`, exit 2 |
 | `bucket_garbage_in_gc_evidence_and_runs` | `bucket_evidence` (warning), `bucket_run` |
 | `bucket_walk_reaches_every_retained_root` | damage in the root node of the tip, of the older window FULL and of a FULL below `chain_floor` |
-| `bucket_live_*` | retry: an object the unchanged tip names, or a commit at or above `chain_floor`, is an error with a live lease; a repeated read clears a transient 404; a damaged footer is an error; a broken chain's lease is not live; a retry opens extents only for what was held apart; `settle`/`excused` (unit): `bucket_live_race` only when the tip advanced and no longer names the object |
+| `bucket_live_*` | retry: an object the unchanged tip names, or a commit at or above `chain_floor`, is an error with a live lease; a repeated read clears a transient 404; a damaged footer is an error; a broken chain's lease is not live; a retry opens extents only for what was held apart; `settle`/`verdict`/`run_rounds` (unit): `bucket_live_race` only when the last pass is complete, the lease live and the tip advanced and no longer names the object; a new tip committed between two rounds (end to end, by parking the second tip probe) clears a transient 404; a regressed tip keeps the loss as an error |
 | `bucket_zombie_late_delete_is_clean_except_condemned_ids` | the M14 zombie case: a late DELETE after a takeover; only the undeleted condemned ids are reported, with the list the bucket is clean |
 | `fsck_never_writes` and three more | no write call in the sources; no credential in any output; the binary refuses bad arguments with 64 |
 | `bucket_deep_sample_*`, `bucket_rate_limit_paces_the_reads`, `bucket_json_has_the_exit_code_and_the_codes` | `--sample`, `--rate`, `--json` |
@@ -115,7 +115,22 @@ Each fix has a test that failed with the fix reverted in the source (one mutatio
 | S6 | dead-lease tests: deleted map pack, deleted index run, flipped pack footer; cache role writes nothing (byte-identical tree); resident index entries still judged | `s6_packmissing`, `s6_runmissing`, `s6_packfooter`, `s6_nowrite` | `bucket_deleted_map_pack_and_index_run`, `bucket_flipped_pack_footer`, `fsck_cache_role_writes_nothing_to_the_local_tree` |
 | nits | `--sample` needs `--deep`; URL userinfo redacted; `epoch_below_pin` unjudged says so; run trailer reserved bytes and counts checked; `bucket_junk` text; keyring GET paced and counted through `Reader` | `nit_sample`, `nit_redact`, `nit_epoch_pin`, `nit_run_reserved` | `the_binary_refuses_sample_without_deep_and_prints_no_url_userinfo`, `userinfo_of_a_url_in_a_message_is_removed`, `an_unreadable_pins_file_leaves_the_epoch_pin_uncompared_and_says_so`, `bucket_run_trailer_reserved_bytes_are_checked` |
 
-Not mutation-proven: the keyring GET sharing `Reader::fetch` (structural; the counters are private), the `gc_pass` name error in `evidence.rs` (unreachable through the listing), and the positive `bucket_live_race` path end to end (needs a tip that advances mid-check; covered by the unit tests of `excused` and `settle`). `Sink` keeps at most 24 findings a code, so a settled race of thousands of objects counts 24.
+Not mutation-proven: the keyring GET sharing `Reader::fetch` (structural; the counters are private), the `gc_pass` name error in `evidence.rs` (unreachable through the listing), and the positive `bucket_live_race` path end to end (needs a FULL that raises `chain_floor` between two rounds, which the fixture cannot commit; covered by the unit tests of `verdict`, `settle` and `run_rounds`). `Sink` keeps at most 24 findings a code, so a settled race of thousands of objects counts 24.
+
+## Second review fixes (N1 to N8)
+
+| finding | held? | fix | mutant | test that turned red |
+|---|---|---|---|---|
+| N1 | yes | an earlier loss the last pass did not reproduce is dropped only when a complete last pass still names the object (it read it); the warning only with a live lease and an advanced tip; otherwise its original error | `n1_drop` (`Lost` dropped) | `a_regressed_tip_does_not_make_a_loss_vanish`, `settle_keeps_an_earlier_loss_as_its_error_when_nothing_explains_it`, `bucket_live_a_regressed_tip_does_not_make_the_loss_disappear` (end to end, via mutant `n2_gate`) |
+| N2 | yes | the `has_race` gate is gone: `run_rounds` always settles the earlier rounds | `n2_gate` | `a_clean_last_pass_still_judges_the_rounds_before_it`, `a_regressed_tip_does_not_make_a_loss_vanish`, `bucket_live_a_regressed_tip_does_not_make_the_loss_disappear` |
+| N3 | yes | `Pass::complete` (verified chain and complete walk); an incomplete last pass excuses and clears nothing | `n3_complete` | `an_incomplete_last_pass_excuses_and_clears_nothing`, `settle_keeps_an_earlier_loss_as_its_error_when_nothing_explains_it` |
+| N4 | yes | the authority ends at the last `@` of the word, not at the first `/`; an `@` in a path over-redacts (fail closed) | `n4_slash` | `userinfo_of_a_url_in_a_message_is_removed` (the binary's backend messages are fixed sentences and echo no URL today, so the integration test, now with a `/` in the secret, only guards against one that starts to; it cannot show the redaction) |
+| N5 | yes (no defect found: the parser reads what the writer writes) | evidence test over the objects a real `--repair --gc` wrote | `n5_idlen` | `bucket_evidence_of_the_real_gc_is_read_and_its_condemned_ids_are_leftovers` |
+| N6 | yes | documented (fsck.md, a live volume); no final re-read | none | none |
+| N7 | no | the format decoder and encoder both reject a run with zero blocks (`nblocks == 0`, `a run has at least one entry`), so the rule matches the format | none | none |
+| N8 | yes | end-to-end tests park the second tip probe and commit or delete a tip commit between the rounds | see N1, N2 | `bucket_live_a_new_tip_between_rounds_clears_a_transient_404`, `bucket_live_a_regressed_tip_does_not_make_the_loss_disappear` |
+
+M1 note: the decode and authentication failure of a commit below `chain_floor` is a finding (`commit_below_floor`, a warning by its code's definition: legal only while condemned), then the walk of the history stops; it is never a silent `break`. The commits at or above `chain_floor` fail with `commit_auth` through the chain verifier.
 
 ## MinIO cell
 
