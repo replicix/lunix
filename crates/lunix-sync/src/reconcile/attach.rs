@@ -49,9 +49,10 @@ use lunix_s3::Backend;
 use lunix_store::{LocalVolume, StoreOptions};
 
 use super::audit::Audit;
+use super::drain::{drain_sliced, DrainCtl, SlicedDrain};
 use super::engine::ReconcileEngine;
 use super::offline::{apply_offline, Offline, OfflineOutcome};
-use super::online::{apply_online, publish_error, Online};
+use super::online::{apply_online_ctl, publish_error, Online};
 use super::plan::{decide, repair_local_chain, BelowConfig, Case, Decision};
 use super::{ReconcileError, ReconcilePoints};
 use crate::chain::{
@@ -62,7 +63,7 @@ use crate::import::authority;
 use crate::import::config::{newest_config, FoundConfig};
 use crate::import::ImportError;
 use crate::lease::{AttachFloor, Authority};
-use crate::publish::{Drained, Publisher};
+use crate::publish::Publisher;
 
 /// P3 to P3.6 may run this many rounds per attach (N2).
 pub const MAX_ROUNDS: u32 = 4;
@@ -117,6 +118,17 @@ pub trait AttachHost {
     /// # Errors
     /// The open's error.
     fn open(&mut self, auth: &Authority) -> Result<Opened, ReconcileError>;
+    /// The attach was asked to stop (a shutdown, an operator cancel). Asked
+    /// between two drain slices and at the top of every round; `true` ends the
+    /// attach with [`ReconcileError::Cancelled`]. The default never cancels.
+    fn cancelled(&self) -> bool {
+        false
+    }
+    /// The size of one drain slice between two cancel checks; `None` (the
+    /// default) drains in one piece, as a host without a cancel does.
+    fn drain_slice(&self) -> Option<Duration> {
+        None
+    }
     /// Gives an attempt up: shuts the publisher down, abandons the engine
     /// (`Engine::abandon(hold)`, which writes nothing) and drops everything
     /// that holds the volume `LOCK`.
@@ -288,6 +300,9 @@ pub fn attach(
     let mut round = 0u32;
     loop {
         round += 1;
+        if host.cancelled() {
+            return Err(ReconcileError::Cancelled);
+        }
         if round > MAX_ROUNDS {
             return Err(ReconcileError::NotConverging { rounds: MAX_ROUNDS });
         }
@@ -371,9 +386,14 @@ fn online(
 ) -> Result<Attempt, ReconcileError> {
     // P4.
     let opened = host.open(auth)?;
+    let cancel = || host.cancelled();
+    let ctl = DrainCtl {
+        slice: host.drain_slice(),
+        cancel: &cancel,
+    };
     let steps = || -> Result<ReconciledTip, ReconcileError> {
         // P5.
-        let tip = apply_online(
+        let tip = apply_online_ctl(
             decision,
             verified,
             &Online {
@@ -387,6 +407,7 @@ fn online(
                 points: deps.points,
                 drain_bound: deps.drain_bound,
             },
+            &ctl,
         )?;
         if decision.case() == Case::Adopt {
             authority_check(deps, store, verified)?;
@@ -395,14 +416,15 @@ fn online(
         // the reconciled tip.
         if decision.case() != Case::Backlog {
             opened.publisher.begin(&tip, 0).map_err(publish_error)?;
-            match opened.publisher.drain(tip.link().seq, deps.drain_bound) {
-                Ok(Drained::Done) => {}
-                Ok(Drained::TimedOut { tip: at }) => {
+            match drain_sliced(&opened.publisher, tip.link().seq, deps.drain_bound, &ctl) {
+                Ok(SlicedDrain::Done) => {}
+                Ok(SlicedDrain::TimedOut { tip: at }) => {
                     return Err(ReconcileError::DrainTimeout {
                         tip: at,
                         target: tip.link().seq,
                     })
                 }
+                Ok(SlicedDrain::Cancelled) => return Err(ReconcileError::Cancelled),
                 Err(e) => return Err(publish_error(e)),
             }
         }

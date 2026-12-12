@@ -730,6 +730,7 @@ impl AttachBackendError {
                     ErrorCode::Unsupported,
                     unsupported::KEEP_STORE_STALE.to_owned(),
                 ),
+                ReconcileError::Cancelled => (ErrorCode::Busy, "shutting down".to_owned()),
                 ReconcileError::Fenced(_) => (ErrorCode::LeaseHeld, e.to_string()),
                 ReconcileError::Claim(c) => match c {
                     lunix_sync::chain::ClaimError::Fenced { .. } => {
@@ -880,12 +881,14 @@ impl BackendHost<'_> {
             .map_or(Duration::ZERO, |w| w.saturating_sub(self.waited()))
     }
 
+    fn is_cancelled(&self) -> bool {
+        (self.p.cancel)() || self.p.progress.is_cancelled()
+    }
+
     fn check_cancel(&mut self) -> Result<(), ReconcileError> {
-        if (self.p.cancel)() || self.p.progress.is_cancelled() {
+        if self.is_cancelled() {
             self.cancelled = true;
-            return Err(ReconcileError::Precondition {
-                why: "the attach was cancelled",
-            });
+            return Err(ReconcileError::Cancelled);
         }
         Ok(())
     }
@@ -931,6 +934,14 @@ impl AttachHost for BackendHost<'_> {
 
     fn lease_call_cap(&self) -> Duration {
         self.lease.asynch().config().call_cap
+    }
+
+    fn cancelled(&self) -> bool {
+        self.is_cancelled()
+    }
+
+    fn drain_slice(&self) -> Option<Duration> {
+        Some(self.p.poll)
     }
 
     fn acquire(&mut self, floor: AttachFloor) -> Result<Authority, ReconcileError> {
@@ -1263,7 +1274,7 @@ pub fn attach_backend(mut p: BackendAttach) -> Result<BackendAttached, AttachBac
         match attach(&deps, &mut host) {
             Ok(done) => break Ok(done),
             Err(e) => {
-                if host.cancelled {
+                if host.cancelled || matches!(e, ReconcileError::Cancelled) {
                     break Err(AttachBackendError::Cancelled);
                 }
                 if let Some(cause) = host.open_error.take() {

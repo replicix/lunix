@@ -24,12 +24,13 @@ use lunix_iface::store::CommitStore;
 use lunix_iface::sync::{AuthorityState, ControlHold, FenceState};
 use lunix_iface::ErrorKind;
 
+use super::drain::{drain_sliced, DrainCtl, SlicedDrain};
 use super::engine::ReconcileEngine;
 use super::plan::{Case, Decision};
 use super::{point, require_held, ReconcileError, ReconcilePoints};
 use crate::chain::{ReconciledTip, Verified};
 use crate::lease::Authority;
-use crate::publish::{Drained, PublishError, Publisher};
+use crate::publish::{PublishError, Publisher};
 
 /// The lease's ear for a rival: an occupant of an epoch at or above ours
 /// fences this owner at once (`Authority::note_commit_lost`), as the EPOCH
@@ -99,6 +100,19 @@ pub fn apply_online(
     remote: &Verified,
     on: &Online<'_>,
 ) -> Result<ReconciledTip, ReconcileError> {
+    apply_online_ctl(decision, remote, on, &DrainCtl::none())
+}
+
+/// [`apply_online`] with a cancel check and slice size for the backlog drain.
+///
+/// # Errors
+/// As [`apply_online`], and [`ReconcileError::Cancelled`].
+pub fn apply_online_ctl(
+    decision: &Decision,
+    remote: &Verified,
+    on: &Online<'_>,
+    ctl: &DrainCtl<'_>,
+) -> Result<ReconciledTip, ReconcileError> {
     if decision.is_offline() {
         return Err(ReconcileError::Precondition {
             why: "an offline decision reached the online path",
@@ -113,7 +127,7 @@ pub fn apply_online(
     match decision.case() {
         Case::Same => local_tip_link(on.local, on.codec, k),
         Case::Adopt => adopt(decision, remote, on),
-        Case::Backlog => backlog(decision, k, on),
+        Case::Backlog => backlog(decision, k, on, ctl),
         Case::Diverged | Case::Stale => Err(ReconcileError::Precondition {
             why: "an offline case reached the online path",
         }),
@@ -172,6 +186,7 @@ fn backlog(
     decision: &Decision,
     k: CommitSeq,
     on: &Online<'_>,
+    ctl: &DrainCtl<'_>,
 ) -> Result<ReconciledTip, ReconcileError> {
     let Some(&target) = decision.local_above().last() else {
         return Err(ReconcileError::Precondition {
@@ -180,9 +195,10 @@ fn backlog(
     };
     let base = local_tip_link(on.local, on.codec, k)?;
     on.publisher.begin(&base, 0).map_err(publish_error)?;
-    match on.publisher.drain(target, on.drain_bound) {
-        Ok(Drained::Done) => local_tip_link(on.local, on.codec, target),
-        Ok(Drained::TimedOut { tip }) => Err(ReconcileError::DrainTimeout { tip, target }),
+    match drain_sliced(on.publisher, target, on.drain_bound, ctl) {
+        Ok(SlicedDrain::Done) => local_tip_link(on.local, on.codec, target),
+        Ok(SlicedDrain::TimedOut { tip }) => Err(ReconcileError::DrainTimeout { tip, target }),
+        Ok(SlicedDrain::Cancelled) => Err(ReconcileError::Cancelled),
         Err(e) => Err(publish_error(e)),
     }
 }

@@ -893,6 +893,41 @@ fn attach_publishes_a_backlog_before_it_claims() {
     }
 }
 
+/// Review 54 stop item 2 (carry 93): the backlog drain of the attach is
+/// sliced, so a cancel ends it at the next slice and not after the whole
+/// drain bound; no attach path releases the lease.
+#[test]
+fn wait_slices_check_cancel() {
+    let w = world_with("d-drain-cancel", 2, true);
+    // The bucket answers every commit PUT with a transient error: the backlog
+    // never drains.
+    w.host.store().script(
+        OpKind::Put,
+        "commits/",
+        lunix_s3fault::Calls::Every,
+        lunix_s3fault::Fault::Status(503),
+    );
+    let mut a = request(&w, LeaseMode::Reclaim);
+    a.drain_bound = Duration::from_secs(120);
+    let progress = Arc::clone(&a.progress);
+    let t0 = Instant::now();
+    let canceller = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(1500));
+        progress.cancel();
+    });
+    let e = expect_err(attach_backend(a), "a cancelled drain");
+    canceller.join().expect("canceller");
+    assert!(matches!(e, AttachBackendError::Cancelled), "{e:?}");
+    assert_eq!(code_of(&e), ErrorCode::Busy);
+    assert!(
+        t0.elapsed() < Duration::from_secs(20),
+        "the cancel ended the drain at a slice: {:?}",
+        t0.elapsed()
+    );
+    // T1: the lease is not released, and nothing wrote a commit.
+    assert!(!lease_now(&w).released, "an attach path released the lease");
+}
+
 /// Class C (the add ended past its CONFIG, before the intent went): the attach
 /// path takes the volume over, finishes the add's last step and publishes.
 #[test]

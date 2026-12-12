@@ -31,6 +31,7 @@ pub mod plan;
 
 mod attach;
 mod audit;
+mod drain;
 mod engine;
 mod offline;
 mod online;
@@ -48,9 +49,10 @@ pub use attach::{
     attach, AttachDeps, AttachHost, Attached, Opened, LEASE_CALL_CAP_MAX, MAX_ROUNDS,
 };
 pub use audit::{AsideCommit, Audit, JournalScan};
+pub use drain::{drain_sliced, DrainCtl, SlicedDrain};
 pub use engine::ReconcileEngine;
 pub use offline::{apply_offline, Offline, OfflineOutcome};
-pub use online::{apply_online, CommitLost, Online};
+pub use online::{apply_online, apply_online_ctl, CommitLost, Online};
 pub use plan::{decide, repair_local_chain, BelowConfig, Case, Decision, LocalChain};
 
 /// Every crash point of a reconcile, in protocol order. The six offline points
@@ -187,6 +189,11 @@ pub enum ReconcileError {
         /// The commit it was asked to reach.
         target: CommitSeq,
     },
+    /// The host's cancel check answered `true` at a drain slice. Nothing was
+    /// written for the cancel itself; the attach is given up like any other
+    /// refusal (no release).
+    #[error("the attach was cancelled")]
+    Cancelled,
     /// The publisher refused or failed.
     #[error("the publisher refused or failed")]
     Publish(#[source] PublishError),
