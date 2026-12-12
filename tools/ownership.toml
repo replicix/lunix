@@ -1567,3 +1567,38 @@ paths = [
   "crates/lunix-iface/src/contract/mod.rs",
   "crates/lunixd/tests/async_*.rs",
 ]
+
+[wire]
+paths = [
+  "crates/lunixd/**",
+  "crates/lunix-cli/**",
+  "crates/lunix-iface/src/ctl/**",
+  "docs/reference/control-protocol.md",
+  "docs/reference/cli.md",
+  "docs/plans/v1/reports/p2-wire.md",
+  "tools/ownership.toml",
+  # Lead grants (M16 design rev 2, section 10): SwitchHalf (run H), the evictor
+  # skip-set seed and the flight-map close (before run F), the lunix-s3 Date
+  # accessor (L0), the evict-surface seams rule (L0), the docs (run N).
+  "crates/lunix-sync/src/reap/switch.rs",
+  "crates/lunix-sync/src/reap/mod.rs",
+  "crates/lunix-sync/tests/reap_switch.rs",
+  "crates/lunix-sync/tests/reap_real.rs",
+  "crates/lunix-cache/src/tier/core.rs",
+  "crates/lunix-cache/src/tier/evict.rs",
+  "crates/lunix-cache/src/tier/mod.rs",
+  "crates/lunix-cache/src/tier/flight.rs",
+  "crates/lunix-cache/src/tier/footers.rs",
+  "crates/lunix-cache/tests/wire_*.rs",
+  "crates/lunix-s3/src/skew.rs",
+  "crates/lunix-s3/src/lib.rs",
+  "crates/lunix-s3/tests/skew_server_time.rs",
+  "tools/check-seams.sh",
+  "tools/tests/**",
+  "docs/reference/gc.md",
+  "docs/reference/attach-matrix.md",
+]
+exclude = [
+  "crates/lunix-cli/src/doctor.rs",
+  "crates/lunix-cli/src/fsck.rs",
+]
