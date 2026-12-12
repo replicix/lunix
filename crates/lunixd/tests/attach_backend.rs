@@ -614,7 +614,8 @@ fn engine_quiesce_timeout_never_releases() {
             let _ = rx.recv_timeout(Duration::from_secs(60));
             lunixd::stack::StepEnd::Idle
         }),
-    );
+    )
+    .expect("the registry is open");
     let e = call(&fx.daemon, detach_req(true, false)).expect_err("the watchdog fired");
     assert_eq!(e.code, ErrorCode::Busy, "{e:?}");
     assert!(e.message.contains("did not stop in time"), "{}", e.message);
@@ -737,7 +738,8 @@ fn status_list_and_attached_answer_during_a_detach() {
             let _ = hold_rx.recv_timeout(Duration::from_secs(60));
             lunixd::stack::StepEnd::Idle
         }),
-    );
+    )
+    .expect("the registry is open");
     let d = Arc::clone(&fx.daemon);
     let detach = std::thread::spawn(move || call(&d, detach_req(true, false)));
     in_rx

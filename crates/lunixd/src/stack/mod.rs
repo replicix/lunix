@@ -87,8 +87,8 @@ pub use backendadd::{
 };
 pub use destage::{map_error, map_outcome, retry_of, PipelineDestager, PressureThresholds};
 pub use detach::{
-    Abandon, DetachMode, DetachSettings, PreReleaseStep, RemoteEngine, RemoteShared, StallWatchdog,
-    StepEnd,
+    Abandon, DetachMode, DetachSettings, PreReleaseStep, RegistryClosed, RemoteEngine,
+    RemoteShared, StallWatchdog, StepEnd,
 };
 pub use floor::DirFloor;
 pub use gcviews::GcViews;

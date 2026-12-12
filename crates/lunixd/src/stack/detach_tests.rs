@@ -195,7 +195,8 @@ fn release_refused_until_reaper_idle_and_evictor_joined() {
                     StepEnd::NotIdle
                 }
             }),
-        );
+        )
+        .expect("the registry is open");
         quiesce_in(&a.stack, detach_mode(Duration::from_secs(30), true)).expect("quiesce");
         assert_eq!(ran.load(Ordering::SeqCst), 1, "the step ran once");
         let body = sh.take_outcome().expect("answer");
@@ -213,6 +214,62 @@ fn release_refused_until_reaper_idle_and_evictor_joined() {
             );
         }
     }
+}
+
+/// Review 55 S6: the registry closes once the stops ran. A stop added late is
+/// refused, and the half reads not idle from then on (no release).
+#[test]
+fn a_pre_release_step_added_after_the_stops_ran_is_refused() {
+    let w = world("f-late-step", 0);
+    let a = attach_ok(&w);
+    write_chunks(&a.stack, 1);
+    let sh = shared(&a.stack);
+    assert!(sh.pre_release(Duration::from_secs(5)), "no steps: idle");
+    assert!(sh.pre_release_idle());
+    let ran = Arc::new(AtomicU64::new(0));
+    let r = Arc::clone(&ran);
+    let refused = sh.add_pre_release_step(
+        "late",
+        Box::new(move |_| {
+            r.fetch_add(1, Ordering::SeqCst);
+            StepEnd::Idle
+        }),
+    );
+    assert_eq!(refused, Err(RegistryClosed), "a late stop was accepted");
+    assert!(
+        !sh.pre_release_idle(),
+        "a half with a stop that cannot be proven reads idle"
+    );
+    sh.pre_release(Duration::from_secs(5));
+    assert_eq!(ran.load(Ordering::SeqCst), 0, "the late stop ran");
+}
+
+/// Review 55 S6: a half that ends with no quiesce (a failed device start, a
+/// dropped stack) runs its stops in `post`, before the publisher stops.
+#[test]
+fn post_runs_the_unrun_stops_before_the_publisher_stops() {
+    let w = world("f-post-steps", 0);
+    let a = attach_ok(&w);
+    let sh = shared(&a.stack);
+    let seen = Arc::new(Mutex::new(Vec::<bool>::new()));
+    let (s2, seen2) = (Arc::clone(&sh), Arc::clone(&seen));
+    sh.add_pre_release_step(
+        "evictor",
+        Box::new(move |_| {
+            lock(&seen2).push(s2.publish_status().is_some());
+            StepEnd::Idle
+        }),
+    )
+    .expect("the registry is open");
+    sh.post();
+    assert_eq!(
+        *lock(&seen),
+        vec![true],
+        "the stop ran once, with the publisher still up"
+    );
+    assert!(sh.pre_release_idle(), "the stops ran and were idle");
+    sh.post();
+    assert_eq!(lock(&seen).len(), 1, "post is idempotent");
 }
 
 /// A quiesce that was given up by a watchdog never releases, whatever its
@@ -408,7 +465,8 @@ fn quiesce_fits_quiesce_timeout() {
             std::thread::sleep(left);
             StepEnd::NotIdle
         }),
-    );
+    )
+    .expect("the registry is open");
     let t0 = Instant::now();
     RemoteEngine::new(Arc::clone(&a.stack.engine), Arc::clone(&sh))
         .quiesce()

@@ -125,12 +125,19 @@ pub enum StepEnd {
     NotIdle,
 }
 
+/// The pre-release registry ran already: no step can be added.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("the pre-release steps already ran")]
+pub struct RegistryClosed;
+
 /// One stop of `pre_release`; the argument is what is left of the bound.
 pub type PreReleaseStep = Box<dyn FnOnce(Duration) -> StepEnd + Send>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PreState {
     NotRun,
+    /// The steps are being run (the registry is closed).
+    Running,
     Idle,
     NotIdle,
 }
@@ -263,9 +270,29 @@ impl RemoteShared {
     }
 
     /// Registers a stop that `pre_release` runs (the reaper, the evictor, the
-    /// remote driver of later runs). Steps run in registration order.
-    pub fn add_pre_release_step(&self, name: &'static str, step: PreReleaseStep) {
-        lock(&self.pre).steps.push((name, step));
+    /// remote driver). Steps run in registration order.
+    ///
+    /// The registry closes once its steps ran (by `pre_release`, or by
+    /// [`post`](Self::post) when the half ends without a release): a step added
+    /// after that could never be proven stopped, so it is refused and the half
+    /// reads not idle from then on (no release). The caller must then not start
+    /// what the step would stop (review 55 S6).
+    ///
+    /// # Errors
+    /// [`RegistryClosed`] when the steps already ran.
+    pub fn add_pre_release_step(
+        &self,
+        name: &'static str,
+        step: PreReleaseStep,
+    ) -> std::result::Result<(), RegistryClosed> {
+        let mut pre = lock(&self.pre);
+        if pre.state != PreState::NotRun {
+            pre.state = PreState::NotIdle;
+            tracing::warn!(step = name, "a stop was registered after the stops ran");
+            return Err(RegistryClosed);
+        }
+        pre.steps.push((name, step));
+        Ok(())
     }
 
     /// True when `pre_release` ran and every step proved its part idle.
@@ -284,8 +311,16 @@ impl RemoteShared {
             if pre.state != PreState::NotRun {
                 return pre.state == PreState::Idle;
             }
+            // The state leaves `NotRun` with the steps taken, so a step added
+            // while these run is refused instead of lost.
+            pre.state = PreState::Running;
             std::mem::take(&mut pre.steps)
         };
+        self.run_steps(steps, bound)
+    }
+
+    /// Runs `steps` within `bound` in all and records the answer.
+    fn run_steps(&self, steps: Vec<(&'static str, PreReleaseStep)>, bound: Duration) -> bool {
         let started = self.clock.monotonic();
         let mut idle = true;
         for (name, step) in steps {
@@ -352,6 +387,22 @@ impl RemoteShared {
     pub fn post(&self) {
         if self.stopped.swap(true, Ordering::SeqCst) {
             return;
+        }
+        // A half that ends without a quiesce (a failed attach, a dropped
+        // stack) never ran its stops: they run now, stop only, before the
+        // publisher goes (review 55 S6). The answer is recorded but nothing
+        // releases after `post`.
+        let unrun = {
+            let mut pre = lock(&self.pre);
+            if pre.state == PreState::NotRun {
+                pre.state = PreState::Running;
+                Some(std::mem::take(&mut pre.steps))
+            } else {
+                None
+            }
+        };
+        if let Some(steps) = unrun {
+            self.run_steps(steps, self.settings.stop_bound);
         }
         // Taken into a local first: the last handle's drop joins the
         // publisher's threads, which must not happen under the mutex.
