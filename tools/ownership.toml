@@ -1613,6 +1613,7 @@ paths = [
   "crates/lunix-sync/tests/reconcile_cancel*.rs",
   # Carry 68 (run D entry test red): re-apply the GC condemned list to the
   # index flags at engine open, before the destager's first dedup lookup.
+  "crates/lunix-engine/Cargo.toml",
   "crates/lunix-engine/src/engine.rs",
   "crates/lunix-engine/tests/reflag_*.rs",
   "crates/lunix-gc/src/condemned.rs",
