@@ -30,3 +30,6 @@ pub use secret::Secret;
 
 /// The protocol version this crate speaks.
 pub const PROTOCOL_VERSION: u32 = 1;
+
+#[cfg(test)]
+mod wire_tests;

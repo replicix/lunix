@@ -456,6 +456,25 @@ pub enum ErrorCode {
     Invalid,
     /// A host I/O error (exit 1).
     Io,
+    /// The request is well formed but this release does not do it; the
+    /// message says what to do instead (exit 2).
+    Unsupported,
+    /// A bucket call kept failing transiently past its bound (exit 8).
+    BucketUnreachable,
+    /// A live lease of another host holds the bucket (exit 9).
+    LeaseHeld,
+    /// Rollback evidence in the lease: its epoch is below the chain tip's
+    /// (exit 6).
+    LeaseStale,
+    /// The chain tip's epoch is below the epoch pinned on this host; never
+    /// waived (exit 6).
+    EpochBelowPin,
+    /// The volume's CONFIG names a backend `lunixd.toml` does not configure
+    /// (exit 2).
+    BackendNotConfigured,
+    /// The bucket's `Date` differs from this host's clock by more than the
+    /// allowance (exit 2).
+    ClockSkew,
     /// A bug or an unclassified failure (exit 1).
     Internal,
     /// A code a newer daemon sent that this client does not know (exit 1).
@@ -466,7 +485,9 @@ pub enum ErrorCode {
 impl ErrorCode {
     /// The `lunix` process exit code for this error: 3 busy, 4 not found, 5 no
     /// space, 6 downgrade, wrong key, rollback or fork, 7 journal damage, 2
-    /// usage, 1 anything else.
+    /// usage, 1 anything else. Bucket codes: `unsupported`, `backend_not_configured`
+    /// and `clock_skew` 2, `lease_stale` and `epoch_below_pin` 6,
+    /// `bucket_unreachable` 8, `lease_held` 9.
     pub fn exit_code(self) -> u8 {
         match self {
             Self::Busy => 3,
@@ -476,9 +497,13 @@ impl ErrorCode {
             | Self::WrongKmk
             | Self::Rollback
             | Self::Fork
-            | Self::ForkUnverifiable => 6,
+            | Self::ForkUnverifiable
+            | Self::LeaseStale
+            | Self::EpochBelowPin => 6,
             Self::JournalDamage => 7,
-            Self::Invalid => 2,
+            Self::BucketUnreachable => 8,
+            Self::LeaseHeld => 9,
+            Self::Invalid | Self::Unsupported | Self::BackendNotConfigured | Self::ClockSkew => 2,
             Self::Io | Self::Internal | Self::Unknown => 1,
         }
     }

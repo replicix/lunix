@@ -79,6 +79,13 @@ pub fn code_name(c: ErrorCode) -> &'static str {
         ErrorCode::NoSpace => "no_space",
         ErrorCode::Invalid => "invalid",
         ErrorCode::Io => "io",
+        ErrorCode::Unsupported => "unsupported",
+        ErrorCode::BucketUnreachable => "bucket_unreachable",
+        ErrorCode::LeaseHeld => "lease_held",
+        ErrorCode::LeaseStale => "lease_stale",
+        ErrorCode::EpochBelowPin => "epoch_below_pin",
+        ErrorCode::BackendNotConfigured => "backend_not_configured",
+        ErrorCode::ClockSkew => "clock_skew",
         ErrorCode::Internal => "internal",
         ErrorCode::Unknown => "unknown",
     }
@@ -116,5 +123,35 @@ pub fn attach_hint(code: ErrorCode, name: &str) -> Option<String> {
                 .to_owned(),
         ),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const WIRE_CODES: [(ErrorCode, &str, u8); 7] = [
+        (ErrorCode::Unsupported, "unsupported", 2),
+        (ErrorCode::BucketUnreachable, "bucket_unreachable", 8),
+        (ErrorCode::LeaseHeld, "lease_held", 9),
+        (ErrorCode::LeaseStale, "lease_stale", 6),
+        (ErrorCode::EpochBelowPin, "epoch_below_pin", 6),
+        (ErrorCode::BackendNotConfigured, "backend_not_configured", 2),
+        (ErrorCode::ClockSkew, "clock_skew", 2),
+    ];
+
+    #[test]
+    fn bucket_codes_have_names_and_exit_codes() {
+        for (code, name, exit) in WIRE_CODES {
+            assert_eq!(code_name(code), name);
+            // The class name is the serde name, so a daemon's JSON maps back.
+            assert_eq!(
+                serde_json::to_value(code).expect("serialise"),
+                serde_json::json!(name)
+            );
+            let e = CliError::Daemon(CtlError::new(code, "m"));
+            assert_eq!(e.exit_code(), exit, "{name}");
+            assert_eq!(e.class(), name);
+        }
     }
 }
