@@ -13,7 +13,7 @@
 |---|---|---|
 | dependencies | `df863495`, `0c8a13b5` | `lunix-sync`, `lunix-s3`, `lunix-cache`, `tokio`, `bytes`, `blake3` (dev: `lunix-s3fault`); the lock change alone in `deps: add lunix-sync =0.1.0 for fsck2`. No cycle: only `lunix-cli` depends on `lunix-fsck`. |
 | local review items | `fdd0d850` | `epoch_below_pin` (`pins.max_epoch` above the chain's epoch, error); the descriptor unlock is one function for both modes. Item 7 (`chain_floor` below the expected value is an error, above it a warning) was already in `chain.rs` since M14 and is covered by the new test on both modes. |
-| cache role | `a98b1e30`, `df60a6a2` | `remote.rs`: evicted segments are fine with a sidecar (stands in for the footer) or an inventory record (`evicted`); `missing_local` otherwise; GC checks and `index_extra`/`index_stale` are not judged while segments are evicted. Nothing under `cache/` is written (`inventory::load`, sidecars read by name). |
+| cache role | `a98b1e30`, `df60a6a2` | `remote.rs`: evicted segments are fine with a sidecar (stands in for the footer) or an inventory record (`evicted`); `missing_local` otherwise; the local checks run as for a store role; `index_extra`/`index_stale` skip only the entries that hint at a segment evicted without a footer, and the GC checks run except the dry run and the live-bytes of segments that are not on disk. Nothing under `cache/` is written (`inventory::load`, sidecars read by name). |
 | bucket check | `a25d883d`, `6782d277`, `f10ea57e` | `bucket.rs` and `bucket/` (commits, footers, listing, walk, lease, runs, evidence, orphans); `lunix-fsck --bucket URL --volume UUID [--deep] [--sample N%] [--rate B/s] [--retain-last N] [--local-dir DIR]` |
 | tests and docs | `4bcf8728`, `f7638de1`, `3e1ecb6c`, `4eb47980` | fixture `tests/common/bucketfix.rs`, the tests below, `docs/reference/fsck.md` |
 
@@ -27,7 +27,7 @@ Design choices that differ from the plan's wording:
 
 ## The retained roots and the live volume
 
-Roots are every FULL from `chain_floor` to the tip plus the FULLs below it down to the lowest `chain_floor` a retained FULL records (a missing or unlinked one ends the walk: GC deleted it). Commits below that, the kept EPOCH commits among them, are isolated leftovers: not roots, not orphans, not read. A 404 for an object a root names (`commit_missing`, `bucket_missing_object`, `map_node_missing`) is held apart; with a live lease the pass is read again from tip discovery (at most `MAX_CLAIM_ROUNDS` times) and what persists is the warning `bucket_live_race`; with a dead lease it is the error. `import` (M13, not owned here) is not changed: it has the same exposure and the same rule belongs there.
+Roots are every FULL from `chain_floor` to the tip plus the FULLs below it down to the lowest `chain_floor` a retained FULL records (a missing, unreadable or unlinked one is `commit_missing`, `io` or `chain_broken` and ends the walk: every seq down to that floor is inside GC's retained set). Commits below that, the kept EPOCH commits among them, are isolated leftovers: not roots, not orphans, not read. A 404 for an object a root names (`commit_missing`, `bucket_missing_object`, `map_node_missing`) is held apart; with a live lease the pass is read again from tip discovery (at most `MAX_CLAIM_ROUNDS` times, and not again when the tip did not move). What persists is the error: only a loss of an earlier round that the last pass did not reproduce, with the tip advanced and no longer naming the object, is the warning `bucket_live_race`. With a dead lease, or a lease that cannot be judged (no verified chain, unreadable clock), every such loss is the error. `import` (M13, not owned here) is not changed: it has the same exposure and the same rule belongs there.
 
 ## Gate
 
@@ -61,7 +61,7 @@ Roots are every FULL from `chain_floor` to the tip plus the FULLs below it down 
 | `bucket_missing_commit_in_window_gap` | `commit_missing`, exit 2 |
 | `bucket_garbage_in_gc_evidence_and_runs` | `bucket_evidence` (warning), `bucket_run` |
 | `bucket_walk_reaches_every_retained_root` | damage in the root node of the tip, of the older window FULL and of a FULL below `chain_floor` |
-| `bucket_live_*` (4) | warn-and-retry: a missing object is `bucket_live_race`, a repeated read clears a transient 404, a damaged footer is still an error |
+| `bucket_live_*` | retry: an object the unchanged tip names, or a commit at or above `chain_floor`, is an error with a live lease; a repeated read clears a transient 404; a damaged footer is an error; a broken chain's lease is not live; a retry opens extents only for what was held apart; `settle`/`excused` (unit): `bucket_live_race` only when the tip advanced and no longer names the object |
 | `bucket_zombie_late_delete_is_clean_except_condemned_ids` | the M14 zombie case: a late DELETE after a takeover; only the undeleted condemned ids are reported, with the list the bucket is clean |
 | `fsck_never_writes` and three more | no write call in the sources; no credential in any output; the binary refuses bad arguments with 64 |
 | `bucket_deep_sample_*`, `bucket_rate_limit_paces_the_reads`, `bucket_json_has_the_exit_code_and_the_codes` | `--sample`, `--rate`, `--json` |
@@ -82,8 +82,8 @@ One per check family, each made in the source, run against the named test, then 
 | `seg_hash_off` | seg_hash | `bucket_flipped_extent_deep` |
 | `run_hash_off` | index run hash | `bucket_garbage_in_gc_evidence_and_runs` |
 | `evidence_off` | gc/ evidence | `bucket_garbage_in_gc_evidence_and_runs` |
-| `live_never_converts` | live lease rule | `bucket_live_missing_object_is_a_warning_not_an_error` |
-| `no_retry` | retry at the new tip | `bucket_live_missing_object_is_a_warning_not_an_error`, `bucket_live_race_clears_when_the_read_is_repeated` |
+| `live_never_converts` | live lease rule | `bucket_live_lease_does_not_excuse_an_object_the_unchanged_tip_names` |
+| `no_retry` | retry at the new tip | `bucket_live_lease_does_not_excuse_an_object_the_unchanged_tip_names` (two passes), `bucket_live_race_clears_when_the_read_is_repeated` |
 | `lease_always_live` | lease liveness | `bucket_deleted_segment` |
 | `orphans_off` | orphans | `bucket_extra_object_orphan` |
 | `condemned_ignored` | condemned list | `bucket_zombie_late_delete_is_clean_except_condemned_ids` |
@@ -95,8 +95,27 @@ One per check family, each made in the source, run against the named test, then 
 | `cache_sidecar_standin_off` | cache role sidecar | `fsck_cache_role_evicted_is_clean` |
 | `missing_local_off` | cache role missing_local | `fsck_cache_role_missing_without_sidecar_warns` |
 | `cache_gc_check_runs` | cache role GC checks | `fsck_cache_role_evicted_is_clean` |
-| `missing_object_not_race` | 404 classes of the live rule | `bucket_live_missing_object_is_a_warning_not_an_error` |
+| `missing_object_not_race` | 404 classes of the live rule | `bucket_live_lease_does_not_excuse_an_object_the_unchanged_tip_names` |
 | `writes_to_the_bucket` | read only (a PUT added) | `bucket_clean_3_modes_2_chunk_sizes` |
+
+## Review fixes (M1, M2, M3, S1 to S6, nits)
+
+Each fix has a test that failed with the fix reverted in the source (one mutation each, restored after).
+
+| finding | fix | mutant | test that turned red |
+|---|---|---|---|
+| M1 | a missing, unreadable or unlinked retained commit below `chain_floor` is `commit_missing`, `io` or `chain_broken` | `m1_missing`, `m1_link` (finding removed) | `bucket_retained_full_below_chain_floor_lost_or_spliced` |
+| M2 | no chain: lease judged against `max_epoch`, never live; clock failure is `io` and never live | `m2_epoch0`, `m2_live`, `m2_clock`, `m2_clock_ms` | `bucket_live_lease_replayed_over_a_broken_chain_is_not_live`, `a_lease_without_a_verified_chain_is_never_live`, `an_unreadable_clock_is_never_live`, `an_unreadable_clock_is_none_not_zero` |
+| M3 | cache role: `index_extra`/`index_stale` skip only entries hinting at a segment evicted without a footer; GC checks run, the dry run and `gc_liveness` of absent segments are not reported | `m3_index`, `m3_gc`, `m3_gc_filter` | `fsck_cache_role_judges_the_index_entries_of_resident_segments_while_evicted`, `fsck_cache_role_still_decodes_gc_files_and_judges_the_index_while_evicted`, `fsck_cache_role_evicted_is_clean` |
+| S1 | a loss the tip read at names is an error; `bucket_live_race` only if the tip advanced and no longer names it; the retry stops when the tip did not move | `s1_moved`, `s1_named`, `s1_last_warns`, `s1_early_stop` | `a_loss_is_gc_only_when_the_tip_moved_and_no_longer_names_it`, `settle_*` (unit), `bucket_live_lease_does_not_excuse_an_object_the_unchanged_tip_names` (two passes), `bucket_live_lease_does_not_excuse_a_commit_at_or_above_chain_floor` |
+| S2 | `kinds_below` stops only on NotFound; any other failure is `io`/`commit_below_floor` and leaves `chain_floor` unjudged | `s2_truncated` | `bucket_unreadable_history_below_the_window_is_not_judged` |
+| S3 | a short ranged read and entries that do not tile the region are `footer_entries` (defensive: the real path cannot produce either without a forged footer; tested on the extracted `short_read` and `region_verdict`) | `s3_untiled`, `s3_short` | `an_untiled_region_is_a_finding_and_a_wrong_hash_is_another`, `a_short_read_names_its_range` |
+| S4 | a retry opens extents only for the objects held apart (the first round's `--deep` findings for the rest stand) | `s4_deep_all` | `bucket_live_retry_opens_extents_only_for_what_was_held_apart` |
+| S5 | ids the decoded `gc/` evidence leaves condemned are not orphans | `s5_ignored`, `s5_uncondemn` | `bucket_evidence_condemned_ids_are_expected_leftovers`, `condemned_until_released_or_deleted` |
+| S6 | dead-lease tests: deleted map pack, deleted index run, flipped pack footer; cache role writes nothing (byte-identical tree); resident index entries still judged | `s6_packmissing`, `s6_runmissing`, `s6_packfooter`, `s6_nowrite` | `bucket_deleted_map_pack_and_index_run`, `bucket_flipped_pack_footer`, `fsck_cache_role_writes_nothing_to_the_local_tree` |
+| nits | `--sample` needs `--deep`; URL userinfo redacted; `epoch_below_pin` unjudged says so; run trailer reserved bytes and counts checked; `bucket_junk` text; keyring GET paced and counted through `Reader` | `nit_sample`, `nit_redact`, `nit_epoch_pin`, `nit_run_reserved` | `the_binary_refuses_sample_without_deep_and_prints_no_url_userinfo`, `userinfo_of_a_url_in_a_message_is_removed`, `an_unreadable_pins_file_leaves_the_epoch_pin_uncompared_and_says_so`, `bucket_run_trailer_reserved_bytes_are_checked` |
+
+Not mutation-proven: the keyring GET sharing `Reader::fetch` (structural; the counters are private), the `gc_pass` name error in `evidence.rs` (unreachable through the listing), and the positive `bucket_live_race` path end to end (needs a tip that advances mid-check; covered by the unit tests of `excused` and `settle`). `Sink` keeps at most 24 findings a code, so a settled race of thousands of objects counts 24.
 
 ## MinIO cell
 

@@ -21,11 +21,12 @@ pub(super) struct LeaseView {
     pub(super) epoch: Option<Epoch>,
 }
 
-/// Whether the owner may be running GC: the lease is not released and its
-/// deadline is not past. An unreadable clock says nothing is live (a made-up
-/// time would excuse every loss).
-fn is_live(released: bool, deadline: TimeMs, now: Option<TimeMs>) -> bool {
-    !released && now.is_some_and(|n| n.0 <= deadline.0)
+/// Whether the owner may be running GC: the chain is verified (else the
+/// lease's epoch is not known to be current), the lease is not released and
+/// its deadline is not past. An unreadable clock says nothing is live (a
+/// made-up time would excuse every loss).
+fn is_live(verified: bool, released: bool, deadline: TimeMs, now: Option<TimeMs>) -> bool {
+    verified && !released && now.is_some_and(|n| n.0 <= deadline.0)
 }
 
 pub(super) fn read(
@@ -71,7 +72,7 @@ pub(super) fn read(
                 ));
             }
             LeaseView {
-                live: verified && is_live(l.released, l.deadline, now),
+                live: is_live(verified, l.released, l.deadline, now),
                 epoch: Some(l.epoch),
             }
         }
@@ -103,13 +104,18 @@ mod tests {
     #[test]
     fn a_lease_is_live_until_released_or_past_its_deadline() {
         let t = |ms| Some(TimeMs(ms));
-        assert!(is_live(false, TimeMs(10), t(10)));
-        assert!(!is_live(false, TimeMs(10), t(11)));
-        assert!(!is_live(true, TimeMs(10), t(5)));
+        assert!(is_live(true, false, TimeMs(10), t(10)));
+        assert!(!is_live(true, false, TimeMs(10), t(11)));
+        assert!(!is_live(true, true, TimeMs(10), t(5)));
     }
 
     #[test]
     fn an_unreadable_clock_is_never_live() {
-        assert!(!is_live(false, TimeMs(u64::MAX), None));
+        assert!(!is_live(true, false, TimeMs(u64::MAX), None));
+    }
+
+    #[test]
+    fn a_lease_without_a_verified_chain_is_never_live() {
+        assert!(!is_live(false, false, TimeMs(u64::MAX), Some(TimeMs(1))));
     }
 }

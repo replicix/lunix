@@ -49,15 +49,18 @@ and the disk lacks is judged like this:
 | neither | `missing_local` (warning) |
 
 Evicted data is never `map_entry_unresolved` or `missing`. The local checks (journal, index,
-packs, checkpoint) are unchanged. While segments are evicted the GC checks are not run (GC's
-mark reads the disk's footers) and `index_extra` / `index_stale` are not judged when an evicted
-segment has no sidecar; the report's "not covered" list says so. A damaged sidecar is as good
-as none (it is untrusted disk). Nothing in `cache/` is written.
+packs, checkpoint) are unchanged and run on what is resident. Two judgments are narrowed per
+segment, never wholesale, and the report's "not covered" list says so: `index_extra` /
+`index_stale` skip the index entries that hint at a segment evicted without a sidecar and judge
+every other entry; the GC checks of GC's own files (the condemned list) always run, while the
+dry run is not reported and `gc_liveness` skips the segments that are not on disk (GC's mark
+reads the disk's footers; GC of such a volume runs against the bucket, see `--bucket`). A
+damaged sidecar is as good as none (it is untrusted disk). Nothing in `cache/` is written.
 
 ## A bucket: `--bucket`
 
 ```
-lunix-fsck --bucket s3://bucket[/prefix] --volume UUID [--deep] [--sample N%] [--rate B/s]
+lunix-fsck --bucket s3://bucket[/prefix] --volume UUID [--deep [--sample N%]] [--rate B/s]
            [--retain-last N] [--local-dir DIR] [--key-file F | --passphrase-fd N] [--json]
 ```
 
@@ -88,6 +91,11 @@ What is checked:
 4. **The map walk from every retained root:** the FULLs from `chain_floor` to the tip and the
    FULLs below it that GC keeps, down to the lowest `chain_floor` a retained FULL records. Nodes
    are read by ranged GET from `map/<pack>` and checked as for a local volume (`map_node_*`).
+   Every commit from `chain_floor` down to that lowest floor is inside GC's retained set: one
+   that is missing is `commit_missing`, one that does not link to the commit above it is
+   `chain_broken`, one that cannot be read is `io`; the walk ends there and the roots below are
+   not walked (what only they name is then reported, not excused). An unreadable history below
+   the window leaves `chain_floor` against `retain_last` unjudged (`io` and a "not covered" line).
    Commits below that are isolated leftovers (kept EPOCH commits, the newest CONFIG): not roots,
    not orphans, not checked.
 5. Every entry of every root against **one LIST** of `segments/`: the segment is listed
@@ -102,7 +110,9 @@ What is checked:
    (`bucket_run`).
 8. `gc/` evidence objects authenticate and decode (`bucket_evidence`, a warning).
 9. Objects nothing names (`bucket_orphan`, a warning): listed segments, packs and runs that no
-   retained root names or reaches and that the local condemned list (`--local-dir`) does not name.
+   retained root names or reaches and that neither the local condemned list (`--local-dir`) nor
+   the decoded `gc/` evidence of the bucket condemns (a `condemn` line not followed by an
+   `uncondemn` or `delete` line of a later pass).
    The message gives the class: the id's epoch below the chain's newest (a past owner's leftover),
    equal to the lease's (an upload in flight, or this owner's leftover), above the chain's
    (a newer owner's upload). An orphan is a report and a cost, never an error: remote GC condemns
@@ -111,7 +121,7 @@ What is checked:
 10. `--deep`: every extent of the containers in use is opened over ranged GETs of adjacent
     extents (tag or AEAD, bounded decompression, recomputed chunk id: `extent_auth`, `extent_id`,
     `footer_entries`); with every extent selected the region is also hashed on the way
-    (`seg_hash`). `--sample N%` opens a deterministic share of the extents (chosen by their ids; the
+    (`seg_hash`). `--sample N%` (only with `--deep`) opens a deterministic share of the extents (chosen by their ids; the
     region is then not hashed). `--rate B/s` paces every bulk read.
 
 ### A live volume
@@ -119,11 +129,18 @@ What is checked:
 While the owner's lease is live its GC (`retain_last` 2 by default) deletes old objects as the check
 reads, and `import` can meet the same. A 404 for an object a retained root names (`commit_missing`,
 `bucket_missing_object`, `map_node_missing`) is therefore held apart. If any exists and the lease is
-live (authentic, fresh, not released, not past its deadline), the pass is thrown away and run again
-from tip discovery, at most 16 times (`MAX_CLAIM_ROUNDS`). If it persists, it is reported as the
-warning `bucket_live_race`, never `bucket_missing_object` as an error. With a dead lease it stays an
-error. Only absence is excused: a footer that does not authenticate is an error whoever holds the
-lease. `import` follows the same rule: warn, retry at the new tip.
+live (authentic, fresh against the chain's epoch, not released, not past its deadline, clock
+readable, chain verified), the pass is thrown away and run again from tip discovery, at most 16
+times (`MAX_CLAIM_ROUNDS`); the retry stops early when the tip did not move since the round before,
+because no GC deletes what an unchanged tip names. A retry opens extents (`--deep`) only for the
+objects the round before held apart. What persists is the error: a loss named by the tip the pass
+read at is real whoever holds the lease, a commit at or above `chain_floor` included. Only a loss
+of an earlier round that the last pass did not reproduce is the warning `bucket_live_race`, and
+only when the tip advanced since and no longer names the object. With a dead lease every such
+loss is an error. Only absence is excused: a footer that does not authenticate is an error whoever
+holds the lease. A lease whose chain did not load is never live (its freshness is judged against
+`max_epoch`); an unreadable system clock is the finding `io` and makes no lease live. `import`
+follows the same rule: warn, retry at the new tip.
 
 ### Not covered
 
@@ -152,7 +169,7 @@ without `--deep`, the extent bytes (the footers still verify).
 | `no_commit` | error | state/commits holds no commit |
 | `tip_auth` | error | the tip does not authenticate (repair: --repair --truncate-tip) |
 | `tip_not_full` | error | the tip is not a FULL commit |
-| `commit_missing` | error | a commit at or above chain_floor is missing |
+| `commit_missing` | error | a commit at or above chain_floor, or inside GC's retained set below it, is missing |
 | `commit_auth` | error | a retained commit does not authenticate or decode |
 | `chain_broken` | error | commit_seq, parent_hash or epoch of a link is wrong, or genesis does not name the volume |
 | `commit_below_floor` | warning | a commit file below chain_floor does not authenticate (legal only while condemned; inside GC's retained set GC stops until the next commit moves the window) |
@@ -203,15 +220,15 @@ without `--deep`, the extent bytes (the footers still verify).
 | `plain_notice` | note | a plain volume detects corruption only: no check can find a writer who recomputed the checksums |
 | `missing_local` | warning | a cache-role volume's retained map names a segment that is not on disk and has neither a footer sidecar nor an inventory entry (the bucket may still hold it; run fsck --bucket) |
 | `epoch_below_pin` | error | the chain's newest epoch is below pins.max_epoch: an older chain than this host has already attached |
-| `bucket_missing_object` | error | a segment, map pack or index run a retained root names is not in the bucket (a warning, bucket_live_race, while the owner's lease is live) |
+| `bucket_missing_object` | error | a segment, map pack or index run a retained root names is not in the bucket (bucket_live_race, a warning, only when the owner's GC explains it: see a live volume) |
 | `bucket_size_mismatch` | error | a bucket object is shorter than the extent (offset + overhead + length) a retained root names in it |
 | `bucket_orphan` | warning | a segment, map pack or index run in the bucket that no retained root names and GC has not condemned (classified by the epoch of its id; a report and a cost, never an error) |
 | `lease_stale` | error | the lease object authenticates but its epoch is below the chain's newest epoch (a replayed older lease) |
 | `lease_auth` | error | the lease object does not authenticate or decode |
 | `lease_absent` | note | the bucket holds no lease object (no host has attached the volume, or it was removed) |
-| `bucket_live_race` | warning | an object a retained root names is missing while the owner's lease is live and a re-read at the new tip did not clear it: the owner's GC (retain_last) may be racing this check; run again |
+| `bucket_live_race` | warning | an object a retained root names is missing while the owner's lease is live and a re-read at the new tip did not clear it: the tip advanced and no longer names the object, so the owner's GC (retain_last) raced this check; run again |
 | `bucket_evidence` | warning | a gc/ evidence object does not authenticate or does not decode |
-| `bucket_junk` | note | keys under segments/, map/, index/, gc/ or commits/ that are not object names of this format (counted, never read) |
+| `bucket_junk` | note | keys under segments/, map/, index/ or gc/ that are not object names of this format (counted, never read; commits/ is not listed) |
 | `bucket_unsupported` | error | the window holds a TRANSFER or DELTA commit, or the volume uses a feature this version cannot read |
 | `bucket_run` | error | an index run the newest FULL names does not decode or does not hash to its trailer |
 | `repair_refused` | error | a requested repair was refused; nothing was changed by it |

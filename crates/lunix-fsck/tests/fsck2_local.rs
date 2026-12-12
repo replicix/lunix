@@ -97,7 +97,10 @@ fn chain_floor_below_expected_error() {
 fn an_unreadable_pins_file_leaves_the_epoch_pin_uncompared_and_says_so() {
     let b = build(&spec());
     let control = b.fsck(&b.opts());
-    assert!(!control.uncovered.iter().any(|u| u.contains("epoch_below_pin")));
+    assert!(!control
+        .uncovered
+        .iter()
+        .any(|u| u.contains("epoch_below_pin")));
     // A directory where the file belongs: a read error that is not NotFound.
     std::fs::remove_file(b.path("state/pins")).expect("remove pins");
     std::fs::create_dir(b.path("state/pins")).expect("pins as a directory");

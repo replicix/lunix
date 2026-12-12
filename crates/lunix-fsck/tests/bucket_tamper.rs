@@ -419,7 +419,10 @@ fn bucket_flipped_pack_footer() {
         let obj = f.get(&f.pack(pack));
         let tail = &obj[obj.len() - 64..];
         let footer_off = u64::from_le_bytes(tail[0..8].try_into().expect("8 bytes"));
-        f.flip(&f.pack(pack), usize::try_from(footer_off).expect("off") + 20);
+        f.flip(
+            &f.pack(pack),
+            usize::try_from(footer_off).expect("off") + 20,
+        );
         let r = f.check(&f.opts());
         assert!(
             r.has(code::FOOTER_AUTH) || r.has(code::FOOTER_CORRUPT),

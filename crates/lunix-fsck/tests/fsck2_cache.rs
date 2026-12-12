@@ -169,10 +169,19 @@ fn fsck_cache_role_a_damaged_sidecar_does_not_count() {
 
 /// Every file below `dir` with its bytes (a directory as an empty marker).
 fn snapshot(dir: &std::path::Path) -> std::collections::BTreeMap<String, Vec<u8>> {
-    fn walk(base: &std::path::Path, dir: &std::path::Path, out: &mut std::collections::BTreeMap<String, Vec<u8>>) {
+    fn walk(
+        base: &std::path::Path,
+        dir: &std::path::Path,
+        out: &mut std::collections::BTreeMap<String, Vec<u8>>,
+    ) {
         for e in std::fs::read_dir(dir).expect("read dir") {
             let e = e.expect("entry");
-            let rel = e.path().strip_prefix(base).expect("below").display().to_string();
+            let rel = e
+                .path()
+                .strip_prefix(base)
+                .expect("below")
+                .display()
+                .to_string();
             if e.file_type().expect("type").is_dir() {
                 out.insert(format!("{rel}/"), Vec::new());
                 walk(base, &e.path(), out);

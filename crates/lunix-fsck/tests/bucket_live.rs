@@ -125,9 +125,7 @@ fn range_gets_of(f: &BucketFix, id: ObjId) -> usize {
     f.bucket
         .ops()
         .iter()
-        .filter(|o| {
-            &*o.handle == "fsck" && o.kind == OpKind::GetRange && o.key.ends_with(&hex(id))
-        })
+        .filter(|o| &*o.handle == "fsck" && o.kind == OpKind::GetRange && o.key.ends_with(&hex(id)))
         .count()
 }
 
