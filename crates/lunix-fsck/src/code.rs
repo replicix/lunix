@@ -76,7 +76,7 @@ codes! {
     /// A chain link is wrong.
     CHAIN_BROKEN = "chain_broken", Error, "commit_seq, parent_hash or epoch of a link is wrong, or genesis does not name the volume";
     /// A commit below the floor is damaged.
-    COMMIT_BELOW_FLOOR = "commit_below_floor", Warning, "a commit file below chain_floor does not authenticate (legal only while condemned; inside GC's retained set GC stops until the next commit moves the window)";
+    COMMIT_BELOW_FLOOR = "commit_below_floor", Warning, "a commit file below chain_floor does not authenticate (legal only while condemned; inside GC's retained set it is `commit_auth`, an error)";
     /// `chain_floor` is above what `retain_last` and the FULLs give.
     CHAIN_FLOOR = "chain_floor", Warning, "chain_floor is above the older of the last retain_last FULL commits (retain_last was raised, or another writer)";
     /// `chain_floor` is below what `retain_last` and the FULLs give.

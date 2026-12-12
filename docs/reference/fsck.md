@@ -178,7 +178,7 @@ without `--deep`, the extent bytes (the footers still verify).
 | `commit_missing` | error | a commit at or above chain_floor, or inside GC's retained set below it, is missing |
 | `commit_auth` | error | a retained commit does not authenticate or decode |
 | `chain_broken` | error | commit_seq, parent_hash or epoch of a link is wrong, or genesis does not name the volume |
-| `commit_below_floor` | warning | a commit file below chain_floor does not authenticate (legal only while condemned; inside GC's retained set GC stops until the next commit moves the window) |
+| `commit_below_floor` | warning | a commit file below chain_floor does not authenticate (legal only while condemned; inside GC's retained set it is `commit_auth`, an error) |
 | `chain_floor` | warning | chain_floor is above the older of the last retain_last FULL commits (retain_last was raised, or another writer) |
 | `chain_floor_low` | error | chain_floor is below the older of the last retain_last FULL commits (the writer never writes one) |
 | `chain_floor_above_tip` | error | chain_floor is above the tip |

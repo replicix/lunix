@@ -367,9 +367,9 @@ pub(super) fn load(cx: &Ctx<'_>, out: &mut Out) -> Option<Chain> {
         };
         let Ok(c) = codec.open_commit(seq, &bytes) else {
             out.push(Finding::new(
-                code::COMMIT_BELOW_FLOOR,
+                code::COMMIT_AUTH,
                 name(seq),
-                "a commit below chain_floor does not authenticate",
+                "a commit inside GC's retained set below chain_floor does not authenticate: its map root is not walked",
             ));
             break;
         };

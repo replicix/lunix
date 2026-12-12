@@ -130,7 +130,7 @@ Not mutation-proven: the keyring GET sharing `Reader::fetch` (structural; the co
 | N7 | no | the format decoder and encoder both reject a run with zero blocks (`nblocks == 0`, `a run has at least one entry`), so the rule matches the format | none | none |
 | N8 | yes | end-to-end tests park the second tip probe and commit or delete a tip commit between the rounds | see N1, N2 | `bucket_live_a_new_tip_between_rounds_clears_a_transient_404`, `bucket_live_a_regressed_tip_does_not_make_the_loss_disappear` |
 
-M1 note: the decode and authentication failure of a commit below `chain_floor` is a finding (`commit_below_floor`, a warning by its code's definition: legal only while condemned), then the walk of the history stops; it is never a silent `break`. The commits at or above `chain_floor` fail with `commit_auth` through the chain verifier.
+M1 note: the decode and authentication failure of a commit below `chain_floor` is a finding, then the walk of the history stops (`commit_auth`, an error, when the commit is inside GC's retained set between gc_floor and chain_floor, as a lost root is; `commit_below_floor`, a warning, only for the unretained history below); it is never a silent `break`. The commits at or above `chain_floor` fail with `commit_auth` through the chain verifier.
 
 ## MinIO cell
 

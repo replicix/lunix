@@ -352,6 +352,22 @@ fn bucket_retained_full_below_chain_floor_lost_or_spliced() {
 }
 
 #[test]
+fn bucket_retained_full_below_chain_floor_tampered_is_an_error() {
+    // A retained FULL below chain_floor is a GC root like one above it: a
+    // flipped byte is `commit_auth`, not the warning of an unretained leftover.
+    let f = BucketFix::dead(&spec(CryptoMode::Encrypted));
+    let tip = f.built.known.tip;
+    assert_eq!(f.check(&f.opts()).exit_code(), 0, "control: clean first");
+    let name = f.commit(tip - 2);
+    let obj = f.get(&name);
+    f.flip(&name, obj.len() / 2);
+    let r = f.check(&f.opts());
+    must_have(&r, code::COMMIT_AUTH);
+    assert!(!r.has(code::COMMIT_BELOW_FLOOR), "{}", r.render_text());
+    exit2(&r);
+}
+
+#[test]
 fn bucket_unreadable_history_below_the_window_is_not_judged() {
     // retain_last 3 reaches below chain_floor: a commit there that cannot be
     // read is not the end of history, and the floor is then not judged.

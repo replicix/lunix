@@ -199,7 +199,10 @@ fn the_binary_refuses_sample_without_deep_and_prints_no_url_userinfo() {
     // A URL that does not parse: whatever the message says, not its secret;
     // a secret with `/` included (AWS secret keys have them).
     for (url, secrets) in [
-        ("ftp://AKIAUSER:s3cretpw@host/bucket", ["s3cretpw", "AKIAUSER"]),
+        (
+            "ftp://AKIAUSER:s3cretpw@host/bucket",
+            ["s3cretpw", "AKIAUSER"],
+        ),
         ("ftp://AKIAUSER:s3cr/etpw@host/bucket", ["etpw", "AKIAUSER"]),
     ] {
         let out = run(&["--bucket", url, "--volume", vol]);
