@@ -50,7 +50,7 @@ use crate::stack::{
     attach_backend, create_volume, effective_space, lock_volume, open_volume, probe_volume,
     read_pins_unlocked, unlock, AttachCredential, AttachProgress, AttachStep, BackendAttach,
     CreateParams, DetachMode, DetachSettings, FastRecheck, LeaseMode, LeaseSetup, OpenParams,
-    Remote, RemoteEngine, RemoteShared, StackError, StallWatchdog, VolumeStack,
+    Remote, RemoteEngine, StackError, StallWatchdog, VolumeStack,
 };
 use crate::{fsio, lock};
 
@@ -1488,9 +1488,6 @@ impl Daemon {
         let Slot::Attached(live) = std::mem::take(&mut *g) else {
             return Err(err(ErrorCode::Internal, "slot changed"));
         };
-        // No handle of the remote half may outlive the release: the volume's
-        // `LOCK` is free when this call answers.
-        drop(shared);
         Self::finish_detach(&p.name, *live, &self.gc_status);
         match res {
             Ok(()) => Ok(Response::Detached { outcome }),
@@ -2168,7 +2165,7 @@ impl Daemon {
     /// Test hook: the remote half of an attached or detaching volume (a test
     /// registers a pre-release step or reads the mode cell).
     #[cfg(feature = "testsupport")]
-    pub fn remote_of(&self, name: &str) -> Option<Arc<RemoteShared>> {
+    pub fn remote_of(&self, name: &str) -> Option<Arc<crate::stack::RemoteShared>> {
         let slot = self.slot(name);
         let g = lock(&slot);
         match &*g {

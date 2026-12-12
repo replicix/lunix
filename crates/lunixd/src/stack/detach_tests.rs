@@ -116,8 +116,9 @@ fn detach_publishes_the_final_cut_then_releases() {
     assert_eq!(final_seq, a.stack.engine.tip().0 .0, "and it is the tip");
     assert!(lease_of(&a.stack).released, "the lease is released");
     drop(a);
+    // `post` dropped the tier, so nothing but the stack held `LOCK`.
     let freed = crate::testsupport::wait_unlocked(&w.tv.voldir);
-    eprintln!("LOCK freed after {freed:?}");
+    assert!(freed < Duration::from_secs(2), "LOCK freed after {freed:?}");
     let b = attach_backend(request(&w, LeaseMode::Normal)).expect("a normal attach after release");
     read_chunks(&b.stack, 3);
 }
