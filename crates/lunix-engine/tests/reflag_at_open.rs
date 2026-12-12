@@ -1,0 +1,170 @@
+//! Carry 68: the segments the GC's condemned list names are flagged in the
+//! index again by the time `Engine::open` returns. The destager runs only at
+//! a cut, so no dedup lookup can come first.
+
+mod common;
+
+use std::sync::Arc;
+
+use common::*;
+use lunix_engine::{Engine, EngineDeps, OpenError};
+use lunix_format::gcfile::Condemned;
+use lunix_format::{SegId, TimeMs};
+use lunix_gc::{CondemnedEntry, CondemnedList, ObjectRef};
+use lunix_iface::index::ChunkIndex;
+use lunix_iface::store::GcStateStore;
+use lunix_iface::{Error, Result};
+use lunix_testkit::{
+    FlatOverlay, JournalMode, MemIndex, MemJournal, MemSpace, MemSpaceConfig, MemStore,
+};
+
+const CS: u32 = 16 << 10;
+
+/// A volume with one sealed segment: the stopped volume and that segment.
+fn volume_with_a_segment() -> (Vol, SegId) {
+    let mut v = Vol::create(CS, 64, 2, JournalMode::Mixed(13));
+    let mut r = v.open().map_err(|e| e.0).expect("open");
+    assert!(r.write(0, 0, &pattern(1, CS as usize), false).is_ok());
+    assert!(r.flush(0).is_ok());
+    r.engine.commit_now(true).expect("commit");
+    let mut segs = Vec::new();
+    r.index
+        .iter_entries(&mut |e| segs.push(e.hint.seg))
+        .expect("entries");
+    let seg = *segs.first().expect("a segment is indexed");
+    let p = r.stop();
+    v.absorb(p, 2);
+    (v, seg)
+}
+
+fn list_naming(seg: SegId) -> Condemned {
+    let mut l = CondemnedList::default();
+    l.entries.insert(
+        ObjectRef::Segment(seg),
+        CondemnedEntry {
+            condemned_at: TimeMs(1),
+            bytes: 1,
+        },
+    );
+    l.to_file().expect("encode")
+}
+
+/// Stores `list` as the volume's condemned list, flags nothing.
+fn store_list(v: &mut Vol, list: &Condemned) {
+    let r = v.open().map_err(|e| e.0).expect("open to store the list");
+    assert!(
+        r.index.condemned().expect("condemned").is_empty(),
+        "no flag before the list is stored"
+    );
+    r.store.store_condemned(list).expect("store list");
+    let p = r.stop();
+    v.absorb(p, 3);
+}
+
+#[test]
+fn a_listed_segment_is_flagged_when_the_open_returns() {
+    let (mut v, seg) = volume_with_a_segment();
+    store_list(&mut v, &list_naming(seg));
+    let r = v.open().map_err(|e| e.0).expect("restart");
+    assert_eq!(
+        r.index.condemned().expect("condemned"),
+        vec![seg],
+        "flagged before any cut can destage"
+    );
+}
+
+#[test]
+fn an_undecodable_list_opens_and_flags_nothing() {
+    let (mut v, seg) = volume_with_a_segment();
+    let mut bad = list_naming(seg);
+    bad.body.truncate(bad.body.len() - 1);
+    store_list(&mut v, &bad);
+    let r = v.open().map_err(|e| e.0).expect("the open succeeds");
+    assert!(r.index.condemned().expect("condemned").is_empty());
+}
+
+/// The store, but its condemned list cannot be read.
+struct Unreadable(MemStore);
+
+impl GcStateStore for Unreadable {
+    fn load_condemned(&self) -> Result<Option<Condemned>> {
+        Err(Error::invalid("condemned list unreadable"))
+    }
+    fn store_condemned(&self, list: &Condemned) -> Result<()> {
+        self.0.store_condemned(list)
+    }
+    fn put_evidence(&self, pass: u64, lines: &[u8]) -> Result<()> {
+        self.0.put_evidence(pass, lines)
+    }
+    fn evidence_passes(&self) -> Result<Vec<u64>> {
+        self.0.evidence_passes()
+    }
+    fn delete_evidence(&self, pass: u64) -> Result<bool> {
+        self.0.delete_evidence(pass)
+    }
+    fn seed_pass_floor(&self, high: u64) {
+        self.0.seed_pass_floor(high);
+    }
+    fn next_pass(&self) -> Result<u64> {
+        self.0.next_pass()
+    }
+}
+
+#[test]
+fn a_list_that_cannot_be_read_fails_the_open() {
+    let (v, _seg) = volume_with_a_segment();
+    let store = MemStore::from_image(&v.store);
+    let index = Arc::new(MemIndex::from_image(store.mem_ids(), &v.index));
+    let journal = Arc::new(MemJournal::from_image(&v.journal));
+    journal.set_completion_mode(v.jcfg.mode);
+    let space = MemSpace::new(
+        MemSpaceConfig::new(v.space_capacity).headroom(256 << 20),
+        v.clock.clone(),
+    );
+    let g = GStore {
+        inner: store.clone(),
+        checks: Arc::clone(&v.checks),
+        faults: Arc::clone(&v.read_faults),
+    };
+    let ext = Arc::clone(&v.ext);
+    let deps = EngineDeps {
+        dir: Arc::new(store.clone()),
+        segments: Arc::new(g.clone()),
+        packs: Arc::new(g.clone()),
+        commits: Arc::new(g.clone()),
+        checkpoint: Arc::new(store.clone()),
+        pins: Arc::new(store.clone()),
+        gc_state: Arc::new(Unreadable(store.clone())),
+        floor: v.floor.clone(),
+        journal: Arc::new(GJournal {
+            inner: Arc::clone(&journal),
+            checks: Arc::clone(&v.checks),
+        }),
+        overlay: Arc::new(FlatOverlay::new(u64::from(CS) / BLOCK)),
+        index: Arc::new(GIndex(Arc::clone(&index), Arc::clone(&v.persist_faults))),
+        extents: Arc::clone(&ext),
+        commit_codec: Arc::clone(&v.commit_codec),
+        space: space.clone(),
+        clock: v.clock.clone(),
+        maps: Arc::new(FlatOpener {
+            codec: ext,
+            packs: Arc::new(g.clone()),
+            id_len: v.id_len,
+            dirty_cap: v.dirty_cap,
+            walk_faults: Arc::clone(&v.walk_faults),
+        }),
+        destager: Arc::new(FaultyDestager {
+            fail: Arc::clone(&v.destage_fault),
+        }),
+        collector: None,
+        authority: Arc::clone(&v.authority),
+        observer: Arc::clone(&v.observer),
+        pressure: v.pressure.clone(),
+        hooks: v.hooks.clone(),
+    };
+    match Engine::open(v.config(), deps) {
+        Err(OpenError::Store(_)) => {}
+        Err(e) => panic!("another error: {e}"),
+        Ok(_) => panic!("the open must fail"),
+    }
+}

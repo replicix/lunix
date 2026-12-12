@@ -610,6 +610,17 @@ impl Engine {
         let points = Points::new(Arc::clone(&deps.hooks));
         let collector = deps.collector.take();
         let rec = recover(&cfg, &deps, &points)?;
+        // Carry 68: the index's condemned flags are re-derived from the GC's
+        // list before anything can look a chunk up for dedup (the destager
+        // runs only at a cut, after this open returns). A crash between the
+        // list write and the flag, or a manifest fallback, loses a flag the
+        // list still names; an extra flag only blocks dedup. A list that
+        // cannot be read fails the open: skipping it would leave the window
+        // open unseen. An undecodable list is lost, as the collector reads it.
+        let listed = lunix_gc::condemned::listed_segments(deps.gc_state.load_condemned()?.as_ref());
+        if !listed.is_empty() {
+            deps.index.mark_condemned_all(&listed)?;
+        }
         let stats = Arc::new(Counters::default());
         if let Some(s) = &rec.stats {
             stats.restore(s);
