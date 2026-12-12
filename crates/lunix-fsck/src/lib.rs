@@ -74,6 +74,7 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+mod bucket;
 mod chain;
 pub mod code;
 mod containers;
@@ -91,6 +92,7 @@ mod state;
 
 use std::path::{Path, PathBuf};
 
+pub use bucket::{check_bucket, BucketOptions};
 pub use report::{
     CategoryBytes, Finding, Ratios, RepairAction, Report, Severity, Stats, PER_CODE_CAP,
 };
