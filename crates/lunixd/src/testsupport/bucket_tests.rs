@@ -25,16 +25,19 @@ fn builder(parent: &std::path::Path) -> VolumeBuilder {
         .manual()
 }
 
-/// Writes `chunks` chunks and cuts once.
-fn fill(stack: &VolumeStack, chunks: u64) {
+/// Writes `chunks` chunks and cuts, `cuts` times over.
+fn fill(stack: &VolumeStack, chunks: u64, cuts: u64) {
     let mut d = Driver::new(stack).expect("driver");
-    for c in 0..chunks {
-        let st = d.write(0, c * (16 << 10), &payload(7 + c, 16 << 10), false);
-        assert!(st.is_ok(), "write {c}: {st:?}");
-    }
-    match stack.engine.commit_now(true).expect("cut") {
-        lunix_engine::CommitOutcome::Committed { .. } => {}
-        other => panic!("not committed: {other:?}"),
+    for k in 0..cuts {
+        for c in 0..chunks {
+            let at = (k * chunks + c) * (16 << 10);
+            let st = d.write(0, at, &payload(7 + k * chunks + c, 16 << 10), false);
+            assert!(st.is_ok(), "write {c}: {st:?}");
+        }
+        match stack.engine.commit_now(true).expect("cut") {
+            lunix_engine::CommitOutcome::Committed { .. } => {}
+            other => panic!("not committed: {other:?}"),
+        }
     }
 }
 
@@ -331,7 +334,7 @@ fn the_production_live_set_is_what_the_add_copied() {
         let bucket = TestBucket::new();
         let opts = BackendOpts {
             ack_plain: true,
-            prefill: Some(Arc::new(|s: &VolumeStack| fill(s, 8))),
+            prefill: Some(Arc::new(|s: &VolumeStack| fill(s, 8, 3))),
             ..BackendOpts::default()
         };
         let vol = builder(scratch.path())
@@ -358,6 +361,7 @@ fn the_production_live_set_is_what_the_add_copied() {
         let runs = want(live.runs.keys().map(|i| paths::index_run(*i)).collect());
         assert!(!segs.is_empty(), "{mode:?}: segments are live");
         assert!(!packs.is_empty(), "{mode:?}: map packs are live");
+        assert!(!runs.is_empty(), "{mode:?}: index runs are live");
         assert_eq!(in_bucket(KeyKind::Segments), segs, "{mode:?}: segments");
         assert_eq!(in_bucket(KeyKind::Packs), packs, "{mode:?}: packs");
         assert_eq!(in_bucket(KeyKind::Runs), runs, "{mode:?}: runs");
