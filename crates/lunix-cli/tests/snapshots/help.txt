@@ -3,15 +3,18 @@ Command line client of lunixd
 Usage: lunix [OPTIONS] <COMMAND>
 
 Commands:
-  volume  Create and list volumes
-  attach  Attach a volume and expose it as /dev/lunix/NAME
-  detach  Detach a volume
-  status  Show one volume's status, or every volume's
-  resize  Grow a volume
-  space   Show or change a volume's space policy
-  gc      Run a garbage-collection pass, a dry run, or show the collector state
-  fsck    Check (and repair) a detached volume offline
-  key     List and change the key slots of a detached volume
+  volume   Create and list volumes
+  attach   Attach a volume and expose it as /dev/lunix/NAME
+  detach   Detach a volume
+  backend  Add a bucket to a local volume, or list a volume's backends
+  mode     Change a volume's durability mode
+  doctor   Probe a bucket: may it be an authority, and how fast is it
+  status   Show one volume's status, or every volume's
+  resize   Grow a volume
+  space    Show or change a volume's space policy
+  gc       Run a garbage-collection pass, a dry run, or show the collector state
+  fsck     Check (and repair) a detached volume offline
+  key      List and change the key slots of a detached volume
 
 Options:
       --socket <PATH>  The control socket of lunixd [default: /run/lunix/ctl.sock]
@@ -28,6 +31,9 @@ Exit codes:
   5  no space
   6  downgrade, wrong key, rollback or fork (the credential or history does not match)
   7  journal damage found and the attach asked to refuse
+  8  bucket unreachable
+  9  lease held by another host (wait with --wait, or see --steal)
+ 10  detach --release did not release the lease (left to expire, or fenced)
 
 Sizes are digits with an optional K, M, G or T suffix (powers of 1024).
 Secrets are read from a terminal prompt, --passphrase-fd or a key file, never from

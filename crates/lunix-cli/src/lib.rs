@@ -10,6 +10,7 @@
 pub mod cli;
 pub mod client;
 pub mod cmd;
+pub mod doctor;
 pub mod error;
 pub mod fsck;
 pub mod key;

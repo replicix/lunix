@@ -1,0 +1,3 @@
+warning: --steal takes a lease that is still live. The other host's unpublished
+commits are lost when it is fenced, and its in-flight bucket deletes may still
+land: this voids the delete fence of that host.

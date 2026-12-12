@@ -30,8 +30,8 @@ impl Client {
         Self::connect_with_timeout(path, DEFAULT_TIMEOUT)
     }
 
-    /// Connects with a reply timeout. `QuiesceAll` is never subject to it
-    /// (the daemon answers after every device has quiesced).
+    /// Connects with a reply timeout. The long calls of [`read_timeout`] are
+    /// never subject to it.
     ///
     /// # Errors
     /// [`CliError::Connect`] with the OS error.
@@ -55,7 +55,7 @@ impl Client {
     /// reply that does not match, `Daemon` for an error response.
     pub fn call(&mut self, req: Request) -> Result<Response, CliError> {
         req.validate().map_err(|e| CliError::Usage(e.to_string()))?;
-        let wait = (!matches!(req, Request::QuiesceAll)).then_some(self.timeout);
+        let wait = read_timeout(&req, self.timeout);
         self.stream
             .set_read_timeout(wait)
             .map_err(|e| CliError::Other(format!("control socket: {e}")))?;
@@ -80,6 +80,21 @@ impl Client {
             Outcome::Ok(r) => Ok(r),
             Outcome::Err(e) => Err(CliError::Daemon(e)),
         }
+    }
+}
+
+/// How long to wait for the reply to `req`: not at all for the calls whose
+/// duration the daemon bounds itself (`QuiesceAll`; the bucket calls that
+/// leave the daemon's call timeout: `backend add`, `volume import`, `detach`,
+/// and `attach --wait`). Everything else waits `timeout`.
+pub fn read_timeout(req: &Request, timeout: Duration) -> Option<Duration> {
+    match req {
+        Request::QuiesceAll
+        | Request::BackendAdd(_)
+        | Request::VolumeImport(_)
+        | Request::Detach(_) => None,
+        Request::Attach(a) if a.wait_ms.is_some() => None,
+        _ => Some(timeout),
     }
 }
 
@@ -110,5 +125,61 @@ fn frame_err(e: FrameError) -> CliError {
             CliError::Protocol("the daemon closed the connection".to_owned())
         }
         other => CliError::Protocol(format!("control socket: {other}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use lunix_iface::ctl::{Attach, BackendAdd, BackendRole, Detach, NameParam, VolumeImport};
+
+    use super::*;
+
+    const T: Duration = Duration::from_secs(5);
+
+    #[test]
+    fn long_calls_wait_without_a_timeout_and_the_rest_with_one() {
+        let add = BackendAdd {
+            name: "v".into(),
+            url: "s3://b/p".into(),
+            id: "main".into(),
+            role: BackendRole::Authority,
+            keep_store: false,
+            ack_plain: false,
+            accept_warnings: false,
+        };
+        let import = VolumeImport {
+            name: "v".into(),
+            url: "s3://b/p".into(),
+            dir: "/d".into(),
+            backend: None,
+            credential: None,
+            force: false,
+        };
+        let detach = Detach::from(NameParam { name: "v".into() });
+        let waiting = Attach {
+            name: "v".into(),
+            wait_ms: Some(1),
+            ..Attach::default()
+        };
+        let plain = Attach {
+            name: "v".into(),
+            ..Attach::default()
+        };
+        for (what, req) in [
+            ("quiesce", Request::QuiesceAll),
+            ("add", Request::BackendAdd(add)),
+            ("import", Request::VolumeImport(import)),
+            ("detach", Request::Detach(detach)),
+            ("attach --wait", Request::Attach(waiting)),
+        ] {
+            assert_eq!(read_timeout(&req, T), None, "{what}");
+        }
+        for (what, req) in [
+            ("list", Request::VolumeList),
+            ("attach", Request::Attach(plain)),
+            ("ls", Request::BackendList(NameParam { name: "v".into() })),
+        ] {
+            assert_eq!(read_timeout(&req, T), Some(T), "{what}");
+        }
     }
 }

@@ -5,8 +5,10 @@ use std::io::{self, Write};
 use lunix_format::local::FreeFloor;
 use lunix_format::local::OnFull;
 use lunix_iface::ctl::{
-    Attached, GcPressure, SpaceBody, SpaceFigures, ThrottleStatus, VolumeCreated, VolumeMode,
-    VolumeState, VolumeStatusBody, VolumeSummary,
+    AttachCase, Attached, BackendAdded, BackendRole, BackendRow, BackendRowState, DetachBody,
+    GcPressure, ImportIndex, ModeApplied, ModeKind, ScanSummary, SpaceBody, SpaceFigures,
+    ThrottleStatus, VolumeCreated, VolumeImported, VolumeMode, VolumeState, VolumeStatusBody,
+    VolumeSummary, VolumeTier,
 };
 use lunix_iface::gc::{GcPassSummary, GcState, GcStatusSnapshot, RefsState};
 use lunix_iface::space::ThrottleState;
@@ -145,6 +147,198 @@ pub fn attached(out: &mut dyn Write, name: &str, a: &Attached) -> io::Result<()>
         } else {
             ""
         }
+    )?;
+    if a.lease_epoch.is_none() && a.case.is_none() {
+        return Ok(());
+    }
+    let mut line = String::from("backend:");
+    if let Some(e) = a.lease_epoch {
+        line.push_str(&format!(" lease epoch {e}"));
+    }
+    if let Some(c) = a.case {
+        line.push_str(&format!(", reconcile {}", case_name(c)));
+    }
+    if a.rounds > 0 {
+        line.push_str(&format!(" ({} rounds)", a.rounds));
+    }
+    writeln!(out, "{line}")?;
+    if a.set_aside_bytes > 0 {
+        writeln!(
+            out,
+            "backend: set aside {} of this host's unpublished commits",
+            size_with_bytes(a.set_aside_bytes)
+        )?;
+    }
+    Ok(())
+}
+
+fn case_name(c: AttachCase) -> &'static str {
+    match c {
+        AttachCase::Same => "same",
+        AttachCase::Backlog => "backlog",
+        AttachCase::Adopt => "adopt",
+        AttachCase::Diverged => "diverged",
+        AttachCase::Stale => "stale",
+    }
+}
+
+/// `detach` result. The line starts `detached NAME` in every case.
+pub fn detached(out: &mut dyn Write, name: &str, o: Option<&DetachBody>) -> io::Result<()> {
+    let name = sanitize(name);
+    match o {
+        None => writeln!(out, "detached {name}"),
+        Some(DetachBody::Released { final_seq }) => {
+            writeln!(out, "detached {name}; lease released at commit {final_seq}")
+        }
+        Some(DetachBody::LeftToExpire {
+            reason,
+            unpublished_bytes,
+        }) => writeln!(
+            out,
+            "detached {name}; the lease was left to expire ({}; {} not published)",
+            sanitize(reason),
+            size_with_bytes(*unpublished_bytes)
+        ),
+        Some(DetachBody::Fenced) => {
+            writeln!(out, "detached {name}; the lease was fenced by another host")
+        }
+        Some(DetachBody::Held) => {
+            writeln!(out, "detached {name}; the lease is held by another host")
+        }
+    }
+}
+
+/// True when the detach released the lease, or had none to release.
+pub fn released(o: Option<&DetachBody>) -> bool {
+    matches!(o, None | Some(DetachBody::Released { .. }))
+}
+
+fn tier_name(t: VolumeTier) -> &'static str {
+    match t {
+        VolumeTier::Store => "a full local store",
+        VolumeTier::Cache => "a cache of the bucket",
+    }
+}
+
+/// `backend add` result.
+pub fn backend_added(out: &mut dyn Write, name: &str, a: &BackendAdded) -> io::Result<()> {
+    writeln!(
+        out,
+        "added backend {} to {}: the local store is {}, authority epoch {}{}",
+        sanitize(&a.id),
+        sanitize(name),
+        tier_name(a.tier),
+        a.epoch,
+        if a.evicting { ", evicting" } else { "" }
+    )
+}
+
+fn row_state(s: BackendRowState) -> &'static str {
+    match s {
+        BackendRowState::Joining => "joining",
+        BackendRowState::CatchingUp => "catching-up",
+        BackendRowState::InSync => "in-sync",
+        BackendRowState::Draining => "draining",
+        BackendRowState::Removed => "removed",
+    }
+}
+
+fn role_name(r: BackendRole) -> &'static str {
+    match r {
+        BackendRole::Authority => "authority",
+        BackendRole::Mirror => "mirror",
+    }
+}
+
+/// `backend ls` result.
+pub fn backend_list(out: &mut dyn Write, rows: &[BackendRow]) -> io::Result<()> {
+    if rows.is_empty() {
+        return writeln!(out, "no backends");
+    }
+    let w = rows
+        .iter()
+        .map(|r| sanitize(&r.id).len())
+        .max()
+        .unwrap_or(2)
+        .max(2);
+    writeln!(
+        out,
+        "{:<w$}  {:<9}  {:<11}  {:<9}  URL",
+        "ID", "ROLE", "STATE", "AUTHORITY"
+    )?;
+    for r in rows {
+        writeln!(
+            out,
+            "{:<w$}  {:<9}  {:<11}  {:<9}  {}",
+            sanitize(&r.id),
+            role_name(r.role),
+            row_state(r.state),
+            if r.authority { "yes" } else { "no" },
+            sanitize(&r.url)
+        )?;
+    }
+    Ok(())
+}
+
+/// `volume import` result.
+pub fn imported(out: &mut dyn Write, name: &str, v: &VolumeImported) -> io::Result<()> {
+    writeln!(
+        out,
+        "imported volume {} (uuid {}, {}, tip commit {}); the local store is {}",
+        sanitize(name),
+        sanitize(&v.uuid),
+        mode_name(v.mode),
+        v.tip_seq,
+        tier_name(v.tier)
+    )?;
+    match v.index {
+        ImportIndex::Lazy => writeln!(
+            out,
+            "the index loads in the background; gc waits until it is whole"
+        ),
+    }
+}
+
+/// `mode` result.
+pub fn mode_applied(
+    out: &mut dyn Write,
+    name: &str,
+    mode: ModeKind,
+    applied: ModeApplied,
+) -> io::Result<()> {
+    let m = match mode {
+        ModeKind::Async => "async",
+        ModeKind::Local => "local",
+        ModeKind::Sync => "sync",
+        ModeKind::WriteThrough => "write-through",
+    };
+    let when = match applied {
+        ModeApplied::Now => "now",
+        ModeApplied::NextAttach => "at the next attach",
+    };
+    writeln!(out, "mode of {} is {m} ({when})", sanitize(name))
+}
+
+fn scan_summary(out: &mut dyn Write, s: &ScanSummary) -> io::Result<()> {
+    writeln!(out, "remote scan:")?;
+    kv(out, "map packs", &s.packs.to_string())?;
+    kv(out, "index runs", &s.runs.to_string())?;
+    kv(
+        out,
+        "commits",
+        &s.commits
+            .map_or_else(|| "not finished".to_owned(), |c| c.to_string()),
+    )?;
+    kv(out, "gc evidence", &s.evidence.to_string())?;
+    kv(out, "unknown keys", &s.unknown.to_string())?;
+    kv(
+        out,
+        "complete",
+        if s.complete {
+            "yes"
+        } else {
+            "no (a listing did not reach its end)"
+        },
     )
 }
 
@@ -436,7 +630,11 @@ pub fn gc_summary(out: &mut dyn Write, name: &str, g: &GcPassSummary) -> io::Res
         &format!("{} segments", g.segments_compacted),
     )?;
     kv(out, freed, &format_bytes(g.bytes_freed))?;
-    kv(out, moved, &format_bytes(g.bytes_moved))
+    kv(out, moved, &format_bytes(g.bytes_moved))?;
+    match &g.scan {
+        Some(s) => scan_summary(out, s),
+        None => Ok(()),
+    }
 }
 
 /// `gc --status` result.

@@ -4,8 +4,9 @@ use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use lunix_format::local::{FreeFloor, OnFull};
-use lunix_iface::ctl::{Compress, JournalDamagePolicy, VolumeMode};
+use lunix_iface::ctl::{BackendRole, Compress, JournalDamagePolicy, ModeKind, VolumeMode};
 
+use crate::doctor::DoctorArgs;
 use crate::fsck::FsckArgs;
 use crate::key::KeyArgs;
 use crate::parse::{
@@ -26,6 +27,9 @@ Exit codes:
   5  no space
   6  downgrade, wrong key, rollback or fork (the credential or history does not match)
   7  journal damage found and the attach asked to refuse
+  8  bucket unreachable
+  9  lease held by another host (wait with --wait, or see --steal)
+ 10  detach --release did not release the lease (left to expire, or fenced)
 
 Sizes are digits with an optional K, M, G or T suffix (powers of 1024).
 Secrets are read from a terminal prompt, --passphrase-fd or a key file, never from
@@ -58,7 +62,13 @@ pub enum Command {
     /// Attach a volume and expose it as /dev/lunix/NAME.
     Attach(AttachArgs),
     /// Detach a volume.
-    Detach(NameArg),
+    Detach(DetachArgs),
+    /// Add a bucket to a local volume, or list a volume's backends.
+    Backend(BackendArgs),
+    /// Change a volume's durability mode.
+    Mode(ModeCmdArgs),
+    /// Probe a bucket: may it be an authority, and how fast is it.
+    Doctor(DoctorArgs),
     /// Show one volume's status, or every volume's.
     Status(StatusArgs),
     /// Grow a volume.
@@ -95,6 +105,8 @@ pub enum VolumeCommand {
     Create(CreateArgs),
     /// List the volumes the daemon knows.
     List(ListArgs),
+    /// Make a local volume from a bucket.
+    Import(ImportArgs),
 }
 
 /// The three mode flags, mutually exclusive.
@@ -268,6 +280,206 @@ pub struct AttachArgs {
     /// cannot be walked (audited by the daemon).
     #[arg(long)]
     pub allow_unverifiable_fork: bool,
+
+    /// Volume with a backend: wait for a held lease or an unreachable bucket
+    /// for DUR (default with no value: the lease ttl plus two clock-skew
+    /// allowances, 110s at the daemon's defaults)
+    #[arg(
+        long,
+        value_name = "DUR",
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = DEFAULT_WAIT,
+        value_parser = parse_duration_ms,
+    )]
+    pub wait: Option<u64>,
+
+    /// takes a lease that is still live; the other host's unpublished commits are lost when it is fenced, and its in-flight bucket deletes may still land: this voids the delete fence of that host (needs --yes)
+    #[arg(long, conflicts_with = "reclaim")]
+    pub steal: bool,
+
+    /// takes back this host's own unexpired lease using the local record; voids the delete fence of the previous run of this host
+    #[arg(long)]
+    pub reclaim: bool,
+
+    /// Confirms --steal after its consequence is printed (a terminal answer alone does not).
+    #[arg(long)]
+    pub yes: bool,
+}
+
+/// What `--wait` alone means, as a duration the parser reads.
+pub const DEFAULT_WAIT: &str = "110s";
+
+/// `lunix detach`
+#[derive(Debug, Args)]
+pub struct DetachArgs {
+    /// The volume name.
+    pub name: String,
+
+    /// exit non-zero unless the lease was released (exit 10 when it was left to expire or fenced)
+    #[arg(long, conflicts_with = "no_wait")]
+    pub release: bool,
+
+    /// does not publish the final commit and does not release the lease; the lease expires on its own
+    #[arg(long)]
+    pub no_wait: bool,
+}
+
+/// `lunix backend ...`
+#[derive(Debug, Args)]
+pub struct BackendArgs {
+    /// The backend action.
+    #[command(subcommand)]
+    pub command: BackendCommand,
+}
+
+/// The `backend` actions.
+#[derive(Debug, Subcommand)]
+pub enum BackendCommand {
+    /// Add a bucket to a local volume (the credentials come from the daemon's environment).
+    Add(BackendAddArgs),
+    /// List the backends of a volume's newest CONFIG (no bucket call).
+    Ls(BackendLsArgs),
+}
+
+/// The role a backend is added with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum RoleArg {
+    /// Holds the authority.
+    Authority,
+    /// A mirror (not supported yet; the daemon says so).
+    Mirror,
+}
+
+impl From<RoleArg> for BackendRole {
+    fn from(r: RoleArg) -> Self {
+        match r {
+            RoleArg::Authority => Self::Authority,
+            RoleArg::Mirror => Self::Mirror,
+        }
+    }
+}
+
+/// `lunix backend add`
+#[derive(Debug, Args)]
+pub struct BackendAddArgs {
+    /// The volume name.
+    pub name: String,
+
+    /// The bucket, s3://BUCKET[/PREFIX]; it carries no credentials.
+    pub url: String,
+
+    /// The backend id (letters, digits, `.`, `_`, `-`).
+    #[arg(long, value_name = "ID", default_value = "main")]
+    pub id: String,
+
+    /// The role of the backend.
+    #[arg(long, value_enum, value_name = "ROLE", default_value = "authority")]
+    pub role: RoleArg,
+
+    /// Accept the warnings of the add's preflight (separate from --yes).
+    #[arg(long)]
+    pub accept_warnings: bool,
+
+    /// keeps a full local replica; evicts nothing; cannot be changed back without phase 5
+    #[arg(long)]
+    pub keep_store: bool,
+
+    /// Answer the plain-volume warning without a terminal (needed when stdin is not one).
+    #[arg(long)]
+    pub yes: bool,
+}
+
+/// `lunix backend ls`
+#[derive(Debug, Args)]
+pub struct BackendLsArgs {
+    /// The volume name.
+    pub name: String,
+
+    /// Print JSON instead of a table.
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// `lunix volume import`
+#[derive(Debug, Args)]
+pub struct ImportArgs {
+    /// The new volume's name.
+    pub name: String,
+
+    /// The bucket, s3://BUCKET[/PREFIX]; it carries no credentials.
+    pub url: String,
+
+    /// The directory that will hold the volume (made absolute here).
+    #[arg(long, value_name = "DIR")]
+    pub dir: PathBuf,
+
+    /// The backend id the volume gets (the daemon's default, main, when absent).
+    #[arg(long, value_name = "ID")]
+    pub backend: Option<String>,
+
+    /// A key file the daemon reads to unlock the volume.
+    #[arg(long, value_name = "FILE", conflicts_with_all = ["passphrase", "passphrase_fd"])]
+    pub key_file: Option<PathBuf>,
+
+    /// The unlock passphrase.
+    #[command(flatten)]
+    pub pass: PassphraseArgs,
+
+    /// The key fingerprint you expect, 32 lowercase hex digits.
+    #[arg(long, value_name = "HEX")]
+    pub fingerprint: Option<String>,
+
+    /// imports a volume whose CONFIG says it is detached from its backends (needs --yes)
+    #[arg(long)]
+    pub force: bool,
+
+    /// Confirms --force after its consequence is printed (a terminal answer alone does not).
+    #[arg(long)]
+    pub yes: bool,
+}
+
+/// The durability modes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum ModeWord {
+    /// Publish behind the local commit.
+    Async,
+    /// No backend.
+    Local,
+    /// Phase 3: the daemon answers unsupported.
+    Sync,
+    /// Phase 3: the daemon answers unsupported.
+    WriteThrough,
+}
+
+impl From<ModeWord> for ModeKind {
+    fn from(m: ModeWord) -> Self {
+        match m {
+            ModeWord::Async => Self::Async,
+            ModeWord::Local => Self::Local,
+            ModeWord::Sync => Self::Sync,
+            ModeWord::WriteThrough => Self::WriteThrough,
+        }
+    }
+}
+
+/// `lunix mode`
+#[derive(Debug, Args)]
+pub struct ModeCmdArgs {
+    /// The volume name.
+    pub name: String,
+
+    /// The mode wanted.
+    #[arg(value_enum, value_name = "MODE")]
+    pub mode: ModeWord,
+
+    /// async only: the publish interval, such as 30s (the daemon's default when absent).
+    #[arg(long, value_name = "T", value_parser = parse_duration_ms)]
+    pub interval: Option<u64>,
+
+    /// async only: the most bytes that may be committed locally and not yet published, such as 1G (the daemon's default when absent).
+    #[arg(long, value_name = "SIZE", value_parser = parse_size)]
+    pub max_unsynced: Option<u64>,
 }
 
 /// `lunix status`
@@ -350,6 +562,10 @@ pub struct GcArgs {
     /// Show the collector's state instead of running a pass.
     #[arg(long)]
     pub status: bool,
+
+    /// Volume with a backend: also list the bucket and report what it holds by kind
+    #[arg(long, conflicts_with = "status")]
+    pub remote_scan: bool,
 
     /// Print JSON instead of text.
     #[arg(long)]

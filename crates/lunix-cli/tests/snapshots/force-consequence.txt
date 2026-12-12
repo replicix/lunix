@@ -1,0 +1,2 @@
+warning: --force imports a volume whose CONFIG says it is detached from its
+backends.

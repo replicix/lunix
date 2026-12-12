@@ -37,6 +37,25 @@ impl Env {
         run_with(&self.socket(), args, None, self.dir.path())
     }
 
+    /// Like `run` with extra environment variables for the process.
+    pub fn run_env(&self, args: &[&str], envs: &[(&str, &str)]) -> Out {
+        let mut cmd = Command::new(BIN);
+        cmd.arg("--socket")
+            .arg(self.socket())
+            .args(args)
+            .envs(envs.iter().copied())
+            .current_dir(self.dir.path())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .stdin(Stdio::null());
+        finish(
+            cmd.spawn()
+                .expect("spawn lunix")
+                .wait_with_output()
+                .expect("wait"),
+        )
+    }
+
     pub fn run_stdin(&self, args: &[&str], stdin: &[u8]) -> Out {
         run_with(&self.socket(), args, Some(stdin), self.dir.path())
     }

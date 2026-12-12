@@ -58,5 +58,17 @@ Options:
       --allow-unverifiable-fork
           Attach although the commit chain back to this host's rollback floor cannot be walked (audited by the daemon)
 
+      --wait[=<DUR>]
+          Volume with a backend: wait for a held lease or an unreachable bucket for DUR (default with no value: the lease ttl plus two clock-skew allowances, 110s at the daemon's defaults)
+
+      --steal
+          takes a lease that is still live; the other host's unpublished commits are lost when it is fenced, and its in-flight bucket deletes may still land: this voids the delete fence of that host (needs --yes)
+
+      --reclaim
+          takes back this host's own unexpired lease using the local record; voids the delete fence of the previous run of this host
+
+      --yes
+          Confirms --steal after its consequence is printed (a terminal answer alone does not)
+
   -h, --help
           Print help (see a summary with '-h')

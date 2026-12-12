@@ -1,0 +1,904 @@
+//! The bucket commands against the fake control server: request fields, the
+//! `--yes` rules, outcomes and exit codes, and that no credential reaches any
+//! output.
+
+mod common;
+
+use common::{attached, status_body, Env};
+use lunix_iface::ctl::unsupported;
+use lunix_iface::ctl::{
+    Attach, AttachCase, BackendAdd, BackendAdded, BackendRole, BackendRow, BackendRowState,
+    Credential, Detach, DetachBody, ErrorCode, GcRequest, ImportIndex, ModeApplied, ModeKind,
+    ModeRequest, NameParam, Request, Response, ScanSummary, VolumeImport, VolumeImported,
+    VolumeMode, VolumeTier,
+};
+use lunix_iface::gc::GcPassSummary;
+
+fn plain_status(env: &Env, mode: VolumeMode) {
+    env.ok(
+        "VolumeStatus",
+        Response::VolumeStatus(Box::new(status_body("vol1", mode))),
+    );
+}
+
+fn added(env: &Env) {
+    env.ok(
+        "BackendAdd",
+        Response::BackendAdded(BackendAdded {
+            id: "main".into(),
+            tier: VolumeTier::Cache,
+            epoch: 3,
+            evicting: true,
+        }),
+    );
+}
+
+fn add_req(name: &str) -> BackendAdd {
+    BackendAdd {
+        name: name.into(),
+        url: "s3://bkt/pre".into(),
+        id: "main".into(),
+        role: BackendRole::Authority,
+        keep_store: false,
+        ack_plain: false,
+        accept_warnings: false,
+    }
+}
+
+// ---- attach -------------------------------------------------------------
+
+fn attach_requests(env: &Env) -> Vec<Attach> {
+    env.server
+        .requests()
+        .into_iter()
+        .filter_map(|r| match r {
+            Request::Attach(a) => Some(a),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn attach_wait_steal_reclaim_reach_the_request() {
+    for (args, wait, steal, reclaim) in [
+        (vec!["attach", "vol1"], None, false, false),
+        (
+            vec!["attach", "vol1", "--wait"],
+            Some(110_000),
+            false,
+            false,
+        ),
+        (
+            vec!["attach", "vol1", "--wait=5m"],
+            Some(300_000),
+            false,
+            false,
+        ),
+        (vec!["attach", "vol1", "--reclaim"], None, false, true),
+        (
+            vec!["attach", "vol1", "--steal", "--yes"],
+            None,
+            true,
+            false,
+        ),
+    ] {
+        let env = Env::new();
+        env.ok("Attach", Response::Attached(attached()));
+        let o = env.run(&args);
+        assert_eq!(o.code, 0, "{args:?}: {}", o.stderr);
+        let reqs = attach_requests(&env);
+        assert_eq!(reqs.len(), 1, "{args:?}");
+        let a = &reqs[0];
+        assert_eq!(
+            (a.wait_ms, a.steal, a.reclaim, a.floor_override),
+            (wait, steal, reclaim, false),
+            "{args:?}"
+        );
+    }
+}
+
+#[test]
+fn attach_wait_needs_an_equals_for_its_value() {
+    // `--wait 5m` would read 5m as the volume name's neighbour: it is an error.
+    let env = Env::new();
+    env.ok("Attach", Response::Attached(attached()));
+    assert_eq!(env.run(&["attach", "vol1", "--wait", "5m"]).code, 2);
+    assert_eq!(env.run(&["attach", "vol1", "--wait=0s"]).code, 2);
+    assert!(env.server.requests().is_empty());
+}
+
+#[test]
+fn attach_steal_prints_its_consequence_and_needs_yes() {
+    let env = Env::new();
+    env.ok("Attach", Response::Attached(attached()));
+    let o = env.run(&["attach", "vol1", "--steal"]);
+    assert_eq!(o.code, 2, "{}", o.stderr);
+    assert!(
+        o.stderr.contains("voids the delete fence of that host"),
+        "{}",
+        o.stderr
+    );
+    assert!(o.stderr.contains("--steal needs --yes"), "{}", o.stderr);
+    assert_eq!(o.stdout, "");
+    assert!(env.server.requests().is_empty(), "nothing is sent");
+    // With --yes the consequence is still printed, then the call goes.
+    let o = env.run(&["attach", "vol1", "--steal", "--yes"]);
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    assert!(o.stderr.contains("voids the delete fence"), "{}", o.stderr);
+    common::assert_snapshot("steal-consequence.txt", &o.stderr);
+    assert_eq!(attach_requests(&env).len(), 1);
+}
+
+#[test]
+fn attach_steal_is_not_satisfied_by_a_terminal_answer() {
+    // A "y" on stdin does not stand in for --yes.
+    let env = Env::new();
+    env.ok("Attach", Response::Attached(attached()));
+    let o = env.run_stdin(&["attach", "vol1", "--steal"], b"y\n");
+    assert_eq!(o.code, 2, "{}", o.stderr);
+    assert!(env.server.requests().is_empty());
+}
+
+#[test]
+fn attach_steal_and_reclaim_exclude_each_other() {
+    let env = Env::new();
+    let o = env.run(&["attach", "vol1", "--steal", "--reclaim", "--yes"]);
+    assert_eq!(o.code, 2, "{}", o.stderr);
+    assert!(env.server.requests().is_empty());
+}
+
+#[test]
+fn attach_reclaim_needs_no_yes() {
+    let env = Env::new();
+    env.ok("Attach", Response::Attached(attached()));
+    let o = env.run(&["attach", "vol1", "--reclaim"]);
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    assert_eq!(o.stderr, "");
+}
+
+#[test]
+fn attach_renders_the_reconcile_result() {
+    let env = Env::new();
+    let mut a = attached();
+    a.lease_epoch = Some(7);
+    a.case = Some(AttachCase::Diverged);
+    a.set_aside_bytes = 3 << 20;
+    a.rounds = 2;
+    env.ok("Attach", Response::Attached(a));
+    let o = env.run(&["attach", "vol1"]);
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    common::assert_snapshot("attach-backend.txt", &o.stdout);
+}
+
+#[test]
+fn bucket_errors_of_attach_map_to_exit_codes_and_hints() {
+    for (code, exit, hint) in [
+        (ErrorCode::LeaseHeld, 9, Some("--steal")),
+        (ErrorCode::BucketUnreachable, 8, Some("--wait")),
+        (ErrorCode::LeaseStale, 6, None),
+        (ErrorCode::EpochBelowPin, 6, None),
+        (ErrorCode::ClockSkew, 2, None),
+        (ErrorCode::BackendNotConfigured, 2, None),
+    ] {
+        let env = Env::new();
+        env.err("Attach", code, "the daemon says no");
+        let o = env.run(&["attach", "vol1"]);
+        assert_eq!(o.code, exit, "{code:?}");
+        assert!(o.stderr.contains("the daemon says no"), "{}", o.stderr);
+        match hint {
+            Some(h) => assert!(
+                o.stderr.contains("hint:") && o.stderr.contains(h),
+                "{code:?}: {}",
+                o.stderr
+            ),
+            None => assert!(!o.stderr.contains("hint:"), "{code:?}: {}", o.stderr),
+        }
+    }
+}
+
+#[test]
+fn floor_override_is_unsupported_and_has_no_flag() {
+    let env = Env::new();
+    let o = env.run(&["attach", "vol1", "--floor-override"]);
+    assert_eq!(o.code, 2, "{}", o.stderr);
+    assert!(env.server.requests().is_empty());
+    // The daemon's own answer to the reserved wire field is shown verbatim.
+    env.err(
+        "Attach",
+        ErrorCode::Unsupported,
+        unsupported::FLOOR_OVERRIDE,
+    );
+    let o = env.run(&["attach", "vol1"]);
+    assert_eq!(o.code, 2);
+    assert!(
+        o.stderr.contains(unsupported::FLOOR_OVERRIDE),
+        "{}",
+        o.stderr
+    );
+}
+
+// ---- detach -------------------------------------------------------------
+
+fn detach_reply(env: &Env, outcome: Option<DetachBody>) {
+    env.ok("Detach", Response::Detached { outcome });
+}
+
+#[test]
+fn detach_flags_reach_the_request() {
+    for (args, release, no_wait) in [
+        (vec!["detach", "vol1"], true, false),
+        (vec!["detach", "vol1", "--release"], true, false),
+        (vec!["detach", "vol1", "--no-wait"], false, true),
+    ] {
+        let env = Env::new();
+        detach_reply(&env, None);
+        let o = env.run(&args);
+        assert_eq!(o.code, 0, "{args:?}: {}", o.stderr);
+        assert_eq!(
+            env.server.requests(),
+            vec![Request::Detach(Detach {
+                name: "vol1".into(),
+                release,
+                no_wait
+            })],
+            "{args:?}"
+        );
+    }
+    let env = Env::new();
+    assert_eq!(
+        env.run(&["detach", "vol1", "--release", "--no-wait"]).code,
+        2
+    );
+    assert!(env.server.requests().is_empty());
+}
+
+#[test]
+fn detach_release_exits_10_unless_the_lease_was_released() {
+    let left = DetachBody::LeftToExpire {
+        reason: "the bucket stopped answering".into(),
+        unpublished_bytes: 5 << 20,
+    };
+    let cases: Vec<(&str, Option<DetachBody>)> = vec![
+        ("released", Some(DetachBody::Released { final_seq: 42 })),
+        ("left", Some(left)),
+        ("fenced", Some(DetachBody::Fenced)),
+        ("held", Some(DetachBody::Held)),
+    ];
+    for (name, outcome) in cases {
+        let released = matches!(outcome, Some(DetachBody::Released { .. }));
+        let env = Env::new();
+        detach_reply(&env, outcome.clone());
+        let o = env.run(&["detach", "vol1"]);
+        assert_eq!(o.code, 0, "{name} without --release: {}", o.stderr);
+        common::assert_snapshot(&format!("detach-{name}.txt"), &o.stdout);
+        let o = env.run(&["detach", "vol1", "--release"]);
+        assert_eq!(
+            o.code,
+            if released { 0 } else { 10 },
+            "{name}: {}",
+            o.stderr
+        );
+        // The result is printed either way.
+        assert!(
+            o.stdout.starts_with("detached vol1"),
+            "{name}: {}",
+            o.stdout
+        );
+        if !released {
+            assert!(o.stderr.contains("not released"), "{name}: {}", o.stderr);
+        }
+    }
+    // A local volume has no lease: --release is satisfied.
+    let env = Env::new();
+    detach_reply(&env, None);
+    assert_eq!(env.run(&["detach", "vol1", "--release"]).code, 0);
+}
+
+// ---- backend ------------------------------------------------------------
+
+#[test]
+fn backend_add_sends_the_fields_and_prints_the_notice() {
+    let env = Env::new();
+    plain_status(&env, VolumeMode::Integrity);
+    added(&env);
+    let o = env.run(&["backend", "add", "vol1", "s3://bkt/pre"]);
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    assert_eq!(
+        env.server.requests(),
+        vec![
+            Request::VolumeStatus(NameParam {
+                name: "vol1".into()
+            }),
+            Request::BackendAdd(add_req("vol1")),
+        ]
+    );
+    common::assert_snapshot("backend-added.txt", &o.stdout);
+    assert!(o.stderr.contains("integrity.key"), "{}", o.stderr);
+    common::assert_snapshot("key-material-note.txt", &o.stderr);
+
+    let env = Env::new();
+    plain_status(&env, VolumeMode::Encrypted);
+    added(&env);
+    let o = env.run(&[
+        "backend",
+        "add",
+        "vol1",
+        "s3://bkt/pre",
+        "--id",
+        "second",
+        "--keep-store",
+        "--accept-warnings",
+        "--role",
+        "mirror",
+    ]);
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    let want = BackendAdd {
+        id: "second".into(),
+        keep_store: true,
+        accept_warnings: true,
+        role: BackendRole::Mirror,
+        ..add_req("vol1")
+    };
+    assert_eq!(env.server.requests()[1], Request::BackendAdd(want));
+}
+
+#[test]
+fn backend_add_plain_needs_yes_without_a_terminal() {
+    let env = Env::new();
+    plain_status(&env, VolumeMode::Plain);
+    added(&env);
+    // No terminal (stdin is /dev/null) and no --yes: a refusal, nothing added.
+    let o = env.run(&["backend", "add", "vol1", "s3://bkt/pre"]);
+    assert_eq!(o.code, 2, "{}", o.stderr);
+    assert!(o.stderr.contains("needs --yes"), "{}", o.stderr);
+    assert!(
+        o.stderr.contains("corruption only"),
+        "the warning is printed"
+    );
+    assert!(
+        !env.server
+            .requests()
+            .iter()
+            .any(|r| matches!(r, Request::BackendAdd(_))),
+        "no add was sent"
+    );
+    // A piped "y" is not an answer either.
+    let o = env.run_stdin(&["backend", "add", "vol1", "s3://bkt/pre"], b"y\n");
+    assert_eq!(o.code, 2, "{}", o.stderr);
+}
+
+#[test]
+fn backend_add_plain_with_yes_acknowledges_the_warning() {
+    let env = Env::new();
+    plain_status(&env, VolumeMode::Plain);
+    added(&env);
+    let o = env.run(&["backend", "add", "vol1", "s3://bkt/pre", "--yes"]);
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    common::assert_snapshot("plain-backend-warning.txt", o.stderr.trim_end_matches('\n'));
+    let want = BackendAdd {
+        ack_plain: true,
+        ..add_req("vol1")
+    };
+    assert_eq!(env.server.requests()[1], Request::BackendAdd(want));
+    assert!(
+        !o.stderr.contains("integrity.key"),
+        "a plain volume has no key to keep: {}",
+        o.stderr
+    );
+}
+
+#[test]
+fn backend_add_keyed_volumes_need_no_yes() {
+    for mode in [VolumeMode::Integrity, VolumeMode::Encrypted] {
+        let env = Env::new();
+        plain_status(&env, mode);
+        added(&env);
+        let o = env.run(&["backend", "add", "vol1", "s3://bkt/pre"]);
+        assert_eq!(o.code, 0, "{mode:?}: {}", o.stderr);
+        assert!(!o.stderr.contains("corruption only"), "{}", o.stderr);
+        assert_eq!(
+            env.server.requests()[1],
+            Request::BackendAdd(add_req("vol1")),
+            "ack_plain stays false"
+        );
+    }
+}
+
+#[test]
+fn backend_add_mirror_answer_is_shown_verbatim() {
+    let env = Env::new();
+    plain_status(&env, VolumeMode::Integrity);
+    env.err(
+        "BackendAdd",
+        ErrorCode::Unsupported,
+        unsupported::BACKEND_ROLE_MIRROR,
+    );
+    let o = env.run(&["backend", "add", "vol1", "s3://bkt/pre", "--role", "mirror"]);
+    assert_eq!(o.code, 2);
+    assert!(
+        o.stderr.contains(unsupported::BACKEND_ROLE_MIRROR),
+        "{}",
+        o.stderr
+    );
+}
+
+#[test]
+fn urls_with_credentials_are_refused_and_never_echoed() {
+    const CANARY: &str = "canary-9c1e47ab-Qx";
+    for args in [
+        vec![
+            "backend",
+            "add",
+            "vol1",
+            "s3://AKIA:canary-9c1e47ab-Qx@bkt/p",
+        ],
+        vec!["backend", "add", "vol1", "s3://canary-9c1e47ab-Qx@bkt/p"],
+        vec![
+            "volume",
+            "import",
+            "vol2",
+            "s3://AKIA:canary-9c1e47ab-Qx@bkt/p",
+            "--dir",
+            "/d",
+        ],
+    ] {
+        let env = Env::new();
+        plain_status(&env, VolumeMode::Integrity);
+        added(&env);
+        let o = env.run(&args);
+        assert_eq!(o.code, 2, "{args:?}: {}", o.stderr);
+        assert!(o.stderr.contains("credentials"), "{}", o.stderr);
+        assert!(!o.stdout.contains(CANARY) && !o.stderr.contains(CANARY));
+        assert!(env.server.requests().is_empty(), "{args:?}: nothing sent");
+    }
+    // An @ in the path is not userinfo.
+    let env = Env::new();
+    plain_status(&env, VolumeMode::Integrity);
+    added(&env);
+    let o = env.run(&["backend", "add", "vol1", "s3://bkt/a@b"]);
+    assert_eq!(o.code, 0, "{}", o.stderr);
+}
+
+#[test]
+fn backend_ls_prints_a_table_and_json() {
+    let env = Env::new();
+    env.ok(
+        "BackendList",
+        Response::BackendList {
+            backends: vec![
+                BackendRow {
+                    id: "main".into(),
+                    url: "s3://bkt/pre".into(),
+                    role: BackendRole::Authority,
+                    state: BackendRowState::InSync,
+                    authority: true,
+                },
+                BackendRow {
+                    id: "second".into(),
+                    url: "s3://other/x".into(),
+                    role: BackendRole::Mirror,
+                    state: BackendRowState::CatchingUp,
+                    authority: false,
+                },
+            ],
+        },
+    );
+    let o = env.run(&["backend", "ls", "vol1"]);
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    common::assert_snapshot("backend-ls.txt", &o.stdout);
+    let j = env.run(&["backend", "ls", "vol1", "--json"]);
+    let v: serde_json::Value = serde_json::from_str(&j.stdout).expect("json");
+    assert_eq!(v.as_array().map(Vec::len), Some(2), "{}", j.stdout);
+    assert_eq!(
+        env.server.requests()[0],
+        Request::BackendList(NameParam {
+            name: "vol1".into()
+        })
+    );
+    env.ok("BackendList", Response::BackendList { backends: vec![] });
+    assert_eq!(env.run(&["backend", "ls", "vol1"]).stdout, "no backends\n");
+}
+
+// ---- volume import ------------------------------------------------------
+
+fn imported(env: &Env) {
+    env.ok(
+        "VolumeImport",
+        Response::VolumeImported(VolumeImported {
+            uuid: "11111111-2222-3333-4444-555555555555".into(),
+            tip_seq: 42,
+            mode: VolumeMode::Integrity,
+            tier: VolumeTier::Cache,
+            index: ImportIndex::Lazy,
+        }),
+    );
+}
+
+fn import_requests(env: &Env) -> Vec<VolumeImport> {
+    env.server
+        .requests()
+        .into_iter()
+        .filter_map(|r| match r {
+            Request::VolumeImport(i) => Some(i),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn import_sends_the_fields() {
+    let env = Env::new();
+    imported(&env);
+    let o = env.run(&["volume", "import", "vol2", "s3://bkt/pre", "--dir", "rel/d"]);
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    common::assert_snapshot("volume-imported.txt", &o.stdout);
+    let d = env.dir.path().display();
+    assert_eq!(
+        import_requests(&env),
+        vec![VolumeImport {
+            name: "vol2".into(),
+            url: "s3://bkt/pre".into(),
+            dir: format!("{d}/rel/d"),
+            backend: None,
+            credential: None,
+            force: false,
+        }]
+    );
+
+    let env = Env::new();
+    imported(&env);
+    let fp = "ab".repeat(16);
+    let o = env.run(&[
+        "volume",
+        "import",
+        "vol2",
+        "s3://bkt/pre",
+        "--dir",
+        "/d",
+        "--backend",
+        "second",
+        "--key-file",
+        "k.key",
+        "--fingerprint",
+        &fp,
+    ]);
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    let d = env.dir.path().display();
+    let reqs = import_requests(&env);
+    assert_eq!(reqs[0].backend.as_deref(), Some("second"));
+    assert_eq!(
+        reqs[0].credential,
+        Some(Credential {
+            passphrase: None,
+            key_file: Some(format!("{d}/k.key")),
+            fingerprint: Some(fp),
+            mode: None,
+        })
+    );
+}
+
+#[test]
+fn import_force_prints_its_consequence_and_needs_yes() {
+    let env = Env::new();
+    imported(&env);
+    let args = [
+        "volume",
+        "import",
+        "vol2",
+        "s3://bkt/pre",
+        "--dir",
+        "/d",
+        "--force",
+    ];
+    let o = env.run(&args);
+    assert_eq!(o.code, 2, "{}", o.stderr);
+    assert!(
+        o.stderr.contains("CONFIG says it is detached from its"),
+        "{}",
+        o.stderr
+    );
+    assert!(o.stderr.contains("--force needs --yes"), "{}", o.stderr);
+    assert!(env.server.requests().is_empty());
+    let o = env.run_stdin(&args, b"y\n");
+    assert_eq!(
+        o.code, 2,
+        "a terminal-style answer is not --yes: {}",
+        o.stderr
+    );
+    let mut with_yes = args.to_vec();
+    with_yes.push("--yes");
+    let o = env.run(&with_yes);
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    common::assert_snapshot("force-consequence.txt", &o.stderr);
+    assert!(import_requests(&env)[0].force);
+}
+
+#[test]
+fn import_passphrase_reaches_the_daemon_and_no_output() {
+    const CANARY: &str = "canary-3d58f0aa-Lm";
+    let env = Env::new();
+    imported(&env);
+    let o = env.run_stdin(
+        &[
+            "volume",
+            "import",
+            "vol2",
+            "s3://bkt/pre",
+            "--dir",
+            "/d",
+            "--passphrase-fd",
+            "0",
+        ],
+        CANARY.as_bytes(),
+    );
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    let reqs = import_requests(&env);
+    let secret = reqs[0]
+        .credential
+        .as_ref()
+        .and_then(|c| c.passphrase.as_ref())
+        .expect("passphrase on the wire");
+    assert_eq!(secret.expose(), CANARY.as_bytes());
+    assert!(!o.stdout.contains(CANARY) && !o.stderr.contains(CANARY));
+    assert!(
+        !format!("{:?}", env.server.requests()).contains(CANARY),
+        "Debug redacts"
+    );
+}
+
+// ---- mode ---------------------------------------------------------------
+
+#[test]
+fn mode_words_and_flags_reach_the_request() {
+    for (args, want) in [
+        (
+            vec![
+                "mode",
+                "vol1",
+                "async",
+                "--interval",
+                "30s",
+                "--max-unsynced",
+                "1G",
+            ],
+            ModeRequest {
+                name: "vol1".into(),
+                mode: ModeKind::Async,
+                interval_ms: Some(30_000),
+                max_unsynced: Some(1 << 30),
+            },
+        ),
+        (
+            vec!["mode", "vol1", "async"],
+            ModeRequest {
+                name: "vol1".into(),
+                mode: ModeKind::Async,
+                interval_ms: None,
+                max_unsynced: None,
+            },
+        ),
+        (
+            vec!["mode", "vol1", "local"],
+            ModeRequest {
+                name: "vol1".into(),
+                mode: ModeKind::Local,
+                interval_ms: None,
+                max_unsynced: None,
+            },
+        ),
+        (
+            vec!["mode", "vol1", "write-through"],
+            ModeRequest {
+                name: "vol1".into(),
+                mode: ModeKind::WriteThrough,
+                interval_ms: None,
+                max_unsynced: None,
+            },
+        ),
+    ] {
+        let env = Env::new();
+        env.ok(
+            "Mode",
+            Response::Mode {
+                mode: want.mode,
+                applied: ModeApplied::NextAttach,
+            },
+        );
+        let o = env.run(&args);
+        assert_eq!(o.code, 0, "{args:?}: {}", o.stderr);
+        assert_eq!(env.server.requests(), vec![Request::Mode(want)], "{args:?}");
+        assert!(o.stdout.contains("at the next attach"), "{}", o.stdout);
+    }
+}
+
+#[test]
+fn mode_unsupported_answers_are_shown_verbatim() {
+    for (word, text) in [
+        ("sync", unsupported::MODE_SYNC),
+        ("write-through", unsupported::MODE_WRITE_THROUGH),
+        ("local", unsupported::MODE_LOCAL_WITH_BACKEND),
+    ] {
+        let env = Env::new();
+        env.err("Mode", ErrorCode::Unsupported, text);
+        let o = env.run(&["mode", "vol1", word]);
+        assert_eq!(o.code, 2, "{word}");
+        assert!(o.stderr.contains(text), "{word}: {}", o.stderr);
+        assert!(o.stderr.contains("unsupported"), "{}", o.stderr);
+    }
+}
+
+#[test]
+fn mode_flags_apply_to_async_only() {
+    let env = Env::new();
+    for args in [
+        ["mode", "vol1", "local", "--interval", "5s"],
+        ["mode", "vol1", "sync", "--max-unsynced", "1G"],
+    ] {
+        let o = env.run(&args);
+        assert_eq!(o.code, 2, "{args:?}: {}", o.stderr);
+    }
+    assert_eq!(env.run(&["mode", "vol1", "bogus"]).code, 2);
+    assert!(env.server.requests().is_empty());
+}
+
+// ---- gc --remote-scan ---------------------------------------------------
+
+#[test]
+fn gc_remote_scan_is_sent_and_reported() {
+    let env = Env::new();
+    let pass = GcPassSummary {
+        pass: 3,
+        scan: Some(ScanSummary {
+            packs: 4,
+            runs: 5,
+            commits: Some(6),
+            evidence: 7,
+            unknown: 1,
+            complete: true,
+        }),
+        ..GcPassSummary::default()
+    };
+    env.ok("Gc", Response::Gc(pass));
+    let o = env.run(&["gc", "vol1", "--remote-scan"]);
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    common::assert_snapshot("gc-remote-scan.txt", &o.stdout);
+    assert_eq!(
+        env.server.requests(),
+        vec![Request::Gc(GcRequest {
+            name: "vol1".into(),
+            dry_run: false,
+            remote_scan: true,
+        })]
+    );
+    let j = env.run(&["gc", "vol1", "--remote-scan", "--json"]);
+    assert!(j.stdout.contains("\"scan\""), "{}", j.stdout);
+    // An unfinished listing says so.
+    let pass = GcPassSummary {
+        scan: Some(ScanSummary {
+            commits: None,
+            complete: false,
+            ..ScanSummary::default()
+        }),
+        ..GcPassSummary::default()
+    };
+    env.ok("Gc", Response::Gc(pass));
+    let o = env.run(&["gc", "vol1", "--remote-scan"]);
+    assert!(o.stdout.contains("not finished"), "{}", o.stdout);
+    assert!(o.stdout.contains("did not reach its end"), "{}", o.stdout);
+    // Without the flag no scan is asked for and none is printed.
+    let env = Env::new();
+    env.ok("Gc", Response::Gc(GcPassSummary::default()));
+    let o = env.run(&["gc", "vol1"]);
+    assert!(!o.stdout.contains("remote scan"), "{}", o.stdout);
+    assert!(matches!(&env.server.requests()[0], Request::Gc(g) if !g.remote_scan));
+    assert_eq!(
+        env.run(&["gc", "vol1", "--remote-scan", "--status"]).code,
+        2
+    );
+}
+
+#[test]
+fn gc_dry_run_with_a_backend_shows_the_daemons_refusal() {
+    let env = Env::new();
+    env.err(
+        "Gc",
+        ErrorCode::Unsupported,
+        unsupported::GC_DRY_RUN_WITH_BACKEND,
+    );
+    let o = env.run(&["gc", "vol1", "--dry-run"]);
+    assert_eq!(o.code, 2);
+    assert!(
+        o.stderr.contains(unsupported::GC_DRY_RUN_WITH_BACKEND),
+        "{}",
+        o.stderr
+    );
+}
+
+// ---- doctor -------------------------------------------------------------
+
+#[test]
+fn doctor_exits_2_for_a_bad_target_and_a_refused_one() {
+    let env = Env::new();
+    // Parse failure: nothing is reported, nothing is sent to the daemon.
+    let o = env.run(&["doctor", "http://bucket/x"]);
+    assert_eq!(o.code, 2, "{}", o.stderr);
+    assert_eq!(o.stdout, "");
+    assert!(o.stderr.contains("must start with s3://"), "{}", o.stderr);
+    // A refused connection: the run cannot finish.
+    let o = env.run_env(
+        &[
+            "doctor",
+            "s3://bkt/p?region=r&endpoint=http://127.0.0.1:9&allow_http=1",
+        ],
+        &[
+            ("LUNIX_S3_DOCTOR_ACCESS_KEY_ID", "AKIDSENTINEL000"),
+            ("LUNIX_S3_DOCTOR_SECRET_ACCESS_KEY", "SECRETSENTINEL000"),
+        ],
+    );
+    assert_eq!(o.code, 2, "{}{}", o.stdout, o.stderr);
+    assert!(env.server.requests().is_empty(), "doctor needs no daemon");
+}
+
+// ---- no credential in any output ---------------------------------------
+
+#[test]
+fn sentinel_credentials_in_the_environment_reach_no_output() {
+    const SENTINELS: [&str; 3] = ["AKIDSENTINEL111", "SECRETSENTINEL111", "TOKENSENTINEL111"];
+    let envs = [
+        ("LUNIX_S3_MAIN_ACCESS_KEY_ID", SENTINELS[0]),
+        ("LUNIX_S3_MAIN_SECRET_ACCESS_KEY", SENTINELS[1]),
+        ("LUNIX_S3_MAIN_SESSION_TOKEN", SENTINELS[2]),
+        ("LUNIX_S3_DOCTOR_ACCESS_KEY_ID", SENTINELS[0]),
+        ("LUNIX_S3_DOCTOR_SECRET_ACCESS_KEY", SENTINELS[1]),
+        ("LUNIX_S3_DOCTOR_SESSION_TOKEN", SENTINELS[2]),
+        ("AWS_ACCESS_KEY_ID", SENTINELS[0]),
+        ("AWS_SECRET_ACCESS_KEY", SENTINELS[1]),
+    ];
+    let commands: Vec<Vec<&str>> = vec![
+        vec!["backend", "add", "vol1", "s3://bkt/pre", "--yes"],
+        vec!["backend", "ls", "vol1"],
+        vec!["backend", "ls", "vol1", "--json"],
+        vec!["volume", "import", "vol2", "s3://bkt/pre", "--dir", "/d"],
+        vec!["attach", "vol1", "--wait", "--reclaim"],
+        vec!["detach", "vol1", "--release"],
+        vec!["mode", "vol1", "async"],
+        vec!["gc", "vol1", "--remote-scan"],
+        vec![
+            "doctor",
+            "s3://bkt/p?endpoint=http://127.0.0.1:9&allow_http=1&region=r",
+        ],
+        vec!["doctor", "http://bkt"],
+        vec!["--help"],
+        vec!["attach", "--help"],
+        vec!["backend", "add", "--help"],
+        vec!["doctor", "--help"],
+    ];
+    let mut ran = 0;
+    for args in &commands {
+        let env = Env::new();
+        plain_status(&env, VolumeMode::Integrity);
+        added(&env);
+        env.ok("Attach", Response::Attached(attached()));
+        detach_reply(&env, Some(DetachBody::Released { final_seq: 1 }));
+        env.ok("BackendList", Response::BackendList { backends: vec![] });
+        imported(&env);
+        env.ok(
+            "Mode",
+            Response::Mode {
+                mode: ModeKind::Async,
+                applied: ModeApplied::Now,
+            },
+        );
+        env.ok("Gc", Response::Gc(GcPassSummary::default()));
+        let o = env.run_env(args, &envs);
+        for s in SENTINELS {
+            assert!(
+                !o.stdout.contains(s) && !o.stderr.contains(s),
+                "{args:?} printed a credential"
+            );
+        }
+        // A daemon that fails does not make the CLI echo them either.
+        ran += 1;
+    }
+    assert_eq!(ran, commands.len());
+}

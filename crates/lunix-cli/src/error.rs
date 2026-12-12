@@ -10,6 +10,8 @@ pub const EXIT_OK: u8 = 0;
 pub const EXIT_GENERIC: u8 = 1;
 /// Exit code: a usage error.
 pub const EXIT_USAGE: u8 = 2;
+/// Exit code: `detach --release` ended without releasing the lease.
+pub const EXIT_NOT_RELEASED: u8 = 10;
 
 /// Why a command failed. Never carries a secret: messages name fields, not
 /// values.
@@ -33,6 +35,10 @@ pub enum CliError {
     /// The daemon refused the request (exit by code).
     #[error("{}", sanitize(&.0.message))]
     Daemon(CtlError),
+    /// `detach --release` finished the detach but the lease was not released
+    /// (exit 10).
+    #[error("{0}")]
+    NotReleased(String),
     /// Anything else (exit 1).
     #[error("{0}")]
     Other(String),
@@ -43,6 +49,7 @@ impl CliError {
     pub fn exit_code(&self) -> u8 {
         match self {
             Self::Usage(_) => EXIT_USAGE,
+            Self::NotReleased(_) => EXIT_NOT_RELEASED,
             Self::Daemon(e) => e.code.exit_code(),
             Self::Connect { .. } | Self::Protocol(_) | Self::Other(_) => EXIT_GENERIC,
         }
@@ -54,6 +61,7 @@ impl CliError {
         match self {
             Self::Daemon(e) => code_name(e.code),
             Self::Usage(_) => "usage",
+            Self::NotReleased(_) => "not_released",
             _ => "error",
         }
     }
@@ -118,6 +126,15 @@ pub fn attach_hint(code: ErrorCode, name: &str) -> Option<String> {
         ErrorCode::JournalDamage => Some(format!(
             "run `lunix fsck {name}` to inspect the journal, or attach with --on-journal-damage wipe to discard the damaged tail"
         )),
+        ErrorCode::LeaseHeld => Some(
+            "another host holds a live lease: attach again with --wait to wait for it to expire, \
+             or take it with --steal (read `lunix attach --help` for what that voids)"
+                .to_owned(),
+        ),
+        ErrorCode::BucketUnreachable => Some(
+            "the bucket did not answer: attach again with --wait to keep trying for a while"
+                .to_owned(),
+        ),
         ErrorCode::Downgrade | ErrorCode::WrongKmk => Some(
             "check the key file or passphrase, and --credential-mode (a passphrase for an integrity volume needs --credential-mode integrity)"
                 .to_owned(),
@@ -139,6 +156,22 @@ mod tests {
         (ErrorCode::BackendNotConfigured, "backend_not_configured", 2),
         (ErrorCode::ClockSkew, "clock_skew", 2),
     ];
+
+    #[test]
+    fn not_released_is_exit_10() {
+        let e = CliError::NotReleased("x".into());
+        assert_eq!(e.exit_code(), 10);
+        assert_eq!(e.class(), "not_released");
+    }
+
+    #[test]
+    fn lease_held_and_unreachable_get_a_hint() {
+        let h = attach_hint(ErrorCode::LeaseHeld, "v").expect("lease_held hint");
+        assert!(h.contains("--wait") && h.contains("--steal"), "{h}");
+        let h = attach_hint(ErrorCode::BucketUnreachable, "v").expect("unreachable hint");
+        assert!(h.contains("--wait"), "{h}");
+        assert_eq!(attach_hint(ErrorCode::Busy, "v"), None);
+    }
 
     #[test]
     fn bucket_codes_have_names_and_exit_codes() {
