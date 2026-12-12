@@ -549,12 +549,11 @@ fn kills_at_every_reaper_point_on_the_real_tier_converge_with_the_oracle() {
 }
 
 /// O13 and design row 36: a segment the tier condemned in this tenure is
-/// never evicted (the mark). The mark is memory only: after a restart it is
-/// gone, and until M16 gives the evictor the condemned list the segment can be
-/// evicted. That is waste and never a loss: the door proves the object by a
-/// HEAD first, the record is written, and the invariant holds without any
-/// exemption; the K5 HEAD of the collector re-records it. This test pins both
-/// halves, so M16's skip set flips only the second.
+/// never evicted (the mark). The mark is memory only and is gone after a
+/// restart, so the daemon seeds the persisted condemned list into the new
+/// tier's marks before its evictor starts (M16 run F, `seed_delete_marks`):
+/// the second half of this test flips from "the evictor takes it (waste, not
+/// loss)" to "the evictor still skips it".
 #[test]
 fn the_evictor_skips_a_condemned_segment_and_a_restart_loses_the_mark_safely() {
     use lunix_cache::evict::{Evidence, Role, SegmentConfig, SegmentEvictor};
@@ -595,17 +594,20 @@ fn the_evictor_skips_a_condemned_segment_and_a_restart_loses_the_mark_safely() {
     // A restart: the mark is gone.
     bed = bed.restart();
     assert!(!bed.tier.is_condemned(victim), "the mark is memory only");
+    // The daemon's step: the persisted condemned list is the skip set.
+    assert_eq!(bed.tier.seed_delete_marks([victim]), 1);
+    assert!(bed.tier.is_condemned(victim), "the seed is the mark again");
     evictor(&bed)
         .evict(u64::MAX)
         .expect("pass after the restart");
     assert!(
-        !bed.is_local(victim),
-        "until M16 the evictor takes it (waste, not loss)"
+        bed.is_local(victim),
+        "a seeded segment is not evicted after a restart"
     );
+    assert!(bed.in_bucket(victim), "and the bucket still holds it");
     assert!(
-        bed.in_bucket(victim),
-        "the object was proven by a HEAD first"
+        !bed.recorded(victim),
+        "nothing was recorded for a segment that stayed"
     );
-    assert!(bed.recorded(victim), "and recorded when it left the disk");
     assert!(bed.invariant(&[]).is_empty(), "no exemption is needed");
 }
