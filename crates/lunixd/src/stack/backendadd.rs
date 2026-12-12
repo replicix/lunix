@@ -172,6 +172,11 @@ impl AddState {
         *lock(&self.hold) = hold;
     }
 
+    /// The initial hold of a held open, once (the attach path takes it).
+    pub(super) fn take_hold(&self) -> Option<ControlHold> {
+        lock(&self.hold).take()
+    }
+
     /// True once an add ran to its end on this open.
     pub fn is_finished(&self) -> bool {
         lock(&self.finished).is_some()

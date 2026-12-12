@@ -1,0 +1,860 @@
+//! Tests of the attach with a bucket (M16 run C): the order of the flow, the
+//! typed errors, the teardown rules (T1: stop the renewer, drop the lease,
+//! never release) and the clock probe, over the fault-store bucket.
+//!
+//! `cargo test -p lunixd --features testsupport --lib stack::attach`
+
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use lunix_format::commit::Commit;
+use lunix_format::{paths, CommitSeq, CryptoMode, TimeMs};
+use lunix_iface::crypto::CommitCodec;
+use lunix_iface::ctl::ErrorCode;
+use lunix_iface::sync::FenceState;
+use lunix_s3fault::{ClockOffset, OpKind, OpRecord};
+use lunix_sync::lease::AuditEvent;
+
+use super::*;
+use crate::testsupport::{
+    payload, BackendOpts, BackendVolume, Driver, HostBucket, HostId, KeyKind, Scratch, TestBucket,
+    TestVolume, VolumeBuilder,
+};
+
+fn builder(parent: &Path) -> VolumeBuilder {
+    VolumeBuilder::new(parent)
+        .mode(CryptoMode::Integrity)
+        .chunk_size(16 << 10)
+        .size_bytes(4 << 20)
+        .small_journal(4)
+        .manual()
+}
+
+struct NullAudit;
+
+impl AuditSink for NullAudit {
+    fn record(&self, _event: &AuditEvent) -> lunix_iface::Result<()> {
+        Ok(())
+    }
+}
+
+/// A clock whose monotonic time can be pushed forward: a host that was paused,
+/// or whose lease ran out while it was away.
+struct JumpClock {
+    jump_ns: AtomicU64,
+}
+
+impl JumpClock {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            jump_ns: AtomicU64::new(0),
+        })
+    }
+
+    fn jump(&self, by: Duration) {
+        self.jump_ns.fetch_add(
+            u64::try_from(by.as_nanos()).expect("a short jump"),
+            Ordering::SeqCst,
+        );
+    }
+}
+
+impl Clock for JumpClock {
+    fn now(&self) -> TimeMs {
+        SystemClock.now()
+    }
+
+    fn monotonic(&self) -> Duration {
+        SystemClock.monotonic() + Duration::from_nanos(self.jump_ns.load(Ordering::SeqCst))
+    }
+
+    fn sleep(&self, d: Duration) {
+        SystemClock.sleep(d);
+    }
+}
+
+/// A short lease so that a renewer's life shows in a test: a renewal every
+/// 500 ms, a validity of 15 s.
+fn lease_constants() -> LeaseConfig {
+    LeaseConfig {
+        ttl: Duration::from_secs(20),
+        renew: Duration::from_millis(500),
+        skew_allowance: Duration::from_secs(5),
+        fence_grace: Duration::from_secs(2),
+    }
+}
+
+/// A volume whose backend add ran on host 0 and whose stack was dropped: the
+/// lease is still in the bucket (nothing released it) and host 0's own record
+/// proves it is the host's.
+struct World {
+    _scratch: Scratch,
+    bucket: TestBucket,
+    tv: TestVolume,
+    host: HostBucket,
+    clock: Arc<dyn Clock>,
+    /// The CONFIG's slot.
+    slot: CommitSeq,
+}
+
+/// `unpublished_chunks` acknowledged writes are left in the journal.
+fn world(name: &str, unpublished_chunks: u64) -> World {
+    world_with(name, unpublished_chunks, false)
+}
+
+/// As [`world`]; with `backlog` the writes are cut into a commit that the
+/// bucket refused (a publisher that could not reach it), so the volume has a
+/// local commit above the bucket's tip (reconcile case (b)).
+fn world_with(name: &str, unpublished_chunks: u64, backlog: bool) -> World {
+    let scratch = Scratch::new(name);
+    let bucket = TestBucket::new();
+    let vol = builder(scratch.path())
+        .with_backend(&bucket, HostId(0), BackendOpts::default())
+        .expect("the add");
+    let BackendVolume {
+        tv,
+        stack,
+        host,
+        clock,
+        slot,
+    } = vol;
+    if backlog {
+        refuse_commits(&host);
+    }
+    if unpublished_chunks > 0 {
+        let mut d = Driver::new(&stack).expect("driver");
+        for c in 0..unpublished_chunks {
+            let st = d.write(0, c * (16 << 10), &payload(40 + c, 16 << 10), true);
+            assert!(st.is_ok(), "write {c}: {st:?}");
+        }
+    }
+    if backlog {
+        stack.engine.commit_now(true).expect("the cut");
+    }
+    drop(stack);
+    if backlog {
+        host.store().clear();
+    }
+    let host = host.with_config(|c| c.call_cap = Duration::from_secs(1));
+    World {
+        _scratch: scratch,
+        bucket,
+        tv,
+        host,
+        clock,
+        slot,
+    }
+}
+
+/// The host's commit PUTs are refused (403, not transient).
+fn refuse_commits(host: &HostBucket) {
+    host.store().script(
+        OpKind::Put,
+        "commits/",
+        lunix_s3fault::Calls::Every,
+        lunix_s3fault::Fault::Status(403),
+    );
+}
+
+fn request(w: &World, mode: LeaseMode) -> BackendAttach {
+    let probe = probe_volume(&w.tv.voldir, &w.tv.credential()).expect("probe");
+    let mut op = w.tv.params();
+    op.clock = Some(Arc::clone(&w.clock));
+    let lease = LeaseSetup {
+        owner: w.host.owner(),
+        config: lease_constants(),
+        own: w.host.own().clone(),
+        audit: Arc::new(NullAudit),
+    };
+    let mut a = BackendAttach::new(op, probe, Arc::new(w.host.clone()), lease);
+    a.mode = mode;
+    a.poll = Duration::from_millis(100);
+    a
+}
+
+fn attach_ok(w: &World) -> BackendAttached {
+    attach_backend(request(w, LeaseMode::Reclaim)).expect("the attach")
+}
+
+fn lease_puts(w: &World) -> usize {
+    w.bucket
+        .ops_of(KeyKind::Lease)
+        .iter()
+        .filter(|r| r.kind == OpKind::Put && r.applied)
+        .count()
+}
+
+/// The lease object as the bucket holds it, decoded.
+fn lease_now(w: &World) -> lunix_format::lease::Lease {
+    let meta = probe_volume(&w.tv.voldir, &w.tv.credential())
+        .expect("probe")
+        .unlocked
+        .crypto()
+        .meta()
+        .clone();
+    let backend = w
+        .host
+        .open(
+            "main",
+            "s3://test-bucket/vol",
+            BackendKind::Data,
+            Arc::clone(&w.clock),
+        )
+        .expect("backend")
+        .for_volume(&w.tv.uuid);
+    let key = backend.volume_key(&paths::lease()).expect("key");
+    let got = backend.get(&key, 1024).expect("the lease object");
+    meta.open_lease(&got.body).expect("the lease opens")
+}
+
+fn code_of(e: &AttachBackendError) -> ErrorCode {
+    e.ctl().code
+}
+
+fn expect_err(r: Result<BackendAttached, AttachBackendError>, what: &str) -> AttachBackendError {
+    match r {
+        Ok(_) => panic!("{what}: the attach succeeded"),
+        Err(e) => e,
+    }
+}
+
+fn is_applied_put(r: &OpRecord, k: KeyKind) -> bool {
+    r.kind == OpKind::Put && r.applied && KeyKind::of(&r.key) == k
+}
+
+#[test]
+fn attach_with_backend_order() {
+    let w = world("c-order", 0);
+    let before = w.bucket.ops().len();
+    let a = attach_ok(&w);
+    let ops: Vec<_> = w.bucket.ops().into_iter().skip(before).collect();
+    let lease_cas = ops
+        .iter()
+        .position(|r| is_applied_put(r, KeyKind::Lease))
+        .expect("the lease CAS");
+    let epoch_put = ops
+        .iter()
+        .position(|r| is_applied_put(r, KeyKind::Commits))
+        .expect("the EPOCH PUT");
+    // P1 reads only: nothing is written before the lease.
+    assert!(
+        ops[..lease_cas].iter().all(|r| !r.kind.is_mutation()),
+        "a write before the lease CAS: {:?}",
+        &ops[..lease_cas]
+    );
+    assert!(
+        ops[..lease_cas]
+            .iter()
+            .any(|r| matches!(r.kind, OpKind::List | OpKind::Head | OpKind::Get)),
+        "the tip was looked up before the lease"
+    );
+    assert!(lease_cas < epoch_put, "the lease comes before the EPOCH");
+    // Between the lease and the EPOCH: backlog objects, commits and renewals
+    // only, and no delete anywhere in an attach (I12).
+    assert!(
+        ops.iter()
+            .all(|r| !matches!(r.kind, OpKind::Delete | OpKind::DeleteBatch)),
+        "an attach deletes nothing"
+    );
+    assert!(
+        ops[lease_cas + 1..epoch_put]
+            .iter()
+            .filter(|r| r.kind.is_mutation())
+            .all(|r| matches!(
+                KeyKind::of(&r.key),
+                KeyKind::Commits
+                    | KeyKind::Segments
+                    | KeyKind::Packs
+                    | KeyKind::Runs
+                    | KeyKind::Lease
+            )),
+        "only backlog objects, commits and renewals between the lease and the EPOCH"
+    );
+    // No local cut before the confirm: the local tip is this attach's EPOCH,
+    // one slot above the CONFIG (nothing was unpublished).
+    assert_eq!(a.epoch_slot, w.slot.next().expect("next slot"));
+    assert_eq!(a.stack.store.tip().expect("tip"), Some(a.epoch_slot));
+    let bytes = lunix_iface::store::CommitStore::get(&a.stack.store, a.epoch_slot)
+        .expect("the epoch commit");
+    let codec: Arc<dyn CommitCodec> = a.stack.crypto.meta().clone();
+    assert!(matches!(
+        codec.open_commit(a.epoch_slot, &bytes).expect("opens"),
+        Commit::Epoch(_)
+    ));
+    let remote = a.stack.remote.as_ref().expect("a remote part");
+    assert_eq!(AuthorityState::epoch(remote.authority()).0, a.lease_epoch);
+    assert_eq!(AuthorityState::fence(remote.authority()), FenceState::Live);
+    assert_eq!(a.stack.index.dedup_scope(), a.lease_epoch);
+}
+
+/// The wrappers the engine opened over are armed, the authority last (the
+/// fence reads `Claiming` from that moment on), and the tier is the segment
+/// store.
+#[test]
+fn the_open_arms_the_wrappers_in_order() {
+    let w = world("c-arm", 0);
+    let a = attach_ok(&w);
+    let sw = &a.stack.add.switches;
+    let (pins, pressure, observer, authority) = (
+        sw.pins.armed_at().expect("pins armed"),
+        sw.pressure.armed_at().expect("pressure armed"),
+        sw.observer.armed_at().expect("observer armed"),
+        sw.authority.armed_at().expect("authority armed"),
+    );
+    assert!(
+        authority > pins && authority > pressure && authority > observer,
+        "the authority is armed last"
+    );
+    let remote = a.stack.remote.as_ref().expect("remote");
+    assert!(lunix_iface::store::SegmentStore::has_remote_tier(
+        remote.tier()
+    ));
+    assert!(
+        remote.tier_is_armed(),
+        "the engine's segment and pack readers forward to the tier"
+    );
+}
+
+#[test]
+fn one_clock_is_enforced() {
+    let w = world("c-clock", 0);
+    let a = attach_ok(&w);
+    let auth = a.stack.remote.as_ref().expect("remote").authority();
+    assert!(
+        std::ptr::addr_eq(Arc::as_ptr(auth.clock()), Arc::as_ptr(&a.stack.clock)),
+        "the lease runs on the engine's clock"
+    );
+    assert!(
+        std::ptr::addr_eq(Arc::as_ptr(&a.stack.clock), Arc::as_ptr(&w.clock)),
+        "and that is the clock the attach was given"
+    );
+    let built = w.host.built();
+    let caps: Vec<_> = built.iter().rev().take(2).collect();
+    assert!(
+        caps.iter()
+            .any(|(k, c)| *k == BackendKind::Lease && *c <= Duration::from_secs(10)),
+        "a lease client with a call cap of 10 s or less: {built:?}"
+    );
+}
+
+#[test]
+fn an_unconfigured_backend_is_refused_before_any_request() {
+    let w = world("c-notconf", 0);
+    let before = w.bucket.ops().len();
+    let mut a = request(&w, LeaseMode::Reclaim);
+    a.probe.backend.as_mut().expect("backend").id = "nowhere".into();
+    let e = expect_err(attach_backend(a), "unconfigured backend");
+    assert_eq!(code_of(&e), ErrorCode::BackendNotConfigured, "{e}");
+    assert_eq!(w.bucket.ops().len(), before, "no request left");
+}
+
+#[test]
+fn attach_refuses_zero_unsynced_max() {
+    let w = world("c-zero", 0);
+    let before = w.bucket.ops().len();
+    let mut a = request(&w, LeaseMode::Reclaim);
+    a.probe.json.commit.unsynced_max = 0;
+    let e = expect_err(attach_backend(a), "zero unsynced_max");
+    assert_eq!(code_of(&e), ErrorCode::Invalid, "{e}");
+    assert_eq!(w.bucket.ops().len(), before, "no request left");
+}
+
+// ------------------------------------------------------------ clock probe
+
+#[test]
+fn attach_refuses_clock_skew() {
+    let w = world("c-skew", 0);
+    let before = w.bucket.ops().len();
+    // A host an hour ahead of the bucket.
+    w.host
+        .set_clock_offset(Some(ClockOffset::Ahead(Duration::from_secs(3600))));
+    let e = expect_err(attach_backend(request(&w, LeaseMode::Reclaim)), "skew");
+    assert_eq!(code_of(&e), ErrorCode::ClockSkew, "{e}");
+    assert!(
+        matches!(e, AttachBackendError::ClockSkew { .. }),
+        "the typed skew error: {e:?}"
+    );
+    assert_eq!(
+        w.bucket.ops().len(),
+        before,
+        "the probe runs before the first bucket request of the attach"
+    );
+    // Within the allowance the same host attaches.
+    w.host
+        .set_clock_offset(Some(ClockOffset::Ahead(Duration::from_secs(1))));
+    attach_ok(&w);
+}
+
+/// A clock that cannot be read is a refusal, never "assume fine".
+#[derive(Debug)]
+struct NoClock(HostBucket);
+
+impl BackendFactory for NoClock {
+    fn configured(&self, id: &str) -> bool {
+        self.0.configured(id)
+    }
+
+    fn open(
+        &self,
+        id: &str,
+        url: &str,
+        kind: BackendKind,
+        clock: Arc<dyn Clock>,
+    ) -> Result<Backend, FactoryError> {
+        self.0.open(id, url, kind, clock)
+    }
+
+    fn runtime(&self) -> Result<tokio::runtime::Handle, FactoryError> {
+        self.0.runtime()
+    }
+
+    fn server_time_ms(
+        &self,
+        id: &str,
+        _url: &str,
+        _clock: Arc<dyn Clock>,
+    ) -> Result<i64, FactoryError> {
+        Err(FactoryError::NoStaticCredentials { id: id.to_owned() })
+    }
+}
+
+#[test]
+fn an_unreadable_bucket_clock_refuses_the_attach() {
+    let w = world("c-noclock", 0);
+    let before = w.bucket.ops().len();
+    let mut a = request(&w, LeaseMode::Reclaim);
+    a.factory = Arc::new(NoClock(w.host.clone()));
+    let e = expect_err(attach_backend(a), "unreadable clock");
+    assert_eq!(code_of(&e), ErrorCode::ClockSkew, "{e}");
+    assert!(
+        matches!(e, AttachBackendError::ClockUnreadable { .. }),
+        "{e:?}"
+    );
+    assert_eq!(w.bucket.ops().len(), before, "no request left");
+}
+
+// ------------------------------------------------- lease and bucket waits
+
+#[test]
+fn a_held_lease_is_typed_and_waiting_checks_cancel() {
+    let w = world("c-held", 0);
+    // Normal mode: this host's own live lease is held without the reclaim.
+    let e = expect_err(attach_backend(request(&w, LeaseMode::Normal)), "held");
+    assert_eq!(code_of(&e), ErrorCode::LeaseHeld, "{e}");
+
+    // With a wait the attach polls in slices and a cancel ends it at the next
+    // slice boundary, long before the wait bound.
+    let mut a = request(&w, LeaseMode::Normal);
+    a.wait = Some(Duration::from_secs(60));
+    let progress = Arc::clone(&a.progress);
+    let t0 = Instant::now();
+    let canceller = {
+        let progress = Arc::clone(&progress);
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(400));
+            progress.cancel();
+        })
+    };
+    let e = expect_err(attach_backend(a), "cancelled wait");
+    canceller.join().expect("canceller");
+    assert!(matches!(e, AttachBackendError::Cancelled), "{e:?}");
+    assert_eq!(code_of(&e), ErrorCode::Busy);
+    assert!(
+        t0.elapsed() < Duration::from_secs(10),
+        "the cancel ended the wait in slices: {:?}",
+        t0.elapsed()
+    );
+    let (step, waited) = progress.snapshot();
+    assert_eq!(step, AttachStep::Lease);
+    assert!(
+        waited >= Duration::from_millis(200),
+        "it waited: {waited:?}"
+    );
+    // A cancel before the lease CAS holds nothing (T0): the lease is as it was.
+    assert!(!lease_now(&w).released);
+}
+
+#[test]
+fn attach_bucket_unreachable_waits_and_fails_typed() {
+    let w = world("c-unreach", 0);
+    // Every request of this host fails with a transient status.
+    w.host.store().script(
+        lunix_s3fault::Select::Any,
+        "",
+        lunix_s3fault::Calls::Every,
+        lunix_s3fault::Fault::Status(503),
+    );
+    let before = lease_puts(&w);
+    let mut a = request(&w, LeaseMode::Reclaim);
+    a.wait = Some(Duration::from_millis(1500));
+    let progress = Arc::clone(&a.progress);
+    let t0 = Instant::now();
+    let e = expect_err(attach_backend(a), "unreachable");
+    let took = t0.elapsed();
+    assert_eq!(code_of(&e), ErrorCode::BucketUnreachable, "{e}");
+    assert!(
+        took >= Duration::from_millis(1400),
+        "the wait bound is honoured: {took:?}"
+    );
+    assert!(
+        took < Duration::from_secs(30),
+        "and not exceeded by much: {took:?}"
+    );
+    assert!(progress.snapshot().1 >= Duration::from_millis(1000));
+    assert_eq!(lease_puts(&w), before, "no lease was taken");
+    // Without a wait it answers at once.
+    let t1 = Instant::now();
+    let e = expect_err(attach_backend(request(&w, LeaseMode::Reclaim)), "no wait");
+    assert_eq!(code_of(&e), ErrorCode::BucketUnreachable, "{e}");
+    assert!(t1.elapsed() < Duration::from_secs(20), "{:?}", t1.elapsed());
+    // The slot is free: the bucket comes back and the attach goes through.
+    w.host.store().clear();
+    attach_ok(&w);
+}
+
+// ------------------------------------------------------------ the lease
+
+/// A lease below the chain's newest epoch (a restored backup) is typed and
+/// names the by-hand recovery.
+#[test]
+fn lease_stale_names_recovery() {
+    let w = world("c-stale", 0);
+    let backend = w
+        .host
+        .open(
+            "main",
+            "s3://test-bucket/vol",
+            BackendKind::Data,
+            Arc::clone(&w.clock),
+        )
+        .expect("backend")
+        .for_volume(&w.tv.uuid);
+    let key = backend.volume_key(&paths::lease()).expect("key");
+    let old = backend.get(&key, 1024).expect("the old lease").body;
+    // A tenure that raises the chain's epoch.
+    drop(attach_ok(&w));
+    // The bucket is restored from before it: the lease object goes back.
+    backend
+        .put_plain(&key, old, lunix_s3::Lane::Flush)
+        .expect("restore the old lease");
+    let e = expect_err(attach_backend(request(&w, LeaseMode::Reclaim)), "stale");
+    assert_eq!(code_of(&e), ErrorCode::LeaseStale, "{e}");
+    let msg = e.ctl().message;
+    assert!(
+        msg.contains("delete the stale `lease` object"),
+        "the recovery is named: {msg}"
+    );
+}
+
+// --------------------------------------------------------- teardown (T1)
+
+/// Where an attach is made to fail, after the lease was taken.
+#[derive(Clone, Copy, Debug)]
+enum Step {
+    /// P3: the authority check on the newest CONFIG.
+    AuthorityCheck,
+    /// P4: the tier cannot be built (its cache directory is a file).
+    TierOpen,
+    /// P4: the engine's open.
+    EngineOpen,
+    /// P5: the backlog cannot reach the bucket.
+    PublishBacklog,
+    /// P6: before the EPOCH PUT.
+    ClaimBeforePut,
+    /// P6: after the EPOCH PUT (the epoch is consumed).
+    ClaimAfterPut,
+    /// P6: after the confirm and the floor (the lease is `Live`).
+    AfterConfirm,
+}
+
+struct Fail(&'static str);
+
+impl ClaimPoints for Fail {
+    fn hit(&self, name: &'static str) -> Result<(), Error> {
+        if name == self.0 {
+            Err(Error::Io(std::io::Error::other("injected")))
+        } else {
+            Ok(())
+        }
+    }
+}
+
+/// Makes the attach fail at `step`; the returned closure undoes what outlives
+/// the attach (the next attach must be able to succeed).
+fn inject(w: &World, a: &mut BackendAttach, step: Step) -> Box<dyn FnOnce()> {
+    match step {
+        Step::TierOpen => {
+            let cache = w.tv.voldir.join("cache");
+            let _ = std::fs::remove_dir_all(&cache);
+            std::fs::write(&cache, b"not a directory").expect("a file in the way");
+            return Box::new(move || std::fs::remove_file(&cache).expect("remove the file"));
+        }
+        Step::PublishBacklog => {
+            refuse_commits(&w.host);
+            a.drain_bound = Duration::from_millis(500);
+            let store = Arc::clone(w.host.store());
+            return Box::new(move || store.clear());
+        }
+        _ => {}
+    }
+    match step {
+        Step::TierOpen | Step::PublishBacklog => {}
+        Step::AuthorityCheck => {
+            a.probe.backend.as_mut().expect("backend").normal_url =
+                "s3://another-bucket/vol".into();
+        }
+        Step::EngineOpen => {
+            // More queues than the journal's ring holds: the open refuses
+            // before the engine exists, after the lease was taken.
+            a.open.queues = 15;
+        }
+        Step::ClaimBeforePut => a.claim_points = Arc::new(Fail("epoch.before_put")),
+        Step::ClaimAfterPut => a.claim_points = Arc::new(Fail("epoch.after_put")),
+        Step::AfterConfirm => a.claim_points = Arc::new(Fail("epoch.after_floor")),
+    }
+    Box::new(|| {})
+}
+
+/// An attach that fails after P2 stops the renewer, drops the lease and never
+/// releases it; nothing holds `LOCK` afterwards; the acknowledged writes of
+/// the journal survive and come back with the next attach.
+fn t1_case(step: Step) {
+    let w = world_with("c-t1", 3, matches!(step, Step::PublishBacklog));
+    let mut a = request(&w, LeaseMode::Reclaim);
+    let undo = inject(&w, &mut a, step);
+    let e = expect_err(attach_backend(a), &format!("{step:?}"));
+    assert!(
+        !matches!(
+            e,
+            AttachBackendError::Cancelled | AttachBackendError::ClockSkew { .. }
+        ),
+        "{step:?}: {e:?}"
+    );
+    // The lease is the bucket's, not released: it expires on its own.
+    let lease = lease_now(&w);
+    assert!(
+        !lease.released,
+        "{step:?}: the failed attach released the lease"
+    );
+    // The renewer is stopped: no renewal for two renewal periods.
+    let puts = lease_puts(&w);
+    std::thread::sleep(Duration::from_millis(1300));
+    assert_eq!(
+        lease_puts(&w),
+        puts,
+        "{step:?}: the lease was renewed after the attach failed"
+    );
+    // Nothing holds LOCK: a read of the volume works at once.
+    probe_volume(&w.tv.voldir, &w.tv.credential())
+        .unwrap_or_else(|e| panic!("{step:?}: LOCK is still held: {e}"));
+    // The data is still there: the next attach takes the lease back with the
+    // proof and serves the journal's writes.
+    undo();
+    let a = attach_ok(&w);
+    let mut d = Driver::new(&a.stack).expect("driver");
+    for c in 0..3 {
+        let got = d.read(0, c * (16 << 10), 16 << 10).expect("read");
+        assert_eq!(got, payload(40 + c, 16 << 10), "{step:?}: chunk {c}");
+    }
+}
+
+#[test]
+fn attach_error_stops_renewer_and_never_releases_with_local_data() {
+    for step in [
+        Step::AuthorityCheck,
+        Step::TierOpen,
+        Step::EngineOpen,
+        Step::PublishBacklog,
+        Step::ClaimBeforePut,
+        Step::ClaimAfterPut,
+        Step::AfterConfirm,
+    ] {
+        t1_case(step);
+    }
+}
+
+#[test]
+fn attach_never_starts_device_on_unrenewable_lease() {
+    let scratch = Scratch::new("c-unrenew");
+    let bucket = TestBucket::new();
+    let jump = JumpClock::new();
+    let clock: Arc<dyn Clock> = jump.clone();
+    let vol = builder(scratch.path())
+        .with_backend(
+            &bucket,
+            HostId(0),
+            BackendOpts {
+                clock: Some(clock.clone()),
+                ..BackendOpts::default()
+            },
+        )
+        .expect("the add");
+    let BackendVolume {
+        tv, stack, host, ..
+    } = vol;
+    drop(stack);
+    let w = World {
+        _scratch: scratch,
+        bucket,
+        tv,
+        host: host.with_config(|c| c.call_cap = Duration::from_secs(1)),
+        clock,
+        slot: CommitSeq(0),
+    };
+    let mut a = request(&w, LeaseMode::Reclaim);
+    // Right after the confirm the host's monotonic clock is past the lease's
+    // validity and grace: the lease cannot be live.
+    struct Jump(Arc<JumpClock>);
+    impl ClaimPoints for Jump {
+        fn hit(&self, name: &'static str) -> Result<(), Error> {
+            if name == "epoch.after_floor" {
+                self.0.jump(Duration::from_secs(3600));
+            }
+            Ok(())
+        }
+    }
+    a.claim_points = Arc::new(Jump(jump));
+    let e = expect_err(attach_backend(a), "unrenewable");
+    assert!(
+        matches!(e, AttachBackendError::Unrenewable(f) if f != FenceState::Live),
+        "{e:?}"
+    );
+    assert_eq!(code_of(&e), ErrorCode::BucketUnreachable);
+    assert!(
+        !lease_now(&w).released,
+        "an unrenewable lease is not released"
+    );
+    probe_volume(&w.tv.voldir, &w.tv.credential()).expect("LOCK is free");
+}
+
+#[test]
+fn slab_open_failure_fails_attach_typed() {
+    let w = world("c-slab", 0);
+    let cache = w.tv.voldir.join("cache");
+    let _ = std::fs::remove_dir_all(&cache);
+    std::fs::write(&cache, b"not a directory").expect("a file in the way");
+    let e = expect_err(attach_backend(request(&w, LeaseMode::Reclaim)), "slab");
+    assert_eq!(code_of(&e), ErrorCode::Io, "{e}");
+    let msg = e.ctl().message;
+    assert!(msg.contains("cache"), "the cache is named: {msg}");
+    assert!(msg.contains(&w.tv.voldir.display().to_string()), "{msg}");
+    std::fs::remove_file(&cache).expect("remove");
+    attach_ok(&w);
+}
+
+/// Reconcile case (b): a commit the bucket lacks is published before the
+/// EPOCH, inside the attach, and the data comes back.
+#[test]
+fn attach_publishes_a_backlog_before_it_claims() {
+    let w = world_with("c-backlog", 2, true);
+    let before = w.bucket.ops().len();
+    let a = attach_ok(&w);
+    assert_eq!(a.case, lunix_sync::reconcile::Case::Backlog);
+    let ops: Vec<_> = w.bucket.ops().into_iter().skip(before).collect();
+    let commit_puts: Vec<_> = ops
+        .iter()
+        .filter(|r| is_applied_put(r, KeyKind::Commits))
+        .collect();
+    assert!(
+        commit_puts.len() >= 2,
+        "the backlog commit and the EPOCH: {commit_puts:?}"
+    );
+    assert!(
+        commit_puts
+            .last()
+            .is_some_and(|r| r.key.ends_with(&paths::commit(a.epoch_slot))),
+        "the EPOCH is the last commit PUT"
+    );
+    let mut d = Driver::new(&a.stack).expect("driver");
+    for c in 0..2 {
+        let got = d.read(0, c * (16 << 10), 16 << 10).expect("read");
+        assert_eq!(got, payload(40 + c, 16 << 10), "chunk {c}");
+    }
+}
+
+/// Class C (the add ended past its CONFIG, before the intent went): the attach
+/// path takes the volume over, finishes the add's last step and publishes.
+#[test]
+fn class_c_restart_attaches_and_publishes() {
+    use lunix_sync::backendadd::{AddConfig, AddPoints, OpenPlan};
+
+    struct StopAfterConfig;
+    impl AddPoints for StopAfterConfig {
+        fn hit(&self, name: &'static str) -> lunix_iface::Result<()> {
+            if name == "backendadd.after_config" {
+                Err(Error::Io(std::io::Error::other("the process ended here")))
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    let scratch = Scratch::new("c-classc");
+    let bucket = TestBucket::new();
+    let tv = builder(scratch.path()).create().expect("the volume");
+    let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+    let stack = tv
+        .open_with(|p| p.clock = Some(Arc::clone(&clock)))
+        .expect("open");
+    let host = bucket.host(HostId(0));
+    let lease = host
+        .lease_deps(
+            "main",
+            "s3://test-bucket/vol",
+            &tv.uuid,
+            stack.crypto.meta().clone(),
+            Arc::clone(&clock),
+        )
+        .expect("lease deps");
+    let mut req = crate::stack::AddRequest::new(
+        AddConfig::new("main", "s3://test-bucket/vol", 1 << 20),
+        lease,
+        Arc::new(crate::testsupport::AssumeAuthority),
+        Arc::new(crate::stack::StackLiveSet::new(&stack)),
+        Arc::new(lunix_sync::publish::FsLocalObjects::new(&stack.voldir)),
+    );
+    req.points = Arc::new(StopAfterConfig);
+    let died = stack.run_add(req);
+    assert!(died.is_err(), "the add ended at its point: {died:?}");
+    // The process ends here: what is on disk now is what the restart finds. (A
+    // dropped stack would keep `LOCK`: its add session leaks its hold, as a
+    // process end does.)
+    let restarted = tv
+        .copy_as("restarted")
+        .expect("the disk as the crash left it");
+    drop(stack);
+
+    let w = World {
+        _scratch: scratch,
+        bucket,
+        tv: restarted,
+        host: host.with_config(|c| c.call_cap = Duration::from_secs(1)),
+        clock,
+        slot: CommitSeq(0),
+    };
+    let a = attach_ok(&w);
+    assert_eq!(a.stack.add.plan, OpenPlan::Finish, "class C");
+    assert!(
+        !w.tv.voldir.join("state").join("backend-add").exists(),
+        "the add's intent went at the open"
+    );
+    // The volume now publishes: a cut reaches the bucket.
+    let mut d = Driver::new(&a.stack).expect("driver");
+    let st = d.write(0, 0, &payload(9, 16 << 10), true);
+    assert!(st.is_ok(), "{st:?}");
+    a.stack.engine.commit_now(true).expect("a cut");
+    let want = a.stack.engine.tip_view().commit_seq;
+    let remote = a.stack.remote.as_ref().expect("remote");
+    let t0 = Instant::now();
+    loop {
+        let tip = remote.publish_status().and_then(|s| s.authority_tip);
+        if tip.is_some_and(|t| t >= want) {
+            break;
+        }
+        assert!(
+            t0.elapsed() < Duration::from_secs(30),
+            "the cut {want:?} did not reach the bucket (authority tip {tip:?})"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}

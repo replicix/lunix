@@ -24,11 +24,13 @@
 //! 6. Only then record the trust-on-first-use pin and the keyring sequence in
 //!    `state/pins` (R4 precedes every write).
 
+mod attach;
 mod backendadd;
 mod destage;
 mod floor;
 mod ladder;
 mod live;
+mod switch;
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicU64;
@@ -63,18 +65,26 @@ use lunix_index::LsmIndex;
 use lunix_journal::{FileJournal, JournalConfig};
 use lunix_map::{MapConfig, RadixMap};
 use lunix_overlay::ShardedOverlay;
+use lunix_s3::Backend;
 use lunix_space::{LunixSpace, SpaceConfig, StatvfsProbe};
 use lunix_store::{read_volume_file, FsOps, LocalVolume, StoreOptions};
 use lunix_sync::backendadd::{
     acquire_for_open, finish_resumed, plan_for_open, EvictionSwitch, FsIntentStore, HeldClass,
     HoldPins, NoEviction, NoPoints, OpenPlan, Ports, SwitchAuthority,
 };
+use lunix_sync::lease::Authority;
+use lunix_sync::publish::PublishPoints;
 
+pub use attach::{
+    attach_backend, lease_config, probe_volume, AttachBackendError, AttachProgress, AttachStep,
+    BackendAttach, BackendAttached, LeaseMode, LeaseSetup, LocalBackend, Remote, VolumeProbe,
+};
 pub use backendadd::{AddOpen, AddRequest, AddRunError, AddState, EngineAdd, Switches};
 pub use destage::{map_error, map_outcome, retry_of, PipelineDestager, PressureThresholds};
 pub use floor::DirFloor;
 pub use ladder::{Borrow, Borrows, CompactStep};
 pub use live::StackLiveSet;
+pub use switch::{AlreadyArmed, SwitchPacks, SwitchSegments};
 
 use crate::fsio;
 
@@ -443,7 +453,7 @@ fn create_in(
 // ---------------------------------------------------------------- open
 
 /// The unlock material of an attach.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct AttachCredential {
     /// A passphrase.
     pub passphrase: Option<lunix_iface::ctl::Secret>,
@@ -478,7 +488,66 @@ pub type EngineTweak = Arc<dyn Fn(&mut EngineConfig) + Send + Sync>;
 /// geometry (tests: a small `file_len` so each open scans less).
 pub type JournalTweak = Arc<dyn Fn(&mut JournalConfig) + Send + Sync>;
 
+/// The result of the attach check, shared by the probe of an attach and every
+/// open it makes (one Argon2 run per attach, not one per round).
+#[derive(Clone)]
+pub struct Unlocked {
+    crypto: Arc<VolumeCrypto>,
+    record_pin: Option<Pin>,
+    keyring_seq: Option<u64>,
+}
+
+impl std::fmt::Debug for Unlocked {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Unlocked").finish_non_exhaustive()
+    }
+}
+
+impl Unlocked {
+    fn new(ok: lunix_crypto::AttachOk) -> Self {
+        Self {
+            crypto: Arc::new(ok.crypto),
+            record_pin: ok.record_pin,
+            keyring_seq: ok.keyring_seq,
+        }
+    }
+
+    /// The unlocked codecs.
+    pub fn crypto(&self) -> &Arc<VolumeCrypto> {
+        &self.crypto
+    }
+}
+
+/// What the open of a backend volume needs besides a plain open (the attach
+/// path of M16): the lease, the volume's bucket handle and the publisher's
+/// settings. With it `open_volume` builds the tier after the space gate,
+/// opens the publisher, arms the wrappers and the lease **before** the engine
+/// opens, raises the dedup scope to the lease epoch before the engine can cut,
+/// and opens the engine held.
+#[derive(Clone)]
+pub struct RemoteOpen {
+    /// The lease, `Claiming`, its renewer running.
+    pub authority: Authority,
+    /// The data backend scoped to the volume.
+    pub data: Backend,
+    /// The runtime of the bucket side (the tier's request tasks).
+    pub runtime: tokio::runtime::Handle,
+    /// `commit.unsynced_max` the publisher runs with.
+    pub unsynced_max: u64,
+    /// The publisher's test hook (`NoPoints` outside tests).
+    pub publish_points: Arc<dyn PublishPoints>,
+}
+
+impl std::fmt::Debug for RemoteOpen {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RemoteOpen")
+            .field("authority", &self.authority)
+            .finish_non_exhaustive()
+    }
+}
+
 /// What opening a volume needs.
+#[derive(Clone)]
 pub struct OpenParams {
     /// `<dir>/<uuid>`.
     pub voldir: PathBuf,
@@ -571,6 +640,11 @@ pub struct OpenParams {
     /// (class C): the switch of the local store's role. M12 gives it; until
     /// then nothing changes.
     pub eviction: Arc<dyn EvictionSwitch>,
+    /// The attach check's result, when the caller ran it already.
+    pub unlocked: Option<Unlocked>,
+    /// A backend volume's lease and bucket handle (the attach path); `None`
+    /// opens a local volume.
+    pub remote: Option<RemoteOpen>,
 }
 
 /// Recheck-only GC passes under pressure, as `OpenParams` asks for them.
@@ -626,6 +700,8 @@ impl OpenParams {
             add: None,
             clock: None,
             eviction: Arc::new(NoEviction),
+            unlocked: None,
+            remote: None,
         }
     }
 }
@@ -665,6 +741,9 @@ pub struct VolumeStack {
     /// The clock the engine runs on (`OpenParams::clock`): the add's lease
     /// must run on this very object.
     pub clock: Arc<dyn Clock>,
+    /// A backend volume opened by the attach path: the lease, the tier and
+    /// the publisher. Dropped after the engine, and never releases the lease.
+    pub remote: Option<Remote>,
     /// A backend add: what the open found, the wrappers, what a finished add
     /// keeps alive. Last: it is dropped after the engine.
     pub add: AddState,
@@ -862,12 +941,15 @@ pub fn effective_space(json: &VolumeJson, size: u64) -> SpaceSettings {
 /// # Errors
 /// [`StackError`]; nothing is written before R4 passed (the engine's own
 /// recovery writes only the sweep and the floor).
-pub fn open_volume(p: OpenParams) -> Result<VolumeStack, StackError> {
+pub fn open_volume(mut p: OpenParams) -> Result<VolumeStack, StackError> {
     let voldir = p.voldir;
     let volume_bytes = read_volume_file(&voldir)?;
     let desc = VolumeDescriptor::decode(&volume_bytes).map_err(Error::from)?;
-    let ok = unlock(&voldir, &desc, &p.credential)?;
-    let crypto = Arc::new(ok.crypto);
+    let unlocked = match p.unlocked.take() {
+        Some(u) => u,
+        None => Unlocked::new(unlock(&voldir, &desc, &p.credential)?),
+    };
+    let crypto = Arc::clone(&unlocked.crypto);
     let meta = Arc::clone(crypto.meta());
     let meta_codec: Arc<dyn MetaCodec> = meta.clone();
     let mut sopts = StoreOptions::default();
@@ -888,6 +970,13 @@ pub fn open_volume(p: OpenParams) -> Result<VolumeStack, StackError> {
     let clock: Arc<dyn Clock> = p.clock.clone().unwrap_or_else(|| Arc::new(SystemClock));
     let intents = Arc::new(FsIntentStore::new(&voldir));
     let plan = plan_for_open(&store, &store, &*meta, &*intents).map_err(add_error)?;
+    // The attach path takes over a finished add (class C) or a volume with
+    // none; an add that is not finished belongs to `backend add` (the resume).
+    if p.remote.is_some() && !matches!(plan, OpenPlan::NoAdd | OpenPlan::Finish) {
+        return Err(invalid(
+            "a backend add is in progress on this volume; run `backend add` again to finish it before attaching",
+        ));
+    }
     // An open before the flip builds the holds **inert** (review 27 M-2 c):
     // nothing runs the add until a caller does, and a process that restarts
     // re-marks from the current chain floor with an empty `done` set (every
@@ -1020,6 +1109,28 @@ pub fn open_volume(p: OpenParams) -> Result<VolumeStack, StackError> {
     }
     let destager = PipelineDestager::new(DestageParams::from_descriptor(&desc), dcfg);
 
+    // The segment and pack readers the engine opens over: the local volume,
+    // or the tier once an attach armed it (before the engine opens).
+    let segments = Arc::new(SwitchSegments::new(Arc::new(store.clone())));
+    let pack_reader = Arc::new(SwitchPacks::new(Arc::new(store.clone())));
+    let remote = match &p.remote {
+        None => None,
+        Some(r) => Some(attach::open_remote(&attach::RemoteCtx {
+            open: r,
+            store: &store,
+            desc: &desc,
+            json: &json,
+            meta: &meta,
+            extents: &extents,
+            space: &space,
+            clock: &clock,
+            voldir: &voldir,
+            switches: &switches,
+            index: &index,
+            segments: &segments,
+            packs: &pack_reader,
+        })?),
+    };
     let mut cfg = EngineConfig::from_volume_json(&json, cs, desc.id_len);
     // M11 re-review minor 8: the fanout comes from the descriptor.
     cfg.map_fanout = u32::from(desc.map_fanout);
@@ -1060,7 +1171,7 @@ pub fn open_volume(p: OpenParams) -> Result<VolumeStack, StackError> {
     // The plan decides, not the tweak: a held open parks everything until the
     // add's session has read the slot after the tip, and a volume with a lease
     // runs in the mode the lease gives.
-    cfg.start_held = matches!(plan, OpenPlan::Held { .. });
+    cfg.start_held = matches!(plan, OpenPlan::Held { .. }) || remote.is_some();
     if switches.authority.epoch() != lunix_format::Epoch(0) {
         cfg.mode = lunix_engine::SyncMode::Async;
     }
@@ -1085,7 +1196,7 @@ pub fn open_volume(p: OpenParams) -> Result<VolumeStack, StackError> {
     }
     let deps = EngineDeps {
         dir: Arc::clone(&dir),
-        segments: Arc::new(store.clone()),
+        segments: segments.clone(),
         packs: Arc::new(store.clone()),
         commits: Arc::new(store.clone()),
         checkpoint: Arc::new(store.clone()),
@@ -1101,7 +1212,7 @@ pub fn open_volume(p: OpenParams) -> Result<VolumeStack, StackError> {
         clock: Arc::clone(&clock),
         maps: Arc::new(RadixOpener {
             codec: extents,
-            packs: Arc::new(store.clone()),
+            packs: pack_reader.clone(),
             cfg: map_cfg,
         }),
         destager: Arc::new(destager),
@@ -1139,7 +1250,7 @@ pub fn open_volume(p: OpenParams) -> Result<VolumeStack, StackError> {
             borrows: Arc::clone(&borrows),
         }),
     );
-    record_pins(&store, &desc, ok.record_pin, ok.keyring_seq)?;
+    record_pins(&store, &desc, unlocked.record_pin, unlocked.keyring_seq)?;
     Ok(VolumeStack {
         engine,
         store,
@@ -1154,6 +1265,7 @@ pub fn open_volume(p: OpenParams) -> Result<VolumeStack, StackError> {
         compact_runs,
         borrows,
         clock,
+        remote,
         add,
     })
 }
