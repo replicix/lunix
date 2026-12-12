@@ -561,6 +561,7 @@ fn status() -> impl Strategy<Value = VolumeStatusBody> {
                         max_commit_seq: last_commit_seq,
                         tip_hash: "ab".repeat(32),
                     }),
+                    backend: None,
                 }
             },
         )

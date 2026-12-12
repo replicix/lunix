@@ -140,6 +140,7 @@ pub fn status_body(name: &str, mode: VolumeMode) -> VolumeStatusBody {
             max_commit_seq: 12,
             tip_hash: "ab".repeat(32),
         }),
+        backend: None,
     }
 }
 

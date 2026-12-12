@@ -397,6 +397,7 @@ pub(crate) fn status_for_test(
         dedup_ratio: None,
         compression_ratio: None,
         rollback_floor: None,
+        backend: None,
     }
 }
 

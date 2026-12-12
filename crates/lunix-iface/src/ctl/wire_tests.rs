@@ -1,6 +1,7 @@
 //! Tests of the M16 additions to the control protocol.
 
 use super::*;
+use crate::stats::EngineStats;
 
 const NEW_CODES: [(ErrorCode, &str, u8); 7] = [
     (ErrorCode::Unsupported, "unsupported", 2),
@@ -432,4 +433,51 @@ fn unsupported_texts_name_what_they_refuse_and_fit_an_error() {
     }
     let distinct: std::collections::BTreeSet<_> = u::ALL.iter().map(|(_, t)| *t).collect();
     assert_eq!(distinct.len(), u::ALL.len());
+}
+
+fn status_body(backend: Option<BackendStatus>) -> VolumeStatusBody {
+    VolumeStatusBody {
+        name: "v".into(),
+        uuid: "11111111-2222-3333-4444-555555555555".into(),
+        state: VolumeState::Detached,
+        size_bytes: 1 << 20,
+        chunk_size: 65536,
+        mode: VolumeMode::Integrity,
+        device: None,
+        stats: EngineStats::default(),
+        space: SpaceFigures::default(),
+        throttle: ThrottleStatus::default(),
+        journal_used: 0,
+        journal_capacity: 1,
+        journal_marks_written: 0,
+        journal_marks_skipped: 0,
+        write_path: WritePathStatus::default(),
+        locked_bytes: 0,
+        last_commit_seq: 1,
+        last_commit_ms: None,
+        dedup_ratio: None,
+        compression_ratio: None,
+        rollback_floor: None,
+        backend,
+    }
+}
+
+/// A local volume's answer carries no `backend` key (an old client reads the
+/// same bytes), an answer without the key still decodes, and a bucket status
+/// round-trips.
+#[test]
+fn volume_status_backend_is_omitted_when_none_and_old_answers_decode() {
+    let none = serde_json::to_value(status_body(None)).expect("serialise status");
+    assert!(
+        none.get("backend").is_none(),
+        "a local volume's answer has no backend key: {none}"
+    );
+    let back: VolumeStatusBody = serde_json::from_value(none).expect("an old answer decodes");
+    assert_eq!(back.backend, None);
+
+    let some = status_body(Some(backend_status()));
+    let v = serde_json::to_value(&some).expect("serialise status");
+    assert!(v.get("backend").is_some(), "the bucket side is on the wire");
+    let again: VolumeStatusBody = serde_json::from_value(v).expect("parse status");
+    assert_eq!(again, some);
 }

@@ -793,6 +793,7 @@ impl Daemon {
                     compression_ratio: ratio(stats.stored_ulen, stats.stored_clen),
                     stats,
                     rollback_floor: Self::floor_view(s.store.rollback_floor().ok().flatten()),
+                    backend: None,
                 }
             }
             Slot::Detached | Slot::Orphan { .. } => {
@@ -833,6 +834,7 @@ impl Daemon {
                     dedup_ratio: None,
                     compression_ratio: None,
                     rollback_floor: Self::floor_view(floor),
+                    backend: None,
                 }
             }
         };

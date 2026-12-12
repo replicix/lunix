@@ -4,8 +4,8 @@ use lunix_format::local::{FreeFloor, OnFull, SpaceSettings};
 use serde::{Deserialize, Serialize};
 
 use super::bucket::{
-    AttachCase, BackendAdd, BackendAdded, BackendRow, Detach, DetachBody, ModeApplied, ModeKind,
-    ModeRequest, VolumeImport, VolumeImported,
+    AttachCase, BackendAdd, BackendAdded, BackendRow, BackendStatus, Detach, DetachBody,
+    ModeApplied, ModeKind, ModeRequest, VolumeImport, VolumeImported,
 };
 use super::secret::Secret;
 use super::PROTOCOL_VERSION;
@@ -1117,4 +1117,8 @@ pub struct VolumeStatusBody {
     /// none was ever recorded.
     #[serde(default)]
     pub rollback_floor: Option<RollbackFloorView>,
+    /// The bucket side of a volume with a backend; absent (and omitted on the
+    /// wire) for a local volume, and in an answer of an older daemon.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backend: Option<BackendStatus>,
 }
