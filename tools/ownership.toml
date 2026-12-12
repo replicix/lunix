@@ -206,6 +206,7 @@ paths = [
   "crates/lunix-gc/src/tests/units.rs",
   "crates/lunix-engine/src/gc.rs",
   "crates/lunix-engine/src/coord.rs",
+  "crates/lunix-engine/Cargo.toml",
   "crates/lunix-engine/src/engine.rs",
   "crates/lunix-engine/src/lib.rs",
   "crates/lunix-engine/tests/gc_control.rs",
@@ -236,6 +237,7 @@ paths = [
   "crates/lunix-gc/src/tests/pipeline.rs",
   "crates/lunix-gc/src/tests/sim.rs",
   "crates/lunix-engine/src/coord.rs",
+  "crates/lunix-engine/Cargo.toml",
   "crates/lunix-engine/src/engine.rs",
   "crates/lunix-engine/tests/gc_pacing.rs",
   "crates/lunixd/src/stack/mod.rs",
@@ -275,6 +277,7 @@ paths = [
   "crates/lunix-space/tests/common/mod.rs",
   "crates/lunix-engine/src/config.rs",
   "crates/lunix-engine/src/coord.rs",
+  "crates/lunix-engine/Cargo.toml",
   "crates/lunix-engine/src/engine.rs",
   "crates/lunix-engine/src/full.rs",
   "crates/lunix-engine/src/gc.rs",
@@ -335,6 +338,7 @@ paths = [
   "crates/lunix-fsck/src/gc.rs",
   "crates/lunix-engine/src/config.rs",
   "crates/lunix-engine/src/coord.rs",
+  "crates/lunix-engine/Cargo.toml",
   "crates/lunix-engine/src/engine.rs",
   "crates/lunix-engine/src/full.rs",
   "crates/lunix-engine/src/gc.rs",
@@ -408,6 +412,7 @@ paths = [
 paths = [
   "crates/lunix-engine/src/coord.rs",
   "crates/lunix-engine/src/cut.rs",
+  "crates/lunix-engine/Cargo.toml",
   "crates/lunix-engine/src/engine.rs",
   "crates/lunix-engine/src/full.rs",
   "crates/lunix-engine/src/lib.rs",
@@ -507,6 +512,7 @@ paths = ["crates/lunixd/tests/stack_gc.rs", "tools/ownership.toml"]
 # coordinator mutex.
 [tipstat]
 paths = [
+  "crates/lunix-engine/Cargo.toml",
   "crates/lunix-engine/src/engine.rs",
   "crates/lunix-engine/src/coord.rs",
   "crates/lunix-engine/src/full.rs",
@@ -651,6 +657,7 @@ paths = [
   "crates/lunix-cli/tests/socket.rs",
   "crates/lunix-engine/src/config.rs",
   "crates/lunix-engine/src/coord.rs",
+  "crates/lunix-engine/Cargo.toml",
   "crates/lunix-engine/src/engine.rs",
   "crates/lunix-engine/src/gc.rs",
   "crates/lunix-engine/src/lib.rs",
@@ -870,6 +877,7 @@ paths = [
 paths = [
   "crates/lunix-engine/src/config.rs",
   "crates/lunix-engine/src/coord.rs",
+  "crates/lunix-engine/Cargo.toml",
   "crates/lunix-engine/src/engine.rs",
   "crates/lunix-engine/src/lib.rs",
   "crates/lunix-engine/src/refs.rs",
@@ -914,6 +922,7 @@ paths = [
   "crates/lunix-destage/tests/base_revalidate.rs",
   "crates/lunix-engine/src/config.rs",
   "crates/lunix-engine/src/coord.rs",
+  "crates/lunix-engine/Cargo.toml",
   "crates/lunix-engine/src/engine.rs",
   "crates/lunix-engine/src/full.rs",
   "crates/lunix-engine/src/gc.rs",
@@ -1513,6 +1522,7 @@ paths = ["crates/lunix-model/**", "docs/plans/v1/reports/p2-model.md", "tools/ow
 [asyncmode]
 paths = [
   "crates/lunix-engine/src/coord.rs",
+  "crates/lunix-engine/Cargo.toml",
   "crates/lunix-engine/src/engine.rs",
   "crates/lunix-engine/src/recover.rs",
   "crates/lunix-engine/tests/async_*.rs",
@@ -1613,6 +1623,7 @@ paths = [
   "crates/lunix-sync/tests/reconcile_cancel*.rs",
   # Carry 68 (run D entry test red): re-apply the GC condemned list to the
   # index flags at engine open, before the destager's first dedup lookup.
+  "crates/lunix-engine/Cargo.toml",
   "crates/lunix-engine/src/engine.rs",
   "crates/lunix-engine/tests/reflag_*.rs",
   "crates/lunix-gc/src/condemned.rs",
