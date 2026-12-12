@@ -25,7 +25,7 @@ crashpoints = [
 ]
 # The in-process volume builder (`lunixd::testsupport`) for the stack tests
 # (M12b), fsck (M14) and GC (M17.B). Test code only.
-testsupport = ["lunix-engine/testsupport"]
+testsupport = ["lunix-engine/testsupport", "dep:lunix-s3fault"]
 
 [[bin]]
 name = "lunixd"
@@ -49,6 +49,8 @@ lunix-gc.workspace = true
 lunix-sync.workspace = true
 lunix-cache.workspace = true
 lunix-s3.workspace = true
+# The fault-store bucket of `testsupport::TestBucket`; test code only.
+lunix-s3fault = { workspace = true, optional = true }
 anyhow.workspace = true
 clap.workspace = true
 tokio.workspace = true
@@ -62,5 +64,3 @@ rustix.workspace = true
 [dev-dependencies]
 tempfile.workspace = true
 lunix-testkit.workspace = true
-# The stack test of a backend add runs the add against the fault store (M9).
-lunix-s3fault.workspace = true

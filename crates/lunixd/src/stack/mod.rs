@@ -28,6 +28,7 @@ mod backendadd;
 mod destage;
 mod floor;
 mod ladder;
+mod live;
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicU64;
@@ -73,6 +74,7 @@ pub use backendadd::{AddOpen, AddRequest, AddRunError, AddState, EngineAdd, Swit
 pub use destage::{map_error, map_outcome, retry_of, PipelineDestager, PressureThresholds};
 pub use floor::DirFloor;
 pub use ladder::{Borrow, Borrows, CompactStep};
+pub use live::StackLiveSet;
 
 use crate::fsio;
 

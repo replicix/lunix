@@ -8,28 +8,24 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use lunix_crypto::MetaSuite;
-use lunix_format::commit::{Commit, Full};
 use lunix_format::{paths, CommitSeq, CryptoMode};
 use lunix_iface::clock::{Clock, SystemClock};
-use lunix_iface::crypto::{CommitCodec, ExtentCodec};
-use lunix_iface::gc::{GcParams, GcView, TipInfo};
-use lunix_iface::map::NodeSource;
-use lunix_iface::store::{CommitStore, PackRead, PinKind, PinSource, VolumeDir};
+use lunix_iface::crypto::CommitCodec;
+use lunix_iface::store::{CommitStore, PinKind, PinSource, VolumeDir};
 use lunix_iface::sync::{AuthorityState, ControlCommits, FenceState};
-use lunix_map::{MapConfig, RadixMap};
 use lunix_s3::doctor::Verdict;
 use lunix_s3::{Backend, BackendConfig};
 use lunix_s3fault::{Bucket, Calls, Fault, OpKind, Select};
 use lunix_sync::backendadd::{
     AddConfig, AddError, AddPoints, AuthorityProbe, EvictionSwitch, HeldClass, IntentStore,
-    LeaseDeps, LiveSet, LiveSetSource, OpenPlan, Phase, StoreRole, StuckReason,
+    LeaseDeps, OpenPlan, Phase, StoreRole, StuckReason,
 };
 use lunix_sync::chain::{discover_and_verify, RemoteCommitStore};
 use lunix_sync::lease::{LeaseConfig, MemLeaseOwn, Owner};
 use lunix_sync::publish::FsLocalObjects;
 
 use super::{AddOpen, AddRequest, AddRunError};
-use crate::stack::{OpenParams, VolumeStack};
+use crate::stack::{OpenParams, StackLiveSet, VolumeStack};
 use crate::testsupport::{close, payload, Driver, Scratch, TestVolume, VolumeBuilder};
 
 /// The doctor answers `Authority`.
@@ -84,141 +80,6 @@ impl EvictionSwitch for Seam {
 impl Seam {
     fn calls(&self) -> Vec<StoreRole> {
         self.0.lock().unwrap_or_else(|p| p.into_inner()).clone()
-    }
-}
-
-struct PackNodes(Arc<dyn PackRead>);
-
-impl NodeSource for PackNodes {
-    fn reject_node(&self, loc: lunix_format::node::NodeLoc) {
-        self.0.reject_node(loc);
-    }
-    fn load_node(
-        &self,
-        loc: lunix_format::node::NodeLoc,
-        out: &mut Vec<u8>,
-    ) -> lunix_iface::Result<()> {
-        self.0.read_node(loc, out)
-    }
-}
-
-/// The collector's mark over the stack's own handles (`lunix_gc::liveness`):
-/// what the production source of M16 does, in a few lines.
-struct StackLive {
-    store: lunix_store::LocalVolume,
-    index: Arc<lunix_index::LsmIndex>,
-    space: Arc<lunix_space::LunixSpace>,
-    crypto: Arc<lunix_crypto::VolumeCrypto>,
-    desc: lunix_format::volume::VolumeDescriptor,
-    json: lunix_format::local::VolumeJson,
-    pins: Arc<dyn PinSource>,
-}
-
-impl LiveSetSource for StackLive {
-    fn live_set(&self, with_pins: bool) -> lunix_iface::Result<LiveSet> {
-        let codec: Arc<dyn CommitCodec> = self.crypto.meta().clone();
-        let mut fulls: Vec<Full> = Vec::new();
-        let mut tip_seq = CommitSeq(0);
-        for info in self.store.list()? {
-            let bytes = self.store.get(info.seq)?;
-            tip_seq = tip_seq.max(info.seq);
-            if let Commit::Full(f) = codec.open_commit(info.seq, &bytes)? {
-                fulls.push(f);
-            }
-        }
-        fulls.sort_by_key(|f| f.common.commit_seq);
-        let tip = fulls
-            .last()
-            .ok_or(lunix_iface::Error::Corrupt {
-                what: "live set",
-                detail: "no FULL commit",
-            })?
-            .clone();
-        let retain = usize::try_from(self.json.retain_last).unwrap_or(usize::MAX);
-        let keep = fulls.len().saturating_sub(retain);
-        let retained: Vec<Commit> = fulls[keep..].iter().cloned().map(Commit::Full).collect();
-        let high = fulls
-            .iter()
-            .flat_map(|f| {
-                f.new_segments
-                    .iter()
-                    .chain(&f.map_packs)
-                    .chain(&f.index_packs)
-                    .copied()
-                    .chain(f.map_root.pack)
-            })
-            .map(|id| id.raw())
-            .max()
-            .unwrap_or(0);
-        let extents: Arc<dyn ExtentCodec> = self.crypto.extents().clone();
-        let packs: Arc<dyn PackRead> = Arc::new(self.store.clone());
-        let chunks = tip.size / u64::from(self.desc.chunk_size);
-        let map = RadixMap::open(
-            extents.clone(),
-            Arc::new(PackNodes(packs)),
-            &tip.map_root,
-            chunks,
-            MapConfig::new(self.desc.map_fanout, self.desc.id_len),
-        )?;
-        let pins: Arc<dyn PinSource> = if with_pins {
-            self.pins.clone()
-        } else {
-            Arc::new(self.store.clone())
-        };
-        let params = GcParams {
-            retain_last: self.json.retain_last,
-            grace: Duration::from_millis(self.json.gc_grace_ms),
-            read_timeout: Duration::from_millis(self.json.read_timeout_ms),
-            rate_bytes_per_s: self.json.gc_rate,
-            live_threshold: self.json.gc_live_threshold,
-            chunk_size: self.desc.chunk_size,
-            id_len: self.desc.id_len,
-        };
-        let clock = SystemClock;
-        let view = GcView {
-            retained: &retained,
-            tip: TipInfo {
-                commit_seq: tip.common.commit_seq,
-                map_root: tip.map_root,
-                chain_floor: tip.chain_floor,
-                high_water_mark: high,
-                newest_config: None,
-            },
-            pins: &*pins,
-            map: &map,
-            index: &*self.index,
-            segments: &self.store,
-            packs: &self.store,
-            commits: &self.store,
-            commit_codec: &*codec,
-            extents: &*extents,
-            state: &self.store,
-            space: &*self.space,
-            clock: &clock,
-            params,
-        };
-        let live = lunix_gc::liveness(&view, lunix_gc::GcConfig::default())?;
-        let mut set = LiveSet {
-            tip: tip_seq,
-            chain_floor: tip.chain_floor,
-            ..LiveSet::default()
-        };
-        let missing = || lunix_iface::Error::Corrupt {
-            what: "live set",
-            detail: "a live object is not listed",
-        };
-        for seg in live.live.keys() {
-            set.segments
-                .insert(*seg, live.segment_size(*seg).ok_or_else(missing)?);
-        }
-        for pack in &live.live_packs {
-            set.packs
-                .insert(*pack, live.pack_size(*pack).ok_or_else(missing)?);
-        }
-        for run in &live.runs {
-            set.runs.insert(run.id, run.size_bytes);
-        }
-        Ok(set)
     }
 }
 
@@ -315,15 +176,7 @@ fn request(
     points: Option<Arc<dyn AddPoints>>,
     seam: &Arc<Seam>,
 ) -> AddRequest {
-    let live = StackLive {
-        store: stack.store.clone(),
-        index: stack.index.clone(),
-        space: stack.space.clone(),
-        crypto: stack.crypto.clone(),
-        desc: stack.desc.clone(),
-        json: stack.json.clone(),
-        pins: stack.add.switches.pins.clone(),
-    };
+    let live = StackLiveSet::new(stack);
     let mut req = AddRequest::new(
         config(),
         w.lease(tv, stack.crypto.meta().clone()),

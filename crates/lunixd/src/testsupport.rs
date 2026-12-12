@@ -73,6 +73,13 @@
 //! # }
 //! ```
 
+mod bucket;
+
+pub use bucket::{
+    AssumeAuthority, BackendOpts, BackendSetupError, BackendVolume, HostBucket, HostId, KeyKind,
+    Prefill, TestBucket,
+};
+
 use std::collections::HashMap;
 use std::fs::OpenOptions;
 use std::os::unix::fs::FileExt;
