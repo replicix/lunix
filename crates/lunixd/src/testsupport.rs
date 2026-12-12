@@ -77,7 +77,7 @@ mod bucket;
 
 pub use bucket::{
     AssumeAuthority, BackendOpts, BackendSetupError, BackendVolume, HostBucket, HostId, KeyKind,
-    Prefill, TestBucket,
+    MapRegistrar, Prefill, TestBucket,
 };
 
 use std::collections::HashMap;

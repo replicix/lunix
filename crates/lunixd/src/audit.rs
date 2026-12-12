@@ -35,9 +35,68 @@ struct AuditLine<'a> {
     outcome: &'a str,
     code: Option<ErrorCode>,
     message: Option<&'a str>,
-    /// Operator overrides the request used (ADR-31: `allow_unverifiable_fork`).
+    /// The backend id of a `backend_add` or `volume_import`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    backend: Option<&'a str>,
+    /// The normalised bucket URL (never userinfo, query or fragment: the
+    /// normaliser refuses them, and a refused URL is not logged).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    url: Option<String>,
+    /// The data directory of a `volume_import`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    dir: Option<&'a str>,
+    /// Operator overrides the request used (ADR-31: `allow_unverifiable_fork`,
+    /// and the lease, import, scan and add overrides of M16).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     overrides: Vec<&'static str>,
+}
+
+/// The backend id a request names, if any.
+fn backend_of(req: &Request) -> Option<&str> {
+    match req {
+        Request::BackendAdd(a) => Some(&a.id),
+        Request::VolumeImport(i) => i.backend.as_deref(),
+        _ => None,
+    }
+}
+
+/// The normalised URL a request names, if it has one that normalises.
+fn url_of(req: &Request) -> Option<String> {
+    let raw = match req {
+        Request::BackendAdd(a) => &a.url,
+        Request::VolumeImport(i) => &i.url,
+        _ => return None,
+    };
+    lunix_sync::backendadd::url::normalise(raw)
+        .ok()
+        .map(|(_, normal)| normal)
+}
+
+/// The operator overrides a request uses. Each one is audited as an intent
+/// before the call runs, so a crash during it still leaves the line.
+pub fn overrides(req: &Request) -> Vec<&'static str> {
+    let mut v = Vec::new();
+    let mut add = |on: bool, name: &'static str| {
+        if on {
+            v.push(name);
+        }
+    };
+    match req {
+        Request::Attach(a) => {
+            add(a.allow_unverifiable_fork, "allow_unverifiable_fork");
+            add(a.steal, "steal");
+            add(a.reclaim, "reclaim");
+            // Refused as `unsupported` before any I/O, and audited as an
+            // intent all the same (M1).
+            add(a.floor_override, "floor_override");
+        }
+        Request::Detach(d) => add(d.no_wait, "no_wait"),
+        Request::VolumeImport(i) => add(i.force, "force"),
+        Request::Gc(g) => add(g.remote_scan, "remote_scan"),
+        Request::BackendAdd(a) => add(a.keep_store, "keep_store"),
+        _ => {}
+    }
+    v
 }
 
 /// The method name of a request (snake case, as on the wire).
@@ -124,6 +183,7 @@ impl Audit {
     pub fn record(&self, peer: Peer, req: &Request, result: Result<(), (ErrorCode, &str)>) {
         let (outcome, code, message) = match result {
             Ok(()) => ("ok", None, None),
+            Err((c @ ErrorCode::Unsupported, m)) => ("unsupported", Some(c), Some(m)),
             Err((c, m)) => ("error", Some(c), Some(m)),
         };
         self.write(peer, req, outcome, code, message);
@@ -147,10 +207,13 @@ impl Audit {
             outcome,
             code,
             message,
-            overrides: match req {
-                Request::Attach(a) if a.allow_unverifiable_fork => vec!["allow_unverifiable_fork"],
-                _ => Vec::new(),
+            backend: backend_of(req),
+            url: url_of(req),
+            dir: match req {
+                Request::VolumeImport(i) => Some(&i.dir),
+                _ => None,
             },
+            overrides: overrides(req),
         };
         let Ok(mut text) = serde_json::to_string(&line) else {
             return;

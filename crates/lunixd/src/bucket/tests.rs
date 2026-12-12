@@ -428,3 +428,66 @@ fn the_scaffold_finds_every_sentinel() {
     }
     assert_eq!(assert_clean("nothing here"), Ok(()));
 }
+
+// ---------------------------------------------------------------- doctor
+
+const MAIN: &str = "backend.main.endpoint = \"http://127.0.0.1:1\"\nbackend.main.allow_http = true\nbackend.main.path_style = true\nbackend.main.region = \"us-east-1\"\n";
+
+/// The production factory hands out the real doctor for a configured backend
+/// (no network at construction), and refuses an id it does not have before
+/// anything else is touched.
+#[test]
+fn the_production_factory_has_a_doctor_for_a_configured_backend() {
+    let env = vec![
+        ("LUNIX_S3_MAIN_ACCESS_KEY_ID".to_owned(), "k".to_owned()),
+        ("LUNIX_S3_MAIN_SECRET_ACCESS_KEY".to_owned(), "s".to_owned()),
+    ];
+    let f = factory(MAIN, env, None);
+    let probe = f.authority_probe("main", "s3://bkt/p");
+    assert!(probe.is_ok(), "{:?}", probe.err());
+    let e = f
+        .authority_probe("other", "s3://bkt/p")
+        .err()
+        .expect("not configured");
+    assert!(matches!(e, FactoryError::NotConfigured { .. }), "{e:?}");
+    assert_eq!(e.ctl().code, ErrorCode::BackendNotConfigured);
+}
+
+/// A factory that does not say how to run the doctor never gets an add
+/// through: the default is a refusal, never an assumed verdict.
+#[test]
+fn a_factory_without_a_doctor_refuses_the_add() {
+    #[derive(Debug)]
+    struct NoDoctor;
+    impl BackendFactory for NoDoctor {
+        fn configured(&self, _: &str) -> bool {
+            true
+        }
+        fn open(
+            &self,
+            id: &str,
+            _: &str,
+            _: BackendKind,
+            _: Arc<dyn lunix_iface::clock::Clock>,
+        ) -> Result<lunix_s3::Backend, FactoryError> {
+            Err(FactoryError::NotConfigured { id: id.to_owned() })
+        }
+        fn runtime(&self) -> Result<tokio::runtime::Handle, FactoryError> {
+            Err(FactoryError::NotConfigured { id: "x".into() })
+        }
+        fn server_time_ms(
+            &self,
+            id: &str,
+            _: &lunix_s3::Backend,
+            _: Arc<dyn lunix_iface::clock::Clock>,
+        ) -> Result<i64, FactoryError> {
+            Err(FactoryError::NotConfigured { id: id.to_owned() })
+        }
+    }
+    let e = NoDoctor
+        .authority_probe("main", "s3://bkt/p")
+        .err()
+        .expect("refused");
+    assert!(matches!(e, FactoryError::NoDoctor { .. }), "{e:?}");
+    assert_eq!(e.ctl().code, ErrorCode::Internal);
+}

@@ -158,8 +158,34 @@ fn connection(daemon: &Arc<Daemon>, mut stream: StdStream, peer: Peer) -> Option
     }
 }
 
-/// Runs a call on its own thread, bounded by the configured timeout (a gc
-/// pass is not: see below).
+/// True for the calls that leave the `call_timeout_ms` class (design 2.1,
+/// S8): each has its own bound (`--wait`, the detach's publish and stop
+/// bounds, the add's step bounds, a gc pass's grace) and its progress is
+/// answered by `volume_status` (`Attaching`, `Detaching`, `Adding`,
+/// `Importing`). The client's own `--timeout` still applies.
+pub fn is_long_call(call: &lunix_iface::ctl::Request) -> bool {
+    use lunix_iface::ctl::Request;
+    match call {
+        Request::Attach(_)
+        | Request::Detach(_)
+        | Request::BackendAdd(_)
+        | Request::VolumeImport(_) => true,
+        Request::Gc(g) => !g.dry_run,
+        Request::Ping
+        | Request::VolumeCreate(_)
+        | Request::VolumeList
+        | Request::VolumeStatus(_)
+        | Request::Resize(_)
+        | Request::Space(_)
+        | Request::QuiesceAll
+        | Request::GcStatus(_)
+        | Request::BackendList(_)
+        | Request::Mode(_) => false,
+    }
+}
+
+/// Runs a call on its own thread, bounded by the configured timeout (a long
+/// call is not: see below).
 fn run_call(
     daemon: &Arc<Daemon>,
     peer: Peer,
@@ -172,13 +198,13 @@ fn run_call(
         return daemon.handle(peer, frame.call);
     }
     let timeout = daemon.config().call_timeout;
-    // A gc pass lasts at least its grace plus a rate-limited compaction and
-    // ends at once when the volume is detached or quiesced: it is not cut off
-    // by the call timeout (the client's own `--timeout` still applies). This
+    // A long call (`is_long_call`) is not cut off by the call timeout. A gc
+    // pass lasts at least its grace plus a rate-limited compaction and ends
+    // at once when the volume is detached or quiesced; an attach, a detach,
+    // an add and an import carry their own bounds and cancel flags. This
     // thread stops waiting when the client hangs up; the call thread then
-    // finishes the pass (one per volume, `Daemon::gc`), which is bounded and
-    // ends on a detach or quiesce.
-    let bounded = !matches!(&frame.call, lunix_iface::ctl::Request::Gc(g) if !g.dry_run);
+    // finishes the call, which is bounded and ends on a quiesce.
+    let bounded = !is_long_call(&frame.call);
     let (tx, rx) = mpsc::channel();
     let d = Arc::clone(daemon);
     let spawned = std::thread::Builder::new()
@@ -218,7 +244,7 @@ fn run_call(
                 return (
                     Err(CtlError::new(
                         ErrorCode::Internal,
-                        "the client hung up; the gc pass goes on in the daemon",
+                        "the client hung up; the call goes on in the daemon",
                     )),
                     After::Continue,
                 )
@@ -341,4 +367,74 @@ pub fn run(
     // the volume mutexes stay locked: do not wait for any of them.
     rt.shutdown_background();
     code
+}
+
+#[cfg(test)]
+mod tests {
+    use lunix_iface::ctl::{
+        Attach, BackendAdd, BackendRole, Detach, GcRequest, ModeKind, ModeRequest, NameParam,
+        Request, VolumeImport,
+    };
+
+    use super::is_long_call;
+
+    fn name() -> NameParam {
+        NameParam { name: "v".into() }
+    }
+
+    /// Design 2.1 (S8) and carry 95: the calls with their own bounds and
+    /// progress leave the call-timeout class, and only they do.
+    #[test]
+    fn exactly_the_long_calls_leave_the_call_timeout() {
+        let gc = |dry_run| {
+            Request::Gc(GcRequest {
+                name: "v".into(),
+                dry_run,
+                remote_scan: false,
+            })
+        };
+        let long = [
+            Request::Attach(Attach::default()),
+            Request::Detach(Detach::from(name())),
+            Request::BackendAdd(BackendAdd {
+                name: "v".into(),
+                url: "s3://b/p".into(),
+                id: "main".into(),
+                role: BackendRole::Authority,
+                keep_store: false,
+                ack_plain: false,
+                accept_warnings: false,
+            }),
+            Request::VolumeImport(VolumeImport {
+                name: "v".into(),
+                url: "s3://b/p".into(),
+                dir: "/d".into(),
+                backend: None,
+                credential: None,
+                force: false,
+            }),
+            gc(false),
+        ];
+        for r in &long {
+            assert!(is_long_call(r), "{r:?} is long");
+        }
+        let short = [
+            Request::Ping,
+            Request::VolumeList,
+            Request::VolumeStatus(name()),
+            Request::GcStatus(name()),
+            Request::BackendList(name()),
+            Request::Mode(ModeRequest {
+                name: "v".into(),
+                mode: ModeKind::Async,
+                interval_ms: None,
+                max_unsynced: None,
+            }),
+            gc(true),
+            Request::QuiesceAll,
+        ];
+        for r in &short {
+            assert!(!is_long_call(r), "{r:?} is bounded");
+        }
+    }
 }

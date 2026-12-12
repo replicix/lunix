@@ -77,10 +77,13 @@ use lunix_sync::lease::Authority;
 use lunix_sync::publish::PublishPoints;
 
 pub use attach::{
-    attach_backend, lease_config, probe_volume, AttachBackendError, AttachProgress, AttachStep,
-    BackendAttach, BackendAttached, LeaseMode, LeaseSetup, LocalBackend, Remote, VolumeProbe,
+    attach_backend, chain_ctl, lease_config, newest_local_config, probe_volume, AttachBackendError,
+    AttachProgress, AttachStep, BackendAttach, BackendAttached, LeaseMode, LeaseSetup,
+    LocalBackend, ProgressKind, Remote, VolumeProbe,
 };
-pub use backendadd::{AddOpen, AddRequest, AddRunError, AddState, EngineAdd, Switches};
+pub use backendadd::{
+    AddCtl, AddOpen, AddRequest, AddRunError, AddState, AddStep, EngineAdd, Switches,
+};
 pub use destage::{map_error, map_outcome, retry_of, PipelineDestager, PressureThresholds};
 pub use detach::{
     Abandon, DetachMode, DetachSettings, PreReleaseStep, RemoteEngine, RemoteShared, StallWatchdog,

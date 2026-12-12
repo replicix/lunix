@@ -19,6 +19,10 @@ use lunix_s3::doctor::Verdict;
 use lunix_s3::{Backend, BackendConfig};
 use lunix_s3fault::{Bucket, BucketImage, ClockOffset, Counters, FaultyStore, OpKind, OpRecord};
 use lunix_sync::backendadd::{AddConfig, AuthorityProbe, LeaseDeps};
+use lunix_sync::import::{
+    import, ImportCredential, ImportError, ImportPorts, ImportRequest, Imported, NoImportPoints,
+    Registrar, Registration,
+};
 use lunix_sync::lease::{AuditEvent, AuditSink, LeaseConfig, MemLeaseOwn, Owner};
 use lunix_sync::publish::FsLocalObjects;
 
@@ -360,6 +364,17 @@ impl BackendFactory for HostBucket {
         Ok(self.rt.handle().clone())
     }
 
+    /// The doctor's approximation over the fault store: it needs a real S3
+    /// client, so the test host answers "authority" (see [`AssumeAuthority`]).
+    fn authority_probe(
+        &self,
+        id: &str,
+        _url: &str,
+    ) -> Result<Arc<dyn lunix_sync::backendadd::AuthorityProbe>, FactoryError> {
+        self.check(id)?;
+        Ok(Arc::new(AssumeAuthority))
+    }
+
     /// The host's clock (`clock`) less the offset the host was given: a host
     /// ahead of the bucket by `d` reads the bucket `d` behind itself.
     fn server_time_ms(
@@ -474,6 +489,104 @@ impl std::fmt::Debug for BackendVolume {
             .field("host", &self.host)
             .field("slot", &self.slot)
             .finish_non_exhaustive()
+    }
+}
+
+/// A registry of names and uuids in memory: what an import registers in.
+#[derive(Debug, Default)]
+pub struct MapRegistrar(Mutex<BTreeMap<String, VolumeUuid>>);
+
+impl MapRegistrar {
+    /// The registered names and their uuids.
+    pub fn entries(&self) -> BTreeMap<String, VolumeUuid> {
+        lock(&self.0).clone()
+    }
+}
+
+impl Registrar for MapRegistrar {
+    fn name_taken(&self, name: &str) -> lunix_iface::Result<bool> {
+        Ok(lock(&self.0).contains_key(name))
+    }
+
+    fn uuid_registered(&self, volume: &VolumeUuid) -> lunix_iface::Result<bool> {
+        Ok(lock(&self.0).values().any(|u| u == volume))
+    }
+
+    fn register(&self, entry: &Registration<'_>) -> lunix_iface::Result<()> {
+        let mut m = lock(&self.0);
+        if m.contains_key(entry.name) || m.values().any(|u| *u == entry.volume) {
+            return Err(lunix_iface::Error::AlreadyExists {
+                what: "registry entry",
+            });
+        }
+        m.insert(entry.name.to_owned(), entry.volume);
+        Ok(())
+    }
+}
+
+impl TestVolume {
+    /// Runs the real import of this volume as `host` into `scratch` (the data
+    /// directory `D`): the backend is `url` (`s3://bucket[/prefix]`, the
+    /// volume's own prefix is added by the import), the credential is what
+    /// the volume was built with, the registry is `registry`. The import
+    /// holds no lease; the new volume attaches later like any other.
+    ///
+    /// # Errors
+    /// [`ImportError`], or the factory's error as a store error.
+    pub fn import_into(
+        &self,
+        host: &HostBucket,
+        url: &str,
+        scratch: &std::path::Path,
+        registry: &MapRegistrar,
+    ) -> Result<Imported, ImportError> {
+        use lunix_crypto::keyring::Unlock;
+        let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+        let backend = host
+            .open("main", url, BackendKind::Data, clock)
+            .map_err(|e| ImportError::Store {
+                op: "open the backend",
+                source: lunix_iface::Error::Io(std::io::Error::other(e.to_string())),
+            })?;
+        let cred = self.credential();
+        let own_key = self
+            .voldir
+            .join(lunix_format::paths::local::integrity_key());
+        let key_path = cred.key_file.clone();
+        let supplied = match (&cred.passphrase, &key_path) {
+            (Some(pw), _) => Some(Unlock::Passphrase(pw.expose())),
+            (None, Some(p)) => Some(Unlock::KeyFilePath(p)),
+            (None, None) => None,
+        };
+        let integrity = self.builder.mode == lunix_format::CryptoMode::Integrity;
+        let credential = match supplied {
+            Some(u) if integrity => Some(ImportCredential::Integrity(u)),
+            Some(u) => Some(ImportCredential::Key(u)),
+            None if integrity && own_key.exists() => {
+                Some(ImportCredential::Integrity(Unlock::KeyFilePath(&own_key)))
+            }
+            None => None,
+        };
+        let req = ImportRequest {
+            name: "imported",
+            dir: scratch,
+            backend_url: url,
+            volume: self.uuid,
+            credential,
+            fingerprint: None,
+            pin: None,
+            keyring_seq_seen: 0,
+            force: false,
+            at_commit: None,
+            json: None,
+        };
+        let ports = ImportPorts {
+            backend: &backend,
+            points: &NoImportPoints,
+            registrar: registry,
+            store: lunix_store::StoreOptions::default(),
+        };
+        import(&req, &ports)
     }
 }
 

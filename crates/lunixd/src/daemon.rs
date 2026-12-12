@@ -50,8 +50,10 @@ use crate::stack::{
     attach_backend, create_volume, effective_space, lock_volume, open_volume, probe_volume,
     read_pins_unlocked, unlock, Abandon, AttachCredential, AttachProgress, AttachStep,
     BackendAttach, CreateParams, DetachMode, DetachSettings, FastRecheck, LeaseMode, LeaseSetup,
-    OpenParams, Remote, RemoteEngine, StackError, StallWatchdog, VolumeStack,
+    OpenParams, ProgressKind, Remote, RemoteEngine, StackError, StallWatchdog, VolumeStack,
 };
+mod backend;
+
 use crate::{fsio, lock};
 
 /// A volume the daemon serves.
@@ -151,17 +153,7 @@ fn err(code: ErrorCode, msg: impl Into<String>) -> CtlError {
 /// The control error for a stack failure.
 pub fn stack_error(e: &StackError) -> CtlError {
     let code = match e {
-        StackError::Attach(a) => match a {
-            AttachError::Downgrade | AttachError::BadMac | AttachError::KeyringRollback => {
-                ErrorCode::Downgrade
-            }
-            AttachError::WrongKmk | AttachError::WrongCredential => ErrorCode::WrongKmk,
-            AttachError::NeedCredential
-            | AttachError::ModeMismatch
-            | AttachError::Unsupported(_) => ErrorCode::Invalid,
-            AttachError::Format(_) => ErrorCode::Io,
-            _ => ErrorCode::Internal,
-        },
+        StackError::Attach(a) => attach_error_code(a),
         StackError::Rollback { .. } => ErrorCode::Rollback,
         StackError::Fork { .. } => ErrorCode::Fork,
         StackError::ForkUnverifiable { .. } => ErrorCode::ForkUnverifiable,
@@ -174,6 +166,21 @@ pub fn stack_error(e: &StackError) -> CtlError {
         },
     };
     err(code, e.to_string())
+}
+
+/// The control code of an attach check's refusal.
+pub(crate) fn attach_error_code(a: &AttachError) -> ErrorCode {
+    match a {
+        AttachError::Downgrade | AttachError::BadMac | AttachError::KeyringRollback => {
+            ErrorCode::Downgrade
+        }
+        AttachError::WrongKmk | AttachError::WrongCredential => ErrorCode::WrongKmk,
+        AttachError::NeedCredential | AttachError::ModeMismatch | AttachError::Unsupported(_) => {
+            ErrorCode::Invalid
+        }
+        AttachError::Format(_) => ErrorCode::Io,
+        _ => ErrorCode::Internal,
+    }
 }
 
 fn store_code(k: ErrorKind) -> ErrorCode {
@@ -558,7 +565,7 @@ impl Daemon {
         let audit_req = mutating.then(|| req.clone());
         // An override is audited before it can take effect, so a crash during
         // the attach still leaves the line (M12a re-review nit).
-        if matches!(&req, Request::Attach(a) if a.allow_unverifiable_fork) {
+        if mutating && !crate::audit::overrides(&req).is_empty() {
             self.audit.record_intent(peer, &req);
         }
         let (res, after) = if self.exiting.load(Ordering::Acquire) {
@@ -605,15 +612,10 @@ impl Daemon {
             Request::QuiesceAll => return self.quiesce_all(),
             Request::Gc(g) => self.gc(&g),
             Request::GcStatus(p) => self.gc_status(&p),
-            // The handlers arrive in later runs of M16; until then the
-            // messages decode and are refused, never half-run.
-            Request::BackendAdd(_)
-            | Request::BackendList(_)
-            | Request::VolumeImport(_)
-            | Request::Mode(_) => Err(err(
-                ErrorCode::Internal,
-                "this call is not wired in this build",
-            )),
+            Request::BackendAdd(a) => self.backend_add(a),
+            Request::BackendList(p) => self.backend_list(&p),
+            Request::VolumeImport(i) => self.volume_import(i),
+            Request::Mode(m) => self.mode(&m),
         };
         (res, After::Continue)
     }
@@ -833,7 +835,16 @@ impl Daemon {
     }
 
     fn status(&self, p: &NameParam) -> Result<Response, CtlError> {
-        let e = self.entry(&p.name)?;
+        let e = match self.entry(&p.name) {
+            Ok(e) => e,
+            // A volume being imported has no registry entry yet.
+            Err(not_found) => {
+                return match self.importing_status(&p.name) {
+                    Some(body) => Ok(Response::VolumeStatus(Box::new(body))),
+                    None => Err(not_found),
+                };
+            }
+        };
         let slot = self.slot(&p.name);
         // An attach holds the slot for as long as it waits for a lease or a
         // bucket: `status` answers from its progress cell instead of queueing
@@ -850,11 +861,7 @@ impl Daemon {
             }
             Err(std::sync::TryLockError::WouldBlock) => match self.attach_progress_of(&p.name) {
                 Some(cell) => {
-                    let (step, waited) = cell.snapshot();
-                    let state = VolumeState::Attaching {
-                        step: step.name().to_owned(),
-                        waited_ms: u64::try_from(waited.as_millis()).unwrap_or(u64::MAX),
-                    };
+                    let state = Self::progress_state(&cell);
                     let body = Self::status_unattached(&e, &p.name, None, Some(state))?;
                     return Ok(Response::VolumeStatus(Box::new(body)));
                 }
@@ -981,6 +988,20 @@ impl Daemon {
 
     // ------------------------------------------------------------ attach
 
+    /// What `status` says of a long call from its cell.
+    fn progress_state(cell: &AttachProgress) -> VolumeState {
+        let (step, waited) = cell.snapshot();
+        let step = step.name().to_owned();
+        match cell.kind() {
+            ProgressKind::Attach => VolumeState::Attaching {
+                step,
+                waited_ms: u64::try_from(waited.as_millis()).unwrap_or(u64::MAX),
+            },
+            ProgressKind::Add => VolumeState::Adding { step },
+            ProgressKind::Import => VolumeState::Importing { step },
+        }
+    }
+
     /// True while a detach of `name` is in flight.
     fn is_detaching(&self, name: &str) -> bool {
         lock(&self.detaching).contains(name)
@@ -1001,14 +1022,27 @@ impl Daemon {
         &'a self,
         name: &'a str,
     ) -> Result<(Arc<AttachProgress>, ProgressGuard<'a>), CtlError> {
+        self.register_progress_of(name, ProgressKind::Attach)
+    }
+
+    /// [`register_progress`](Self::register_progress) for a long call of
+    /// `kind` (an attach, a backend add): one cell per volume.
+    ///
+    /// # Errors
+    /// `Busy` when a long call of `name` is already registered.
+    fn register_progress_of<'a>(
+        &'a self,
+        name: &'a str,
+        kind: ProgressKind,
+    ) -> Result<(Arc<AttachProgress>, ProgressGuard<'a>), CtlError> {
         let mut cells = lock(&self.attach_progress);
         if cells.contains_key(name) {
             return Err(err(
                 ErrorCode::Busy,
-                format!("an attach of {name} is already running"),
+                format!("a long call of {name} is already running"),
             ));
         }
-        let cell = Arc::new(AttachProgress::new());
+        let cell = Arc::new(AttachProgress::of(kind));
         cells.insert(name.to_owned(), Arc::clone(&cell));
         Ok((
             cell,
@@ -1132,6 +1166,32 @@ impl Daemon {
         }
     }
 
+    /// The open's settings from the daemon's configuration, for an attach or
+    /// an add on a detached volume (the caller adds the credential and the
+    /// per-call options).
+    fn tuned_params(&self, voldir: &Path, queues: u16) -> OpenParams {
+        let mut op = OpenParams::new(voldir.to_path_buf(), queues);
+        op.on_journal_damage = self.cfg.on_journal_damage;
+        op.lock_memory = self.cfg.harden;
+        op.destage_workers = self.cfg.destage_workers;
+        op.journal_resident_max = self.cfg.journal_resident_max;
+        op.cut_target = self.cfg.cut_target;
+        op.full_timeout = self.cfg.full_timeout;
+        op.throttle = self.cfg.throttle;
+        op.gc_pressure_rate_factor = self.cfg.gc_pressure_rate_factor;
+        op.gc_condemn_on_cut = self.cfg.gc_condemn_on_cut;
+        op.gc_pressure_grace = self.cfg.gc_pressure_grace;
+        op.gc_resolve_batch = self.cfg.gc_resolve_batch;
+        op.gc_mark_mem = self.cfg.gc_mark_mem;
+        op.gc_index_cross_check = self.cfg.gc_index_cross_check;
+        op.gc_fast_recheck = if self.cfg.gc_fast_recheck {
+            FastRecheck::On(self.cfg.gc_fast_recheck_delay)
+        } else {
+            FastRecheck::Off
+        };
+        op
+    }
+
     /// Opens the volume and puts a device in front of it (create or recover).
     /// Returns the live volume, whether the device was recovered, and whether
     /// this host had no floor (`first_attach`).
@@ -1230,29 +1290,12 @@ impl Daemon {
         progress.set_step(AttachStep::Probe);
         let probe =
             probe_volume(voldir, &o.credential).map_err(|e| Failed::Plain(stack_error(&e)))?;
-        let mut op = OpenParams::new(voldir.to_path_buf(), queues);
+        let mut op = self.tuned_params(voldir, queues);
         op.unlocked = Some(probe.unlocked.clone());
         op.credential = o.credential;
         op.max_io_buf_bytes = Some(max_buf);
         op.on_journal_damage = o.on_journal_damage.unwrap_or(self.cfg.on_journal_damage);
-        op.lock_memory = self.cfg.harden;
-        op.destage_workers = self.cfg.destage_workers;
-        op.journal_resident_max = self.cfg.journal_resident_max;
-        op.cut_target = self.cfg.cut_target;
         op.allow_unverifiable_fork = o.allow_unverifiable_fork;
-        op.full_timeout = self.cfg.full_timeout;
-        op.throttle = self.cfg.throttle;
-        op.gc_pressure_rate_factor = self.cfg.gc_pressure_rate_factor;
-        op.gc_condemn_on_cut = self.cfg.gc_condemn_on_cut;
-        op.gc_pressure_grace = self.cfg.gc_pressure_grace;
-        op.gc_resolve_batch = self.cfg.gc_resolve_batch;
-        op.gc_mark_mem = self.cfg.gc_mark_mem;
-        op.gc_index_cross_check = self.cfg.gc_index_cross_check;
-        op.gc_fast_recheck = if self.cfg.gc_fast_recheck {
-            FastRecheck::On(self.cfg.gc_fast_recheck_delay)
-        } else {
-            FastRecheck::Off
-        };
         if self.cfg.gc_pressure_grace.is_some() && !self.cfg.gc_fast_recheck {
             tracing::warn!(
                 volume = name,
@@ -2192,6 +2235,13 @@ impl Daemon {
             }
         }
         true
+    }
+
+    /// True while a quiesce is running or has succeeded (mutating calls are
+    /// refused). Tests wait on it.
+    #[cfg(feature = "testsupport")]
+    pub fn is_quiescing(&self) -> bool {
+        self.quiescing.load(Ordering::Acquire)
     }
 
     /// True once `QuiesceAll` succeeded.

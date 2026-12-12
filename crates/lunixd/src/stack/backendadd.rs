@@ -322,6 +322,38 @@ pub enum AddRunError {
     /// lease's validity and the publisher's figures are all read on one).
     #[error("the lease's clock is not the clock the engine runs on")]
     ClockMismatch,
+    /// The caller's cancel check fired between two steps (a quiesce, an
+    /// exit). Past the flip the session is kept like after any other stop.
+    #[error("the add was cancelled")]
+    Cancelled,
+}
+
+/// What the caller watches while an add runs: a cancel check read before each
+/// step and a report of the step that comes next.
+pub struct AddCtl<'a> {
+    /// True when the add must stop at the next step boundary.
+    pub cancel: &'a dyn Fn() -> bool,
+    /// The step the add enters (a short name for `status`).
+    pub step: &'a dyn Fn(AddStep),
+}
+
+/// The steps `status` shows while an add runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AddStep {
+    /// Step 0: the preflight and the doctor.
+    Preflight,
+    /// The bucket's own checks.
+    Bucket,
+    /// The lease.
+    Lease,
+    /// The copy rounds.
+    Copy,
+    /// The barrier, the commits and the CONFIG.
+    Barrier,
+    /// The EPOCH claim.
+    Epoch,
+    /// The flip's last steps.
+    Finish,
 }
 
 impl VolumeStack {
@@ -339,6 +371,25 @@ impl VolumeStack {
     /// volume stays parked in `Claiming` until a call goes through or the
     /// process ends.
     pub fn run_add(&self, req: AddRequest) -> Result<CommitSeq, AddRunError> {
+        self.run_add_with(
+            req,
+            &AddCtl {
+                cancel: &|| false,
+                step: &|_| {},
+            },
+        )
+    }
+
+    /// [`run_add`](Self::run_add) with a cancel check and a step report: the
+    /// daemon's `backend add` stops at the next step boundary on a quiesce.
+    ///
+    /// # Errors
+    /// As [`run_add`](Self::run_add), and [`AddRunError::Cancelled`].
+    pub fn run_add_with(
+        &self,
+        req: AddRequest,
+        ctl: &AddCtl<'_>,
+    ) -> Result<CommitSeq, AddRunError> {
         let st = &self.add;
         if st.is_finished() {
             return Err(AddRunError::NotRunnable("the add already ran on this open"));
@@ -356,7 +407,7 @@ impl VolumeStack {
             Some(session) => session,
             None => self.new_session(req)?,
         };
-        match self.drive(&mut add) {
+        match self.drive(&mut add, ctl) {
             Ok(()) => {
                 let finished = add.finish().map_err(|_| {
                     AddRunError::NotRunnable("the session is done but has nothing to hand over")
@@ -434,22 +485,26 @@ impl VolumeStack {
     }
 
     /// Steps `add` to its end.
-    fn drive(&self, add: &mut BackendAdd) -> Result<(), AddRunError> {
+    fn drive(&self, add: &mut BackendAdd, ctl: &AddCtl<'_>) -> Result<(), AddRunError> {
         let engine = EngineAdd(self.engine.clone());
+        (ctl.step)(AddStep::Preflight);
         for _ in 0..STEPS_MAX {
-            match add.step_with(&engine)? {
+            if (ctl.cancel)() {
+                return Err(AddRunError::Cancelled);
+            }
+            let next = match add.step_with(&engine)? {
                 Progress::Done { .. } => return Ok(()),
                 Progress::Stuck { reason } => return Err(AddRunError::Stuck(reason)),
-                Progress::Preflighted { .. }
-                | Progress::BucketReady
-                | Progress::Leased
-                | Progress::Copied { .. }
-                | Progress::CopyDone { .. }
-                | Progress::CommitsPut { .. }
-                | Progress::ConfigInstalled { .. }
-                | Progress::EpochClaimed { .. }
-                | Progress::BarrierAborted { .. } => {}
-            }
+                Progress::Preflighted { .. } => AddStep::Bucket,
+                Progress::BucketReady => AddStep::Lease,
+                Progress::Leased | Progress::Copied { .. } | Progress::BarrierAborted { .. } => {
+                    AddStep::Copy
+                }
+                Progress::CopyDone { .. } | Progress::CommitsPut { .. } => AddStep::Barrier,
+                Progress::ConfigInstalled { .. } => AddStep::Epoch,
+                Progress::EpochClaimed { .. } => AddStep::Finish,
+            };
+            (ctl.step)(next);
         }
         Err(AddRunError::NoProgress)
     }

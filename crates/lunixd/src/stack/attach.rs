@@ -107,6 +107,47 @@ pub enum AttachStep {
     Online,
     /// The device.
     Device,
+    /// A backend add: the preflight and the doctor.
+    Preflight,
+    /// A backend add: the bucket's own checks.
+    Bucket,
+    /// A backend add: the copy rounds.
+    Copy,
+    /// A backend add: the barrier, the commits and the CONFIG.
+    Barrier,
+    /// A backend add: the EPOCH claim.
+    Epoch,
+    /// A backend add: the last steps of the flip.
+    Finish,
+    /// A volume import: reading the bucket and building the local half.
+    Import,
+}
+
+impl From<super::AddStep> for AttachStep {
+    fn from(s: super::AddStep) -> Self {
+        use super::AddStep;
+        match s {
+            AddStep::Preflight => Self::Preflight,
+            AddStep::Bucket => Self::Bucket,
+            AddStep::Lease => Self::Lease,
+            AddStep::Copy => Self::Copy,
+            AddStep::Barrier => Self::Barrier,
+            AddStep::Epoch => Self::Epoch,
+            AddStep::Finish => Self::Finish,
+        }
+    }
+}
+
+/// What a progress cell reports on: the same cell, cancel flag and `status`
+/// path serve the long calls (design 2.1, S8).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProgressKind {
+    /// An attach (`Attaching`).
+    Attach,
+    /// A backend add (`Adding`).
+    Add,
+    /// A volume import (`Importing`).
+    Import,
 }
 
 impl AttachStep {
@@ -121,6 +162,13 @@ impl AttachStep {
             Self::Open => "open",
             Self::Online => "online",
             Self::Device => "device",
+            Self::Preflight => "preflight",
+            Self::Bucket => "bucket",
+            Self::Copy => "copy",
+            Self::Barrier => "barrier",
+            Self::Epoch => "epoch",
+            Self::Finish => "finish",
+            Self::Import => "import",
         }
     }
 }
@@ -137,6 +185,7 @@ struct Cell {
 pub struct AttachProgress {
     cell: Mutex<Cell>,
     cancel: AtomicBool,
+    kind: ProgressKind,
 }
 
 impl Default for AttachProgress {
@@ -152,13 +201,24 @@ fn lock_cell(m: &Mutex<Cell>) -> MutexGuard<'_, Cell> {
 impl AttachProgress {
     /// A cell at [`AttachStep::Start`].
     pub fn new() -> Self {
+        Self::of(ProgressKind::Attach)
+    }
+
+    /// A cell of a `kind` of call, at [`AttachStep::Start`].
+    pub fn of(kind: ProgressKind) -> Self {
         Self {
+            kind,
             cell: Mutex::new(Cell {
                 step: AttachStep::Start,
                 waited: Duration::ZERO,
             }),
             cancel: AtomicBool::new(false),
         }
+    }
+
+    /// What the cell reports on.
+    pub fn kind(&self) -> ProgressKind {
+        self.kind
     }
 
     /// Records the step.
@@ -408,6 +468,8 @@ pub struct VolumeProbe {
     pub desc: VolumeDescriptor,
     /// The hash of the `volume` object (genesis's parent).
     pub volume_hash: [u8; 32],
+    /// The newest local CONFIG, `None` for a volume that never had one.
+    pub config: Option<ConfigCommit>,
 }
 
 impl std::fmt::Debug for VolumeProbe {
@@ -419,7 +481,7 @@ impl std::fmt::Debug for VolumeProbe {
 }
 
 /// The newest CONFIG of the local commit store, `None` when it holds none.
-fn newest_local_config(
+pub fn newest_local_config(
     store: &LocalVolume,
     codec: &dyn CommitCodec,
 ) -> Result<Option<ConfigCommit>, StackError> {
@@ -449,8 +511,8 @@ pub fn probe_volume(voldir: &Path, cred: &AttachCredential) -> Result<VolumeProb
     let json = store.volume_json()?;
     let codec: Arc<dyn CommitCodec> = unlocked.crypto.meta().clone();
     let volume_hash = codec.object_hash(&store.volume_bytes()?);
-    let backend = newest_local_config(&store, &*codec)?;
-    let backend = match backend {
+    let config = newest_local_config(&store, &*codec)?;
+    let backend = match &config {
         Some(c) if !c.detached && !c.backends.is_empty() => {
             let b = c
                 .backends
@@ -478,6 +540,7 @@ pub fn probe_volume(voldir: &Path, cred: &AttachCredential) -> Result<VolumeProb
         json,
         desc,
         volume_hash,
+        config,
     })
 }
 
@@ -752,6 +815,12 @@ impl AttachBackendError {
         };
         CtlError::new(code, message)
     }
+}
+
+/// The control error of a chain failure.
+pub fn chain_ctl(c: &ChainError) -> lunix_iface::ctl::CtlError {
+    let (code, message) = chain_code(c);
+    lunix_iface::ctl::CtlError::new(code, message)
 }
 
 fn chain_code(c: &ChainError) -> (lunix_iface::ctl::ErrorCode, String) {

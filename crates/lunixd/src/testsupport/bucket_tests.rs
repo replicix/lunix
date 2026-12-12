@@ -383,3 +383,45 @@ fn the_production_live_set_is_what_the_add_copied() {
         assert_eq!(in_bucket(KeyKind::Runs), runs, "{mode:?}: runs");
     }
 }
+
+/// Run E: the real import of a volume with a backend, from another host, into
+/// a scratch directory: the directory is a volume whose local CONFIG names the
+/// bucket, and the registry has it.
+#[test]
+fn import_into_makes_a_volume_of_the_bucket() {
+    let scratch = Scratch::new("tsb-import");
+    let bucket = TestBucket::new();
+    let vol = builder(scratch.path())
+        .with_backend(&bucket, HostId(0), BackendOpts::default())
+        .expect("a volume with a backend");
+    let registry = MapRegistrar::default();
+    let dir = scratch.path().join("imports");
+    std::fs::create_dir_all(&dir).expect("import dir");
+    let host = bucket.host(HostId(1));
+    let imported = vol
+        .tv
+        .import_into(&host, "s3://test-bucket/vol", &dir, &registry)
+        .expect("the import");
+    assert_eq!(imported.volume, vol.tv.uuid);
+    assert_eq!(registry.entries().get("imported"), Some(&vol.tv.uuid));
+    // The key file is the volume's own, kept outside the import (G14).
+    let cred = crate::stack::AttachCredential {
+        key_file: Some(vol.tv.voldir.join("integrity.key")),
+        mode: Some(CryptoMode::Integrity),
+        ..crate::stack::AttachCredential::default()
+    };
+    let probe =
+        crate::stack::probe_volume(&imported.dir, &cred).expect("the imported volume probes");
+    let b = probe.backend.expect("its CONFIG names the bucket");
+    assert_eq!(b.id, "main");
+    assert_eq!(b.normal_url, "s3://test-bucket/vol");
+    // The same name or uuid again is refused, and nothing is written.
+    let e = vol
+        .tv
+        .import_into(&host, "s3://test-bucket/vol", &dir, &registry)
+        .expect_err("registered");
+    assert!(
+        matches!(e, lunix_sync::import::ImportError::VolumeExists { .. }),
+        "{e:?}"
+    );
+}

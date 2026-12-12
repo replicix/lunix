@@ -28,6 +28,7 @@ use std::time::Duration;
 use lunix_iface::clock::Clock;
 use lunix_iface::ctl::{CtlError, ErrorCode};
 use lunix_s3::{Backend, BackendConfig, BackendSpec, ServerTimeError};
+use lunix_sync::backendadd::{AuthorityProbe, DoctorProbe};
 
 use crate::config::{BackendConf, DaemonConfig};
 use creds::{CredentialError, Credentials};
@@ -92,6 +93,13 @@ pub enum FactoryError {
         /// The id.
         id: String,
     },
+    /// The factory has no doctor: it cannot say whether the bucket may be an
+    /// authority, so an add is refused.
+    #[error("backend {id:?}: no doctor is available to judge the bucket")]
+    NoDoctor {
+        /// The id.
+        id: String,
+    },
     /// The bucket's clock cannot be read: it answered without a usable `Date`,
     /// or the probe has nothing to sign with. Retrying does not help.
     #[error("backend {id:?}: the bucket's clock cannot be read ({why})")]
@@ -115,7 +123,7 @@ impl FactoryError {
             }
             Self::Probe { .. } => ErrorCode::BucketUnreachable,
             Self::Open { .. } => ErrorCode::Io,
-            Self::Runtime(_) => ErrorCode::Internal,
+            Self::Runtime(_) | Self::NoDoctor { .. } => ErrorCode::Internal,
         };
         CtlError::new(code, self.to_string())
     }
@@ -146,6 +154,22 @@ pub trait BackendFactory: Send + Sync + fmt::Debug {
     /// # Errors
     /// [`FactoryError::Runtime`] when it cannot start.
     fn runtime(&self) -> Result<tokio::runtime::Handle, FactoryError>;
+
+    /// The doctor for backend `id` at `url`: what `backend add` asks before a
+    /// byte leaves the host (review 52: the add never assumes an authority).
+    /// Its verdict needs a control thread, never a runtime context.
+    ///
+    /// # Errors
+    /// [`FactoryError::NotConfigured`], the URL or credential errors, and
+    /// [`FactoryError::NoDoctor`] for a factory that has none (the default:
+    /// refused, the safe side).
+    fn authority_probe(
+        &self,
+        id: &str,
+        _url: &str,
+    ) -> Result<Arc<dyn AuthorityProbe>, FactoryError> {
+        Err(FactoryError::NoDoctor { id: id.to_owned() })
+    }
 
     /// The bucket's own clock, Unix milliseconds at second resolution (the
     /// `Date` of one signed request), for the skew check of an attach. It is
@@ -290,6 +314,17 @@ impl BackendFactory for ConfigBackends {
 
     fn runtime(&self) -> Result<tokio::runtime::Handle, FactoryError> {
         Ok(self.runtime.handle()?)
+    }
+
+    fn authority_probe(
+        &self,
+        id: &str,
+        url: &str,
+    ) -> Result<Arc<dyn AuthorityProbe>, FactoryError> {
+        let conf = self.conf(id)?;
+        let spec = Self::spec(id, conf, url)?;
+        let creds = self.credentials(id, conf)?.into_static();
+        Ok(Arc::new(DoctorProbe::new(spec, creds)))
     }
 
     fn server_time_ms(
