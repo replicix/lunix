@@ -59,6 +59,10 @@ use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Duration;
 
+/// The production file access of the cache files ([`TierDeps::io`]); re-exported
+/// so the daemon names it without naming the hidden `slab::io` module.
+pub use crate::slab::io::OsIo;
+
 use bytes::Bytes;
 use lunix_format::node::{NodeLoc, MAX_NODE_EXTENT_LEN};
 use lunix_format::segment::{ContainerKind, FooterBody};
