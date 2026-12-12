@@ -26,6 +26,7 @@ mod hedge;
 mod instrument;
 mod multipart;
 mod ring;
+mod skew;
 mod spec;
 mod stats;
 mod types;
@@ -35,6 +36,7 @@ pub use backend::{AsyncBackend, Backend};
 pub use config::{BackendConfig, MultipartHook};
 pub use error::{failure, is_transient, S3Failure};
 pub use exec::LaneStores;
+pub use skew::server_time_ms;
 pub use spec::{BackendSpec, S3Credentials};
 pub use stats::{BackendStats, LaneKind, ReqKind};
 pub use types::{
