@@ -702,7 +702,7 @@ fn response() -> impl Strategy<Value = Response> {
             }),
         any::<u32>().prop_map(|devices| Response::Quiesced { devices }),
         summary().prop_map(Response::Gc),
-        gc_status().prop_map(Response::GcStatus),
+        gc_status().prop_map(|g| Response::GcStatus(Box::new(g))),
     ]
 }
 

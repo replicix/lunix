@@ -1413,7 +1413,7 @@ impl Daemon {
     fn gc_status(&self, p: &NameParam) -> Result<Response, CtlError> {
         self.entry(&p.name)?;
         let st = lock(&self.gc_status).get(&p.name).map(GcStatusHandle::get);
-        Ok(Response::GcStatus(st.unwrap_or_default()))
+        Ok(Response::GcStatus(Box::new(st.unwrap_or_default())))
     }
 
     // ------------------------------------------------------------ quiesce, startup

@@ -733,11 +733,11 @@ fn gc_pass_dry_run_and_status() {
 
     env.ok(
         "GcStatus",
-        Response::GcStatus(GcStatusSnapshot {
+        Response::GcStatus(Box::new(GcStatusSnapshot {
             state: Some(GcState::Grace),
             condemned_pending: 4,
             ..GcStatusSnapshot::default()
-        }),
+        })),
     );
     let o = env.run(&["gc", "vol1", "--status"]);
     assert_eq!(o.code, 0);
@@ -799,11 +799,11 @@ fn gc_pass_dry_run_and_status() {
         refs: None,
         mark: Box::default(),
     };
-    env.ok("GcStatus", Response::GcStatus(status.clone()));
+    env.ok("GcStatus", Response::GcStatus(Box::new(status.clone())));
     let o = env.run(&["gc", "vol1", "--status"]);
     assert_eq!(o.code, 0);
     common::assert_snapshot("gc-status.txt", &o.stdout);
-    env.ok("GcStatus", Response::GcStatus(status.clone()));
+    env.ok("GcStatus", Response::GcStatus(Box::new(status.clone())));
     let j = env.run(&["gc", "vol1", "--status", "--json"]);
     let v: serde_json::Value = serde_json::from_str(&j.stdout).unwrap();
     assert!(v["state"].is_null(), "{v}");

@@ -659,7 +659,7 @@ pub enum Response {
     /// Answer to `gc`.
     Gc(GcPassSummary),
     /// Answer to `gc_status`.
-    GcStatus(GcStatusSnapshot),
+    GcStatus(Box<GcStatusSnapshot>),
     /// Answer to `backend_add`.
     BackendAdded(BackendAdded),
     /// Answer to `backend_list`.

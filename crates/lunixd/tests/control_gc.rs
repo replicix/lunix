@@ -142,7 +142,7 @@ fn attach() -> Request {
 
 fn status(d: &mut Daemon) -> GcStatusSnapshot {
     match ok(d.call(Request::GcStatus(NameParam { name: "g".into() }))) {
-        Response::GcStatus(s) => s,
+        Response::GcStatus(s) => *s,
         r => panic!("{r:?}"),
     }
 }
