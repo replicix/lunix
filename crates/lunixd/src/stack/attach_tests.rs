@@ -154,6 +154,33 @@ pub(in crate::stack) fn world_on(
     backlog: bool,
     clock: Option<Arc<dyn Clock>>,
 ) -> World {
+    world_build(name, unpublished_chunks, backlog, clock, None)
+}
+
+/// A world whose volume held `cuts` cuts of 4 chunks when the add ran: the
+/// segments, the map packs and the runs are in the bucket and still local.
+pub(in crate::stack) fn world_data(name: &str) -> World {
+    let fill = |stack: &VolumeStack| {
+        let mut d = Driver::new(stack).expect("driver");
+        for k in 0..2u64 {
+            for c in 0..4u64 {
+                let at = (k * 4 + c) * (16 << 10);
+                let st = d.write(0, at, &payload(7 + k * 4 + c, 16 << 10), false);
+                assert!(st.is_ok(), "write {c}: {st:?}");
+            }
+            stack.engine.commit_now(true).expect("cut");
+        }
+    };
+    world_build(name, 0, false, None, Some(Arc::new(fill)))
+}
+
+fn world_build(
+    name: &str,
+    unpublished_chunks: u64,
+    backlog: bool,
+    clock: Option<Arc<dyn Clock>>,
+    prefill: Option<crate::testsupport::Prefill>,
+) -> World {
     let scratch = Scratch::new(name);
     let bucket = TestBucket::new();
     let vol = builder(scratch.path())
@@ -162,6 +189,7 @@ pub(in crate::stack) fn world_on(
             HostId(0),
             BackendOpts {
                 clock,
+                prefill,
                 ..BackendOpts::default()
             },
         )

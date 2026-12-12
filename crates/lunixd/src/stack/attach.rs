@@ -74,7 +74,7 @@ use lunix_sync::reconcile::{
 use super::detach::{DetachSettings, RemoteShared};
 use super::{
     invalid, open_volume, unlock, AttachCredential, Borrows, EngineAdd, OpenParams, RemoteOpen,
-    StackError, SwitchPacks, SwitchSegments, Switches, Unlocked, VolumeStack,
+    StackError, Switches, TierSwitches, Unlocked, VolumeStack,
 };
 use crate::bucket::{BackendFactory, BackendKind, FactoryError};
 use crate::daemon::ENGINE_RELEASE_WAIT;
@@ -258,8 +258,7 @@ impl AttachProgress {
 pub struct Remote {
     shared: Arc<RemoteShared>,
     data: Backend,
-    segments: Arc<SwitchSegments>,
-    packs: Arc<SwitchPacks>,
+    tier_switches: Arc<TierSwitches>,
 }
 
 impl std::fmt::Debug for Remote {
@@ -293,7 +292,7 @@ impl Remote {
 
     /// True when the engine's segment and pack readers forward to the tier.
     pub fn tier_is_armed(&self) -> bool {
-        self.segments.is_armed() && self.packs.is_armed()
+        self.tier_switches.is_armed()
     }
 
     /// The publisher's status, `None` while the driver holds it.
@@ -336,8 +335,7 @@ pub(super) struct RemoteCtx<'a> {
     pub(super) voldir: &'a Path,
     pub(super) switches: &'a Switches,
     pub(super) index: &'a Arc<lunix_index::LsmIndex>,
-    pub(super) segments: &'a Arc<SwitchSegments>,
-    pub(super) packs: &'a Arc<SwitchPacks>,
+    pub(super) tier: &'a Arc<TierSwitches>,
 }
 
 /// A tier that cannot be built fails the attach typed, naming the volume's
@@ -387,12 +385,7 @@ pub(super) fn open_remote(c: &RemoteCtx<'_>) -> Result<Remote, StackError> {
         },
     )
     .map_err(|e| tier_error(e, c.voldir))?;
-    c.segments
-        .arm(tier.clone())
-        .map_err(|e| invalid(e.to_string()))?;
-    c.packs
-        .arm(tier.packs())
-        .map_err(|e| invalid(e.to_string()))?;
+    c.tier.arm(&tier).map_err(|e| invalid(e.to_string()))?;
 
     let codec: Arc<dyn CommitCodec> = c.meta.clone();
     let publisher = Publisher::open(
@@ -438,8 +431,7 @@ pub(super) fn open_remote(c: &RemoteCtx<'_>) -> Result<Remote, StackError> {
             Arc::clone(c.clock),
         )),
         data: r.data.clone(),
-        segments: Arc::clone(c.segments),
-        packs: Arc::clone(c.packs),
+        tier_switches: Arc::clone(c.tier),
     })
 }
 

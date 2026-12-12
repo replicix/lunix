@@ -29,6 +29,7 @@ mod backendadd;
 mod destage;
 mod detach;
 mod floor;
+mod gcviews;
 mod ladder;
 mod live;
 mod switch;
@@ -90,9 +91,12 @@ pub use detach::{
     StepEnd,
 };
 pub use floor::DirFloor;
+pub use gcviews::GcViews;
 pub use ladder::{Borrow, Borrows, CompactStep};
 pub use live::StackLiveSet;
-pub use switch::{AlreadyArmed, SwitchPacks, SwitchSegments};
+pub use switch::{
+    AlreadyArmed, GcSegments, SwitchPackStore, SwitchPacks, SwitchSegments, TierSwitches,
+};
 
 use crate::fsio;
 
@@ -756,6 +760,9 @@ pub struct VolumeStack {
     /// A backend volume opened by the attach path: the lease, the tier and
     /// the publisher. Dropped after the engine, and never releases the lease.
     pub remote: Option<Remote>,
+    /// The wrappers the engine opened over: local until a tier is armed (an
+    /// attach, or the arm of a live `backend add`).
+    pub tier_switches: Arc<TierSwitches>,
     /// A backend add: what the open found, the wrappers, what a finished add
     /// keeps alive. Last: it is dropped after the engine.
     pub add: AddState,
@@ -1123,8 +1130,11 @@ pub fn open_volume(mut p: OpenParams) -> Result<VolumeStack, StackError> {
 
     // The segment and pack readers the engine opens over: the local volume,
     // or the tier once an attach armed it (before the engine opens).
-    let segments = Arc::new(SwitchSegments::new(Arc::new(store.clone())));
-    let pack_reader = Arc::new(SwitchPacks::new(Arc::new(store.clone())));
+    let tier_sw = Arc::new(TierSwitches::new(
+        Arc::new(store.clone()),
+        Arc::new(store.clone()),
+        Arc::new(store.clone()),
+    ));
     let remote = match &p.remote {
         None => None,
         Some(r) => Some(attach::open_remote(&attach::RemoteCtx {
@@ -1139,8 +1149,7 @@ pub fn open_volume(mut p: OpenParams) -> Result<VolumeStack, StackError> {
             voldir: &voldir,
             switches: &switches,
             index: &index,
-            segments: &segments,
-            packs: &pack_reader,
+            tier: &tier_sw,
         })?),
     };
     let mut cfg = EngineConfig::from_volume_json(&json, cs, desc.id_len);
@@ -1208,8 +1217,8 @@ pub fn open_volume(mut p: OpenParams) -> Result<VolumeStack, StackError> {
     }
     let deps = EngineDeps {
         dir: Arc::clone(&dir),
-        segments: segments.clone(),
-        packs: Arc::new(store.clone()),
+        segments: tier_sw.segments.clone(),
+        packs: tier_sw.pack_store.clone(),
         commits: Arc::new(store.clone()),
         checkpoint: Arc::new(store.clone()),
         pins: switches.pins.clone(),
@@ -1224,7 +1233,7 @@ pub fn open_volume(mut p: OpenParams) -> Result<VolumeStack, StackError> {
         clock: Arc::clone(&clock),
         maps: Arc::new(RadixOpener {
             codec: extents,
-            packs: pack_reader.clone(),
+            packs: tier_sw.packs.clone(),
             cfg: map_cfg,
         }),
         destager: Arc::new(destager),
@@ -1232,9 +1241,14 @@ pub fn open_volume(mut p: OpenParams) -> Result<VolumeStack, StackError> {
         // outputs and undelivered moves are memory only (gc.md "What the
         // wiring must do"). The rollback floor comes from the volume
         // directory.
-        collector: Some(Box::new(lunix_gc::Gc::new(
-            Arc::new(store.clone()) as Arc<dyn lunix_gc::FloorSource>,
-            gc_config,
+        // Behind the tier's GC class (carry 37): its reads never fill the slab.
+        collector: Some(Box::new(GcViews::new(
+            Box::new(lunix_gc::Gc::new(
+                Arc::new(store.clone()) as Arc<dyn lunix_gc::FloorSource>,
+                gc_config,
+            )),
+            tier_sw.segments.gc_side(),
+            tier_sw.pack_store.clone(),
         ))),
         authority: switches.authority.clone(),
         observer: switches.observer.clone(),
@@ -1278,6 +1292,7 @@ pub fn open_volume(mut p: OpenParams) -> Result<VolumeStack, StackError> {
         borrows,
         clock,
         remote,
+        tier_switches: tier_sw,
         add,
     })
 }
