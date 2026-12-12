@@ -739,6 +739,14 @@ fn t1_case(step: Step) {
             tip_before,
             "{step:?}: the attach wrote a local commit before the EPOCH"
         );
+    } else if matches!(step, Step::AfterConfirm) {
+        // The control: the same read sees the claim's own commit, so an
+        // unchanged tip above is a fact and not a blind reader.
+        assert_ne!(
+            local_tip(&w),
+            tip_before,
+            "{step:?}: the EPOCH commit is the local tip"
+        );
     }
     // Nothing holds LOCK: a read of the volume works at once.
     probe_volume(&w.tv.voldir, &w.tv.credential())
