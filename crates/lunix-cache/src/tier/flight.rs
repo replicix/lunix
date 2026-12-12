@@ -757,6 +757,31 @@ pub(crate) async fn collect(
     tasks.shutdown().await;
 }
 
+/// Closes the flight map when dropped.
+struct CloseOnEnd(Arc<FlightMap>);
+
+impl Drop for CloseOnEnd {
+    fn drop(&mut self) {
+        self.0.close();
+    }
+}
+
+/// [`collect`], and whichever way it ends (a stop, every sender gone, a panic
+/// of the dispatcher, the runtime dropping the task) the flight map is closed
+/// (N13): the flights it still holds, the batch the dispatcher died on and
+/// whatever was queued get `Closed` at once instead of waiting for their
+/// deadline, and no read joins a flight nobody will run. `close` is
+/// idempotent, so the tier's own stop (which closes first) is unchanged.
+pub(crate) async fn run_collector(
+    flights: Arc<FlightMap>,
+    rx: mpsc::Receiver<Vec<Item>>,
+    d: Arc<dyn Dispatch>,
+    stop: Arc<Notify>,
+) {
+    let _end = CloseOnEnd(flights);
+    collect(rx, d, stop).await;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1129,5 +1154,57 @@ mod tests {
         });
         collect(rx, fake.clone(), Arc::new(Notify::new())).await;
         assert_eq!(*lock(&fake.batches), vec![5]);
+    }
+
+    /// A dispatcher that dies on its first batch.
+    struct Dies;
+
+    impl Dispatch for Dies {
+        fn dispatch(&self, _batch: Vec<Item>, _tasks: &mut JoinSet<()>) {
+            panic!("the dispatcher died");
+        }
+
+        fn task_failed(&self, _err: &JoinError) {}
+    }
+
+    /// N13: the collector's task dies on its first batch. The flights of that
+    /// batch and of what was queued behind it are completed `Closed` at once
+    /// and the map refuses new ones.
+    #[tokio::test]
+    async fn a_dead_collector_closes_the_map() {
+        let (m, g) = (Arc::new(FlightMap::default()), Arc::new(SegGens::default()));
+        let (tx, rx) = mpsc::channel(8);
+        let a = new_flight(&m, &g, key(0, 100), ReadClass::Demand);
+        let b = new_flight(&m, &g, key(4096, 100), ReadClass::Demand);
+        for f in [&a, &b] {
+            tx.send(vec![Item {
+                flight: Arc::clone(f),
+                class: ReadClass::Demand,
+            }])
+            .await
+            .expect("queue");
+        }
+        let task = tokio::spawn(run_collector(
+            Arc::clone(&m),
+            rx,
+            Arc::new(Dies),
+            Arc::new(Notify::new()),
+        ));
+        assert!(task.await.expect_err("the task panicked").is_panic());
+        assert!(
+            m.is_closed(),
+            "the map stayed open after the collector died"
+        );
+        assert_eq!(m.len(), 0);
+        for f in [&a, &b] {
+            assert!(matches!(
+                tokio::time::timeout(Duration::from_secs(5), f.wait()).await,
+                Ok(Err(FlightError::Closed))
+            ));
+        }
+        assert!(matches!(
+            m.join_or_create(key(8192, 100), ReadClass::Demand, &g, 0, &|_| false),
+            Join::Closed
+        ));
     }
 }

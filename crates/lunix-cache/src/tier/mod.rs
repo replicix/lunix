@@ -88,7 +88,7 @@ use crate::slab::{Origin, Slab, SlabConfig, SlabStats};
 
 use self::core::{lock, Core, Grace, Remote};
 use self::fetch::Fetcher;
-use self::flight::{collect, FlightMap, Item, SegGens};
+use self::flight::{run_collector, FlightMap, Item, SegGens};
 use self::run::Dispatcher;
 use self::stats::Counters;
 pub use self::stats::MissStats;
@@ -410,7 +410,12 @@ impl TieredSegments {
             });
             (
                 Some(tx),
-                Some(deps.runtime.spawn(collect(rx, d, Arc::clone(&stop)))),
+                Some(deps.runtime.spawn(run_collector(
+                    Arc::clone(&core.flights),
+                    rx,
+                    d,
+                    Arc::clone(&stop),
+                ))),
             )
         } else {
             (None, None)
