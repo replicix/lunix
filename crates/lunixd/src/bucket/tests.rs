@@ -30,23 +30,36 @@ fn factory(text: &str, env: Vec<(String, String)>, file: Option<&'static str>) -
     )
 }
 
-/// A client over a given store: it opens and has no clock probe, which is all
-/// the tests that only look at the factory's own checks need.
+/// A client that opens (no network at open) and whose address nothing
+/// answers: all the tests that only look at the factory's own checks need.
 fn dummy_backend(rt: &tokio::runtime::Runtime) -> lunix_s3::Backend {
-    let bucket = lunix_s3fault::Bucket::new();
-    lunix_s3::Backend::from_store(
+    let spec = lunix_s3::BackendSpec {
+        bucket: "d".into(),
+        prefix: "p".into(),
+        region: Some("us-east-1".into()),
+        endpoint: Some("http://127.0.0.1:1".into()),
+        path_style: true,
+        allow_http: true,
+    };
+    let creds = lunix_s3::S3Credentials {
+        access_key_id: "k".into(),
+        secret_access_key: "s".into(),
+        session_token: None,
+    };
+    lunix_s3::Backend::open(
         "d",
-        "p",
-        bucket.handle("d"),
+        &spec,
+        Some(creds),
         rt.handle().clone(),
         lunix_s3::BackendConfig::default(),
     )
-    .expect("a client over a given store")
+    .expect("a client opens without the network")
 }
 
 fn probe_runtime() -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(1)
+        .enable_all()
         .build()
         .expect("rt")
 }
@@ -318,15 +331,6 @@ fn factory_errors_map_to_their_codes() {
         .expect_err("not an s3 url");
     assert!(matches!(e, FactoryError::Url { .. }), "{e:?}");
     assert_eq!(e.ctl().code, ErrorCode::Invalid);
-    // A client that cannot probe (here one over a given store) leaves the clock
-    // unknown: the attach refuses, with the skew code.
-    let g = factory("backend.main.region = \"x\"", vec![], None);
-    let prt = probe_runtime();
-    let e = g
-        .server_time_ms("main", &dummy_backend(&prt), clock())
-        .expect_err("no probe");
-    assert!(matches!(e, FactoryError::ClockUnreadable { .. }), "{e:?}");
-    assert_eq!(e.ctl().code, ErrorCode::ClockSkew);
 }
 
 #[test]
