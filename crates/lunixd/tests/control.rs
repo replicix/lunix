@@ -253,10 +253,10 @@ fn every_request_type_returns_its_documented_result_and_secrets_stay_out() {
     // percentage (200 %), so the gate's limit followed the grow above
     // (2 x SIZE, floored at the size plus twice `commit.dirty_bytes`); an
     // absolute cap set later replaces the percentage and stays on a grow.
-    let cap_req = |cache_max: Option<u64>| {
+    let cap_req = |cache_max: Option<u64>, free_floor: Option<FreeFloor>| {
         Request::Space(SpaceRequest {
             name: "i".into(),
-            free_floor: None,
+            free_floor,
             on_full: None,
             full_timeout_ms: None,
             cache_max,
@@ -267,10 +267,14 @@ fn every_request_type_returns_its_documented_result_and_secrets_stay_out() {
         r => panic!("{r:?}"),
     };
     let floor = 2u64 << 30;
-    let b = body(ok(call(&mut d, cap_req(None))));
+    // A zero free floor, so the host file system's bound is its free space
+    // less the reserved region and the cap is the smaller bound on any host
+    // with a few GiB free (the default percentage floor of a small runner
+    // disk would otherwise bind first and fail the exact check).
+    let b = body(ok(call(&mut d, cap_req(None, Some(FreeFloor::Bytes(0))))));
     assert_eq!(b.settings.cache_max_percent, Some(200));
     assert_eq!(b.settings.cache_max, None);
-    if b.figures.fs_free > 2 * (2 * SIZE + floor) {
+    if b.figures.fs_free > 2 * SIZE + floor + (1 << 30) {
         assert_eq!(
             b.figures.limit,
             2 * SIZE + floor,
@@ -278,7 +282,7 @@ fn every_request_type_returns_its_documented_result_and_secrets_stay_out() {
         );
     }
     let explicit = 1u64 << 30;
-    let b = body(ok(call(&mut d, cap_req(Some(explicit)))));
+    let b = body(ok(call(&mut d, cap_req(Some(explicit), None))));
     assert_eq!(b.settings.cache_max, Some(explicit));
     assert_eq!(
         b.settings.cache_max_percent, None,
@@ -294,7 +298,7 @@ fn every_request_type_returns_its_documented_result_and_secrets_stay_out() {
         Response::Resized { size_bytes } => assert_eq!(size_bytes, 3 * SIZE),
         r => panic!("{r:?}"),
     }
-    let b = body(ok(call(&mut d, cap_req(None))));
+    let b = body(ok(call(&mut d, cap_req(None, None))));
     assert_eq!(
         b.settings.cache_max,
         Some(explicit),

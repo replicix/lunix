@@ -26,6 +26,13 @@ const EVIDENCE: &[u8] = b"{\"time\":1,\"action\":\"delete\"}\n";
 /// is a cell.
 const TIMING: &[&str] = &["sync.head.after_put"];
 
+/// A run is named by every later commit; the publisher forgets a published
+/// object once no queued commit names it, so whether a run is dispatched
+/// again (HEAD finds it, the point is evaluated once more) depends on whether
+/// the next commit was queued before the previous one was published. Only the
+/// first upload of each distinct run is certain: that many hits are a cell.
+const REPEATS: &[&str] = &["sync.upload.after_run"];
+
 #[derive(Debug)]
 enum Run {
     Done,
@@ -203,6 +210,8 @@ struct Counted {
     /// (its arrivals interleave with the rest).
     puts: u64,
     probe_evals: u64,
+    /// Index runs the workload uploaded (each once: a floor for their hits).
+    runs: u64,
 }
 
 fn counting_run(mode: CryptoMode, chunk: u32) -> Counted {
@@ -225,7 +234,21 @@ fn counting_run(mode: CryptoMode, chunk: u32) -> Counted {
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .clone();
+    // The last run fed is named by no commit: count what the bucket got.
+    let runs = u64::try_from(
+        w.rig
+            .env
+            .bucket
+            .ops()
+            .iter()
+            .filter(|o| o.applied && o.kind == OpKind::Put)
+            .filter_map(|o| rel_of(&o.key))
+            .filter(|rel| rel.starts_with("index/"))
+            .count(),
+    )
+    .expect("a run count fits u64");
     Counted {
+        runs,
         hits,
         puts,
         probe_evals,
@@ -284,8 +307,16 @@ fn crash_matrix(mode: CryptoMode) {
         let c = counting_run(mode, chunk);
         let (mut point_cells, mut put_cells) = (0u32, 0u32);
         for name in POINTS {
-            let h = c.hits.get(*name).copied().unwrap_or(0);
+            let mut h = c.hits.get(*name).copied().unwrap_or(0);
             assert!(h >= 1, "{name} never hit");
+            if REPEATS.contains(name) {
+                assert!(
+                    c.runs >= 1 && c.runs <= h,
+                    "{name}: {} runs, {h} hits",
+                    c.runs
+                );
+                h = c.runs;
+            }
             let mut nths = if TIMING.contains(name) {
                 vec![1]
             } else {

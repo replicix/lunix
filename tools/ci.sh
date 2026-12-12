@@ -80,9 +80,11 @@ cargo clippy -j "$jobs" -p lunix-crypto --lib -- -D warnings
 step "allow_floor_reset is used only by lunix-fsck (ADR-31: only offline repair lowers the floor)"
 # The identifier itself, in any form (`: true`, `: flag`, a struct update),
 # outside the store that defines it, lunix-fsck and the testkit; doc comments
-# that name it are not uses.
+# that name it are not uses. One test names it to build the testkit store that
+# simulates the operator reset (reap_deleter, review 45 S3); it is a test of
+# the deleter's own floor read, not a use of the reset.
 if grep -rnw 'allow_floor_reset' crates --include=*.rs \
-    | grep -vE '^crates/(lunix-fsck/|lunix-store/src/|lunix-testkit/)' \
+    | grep -vE '^crates/(lunix-fsck/|lunix-store/src/|lunix-testkit/|lunix-sync/tests/reap_deleter\.rs:)' \
     | grep -vE '^[^:]+:[0-9]+:[[:space:]]*//'; then
   echo "allow_floor_reset must not be used outside lunix-store, lunix-fsck and lunix-testkit" >&2
   exit 1
