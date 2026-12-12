@@ -1597,6 +1597,10 @@ paths = [
   "tools/tests/**",
   "docs/reference/gc.md",
   "docs/reference/attach-matrix.md",
+  # L0 commit 4 (ctl field changes): the literals and the GC summary type.
+  "crates/lunix-iface/tests/ctl.rs",
+  "crates/lunix-testkit/tests/fake_ctl.rs",
+  "crates/lunix-iface/src/gc.rs",
 ]
 exclude = [
   "crates/lunix-cli/src/doctor.rs",
