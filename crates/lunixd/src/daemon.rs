@@ -37,6 +37,8 @@ use lunix_ublk::config::Timeouts;
 use lunix_ublk::{current_boot_id, UblkConfig, UblkError, DEFAULT_DEPTH};
 
 use crate::audit::{Audit, Peer};
+use crate::bucket::runtime::BucketRuntime;
+use crate::bucket::{BackendFactory, ConfigBackends};
 use crate::config::{DaemonConfig, DeviceKind};
 use crate::device::{
     delete_dead, kernel_has_device, probe_recorded, start_ublk, Device, DeviceError, DeviceParams,
@@ -100,6 +102,11 @@ pub struct Daemon {
     /// Where an exit request goes (the server's main loop). The exit never
     /// depends on a reply being written (M12a review M2).
     exit_tx: Mutex<Option<tokio::sync::mpsc::UnboundedSender<i32>>>,
+    /// How a backend id becomes a bucket client (`ConfigBackends` in
+    /// production). Declared before `bucket_runtime`: the clients go first.
+    backends: Arc<dyn BackendFactory>,
+    /// The bucket runtime, built at the first backend use and stopped last.
+    bucket_runtime: Arc<BucketRuntime>,
 }
 
 impl std::fmt::Debug for Daemon {
@@ -372,6 +379,9 @@ impl Daemon {
             .iter()
             .map(|e| (e.name.clone(), Arc::new(Mutex::new(Slot::Detached))))
             .collect();
+        let bucket_runtime = Arc::new(BucketRuntime::new(cfg.remote.s3_threads));
+        let backends: Arc<dyn BackendFactory> =
+            Arc::new(ConfigBackends::new(&cfg, Arc::clone(&bucket_runtime)));
         Ok(Self {
             audit: Audit::new(cfg.audit_log()),
             cfg,
@@ -382,7 +392,26 @@ impl Daemon {
             quiescing: AtomicBool::new(false),
             exiting: AtomicBool::new(false),
             exit_tx: Mutex::new(None),
+            backends,
+            bucket_runtime,
         })
+    }
+
+    /// The backend factory.
+    pub fn backends(&self) -> &Arc<dyn BackendFactory> {
+        &self.backends
+    }
+
+    /// The bucket runtime (not built until a backend is first used).
+    pub fn bucket_runtime(&self) -> &Arc<BucketRuntime> {
+        &self.bucket_runtime
+    }
+
+    /// Replaces the backend factory (tests run the flow over the fault store).
+    #[must_use]
+    pub fn with_backend_factory(mut self, f: Arc<dyn BackendFactory>) -> Self {
+        self.backends = f;
+        self
     }
 
     /// Where exit requests go (the server's main loop).

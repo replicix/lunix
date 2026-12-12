@@ -50,6 +50,27 @@
 //! | `gc_mark_mem_mb` | 1024 | MiB the entry buffers of all marks of the process may hold (56 bytes per map entry, 72 more for an entry whose index copy is elsewhere, plus a small first block per segment); the bound is divided by the marks that exist, and a mark over its share resolves what it holds and goes on, so a 70 M entry mark (4 GiB unbounded) takes a few passes over the index more; at least 16, `unbounded` is the explicit no-bound setting |
 //! | `gc_index_cross_check` | `false` | compare every batched index answer with `get` for the same id and fail the mark on a difference (`index_mismatch` in `lunix gc --status`); costs one `get` per id of the batch; for measurement runs and tests |
 //! | `gc_pressure_rate_factor` | 4 | the compaction rate's multiple while writes are slowed (the budget is always 4 times, the grace the floor); 1 ..= 64 |
+//! | `s3_threads` | 4 | worker threads of the bucket runtime (`lunixd-s3`), built at the first backend use; 1 ..= 64 |
+//! | `detach_publish_timeout_ms` | 120000 | the bound of a detach's publish drain (M16) |
+//! | `detach_drain_probe_ms` | 5000 | how often a detach with stalled writes probes the device until it is gone |
+//! | `detach_cut_bound_ms` | 30000 | the bound of a detach's final cut |
+//! | `remote_stop_bound_ms` | 40000 | the bound of the remote half's stop before a release (one DELETE call caps at 30 s) |
+//! | `remote_stop_join_ms` | 5000 | the bound of each join while the remote half stops |
+//! | `quiesce_publish_ms` | 5000 | best-effort publish drain at a quiesce; 0 turns it off |
+//! | `attach_poll_ms` | 2000 | the slice of every wait loop of an attach (SIGTERM waits at most one slice) |
+//! | `startup_attach_wait_ms` | 0 | how long the startup recovery of a backend volume waits for the bucket |
+//! | `timeouts.engine_ms` | derived | the engine's final-commit watchdog of a device. Unset: 120000 for a local volume, and the detach bound (below) for a backend volume. An explicit value below that bound is refused at load, whatever the volumes |
+//! | `backend.<id>.endpoint` | none | endpoint URL of a non-AWS provider (`http://` needs `allow_http`) |
+//! | `backend.<id>.region` | none | region; unset leaves it to the AWS chain |
+//! | `backend.<id>.path_style` | `false` | path-style addressing |
+//! | `backend.<id>.allow_http` | `false` | allow a plain `http://` endpoint (loopback MinIO) |
+//! | `backend.<id>.env_prefix` | `LUNIX_S3_<ID>` | the environment-variable prefix of the backend's credentials: `<prefix>_ACCESS_KEY_ID`, `_SECRET_ACCESS_KEY`, `_SESSION_TOKEN`. `<ID>` is the id upper-cased, every other character `_`. Two backends may not share a prefix |
+//! | `backend.<id>.profile` | none | the name of a profile of the shared credentials file whose static keys are used when the environment has none |
+//!
+//! The detach bound is `remote_stop_bound_ms + detach_cut_bound_ms +
+//! detach_publish_timeout_ms` plus the 10 s release cap and a 30 s margin
+//! (230 s with the defaults). The credentials themselves are never keys of
+//! this file.
 //!
 //! The band's middle rate `r_mid` is `max(gc_rate, 16 MiB/s)` of each volume
 //! (`volume.json`), not a daemon key. The per-volume policy keys
@@ -68,6 +89,14 @@ pub const MIN_CUT_TARGET_MS: u64 = 10;
 /// See [`MIN_CUT_TARGET_MS`].
 pub const MAX_CUT_TARGET_MS: u64 = 60_000;
 
+/// The longest one lease release call takes (the lease backend's call cap).
+pub const RELEASE_CAP: Duration = Duration::from_secs(10);
+/// Slack added to the detach bound for the engine-quiesce watchdog.
+pub const DETACH_MARGIN: Duration = Duration::from_secs(30);
+
+/// Most bucket runtime threads the config accepts.
+pub const MAX_S3_THREADS: u64 = 64;
+
 /// Default config path.
 pub const DEFAULT_CONFIG: &str = "/etc/lunix/lunixd.toml";
 
@@ -79,6 +108,122 @@ pub enum DeviceKind {
     /// No block device: the engine runs, lanes open, nothing serves I/O.
     /// For the control-plane tests that run without root.
     None,
+}
+
+/// One `backend.<id>.*` block of the file: how to reach a bucket, never the
+/// credentials (those come from the environment, see `bucket::creds`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BackendConf {
+    /// `backend.<id>.endpoint`.
+    pub endpoint: Option<String>,
+    /// `backend.<id>.region`.
+    pub region: Option<String>,
+    /// `backend.<id>.path_style`.
+    pub path_style: bool,
+    /// `backend.<id>.allow_http`.
+    pub allow_http: bool,
+    /// `backend.<id>.env_prefix`; `None` is `LUNIX_S3_<ID>`.
+    pub env_prefix: Option<String>,
+    /// `backend.<id>.profile`.
+    pub profile: Option<String>,
+}
+
+impl BackendConf {
+    /// The environment-variable prefix of backend `id`'s credentials.
+    pub fn env_prefix_for(&self, id: &str) -> String {
+        match &self.env_prefix {
+            Some(p) => p.clone(),
+            None => {
+                let up: String = id
+                    .chars()
+                    .map(|c| {
+                        if c.is_ascii_alphanumeric() {
+                            c.to_ascii_uppercase()
+                        } else {
+                            '_'
+                        }
+                    })
+                    .collect();
+                format!("LUNIX_S3_{up}")
+            }
+        }
+    }
+}
+
+/// The bucket-side bounds of the daemon (M16).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemoteConfig {
+    /// Threads of the bucket runtime.
+    pub s3_threads: usize,
+    /// Publish drain of a detach.
+    pub detach_publish_timeout: Duration,
+    /// Probe period of a detach with stalled writes.
+    pub detach_drain_probe: Duration,
+    /// Final cut of a detach.
+    pub detach_cut_bound: Duration,
+    /// Stop of the remote half before a release.
+    pub remote_stop_bound: Duration,
+    /// Each join while it stops.
+    pub remote_stop_join: Duration,
+    /// Best-effort publish drain at a quiesce (zero: off).
+    pub quiesce_publish: Duration,
+    /// Slice of an attach's wait loops.
+    pub attach_poll: Duration,
+    /// Startup recovery's wait for the bucket.
+    pub startup_attach_wait: Duration,
+    /// An explicit `timeouts.engine_ms`.
+    pub engine_timeout: Option<Duration>,
+}
+
+impl Default for RemoteConfig {
+    fn default() -> Self {
+        Self {
+            s3_threads: 4,
+            detach_publish_timeout: Duration::from_millis(120_000),
+            detach_drain_probe: Duration::from_millis(5_000),
+            detach_cut_bound: Duration::from_millis(30_000),
+            remote_stop_bound: Duration::from_millis(40_000),
+            remote_stop_join: Duration::from_millis(5_000),
+            quiesce_publish: Duration::from_millis(5_000),
+            attach_poll: Duration::from_millis(2_000),
+            startup_attach_wait: Duration::ZERO,
+            engine_timeout: None,
+        }
+    }
+}
+
+impl RemoteConfig {
+    /// What a backend volume's engine quiesce must outlast: the remote stop,
+    /// the final cut, the publish drain, one release call and a margin.
+    ///
+    /// # Errors
+    /// The sum does not fit a `Duration`.
+    pub fn detach_bound(&self) -> Result<Duration, String> {
+        [
+            self.remote_stop_bound,
+            self.detach_cut_bound,
+            self.detach_publish_timeout,
+            RELEASE_CAP,
+            DETACH_MARGIN,
+        ]
+        .into_iter()
+        .try_fold(Duration::ZERO, Duration::checked_add)
+        .ok_or_else(|| "the detach bounds do not add up to a duration".to_owned())
+    }
+
+    /// The engine-quiesce watchdog of a volume: the explicit value, else the
+    /// ublk layer's default for a local volume and the detach bound for a
+    /// backend volume.
+    ///
+    /// # Errors
+    /// [`Self::detach_bound`] failed.
+    pub fn engine_timeout_for(&self, backend: bool) -> Result<Duration, String> {
+        match (self.engine_timeout, backend) {
+            (Some(t), _) => Ok(t),
+            (None, true) => self.detach_bound(),
+            (None, false) => Ok(lunix_ublk::config::Timeouts::default().engine),
+        }
+    }
 }
 
 /// A parsed configuration.
@@ -165,6 +310,10 @@ pub struct DaemonConfig {
     /// Compare every batched index answer with `get` (`gc_index_cross_check`,
     /// default off; costs one `get` per id and fails the mark on a difference).
     pub gc_index_cross_check: bool,
+    /// The bucket-side bounds and the bucket runtime size.
+    pub remote: RemoteConfig,
+    /// The `backend.<id>.*` blocks, by id.
+    pub backends: std::collections::BTreeMap<String, BackendConf>,
 }
 
 /// Most destage worker threads the config accepts.
@@ -209,6 +358,8 @@ impl Default for DaemonConfig {
             gc_resolve_batch: None,
             gc_mark_mem: None,
             gc_index_cross_check: false,
+            remote: RemoteConfig::default(),
+            backends: std::collections::BTreeMap::new(),
         }
     }
 }
@@ -322,6 +473,36 @@ impl DaemonConfig {
         if delay_set && t.max_delay > self.full_timeout {
             return Err("throttle_max_delay_ms is above full_timeout_ms".into());
         }
+        let bound = self.remote.detach_bound()?;
+        if self.remote.engine_timeout.is_some_and(|t| t < bound) {
+            return Err(format!(
+                "timeouts.engine_ms is below the detach bound of {} ms (remote_stop_bound_ms + detach_cut_bound_ms + detach_publish_timeout_ms + {} ms release cap + {} ms margin)",
+                bound.as_millis(),
+                RELEASE_CAP.as_millis(),
+                DETACH_MARGIN.as_millis()
+            ));
+        }
+        // Checked here, not per key, so the order of the keys does not matter.
+        for (id, b) in &self.backends {
+            if b.endpoint
+                .as_deref()
+                .is_some_and(|e| e.starts_with("http://"))
+                && !b.allow_http
+            {
+                return Err(format!(
+                    "backend.{id}.endpoint is a plain http:// URL; set backend.{id}.allow_http"
+                ));
+            }
+        }
+        let mut seen: std::collections::BTreeMap<String, &str> = std::collections::BTreeMap::new();
+        for (id, b) in &self.backends {
+            if let Some(other) = seen.insert(b.env_prefix_for(id), id) {
+                return Err(format!(
+                    "backends {other:?} and {id:?} share the credential prefix {:?}; set backend.<id>.env_prefix",
+                    b.env_prefix_for(id)
+                ));
+            }
+        }
         Ok(())
     }
 
@@ -339,7 +520,33 @@ impl DaemonConfig {
             _ => Err(format!("{key} must be true or false")),
         };
         let ms = |v: Value| n(v).map(Duration::from_millis);
+        let positive_ms = |v: Value| -> Result<Duration, String> {
+            match n(v)? {
+                0 => Err(format!("{key} must be above 0")),
+                t => Ok(Duration::from_millis(t)),
+            }
+        };
+        if let Some(rest) = key.strip_prefix("backend.") {
+            return self.set_backend(rest, v);
+        }
         match key {
+            "s3_threads" => {
+                let t = n(v)?;
+                if !(1..=MAX_S3_THREADS).contains(&t) {
+                    return Err(format!("s3_threads must be 1 to {MAX_S3_THREADS}"));
+                }
+                self.remote.s3_threads =
+                    usize::try_from(t).map_err(|_| "s3_threads does not fit".to_string())?;
+            }
+            "detach_publish_timeout_ms" => self.remote.detach_publish_timeout = positive_ms(v)?,
+            "detach_drain_probe_ms" => self.remote.detach_drain_probe = positive_ms(v)?,
+            "detach_cut_bound_ms" => self.remote.detach_cut_bound = positive_ms(v)?,
+            "remote_stop_bound_ms" => self.remote.remote_stop_bound = positive_ms(v)?,
+            "remote_stop_join_ms" => self.remote.remote_stop_join = positive_ms(v)?,
+            "quiesce_publish_ms" => self.remote.quiesce_publish = ms(v)?,
+            "attach_poll_ms" => self.remote.attach_poll = positive_ms(v)?,
+            "startup_attach_wait_ms" => self.remote.startup_attach_wait = ms(v)?,
+            "timeouts.engine_ms" => self.remote.engine_timeout = Some(positive_ms(v)?),
             "state_dir" => self.state_dir = abs(&s(v)?, key)?,
             "socket" => self.socket = abs(&s(v)?, key)?,
             "socket_group" => {
@@ -544,6 +751,55 @@ impl DaemonConfig {
                 };
             }
             other => return Err(format!("unknown key {other:?}")),
+        }
+        Ok(())
+    }
+
+    /// One `backend.<rest>` key: `<id>.<field>`; an id may contain dots, a
+    /// field never does.
+    fn set_backend(&mut self, rest: &str, v: Value) -> Result<(), String> {
+        let (id, field) = rest
+            .rsplit_once('.')
+            .ok_or_else(|| "backend keys are backend.<id>.<field>".to_string())?;
+        if !lunix_iface::ctl::valid_backend_id(id) {
+            return Err(format!("backend id {id:?} is not valid"));
+        }
+        let key = format!("backend.{id}.{field}");
+        let s = |v: Value| match v {
+            Value::Str(s) if !s.is_empty() => Ok(s),
+            _ => Err(format!("{key} must be a non-empty string")),
+        };
+        let b = |v: Value| match v {
+            Value::Bool(b) => Ok(b),
+            _ => Err(format!("{key} must be true or false")),
+        };
+        let conf = self.backends.entry(id.to_owned()).or_default();
+        match field {
+            "endpoint" => {
+                let e = s(v)?;
+                if !(e.starts_with("https://") || e.starts_with("http://")) {
+                    return Err(format!("{key} must start with http:// or https://"));
+                }
+                conf.endpoint = Some(e);
+            }
+            "region" => conf.region = Some(s(v)?),
+            "path_style" => conf.path_style = b(v)?,
+            "allow_http" => conf.allow_http = b(v)?,
+            "env_prefix" => {
+                let p = s(v)?;
+                if !p
+                    .bytes()
+                    .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == b'_')
+                    || p.starts_with(|c: char| c.is_ascii_digit())
+                {
+                    return Err(format!(
+                        "{key} must be an environment variable prefix such as LUNIX_S3_MAIN"
+                    ));
+                }
+                conf.env_prefix = Some(p);
+            }
+            "profile" => conf.profile = Some(s(v)?),
+            other => return Err(format!("unknown backend key {other:?}")),
         }
         Ok(())
     }
@@ -832,5 +1088,170 @@ volume_roots = "/a, /b"
         let p = Path::new("/nonexistent/lunixd.toml");
         assert!(DaemonConfig::load(p, false).is_ok());
         assert!(DaemonConfig::load(p, true).is_err());
+    }
+    // ------------------------------------------------------- M16 run A keys
+
+    fn err_of(t: &str) -> String {
+        DaemonConfig::parse(t).expect_err(t).why
+    }
+
+    #[test]
+    fn backend_keys_parse_with_dotted_ids() {
+        let c = DaemonConfig::parse(
+            "backend.main.endpoint = \"https://s3.example\"\n\
+             backend.main.region = \"eu-west-1\"\n\
+             backend.main.path_style = true\n\
+             backend.my.id-2.allow_http = true\n\
+             backend.my.id-2.endpoint = \"http://127.0.0.1:9000\"\n\
+             backend.my.id-2.env_prefix = \"SMOKE\"\n\
+             backend.my.id-2.profile = \"lunix\"\n",
+        )
+        .expect("parses");
+        assert_eq!(c.backends.len(), 2);
+        let m = &c.backends["main"];
+        assert_eq!(m.endpoint.as_deref(), Some("https://s3.example"));
+        assert_eq!(m.region.as_deref(), Some("eu-west-1"));
+        assert!(m.path_style && !m.allow_http);
+        assert_eq!(m.env_prefix_for("main"), "LUNIX_S3_MAIN");
+        let d = &c.backends["my.id-2"];
+        assert!(d.allow_http);
+        assert_eq!(d.env_prefix_for("my.id-2"), "SMOKE");
+        assert_eq!(d.profile.as_deref(), Some("lunix"));
+        assert_eq!(
+            BackendConf::default().env_prefix_for("eu-west.1"),
+            "LUNIX_S3_EU_WEST_1"
+        );
+    }
+
+    #[test]
+    fn backend_keys_are_validated() {
+        for bad in [
+            "backend.main = 1",
+            "backend.main.bogus = true",
+            "backend.Main.region = \"x\"",
+            "backend..region = \"x\"",
+            "backend.main.endpoint = \"s3.example\"",
+            "backend.main.endpoint = 5",
+            "backend.main.region = \"\"",
+            "backend.main.path_style = \"yes\"",
+            "backend.main.allow_http = 1",
+            "backend.main.env_prefix = \"lower\"",
+            "backend.main.env_prefix = \"1ABC\"",
+            "backend.main.env_prefix = \"A-B\"",
+            "backend.main.secret_access_key = \"x\"",
+        ] {
+            assert!(DaemonConfig::parse(bad).is_err(), "{bad}");
+        }
+        // A plain http endpoint needs allow_http, whatever the key order.
+        let http = "backend.m.endpoint = \"http://127.0.0.1:9000\"\n";
+        assert!(err_of(http).contains("allow_http"));
+        assert!(DaemonConfig::parse(&format!("{http}backend.m.allow_http = true")).is_ok());
+        assert!(DaemonConfig::parse(&format!("backend.m.allow_http = true\n{http}")).is_ok());
+    }
+
+    #[test]
+    fn no_backend_key_can_carry_a_credential() {
+        for k in [
+            "access_key_id",
+            "secret_access_key",
+            "session_token",
+            "password",
+        ] {
+            let e = err_of(&format!("backend.main.{k} = \"canary\""));
+            assert!(e.contains("unknown backend key"), "{k}: {e}");
+            assert!(!e.contains("canary"), "{e}");
+        }
+    }
+
+    #[test]
+    fn two_backends_may_not_share_a_credential_prefix() {
+        let e = err_of("backend.a-b.region = \"x\"\nbackend.a_b.region = \"x\"");
+        assert!(e.contains("share the credential prefix"), "{e}");
+        let e = err_of("backend.one.env_prefix = \"SAME\"\nbackend.two.env_prefix = \"SAME\"");
+        assert!(e.contains("SAME"), "{e}");
+        // An explicit prefix that differs resolves the clash.
+        assert!(DaemonConfig::parse(
+            "backend.a-b.region = \"x\"\nbackend.a_b.region = \"x\"\nbackend.a_b.env_prefix = \"OTHER\""
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn the_remote_bounds_default_and_validate() {
+        let d = RemoteConfig::default();
+        assert_eq!(DaemonConfig::default().remote, d);
+        assert_eq!(d.s3_threads, 4);
+        assert_eq!(d.detach_publish_timeout, Duration::from_millis(120_000));
+        assert_eq!(d.detach_drain_probe, Duration::from_millis(5_000));
+        assert_eq!(d.detach_cut_bound, Duration::from_millis(30_000));
+        assert_eq!(d.remote_stop_bound, Duration::from_millis(40_000));
+        assert_eq!(d.remote_stop_join, Duration::from_millis(5_000));
+        assert_eq!(d.quiesce_publish, Duration::from_millis(5_000));
+        assert_eq!(d.attach_poll, Duration::from_millis(2_000));
+        assert_eq!(d.startup_attach_wait, Duration::ZERO);
+        let c = DaemonConfig::parse(
+            "s3_threads = 8\ndetach_publish_timeout_ms = 1000\ndetach_drain_probe_ms = 10\n\
+             detach_cut_bound_ms = 20\nremote_stop_bound_ms = 30\nremote_stop_join_ms = 40\n\
+             quiesce_publish_ms = 0\nattach_poll_ms = 50\nstartup_attach_wait_ms = 60\n",
+        )
+        .expect("parses");
+        assert_eq!(c.remote.s3_threads, 8);
+        assert_eq!(c.remote.detach_publish_timeout, Duration::from_millis(1000));
+        assert_eq!(c.remote.quiesce_publish, Duration::ZERO);
+        assert_eq!(c.remote.startup_attach_wait, Duration::from_millis(60));
+        assert_eq!(c.remote.attach_poll, Duration::from_millis(50));
+        for bad in [
+            "s3_threads = 0",
+            "s3_threads = 65",
+            "s3_threads = \"4\"",
+            "detach_publish_timeout_ms = 0",
+            "detach_drain_probe_ms = 0",
+            "detach_cut_bound_ms = 0",
+            "remote_stop_bound_ms = 0",
+            "remote_stop_join_ms = 0",
+            "attach_poll_ms = 0",
+            "timeouts.engine_ms = 0",
+            "quiesce_publish_ms = true",
+        ] {
+            assert!(DaemonConfig::parse(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn engine_timeout_above_detach_bound_validates() {
+        let d = RemoteConfig::default();
+        // 40 + 30 + 120 + 10 + 30 s.
+        assert_eq!(d.detach_bound(), Ok(Duration::from_secs(230)));
+        assert_eq!(d.engine_timeout_for(true), Ok(Duration::from_secs(230)));
+        assert_eq!(d.engine_timeout_for(false), Ok(Duration::from_secs(120)));
+        let e = err_of("timeouts.engine_ms = 229999");
+        assert!(e.contains("230000"), "the sum is named: {e}");
+        assert_eq!(
+            DaemonConfig::parse("timeouts.engine_ms = 230000")
+                .expect("equal is enough")
+                .remote
+                .engine_timeout_for(true),
+            Ok(Duration::from_secs(230))
+        );
+        // The bound follows the other keys, in any order.
+        let long = "detach_publish_timeout_ms = 300000\n";
+        assert!(DaemonConfig::parse(&format!("timeouts.engine_ms = 230000\n{long}")).is_err());
+        assert!(DaemonConfig::parse(&format!("{long}timeouts.engine_ms = 410000")).is_ok());
+        // An explicit value applies to local volumes too.
+        let c = DaemonConfig::parse("timeouts.engine_ms = 500000").expect("ok");
+        assert_eq!(
+            c.remote.engine_timeout_for(false),
+            Ok(Duration::from_secs(500))
+        );
+        // Unset: derived from the keys, per kind.
+        let c = DaemonConfig::parse(long).expect("ok");
+        assert_eq!(
+            c.remote.engine_timeout_for(true),
+            Ok(Duration::from_secs(410))
+        );
+        assert_eq!(
+            c.remote.engine_timeout_for(false),
+            Ok(Duration::from_secs(120))
+        );
     }
 }

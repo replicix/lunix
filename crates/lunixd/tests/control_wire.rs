@@ -75,3 +75,18 @@ fn the_new_detach_struct_reaches_the_handler() {
         Outcome::Ok(Response::Pong { .. })
     ));
 }
+
+#[test]
+fn the_bucket_keys_are_accepted_by_the_daemon() {
+    let Some(t) = scratch("bucketkeys") else {
+        return;
+    };
+    let mut d = Daemon::start(
+        t.path(),
+        "s3_threads = 2\nbackend.main.region = \"eu-west-1\"\nbackend.main.profile = \"lunix\"\n",
+    );
+    assert!(matches!(
+        d.call(Request::Ping),
+        Outcome::Ok(Response::Pong { .. })
+    ));
+}
