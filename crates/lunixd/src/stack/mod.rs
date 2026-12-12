@@ -75,6 +75,7 @@ use lunix_sync::backendadd::{
 use lunix_sync::lease::Authority;
 use lunix_sync::publish::PublishPoints;
 
+pub(crate) use attach::newest_local_config;
 pub use attach::{
     attach_backend, lease_config, probe_volume, AttachBackendError, AttachProgress, AttachStep,
     BackendAttach, BackendAttached, LeaseMode, LeaseSetup, LocalBackend, Remote, VolumeProbe,

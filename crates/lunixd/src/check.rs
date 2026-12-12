@@ -74,6 +74,15 @@ pub fn check_volume(voldir: &Path, cred: &AttachCredential) -> Result<CheckRepor
     let meta = Arc::clone(ok.crypto.meta());
     let meta_codec: Arc<dyn MetaCodec> = meta.clone();
     let store = LocalVolume::open(voldir, meta_codec, StoreOptions::default())?;
+    // A volume with a bucket has objects this check cannot see (the tier is
+    // not built here): refuse, typed, and name the tool that can.
+    if let Some(c) = crate::stack::newest_local_config(&store, &*meta)? {
+        if !c.detached && !c.backends.is_empty() {
+            return Err(StackError::Invalid(
+                "the volume has a backend: lunixd check reads the local store only; use fsck (fsck --bucket)".to_owned(),
+            ));
+        }
+    }
     let mut r = CheckReport::default();
     let Some(tip) = CommitStore::tip(&store)? else {
         r.problems.push("no commit".into());

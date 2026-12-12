@@ -40,8 +40,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
-use lunix_cache::slab::io::OsIo;
-use lunix_cache::tier::{TierConfig, TierDeps, TierError, TieredSegments};
+use lunix_cache::tier::{OsIo, TierConfig, TierDeps, TierError, TieredSegments};
 use lunix_engine::Engine;
 use lunix_format::commit::{Commit, ConfigCommit};
 use lunix_format::local::VolumeJson;
@@ -419,7 +418,7 @@ impl std::fmt::Debug for VolumeProbe {
 }
 
 /// The newest CONFIG of the local commit store, `None` when it holds none.
-fn newest_local_config(
+pub(crate) fn newest_local_config(
     store: &LocalVolume,
     codec: &dyn CommitCodec,
 ) -> Result<Option<ConfigCommit>, StackError> {

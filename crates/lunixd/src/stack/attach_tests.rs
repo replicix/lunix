@@ -858,3 +858,29 @@ fn class_c_restart_attaches_and_publishes() {
         std::thread::sleep(Duration::from_millis(20));
     }
 }
+
+/// E-f: a volume whose CONFIG names a backend never opens without a lease: the
+/// plain open (no `RemoteOpen`) is refused by the engine.
+#[test]
+fn backend_volume_never_opens_without_a_lease() {
+    let w = world("c-nolease", 0);
+    match w.tv.open() {
+        Ok(_) => panic!("a backend volume opened without a lease"),
+        Err(e) => assert!(
+            matches!(
+                e,
+                StackError::Open(lunix_engine::OpenError::BackendWithoutAuthority { .. })
+            ),
+            "{e:?}"
+        ),
+    }
+}
+
+#[test]
+fn lunixd_check_refuses_a_volume_with_a_backend() {
+    let w = world("c-check", 0);
+    let e = crate::check::check_volume(&w.tv.voldir, &w.tv.credential())
+        .map(|_| ())
+        .expect_err("refused");
+    assert!(e.to_string().contains("fsck"), "{e}");
+}
