@@ -1,0 +1,71 @@
+//! The skip-set seed (M16 run F, design 4.9, Q12 (a)): the persisted condemned
+//! list of a restarted process is put into the tier's delete marks, so the
+//! evictor never takes a segment the collector already condemned.
+
+mod evict_common;
+mod miss_common;
+
+use std::sync::Arc;
+
+use evict_common::{Door, EvictBed};
+use lunix_cache::tier::evict::{EvictOutcome, Skip};
+use miss_common::real::cells;
+use miss_common::MemDisk;
+
+/// A seeded segment is condemned and the evictor skips it, ticket or not; its
+/// file stays; a segment that was not seeded still evicts; a repeat seed adds
+/// no new mark.
+#[test]
+fn seeded_segment_is_condemned_and_never_evicted() {
+    let f = &cells()[0];
+    let dir = evict_common::scratch();
+    let b = EvictBed::new(f, &dir.path().join("vol"), Arc::new(MemDisk::new()));
+    let doomed = b.seal(f, 1, 2);
+    let kept = b.seal(f, 2, 2);
+    b.upload(doomed);
+    b.upload(kept);
+    assert!(!b.tier.is_condemned(doomed), "no mark before the seed");
+
+    assert_eq!(b.tier.seed_delete_marks([doomed]), 1);
+    assert!(b.tier.is_condemned(doomed), "the seed set no mark");
+    assert!(
+        !b.tier.is_condemned(kept),
+        "the seed marked another segment"
+    );
+    assert_eq!(b.tier.seed_delete_marks([doomed]), 0, "a mark stands");
+
+    match b.tier.evict_segment(doomed) {
+        Ok(EvictOutcome::Skipped(Skip::Condemned)) => {}
+        other => panic!("a seeded segment was not skipped as condemned: {other:?}"),
+    }
+    assert!(
+        b.is_local(doomed),
+        "the file of a seeded segment was unlinked"
+    );
+    assert!(
+        matches!(b.tier.evict_segment(kept), Ok(EvictOutcome::Evicted { .. })),
+        "an unseeded segment must still evict"
+    );
+}
+
+/// A ticket taken before the seed is stale after it (the evictor may hold one
+/// across the seed call).
+#[test]
+fn ticket_taken_before_the_seed_is_stale() {
+    let f = &cells()[0];
+    let dir = evict_common::scratch();
+    let b = EvictBed::new(f, &dir.path().join("vol"), Arc::new(MemDisk::new()));
+    let seg = b.seal(f, 1, 2);
+    b.upload(seg);
+    let ticket = b.tier.proven_ticket(seg);
+    assert_eq!(b.tier.seed_delete_marks([seg]), 1);
+    let batch = b.tier.evict_prepare(vec![ticket]).expect("prepare");
+    let results = b.tier.evict_commit(batch);
+    assert_eq!(results.len(), 1);
+    assert!(
+        matches!(&results[0].1, Ok(EvictOutcome::Skipped(Skip::Condemned))),
+        "a stale ticket evicted: {:?}",
+        results[0].1
+    );
+    assert!(b.is_local(seg), "the file was unlinked");
+}

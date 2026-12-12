@@ -847,6 +847,30 @@ impl TieredSegments {
         core.remote.is_none() || core.gens.mark_sent((Kind::Data, seg.raw()))
     }
 
+    /// Puts the delete mark on every segment of `segs`: the persisted
+    /// condemned list of a restarted process, so the evictor skips them
+    /// (`Skip::Condemned`) and a late fetch persists nothing, as if
+    /// [`retire_cache`](Self::retire_cache) had run in this life. It touches
+    /// only the in-memory marks (no cache, inventory or file), so it may be
+    /// called before the evictor starts and while the reaper runs; a mark that
+    /// already stands (also `Sent`) is kept. Returns how many marks were new.
+    /// A tier without a bucket has no marks and no evictor: 0.
+    pub fn seed_delete_marks(&self, segs: impl IntoIterator<Item = SegId>) -> usize {
+        let core = &self.shared.core;
+        if core.remote.is_none() {
+            return 0;
+        }
+        let mut fresh = 0usize;
+        for seg in segs {
+            let key = (Kind::Data, seg.raw());
+            if !core.gens.is_deleted(key) {
+                fresh = fresh.saturating_add(1);
+            }
+            core.gens.bump(key);
+        }
+        fresh
+    }
+
     /// Undoes the mark of [`retire_cache`](Self::retire_cache) for a segment
     /// that stays: tokens taken from now on are current again; a token taken
     /// before the mark (an evict ticket, a fetch) stays stale. Returns `false`
