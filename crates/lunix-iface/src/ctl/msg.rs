@@ -3,6 +3,10 @@
 use lunix_format::local::{FreeFloor, OnFull, SpaceSettings};
 use serde::{Deserialize, Serialize};
 
+use super::bucket::{
+    BackendAdd, BackendAdded, BackendRow, ModeApplied, ModeKind, ModeRequest, VolumeImport,
+    VolumeImported,
+};
 use super::secret::Secret;
 use super::PROTOCOL_VERSION;
 use crate::gc::{GcPassSummary, GcStatusSnapshot};
@@ -72,6 +76,14 @@ pub enum Request {
     Gc(GcRequest),
     /// GC state.
     GcStatus(NameParam),
+    /// Add a bucket to a local volume.
+    BackendAdd(BackendAdd),
+    /// The backends of a volume's newest CONFIG.
+    BackendList(NameParam),
+    /// Make a local volume from a bucket.
+    VolumeImport(VolumeImport),
+    /// Change a volume's durability mode.
+    Mode(ModeRequest),
 }
 
 /// A request that names a volume.
@@ -322,7 +334,24 @@ impl Request {
     pub fn validate(&self) -> Result<(), RequestInvalid> {
         match self {
             Self::Ping | Self::VolumeList | Self::QuiesceAll => Ok(()),
-            Self::VolumeStatus(p) | Self::Detach(p) | Self::GcStatus(p) => name_ok(&p.name),
+            Self::VolumeStatus(p) | Self::Detach(p) | Self::GcStatus(p) | Self::BackendList(p) => {
+                name_ok(&p.name)
+            }
+            Self::BackendAdd(a) => {
+                name_ok(&a.name)?;
+                a.validate()
+            }
+            Self::VolumeImport(i) => {
+                name_ok(&i.name)?;
+                if !valid_path(&i.dir) {
+                    return Err(RequestInvalid("dir"));
+                }
+                i.validate()
+            }
+            Self::Mode(m) => {
+                name_ok(&m.name)?;
+                m.validate()
+            }
             Self::Resize(r) => {
                 name_ok(&r.name)?;
                 if r.size_bytes == 0 || !r.size_bytes.is_multiple_of(4096) {
@@ -410,7 +439,7 @@ impl Request {
 }
 
 impl Credential {
-    fn validate(&self) -> Result<(), RequestInvalid> {
+    pub(super) fn validate(&self) -> Result<(), RequestInvalid> {
         if self.key_file.as_deref().is_some_and(|p| !valid_path(p)) {
             return Err(RequestInvalid("key_file"));
         }
@@ -612,6 +641,22 @@ pub enum Response {
     Gc(GcPassSummary),
     /// Answer to `gc_status`.
     GcStatus(GcStatusSnapshot),
+    /// Answer to `backend_add`.
+    BackendAdded(BackendAdded),
+    /// Answer to `backend_list`.
+    BackendList {
+        /// The backends of the newest CONFIG.
+        backends: Vec<BackendRow>,
+    },
+    /// Answer to `volume_import`.
+    VolumeImported(VolumeImported),
+    /// Answer to `mode`.
+    Mode {
+        /// The mode now configured.
+        mode: ModeKind,
+        /// When it takes effect.
+        applied: ModeApplied,
+    },
 }
 
 /// `volume_created`.
@@ -650,7 +695,7 @@ pub struct VolumeSummary {
 }
 
 /// Where a volume is in its life.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum VolumeState {
     /// Not attached.
@@ -661,6 +706,25 @@ pub enum VolumeState {
     Recovering,
     /// Read-only after a fatal host I/O error.
     ReadOnly,
+    /// An attach with a backend is in progress.
+    Attaching {
+        /// The step it is at.
+        step: String,
+        /// Milliseconds it has waited (for a lease or a dead bucket).
+        waited_ms: u64,
+    },
+    /// A detach is publishing and stopping.
+    Detaching,
+    /// A `backend_add` is running.
+    Adding {
+        /// The step it is at.
+        step: String,
+    },
+    /// A `volume_import` is running.
+    Importing {
+        /// The step it is at.
+        step: String,
+    },
 }
 
 /// The ledger as the socket reports it.

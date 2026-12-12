@@ -48,3 +48,335 @@ fn an_old_decoder_reads_a_new_code_as_unknown() {
     let f: ErrorCode = serde_json::from_value(serde_json::json!("from_the_future")).expect("parse");
     assert_eq!(f, ErrorCode::Unknown);
 }
+
+fn requests() -> Vec<Request> {
+    vec![
+        Request::BackendAdd(BackendAdd {
+            name: "v".into(),
+            url: "s3://bucket/prefix".into(),
+            id: "main".into(),
+            role: BackendRole::Authority,
+            keep_store: true,
+            ack_plain: true,
+            accept_warnings: true,
+        }),
+        Request::BackendList(NameParam { name: "v".into() }),
+        Request::VolumeImport(VolumeImport {
+            name: "v".into(),
+            url: "s3://bucket/prefix".into(),
+            dir: "/srv/v".into(),
+            backend: Some("main".into()),
+            credential: Some(Credential {
+                passphrase: Some(Secret::new(vec![1, 2, 3])),
+                key_file: Some("/k".into()),
+                fingerprint: Some("0".repeat(32)),
+                mode: Some(VolumeMode::Encrypted),
+            }),
+            force: true,
+        }),
+        Request::Mode(ModeRequest {
+            name: "v".into(),
+            mode: ModeKind::Async,
+            interval_ms: Some(30_000),
+            max_unsynced: Some(1 << 30),
+        }),
+    ]
+}
+
+fn responses() -> Vec<Response> {
+    vec![
+        Response::BackendAdded(BackendAdded {
+            id: "main".into(),
+            tier: VolumeTier::Cache,
+            epoch: 3,
+            evicting: true,
+        }),
+        Response::BackendList {
+            backends: vec![BackendRow {
+                id: "main".into(),
+                url: "s3://bucket/prefix".into(),
+                role: BackendRole::Authority,
+                state: BackendRowState::InSync,
+                authority: true,
+            }],
+        },
+        Response::VolumeImported(VolumeImported {
+            uuid: "u".into(),
+            tip_seq: 9,
+            mode: VolumeMode::Integrity,
+            tier: VolumeTier::Cache,
+            index: ImportIndex::Lazy,
+        }),
+        Response::Mode {
+            mode: ModeKind::WriteThrough,
+            applied: ModeApplied::NextAttach,
+        },
+    ]
+}
+
+fn backend_status() -> BackendStatus {
+    BackendStatus {
+        authority_epoch: 4,
+        lease: LeaseStatus {
+            state: "held".into(),
+            valid_for_ms: Some(1000),
+            holder: Some("h".into()),
+        },
+        fence: "none".into(),
+        unsynced_bytes: 1,
+        unsynced_max: 2,
+        rpo_age_ms: 3,
+        authority_tip: 4,
+        published_cut_seq: 5,
+        index_state: IndexState::Lazy { runs_left: 6 },
+        requests: RequestCounts {
+            get: 1,
+            put: 2,
+            list: 3,
+            head: 4,
+            delete: 5,
+            errors: 6,
+        },
+        hedges: 7,
+        cache_hit_ratio: Some(0.5),
+        slab_bytes: 8,
+        evicted_segments: 9,
+        remote_read_timeouts: 10,
+        cold_rmw: 11,
+        remote_trusted: true,
+        outage_exposure: 12,
+        set_aside_bytes: 13,
+        publish: PublishStatus {
+            state: "idle".into(),
+            fatal: Some("x".into()),
+        },
+        remote_gc: RemoteGcStatus {
+            armed: true,
+            closed: false,
+            compaction_off_until_reattach: true,
+            kinds_closed: false,
+            heads_closed: true,
+            commit_reads_closed: false,
+            scan_age_ms: Some(14),
+            ambiguous: 15,
+            sent: 16,
+            uncondemned_after_send: 17,
+        },
+        warm: WarmStatus {
+            phase: "runs".into(),
+            left: 18,
+        },
+    }
+}
+
+#[test]
+fn every_new_request_and_answer_round_trips() {
+    let reqs = requests();
+    assert!(!reqs.is_empty());
+    for (i, call) in reqs.into_iter().enumerate() {
+        call.validate().expect("sample request is valid");
+        let frame = RequestFrame::new(i as u64 + 1, call);
+        let bytes = to_payload(&frame).expect("encode request");
+        let back: RequestFrame = from_payload(&bytes).expect("decode request");
+        assert_eq!(back, frame);
+    }
+    let resps = responses();
+    assert!(!resps.is_empty());
+    for (i, body) in resps.into_iter().enumerate() {
+        let frame = ResponseFrame::ok(i as u64 + 1, body);
+        let bytes = to_payload(&frame).expect("encode response");
+        let back: ResponseFrame = from_payload(&bytes).expect("decode response");
+        assert_eq!(back, frame);
+    }
+}
+
+#[test]
+fn status_sub_structures_and_new_states_round_trip() {
+    let s = backend_status();
+    let v = serde_json::to_value(&s).expect("serialise status");
+    let back: BackendStatus = serde_json::from_value(v).expect("parse status");
+    assert_eq!(back, s);
+    assert_eq!(
+        serde_json::to_value(IndexState::Complete).expect("serialise"),
+        serde_json::json!("complete")
+    );
+    for state in [
+        VolumeState::Detached,
+        VolumeState::Attaching {
+            step: "lease".into(),
+            waited_ms: 5,
+        },
+        VolumeState::Detaching,
+        VolumeState::Adding { step: "put".into() },
+        VolumeState::Importing {
+            step: "lazy".into(),
+        },
+    ] {
+        let v = serde_json::to_value(&state).expect("serialise state");
+        let back: VolumeState = serde_json::from_value(v).expect("parse state");
+        assert_eq!(back, state);
+    }
+    for d in [
+        DetachBody::Released { final_seq: 7 },
+        DetachBody::LeftToExpire {
+            reason: "bound".into(),
+            unpublished_bytes: 9,
+        },
+        DetachBody::Fenced,
+        DetachBody::Held,
+    ] {
+        let v = serde_json::to_value(&d).expect("serialise detach body");
+        let back: DetachBody = serde_json::from_value(v).expect("parse detach body");
+        assert_eq!(back, d);
+    }
+    let scan = ScanSummary {
+        packs: 1,
+        runs: 2,
+        commits: None,
+        evidence: 3,
+        unknown: 4,
+        complete: false,
+    };
+    let v = serde_json::to_value(scan).expect("serialise scan");
+    assert_eq!(
+        serde_json::from_value::<ScanSummary>(v).expect("parse scan"),
+        scan
+    );
+}
+
+#[test]
+fn new_requests_default_their_optional_fields_and_deny_unknown_ones() {
+    let a: BackendAdd =
+        serde_json::from_value(serde_json::json!({"name": "v", "url": "s3://b"})).expect("parse");
+    assert_eq!(a.id, "main");
+    assert_eq!(a.role, BackendRole::Authority);
+    assert!(!a.keep_store && !a.ack_plain && !a.accept_warnings);
+    let bad = serde_json::from_value::<BackendAdd>(
+        serde_json::json!({"name": "v", "url": "s3://b", "access_key": "x"}),
+    );
+    assert!(bad.is_err());
+    let i: VolumeImport =
+        serde_json::from_value(serde_json::json!({"name": "v", "url": "s3://b", "dir": "/d"}))
+            .expect("parse");
+    assert_eq!((i.backend, i.credential, i.force), (None, None, false));
+}
+
+#[test]
+fn new_requests_are_validated() {
+    let ok = requests();
+    for r in &ok {
+        r.validate().expect("valid sample");
+    }
+    let mut a = BackendAdd {
+        name: "v".into(),
+        url: "s3://b".into(),
+        id: "main".into(),
+        role: BackendRole::Authority,
+        keep_store: false,
+        ack_plain: false,
+        accept_warnings: false,
+    };
+    a.id = "Bad Id".into();
+    assert!(Request::BackendAdd(a.clone()).validate().is_err());
+    a.id = "main".into();
+    a.url = "s3://b\n".into();
+    assert!(Request::BackendAdd(a).validate().is_err());
+    let m = ModeRequest {
+        name: "v".into(),
+        mode: ModeKind::Async,
+        interval_ms: Some(0),
+        max_unsynced: None,
+    };
+    assert!(Request::Mode(m).validate().is_err());
+    let i = VolumeImport {
+        name: "v".into(),
+        url: "s3://b".into(),
+        dir: "relative".into(),
+        backend: None,
+        credential: None,
+        force: false,
+    };
+    assert!(Request::VolumeImport(i).validate().is_err());
+}
+
+/// The control protocol never carries a credential of the bucket (G14b): a
+/// request's fields are walked, and a name like a secret may appear only
+/// inside the existing `Credential` (volume key material). `VolumeCreate`
+/// predates the bucket and carries volume key material by design; it is not
+/// walked.
+fn secret_like(name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    ["key", "secret", "token", "password", "passphrase"]
+        .iter()
+        .any(|p| n.contains(p))
+}
+
+fn offenders(v: &serde_json::Value, path: &str, seen: &mut usize, out: &mut Vec<String>) {
+    match v {
+        serde_json::Value::Object(m) => {
+            for (k, child) in m {
+                *seen += 1;
+                let here = format!("{path}.{k}");
+                if k == "credential" {
+                    continue;
+                }
+                if secret_like(k) {
+                    out.push(here.clone());
+                }
+                offenders(child, &here, seen, out);
+            }
+        }
+        serde_json::Value::Array(a) => {
+            for child in a {
+                offenders(child, path, seen, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+#[test]
+fn ctl_schema_has_no_secret_field() {
+    let mut calls = requests();
+    calls.push(Request::Attach(Attach {
+        name: "v".into(),
+        queues: Some(1),
+        depth: Some(1),
+        cpus: Some("0".into()),
+        max_io_buf_bytes: Some(MAX_IO_BUF),
+        credential: Some(Credential::default()),
+        on_journal_damage: Some(JournalDamagePolicy::Wipe),
+        allow_unverifiable_fork: true,
+    }));
+    calls.push(Request::Gc(GcRequest {
+        name: "v".into(),
+        dry_run: true,
+    }));
+    calls.push(Request::Detach(NameParam { name: "v".into() }));
+    let mut seen = 0;
+    let mut out = Vec::new();
+    for call in &calls {
+        let v = serde_json::to_value(RequestFrame::new(1, call.clone())).expect("serialise");
+        offenders(&v, "", &mut seen, &mut out);
+    }
+    assert!(seen > 20, "the walk saw only {seen} keys");
+    assert!(out.is_empty(), "secret-like request fields: {out:?}");
+    // The walker finds what it must: a bucket key field would be caught.
+    let mut caught = Vec::new();
+    offenders(
+        &serde_json::json!({"params": {"secret_access_key": "x"}}),
+        "",
+        &mut seen,
+        &mut caught,
+    );
+    assert_eq!(caught.len(), 1);
+    // The answers carry no secret either.
+    let mut bad = Vec::new();
+    for r in responses() {
+        let v = serde_json::to_value(&r).expect("serialise");
+        offenders(&v, "", &mut seen, &mut bad);
+    }
+    let v = serde_json::to_value(backend_status()).expect("serialise");
+    offenders(&v, "", &mut seen, &mut bad);
+    assert!(bad.is_empty(), "secret-like answer fields: {bad:?}");
+}

@@ -17,10 +17,12 @@
 //! has a bound checked by [`msg::Request::validate`]; servers call it before
 //! acting.
 
+pub mod bucket;
 pub mod frame;
 pub mod msg;
 pub mod secret;
 
+pub use bucket::*;
 pub use frame::{
     encode_frame, frame_len, from_payload, read_frame, to_payload, write_frame, FrameError,
     MAX_FRAME,

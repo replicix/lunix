@@ -23,12 +23,16 @@ pub fn mode_name(m: VolumeMode) -> &'static str {
     }
 }
 
-fn state_name(s: VolumeState) -> &'static str {
+fn state_name(s: &VolumeState) -> &'static str {
     match s {
         VolumeState::Detached => "detached",
         VolumeState::Attached => "attached",
         VolumeState::Recovering => "recovering",
         VolumeState::ReadOnly => "read-only",
+        VolumeState::Attaching { .. } => "attaching",
+        VolumeState::Detaching => "detaching",
+        VolumeState::Adding { .. } => "adding",
+        VolumeState::Importing { .. } => "importing",
     }
 }
 
@@ -153,7 +157,7 @@ rollbacks are refused.";
 /// `status` result for one volume.
 pub fn status(out: &mut dyn Write, s: &VolumeStatusBody) -> io::Result<()> {
     kv(out, "volume", &format!("{} (uuid {})", s.name, s.uuid))?;
-    kv(out, "state", state_name(s.state))?;
+    kv(out, "state", state_name(&s.state))?;
     kv(out, "mode", mode_name(s.mode))?;
     kv(
         out,

@@ -513,6 +513,15 @@ impl Daemon {
             Request::QuiesceAll => return self.quiesce_all(),
             Request::Gc(g) => self.gc(&g),
             Request::GcStatus(p) => self.gc_status(&p),
+            // The handlers arrive in later runs of M16; until then the
+            // messages decode and are refused, never half-run.
+            Request::BackendAdd(_)
+            | Request::BackendList(_)
+            | Request::VolumeImport(_)
+            | Request::Mode(_) => Err(err(
+                ErrorCode::Internal,
+                "this call is not wired in this build",
+            )),
         };
         (res, After::Continue)
     }

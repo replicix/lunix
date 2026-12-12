@@ -54,6 +54,10 @@ pub fn method(req: &Request) -> &'static str {
         Request::QuiesceAll => "quiesce_all",
         Request::Gc(_) => "gc",
         Request::GcStatus(_) => "gc_status",
+        Request::BackendAdd(_) => "backend_add",
+        Request::BackendList(_) => "backend_list",
+        Request::VolumeImport(_) => "volume_import",
+        Request::Mode(_) => "mode",
     }
 }
 
@@ -62,7 +66,13 @@ pub fn volume(req: &Request) -> Option<&str> {
     match req {
         Request::Ping | Request::VolumeList | Request::QuiesceAll => None,
         Request::VolumeCreate(c) => Some(&c.name),
-        Request::VolumeStatus(p) | Request::Detach(p) | Request::GcStatus(p) => Some(&p.name),
+        Request::VolumeStatus(p)
+        | Request::Detach(p)
+        | Request::GcStatus(p)
+        | Request::BackendList(p) => Some(&p.name),
+        Request::BackendAdd(a) => Some(&a.name),
+        Request::VolumeImport(i) => Some(&i.name),
+        Request::Mode(m) => Some(&m.name),
         Request::Attach(a) => Some(&a.name),
         Request::Resize(r) => Some(&r.name),
         Request::Space(s) => Some(&s.name),
@@ -74,9 +84,11 @@ pub fn volume(req: &Request) -> Option<&str> {
 /// `space` call that only queries is not.
 pub fn is_mutating(req: &Request) -> bool {
     match req {
-        Request::Ping | Request::VolumeList | Request::VolumeStatus(_) | Request::GcStatus(_) => {
-            false
-        }
+        Request::Ping
+        | Request::VolumeList
+        | Request::VolumeStatus(_)
+        | Request::GcStatus(_)
+        | Request::BackendList(_) => false,
         Request::Space(s) => {
             s.free_floor.is_some()
                 || s.on_full.is_some()
