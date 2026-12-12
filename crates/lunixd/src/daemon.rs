@@ -24,7 +24,7 @@ use lunix_iface::clock::{Clock, SystemClock};
 use lunix_iface::crypto::CommitCodec;
 use lunix_iface::ctl::unsupported;
 use lunix_iface::ctl::{
-    Attach, Attached, Compress, CtlError, Detach, ErrorCode, GcPressure, GcRequest,
+    Attach, AttachCase, Attached, Compress, CtlError, Detach, ErrorCode, GcPressure, GcRequest,
     JournalDamagePolicy, NameParam, Request, Resize, Response, RollbackFloorView, SpaceBody,
     SpaceFigures, SpaceRequest, ThrottleStatus, VolumeCreate, VolumeCreated, VolumeMode,
     VolumeState, VolumeStatusBody, VolumeSummary, WritePathStatus, PROTOCOL_VERSION,
@@ -36,7 +36,7 @@ use lunix_iface::ErrorKind;
 use lunix_ublk::config::Timeouts;
 use lunix_ublk::{current_boot_id, UblkConfig, UblkError, DEFAULT_DEPTH};
 
-use crate::audit::{Audit, Peer};
+use crate::audit::{Audit, LeaseAudit, Peer};
 use crate::bucket::runtime::BucketRuntime;
 use crate::bucket::{BackendFactory, ConfigBackends};
 use crate::config::{DaemonConfig, DeviceKind};
@@ -46,8 +46,9 @@ use crate::device::{
 };
 use crate::registry::Registry;
 use crate::stack::{
-    create_volume, effective_space, lock_volume, open_volume, read_pins_unlocked, unlock,
-    AttachCredential, CreateParams, FastRecheck, OpenParams, StackError, VolumeStack,
+    attach_backend, create_volume, effective_space, lock_volume, open_volume, probe_volume,
+    read_pins_unlocked, unlock, AttachCredential, AttachProgress, AttachStep, BackendAttach,
+    CreateParams, FastRecheck, LeaseMode, LeaseSetup, OpenParams, StackError, VolumeStack,
 };
 use crate::{fsio, lock};
 
@@ -94,7 +95,11 @@ pub struct Daemon {
     gc_status: Mutex<HashMap<String, GcStatusHandle>>,
     /// Volumes with a `Gc` call waiting for a pass on request.
     gc_running: Mutex<std::collections::HashSet<String>>,
-    audit: Audit,
+    audit: Arc<Audit>,
+    /// The progress cell of each attach in flight, registered before the
+    /// attach takes the volume's slot (a leaf: `status` reads it while the
+    /// slot is held).
+    attach_progress: Mutex<HashMap<String, Arc<AttachProgress>>>,
     /// Set before a quiesce takes its snapshot: mutating calls are refused
     /// (cleared again when the quiesce fails without freezing anything).
     quiescing: AtomicBool,
@@ -188,10 +193,35 @@ pub struct AttachOpts {
     credential: AttachCredential,
     on_journal_damage: Option<OnJournalDamage>,
     allow_unverifiable_fork: bool,
+    /// A volume with a bucket: how long to wait for a held lease or an
+    /// unreachable bucket.
+    wait: Option<Duration>,
+    /// The operator asked for `--steal` or `--reclaim`: refused for a volume
+    /// with no backend.
+    lease_flag: bool,
+    /// A volume with a bucket: how the lease is taken.
+    lease_mode: LeaseMode,
 }
 
 impl AttachOpts {
+    /// What startup recovery attaches with: no wait, and a lease of this
+    /// host's own is taken back (`Reclaim`, never `Steal`; design S6).
+    fn startup(wait: Duration) -> Self {
+        Self {
+            wait: (!wait.is_zero()).then_some(wait),
+            lease_flag: false,
+            lease_mode: LeaseMode::Reclaim,
+            ..Self::default()
+        }
+    }
+
     fn from_request(a: Attach) -> Result<Self, CtlError> {
+        if a.steal && a.reclaim {
+            return Err(err(
+                ErrorCode::Invalid,
+                "--steal and --reclaim exclude each other",
+            ));
+        }
         let mut credential = AttachCredential::default();
         if let Some(c) = a.credential {
             credential.passphrase = c.passphrase;
@@ -213,6 +243,15 @@ impl AttachOpts {
                 JournalDamagePolicy::Refuse => OnJournalDamage::Refuse,
             }),
             allow_unverifiable_fork: a.allow_unverifiable_fork,
+            wait: a.wait_ms.map(Duration::from_millis),
+            lease_flag: a.steal || a.reclaim,
+            lease_mode: if a.steal {
+                LeaseMode::Steal
+            } else if a.reclaim {
+                LeaseMode::Reclaim
+            } else {
+                LeaseMode::Normal
+            },
         })
     }
 }
@@ -383,7 +422,8 @@ impl Daemon {
         let backends: Arc<dyn BackendFactory> =
             Arc::new(ConfigBackends::new(&cfg, Arc::clone(&bucket_runtime)));
         Ok(Self {
-            audit: Audit::new(cfg.audit_log()),
+            audit: Arc::new(Audit::new(cfg.audit_log())),
+            attach_progress: Mutex::new(HashMap::new()),
             cfg,
             registry: Mutex::new(registry),
             slots: Mutex::new(slots),
@@ -702,10 +742,74 @@ impl Daemon {
         })
     }
 
+    /// The body of a volume that is not attached: from the files on disk
+    /// (`orphan` is the id of a device a failed start left in the kernel,
+    /// `attaching` the state of an attach in progress).
+    fn status_unattached(
+        e: &RegistryEntry,
+        name: &str,
+        orphan: Option<u32>,
+        attaching: Option<VolumeState>,
+    ) -> Result<VolumeStatusBody, CtlError> {
+        let dir = Path::new(&e.directory);
+        let pk = peek(dir)?;
+        let floor = read_pins_unlocked(dir)
+            .map_err(|x| stack_error(&x))?
+            .and_then(|f| f.floor);
+        Ok(VolumeStatusBody {
+            name: name.to_owned(),
+            uuid: e.uuid.clone(),
+            // A device left in the kernel after a failed start: not
+            // attached, not usable until a restart recovers it.
+            state: match (attaching, orphan) {
+                (Some(state), _) => state,
+                (None, Some(_)) => VolumeState::ReadOnly,
+                (None, None) => VolumeState::Detached,
+            },
+            size_bytes: pk.size,
+            chunk_size: pk.desc.chunk_size,
+            mode: pk.desc.crypto_mode.into(),
+            device: orphan.map(|id| format!("/dev/ublkb{id}")),
+            stats: Default::default(),
+            space: SpaceFigures::default(),
+            throttle: ThrottleStatus::default(),
+            journal_used: 0,
+            journal_capacity: 0,
+            journal_marks_written: 0,
+            journal_marks_skipped: 0,
+            write_path: WritePathStatus::default(),
+            locked_bytes: 0,
+            last_commit_seq: pk.tip.map_or(0, |t| t.0),
+            last_commit_ms: None,
+            dedup_ratio: None,
+            compression_ratio: None,
+            rollback_floor: Self::floor_view(floor),
+            backend: None,
+        })
+    }
+
     fn status(&self, p: &NameParam) -> Result<Response, CtlError> {
         let e = self.entry(&p.name)?;
         let slot = self.slot(&p.name);
-        let g = lock(&slot);
+        // An attach holds the slot for as long as it waits for a lease or a
+        // bucket: `status` answers from its progress cell instead of queueing
+        // behind it (design 3.4).
+        let g = match slot.try_lock() {
+            Ok(g) => g,
+            Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => match self.attach_progress_of(&p.name) {
+                Some(cell) => {
+                    let (step, waited) = cell.snapshot();
+                    let state = VolumeState::Attaching {
+                        step: step.name().to_owned(),
+                        waited_ms: u64::try_from(waited.as_millis()).unwrap_or(u64::MAX),
+                    };
+                    let body = Self::status_unattached(&e, &p.name, None, Some(state))?;
+                    return Ok(Response::VolumeStatus(Box::new(body)));
+                }
+                None => lock(&slot),
+            },
+        };
         let body = match &*g {
             Slot::Attached(l) => {
                 let s = &l.stack;
@@ -796,46 +900,9 @@ impl Daemon {
                     backend: None,
                 }
             }
-            Slot::Detached | Slot::Orphan { .. } => {
-                let dir = Path::new(&e.directory);
-                let pk = peek(dir)?;
-                let floor = read_pins_unlocked(dir)
-                    .map_err(|x| stack_error(&x))?
-                    .and_then(|f| f.floor);
-                let orphan = match &*g {
-                    Slot::Orphan { dev_id, .. } => Some(*dev_id),
-                    _ => None,
-                };
-                VolumeStatusBody {
-                    name: p.name.clone(),
-                    uuid: e.uuid,
-                    // A device left in the kernel after a failed start: not
-                    // attached, not usable until a restart recovers it.
-                    state: if orphan.is_some() {
-                        VolumeState::ReadOnly
-                    } else {
-                        VolumeState::Detached
-                    },
-                    size_bytes: pk.size,
-                    chunk_size: pk.desc.chunk_size,
-                    mode: pk.desc.crypto_mode.into(),
-                    device: orphan.map(|id| format!("/dev/ublkb{id}")),
-                    stats: Default::default(),
-                    space: SpaceFigures::default(),
-                    throttle: ThrottleStatus::default(),
-                    journal_used: 0,
-                    journal_capacity: 0,
-                    journal_marks_written: 0,
-                    journal_marks_skipped: 0,
-                    write_path: WritePathStatus::default(),
-                    locked_bytes: 0,
-                    last_commit_seq: pk.tip.map_or(0, |t| t.0),
-                    last_commit_ms: None,
-                    dedup_ratio: None,
-                    compression_ratio: None,
-                    rollback_floor: Self::floor_view(floor),
-                    backend: None,
-                }
+            Slot::Detached => Self::status_unattached(&e, &p.name, None, None)?,
+            Slot::Orphan { dev_id, .. } => {
+                Self::status_unattached(&e, &p.name, Some(*dev_id), None)?
             }
         };
         Ok(Response::VolumeStatus(Box::new(body)))
@@ -843,22 +910,75 @@ impl Daemon {
 
     // ------------------------------------------------------------ attach
 
+    /// The progress cell of the attach running on `name`, if one is.
+    fn attach_progress_of(&self, name: &str) -> Option<Arc<AttachProgress>> {
+        lock(&self.attach_progress).get(name).cloned()
+    }
+
+    /// Asks every attach in flight to stop at its next slice boundary.
+    fn cancel_attaches(&self) {
+        for cell in lock(&self.attach_progress).values() {
+            cell.cancel();
+        }
+    }
+
+    /// What `attach_backend` is given for `name`: the open's settings, the
+    /// lease's owner, constants, proof and audit, the waits and the cell.
+    fn backend_attach(
+        &self,
+        name: &str,
+        open: OpenParams,
+        probe: crate::stack::VolumeProbe,
+        mode: LeaseMode,
+        wait: Option<Duration>,
+        progress: &Arc<AttachProgress>,
+    ) -> Result<BackendAttach, CtlError> {
+        let voldir = open.voldir.clone();
+        let lease = LeaseSetup {
+            owner: lunix_sync::lease::Owner {
+                host: lease_host()?,
+                cluster: String::new(),
+            },
+            config: crate::stack::lease_config(&probe.json),
+            own: Arc::new(lunix_sync::lease::FsLeaseOwn::new(&voldir)),
+            audit: Arc::new(LeaseAudit(Arc::clone(&self.audit))),
+        };
+        tracing::debug!(volume = name, "attach with a bucket");
+        let mut a = BackendAttach::new(open, probe, Arc::clone(&self.backends), lease);
+        a.mode = mode;
+        a.wait = wait;
+        a.poll = self.cfg.remote.attach_poll;
+        a.drain_bound = self.cfg.remote.detach_publish_timeout;
+        a.progress = Arc::clone(progress);
+        Ok(a)
+    }
+
     fn attach(&self, a: Attach) -> Result<Response, CtlError> {
         // Answered before any I/O (M1): no lease waiver exists in phase 2.
         if a.floor_override {
             return Err(err(ErrorCode::Unsupported, unsupported::FLOOR_OVERRIDE));
         }
-        // A volume has no backend until `backend add` is wired (run E); the
-        // lease options name one.
-        if a.steal || a.reclaim {
-            return Err(err(
-                ErrorCode::Invalid,
-                "--steal and --reclaim need a volume with a backend",
-            ));
-        }
         let e = self.entry(&a.name)?;
         let name = a.name.clone();
         let opts = AttachOpts::from_request(a)?;
+        // Registered before the slot is taken: `status` finds the cell
+        // whenever it finds the slot held by this attach.
+        let progress = {
+            let mut cells = lock(&self.attach_progress);
+            if cells.contains_key(&name) {
+                return Err(err(
+                    ErrorCode::Busy,
+                    format!("an attach of {name} is already running"),
+                ));
+            }
+            let cell = Arc::new(AttachProgress::new());
+            cells.insert(name.clone(), Arc::clone(&cell));
+            cell
+        };
+        let _registered = ProgressGuard {
+            cells: &self.attach_progress,
+            name: &name,
+        };
         let slot = self.slot(&name);
         let mut g = lock(&slot);
         if self.quiescing.load(Ordering::Acquire) {
@@ -876,8 +996,8 @@ impl Daemon {
             }
             Slot::Detached => {}
         }
-        match self.bring_up(&name, Path::new(&e.directory), opts) {
-            Ok((live, recovered, first_attach)) => {
+        match self.bring_up(&name, Path::new(&e.directory), opts, &progress) {
+            Ok((live, recovered, first_attach, report)) => {
                 let (queues, depth) = live.device.geometry();
                 let resp = Attached {
                     device: self.device_path(&name, &live).unwrap_or_default(),
@@ -886,10 +1006,10 @@ impl Daemon {
                     depth,
                     recovered,
                     first_attach,
-                    lease_epoch: None,
-                    case: None,
-                    set_aside_bytes: 0,
-                    rounds: 0,
+                    lease_epoch: report.as_ref().map(|r| r.lease_epoch),
+                    case: report.as_ref().map(|r| r.case),
+                    set_aside_bytes: report.as_ref().map_or(0, |r| r.set_aside_bytes),
+                    rounds: report.as_ref().map_or(0, |r| r.rounds),
                 };
                 tracing::info!(
                     volume = %name,
@@ -919,7 +1039,8 @@ impl Daemon {
         name: &str,
         voldir: &Path,
         o: AttachOpts,
-    ) -> Result<(Live, bool, bool), Failed> {
+        progress: &Arc<AttachProgress>,
+    ) -> Result<(Live, bool, bool, Option<BackendReport>), Failed> {
         let started_at = Instant::now();
         let record = device_record_unlocked(voldir)
             .filter(|r| current_boot_id().is_ok_and(|b| b == r.boot_id));
@@ -1005,7 +1126,11 @@ impl Daemon {
                 ),
             )));
         }
+        progress.set_step(AttachStep::Probe);
+        let probe =
+            probe_volume(voldir, &o.credential).map_err(|e| Failed::Plain(stack_error(&e)))?;
         let mut op = OpenParams::new(voldir.to_path_buf(), queues);
+        op.unlocked = Some(probe.unlocked.clone());
         op.credential = o.credential;
         op.max_io_buf_bytes = Some(max_buf);
         op.on_journal_damage = o.on_journal_damage.unwrap_or(self.cfg.on_journal_damage);
@@ -1039,7 +1164,29 @@ impl Daemon {
                 "attach with the operator override allow_unverifiable_fork (audited)"
             );
         }
-        let stack = open_volume(op).map_err(|e| Failed::Plain(stack_error(&e)))?;
+        let (stack, report) = if probe.backend.is_some() {
+            let request = self
+                .backend_attach(name, op, probe, o.lease_mode, o.wait, progress)
+                .map_err(Failed::Plain)?;
+            let attached = attach_backend(request).map_err(|e| Failed::Plain(e.ctl()))?;
+            let report = BackendReport {
+                lease_epoch: attached.lease_epoch,
+                case: attach_case(attached.case),
+                set_aside_bytes: attached.set_aside_bytes,
+                rounds: attached.rounds,
+            };
+            (attached.stack, Some(report))
+        } else {
+            if o.lease_flag {
+                return Err(Failed::Plain(err(
+                    ErrorCode::Invalid,
+                    "--steal and --reclaim need a volume with a backend",
+                )));
+            }
+            progress.set_step(AttachStep::Open);
+            let stack = open_volume(op).map_err(|e| Failed::Plain(stack_error(&e)))?;
+            (stack, None)
+        };
         // LOCK is held and the credential passed: now a DEAD device of this
         // volume may be deleted (M10 re-review R4).
         if let Some(r) = dead_own {
@@ -1065,6 +1212,7 @@ impl Daemon {
             cpus,
             timeouts: Timeouts::default(),
         };
+        progress.set_step(AttachStep::Device);
         let started = match self.cfg.device {
             DeviceKind::Ublk => start_ublk(&stack.engine, &stack.store, &dp),
             DeviceKind::None => {
@@ -1118,6 +1266,7 @@ impl Daemon {
             },
             recovered,
             first_attach,
+            report,
         ))
     }
 
@@ -1476,6 +1625,9 @@ impl Daemon {
                 After::Continue,
             );
         }
+        // An attach waiting for a lease or a bucket holds its slot: tell it to
+        // stop before this call queues on every slot.
+        self.cancel_attaches();
         let mut slots: Vec<(String, Arc<Mutex<Slot>>)> = lock(&self.slots)
             .iter()
             .map(|(k, v)| (k.clone(), Arc::clone(v)))
@@ -1658,8 +1810,10 @@ impl Daemon {
                 tracing::info!("a quiesce started: recovery stops here");
                 return;
             }
-            match self.bring_up(&e.name, &voldir, AttachOpts::default()) {
-                Ok((live, recovered, _)) => {
+            let progress = Arc::new(AttachProgress::new());
+            let opts = AttachOpts::startup(self.cfg.remote.startup_attach_wait);
+            match self.bring_up(&e.name, &voldir, opts, &progress) {
+                Ok((live, recovered, _, _)) => {
                     tracing::info!(volume = %e.name, recovered, stall_ms = started.elapsed().as_millis() as u64, "volume recovered at start");
                     self.note_engine(&e.name, &live);
                     *g = Slot::Attached(Box::new(live));
@@ -1812,6 +1966,67 @@ fn guards_name(slots: &[(String, Arc<Mutex<Slot>>)], i: usize) -> &str {
 }
 
 /// Why `bring_up` failed.
+/// What an attach with a bucket reports to the `Attached` answer.
+struct BackendReport {
+    lease_epoch: u64,
+    case: AttachCase,
+    set_aside_bytes: u64,
+    rounds: u32,
+}
+
+fn attach_case(c: lunix_sync::reconcile::Case) -> AttachCase {
+    use lunix_sync::reconcile::Case;
+    match c {
+        Case::Same => AttachCase::Same,
+        Case::Backlog => AttachCase::Backlog,
+        Case::Adopt => AttachCase::Adopt,
+        Case::Diverged => AttachCase::Diverged,
+        Case::Stale => AttachCase::Stale,
+    }
+}
+
+/// Takes an attach's progress cell out of the map when the attach ends.
+struct ProgressGuard<'a> {
+    cells: &'a Mutex<HashMap<String, Arc<AttachProgress>>>,
+    name: &'a str,
+}
+
+impl Drop for ProgressGuard<'_> {
+    fn drop(&mut self) {
+        lock(self.cells).remove(self.name);
+    }
+}
+
+/// This host's name as a lease owner: 1 to 64 of `[a-z0-9.-]`.
+///
+/// # Errors
+/// The kernel's host name cannot be read, or is empty.
+pub fn lease_host() -> Result<String, CtlError> {
+    let raw = std::fs::read_to_string("/proc/sys/kernel/hostname").map_err(|e| {
+        err(
+            ErrorCode::Io,
+            format!("the host name (the lease owner) cannot be read: {e}"),
+        )
+    })?;
+    let host: String = raw
+        .trim()
+        .to_lowercase()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_lowercase() || c.is_ascii_digit() || c == '.' || c == '-' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .take(64)
+        .collect();
+    if host.is_empty() {
+        return Err(err(ErrorCode::Io, "the host name is empty"));
+    }
+    Ok(host)
+}
+
 enum Failed {
     /// A device was left in the kernel (a tombstone is kept).
     Orphan { dev_id: u32, error: CtlError },

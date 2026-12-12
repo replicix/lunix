@@ -6,7 +6,10 @@ mod common;
 
 use common::{scratch, Daemon};
 use lunix_iface::ctl::unsupported;
-use lunix_iface::ctl::{Attach, Detach, ErrorCode, GcRequest, Outcome, Request, Response};
+use lunix_iface::ctl::{
+    Attach, Compress, Detach, ErrorCode, GcRequest, Outcome, Request, Response, VolumeCreate,
+    VolumeMode,
+};
 
 #[track_caller]
 fn err(o: Outcome) -> (ErrorCode, String) {
@@ -42,11 +45,31 @@ fn lease_options_need_a_backend() {
         return;
     };
     let mut d = Daemon::start(t.path(), "");
+    // A volume with no backend: `--steal` and `--reclaim` have nothing to
+    // take (the check needs the volume's CONFIG, so the volume must exist).
+    let vols = t.path().join("vols");
+    assert!(matches!(
+        d.call(Request::VolumeCreate(VolumeCreate {
+            name: "plain".into(),
+            dir: vols.to_string_lossy().into_owned(),
+            size_bytes: 64 << 20,
+            chunk_size: 64 << 10,
+            mode: VolumeMode::Plain,
+            compress: Compress::Auto,
+            id_len: 16,
+            map_fanout: None,
+            key_file: None,
+            passphrase: None,
+            store_max_percent: None,
+        })),
+        Outcome::Ok(Response::VolumeCreated(_))
+    ));
     for f in [(|a: &mut Attach| a.steal = true) as fn(&mut Attach), |a| {
         a.reclaim = true
     }] {
-        let (code, _) = err(d.call(attach("nope", f)));
+        let (code, msg) = err(d.call(attach("plain", f)));
         assert_eq!(code, ErrorCode::Invalid);
+        assert!(msg.contains("need a volume with a backend"), "{msg}");
     }
     let (code, _) = err(d.call(Request::Gc(GcRequest {
         name: "nope".into(),
