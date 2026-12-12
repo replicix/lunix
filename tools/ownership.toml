@@ -1567,3 +1567,26 @@ paths = [
   "crates/lunix-iface/src/contract/mod.rs",
   "crates/lunixd/tests/async_*.rs",
 ]
+
+[fsck2]
+paths = [
+  "crates/lunix-fsck/src/bucket.rs",
+  "crates/lunix-fsck/src/bucket/**",
+  "crates/lunix-fsck/src/remote.rs",
+  "crates/lunix-fsck/src/code.rs",
+  "crates/lunix-fsck/src/chain.rs",
+  "crates/lunix-fsck/src/containers.rs",
+  "crates/lunix-fsck/src/session.rs",
+  "crates/lunix-fsck/tests/bucket_*.rs",
+  "tools/ownership.toml",
+  # Lead grant: wiring the new modules, the --bucket flag, new crate deps
+  # (the lock change goes in its own deps commit), the cache-role tests, the
+  # M15 report and the fsck reference.
+  "crates/lunix-fsck/Cargo.toml",
+  "crates/lunix-fsck/src/lib.rs",
+  "crates/lunix-fsck/src/bin/lunix-fsck.rs",
+  "crates/lunix-fsck/tests/fsck2_*.rs",
+  "crates/lunix-fsck/tests/common/**",
+  "docs/reference/fsck.md",
+  "docs/plans/v1/reports/p2-fsck2.md",
+]

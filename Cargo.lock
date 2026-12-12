@@ -2180,18 +2180,25 @@ name = "lunix-fsck"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "blake3",
+ "bytes",
+ "lunix-cache",
  "lunix-crypto",
  "lunix-format",
  "lunix-gc",
  "lunix-iface",
  "lunix-index",
  "lunix-map",
+ "lunix-s3",
+ "lunix-s3fault",
  "lunix-store",
+ "lunix-sync",
  "lunix-testkit",
  "serde",
  "serde_json",
  "tempfile",
  "thiserror 2.0.21",
+ "tokio",
 ]
 
 [[package]]
@@ -2373,6 +2380,7 @@ dependencies = [
  "futures",
  "lunix-cache",
  "lunix-crypto",
+ "lunix-destage",
  "lunix-engine",
  "lunix-format",
  "lunix-gc",

@@ -70,13 +70,13 @@ codes! {
     /// The tip is not a FULL commit.
     TIP_NOT_FULL = "tip_not_full", Error, "the tip is not a FULL commit";
     /// A commit between the floor and the tip is missing.
-    COMMIT_MISSING = "commit_missing", Error, "a commit at or above chain_floor is missing";
+    COMMIT_MISSING = "commit_missing", Error, "a commit at or above chain_floor, or inside GC's retained set below it, is missing";
     /// A retained commit does not authenticate.
     COMMIT_AUTH = "commit_auth", Error, "a retained commit does not authenticate or decode";
     /// A chain link is wrong.
     CHAIN_BROKEN = "chain_broken", Error, "commit_seq, parent_hash or epoch of a link is wrong, or genesis does not name the volume";
     /// A commit below the floor is damaged.
-    COMMIT_BELOW_FLOOR = "commit_below_floor", Warning, "a commit file below chain_floor does not authenticate (legal only while condemned; inside GC's retained set GC stops until the next commit moves the window)";
+    COMMIT_BELOW_FLOOR = "commit_below_floor", Warning, "a commit file below chain_floor does not authenticate (legal only while condemned; inside GC's retained set it is `commit_auth`, an error)";
     /// `chain_floor` is above what `retain_last` and the FULLs give.
     CHAIN_FLOOR = "chain_floor", Warning, "chain_floor is above the older of the last retain_last FULL commits (retain_last was raised, or another writer)";
     /// `chain_floor` is below what `retain_last` and the FULLs give.
@@ -175,6 +175,34 @@ codes! {
     JOURNAL_FILE = "journal_file", Warning, "a file in journal/ has an unusable name or header";
     /// Plain volume.
     PLAIN_NOTICE = "plain_notice", Note, "a plain volume detects corruption only: no check can find a writer who recomputed the checksums";
+
+    // Cache role and bucket (M15).
+    /// A sealed segment of a cache-role volume is neither on disk nor known as evicted.
+    MISSING_LOCAL = "missing_local", Warning, "a cache-role volume's retained map names a segment that is not on disk and has neither a footer sidecar nor an inventory entry (the bucket may still hold it; run fsck --bucket)";
+    /// `pins.max_epoch` is above the chain's epoch.
+    EPOCH_BELOW_PIN = "epoch_below_pin", Error, "the chain's newest epoch is below pins.max_epoch: an older chain than this host has already attached";
+    /// An object the chain names is not in the bucket.
+    BUCKET_MISSING_OBJECT = "bucket_missing_object", Error, "a segment, map pack or index run a retained root names is not in the bucket (a warning, bucket_live_race, while the owner's lease is live)";
+    /// An object is shorter than what names it.
+    BUCKET_SIZE_MISMATCH = "bucket_size_mismatch", Error, "a bucket object is shorter than the extent (offset + overhead + length) a retained root names in it";
+    /// An object nothing names.
+    BUCKET_ORPHAN = "bucket_orphan", Warning, "a segment, map pack or index run in the bucket that no retained root names and GC has not condemned (classified by the epoch of its id; a report and a cost, never an error)";
+    /// The lease is older than the chain.
+    LEASE_STALE = "lease_stale", Error, "the lease object authenticates but its epoch is below the chain's newest epoch (a replayed older lease)";
+    /// The lease does not authenticate.
+    LEASE_AUTH = "lease_auth", Error, "the lease object does not authenticate or decode";
+    /// No lease object.
+    LEASE_ABSENT = "lease_absent", Note, "the bucket holds no lease object (no host has attached the volume, or it was removed)";
+    /// A race with the live owner's GC.
+    BUCKET_LIVE_RACE = "bucket_live_race", Warning, "an object a retained root names is missing while the owner's lease is live and a re-read at the new tip did not clear it: the tip advanced and no longer names the object, so the owner's GC (retain_last) raced this check; run again";
+    /// A `gc/` object does not parse.
+    BUCKET_EVIDENCE = "bucket_evidence", Warning, "a gc/ evidence object does not authenticate or does not decode";
+    /// A key nothing of this version writes.
+    BUCKET_JUNK = "bucket_junk", Note, "keys under segments/, map/, index/ or gc/ that are not object names of this format (counted, never read; commits/ is not listed)";
+    /// A commit kind phase 2 cannot follow.
+    BUCKET_UNSUPPORTED = "bucket_unsupported", Error, "the window holds a TRANSFER or DELTA commit, or the volume uses a feature this version cannot read";
+    /// An index run is damaged.
+    BUCKET_RUN = "bucket_run", Error, "an index run the newest FULL names does not decode or does not hash to its trailer";
 
     // Repair and gc.
     /// A repair was refused.
