@@ -1617,6 +1617,9 @@ paths = [
   "crates/lunix-engine/src/engine.rs",
   "crates/lunix-engine/tests/reflag_*.rs",
   "crates/lunix-gc/src/condemned.rs",
+  # Fable runF M1: a readahead join so LOCK is free when detach answers.
+  "crates/lunix-cache/src/readahead/**",
+  "crates/lunix-cache/tests/readahead_*.rs",
 ]
 exclude = [
   "crates/lunix-cli/src/doctor.rs",
