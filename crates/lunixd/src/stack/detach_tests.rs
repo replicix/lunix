@@ -223,7 +223,7 @@ fn an_abandoned_quiesce_never_releases() {
     let a = attach_ok(&w);
     write_chunks(&a.stack, 1);
     let sh = shared(&a.stack);
-    sh.abandon();
+    assert_eq!(sh.abandon(), Abandon::Abandoned);
     quiesce_in(&a.stack, detach_mode(Duration::from_secs(30), true)).expect("quiesce");
     let body = sh.take_outcome().expect("answer");
     let DetachBody::LeftToExpire { reason, .. } = body else {
@@ -231,6 +231,48 @@ fn an_abandoned_quiesce_never_releases() {
     };
     assert!(reason.contains("never releases"), "{reason}");
     assert!(!lease_of(&a.stack).released);
+}
+
+/// Review 55 S3: a watchdog that comes after the release started finds it in
+/// flight (nothing is given up) and the release lands as the helper's answer.
+#[test]
+fn a_watchdog_that_loses_to_the_release_finds_it_in_flight() {
+    let w = world("d-release-race", 0);
+    let a = attach_ok(&w);
+    write_chunks(&a.stack, 1);
+    let sh = shared(&a.stack);
+    // The renewer writes the lease too: stop it, so the one parked write is
+    // the release.
+    sh.authority().stop_renewer();
+    w.host.store().script(
+        OpKind::Put,
+        "lease",
+        lunix_s3fault::Calls::Every,
+        lunix_s3fault::Fault::Hold,
+    );
+    let result = std::thread::scope(|sc| {
+        let h = sc.spawn(|| quiesce_in(&a.stack, detach_mode(Duration::from_secs(30), true)));
+        let t0 = Instant::now();
+        while w.bucket.bucket().held().is_empty() {
+            assert!(
+                t0.elapsed() < Duration::from_secs(60),
+                "the release never reached the bucket"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(sh.abandon(), Abandon::ReleaseInFlight);
+        assert!(!sh.wait_finished(Duration::from_millis(50)), "still parked");
+        w.bucket.bucket().release_all();
+        assert!(
+            sh.wait_finished(Duration::from_secs(60)),
+            "the helper ended"
+        );
+        h.join().expect("helper")
+    });
+    result.expect("quiesce");
+    let body = sh.take_outcome().expect("answer");
+    assert!(matches!(body, DetachBody::Released { .. }), "{body:?}");
+    assert!(lease_of(&a.stack).released);
 }
 
 /// A bucket that does not take the final commit: the drain times out, nothing

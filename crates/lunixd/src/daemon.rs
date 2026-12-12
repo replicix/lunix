@@ -48,9 +48,9 @@ use crate::device::{
 use crate::registry::Registry;
 use crate::stack::{
     attach_backend, create_volume, effective_space, lock_volume, open_volume, probe_volume,
-    read_pins_unlocked, unlock, AttachCredential, AttachProgress, AttachStep, BackendAttach,
-    CreateParams, DetachMode, DetachSettings, FastRecheck, LeaseMode, LeaseSetup, OpenParams,
-    Remote, RemoteEngine, StackError, StallWatchdog, VolumeStack,
+    read_pins_unlocked, unlock, Abandon, AttachCredential, AttachProgress, AttachStep,
+    BackendAttach, CreateParams, DetachMode, DetachSettings, FastRecheck, LeaseMode, LeaseSetup,
+    OpenParams, Remote, RemoteEngine, StackError, StallWatchdog, VolumeStack,
 };
 use crate::{fsio, lock};
 
@@ -102,6 +102,11 @@ pub struct Daemon {
     gc_status: Mutex<HashMap<String, GcStatusHandle>>,
     /// Volumes with a `Gc` call waiting for a pass on request.
     gc_running: Mutex<std::collections::HashSet<String>>,
+    /// Volumes with a detach in flight (the detach's progress cell: a leaf,
+    /// registered before the detach takes the slot). `status`, `list` and
+    /// `attached` answer from it instead of queueing behind the detach, which
+    /// holds the slot for up to its whole bound (review 55 S2).
+    detaching: Mutex<std::collections::HashSet<String>>,
     audit: Arc<Audit>,
     /// The progress cell of each attach in flight, registered before the
     /// attach takes the volume's slot (a leaf: `status` reads it while the
@@ -443,6 +448,7 @@ impl Daemon {
             slots: Mutex::new(slots),
             gc_status: Mutex::new(HashMap::new()),
             gc_running: Mutex::new(std::collections::HashSet::new()),
+            detaching: Mutex::new(std::collections::HashSet::new()),
             quiescing: Arc::new(AtomicBool::new(false)),
             exiting: Arc::new(AtomicBool::new(false)),
             exit_tx: Mutex::new(None),
@@ -719,14 +725,14 @@ impl Daemon {
         let mut volumes = Vec::with_capacity(entries.len());
         for e in entries {
             let slot = self.slot(&e.name);
-            // An attach holds the slot for its whole wait: such a volume is
+            // An attach or a detach holds the slot for its whole wait: such a volume is
             // read from its files like a detached one, so one waiting attach
             // never blocks `list` for the others (as `status` does).
             let g = match slot.try_lock() {
                 Ok(g) => g,
                 Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
                 Err(std::sync::TryLockError::WouldBlock) => {
-                    if self.attach_progress_of(&e.name).is_some() {
+                    if self.is_detaching(&e.name) || self.attach_progress_of(&e.name).is_some() {
                         if let Ok(p) = peek(Path::new(&e.directory)) {
                             volumes.push(VolumeSummary {
                                 name: e.name,
@@ -835,6 +841,13 @@ impl Daemon {
         let g = match slot.try_lock() {
             Ok(g) => g,
             Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) if self.is_detaching(&p.name) => {
+                // Checked first: an attach queued behind the detach has
+                // registered its cell too, but the detach is what holds the slot.
+                let state = VolumeState::Detaching;
+                let body = Self::status_unattached(&e, &p.name, None, Some(state))?;
+                return Ok(Response::VolumeStatus(Box::new(body)));
+            }
             Err(std::sync::TryLockError::WouldBlock) => match self.attach_progress_of(&p.name) {
                 Some(cell) => {
                     let (step, waited) = cell.snapshot();
@@ -967,6 +980,11 @@ impl Daemon {
     }
 
     // ------------------------------------------------------------ attach
+
+    /// True while a detach of `name` is in flight.
+    fn is_detaching(&self, name: &str) -> bool {
+        lock(&self.detaching).contains(name)
+    }
 
     /// The progress cell of the attach running on `name`, if one is.
     fn attach_progress_of(&self, name: &str) -> Option<Arc<AttachProgress>> {
@@ -1398,6 +1416,11 @@ impl Daemon {
 
     fn detach(&self, p: &Detach) -> Result<Response, CtlError> {
         self.entry(&p.name)?;
+        // The detach's progress cell, before the slot is taken (S2): `status`
+        // answers `Detaching` from it while the detach holds the slot.
+        let Some(_in_flight) = Running::enter(&self.detaching, &p.name) else {
+            return Err(err(ErrorCode::Busy, format!("{} is detaching", p.name)));
+        };
         let slot = self.slot(&p.name);
         let mut g = lock(&slot);
         self.settle(&p.name, &mut g);
@@ -1414,7 +1437,7 @@ impl Daemon {
             }
         };
         let shared = live.stack.remote.as_ref().map(Remote::shared);
-        let res = match &shared {
+        let mut res = match &shared {
             // A volume with a bucket: the mode cell is set once the stop got
             // through and never before (S2), and a watchdog fails parked
             // writes while the queues drain (S5).
@@ -1428,7 +1451,13 @@ impl Daemon {
                     .device
                     .detach_after_stop(self.cfg.detach_busy_retry, &|| {
                         sh.set_mode(mode);
-                        *lock(&dog) = StallWatchdog::for_stack(&live.stack, sh).ok();
+                        *lock(&dog) = match StallWatchdog::for_stack(&live.stack, sh) {
+                            Ok(d) => Some(d),
+                            Err(e) => {
+                                tracing::warn!(volume = %p.name, error = %e, "the stall watchdog did not start: parked writes are not failed during this detach");
+                                None
+                            }
+                        };
                     });
                 // The detach returned (or gave up): stop the probe.
                 if let Some(d) = lock(&dog).take() {
@@ -1438,6 +1467,30 @@ impl Daemon {
             }
             None => live.device.detach(self.cfg.detach_busy_retry),
         };
+        // The engine's quiesce passed its watchdog (design 3.5, M5). One
+        // compare-exchange decides who wins against the helper's release
+        // (S3): when the watchdog wins nothing releases; when the helper had
+        // already started the release, its own answer is the real outcome and
+        // is waited for (the release cap), never reported as "left to expire".
+        let mut release_in_flight = false;
+        if let (
+            Err(DeviceError::Ublk(UblkError::Timeout {
+                op: "engine quiesce",
+                ..
+            })),
+            Some(sh),
+        ) = (&res, &shared)
+        {
+            if sh.abandon() == Abandon::ReleaseInFlight {
+                if sh.wait_finished(sh.release_cap()) {
+                    // The helper ended: the device finishes as after a plain
+                    // detach (the quiesce answers at once now).
+                    res = live.device.detach(self.cfg.detach_busy_retry);
+                } else {
+                    release_in_flight = true;
+                }
+            }
+        }
         let gone = match &res {
             Ok(()) => true,
             Err(DeviceError::Busy) => {
@@ -1453,14 +1506,18 @@ impl Daemon {
                 op: "engine quiesce",
                 ..
             })) => {
-                if let Some(sh) = &shared {
-                    sh.abandon();
-                }
                 let Slot::Attached(live) = std::mem::take(&mut *g) else {
                     return Err(err(ErrorCode::Internal, "slot changed"));
                 };
-                tracing::error!(volume = %p.name, "the engine did not stop within its watchdog; the detach goes on in the background and the lease is left to expire");
                 *g = Slot::Detaching(live);
+                if release_in_flight {
+                    tracing::error!(volume = %p.name, "the engine did not stop within its watchdog while the lease release was in flight; the detach goes on in the background");
+                    return Err(err(
+                        ErrorCode::Busy,
+                        "the engine did not stop in time: the volume is detaching in the background and its lease release is still in flight (status shows the volume when it ends)",
+                    ));
+                }
+                tracing::error!(volume = %p.name, "the engine did not stop within its watchdog; the detach goes on in the background and the lease is left to expire");
                 return Err(err(
                     ErrorCode::Busy,
                     "the engine did not stop in time: the volume is detaching in the background and the lease is left to expire",
@@ -1538,7 +1595,14 @@ impl Daemon {
         let Slot::Detaching(live) = std::mem::take(g) else {
             return;
         };
-        tracing::info!(volume = %name, "the background detach ended; the volume is free");
+        // The answer of a detach nobody waited for: the only record of how it
+        // ended (released, left to expire, fenced).
+        let outcome = live
+            .stack
+            .remote
+            .as_ref()
+            .and_then(|r| r.shared().take_outcome());
+        tracing::info!(volume = %name, ?outcome, "the background detach ended; the volume is free");
         Self::finish_detach(name, *live, &self.gc_status);
     }
 
@@ -2132,10 +2196,13 @@ impl Daemon {
                 Err(std::sync::TryLockError::Poisoned(p)) => {
                     matches!(*p.into_inner(), Slot::Attached(_))
                 }
-                // An attach in flight is not attached yet; any other call
-                // that holds the slot is waited for.
+                // An attach in flight is not attached yet and a detach in
+                // flight is not attached any more; any other call that holds
+                // the slot is waited for.
                 Err(std::sync::TryLockError::WouldBlock) => {
-                    self.attach_progress_of(k).is_none() && matches!(*lock(s), Slot::Attached(_))
+                    !self.is_detaching(k)
+                        && self.attach_progress_of(k).is_none()
+                        && matches!(*lock(s), Slot::Attached(_))
                 }
             })
             .map(|(k, _)| k)

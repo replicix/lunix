@@ -62,6 +62,11 @@ fn fixture_with(name: &str, startup_attach_wait: Duration) -> Fx {
 }
 
 fn fixture_cfg(name: &str, tune: impl FnOnce(&mut RemoteConfig)) -> Fx {
+    fixture_cap(name, Duration::from_secs(1), tune)
+}
+
+/// As [`fixture_cfg`] with the bucket clients' call cap.
+fn fixture_cap(name: &str, call_cap: Duration, tune: impl FnOnce(&mut RemoteConfig)) -> Fx {
     let scratch = Scratch::new(name);
     let bucket = TestBucket::new();
     let tv = VolumeBuilder::new(scratch.path().join("vols"))
@@ -124,7 +129,7 @@ fn fixture_cfg(name: &str, tune: impl FnOnce(&mut RemoteConfig)) -> Fx {
     })
     .expect("insert");
     reg.save().expect("save");
-    let host = host.with_config(|c| c.call_cap = Duration::from_secs(1));
+    let host = host.with_config(move |c| c.call_cap = call_cap);
     let daemon = Arc::new(
         Daemon::new(cfg)
             .expect("daemon")
@@ -682,4 +687,137 @@ fn startup_recovery_of_a_backend_volume_does_not_block_and_says_attach_needed() 
         panic!("{s:?}")
     };
     assert!(s.backend.is_none(), "the note is gone after an attach");
+}
+
+// ------------------------------------------------------------ run E, part 1
+
+/// Review 55 S1: a detach whose first call got through the stop and failed
+/// later (a drain timeout) leaves the device stopping; the retry runs with its
+/// own mode (here: no release), not the first call's.
+#[test]
+fn a_retried_detach_runs_with_the_current_calls_mode() {
+    let fx = fixture("e-retry-mode");
+    call(&fx.daemon, attach_req(|a| a.reclaim = true)).expect("attach");
+    let sh = fx.daemon.remote_of(NAME).expect("the remote half");
+    std::fs::write(fx.voldir.join("null-device-drain-fails-once"), b"").expect("marker");
+    call(&fx.daemon, detach_req(true, false)).expect_err("the first drain fails");
+    assert_eq!(state_of(&fx), VolumeState::Attached, "the slot is kept");
+    assert!(
+        matches!(
+            sh.mode(),
+            lunixd::stack::DetachMode::Detach { release: true, .. }
+        ),
+        "the first call's mode: {:?}",
+        sh.mode()
+    );
+    let r = call(&fx.daemon, detach_req(false, false)).expect("the retry");
+    let Response::Detached { outcome } = r else {
+        panic!("{r:?}")
+    };
+    let Some(DetachBody::LeftToExpire { reason, .. }) = outcome else {
+        panic!("the retry asked for no release: {outcome:?}")
+    };
+    assert!(reason.contains("release not requested"), "{reason}");
+    assert!(!lease_released(&fx), "the retry did not release");
+}
+
+/// Review 55 S2: `status`, `list` and `attached` answer during a detach, and
+/// an attach queued behind it does not read as `Attaching`.
+#[test]
+fn status_list_and_attached_answer_during_a_detach() {
+    let fx = fixture("e-detach-cells");
+    call(&fx.daemon, attach_req(|a| a.reclaim = true)).expect("attach");
+    let sh = fx.daemon.remote_of(NAME).expect("the remote half");
+    let (hold_tx, hold_rx) = std::sync::mpsc::channel::<()>();
+    let (in_tx, in_rx) = std::sync::mpsc::channel::<()>();
+    sh.add_pre_release_step(
+        "held",
+        Box::new(move |_| {
+            let _ = in_tx.send(());
+            let _ = hold_rx.recv_timeout(Duration::from_secs(60));
+            lunixd::stack::StepEnd::Idle
+        }),
+    );
+    let d = Arc::clone(&fx.daemon);
+    let detach = std::thread::spawn(move || call(&d, detach_req(true, false)));
+    in_rx
+        .recv_timeout(Duration::from_secs(30))
+        .expect("the detach reached its stop");
+    let status = |d: &Arc<Daemon>| {
+        let st = call(d, Request::VolumeStatus(NameParam { name: NAME.into() })).expect("status");
+        let Response::VolumeStatus(s) = st else {
+            panic!("{st:?}")
+        };
+        s.state
+    };
+    // First with nothing else queued: each call answers from the detach's cell.
+    let d = Arc::clone(&fx.daemon);
+    let (state, listed, attached) =
+        answers_within(Duration::from_secs(10), "the cells", move || {
+            let l = call(&d, Request::VolumeList).expect("list");
+            let Response::VolumeList { volumes } = l else {
+                panic!("{l:?}")
+            };
+            (status(&d), volumes.len(), d.attached())
+        });
+    assert_eq!(state, VolumeState::Detaching);
+    assert_eq!(listed, 1, "the volume is listed");
+    assert!(attached.is_empty(), "a detaching volume is not attached");
+    // Then with an attach queued behind the detach (its own cell is registered).
+    let d = Arc::clone(&fx.daemon);
+    let queued = std::thread::spawn(move || call(&d, attach_req(|a| a.reclaim = true)));
+    let d = Arc::clone(&fx.daemon);
+    let state = answers_within(Duration::from_secs(10), "status", move || {
+        std::thread::sleep(Duration::from_millis(300));
+        status(&d)
+    });
+    assert_eq!(
+        state,
+        VolumeState::Detaching,
+        "a queued attach does not show as Attaching"
+    );
+    hold_tx.send(()).expect("release the stop");
+    let r = detach.join().expect("detach thread").expect("detach");
+    assert!(
+        matches!(
+            r,
+            Response::Detached {
+                outcome: Some(DetachBody::Released { .. })
+            }
+        ),
+        "{r:?}"
+    );
+    let r = queued
+        .join()
+        .expect("attach thread")
+        .expect("the queued attach");
+    assert!(matches!(r, Response::Attached(_)), "{r:?}");
+}
+
+/// Review 55 S3: the watchdog fires while the helper's release is in flight
+/// (a held lease write). The timeout does not answer "left to expire": it
+/// waits the release cap and answers what the release did.
+#[test]
+fn a_timeout_that_loses_to_the_release_answers_the_real_outcome() {
+    let fx = fixture_cap("e-release-race", Duration::from_secs(4), |r| {
+        r.engine_timeout = Some(Duration::from_millis(1500));
+    });
+    call(&fx.daemon, attach_req(|a| a.reclaim = true)).expect("attach");
+    let sh = fx.daemon.remote_of(NAME).expect("the remote half");
+    // The renewer writes the lease too: stop it, so the parked write is the
+    // release.
+    sh.authority().stop_renewer();
+    fx.host
+        .store()
+        .script(OpKind::Put, "lease", Calls::Every, Fault::Hold);
+    let r = call(&fx.daemon, detach_req(true, false)).expect("the real outcome is answered");
+    fx.bucket.bucket().release_all();
+    let Response::Detached { outcome } = r else {
+        panic!("{r:?}")
+    };
+    let Some(DetachBody::LeftToExpire { reason, .. }) = outcome else {
+        panic!("{outcome:?}")
+    };
+    assert!(reason.contains("not confirmed"), "{reason}");
+    assert_eq!(state_of(&fx), VolumeState::Detached, "the volume is free");
 }

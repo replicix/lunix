@@ -24,7 +24,7 @@
 //! proved the half idle, the release was asked for, and no watchdog gave the
 //! detach up. A quiesce timeout never releases.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -40,7 +40,7 @@ use lunix_iface::sync::{AuthorityState, FenceState};
 use lunix_iface::{Error, Result};
 use lunix_sync::lease::{Authority, Released};
 use lunix_sync::publish::{PublishStatus, Publisher};
-use lunix_sync::reconcile::{drain_sliced, DrainCtl, SlicedDrain};
+use lunix_sync::reconcile::{drain_sliced, DrainCtl, SlicedDrain, LEASE_CALL_CAP_MAX};
 
 use crate::config::DaemonConfig;
 use crate::lock;
@@ -83,6 +83,21 @@ impl DetachSettings {
             poll: cfg.remote.attach_poll,
         }
     }
+}
+
+const RUNNING: u8 = 0;
+const RELEASING: u8 = 1;
+const ABANDONED: u8 = 2;
+
+/// What a watchdog's [`RemoteShared::abandon`] found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[must_use]
+pub enum Abandon {
+    /// The quiesce is given up: it never releases.
+    Abandoned,
+    /// The helper had already started the release: it may land, and the
+    /// helper's own answer (`RemoteShared::wait_finished`) is the real outcome.
+    ReleaseInFlight,
 }
 
 /// What the engine's `quiesce()` does after `pre_release`.
@@ -143,9 +158,11 @@ pub struct RemoteShared {
     clock: Arc<dyn Clock>,
     mode: Mutex<DetachMode>,
     pre: Mutex<Pre>,
-    /// A watchdog gave the quiesce up: whatever the helper still does, it
-    /// never releases.
-    abandoned: AtomicBool,
+    /// `RUNNING` until the helper starts the release (`RELEASING`) or a
+    /// watchdog gives the quiesce up (`ABANDONED`); one compare-exchange
+    /// decides which, so a given-up quiesce never releases and a release in
+    /// flight is never reported as left to expire (review 55 S3).
+    release_state: AtomicU8,
     /// Why the last release was refused.
     refusal: Mutex<Option<&'static str>>,
     /// The detach's answer, written once by the thread that ran it.
@@ -186,7 +203,7 @@ impl RemoteShared {
                 steps: Vec::new(),
                 state: PreState::NotRun,
             }),
-            abandoned: AtomicBool::new(false),
+            release_state: AtomicU8::new(RUNNING),
             refusal: Mutex::new(None),
             mailbox: Mutex::new(None),
             ended: Condvar::new(),
@@ -290,10 +307,37 @@ impl RemoteShared {
         idle
     }
 
-    /// A watchdog gave the quiesce up: the helper thread may still run and
-    /// may still publish, but it never releases.
-    pub fn abandon(&self) {
-        self.abandoned.store(true, Ordering::SeqCst);
+    /// A watchdog gives the quiesce up: the helper thread may still run and
+    /// may still publish, but it never releases. When the helper had already
+    /// started the release the answer is [`Abandon::ReleaseInFlight`] and
+    /// nothing was given up.
+    pub fn abandon(&self) -> Abandon {
+        match self.release_state.compare_exchange(
+            RUNNING,
+            ABANDONED,
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        ) {
+            Ok(_) | Err(ABANDONED) => Abandon::Abandoned,
+            Err(_) => Abandon::ReleaseInFlight,
+        }
+    }
+
+    /// The cap on a release: a read and a write, each bounded by the lease
+    /// backend's call cap, which the attach validates to at most
+    /// [`LEASE_CALL_CAP_MAX`].
+    pub fn release_cap(&self) -> Duration {
+        LEASE_CALL_CAP_MAX.saturating_mul(2)
+    }
+
+    /// Waits up to `timeout` for the helper's answer without taking it.
+    pub fn wait_finished(&self, timeout: Duration) -> bool {
+        let g = lock(&self.mailbox);
+        let (g, _) = self
+            .ended
+            .wait_timeout_while(g, timeout, |m| m.is_none())
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        g.is_some()
     }
 
     fn refuse(&self, why: &'static str) -> Error {
@@ -387,14 +431,12 @@ impl RemoteShared {
                     release: release && publish_bound.is_some(),
                 };
                 let result = engine.detach_async(&link, DetachOptions { publish_bound });
+                // Copied out: the guard is a leaf and must not be held across
+                // the engine's status (a call into other locks).
+                let refusal = *lock(&self.refusal);
                 let (body, failed) = match result {
                     Ok(o) => (
-                        body_of(
-                            o,
-                            release,
-                            lock(&self.refusal).as_deref(),
-                            engine.async_status().authority_tip,
-                        ),
+                        body_of(o, release, refusal, engine.async_status().authority_tip),
                         None,
                     ),
                     Err(e) => {
@@ -550,15 +592,22 @@ impl DetachLink for PubLink<'_> {
         if !self.release {
             return Err(self.sh.refuse("release not requested"));
         }
-        if self.sh.abandoned.load(Ordering::SeqCst) {
-            return Err(self
-                .sh
-                .refuse("the quiesce passed its watchdog: the helper never releases"));
-        }
         if !self.sh.pre_release_idle() {
             return Err(self.sh.refuse(
                 "the remote half did not stop idle (reaper, evictor or driver): not released",
             ));
+        }
+        // The last check, and the one that counts: from here a watchdog finds
+        // the release in flight and waits for it.
+        if self
+            .sh
+            .release_state
+            .compare_exchange(RUNNING, RELEASING, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return Err(self
+                .sh
+                .refuse("the quiesce passed its watchdog: the helper never releases"));
         }
         match self.sh.authority.release() {
             Released::Confirmed => Ok(()),

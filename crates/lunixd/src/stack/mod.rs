@@ -83,7 +83,8 @@ pub use attach::{
 pub use backendadd::{AddOpen, AddRequest, AddRunError, AddState, EngineAdd, Switches};
 pub use destage::{map_error, map_outcome, retry_of, PipelineDestager, PressureThresholds};
 pub use detach::{
-    DetachMode, DetachSettings, PreReleaseStep, RemoteEngine, RemoteShared, StallWatchdog, StepEnd,
+    Abandon, DetachMode, DetachSettings, PreReleaseStep, RemoteEngine, RemoteShared, StallWatchdog,
+    StepEnd,
 };
 pub use floor::DirFloor;
 pub use ladder::{Borrow, Borrows, CompactStep};
