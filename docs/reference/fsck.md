@@ -1,0 +1,222 @@
+# `lunix fsck` and `lunix-fsck`
+
+The offline checker of a Lunix volume, as a library (`lunix-fsck`), the `lunix-fsck`
+binary and, from M16, `lunix fsck NAME [--bucket URL]`. A run is a list of
+**findings**, each with a stable code, a severity and an object; nothing else decides
+the exit code.
+
+| exit | meaning |
+|---|---|
+| 0 | clean (notes allowed) |
+| 1 | warnings only |
+| 2 | at least one error |
+| 64 | usage |
+
+`--json` prints the report as one JSON document (`exit`, `volume`, `mode`, `tip`,
+`findings` with `code`, `severity`, `object`, `message`, `range`, `counts` per code,
+`stats`, `uncovered`). At most 24 findings of one code are listed; `counts` has all of them.
+No credential is ever printed: not in a finding, not in an error, not in the JSON.
+
+## A local volume
+
+`lunix-fsck [--deep] [--key-file F | --passphrase-fd N] <volume-dir>` takes the volume
+`LOCK` (so it refuses a volume a daemon has attached) and checks, in order: the volume and
+keys, the commit chain and R4, the map walk from every retained root (R2), segments and
+packs (R3), the index, the journal, the ratios. The module documentation of `lunix-fsck`
+lists the eight checks. It writes nothing unless a repair flag says so
+(`--repair`, `--rebuild-index`, `--delete-orphans`, `--gc`, `--truncate-tip`,
+`--reset-floor`, `--repair-pins`).
+
+Two checks of the review of M14 are in the chain check:
+
+- `pins.max_epoch` above the tip's epoch is `epoch_below_pin` (error): this host has seen a
+  newer owner than the chain shows, so the chain is older than what it attached before.
+- `chain_floor` against the older of the last `retain_last` FULLs (EPOCH and CONFIG commits do
+  not count): **below** it is `chain_floor_low` (error: a writer never writes one), **above** it
+  is `chain_floor` (warning: `retain_last` was raised, or another writer).
+
+### The cache role
+
+A volume whose `volume.json` says `tier = cache` keeps only some of its sealed segments; the
+evictor drops one from the disk after it wrote a footer sidecar (`cache/foot/<id>`) and an
+`evicted` record in `cache/inventory`. For such a volume a segment that a retained map names
+and the disk lacks is judged like this:
+
+| the disk lacks the segment, and | result |
+|---|---|
+| a sidecar opens (trailer and footer through the volume's `MetaCodec`, R3) | fine; the sidecar stands in for the footer, entries resolve against it, the ratios are known |
+| the inventory records it `evicted`, no usable sidecar | fine; its entries are not resolved locally and the ratios are not reported |
+| neither | `missing_local` (warning) |
+
+Evicted data is never `map_entry_unresolved` or `missing`. The local checks (journal, index,
+packs, checkpoint) are unchanged. While segments are evicted the GC checks are not run (GC's
+mark reads the disk's footers) and `index_extra` / `index_stale` are not judged when an evicted
+segment has no sidecar; the report's "not covered" list says so. A damaged sidecar is as good
+as none (it is untrusted disk). Nothing in `cache/` is written.
+
+## A bucket: `--bucket`
+
+```
+lunix-fsck --bucket s3://bucket[/prefix] --volume UUID [--deep] [--sample N%] [--rate B/s]
+           [--retain-last N] [--local-dir DIR] [--key-file F | --passphrase-fd N] [--json]
+```
+
+**Read only.** The check never writes to the bucket and never touches a local volume
+directory: it sends `GET`, ranged `GET`, `HEAD` and `LIST` and nothing else (the tests assert
+zero mutations and zero multipart requests from the op log of every run, and the sources of the
+check name no write call). It does not use the cache tier: that would create a slab and a
+`cache/` directory.
+
+S3 credentials come from the environment (`LUNIX_S3_FSCK_ACCESS_KEY_ID`,
+`LUNIX_S3_FSCK_SECRET_ACCESS_KEY`, optional `LUNIX_S3_FSCK_SESSION_TOKEN`) or the AWS chain;
+`LUNIX_S3_FSCK_ENDPOINT`, `_REGION`, `_PATH_STYLE`, `_ALLOW_HTTP` fill what the URL does not
+say. `--local-dir DIR` reads a local copy's `state/pins` (the rollback floor, `max_epoch`, the
+pin, `max_keyring_seq`), `state/gc/condemned` and `integrity.key`, read only. `--retain-last`
+(default 2) is the volume's `retain_last`, which the bucket does not record.
+
+What is checked:
+
+1. The `volume` object, the family keyring and the attach check (the same unlock as a local run).
+2. The chain from the discovered tip to the newest FULL's `chain_floor`, every commit
+   authenticated and linked (`commit_missing`, `commit_auth`, `chain_broken`, `bucket_unsupported`
+   for a TRANSFER or DELTA). R4 as for an attach of the host the local copy comes from: with no
+   floor given, the note `no_floor`; with one, `rollback`, `fork`, `fork_unverifiable`;
+   `epoch_below_pin` against `--local-dir`'s `max_epoch`. `chain_floor` against `retain_last` as
+   above.
+3. The lease object through `open_lease_fresh`: `lease_stale` (an older epoch than the chain's:
+   a replay), `lease_auth`, and the note `lease_absent`.
+4. **The map walk from every retained root:** the FULLs from `chain_floor` to the tip and the
+   FULLs below it that GC keeps, down to the lowest `chain_floor` a retained FULL records. Nodes
+   are read by ranged GET from `map/<pack>` and checked as for a local volume (`map_node_*`).
+   Commits below that are isolated leftovers (kept EPOCH commits, the newest CONFIG): not roots,
+   not orphans, not checked.
+5. Every entry of every root against **one LIST** of `segments/`: the segment is listed
+   (`bucket_missing_object`), its size is at least `off + OVH + clen`
+   (`bucket_size_mismatch`), and, for the tip, its authenticated footer holds an extent at `off`
+   with that length and id prefix (`map_entry_unresolved`). A stale hint of an older root may be an
+   extent compaction moved; the check does not read index entries, so it does not judge it.
+6. Segment and pack footers by ranged GET (R3): `container_trailer`, `footer_auth`,
+   `footer_corrupt`. A pack whose footer fails counts as absent.
+7. The newest FULL's index runs (its `index_packs` is the whole manifest at the cut): present,
+   trailer consistent with the size, BLAKE3 `run_hash` over everything before the trailer
+   (`bucket_run`).
+8. `gc/` evidence objects authenticate and decode (`bucket_evidence`, a warning).
+9. Objects nothing names (`bucket_orphan`, a warning): listed segments, packs and runs that no
+   retained root names or reaches and that the local condemned list (`--local-dir`) does not name.
+   The message gives the class: the id's epoch below the chain's newest (a past owner's leftover),
+   equal to the lease's (an upload in flight, or this owner's leftover), above the chain's
+   (a newer owner's upload). An orphan is a report and a cost, never an error: remote GC condemns
+   and deletes it, and what it deleted late (the zombie of M14) is simply absent. Incomplete
+   multipart uploads are not objects and are not looked at.
+10. `--deep`: every extent of the containers in use is opened over ranged GETs of adjacent
+    extents (tag or AEAD, bounded decompression, recomputed chunk id: `extent_auth`, `extent_id`,
+    `footer_entries`); with every extent selected the region is also hashed on the way
+    (`seg_hash`). `--sample N%` opens a deterministic share of the extents (chosen by their ids; the
+    region is then not hashed). `--rate B/s` paces every bulk read.
+
+### A live volume
+
+While the owner's lease is live its GC (`retain_last` 2 by default) deletes old objects as the check
+reads, and `import` can meet the same. A 404 for an object a retained root names (`commit_missing`,
+`bucket_missing_object`, `map_node_missing`) is therefore held apart. If any exists and the lease is
+live (authentic, fresh, not released, not past its deadline), the pass is thrown away and run again
+from tip discovery, at most 16 times (`MAX_CLAIM_ROUNDS`). If it persists, it is reported as the
+warning `bucket_live_race`, never `bucket_missing_object` as an error. With a dead lease it stays an
+error. Only absence is excused: a footer that does not authenticate is an error whoever holds the
+lease. `import` follows the same rule: warn, retry at the new tip.
+
+### Not covered
+
+Index entries, `heat/`, `dicts/`, snapshots, readers and holds, incomplete multipart uploads, and,
+without `--deep`, the extent bytes (the footers still verify).
+
+## Finding codes
+
+| code | severity | meaning |
+|---|---|---|
+| `volume_parse` | error | the volume descriptor does not parse |
+| `volume_mac` | error | the descriptor MAC or checksum does not verify |
+| `keyring_parse` | error | the keyring is missing or does not parse |
+| `credential` | error | no credential was given, or it unwraps no slot (a damaged keyring looks the same) |
+| `attach` | error | the attach check refused the volume (downgrade, mode mismatch, pinned fingerprint) |
+| `keyring_rollback` | error | the keyring is older than the highest keyring_seq this host has seen |
+| `busy` | error | the volume is locked by another process |
+| `io` | error | an i/o error stopped a check |
+| `volume_json` | error | volume.json is missing or invalid |
+| `state_pins` | error | state/pins is rejected (a rejected file is never read as 'no floor') |
+| `state_device` | warning | state/device does not parse or names another volume |
+| `checkpoint` | warning | a checkpoint slot is damaged or describes a commit above the tip (a hint only) |
+| `pin_object` | error | a snapshots/, readers/ or holds/ object does not authenticate |
+| `condemned_invalid` | warning | state/gc/condemned does not decode (ignored; GC re-marks) |
+| `no_floor` | note | no rollback floor is recorded: rollback of earlier history cannot be detected on this host |
+| `no_commit` | error | state/commits holds no commit |
+| `tip_auth` | error | the tip does not authenticate (repair: --repair --truncate-tip) |
+| `tip_not_full` | error | the tip is not a FULL commit |
+| `commit_missing` | error | a commit at or above chain_floor is missing |
+| `commit_auth` | error | a retained commit does not authenticate or decode |
+| `chain_broken` | error | commit_seq, parent_hash or epoch of a link is wrong, or genesis does not name the volume |
+| `commit_below_floor` | warning | a commit file below chain_floor does not authenticate (legal only while condemned; inside GC's retained set GC stops until the next commit moves the window) |
+| `chain_floor` | warning | chain_floor is above the older of the last retain_last FULL commits (retain_last was raised, or another writer) |
+| `chain_floor_low` | error | chain_floor is below the older of the last retain_last FULL commits (the writer never writes one) |
+| `chain_floor_above_tip` | error | chain_floor is above the tip |
+| `created_at` | warning | created_at decreases along the chain (a clock step; never a mount error, D17) |
+| `size` | error | the tip's size is not a multiple of the chunk size |
+| `rollback` | error | the tip is below the rollback floor in state/pins |
+| `fork` | error | the chain has another commit than the one the rollback floor recorded |
+| `floor_window` | note | commits between the rollback floor and GC's retained set are kept as chain links only (ADR-31): authenticated and linked, what they name is not checked |
+| `fork_unverifiable` | error | a link between the tip and the rollback floor is missing or does not authenticate |
+| `map_node_missing` | error | a map node's pack is missing or failed its own checks |
+| `map_node_loc` | error | a map child's location is not an extent of its pack |
+| `map_node_auth` | error | a map node extent does not authenticate |
+| `map_node_corrupt` | error | a map node extent is structurally invalid |
+| `map_node_codec` | error | a map node is not codec 0 (R2) |
+| `map_node_id` | error | a map node extent carries another id than the hash its parent names (R2) |
+| `map_node_hash` | error | a map node's recomputed hash differs from child_hash (R2) |
+| `map_node_shape` | error | a map node's level, fanout or children do not fit its position |
+| `map_root` | error | the map root does not fit the commit's size or its empty-root hash |
+| `map_entry_range` | error | a map entry lies past the end of the volume |
+| `map_entry_unresolved` | error | a map entry resolves to no extent, by hint or through the index |
+| `index_invariant` | error | a map entry with a stale hint does not resolve once the index is rebuilt from the footers |
+| `container_trailer` | error | a segment or pack trailer is damaged or names another object |
+| `footer_auth` | error | a footer does not authenticate (R3); the container counts as absent |
+| `footer_corrupt` | error | a footer does not decode or contradicts its trailer |
+| `seg_hash` | error | the extent region does not match the footer's seg_hash (R3) |
+| `footer_entries` | error | the extents found in the region differ from the footer entries (offset, length, codec or id) |
+| `extent_auth` | error | an extent's tag or AEAD does not verify, or its id is not the recomputed id (--deep) |
+| `extent_id` | error | an extent's header id differs from its footer entry (--deep) |
+| `orphan` | warning | a sealed segment or pack that no retained root references and nothing condemns (volume closed cleanly) |
+| `crash_leftover` | warning | a sealed segment or pack that no retained root references (the volume was not closed cleanly) |
+| `leftover` | warning | a temporary or unsealed file (repair: --repair) |
+| `index_run` | error | an index run or the manifest is damaged (repair: --rebuild-index) |
+| `index_missing` | warning | chunks of segments the retained chain names have no index entry (mount's catch-up restores them) |
+| `index_lost` | error | chunks of segments in use that the retained chain does not name have no index entry: mount's catch-up does not restore them, only --rebuild-index does |
+| `index_stale` | warning | index entries name an extent that is not at that location |
+| `index_extra` | warning | index entries for chunks no segment holds |
+| `index_file` | warning | an unnamed or unreadable file in index/ |
+| `journal_uuid` | error | a journal file belongs to another volume |
+| `journal_residue` | note | journal damage above the floor with valid records after it in its lane: it holds no durable record unless a number at or below the flushed watermark is missing, which journal_loss reports (ADR-4, E1 sign-off 2026-11-16); recovery wipes from the first gap |
+| `journal_damage_below_floor` | note | journal damage at or below the floor: covered by the commit, costs nothing (a commit does not sync the journal, so a crash can tear such records; E1) |
+| `journal_tail` | note | a torn last record of a lane: crash residue, legal |
+| `journal_loss` | error | the merged write_seq order (records and marks) misses a number at or below the flushed watermark, or holds one twice: durable records are lost, `on_journal_damage = refuse` refuses |
+| `ignored_after_gap` | note | the merged write_seq order (records and marks) misses a number above the flushed watermark: crash residue, recovery ignores and wipes the valid records beyond it |
+| `journal_file` | warning | a file in journal/ has an unusable name or header |
+| `plain_notice` | note | a plain volume detects corruption only: no check can find a writer who recomputed the checksums |
+| `missing_local` | warning | a cache-role volume's retained map names a segment that is not on disk and has neither a footer sidecar nor an inventory entry (the bucket may still hold it; run fsck --bucket) |
+| `epoch_below_pin` | error | the chain's newest epoch is below pins.max_epoch: an older chain than this host has already attached |
+| `bucket_missing_object` | error | a segment, map pack or index run a retained root names is not in the bucket (a warning, bucket_live_race, while the owner's lease is live) |
+| `bucket_size_mismatch` | error | a bucket object is shorter than the extent (offset + overhead + length) a retained root names in it |
+| `bucket_orphan` | warning | a segment, map pack or index run in the bucket that no retained root names and GC has not condemned (classified by the epoch of its id; a report and a cost, never an error) |
+| `lease_stale` | error | the lease object authenticates but its epoch is below the chain's newest epoch (a replayed older lease) |
+| `lease_auth` | error | the lease object does not authenticate or decode |
+| `lease_absent` | note | the bucket holds no lease object (no host has attached the volume, or it was removed) |
+| `bucket_live_race` | warning | an object a retained root names is missing while the owner's lease is live and a re-read at the new tip did not clear it: the owner's GC (retain_last) may be racing this check; run again |
+| `bucket_evidence` | warning | a gc/ evidence object does not authenticate or does not decode |
+| `bucket_junk` | note | keys under segments/, map/, index/, gc/ or commits/ that are not object names of this format (counted, never read) |
+| `bucket_unsupported` | error | the window holds a TRANSFER or DELTA commit, or the volume uses a feature this version cannot read |
+| `bucket_run` | error | an index run the newest FULL names does not decode or does not hash to its trailer |
+| `repair_refused` | error | a requested repair was refused; nothing was changed by it |
+| `gc_pending` | note | GC work is pending in state/gc |
+| `gc_liveness` | error | per-segment live bytes recounted by fsck differ from lunix-gc's mark |
+| `gc_dry_run` | note | what a GC pass would condemn, delete and compact now (finish it with --repair --gc) |
+| `gc_unchecked` | warning | GC's mark, the liveness recount or the dry run failed: the GC checks did not run (--repair --gc refuses) |
+| `gc_repaired` | note | --repair --gc finished GC's work offline (passes and bytes freed) |
