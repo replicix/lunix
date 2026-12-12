@@ -2084,19 +2084,24 @@ impl Daemon {
     /// Recovers one volume: a volume with a bucket on its own thread, any
     /// other in line. `false`: a quiesce started, stop here.
     fn recover_volume(self: &Arc<Self>, e: RegistryEntry, voldir: PathBuf) -> bool {
-        if self.names_a_backend(&voldir) {
+        // Only a volume known to be local is attached in line: one the probe
+        // could not read (a transient error) may name a bucket and wait on it,
+        // so it gets the thread too (it must never hold the socket).
+        if self.names_a_backend(&voldir) == Some(false) {
+            self.recover_attach(&e, &voldir)
+        } else {
             self.spawn_recovery(e, voldir);
             true
-        } else {
-            self.recover_attach(&e, &voldir)
         }
     }
 
-    /// True when the volume's newest local CONFIG names a backend and the
-    /// volume opens without a credential (one that needs a credential is
-    /// left for an explicit attach, as before).
-    fn names_a_backend(&self, voldir: &Path) -> bool {
-        probe_volume(voldir, &AttachCredential::default()).is_ok_and(|p| p.backend.is_some())
+    /// Whether the volume's newest local CONFIG names a backend: `None` when
+    /// the probe could not tell (a credential is needed, `LOCK` is busy, a
+    /// read failed), which is never read as "local".
+    fn names_a_backend(&self, voldir: &Path) -> Option<bool> {
+        probe_volume(voldir, &AttachCredential::default())
+            .ok()
+            .map(|p| p.backend.is_some())
     }
 
     /// The startup recovery of one volume with a bucket, on a plain thread
@@ -2115,6 +2120,13 @@ impl Daemon {
                 tracing::error!(volume = %name, error = %x, "cannot start the recovery thread; attach the volume");
             }
         }
+    }
+
+    /// Test hook: how many recovery threads the startup started and not yet
+    /// joined.
+    #[cfg(feature = "testsupport")]
+    pub fn recovery_threads_for_test(&self) -> usize {
+        lock(&self.recover_threads).len()
     }
 
     /// Waits for every recovery thread (tests; the process exit does not).
@@ -2166,13 +2178,17 @@ impl Daemon {
             Err(Failed::Plain(c)) => {
                 tracing::error!(volume = %e.name, code = ?c.code, error = %c.message, "volume not recovered at start; attach it (with its credential)");
                 // No engine, no queue and no write path start on a lease that
-                // could not be taken; the operator attaches (`--wait`).
-                let note = if c.code == ErrorCode::BucketUnreachable {
-                    "attach needed: bucket unreachable".to_owned()
-                } else {
-                    format!("attach needed: {}", c.message)
-                };
-                lock(&self.startup_notes).insert(e.name.clone(), note);
+                // could not be taken; the operator attaches (`--wait`). Only a
+                // volume that names a backend gets the note: `status` shows it
+                // as the backend's state (review 55 S8).
+                if self.names_a_backend(voldir) == Some(true) {
+                    let note = if c.code == ErrorCode::BucketUnreachable {
+                        "attach needed: bucket unreachable".to_owned()
+                    } else {
+                        format!("attach needed: {}", c.message)
+                    };
+                    lock(&self.startup_notes).insert(e.name.clone(), note);
+                }
             }
         }
         true

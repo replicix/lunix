@@ -821,3 +821,65 @@ fn a_timeout_that_loses_to_the_release_answers_the_real_outcome() {
     assert!(reason.contains("not confirmed"), "{reason}");
     assert_eq!(state_of(&fx), VolumeState::Detached, "the volume is free");
 }
+
+/// Review 55 S8: a local volume whose startup attach fails gets no
+/// "attach needed" backend note.
+#[test]
+fn a_local_volume_that_fails_at_startup_gets_no_backend_note() {
+    let fx = fixture("e-local-note");
+    let dir = fx.voldir.parent().expect("vols dir").join("loc");
+    let r = call(
+        &fx.daemon,
+        Request::VolumeCreate(lunix_iface::ctl::VolumeCreate {
+            name: "loc".into(),
+            dir: dir.to_string_lossy().into_owned(),
+            size_bytes: 4 << 20,
+            chunk_size: 16 << 10,
+            mode: lunix_iface::ctl::VolumeMode::Plain,
+            compress: lunix_iface::ctl::Compress::Auto,
+            id_len: 16,
+            map_fanout: None,
+            key_file: None,
+            passphrase: None,
+            store_max_percent: None,
+        }),
+    )
+    .expect("create");
+    let Response::VolumeCreated(created) = r else {
+        panic!("{r:?}")
+    };
+    let dir = std::path::PathBuf::from(created.dir);
+    // The start fails: another holder has the volume's `LOCK`.
+    let held = lunixd::stack::lock_volume(&dir, &lunixd::stack::AttachCredential::default())
+        .expect("hold LOCK");
+    assert!(fx.daemon.recover_attach_for_test("loc"), "recovery went on");
+    drop(held);
+    let st = call(
+        &fx.daemon,
+        Request::VolumeStatus(NameParam { name: "loc".into() }),
+    )
+    .expect("status");
+    let Response::VolumeStatus(s) = st else {
+        panic!("{st:?}")
+    };
+    assert_eq!(s.state, VolumeState::Detached, "it did not start");
+    assert!(s.backend.is_none(), "{:?}", s.backend);
+}
+
+/// Review 55 NIT: a probe that cannot read the volume (here `LOCK` is busy)
+/// never makes the startup recover it in line: it may name a bucket.
+#[test]
+fn a_probe_that_cannot_tell_recovers_on_a_thread() {
+    let fx = fixture("e-probe-unknown");
+    let held = lunixd::stack::lock_volume(&fx.voldir, &lunixd::stack::AttachCredential::default())
+        .expect("hold LOCK");
+    let d = Arc::clone(&fx.daemon);
+    assert!(d.recover_start_for_test(NAME));
+    assert_eq!(
+        fx.daemon.recovery_threads_for_test(),
+        1,
+        "started on a thread, not in line"
+    );
+    fx.daemon.join_recovery();
+    drop(held);
+}
