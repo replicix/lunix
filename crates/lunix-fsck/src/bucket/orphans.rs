@@ -14,7 +14,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 
-use lunix_format::{Epoch, ObjId};
+use lunix_format::{paths, Epoch, ObjId};
 
 use super::commits::Chain;
 use super::listing::Listing;
@@ -55,6 +55,31 @@ fn class(id: ObjId, chain: Option<Epoch>, lease: Option<Epoch>) -> &'static str 
     }
 }
 
+/// One directory's objects that nothing retained names.
+fn group(
+    cx: &Ctx<'_>,
+    out: &mut Out,
+    word: &str,
+    listed: &BTreeMap<ObjId, u64>,
+    names: &HashSet<ObjId>,
+    path: fn(ObjId) -> String,
+    epochs: (Option<Epoch>, Option<Epoch>),
+) {
+    for (&id, &size) in listed {
+        if names.contains(&id) || cx.opts.condemned.contains(&id) {
+            continue;
+        }
+        out.push(Finding::new(
+            code::BUCKET_ORPHAN,
+            path(id),
+            format!(
+                "a {word} of {size} bytes that nothing retained names; {}",
+                class(id, epochs.0, epochs.1)
+            ),
+        ));
+    }
+}
+
 pub(super) fn report(
     cx: &Ctx<'_>,
     listing: &Listing,
@@ -63,44 +88,32 @@ pub(super) fn report(
     lease: Option<Epoch>,
     out: &mut Out,
 ) {
-    let groups: [(
-        &str,
-        &BTreeMap<ObjId, u64>,
-        &HashSet<ObjId>,
-        fn(ObjId) -> String,
-    ); 3] = [
-        (
-            "segment",
-            &listing.segments,
-            &named.segments,
-            lunix_format::paths::segment,
-        ),
-        (
-            "map pack",
-            &listing.packs,
-            &named.packs,
-            lunix_format::paths::map_pack,
-        ),
-        (
-            "index run",
-            &listing.runs,
-            &named.runs,
-            lunix_format::paths::index_run,
-        ),
-    ];
-    for (word, listed, names, path) in groups {
-        for (&id, &size) in listed {
-            if names.contains(&id) || cx.opts.condemned.contains(&id) {
-                continue;
-            }
-            out.push(Finding::new(
-                code::BUCKET_ORPHAN,
-                path(id),
-                format!(
-                    "a {word} of {size} bytes that nothing retained names; {}",
-                    class(id, chain, lease)
-                ),
-            ));
-        }
-    }
+    let e = (chain, lease);
+    group(
+        cx,
+        out,
+        "segment",
+        &listing.segments,
+        &named.segments,
+        paths::segment,
+        e,
+    );
+    group(
+        cx,
+        out,
+        "map pack",
+        &listing.packs,
+        &named.packs,
+        paths::map_pack,
+        e,
+    );
+    group(
+        cx,
+        out,
+        "index run",
+        &listing.runs,
+        &named.runs,
+        paths::index_run,
+        e,
+    );
 }

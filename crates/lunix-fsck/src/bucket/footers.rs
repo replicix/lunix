@@ -5,6 +5,7 @@
 //! opened through the volume's `MetaCodec` under the object's bucket name.
 //! A footer that does not authenticate counts the container as absent.
 
+use std::collections::hash_map::Entry;
 use std::collections::HashMap;
 
 use lunix_cache::tier::footer::{open_footer, parse_trailer, FooterError};
@@ -56,29 +57,25 @@ impl Footers {
             ContainerKind::Segment => &mut self.segs,
             ContainerKind::MapPack => &mut self.packs,
         };
-        if !map.contains_key(&id) {
-            let foot = match listed {
+        let slot = match map.entry(id) {
+            Entry::Occupied(o) => o.into_mut(),
+            Entry::Vacant(v) => v.insert(match listed {
                 Some(size) => open(cx, kind, id, size, out),
                 None => {
-                    let (word, object) = match kind {
-                        ContainerKind::Segment => ("segment", rel(kind, id)),
-                        ContainerKind::MapPack => ("map pack", rel(kind, id)),
-                    };
-                    let code = match kind {
-                        ContainerKind::Segment => code::BUCKET_MISSING_OBJECT,
-                        ContainerKind::MapPack => code::MAP_NODE_MISSING,
+                    let (word, code) = match kind {
+                        ContainerKind::Segment => ("segment", code::BUCKET_MISSING_OBJECT),
+                        ContainerKind::MapPack => ("map pack", code::MAP_NODE_MISSING),
                     };
                     out.push(Finding::new(
                         code,
-                        object,
+                        rel(kind, id),
                         format!("a retained root names this {word}; the bucket does not hold it"),
                     ));
                     None
                 }
-            };
-            map.insert(id, foot);
-        }
-        map.get(&id).and_then(Option::as_ref)
+            }),
+        };
+        slot.as_ref()
     }
 
     fn all(&self) -> impl Iterator<Item = (ContainerKind, ObjId, &Foot)> {
