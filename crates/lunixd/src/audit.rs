@@ -157,18 +157,76 @@ impl Audit {
         };
         tracing::info!(target: "lunixd::audit", "{text}");
         text.push('\n');
+        if let Err(e) = self.append(text.as_bytes()) {
+            tracing::warn!(error = %e, path = %self.path.display(), "audit log not written");
+        }
+    }
+
+    fn append(&self, line: &[u8]) -> std::io::Result<()> {
         let _g = crate::lock(&self.lock);
-        let res = OpenOptions::new()
+        OpenOptions::new()
             .create(true)
             .append(true)
             .mode(0o600)
             .open(&self.path)
             .and_then(|mut f| {
-                f.write_all(text.as_bytes())?;
+                f.write_all(line)?;
                 f.sync_data()
-            });
-        if let Err(e) = res {
-            tracing::warn!(error = %e, path = %self.path.display(), "audit log not written");
-        }
+            })
+    }
+
+    /// Writes one event line (`kind: "event"`, the same file) and reports a
+    /// failed write: a caller that must not go on without the line (a steal's
+    /// intent) refuses.
+    ///
+    /// # Errors
+    /// The log could not be written.
+    pub fn event(&self, name: &str, fields: serde_json::Value) -> std::io::Result<()> {
+        let line = serde_json::json!({
+            "ts_ms": std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_millis()),
+            "kind": "event",
+            "event": name,
+            "fields": fields,
+        });
+        let mut text = line.to_string();
+        tracing::info!(target: "lunixd::audit", "{text}");
+        text.push('\n');
+        self.append(text.as_bytes())
+    }
+}
+
+/// The lease's audit sink over the daemon's log: a steal's intent is on disk
+/// before its CAS, or the steal does not happen.
+#[derive(Debug, Clone)]
+pub struct LeaseAudit(pub std::sync::Arc<Audit>);
+
+impl lunix_sync::lease::AuditSink for LeaseAudit {
+    fn record(&self, event: &lunix_sync::lease::AuditEvent) -> lunix_iface::Result<()> {
+        use lunix_sync::lease::AuditEvent;
+        let (name, fields) = match event {
+            AuditEvent::StealIntent {
+                volume,
+                from_host,
+                from_cluster,
+                from_epoch,
+                new_epoch,
+            } => (
+                "steal_intent",
+                serde_json::json!({
+                    "volume": volume.to_string(),
+                    "from_host": from_host,
+                    "from_cluster": from_cluster,
+                    "from_epoch": from_epoch.0,
+                    "new_epoch": new_epoch.0,
+                }),
+            ),
+            AuditEvent::StealDone { new_epoch, won } => (
+                "steal_done",
+                serde_json::json!({"new_epoch": new_epoch.0, "won": won}),
+            ),
+        };
+        self.0.event(name, fields).map_err(lunix_iface::Error::Io)
     }
 }
