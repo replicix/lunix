@@ -12,9 +12,9 @@ use std::time::{Duration, Instant};
 use lunix_format::local::RegistryEntry;
 use lunix_format::CryptoMode;
 use lunix_iface::ctl::{
-    Attach, AttachCase, Detach, ErrorCode, NameParam, Request, Response, VolumeState,
+    Attach, AttachCase, Detach, DetachBody, ErrorCode, NameParam, Request, Response, VolumeState,
 };
-use lunix_s3fault::{Calls, Fault, Select};
+use lunix_s3fault::{Calls, Fault, OpKind, Select};
 use lunix_sync::backendadd::AddConfig;
 use lunix_sync::lease::{FsLeaseOwn, LeaseOwn};
 use lunix_sync::publish::FsLocalObjects;
@@ -24,14 +24,15 @@ use lunixd::daemon::Daemon;
 use lunixd::registry::Registry;
 use lunixd::stack::{AddRequest, StackLiveSet};
 use lunixd::testsupport::{
-    AssumeAuthority, HostBucket, HostId, Scratch, TestBucket, VolumeBuilder,
+    AssumeAuthority, HostBucket, HostId, KeyKind, Scratch, TestBucket, VolumeBuilder,
 };
 
 const NAME: &str = "bv";
 
 struct Fx {
     _scratch: Scratch,
-    _bucket: TestBucket,
+    voldir: std::path::PathBuf,
+    bucket: TestBucket,
     host: HostBucket,
     daemon: Arc<Daemon>,
 }
@@ -53,6 +54,10 @@ fn attach_req(f: impl FnOnce(&mut Attach)) -> Request {
 /// owner name, its stack dropped, the lease still the bucket's) registered in
 /// a daemon that restarted on the same host: `state/lease-own` holds the proof.
 fn fixture(name: &str) -> Fx {
+    fixture_with(name, Duration::ZERO)
+}
+
+fn fixture_with(name: &str, startup_attach_wait: Duration) -> Fx {
     let scratch = Scratch::new(name);
     let bucket = TestBucket::new();
     let tv = VolumeBuilder::new(scratch.path().join("vols"))
@@ -99,6 +104,7 @@ fn fixture(name: &str) -> Fx {
         harden: false,
         remote: RemoteConfig {
             attach_poll: Duration::from_millis(200),
+            startup_attach_wait,
             ..RemoteConfig::default()
         },
         ..DaemonConfig::default()
@@ -119,7 +125,8 @@ fn fixture(name: &str) -> Fx {
     );
     Fx {
         _scratch: scratch,
-        _bucket: bucket,
+        voldir: tv.voldir.clone(),
+        bucket,
         host,
         daemon,
     }
@@ -165,6 +172,9 @@ fn a_held_lease_answers_lease_held_at_the_control_call() {
     let fx = fixture("c-ctl-held");
     let e = call(&fx.daemon, attach_req(|_| {})).expect_err("held without --reclaim");
     assert_eq!(e.code, ErrorCode::LeaseHeld, "{e:?}");
+    // The holder is this very host (a detach leaves the lease to expire): the
+    // text names the way back.
+    assert!(e.message.contains("--reclaim"), "{}", e.message);
     // The slot is free: nothing of the failed attach is left.
     let st = call(
         &fx.daemon,
@@ -260,4 +270,195 @@ fn steal_and_reclaim_exclude_each_other() {
     )
     .expect_err("both");
     assert_eq!(e.code, ErrorCode::Invalid);
+}
+
+/// M1 (Fable 54): until run D wires the detach flow the stack is dropped with
+/// no drain and no release, so the answer must say the lease was left to
+/// expire (the CLI's `detach --release` then exits 10).
+#[test]
+fn detach_of_a_backend_volume_is_left_to_expire() {
+    let fx = fixture("c-ctl-detach-left");
+    let r = call(&fx.daemon, attach_req(|a| a.reclaim = true)).expect("attach");
+    assert!(matches!(r, Response::Attached(_)), "{r:?}");
+    let before = fx.bucket.bucket().ops().len();
+    let r = call(
+        &fx.daemon,
+        Request::Detach(Detach {
+            name: NAME.into(),
+            release: true,
+            no_wait: true,
+        }),
+    )
+    .expect("detach");
+    let Response::Detached { outcome } = r else {
+        panic!("{r:?}")
+    };
+    assert!(
+        matches!(outcome, Some(DetachBody::LeftToExpire { .. })),
+        "a detach that released nothing answered {outcome:?}"
+    );
+    let lease_writes = fx
+        .bucket
+        .bucket()
+        .ops()
+        .into_iter()
+        .skip(before)
+        .filter(|o| o.kind.is_mutation() && KeyKind::of(&o.key) == KeyKind::Lease)
+        .count();
+    assert_eq!(lease_writes, 0, "a detach must not write the lease");
+    let again = call(&fx.daemon, attach_req(|a| a.reclaim = true)).expect("attach again");
+    assert!(matches!(again, Response::Attached(_)), "{again:?}");
+}
+
+/// This host no longer holds the proof of its lease (a lost `state/lease-own`):
+/// `--reclaim` and the startup recovery answer "held" until the lease expires.
+fn drop_the_proof(fx: &Fx) {
+    std::fs::remove_file(fx.voldir.join("state").join("lease-own")).expect("the proof file");
+}
+
+/// Runs `f` on a thread and fails, instead of hanging, when it does not answer
+/// in `within`.
+fn answers_within<T: Send + 'static>(
+    within: Duration,
+    what: &str,
+    f: impl FnOnce() -> T + Send + 'static,
+) -> T {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(f());
+    });
+    rx.recv_timeout(within)
+        .unwrap_or_else(|_| panic!("{what} did not answer within {within:?}"))
+}
+
+/// S4 (Fable 54): `--reclaim --wait` without the proof reads the lease once per
+/// slice, not back to back.
+#[test]
+fn reclaim_without_the_proof_waits_in_slices() {
+    let fx = fixture("c-ctl-reclaim-slices");
+    drop_the_proof(&fx);
+    let before = fx.bucket.bucket().ops().len();
+    let t0 = Instant::now();
+    let e = call(
+        &fx.daemon,
+        attach_req(|a| {
+            a.reclaim = true;
+            a.wait_ms = Some(1000);
+        }),
+    )
+    .expect_err("held without the proof");
+    assert_eq!(e.code, ErrorCode::LeaseHeld, "{e:?}");
+    assert!(
+        t0.elapsed() >= Duration::from_millis(900),
+        "{:?}",
+        t0.elapsed()
+    );
+    let reads = fx
+        .bucket
+        .bucket()
+        .ops()
+        .into_iter()
+        .skip(before)
+        .filter(|o| o.kind == OpKind::Get && KeyKind::of(&o.key) == KeyKind::Lease)
+        .count();
+    // A 200 ms slice in one second: a handful of reads, never thousands.
+    assert!(
+        (1..=40).contains(&reads),
+        "{reads} lease reads in a 1 s wait with 200 ms slices"
+    );
+}
+
+/// S3 and S5 (Fable 54): the startup recovery of a backend volume is an attach
+/// like any other: `status` and `list` answer from its progress cell while it
+/// waits for the lease, and a quiesce ends the wait.
+#[test]
+fn startup_recovery_is_registered_and_cancellable_and_list_does_not_block() {
+    let fx = fixture_with("c-ctl-startup", Duration::from_secs(60));
+    drop_the_proof(&fx);
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    fx.daemon.set_exit_sender(tx);
+    let d = Arc::clone(&fx.daemon);
+    let recovery = std::thread::spawn(move || d.recover_attach_for_test(NAME));
+    let t0 = Instant::now();
+    let mut seen = false;
+    while t0.elapsed() < Duration::from_secs(20) {
+        let d = Arc::clone(&fx.daemon);
+        let st = answers_within(Duration::from_secs(10), "status", move || {
+            call(&d, Request::VolumeStatus(NameParam { name: NAME.into() }))
+        })
+        .expect("status");
+        let Response::VolumeStatus(s) = st else {
+            panic!("{st:?}")
+        };
+        if matches!(s.state, VolumeState::Attaching { waited_ms, .. } if waited_ms > 0) {
+            seen = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(seen, "status showed the startup recovery waiting");
+    let d = Arc::clone(&fx.daemon);
+    let listed = answers_within(Duration::from_secs(10), "list", move || {
+        call(&d, Request::VolumeList)
+    })
+    .expect("list");
+    let Response::VolumeList { volumes } = listed else {
+        panic!("{listed:?}")
+    };
+    assert_eq!(volumes.len(), 1, "the waiting volume is listed");
+    assert_eq!(volumes[0].name, NAME);
+    assert!(fx.daemon.attached().is_empty());
+
+    let q0 = Instant::now();
+    let (q, _) = fx.daemon.quiesce_all();
+    q.expect("quiesce");
+    recovery.join().expect("recovery thread");
+    assert!(
+        q0.elapsed() < Duration::from_secs(15),
+        "the quiesce did not wait for startup_attach_wait: {:?}",
+        q0.elapsed()
+    );
+}
+
+/// S3: an attach hears of a quiesce from the flag itself, not only through its
+/// registered cell.
+#[test]
+fn the_quiesce_flag_alone_ends_a_waiting_attach() {
+    let fx = fixture("c-ctl-flag");
+    drop_the_proof(&fx);
+    let d = Arc::clone(&fx.daemon);
+    let waiting = std::thread::spawn(move || {
+        call(
+            &d,
+            attach_req(|a| {
+                a.reclaim = true;
+                a.wait_ms = Some(60_000);
+            }),
+        )
+    });
+    let t0 = Instant::now();
+    loop {
+        let st = call(
+            &fx.daemon,
+            Request::VolumeStatus(NameParam { name: NAME.into() }),
+        )
+        .expect("status");
+        let Response::VolumeStatus(s) = st else {
+            panic!("{st:?}")
+        };
+        if matches!(s.state, VolumeState::Attaching { waited_ms, .. } if waited_ms > 0) {
+            break;
+        }
+        assert!(
+            t0.elapsed() < Duration::from_secs(20),
+            "the attach never waited"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    fx.daemon.raise_quiesce_flag_for_test();
+    let r = answers_within(Duration::from_secs(15), "the waiting attach", move || {
+        waiting.join().expect("attach thread")
+    });
+    let e = r.expect_err("cancelled by the flag");
+    assert_eq!(e.code, ErrorCode::Busy, "{e:?}");
 }

@@ -365,7 +365,7 @@ impl BackendFactory for HostBucket {
     fn server_time_ms(
         &self,
         id: &str,
-        _url: &str,
+        _backend: &Backend,
         clock: Arc<dyn Clock>,
     ) -> Result<i64, FactoryError> {
         self.check(id)?;

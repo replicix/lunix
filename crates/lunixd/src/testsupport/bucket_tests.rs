@@ -166,8 +166,16 @@ fn the_factory_refuses_an_unconfigured_id_and_a_bad_url() {
         ),
         Err(FactoryError::NotConfigured { .. })
     ));
+    let be = host
+        .open(
+            "main",
+            "s3://test-bucket/p",
+            BackendKind::Lease,
+            clock.clone(),
+        )
+        .expect("lease client");
     assert!(matches!(
-        host.server_time_ms("other", "s3://test-bucket/p", clock.clone()),
+        host.server_time_ms("other", &be, clock.clone()),
         Err(FactoryError::NotConfigured { .. })
     ));
     assert!(matches!(
@@ -181,7 +189,15 @@ fn server_time_is_the_host_clock_less_its_offset_at_second_resolution() {
     let bucket = TestBucket::new();
     let host = bucket.host(HostId(0));
     let clock: Arc<dyn Clock> = Arc::new(ManualClock::new(TimeMs(1_000_000_700)));
-    let probe = |h: &HostBucket| h.server_time_ms("main", "s3://test-bucket/p", clock.clone());
+    let be = host
+        .open(
+            "main",
+            "s3://test-bucket/p",
+            BackendKind::Lease,
+            clock.clone(),
+        )
+        .expect("lease client");
+    let probe = |h: &HostBucket| h.server_time_ms("main", &be, clock.clone());
     assert_eq!(
         probe(&host).expect("probe"),
         1_000_000_000,

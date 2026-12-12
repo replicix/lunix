@@ -11,11 +11,13 @@ use lunix_format::commit::Commit;
 use lunix_format::{paths, CommitSeq, CryptoMode, TimeMs};
 use lunix_iface::crypto::CommitCodec;
 use lunix_iface::ctl::ErrorCode;
+use lunix_iface::sync::ControlCommits;
 use lunix_iface::sync::FenceState;
 use lunix_s3fault::{ClockOffset, OpKind, OpRecord};
 use lunix_sync::lease::AuditEvent;
 
 use super::*;
+use crate::audit::{Audit, LeaseAudit};
 use crate::testsupport::{
     payload, BackendOpts, BackendVolume, Driver, HostBucket, HostId, KeyKind, Scratch, TestBucket,
     TestVolume, VolumeBuilder,
@@ -40,6 +42,7 @@ impl AuditSink for NullAudit {
 
 /// A clock whose monotonic time can be pushed forward: a host that was paused,
 /// or whose lease ran out while it was away.
+#[derive(Debug)]
 struct JumpClock {
     jump_ns: AtomicU64,
 }
@@ -70,6 +73,41 @@ impl Clock for JumpClock {
 
     fn sleep(&self, d: Duration) {
         SystemClock.sleep(d);
+    }
+}
+
+/// The system clock that counts the threads asleep on it: a lease renewer
+/// sleeps on its clock between renewals, so "nothing sleeps here" is "no
+/// renewer runs", without waiting for a renewal that would not come.
+struct CountingClock {
+    asleep: AtomicU64,
+}
+
+impl CountingClock {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            asleep: AtomicU64::new(0),
+        })
+    }
+
+    fn sleepers(&self) -> u64 {
+        self.asleep.load(Ordering::SeqCst)
+    }
+}
+
+impl Clock for CountingClock {
+    fn now(&self) -> TimeMs {
+        SystemClock.now()
+    }
+
+    fn monotonic(&self) -> Duration {
+        SystemClock.monotonic()
+    }
+
+    fn sleep(&self, d: Duration) {
+        self.asleep.fetch_add(1, Ordering::SeqCst);
+        SystemClock.sleep(d);
+        self.asleep.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -106,10 +144,27 @@ fn world(name: &str, unpublished_chunks: u64) -> World {
 /// bucket refused (a publisher that could not reach it), so the volume has a
 /// local commit above the bucket's tip (reconcile case (b)).
 fn world_with(name: &str, unpublished_chunks: u64, backlog: bool) -> World {
+    world_on(name, unpublished_chunks, backlog, None)
+}
+
+/// As [`world_with`] on the given clock (`None`: the system's).
+fn world_on(
+    name: &str,
+    unpublished_chunks: u64,
+    backlog: bool,
+    clock: Option<Arc<dyn Clock>>,
+) -> World {
     let scratch = Scratch::new(name);
     let bucket = TestBucket::new();
     let vol = builder(scratch.path())
-        .with_backend(&bucket, HostId(0), BackendOpts::default())
+        .with_backend(
+            &bucket,
+            HostId(0),
+            BackendOpts {
+                clock,
+                ..BackendOpts::default()
+            },
+        )
         .expect("the add");
     let BackendVolume {
         tv,
@@ -305,6 +360,14 @@ fn the_open_arms_the_wrappers_in_order() {
         authority > pins && authority > pressure && authority > observer,
         "the authority is armed last"
     );
+    // E-a: the dedup scope is the lease's epoch. `BackendHost::open` checks it
+    // with the hold still in force (a scope that is not raised fails the
+    // attach there); this is the end state.
+    assert_eq!(
+        a.stack.index.dedup_scope(),
+        a.lease_epoch,
+        "the dedup scope is the lease's epoch"
+    );
     let remote = a.stack.remote.as_ref().expect("remote");
     assert!(lunix_iface::store::SegmentStore::has_remote_tier(
         remote.tier()
@@ -411,10 +474,13 @@ impl BackendFactory for NoClock {
     fn server_time_ms(
         &self,
         id: &str,
-        _url: &str,
+        _backend: &Backend,
         _clock: Arc<dyn Clock>,
     ) -> Result<i64, FactoryError> {
-        Err(FactoryError::NoStaticCredentials { id: id.to_owned() })
+        Err(FactoryError::ClockUnreadable {
+            id: id.to_owned(),
+            why: "the answer has no readable Date header",
+        })
     }
 }
 
@@ -500,7 +566,14 @@ fn attach_bucket_unreachable_waits_and_fails_typed() {
         took < Duration::from_secs(30),
         "and not exceeded by much: {took:?}"
     );
-    assert!(progress.snapshot().1 >= Duration::from_millis(1000));
+    // The cell ends with the whole wait (it used to keep the start of the last
+    // slice, which a retried request made up to a second short: the flake of
+    // this test).
+    let waited = progress.snapshot().1;
+    assert!(
+        waited >= Duration::from_millis(1400) && waited <= took,
+        "the waited figure covers the wait: {waited:?} of {took:?}"
+    );
     assert_eq!(lease_puts(&w), before, "no lease was taken");
     // Without a wait it answers at once.
     let t1 = Instant::now();
@@ -619,7 +692,14 @@ fn inject(w: &World, a: &mut BackendAttach, step: Step) -> Box<dyn FnOnce()> {
 /// releases it; nothing holds `LOCK` afterwards; the acknowledged writes of
 /// the journal survive and come back with the next attach.
 fn t1_case(step: Step) {
-    let w = world_with("c-t1", 3, matches!(step, Step::PublishBacklog));
+    let counting = CountingClock::new();
+    let w = world_on(
+        "c-t1",
+        3,
+        matches!(step, Step::PublishBacklog),
+        Some(Arc::clone(&counting) as Arc<dyn Clock>),
+    );
+    let tip_before = local_tip(&w);
     let mut a = request(&w, LeaseMode::Reclaim);
     let undo = inject(&w, &mut a, step);
     let e = expect_err(attach_backend(a), &format!("{step:?}"));
@@ -636,14 +716,30 @@ fn t1_case(step: Step) {
         !lease.released,
         "{step:?}: the failed attach released the lease"
     );
-    // The renewer is stopped: no renewal for two renewal periods.
+    // The renewer is stopped: no thread sleeps on the attach's clock, and
+    // nothing renews.
     let puts = lease_puts(&w);
-    std::thread::sleep(Duration::from_millis(1300));
+    assert_eq!(
+        counting.sleepers(),
+        0,
+        "{step:?}: a renewer still sleeps on the clock"
+    );
     assert_eq!(
         lease_puts(&w),
         puts,
         "{step:?}: the lease was renewed after the attach failed"
     );
+    // Nothing cut before the claim: the held engine writes no commit, and the
+    // abandon does not either. After the EPOCH PUT the claim's own commit is
+    // the local tip.
+    let before_claim = !matches!(step, Step::ClaimAfterPut | Step::AfterConfirm);
+    if before_claim {
+        assert_eq!(
+            local_tip(&w),
+            tip_before,
+            "{step:?}: the attach wrote a local commit before the EPOCH"
+        );
+    }
     // Nothing holds LOCK: a read of the volume works at once.
     probe_volume(&w.tv.voldir, &w.tv.credential())
         .unwrap_or_else(|e| panic!("{step:?}: LOCK is still held: {e}"));
@@ -656,6 +752,23 @@ fn t1_case(step: Step) {
         let got = d.read(0, c * (16 << 10), 16 << 10).expect("read");
         assert_eq!(got, payload(40 + c, 16 << 10), "{step:?}: chunk {c}");
     }
+    // The positive control of the sleeper count: a live attach has a renewer.
+    let t0 = Instant::now();
+    while counting.sleepers() == 0 {
+        assert!(
+            t0.elapsed() < Duration::from_secs(10),
+            "{step:?}: the renewer of a live attach never slept on the clock"
+        );
+        std::thread::yield_now();
+    }
+}
+
+/// The volume's newest local commit, read without opening the engine.
+fn local_tip(w: &World) -> Option<CommitSeq> {
+    let probe = probe_volume(&w.tv.voldir, &w.tv.credential()).expect("probe");
+    let meta: Arc<dyn MetaCodec> = probe.unlocked.crypto.meta().clone();
+    let store = LocalVolume::open(&w.tv.voldir, meta, StoreOptions::default()).expect("store");
+    CommitStore::tip(&store).expect("tip")
 }
 
 #[test]
@@ -883,4 +996,240 @@ fn lunixd_check_refuses_a_volume_with_a_backend() {
         .map(|_| ())
         .expect_err("refused");
     assert!(e.to_string().contains("fsck"), "{e}");
+}
+
+// ------------------------------------------------- abandon (S2), probe (S8)
+
+/// A factory whose clock probe answers `now - offset_ms` exactly (no second
+/// rounding), and can move a clock during the probe, as a slow round trip.
+#[derive(Debug)]
+struct ProbeAt {
+    inner: HostBucket,
+    offset_ms: i64,
+    slow: Option<(Arc<JumpClock>, Duration)>,
+}
+
+impl BackendFactory for ProbeAt {
+    fn configured(&self, id: &str) -> bool {
+        self.inner.configured(id)
+    }
+
+    fn open(
+        &self,
+        id: &str,
+        url: &str,
+        kind: BackendKind,
+        clock: Arc<dyn Clock>,
+    ) -> Result<Backend, FactoryError> {
+        self.inner.open(id, url, kind, clock)
+    }
+
+    fn runtime(&self) -> Result<tokio::runtime::Handle, FactoryError> {
+        self.inner.runtime()
+    }
+
+    fn server_time_ms(
+        &self,
+        _id: &str,
+        _backend: &Backend,
+        clock: Arc<dyn Clock>,
+    ) -> Result<i64, FactoryError> {
+        if let Some((j, by)) = &self.slow {
+            j.jump(*by);
+        }
+        Ok(i64::try_from(clock.now().0).expect("a clock in range") - self.offset_ms)
+    }
+}
+
+fn probe_request(
+    w: &World,
+    offset_ms: i64,
+    slow: Option<(Arc<JumpClock>, Duration)>,
+) -> BackendAttach {
+    let mut a = request(w, LeaseMode::Reclaim);
+    if let Some((j, _)) = &slow {
+        a.open.clock = Some(Arc::clone(j) as Arc<dyn Clock>);
+    }
+    a.factory = Arc::new(ProbeAt {
+        inner: w.host.clone(),
+        offset_ms,
+        slow,
+    });
+    a
+}
+
+/// S8: the allowance (5 s here) is compared with the skew **plus** the
+/// reading's uncertainty, the 1 s of the `Date` resolution.
+#[test]
+fn the_clock_probe_counts_the_date_resolution() {
+    let w = world("c-skew-res", 0);
+    // 3.5 s + 1 s is inside 5 s: attaches.
+    drop(attach_backend(probe_request(&w, 3_500, None)).expect("inside the allowance"));
+    // 4.5 s is below 5 s, but not with the second of resolution.
+    let e = expect_err(attach_backend(probe_request(&w, 4_500, None)), "uncertain");
+    assert!(matches!(e, AttachBackendError::ClockSkew { .. }), "{e:?}");
+    assert_eq!(code_of(&e), ErrorCode::ClockSkew);
+}
+
+/// S8: the probe's own round trip, read on the monotonic clock, counts too.
+#[test]
+fn the_clock_probe_counts_its_round_trip() {
+    let w = world("c-skew-rtt", 0);
+    let jump = JumpClock::new();
+    // 3.2 s + 1 s = 4.2 s: fits 5 s when the round trip is nothing ...
+    drop(
+        attach_backend(probe_request(
+            &w,
+            3_200,
+            Some((Arc::clone(&jump), Duration::ZERO)),
+        ))
+        .expect("a fast probe"),
+    );
+    // ... and not when it took a second.
+    let e = expect_err(
+        attach_backend(probe_request(
+            &w,
+            3_200,
+            Some((jump, Duration::from_secs(1))),
+        )),
+        "slow probe",
+    );
+    assert!(matches!(e, AttachBackendError::ClockSkew { .. }), "{e:?}");
+}
+
+/// A reply without a usable `Date` refuses with the skew code; an unreachable
+/// bucket stays `BucketUnreachable` (the factory tests pin the mapping, this
+/// pins what the attach does with each).
+#[test]
+fn an_unreadable_date_is_refused_and_an_unreachable_probe_is_retried_then_typed() {
+    #[derive(Debug)]
+    struct Down(HostBucket);
+    impl BackendFactory for Down {
+        fn configured(&self, id: &str) -> bool {
+            self.0.configured(id)
+        }
+        fn open(
+            &self,
+            id: &str,
+            url: &str,
+            kind: BackendKind,
+            clock: Arc<dyn Clock>,
+        ) -> Result<Backend, FactoryError> {
+            self.0.open(id, url, kind, clock)
+        }
+        fn runtime(&self) -> Result<tokio::runtime::Handle, FactoryError> {
+            self.0.runtime()
+        }
+        fn server_time_ms(
+            &self,
+            id: &str,
+            _backend: &Backend,
+            _clock: Arc<dyn Clock>,
+        ) -> Result<i64, FactoryError> {
+            Err(FactoryError::Probe { id: id.to_owned() })
+        }
+    }
+    let w = world("c-probe-down", 0);
+    let mut a = request(&w, LeaseMode::Reclaim);
+    a.factory = Arc::new(Down(w.host.clone()));
+    let e = expect_err(attach_backend(a), "unreachable probe");
+    assert_eq!(code_of(&e), ErrorCode::BucketUnreachable, "{e}");
+    let mut a = request(&w, LeaseMode::Reclaim);
+    a.factory = Arc::new(NoClock(w.host.clone()));
+    let e = expect_err(attach_backend(a), "unreadable date");
+    assert_eq!(code_of(&e), ErrorCode::ClockSkew, "{e}");
+}
+
+/// S2: an abandoned round's engine that another holder still has is kept with
+/// its hold (never forgotten: that would leak `LOCK` for the life of the
+/// process), and is given up once the holder lets go.
+#[test]
+fn a_shared_engine_keeps_its_hold_and_is_given_up_later() {
+    let w = world("c-giveup", 0);
+    let a = attach_ok(&w);
+    let VolumeStack {
+        engine, borrows, ..
+    } = a.stack;
+    let hold = engine.hold().expect("a hold (the attach's was dropped)");
+    let extra = Arc::clone(&engine);
+    let stuck = give_up_engine(engine, hold, &borrows, Duration::from_millis(50))
+        .expect_err("another holder still has the engine");
+    assert!(
+        matches!(extra.hold(), Err(Error::Busy { .. })),
+        "the hold is still in force: no cut can start under the borrower"
+    );
+    assert!(
+        borrows.enter().is_none(),
+        "no new borrow starts on an abandoned engine"
+    );
+    drop(extra);
+    let Stuck {
+        engine,
+        hold,
+        borrows,
+    } = stuck;
+    give_up_engine(engine, hold, &borrows, Duration::from_secs(10))
+        .map_err(|_| ())
+        .expect("given up once alone");
+}
+
+/// S2: a borrow that runs when the round is abandoned (a `Gc` call, the
+/// ladder's compact step) is waited for.
+#[test]
+fn a_running_borrow_is_waited_for_before_the_engine_is_given_up() {
+    let w = world("c-borrow", 0);
+    let a = attach_ok(&w);
+    let VolumeStack {
+        engine, borrows, ..
+    } = a.stack;
+    let hold = engine.hold().expect("a hold");
+    let borrowed = Arc::clone(&engine);
+    let started = Arc::new(AtomicBool::new(false));
+    let t0 = Instant::now();
+    std::thread::scope(|sc| {
+        let (b, flag) = (&borrows, Arc::clone(&started));
+        sc.spawn(move || {
+            let guard = b.enter().expect("a borrow before the gate closes");
+            flag.store(true, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(300));
+            drop(borrowed);
+            drop(guard);
+        });
+        while !started.load(Ordering::SeqCst) {
+            std::thread::yield_now();
+        }
+        give_up_engine(engine, hold, &borrows, Duration::from_secs(10))
+            .map_err(|_| ())
+            .expect("given up after the borrow ended");
+    });
+    assert!(
+        t0.elapsed() >= Duration::from_millis(250),
+        "the borrow was waited for: {:?}",
+        t0.elapsed()
+    );
+}
+
+// ------------------------------------------------------------ steal audit
+
+/// S10: a steal whose audit line cannot be written is refused before the lease
+/// CAS, and the lease is as it was.
+#[test]
+fn steal_refused_when_audit_unwritable() {
+    let w = world("c-steal-audit", 0);
+    let dir = w.tv.voldir.join("no-such-dir");
+    let audit = LeaseAudit(Arc::new(Audit::new(dir.join("audit.log"))));
+    let mut a = request(&w, LeaseMode::Steal);
+    a.lease.audit = Arc::new(audit);
+    let before = lease_puts(&w);
+    let e = expect_err(attach_backend(a), "steal with an unwritable audit");
+    assert_eq!(code_of(&e), ErrorCode::Io, "{e}");
+    assert_eq!(lease_puts(&w), before, "no lease CAS after a refused audit");
+    assert!(!lease_now(&w).released);
+    // The same steal with a writable log goes through and leaves its line.
+    let log = w.tv.voldir.join("audit.log");
+    let mut a = request(&w, LeaseMode::Steal);
+    a.lease.audit = Arc::new(LeaseAudit(Arc::new(Audit::new(log.clone()))));
+    drop(attach_backend(a).expect("a steal with its audit written"));
+    let text = std::fs::read_to_string(&log).expect("the audit log");
+    assert!(text.contains("steal_intent"), "{text}");
 }

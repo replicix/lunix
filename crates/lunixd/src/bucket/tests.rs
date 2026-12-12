@@ -30,6 +30,27 @@ fn factory(text: &str, env: Vec<(String, String)>, file: Option<&'static str>) -
     )
 }
 
+/// A client over a given store: it opens and has no clock probe, which is all
+/// the tests that only look at the factory's own checks need.
+fn dummy_backend(rt: &tokio::runtime::Runtime) -> lunix_s3::Backend {
+    let bucket = lunix_s3fault::Bucket::new();
+    lunix_s3::Backend::from_store(
+        "d",
+        "p",
+        bucket.handle("d"),
+        rt.handle().clone(),
+        lunix_s3::BackendConfig::default(),
+    )
+    .expect("a client over a given store")
+}
+
+fn probe_runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .build()
+        .expect("rt")
+}
+
 // ---------------------------------------------------------------- runtime
 
 #[test]
@@ -260,11 +281,12 @@ fn not_configured_answers_before_any_io() {
     );
     assert!(!f.configured("main"));
     assert!(f.configured("other"));
+    let prt = probe_runtime();
+    let dummy = dummy_backend(&prt);
     for r in [
         f.open("main", "s3://bucket-name/p", BackendKind::Data, clock())
             .map(|_| ()),
-        f.server_time_ms("main", "s3://bucket-name/p", clock())
-            .map(|_| ()),
+        f.server_time_ms("main", &dummy, clock()).map(|_| ()),
     ] {
         let e = r.expect_err("not configured");
         assert!(matches!(e, FactoryError::NotConfigured { .. }), "{e:?}");
@@ -296,15 +318,15 @@ fn factory_errors_map_to_their_codes() {
         .expect_err("not an s3 url");
     assert!(matches!(e, FactoryError::Url { .. }), "{e:?}");
     assert_eq!(e.ctl().code, ErrorCode::Invalid);
-    // The probe needs static keys; the chain gives none.
+    // A client that cannot probe (here one over a given store) leaves the clock
+    // unknown: the attach refuses, with the skew code.
     let g = factory("backend.main.region = \"x\"", vec![], None);
+    let prt = probe_runtime();
     let e = g
-        .server_time_ms("main", "s3://bucket-name/p", clock())
-        .expect_err("no static keys");
-    assert!(
-        matches!(e, FactoryError::NoStaticCredentials { .. }),
-        "{e:?}"
-    );
+        .server_time_ms("main", &dummy_backend(&prt), clock())
+        .expect_err("no probe");
+    assert!(matches!(e, FactoryError::ClockUnreadable { .. }), "{e:?}");
+    assert_eq!(e.ctl().code, ErrorCode::ClockSkew);
 }
 
 #[test]
@@ -318,7 +340,9 @@ fn blocking_calls_from_a_runtime_thread_are_refused_not_panicked() {
         .worker_threads(1)
         .build()
         .expect("rt");
-    let r = rt.block_on(async { f.server_time_ms("main", "s3://bucket-name/p", clock()) });
+    let prt = probe_runtime();
+    let dummy = dummy_backend(&prt);
+    let r = rt.block_on(async { f.server_time_ms("main", &dummy, clock()) });
     assert!(matches!(r, Err(FactoryError::Runtime(_))), "{r:?}");
 }
 
@@ -377,8 +401,11 @@ fn credentials_never_reach_debug_display_or_error_text() {
             texts.push(format!("{e} {e:?} {}", e.ctl().message));
         }
     }
+    let backend = f
+        .open("main", URL, BackendKind::Lease, clock())
+        .expect("a client opens without the network");
     let e = f
-        .server_time_ms("main", URL, clock())
+        .server_time_ms("main", &backend, clock())
         .expect_err("nothing listens");
     assert!(matches!(e, FactoryError::Probe { .. }), "{e:?}");
     assert_eq!(e.ctl().code, ErrorCode::BucketUnreachable);

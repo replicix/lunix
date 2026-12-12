@@ -164,6 +164,7 @@ impl Audit {
 
     fn append(&self, line: &[u8]) -> std::io::Result<()> {
         let _g = crate::lock(&self.lock);
+        let created = !self.path.exists();
         OpenOptions::new()
             .create(true)
             .append(true)
@@ -172,7 +173,15 @@ impl Audit {
             .and_then(|mut f| {
                 f.write_all(line)?;
                 f.sync_data()
-            })
+            })?;
+        if created {
+            // The first line of a fresh log (a steal's intent, say) must
+            // survive a crash: the directory entry is synced too.
+            if let Some(dir) = self.path.parent() {
+                std::fs::File::open(dir)?.sync_all()?;
+            }
+        }
+        Ok(())
     }
 
     /// Writes one event line (`kind: "event"`, the same file) and reports a

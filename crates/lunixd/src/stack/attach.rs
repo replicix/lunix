@@ -50,7 +50,7 @@ use lunix_iface::clock::{Clock, SystemClock};
 use lunix_iface::crypto::{CommitCodec, MetaCodec};
 use lunix_iface::index::ChunkIndex;
 use lunix_iface::store::{CommitStore, VolumeDir};
-use lunix_iface::sync::{AuthorityState, FenceState};
+use lunix_iface::sync::{AuthorityState, ControlHold, FenceState};
 use lunix_iface::Error;
 use lunix_s3::{is_transient, Backend};
 use lunix_store::{read_volume_file, LocalVolume, StoreOptions};
@@ -70,10 +70,11 @@ use lunix_sync::reconcile::{
 };
 
 use super::{
-    invalid, open_volume, unlock, AttachCredential, EngineAdd, OpenParams, RemoteOpen, StackError,
-    SwitchPacks, SwitchSegments, Switches, Unlocked, VolumeStack,
+    invalid, open_volume, unlock, AttachCredential, Borrows, EngineAdd, OpenParams, RemoteOpen,
+    StackError, SwitchPacks, SwitchSegments, Switches, Unlocked, VolumeStack,
 };
 use crate::bucket::{BackendFactory, BackendKind, FactoryError};
+use crate::daemon::ENGINE_RELEASE_WAIT;
 use crate::lock;
 
 /// Bytes of one slab file of the tier (the miss design's production size).
@@ -248,7 +249,10 @@ impl Remote {
     /// Stops the publisher, the renewer (once owned) and the tier. It never
     /// releases the lease: only the detach flow does (Fable M2).
     pub fn stop(&mut self) {
-        if let Some(p) = lock(&self.publisher).take() {
+        // Taken into a local first: the guard of a `take()` in the `if let`
+        // would live across the publisher's join.
+        let publisher = lock(&self.publisher).take();
+        if let Some(p) = publisher {
             p.shutdown();
         }
         if self.owns_lease {
@@ -418,7 +422,7 @@ impl std::fmt::Debug for VolumeProbe {
 }
 
 /// The newest CONFIG of the local commit store, `None` when it holds none.
-pub(crate) fn newest_local_config(
+fn newest_local_config(
     store: &LocalVolume,
     codec: &dyn CommitCodec,
 ) -> Result<Option<ConfigCommit>, StackError> {
@@ -448,7 +452,8 @@ pub fn probe_volume(voldir: &Path, cred: &AttachCredential) -> Result<VolumeProb
     let json = store.volume_json()?;
     let codec: Arc<dyn CommitCodec> = unlocked.crypto.meta().clone();
     let volume_hash = codec.object_hash(&store.volume_bytes()?);
-    let backend = match newest_local_config(&store, &*codec)? {
+    let backend = newest_local_config(&store, &*codec)?;
+    let backend = match backend {
         Some(c) if !c.detached && !c.backends.is_empty() => {
             let b = c
                 .backends
@@ -677,7 +682,18 @@ impl AttachBackendError {
             Self::Config(why) => (ErrorCode::Invalid, why.clone()),
             Self::Reconcile(e) => match e {
                 ReconcileError::Lease(a) => match a {
-                    AcquireError::LeaseHeld { .. } => (ErrorCode::LeaseHeld, e.to_string()),
+                    AcquireError::LeaseHeld { host, .. } => {
+                        // A detach does not release the lease yet (run D), and
+                        // a stopped daemon never does: the holder is often
+                        // this very host.
+                        let own = crate::daemon::lease_host().is_ok_and(|h| &h == host);
+                        let text = if own {
+                            format!("{e}; this host holds it (a detach or a stop leaves the lease to expire): attach with --reclaim to take it back")
+                        } else {
+                            e.to_string()
+                        };
+                        (ErrorCode::LeaseHeld, text)
+                    }
                     AcquireError::LeaseStale { lease_epoch, floor } => (
                         ErrorCode::LeaseStale,
                         lease_stale_text(lease_epoch.0, floor.0),
@@ -780,9 +796,79 @@ struct BackendHost<'a> {
     /// placeholder, the daemon the cause.
     open_error: Option<StackError>,
     cancelled: bool,
+    /// The engine and hold of an abandoned round that another holder still
+    /// kept after the wait (S2): kept, never forgotten, until the attach ends.
+    stuck: Option<Stuck>,
+    /// How long an abandoned round waits for the other holders of its engine.
+    release_wait: Duration,
+}
+
+/// An abandoned round's engine that something besides the attach still holds.
+struct Stuck {
+    engine: Arc<Engine>,
+    hold: ControlHold,
+    borrows: Arc<Borrows>,
+}
+
+/// Gives up the engine of an abandoned round: no more borrows start, the
+/// borrows that run are waited for (a `Gc` call, the ladder's compact step, up
+/// to `limit`), then `Engine::abandon` stops its threads with the hold in
+/// force, so nothing cuts.
+///
+/// # Errors
+/// The engine and the hold, when another holder still has the engine after
+/// `limit`: the hold must not be dropped under it (a cut could start on a
+/// state the reconcile is about to set aside), and is not forgotten either.
+fn give_up_engine(
+    engine: Arc<Engine>,
+    hold: ControlHold,
+    borrows: &Arc<Borrows>,
+    limit: Duration,
+) -> Result<(), Stuck> {
+    let deadline = std::time::Instant::now() + limit;
+    // Closes the gate (no new borrow) and waits for the running ones.
+    borrows.close_and_wait(limit);
+    let mut engine = engine;
+    loop {
+        match Arc::try_unwrap(engine) {
+            Ok(e) => {
+                if let Err(err) = Engine::abandon(e, hold) {
+                    tracing::warn!(error = %err, "abandoning the engine of an attach round");
+                }
+                return Ok(());
+            }
+            Err(shared) => {
+                if std::time::Instant::now() >= deadline {
+                    return Err(Stuck {
+                        engine: shared,
+                        hold,
+                        borrows: Arc::clone(borrows),
+                    });
+                }
+                engine = shared;
+                // The other holder's last handle goes without a signal to wait
+                // on (a borrow's upgraded `Arc` outlives its guard by a
+                // moment); a short sleep, bounded by `limit`.
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+    }
+}
+
+impl Drop for BackendHost<'_> {
+    /// T1 by construction: an early return or a panic between the lease and
+    /// the end of the attach still stops the renewer and drops the stack. A
+    /// finished attach disarms it (`finish` takes what it hands out).
+    fn drop(&mut self) {
+        self.teardown();
+    }
 }
 
 impl BackendHost<'_> {
+    fn lease(&self) -> &Backend {
+        &self.lease
+    }
+
     fn waited(&self) -> Duration {
         self.clock.monotonic().saturating_sub(self.started)
     }
@@ -807,13 +893,26 @@ impl BackendHost<'_> {
     /// T1: stops the renewer, drops the lease handle and everything that holds
     /// `LOCK`. Never releases.
     fn teardown(&mut self) {
-        if let Some(mut stack) = self.stack.take() {
-            if let Some(r) = stack.remote.as_mut() {
-                r.stop();
-            }
-        }
+        // The stack's own drop order is the right one (the engine first, which
+        // stops its threads; then the publisher, the renewer and the tier):
+        // stopping the remote part under a running engine would leave a cut
+        // that cannot publish.
+        drop(self.stack.take());
         if let Some(a) = self.auth.take() {
             a.stop_renewer();
+        }
+        if let Some(s) = self.stuck.take() {
+            let Stuck {
+                engine,
+                hold,
+                borrows,
+            } = s;
+            if let Err(s) = give_up_engine(engine, hold, &borrows, self.release_wait) {
+                tracing::error!(
+                    "the engine of an abandoned attach round is still shared at the end of the attach; its hold is dropped"
+                );
+                drop(s);
+            }
         }
     }
 }
@@ -869,6 +968,12 @@ impl AttachHost for BackendHost<'_> {
                 // while the wait lasts.
                 Err(AcquireError::LeaseHeld { .. }) if !self.remaining().is_zero() => {
                     self.p.progress.set_waited(self.waited());
+                    // Only `Wait` sleeps inside the library: a `Reclaim`
+                    // without the proof answers "held" at once, and would
+                    // read the lease back to back for the whole wait.
+                    if !matches!(mode, AcquireMode::Wait { .. }) {
+                        self.clock.sleep(self.remaining().min(self.p.poll));
+                    }
                 }
                 // The bucket does not answer: nothing was written, wait a
                 // slice and read again.
@@ -893,6 +998,13 @@ impl AttachHost for BackendHost<'_> {
     fn open(&mut self, auth: &Authority) -> Result<Opened, ReconcileError> {
         self.p.progress.set_step(AttachStep::Open);
         self.check_cancel()?;
+        if self.stuck.is_some() {
+            // The old engine still owns `LOCK`: a new open would be refused
+            // as locked; say why.
+            return Err(ReconcileError::Precondition {
+                why: "the engine of an abandoned round is still in use",
+            });
+        }
         let mut op = self.p.open.clone();
         op.unlocked = Some(self.p.probe.unlocked.clone());
         op.remote = Some(RemoteOpen {
@@ -911,6 +1023,14 @@ impl AttachHost for BackendHost<'_> {
                 });
             }
         };
+        // The engine is held until P6 and nothing can look up, cut or reap
+        // before the scope is the lease's epoch (E-a): say so here, with the
+        // hold still in force, instead of trusting the order of `open_remote`.
+        if stack.index.dedup_scope() != AuthorityState::epoch(auth).0 {
+            return Err(ReconcileError::Precondition {
+                why: "the dedup scope is not the lease's epoch",
+            });
+        }
         let hold = stack.add.take_hold().ok_or(ReconcileError::Precondition {
             why: "the held open took no hold",
         })?;
@@ -950,20 +1070,15 @@ impl AttachHost for BackendHost<'_> {
             drop(hold);
             return;
         };
-        let VolumeStack { engine, remote, .. } = stack;
-        match Arc::try_unwrap(engine) {
-            Ok(engine) => {
-                if let Err(e) = Engine::abandon(engine, hold) {
-                    tracing::warn!(error = %e, "abandoning the engine of an attach round");
-                }
-            }
-            Err(shared) => {
-                // Another holder of the engine: dropping the hold would let a
-                // cut start on a state the reconcile is about to set aside.
-                tracing::error!("the engine of an abandoned attach round is still shared; its hold is kept until the attach ends");
-                std::mem::forget(hold);
-                drop(shared);
-            }
+        let VolumeStack {
+            engine,
+            remote,
+            borrows,
+            ..
+        } = stack;
+        if let Err(stuck) = give_up_engine(engine, hold, &borrows, self.release_wait) {
+            tracing::error!("the engine of an abandoned attach round is still shared; its hold is kept until the attach ends");
+            self.stuck = Some(stuck);
         }
         // The tier and the publisher's remains; the lease stays with the host.
         drop(remote);
@@ -974,29 +1089,41 @@ fn normal_wait_slice(p: &BackendAttach, left: Duration) -> Duration {
     left.min(p.poll)
 }
 
-/// Reads the bucket's clock and refuses beyond the lease's skew allowance.
+/// The resolution of the bucket's `Date` header, which the reading is off by
+/// (the probe reports the middle of the second).
+const DATE_RESOLUTION: Duration = Duration::from_secs(1);
+
+/// Reads the bucket's clock through the volume's own lease client and refuses
+/// beyond the lease's skew allowance, **with the reading's error taken off the
+/// allowance**: the `Date` resolution and the round trip of the probe (read on
+/// the monotonic clock).
 ///
 /// The probe runs on **every** attach and never skips: a clock that cannot be
 /// read refuses the attach (`ClockUnreadable`), it is not assumed fine.
 fn clock_probe(
     p: &BackendAttach,
     backend: &LocalBackend,
+    lease: &Backend,
     clock: &Arc<dyn Clock>,
 ) -> Result<(), ClockOutcome> {
+    let t0 = clock.monotonic();
     let server = match p
         .factory
-        .server_time_ms(&backend.id, &backend.normal_url, Arc::clone(clock))
+        .server_time_ms(&backend.id, lease, Arc::clone(clock))
     {
         Ok(ms) => ms,
         // The request itself failed: the bucket may be down.
         Err(FactoryError::Probe { .. }) => return Err(ClockOutcome::Unreachable),
         Err(e) => return Err(ClockOutcome::Refused(e.to_string())),
     };
+    let rtt = clock.monotonic().saturating_sub(t0);
     let local = i64::try_from(clock.now().0)
         .map_err(|_| ClockOutcome::Refused("this host's clock is out of range".to_owned()))?;
     let skew = server.saturating_sub(local).unsigned_abs();
+    let uncertainty = u64::try_from(DATE_RESOLUTION.saturating_add(rtt).as_millis())
+        .map_err(|_| ClockOutcome::Refused("the probe's round trip is out of range".to_owned()))?;
     let allowance = u64::try_from(p.lease.config.skew_allowance.as_millis()).unwrap_or(u64::MAX);
-    if skew > allowance {
+    if skew.saturating_add(uncertainty) > allowance {
         return Err(ClockOutcome::Skew {
             skew_ms: skew,
             allowance_ms: allowance,
@@ -1033,6 +1160,9 @@ pub fn attach_backend(mut p: BackendAttach) -> Result<BackendAttached, AttachBac
             invalid("commit.unsynced_max is zero: the engine would refuse its own EPOCH").into(),
         );
     }
+    // The probe unlocked the volume: the passphrase or key is not kept for the
+    // whole wait.
+    p.open.credential = AttachCredential::default();
     // One clock for the engine, the lease and the publisher.
     let clock = Arc::clone(
         p.open
@@ -1073,6 +1203,8 @@ pub fn attach_backend(mut p: BackendAttach) -> Result<BackendAttached, AttachBac
         stack: None,
         open_error: None,
         cancelled: false,
+        stuck: None,
+        release_wait: ENGINE_RELEASE_WAIT,
     };
     let mut sopts = StoreOptions::default();
     if let Some(fs) = &p.open.store_fs {
@@ -1087,7 +1219,7 @@ pub fn attach_backend(mut p: BackendAttach) -> Result<BackendAttached, AttachBac
             break Err(AttachBackendError::Cancelled);
         }
         // P1, first: the bucket's clock against this host's.
-        match clock_probe(&p, &backend, &clock) {
+        match clock_probe(&p, &backend, host.lease(), &clock) {
             Ok(()) => {}
             Err(ClockOutcome::Skew {
                 skew_ms,
@@ -1154,6 +1286,9 @@ pub fn attach_backend(mut p: BackendAttach) -> Result<BackendAttached, AttachBac
     let done = match result {
         Ok(done) => done,
         Err(e) => {
+            // The whole wait, not the last slice's start: a slice that ends in
+            // a retried request can be a second long.
+            p.progress.set_waited(host.waited());
             // T0 or T1: the host knows what it holds.
             host.teardown();
             return Err(e);
@@ -1192,10 +1327,14 @@ fn finish(
             return Err(invalid("the open volume has no remote part").into());
         }
     }
+    // The attach succeeded: the lease handle goes to the caller with the
+    // stack, and the host's drop guard has nothing left to tear down.
+    host.auth = None;
     let fence = AuthorityState::fence(&auth);
     if fence != FenceState::Live {
         // T1: no device starts on a lease that does not renew. The stack's
         // drop stops the renewer, the publisher and the tier; no release.
+        auth.stop_renewer();
         host.stack = Some(stack);
         host.teardown();
         return Err(AttachBackendError::Unrenewable(fence));

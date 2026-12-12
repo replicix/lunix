@@ -24,9 +24,9 @@ use lunix_iface::clock::{Clock, SystemClock};
 use lunix_iface::crypto::CommitCodec;
 use lunix_iface::ctl::unsupported;
 use lunix_iface::ctl::{
-    Attach, AttachCase, Attached, Compress, CtlError, Detach, ErrorCode, GcPressure, GcRequest,
-    JournalDamagePolicy, NameParam, Request, Resize, Response, RollbackFloorView, SpaceBody,
-    SpaceFigures, SpaceRequest, ThrottleStatus, VolumeCreate, VolumeCreated, VolumeMode,
+    Attach, AttachCase, Attached, Compress, CtlError, Detach, DetachBody, ErrorCode, GcPressure,
+    GcRequest, JournalDamagePolicy, NameParam, Request, Resize, Response, RollbackFloorView,
+    SpaceBody, SpaceFigures, SpaceRequest, ThrottleStatus, VolumeCreate, VolumeCreated, VolumeMode,
     VolumeState, VolumeStatusBody, VolumeSummary, WritePathStatus, PROTOCOL_VERSION,
 };
 use lunix_iface::gc::GcControl;
@@ -102,8 +102,9 @@ pub struct Daemon {
     attach_progress: Mutex<HashMap<String, Arc<AttachProgress>>>,
     /// Set before a quiesce takes its snapshot: mutating calls are refused
     /// (cleared again when the quiesce fails without freezing anything).
-    quiescing: AtomicBool,
-    exiting: AtomicBool,
+    // `Arc`: an attach's cancel check (`BackendAttach::cancel`) reads both.
+    quiescing: Arc<AtomicBool>,
+    exiting: Arc<AtomicBool>,
     /// Where an exit request goes (the server's main loop). The exit never
     /// depends on a reply being written (M12a review M2).
     exit_tx: Mutex<Option<tokio::sync::mpsc::UnboundedSender<i32>>>,
@@ -123,7 +124,7 @@ impl std::fmt::Debug for Daemon {
 }
 
 /// How long a detach waits for a call to let go of the engine.
-const ENGINE_RELEASE_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+pub(crate) const ENGINE_RELEASE_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 
 fn err(code: ErrorCode, msg: impl Into<String>) -> CtlError {
     CtlError::new(code, msg)
@@ -429,8 +430,8 @@ impl Daemon {
             slots: Mutex::new(slots),
             gc_status: Mutex::new(HashMap::new()),
             gc_running: Mutex::new(std::collections::HashSet::new()),
-            quiescing: AtomicBool::new(false),
-            exiting: AtomicBool::new(false),
+            quiescing: Arc::new(AtomicBool::new(false)),
+            exiting: Arc::new(AtomicBool::new(false)),
             exit_tx: Mutex::new(None),
             backends,
             bucket_runtime,
@@ -703,7 +704,29 @@ impl Daemon {
         let mut volumes = Vec::with_capacity(entries.len());
         for e in entries {
             let slot = self.slot(&e.name);
-            let g = lock(&slot);
+            // An attach holds the slot for its whole wait: such a volume is
+            // read from its files like a detached one, so one waiting attach
+            // never blocks `list` for the others (as `status` does).
+            let g = match slot.try_lock() {
+                Ok(g) => g,
+                Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    if self.attach_progress_of(&e.name).is_some() {
+                        if let Ok(p) = peek(Path::new(&e.directory)) {
+                            volumes.push(VolumeSummary {
+                                name: e.name,
+                                uuid: e.uuid,
+                                dir: e.directory,
+                                size_bytes: p.size,
+                                mode: VolumeMode::from(p.desc.crypto_mode),
+                                device: None,
+                            });
+                        }
+                        continue;
+                    }
+                    lock(&slot)
+                }
+            };
             let (size, mode, device) = match &*g {
                 Slot::Attached(l) => (
                     l.stack.engine.size_bytes(),
@@ -915,6 +938,34 @@ impl Daemon {
         lock(&self.attach_progress).get(name).cloned()
     }
 
+    /// Registers the progress cell of an attach of `name` (a control call or
+    /// the startup recovery): `status` and `list` answer from it while the
+    /// attach holds the slot, and a quiesce cancels it. The guard removes it.
+    ///
+    /// # Errors
+    /// `Busy` when an attach of `name` is already registered.
+    fn register_progress<'a>(
+        &'a self,
+        name: &'a str,
+    ) -> Result<(Arc<AttachProgress>, ProgressGuard<'a>), CtlError> {
+        let mut cells = lock(&self.attach_progress);
+        if cells.contains_key(name) {
+            return Err(err(
+                ErrorCode::Busy,
+                format!("an attach of {name} is already running"),
+            ));
+        }
+        let cell = Arc::new(AttachProgress::new());
+        cells.insert(name.to_owned(), Arc::clone(&cell));
+        Ok((
+            cell,
+            ProgressGuard {
+                cells: &self.attach_progress,
+                name,
+            },
+        ))
+    }
+
     /// Asks every attach in flight to stop at its next slice boundary.
     fn cancel_attaches(&self) {
         for cell in lock(&self.attach_progress).values() {
@@ -950,6 +1001,12 @@ impl Daemon {
         a.poll = self.cfg.remote.attach_poll;
         a.drain_bound = self.cfg.remote.detach_publish_timeout;
         a.progress = Arc::clone(progress);
+        // A quiesce or an exit ends every attach at its next slice, whether
+        // or not its cell is registered (`cancel_attaches` reaches only the
+        // registered ones).
+        let (quiescing, exiting) = (Arc::clone(&self.quiescing), Arc::clone(&self.exiting));
+        a.cancel =
+            Arc::new(move || quiescing.load(Ordering::Acquire) || exiting.load(Ordering::Acquire));
         Ok(a)
     }
 
@@ -963,22 +1020,7 @@ impl Daemon {
         let opts = AttachOpts::from_request(a)?;
         // Registered before the slot is taken: `status` finds the cell
         // whenever it finds the slot held by this attach.
-        let progress = {
-            let mut cells = lock(&self.attach_progress);
-            if cells.contains_key(&name) {
-                return Err(err(
-                    ErrorCode::Busy,
-                    format!("an attach of {name} is already running"),
-                ));
-            }
-            let cell = Arc::new(AttachProgress::new());
-            cells.insert(name.clone(), Arc::clone(&cell));
-            cell
-        };
-        let _registered = ProgressGuard {
-            cells: &self.attach_progress,
-            name: &name,
-        };
+        let (progress, _registered) = self.register_progress(&name)?;
         let slot = self.slot(&name);
         let mut g = lock(&slot);
         if self.quiescing.load(Ordering::Acquire) {
@@ -1308,6 +1350,12 @@ impl Daemon {
                 format!("{} is not attached", p.name),
             ));
         };
+        // Read before the device goes: after it the publisher is not asked.
+        let remote_left = live.stack.remote.as_ref().map(|r| {
+            // No answer from the publisher means nothing is known to be
+            // published: the largest figure, never zero.
+            r.publish_status().map_or(u64::MAX, |s| s.unsynced)
+        });
         let res = live.device.detach(self.cfg.detach_busy_retry);
         let gone = match &res {
             Ok(()) => true,
@@ -1339,7 +1387,15 @@ impl Daemon {
         lock(&self.gc_status).remove(&p.name);
         Self::release(&p.name, *live);
         match res {
-            Ok(()) => Ok(Response::Detached { outcome: None }),
+            Ok(()) => Ok(Response::Detached {
+                // Run D replaces this path (drain, release with a proof).
+                // Until then the stack is dropped with no drain and no
+                // release, so the lease is never reported released.
+                outcome: remote_left.map(|unpublished_bytes| DetachBody::LeftToExpire {
+                    reason: "not drained, not released (detach flow not wired)".to_owned(),
+                    unpublished_bytes,
+                }),
+            }),
             Err(e) => Err(device_error(&e)),
         }
     }
@@ -1803,33 +1859,52 @@ impl Daemon {
             } else {
                 tracing::info!(volume = %e.name, "device record from another boot: the volume was attached; attaching it again with a new device");
             }
-            let started = Instant::now();
-            let slot = self.slot(&e.name);
-            let mut g = lock(&slot);
-            if self.quiescing.load(Ordering::Acquire) {
-                tracing::info!("a quiesce started: recovery stops here");
+            if !self.recover_attach(&e, &voldir) {
                 return;
             }
-            let progress = Arc::new(AttachProgress::new());
-            let opts = AttachOpts::startup(self.cfg.remote.startup_attach_wait);
-            match self.bring_up(&e.name, &voldir, opts, &progress) {
-                Ok((live, recovered, _, _)) => {
-                    tracing::info!(volume = %e.name, recovered, stall_ms = started.elapsed().as_millis() as u64, "volume recovered at start");
-                    self.note_engine(&e.name, &live);
-                    *g = Slot::Attached(Box::new(live));
-                }
-                Err(Failed::Orphan { dev_id, error }) => {
-                    tracing::error!(volume = %e.name, dev_id, error = %error.message, "volume not recovered at start: its device is left in the kernel");
-                    *g = Slot::Orphan {
-                        dev_id,
-                        why: error.message,
-                    };
-                }
-                Err(Failed::Plain(c)) => {
-                    tracing::error!(volume = %e.name, code = ?c.code, error = %c.message, "volume not recovered at start; attach it (with its credential)");
-                }
+        }
+    }
+
+    /// Attaches one volume the startup recovery found (a backend volume waits
+    /// for its lease up to `startup_attach_wait`, with its progress cell
+    /// registered like any attach's). `false`: a quiesce started, stop here.
+    fn recover_attach(&self, e: &RegistryEntry, voldir: &Path) -> bool {
+        let started = Instant::now();
+        // Registered before the slot is taken, as `attach` does: `status`
+        // answers from the cell while the recovery waits for its lease, and
+        // a quiesce cancels it.
+        let (progress, _registered) = match self.register_progress(&e.name) {
+            Ok(r) => r,
+            Err(c) => {
+                tracing::warn!(volume = %e.name, error = %c.message, "recovery skipped");
+                return true;
+            }
+        };
+        let slot = self.slot(&e.name);
+        let mut g = lock(&slot);
+        if self.quiescing.load(Ordering::Acquire) {
+            tracing::info!("a quiesce started: recovery stops here");
+            return false;
+        }
+        let opts = AttachOpts::startup(self.cfg.remote.startup_attach_wait);
+        match self.bring_up(&e.name, voldir, opts, &progress) {
+            Ok((live, recovered, _, _)) => {
+                tracing::info!(volume = %e.name, recovered, stall_ms = started.elapsed().as_millis() as u64, "volume recovered at start");
+                self.note_engine(&e.name, &live);
+                *g = Slot::Attached(Box::new(live));
+            }
+            Err(Failed::Orphan { dev_id, error }) => {
+                tracing::error!(volume = %e.name, dev_id, error = %error.message, "volume not recovered at start: its device is left in the kernel");
+                *g = Slot::Orphan {
+                    dev_id,
+                    why: error.message,
+                };
+            }
+            Err(Failed::Plain(c)) => {
+                tracing::error!(volume = %e.name, code = ?c.code, error = %c.message, "volume not recovered at start; attach it (with its credential)");
             }
         }
+        true
     }
 
     /// True once `QuiesceAll` succeeded.
@@ -1845,9 +1920,39 @@ impl Daemon {
             .collect();
         slots
             .into_iter()
-            .filter(|(_, s)| matches!(*lock(s), Slot::Attached(_)))
+            .filter(|(k, s)| match s.try_lock() {
+                Ok(g) => matches!(*g, Slot::Attached(_)),
+                Err(std::sync::TryLockError::Poisoned(p)) => {
+                    matches!(*p.into_inner(), Slot::Attached(_))
+                }
+                // An attach in flight is not attached yet; any other call
+                // that holds the slot is waited for.
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    self.attach_progress_of(k).is_none() && matches!(*lock(s), Slot::Attached(_))
+                }
+            })
             .map(|(k, _)| k)
             .collect()
+    }
+
+    /// Test hook: raises the quiesce flag **without** cancelling the registered
+    /// attaches, to show that an attach reads the flag itself at its slice
+    /// boundaries (its cell is not the only way it hears of a quiesce).
+    #[cfg(feature = "testsupport")]
+    pub fn raise_quiesce_flag_for_test(&self) {
+        self.quiescing.store(true, Ordering::Release);
+    }
+
+    /// Test hook: the startup recovery's attach of `name` (the device kind of
+    /// a test daemon is `None`, which `recover_on_start` skips). Returns
+    /// `false` when a quiesce stopped it.
+    ///
+    /// # Panics
+    /// When `name` is not in the registry.
+    #[cfg(feature = "testsupport")]
+    pub fn recover_attach_for_test(&self, name: &str) -> bool {
+        let e = self.entry(name).expect("a registered volume");
+        self.recover_attach(&e, Path::new(&e.directory))
     }
 
     /// Test hook: the engine of an attached volume (a test holds its

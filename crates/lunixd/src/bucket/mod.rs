@@ -27,7 +27,7 @@ use std::time::Duration;
 
 use lunix_iface::clock::Clock;
 use lunix_iface::ctl::{CtlError, ErrorCode};
-use lunix_s3::{Backend, BackendConfig, BackendSpec};
+use lunix_s3::{Backend, BackendConfig, BackendSpec, ServerTimeError};
 
 use crate::config::{BackendConf, DaemonConfig};
 use creds::{CredentialError, Credentials};
@@ -86,17 +86,20 @@ pub enum FactoryError {
         #[source]
         source: lunix_iface::Error,
     },
-    /// The clock probe needs static credentials; the AWS chain gives none.
-    #[error("backend {id:?}: the clock probe needs static credentials (environment or profile)")]
-    NoStaticCredentials {
-        /// The id.
-        id: String,
-    },
-    /// The clock probe failed.
+    /// The bucket did not answer the clock probe (it may come back).
     #[error("backend {id:?}: the bucket clock probe failed")]
     Probe {
         /// The id.
         id: String,
+    },
+    /// The bucket's clock cannot be read: it answered without a usable `Date`,
+    /// or the probe has nothing to sign with. Retrying does not help.
+    #[error("backend {id:?}: the bucket's clock cannot be read ({why})")]
+    ClockUnreadable {
+        /// The id.
+        id: String,
+        /// Why.
+        why: &'static str,
     },
 }
 
@@ -105,9 +108,8 @@ impl FactoryError {
     pub fn ctl(&self) -> CtlError {
         let code = match self {
             Self::NotConfigured { .. } => ErrorCode::BackendNotConfigured,
-            Self::Url { .. } | Self::Credentials { .. } | Self::NoStaticCredentials { .. } => {
-                ErrorCode::Invalid
-            }
+            Self::Url { .. } | Self::Credentials { .. } => ErrorCode::Invalid,
+            Self::ClockUnreadable { .. } => ErrorCode::ClockSkew,
             Self::Open { source, .. } if lunix_s3::is_transient(source) => {
                 ErrorCode::BucketUnreachable
             }
@@ -146,14 +148,18 @@ pub trait BackendFactory: Send + Sync + fmt::Debug {
     fn runtime(&self) -> Result<tokio::runtime::Handle, FactoryError>;
 
     /// The bucket's own clock, Unix milliseconds at second resolution (the
-    /// `Date` of one signed request), for the skew check of an attach.
+    /// `Date` of one signed request), for the skew check of an attach. It is
+    /// read through `backend`, the volume's own client (whatever credential
+    /// source it opened with), not through a client of its own.
     ///
     /// # Errors
-    /// As [`BackendFactory::open`], and [`FactoryError::Probe`].
+    /// [`FactoryError::NotConfigured`]; [`FactoryError::Probe`] when the bucket
+    /// does not answer; [`FactoryError::ClockUnreadable`] when it answers
+    /// without a usable `Date`.
     fn server_time_ms(
         &self,
         id: &str,
-        url: &str,
+        backend: &Backend,
         clock: Arc<dyn Clock>,
     ) -> Result<i64, FactoryError>;
 }
@@ -289,21 +295,29 @@ impl BackendFactory for ConfigBackends {
     fn server_time_ms(
         &self,
         id: &str,
-        url: &str,
-        clock: Arc<dyn Clock>,
+        backend: &Backend,
+        _clock: Arc<dyn Clock>,
     ) -> Result<i64, FactoryError> {
-        let conf = self.conf(id)?;
-        let spec = Self::spec(id, conf, url)?;
-        let creds = self
-            .credentials(id, conf)?
-            .into_static()
-            .ok_or_else(|| FactoryError::NoStaticCredentials { id: id.to_owned() })?;
+        self.conf(id)?;
         if tokio::runtime::Handle::try_current().is_ok() {
             return Err(RuntimeError::OnRuntimeThread.into());
         }
-        let handle = self.runtime.handle()?;
-        handle
-            .block_on(lunix_s3::server_time_ms(&spec, creds, clock))
-            .map_err(|_| FactoryError::Probe { id: id.to_owned() })
+        backend.server_time_ms().map_err(|e| match e {
+            ServerTimeError::Unreachable => FactoryError::Probe { id: id.to_owned() },
+            ServerTimeError::NoDate => FactoryError::ClockUnreadable {
+                id: id.to_owned(),
+                why: "the answer has no readable Date header",
+            },
+            ServerTimeError::Credentials => FactoryError::ClockUnreadable {
+                id: id.to_owned(),
+                why: "no credentials to sign the probe with",
+            },
+            // A client without a probe, or any later cause: the clock is not
+            // known, so the attach refuses (the safe side).
+            _ => FactoryError::ClockUnreadable {
+                id: id.to_owned(),
+                why: "the client cannot probe the clock",
+            },
+        })
     }
 }
