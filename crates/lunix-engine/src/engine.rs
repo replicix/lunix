@@ -616,8 +616,18 @@ impl Engine {
         // list write and the flag, or a manifest fallback, loses a flag the
         // list still names; an extra flag only blocks dedup. A list that
         // cannot be read fails the open: skipping it would leave the window
-        // open unseen. An undecodable list is lost, as the collector reads it.
-        let listed = lunix_gc::condemned::listed_segments(deps.gc_state.load_condemned()?.as_ref());
+        // open unseen. An undecodable list is lost, as the collector reads it
+        // (no delete follows a lost list); it is said once, here.
+        let stored = deps.gc_state.load_condemned()?;
+        if stored
+            .as_ref()
+            .is_some_and(|f| lunix_gc::CondemnedList::from_file(f).is_none())
+        {
+            tracing::warn!(
+                "the condemned list does not decode: it is treated as lost and the next mark rebuilds it"
+            );
+        }
+        let listed = lunix_gc::condemned::listed_segments(stored.as_ref());
         if !listed.is_empty() {
             deps.index.mark_condemned_all(&listed)?;
         }

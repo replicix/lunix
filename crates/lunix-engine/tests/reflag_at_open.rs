@@ -83,6 +83,61 @@ fn an_undecodable_list_opens_and_flags_nothing() {
     assert!(r.index.condemned().expect("condemned").is_empty());
 }
 
+/// Counts the warn events of its thread (a minimal subscriber: no extra crate).
+struct Warns(Arc<std::sync::atomic::AtomicUsize>);
+
+struct NoFields;
+impl tracing::field::Visit for NoFields {
+    fn record_debug(&mut self, _: &tracing::field::Field, _: &dyn std::fmt::Debug) {}
+}
+
+impl tracing::Subscriber for Warns {
+    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn event(&self, e: &tracing::Event<'_>) {
+        e.record(&mut NoFields);
+        if *e.metadata().level() == tracing::Level::WARN {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+/// Review 55 S9: an undecodable list is said once at open (a decodable one
+/// and an absent one are not).
+#[test]
+fn an_undecodable_list_warns_once_at_open() {
+    let warns_with = |list: Option<fn(SegId) -> Condemned>| {
+        let (mut v, seg) = volume_with_a_segment();
+        if let Some(make) = list {
+            store_list(&mut v, &make(seg));
+        }
+        let n = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        tracing::subscriber::with_default(Warns(Arc::clone(&n)), || {
+            v.open().map_err(|e| e.0).expect("the open succeeds");
+        });
+        n.load(std::sync::atomic::Ordering::SeqCst)
+    };
+    fn good(seg: SegId) -> Condemned {
+        list_naming(seg)
+    }
+    fn bad(seg: SegId) -> Condemned {
+        let mut l = list_naming(seg);
+        l.body.truncate(l.body.len() - 1);
+        l
+    }
+    assert_eq!(warns_with(None), 0, "no list: no warning");
+    assert_eq!(warns_with(Some(good)), 0, "a good list: no warning");
+    assert_eq!(warns_with(Some(bad)), 1, "a bad list: one warning");
+}
+
 /// The store, but its condemned list cannot be read.
 struct Unreadable(MemStore);
 
