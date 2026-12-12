@@ -171,3 +171,30 @@ fn the_binary_refuses_a_bucket_run_without_a_volume_or_with_a_repair_flag() {
         assert_eq!(out.status.code(), Some(64), "{args:?}");
     }
 }
+
+#[test]
+fn the_binary_refuses_sample_without_deep_and_prints_no_url_userinfo() {
+    let run = |args: &[&str]| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_lunix-fsck"))
+            .args(args)
+            .output()
+            .expect("run lunix-fsck")
+    };
+    let vol = "17171717-1717-1717-1717-171717171717";
+    let out = run(&["--bucket", "s3://b", "--volume", vol, "--sample", "50%"]);
+    assert_eq!(out.status.code(), Some(64), "--sample needs --deep");
+    // A URL that does not parse: whatever the message says, not its secret.
+    let out = run(&[
+        "--bucket",
+        "ftp://AKIAUSER:s3cretpw@host/bucket",
+        "--volume",
+        vol,
+    ]);
+    let all = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(out.status.code(), Some(64), "{all}");
+    assert!(!all.contains("s3cretpw") && !all.contains("AKIAUSER"), "{all}");
+}

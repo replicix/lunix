@@ -3,7 +3,7 @@
 //! its BLAKE3 `run_hash` equal to the hash of everything before the trailer.
 //! Runs are checksummed, not authenticated (on-disk-formats section 17).
 
-use lunix_format::index_run::{BLOCK_LEN, MAGIC, TRAILER_LEN};
+use lunix_format::index_run::{BLOCK_LEN, MAGIC, MAX_BLOCKS, MAX_COVERED, TRAILER_LEN};
 use lunix_format::ObjId;
 
 use super::commits::Chain;
@@ -53,6 +53,8 @@ fn check_one(cx: &Ctx<'_>, id: ObjId, obj: &str, size: u64, max: u64, out: &mut 
             return;
         }
     };
+    // The trailer is read by hand because `IndexRun::decode` takes the whole
+    // run and a run is streamed here; the layout and the bounds are its.
     let field = |a: usize, n: usize| tail.get(a..a + n);
     let u64_at = |a: usize| {
         field(a, 8)
@@ -75,6 +77,18 @@ fn check_one(cx: &Ctx<'_>, id: ObjId, obj: &str, size: u64, max: u64, out: &mut 
     };
     if field(60, 4) != Some(&MAGIC[..]) || field(56, 1) != Some(&[1][..]) {
         bad(out, obj, "the trailer has no run magic or version");
+        return;
+    }
+    if field(57, 3) != Some(&[0, 0, 0][..]) {
+        bad(out, obj, "the trailer's reserved bytes are not zero");
+        return;
+    }
+    if nblocks == 0 || nblocks > MAX_BLOCKS || ncovered > MAX_COVERED {
+        bad(
+            out,
+            obj,
+            "the trailer's block or covered count is out of range",
+        );
         return;
     }
     if run_id != id.raw() {

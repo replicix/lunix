@@ -70,7 +70,7 @@ codes! {
     /// The tip is not a FULL commit.
     TIP_NOT_FULL = "tip_not_full", Error, "the tip is not a FULL commit";
     /// A commit between the floor and the tip is missing.
-    COMMIT_MISSING = "commit_missing", Error, "a commit at or above chain_floor is missing";
+    COMMIT_MISSING = "commit_missing", Error, "a commit at or above chain_floor, or inside GC's retained set below it, is missing";
     /// A retained commit does not authenticate.
     COMMIT_AUTH = "commit_auth", Error, "a retained commit does not authenticate or decode";
     /// A chain link is wrong.
@@ -194,11 +194,11 @@ codes! {
     /// No lease object.
     LEASE_ABSENT = "lease_absent", Note, "the bucket holds no lease object (no host has attached the volume, or it was removed)";
     /// A race with the live owner's GC.
-    BUCKET_LIVE_RACE = "bucket_live_race", Warning, "an object a retained root names is missing while the owner's lease is live and a re-read at the new tip did not clear it: the owner's GC (retain_last) may be racing this check; run again";
+    BUCKET_LIVE_RACE = "bucket_live_race", Warning, "an object a retained root names is missing while the owner's lease is live and a re-read at the new tip did not clear it: the tip advanced and no longer names the object, so the owner's GC (retain_last) raced this check; run again";
     /// A `gc/` object does not parse.
     BUCKET_EVIDENCE = "bucket_evidence", Warning, "a gc/ evidence object does not authenticate or does not decode";
     /// A key nothing of this version writes.
-    BUCKET_JUNK = "bucket_junk", Note, "keys under segments/, map/, index/, gc/ or commits/ that are not object names of this format (counted, never read)";
+    BUCKET_JUNK = "bucket_junk", Note, "keys under segments/, map/, index/ or gc/ that are not object names of this format (counted, never read; commits/ is not listed)";
     /// A commit kind phase 2 cannot follow.
     BUCKET_UNSUPPORTED = "bucket_unsupported", Error, "the window holds a TRANSFER or DELTA commit, or the volume uses a feature this version cannot read";
     /// An index run is damaged.

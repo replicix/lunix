@@ -192,9 +192,11 @@ fn run_checks(s: &session::Session, opts: &Options, sink: &mut Sink) -> Facts {
     resolve::run(s, view.as_ref(), sink, &mut facts);
     resolve::orphans(sink, &facts);
     if let Some(v) = &view {
-        if cache.without_footer {
-            // Index entries of an evicted segment with no footer to check
-            // against are not extras: the segment is in the bucket.
+        if cache.without_footer.is_empty() {
+            indexcheck::compare(v, &facts, sink);
+        } else {
+            // Entries that hint at a segment evicted without a footer cannot
+            // be judged; those of every other segment are.
             let mut compared = Sink::default();
             indexcheck::compare(v, &facts, &mut compared);
             for f in compared.findings {
@@ -202,11 +204,10 @@ fn run_checks(s: &session::Session, opts: &Options, sink: &mut Sink) -> Facts {
                     sink.push(f);
                 }
             }
+            remote::index_residual(v, &facts, &cache.without_footer, sink);
             facts.uncovered.push(
-                "cache role: index_extra and index_stale are not judged while segments are evicted without a footer".to_owned(),
+                "cache role: index entries that hint at a segment evicted without a footer are not judged".to_owned(),
             );
-        } else {
-            indexcheck::compare(v, &facts, sink);
         }
     }
     journal::check(s, sink, &mut facts);
@@ -217,26 +218,31 @@ fn run_checks(s: &session::Session, opts: &Options, sink: &mut Sink) -> Facts {
             "a plain volume detects corruption only: no check can detect a writer who recomputed the checksums",
         ));
     }
-    // GC's mark reads the disk's segment footers: with segments evicted
-    // (cache role) it would count their live bytes as zero. GC of such a
-    // volume runs against the bucket, and `--bucket` is where it is checked.
-    let gc_check = if cache.absent {
+    // GC's mark reads the disk's segment footers: a segment evicted from the
+    // disk would count as zero live bytes and a pass would plan to delete it.
+    // The checks of GC's own files (the condemned list) run as always; the
+    // per-segment figures are compared for the segments on disk only, and the
+    // dry run (a plan over every segment) is not reported while any is absent.
+    let gc_check = gc::check_gc(&gc::GcContext {
+        session: s,
+        facts: &facts,
+        repair: false,
+    });
+    let gc_check = if cache.absent.is_empty() {
+        gc_check
+    } else {
+        facts.uncovered.push(
+            "cache role: the GC dry run is not reported and the live-bytes comparison skips the segments that are not on disk (GC of such a volume runs against the bucket: `--bucket`)".to_owned(),
+        );
         gc::GcCheck {
-            findings: Vec::new(),
+            findings: gc_check
+                .findings
+                .into_iter()
+                .filter(|f| !is_absent_figure(f, &cache.absent))
+                .collect(),
             dry_run: None,
         }
-    } else {
-        gc::check_gc(&gc::GcContext {
-            session: s,
-            facts: &facts,
-            repair: false,
-        })
     };
-    if cache.absent {
-        facts
-            .uncovered
-            .push("cache role: the GC checks are not run while segments are evicted".to_owned());
-    }
     for f in gc_check.findings {
         sink.push(f);
     }
@@ -257,6 +263,18 @@ fn run_checks(s: &session::Session, opts: &Options, sink: &mut Sink) -> Facts {
     errors.dedup();
     facts.error_codes = errors;
     facts
+}
+
+/// A GC finding that is about a segment absent from the disk (its live bytes
+/// read as zero) or the dry run's plan over all segments.
+fn is_absent_figure(f: &Finding, absent: &std::collections::HashSet<lunix_format::ObjId>) -> bool {
+    if f.code == code::GC_DRY_RUN {
+        return true;
+    }
+    f.code == code::GC_LIVENESS
+        && absent
+            .iter()
+            .any(|id| f.object == lunix_format::paths::local::segment_sealed(*id))
 }
 
 fn uncovered(deep: bool) -> Vec<String> {

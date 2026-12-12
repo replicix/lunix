@@ -16,7 +16,7 @@ use lunix_iface::crypto::{MetaCodec, OpenExpect, OpenOutput};
 use lunix_iface::ErrorKind;
 
 use super::io::{not_found, read_failed};
-use super::{Ctx, Out};
+use super::{Ctx, Out, Scan};
 use crate::code;
 use crate::containers::Container;
 use crate::report::Finding;
@@ -197,7 +197,7 @@ fn sampled(pct: u8, id: &lunix_format::ChunkId) -> bool {
 /// `--deep`: opens the extents of every container whose footer was read,
 /// over ranged GETs of adjacent extents. With every extent selected the
 /// region is hashed on the way and compared with the footer's `seg_hash`.
-pub(super) fn deep(cx: &Ctx<'_>, footers: &Footers, out: &mut Out) {
+pub(super) fn deep(cx: &Ctx<'_>, footers: &Footers, scan: Scan<'_>, out: &mut Out) {
     let ovh = u64::from(cx.ovh());
     let pct = cx.opts.sample_percent.clamp(1, 100);
     let max = cx.rd.range_max();
@@ -205,6 +205,9 @@ pub(super) fn deep(cx: &Ctx<'_>, footers: &Footers, out: &mut Out) {
     let mut plain = Vec::new();
     for (kind, id, foot) in footers.all() {
         let obj = rel(kind, id);
+        if !scan.wants(&obj) {
+            continue;
+        }
         let (xk, cap) = match kind {
             ContainerKind::Segment => (ExtentKind::Data, xk_cap_data),
             ContainerKind::MapPack => (ExtentKind::Node, xk_cap_node),
@@ -248,10 +251,12 @@ pub(super) fn deep(cx: &Ctx<'_>, footers: &Footers, out: &mut Out) {
                         &obj,
                         "listed, then gone while its extents were read",
                     ));
+                    failed = true;
                     break;
                 }
                 Err(e) => {
                     out.push(read_failed(&obj, "read extents", &e));
+                    failed = true;
                     break;
                 }
             };
@@ -269,6 +274,7 @@ pub(super) fn deep(cx: &Ctx<'_>, footers: &Footers, out: &mut Out) {
                 out.stats.extents += 1;
                 let range = (u64::from(e.off), u64::from(e.off) + len);
                 let Some(b) = slice else {
+                    out.push(short_read(&obj, range));
                     failed = true;
                     break;
                 };
@@ -325,13 +331,77 @@ pub(super) fn deep(cx: &Ctx<'_>, footers: &Footers, out: &mut Out) {
             i = j;
         }
         if let (Some(h), false) = (hasher, failed) {
-            if hashed == foot.container.extents_len && *h.finalize().as_bytes() != foot.seg_hash {
-                out.push(Finding::new(
-                    code::SEG_HASH,
-                    &obj,
-                    "the extent region does not hash to the footer's seg_hash",
-                ));
+            if let Some(f) = region_verdict(
+                &obj,
+                hashed,
+                foot.container.extents_len,
+                h.finalize().as_bytes(),
+                &foot.seg_hash,
+            ) {
+                out.push(f);
             }
         }
+    }
+}
+
+/// An extent the ranged read did not fully return, though the footer says the
+/// object holds it: the scan of the container stops, and says so.
+fn short_read(obj: &str, range: (u64, u64)) -> Finding {
+    Finding::new(
+        code::FOOTER_ENTRIES,
+        obj,
+        "a ranged read returned fewer bytes than the footer's entries need; the rest of the container is not opened",
+    )
+    .with_range(range.0, range.1)
+}
+
+/// What the hash of the extent region says. The region was read whole
+/// (`hashed` bytes) and must be exactly what the footer says it is
+/// (`extents_len`): entries that do not tile it leave bytes no entry covers,
+/// and the hash then is not judged without a finding.
+fn region_verdict(
+    obj: &str,
+    hashed: u64,
+    extents_len: u64,
+    got: &[u8; 32],
+    want: &[u8; 32],
+) -> Option<Finding> {
+    if hashed != extents_len {
+        return Some(Finding::new(
+            code::FOOTER_ENTRIES,
+            obj,
+            format!(
+                "the footer's entries cover {hashed} bytes of the extent region, which is {extents_len} bytes: bytes no entry covers are not checked and seg_hash is not judged"
+            ),
+        ));
+    }
+    (got != want).then(|| {
+        Finding::new(
+            code::SEG_HASH,
+            obj,
+            "the extent region does not hash to the footer's seg_hash",
+        )
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_untiled_region_is_a_finding_and_a_wrong_hash_is_another() {
+        let (a, b) = ([1u8; 32], [2u8; 32]);
+        assert!(region_verdict("o", 10, 10, &a, &a).is_none());
+        let f = region_verdict("o", 10, 10, &a, &b).expect("seg_hash");
+        assert_eq!(f.code, code::SEG_HASH);
+        let f = region_verdict("o", 9, 10, &a, &a).expect("untiled");
+        assert_eq!(f.code, code::FOOTER_ENTRIES);
+    }
+
+    #[test]
+    fn a_short_read_names_its_range() {
+        let f = short_read("o", (4, 9));
+        assert_eq!(f.code, code::FOOTER_ENTRIES);
+        assert_eq!(f.range, Some((4, 9)));
     }
 }

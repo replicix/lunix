@@ -57,6 +57,7 @@ fn main() -> ExitCode {
     let mut volume: Option<String> = None;
     let mut bopts = lunix_fsck::BucketOptions::default();
     let mut local_dir: Option<PathBuf> = None;
+    let mut sample = false;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -94,7 +95,10 @@ fn main() -> ExitCode {
             },
             "--sample" => match args.next().as_deref().map(|v| v.trim_end_matches('%')) {
                 Some(v) => match v.parse::<u8>() {
-                    Ok(n) if (1..=100).contains(&n) => bopts.sample_percent = n,
+                    Ok(n) if (1..=100).contains(&n) => {
+                        bopts.sample_percent = n;
+                        sample = true;
+                    }
                     _ => return usage("--sample needs a percentage from 1 to 100"),
                 },
                 None => return usage("--sample needs a percentage"),
@@ -133,6 +137,9 @@ fn main() -> ExitCode {
             || opts.repair_pins;
         if repairs || dir.is_some() {
             return usage("--bucket is read only and takes no volume directory or repair flag");
+        }
+        if sample && !opts.deep {
+            return usage("--sample needs --deep");
         }
         bopts.deep = opts.deep;
         bopts.credentials = creds;
@@ -180,7 +187,7 @@ fn run_bucket(
     let var = |n: &str| std::env::var(n).ok();
     let mut spec = match lunix_s3::BackendSpec::from_str(url) {
         Ok(s) => s,
-        Err(e) => return usage(&format!("--bucket: {e}")),
+        Err(e) => return usage(&format!("--bucket: {}", redact_userinfo(&e.to_string()))),
     };
     match lunix_s3::BackendSpec::from_env("fsck", |n| {
         if n.ends_with("_BUCKET") {
@@ -234,6 +241,29 @@ fn run_bucket(
     ExitCode::from(u8::try_from(report.exit_code()).unwrap_or(2))
 }
 
+/// `text` with the userinfo of every `scheme://user:secret@host` removed (a
+/// URL given on the command line may carry a secret and an error may echo it).
+fn redact_userinfo(text: &str) -> String {
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(i) = rest.find("://") {
+        let (head, tail) = rest.split_at(i + 3);
+        out.push_str(head);
+        let end = tail
+            .find(|c: char| c == '/' || c.is_whitespace())
+            .unwrap_or(tail.len());
+        match tail.get(..end).and_then(|auth| auth.rfind('@')) {
+            Some(at) => {
+                out.push_str("<redacted>@");
+                rest = tail.get(at + 1..).unwrap_or_default();
+            }
+            None => rest = tail,
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 fn usage(why: &str) -> ExitCode {
     eprintln!("lunix-fsck: {why}\n\n{USAGE}");
     ExitCode::from(64)
@@ -264,4 +294,22 @@ fn read_passphrase_fd(fd: u32) -> Result<Secret, String> {
         return Err("the passphrase is empty or longer than 4096 bytes".to_owned());
     }
     Ok(Secret::new(buf))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::redact_userinfo;
+
+    #[test]
+    fn userinfo_of_a_url_in_a_message_is_removed() {
+        assert_eq!(
+            redact_userinfo("bad url s3://AKIA:s3cret@bucket/pre fix: no"),
+            "bad url s3://<redacted>@bucket/pre fix: no"
+        );
+        assert_eq!(
+            redact_userinfo("bad url s3://bucket/a@b"),
+            "bad url s3://bucket/a@b"
+        );
+        assert_eq!(redact_userinfo("no url"), "no url");
+    }
 }

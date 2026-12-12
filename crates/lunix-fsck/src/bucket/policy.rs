@@ -62,13 +62,8 @@ pub(super) fn open(
     }
     let keyring = if desc.crypto_mode.is_keyed() {
         let cap = u64::try_from(KEYRING_MAX).unwrap_or(u64::MAX);
-        let read = rd
-            .backend()
-            .keyring_key(&desc.family_id)
-            .and_then(|key| rd.backend().get(&key, cap));
-        match read {
-            Ok(got) => {
-                let b = got.body.to_vec();
+        match rd.keyring(&desc.family_id, cap) {
+            Ok(b) => {
                 if let Err(e) = Keyring::decode(&b) {
                     out.push(Finding::new(code::KEYRING_PARSE, "keyring", format!("{e}")));
                     return None;

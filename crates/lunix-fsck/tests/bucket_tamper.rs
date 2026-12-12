@@ -327,3 +327,152 @@ fn bucket_walk_reaches_every_retained_root() {
         exit2(&r);
     }
 }
+
+#[test]
+fn bucket_retained_full_below_chain_floor_lost_or_spliced() {
+    // GC keeps the FULLs below chain_floor: the commit of tip - 2 is a root
+    // the walk must not lose without a word.
+    let f = BucketFix::dead(&spec(CryptoMode::Encrypted));
+    let tip = f.built.known.tip;
+    assert_eq!(f.check(&f.opts()).exit_code(), 0, "control: clean first");
+    f.delete(&f.commit(tip - 2));
+    let r = f.check(&f.opts());
+    must_have(&r, code::COMMIT_MISSING);
+    exit2(&r);
+    // A commit of another chain of the volume in its place does not link.
+    let f = BucketFix::dead(&spec(CryptoMode::Plain));
+    let mut other_spec = spec(CryptoMode::Plain);
+    other_spec.blobs = 300;
+    other_spec.per_commit = 300;
+    let other = build(&other_spec);
+    f.put(&f.commit(tip - 2), other.read(&other.commit_rel(tip - 2)));
+    let r = f.check(&f.opts());
+    must_have(&r, code::CHAIN_BROKEN);
+    exit2(&r);
+}
+
+#[test]
+fn bucket_unreadable_history_below_the_window_is_not_judged() {
+    // retain_last 3 reaches below chain_floor: a commit there that cannot be
+    // read is not the end of history, and the floor is then not judged.
+    let f = BucketFix::dead(&spec(CryptoMode::Encrypted));
+    let tip = f.built.known.tip;
+    let mut o = f.opts();
+    o.retain_last = 3;
+    let control = f.check(&o);
+    must_have(&control, code::CHAIN_FLOOR);
+    let r = f.check_with(&o, |h| {
+        h.script(
+            lunix_s3fault::Select::AnyGet,
+            &f.commit(tip - 2),
+            lunix_s3fault::Calls::Every,
+            lunix_s3fault::Fault::Status(403),
+        );
+    });
+    must_have(&r, code::IO);
+    assert!(!r.has(code::CHAIN_FLOOR), "{}", r.render_text());
+    assert!(
+        r.uncovered
+            .iter()
+            .any(|u| u.contains("chain_floor against retain_last")),
+        "{:?}",
+        r.uncovered
+    );
+    exit2(&r);
+}
+
+#[test]
+fn bucket_deleted_map_pack_and_index_run() {
+    for mode in ALL_MODES {
+        let f = BucketFix::dead(&spec(mode));
+        let pack = *f.built.known.packs.first().expect("a map pack");
+        f.delete(&f.pack(pack));
+        let r = f.check(&f.opts());
+        must_have(&r, code::MAP_NODE_MISSING);
+        exit2(&r);
+        let f = BucketFix::dead(&spec(mode));
+        let tip = f.built.known.tip;
+        let tip_bytes = f.get(&f.commit(tip));
+        let lunix_format::commit::Commit::Full(full) =
+            lunix_iface::crypto::CommitCodec::open_commit(
+                &**f.built.crypto.meta(),
+                CommitSeq(tip),
+                &tip_bytes,
+            )
+            .expect("tip")
+        else {
+            panic!("the tip is a FULL");
+        };
+        let run = *full.index_packs.first().expect("the tip names a run");
+        f.delete(&lunix_format::paths::index_run(run));
+        let r = f.check(&f.opts());
+        must_have(&r, code::BUCKET_MISSING_OBJECT);
+        exit2(&r);
+    }
+}
+
+#[test]
+fn bucket_flipped_pack_footer() {
+    for mode in ALL_MODES {
+        let f = BucketFix::dead(&spec(mode));
+        let pack = *f.built.known.packs.first().expect("a map pack");
+        let obj = f.get(&f.pack(pack));
+        let tail = &obj[obj.len() - 64..];
+        let footer_off = u64::from_le_bytes(tail[0..8].try_into().expect("8 bytes"));
+        f.flip(&f.pack(pack), usize::try_from(footer_off).expect("off") + 20);
+        let r = f.check(&f.opts());
+        assert!(
+            r.has(code::FOOTER_AUTH) || r.has(code::FOOTER_CORRUPT),
+            "{}",
+            r.render_text()
+        );
+        exit2(&r);
+    }
+}
+
+#[test]
+fn bucket_run_trailer_reserved_bytes_are_checked() {
+    // The trailer is not covered by run_hash: a flip in its reserved bytes
+    // is found by the trailer's own checks.
+    let f = BucketFix::dead(&spec(CryptoMode::Encrypted));
+    let tip = f.built.known.tip;
+    let tip_bytes = f.get(&f.commit(tip));
+    let lunix_format::commit::Commit::Full(full) = lunix_iface::crypto::CommitCodec::open_commit(
+        &**f.built.crypto.meta(),
+        CommitSeq(tip),
+        &tip_bytes,
+    )
+    .expect("tip") else {
+        panic!("the tip is a FULL");
+    };
+    let run = *full.index_packs.first().expect("the tip names a run");
+    let name = lunix_format::paths::index_run(run);
+    assert_eq!(f.check(&f.opts()).exit_code(), 0, "control");
+    let len = f.get(&name).len();
+    f.flip(&name, len - 7);
+    let r = f.check(&f.opts());
+    must_have(&r, code::BUCKET_RUN);
+    exit2(&r);
+}
+
+#[test]
+fn bucket_evidence_condemned_ids_are_expected_leftovers() {
+    let f = BucketFix::dead(&spec(CryptoMode::Encrypted));
+    let id = ObjId::new(0, 987_654).expect("id");
+    f.put(&f.seg(id), vec![0u8; 100]);
+    let line = |action: &str| {
+        format!(
+            "{{\"time\":1,\"action\":\"{action}\",\"kind\":\"segment\",\"id\":\"{:016x}\",\"bytes\":100,\"reason\":\"unreferenced\"}}\n",
+            id.raw()
+        )
+    };
+    f.put_evidence(1, &line("condemn"));
+    let r = f.check(&f.opts());
+    assert_eq!(r.exit_code(), 0, "{}", r.render_text());
+    assert!(!r.has(code::BUCKET_ORPHAN));
+    // A later pass un-condemned it: it is an orphan again.
+    f.put_evidence(2, &line("uncondemn"));
+    let r = f.check(&f.opts());
+    must_have(&r, code::BUCKET_ORPHAN);
+    assert_eq!(r.exit_code(), 1, "{}", r.render_text());
+}

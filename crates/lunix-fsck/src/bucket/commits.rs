@@ -32,6 +32,9 @@ pub(super) struct Root {
 pub(super) struct Chain {
     pub(super) tip_seq: CommitSeq,
     pub(super) tip_epoch: Epoch,
+    /// The oldest commit GC keeps: the lowest `chain_floor` a retained FULL
+    /// records (never above the window's own `chain_floor`).
+    pub(super) gc_floor: CommitSeq,
     /// The tip's FULL first, then every other retained root, newest first.
     pub(super) roots: Vec<Root>,
     pub(super) segments: HashSet<ObjId>,
@@ -117,18 +120,46 @@ fn finding(e: &ChainError) -> Finding {
     }
 }
 
+/// Why the history below `chain_floor` could not be followed: a commit that
+/// is there but cannot be read or does not decode (a missing one is the end
+/// of history, GC deleted what lies below its retained set).
+type Stopped = std::cell::RefCell<Option<Finding>>;
+
 /// The kinds of the history below `floor`, newest first, from the commit
-/// objects that still exist; the walk ends at the first one that does not.
+/// objects that still exist; the walk ends at the first one that does not
+/// exist. Any other failure is recorded in `stopped` and ends the walk too:
+/// what was seen is then not the whole history.
 fn kinds_below<'a>(
     store: &'a RemoteCommitStore,
     codec: &'a dyn CommitCodec,
     floor: CommitSeq,
+    stopped: &'a Stopped,
 ) -> impl Iterator<Item = (CommitSeq, lunix_format::commit::CommitKind)> + 'a {
     (0..floor.0).rev().map_while(move |q| {
         let seq = CommitSeq(q);
-        let bytes = store.get(seq).ok()?;
-        let commit = codec.open_commit(seq, &bytes).ok()?;
-        Some((seq, commit.kind()))
+        let bytes = match store.get(seq) {
+            Ok(b) => b,
+            Err(e) if e.kind() == ErrorKind::NotFound => return None,
+            Err(e) => {
+                *stopped.borrow_mut() = Some(Finding::new(
+                    code::IO,
+                    name(seq),
+                    format!("read a commit below chain_floor: {e}"),
+                ));
+                return None;
+            }
+        };
+        match codec.open_commit(seq, &bytes) {
+            Ok(c) => Some((seq, c.kind())),
+            Err(_) => {
+                *stopped.borrow_mut() = Some(Finding::new(
+                    code::COMMIT_BELOW_FLOOR,
+                    name(seq),
+                    "a commit below chain_floor does not authenticate",
+                ));
+                None
+            }
+        }
     })
 }
 
@@ -225,10 +256,20 @@ pub(super) fn load(cx: &Ctx<'_>, out: &mut Out) -> Option<Chain> {
         .rev()
         .filter(|(seq, _)| **seq <= v.newest_full)
         .map(|(seq, (c, _))| (*seq, c.kind()));
-    if let Some(expected) = expected_chain_floor(
-        window_kinds.chain(kinds_below(&store, codec, v.chain_floor)),
+    let stopped = Stopped::default();
+    let expected = expected_chain_floor(
+        window_kinds.chain(kinds_below(&store, codec, v.chain_floor, &stopped)),
         cx.opts.retain_last,
-    ) {
+    );
+    if let Some(why) = stopped.into_inner() {
+        // The history was cut short by a failure, not by GC: the answer
+        // above is about a truncated history and is not used.
+        out.push(why);
+        out.uncovered.push(
+            "chain_floor against retain_last: the history below the window could not be read; not judged"
+                .to_owned(),
+        );
+    } else if let Some(expected) = expected {
         let keep = cx.opts.retain_last.max(1);
         if v.chain_floor < expected {
             out.push(Finding::new(
@@ -292,9 +333,12 @@ pub(super) fn load(cx: &Ctx<'_>, out: &mut Out) -> Option<Chain> {
     }
 
     // GC keeps the FULLs below chain_floor down to the lowest chain_floor a
-    // retained FULL records. They are roots too; a missing or unlinked one
-    // ends the walk (GC deleted it). Commits further down are isolated
-    // leftovers, not roots and not orphans.
+    // retained FULL records. They are roots too: every seq down to that
+    // floor is inside GC's retained set, so a missing, unreadable or
+    // unlinked commit there is a lost or spliced root, never "GC deleted it"
+    // (the live-race rule may still excuse a 404 of a lease that is live).
+    // Commits further down are isolated leftovers, not roots and not
+    // orphans.
     let mut child = v.chain_floor_common;
     let mut seq = v.chain_floor;
     while seq > gc_floor {
@@ -304,7 +348,14 @@ pub(super) fn load(cx: &Ctx<'_>, out: &mut Out) -> Option<Chain> {
         seq = below;
         let bytes = match store.get(seq) {
             Ok(b) => b,
-            Err(e) if e.kind() == ErrorKind::NotFound => break,
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                out.push(Finding::new(
+                    code::COMMIT_MISSING,
+                    name(seq),
+                    "a commit inside GC's retained set below chain_floor is missing from the bucket: its map root is not walked",
+                ));
+                break;
+            }
             Err(e) => {
                 out.push(Finding::new(
                     code::IO,
@@ -323,6 +374,11 @@ pub(super) fn load(cx: &Ctx<'_>, out: &mut Out) -> Option<Chain> {
             break;
         };
         if check_child(c.common(), &codec.object_hash(&bytes), &child).is_err() {
+            out.push(Finding::new(
+                code::CHAIN_BROKEN,
+                name(seq),
+                "a commit inside GC's retained set below chain_floor does not link to the commit above it: its map root is not walked",
+            ));
             break;
         }
         child = *c.common();
@@ -338,6 +394,7 @@ pub(super) fn load(cx: &Ctx<'_>, out: &mut Out) -> Option<Chain> {
     Some(Chain {
         tip_seq: v.tip.seq,
         tip_epoch: v.tip_epoch(),
+        gc_floor,
         roots,
         segments,
         packs,

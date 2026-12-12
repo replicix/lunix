@@ -12,7 +12,9 @@
 //!   a local file;
 //! * an **inventory** record in state `evicted` without a usable sidecar says
 //!   the segment is in the bucket; its entries cannot be resolved locally, so
-//!   they are left out of the resolution and the ratios are not reported;
+//!   they are left out of the resolution and the ratios are not reported (and
+//!   the index entries that hint at it are not judged; every other local
+//!   check runs as for a store-role volume);
 //! * neither: `missing_local`, a warning (the bucket may still hold it; that
 //!   is `fsck --bucket`'s question).
 //!
@@ -30,11 +32,13 @@ use lunix_cache::slab::CACHE_DIR;
 use lunix_cache::tier::footer::{open_footer, Footer};
 use lunix_format::local::Tier;
 use lunix_format::segment::ContainerKind;
-use lunix_format::ObjId;
+use lunix_format::{ChunkId, ObjId};
+use lunix_iface::index::ChunkIndex;
 
 use crate::code;
 use crate::containers::Container;
 use crate::facts::Facts;
+use crate::indexcheck::IndexView;
 use crate::report::{Finding, Sink};
 use crate::session::Session;
 
@@ -95,12 +99,13 @@ fn read(s: &Session) -> Evicted {
 }
 
 /// What [`apply`] found, for the checks that read the disk's segments.
-#[derive(Clone, Copy, Default, Debug)]
+#[derive(Clone, Default, Debug)]
 pub(crate) struct Applied {
-    /// Some segment a retained map names is not on disk (evicted or missing).
-    pub(crate) absent: bool,
-    /// Some of them have no footer to check against.
-    pub(crate) without_footer: bool,
+    /// Segments a retained map names that are not on disk (evicted or
+    /// missing), with a sidecar stand-in or not.
+    pub(crate) absent: HashSet<ObjId>,
+    /// Those of them with no footer to check against.
+    pub(crate) without_footer: HashSet<ObjId>,
 }
 
 /// Applies the cache role between the map walk and the resolution: every
@@ -127,6 +132,7 @@ pub(crate) fn apply(s: &Session, sink: &mut Sink, facts: &mut Facts) -> Applied 
     }
     let evicted = read(s);
     let mut dropped: HashSet<ObjId> = HashSet::new();
+    let absent = wanted.iter().copied().collect::<HashSet<ObjId>>();
     for seg in wanted {
         if let Some(f) = evicted.footers.get(&seg) {
             facts.segments.insert(seg, Container::from_footer(0, f));
@@ -163,7 +169,69 @@ pub(crate) fn apply(s: &Session, sink: &mut Sink, facts: &mut Facts) -> Applied 
     );
     facts.walk = Some(walk);
     Applied {
-        absent: true,
-        without_footer: !dropped.is_empty(),
+        absent,
+        without_footer: dropped,
+    }
+}
+
+/// `index_extra` and `index_stale` as `indexcheck::compare` counts them, for
+/// the entries of segments that are on disk or have a footer stand-in. An
+/// entry whose hint names a segment in `skip` (absent with no footer to check
+/// it against) is not judged: the segment is in the bucket.
+pub(crate) fn index_residual(
+    view: &IndexView,
+    facts: &Facts,
+    skip: &HashSet<ObjId>,
+    sink: &mut Sink,
+) {
+    let mut ids: Vec<ChunkId> = facts
+        .segments
+        .values()
+        .filter(|c| c.good)
+        .flat_map(|c| c.exts.iter().map(|e| e.id))
+        .collect();
+    ids.sort_unstable();
+    ids.dedup();
+    let (mut stale, mut extra) = (0u64, 0u64);
+    let mut first_stale: Option<String> = None;
+    let read = view.idx.iter_entries(&mut |e| {
+        if skip.contains(&e.hint.seg) {
+            return;
+        }
+        let at_hint = facts.segments.get(&e.hint.seg).is_some_and(|c| {
+            c.good
+                && c.find(e.hint.off)
+                    .is_some_and(|x| x.id == e.id && x.clen == e.hint.clen)
+        });
+        if at_hint {
+            return;
+        }
+        if ids.binary_search(&e.id).is_err() {
+            extra += 1;
+        } else {
+            stale += 1;
+            first_stale.get_or_insert_with(|| format!("{}", e.id));
+        }
+    });
+    // The index that cannot be iterated is `compare`'s finding.
+    if read.is_err() {
+        return;
+    }
+    if stale > 0 {
+        sink.push(Finding::new(
+            code::INDEX_STALE,
+            "index/",
+            format!(
+                "{stale} entries name a copy that is not at that location (first id {})",
+                first_stale.unwrap_or_default()
+            ),
+        ));
+    }
+    if extra > 0 {
+        sink.push(Finding::new(
+            code::INDEX_EXTRA,
+            "index/",
+            format!("{extra} entries are for chunks no segment holds"),
+        ));
     }
 }

@@ -14,6 +14,7 @@ use lunix_cache::tier::footer::parse_trailer;
 use lunix_format::segment::{ContainerKind, TRAILER_LEN};
 use lunix_format::{CryptoMode, ObjId};
 use lunix_fsck::code;
+use lunix_iface::store::GcStateStore;
 
 fn set_json(b: &Built, key: &str, value: serde_json::Value) {
     let mut v: serde_json::Value = serde_json::from_slice(&b.read("volume.json")).expect("json");
@@ -164,4 +165,104 @@ fn fsck_cache_role_a_damaged_sidecar_does_not_count() {
     std::fs::write(&path, bytes).expect("damage");
     let r = b.fsck(&b.opts());
     assert!(r.has(code::MISSING_LOCAL), "{}", r.render_text());
+}
+
+/// Every file below `dir` with its bytes (a directory as an empty marker).
+fn snapshot(dir: &std::path::Path) -> std::collections::BTreeMap<String, Vec<u8>> {
+    fn walk(base: &std::path::Path, dir: &std::path::Path, out: &mut std::collections::BTreeMap<String, Vec<u8>>) {
+        for e in std::fs::read_dir(dir).expect("read dir") {
+            let e = e.expect("entry");
+            let rel = e.path().strip_prefix(base).expect("below").display().to_string();
+            if e.file_type().expect("type").is_dir() {
+                out.insert(format!("{rel}/"), Vec::new());
+                walk(base, &e.path(), out);
+            } else {
+                out.insert(rel, std::fs::read(e.path()).expect("read"));
+            }
+        }
+    }
+    let mut out = std::collections::BTreeMap::new();
+    walk(dir, dir, &mut out);
+    out
+}
+
+#[test]
+fn fsck_cache_role_writes_nothing_to_the_local_tree() {
+    for (sidecar, inventory) in [(false, true), (true, false), (true, true)] {
+        let b = cache_volume(CryptoMode::Encrypted);
+        evict(&b, victim(&b), &Evict { sidecar, inventory });
+        let before = snapshot(&b.dir);
+        assert!(before.len() > 5, "a real tree: {}", before.len());
+        let r = b.fsck(&b.deep());
+        assert_eq!(r.exit_code(), 0, "{}", r.render_text());
+        assert_eq!(
+            snapshot(&b.dir),
+            before,
+            "sidecar {sidecar} inventory {inventory}: fsck wrote"
+        );
+    }
+}
+
+#[test]
+fn fsck_cache_role_still_decodes_gc_files_and_judges_the_index_while_evicted() {
+    // A corrupt condemned list is a warning on a store-role volume; with a
+    // segment evicted it still is (the GC checks that read no segment run).
+    let b = cache_volume(CryptoMode::Encrypted);
+    evict(
+        &b,
+        victim(&b),
+        &Evict {
+            sidecar: false,
+            inventory: true,
+        },
+    );
+    let vol = b.open_store();
+    vol.store_condemned(&lunix_format::gcfile::Condemned {
+        body_ver: 1,
+        body: vec![9, 0, 0, 0, 1],
+    })
+    .expect("store");
+    drop(vol);
+    let r = b.fsck(&b.opts());
+    assert!(r.has(code::CONDEMNED_INVALID), "{}", r.render_text());
+    assert!(!r.has(code::GC_LIVENESS), "{}", r.render_text());
+}
+
+/// An index entry for a chunk no segment holds, hinted at a resident segment.
+fn add_extra_index_entry(b: &Built, resident: ObjId) {
+    use lunix_iface::index::ChunkIndex;
+    use lunix_iface::store::VolumeDir;
+    let store = b.open_store();
+    let idx = lunix_index::LsmIndex::open(&b.dir, store.ids(), b.spec.id_len).expect("index");
+    idx.insert(
+        lunix_format::ChunkId([0xAB; 32]),
+        lunix_format::Hint {
+            seg: resident,
+            off: 1,
+            clen: 1,
+        },
+    )
+    .expect("insert");
+    idx.persist(*b.known.segments.last().expect("segment"))
+        .expect("persist");
+}
+
+#[test]
+fn fsck_cache_role_judges_the_index_entries_of_resident_segments_while_evicted() {
+    let b = cache_volume(CryptoMode::Encrypted);
+    let resident = *b.known.segments.last().expect("segment");
+    assert_ne!(resident, victim(&b));
+    add_extra_index_entry(&b, resident);
+    let control = b.fsck(&b.opts());
+    assert!(control.has(code::INDEX_EXTRA), "{}", control.render_text());
+    evict(
+        &b,
+        victim(&b),
+        &Evict {
+            sidecar: false,
+            inventory: true,
+        },
+    );
+    let r = b.fsck(&b.opts());
+    assert!(r.has(code::INDEX_EXTRA), "{}", r.render_text());
 }

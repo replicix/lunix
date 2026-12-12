@@ -164,7 +164,7 @@ pub(crate) fn check(s: &Session, sink: &mut Sink, facts: &mut Facts) {
             format!("created_at of commit {at} is below its parent's"),
         ));
     }
-    epoch_pin(s, sink, tip_epoch);
+    epoch_pin(s, sink, facts, tip_epoch);
     chain.reverse();
     facts.chain_ok = complete;
     facts.retained = chain;
@@ -257,10 +257,18 @@ pub(crate) fn check(s: &Session, sink: &mut Sink, facts: &mut Facts) {
 /// a pin above the tip's epoch means this host has seen a newer owner than
 /// the chain shows, so the chain is older than what was attached before
 /// (attach refuses it as `EpochBelowPin`). A pins file that does not decode
-/// is the state check's finding, not this one.
-fn epoch_pin(s: &Session, sink: &mut Sink, tip_epoch: u64) {
-    let Ok(bytes) = std::fs::read(s.dir.join(lpath::state_pins())) else {
-        return;
+/// is the state check's finding, not this one; so is a read error, and the
+/// comparison is then said to be not made.
+fn epoch_pin(s: &Session, sink: &mut Sink, facts: &mut Facts, tip_epoch: u64) {
+    let bytes = match std::fs::read(s.dir.join(lpath::state_pins())) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+        Err(_) => {
+            facts
+                .uncovered
+                .push("epoch_below_pin: state/pins cannot be read; the pin is not compared with the chain".to_owned());
+            return;
+        }
     };
     let Ok(file) = LocalPinsFile::decode(&bytes) else {
         return;

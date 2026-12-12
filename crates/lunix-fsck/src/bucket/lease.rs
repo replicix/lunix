@@ -21,10 +21,17 @@ pub(super) struct LeaseView {
     pub(super) epoch: Option<Epoch>,
 }
 
+/// Whether the owner may be running GC: the lease is not released and its
+/// deadline is not past. An unreadable clock says nothing is live (a made-up
+/// time would excuse every loss).
+fn is_live(released: bool, deadline: TimeMs, now: Option<TimeMs>) -> bool {
+    !released && now.is_some_and(|n| n.0 <= deadline.0)
+}
+
 pub(super) fn read(
     cx: &Ctx<'_>,
     chain_epoch: Option<Epoch>,
-    now: TimeMs,
+    now: Option<TimeMs>,
     out: &mut Out,
 ) -> LeaseView {
     let bytes = match cx.rd.get(&lunix_format::paths::lease(), LEASE_GET_CAP) {
@@ -43,13 +50,31 @@ pub(super) fn read(
         }
     };
     let meta = cx.crypto.meta();
-    // Without a verified chain there is no epoch to be fresh against.
-    let fresh = chain_epoch.unwrap_or(Epoch(0));
+    // Without a verified chain the local copy's `max_epoch` is the epoch to
+    // be fresh against, and the lease is never taken as live: nothing is
+    // known to excuse a 404 with.
+    let verified = chain_epoch.is_some();
+    let fresh = chain_epoch.unwrap_or(Epoch(cx.opts.max_epoch));
+    if !verified {
+        out.uncovered.push(
+            "lease: no verified chain; its freshness is judged against max_epoch and it is not taken as live (no loss is excused as a race)"
+                .to_owned(),
+        );
+    }
     match meta.open_lease_fresh(&bytes, fresh) {
-        Ok(l) => LeaseView {
-            live: !l.released && now.0 <= l.deadline.0,
-            epoch: Some(l.epoch),
-        },
+        Ok(l) => {
+            if now.is_none() {
+                out.push(Finding::new(
+                    code::IO,
+                    "lease",
+                    "the system clock cannot be read: whether the lease is live is unknown, so no loss is excused as a race",
+                ));
+            }
+            LeaseView {
+                live: verified && is_live(l.released, l.deadline, now),
+                epoch: Some(l.epoch),
+            }
+        }
         Err(e) if e.kind() == ErrorKind::Refused => {
             match meta.open_lease(&bytes) {
                 Ok(l) => out.push(Finding::new(
@@ -68,5 +93,23 @@ pub(super) fn read(
             out.push(Finding::new(code::LEASE_AUTH, "lease", format!("{e}")));
             LeaseView::default()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_lease_is_live_until_released_or_past_its_deadline() {
+        let t = |ms| Some(TimeMs(ms));
+        assert!(is_live(false, TimeMs(10), t(10)));
+        assert!(!is_live(false, TimeMs(10), t(11)));
+        assert!(!is_live(true, TimeMs(10), t(5)));
+    }
+
+    #[test]
+    fn an_unreadable_clock_is_never_live() {
+        assert!(!is_live(false, TimeMs(u64::MAX), None));
     }
 }

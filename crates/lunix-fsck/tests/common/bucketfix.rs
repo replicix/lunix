@@ -17,7 +17,7 @@ use lunix_format::lease::Lease;
 use lunix_format::paths;
 use lunix_format::{CommitSeq, Epoch, ObjId, TimeMs, VolumeUuid};
 use lunix_fsck::{check_bucket, BucketOptions, Report};
-use lunix_iface::crypto::CommitCodec;
+use lunix_iface::crypto::{CommitCodec, MetaCodec};
 use lunix_iface::gc::DeleteFence;
 use lunix_s3::{Backend, BackendConfig, Lane};
 use lunix_s3fault::{Bucket, OpKind};
@@ -171,6 +171,24 @@ impl BucketFix {
 
     pub fn commit(&self, seq: u64) -> String {
         paths::commit(CommitSeq(seq))
+    }
+
+    /// Puts the sealed evidence object of pass `pass` whose body is `lines`.
+    pub fn put_evidence(&self, pass: u64, lines: &str) {
+        let name = paths::gc_pass(pass).expect("pass name");
+        let mut body = Vec::new();
+        lunix_format::gcfile::GcPassBody {
+            bytes: lines.as_bytes().to_vec(),
+        }
+        .encode(&mut body)
+        .expect("encode body");
+        let sealed = self
+            .built
+            .crypto
+            .meta()
+            .seal(lunix_format::ObjectKind::Gc, &name, &body)
+            .expect("seal evidence");
+        self.put(&name, sealed);
     }
 
     /// A volume whose lease is released: nobody is running GC.

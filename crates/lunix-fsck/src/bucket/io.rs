@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use lunix_iface::{Error, ErrorKind};
-use lunix_s3::{Backend, ListPage, ReadClass};
+use lunix_s3::{Backend, ListPage, ObjectKey, ReadClass};
 
 use crate::code;
 use crate::report::Finding;
@@ -66,10 +66,27 @@ impl<'a> Reader<'a> {
     /// The whole object `rel`, at most `cap` bytes.
     pub(super) fn get(&self, rel: &str, cap: u64) -> Result<Vec<u8>, Error> {
         let key = self.backend.volume_key(rel)?;
+        self.fetch(&key, cap)
+    }
+
+    /// One whole-object GET, counted and paced: every GET of the check goes
+    /// through here.
+    fn fetch(&self, key: &ObjectKey, cap: u64) -> Result<Vec<u8>, Error> {
         self.count();
-        let got = self.backend.get(&key, cap)?;
+        let got = self.backend.get(key, cap)?;
         self.pace(u64::try_from(got.body.len()).unwrap_or(u64::MAX));
         Ok(got.body.to_vec())
+    }
+
+    /// The family keyring of `family`, at most `cap` bytes (it lives beside
+    /// the volumes, not under one).
+    pub(super) fn keyring(
+        &self,
+        family: &lunix_format::FamilyId,
+        cap: u64,
+    ) -> Result<Vec<u8>, Error> {
+        let key = self.backend.keyring_key(family)?;
+        self.fetch(&key, cap)
     }
 
     /// Exactly the bytes of `range` of object `rel`.
