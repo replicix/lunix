@@ -1,8 +1,10 @@
 //! `SwitchHalf` (M16 design 3.3, M4): unarmed it never vouches, admits or
-//! deletes; a mark spanning an arm or a swap reads `Before`; a swap is made by
-//! `drain` and never joins.
+//! deletes; a mark spanning an arm or a swap reads `Before`; the collector's
+//! `ports` call adopts a stored half and makes the swap, and never joins; the
+//! admit gate and the stop's drop proof.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::ThreadId;
 use std::time::Duration;
@@ -48,6 +50,11 @@ struct Fake {
     results: Mutex<Vec<Drained>>,
     admits: AtomicUsize,
     dropped_on: Arc<Mutex<Vec<ThreadId>>>,
+    /// The next `admit` signals that it is inside the half and waits for the
+    /// release.
+    park: Mutex<Option<(Sender<()>, Receiver<()>)>>,
+    /// Run by the next `drain`, on the caller's thread.
+    on_drain: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl Fake {
@@ -57,6 +64,8 @@ impl Fake {
             results: Mutex::new(Vec::new()),
             admits: AtomicUsize::new(0),
             dropped_on: Arc::clone(dropped_on),
+            park: Mutex::new(None),
+            on_drain: Mutex::new(None),
         })
     }
 
@@ -118,6 +127,11 @@ impl RemoteHalf for Fake {
     fn admit(&self, _obj: ObjectRef, _i: &Inputs) -> Admit {
         self.note("admit");
         self.admits.fetch_add(1, Ordering::SeqCst);
+        let parked = self.park.lock().expect("park").take();
+        if let Some((entered, release)) = parked {
+            entered.send(()).expect("the test listens");
+            release.recv().expect("the test releases");
+        }
         Admit::Queued
     }
     fn token_epoch(&self) -> Epoch {
@@ -158,6 +172,10 @@ impl RemoteHalf for Fake {
     }
     fn drain(&self) -> Vec<Drained> {
         self.note("drain");
+        let hook = self.on_drain.lock().expect("hook").take();
+        if let Some(h) = hook {
+            h();
+        }
         std::mem::take(&mut *self.results.lock().expect("results"))
     }
     fn finish_segment(&self, _s: SegId) -> lunix_iface::Result<u64> {
@@ -303,6 +321,7 @@ fn an_armed_half_gets_every_call() {
     let (_c, sw, d) = rig();
     let f = Fake::new(&d);
     sw.arm(set(&f, Duration::ZERO)).expect("arms");
+    assert!(sw.ports().is_some(), "the collector adopts the half");
     let obj = ObjectRef::Segment(seg(1));
     sw.config();
     sw.source_reads();
@@ -338,7 +357,8 @@ fn an_armed_half_gets_every_call() {
 }
 
 /// A mark that began while the half was unarmed never vouches, although the
-/// half itself would call it `AfterEpochConfirmed`.
+/// half itself would call it `AfterEpochConfirmed`; so does one that began
+/// after `arm` stored the set but before the collector adopted it (M2).
 #[test]
 fn mark_spanning_arm_never_vouches_or_admits() {
     let (clock, sw, d) = rig();
@@ -348,12 +368,31 @@ fn mark_spanning_arm_never_vouches_or_admits() {
     clock.advance(Duration::from_secs(50));
     let f = Fake::new(&d);
     sw.arm(set(&f, Duration::ZERO)).expect("arms");
-    let at = sw.confirmed_at().expect("armed");
-    assert!(at >= clock.monotonic(), "sampled at the arm, not earlier");
+    clock.advance(Duration::from_secs(1));
+    let stored = clock.monotonic();
+    assert_eq!(
+        sw.mark_start(stored),
+        MarkStart::Before,
+        "stored, not adopted: the closed form"
+    );
+    assert_eq!(
+        sw.admit(ObjectRef::Segment(seg(1)), &inputs()),
+        Admit::Later
+    );
+    assert_eq!(f.admits.load(Ordering::SeqCst), 0);
+    clock.advance(Duration::from_secs(1));
+    assert!(sw.ports().is_some(), "the collector adopts it");
+    let at = sw.confirmed_at().expect("adopted");
+    assert!(at >= clock.monotonic(), "sampled at the adoption, not earlier");
     assert_eq!(
         sw.mark_start(began),
         MarkStart::Before,
         "a mark that began before the arm"
+    );
+    assert_eq!(
+        sw.mark_start(stored),
+        MarkStart::Before,
+        "a mark that began after the arm and before the adoption"
     );
     assert_eq!(sw.marks_after(), 0);
     clock.advance(Duration::from_secs(1));
@@ -381,6 +420,7 @@ fn the_confirm_instant_is_never_earlier_than_the_sets() {
     let f = Fake::new(&d);
     let later = clock.monotonic() + Duration::from_secs(500);
     sw.arm(set(&f, later)).expect("arms");
+    assert!(sw.ports().is_some());
     assert_eq!(sw.confirmed_at(), Some(later));
     assert_eq!(sw.mark_start(clock.monotonic()), MarkStart::Before);
     clock.advance(Duration::from_secs(500));
@@ -395,15 +435,18 @@ fn mark_spanning_swap_is_before() {
     let (clock, sw, d) = rig();
     let a = Fake::new(&d);
     sw.arm(set(&a, Duration::ZERO)).expect("arms");
+    assert!(sw.ports().is_some());
     clock.advance(Duration::from_secs(5));
     let began = clock.monotonic();
     assert_eq!(sw.mark_start(began), MarkStart::AfterEpochConfirmed);
     clock.advance(Duration::from_secs(5));
     let b = Fake::new(&d);
     assert!(sw.offer(set(&b, Duration::ZERO)).expect("offers").is_none());
-    // Nothing changes until the collector drains.
-    assert_eq!(sw.mark_start(began), MarkStart::AfterEpochConfirmed);
+    // Nothing changes until the collector's next call, and a drain in
+    // between does not swap (the view of the running call keeps its half).
     sw.drain();
+    assert_eq!(sw.mark_start(began), MarkStart::AfterEpochConfirmed);
+    assert!(sw.ports().is_some());
     assert_eq!(
         sw.mark_start(began),
         MarkStart::Before,
@@ -444,6 +487,7 @@ fn swap_never_joins_under_the_coordinator_mutex() {
         settle: Settle::Deleted,
     });
     sw.arm(set(&a, Duration::ZERO)).expect("arms");
+    assert!(sw.ports().is_some());
     let b = Fake::new(&d);
     drop(a);
     // `a` lives on in the switch only.
@@ -453,6 +497,7 @@ fn swap_never_joins_under_the_coordinator_mutex() {
     );
     sw.offer(set(&b, Duration::ZERO)).expect("offers");
     let collector = std::thread::current().id();
+    assert!(sw.ports().is_some(), "the collector's call swaps");
     let got = sw.drain();
     assert_eq!(
         got.len(),
@@ -489,6 +534,7 @@ fn closed_admits_queue_nothing() {
     let (_c, sw, d) = rig();
     let f = Fake::new(&d);
     sw.arm(set(&f, Duration::ZERO)).expect("arms");
+    assert!(sw.ports().is_some());
     let obj = ObjectRef::Segment(seg(1));
     assert_eq!(sw.admit(obj, &inputs()), Admit::Queued);
     sw.close_admits();
@@ -501,7 +547,7 @@ fn closed_admits_queue_nothing() {
     // The new half after a swap admits again.
     let b = Fake::new(&d);
     sw.offer(set(&b, Duration::ZERO)).expect("offers");
-    sw.drain();
+    assert!(sw.ports().is_some());
     assert_eq!(sw.admit(obj, &inputs()), Admit::Queued);
 }
 
@@ -512,6 +558,7 @@ fn shutdown_unarms_for_good() {
     let (_c, sw, d) = rig();
     let a = Fake::new(&d);
     sw.arm(set(&a, Duration::ZERO)).expect("arms");
+    assert!(sw.ports().is_some());
     let obj = ObjectRef::Segment(seg(1));
     assert_eq!(
         sw.admit(obj, &inputs()),
@@ -539,10 +586,185 @@ fn shutdown_unarms_for_good() {
     assert_eq!(d.lock().expect("dropped").len(), 1);
 }
 
-/// A stop settles the half's results into the switch (the reaper is idle, so
-/// they are all there); the collector's next `drain` returns them, once.
+
+/// M1: `close_admits` does not return while an admit is inside the half, and
+/// no admit reaches the half after it returned.
 #[test]
-fn settled_results_wait_in_the_switch_for_the_collector() {
+fn close_admits_waits_for_an_admit_inside_the_half() {
+    let (_c, sw, d) = rig();
+    let f = Fake::new(&d);
+    let (entered_tx, entered_rx) = channel();
+    let (release_tx, release_rx) = channel();
+    *f.park.lock().expect("park") = Some((entered_tx, release_rx));
+    sw.arm(set(&f, Duration::ZERO)).expect("arms");
+    assert!(sw.ports().is_some());
+    let obj = ObjectRef::Segment(seg(1));
+    let admitter = {
+        let sw = Arc::clone(&sw);
+        std::thread::spawn(move || sw.admit(obj, &inputs()))
+    };
+    entered_rx
+        .recv_timeout(Duration::from_secs(30))
+        .expect("the admit is inside the half");
+    let (done_tx, done_rx) = channel();
+    let closer = {
+        let sw = Arc::clone(&sw);
+        std::thread::spawn(move || {
+            sw.close_admits();
+            done_tx.send(()).expect("the test listens");
+        })
+    };
+    assert!(
+        done_rx.recv_timeout(Duration::from_millis(300)).is_err(),
+        "close_admits returned while an admit was inside the half"
+    );
+    release_tx.send(()).expect("releases");
+    done_rx
+        .recv_timeout(Duration::from_secs(30))
+        .expect("the close returns once the admit left");
+    assert_eq!(admitter.join().expect("admitter"), Admit::Queued);
+    closer.join().expect("closer");
+    assert_eq!(sw.admit(obj, &inputs()), Admit::Later);
+    assert_eq!(
+        f.admits.load(Ordering::SeqCst),
+        1,
+        "no admit reached the half after the close"
+    );
+}
+
+/// M1: a half stored or offered before the close and adopted after it never
+/// admits (the stop's close covers a collector that has not adopted yet).
+#[test]
+fn a_half_waiting_at_the_close_is_born_closed() {
+    let (_c, sw, d) = rig();
+    let a = Fake::new(&d);
+    let obj = ObjectRef::Segment(seg(1));
+    sw.arm(set(&a, Duration::ZERO)).expect("arms");
+    sw.close_admits();
+    assert!(sw.ports().is_some(), "adopted");
+    assert_eq!(sw.admit(obj, &inputs()), Admit::Later, "stored, then closed");
+    let b = Fake::new(&d);
+    sw.offer(set(&b, Duration::ZERO)).expect("offers");
+    sw.close_admits();
+    assert!(sw.ports().is_some(), "swapped");
+    assert_eq!(sw.admit(obj, &inputs()), Admit::Later, "offered, then closed");
+    assert_eq!(a.admits.load(Ordering::SeqCst), 0);
+    assert_eq!(b.admits.load(Ordering::SeqCst), 0);
+    // An offer after the close is the rebuild's new half: it admits.
+    let c = Fake::new(&d);
+    sw.offer(set(&c, Duration::ZERO)).expect("offers");
+    assert!(sw.ports().is_some());
+    assert_eq!(sw.admit(obj, &inputs()), Admit::Queued);
+}
+
+/// M1: the stop's drop proof. With nobody else holding the half it is dropped
+/// on the caller's thread; with an admit still inside it the proof fails (the
+/// stop then answers not idle) and the holder drops it.
+#[test]
+fn the_stop_proves_the_half_was_dropped() {
+    let (_c, sw, d) = rig();
+    let a = Fake::new(&d);
+    sw.arm(set(&a, Duration::ZERO)).expect("arms");
+    assert!(sw.ports().is_some());
+    drop(a);
+    let gone = sw.shutdown();
+    assert_eq!(gone.len(), 1, "state exists: a half goes");
+    assert!(gone.drop_proven(Duration::from_secs(5)));
+    assert_eq!(
+        d.lock().expect("dropped").clone(),
+        vec![std::thread::current().id()],
+        "dropped by the stop"
+    );
+
+    let (_c, sw, d) = rig();
+    let f = Fake::new(&d);
+    let (entered_tx, entered_rx) = channel();
+    let (release_tx, release_rx) = channel();
+    *f.park.lock().expect("park") = Some((entered_tx, release_rx));
+    sw.arm(set(&f, Duration::ZERO)).expect("arms");
+    assert!(sw.ports().is_some());
+    drop(f);
+    let admitter = {
+        let sw = Arc::clone(&sw);
+        std::thread::spawn(move || {
+            let r = sw.admit(ObjectRef::Segment(seg(1)), &inputs());
+            (r, std::thread::current().id())
+        })
+    };
+    entered_rx
+        .recv_timeout(Duration::from_secs(30))
+        .expect("the admit is inside the half");
+    let gone = sw.shutdown();
+    assert_eq!(gone.len(), 1, "state exists: a half goes");
+    assert!(
+        !gone.drop_proven(Duration::from_millis(100)),
+        "a half an admit still holds was proven dropped"
+    );
+    assert!(d.lock().expect("dropped").is_empty(), "nothing dropped yet");
+    release_tx.send(()).expect("releases");
+    let (_, id) = admitter.join().expect("admitter");
+    assert_eq!(
+        d.lock().expect("dropped").clone(),
+        vec![id],
+        "the holder dropped it last"
+    );
+}
+
+/// SHOULD 1: the old half of a swap is retired only after its last results
+/// are drained, so a driver that takes and drops the retired halves while the
+/// collector drains never leaves the collector the last holder.
+#[test]
+fn the_collector_never_drops_the_swapped_half() {
+    let (_c, sw, d) = rig();
+    let a = Fake::new(&d);
+    sw.arm(set(&a, Duration::ZERO)).expect("arms");
+    assert!(sw.ports().is_some());
+    let driver_ids = Arc::new(Mutex::new(Vec::new()));
+    {
+        let (sw2, ids) = (Arc::clone(&sw), Arc::clone(&driver_ids));
+        *a.on_drain.lock().expect("hook") = Some(Box::new(move || {
+            // The driver takes and drops what is retired right now.
+            let got = std::thread::spawn(move || {
+                let r = sw2.take_retired();
+                let n = r.len();
+                drop(r);
+                (n, std::thread::current().id())
+            })
+            .join()
+            .expect("the driver thread");
+            ids.lock().expect("ids").push(got);
+        }));
+    }
+    drop(a);
+    let b = Fake::new(&d);
+    sw.offer(set(&b, Duration::ZERO)).expect("offers");
+    let collector = std::thread::current().id();
+    assert!(sw.ports().is_some(), "the swap");
+    assert_eq!(
+        driver_ids.lock().expect("ids").len(),
+        1,
+        "state exists: the old half drained its last results in the swap"
+    );
+    assert!(
+        !d.lock().expect("dropped").contains(&collector),
+        "the collector dropped the swapped half"
+    );
+    let retired = sw.take_retired();
+    assert_eq!(retired.len(), 1, "the half is retired after the drain");
+    let driver = std::thread::spawn(move || {
+        drop(retired);
+        std::thread::current().id()
+    })
+    .join()
+    .expect("the driver thread");
+    assert_eq!(d.lock().expect("dropped").clone(), vec![driver]);
+}
+
+/// SHOULD 2: a swap's last results wait for the collector's next `drain`; a
+/// stop drops what the collector never took (the condemned list settles it at
+/// the next tenure).
+#[test]
+fn a_swaps_last_results_wait_for_the_next_drain() {
     let (_c, sw, d) = rig();
     let a = Fake::new(&d);
     a.results.lock().expect("results").push(Drained {
@@ -550,20 +772,24 @@ fn settled_results_wait_in_the_switch_for_the_collector() {
         settle: Settle::Deleted,
     });
     sw.arm(set(&a, Duration::ZERO)).expect("arms");
-    sw.settle();
-    assert!(
-        a.results.lock().expect("results").is_empty(),
-        "the half's results were not taken"
-    );
-    let got = sw.drain();
-    assert_eq!(got.len(), 1, "the collector gets what the stop took");
+    assert!(sw.ports().is_some());
+    let b = Fake::new(&d);
+    sw.offer(set(&b, Duration::ZERO)).expect("offers");
+    assert!(sw.ports().is_some());
+    assert_eq!(sw.drain().len(), 1, "the collector gets what the swap took");
     assert!(sw.drain().is_empty(), "once");
-    // A result that waits when the switch is shut down is dropped with it.
-    a.results.lock().expect("results").push(Drained {
+    a.results.lock().expect("results").clear();
+    let c = Fake::new(&d);
+    c.results.lock().expect("results").push(Drained {
         obj: ObjectRef::Segment(seg(5)),
         settle: Settle::Deleted,
     });
-    sw.settle();
+    sw.offer(set(&c, Duration::ZERO)).expect("offers");
+    b.results.lock().expect("results").push(Drained {
+        obj: ObjectRef::Segment(seg(6)),
+        settle: Settle::Deleted,
+    });
+    assert!(sw.ports().is_some());
     drop(sw.shutdown());
-    assert!(sw.drain().is_empty());
+    assert!(sw.drain().is_empty(), "the stop dropped the undrained result");
 }

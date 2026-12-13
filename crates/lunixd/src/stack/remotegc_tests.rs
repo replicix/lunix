@@ -51,6 +51,23 @@ fn wait_armed(a: &BackendAttached) -> Arc<lunix_sync::reap::switch::SwitchHalf> 
     half
 }
 
+/// The collector's first call adopts a stored half (the test volume has no
+/// background ticks: a cut steps the collector).
+fn wait_adopted(a: &BackendAttached, half: &lunix_sync::reap::switch::SwitchHalf) {
+    let t0 = Instant::now();
+    while !half.is_adopted() {
+        assert!(
+            t0.elapsed() < Duration::from_secs(60),
+            "the collector never adopted the half"
+        );
+        a.stack
+            .engine
+            .commit_now(true)
+            .expect("a cut steps the collector");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
 /// What the ublk layer does at a detach: the engine's quiesce, with a release.
 fn quiesce_release(stack: &VolumeStack) {
     let sh = stack.remote.as_ref().expect("remote").shared();
@@ -110,8 +127,9 @@ fn the_driver_arms_in_order_and_registers_its_stops() {
     );
     assert!(at(StopStage::Driver) < at(StopStage::Reaper), "{stages:?}");
     assert_eq!(sh.reapers().len(), 1);
+    wait_adopted(&a, &half);
     assert!(
-        half.confirmed_at().expect("armed") >= a.confirmed_at,
+        half.confirmed_at().expect("adopted") >= a.confirmed_at,
         "the half's confirm is never earlier than the EPOCH confirm"
     );
     assert!(sh.pre_release(Duration::from_secs(20)), "the stop is idle");
@@ -254,7 +272,7 @@ fn crashpoints_forward_to_the_cache_and_mutate_is_never_on() {
 }
 
 /// A worker gone (RC15): the driver builds a new half behind the old one and
-/// offers it; the collector's own `drain` swaps it in, the old half is dropped
+/// offers it; the collector's next call swaps it in, the old half is dropped
 /// by the driver, and one reaper is left. A mark that began before the swap
 /// never vouches (`SwitchHalf` tests); here the pieces work together.
 #[test]
@@ -266,7 +284,8 @@ fn a_dead_worker_rebuilds_the_half_and_the_collector_swaps_it_in() {
     let a = attach_backend(req).expect("the attach");
     let half = wait_armed(&a);
     let sh = a.stack.remote.as_ref().expect("remote").shared();
-    let first = half.confirmed_at().expect("armed");
+    wait_adopted(&a, &half);
+    let first = half.confirmed_at().expect("adopted");
     assert_eq!(sh.reapers().len(), 1, "state exists: one reaper");
     flag.store(true, std::sync::atomic::Ordering::SeqCst);
     let t0 = Instant::now();
@@ -278,7 +297,7 @@ fn a_dead_worker_rebuilds_the_half_and_the_collector_swaps_it_in() {
             sh.reapers().len()
         );
         // The test volume has no background ticks: a cut steps the collector
-        // (C10), whose stage C is what `drain` serves.
+        // (C10), whose first act is `ports`, where the swap is made.
         if half.offer_pending() {
             a.stack
                 .engine

@@ -14,12 +14,13 @@
 //! 4. [`Scanned`]: the scan of the bucket;
 //! 5. [`Roots`]: `PublishRoots`, the commit reads and their warm-up (4.4);
 //! 6. the reaper, the `LeaseView` and `build_half`, over the confirmed claim;
-//! 7. `SwitchHalf::arm`, which samples the half's `confirmed_at` itself.
+//! 7. `SwitchHalf::arm`, which stores the set: the collector's first `ports`
+//!    call adopts it and samples the half's `confirmed_at` there.
 //!
 //! Until step 7 every admit is `Later`. The driver then polls the closed state
 //! of the half's workers once a second, scans again when the stamp says it is
 //! due, and rebuilds the half (the same steps 5 and 6, then
-//! [`SwitchHalf::offer`]; the collector's own `drain` swaps) when a worker
+//! [`SwitchHalf::offer`]; the collector's next `ports` call swaps) when a worker
 //! died. It holds no daemon lock across a bucket call.
 //!
 //! The stops register in the call that starts what they stop
@@ -512,11 +513,19 @@ fn register_reaper_stop(c: &Ctx) -> Result<(), Stop> {
     Ok(())
 }
 
-/// The reaper's stop (design 3.2 step 4): no admit reaches it, every key is
-/// settled, their results wait for the collector, and the half and the reaper are
-/// dropped (their workers joined) within `left`. Idle only when each part
-/// proved it: a DELETE on the wire that did not end is `NotIdle`, and then the
-/// half is left as it is.
+/// The reaper's stop (design 3.2 step 4): no admit reaches the half (the gate
+/// is closed and no admit is inside), every key is settled, and the half and
+/// the reaper are dropped (their workers joined) within `left`. Idle only when
+/// each part proved it: a DELETE on the wire that did not end is `NotIdle`, and
+/// so is a half another thread still held when the bound ended (the drop proof
+/// of `Retired::drop_proven`), and then nothing is released.
+///
+/// The results of the reaper are not handed to the collector here: nothing
+/// steps it between this stop and its close, so a result a stop leaves undrained
+/// is lost with the switch. That is the safe direction: the object stays in the
+/// condemned list, and the next tenure settles it (a 404 of the segment clears
+/// the entry and its mark; a pack or a run that is no longer listed is dropped
+/// from the list for the next scan).
 fn stop_reaper(list: &Mutex<Vec<Arc<Reaper>>>, half: &SwitchHalf, left: Duration) -> StepEnd {
     // Real time: the waits below are on threads and condvars, not on the
     // volume's clock (which a test moves by hand).
@@ -534,17 +543,17 @@ fn stop_reaper(list: &Mutex<Vec<Arc<Reaper>>>, half: &SwitchHalf, left: Duration
         }
     }
     drop(reapers);
-    // Every key is settled: its results move into the switch, which hands
-    // them to the collector's next stage C. No wait for a collector step that
-    // may never come (the collector may be idle, failing, or gone).
-    half.settle();
     // The half goes (its workers join), then every reaper.
     let parts = half.shutdown();
     let mine = std::mem::take(&mut *lock(list));
-    if bounded_join("half", rest(), move || {
-        drop(parts);
+    let within = rest();
+    let proven = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let seen = Arc::clone(&proven);
+    let joined = bounded_join("half", within, move || {
+        seen.store(parts.drop_proven(within), Ordering::SeqCst);
         drop(mine);
-    }) {
+    });
+    if joined && proven.load(Ordering::SeqCst) {
         StepEnd::Idle
     } else {
         StepEnd::NotIdle
@@ -569,7 +578,7 @@ fn tenure(c: &Ctx) -> Result<Live, Stop> {
 }
 
 /// A rebuild after a worker died: steps 5 and 6 again, then the offer; the
-/// collector's `drain` swaps. The old half's admits close first and its reaper
+/// collector's next `ports` call swaps. The old half's admits close first and its reaper
 /// must be idle and settled, so no result is lost at the swap (RC15).
 fn rebuild(c: &Ctx, live: &Live) -> Result<(), Stop> {
     c.half.close_admits();

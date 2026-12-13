@@ -84,7 +84,9 @@ impl GcViews {
         }
     }
 
-    /// The ports of the armed half, taken once per call.
+    /// The ports of the adopted half, taken once at the start of every call:
+    /// this is where the collector adopts a stored or offered half, so the
+    /// view and the half's `confirmed_at` are of one moment.
     fn ports(&self) -> Option<GcPorts> {
         self.half.as_ref().and_then(|h| h.ports())
     }
