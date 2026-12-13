@@ -638,23 +638,7 @@ fn cold_compaction_world(name: &str) -> (Arc<ManualClock>, World) {
 /// armed. Then regular passes, with the clock moving, until one compacted.
 fn cold_then_compact(a: &BackendAttached) {
     use lunix_iface::gc::GcControl;
-    assert!(evict_all(&a.stack) > 0, "state exists: the data went cold");
-    {
-        let mut d = Driver::new(&a.stack).expect("driver");
-        for round in 0..3u64 {
-            for c in 0..7u64 {
-                let st = d.write(
-                    0,
-                    c * CHUNK,
-                    &payload(100 + round * 10 + c, CHUNK as usize),
-                    true,
-                );
-                assert!(st.is_ok(), "write {c}: {st:?}");
-            }
-            a.stack.engine.commit_now(true).expect("cut");
-        }
-    }
-    wait_published(&a.stack);
+    cold_and_garbage(a, false);
     let half = a.stack.remote.as_ref().expect("remote").shared().half();
     let t0 = std::time::Instant::now();
     while !half.is_armed() {
@@ -679,6 +663,39 @@ fn cold_then_compact(a: &BackendAttached) {
         "state exists: a pass compacted a segment without a local file: {:?}",
         gc.stats
     );
+}
+
+/// The data goes cold (no local segment file), then three rounds of writes make
+/// the old segments garbage and the cuts are published. With `fill` the volume
+/// first gets a fresh segment of eight chunks (a second round: the first
+/// round's sources are gone), so the rounds leave it partly live.
+fn cold_and_garbage(a: &BackendAttached, fill: bool) {
+    if fill {
+        let mut d = Driver::new(&a.stack).expect("driver");
+        for c in 0..8u64 {
+            let st = d.write(0, c * CHUNK, &payload(200 + c, CHUNK as usize), true);
+            assert!(st.is_ok(), "fill {c}: {st:?}");
+        }
+        a.stack.engine.commit_now(true).expect("cut");
+        wait_published(&a.stack);
+    }
+    assert!(evict_all(&a.stack) > 0, "state exists: the data went cold");
+    {
+        let mut d = Driver::new(&a.stack).expect("driver");
+        for round in 0..3u64 {
+            for c in 0..7u64 {
+                let st = d.write(
+                    0,
+                    c * CHUNK,
+                    &payload(100 + round * 10 + c, CHUNK as usize),
+                    true,
+                );
+                assert!(st.is_ok(), "write {c}: {st:?}");
+            }
+            a.stack.engine.commit_now(true).expect("cut");
+        }
+    }
+    wait_published(&a.stack);
 }
 
 /// Runs `f` on this thread while another moves `clock` by `step` every few
@@ -842,37 +859,181 @@ impl lunix_gc::remote::ports::RemoteHalf for CountHalf {
     }
 }
 
-/// Review m16h S6: a bucket-only source compacted after the half was armed
-/// is read through the half's own `source_reads`, not the unarmed switch's
-/// refusing reader (a reader taken when the collector was wired would be that
-/// one for good). The urgent pass skips such sources by design; this is the
-/// regular pass, past the grace.
+/// Review m16h S6 and m16hfix SHOULD 7: a bucket-only source compacted after
+/// the half was armed is read through the half's own `source_reads`, not the
+/// unarmed switch's refusing reader, and after a rebuild through the SECOND
+/// half's reader (a reader taken when the collector was wired, or at the
+/// first use, would be the first half's for good). The urgent pass skips such
+/// sources by design; this is the regular pass, past the grace.
 #[test]
 fn a_bucket_only_source_is_read_through_the_armed_half() {
+    use lunix_iface::gc::GcControl;
     let (clock, w) = cold_compaction_world("f-evict-source-reads");
-    let requests = Arc::new(AtomicU64::new(0));
-    let counted = Arc::clone(&requests);
+    // One counter per half the driver builds (the wrap runs once per half).
+    let halves: Arc<std::sync::Mutex<Vec<Arc<AtomicU64>>>> = Arc::default();
+    let made = Arc::clone(&halves);
+    let counts = move || -> Vec<u64> {
+        halves
+            .lock()
+            .expect("halves")
+            .iter()
+            .map(|c| c.load(Ordering::SeqCst))
+            .collect()
+    };
+    let rebuild = Arc::new(std::sync::atomic::AtomicBool::new(false));
     pumped(&clock, Duration::from_millis(500), || {
         let mut req = request(&w, LeaseMode::Reclaim);
         req.evict.trickle = Duration::from_secs(3600);
         req.evict.guard_margin = Duration::from_secs(1);
+        req.half_hooks.rebuild = Some(Arc::clone(&rebuild));
         req.half_hooks.wrap = Some(Arc::new(move |inner| {
-            Arc::new(CountHalf {
-                inner,
-                requests: Arc::clone(&counted),
-            })
+            let requests = Arc::new(AtomicU64::new(0));
+            made.lock().expect("halves").push(Arc::clone(&requests));
+            Arc::new(CountHalf { inner, requests })
         }));
         let a = attach_backend(req).expect("the attach");
+        let half = a.stack.remote.as_ref().expect("remote").shared().half();
         assert_eq!(
-            requests.load(Ordering::SeqCst),
+            counts().iter().sum::<u64>(),
             0,
             "state exists: nothing read before the compaction"
         );
         cold_then_compact(&a);
+        let first = counts();
+        assert_eq!(first.len(), 1, "one half so far: {first:?}");
         assert!(
-            requests.load(Ordering::SeqCst) > 0,
+            first[0] > 0,
             "the compaction read no source through the half's reader"
         );
+        // The rebuild: the next poll of the driver builds a second half and
+        // offers it; the collector's next pass swaps it in.
+        a.stack
+            .engine
+            .commit_now(true)
+            .expect("the cut that names the outputs");
+        wait_published(&a.stack);
+        let before = half.confirmed_at().expect("adopted");
+        rebuild.store(true, Ordering::SeqCst);
+        let t0 = std::time::Instant::now();
+        while half.confirmed_at() == Some(before) {
+            assert!(
+                t0.elapsed() < Duration::from_secs(60),
+                "the second half was never swapped in"
+            );
+            // A pass steps the collector, whose first act is the swap.
+            GcControl::run_pass(&*a.stack.engine, false).expect("a pass");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let second = counts();
+        assert_eq!(second.len(), 2, "a second half was built: {second:?}");
+        assert_eq!(second[1], 0, "state exists: the second half read nothing yet");
+        // Cold again, new garbage, and the passes compact a bucket-only
+        // source: the request goes through the second half.
+        let compacted = GcControl::status(&*a.stack.engine).stats.segments_compacted;
+        cold_and_garbage(&a, true);
+        for n in 0..100 {
+            GcControl::run_pass(&*a.stack.engine, false)
+                .unwrap_or_else(|e| panic!("regular pass {n} after the swap: {e}"));
+            if counts()[1] > 0 {
+                break;
+            }
+            // The grace and the marks of the new half run on the pumped clock.
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let after = GcControl::status(&*a.stack.engine).stats.segments_compacted;
+        assert!(
+            after > compacted,
+            "state exists: a pass compacted after the swap ({compacted} -> {after})"
+        );
+        let last = counts();
+        assert!(
+            last[1] > 0,
+            "the second compaction did not read through the second half: {last:?}"
+        );
+        assert_eq!(last[0], first[0], "the first half was read again: {last:?}");
+    });
+}
+
+/// m16hfix SHOULD 1: until the half is armed (the driver parked at its `half`
+/// step, everything before it done) neither the urgent pass nor a regular
+/// pass past the grace compacts a source that has no local file, and no
+/// bucket GET of a segment goes out for one: the unarmed collector has no
+/// reader for it (`NoSource`), so nothing can block under the coordinator
+/// mutex on a bucket read. Commit 276b53af is what made this so: before it
+/// the collector compacted such a source through the tier's own fetch path.
+#[test]
+fn an_unarmed_half_compacts_no_bucket_only_source() {
+    use lunix_iface::gc::GcControl;
+    let (clock, w) = cold_compaction_world("f-evict-unarmed");
+    pumped(&clock, Duration::from_millis(500), || {
+        let (release, parked) = std::sync::mpsc::channel::<()>();
+        let parked = std::sync::Mutex::new(parked);
+        let at_half = Arc::new(AtomicU64::new(0));
+        let seen = Arc::clone(&at_half);
+        let mut req = request(&w, LeaseMode::Reclaim);
+        req.evict.trickle = Duration::from_secs(3600);
+        req.evict.guard_margin = Duration::from_secs(1);
+        req.half_hooks.trace = Some(Arc::new(move |step, armed| {
+            if step == "half" {
+                assert!(!armed, "armed at the half step");
+                seen.fetch_add(1, Ordering::SeqCst);
+                // Parked until the test drops the sender (a closed channel
+                // answers at once).
+                drop(parked.lock().expect("park").recv());
+            }
+        }));
+        let a = attach_backend(req).expect("the attach");
+        // Dropped before the attach (declared after it) so the driver is
+        // released even when an assertion below fails.
+        let _release = release;
+        cold_and_garbage(&a, false);
+        let t0 = std::time::Instant::now();
+        while at_half.load(Ordering::SeqCst) == 0 {
+            assert!(
+                t0.elapsed() < Duration::from_secs(60),
+                "the driver never reached its half step"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let half = a.stack.remote.as_ref().expect("remote").shared().half();
+        assert!(!half.is_armed(), "state exists: the half is parked unarmed");
+        let seg_gets = |w: &World| {
+            w.bucket
+                .ops()
+                .iter()
+                .filter(|r| {
+                    matches!(r.kind, OpKind::Get | OpKind::GetRange)
+                        && r.key.contains("segments/")
+                })
+                .count()
+        };
+        let gets = seg_gets(&w);
+        let passes = GcControl::status(&*a.stack.engine).stats.passes;
+        for n in 0..12 {
+            GcControl::run_urgent(&*a.stack.engine, 1 << 30)
+                .unwrap_or_else(|e| panic!("urgent pass {n}: {e}"));
+            GcControl::run_pass(&*a.stack.engine, false)
+                .unwrap_or_else(|e| panic!("regular pass {n}: {e}"));
+            // The grace runs on the manual clock the pump moves.
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let gc = GcControl::status(&*a.stack.engine);
+        assert!(
+            gc.stats.passes > passes,
+            "state exists: the passes ran ({passes} -> {})",
+            gc.stats.passes
+        );
+        assert_eq!(
+            gc.stats.segments_compacted, 0,
+            "an unarmed half compacted a source without a local file: {:?}",
+            gc.stats
+        );
+        assert_eq!(
+            seg_gets(&w),
+            gets,
+            "a segment was read from the bucket while the half was unarmed"
+        );
+        assert!(!half.is_armed(), "still unarmed");
     });
 }
 
