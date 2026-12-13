@@ -743,6 +743,10 @@ struct HostReport {
     d_deleted: bool,
     marks_after_epoch: usize,
     clock_past_grace: bool,
+    /// For the daemon: objects the collector un-condemned while the tier's
+    /// delete mark stood (`RemoteStats::uncondemned_marked`); `None` for the
+    /// by-hand half, whose counters this gate does not read.
+    uncondemned_marked: Option<u64>,
 }
 
 impl HostReport {
@@ -1327,6 +1331,7 @@ fn by_hand_tenure(
         clock_past_grace: t
             .d_condemned_at
             .is_some_and(|c| clock.monotonic() - c >= GC_GRACE.max(REMOTE_GRACE)),
+        uncondemned_marked: None,
     };
     // The host stops (no release); the next one takes over. `Tenure` drops its
     // fields in order: the collector and the pieces that hold clones of the
@@ -1720,6 +1725,9 @@ fn daemon_tenure(
         marks_after_epoch: usize::try_from(half.marks_after()).expect("marks"),
         clock_past_grace: d_condemned_at
             .is_some_and(|c| clock.monotonic() - c >= GC_GRACE.max(REMOTE_GRACE)),
+        uncondemned_marked: Some(
+            lunix_gc::remote::ports::RemoteHalf::stats(&*half).uncondemned_marked,
+        ),
     };
     drop(a);
     report
@@ -1812,6 +1820,14 @@ fn stack_bucket_orphan_gate_daemon() {
 /// run past the grace, then armed inside a pass. Nothing is deleted before the
 /// collector adopts the half, T is never condemned, and the half then deletes
 /// D after its own marks.
+///
+/// This is a positive control of the parked arming (the half works when armed
+/// late), not an M2 witness: no object here is condemned before the arming and
+/// live only by the window, so a `confirmed_at` sampled at the arm instead of
+/// at the adoption would pass it too. The unit test
+/// `a_half_armed_in_the_middle_of_a_call_is_adopted_by_the_next_call` (gcviews)
+/// is the witness: it replays the first call's mark in the second and kills
+/// that mutant.
 #[test]
 fn stack_bucket_orphan_gate_daemon_armed_after_the_grace() {
     let (mode, cs) = configs()[0];
@@ -1822,6 +1838,16 @@ fn stack_bucket_orphan_gate_daemon_armed_after_the_grace() {
         assert_eq!(r.steps, DAEMON_STEPS.to_vec(), "the steps");
         r.control()
             .unwrap_or_else(|e| panic!("the positive control failed: {e}"));
+        // m16hfix SHOULD 6: a seeded or sent tier mark is never cancelled, so
+        // an object condemned before the arming (by the local roots) and then
+        // found live keeps its mark for the tenure. T is never condemned here
+        // and D is deleted, so nothing is un-condemned with a mark standing.
+        assert_eq!(
+            r.uncondemned_marked,
+            Some(0),
+            "{}: an un-condemned object kept the tier's mark",
+            r.host
+        );
     }
 }
 
@@ -2213,7 +2239,11 @@ mod lost_results {
             // Stage C never ran: the local file stays until the next tenure
             // settles the entry (the end state below is not vacuous).
             if let Some(p) = &v.local {
-                assert!(p.exists(), "the local file of {:?} went early: {p:?}", v.obj);
+                assert!(
+                    p.exists(),
+                    "the local file of {:?} went early: {p:?}",
+                    v.obj
+                );
             }
         }
         drop(a);
