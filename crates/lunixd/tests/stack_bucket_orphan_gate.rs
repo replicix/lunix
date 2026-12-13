@@ -1878,7 +1878,7 @@ mod lost_results {
         assert!(done(), "{what}: not done after 40 passes: {}", why());
     }
 
-    fn wait_armed_on_clock(a: &BackendAttached, clock: &ManualClock) {
+    pub(super) fn wait_armed_on_clock(a: &BackendAttached, clock: &ManualClock) {
         let half = a
             .stack
             .remote
@@ -2072,5 +2072,74 @@ mod lost_results {
         assert!(!delete_attempted(&tb.ops(), &tk), "a DELETE of T was sent");
         drop(tier);
         drop(a);
+    }
+}
+
+// ------------------------------------------ hfix2 S3: the warmer's own start
+
+/// Fable m16h S3: the index warmer does not wait for the pass-floor seed. An
+/// imported volume starts lazy; with `/gc` refusing its LIST the seed fails,
+/// and the warmer must still run the index to `Complete` (and the half stays
+/// unarmed, with no step past the seed traced). When `/gc` answers the tenure
+/// goes on in the by-hand order.
+mod warmer_start {
+    use super::*;
+    use lunix_s3fault::{Calls, Fault};
+
+    #[test]
+    fn the_index_warms_while_the_pass_floor_is_refused() {
+        let two = TwoHosts::new("m16h-warm");
+        let o = make_origin(&two, CryptoMode::Plain, 16 << 10);
+        let (clock, host) = (two.manual().clone(), two.a());
+        let dir = import(&two, &o, &host);
+        host.store()
+            .script(OpKind::List, "/gc", Calls::Every, Fault::Status(403));
+        let trace: Arc<Mutex<Vec<(&'static str, bool)>>> = Arc::default();
+        let tr = trace.clone();
+        let hooks = HalfHooks {
+            trace: Some(Arc::new(move |step, armed| {
+                tr.lock().expect("trace").push((step, armed));
+            })),
+            ..HalfHooks::default()
+        };
+        let lease = two.takeover(Takeover::Expire);
+        let a = OnClock::new(attach(&two, &o, &host, &dir, lease, hooks), &clock);
+        assert_eq!(
+            a.stack.index.mode(),
+            IndexMode::Lazy,
+            "state exists: an imported index starts lazy"
+        );
+        let half = a
+            .stack
+            .remote
+            .as_ref()
+            .expect("a remote part")
+            .shared()
+            .half();
+        with_clock(&clock, Duration::from_secs(1), "the warm", || {
+            let t0 = Instant::now();
+            while a.stack.index.mode() != IndexMode::Complete {
+                assert!(
+                    t0.elapsed() < Duration::from_secs(100),
+                    "the warmer never ran: the index is lazy while the seed fails"
+                );
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        });
+        assert!(!half.is_armed(), "armed over a pass-floor seed that failed");
+        assert!(
+            trace.lock().expect("trace").is_empty(),
+            "a step ran past the failed seed: {:?}",
+            trace.lock().expect("trace")
+        );
+        host.store().clear();
+        super::lost_results::wait_armed_on_clock(&a, &clock);
+        let steps: Vec<&str> = trace
+            .lock()
+            .expect("trace")
+            .iter()
+            .map(|(n, _)| *n)
+            .collect();
+        assert_eq!(steps, DAEMON_STEPS.to_vec(), "the by-hand order, once");
     }
 }

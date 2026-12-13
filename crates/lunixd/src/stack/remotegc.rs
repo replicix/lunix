@@ -34,8 +34,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use lunix_cache::tier::{TieredPacks, TieredSegments};
-use lunix_format::commit::Commit;
-use lunix_format::{ObjId, VolumeUuid};
+use lunix_format::VolumeUuid;
 use lunix_gc::condemned::ObjectRef;
 use lunix_gc::remote::commit_store::{BucketCommits, RemoteCommits, ScannedCommits};
 use lunix_gc::remote::config::{
@@ -187,14 +186,41 @@ struct Inventory(());
 /// The scan of the bucket finished.
 struct Scanned(());
 /// The roots read, and every commit the window and the listing name is warm.
+#[derive(Clone)]
 struct Roots {
     roots: Arc<PublishRoots>,
     cached: Arc<CachedCommits>,
 }
 
+/// What a tenure keeps across its retries: a step that finished is never run
+/// again (review m16h S3), so a failing later step does not repeat the
+/// inventory's LIST, the scan or the warm-up.
+#[derive(Default)]
+struct Progress {
+    floor: Option<PassFloor>,
+    warmed: Option<WarmDone>,
+    inv: Option<Inventory>,
+    scanned: Option<(Scanned, Arc<Scanner>)>,
+}
+
 /// What the tenure keeps for the poll loop.
 struct Live {
     scanner: Arc<Scanner>,
+    /// The roots and the commit memo of the half standing now.
+    roots: Roots,
+}
+
+/// The longest pause between two tries of a failing step (review m16h S3).
+const MAX_BACKOFF: Duration = Duration::from_secs(300);
+
+/// How long a wait on a bucket step goes before it looks at the stop flag.
+const SLICE: Duration = Duration::from_millis(50);
+
+/// The pause after `failures` failures in a row: `base` doubled each time,
+/// never above [`MAX_BACKOFF`].
+fn backoff(base: Duration, failures: u32) -> Duration {
+    let doubled = base.saturating_mul(1u32.checked_shl(failures.min(16)).unwrap_or(u32::MAX));
+    doubled.min(MAX_BACKOFF)
 }
 
 /// Everything the driver needs, as owned handles: the driver outlives the
@@ -227,6 +253,8 @@ struct Ctx {
     /// The reaper's stop is registered (once per tenure, before the first
     /// reaper starts).
     reaper_stop: std::sync::atomic::AtomicBool,
+    /// The warmer's stop is registered (once per tenure).
+    warmer_stop: std::sync::atomic::AtomicBool,
     warmer: Arc<Mutex<Option<Warmer>>>,
     cancel: Arc<Cancel>,
 }
@@ -252,18 +280,75 @@ impl Ctx {
 
 // ------------------------------------------------------------------- steps
 
+/// Runs a blocking bucket step on a thread of its own and waits for it in
+/// slices, so a stop of the driver is seen within one slice (review m16h S7,
+/// the slicing of the S1 drain). A step the stop abandons ends on its own: it
+/// only reads the bucket (or writes the tier's own inventory, which a stopped
+/// tier refuses) and every call it makes is bounded by the backend's own
+/// timeouts.
+fn sliced<T: Send + 'static>(
+    c: &Ctx,
+    step: &'static str,
+    f: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, Stop> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let helper = std::thread::Builder::new()
+        .name(format!("lunixd-step-{step}"))
+        .spawn(move || {
+            // The waiter may have given up: nothing is lost by a closed channel.
+            let _ = tx.send(f());
+        })
+        .map_err(|e| {
+            Stop::Failed(
+                step,
+                Error::Io(std::io::Error::other(format!(
+                    "no thread for the step: {e}"
+                ))),
+            )
+        })?;
+    loop {
+        match rx.recv_timeout(SLICE) {
+            Ok(v) => {
+                let _ = helper.join();
+                return Ok(v);
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => c.check()?,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                return Err(Stop::Failed(
+                    step,
+                    Error::Io(std::io::Error::other("the step panicked")),
+                ))
+            }
+        }
+    }
+}
+
 fn seed_pass_floor(c: &Ctx) -> Result<PassFloor, Stop> {
     c.check()?;
-    lunix_sync::reap::passfloor::seed(&c.data, &c.store).map_err(failed("passfloor"))?;
+    let (data, store) = (c.data.clone(), c.store.clone());
+    sliced(c, "passfloor", move || {
+        lunix_sync::reap::passfloor::seed(&data, &store)
+    })?
+    .map_err(failed("passfloor"))?;
     c.trace("passfloor");
     Ok(PassFloor(()))
 }
 
-fn warm(c: &Ctx, _: &PassFloor) -> Result<WarmDone, Stop> {
-    c.check()?;
+/// Starts the index warmer, once, whatever the pass-floor seed does (a 403 on
+/// `/gc` must not leave the index lazy forever, review m16h S3). The stop is
+/// registered in the call that starts the first one; a warmer that stopped
+/// early is replaced by a new one under the same stop.
+fn start_warmer(c: &Ctx) -> Result<(), Stop> {
     if c.index.mode() == IndexMode::Complete {
-        c.trace("warm");
-        return Ok(WarmDone(()));
+        return Ok(());
+    }
+    {
+        let g = lock(&c.warmer);
+        if g.as_ref()
+            .is_some_and(|w| !matches!(w.status().phase, WarmPhase::Stopped(_)))
+        {
+            return Ok(());
+        }
     }
     let w = Warmer::start(WarmDeps {
         index: c.index.clone() as Arc<dyn ChunkIndex>,
@@ -278,7 +363,11 @@ fn warm(c: &Ctx, _: &PassFloor) -> Result<WarmDone, Stop> {
         points: Arc::new(NoWarmPoints),
     })
     .map_err(failed("warm"))?;
-    *lock(&c.warmer) = Some(w);
+    let old = lock(&c.warmer).replace(w);
+    drop(old);
+    if c.warmer_stop.load(Ordering::SeqCst) {
+        return Ok(());
+    }
     // Registered in the call that started it.
     let slot = Arc::clone(&c.warmer);
     let registered = c.shared.add_pre_release_step(
@@ -308,8 +397,19 @@ fn warm(c: &Ctx, _: &PassFloor) -> Result<WarmDone, Stop> {
             },
         ));
     }
+    c.warmer_stop.store(true, Ordering::SeqCst);
+    Ok(())
+}
+
+fn warm(c: &Ctx, _: &PassFloor) -> Result<WarmDone, Stop> {
+    c.check()?;
+    start_warmer(c)?;
+    if c.index.mode() == IndexMode::Complete {
+        c.trace("warm");
+        return Ok(WarmDone(()));
+    }
     loop {
-        if c.cancel.sleep(Duration::from_millis(5)) {
+        if c.cancel.sleep(SLICE) {
             return Err(Stop::Cancelled);
         }
         let phase = match &*lock(&c.warmer) {
@@ -344,9 +444,8 @@ fn warm(c: &Ctx, _: &PassFloor) -> Result<WarmDone, Stop> {
 
 fn inventory(c: &Ctx, _: &WarmDone) -> Result<Inventory, Stop> {
     c.check()?;
-    c.tier
-        .rebuild_inventory_now()
-        .map_err(failed("inventory"))?;
+    let tier = c.tier.clone();
+    sliced(c, "inventory", move || tier.rebuild_inventory_now())?.map_err(failed("inventory"))?;
     c.trace("inventory");
     Ok(Inventory(()))
 }
@@ -357,16 +456,52 @@ fn scan(c: &Ctx, _: &Inventory) -> Result<(Scanned, Arc<Scanner>), Stop> {
         Arc::new(BucketReader::new(c.data.clone())),
         Arc::clone(&c.clock),
     ));
-    scanner.run().map_err(failed("scan"))?;
-    stamp(c);
+    run_scan(c, &scanner)?;
     c.trace("scan");
     Ok((Scanned(()), scanner))
+}
+
+/// One scan of the bucket, sliced, and its stamp.
+fn run_scan(c: &Ctx, scanner: &Arc<Scanner>) -> Result<(), Stop> {
+    let s = Arc::clone(scanner);
+    sliced(c, "scan", move || s.run())?.map_err(failed("scan"))?;
+    stamp(c);
+    Ok(())
 }
 
 fn stamp(c: &Ctx) {
     if let Err(e) = ScanStamp::new(&c.voldir).store(c.clock.now()) {
         tracing::warn!(error = %e, volume = %c.name, "the scan stamp was not written: the next attach scans again");
     }
+}
+
+/// Reads every commit the window and the listing name into the memo (4.4): at
+/// the start of a tenure, after a rebuild and after each scan, so a mark finds
+/// them without asking. Returns how many commits it covered. A commit the memo lacks is asked for by the mark
+/// itself (the memo's reader thread reads it; the mark answers "not read" and
+/// is retried), never read under the coordinator mutex.
+fn warm_up(c: &Ctx, roots: &Roots, scanner: &Scanner) -> Result<usize, Stop> {
+    let read = roots.roots.read().map_err(failed("roots"))?;
+    let window = read.window.ok_or(Stop::Failed(
+        "roots",
+        Error::Refused {
+            why: "the authority has no window yet",
+        },
+    ))?;
+    let mut covered = 0usize;
+    for seq in &window.fulls {
+        c.check()?;
+        roots.cached.warm(*seq).map_err(failed("warm-up"))?;
+        covered = covered.saturating_add(1);
+    }
+    if let Some(listed) = scanner.view().commits {
+        for seq in listed.keys() {
+            c.check()?;
+            roots.cached.warm(*seq).map_err(failed("warm-up"))?;
+            covered = covered.saturating_add(1);
+        }
+    }
+    Ok(covered)
 }
 
 /// Step 5: the roots and the warm-up. Also the first half of a rebuild.
@@ -383,29 +518,14 @@ fn roots(c: &Ctx, _: &Scanned, scanner: &Scanner) -> Result<Roots, Stop> {
     let cached = Arc::new(
         CachedCommits::start(RemoteCommitStore::new(c.data.clone())).map_err(failed("roots"))?,
     );
-    let read = roots.read().map_err(failed("roots"))?;
-    let window = read.window.ok_or(Stop::Failed(
-        "roots",
-        Error::Refused {
-            why: "the authority has no window yet",
-        },
-    ))?;
-    for seq in &window.fulls {
-        c.check()?;
-        cached.warm(*seq).map_err(failed("warm-up"))?;
-    }
-    if let Some(listed) = scanner.view().commits {
-        for seq in listed.keys() {
-            c.check()?;
-            cached.warm(*seq).map_err(failed("warm-up"))?;
-        }
-    }
+    let r = Roots { roots, cached };
+    let _covered = warm_up(c, &r, scanner)?;
     c.trace("warmup");
-    Ok(Roots { roots, cached })
+    Ok(r)
 }
 
 /// Step 6: the reaper and the half over the confirmed claim.
-fn build_set(c: &Ctx, scanner: &Arc<Scanner>, r: Roots) -> Result<RemoteSet, Stop> {
+fn build_set(c: &Ctx, scanner: &Arc<Scanner>, r: &Roots) -> Result<RemoteSet, Stop> {
     c.check()?;
     let seams = Arc::new(RealTier {
         segs: Arc::new(c.tier.clone()),
@@ -477,7 +597,7 @@ fn build_set(c: &Ctx, scanner: &Arc<Scanner>, r: Roots) -> Result<RemoteSet, Sto
     let commits: Arc<dyn CommitStore> = Arc::new(RemoteCommits::new(
         Arc::new(c.store.clone()),
         scanner.clone() as Arc<dyn ScannedCommits>,
-        r.cached.clone() as Arc<dyn BucketCommits>,
+        Arc::clone(&r.cached) as Arc<dyn BucketCommits>,
     ));
     let packs: Arc<dyn PackStore> = Arc::new(RemotePacks::new(
         c.pack_store.clone(),
@@ -495,7 +615,7 @@ fn build_set(c: &Ctx, scanner: &Arc<Scanner>, r: Roots) -> Result<RemoteSet, Sto
     Ok(RemoteSet {
         half,
         ports: GcPorts {
-            pins: r.roots,
+            pins: Arc::clone(&r.roots) as Arc<dyn PinSource>,
             commits,
             packs,
         },
@@ -592,31 +712,66 @@ fn stop_reaper(list: &Mutex<Vec<Arc<Reaper>>>, half: &SwitchHalf, left: Duration
     }
 }
 
-/// The tenure: steps 1 to 7, in order.
-fn tenure(c: &Ctx) -> Result<Live, Stop> {
-    let floor = seed_pass_floor(c)?;
-    let warmed = warm(c, &floor)?;
-    let inv = inventory(c, &warmed)?;
-    let (scanned, scanner) = scan(c, &inv)?;
-    let r = roots(c, &scanned, &scanner)?;
-    let set = build_set(c, &scanner, r)?;
+/// The tenure: steps 1 to 7, in order. A step that finished before is not run
+/// again: `p` keeps its witness across the retries.
+fn tenure(c: &Ctx, p: &mut Progress) -> Result<Live, Stop> {
+    // Independent of the seed: the index warms while `/gc` refuses.
+    start_warmer(c)?;
+    if p.floor.is_none() {
+        p.floor = Some(seed_pass_floor(c)?);
+    }
+    let floor = p.floor.as_ref().expect("set just above");
+    if p.warmed.is_none() {
+        p.warmed = Some(warm(c, floor)?);
+    }
+    let warmed = p.warmed.as_ref().expect("set just above");
+    if p.inv.is_none() {
+        p.inv = Some(inventory(c, warmed)?);
+    }
+    let inv = p.inv.as_ref().expect("set just above");
+    if p.scanned.is_none() {
+        p.scanned = Some(scan(c, inv)?);
+    }
+    let (scanned, scanner) = p.scanned.as_ref().expect("set just above");
+    let r = roots(c, scanned, scanner)?;
+    let set = build_set(c, scanner, &r)?;
     c.check()?;
     c.trace("arm");
     c.half
         .arm(set)
         .map_err(|e| Stop::Failed("arm", Error::Io(std::io::Error::other(e.to_string()))))?;
     tracing::info!(volume = %c.name, "the remote half is armed");
-    Ok(Live { scanner })
+    Ok(Live {
+        scanner: Arc::clone(scanner),
+        roots: r,
+    })
+}
+
+/// Waits until `r` is idle, in slices that look at the stop flag, for at most
+/// the stop bound.
+fn wait_idle_sliced(c: &Ctx, r: &Reaper) -> Result<bool, Stop> {
+    let started = Instant::now();
+    let bound = c.shared.settings().stop_bound;
+    loop {
+        c.check()?;
+        let left = bound.saturating_sub(started.elapsed());
+        if left.is_zero() {
+            return Ok(false);
+        }
+        if r.wait_idle(left.min(SLICE)) {
+            return Ok(true);
+        }
+    }
 }
 
 /// A rebuild after a worker died: steps 5 and 6 again, then the offer; the
 /// collector's next `ports` call swaps. The old half's admits close first and its reaper
 /// must be idle and settled, so no result is lost at the swap (RC15).
-fn rebuild(c: &Ctx, live: &Live) -> Result<(), Stop> {
+fn rebuild(c: &Ctx, live: &mut Live) -> Result<(), Stop> {
     c.half.close_admits();
     let old: Vec<Arc<Reaper>> = lock(&c.reapers).clone();
     for r in &old {
-        if !r.wait_idle(c.shared.settings().stop_bound) {
+        if !wait_idle_sliced(c, r)? {
             return Err(Stop::Failed(
                 "rebuild",
                 Error::Refused {
@@ -627,7 +782,7 @@ fn rebuild(c: &Ctx, live: &Live) -> Result<(), Stop> {
     }
     let scanned = Scanned(());
     let r = roots(c, &scanned, &live.scanner)?;
-    let set = build_set(c, &live.scanner, r)?;
+    let set = build_set(c, &live.scanner, &r)?;
     match c.half.offer(set) {
         Ok(replaced) => drop(replaced),
         Err(e) => {
@@ -637,36 +792,56 @@ fn rebuild(c: &Ctx, live: &Live) -> Result<(), Stop> {
             ))
         }
     }
+    live.roots = r;
     Ok(())
 }
 
+/// True when a worker the half stands on is gone: the kind reader, a reaper,
+/// the HEAD thread (a `ConfirmGone` met it dead) or the commit reader (a lookup
+/// met it dead). Each counter is of the half or the memo standing now, so a
+/// rebuild resets it.
+fn worker_gone(kinds: bool, reaper: bool, heads_closed: u64, commit_reads_closed: u64) -> bool {
+    kinds || reaper || heads_closed > 0 || commit_reads_closed > 0
+}
+
 /// True when a worker of the armed half is gone.
-fn half_closed(c: &Ctx) -> bool {
+fn half_closed(c: &Ctx, live: &Live) -> bool {
     #[cfg(feature = "testsupport")]
     if let Some(f) = &c.hooks.rebuild {
         if f.swap(false, Ordering::SeqCst) {
             return true;
         }
     }
-    c.half.kinds_closed() || lock(&c.reapers).iter().any(|r| r.is_closed())
+    worker_gone(
+        c.half.kinds_closed(),
+        lock(&c.reapers).iter().any(|r| r.is_closed()),
+        c.half.stats().heads_closed,
+        live.roots.cached.commit_reads_closed(),
+    )
 }
 
 fn run(c: &Ctx) {
-    // Tried again after a pause until it stands or the driver is stopped.
-    let live = loop {
-        match tenure(c) {
+    // Tried again, after a growing pause, until it stands or the driver is
+    // stopped. What a try finished is kept for the next one.
+    let mut progress = Progress::default();
+    let mut tries = 0u32;
+    let mut live = loop {
+        match tenure(c, &mut progress) {
             Ok(l) => break l,
             Err(Stop::Cancelled) => return,
             Err(Stop::Failed(step, e)) => {
                 tracing::warn!(volume = %c.name, step, error = %e, "the remote half did not come up; it stays unarmed and tries again");
-                if c.cancel.sleep(c.poll) {
+                if c.cancel.sleep(backoff(c.poll, tries)) {
                     return;
                 }
+                tries = tries.saturating_add(1);
             }
         }
     };
     let mut failures = 0u32;
-    let mut scan_failing = false;
+    let mut scan_failures = 0u32;
+    // The next try of a failing periodic scan (real time).
+    let mut scan_retry_at: Option<Instant> = None;
     loop {
         if c.cancel.sleep(Duration::from_secs(1)) {
             return;
@@ -683,26 +858,41 @@ fn run(c: &Ctx) {
             drop(retired);
             drop(old);
         }
+        let waiting = scan_retry_at.is_some_and(|at| Instant::now() < at);
         match ScanStamp::new(&c.voldir).due(c.clock.now(), c.settings.scan) {
-            Ok(true) => match live.scanner.run() {
-                Ok(_) => {
-                    scan_failing = false;
-                    stamp(c);
-                }
-                Err(e) => {
-                    if !std::mem::replace(&mut scan_failing, true) {
-                        tracing::warn!(volume = %c.name, error = %e, "the periodic scan failed; tried again each second until it succeeds");
+            Ok(true) if !waiting => match run_scan(c, &live.scanner) {
+                Ok(()) => {
+                    scan_failures = 0;
+                    scan_retry_at = None;
+                    // Commits the new listing names are read before a mark
+                    // asks for them (review m16h S4).
+                    match warm_up(c, &live.roots, &live.scanner) {
+                        Ok(covered) if covered > 0 => c.trace("rewarm"),
+                        Ok(_) => {}
+                        Err(Stop::Cancelled) => return,
+                        Err(Stop::Failed(step, e)) => {
+                            tracing::warn!(volume = %c.name, step, error = %e, "the warm-up after a scan failed; the marks ask for the commits themselves");
+                        }
                     }
                 }
+                Err(Stop::Cancelled) => return,
+                Err(Stop::Failed(_, e)) => {
+                    let pause = backoff(Duration::from_secs(1), scan_failures);
+                    scan_retry_at = Instant::now().checked_add(pause);
+                    if scan_failures == 0 {
+                        tracing::warn!(volume = %c.name, error = %e, "the periodic scan failed; tried again after a growing pause");
+                    }
+                    scan_failures = scan_failures.saturating_add(1);
+                }
             },
-            Ok(false) => {}
+            Ok(_) => {}
             Err(e) => {
                 tracing::warn!(volume = %c.name, error = %e, "the scan stamp cannot be read");
             }
         }
-        if failures < 2 && !c.half.offer_pending() && half_closed(c) {
+        if failures < 2 && !c.half.offer_pending() && half_closed(c, &live) {
             tracing::error!(volume = %c.name, "a worker of the remote half is gone: the half is rebuilt");
-            match rebuild(c, &live) {
+            match rebuild(c, &mut live) {
                 Ok(()) => failures = 0,
                 Err(Stop::Cancelled) => return,
                 Err(Stop::Failed(step, e)) => {
@@ -726,30 +916,17 @@ pub(super) struct Start {
     pub(super) hooks: HalfHooks,
 }
 
-/// The first id this engine instance could allocate: one past the highest id
-/// any local FULL names (the by-hand order of the hard gate). Read before the
-/// device starts, so before the first allocation of the process.
+/// The first id this engine instance could allocate (design seam S8): the
+/// allocator's own floor, latched before its first id (`IdAllocator::open_floor`,
+/// which `allocate` latches first). Not read from the FULLs: by the time the
+/// driver starts a cut may have named ids the engine allocated since, and a
+/// floor above an id of the engine's own in-flight output would release it as
+/// an earlier owner's orphan (review m16h S5). A floor the allocator cannot
+/// tell (zero) refuses the half.
 fn open_floor(stack: &VolumeStack) -> Result<OpenFloor, StackError> {
-    let codec: Arc<dyn CommitCodec> = stack.crypto.meta().clone();
-    let mut high = 0u64;
-    for info in CommitStore::list(&stack.store)? {
-        let bytes = CommitStore::get(&stack.store, info.seq)?;
-        if let Commit::Full(f) = codec.open_commit(info.seq, &bytes)? {
-            let named = f
-                .new_segments
-                .iter()
-                .map(|s| s.raw())
-                .chain(f.map_packs.iter().map(|p| p.raw()))
-                .chain(f.index_packs.iter().map(|r| r.raw()))
-                .chain(f.map_root.pack.iter().map(|p| p.raw()));
-            for raw in named {
-                high = high.max(raw);
-            }
-        }
-    }
-    let first = ObjId::from_raw(high.saturating_add(1))
-        .map_err(|_| invalid("the highest object id leaves no room for a first id"))?;
-    Ok(OpenFloor::new(first))
+    let raw = VolumeDir::ids(&stack.store).open_floor();
+    OpenFloor::try_from(raw)
+        .map_err(|_| invalid("the id allocator cannot tell its open floor: no remote half"))
 }
 
 /// Starts the remote driver of an attached backend volume. The dedup scope is
@@ -822,6 +999,7 @@ pub(super) fn start_remote_gc(
         voldir: stack.voldir.clone(),
         reapers: shared.reaper_list(),
         reaper_stop: std::sync::atomic::AtomicBool::new(false),
+        warmer_stop: std::sync::atomic::AtomicBool::new(false),
         warmer: Arc::new(Mutex::new(None)),
         cancel: Arc::clone(&cancel),
     });

@@ -570,3 +570,212 @@ fn the_half_reads_the_tiers_delete_marks_without_touching_them() {
     assert!(tier.clear_delete_mark(marked));
     assert!(!stands(marked), "cleared");
 }
+
+// ------------------------------------------- hfix2: the retrying tenure
+
+/// Review m16h S3: a step that finished is not run again when a later one
+/// fails. The warm-up of the roots fails (the commits' GETs are refused) three
+/// times; the inventory's LIST, the scan and the warm-up's earlier steps are
+/// each traced once, and the tenure arms once the bucket answers.
+#[test]
+fn a_failing_later_step_does_not_repeat_the_earlier_ones() {
+    let w = world("h-keep", 0);
+    let trace: Trace = Arc::default();
+    let (t, host) = (trace.clone(), w.host.clone());
+    let mut req = request(&w, LeaseMode::Reclaim);
+    req.detach.poll = Duration::from_millis(20);
+    req.half_hooks.trace = Some(Arc::new(move |step, armed| {
+        t.lock().expect("trace").push((step, armed));
+        if step == "scan" {
+            // From here on the warm-up of the roots cannot read a commit.
+            host.store()
+                .script(OpKind::Get, "commits/", Calls::Every, Fault::Status(403));
+        }
+    }));
+    let a = attach_backend(req).expect("the attach");
+    let half = a.stack.remote.as_ref().expect("remote").shared().half();
+    let t0 = Instant::now();
+    while !trace
+        .lock()
+        .expect("trace")
+        .iter()
+        .any(|(s, _)| *s == "scan")
+    {
+        assert!(t0.elapsed() < Duration::from_secs(30), "the scan never ran");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let base = w.host.store().calls(OpKind::Get, "commits/");
+    while w.host.store().calls(OpKind::Get, "commits/") < base + 3 {
+        assert!(
+            t0.elapsed() < Duration::from_secs(30),
+            "the warm-up was never retried"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(!half.is_armed(), "armed over a failing warm-up");
+    w.host.store().clear();
+    let _ = wait_armed(&a);
+    let names: Vec<&str> = trace
+        .lock()
+        .expect("trace")
+        .iter()
+        .map(|(n, _)| *n)
+        .collect();
+    assert_eq!(
+        names,
+        STEPS.to_vec(),
+        "every step once: a finished step is not run again"
+    );
+}
+
+/// The pause between tries doubles and stops at the cap, with no overflow.
+#[test]
+fn the_retry_pause_doubles_and_is_capped() {
+    let base = Duration::from_millis(100);
+    assert_eq!(backoff(base, 0), base);
+    assert_eq!(backoff(base, 1), base * 2);
+    assert_eq!(backoff(base, 3), base * 8);
+    assert_eq!(backoff(base, 40), MAX_BACKOFF, "capped, no overflow");
+    assert_eq!(backoff(Duration::from_secs(1), 8), Duration::from_secs(256));
+    assert_eq!(backoff(Duration::from_secs(1), 9), MAX_BACKOFF);
+    assert_eq!(backoff(Duration::ZERO, 5), Duration::ZERO);
+}
+
+/// Review m16h S4: the half is rebuilt for a dead worker of any of its kinds:
+/// the kind reader, a reaper, the HEAD thread, the commit reader.
+#[test]
+fn every_dead_worker_of_the_half_counts() {
+    assert!(
+        !worker_gone(false, false, 0, 0),
+        "state exists: nothing gone"
+    );
+    assert!(worker_gone(true, false, 0, 0), "kinds");
+    assert!(worker_gone(false, true, 0, 0), "a reaper");
+    assert!(worker_gone(false, false, 1, 0), "the HEAD thread");
+    assert!(worker_gone(false, false, 0, 1), "the commit reader");
+}
+
+/// Review m16h S4: after a periodic scan the commits the window and the
+/// listing name are read into the memo again.
+#[test]
+fn a_periodic_scan_warms_the_commits_again() {
+    let w = world("h-rewarm", 0);
+    let (mut req, trace) = traced(&w);
+    // Due at once: the first poll of the loop scans.
+    req.gc.scan = Duration::from_millis(1);
+    let a = attach_backend(req).expect("the attach");
+    let _ = wait_armed(&a);
+    let t0 = Instant::now();
+    while !trace
+        .lock()
+        .expect("trace")
+        .iter()
+        .any(|(s, _)| *s == "rewarm")
+    {
+        assert!(
+            t0.elapsed() < Duration::from_secs(60),
+            "no warm-up after a periodic scan: {:?}",
+            trace.lock().expect("trace")
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Review m16h S5: the open floor is the allocator's, latched before its first
+/// id, not read from the FULLs once the engine ran: a cut that names new ids
+/// leaves it where it was (a floor above ids allocated and not yet named would
+/// release the engine's own in-flight output as an orphan).
+#[test]
+fn the_open_floor_is_the_allocators_and_a_cut_does_not_move_it() {
+    let w = world("h-floor", 0);
+    let a = attach_backend(request(&w, LeaseMode::Reclaim)).expect("the attach");
+    let first = open_floor(&a.stack).expect("the floor");
+    let latched = lunix_iface::store::VolumeDir::ids(&a.stack.store).open_floor();
+    assert_eq!(first.id().raw(), latched, "the allocator's latched floor");
+    let mut d = crate::testsupport::Driver::new(&a.stack).expect("driver");
+    for c in 0..4u64 {
+        let st = d.write(
+            0,
+            c * (16 << 10),
+            &crate::testsupport::payload(90 + c, 16 << 10),
+            false,
+        );
+        assert!(st.is_ok(), "write {c}: {st:?}");
+    }
+    assert!(d.flush(0).is_ok());
+    drop(d);
+    a.stack
+        .engine
+        .commit_now(true)
+        .expect("a cut that names new ids");
+    let high = {
+        let codec: Arc<dyn lunix_iface::crypto::CommitCodec> = a.stack.crypto.meta().clone();
+        let mut high = 0u64;
+        for info in lunix_iface::store::CommitStore::list(&a.stack.store).expect("commits") {
+            let bytes =
+                lunix_iface::store::CommitStore::get(&a.stack.store, info.seq).expect("a commit");
+            if let lunix_format::commit::Commit::Full(f) =
+                codec.open_commit(info.seq, &bytes).expect("opens")
+            {
+                for s in &f.new_segments {
+                    high = high.max(s.raw());
+                }
+            }
+        }
+        high
+    };
+    assert!(
+        high >= first.id().raw(),
+        "state exists: a FULL names an id at or above the floor ({high})"
+    );
+    assert_eq!(
+        open_floor(&a.stack).expect("the floor").id(),
+        first.id(),
+        "the cut did not move the floor"
+    );
+}
+
+/// Review m16h S7: a stop of the driver is seen inside a bucket call. The
+/// pass-floor seed is held at the bucket; the detach stops the driver within
+/// its bound and releases (a driver that waits out the call answers "did not
+/// stop idle" and leaves the lease to expire).
+#[test]
+fn a_detach_during_a_held_bucket_call_still_releases() {
+    let w = world("h-cancel", 0);
+    let mut req = request(&w, LeaseMode::Reclaim);
+    // Under the backend's own call cap: a driver that waits out the call
+    // cannot stop in time.
+    req.detach.stop_bound = Duration::from_millis(400);
+    w.host
+        .store()
+        .script(OpKind::List, "/gc", Calls::Every, Fault::Hold);
+    let a = attach_backend(req).expect("the attach");
+    let t0 = Instant::now();
+    while !w
+        .bucket
+        .bucket()
+        .held()
+        .iter()
+        .any(|h| h.kind == OpKind::List)
+    {
+        assert!(
+            t0.elapsed() < Duration::from_secs(30),
+            "the seed's LIST was never held"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let half = a.stack.remote.as_ref().expect("remote").shared().half();
+    assert!(
+        !half.is_armed(),
+        "state exists: the driver is inside the call"
+    );
+    quiesce_release(&a.stack);
+    let sh = a.stack.remote.as_ref().expect("remote").shared();
+    let body = sh.take_outcome().expect("the detach answered");
+    assert!(
+        !matches!(body, DetachBody::LeftToExpire { .. }),
+        "the stop waited out the held call: {body:?}"
+    );
+    assert!(lease_released(&a.stack), "the lease was released");
+    w.host.store().release_all();
+}
