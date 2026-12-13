@@ -14,13 +14,13 @@
 //! 4. [`Scanned`]: the scan of the bucket;
 //! 5. [`Roots`]: `PublishRoots`, the commit reads and their warm-up (4.4);
 //! 6. the reaper, the `LeaseView` and `build_half`, over the confirmed claim;
-//! 7. `SwitchHalf::arm`, which stores the set: the collector's first `ports`
+//! 7. `SwitchHalf::arm`, which stores the set: the collector's first `adopt_ports`
 //!    call adopts it and samples the half's `confirmed_at` there.
 //!
 //! Until step 7 every admit is `Later`. The driver then polls the closed state
 //! of the half's workers once a second, scans again when the stamp says it is
 //! due, and rebuilds the half (the same steps 5 and 6, then
-//! [`SwitchHalf::offer`]; the collector's next `ports` call swaps) when a worker
+//! [`SwitchHalf::offer`]; the collector's next `adopt_ports` call swaps) when a worker
 //! died. It holds no daemon lock across a bucket call.
 //!
 //! The stops register in the call that starts what they stop
@@ -201,6 +201,27 @@ struct Progress {
     warmed: Option<WarmDone>,
     inv: Option<Inventory>,
     scanned: Option<(Scanned, Arc<Scanner>)>,
+}
+
+impl Progress {
+    /// How many steps have a witness.
+    fn witnesses(&self) -> usize {
+        usize::from(self.floor.is_some())
+            + usize::from(self.warmed.is_some())
+            + usize::from(self.inv.is_some())
+            + usize::from(self.scanned.is_some())
+    }
+}
+
+/// The failures in a row that set the next pause: a try that gained a witness
+/// got further than the last one, so its failure starts the pause over (a step
+/// that failed for an hour must not leave the next one waiting five minutes).
+fn tries_after(tries: u32, gained: bool) -> u32 {
+    if gained {
+        0
+    } else {
+        tries
+    }
 }
 
 /// What the tenure keeps for the poll loop.
@@ -765,7 +786,7 @@ fn wait_idle_sliced(c: &Ctx, r: &Reaper) -> Result<bool, Stop> {
 }
 
 /// A rebuild after a worker died: steps 5 and 6 again, then the offer; the
-/// collector's next `ports` call swaps. The old half's admits close first and its reaper
+/// collector's next `adopt_ports` call swaps. The old half's admits close first and its reaper
 /// must be idle and settled, so no result is lost at the swap (RC15).
 fn rebuild(c: &Ctx, live: &mut Live) -> Result<(), Stop> {
     c.half.close_admits();
@@ -826,10 +847,12 @@ fn run(c: &Ctx) {
     let mut progress = Progress::default();
     let mut tries = 0u32;
     let mut live = loop {
+        let before = progress.witnesses();
         match tenure(c, &mut progress) {
             Ok(l) => break l,
             Err(Stop::Cancelled) => return,
             Err(Stop::Failed(step, e)) => {
+                tries = tries_after(tries, progress.witnesses() > before);
                 tracing::warn!(volume = %c.name, step, error = %e, "the remote half did not come up; it stays unarmed and tries again");
                 if c.cancel.sleep(backoff(c.poll, tries)) {
                     return;

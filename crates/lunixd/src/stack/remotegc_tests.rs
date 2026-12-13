@@ -297,7 +297,7 @@ fn a_dead_worker_rebuilds_the_half_and_the_collector_swaps_it_in() {
             sh.reapers().len()
         );
         // The test volume has no background ticks: a cut steps the collector
-        // (C10), whose first act is `ports`, where the swap is made.
+        // (C10), whose first act is `adopt_ports`, where the swap is made.
         if half.offer_pending() {
             a.stack
                 .engine
@@ -338,6 +338,9 @@ struct ParkHalf {
     inner: Arc<dyn RemoteHalf>,
     entered: Mutex<Option<std::sync::mpsc::Sender<()>>>,
     release: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+    /// What `stats` reports as the HEAD thread's closed count (a dead thread
+    /// of this half, as a `ConfirmGone` would have counted it).
+    heads_closed: u64,
 }
 
 impl RemoteHalf for ParkHalf {
@@ -408,7 +411,9 @@ impl RemoteHalf for ParkHalf {
         self.inner.forget_scanned(o);
     }
     fn stats(&self) -> RemoteStats {
-        self.inner.stats()
+        let mut s = self.inner.stats();
+        s.heads_closed = s.heads_closed.saturating_add(self.heads_closed);
+        s
     }
 }
 
@@ -466,6 +471,7 @@ fn an_admit_inside_the_half_at_the_stop_is_waited_for_not_raced() {
             inner,
             entered: Mutex::new(Some(tx)),
             release: Mutex::new(Some(rx)),
+            heads_closed: 0,
         })
     }));
     let a = attach_backend(req).expect("the attach");
@@ -510,7 +516,12 @@ fn an_admit_inside_the_half_at_the_stop_is_waited_for_not_raced() {
             std::thread::sleep(Duration::from_millis(10));
         }
         gate.release();
-        admitter.join().expect("the admit ended");
+        // It began before the stop closed the admits, so it queued its key.
+        assert_eq!(
+            admitter.join().expect("the admit ended"),
+            Admit::Queued,
+            "the admit inside the half at the stop was not carried out"
+        );
         stop.join().expect("the stop ended");
     });
     let sh = a.stack.remote.as_ref().expect("remote").shared();
@@ -528,8 +539,69 @@ fn an_admit_inside_the_half_at_the_stop_is_waited_for_not_raced() {
         "a DELETE went out after the stop answered"
     );
     assert!(
-        after_stop >= before,
-        "state exists: the op log is the bucket's"
+        after_stop > before,
+        "state exists: the admitted key's DELETE went out before the release"
+    );
+}
+
+/// m16hfix SHOULD 3: the HEAD thread's closed count is of the half standing
+/// now, so one bump is one rebuild. The first half the driver builds reports a
+/// closed HEAD thread; the second (fresh) one reports none. The driver builds
+/// exactly two halves, however long it runs afterwards: a counter that stayed
+/// non-zero on a fresh half would rebuild it every second.
+#[test]
+fn one_closed_heads_thread_is_one_rebuild_not_a_loop() {
+    let w = world("h-heads-once", 0);
+    let built = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = Arc::clone(&built);
+    let mut req = request(&w, LeaseMode::Reclaim);
+    req.half_hooks.wrap = Some(Arc::new(move |inner| {
+        let n = count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        // No admit is parked: only `stats` is changed.
+        Arc::new(ParkHalf {
+            inner,
+            entered: Mutex::new(None),
+            release: Mutex::new(None),
+            heads_closed: u64::from(n == 0),
+        })
+    }));
+    let a = attach_backend(req).expect("the attach");
+    let half = wait_armed(&a);
+    wait_adopted(&a, &half);
+    let first = half.confirmed_at().expect("adopted");
+    // The driver sees the closed thread at its next poll and offers a second
+    // half; the collector's next call swaps it in.
+    let t0 = Instant::now();
+    while half.confirmed_at() == Some(first) {
+        assert!(
+            t0.elapsed() < Duration::from_secs(60),
+            "the half was never rebuilt (built {})",
+            built.load(std::sync::atomic::Ordering::SeqCst)
+        );
+        if half.offer_pending() {
+            a.stack
+                .engine
+                .commit_now(true)
+                .expect("a cut steps the collector");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(built.load(std::sync::atomic::Ordering::SeqCst), 2);
+    // Several polls of the driver (one a second) later, with the collector
+    // stepped, no third half was built.
+    let t1 = Instant::now();
+    while t1.elapsed() < Duration::from_secs(6) {
+        a.stack
+            .engine
+            .commit_now(true)
+            .expect("a cut steps the collector");
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    assert!(!half.offer_pending(), "a third half is offered");
+    assert_eq!(
+        built.load(std::sync::atomic::Ordering::SeqCst),
+        2,
+        "the half was rebuilt again: a counter outlived its half"
     );
 }
 
@@ -639,6 +711,97 @@ fn the_retry_pause_doubles_and_is_capped() {
     assert_eq!(backoff(Duration::from_secs(1), 8), Duration::from_secs(256));
     assert_eq!(backoff(Duration::from_secs(1), 9), MAX_BACKOFF);
     assert_eq!(backoff(Duration::ZERO, 5), Duration::ZERO);
+}
+
+/// m16hfix NIT: a try that gained a witness starts the pause over; one that
+/// gained none keeps counting.
+#[test]
+fn a_try_that_got_further_starts_the_pause_over() {
+    assert_eq!(tries_after(5, true), 0);
+    assert_eq!(tries_after(5, false), 5);
+    let mut p = Progress::default();
+    assert_eq!(p.witnesses(), 0);
+    p.floor = Some(PassFloor(()));
+    assert_eq!(p.witnesses(), 1);
+}
+
+/// m16hfix SHOULD 4: a detach while the inventory's LIST is held. The driver's
+/// helper thread for the call is abandoned at the stop (a join that passes its
+/// bound is skipped), and it keeps a tier clone, so the volume's LOCK stays held:
+/// the detach is bounded, a re-attach is refused with a typed error while the
+/// call is held, and succeeds once it is released. (`warm_up` and `roots.read()`
+/// are not sliced like the LIST and the scan: they are only checked between
+/// calls, which the backend's 10 s call cap bounds.)
+#[test]
+fn a_detach_during_a_held_inventory_list_is_bounded_and_the_reattach_waits() {
+    let w = world("h-held-inventory", 0);
+    let mut req = request(&w, LeaseMode::Reclaim);
+    req.detach.stop_bound = Duration::from_millis(400);
+    w.host
+        .store()
+        .script(OpKind::List, "segments", Calls::Every, Fault::Hold);
+    let a = attach_backend(req).expect("the attach");
+    let t0 = Instant::now();
+    while !w
+        .bucket
+        .bucket()
+        .held()
+        .iter()
+        .any(|h| h.kind == OpKind::List && h.key.contains("segments"))
+    {
+        assert!(
+            t0.elapsed() < Duration::from_secs(30),
+            "the inventory's LIST was never held"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let half = a.stack.remote.as_ref().expect("remote").shared().half();
+    assert!(
+        !half.is_armed(),
+        "state exists: the driver is inside the call"
+    );
+    let t1 = Instant::now();
+    quiesce_release(&a.stack);
+    assert!(
+        t1.elapsed() < Duration::from_secs(10),
+        "the detach waited for the held LIST: {:?}",
+        t1.elapsed()
+    );
+    // The driver left the call at its first slice, so the stop was idle and
+    // the lease went (what holds the volume is the abandoned helper alone).
+    let sh = a.stack.remote.as_ref().expect("remote").shared();
+    let body = sh.take_outcome().expect("the detach answered");
+    assert!(
+        !matches!(body, DetachBody::LeftToExpire { .. }),
+        "the stop waited out the held LIST: {body:?}"
+    );
+    assert!(lease_released(&a.stack), "the lease was released");
+    drop(a);
+    // The abandoned call still holds a tier clone, so the volume's LOCK is
+    // still held: a new attach is refused with the typed `Busy`.
+    let refused = probe_volume(&w.tv.voldir, &w.tv.credential());
+    assert!(
+        matches!(
+            refused,
+            Err(StackError::Store(lunix_iface::Error::Busy { .. }))
+        ),
+        "the volume is free while the abandoned call holds it: {:?}",
+        refused.err()
+    );
+    // Released: the call ends, the tier clone goes, and the volume is free
+    // again (bounded wait), so the attach goes through.
+    w.host.store().release_all();
+    w.host.store().clear();
+    let t2 = Instant::now();
+    while let Err(e) = probe_volume(&w.tv.voldir, &w.tv.credential()) {
+        assert!(
+            t2.elapsed() < Duration::from_secs(30),
+            "the volume stays held after the call was released: {e}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let again = attach_backend(request(&w, LeaseMode::Reclaim)).expect("the attach after");
+    drop(again);
 }
 
 /// Review m16h S4: the half is rebuilt for a dead worker of any of its kinds:
