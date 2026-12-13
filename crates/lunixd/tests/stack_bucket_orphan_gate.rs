@@ -142,6 +142,25 @@ fn assert_stale_lookup_fix_landed() {
         MARK.contains("fn an_index_that_cannot_answer_a_prefix_fails_the_stale_lookup_closed"),
         "the collector's unit test is gone"
     );
+    // An `#[ignore]` on a twin would keep the names and silence the test.
+    let at = TWIN
+        .find("fn an_index_that_cannot_answer_a_prefix_fails_the_mark_and_loses_nothing")
+        .expect("the twin");
+    let before = &TWIN[at.saturating_sub(200)..at];
+    let line_start = before.rfind("\n}\n").map_or(0, |i| i + 3);
+    assert!(
+        !before[line_start..].contains("#[ignore"),
+        "the IdLen::Zero twin test is ignored"
+    );
+    let at = MARK
+        .find("fn an_index_that_cannot_answer_a_prefix_fails_the_stale_lookup_closed")
+        .expect("the unit test");
+    let before = &MARK[at.saturating_sub(200)..at];
+    let line_start = before.rfind("\n}\n").map_or(0, |i| i + 3);
+    assert!(
+        !before[line_start..].contains("#[ignore"),
+        "the collector's unit test is ignored"
+    );
 }
 
 // ------------------------------------------------------------------ helpers
@@ -406,7 +425,9 @@ fn make_origin(two: &TwoHosts, mode: CryptoMode, cs: u32) -> Origin {
         .with_backend(two.bucket(), two.origin().id(), opts)
         .expect("the add");
     let BackendVolume { tv, stack, .. } = vol;
-    drop(OnClock::new(stack, &clock));
+    let stack = OnClock::new(stack, &clock);
+    assert_dead_is_dead(two, &tv, &hist.lock().expect("hist").dead, &stack);
+    drop(stack);
     let h = hist.lock().expect("hist");
     let key_file = tv.key_file.clone();
     Origin {
@@ -522,20 +543,115 @@ fn history(stack: &VolumeStack, clock: &ManualClock, cs: u32, hist: &Mutex<Hist>
 
 /// The bucket key of segment `id` of the volume.
 fn seg_key(two: &TwoHosts, o: &Origin, id: ObjId) -> String {
+    seg_key_of(two, &o.tv.uuid, id)
+}
+
+fn seg_key_of(two: &TwoHosts, uuid: &lunix_format::VolumeUuid, id: ObjId) -> String {
     let be = two
         .origin()
         .open("main", URL, BackendKind::Lease, two.clock())
         .expect("a client")
-        .for_volume(&o.tv.uuid);
+        .for_volume(uuid);
     be.volume_key(&paths::segment(id))
         .expect("key")
         .full()
         .to_owned()
 }
 
+/// The window of the FULLs `fulls` (ascending): the newest FULL's floor `c1`,
+/// lowered to the least floor any FULL from `c1` up records, the rule of
+/// `PublishRoots` (the gate does not call it: it asserts over the bucket).
+fn window_of(fulls: &[lunix_format::commit::Full]) -> Vec<&lunix_format::commit::Full> {
+    let newest = fulls.last().expect("a FULL");
+    let c1 = newest.chain_floor;
+    let floor = fulls
+        .iter()
+        .filter(|f| f.common.commit_seq >= c1)
+        .map(|f| f.chain_floor)
+        .chain(std::iter::once(c1))
+        .min()
+        .expect("a floor");
+    fulls
+        .iter()
+        .filter(|f| f.common.commit_seq >= floor)
+        .collect()
+}
+
+/// M1 (Fable m16g): `D` is dead when it is published, not by arithmetic
+/// nobody checks: gone locally, not yet in the bucket, and named by no FULL of
+/// the bucket's window `[floor, tip]` (neither listed in `new_segments` or the
+/// packs nor mapped by any chunk). Run with the origin's stack still open.
+fn assert_dead_is_dead(
+    two: &TwoHosts,
+    tv: &TestVolume,
+    dead: &[(ObjId, Vec<u8>)],
+    stack: &VolumeStack,
+) {
+    let tb = two.bucket();
+    // The window, read from the bucket (what a later reader sees).
+    let be = two
+        .origin()
+        .open("main", URL, BackendKind::Data, two.clock())
+        .expect("a client")
+        .for_volume(&tv.uuid);
+    let remote = RemoteCommitStore::new(be);
+    let codec: Arc<dyn CommitCodec> = stack.crypto.meta().clone();
+    let tip = CommitStore::tip(&remote)
+        .expect("tip")
+        .expect("the bucket has commits");
+    let mut fulls = Vec::new();
+    for n in 0..=tip.0 {
+        let Ok(bytes) = CommitStore::get(&remote, CommitSeq(n)) else {
+            continue;
+        };
+        if let Commit::Full(f) = codec.open_commit(CommitSeq(n), &bytes).expect("opens") {
+            fulls.push(f);
+        }
+    }
+    let window = window_of(&fulls);
+    assert!(!window.is_empty(), "the bucket has a window");
+    for (id, _) in dead {
+        let name = paths::local::segment_sealed(*id);
+        assert!(
+            !stack.voldir.join(&name).exists(),
+            "D {id:?} is still a local file: it is not dead yet"
+        );
+        let key = seg_key_of(two, &tv.uuid, *id);
+        assert!(
+            !tb.image().objects().any(|(k, _)| k == key),
+            "D {id:?} is already in the bucket"
+        );
+        for f in &window {
+            let seq = f.common.commit_seq;
+            assert!(
+                !f.new_segments.contains(id),
+                "D {id:?} is listed by window FULL {seq:?}: it is live"
+            );
+            let map = open_map(stack, Arc::new(stack.store.clone()), f);
+            for c in 0..f.size / u64::from(stack.desc.chunk_size) {
+                assert!(
+                    map.get(ChunkNo(c))
+                        .expect("get")
+                        .is_none_or(|e| e.seg != *id),
+                    "D {id:?} is mapped by chunk {c} of window FULL {seq:?}: it is live"
+                );
+            }
+        }
+    }
+}
+
 /// Publishes the segment `dead[n]` as an object no commit names.
 fn put_dead(two: &TwoHosts, o: &Origin, n: usize) {
     let (id, bytes) = &o.dead[n];
+    assert!(
+        !o.tv.voldir.join(paths::local::segment_sealed(*id)).exists(),
+        "D {id:?} is a local file at put time"
+    );
+    let key = seg_key(two, o, *id);
+    assert!(
+        !two.bucket().image().objects().any(|(k, _)| k == key),
+        "D {id:?} is in the bucket before it is put"
+    );
     let be = two
         .origin()
         .open("main", URL, BackendKind::Data, two.clock())
@@ -649,9 +765,17 @@ struct Tenure {
     a: OnClock<BackendAttached>,
     host: HostBucket,
     clock: Arc<ManualClock>,
-    built_at: Duration,
+    /// The monotonic time the half's token counts from (the EPOCH confirm).
+    confirmed_at: Duration,
+    /// Marks that began at or after `confirmed_at` and finished.
     marks: usize,
+    /// When the running mark began (the call that first reported it).
+    mark_began: Option<Duration>,
     t: ObjId,
+    /// The known-dead object of this tenure and when the collector first
+    /// condemned it (the grace runs from there).
+    d: ObjId,
+    d_condemned_at: Option<Duration>,
 }
 
 struct Pieces {
@@ -672,6 +796,7 @@ fn start_tenure(
     dir: &Path,
     lease: LeaseMode,
     behaviour: Behaviour,
+    d: ObjId,
 ) -> Tenure {
     let clock = two.manual().clone();
     let a = OnClock::new(attach(two, o, host, dir, lease), &clock);
@@ -778,8 +903,9 @@ fn start_tenure(
     );
     let fulls = local_fulls(st);
     let floor = OpenFloor::new(obj(high_water(&fulls) + 1));
+    let real_confirm = clock.monotonic();
     let confirmed_at = match behaviour {
-        Behaviour::Real => clock.monotonic(),
+        Behaviour::Real => real_confirm,
         Behaviour::NeverAdmits => clock.monotonic() + Duration::from_secs(86_400 * 30),
     };
     let wiring = HalfWiring {
@@ -822,7 +948,6 @@ fn start_tenure(
         _scanner: scanner,
         _cached: cached,
     };
-    let built_at = clock.monotonic();
     drop(tier);
     Tenure {
         gc,
@@ -830,9 +955,12 @@ fn start_tenure(
         a,
         host: host.clone(),
         clock,
-        built_at,
+        confirmed_at: real_confirm,
         marks: 0,
+        mark_began: None,
         t: o.t,
+        d,
+        d_condemned_at: None,
     }
 }
 
@@ -886,9 +1014,31 @@ impl Tenure {
             max_duration: Duration::from_millis(50),
             max_bytes: 4 << 20,
         };
+        let before = self.clock.monotonic();
         let r = self.gc.step(&view, budget);
         if let Some(rep) = self.gc.take_mark_report() {
-            self.marks += rep.finished.len();
+            for m in &rep.finished {
+                let began = if m.began_in_call {
+                    before
+                } else {
+                    self.mark_began.take().unwrap_or(before)
+                };
+                // Only a mark that began after the confirm counts (S7).
+                if began >= self.confirmed_at {
+                    self.marks += 1;
+                }
+            }
+            if !rep.finished.is_empty() {
+                self.mark_began = None;
+            }
+            if rep.started.is_some() && self.mark_began.is_none() {
+                self.mark_began = Some(before);
+            }
+        }
+        if self.d_condemned_at.is_none()
+            && self.gc.condemned().contains(&ObjectRef::Segment(self.d))
+        {
+            self.d_condemned_at = Some(self.clock.monotonic());
         }
         r
     }
@@ -949,6 +1099,12 @@ impl Tenure {
 /// an entry whose hinted segment is gone: the hint first, then the index's
 /// candidates confirmed by full id. Returns the plaintext.
 fn read_through_full(t: &Tenure, seq: CommitSeq, o: &Origin) -> Vec<u8> {
+    read_chunk_through_full(t, seq, 0, o).expect("chunk 0 is written in every window FULL")
+}
+
+/// [`read_through_full`] of chunk `chunk`; `None` when the FULL's map has no
+/// entry for it.
+fn read_chunk_through_full(t: &Tenure, seq: CommitSeq, chunk: u64, o: &Origin) -> Option<Vec<u8>> {
     let s = &t.a.stack;
     let codec: Arc<dyn CommitCodec> = s.crypto.meta().clone();
     let bytes = match CommitStore::get(&s.store, seq) {
@@ -961,10 +1117,7 @@ fn read_through_full(t: &Tenure, seq: CommitSeq, o: &Origin) -> Vec<u8> {
         panic!("{seq:?} is not a FULL");
     };
     let map = open_map(s, s.tier_switches.packs.clone(), &f);
-    let entry = map
-        .get(ChunkNo(0))
-        .expect("get")
-        .expect("chunk 0 is written");
+    let entry = map.get(ChunkNo(chunk)).expect("get")?;
     let extents = s.crypto.extents().clone();
     let open =
         |hint: &lunix_format::Hint, expect: &OpenExpect<'_>| -> lunix_iface::Result<Vec<u8>> {
@@ -987,7 +1140,7 @@ fn read_through_full(t: &Tenure, seq: CommitSeq, o: &Origin) -> Vec<u8> {
         output: OpenOutput::Plaintext,
     };
     if let Ok(v) = open(&hint, &expect) {
-        return v;
+        return Some(v);
     }
     for cand in s.index.get_by_prefix(&entry.prefix).expect("prefix lookup") {
         if cand.hint == hint || !entry.prefix.matches(&cand.id) {
@@ -1001,10 +1154,12 @@ fn read_through_full(t: &Tenure, seq: CommitSeq, o: &Origin) -> Vec<u8> {
             output: OpenOutput::Plaintext,
         };
         if let Ok(v) = open(&cand.hint, &expect) {
-            return v;
+            return Some(v);
         }
     }
-    panic!("chunk 0 through FULL {seq:?} did not read: the hint is gone and no index copy opens");
+    panic!(
+        "chunk {chunk} through FULL {seq:?} did not read: the hint is gone and no index copy opens"
+    );
 }
 
 /// The whole gate for one configuration.
@@ -1034,7 +1189,7 @@ fn gate(mode: CryptoMode, cs: u32, builder: HalfBuilder, behaviour: Behaviour) -
         let dk = seg_key(&two, &o, o.dead[n].0);
         // The takeover turn: the previous holder is gone without releasing.
         let lease = two.takeover(Takeover::Expire);
-        let mut t = start_tenure(&two, &o, &host, &dir, lease, behaviour);
+        let mut t = start_tenure(&two, &o, &host, &dir, lease, behaviour, o.dead[n].0);
         assert!(
             tb.image().objects().any(|(k, _)| k == tk),
             "T is in the bucket before the marks"
@@ -1065,6 +1220,42 @@ fn gate(mode: CryptoMode, cs: u32, builder: HalfBuilder, behaviour: Behaviour) -
                 || r.applied_keys.contains(&tk)),
             "a DELETE of T was sent"
         );
+        // The log records the keys of a batch only when it was applied: a
+        // batch that was not applied could have carried T unseen (S7), so
+        // there must be none.
+        assert!(
+            tb.ops()
+                .iter()
+                .all(|r| r.kind != OpKind::DeleteBatch || r.applied),
+            "a DeleteBatch that was not applied: its keys are not in the log"
+        );
+        assert!(
+            tb.image().objects().any(|(k, _)| k == tk),
+            "T is gone from the bucket after the tenure"
+        );
+        // Every written chunk reads through every FULL of the window the
+        // bucket keeps (M1): the hint or an index copy opens, T is the copy of
+        // chunk 0.
+        let window = t
+            .pieces
+            .roots
+            .read()
+            .expect("the window reads")
+            .window
+            .expect("a window");
+        let chunks = 8;
+        let mut reads = 0;
+        for seq in &window.fulls {
+            for c in 0..chunks {
+                if read_chunk_through_full(&t, *seq, c, &o).is_some() {
+                    reads += 1;
+                }
+            }
+        }
+        assert!(
+            reads >= chunks,
+            "chunks were read through the window FULLs: {reads}"
+        );
         for seq in &o.stale_fulls {
             assert_eq!(
                 read_through_full(&t, *seq, &o),
@@ -1076,7 +1267,9 @@ fn gate(mode: CryptoMode, cs: u32, builder: HalfBuilder, behaviour: Behaviour) -
             host: host.id().name(),
             d_deleted: t.deleted_by_host(tb, &dk),
             marks_after_epoch: t.marks,
-            clock_past_grace: clock.monotonic() - t.built_at > GC_GRACE.max(REMOTE_GRACE),
+            clock_past_grace: t
+                .d_condemned_at
+                .is_some_and(|c| clock.monotonic() - c >= GC_GRACE.max(REMOTE_GRACE)),
         });
         // The host stops (no release); the next one takes over.
         // `Tenure` drops its fields in order: the collector and the pieces
