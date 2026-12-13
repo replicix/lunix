@@ -1625,6 +1625,11 @@ paths = [
   "crates/lunix-cache/src/evict/**",
   "crates/lunix-cache/tests/evict_*.rs",
   "crates/lunix-cache/tests/evict_common/**",
+  # Run G gate red (R9): the add publishes commits from the window's two-level
+  # floor, the floor PublishRoots reads.
+  "crates/lunix-sync/src/backendadd/**",
+  "crates/lunix-sync/tests/backendadd_*.rs",
+  "crates/lunix-sync/tests/backendadd_common/**",
 ]
 exclude = [
   "crates/lunix-cli/src/doctor.rs",
