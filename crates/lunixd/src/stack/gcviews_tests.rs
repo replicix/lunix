@@ -14,7 +14,8 @@ use lunix_format::Hint;
 use lunix_iface::crypto::{CommitCodec, ExtentCodec};
 use lunix_iface::gc::GcControl;
 use lunix_iface::gc::{
-    Collector, GcBudget, GcParams, GcPassSummary, GcProgress, GcState, GcStats, GcView, TipInfo,
+    Collector, DeadSince, GcBudget, GcParams, GcPassSummary, GcProgress, GcState, GcStats, GcView,
+    TipInfo,
 };
 use lunix_iface::map::NodeSource;
 use lunix_iface::store::{PackRead, PackStore, SegmentStore};
@@ -304,6 +305,205 @@ fn a_gc_request_through_the_engine_never_fills_the_slab() {
         0,
         "the pass inserted into the slab: a read went through the guest class"
     );
+}
+
+/// Every `Collector` method; a method added to the trait without a row here
+/// fails [`the_method_list_is_the_trait`].
+const COLLECTOR_METHODS: [&str; 14] = [
+    "step",
+    "urgent",
+    "expedite",
+    "dry_run",
+    "stats",
+    "request_pass",
+    "status",
+    "take_moved",
+    "set_pressure",
+    "set_segment_grace",
+    "set_tip_refs",
+    "set_shadow_judge",
+    "take_mark_report",
+    "propose_dead",
+];
+
+/// A collector that records every call and answers something other than the
+/// trait's default, so a method [`GcViews`] does not forward is seen either as
+/// a missing record or as the default answer.
+struct Probe {
+    calls: Arc<std::sync::Mutex<Vec<&'static str>>>,
+    hint: Hint,
+}
+
+impl Probe {
+    fn note(&self, m: &'static str) {
+        self.calls.lock().expect("probe lock").push(m);
+    }
+
+    fn progress() -> lunix_iface::Result<GcProgress> {
+        Ok(GcProgress {
+            moved: Vec::new(),
+            freed: 0,
+            state: GcState::Idle,
+            done: true,
+            cut_wanted: false,
+        })
+    }
+}
+
+impl Collector for Probe {
+    fn step(&mut self, _v: &GcView<'_>, _b: GcBudget) -> lunix_iface::Result<GcProgress> {
+        self.note("step");
+        Self::progress()
+    }
+
+    fn urgent(&mut self, _v: &GcView<'_>, _w: u64) -> lunix_iface::Result<GcProgress> {
+        self.note("urgent");
+        Self::progress()
+    }
+
+    fn expedite(
+        &mut self,
+        _v: &GcView<'_>,
+        _w: u64,
+        _b: GcBudget,
+    ) -> lunix_iface::Result<GcProgress> {
+        self.note("expedite");
+        Self::progress()
+    }
+
+    fn dry_run(&mut self, _v: &GcView<'_>) -> lunix_iface::Result<GcPassSummary> {
+        self.note("dry_run");
+        Ok(GcPassSummary::default())
+    }
+
+    fn stats(&self) -> GcStats {
+        self.note("stats");
+        GcStats {
+            passes: 7,
+            ..GcStats::default()
+        }
+    }
+
+    fn request_pass(&mut self) -> bool {
+        self.note("request_pass");
+        true
+    }
+
+    fn status(&self) -> GcStatusSnapshot {
+        self.note("status");
+        GcStatusSnapshot {
+            condemned_pending: 9,
+            ..GcStatusSnapshot::default()
+        }
+    }
+
+    fn take_moved(&mut self) -> Vec<Moved> {
+        self.note("take_moved");
+        vec![Moved {
+            id: lunix_format::ChunkId::default(),
+            old: self.hint,
+            new: self.hint,
+        }]
+    }
+
+    fn set_pressure(&mut self, raised: bool) {
+        assert!(raised, "the argument is forwarded");
+        self.note("set_pressure");
+    }
+
+    fn set_segment_grace(&mut self, grace: Option<Duration>) {
+        assert_eq!(grace, Some(Duration::from_secs(3)), "the argument");
+        self.note("set_segment_grace");
+    }
+
+    fn set_tip_refs(&mut self, on: bool) {
+        assert!(on, "the argument is forwarded");
+        self.note("set_tip_refs");
+    }
+
+    fn set_shadow_judge(&mut self, on: bool) {
+        assert!(on, "the argument is forwarded");
+        self.note("set_shadow_judge");
+    }
+
+    fn take_mark_report(&mut self) -> Option<MarkReport> {
+        self.note("take_mark_report");
+        Some(MarkReport::default())
+    }
+
+    fn propose_dead(&mut self, _v: &GcView<'_>, _d: &[DeadSince]) -> bool {
+        self.note("propose_dead");
+        false
+    }
+}
+
+/// Review runF S2: [`GcViews`] forwards every `Collector` method; the trait's
+/// defaults must never answer for the wrapped collector.
+#[test]
+fn gc_views_forwards_every_collector_method() {
+    let fx = fixture("f-gc-forward");
+    let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mut gc = GcViews::new(
+        Box::new(Probe {
+            calls: Arc::clone(&calls),
+            hint: fx.hint,
+        }),
+        fx.a.stack.tier_switches.segments.gc_side(),
+        fx.a.stack.tier_switches.pack_store.clone(),
+        gc_maps(&fx.a),
+    );
+    let budget = GcBudget {
+        max_duration: Duration::from_millis(50),
+        max_bytes: 1 << 20,
+    };
+    with_view(&fx.a, |v| {
+        gc.step(v, budget).expect("step");
+        gc.urgent(v, 1).expect("urgent");
+        gc.expedite(v, 1, budget).expect("expedite");
+        gc.dry_run(v).expect("dry_run");
+        assert!(
+            !gc.propose_dead(v, &[]),
+            "propose_dead answered the default, not the collector's"
+        );
+    });
+    assert_eq!(gc.stats().passes, 7, "stats");
+    assert!(gc.request_pass(), "request_pass answered the default");
+    assert_eq!(gc.status().condemned_pending, 9, "status");
+    assert_eq!(gc.take_moved().len(), 1, "take_moved");
+    gc.set_pressure(true);
+    gc.set_segment_grace(Some(Duration::from_secs(3)));
+    gc.set_tip_refs(true);
+    gc.set_shadow_judge(true);
+    assert!(gc.take_mark_report().is_some(), "take_mark_report");
+
+    let seen = calls.lock().expect("calls").clone();
+    for m in COLLECTOR_METHODS {
+        assert!(
+            seen.contains(&m),
+            "{m} never reached the collector: {seen:?}"
+        );
+    }
+}
+
+/// The list above is the trait's: read from the trait's own source, so a
+/// method added there without a row here fails this test.
+#[test]
+fn the_method_list_is_the_trait() {
+    let src = include_str!("../../../lunix-iface/src/gc.rs");
+    let start = src
+        .find("pub trait Collector: Send {")
+        .expect("the trait is in lunix-iface");
+    let body = &src[start..];
+    let end = body.find("\n}\n").expect("the trait ends");
+    let mut found: Vec<&str> = body[..end]
+        .lines()
+        .filter_map(|l| l.strip_prefix("    fn "))
+        .filter_map(|l| l.split(['(', '<']).next())
+        .collect();
+    found.sort_unstable();
+    let mut want = COLLECTOR_METHODS.to_vec();
+    want.sort_unstable();
+    assert_eq!(found, want, "the trait and the forwarding test disagree");
 }
 
 /// `EngineDeps.packs` (review 54 nit): a delete of a pack through the
