@@ -2105,12 +2105,25 @@ mod lost_results {
             std::fs::write(&p, body).expect("the local file");
             p
         };
-        // Counters no object holds any more and no FULL names (the two known-dead
-        // segments' numbers): below the mark, so the sweep may take them. Each
-        // kind has its own namespace of keys and files, so a number is free
-        // for a pack and a run too (the real allocator never repeats one).
+        // Five distinct ids (a settle by aliasing would otherwise pass):
+        // `confirm_gone` takes a `SegId` only, so a pack or run that shares a
+        // segment's number could be closed through that segment's 404. The
+        // two segments are the known-dead ones (counters 4 and 7 of epoch 0).
+        // The pack and run ids are counters of the same epoch that no object
+        // of the history holds (5 and 8 are gaps of the allocator's sequence;
+        // 1000 is above everything the history allocated, so the orphan rule
+        // releases it). Most small counters name a live pack or run: writing
+        // junk over one of those corrupts the volume, so a number is taken
+        // only after the test proved it free.
         let (seg_l, seg_b) = (o.dead[0].clone(), o.dead[1].clone());
-        let (pack_l, pack_b, run_l) = (seg_l.0, seg_b.0, seg_b.0);
+        let fresh = |n: u64| ObjId::new(0, n).expect("an id");
+        let (pack_l, pack_b, run_l) = (fresh(5), fresh(1000), fresh(8));
+        let ids = [seg_l.0, seg_b.0, pack_l, pack_b, run_l];
+        assert_eq!(
+            ids.iter().collect::<std::collections::BTreeSet<_>>().len(),
+            ids.len(),
+            "the five objects have five distinct ids: {ids:?}"
+        );
         let junk = vec![0x5a_u8; 4096];
         let seg_path = |id| paths::segment(id);
         let victims = vec![
@@ -2197,6 +2210,11 @@ mod lost_results {
                 "{:?} is still on the list: nobody drained its result",
                 v.obj
             );
+            // Stage C never ran: the local file stays until the next tenure
+            // settles the entry (the end state below is not vacuous).
+            if let Some(p) = &v.local {
+                assert!(p.exists(), "the local file of {:?} went early: {p:?}", v.obj);
+            }
         }
         drop(a);
 
