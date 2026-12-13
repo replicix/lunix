@@ -27,6 +27,7 @@ expect 0 "features: clean tree passes" bash "$tools/check-features.sh" --input "
 expect 1 "features: crashpoints on lunix-store fails" bash "$tools/check-features.sh" --input "$here/fixtures/cargo-tree-violation.txt"
 expect 1 "features: tripwire on lunix-engine fails" bash "$tools/check-features.sh" --input "$here/fixtures/cargo-tree-violation2.txt"
 expect 1 "features: lunix-gc/mutate on a normal edge of lunixd fails" bash "$tools/check-features.sh" --input "$here/fixtures/cargo-tree-violation-mutate.txt"
+expect 1 "features: testsupport on lunixd's normal edge fails" bash "$tools/check-features.sh" --input "$here/fixtures/cargo-tree-violation-testsupport.txt"
 
 # dependency rule: the engine side is free of lunix-s3 and tokio
 expect 0 "features: engine-side crates free of lunix-s3 and tokio pass" bash "$tools/check-features.sh" --input "$here/fixtures/cargo-tree-ok.txt" --deps-input "$here/fixtures/deps-ok.txt"

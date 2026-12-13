@@ -8,6 +8,11 @@
 # `mutate` (lunix-gc, the mutation gate of M14) is on no normal or build edge
 # at all: a lunixd build never enables it.
 #
+# `testsupport` of lunixd (the test bucket, the claimed EPOCH handle) is on no
+# normal or build edge of the lunixd package: a crate that depends on lunixd
+# with it, or a feature of lunixd that turns it on, would ship the test field
+# in the daemon.
+#
 # Dependency rule (phase 2, ADR-18): the crates the engine's queue threads run
 # through depend on neither lunix-s3 nor tokio, on a normal or build edge, so
 # the bucket reaches them only through the lunix-iface traits. fsck and lunixd
@@ -56,6 +61,10 @@ printf '%s\n' "$tree" | awk '
     for (j = 1; j <= nf; j++) {
       if (f[j] == "mutate") {
         print "check-features: " name " enables mutate on a normal or build edge (the mutation gate is for tests only)" > "/dev/stderr"
+        bad = 1
+      }
+      if (f[j] == "testsupport" && name == "lunixd") {
+        print "check-features: lunixd enables testsupport on a normal or build edge (the test handles must not ship in the daemon)" > "/dev/stderr"
         bad = 1
       }
       if ((f[j] in owner) && owner[f[j]] != name) {
