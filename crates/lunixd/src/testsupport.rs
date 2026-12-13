@@ -74,11 +74,13 @@
 //! ```
 
 mod bucket;
+mod twohosts;
 
 pub use bucket::{
     AssumeAuthority, BackendOpts, BackendSetupError, BackendVolume, HostBucket, HostId, KeyKind,
     MapRegistrar, Prefill, TestBucket,
 };
+pub use twohosts::{Takeover, TwoHosts, START_WALL_MS};
 
 use std::collections::HashMap;
 use std::fs::OpenOptions;
