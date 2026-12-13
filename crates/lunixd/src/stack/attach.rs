@@ -1460,17 +1460,16 @@ fn finish(
         host.teardown();
         return Err(AttachBackendError::Unrenewable(fence));
     }
-    let set_aside_bytes = audits
-        .iter()
-        .map(|a| {
-            a.journal.bytes.saturating_add(
-                a.aside
-                    .iter()
-                    .map(|c| c.bytes)
-                    .fold(0u64, u64::saturating_add),
-            )
-        })
-        .fold(0u64, u64::saturating_add);
+    let (set_aside_bytes, set_aside_commits) = set_aside_totals(&audits);
+    if let Some(r) = stack.remote.as_ref() {
+        r.shared().status().set_set_aside(set_aside_bytes);
+    }
+    if set_aside_commits > 0 {
+        host.p.events.event(
+            "reconcile_set_aside",
+            serde_json::json!({"bytes": set_aside_bytes, "commits": set_aside_commits}),
+        );
+    }
     // After the attach: the readahead, then the evictor. A start that fails
     // tears the attach down (T1: no release); the stops are registered in the
     // same calls that start them.
@@ -1513,6 +1512,27 @@ fn finish(
         claimed,
         confirmed_at,
     })
+}
+
+/// What the reconciles of an attach set aside: the bytes (the journal they
+/// discarded and the commits' objects) and the number of commits.
+pub(crate) fn set_aside_totals(audits: &[lunix_sync::reconcile::Audit]) -> (u64, u64) {
+    let bytes = audits
+        .iter()
+        .map(|a| {
+            a.journal.bytes.saturating_add(
+                a.aside
+                    .iter()
+                    .map(|c| c.bytes)
+                    .fold(0u64, u64::saturating_add),
+            )
+        })
+        .fold(0u64, u64::saturating_add);
+    let commits = audits
+        .iter()
+        .map(|a| u64::try_from(a.aside.len()).unwrap_or(u64::MAX))
+        .fold(0u64, u64::saturating_add);
+    (bytes, commits)
 }
 
 /// Starts the remote driver over the confirmed claim (design 4).

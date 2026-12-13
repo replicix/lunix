@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::ThreadId;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use lunix_format::{CommitSeq, Epoch, SegId};
 use lunix_gc::condemned::ObjectRef;
@@ -765,6 +765,53 @@ fn close_admits_waits_for_an_admit_inside_the_half() {
         f.admits.load(Ordering::SeqCst),
         1,
         "no admit reached the half after the close"
+    );
+}
+
+/// Fable m16hfix NIT: a close with a bound gives up on an admit that hangs
+/// inside the half, lets no later admit in, and succeeds once the admit left.
+#[test]
+fn close_admits_within_gives_up_on_a_hung_admit() {
+    let (_c, sw, d) = rig();
+    let f = Fake::new(&d);
+    let (entered_tx, entered_rx) = channel();
+    let (release_tx, release_rx) = channel();
+    *f.park.lock().expect("park") = Some((entered_tx, release_rx));
+    sw.arm(set(&f, Duration::ZERO)).expect("arms");
+    assert!(sw.adopt_ports().is_some());
+    let obj = ObjectRef::Segment(seg(1));
+    let admitter = {
+        let sw = Arc::clone(&sw);
+        std::thread::spawn(move || sw.admit(obj, &inputs()))
+    };
+    entered_rx
+        .recv_timeout(Duration::from_secs(30))
+        .expect("the admit is inside the half");
+    let t0 = Instant::now();
+    assert!(
+        !sw.close_admits_within(Duration::from_millis(100)),
+        "an admit is inside: the close gives up"
+    );
+    let took = t0.elapsed();
+    assert!(
+        took >= Duration::from_millis(100) && took < Duration::from_secs(20),
+        "{took:?}"
+    );
+    assert_eq!(
+        sw.admit(obj, &inputs()),
+        Admit::Later,
+        "no further admit enters after the give-up"
+    );
+    assert_eq!(f.admits.load(Ordering::SeqCst), 1, "only the parked one");
+    release_tx.send(()).expect("releases");
+    assert_eq!(admitter.join().expect("admitter"), Admit::Queued);
+    assert!(
+        sw.close_admits_within(Duration::from_secs(30)),
+        "idle once the admit left"
+    );
+    assert!(
+        sw.close_admits_within(Duration::ZERO),
+        "idempotent, and a closed half needs no wait"
     );
 }
 

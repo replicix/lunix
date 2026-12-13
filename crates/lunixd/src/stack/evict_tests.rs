@@ -707,6 +707,15 @@ fn cold_and_garbage(a: &BackendAttached, fill: bool) {
 /// Runs `f` on this thread while another moves `clock` by `step` every few
 /// milliseconds, until `f` returned or panicked (everything that sleeps on
 /// the manual clock goes on).
+///
+/// Speed and its risk (m16hfix NIT): a step of 500 ms every 2 ms of real time
+/// is about 250 times real time, so a thread of the volume that is starved for
+/// `s` real milliseconds sees the clock move `250 * s` ms. The 90 s lease TTL
+/// is lost by a renewer that is starved for a few hundred milliseconds; a world that does
+/// that fails with a fenced or expired lease, not with a wrong answer. A
+/// failure of a test that uses it with a lease error on a loaded host is this:
+/// rerun it before reading it as a bug. The speed is what gets a 240 s remote
+/// grace past in about a second.
 fn pumped<R>(clock: &ManualClock, step: Duration, f: impl FnOnce() -> R) -> R {
     struct Stop<'a>(&'a std::sync::atomic::AtomicBool);
     impl Drop for Stop<'_> {
@@ -1065,6 +1074,75 @@ fn the_detach_stops_the_evictor_before_it_releases() {
     drop(ev);
     sh.post();
     assert!(sh.evictor().is_none(), "post dropped the evictor");
+}
+
+/// M16 Ib item 7: the tier's figures reach the status through the driver's
+/// refresh: after an eviction and the reads that fetch from the bucket, the
+/// status shows the evicted segments, the slab bytes and a hit ratio below
+/// one, each equal to the tier's own counters.
+#[test]
+fn the_status_shows_the_tiers_figures() {
+    let w = cache_world("f-status-tier");
+    let a = attach_ok(&w);
+    let tier = a
+        .stack
+        .remote
+        .as_ref()
+        .expect("remote")
+        .tier()
+        .expect("the tier");
+    assert!(
+        evict_all(&a.stack) > 0,
+        "state exists: something was evicted"
+    );
+    // The first reads fetch from the bucket, the second are served by the slab.
+    read_all(&a.stack, 8);
+    // The engine's own read cache would answer the second reads.
+    a.stack.engine.release_read_cache();
+    read_all(&a.stack, 8);
+    let t0 = std::time::Instant::now();
+    let (s, m) = loop {
+        let m = tier.status();
+        let s = backend_status(&a.stack).expect("a backend volume has a status");
+        if s.evicted_segments == m.miss.evicted_segments
+            && s.evicted_segments > 0
+            && s.slab_bytes > 0
+            && s.cache_hit_ratio.is_some()
+        {
+            break (s, m);
+        }
+        assert!(
+            t0.elapsed() < Duration::from_secs(30),
+            "the status never showed the tier's figures: {s:?} against {m:?}"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    assert_eq!(s.slab_bytes, m.slab.expect("a slab").file_bytes);
+    assert_eq!(s.remote_read_timeouts, m.miss.remote_read_timeouts);
+    assert_eq!(s.remote_trusted, m.remote_trusted);
+    assert!(s.remote_trusted, "a live lease trusts the bucket: {s:?}");
+    // A write inside an evicted chunk reads the bucket first.
+    a.stack.engine.release_read_cache();
+    let mut d = Driver::new(&a.stack).expect("driver");
+    let st = d.write(0, 4096, &[9u8; 4096], true);
+    assert!(st.is_ok(), "{st:?}");
+    a.stack
+        .engine
+        .commit_now(true)
+        .expect("a cut destages the write");
+    let cold = a.stack.engine.stats().cold_rmw;
+    assert!(cold > 0, "state exists: the engine counted a cold RMW");
+    assert_eq!(
+        backend_status(&a.stack).expect("status").cold_rmw,
+        cold,
+        "the status shows the engine's count"
+    );
+    let ratio = s.cache_hit_ratio.expect("some reads were served");
+    let served = m.miss.local_hits + m.miss.slab_hits;
+    assert!(m.miss.slab_hits > 0 && m.miss.remote_reads > 0, "{m:?}");
+    let want = served as f64 / (served + m.miss.remote_reads) as f64;
+    assert!((ratio - want).abs() < 1e-9, "{ratio} against {want}");
+    assert!(ratio > 0.0 && ratio < 1.0, "{ratio}");
 }
 
 /// The queue handlers of a backend volume tell the readahead which chunks a

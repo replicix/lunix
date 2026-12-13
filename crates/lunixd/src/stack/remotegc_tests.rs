@@ -546,6 +546,164 @@ fn an_admit_inside_the_half_at_the_stop_is_waited_for_not_raced() {
     );
 }
 
+/// m16hfix NIT: an admit that hangs inside the half (a bucket call that never
+/// returns) holds the stop no longer than its bound: the stop answers "not
+/// idle" in time, nothing is released, and the lease is left to expire.
+#[test]
+fn a_hung_admit_does_not_hold_the_stop_past_its_bound() {
+    let w = world("h-hung-admit", 0);
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let park = Arc::new(Mutex::new(Some((entered_tx, release_rx))));
+    let mut req = request(&w, LeaseMode::Reclaim);
+    req.detach.stop_bound = Duration::from_millis(300);
+    req.half_hooks.wrap = Some(Arc::new(move |inner| {
+        let (tx, rx) = lock(&park).take().expect("one half is wrapped");
+        Arc::new(ParkHalf {
+            inner,
+            entered: Mutex::new(Some(tx)),
+            release: Mutex::new(Some(rx)),
+            heads_closed: 0,
+        })
+    }));
+    let a = attach_backend(req).expect("the attach");
+    let half = wait_armed(&a);
+    wait_adopted(&a, &half);
+    let obj = ObjectRef::Segment(SegId::from_raw(4243).expect("an id"));
+    let done = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|sc| {
+        let mut gate = ReleaseOnDrop(Some(release_tx));
+        let admitter = sc.spawn(|| RemoteHalf::admit(&*half, obj, &open_inputs()));
+        entered_rx
+            .recv_timeout(Duration::from_secs(30))
+            .expect("the admit is inside the half");
+        let stop = sc.spawn(|| {
+            quiesce_release(&a.stack);
+            done.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
+        // The admit stays parked the whole time: only the bound ends the stop.
+        let t0 = Instant::now();
+        while !done.load(std::sync::atomic::Ordering::SeqCst) {
+            assert!(
+                t0.elapsed() < Duration::from_secs(20),
+                "the stop is held by an admit that hangs"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            !lease_released(&a.stack),
+            "the lease was released with an admit inside the half"
+        );
+        gate.release();
+        admitter.join().expect("the admit ended");
+        stop.join().expect("the stop ended");
+    });
+    let sh = a.stack.remote.as_ref().expect("remote").shared();
+    assert!(!sh.pre_release_idle(), "idle with an admit inside the half");
+    let body = sh.take_outcome().expect("the detach answered");
+    let DetachBody::LeftToExpire { reason, .. } = body else {
+        panic!("{body:?}")
+    };
+    assert!(reason.contains("did not stop idle"), "{reason}");
+}
+
+/// M16 Ib item 7: the lease's holder name and the bucket calls the attach made
+/// are in the status of an attached volume, and a volume whose index is whole
+/// says so.
+#[test]
+fn status_names_the_holder_and_counts_the_bucket_calls() {
+    let w = world("h-status-calls", 0);
+    let a = attach_backend(request(&w, LeaseMode::Reclaim)).expect("the attach");
+    let _half = wait_armed(&a);
+    let s = backend_status(&a.stack).expect("a backend volume has a status");
+    let owner = a
+        .stack
+        .remote
+        .as_ref()
+        .expect("remote")
+        .shared()
+        .authority()
+        .owner()
+        .host
+        .clone();
+    assert!(!owner.is_empty(), "state exists: the lease has an owner");
+    assert_eq!(s.lease.holder, Some(owner));
+    let r = s.requests;
+    // The attach read the chain, put the EPOCH commit and listed the bucket.
+    assert!(r.get > 0 && r.put > 0 && r.list > 0, "{r:?}");
+    let ops = w.bucket.ops();
+    let of = |k: OpKind| u64::try_from(ops.iter().filter(|o| o.kind == k).count()).expect("fits");
+    assert!(r.put <= of(OpKind::Put), "{r:?} against the op log");
+    assert!(r.list <= of(OpKind::List), "{r:?} against the op log");
+    assert_eq!(s.index_state, lunix_iface::ctl::IndexState::Complete);
+    // The driver reads the warm-up once a second after it armed.
+    let t0 = Instant::now();
+    let mut s = s;
+    while s.warm.phase.is_empty() {
+        assert!(t0.elapsed() < Duration::from_secs(30), "no warm figures");
+        std::thread::sleep(Duration::from_millis(50));
+        s = backend_status(&a.stack).expect("status");
+    }
+    assert_eq!(s.warm.phase, "complete");
+    assert_eq!(s.warm.left, 0);
+    // What the attach's reconcile set aside shows until the operator deletes it.
+    a.stack
+        .remote
+        .as_ref()
+        .expect("remote")
+        .shared()
+        .status()
+        .set_set_aside(123);
+    assert_eq!(
+        backend_status(&a.stack).expect("status").set_aside_bytes,
+        123
+    );
+}
+
+/// M16 Ib item 7: with no driver running, what the cell holds is what the
+/// status shows: each tier and warm-up figure reaches its own field.
+#[test]
+fn status_maps_what_the_driver_publishes() {
+    use lunix_cache::tier::{MissStats, MissStatus};
+    use lunix_iface::ctl::IndexState;
+    use lunix_sync::import::{WarmPhase, WarmStatus};
+    let w = world("h-status-map", 0);
+    let mut req = request(&w, LeaseMode::Reclaim);
+    req.half_hooks.disabled = true;
+    let a = attach_backend(req).expect("the attach");
+    let cell = Arc::clone(a.stack.remote.as_ref().expect("remote").shared().status());
+    cell.set_tier(&MissStatus {
+        remote_trusted: false,
+        miss: MissStats {
+            local_hits: 1,
+            slab_hits: 1,
+            remote_reads: 2,
+            evicted_segments: 6,
+            remote_read_timeouts: 8,
+            ..MissStats::default()
+        },
+        ..MissStatus::default()
+    });
+    cell.set_warm(
+        true,
+        Some(&WarmStatus {
+            phase: WarmPhase::Segments,
+            runs_done: 4,
+            runs_total: 9,
+            segs_done: 0,
+            segs_total: 3,
+            retrying: None,
+        }),
+    );
+    let s = backend_status(&a.stack).expect("status");
+    assert_eq!(s.cache_hit_ratio, Some(0.5));
+    assert_eq!(s.evicted_segments, 6);
+    assert_eq!(s.remote_read_timeouts, 8);
+    assert!(!s.remote_trusted);
+    assert_eq!(s.index_state, IndexState::Lazy { runs_left: 5 });
+    assert_eq!((s.warm.phase.as_str(), s.warm.left), ("segments", 8));
+}
+
 /// m16hfix SHOULD 3: the HEAD thread's closed count is of the half standing
 /// now, so one bump is one rebuild. The first half the driver builds reports a
 /// closed HEAD thread; the second (fresh) one reports none. The driver builds
@@ -700,6 +858,60 @@ fn a_failing_later_step_does_not_repeat_the_earlier_ones() {
         STEPS.to_vec(),
         "every step once: a finished step is not run again"
     );
+}
+
+/// m16hfix NIT: the scan witness a retrying tenure keeps is scanned again at
+/// the arm when it is older than the scan interval. The warm-up of the roots
+/// fails while the interval passes; the next try scans once more, then arms.
+#[test]
+fn a_scan_older_than_the_interval_is_repeated_before_the_arm() {
+    let w = world("h-old-scan", 0);
+    let trace: Trace = Arc::default();
+    let (t, host) = (trace.clone(), w.host.clone());
+    let mut req = request(&w, LeaseMode::Reclaim);
+    req.detach.poll = Duration::from_millis(20);
+    req.gc.scan = Duration::from_millis(1500);
+    req.half_hooks.trace = Some(Arc::new(move |step, armed| {
+        t.lock().expect("trace").push((step, armed));
+        if step == "scan" {
+            host.store()
+                .script(OpKind::Get, "commits/", Calls::Every, Fault::Status(403));
+        }
+    }));
+    let a = attach_backend(req).expect("the attach");
+    let half = a.stack.remote.as_ref().expect("remote").shared().half();
+    let t0 = Instant::now();
+    while w.host.store().calls(OpKind::Get, "commits/") < 2 {
+        assert!(t0.elapsed() < Duration::from_secs(30), "no warm-up try");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // The scan passes its interval while the roots cannot be read.
+    std::thread::sleep(Duration::from_millis(1_800));
+    assert!(!half.is_armed(), "armed over a failing warm-up");
+    w.host.store().clear();
+    let _ = wait_armed(&a);
+    let names: Vec<&str> = trace
+        .lock()
+        .expect("trace")
+        .iter()
+        .map(|(n, _)| *n)
+        .collect();
+    let at = |n: &str| names.iter().position(|x| *x == n);
+    assert_eq!(
+        names.iter().filter(|n| **n == "scan").count(),
+        1,
+        "the inventory and the first scan were not repeated: {names:?}"
+    );
+    assert_eq!(
+        names.iter().filter(|n| **n == "rescan").count(),
+        1,
+        "one scan more at the arm: {names:?}"
+    );
+    assert!(
+        at("scan") < at("rescan") && at("rescan") < at("warmup"),
+        "{names:?}"
+    );
+    assert!(at("rescan") < at("arm"), "{names:?}");
 }
 
 /// The pause between tries doubles and stops at the cap, with no overflow.

@@ -1379,3 +1379,43 @@ fn the_attach_keeps_the_claim_and_a_confirm_time_not_before_it() {
     );
     assert_eq!(a.claimed.seq(), a.epoch_slot, "the claim is the attach's");
 }
+
+/// M16 Ib item 7: the set-aside figure of an attach counts the journal each
+/// reconcile discarded and every commit it set aside, over all its rounds; the
+/// commit count is what the `reconcile_set_aside` event carries.
+#[test]
+fn set_aside_totals_add_the_journal_and_the_commits_of_every_round() {
+    use lunix_sync::reconcile::{AsideCommit, Audit as Round, JournalScan};
+    assert_eq!(set_aside_totals(&[]), (0, 0));
+    assert_eq!(
+        set_aside_totals(&[Round::default()]),
+        (0, 0),
+        "a round that set nothing aside"
+    );
+    let one = Round {
+        journal: JournalScan {
+            files: 2,
+            bytes: 1_000,
+        },
+        aside: vec![
+            AsideCommit {
+                seq: CommitSeq(9),
+                bytes: 30,
+            },
+            AsideCommit {
+                seq: CommitSeq(8),
+                bytes: 4,
+            },
+        ],
+        ..Round::default()
+    };
+    let two = Round {
+        aside: vec![AsideCommit {
+            seq: CommitSeq(7),
+            bytes: 500,
+        }],
+        ..Round::default()
+    };
+    assert_eq!(set_aside_totals(&[one.clone()]), (1_034, 2));
+    assert_eq!(set_aside_totals(&[one, two]), (1_534, 3));
+}

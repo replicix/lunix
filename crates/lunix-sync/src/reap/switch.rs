@@ -37,8 +37,8 @@
 //! and only then retires the old half; the driver drops it through
 //! [`take_retired`](SwitchHalf::take_retired), off every mutex.
 
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, RwLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock, TryLockError};
 use std::time::{Duration, Instant};
 
 use lunix_format::{CommitSeq, Epoch, Hint, SegId};
@@ -127,6 +127,10 @@ struct Armed {
     /// The admit gate: `true` once the driver closed the admits (a stop, or the
     /// start of a swap). Held for reading across every inner `admit`.
     admits_closed: RwLock<bool>,
+    /// Set before the gate is asked for: an admit that has not entered the
+    /// half yet answers `Later`, so a bounded close that gives up on an admit
+    /// inside the half still lets no further one in.
+    closing: AtomicBool,
 }
 
 /// A set stored by `arm` or `offer`, not yet adopted by the collector.
@@ -325,6 +329,7 @@ impl SwitchHalf {
             set: w.set,
             confirmed_at,
             admits_closed: RwLock::new(w.closed),
+            closing: AtomicBool::new(w.closed),
         })
     }
 
@@ -457,6 +462,44 @@ impl SwitchHalf {
     /// a swap both start here; nothing is queued for the reaper after it. A
     /// half stored or offered and not yet adopted is born closed.
     pub fn close_admits(&self) {
+        if let Some(a) = self.mark_closed() {
+            *a.admits_closed.write().unwrap_or_else(|p| p.into_inner()) = true;
+        }
+    }
+
+    /// As [`close_admits`](Self::close_admits), but gives up after `bound` when
+    /// an admit is still inside the half (a hung bucket call): false then, and
+    /// the half admits nothing more but is not proven idle. A stop answers
+    /// "not idle" for it, so nothing is released.
+    #[must_use]
+    pub fn close_admits_within(&self, bound: Duration) -> bool {
+        let Some(a) = self.mark_closed() else {
+            return true;
+        };
+        let started = Instant::now();
+        loop {
+            match a.admits_closed.try_write() {
+                Ok(mut gate) => {
+                    *gate = true;
+                    return true;
+                }
+                Err(TryLockError::Poisoned(p)) => {
+                    *p.into_inner() = true;
+                    return true;
+                }
+                Err(TryLockError::WouldBlock) => {
+                    if started.elapsed() >= bound {
+                        return false;
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+        }
+    }
+
+    /// Flags every stored half closed and stops the armed one from letting a
+    /// new admit in; returns the armed half.
+    fn mark_closed(&self) -> Option<Arc<Armed>> {
         let armed = {
             let mut guard = lock(&self.state);
             let st = &mut *guard;
@@ -468,9 +511,11 @@ impl SwitchHalf {
             }
             st.armed.clone()
         };
-        if let Some(a) = armed {
-            *a.admits_closed.write().unwrap_or_else(|p| p.into_inner()) = true;
+        if let Some(a) = &armed {
+            // Before the gate is asked for: no new admit enters from here on.
+            a.closing.store(true, Ordering::SeqCst);
         }
+        armed
     }
 
     /// Marks that began after the half's confirm.
@@ -520,6 +565,9 @@ impl RemoteHalf for SwitchHalf {
         let Some(a) = self.current() else {
             return Admit::Later;
         };
+        if a.closing.load(Ordering::SeqCst) {
+            return Admit::Later;
+        }
         // Held for reading across the inner call: `close_admits` waits for it.
         let gate = a.admits_closed.read().unwrap_or_else(|p| p.into_inner());
         if *gate {

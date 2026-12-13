@@ -14,12 +14,16 @@
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
+use lunix_cache::tier::MissStatus;
 use lunix_gc::remote::ports::RemoteStats;
+use lunix_iface::block::BlockEngine;
 use lunix_iface::ctl::{
-    BackendStatus, EvictionStatus, LeaseStatus, PublishStatus as PublishWire, RemoteGcStatus,
-    ScanSummary,
+    BackendStatus, EvictionStatus, IndexState, LeaseStatus, PublishStatus as PublishWire,
+    RemoteGcStatus, RequestCounts, ScanSummary, WarmStatus as WarmWire,
 };
 use lunix_iface::sync::{AuthorityState, FenceState};
+use lunix_s3::{BackendStats, ReqKind};
+use lunix_sync::import::{WarmPhase, WarmStatus};
 use lunix_sync::publish::{PublishState, PublishStatus};
 use lunix_sync::reap::scan::ScanView;
 
@@ -55,8 +59,30 @@ struct PublishFigures {
     unsynced_max: u64,
 }
 
+/// What the driver reads of the tier (never the status call: a tier call may
+/// wait for a lock).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct TierFigures {
+    cache_hit_ratio: Option<f64>,
+    slab_bytes: u64,
+    evicted_segments: u64,
+    remote_read_timeouts: u64,
+    remote_trusted: bool,
+}
+
+/// What the driver reads of the index warm-up.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct WarmFigures {
+    index: IndexState,
+    phase: String,
+    left: u64,
+}
+
 #[derive(Clone, Debug, Default)]
 struct Figures {
+    tier: Option<TierFigures>,
+    warm: Option<WarmFigures>,
+    set_aside_bytes: u64,
     closed: bool,
     compaction_off: bool,
     kinds_closed: bool,
@@ -87,6 +113,57 @@ impl StatusCell {
     /// An empty cell: nothing armed, no evictor, no figures.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Bytes the reconcile of the attach set aside (until the operator deletes
+    /// the aside).
+    pub(super) fn set_set_aside(&self, bytes: u64) {
+        lock(&self.figures).set_aside_bytes = bytes;
+    }
+
+    /// The tier's figures, as the driver read them.
+    pub(super) fn set_tier(&self, m: &MissStatus) {
+        let served = m.miss.local_hits.saturating_add(m.miss.slab_hits);
+        let total = served.saturating_add(m.miss.remote_reads);
+        // A ratio of two counters: the cast cannot matter at this precision.
+        #[allow(clippy::cast_precision_loss, reason = "a ratio shown to a person")]
+        let ratio = (total > 0).then(|| served as f64 / total as f64);
+        lock(&self.figures).tier = Some(TierFigures {
+            cache_hit_ratio: ratio,
+            slab_bytes: m.slab.map_or(0, |s| s.file_bytes),
+            evicted_segments: m.miss.evicted_segments,
+            remote_read_timeouts: m.miss.remote_read_timeouts,
+            remote_trusted: m.remote_trusted,
+        });
+    }
+
+    /// The index's state and the warm-up's, as the driver read them: `warm`
+    /// is `None` when no warmer exists (the index was whole at the start).
+    pub(super) fn set_warm(&self, lazy: bool, warm: Option<&WarmStatus>) {
+        let (left, phase) = match warm {
+            Some(w) => (
+                u64::try_from(
+                    w.runs_total
+                        .saturating_sub(w.runs_done)
+                        .saturating_add(w.segs_total.saturating_sub(w.segs_done)),
+                )
+                .unwrap_or(u64::MAX),
+                warm_word(&w.phase),
+            ),
+            None => (0, "complete"),
+        };
+        let runs_left = warm.map_or(0, |w| {
+            u64::try_from(w.runs_total.saturating_sub(w.runs_done)).unwrap_or(u64::MAX)
+        });
+        lock(&self.figures).warm = Some(WarmFigures {
+            index: if lazy {
+                IndexState::Lazy { runs_left }
+            } else {
+                IndexState::Complete
+            },
+            phase: phase.to_owned(),
+            left,
+        });
     }
 
     /// The evictor's state (set where the evictor starts, or does not).
@@ -155,6 +232,33 @@ fn publish_words(s: &PublishState) -> (String, Option<String>) {
 
 // ------------------------------------------------------------------ status
 
+/// The word of a warm-up phase.
+fn warm_word(p: &WarmPhase) -> &'static str {
+    match p {
+        WarmPhase::Runs => "runs",
+        WarmPhase::Segments => "segments",
+        WarmPhase::Finishing => "finishing",
+        WarmPhase::Done => "done",
+        WarmPhase::Paused => "paused",
+        WarmPhase::Stopped(_) => "stopped",
+    }
+}
+
+/// The bucket calls the data backend sent since the attach.
+fn request_counts(s: &BackendStats) -> RequestCounts {
+    RequestCounts {
+        get: s
+            .requests_of(ReqKind::Get)
+            .saturating_add(s.requests_of(ReqKind::GetRange)),
+        put: s.requests_of(ReqKind::Put),
+        list: s.requests_of(ReqKind::List),
+        head: s.requests_of(ReqKind::Head),
+        delete: s.requests_of(ReqKind::Delete),
+        // The client counts no failed call as such: no source.
+        errors: 0,
+    }
+}
+
 /// The word of a fence state.
 fn fence_word(f: FenceState) -> &'static str {
     match f {
@@ -202,18 +306,37 @@ pub(crate) fn backend_status(stack: &VolumeStack) -> Option<BackendStatus> {
         let valid_for = AuthorityState::valid_until(auth)
             .map(|until| until.saturating_sub(now))
             .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+        let (tier, warm) = (fig.tier, fig.warm.clone());
+        let fenced = fence.is_fenced();
         return Some(BackendStatus {
             authority_epoch: AuthorityState::epoch(auth).0,
             lease: LeaseStatus {
-                state: if fence.is_fenced() { "fenced" } else { "held" }.to_owned(),
+                state: if fenced { "fenced" } else { "held" }.to_owned(),
                 valid_for_ms: valid_for,
-                holder: None,
+                holder: Some(auth.owner().host.clone()),
             },
             fence: fence_word(fence).to_owned(),
             unsynced_bytes: fig.publish.unsynced,
             unsynced_max: fig.publish.unsynced_max,
             authority_tip: AuthorityState::authority_tip(auth).map_or(0, |s| s.0),
             published_cut_seq: AuthorityState::published_cut_seq(auth).map_or(0, |w| w.0),
+            index_state: warm.as_ref().map_or(IndexState::Complete, |w| w.index),
+            requests: request_counts(&remote.data().stats()),
+            hedges: remote.data().stats().hedges_fired(),
+            cache_hit_ratio: tier.and_then(|t| t.cache_hit_ratio),
+            slab_bytes: tier.map_or(0, |t| t.slab_bytes),
+            evicted_segments: tier.map_or(0, |t| t.evicted_segments),
+            remote_read_timeouts: tier.map_or(0, |t| t.remote_read_timeouts),
+            // Until the driver has read the tier, a fenced lease is the only
+            // reason to distrust it.
+            remote_trusted: tier.map_or(!fenced, |t| t.remote_trusted),
+            set_aside_bytes: fig.set_aside_bytes,
+            // The engine's own counter; its stats are atomics.
+            cold_rmw: stack.engine.stats().cold_rmw,
+            warm: warm.map_or_else(WarmWire::default, |w| WarmWire {
+                phase: w.phase,
+                left: w.left,
+            }),
             publish: PublishWire {
                 state: fig.publish.state.clone(),
                 fatal: fig.publish.fatal.clone(),
@@ -444,6 +567,78 @@ mod tests {
         c.set_closed(true, false);
         let g = remote_gc(&c.snapshot(), false);
         assert!(g.closed && !g.compaction_off_until_reattach, "{g:?}");
+    }
+
+    /// M16 Ib item 7: the warm-up's figures reach `index_state` and `warm`, and
+    /// the set-aside bytes their own field.
+    #[test]
+    fn warm_and_set_aside_figures_map_one_to_one() {
+        let c = StatusCell::new();
+        assert!(
+            c.snapshot().warm.is_none(),
+            "state exists: nothing read yet"
+        );
+        c.set_set_aside(77);
+        assert_eq!(c.snapshot().set_aside_bytes, 77);
+        let w = WarmStatus {
+            phase: WarmPhase::Runs,
+            runs_done: 3,
+            runs_total: 10,
+            segs_done: 1,
+            segs_total: 5,
+            retrying: None,
+        };
+        c.set_warm(true, Some(&w));
+        let f = c.snapshot().warm.expect("warm figures");
+        assert_eq!(f.index, IndexState::Lazy { runs_left: 7 });
+        assert_eq!(f.phase, "runs");
+        assert_eq!(f.left, 7 + 4, "runs and segments left");
+        for (phase, word) in [
+            (WarmPhase::Segments, "segments"),
+            (WarmPhase::Finishing, "finishing"),
+            (WarmPhase::Done, "done"),
+            (WarmPhase::Paused, "paused"),
+        ] {
+            assert_eq!(warm_word(&phase), word);
+        }
+        // No warmer, and a whole index: complete, nothing left.
+        c.set_warm(false, None);
+        let f = c.snapshot().warm.expect("warm figures");
+        assert_eq!(
+            (f.index, f.phase.as_str(), f.left),
+            (IndexState::Complete, "complete", 0)
+        );
+    }
+
+    /// The tier's counters become the hit ratio and the slab, eviction and
+    /// timeout figures; a ratio exists only once something was read.
+    #[test]
+    fn tier_figures_map_one_to_one() {
+        use lunix_cache::tier::MissStats;
+        let c = StatusCell::new();
+        let mut m = MissStatus {
+            remote_trusted: true,
+            ..MissStatus::default()
+        };
+        c.set_tier(&m);
+        let t = c.snapshot().tier.expect("tier figures");
+        assert_eq!(t.cache_hit_ratio, None, "nothing was read");
+        assert!(t.remote_trusted);
+        m.miss = MissStats {
+            local_hits: 2,
+            slab_hits: 1,
+            remote_reads: 1,
+            evicted_segments: 5,
+            remote_read_timeouts: 6,
+            ..MissStats::default()
+        };
+        m.remote_trusted = false;
+        c.set_tier(&m);
+        let t = c.snapshot().tier.expect("tier figures");
+        assert_eq!(t.cache_hit_ratio, Some(0.75));
+        assert_eq!((t.evicted_segments, t.remote_read_timeouts), (5, 6));
+        assert!(!t.remote_trusted);
+        assert_eq!(t.slab_bytes, 0, "no slab, no bytes");
     }
 
     #[test]

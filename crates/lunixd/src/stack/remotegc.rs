@@ -313,6 +313,16 @@ impl Ctx {
         self.refresh();
     }
 
+    /// Refreshes what only the driver may read: the tier's figures (a tier
+    /// call can wait for a lock, so never the status call) and the index
+    /// warm-up's. Called by the poll loop, once a second, after it armed.
+    fn refresh_tier(&self) {
+        self.status.set_tier(&self.tier.status());
+        let w = lock(&self.warmer).as_ref().map(Warmer::status);
+        self.status
+            .set_warm(self.index.mode() != IndexMode::Complete, w.as_ref());
+    }
+
     /// Refreshes the counters now (the poll loop, once a second).
     fn refresh(&self) {
         let age = match ScanStamp::new(&self.voldir).load() {
@@ -772,7 +782,14 @@ fn stop_reaper(list: &Mutex<Vec<Arc<Reaper>>>, half: &SwitchHalf, left: Duration
     // volume's clock (which a test moves by hand).
     let started = Instant::now();
     let rest = || left.saturating_sub(started.elapsed());
-    half.close_admits();
+    // Bounded: an admit hung inside the half (a bucket call that does not
+    // return) must not hold the stop past `left`. Nothing is released then.
+    if !half.close_admits_within(left) {
+        tracing::warn!(
+            "an admit did not leave the remote half within the stop's bound: no release"
+        );
+        return StepEnd::NotIdle;
+    }
     let reapers: Vec<Arc<Reaper>> = lock(list).clone();
     for r in &reapers {
         if !r.wait_idle(rest()) {
@@ -822,6 +839,16 @@ fn tenure(c: &Ctx, p: &mut Progress) -> Result<Live, Stop> {
         p.scanned = Some(scan(c, inv)?);
     }
     let (scanned, scanner) = p.scanned.as_ref().expect("set just above");
+    // The witness is kept across retries: one that is older than the scan
+    // interval at the arm (a long retry, or a stamp that cannot be read) is
+    // not what a mark may stand on (m16hfix NIT).
+    if ScanStamp::new(&c.voldir)
+        .due(c.clock.now(), c.settings.scan)
+        .unwrap_or(true)
+    {
+        run_scan(c, scanner)?;
+        c.trace("rescan");
+    }
     let r = roots(c, scanned, scanner)?;
     let set = build_set(c, scanner, &r)?;
     c.check()?;
@@ -874,7 +901,14 @@ fn rebuild(c: &Ctx, live: &mut Live) -> Result<(), Stop> {
             },
         ));
     }
-    c.half.close_admits();
+    if !c.half.close_admits_within(c.shared.settings().stop_bound) {
+        return Err(Stop::Failed(
+            "rebuild",
+            Error::Refused {
+                why: "an admit did not leave the old half",
+            },
+        ));
+    }
     let old: Vec<Arc<Reaper>> = lock(&c.reapers).clone();
     for r in &old {
         if !wait_idle_sliced(c, r)? {
@@ -1113,6 +1147,7 @@ fn run(c: &Ctx) {
             }
         }
         c.refresh();
+        c.refresh_tier();
     }
 }
 
