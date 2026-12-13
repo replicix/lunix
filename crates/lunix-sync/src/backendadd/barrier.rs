@@ -44,7 +44,6 @@ use lunix_format::{paths, CommitSeq};
 use lunix_iface::clock::Clock;
 use lunix_iface::store::CommitStore;
 use lunix_iface::sync::{AuthorityState, ControlCommits, FenceState};
-use lunix_iface::Error;
 use lunix_s3::{Backend, Created, Lane};
 
 use super::copy::{self, RoundEnd, RoundEnv};
@@ -172,15 +171,7 @@ pub(crate) fn put_window(
 }
 
 fn put_one(data: &Backend, commits: &dyn CommitStore, seq: CommitSeq) -> Result<(), AddError> {
-    // The window floor is two-level (R9): a commit below the newest FULL's
-    // floor that is gone locally is damage, never a smaller window.
-    let bytes = commits.get(seq).map_err(|e| match e {
-        Error::NotFound { .. } => AddError::Local(Error::Corrupt {
-            what: "add commit window",
-            detail: "a commit of the window is missing from the local store",
-        }),
-        other => AddError::Local(other),
-    })?;
+    let bytes = commits.get(seq).map_err(|e| copy::window_missing(e, seq))?;
     let key = data
         .volume_key(&paths::commit(seq))
         .map_err(AddError::Store)?;

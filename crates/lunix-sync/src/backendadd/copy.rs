@@ -168,11 +168,15 @@ pub fn named_by_window(
 /// `chain_floor` of the newest FULL at or below the tip; the floor is the least
 /// `chain_floor` any FULL of `[c1 ..= tip]` records (R9: the bucket keeps every
 /// commit at or above it). The add publishes `[floor ..= tip]`, so a reader of
-/// the window finds every commit it reads. A copy of the window's rule, kept
-/// equal by `add_window_floor_equals_the_roots_window`.
+/// the window finds every commit it reads. A copy of the window's rule (the
+/// code is not shared while `reap/window.rs` is outside this milestone's
+/// grant), kept equal by `add_window_floor_matches_the_roots_window_and_keep_floor`:
+/// the same commits answer the same way, a missing commit is damage, and a
+/// DELTA fails the window as `Unsupported`.
 ///
 /// # Errors
-/// `Local`, `EmptyLocalChain`.
+/// `Local` (`Corrupt` for a commit of the range that is gone locally;
+/// `Unsupported` for a DELTA), `EmptyLocalChain`.
 pub fn local_window(
     commits: &dyn CommitStore,
     codec: &dyn CommitCodec,
@@ -183,8 +187,9 @@ pub fn local_window(
         .ok_or(AddError::EmptyLocalChain)?;
     let mut seq = tip;
     let c1 = loop {
-        let bytes = commits.get(seq).map_err(AddError::Local)?;
-        if let Commit::Full(f) = codec.open_commit(seq, &bytes).map_err(AddError::Local)? {
+        // The format refuses a FULL whose floor is above itself, so the range
+        // `[c1, tip]` below is never empty.
+        if let Commit::Full(f) = window_commit(commits, codec, seq)? {
             break f.chain_floor;
         }
         seq = match seq.0.checked_sub(1) {
@@ -194,15 +199,46 @@ pub fn local_window(
     };
     let mut floor = c1;
     for n in c1.0..=tip.0 {
-        let bytes = commits.get(CommitSeq(n)).map_err(AddError::Local)?;
-        if let Commit::Full(f) = codec
-            .open_commit(CommitSeq(n), &bytes)
-            .map_err(AddError::Local)?
-        {
+        if let Commit::Full(f) = window_commit(commits, codec, CommitSeq(n))? {
             floor = floor.min(f.chain_floor);
         }
     }
     Ok((tip, floor))
+}
+
+/// One commit of the window from the local store.
+fn window_commit(
+    commits: &dyn CommitStore,
+    codec: &dyn CommitCodec,
+    seq: CommitSeq,
+) -> Result<Commit, AddError> {
+    let bytes = commits.get(seq).map_err(|e| window_missing(e, seq))?;
+    match codec.open_commit(seq, &bytes).map_err(AddError::Local)? {
+        Commit::Delta(_) => Err(AddError::Local(Error::Unsupported {
+            what: "a DELTA commit in the add window",
+        })),
+        other => Ok(other),
+    }
+}
+
+/// The error of a read of window commit `seq`. The window floor is two-level
+/// (R9): a commit of `[floor, tip]` that is gone locally is damage, whatever
+/// part of the window it is in, never a smaller window. Every read of a window
+/// commit of the add goes through this one mapping.
+pub(super) fn window_missing(e: Error, seq: CommitSeq) -> AddError {
+    match e {
+        Error::NotFound { .. } => {
+            tracing::warn!(
+                seq = seq.0,
+                "an add window commit is missing from the local store"
+            );
+            AddError::Local(Error::Corrupt {
+                what: "add commit window",
+                detail: "a commit of the window is missing from the local store",
+            })
+        }
+        other => AddError::Local(other),
+    }
 }
 
 fn key_of(obj: ObjRef) -> Result<String, AddError> {
