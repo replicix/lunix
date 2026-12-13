@@ -669,9 +669,14 @@ pub struct BackendAttached {
     pub rounds: u32,
     /// The slot of this attach's EPOCH commit.
     pub epoch_slot: CommitSeq,
-    /// The confirmed EPOCH claim, for the wire gate's takeover scripts.
-    #[cfg(feature = "testsupport")]
+    /// The confirmed EPOCH claim: what the remote half is built over (the
+    /// reaper and the lease view take it; review m16g H2).
     pub claimed: Arc<lunix_sync::chain::Claimed>,
+    /// The attach clock's `monotonic()` read when the reconcile had returned,
+    /// so never earlier than the EPOCH confirm (a later instant is the safe
+    /// direction: a mark that began before it is `Before` and never vouches).
+    /// The half's `confirmed_at` is this or later, never earlier.
+    pub confirmed_at: Duration,
 }
 
 impl std::fmt::Debug for BackendAttached {
@@ -1397,6 +1402,8 @@ fn finish(
     host: &mut BackendHost<'_>,
     done: Attached,
 ) -> Result<BackendAttached, AttachBackendError> {
+    // First: the reconcile returned, so the EPOCH is confirmed already.
+    let confirmed_at = host.clock.monotonic();
     let Attached {
         rounds,
         case,
@@ -1470,8 +1477,8 @@ fn finish(
         set_aside_bytes,
         rounds,
         epoch_slot: claimed.seq(),
-        #[cfg(feature = "testsupport")]
         claimed: Arc::new(claimed),
+        confirmed_at,
     })
 }
 

@@ -1312,3 +1312,70 @@ fn steal_refused_when_audit_unwritable() {
     let text = std::fs::read_to_string(&log).expect("the audit log");
     assert!(text.contains("steal_intent"), "{text}");
 }
+
+// ------------------------------------------------------- the confirmed claim
+
+/// A system clock whose every reading is strictly later than the last, so an
+/// instant sampled before another reads smaller.
+#[derive(Debug, Default)]
+struct TickClock {
+    ticks: AtomicU64,
+}
+
+impl Clock for TickClock {
+    fn now(&self) -> TimeMs {
+        SystemClock.now()
+    }
+
+    fn monotonic(&self) -> Duration {
+        let n = self.ticks.fetch_add(1, Ordering::SeqCst);
+        SystemClock.monotonic() + Duration::from_micros(n)
+    }
+
+    fn sleep(&self, d: Duration) {
+        SystemClock.sleep(d);
+    }
+}
+
+/// Reads the clock at every point of the EPOCH claim.
+struct ClaimClock {
+    clock: Arc<dyn Clock>,
+    seen: std::sync::Mutex<Vec<(&'static str, Duration)>>,
+}
+
+impl lunix_sync::chain::ClaimPoints for ClaimClock {
+    fn hit(&self, name: &'static str) -> std::result::Result<(), lunix_iface::Error> {
+        let t = self.clock.monotonic();
+        crate::lock(&self.seen).push((name, t));
+        Ok(())
+    }
+}
+
+/// Review m16g H2: production keeps the confirmed EPOCH claim for the half,
+/// and the instant it records for the confirm is never earlier than the last
+/// step of the claim (the half's `confirmed_at` may be later, never earlier).
+#[test]
+fn the_attach_keeps_the_claim_and_a_confirm_time_not_before_it() {
+    let clock: Arc<dyn Clock> = Arc::new(TickClock::default());
+    let w = world_on("h-confirmed-at", 0, false, Some(Arc::clone(&clock)));
+    let points = Arc::new(ClaimClock {
+        clock: Arc::clone(&clock),
+        seen: std::sync::Mutex::new(Vec::new()),
+    });
+    let mut req = request(&w, LeaseMode::Reclaim);
+    req.claim_points = points.clone();
+    let a = attach_backend(req).expect("the attach");
+
+    let seen = crate::lock(&points.seen).clone();
+    assert!(
+        seen.iter().any(|(n, _)| *n == "epoch.after_local_write"),
+        "state exists: the claim ran its points: {seen:?}"
+    );
+    let last = seen.iter().map(|(_, t)| *t).max().expect("a point");
+    assert!(
+        a.confirmed_at > last,
+        "the confirm instant {:?} is not after the claim's last step {last:?}",
+        a.confirmed_at
+    );
+    assert_eq!(a.claimed.seq(), a.epoch_slot, "the claim is the attach's");
+}
