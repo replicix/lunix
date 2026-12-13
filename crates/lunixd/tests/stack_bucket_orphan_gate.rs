@@ -1214,19 +1214,16 @@ fn gate(mode: CryptoMode, cs: u32, builder: HalfBuilder, behaviour: Behaviour) -
         // (7) T was never sent, in the bucket's op log.
         t.assert_t_safe("at the end");
         assert!(!tb.deletes().contains(&tk), "T was deleted in the bucket");
+        assert!(!delete_attempted(&tb.ops(), &tk), "a DELETE of T was sent");
+        // The reaper deletes with one single-key DELETE per object (the
+        // backend has no batch call), and a single DELETE logs its key whether
+        // or not it took effect: the check above sees an unapplied attempt.
+        // The log records the keys of a batch only when it was applied, so an
+        // unapplied batch could have carried T unseen: there must be none (it
+        // cannot happen today, `unapplied_batch_is_seen` keeps the check
+        // honest).
         assert!(
-            !tb.ops().iter().any(|r| (r.key == tk
-                && matches!(r.kind, OpKind::Delete | OpKind::DeleteBatch))
-                || r.applied_keys.contains(&tk)),
-            "a DELETE of T was sent"
-        );
-        // The log records the keys of a batch only when it was applied: a
-        // batch that was not applied could have carried T unseen (S7), so
-        // there must be none.
-        assert!(
-            tb.ops()
-                .iter()
-                .all(|r| r.kind != OpKind::DeleteBatch || r.applied),
+            !unapplied_batch(&tb.ops()),
             "a DeleteBatch that was not applied: its keys are not in the log"
         );
         assert!(
@@ -1280,6 +1277,21 @@ fn gate(mode: CryptoMode, cs: u32, builder: HalfBuilder, behaviour: Behaviour) -
     reports
 }
 
+/// A DELETE of `key` is in the log, applied or not: a single DELETE records its
+/// key whatever its outcome, a batch only the keys it applied.
+fn delete_attempted(ops: &[lunix_s3fault::OpRecord], key: &str) -> bool {
+    ops.iter().any(|r| {
+        (r.key == key && matches!(r.kind, OpKind::Delete | OpKind::DeleteBatch))
+            || r.applied_keys.iter().any(|k| k == key)
+    })
+}
+
+/// A batch DELETE that did not take effect: its keys are not in the log.
+fn unapplied_batch(ops: &[lunix_s3fault::OpRecord]) -> bool {
+    ops.iter()
+        .any(|r| r.kind == OpKind::DeleteBatch && !r.applied)
+}
+
 fn configs() -> Vec<(CryptoMode, u32)> {
     MODES
         .iter()
@@ -1328,4 +1340,65 @@ fn gate_control_fails_for_a_half_that_never_admits() {
             assert!(e.contains("0 complete marks"), "{e}");
         }
     }
+}
+
+/// Review m16g S7c: the half deletes with single-key DELETEs, so the gate's
+/// "T was never sent" check must see a DELETE that did not take effect. Sends
+/// one the way the reaper does (`Backend::delete`), refused before it applied,
+/// and checks the log shows the attempt; the batch check is shown on records
+/// of a batch that was not applied (the backend never sends one).
+#[test]
+fn the_op_log_check_sees_a_delete_that_was_not_applied() {
+    use lunix_s3fault::{Calls, Fault, OpRecord};
+    let two = TwoHosts::new("m16g-s7c");
+    let host = two.origin();
+    let be = host
+        .open("main", URL, BackendKind::Data, two.clock())
+        .expect("a client")
+        .for_volume(&lunix_format::VolumeUuid([7; 16]));
+    let key = be.volume_key(&paths::segment(obj(42))).expect("key");
+    be.put_plain(&key, vec![1u8; 64].into(), Lane::Bulk)
+        .expect("the object lands");
+    assert!(
+        !delete_attempted(&two.bucket().ops(), key.full()),
+        "state exists: nothing was sent yet"
+    );
+    host.store().script(
+        OpKind::Delete,
+        "segments/",
+        Calls::Every,
+        Fault::Status(403),
+    );
+    let fence = lunix_iface::gc::DeleteFence {
+        epoch: lunix_format::Epoch(1),
+        valid_until: Duration::from_secs(86_400),
+    };
+    let sent = be.delete(&key, &fence);
+    assert!(
+        !matches!(sent, Ok(lunix_s3::DeleteOutcome::Deleted)),
+        "the fault stopped the DELETE: {sent:?}"
+    );
+    let ops = two.bucket().ops();
+    let rec: &OpRecord = ops
+        .iter()
+        .find(|r| r.kind == OpKind::Delete && r.key == key.full())
+        .expect("the DELETE is in the log");
+    assert!(!rec.applied, "the DELETE did not take effect");
+    assert!(
+        delete_attempted(&ops, key.full()),
+        "an unapplied single DELETE of the key is not seen"
+    );
+    assert!(
+        two.bucket().image().objects().any(|(k, _)| k == key.full()),
+        "the object is still there"
+    );
+
+    // A batch that did not apply hides its keys; the check names it.
+    let mut batch = rec.clone();
+    batch.kind = OpKind::DeleteBatch;
+    batch.key = String::new();
+    batch.applied_keys = Vec::new();
+    assert!(unapplied_batch(&[batch.clone()]));
+    batch.applied = true;
+    assert!(!unapplied_batch(&[batch]));
 }
