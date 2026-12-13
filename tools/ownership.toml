@@ -1630,6 +1630,8 @@ paths = [
   "crates/lunix-sync/src/backendadd/**",
   "crates/lunix-sync/tests/backendadd_*.rs",
   "crates/lunix-sync/tests/backendadd_common/**",
+  # Fable m16g S6: check-features rejects testsupport in the lunixd binary.
+  "tools/check-features.sh",
 ]
 exclude = [
   "crates/lunix-cli/src/doctor.rs",
