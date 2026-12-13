@@ -49,8 +49,9 @@
 pub mod detect;
 mod pump;
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use lunix_format::Hint;
 use lunix_iface::map::{entry_hint, BlockMap, ChunkNo};
@@ -210,6 +211,9 @@ pub(crate) enum Event {
 pub(crate) struct Shared {
     pub(crate) status: Mutex<ReadaheadStatus>,
     pub(crate) events_dropped: AtomicU64,
+    /// Lookups running on blocking threads (they hold a tier clone and the
+    /// resolver until they return).
+    pub(crate) blocking: AtomicUsize,
 }
 
 /// The readahead of one volume. Clones of the tier's [`TieredSegments`] and
@@ -245,6 +249,7 @@ impl Readahead {
         let shared = Arc::new(Shared {
             status: Mutex::new(ReadaheadStatus::default()),
             events_dropped: AtomicU64::new(0),
+            blocking: AtomicUsize::new(0),
         });
         if tier.slab().is_none() {
             return Ok(Self {
@@ -328,16 +333,72 @@ impl Readahead {
     }
 
     /// Stops the issuer: requests in flight are dropped (their flights go on
-    /// in the tier and fill the slab).
+    /// in the tier and fill the slab). Does not wait: the pump and its tier
+    /// clone are gone some time later; a caller that must know uses
+    /// [`shutdown_join`](Self::shutdown_join).
     pub fn shutdown(&self) {
+        if let Some(t) = self
+            .task
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+        {
+            t.abort();
+        }
+    }
+
+    /// Stops the issuer and waits, within `bound` in all, until the pump and
+    /// the fetch tasks it spawned have ended, so that no clone of the tier
+    /// (and of the resolver) is held by them any more. `true` when they have;
+    /// `false` when the bound ran out, the runtime is gone, or the pump
+    /// panicked (it cannot be proven stopped). Blocks the calling thread: call
+    /// it from a thread that is not one of `runtime`'s workers.
+    ///
+    /// A lookup already running on a blocking thread holds its clones until it
+    /// returns (it reads local files only).
+    pub fn shutdown_join(&self, runtime: &Handle, bound: Duration) -> bool {
+        let started = std::time::Instant::now();
+        if self.tx.is_none() {
+            return true;
+        }
+        // The requests in flight are cancelled and awaited by the pump itself.
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        if let Some(ask) = self.tx.clone() {
+            runtime.spawn(async move {
+                let (ack, done) = oneshot::channel();
+                if ask.send(Event::Finish(ack)).await.is_ok() {
+                    let _ended = done.await;
+                }
+                let _gone = tx.send(());
+            });
+        }
+        let finished = rx.recv_timeout(bound).is_ok();
         let task = self
             .task
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .take();
-        if let Some(t) = task {
-            t.abort();
+        let Some(task) = task else {
+            // Joined by an earlier call.
+            return finished;
+        };
+        task.abort();
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        runtime.spawn(async move {
+            // Cancelled or finished: either way the pump's future is dropped.
+            let _ended = task.await;
+            let _gone = tx.send(());
+        });
+        let left = bound.saturating_sub(started.elapsed());
+        let joined = rx.recv_timeout(left).is_ok();
+        // A lookup on a blocking thread cannot be cancelled: wait it out.
+        while self.shared.blocking.load(Ordering::SeqCst) != 0 {
+            if started.elapsed() >= bound {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(1));
         }
+        finished && joined
     }
 }
 

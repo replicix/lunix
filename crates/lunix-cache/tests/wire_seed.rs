@@ -69,3 +69,23 @@ fn ticket_taken_before_the_seed_is_stale() {
     );
     assert!(b.is_local(seg), "the file was unlinked");
 }
+
+/// A seed over a mark that is already `Sent` leaves it `Sent` (Fable runF S4):
+/// the reaper's DELETE may have landed, so the mark can no longer be
+/// cancelled, and the seed counts no new mark.
+#[test]
+fn a_seed_over_a_sent_mark_keeps_it_sent() {
+    let f = &cells()[0];
+    let dir = evict_common::scratch();
+    let b = EvictBed::new(f, &dir.path().join("vol"), Arc::new(MemDisk::new()));
+    let seg = b.seal(f, 1, 2);
+    b.upload(seg);
+    assert_eq!(b.tier.seed_delete_marks([seg]), 1);
+    assert!(b.tier.delete_sent(seg), "state exists: a mark stands");
+    assert_eq!(b.tier.seed_delete_marks([seg]), 0, "the mark is not new");
+    assert!(
+        !b.tier.cancel_delete(seg),
+        "the seed turned a `Sent` mark back into a cancellable one"
+    );
+    assert!(b.tier.is_condemned(seg));
+}

@@ -867,11 +867,11 @@ impl TieredSegments {
         }
         let mut fresh = 0usize;
         for seg in segs {
-            let key = (Kind::Data, seg.raw());
-            if !core.gens.is_deleted(key) {
+            // One lock for the test and the mark: a standing mark (`Sent`
+            // too) is left as it is.
+            if core.gens.bump((Kind::Data, seg.raw())) {
                 fresh = fresh.saturating_add(1);
             }
-            core.gens.bump(key);
         }
         fresh
     }
