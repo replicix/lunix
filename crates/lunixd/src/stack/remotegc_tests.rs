@@ -779,3 +779,47 @@ fn a_detach_during_a_held_bucket_call_still_releases() {
     assert!(lease_released(&a.stack), "the lease was released");
     w.host.store().release_all();
 }
+
+/// A system clock whose monotonic time can be pushed forward.
+#[derive(Debug, Default)]
+struct Skewed(std::sync::atomic::AtomicU64);
+
+impl lunix_iface::clock::Clock for Skewed {
+    fn now(&self) -> lunix_format::TimeMs {
+        lunix_iface::clock::SystemClock.now()
+    }
+    fn monotonic(&self) -> Duration {
+        lunix_iface::clock::SystemClock.monotonic()
+            + Duration::from_nanos(self.0.load(std::sync::atomic::Ordering::SeqCst))
+    }
+    fn sleep(&self, d: Duration) {
+        lunix_iface::clock::SystemClock.sleep(d);
+    }
+}
+
+/// Review m16h D6 (RC17): the half samples its `confirmed_at` on the clock the
+/// engine and the collector's views run on (the open's one clock), not on a
+/// clock of its own. The clock jumps by 10 s (under the lease's 20 s) before
+/// the collector's first call; the adopted instant is that much later than the
+/// attach's confirm.
+#[test]
+fn the_half_samples_the_engines_clock() {
+    let clock = Arc::new(Skewed::default());
+    let w = super::super::attach::tests::world_on("h-clock", 0, false, Some(clock.clone()));
+    let mut req = request(&w, LeaseMode::Reclaim);
+    // Nothing steps the collector before the jump (no cut, no pass).
+    req.half_hooks.trace = None;
+    let a = attach_backend(req).expect("the attach");
+    let half = wait_armed(&a);
+    assert!(!half.is_adopted(), "state exists: nothing adopted it yet");
+    clock
+        .0
+        .store(10_000_000_000, std::sync::atomic::Ordering::SeqCst);
+    wait_adopted(&a, &half);
+    let at = half.confirmed_at().expect("adopted");
+    assert!(
+        at >= a.confirmed_at + Duration::from_secs(9),
+        "the half's clock is not the engine's: adopted at {at:?}, attach confirmed at {:?}",
+        a.confirmed_at
+    );
+}
