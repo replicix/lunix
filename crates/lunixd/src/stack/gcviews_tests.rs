@@ -8,9 +8,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+use lunix_engine::MapOpener;
 use lunix_format::commit::{Commit, Full};
 use lunix_format::Hint;
 use lunix_iface::crypto::{CommitCodec, ExtentCodec};
+use lunix_iface::gc::GcControl;
 use lunix_iface::gc::{
     Collector, GcBudget, GcParams, GcPassSummary, GcProgress, GcState, GcStats, GcView, TipInfo,
 };
@@ -18,9 +20,12 @@ use lunix_iface::map::NodeSource;
 use lunix_iface::store::{PackRead, PackStore, SegmentStore};
 use lunix_map::{MapConfig, RadixMap};
 
+use lunix_s3fault::OpKind;
+
 use super::super::attach::tests::{attach_ok, world_data, World};
-use super::super::BackendAttached;
+use super::super::{BackendAttached, RadixOpener};
 use super::*;
+use crate::testsupport::KeyKind;
 
 struct Nodes(Arc<dyn PackRead>);
 
@@ -132,6 +137,17 @@ impl Collector for Reader {
     }
 }
 
+/// The GC map opener as the stack wires it: the pack store wrapper is the
+/// GC-class reader.
+fn gc_maps(a: &BackendAttached) -> Arc<dyn MapOpener> {
+    let s = &a.stack;
+    Arc::new(RadixOpener {
+        codec: s.crypto.extents().clone(),
+        packs: s.tier_switches.pack_store.clone(),
+        cfg: MapConfig::new(s.desc.map_fanout, s.desc.id_len),
+    })
+}
+
 /// An attached volume with data in the bucket, and one extent that only the
 /// bucket still holds (its local file is gone).
 struct Fixture {
@@ -216,6 +232,7 @@ fn gc_never_inserts_into_the_slab() {
         }),
         fx.a.stack.tier_switches.segments.gc_side(),
         fx.a.stack.tier_switches.pack_store.clone(),
+        gc_maps(&fx.a),
     );
     with_view(&fx.a, |v| {
         gc.step(
@@ -239,6 +256,54 @@ fn gc_never_inserts_into_the_slab() {
     SegmentStore::read_extent(&*fx.a.stack.tier_switches.segments, &fx.hint, &mut out)
         .expect("a demand read");
     assert_eq!(slab_entries(&fx.a), 1, "a Demand read fills the slab");
+}
+
+/// Review runF S1, through the production wiring: a real `gc` request through
+/// the engine on a volume whose segments and map packs are all bucket-only
+/// reads them in the GC class, so the slab stays empty. (A bare collector in
+/// `EngineDeps`, or a pack store armed with the guest view, fills it.)
+#[test]
+fn a_gc_request_through_the_engine_never_fills_the_slab() {
+    let fx = fixture("f-gc-request");
+    let s = &fx.a.stack;
+    let tier = s.remote.as_ref().expect("remote").tier().expect("tier");
+    // Every local file goes: the segments through the tier's local store, the
+    // map packs through the volume's own.
+    for info in SegmentStore::list_local(&s.store).expect("list") {
+        tier.unlink_local(info.seg).expect("a local segment goes");
+    }
+    let packs = PackRead::list_packs(&s.store).expect("packs");
+    assert!(!packs.is_empty(), "the volume has map packs");
+    for p in &packs {
+        PackStore::delete_pack(&s.store, p.pack).expect("a local pack goes");
+    }
+    assert!(SegmentStore::list_local(&s.store).expect("list").is_empty());
+    assert_eq!(slab_entries(&fx.a), 0, "nothing cached yet");
+    let gets = |w: &World| {
+        [KeyKind::Packs, KeyKind::Segments]
+            .into_iter()
+            .map(|k| {
+                w.bucket
+                    .ops_of(k)
+                    .iter()
+                    .filter(|r| matches!(r.kind, OpKind::Get | OpKind::GetRange))
+                    .count()
+            })
+            .sum::<usize>()
+    };
+    let before = gets(&fx._w);
+
+    fx.a.stack.engine.run_pass(true).expect("a dry-run pass");
+
+    assert!(
+        gets(&fx._w) > before,
+        "the pass read the bucket (else the check below proves nothing)"
+    );
+    assert_eq!(
+        slab_entries(&fx.a),
+        0,
+        "the pass inserted into the slab: a read went through the guest class"
+    );
 }
 
 /// `EngineDeps.packs` (review 54 nit): a delete of a pack through the

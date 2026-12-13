@@ -1236,7 +1236,7 @@ pub fn open_volume(mut p: OpenParams) -> Result<VolumeStack, StackError> {
         space: space.clone(),
         clock: Arc::clone(&clock),
         maps: Arc::new(RadixOpener {
-            codec: extents,
+            codec: Arc::clone(&extents),
             packs: tier_sw.packs.clone(),
             cfg: map_cfg,
         }),
@@ -1253,6 +1253,13 @@ pub fn open_volume(mut p: OpenParams) -> Result<VolumeStack, StackError> {
             )),
             tier_sw.segments.gc_side(),
             tier_sw.pack_store.clone(),
+            // The marks walk map nodes through the tier's GC class too: the
+            // pack store wrapper is armed with the `gc()` view (review runF S1).
+            Arc::new(RadixOpener {
+                codec: extents,
+                packs: tier_sw.pack_store.clone(),
+                cfg: map_cfg,
+            }),
         ))),
         authority: switches.authority.clone(),
         observer: switches.observer.clone(),

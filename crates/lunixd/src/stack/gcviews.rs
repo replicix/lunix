@@ -8,25 +8,39 @@
 //! tier's `gc()` views (an unarmed wrapper is the local volume, so a local
 //! volume is unchanged).
 //!
-//! The map the mark walks is the engine's own (`view.map`); its node reads stay
-//! `Demand` until the engine takes a GC map opener (carry for G/H).
+//! The map the mark walks is the engine's own (`view.map`), whose node reads
+//! are guest-class (`Demand`). The wrapper therefore hands the collector a
+//! [`GcMap`]: the walks go to a map opened over the GC-class pack reader by the
+//! GC map opener, and everything else (the root, the dirty count, entries) is
+//! the engine's (review runF S1).
 
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use lunix_engine::MapOpener;
+use lunix_format::commit::MapRoot;
+use lunix_format::node::DataEntry;
 use lunix_iface::gc::{
     Collector, DeadSince, GcBudget, GcPassSummary, GcProgress, GcStats, GcStatusSnapshot, GcView,
     MarkReport, Moved,
 };
+use lunix_iface::map::{BlockMap, Cached, ChunkNo, MapTxn, NodeHash, NodeRef, SealResult};
+use lunix_iface::store::PackWrite;
 use lunix_iface::Result;
 
 use super::switch::{GcSegments, SwitchPackStore};
-use std::sync::Arc;
 
 /// A collector that runs over the tier's GC views.
 pub struct GcViews {
     inner: Box<dyn Collector>,
     segments: GcSegments,
     packs: Arc<SwitchPackStore>,
+    /// Opens maps over the GC-class pack reader.
+    maps: Arc<dyn MapOpener>,
+    /// The walking map of the last call, reused while the tip's root and size
+    /// stay (opening reads no node, but the map keeps a node cache).
+    walker: Mutex<Option<(MapRoot, u64, Arc<dyn BlockMap>)>>,
 }
 
 impl std::fmt::Debug for GcViews {
@@ -39,42 +53,139 @@ impl std::fmt::Debug for GcViews {
 }
 
 impl GcViews {
-    /// `inner` over the GC side of the wrappers.
+    /// `inner` over the GC side of the wrappers; `maps` opens the maps its
+    /// marks walk (over the same GC-class pack reader as `packs`).
     pub fn new(
         inner: Box<dyn Collector>,
         segments: GcSegments,
         packs: Arc<SwitchPackStore>,
+        maps: Arc<dyn MapOpener>,
     ) -> Self {
         Self {
             inner,
             segments,
             packs,
+            maps,
+            walker: Mutex::new(None),
         }
+    }
+
+    /// The map the marks walk for this call.
+    fn walker(&self, view: &GcView<'_>) -> Result<Arc<dyn BlockMap>> {
+        let root = view.tip.map_root;
+        let chunks = view.map.chunk_count();
+        let mut g = crate::lock(&self.walker);
+        if let Some((r, c, m)) = &*g {
+            if *r == root && *c == chunks {
+                return Ok(Arc::clone(m));
+            }
+        }
+        let m = self.maps.open(&root, chunks)?;
+        *g = Some((root, chunks, Arc::clone(&m)));
+        Ok(m)
     }
 }
 
-/// `v` with the stores replaced; every other field is the engine's. A free
-/// function over two fields, so the caller still borrows `inner` mutably.
+/// The engine's map for everything but the traversals, which read nodes
+/// through the GC class.
+struct GcMap<'a> {
+    engine: &'a dyn BlockMap,
+    walker: Arc<dyn BlockMap>,
+}
+
+impl BlockMap for GcMap<'_> {
+    fn chunk_count(&self) -> u64 {
+        self.engine.chunk_count()
+    }
+
+    fn get(&self, ci: ChunkNo) -> Result<Option<DataEntry>> {
+        self.engine.get(ci)
+    }
+
+    fn try_get_cached(&self, ci: ChunkNo) -> Cached {
+        self.engine.try_get_cached(ci)
+    }
+
+    fn begin_update(&self) -> Result<Box<dyn MapTxn + '_>> {
+        self.engine.begin_update()
+    }
+
+    fn seal(&self, packs: &mut dyn PackWrite) -> Result<SealResult> {
+        self.engine.seal(packs)
+    }
+
+    fn grow(&self, new_chunk_count: u64) -> Result<()> {
+        self.engine.grow(new_chunk_count)
+    }
+
+    fn root(&self) -> MapRoot {
+        self.engine.root()
+    }
+
+    fn dirty_leaf_count(&self) -> u64 {
+        self.engine.dirty_leaf_count()
+    }
+
+    fn walk_leaves(&self, root: &MapRoot, f: &mut dyn FnMut(ChunkNo, &DataEntry)) -> Result<()> {
+        self.walker.walk_leaves(root, f)
+    }
+
+    fn walk_leaves_skipping(
+        &self,
+        root: &MapRoot,
+        skip: &HashSet<NodeHash>,
+        f: &mut dyn FnMut(ChunkNo, &DataEntry),
+    ) -> Result<()> {
+        self.walker.walk_leaves_skipping(root, skip, f)
+    }
+
+    fn walk_nodes(&self, root: &MapRoot, f: &mut dyn FnMut(&NodeRef)) -> Result<()> {
+        self.walker.walk_nodes(root, f)
+    }
+
+    fn walk_nodes_skipping(
+        &self,
+        root: &MapRoot,
+        skip: &HashSet<NodeHash>,
+        f: &mut dyn FnMut(&NodeRef),
+    ) -> Result<()> {
+        self.walker.walk_nodes_skipping(root, skip, f)
+    }
+}
+
+/// `v` with the stores and the map replaced; every other field is the
+/// engine's. A free function over the fields, so the caller still borrows
+/// `inner` mutably.
 fn with_stores<'a>(
     v: &GcView<'a>,
     segments: &'a GcSegments,
     packs: &'a SwitchPackStore,
+    map: &'a GcMap<'a>,
 ) -> GcView<'a> {
     GcView {
         segments,
         packs,
+        map,
         ..*v
     }
 }
 
 impl Collector for GcViews {
     fn step(&mut self, view: &GcView<'_>, budget: GcBudget) -> Result<GcProgress> {
-        let v = with_stores(view, &self.segments, &self.packs);
+        let map = GcMap {
+            engine: view.map,
+            walker: self.walker(view)?,
+        };
+        let v = with_stores(view, &self.segments, &self.packs, &map);
         self.inner.step(&v, budget)
     }
 
     fn urgent(&mut self, view: &GcView<'_>, want_bytes: u64) -> Result<GcProgress> {
-        let v = with_stores(view, &self.segments, &self.packs);
+        let map = GcMap {
+            engine: view.map,
+            walker: self.walker(view)?,
+        };
+        let v = with_stores(view, &self.segments, &self.packs, &map);
         self.inner.urgent(&v, want_bytes)
     }
 
@@ -84,12 +195,20 @@ impl Collector for GcViews {
         want_bytes: u64,
         budget: GcBudget,
     ) -> Result<GcProgress> {
-        let v = with_stores(view, &self.segments, &self.packs);
+        let map = GcMap {
+            engine: view.map,
+            walker: self.walker(view)?,
+        };
+        let v = with_stores(view, &self.segments, &self.packs, &map);
         self.inner.expedite(&v, want_bytes, budget)
     }
 
     fn dry_run(&mut self, view: &GcView<'_>) -> Result<GcPassSummary> {
-        let v = with_stores(view, &self.segments, &self.packs);
+        let map = GcMap {
+            engine: view.map,
+            walker: self.walker(view)?,
+        };
+        let v = with_stores(view, &self.segments, &self.packs, &map);
         self.inner.dry_run(&v)
     }
 
@@ -130,7 +249,19 @@ impl Collector for GcViews {
     }
 
     fn propose_dead(&mut self, view: &GcView<'_>, dead: &[DeadSince]) -> bool {
-        let v = with_stores(view, &self.segments, &self.packs);
+        // An offer is only a hint: with no walking map the engine offers again.
+        let walker = match self.walker(view) {
+            Ok(w) => w,
+            Err(e) => {
+                tracing::warn!(error = %e, "no map for a dead-segment offer: offered again later");
+                return false;
+            }
+        };
+        let map = GcMap {
+            engine: view.map,
+            walker,
+        };
+        let v = with_stores(view, &self.segments, &self.packs, &map);
         self.inner.propose_dead(&v, dead)
     }
 }
