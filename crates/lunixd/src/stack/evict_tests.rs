@@ -855,6 +855,14 @@ fn the_readahead_stop_is_not_idle_while_the_pump_cannot_end() {
         let sh = remote.shared();
         let rt = remote.runtime().clone();
         let release = Arc::new(AtomicBool::new(false));
+        // Frees the held workers even when an assertion below fails.
+        struct Free(Arc<AtomicBool>);
+        impl Drop for Free {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        let _free = Free(Arc::clone(&release));
         let started = Arc::new(AtomicU64::new(0));
         let workers = u64::try_from(rt.metrics().num_workers()).expect("workers");
         assert!(workers > 0);
