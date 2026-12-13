@@ -165,6 +165,7 @@ fn backend_status() -> BackendStatus {
             uncondemned_marked: 19,
             runs_without_local_file: 20,
             starts_at_next_attach: true,
+            kind_read_backoffs: 21,
         },
         warm: WarmStatus {
             phase: "runs".into(),

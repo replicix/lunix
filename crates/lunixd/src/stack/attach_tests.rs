@@ -1416,6 +1416,6 @@ fn set_aside_totals_add_the_journal_and_the_commits_of_every_round() {
         }],
         ..Round::default()
     };
-    assert_eq!(set_aside_totals(&[one.clone()]), (1_034, 2));
+    assert_eq!(set_aside_totals(std::slice::from_ref(&one)), (1_034, 2));
     assert_eq!(set_aside_totals(&[one, two]), (1_534, 3));
 }
