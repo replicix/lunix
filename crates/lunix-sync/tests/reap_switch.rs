@@ -22,7 +22,7 @@ use lunix_gc::remote::vouch::MarkStart;
 use lunix_iface::clock::{Clock, ManualClock};
 use lunix_iface::index::IndexMode;
 use lunix_iface::store::PinSource;
-use lunix_sync::reap::switch::{AlreadyArmed, GcPorts, NotArmed, RemoteSet, SwitchHalf};
+use lunix_sync::reap::switch::{ArmError, GcPorts, OfferError, RemoteSet, SwitchHalf};
 
 fn seg(n: u64) -> SegId {
     SegId::from_raw(n).expect("a segment id")
@@ -413,9 +413,15 @@ fn mark_spanning_swap_is_before() {
 fn an_arm_twice_and_an_offer_unarmed_are_refused() {
     let (_c, sw, d) = rig();
     let a = Fake::new(&d);
-    assert_eq!(sw.offer(set(&a, Duration::ZERO)).err(), Some(NotArmed));
+    assert_eq!(
+        sw.offer(set(&a, Duration::ZERO)).err(),
+        Some(OfferError::NotArmed)
+    );
     sw.arm(set(&a, Duration::ZERO)).expect("arms");
-    assert_eq!(sw.arm(set(&a, Duration::ZERO)).err(), Some(AlreadyArmed));
+    assert_eq!(
+        sw.arm(set(&a, Duration::ZERO)).err(),
+        Some(ArmError::AlreadyArmed)
+    );
 }
 
 /// The swap takes the old half's last results first, and the old half is
@@ -445,9 +451,16 @@ fn swap_never_joins_under_the_coordinator_mutex() {
     );
     let retired = sw.take_retired();
     assert_eq!(retired.len(), 1);
-    drop(retired);
+    // The driver's thread drops it, not the collector's.
+    let driver = std::thread::spawn(move || {
+        drop(retired);
+        std::thread::current().id()
+    })
+    .join()
+    .expect("the driver thread");
     let dropped = d.lock().expect("dropped").clone();
-    assert_eq!(dropped, vec![collector], "dropped by the caller of take_retired");
+    assert_eq!(dropped, vec![driver], "dropped by the caller of take_retired");
+    assert_ne!(driver, collector);
     assert!(sw.take_retired().is_empty());
     assert_eq!(sw.token_epoch(), Epoch(7));
 }
@@ -470,3 +483,30 @@ fn closed_admits_queue_nothing() {
     assert_eq!(sw.admit(obj, &inputs()), Admit::Queued);
 }
 
+
+/// A stop takes the armed half for good: the switch answers the closed forms
+/// again, refuses to arm, and the caller drops the half (off every mutex).
+#[test]
+fn shutdown_unarms_for_good() {
+    let (_c, sw, d) = rig();
+    let a = Fake::new(&d);
+    sw.arm(set(&a, Duration::ZERO)).expect("arms");
+    let obj = ObjectRef::Segment(seg(1));
+    assert_eq!(sw.admit(obj, &inputs()), Admit::Queued, "state exists: armed");
+    drop(a);
+    let gone = sw.shutdown();
+    assert_eq!(gone.len(), 1);
+    assert!(d.lock().expect("dropped").is_empty(), "the caller drops it");
+    assert!(!sw.is_armed());
+    assert_eq!(sw.admit(obj, &inputs()), Admit::Later);
+    assert_eq!(sw.authority(), Authority::NoToken);
+    assert!(sw.ports().is_none());
+    let b = Fake::new(&d);
+    assert_eq!(sw.arm(set(&b, Duration::ZERO)).err(), Some(ArmError::Closed));
+    assert_eq!(
+        sw.offer(set(&b, Duration::ZERO)).err(),
+        Some(OfferError::Closed)
+    );
+    drop(gone);
+    assert_eq!(d.lock().expect("dropped").len(), 1);
+}

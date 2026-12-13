@@ -107,6 +107,8 @@ impl std::fmt::Debug for Armed {
 
 #[derive(Default)]
 struct State {
+    /// A stop took the half: nothing is armed or offered any more.
+    closed: bool,
     armed: Option<Arc<Armed>>,
     /// The next half, offered by the driver, taken by `drain`.
     offered: Option<RemoteSet>,
@@ -114,15 +116,45 @@ struct State {
     retired: Vec<Arc<Armed>>,
 }
 
-/// `arm` found a half already armed (a replacement is an [`offer`](SwitchHalf::offer)).
+/// Why [`SwitchHalf::arm`] refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
-#[error("the switch half is already armed")]
-pub struct AlreadyArmed;
+pub enum ArmError {
+    /// A half is armed (a replacement is an [`offer`](SwitchHalf::offer)).
+    #[error("the switch half is already armed")]
+    AlreadyArmed,
+    /// A stop took the half: it is never armed again.
+    #[error("the switch half was shut down")]
+    Closed,
+}
 
-/// `offer` found nothing to replace.
+/// Why [`SwitchHalf::offer`] refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
-#[error("the switch half is not armed: arm it first")]
-pub struct NotArmed;
+pub enum OfferError {
+    /// There is nothing to replace.
+    #[error("the switch half is not armed: arm it first")]
+    NotArmed,
+    /// A stop took the half.
+    #[error("the switch half was shut down")]
+    Closed,
+}
+
+/// Halves the switch let go of: the holder drops them, off every mutex (a drop
+/// joins the workers of the half).
+#[derive(Debug, Default)]
+#[must_use]
+pub struct Retired(Vec<Arc<Armed>>, Option<RemoteSet>);
+
+impl Retired {
+    /// Halves held.
+    pub fn len(&self) -> usize {
+        self.0.len() + usize::from(self.1.is_some())
+    }
+
+    /// True when nothing is held.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
 
 /// The unarmed source reader: it refuses every read.
 struct NoSource;
@@ -186,11 +218,14 @@ impl SwitchHalf {
     /// Arms the half, once. `confirmed_at` is sampled here, under the lock.
     ///
     /// # Errors
-    /// [`AlreadyArmed`].
-    pub fn arm(&self, set: RemoteSet) -> std::result::Result<(), AlreadyArmed> {
+    /// [`ArmError`].
+    pub fn arm(&self, set: RemoteSet) -> std::result::Result<(), ArmError> {
         let mut st = lock(&self.state);
+        if st.closed {
+            return Err(ArmError::Closed);
+        }
         if st.armed.is_some() {
-            return Err(AlreadyArmed);
+            return Err(ArmError::AlreadyArmed);
         }
         st.armed = Some(self.armed(set));
         Ok(())
@@ -211,22 +246,33 @@ impl SwitchHalf {
     /// earlier offer nobody took is returned (the caller drops it).
     ///
     /// # Errors
-    /// [`NotArmed`] when there is nothing to replace.
-    pub fn offer(&self, set: RemoteSet) -> std::result::Result<Option<RemoteSet>, NotArmed> {
+    /// [`OfferError`].
+    pub fn offer(&self, set: RemoteSet) -> std::result::Result<Option<RemoteSet>, OfferError> {
         let mut st = lock(&self.state);
+        if st.closed {
+            return Err(OfferError::Closed);
+        }
         if st.armed.is_none() {
-            return Err(NotArmed);
+            return Err(OfferError::NotArmed);
         }
         Ok(st.offered.replace(set))
     }
 
     /// Halves a swap replaced, for the caller to drop off every mutex.
-    #[must_use]
-    pub fn take_retired(&self) -> Vec<Arc<dyn RemoteHalf>> {
-        std::mem::take(&mut lock(&self.state).retired)
-            .into_iter()
-            .map(|a| Arc::clone(&a.set.half))
-            .collect()
+    pub fn take_retired(&self) -> Retired {
+        Retired(std::mem::take(&mut lock(&self.state).retired), None)
+    }
+
+    /// The stop: the armed half, an offered one and the retired ones go to the
+    /// caller, and the switch is unarmed for good (it answers the closed forms
+    /// again and refuses to arm). The caller drops what it got, off every
+    /// mutex, which joins the half's workers.
+    pub fn shutdown(&self) -> Retired {
+        let mut st = lock(&self.state);
+        st.closed = true;
+        let mut gone = std::mem::take(&mut st.retired);
+        gone.extend(st.armed.take());
+        Retired(gone, st.offered.take())
     }
 
     /// True once a half is armed.
