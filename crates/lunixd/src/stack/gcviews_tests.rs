@@ -636,7 +636,7 @@ fn the_armed_halfs_ports_reach_every_collector_call() {
         );
         std::thread::sleep(Duration::from_millis(5));
     }
-    let ports = half.ports().expect("an armed half has ports");
+    let ports = half.adopt_ports().expect("an armed half has ports");
     let want = (
         addr(&*ports.pins),
         addr(&*ports.commits),
@@ -786,6 +786,11 @@ struct ArmProbe {
     clock: Arc<lunix_iface::clock::ManualClock>,
     set: Option<lunix_sync::reap::switch::RemoteSet>,
     seen: Arc<std::sync::Mutex<Vec<Seen2>>>,
+    /// The instant the first call's mark began.
+    first: Option<Duration>,
+    /// What the half says of that first mark when it is asked again in the
+    /// later calls.
+    replayed: Arc<std::sync::Mutex<Vec<lunix_gc::remote::vouch::MarkStart>>>,
 }
 
 impl Collector for ArmProbe {
@@ -795,8 +800,17 @@ impl Collector for ArmProbe {
             self.half.arm(set).expect("arms in the middle of the call");
         }
         self.clock.advance(Duration::from_secs(1));
-        let mark =
-            lunix_gc::remote::ports::RemoteHalf::mark_start(&*self.half, self.clock.monotonic());
+        let started = self.clock.monotonic();
+        let mark = lunix_gc::remote::ports::RemoteHalf::mark_start(&*self.half, started);
+        match self.first {
+            None => self.first = Some(started),
+            // The first call's mark, asked about again once the half is
+            // adopted: it began before the adoption, so it never vouches.
+            Some(first) => {
+                let again = lunix_gc::remote::ports::RemoteHalf::mark_start(&*self.half, first);
+                self.replayed.lock().expect("replayed").push(again);
+            }
+        }
         let admit = lunix_gc::remote::ports::RemoteHalf::admit(
             &*self.half,
             lunix_gc::condemned::ObjectRef::Segment(
@@ -865,12 +879,15 @@ fn a_half_armed_in_the_middle_of_a_call_is_adopted_by_the_next_call() {
         marks: Arc::new(lunix_sync::reap::switch::NoMarks),
     };
     let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let replayed = Arc::new(std::sync::Mutex::new(Vec::new()));
     let mut gc = GcViews::new(
         Box::new(ArmProbe {
             half: half.clone(),
             clock,
             set: Some(set),
             seen: Arc::clone(&seen),
+            first: None,
+            replayed: Arc::clone(&replayed),
         }),
         fx.a.stack.tier_switches.segments.gc_side(),
         fx.a.stack.tier_switches.pack_store.clone(),
@@ -894,5 +911,14 @@ fn a_half_armed_in_the_middle_of_a_call_is_adopted_by_the_next_call() {
             (MarkStart::AfterEpochConfirmed, Admit::Queued)
         ],
         "the call that armed it, then the call that adopted it"
+    );
+    // The mark of the first call, asked about in the second: the instant
+    // `confirmed_at` was sampled at (the adoption) is later than that mark's
+    // start, so it is `Before`; a `confirmed_at` taken at the arm would be
+    // earlier and vouch for it.
+    assert_eq!(
+        *replayed.lock().expect("replayed"),
+        vec![MarkStart::Before],
+        "a mark that began before the adoption vouched after it"
     );
 }
