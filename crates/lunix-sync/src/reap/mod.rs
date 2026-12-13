@@ -58,6 +58,7 @@ pub mod keys;
 pub mod kinds;
 pub mod passfloor;
 pub mod scan;
+pub mod switch;
 pub mod window;
 mod worker;
 
