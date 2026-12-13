@@ -221,8 +221,8 @@ fn stop_evictor(
 ) -> StepEnd {
     guard.close();
     let started = clock.monotonic();
-    let gate_idle = gate.close_and_wait(left);
-    let remaining = left.saturating_sub(clock.monotonic().saturating_sub(started));
+    // The trickle's join runs beside the wait for the ladder steps, so each
+    // part is judged on its own within `left`.
     let (tx, rx) = mpsc::channel::<()>();
     let joiner = std::thread::Builder::new()
         .name("lunixd-evict-stop".into())
@@ -232,6 +232,8 @@ fn stop_evictor(
             drop(ev);
             let _ = tx.send(());
         });
+    let gate_idle = gate.close_and_wait(left);
+    let remaining = left.saturating_sub(clock.monotonic().saturating_sub(started));
     let joined = match joiner {
         Ok(_) => rx.recv_timeout(remaining).is_ok(),
         Err(e) => {
