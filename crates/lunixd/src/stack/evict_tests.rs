@@ -36,6 +36,8 @@ const CHUNK: u64 = 16 << 10;
 fn attach_ok(w: &World) -> BackendAttached {
     let mut a = request(w, LeaseMode::Reclaim);
     a.evict.trickle = Duration::from_secs(3600);
+    // The tests' leases last 20 s: the default margin would refuse them.
+    a.evict.guard_margin = Duration::from_secs(1);
     attach_backend(a).expect("the attach")
 }
 
@@ -46,7 +48,7 @@ fn guard_of(lease_required: bool) -> (Arc<FakeAuthority>, Arc<ManualClock>, Leas
     let clock = Arc::new(ManualClock::new(TimeMs(0)));
     auth.set_valid_until(Some(Duration::from_secs(10)));
     let g = if lease_required {
-        LeaseGuard::eviction(auth.clone(), clock.clone())
+        LeaseGuard::eviction(auth.clone(), clock.clone(), Duration::ZERO)
     } else {
         LeaseGuard::compaction(auth.clone(), clock.clone())
     };
@@ -78,6 +80,30 @@ fn the_lease_guard_needs_live_an_epoch_and_time_left() {
     assert!(g.check().is_ok());
     g.close();
     assert!(g.check().is_err(), "a closed guard refuses everything");
+}
+
+/// Review runF S7: the evictor's guard needs `margin` of lease time left, not
+/// just some, because up to a HEAD batch lies between its proof and the unlink.
+#[test]
+fn the_eviction_guard_keeps_a_margin_of_lease_time() {
+    let margin = Duration::from_secs(4);
+    let auth = Arc::new(FakeAuthority::new(3));
+    let clock = Arc::new(ManualClock::new(TimeMs(0)));
+    let g = LeaseGuard::eviction(auth.clone(), clock.clone(), margin);
+    let one = Duration::from_millis(1);
+    auth.set_valid_until(Some(margin - one));
+    assert!(g.check().is_err(), "margin - 1 ms left must refuse");
+    auth.set_valid_until(Some(margin));
+    assert!(g.check().is_ok(), "exactly the margin left is enough");
+    auth.set_valid_until(Some(margin + one));
+    assert!(g.check().is_ok(), "margin + 1 ms left must pass");
+    // The margin counts from the engine's clock, not from zero.
+    clock.advance(Duration::from_secs(1));
+    assert!(g.check().is_err(), "the lease ran down to margin - 1 ms");
+    // The ladder's compaction has none: any time left will do.
+    let c = LeaseGuard::compaction(auth.clone(), clock.clone());
+    auth.set_valid_until(Some(Duration::from_secs(1) + one));
+    assert!(c.check().is_ok(), "compaction keeps its old predicate");
 }
 
 /// The evictor needs a lease; the ladder's compact step of a volume with no
@@ -394,6 +420,40 @@ fn the_evictor_frees_nothing_after_the_lease_ran_out() {
         "the refusal is the guard's"
     );
     assert_eq!(local_segments(&a.stack), before);
+}
+
+/// Review runF S7, through the production start: the margin of the running
+/// evictor's guard is the configured one. A margin the lease cannot cover frees
+/// nothing and counts a guard refusal; the same volume with a small margin
+/// evicts.
+#[test]
+fn the_started_evictor_uses_the_configured_margin() {
+    for (margin, evicts) in [
+        (Duration::from_secs(24 * 3600), false),
+        (Duration::from_secs(1), true),
+    ] {
+        let w = cache_world("f-evict-margin");
+        let mut req = request(&w, LeaseMode::Reclaim);
+        req.evict.trickle = Duration::from_secs(3600);
+        req.evict.guard_margin = margin;
+        let a = attach_backend(req).expect("the attach");
+        assert!(!local_segments(&a.stack).is_empty(), "state exists");
+        let ev = a
+            .stack
+            .remote
+            .as_ref()
+            .expect("remote")
+            .evictor()
+            .expect("evictor");
+        let refused = ev.stats().refused_guard;
+        let freed = evict_all(&a.stack);
+        if evicts {
+            assert!(freed > 0, "a covered margin evicts");
+        } else {
+            assert_eq!(freed, 0, "the lease cannot cover {margin:?}");
+            assert!(ev.stats().refused_guard > refused, "the guard refused");
+        }
+    }
 }
 
 /// L4 / C-S5: with the tier the engine's segment store, an eviction before a
@@ -978,7 +1038,7 @@ fn the_evictor_stop_waits_for_a_ladder_step_in_flight() {
         .expect("evictor");
     let authority: Arc<dyn lunix_iface::sync::AuthorityState> =
         a.stack.add.switches.authority.clone();
-    let guard = LeaseGuard::eviction(authority, Arc::clone(&a.stack.clock));
+    let guard = LeaseGuard::eviction(authority, Arc::clone(&a.stack.clock), Duration::ZERO);
     let gate = Arc::new(Borrows::default());
     let (entered, release) = (
         Arc::new(AtomicBool::new(false)),
@@ -1048,6 +1108,7 @@ fn a_detach_with_the_evictor_held_in_a_head_leaves_the_lease_to_expire() {
     let mut req = request(&w, LeaseMode::Reclaim);
     req.evict.trickle = Duration::from_secs(3600);
     req.detach.stop_bound = Duration::from_millis(300);
+    req.evict.guard_margin = Duration::from_secs(1);
     let a = attach_backend(req).expect("the attach");
     w.host
         .store()

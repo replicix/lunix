@@ -62,6 +62,7 @@
 //! | `evict_batch_bytes` | 8388608 | slab-entry bytes the evictor drops per maintain step, and beyond what a step was asked for; at least 2 MiB (a pass's forced copy and the plain rewrite stay small against the 64 MiB slab file) |
 //! | `evict_segment_batch` | 4 | segments proven (HEAD) and made durable together by one eviction pass; 1 ..= 64 |
 //! | `evict_trickle_ms` | 1000 | how long the evictor's background trickle sleeps after a tick |
+//! | `evict_guard_margin_ms` | 30000 | the lease time the evictor's guard requires before it frees a local copy: it covers one batch of HEADs between the bucket proof and the unlink. Keep it below `lease.ttl_ms` of the volumes, or they never evict |
 //! | `timeouts.engine_ms` | derived | the engine's final-commit watchdog of a device. Unset: 120000 for a local volume, and the detach bound (below) for a backend volume. An explicit value below that bound is refused at load, whatever the volumes |
 //! | `backend.<id>.endpoint` | none | endpoint URL of a non-AWS provider (`http://` needs `allow_http`) |
 //! | `backend.<id>.region` | none | region; unset leaves it to the AWS chain |
@@ -182,6 +183,8 @@ pub struct RemoteConfig {
     pub evict_segment_batch: usize,
     /// `evict_trickle_ms`.
     pub evict_trickle: Duration,
+    /// `evict_guard_margin_ms`.
+    pub evict_guard_margin: Duration,
 }
 
 /// Smallest `evict_batch_bytes` (review p2-evict S3: a few MiB at least).
@@ -205,6 +208,7 @@ impl Default for RemoteConfig {
             evict_batch_bytes: 8 << 20,
             evict_segment_batch: 4,
             evict_trickle: Duration::from_millis(1_000),
+            evict_guard_margin: Duration::from_millis(30_000),
         }
     }
 }
@@ -583,6 +587,7 @@ impl DaemonConfig {
                     .map_err(|_| "evict_segment_batch does not fit".to_string())?;
             }
             "evict_trickle_ms" => self.remote.evict_trickle = positive_ms(v)?,
+            "evict_guard_margin_ms" => self.remote.evict_guard_margin = positive_ms(v)?,
             "timeouts.engine_ms" => self.remote.engine_timeout = Some(positive_ms(v)?),
             "state_dir" => self.state_dir = abs(&s(v)?, key)?,
             "socket" => self.socket = abs(&s(v)?, key)?,
@@ -1263,19 +1268,23 @@ volume_roots = "/a, /b"
         assert!(d.evict_batch_bytes >= EVICT_BATCH_BYTES_MIN);
         assert_eq!(d.evict_segment_batch, 4);
         assert_eq!(d.evict_trickle, Duration::from_secs(1));
+        assert_eq!(d.evict_guard_margin, Duration::from_secs(30));
         let c = DaemonConfig::parse(
-            "evict_batch_bytes = 4194304\nevict_segment_batch = 8\nevict_trickle_ms = 250\n",
+            "evict_batch_bytes = 4194304\nevict_segment_batch = 8\nevict_trickle_ms = 250\n\
+             evict_guard_margin_ms = 5000\n",
         )
         .expect("parses");
         assert_eq!(c.remote.evict_batch_bytes, 4 << 20);
         assert_eq!(c.remote.evict_segment_batch, 8);
         assert_eq!(c.remote.evict_trickle, Duration::from_millis(250));
+        assert_eq!(c.remote.evict_guard_margin, Duration::from_secs(5));
         for bad in [
             "evict_batch_bytes = 1048576",
             "evict_batch_bytes = 0",
             "evict_segment_batch = 0",
             "evict_segment_batch = 65",
             "evict_trickle_ms = 0",
+            "evict_guard_margin_ms = 0",
             "evict_trickle_ms = \"1\"",
         ] {
             assert!(DaemonConfig::parse(bad).is_err(), "{bad}");

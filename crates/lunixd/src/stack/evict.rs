@@ -64,6 +64,8 @@ pub struct EvictSettings {
     pub segment_batch: usize,
     /// `evict_trickle_ms`.
     pub trickle: Duration,
+    /// `evict_guard_margin_ms`.
+    pub guard_margin: Duration,
 }
 
 impl Default for EvictSettings {
@@ -80,6 +82,7 @@ impl EvictSettings {
             batch_bytes: cfg.remote.evict_batch_bytes,
             segment_batch: cfg.remote.evict_segment_batch,
             trickle: cfg.remote.evict_trickle,
+            guard_margin: cfg.remote.evict_guard_margin,
         }
     }
 
@@ -110,6 +113,9 @@ pub struct LeaseGuard {
     /// The evictor needs a lease; a compaction of a volume with no backend
     /// does not.
     lease_required: bool,
+    /// The lease time that must be left: the evictor's proof and its unlink
+    /// are a HEAD batch apart (review runF S7).
+    margin: Duration,
     closed: AtomicBool,
 }
 
@@ -130,17 +136,24 @@ impl LeaseGuard {
             authority,
             clock,
             lease_required: false,
+            margin: Duration::ZERO,
             closed: AtomicBool::new(false),
         }
     }
 
-    /// The guard of the evictor: a lease is required.
+    /// The guard of the evictor: a lease is required and at least `margin` of
+    /// it must be left.
     #[must_use]
-    pub fn eviction(authority: Arc<dyn AuthorityState>, clock: Arc<dyn Clock>) -> Self {
+    pub fn eviction(
+        authority: Arc<dyn AuthorityState>,
+        clock: Arc<dyn Clock>,
+        margin: Duration,
+    ) -> Self {
         Self {
             authority,
             clock,
             lease_required: true,
+            margin,
             closed: AtomicBool::new(false),
         }
     }
@@ -184,8 +197,12 @@ impl EvictGuard for LeaseGuard {
                 })
             }
         }
-        match self.authority.valid_until() {
-            Some(until) if until > self.clock.monotonic() => Ok(()),
+        let left = self
+            .authority
+            .valid_until()
+            .and_then(|until| until.checked_sub(self.clock.monotonic()));
+        match left {
+            Some(left) if !left.is_zero() && left >= self.margin => Ok(()),
             _ => Err(Error::Refused {
                 why: "the lease has no time left",
             }),
@@ -356,9 +373,17 @@ pub(super) fn start_evictor(
         Arc::new(stack.store.clone()),
         codec,
     );
+    if settings.guard_margin >= Duration::from_millis(stack.json.lease.ttl_ms) {
+        tracing::warn!(
+            margin_ms = u64::try_from(settings.guard_margin.as_millis()).unwrap_or(u64::MAX),
+            ttl_ms = stack.json.lease.ttl_ms,
+            "evict_guard_margin_ms is not below the lease ttl: this volume never evicts"
+        );
+    }
     let guard = Arc::new(LeaseGuard::eviction(
         Arc::clone(&authority),
         Arc::clone(&stack.clock),
+        settings.guard_margin,
     ));
     // The role is read from the store now, not from the open-time snapshot: a
     // class C finish wrote it during the open, after `stack.json` was loaded
