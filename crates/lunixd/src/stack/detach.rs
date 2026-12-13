@@ -198,26 +198,38 @@ pub fn pre_release_bound(mode: DetachMode, s: &DetachSettings) -> Duration {
 
 /// Runs `join` on a helper thread and waits at most `bound` for it. A join
 /// that passes the bound is logged once and skipped: the helper is left to
-/// finish on its own, because the process or the slot ends anyway. Returns
-/// whether the join finished in time.
+/// finish on its own, because the process or the slot ends anyway (every helper
+/// holds the handle it joins, a tier or a store clone among them, so the
+/// volume's LOCK stays taken and a re-attach fails closed). Returns whether the
+/// join finished in time. When no helper thread can be had the join runs on
+/// the caller's thread: dropping it unrun would skip the checkpoint, the
+/// renewer's stop or the publisher's drop (review m16h S8).
 pub(super) fn bounded_join(
     what: &'static str,
     bound: Duration,
     join: impl FnOnce() + Send + 'static,
 ) -> bool {
     let (tx, rx) = std::sync::mpsc::channel::<()>();
-    let spawned = std::thread::Builder::new()
-        .name(format!("lunixd-join-{what}"))
-        .spawn(move || {
+    // The closure waits in a slot a failed spawn leaves behind.
+    let slot = Arc::new(Mutex::new(Some(join)));
+    let theirs = Arc::clone(&slot);
+    let spawned = spawn_join(what, move || {
+        let taken = lock(&theirs).take();
+        if let Some(join) = taken {
             join();
-            // The waiter may have given up: nothing is lost by a closed channel.
-            let _ = tx.send(());
-        });
+        }
+        // The waiter may have given up: nothing is lost by a closed channel.
+        let _ = tx.send(());
+    });
     let helper = match spawned {
         Ok(h) => h,
         Err(e) => {
-            tracing::warn!(what, error = %e, "no thread for a join: it is skipped");
-            return false;
+            tracing::warn!(what, error = %e, "no thread for a join: it runs on this thread");
+            let taken = lock(&slot).take();
+            if let Some(join) = taken {
+                join();
+            }
+            return true;
         }
     };
     if rx.recv_timeout(bound).is_ok() {
@@ -233,6 +245,25 @@ pub(super) fn bounded_join(
         );
         false
     }
+}
+
+// Test seam: the next `bounded_join` of the thread finds no thread to spawn.
+#[cfg(test)]
+thread_local! {
+    static NO_THREAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn spawn_join(
+    what: &'static str,
+    f: impl FnOnce() + Send + 'static,
+) -> std::io::Result<JoinHandle<()>> {
+    #[cfg(test)]
+    if NO_THREAD.with(|f| f.replace(false)) {
+        return Err(std::io::Error::other("no thread (test)"));
+    }
+    std::thread::Builder::new()
+        .name(format!("lunixd-join-{what}"))
+        .spawn(f)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

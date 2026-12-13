@@ -822,3 +822,32 @@ fn detach_with_stalled_writes_fails_them_and_deletes_the_device() {
     w.host.store().clear();
     drop(attach_ok(&w));
 }
+
+/// Review m16h S8: with no thread to join on, the join runs on the caller's
+/// thread (a dropped closure would skip the tier's checkpoint, the renewer's
+/// stop and the publisher's drop).
+#[test]
+fn a_join_with_no_thread_runs_on_the_callers() {
+    let ran = Arc::new(AtomicBool::new(false));
+    let on = Arc::new(std::sync::Mutex::new(None));
+    let (r, o) = (Arc::clone(&ran), Arc::clone(&on));
+    NO_THREAD.with(|f| f.set(true));
+    let ended = bounded_join("test", Duration::from_secs(5), move || {
+        *o.lock().expect("thread") = Some(std::thread::current().id());
+        r.store(true, Ordering::SeqCst);
+    });
+    assert!(ended, "the join ended");
+    assert!(ran.load(Ordering::SeqCst), "the join ran");
+    assert_eq!(
+        *on.lock().expect("thread"),
+        Some(std::thread::current().id()),
+        "on the caller's thread"
+    );
+    // The normal path still joins on a helper.
+    let ran = Arc::new(AtomicBool::new(false));
+    let r = Arc::clone(&ran);
+    assert!(bounded_join("test", Duration::from_secs(5), move || {
+        r.store(true, Ordering::SeqCst);
+    }));
+    assert!(ran.load(Ordering::SeqCst));
+}
