@@ -73,6 +73,7 @@ use lunix_sync::reconcile::{
 
 use super::detach::{DetachSettings, RemoteShared};
 use super::evict::{start_evictor, start_readahead, EvictSettings};
+use super::remotegc::{start_remote_gc, HalfHooks, RemoteGcSettings, Start};
 use super::{
     invalid, open_volume, unlock, AttachCredential, Borrows, EngineAdd, OpenParams, RemoteOpen,
     StackError, Switches, TierSwitches, Unlocked, VolumeStack,
@@ -391,7 +392,7 @@ pub(super) fn open_remote(c: &RemoteCtx<'_>) -> Result<Remote, StackError> {
             chunk_size: c.desc.chunk_size,
             id_len: c.desc.id_len,
             read_timeout: Duration::from_millis(c.json.read_timeout_ms),
-            remote_grace: lunix_gc::remote::config::DEFAULT_REMOTE_GRACE,
+            remote_grace: r.gc.grace,
             pending_max: TIER_PENDING_MAX,
             slab_file_len: SLAB_FILE_LEN,
         },
@@ -433,6 +434,13 @@ pub(super) fn open_remote(c: &RemoteCtx<'_>) -> Result<Remote, StackError> {
     sw.authority
         .arm_last(&r.authority, &sw.pins, &sw.pressure, &sw.observer)
         .map_err(|e| invalid(e.to_string()))?;
+    // The one grace of the tier and the half; unarmed, the half already runs
+    // the remote grace regime.
+    let config = r
+        .gc
+        .config()
+        .map_err(|e| invalid(format!("the remote GC settings: {e}")))?;
+    let half = lunix_sync::reap::switch::SwitchHalf::new(config, Arc::clone(c.clock));
     Ok(Remote {
         shared: Arc::new(RemoteShared::new(
             r.authority.clone(),
@@ -441,6 +449,7 @@ pub(super) fn open_remote(c: &RemoteCtx<'_>) -> Result<Remote, StackError> {
             r.detach.clone(),
             Arc::clone(&r.cancel),
             Arc::clone(c.clock),
+            half,
         )),
         data: r.data.clone(),
         runtime: r.runtime.clone(),
@@ -619,6 +628,10 @@ pub struct BackendAttach {
     pub detach: DetachSettings,
     /// The evictor's settings.
     pub evict: EvictSettings,
+    /// The remote half's settings.
+    pub gc: RemoteGcSettings,
+    /// Test seams of the remote driver (empty outside `testsupport`).
+    pub half_hooks: HalfHooks,
     /// Reconcile crash hook (`NoReconcilePoints` outside tests).
     pub points: Arc<dyn ReconcilePoints>,
     /// EPOCH claim crash hook (`NoPoints` outside tests).
@@ -648,6 +661,8 @@ impl BackendAttach {
             cancel: Arc::new(|| false),
             detach: DetachSettings::default(),
             evict: EvictSettings::default(),
+            gc: RemoteGcSettings::default(),
+            half_hooks: HalfHooks::default(),
             points: Arc::new(NoReconcilePoints),
             claim_points: Arc::new(NoClaimPoints),
             publish_points: Arc::new(NoPublishPoints),
@@ -1112,6 +1127,7 @@ impl AttachHost for BackendHost<'_> {
             publish_points: Arc::clone(&self.p.publish_points),
             detach: self.p.detach.clone(),
             cancel: Arc::clone(&self.p.cancel),
+            gc: self.p.gc,
         });
         let stack = match open_volume(op) {
             Ok(s) => s,
@@ -1454,9 +1470,11 @@ fn finish(
     // After the attach: the readahead, then the evictor. A start that fails
     // tears the attach down (T1: no release); the stops are registered in the
     // same calls that start them.
-    if let Err(e) =
-        start_readahead(&stack).and_then(|()| start_evictor(&stack, &host.p.evict).map(|_| ()))
-    {
+    let claimed = Arc::new(claimed);
+    let started = start_readahead(&stack)
+        .and_then(|()| start_evictor(&stack, &host.p.evict).map(|_| ()))
+        .and_then(|()| start_half(host, &stack, &claimed, confirmed_at));
+    if let Err(e) = started {
         auth.stop_renewer();
         host.stack = Some(stack);
         host.teardown();
@@ -1477,9 +1495,47 @@ fn finish(
         set_aside_bytes,
         rounds,
         epoch_slot: claimed.seq(),
-        claimed: Arc::new(claimed),
+        claimed,
         confirmed_at,
     })
+}
+
+/// Starts the remote driver over the confirmed claim (design 4).
+fn start_half(
+    host: &BackendHost<'_>,
+    stack: &VolumeStack,
+    claimed: &Arc<lunix_sync::chain::Claimed>,
+    confirmed_at: Duration,
+) -> Result<(), StackError> {
+    let backend = host
+        .p
+        .probe
+        .backend
+        .as_ref()
+        .ok_or_else(|| invalid("the volume's CONFIG names no backend"))?;
+    // The warmer reads the bucket through a client that is not scoped to the
+    // volume.
+    let raw = host
+        .p
+        .factory
+        .open(
+            &backend.id,
+            &backend.normal_url,
+            BackendKind::Data,
+            Arc::clone(&host.clock),
+        )
+        .map_err(|e| invalid(e.to_string()))?;
+    start_remote_gc(
+        stack,
+        Start {
+            claimed: Arc::clone(claimed),
+            confirmed_at,
+            raw,
+            settings: host.p.gc,
+            poll: host.p.detach.poll,
+            hooks: host.p.half_hooks.clone(),
+        },
+    )
 }
 
 impl ReconcileEngine for EngineAdd {

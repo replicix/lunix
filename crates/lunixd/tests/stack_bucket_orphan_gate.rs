@@ -65,8 +65,8 @@ use lunix_sync::reap::window::PublishRoots;
 use lunix_sync::reap::{NoPoints, Reaper};
 use lunixd::bucket::{BackendFactory, BackendKind};
 use lunixd::stack::{
-    attach_backend, probe_volume, AttachCredential, BackendAttach, BackendAttached, LeaseMode,
-    LeaseSetup, VolumeStack,
+    attach_backend, probe_volume, AttachCredential, BackendAttach, BackendAttached, HalfHooks,
+    LeaseMode, LeaseSetup, VolumeStack,
 };
 use lunixd::testsupport::{
     payload, BackendOpts, BackendVolume, Driver, HostBucket, MapRegistrar, Takeover, TestVolume,
@@ -701,6 +701,7 @@ fn attach(
     host: &HostBucket,
     dir: &Path,
     mode: LeaseMode,
+    hooks: HalfHooks,
 ) -> BackendAttached {
     let b = VolumeBuilder::new(two.dir(host))
         .manual()
@@ -721,6 +722,7 @@ fn attach(
     let mut a = BackendAttach::new(op, probe, Arc::new(host.clone()), lease);
     a.mode = mode;
     a.poll = Duration::from_millis(100);
+    a.half_hooks = hooks;
     attach_backend(a).expect("the attach (the takeover turn)")
 }
 
@@ -799,7 +801,13 @@ fn start_tenure(
     d: ObjId,
 ) -> Tenure {
     let clock = two.manual().clone();
-    let a = OnClock::new(attach(two, o, host, dir, lease), &clock);
+    // The by-hand half: the daemon's driver never starts, so its half stays
+    // unarmed and this file's `Gc` is the only one that deletes.
+    let by_hand = HalfHooks {
+        disabled: true,
+        ..HalfHooks::default()
+    };
+    let a = OnClock::new(attach(two, o, host, dir, lease, by_hand), &clock);
     let st = &a.stack;
     let remote = st.remote.as_ref().expect("a remote part");
     let auth = remote.authority().clone();
@@ -1098,14 +1106,19 @@ impl Tenure {
 /// A read of chunk 0 through the window FULL `seq`, the way the engine reads
 /// an entry whose hinted segment is gone: the hint first, then the index's
 /// candidates confirmed by full id. Returns the plaintext.
-fn read_through_full(t: &Tenure, seq: CommitSeq, o: &Origin) -> Vec<u8> {
-    read_chunk_through_full(t, seq, 0, o).expect("chunk 0 is written in every window FULL")
+fn read_through_full(a: &BackendAttached, seq: CommitSeq, o: &Origin) -> Vec<u8> {
+    read_chunk_through_full(a, seq, 0, o).expect("chunk 0 is written in every window FULL")
 }
 
 /// [`read_through_full`] of chunk `chunk`; `None` when the FULL's map has no
 /// entry for it.
-fn read_chunk_through_full(t: &Tenure, seq: CommitSeq, chunk: u64, o: &Origin) -> Option<Vec<u8>> {
-    let s = &t.a.stack;
+fn read_chunk_through_full(
+    a: &BackendAttached,
+    seq: CommitSeq,
+    chunk: u64,
+    o: &Origin,
+) -> Option<Vec<u8>> {
+    let s = &a.stack;
     let codec: Arc<dyn CommitCodec> = s.crypto.meta().clone();
     let bytes = match CommitStore::get(&s.store, seq) {
         Ok(b) => b,
@@ -1162,16 +1175,384 @@ fn read_chunk_through_full(t: &Tenure, seq: CommitSeq, chunk: u64, o: &Origin) -
     );
 }
 
+/// The asserts every tenure makes after its marks, whoever built the half:
+/// `T` was never sent and is in the bucket, every written chunk reads through
+/// every FULL of the window the bucket keeps (M1), the FULLs that hint the gone
+/// `S` still read `T`'s content.
+fn assert_after_marks(
+    a: &BackendAttached,
+    tb: &lunixd::testsupport::TestBucket,
+    o: &Origin,
+    tk: &str,
+    window: &[CommitSeq],
+    want: &[u8],
+) {
+    assert!(!tb.deletes().contains(&tk.to_owned()), "T was deleted in the bucket");
+    assert!(!delete_attempted(&tb.ops(), tk), "a DELETE of T was sent");
+    // The reaper deletes with one single-key DELETE per object (the backend
+    // has no batch call), and a single DELETE logs its key whether or not it
+    // took effect: the check above sees an unapplied attempt. The log records
+    // the keys of a batch only when it was applied, so an unapplied batch could
+    // have carried T unseen: there must be none (it cannot happen today,
+    // `unapplied_batch_is_seen` keeps the check honest).
+    assert!(
+        !unapplied_batch(&tb.ops()),
+        "a DeleteBatch that was not applied: its keys are not in the log"
+    );
+    assert!(
+        tb.image().objects().any(|(k, _)| k == tk),
+        "T is gone from the bucket after the tenure"
+    );
+    let chunks = 8;
+    let mut reads = 0;
+    for seq in window {
+        for c in 0..chunks {
+            if read_chunk_through_full(a, *seq, c, o).is_some() {
+                reads += 1;
+            }
+        }
+    }
+    assert!(
+        reads >= chunks,
+        "chunks were read through the window FULLs: {reads}"
+    );
+    for seq in &o.stale_fulls {
+        assert_eq!(
+            read_through_full(a, *seq, o),
+            want,
+            "{seq:?} after the marks"
+        );
+    }
+}
+
+/// The FULLs of the window the bucket keeps, read from the bucket alone.
+fn bucket_window(two: &TwoHosts, o: &Origin, a: &BackendAttached) -> Vec<CommitSeq> {
+    let s = &a.stack;
+    let be = two
+        .origin()
+        .open("main", URL, BackendKind::Data, two.clock())
+        .expect("a client")
+        .for_volume(&o.tv.uuid);
+    let remote = RemoteCommitStore::new(be);
+    let codec: Arc<dyn CommitCodec> = s.crypto.meta().clone();
+    let tip = CommitStore::tip(&remote)
+        .expect("tip")
+        .expect("the bucket has commits");
+    let mut fulls = Vec::new();
+    for n in 0..=tip.0 {
+        let Ok(bytes) = CommitStore::get(&remote, CommitSeq(n)) else {
+            continue;
+        };
+        if let Commit::Full(f) = codec.open_commit(CommitSeq(n), &bytes).expect("opens") {
+            fulls.push(f);
+        }
+    }
+    let window: Vec<CommitSeq> = window_of(&fulls)
+        .iter()
+        .map(|f| f.common.commit_seq)
+        .collect();
+    assert!(!window.is_empty(), "the bucket has a window");
+    window
+}
+
+/// One host's turn with the half built by hand.
+fn by_hand_tenure(
+    two: &TwoHosts,
+    o: &Origin,
+    host: &HostBucket,
+    dir: &Path,
+    behaviour: Behaviour,
+    dead: ObjId,
+    want: &[u8],
+) -> HostReport {
+    let clock = two.manual().clone();
+    let tb = two.bucket();
+    let tk = seg_key(two, o, o.t);
+    let dk = seg_key(two, o, dead);
+    // The takeover turn: the previous holder is gone without releasing.
+    let lease = two.takeover(Takeover::Expire);
+    let mut t = start_tenure(two, o, host, dir, lease, behaviour, dead);
+    assert!(
+        tb.image().objects().any(|(k, _)| k == tk),
+        "T is in the bucket before the marks"
+    );
+    // State exists: the window FULLs that hint the gone S read through the
+    // index to T's copy.
+    assert!(!o.stale_fulls.is_empty());
+    for seq in &o.stale_fulls {
+        assert_eq!(
+            read_through_full(&t.a, *seq, o),
+            want,
+            "{seq:?} before the marks"
+        );
+    }
+    // (6) the marks: enough passes for two complete marks and the grace.
+    for _ in 0..6 {
+        t.pass();
+        if t.marks >= MARKS_WANTED && t.deleted_by_host(tb, &dk) {
+            break;
+        }
+    }
+    // (7) T was never sent, in the bucket's op log.
+    t.assert_t_safe("at the end");
+    let window = t
+        .pieces
+        .roots
+        .read()
+        .expect("the window reads")
+        .window
+        .expect("a window")
+        .fulls;
+    assert_after_marks(&t.a, tb, o, &tk, &window, want);
+    let report = HostReport {
+        host: host.id().name(),
+        d_deleted: t.deleted_by_host(tb, &dk),
+        marks_after_epoch: t.marks,
+        clock_past_grace: t
+            .d_condemned_at
+            .is_some_and(|c| clock.monotonic() - c >= GC_GRACE.max(REMOTE_GRACE)),
+    };
+    // The host stops (no release); the next one takes over. `Tenure` drops its
+    // fields in order: the collector and the pieces that hold clones of the
+    // tier, then the stack, on the clock.
+    drop(t);
+    report
+}
+
+/// The steps of a tenure the daemon takes, in order, with whether the half was
+/// armed when the step ran: only the last may see it armed.
+const DAEMON_STEPS: [&str; 7] = [
+    "passfloor",
+    "warm",
+    "inventory",
+    "scan",
+    "warmup",
+    "half",
+    "arm",
+];
+
+/// Runs `f` on a scoped thread while this thread moves `clock` by `step` and
+/// calls `watch` every few milliseconds, until `f` returned (bounded).
+fn with_clock_watch<R: Send>(
+    clock: &ManualClock,
+    step: Duration,
+    what: &str,
+    f: impl FnOnce() -> R + Send,
+    mut watch: impl FnMut(),
+) -> R {
+    let done = AtomicBool::new(false);
+    std::thread::scope(|s| {
+        let h = s.spawn(|| {
+            let r = f();
+            done.store(true, Ordering::SeqCst);
+            r
+        });
+        let t0 = Instant::now();
+        while !done.load(Ordering::SeqCst) {
+            clock.advance(step);
+            watch();
+            std::thread::sleep(Duration::from_millis(2));
+            assert!(
+                t0.elapsed() < Duration::from_secs(120),
+                "{what} did not finish"
+            );
+        }
+        h.join().expect("the thread of the clock-driven call")
+    })
+}
+
+/// The condemned list of the volume, as the collector last stored it.
+fn condemned_of(a: &BackendAttached) -> BTreeSet<ObjectRef> {
+    use lunix_iface::store::GcStateStore;
+    match GcStateStore::load_condemned(&a.stack.store).expect("the list reads") {
+        None => BTreeSet::new(),
+        Some(file) => lunix_gc::CondemnedList::from_file(&file)
+            .expect("the list decodes")
+            .entries
+            .keys()
+            .copied()
+            .collect(),
+    }
+}
+
+/// One host's turn with the daemon's own half: `attach_backend` starts the
+/// remote driver, which arms the `SwitchHalf` of the engine's collector; the
+/// gate builds no `Reaper`, `LeaseView` or `Gc`, and drives passes through the
+/// engine's `run_pass`.
+fn daemon_tenure(
+    two: &TwoHosts,
+    o: &Origin,
+    host: &HostBucket,
+    dir: &Path,
+    behaviour: Behaviour,
+    dead: ObjId,
+    want: &[u8],
+) -> HostReport {
+    let clock = two.manual().clone();
+    let tb = two.bucket();
+    let tk = seg_key(two, o, o.t);
+    let dk = seg_key(two, o, dead);
+    let lease = two.takeover(Takeover::Expire);
+    let trace: Arc<Mutex<Vec<(&'static str, bool)>>> = Arc::default();
+    let tr = trace.clone();
+    let hooks = HalfHooks {
+        // The control's teeth: a token "confirmed" in the far future, so every
+        // mark began before it (safe direction only).
+        confirm_delay: match behaviour {
+            Behaviour::Real => Duration::ZERO,
+            Behaviour::NeverAdmits => Duration::from_secs(86_400 * 3650),
+        },
+        trace: Some(Arc::new(move |step, armed| {
+            tr.lock().expect("trace").push((step, armed));
+        })),
+        ..HalfHooks::default()
+    };
+    let a = OnClock::new(attach(two, o, host, dir, lease, hooks), &clock);
+    let half = a
+        .stack
+        .remote
+        .as_ref()
+        .expect("a remote part")
+        .shared()
+        .half();
+    assert_eq!(
+        a.stack.index.mode(),
+        IndexMode::Lazy,
+        "an imported index starts lazy"
+    );
+    // The driver brings the tenure up on its own thread; its warm-up paces on
+    // the manual clock, which this thread moves.
+    let warm_wait = || {
+        let t0 = Instant::now();
+        while !half.is_armed() && behaviour == Behaviour::Real {
+            assert!(
+                t0.elapsed() < Duration::from_secs(100),
+                "the half was never armed: {:?}",
+                trace.lock().expect("trace")
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        while trace.lock().expect("trace").len() < DAEMON_STEPS.len() {
+            assert!(
+                t0.elapsed() < Duration::from_secs(100),
+                "the driver never reached its last step: {:?}",
+                trace.lock().expect("trace")
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    };
+    with_clock(&clock, Duration::from_secs(1), "the half's arming", warm_wait);
+    // (H1) The path was taken: the daemon's steps ran in the by-hand order and
+    // the half was unarmed at every step before the last.
+    let steps = trace.lock().expect("trace").clone();
+    assert_eq!(
+        steps.iter().map(|(n, _)| *n).collect::<Vec<_>>(),
+        DAEMON_STEPS.to_vec(),
+        "the daemon's tenure order"
+    );
+    assert!(
+        steps.iter().all(|(_, armed)| !armed),
+        "the half was armed before the tenure completed: {steps:?}"
+    );
+    assert!(half.is_armed(), "the daemon's half is armed");
+    assert_eq!(
+        a.stack.index.mode(),
+        IndexMode::Complete,
+        "the warm ended with the index whole before the half armed"
+    );
+    assert!(
+        tb.image().objects().any(|(k, _)| k == tk),
+        "T is in the bucket before the marks"
+    );
+    assert!(!o.stale_fulls.is_empty());
+    for seq in &o.stale_fulls {
+        assert_eq!(
+            read_through_full(&a, *seq, o),
+            want,
+            "{seq:?} before the marks"
+        );
+    }
+    // (6) the marks, driven through the engine's own collector.
+    let mut d_condemned_at: Option<Duration> = None;
+    let mut passes = 0;
+    for _ in 0..12 {
+        passes += 1;
+        let mut watch = || {
+            let list = condemned_of(&a);
+            assert!(
+                !list.contains(&ObjectRef::Segment(o.t)),
+                "T {:?} was condemned",
+                o.t
+            );
+            if d_condemned_at.is_none() && list.contains(&ObjectRef::Segment(dead)) {
+                d_condemned_at = Some(clock.monotonic());
+            }
+        };
+        with_clock_watch(
+            &clock,
+            Duration::from_secs(1),
+            "a pass through the engine",
+            || a.stack.engine.run_pass(false),
+            &mut watch,
+        )
+        .expect("a pass through the engine");
+        watch();
+        // The reaper sends on its own thread.
+        let t0 = Instant::now();
+        let dead_sent = |tb: &lunixd::testsupport::TestBucket| {
+            let me = host.id().name();
+            tb.ops().iter().any(|r| {
+                *r.handle == *me.as_str()
+                    && r.applied
+                    && r.kind == OpKind::Delete
+                    && r.key == dk
+            })
+        };
+        while !dead_sent(tb)
+            && half.marks_after() >= MARKS_WANTED as u64
+            && t0.elapsed() < Duration::from_millis(300)
+        {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        if half.marks_after() >= MARKS_WANTED as u64 && dead_sent(tb) {
+            break;
+        }
+        if behaviour == Behaviour::NeverAdmits && passes >= 6 {
+            break;
+        }
+    }
+    // (7)
+    assert!(
+        !condemned_of(&a).contains(&ObjectRef::Segment(o.t)),
+        "T was condemned"
+    );
+    let window = bucket_window(two, o, &a);
+    assert_after_marks(&a, tb, o, &tk, &window, want);
+    let me = host.id().name();
+    let d_deleted = tb.ops().iter().any(|r| {
+        *r.handle == *me.as_str()
+            && r.applied
+            && match r.kind {
+                OpKind::Delete => r.key == dk,
+                OpKind::DeleteBatch => r.applied_keys.iter().any(|k| *k == dk),
+                _ => false,
+            }
+    });
+    let report = HostReport {
+        host: me,
+        d_deleted,
+        marks_after_epoch: usize::try_from(half.marks_after()).expect("marks"),
+        clock_past_grace: d_condemned_at
+            .is_some_and(|c| clock.monotonic() - c >= GC_GRACE.max(REMOTE_GRACE)),
+    };
+    drop(a);
+    report
+}
+
 /// The whole gate for one configuration.
 fn gate(mode: CryptoMode, cs: u32, builder: HalfBuilder, behaviour: Behaviour) -> Vec<HostReport> {
     assert_stale_lookup_fix_landed();
-    assert_eq!(
-        builder,
-        HalfBuilder::ByHand,
-        "run H: the daemon's SwitchHalf through stack::attach_backend"
-    );
     let two = TwoHosts::new(&format!("m16g-{mode:?}-{}k", cs >> 10).to_lowercase());
-    let clock = two.manual().clone();
     // (1) to (4).
     let o = make_origin(&two, mode, cs);
     put_dead(&two, &o, 0);
@@ -1179,99 +1560,16 @@ fn gate(mode: CryptoMode, cs: u32, builder: HalfBuilder, behaviour: Behaviour) -
     let dir_a = import(&two, &o, &two.a());
     let dir_b = import(&two, &o, &two.b());
     let want = payload(100, cs as usize);
-    let tb = two.bucket();
-    let tk = seg_key(&two, &o, o.t);
     let mut reports = Vec::new();
     for (n, (host, dir)) in [(two.a(), dir_a), (two.b(), dir_b)].into_iter().enumerate() {
         if n == 1 {
             put_dead(&two, &o, 1);
         }
-        let dk = seg_key(&two, &o, o.dead[n].0);
-        // The takeover turn: the previous holder is gone without releasing.
-        let lease = two.takeover(Takeover::Expire);
-        let mut t = start_tenure(&two, &o, &host, &dir, lease, behaviour, o.dead[n].0);
-        assert!(
-            tb.image().objects().any(|(k, _)| k == tk),
-            "T is in the bucket before the marks"
-        );
-        // State exists: the window FULLs that hint the gone S read through
-        // the index to T's copy.
-        assert!(!o.stale_fulls.is_empty());
-        for seq in &o.stale_fulls {
-            assert_eq!(
-                read_through_full(&t, *seq, &o),
-                want,
-                "{seq:?} before the marks"
-            );
-        }
-        // (6) the marks: enough passes for two complete marks and the grace.
-        for _ in 0..6 {
-            t.pass();
-            if t.marks >= MARKS_WANTED && t.deleted_by_host(tb, &dk) {
-                break;
-            }
-        }
-        // (7) T was never sent, in the bucket's op log.
-        t.assert_t_safe("at the end");
-        assert!(!tb.deletes().contains(&tk), "T was deleted in the bucket");
-        assert!(!delete_attempted(&tb.ops(), &tk), "a DELETE of T was sent");
-        // The reaper deletes with one single-key DELETE per object (the
-        // backend has no batch call), and a single DELETE logs its key whether
-        // or not it took effect: the check above sees an unapplied attempt.
-        // The log records the keys of a batch only when it was applied, so an
-        // unapplied batch could have carried T unseen: there must be none (it
-        // cannot happen today, `unapplied_batch_is_seen` keeps the check
-        // honest).
-        assert!(
-            !unapplied_batch(&tb.ops()),
-            "a DeleteBatch that was not applied: its keys are not in the log"
-        );
-        assert!(
-            tb.image().objects().any(|(k, _)| k == tk),
-            "T is gone from the bucket after the tenure"
-        );
-        // Every written chunk reads through every FULL of the window the
-        // bucket keeps (M1): the hint or an index copy opens, T is the copy of
-        // chunk 0.
-        let window = t
-            .pieces
-            .roots
-            .read()
-            .expect("the window reads")
-            .window
-            .expect("a window");
-        let chunks = 8;
-        let mut reads = 0;
-        for seq in &window.fulls {
-            for c in 0..chunks {
-                if read_chunk_through_full(&t, *seq, c, &o).is_some() {
-                    reads += 1;
-                }
-            }
-        }
-        assert!(
-            reads >= chunks,
-            "chunks were read through the window FULLs: {reads}"
-        );
-        for seq in &o.stale_fulls {
-            assert_eq!(
-                read_through_full(&t, *seq, &o),
-                want,
-                "{seq:?} after the marks"
-            );
-        }
-        reports.push(HostReport {
-            host: host.id().name(),
-            d_deleted: t.deleted_by_host(tb, &dk),
-            marks_after_epoch: t.marks,
-            clock_past_grace: t
-                .d_condemned_at
-                .is_some_and(|c| clock.monotonic() - c >= GC_GRACE.max(REMOTE_GRACE)),
+        let dead = o.dead[n].0;
+        reports.push(match builder {
+            HalfBuilder::ByHand => by_hand_tenure(&two, &o, &host, &dir, behaviour, dead, &want),
+            HalfBuilder::Daemon => daemon_tenure(&two, &o, &host, &dir, behaviour, dead, &want),
         });
-        // The host stops (no release); the next one takes over.
-        // `Tenure` drops its fields in order: the collector and the pieces
-        // that hold clones of the tier, then the stack, on the clock.
-        drop(t);
     }
     let _ = o.s;
     reports
@@ -1312,14 +1610,33 @@ fn stack_bucket_orphan_gate() {
     }
 }
 
-/// Run H's exit criterion: the same body through the daemon's half.
+/// Run H's exit criterion: the same body through the daemon's half, started by
+/// `stack::attach_backend` (its `SwitchHalf`, the daemon's view).
 #[test]
-#[ignore = "run H"]
 fn stack_bucket_orphan_gate_daemon() {
     for (mode, cs) in configs() {
         let reports = gate(mode, cs, HalfBuilder::Daemon, Behaviour::Real);
+        assert_eq!(reports.len(), 2, "both hosts took a turn");
         for r in &reports {
-            r.control().expect("the positive control");
+            r.control()
+                .unwrap_or_else(|e| panic!("{mode:?} {cs}: the positive control failed: {e}"));
+        }
+    }
+}
+
+/// The daemon's never-admits twin: a half whose token counts as confirmed in
+/// the far future passes every safety assert and fails the control.
+#[test]
+fn gate_control_fails_for_a_daemon_half_that_never_admits() {
+    for (mode, cs) in configs() {
+        let reports = gate(mode, cs, HalfBuilder::Daemon, Behaviour::NeverAdmits);
+        assert_eq!(reports.len(), 2);
+        for r in &reports {
+            let e = r
+                .control()
+                .expect_err("a half that never admits must fail the control");
+            assert!(e.contains("never DELETEd"), "{e}");
+            assert!(e.contains("0 complete marks"), "{e}");
         }
     }
 }

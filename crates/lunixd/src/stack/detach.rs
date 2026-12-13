@@ -43,6 +43,7 @@ use lunix_iface::sync::{AuthorityState, FenceState};
 use lunix_iface::{Error, Result};
 use lunix_sync::lease::{Authority, Released};
 use lunix_sync::publish::{PublishStatus, Publisher};
+use lunix_sync::reap::switch::SwitchHalf;
 use lunix_sync::reconcile::{drain_sliced, DrainCtl, SlicedDrain, LEASE_CALL_CAP_MAX};
 
 use crate::config::DaemonConfig;
@@ -199,7 +200,7 @@ pub fn pre_release_bound(mode: DetachMode, s: &DetachSettings) -> Duration {
 /// that passes the bound is logged once and skipped: the helper is left to
 /// finish on its own, because the process or the slot ends anyway. Returns
 /// whether the join finished in time.
-fn bounded_join(what: &'static str, bound: Duration, join: impl FnOnce() + Send + 'static) -> bool {
+pub(super) fn bounded_join(what: &'static str, bound: Duration, join: impl FnOnce() + Send + 'static) -> bool {
     let (tx, rx) = std::sync::mpsc::channel::<()>();
     let spawned = std::thread::Builder::new()
         .name(format!("lunixd-join-{what}"))
@@ -252,6 +253,12 @@ pub struct RemoteShared {
     /// core, so no clone of it may outlive the stop.
     tier: Mutex<Option<TieredSegments>>,
     publisher: Mutex<Option<Arc<Publisher>>>,
+    /// The remote half the collector was built with: unarmed until the remote
+    /// driver arms it, unarmed again once the reaper's stop took it.
+    half: Arc<SwitchHalf>,
+    /// The reapers of the tenure (the driver adds, the reaper's stop walks).
+    #[cfg_attr(not(feature = "testsupport"), allow(dead_code, reason = "read by tests"))]
+    reapers: Arc<Mutex<Vec<Arc<lunix_sync::reap::Reaper>>>>,
     /// The evictor, once started; dropped by `post` before the tier stops
     /// (it holds a clone of the tier).
     evictor: Mutex<Option<Arc<Evictor>>>,
@@ -305,11 +312,14 @@ impl RemoteShared {
         settings: DetachSettings,
         cancel: Arc<dyn Fn() -> bool + Send + Sync>,
         clock: Arc<dyn Clock>,
+        half: Arc<SwitchHalf>,
     ) -> Self {
         Self {
             authority,
             tier: Mutex::new(Some(tier)),
             publisher: Mutex::new(Some(Arc::new(publisher))),
+            half,
+            reapers: Arc::default(),
             evictor: Mutex::new(None),
             readahead: Mutex::new(None),
             owns_lease: AtomicBool::new(false),
@@ -335,6 +345,11 @@ impl RemoteShared {
     /// The lease.
     pub fn authority(&self) -> &Authority {
         &self.authority
+    }
+
+    /// The remote half the collector was built with.
+    pub fn half(&self) -> Arc<SwitchHalf> {
+        Arc::clone(&self.half)
     }
 
     /// The tier, until the stop.
@@ -428,6 +443,25 @@ impl RemoteShared {
         }
         pre.steps.push((stage, step));
         Ok(())
+    }
+
+    /// The stages that have a stop registered (tests: what the remote half
+    /// registered, in the order of the stops).
+    #[cfg(feature = "testsupport")]
+    pub fn pre_release_stages(&self) -> Vec<StopStage> {
+        let mut v: Vec<StopStage> = lock(&self.pre).steps.iter().map(|(s, _)| *s).collect();
+        v.sort();
+        v
+    }
+
+    /// The reapers of the tenure (tests).
+    #[cfg(feature = "testsupport")]
+    pub fn reapers(&self) -> Vec<Arc<lunix_sync::reap::Reaper>> {
+        lock(&self.reapers).clone()
+    }
+
+    pub(super) fn reaper_list(&self) -> Arc<Mutex<Vec<Arc<lunix_sync::reap::Reaper>>>> {
+        Arc::clone(&self.reapers)
     }
 
     /// True when `pre_release` ran and every step proved its part idle.

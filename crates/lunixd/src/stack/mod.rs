@@ -33,6 +33,7 @@ mod floor;
 mod gcviews;
 mod ladder;
 mod live;
+mod remotegc;
 mod switch;
 
 use std::path::{Path, PathBuf};
@@ -96,6 +97,7 @@ pub use evict::{EvictSettings, LeaseGuard, PersistRole};
 pub use floor::DirFloor;
 pub use gcviews::GcViews;
 pub use ladder::{Borrow, Borrows, CompactStep};
+pub use remotegc::{HalfHooks, RemoteGcSettings};
 pub use live::StackLiveSet;
 pub use switch::{
     AlreadyArmed, GcSegments, SwitchPackStore, SwitchPacks, SwitchSegments, TierSwitches,
@@ -555,6 +557,8 @@ pub struct RemoteOpen {
     pub detach: DetachSettings,
     /// True once the daemon is quiescing or exiting.
     pub cancel: Arc<dyn Fn() -> bool + Send + Sync>,
+    /// The remote half's settings: one grace for the tier and the half.
+    pub gc: RemoteGcSettings,
 }
 
 impl std::fmt::Debug for RemoteOpen {
@@ -1156,6 +1160,8 @@ pub fn open_volume(mut p: OpenParams) -> Result<VolumeStack, StackError> {
             tier: &tier_sw,
         })?),
     };
+    let half: Option<Arc<lunix_sync::reap::switch::SwitchHalf>> =
+        remote.as_ref().map(|r| r.shared().half());
     let mut cfg = EngineConfig::from_volume_json(&json, cs, desc.id_len);
     // M11 re-review minor 8: the fanout comes from the descriptor.
     cfg.map_fanout = u32::from(desc.map_fanout);
@@ -1247,10 +1253,19 @@ pub fn open_volume(mut p: OpenParams) -> Result<VolumeStack, StackError> {
         // directory.
         // Behind the tier's GC class (carry 37): its reads never fill the slab.
         collector: Some(Box::new(GcViews::new(
-            Box::new(lunix_gc::Gc::new(
-                Arc::new(store.clone()) as Arc<dyn lunix_gc::FloorSource>,
-                gc_config,
-            )),
+            Box::new({
+                let gc = lunix_gc::Gc::new(
+                    Arc::new(store.clone()) as Arc<dyn lunix_gc::FloorSource>,
+                    gc_config,
+                );
+                // A volume with a lease gets the unarmed switch half: it
+                // never vouches, admits or deletes until the remote driver
+                // arms it (design 3.3).
+                match &half {
+                    Some(h) => gc.with_remote(h.clone()),
+                    None => gc,
+                }
+            }),
             tier_sw.segments.gc_side(),
             tier_sw.pack_store.clone(),
             // The marks walk map nodes through the tier's GC class too: the
@@ -1260,12 +1275,24 @@ pub fn open_volume(mut p: OpenParams) -> Result<VolumeStack, StackError> {
                 packs: tier_sw.pack_store.clone(),
                 cfg: map_cfg,
             }),
+            half.clone(),
         ))),
         authority: switches.authority.clone(),
         observer: switches.observer.clone(),
         pressure: Some(switches.pressure.clone()),
         hooks: Arc::new(NoHooks),
     };
+    // E-a: the scope is the lease's epoch before the engine can cut, dedup or
+    // start a reaper; checked here, at the engine's open, not only after it.
+    if let Some(r) = &p.remote {
+        let epoch = AuthorityState::epoch(&r.authority).0;
+        if lunix_iface::index::ChunkIndex::dedup_scope(&*index) != epoch {
+            return Err(invalid(format!(
+                "the dedup scope {} is not the lease epoch {epoch} at the engine's open",
+                lunix_iface::index::ChunkIndex::dedup_scope(&*index)
+            )));
+        }
+    }
     let engine = Arc::new(Engine::open(cfg, deps)?);
     switches
         .admitted

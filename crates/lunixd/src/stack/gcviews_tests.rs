@@ -234,6 +234,7 @@ fn gc_never_inserts_into_the_slab() {
         fx.a.stack.tier_switches.segments.gc_side(),
         fx.a.stack.tier_switches.pack_store.clone(),
         gc_maps(&fx.a),
+        None,
     );
     with_view(&fx.a, |v| {
         gc.step(
@@ -451,6 +452,7 @@ fn gc_views_forwards_every_collector_method() {
         fx.a.stack.tier_switches.segments.gc_side(),
         fx.a.stack.tier_switches.pack_store.clone(),
         gc_maps(&fx.a),
+        None,
     );
     let budget = GcBudget {
         max_duration: Duration::from_millis(50),

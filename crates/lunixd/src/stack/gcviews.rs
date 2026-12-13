@@ -13,6 +13,12 @@
 //! [`GcMap`]: the walks go to a map opened over the GC-class pack reader by the
 //! GC map opener, and everything else (the root, the dirty count, entries) is
 //! the engine's (review runF S1).
+//!
+//! Once the volume's [`SwitchHalf`] is armed the collector also reads through
+//! the half's own ports (design 4.3): the roots (`PublishRoots`), the commit
+//! objects of the bucket and the packs the bucket lists. The ports come from
+//! the half itself, so a swap of the half swaps them in the same call and a
+//! view never pairs one half with another's ports.
 
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
@@ -28,6 +34,7 @@ use lunix_iface::gc::{
 use lunix_iface::map::{BlockMap, Cached, ChunkNo, MapTxn, NodeHash, NodeRef, SealResult};
 use lunix_iface::store::PackWrite;
 use lunix_iface::Result;
+use lunix_sync::reap::switch::{GcPorts, SwitchHalf};
 
 use super::switch::{GcSegments, SwitchPackStore};
 
@@ -44,6 +51,8 @@ pub struct GcViews {
     /// The walking map of the last call, reused while the tip's root and size
     /// stay (opening reads no node, but the map keeps a node cache).
     walker: Mutex<Option<Walker>>,
+    /// The volume's remote half, `None` for a volume with no bucket.
+    half: Option<Arc<SwitchHalf>>,
 }
 
 impl std::fmt::Debug for GcViews {
@@ -63,6 +72,7 @@ impl GcViews {
         segments: GcSegments,
         packs: Arc<SwitchPackStore>,
         maps: Arc<dyn MapOpener>,
+        half: Option<Arc<SwitchHalf>>,
     ) -> Self {
         Self {
             inner,
@@ -70,7 +80,13 @@ impl GcViews {
             packs,
             maps,
             walker: Mutex::new(None),
+            half,
         }
+    }
+
+    /// The ports of the armed half, taken once per call.
+    fn ports(&self) -> Option<GcPorts> {
+        self.half.as_ref().and_then(|h| h.ports())
     }
 
     /// The map the marks walk for this call.
@@ -164,12 +180,23 @@ fn with_stores<'a>(
     segments: &'a GcSegments,
     packs: &'a SwitchPackStore,
     map: &'a GcMap<'a>,
+    ports: Option<&'a GcPorts>,
 ) -> GcView<'a> {
-    GcView {
-        segments,
-        packs,
-        map,
-        ..*v
+    match ports {
+        Some(p) => GcView {
+            segments,
+            packs: &*p.packs,
+            map,
+            pins: &*p.pins,
+            commits: &*p.commits,
+            ..*v
+        },
+        None => GcView {
+            segments,
+            packs,
+            map,
+            ..*v
+        },
     }
 }
 
@@ -179,7 +206,8 @@ impl Collector for GcViews {
             engine: view.map,
             walker: self.walker(view)?,
         };
-        let v = with_stores(view, &self.segments, &self.packs, &map);
+        let ports = self.ports();
+        let v = with_stores(view, &self.segments, &self.packs, &map, ports.as_ref());
         self.inner.step(&v, budget)
     }
 
@@ -188,7 +216,8 @@ impl Collector for GcViews {
             engine: view.map,
             walker: self.walker(view)?,
         };
-        let v = with_stores(view, &self.segments, &self.packs, &map);
+        let ports = self.ports();
+        let v = with_stores(view, &self.segments, &self.packs, &map, ports.as_ref());
         self.inner.urgent(&v, want_bytes)
     }
 
@@ -202,7 +231,8 @@ impl Collector for GcViews {
             engine: view.map,
             walker: self.walker(view)?,
         };
-        let v = with_stores(view, &self.segments, &self.packs, &map);
+        let ports = self.ports();
+        let v = with_stores(view, &self.segments, &self.packs, &map, ports.as_ref());
         self.inner.expedite(&v, want_bytes, budget)
     }
 
@@ -211,7 +241,8 @@ impl Collector for GcViews {
             engine: view.map,
             walker: self.walker(view)?,
         };
-        let v = with_stores(view, &self.segments, &self.packs, &map);
+        let ports = self.ports();
+        let v = with_stores(view, &self.segments, &self.packs, &map, ports.as_ref());
         self.inner.dry_run(&v)
     }
 
@@ -264,7 +295,8 @@ impl Collector for GcViews {
             engine: view.map,
             walker,
         };
-        let v = with_stores(view, &self.segments, &self.packs, &map);
+        let ports = self.ports();
+        let v = with_stores(view, &self.segments, &self.packs, &map, ports.as_ref());
         self.inner.propose_dead(&v, dead)
     }
 }
