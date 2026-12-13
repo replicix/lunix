@@ -611,31 +611,33 @@ fn wait_published(stack: &VolumeStack) {
     }
 }
 
-/// C-S2 with a compaction: the data went cold, new writes make the old
-/// segments garbage, the urgent pass moves what is live out of segments that
-/// have no local file (it reads them from the bucket), and the cuts that name
-/// the outputs are published and survive a restart.
-#[test]
-fn compaction_after_eviction_publishes_and_survives_a_restart() {
+/// A volume on a manual clock whose only newest FULL pins the data, tier
+/// `Cache`.
+fn cold_compaction_world(name: &str) -> (Arc<ManualClock>, World) {
+    let clock = Arc::new(ManualClock::new(TimeMs(1_000_000)));
+    // The add and the first cuts sleep on the manual clock too.
+    let w = pumped(&clock, Duration::from_millis(500), || {
+        world_data_on(name, Some(clock.clone()))
+    });
+    set_tier(&w, Tier::Cache);
+    let probe = probe_volume(&w.tv.voldir, &w.tv.credential()).expect("probe");
+    let meta = probe.unlocked.crypto().meta().clone();
+    let store =
+        lunix_store::LocalVolume::open(&w.tv.voldir, meta, lunix_store::StoreOptions::default())
+            .expect("the volume opens");
+    let mut json = store.volume_json().expect("volume.json");
+    json.retain_last = 1;
+    store
+        .store_volume_json(&json)
+        .expect("volume.json is stored");
+    (clock, w)
+}
+
+/// The data goes cold (no local segment file), three rounds of writes make
+/// the old segments garbage and the cuts are published; the daemon's half is
+/// armed. Then regular passes, with the clock moving, until one compacted.
+fn cold_then_compact(a: &BackendAttached) {
     use lunix_iface::gc::GcControl;
-    let w = cache_world("f-evict-compact");
-    // Only the newest FULL pins the old data.
-    {
-        let probe = probe_volume(&w.tv.voldir, &w.tv.credential()).expect("probe");
-        let meta = probe.unlocked.crypto().meta().clone();
-        let store = lunix_store::LocalVolume::open(
-            &w.tv.voldir,
-            meta,
-            lunix_store::StoreOptions::default(),
-        )
-        .expect("the volume opens");
-        let mut json = store.volume_json().expect("volume.json");
-        json.retain_last = 1;
-        store
-            .store_volume_json(&json)
-            .expect("volume.json is stored");
-    }
-    let a = attach_ok(&w);
     assert!(evict_all(&a.stack) > 0, "state exists: the data went cold");
     {
         let mut d = Driver::new(&a.stack).expect("driver");
@@ -653,26 +655,225 @@ fn compaction_after_eviction_publishes_and_survives_a_restart() {
         }
     }
     wait_published(&a.stack);
-    GcControl::run_urgent(&*a.stack.engine, u64::MAX / 4).expect("the urgent pass");
+    let half = a.stack.remote.as_ref().expect("remote").shared().half();
+    let t0 = std::time::Instant::now();
+    while !half.is_armed() {
+        assert!(
+            t0.elapsed() < Duration::from_secs(60),
+            "the half was never armed"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // The first pass adopts the half; the grace runs on the manual clock, so a
+    // later one is past it and compacts (bounded).
+    for n in 0..40 {
+        GcControl::run_pass(&*a.stack.engine, false)
+            .unwrap_or_else(|e| panic!("regular pass {n}: {e}"));
+        if GcControl::status(&*a.stack.engine).stats.segments_compacted > 0 {
+            break;
+        }
+    }
     let gc = GcControl::status(&*a.stack.engine);
     assert!(
         gc.stats.segments_compacted > 0,
-        "state exists: the pass compacted a segment without a local file: {:?}",
+        "state exists: a pass compacted a segment without a local file: {:?}",
         gc.stats
     );
-    a.stack
-        .engine
-        .commit_now(true)
-        .expect("the cut that names the outputs");
-    wait_published(&a.stack);
-    drop(a);
-    let a = attach_ok(&w);
-    let mut d = Driver::new(&a.stack).expect("driver");
-    for c in 0..8u64 {
-        let want = if c < 7 { 120 + c } else { 7 + c };
-        let got = d.read(0, c * CHUNK, CHUNK as u32).expect("read");
-        assert_eq!(got, payload(want, CHUNK as usize), "chunk {c}");
+}
+
+/// Runs `f` on this thread while another moves `clock` by `step` every few
+/// milliseconds, until `f` returned or panicked (everything that sleeps on
+/// the manual clock goes on).
+fn pumped<R>(clock: &ManualClock, step: Duration, f: impl FnOnce() -> R) -> R {
+    struct Stop<'a>(&'a std::sync::atomic::AtomicBool);
+    impl Drop for Stop<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
     }
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            while !stop.load(Ordering::SeqCst) {
+                clock.advance(step);
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        });
+        let _guard = Stop(&stop);
+        f()
+    })
+}
+
+/// C-S2 with a compaction: the data went cold, new writes make the old
+/// segments garbage, a regular pass past the remote grace moves what is live
+/// out of segments that have no local file (it reads them from the bucket;
+/// the urgent pass takes no such source by design, so it is not the pass here),
+/// and the cuts that name the outputs are published and survive a restart.
+#[test]
+fn compaction_after_eviction_publishes_and_survives_a_restart() {
+    let (clock, w) = cold_compaction_world("f-evict-compact");
+    pumped(&clock, Duration::from_millis(500), || {
+        let a = attach_ok(&w);
+        cold_then_compact(&a);
+        a.stack
+            .engine
+            .commit_now(true)
+            .expect("the cut that names the outputs");
+        wait_published(&a.stack);
+        drop(a);
+        let a = attach_ok(&w);
+        let mut d = Driver::new(&a.stack).expect("driver");
+        for c in 0..8u64 {
+            let want = if c < 7 { 120 + c } else { 7 + c };
+            let got = d.read(0, c * CHUNK, CHUNK as u32).expect("read");
+            assert_eq!(got, payload(want, CHUNK as usize), "chunk {c}");
+        }
+    });
+}
+
+/// The ranged reads of a half the driver built, counted.
+struct CountReads {
+    inner: Arc<dyn lunix_gc::remote::ports::SourceReads>,
+    requests: Arc<AtomicU64>,
+}
+
+impl lunix_gc::remote::ports::SourceReads for CountReads {
+    fn request(
+        &self,
+        seg: SegId,
+        groups: Vec<Vec<lunix_format::Hint>>,
+    ) -> lunix_gc::remote::ports::Asked {
+        self.requests.fetch_add(1, Ordering::SeqCst);
+        self.inner.request(seg, groups)
+    }
+    fn take(&self, seg: SegId) -> Option<lunix_gc::remote::ports::SourceAnswer> {
+        self.inner.take(seg)
+    }
+    fn forget(&self, seg: SegId) {
+        self.inner.forget(seg);
+    }
+    fn progress(&self) -> u64 {
+        self.inner.progress()
+    }
+    fn take_dropped(&self) -> u64 {
+        self.inner.take_dropped()
+    }
+}
+
+/// Delegates everything to the real half; only `source_reads` is counted.
+struct CountHalf {
+    inner: Arc<dyn lunix_gc::remote::ports::RemoteHalf>,
+    requests: Arc<AtomicU64>,
+}
+
+impl lunix_gc::remote::ports::RemoteHalf for CountHalf {
+    fn config(&self) -> lunix_gc::remote::config::RemoteConfig {
+        self.inner.config()
+    }
+    fn source_reads(&self) -> Arc<dyn lunix_gc::remote::ports::SourceReads> {
+        Arc::new(CountReads {
+            inner: self.inner.source_reads(),
+            requests: Arc::clone(&self.requests),
+        })
+    }
+    fn verify_source_ids(&self) -> bool {
+        self.inner.verify_source_ids()
+    }
+    fn authority(&self) -> lunix_gc::remote::gate::Authority {
+        self.inner.authority()
+    }
+    fn orphan_rule(
+        &self,
+        m: lunix_gc::remote::epoch::HighWaterMark,
+    ) -> Option<lunix_gc::remote::epoch::OrphanRule> {
+        self.inner.orphan_rule(m)
+    }
+    fn admit(
+        &self,
+        o: lunix_gc::ObjectRef,
+        i: &lunix_gc::remote::gate::Inputs,
+    ) -> lunix_gc::remote::ports::Admit {
+        self.inner.admit(o, i)
+    }
+    fn token_epoch(&self) -> lunix_format::Epoch {
+        self.inner.token_epoch()
+    }
+    fn mark_start(&self, s: Duration) -> lunix_gc::remote::vouch::MarkStart {
+        self.inner.mark_start(s)
+    }
+    fn window(&self) -> Option<lunix_gc::remote::ports::WindowFacts> {
+        self.inner.window()
+    }
+    fn commits_listed(&self) -> bool {
+        self.inner.commits_listed()
+    }
+    fn kinds_closed(&self) -> bool {
+        self.inner.kinds_closed()
+    }
+    fn commit_kind(&self, s: lunix_format::CommitSeq) -> lunix_gc::remote::ports::KindAnswer {
+        self.inner.commit_kind(s)
+    }
+    fn forget_commit(&self, s: lunix_format::CommitSeq) {
+        self.inner.forget_commit(s);
+    }
+    fn cancel(&self, o: lunix_gc::ObjectRef) {
+        self.inner.cancel(o);
+    }
+    fn settled_elsewhere(&self, o: lunix_gc::ObjectRef) {
+        self.inner.settled_elsewhere(o);
+    }
+    fn drain(&self) -> Vec<lunix_gc::remote::ports::Drained> {
+        self.inner.drain()
+    }
+    fn finish_segment(&self, s: SegId) -> lunix_iface::Result<u64> {
+        self.inner.finish_segment(s)
+    }
+    fn clear_mark(&self, o: lunix_gc::ObjectRef) -> bool {
+        self.inner.clear_mark(o)
+    }
+    fn confirm_gone(&self, s: SegId) -> lunix_gc::remote::ports::Gone {
+        self.inner.confirm_gone(s)
+    }
+    fn forget_scanned(&self, o: lunix_gc::ObjectRef) {
+        self.inner.forget_scanned(o);
+    }
+    fn stats(&self) -> lunix_gc::remote::ports::RemoteStats {
+        self.inner.stats()
+    }
+}
+
+/// Review m16h S6: a bucket-only source compacted after the half was armed
+/// is read through the half's own `source_reads`, not the unarmed switch's
+/// refusing reader (a reader taken when the collector was wired would be that
+/// one for good). The urgent pass skips such sources by design; this is the
+/// regular pass, past the grace.
+#[test]
+fn a_bucket_only_source_is_read_through_the_armed_half() {
+    let (clock, w) = cold_compaction_world("f-evict-source-reads");
+    let requests = Arc::new(AtomicU64::new(0));
+    let counted = Arc::clone(&requests);
+    pumped(&clock, Duration::from_millis(500), || {
+        let mut req = request(&w, LeaseMode::Reclaim);
+        req.evict.trickle = Duration::from_secs(3600);
+        req.evict.guard_margin = Duration::from_secs(1);
+        req.half_hooks.wrap = Some(Arc::new(move |inner| {
+            Arc::new(CountHalf {
+                inner,
+                requests: Arc::clone(&counted),
+            })
+        }));
+        let a = attach_backend(req).expect("the attach");
+        assert_eq!(
+            requests.load(Ordering::SeqCst),
+            0,
+            "state exists: nothing read before the compaction"
+        );
+        cold_then_compact(&a);
+        assert!(
+            requests.load(Ordering::SeqCst) > 0,
+            "the compaction read no source through the half's reader"
+        );
+    });
 }
 
 /// The stop of a detach: the evictor's stop is registered, runs in
