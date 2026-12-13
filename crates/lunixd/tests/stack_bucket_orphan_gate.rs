@@ -1324,6 +1324,8 @@ fn gate_control_fails_for_a_half_that_never_admits() {
                 .control()
                 .expect_err("a half that never admits must fail the control");
             assert!(e.contains("never DELETEd"), "{e}");
+            // Every mark began before the (future) confirm: none counts.
+            assert!(e.contains("0 complete marks"), "{e}");
         }
     }
 }
