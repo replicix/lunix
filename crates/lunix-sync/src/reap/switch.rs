@@ -114,6 +114,9 @@ struct State {
     offered: Option<RemoteSet>,
     /// Halves a swap replaced: the driver drops them.
     retired: Vec<Arc<Armed>>,
+    /// Results [`settle`](SwitchHalf::settle) took from the half before the
+    /// collector asked: the next `drain` returns them first.
+    stash: Vec<Drained>,
 }
 
 /// Why [`SwitchHalf::arm`] refused.
@@ -184,8 +187,6 @@ pub struct SwitchHalf {
     config: RemoteConfig,
     clock: Arc<dyn Clock>,
     state: Mutex<State>,
-    /// Calls of `drain` so far: the collector's stage C ran.
-    drains: AtomicU64,
     /// Marks that began after the confirm, counted once each (a mark's
     /// `started` is one instant and later marks start later).
     marks_after: AtomicU64,
@@ -209,7 +210,6 @@ impl SwitchHalf {
             config,
             clock,
             state: Mutex::new(State::default()),
-            drains: AtomicU64::new(0),
             marks_after: AtomicU64::new(0),
             last_after: Mutex::new(None),
         })
@@ -272,6 +272,7 @@ impl SwitchHalf {
         st.closed = true;
         let mut gone = std::mem::take(&mut st.retired);
         gone.extend(st.armed.take());
+        st.stash.clear();
         Retired(gone, st.offered.take())
     }
 
@@ -303,9 +304,17 @@ impl SwitchHalf {
         }
     }
 
-    /// Calls of `drain` so far.
-    pub fn drains(&self) -> u64 {
-        self.drains.load(Ordering::SeqCst)
+    /// Moves the armed half's settled results into the switch, for the
+    /// collector's next `drain` to return: what a stop does once the reaper is
+    /// idle (design 3.2 step 4), so no result depends on a collector step
+    /// that may never come. A result the collector never takes is the
+    /// condemned list's to settle at the next tenure (a 404 clears it).
+    pub fn settle(&self) {
+        let Some(a) = self.current() else {
+            return;
+        };
+        let got = a.set.half.drain();
+        lock(&self.state).stash.extend(got);
     }
 
     /// Marks that began after the half's confirm.
@@ -424,7 +433,7 @@ impl RemoteHalf for SwitchHalf {
     /// half's last results are taken first, then the pointer is exchanged
     /// (the old half is retired, never dropped here).
     fn drain(&self) -> Vec<Drained> {
-        self.drains.fetch_add(1, Ordering::SeqCst);
+        let mut out = std::mem::take(&mut lock(&self.state).stash);
         let swapped = {
             let mut st = lock(&self.state);
             match st.offered.take() {
@@ -442,11 +451,14 @@ impl RemoteHalf for SwitchHalf {
         match swapped {
             // The old half is settled (the driver waited for its reaper); its
             // last results reach the collector in this same call.
-            Some(old) => old.set.half.drain(),
-            None => self
-                .current()
-                .map_or_else(Vec::new, |a| a.set.half.drain()),
+            Some(old) => out.extend(old.set.half.drain()),
+            None => {
+                if let Some(a) = self.current() {
+                    out.extend(a.set.half.drain());
+                }
+            }
         }
+        out
     }
 
     fn finish_segment(&self, seg: SegId) -> Result<u64> {

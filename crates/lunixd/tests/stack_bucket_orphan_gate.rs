@@ -730,6 +730,10 @@ fn attach(
 #[derive(Debug, Default)]
 struct HostReport {
     host: String,
+    /// Which builder made the half this host ran (the path was taken).
+    via: Option<HalfBuilder>,
+    /// For the daemon: the steps its driver took, in order.
+    steps: Vec<&'static str>,
     d_deleted: bool,
     marks_after_epoch: usize,
     clock_past_grace: bool,
@@ -1306,6 +1310,8 @@ fn by_hand_tenure(
     assert_after_marks(&t.a, tb, o, &tk, &window, want);
     let report = HostReport {
         host: host.id().name(),
+        via: Some(HalfBuilder::ByHand),
+        steps: Vec::new(),
         d_deleted: t.deleted_by_host(tb, &dk),
         marks_after_epoch: t.marks,
         clock_past_grace: t
@@ -1540,6 +1546,8 @@ fn daemon_tenure(
     });
     let report = HostReport {
         host: me,
+        via: Some(HalfBuilder::Daemon),
+        steps: steps.iter().map(|(n, _)| *n).collect(),
         d_deleted,
         marks_after_epoch: usize::try_from(half.marks_after()).expect("marks"),
         clock_past_grace: d_condemned_at
@@ -1618,6 +1626,10 @@ fn stack_bucket_orphan_gate_daemon() {
         let reports = gate(mode, cs, HalfBuilder::Daemon, Behaviour::Real);
         assert_eq!(reports.len(), 2, "both hosts took a turn");
         for r in &reports {
+            // The path: the daemon's driver brought the half up through
+            // `attach_backend`, in the by-hand order.
+            assert_eq!(r.via, Some(HalfBuilder::Daemon), "{mode:?} {cs}: the path");
+            assert_eq!(r.steps, DAEMON_STEPS.to_vec(), "{mode:?} {cs}: the steps");
             r.control()
                 .unwrap_or_else(|e| panic!("{mode:?} {cs}: the positive control failed: {e}"));
         }
@@ -1632,6 +1644,7 @@ fn gate_control_fails_for_a_daemon_half_that_never_admits() {
         let reports = gate(mode, cs, HalfBuilder::Daemon, Behaviour::NeverAdmits);
         assert_eq!(reports.len(), 2);
         for r in &reports {
+            assert_eq!(r.via, Some(HalfBuilder::Daemon), "{mode:?} {cs}: the path");
             let e = r
                 .control()
                 .expect_err("a half that never admits must fail the control");

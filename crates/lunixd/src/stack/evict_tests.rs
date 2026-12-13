@@ -937,7 +937,13 @@ fn with_a_prefetch_held(w: &World, a: &BackendAttached) {
 #[test]
 fn detach_with_a_prefetch_held_frees_the_lock_at_once() {
     let w = cache_world("f-ra-lock");
-    let a = attach_ok(&w);
+    // No remote driver: this test holds every bucket read, which would park the
+    // driver's too (a held bucket is a stop that is not idle, by design).
+    let mut req = request(&w, LeaseMode::Reclaim);
+    req.evict.trickle = Duration::from_secs(3600);
+    req.evict.guard_margin = Duration::from_secs(1);
+    req.half_hooks.disabled = true;
+    let a = attach_backend(req).expect("the attach");
     with_a_prefetch_held(&w, &a);
     quiesce_release(&a.stack);
     let sh = a.stack.remote.as_ref().expect("remote").shared();

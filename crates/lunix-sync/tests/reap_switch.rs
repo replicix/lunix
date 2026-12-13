@@ -510,3 +510,32 @@ fn shutdown_unarms_for_good() {
     drop(gone);
     assert_eq!(d.lock().expect("dropped").len(), 1);
 }
+
+/// A stop settles the half's results into the switch (the reaper is idle, so
+/// they are all there); the collector's next `drain` returns them, once.
+#[test]
+fn settled_results_wait_in_the_switch_for_the_collector() {
+    let (_c, sw, d) = rig();
+    let a = Fake::new(&d);
+    a.results.lock().expect("results").push(Drained {
+        obj: ObjectRef::Segment(seg(4)),
+        settle: Settle::Deleted,
+    });
+    sw.arm(set(&a, Duration::ZERO)).expect("arms");
+    sw.settle();
+    assert!(
+        a.results.lock().expect("results").is_empty(),
+        "the half's results were not taken"
+    );
+    let got = sw.drain();
+    assert_eq!(got.len(), 1, "the collector gets what the stop took");
+    assert!(sw.drain().is_empty(), "once");
+    // A result that waits when the switch is shut down is dropped with it.
+    a.results.lock().expect("results").push(Drained {
+        obj: ObjectRef::Segment(seg(5)),
+        settle: Settle::Deleted,
+    });
+    sw.settle();
+    drop(sw.shutdown());
+    assert!(sw.drain().is_empty());
+}

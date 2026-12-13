@@ -215,7 +215,6 @@ struct Ctx {
     reapers: Arc<Mutex<Vec<Arc<Reaper>>>>,
     warmer: Arc<Mutex<Option<Warmer>>>,
     cancel: Arc<Cancel>,
-    engine: std::sync::Weak<lunix_engine::Engine>,
 }
 
 impl Ctx {
@@ -488,14 +487,10 @@ fn register_reaper(c: &Ctx, reaper: &Arc<Reaper>) -> Result<(), Stop> {
     if !first {
         return Ok(());
     }
-    let (list, half, engine) = (
-        Arc::clone(&c.reapers),
-        Arc::clone(&c.half),
-        c.engine.clone(),
-    );
+    let (list, half) = (Arc::clone(&c.reapers), Arc::clone(&c.half));
     let registered = c.shared.add_pre_release_step(
         StopStage::Reaper,
-        Box::new(move |left| stop_reaper(&list, &half, &engine, left)),
+        Box::new(move |left| stop_reaper(&list, &half, left)),
     );
     registered.map_err(|_| {
         Stop::Failed(
@@ -508,16 +503,11 @@ fn register_reaper(c: &Ctx, reaper: &Arc<Reaper>) -> Result<(), Stop> {
 }
 
 /// The reaper's stop (design 3.2 step 4): no admit reaches it, every key is
-/// settled, the collector drained the results, and the half and the reaper are
+/// settled, their results wait for the collector, and the half and the reaper are
 /// dropped (their workers joined) within `left`. Idle only when each part
 /// proved it: a DELETE on the wire that did not end is `NotIdle`, and then the
 /// half is left as it is.
-fn stop_reaper(
-    list: &Mutex<Vec<Arc<Reaper>>>,
-    half: &SwitchHalf,
-    engine: &std::sync::Weak<lunix_engine::Engine>,
-    left: Duration,
-) -> StepEnd {
+fn stop_reaper(list: &Mutex<Vec<Arc<Reaper>>>, half: &SwitchHalf, left: Duration) -> StepEnd {
     // Real time: the waits below are on threads and condvars, not on the
     // volume's clock (which a test moves by hand).
     let started = Instant::now();
@@ -534,19 +524,10 @@ fn stop_reaper(
         }
     }
     drop(reapers);
-    // Every key is settled; the engine's own ticks step the collector, whose
-    // stage C takes the results. Wait for one such step (bounded by what is
-    // left); results that stay behind are the condemned list's to settle at
-    // the next tenure (a 404 clears them), so this is bookkeeping, not safety.
-    // Only while an engine is there to tick: a stop after the engine ended
-    // (a dropped stack) has no collector to wait for.
-    let seen = half.drains();
-    while half.drains() == seen && !rest().is_zero() && engine.strong_count() > 0 {
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    if half.drains() == seen && engine.strong_count() > 0 {
-        tracing::warn!("no collector step took the reaper's last results before the stop");
-    }
+    // Every key is settled: its results move into the switch, which hands
+    // them to the collector's next stage C. No wait for a collector step that
+    // may never come (the collector may be idle, failing, or gone).
+    half.settle();
     // The half goes (its workers join), then every reaper.
     let parts = half.shutdown();
     let mine = std::mem::take(&mut *lock(list));
@@ -768,7 +749,6 @@ pub(super) fn start_remote_gc(
         reapers: shared.reaper_list(),
         warmer: Arc::new(Mutex::new(None)),
         cancel: Arc::clone(&cancel),
-        engine: Arc::downgrade(&stack.engine),
     });
     let thread_ctx = Arc::clone(&ctx);
     let handle: JoinHandle<()> = std::thread::Builder::new()
@@ -811,3 +791,7 @@ pub(super) fn start_remote_gc(
     }
     Ok(())
 }
+
+#[cfg(all(test, feature = "testsupport"))]
+#[path = "remotegc_tests.rs"]
+mod tests;
