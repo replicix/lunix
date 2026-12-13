@@ -1040,10 +1040,13 @@ impl Engine {
     /// `EvictSynced` and `Compact` steps must ask this (M13 wires it: nothing
     /// calls it today) and free nothing while it is false.
     pub fn evict_or_compact_ok(&self) -> bool {
-        matches!(
-            self.inner.authority.fence(),
-            FenceState::Live | FenceState::Fencing { .. }
-        )
+        Self::fence_allows_evict_or_compact(self.inner.authority.fence())
+    }
+
+    /// The predicate of [`evict_or_compact_ok`](Self::evict_or_compact_ok) for
+    /// a fence state, so a caller with its own guard can be tested against it.
+    pub fn fence_allows_evict_or_compact(fence: FenceState) -> bool {
+        matches!(fence, FenceState::Live | FenceState::Fencing { .. })
     }
 
     /// The `JournalReserved` bytes the engine believes it holds.
