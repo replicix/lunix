@@ -235,7 +235,11 @@ fn evictor_skips_condemned_after_restart() {
 #[test]
 fn evictor_never_takes_the_last_copy_after_s13() {
     for gone in [true, false] {
-        let w = cache_world(if gone { "f-evict-s13-gone" } else { "f-evict-s13-here" });
+        let w = cache_world(if gone {
+            "f-evict-s13-gone"
+        } else {
+            "f-evict-s13-here"
+        });
         let a = attach_ok(&w);
         let segs = local_segments(&a.stack);
         assert!(segs.len() >= 2, "{segs:?}");
@@ -271,7 +275,10 @@ fn evictor_never_takes_the_last_copy_after_s13() {
                     r.kind == OpKind::Head && r.key.ends_with(&name) && r.outcome == Outcome::Ok
                 })
                 .count();
-            assert!(vouched > 0, "the bucket was not asked: the test proves nothing");
+            assert!(
+                vouched > 0,
+                "the bucket was not asked: the test proves nothing"
+            );
         }
     }
 }
@@ -506,7 +513,9 @@ fn compaction_after_eviction_publishes_and_survives_a_restart() {
         .expect("the volume opens");
         let mut json = store.volume_json().expect("volume.json");
         json.retain_last = 1;
-        store.store_volume_json(&json).expect("volume.json is stored");
+        store
+            .store_volume_json(&json)
+            .expect("volume.json is stored");
     }
     let a = attach_ok(&w);
     assert!(evict_all(&a.stack) > 0, "state exists: the data went cold");
@@ -514,7 +523,12 @@ fn compaction_after_eviction_publishes_and_survives_a_restart() {
         let mut d = Driver::new(&a.stack).expect("driver");
         for round in 0..3u64 {
             for c in 0..7u64 {
-                let st = d.write(0, c * CHUNK, &payload(100 + round * 10 + c, CHUNK as usize), true);
+                let st = d.write(
+                    0,
+                    c * CHUNK,
+                    &payload(100 + round * 10 + c, CHUNK as usize),
+                    true,
+                );
                 assert!(st.is_ok(), "write {c}: {st:?}");
             }
             a.stack.engine.commit_now(true).expect("cut");
@@ -528,7 +542,10 @@ fn compaction_after_eviction_publishes_and_survives_a_restart() {
         "state exists: the pass compacted a segment without a local file: {:?}",
         gc.stats
     );
-    a.stack.engine.commit_now(true).expect("the cut that names the outputs");
+    a.stack
+        .engine
+        .commit_now(true)
+        .expect("the cut that names the outputs");
     wait_published(&a.stack);
     drop(a);
     let a = attach_ok(&w);
@@ -1188,7 +1205,9 @@ fn the_ladder_compact_step_is_gated_by_the_volumes_lease() {
     clock.0.fetch_add(3600 * 1_000_000_000, Ordering::SeqCst);
     let ladders = stack.space.ladder_runs();
     kick();
-    wait("the ladder did not run", &|| stack.space.ladder_runs() > ladders);
+    wait("the ladder did not run", &|| {
+        stack.space.ladder_runs() > ladders
+    });
     kick();
     wait("the ladder did not run twice", &|| {
         stack.space.ladder_runs() > ladders + 1
