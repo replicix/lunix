@@ -148,6 +148,13 @@ fn answers_within<T: Send + 'static>(
         .unwrap_or_else(|_| panic!("{what} did not answer within {within:?}"))
 }
 
+/// The `tier` key of `volume.json`, read from the file.
+fn tier_on_disk(fx: &Fx) -> String {
+    let text = std::fs::read_to_string(fx.voldir.join("volume.json")).expect("volume.json");
+    let v: serde_json::Value = serde_json::from_str(&text).expect("volume.json parses");
+    v["tier"].as_str().expect("a tier key").to_owned()
+}
+
 fn backend_rows(fx: &Fx) -> Vec<lunix_iface::ctl::BackendRow> {
     let r = call(
         &fx.daemon,
@@ -213,6 +220,8 @@ fn backend_add_on_an_attached_volume_then_detach_and_reclaim() {
     };
     assert_eq!(b.id, "main");
     assert_eq!(b.tier, VolumeTier::Cache);
+    // Review E S4: what the answer says is what the next attach reads.
+    assert_eq!(tier_on_disk(&fx), "cache", "the role is durable");
     assert!(b.epoch >= 1, "an epoch was claimed: {b:?}");
     assert!(!b.evicting, "no evictor before the tier run");
     let rows = backend_rows(&fx);
@@ -255,6 +264,7 @@ fn backend_add_on_a_detached_volume() {
         panic!("{r:?}")
     };
     assert_eq!(b.tier, VolumeTier::Store, "--keep-store keeps a full store");
+    assert_eq!(tier_on_disk(&fx), "store", "the role is durable");
     assert_eq!(state_of(&fx.daemon, NAME), VolumeState::Detached);
     let r = call(&fx.daemon, attach_req(|a| a.reclaim = true)).expect("attach with reclaim");
     assert!(matches!(r, Response::Attached(_)), "{r:?}");
@@ -711,15 +721,6 @@ fn long_calls_outlive_call_timeout_and_report_progress() {
         c.call_timeout = Duration::from_secs(1);
     });
     call(&fx.daemon, add_req(|_| {})).expect("the add");
-    call(
-        &fx.daemon,
-        Request::Detach(Detach {
-            name: NAME.into(),
-            release: false,
-            no_wait: false,
-        }),
-    )
-    .ok();
     std::fs::remove_file(fx.voldir.join("state").join("lease-own")).expect("drop the proof");
     let sock = fx.scratch.path().join("ctl.sock");
     let listener = lunixd::server::bind(&sock, None).expect("bind");

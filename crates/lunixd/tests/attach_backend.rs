@@ -703,14 +703,12 @@ fn a_retried_detach_runs_with_the_current_calls_mode() {
     std::fs::write(fx.voldir.join("null-device-drain-fails-once"), b"").expect("marker");
     call(&fx.daemon, detach_req(true, false)).expect_err("the first drain fails");
     assert_eq!(state_of(&fx), VolumeState::Attached, "the slot is kept");
-    assert!(
-        matches!(
-            sh.mode(),
-            lunixd::stack::DetachMode::Detach { release: true, .. }
-        ),
-        "the first call's mode: {:?}",
-        sh.mode()
+    assert_eq!(
+        sh.mode(),
+        lunixd::stack::DetachMode::Quiesce,
+        "a failed detach leaves no release armed (review E S1)"
     );
+    assert_eq!(fx.daemon.watchdogs_started_for_test(), 1);
     let r = call(&fx.daemon, detach_req(false, false)).expect("the retry");
     let Response::Detached { outcome } = r else {
         panic!("{r:?}")
@@ -720,6 +718,132 @@ fn a_retried_detach_runs_with_the_current_calls_mode() {
     };
     assert!(reason.contains("release not requested"), "{reason}");
     assert!(!lease_released(&fx), "the retry did not release");
+    assert_eq!(
+        fx.daemon.watchdogs_started_for_test(),
+        2,
+        "the retry started its own stall watchdog"
+    );
+}
+
+/// Review E S1: a detach --release that failed after the stop leaves the mode
+/// cell at `Quiesce`, so the SIGTERM that follows never releases the lease.
+#[test]
+fn a_failed_detach_then_sigterm_keeps_the_lease() {
+    let fx = fixture("e-failed-term");
+    call(&fx.daemon, attach_req(|a| a.reclaim = true)).expect("attach");
+    let sh = fx.daemon.remote_of(NAME).expect("the remote half");
+    std::fs::write(fx.voldir.join("null-device-drain-fails-once"), b"").expect("marker");
+    call(&fx.daemon, detach_req(true, false)).expect_err("the drain fails");
+    assert_eq!(
+        sh.mode(),
+        lunixd::stack::DetachMode::Quiesce,
+        "no release is armed for the SIGTERM"
+    );
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    fx.daemon.set_exit_sender(tx);
+    let (q, _) = fx.daemon.quiesce_all();
+    q.expect("quiesce");
+    assert!(
+        !lease_released(&fx),
+        "a SIGTERM after a failed detach is not a handoff: the lease is kept"
+    );
+}
+
+/// Review E S2 (reverse order): a detach queued behind an attach that holds
+/// the slot is not `Detaching`: `status` answers from the attach's cell.
+#[test]
+fn a_detach_queued_behind_an_attach_does_not_read_as_detaching() {
+    let fx = fixture("e-queued-detach");
+    drop_the_proof(&fx);
+    let d = Arc::clone(&fx.daemon);
+    let waiting = std::thread::spawn(move || {
+        call(
+            &d,
+            attach_req(|a| {
+                a.reclaim = true;
+                a.wait_ms = Some(2500);
+            }),
+        )
+    });
+    let t0 = Instant::now();
+    while !matches!(state_of(&fx), VolumeState::Attaching { .. }) {
+        assert!(
+            t0.elapsed() < Duration::from_secs(20),
+            "the attach never showed"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let d = Arc::clone(&fx.daemon);
+    let queued = std::thread::spawn(move || call(&d, detach_req(true, false)));
+    // The queued detach would show first if it registered before the slot.
+    for _ in 0..30 {
+        let st = state_of(&fx);
+        assert!(
+            matches!(st, VolumeState::Attaching { .. }),
+            "the attach is the holder: {st:?}"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let e = waiting
+        .join()
+        .expect("attach thread")
+        .expect_err("the lease stays held");
+    assert_eq!(e.code, ErrorCode::LeaseHeld, "{e:?}");
+    let e = queued
+        .join()
+        .expect("detach thread")
+        .expect_err("nothing was attached");
+    assert_eq!(e.code, ErrorCode::Invalid, "{e:?}");
+}
+
+/// Review E S3: `mode` is a short call: behind an attach that holds the slot
+/// it answers `Busy` at once, and writes nothing later.
+#[test]
+fn mode_behind_a_long_call_answers_busy() {
+    let fx = fixture("e-mode-busy");
+    drop_the_proof(&fx);
+    let d = Arc::clone(&fx.daemon);
+    let waiting = std::thread::spawn(move || {
+        call(
+            &d,
+            attach_req(|a| {
+                a.reclaim = true;
+                a.wait_ms = Some(2000);
+            }),
+        )
+    });
+    let t0 = Instant::now();
+    while !matches!(state_of(&fx), VolumeState::Attaching { .. }) {
+        assert!(
+            t0.elapsed() < Duration::from_secs(20),
+            "the attach never showed"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let before = std::fs::read(fx.voldir.join("volume.json")).expect("volume.json");
+    let d = Arc::clone(&fx.daemon);
+    let r = answers_within(Duration::from_millis(1000), "mode", move || {
+        call(
+            &d,
+            Request::Mode(lunix_iface::ctl::ModeRequest {
+                name: NAME.into(),
+                mode: lunix_iface::ctl::ModeKind::Async,
+                interval_ms: Some(5000),
+                max_unsynced: None,
+            }),
+        )
+    });
+    let e = r.expect_err("busy");
+    assert_eq!(e.code, ErrorCode::Busy, "{e:?}");
+    waiting
+        .join()
+        .expect("attach thread")
+        .expect_err("the lease stays held");
+    assert_eq!(
+        std::fs::read(fx.voldir.join("volume.json")).expect("volume.json"),
+        before,
+        "the refused call changed nothing"
+    );
 }
 
 /// Review 55 S2: `status`, `list` and `attached` answer during a detach, and
@@ -796,13 +920,37 @@ fn status_list_and_attached_answer_during_a_detach() {
     assert!(matches!(r, Response::Attached(_)), "{r:?}");
 }
 
-/// Review 55 S3: the watchdog fires while the helper's release is in flight
-/// (a held lease write). The timeout does not answer "left to expire": it
-/// waits the release cap and answers what the release did.
+/// Waits (bounded) until a lease PUT is parked in the bucket: the helper's
+/// release is on its way, so the release state is past its compare-exchange.
+fn wait_for_a_held_lease_put(fx: &Fx) {
+    let t0 = Instant::now();
+    loop {
+        let parked = fx
+            .bucket
+            .bucket()
+            .held()
+            .iter()
+            .any(|h| h.kind == OpKind::Put && KeyKind::of(&h.key) == KeyKind::Lease);
+        if parked {
+            return;
+        }
+        assert!(
+            t0.elapsed() < Duration::from_secs(30),
+            "no lease write was parked"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Review 55 S3 and review E S7: the watchdog fires while the helper's release
+/// is in flight (a held lease write). The timeout does not answer "left to
+/// expire": it waits the release cap and answers what the release did. The
+/// watchdog is fired by the test once the write is observed parked (a hook of
+/// the null device), never by wall time.
 #[test]
 fn a_timeout_that_loses_to_the_release_answers_the_real_outcome() {
     let fx = fixture_cap("e-release-race", Duration::from_secs(4), |r| {
-        r.engine_timeout = Some(Duration::from_millis(1500));
+        r.engine_timeout = Some(Duration::from_secs(120));
     });
     call(&fx.daemon, attach_req(|a| a.reclaim = true)).expect("attach");
     let sh = fx.daemon.remote_of(NAME).expect("the remote half");
@@ -812,7 +960,14 @@ fn a_timeout_that_loses_to_the_release_answers_the_real_outcome() {
     fx.host
         .store()
         .script(OpKind::Put, "lease", Calls::Every, Fault::Hold);
-    let r = call(&fx.daemon, detach_req(true, false)).expect("the real outcome is answered");
+    let d = Arc::clone(&fx.daemon);
+    let detach = std::thread::spawn(move || call(&d, detach_req(true, false)));
+    wait_for_a_held_lease_put(&fx);
+    std::fs::write(fx.voldir.join("null-device-engine-timeouts"), b"1").expect("the hook");
+    let r = detach
+        .join()
+        .expect("detach thread")
+        .expect("the real outcome is answered");
     fx.bucket.bucket().release_all();
     let Response::Detached { outcome } = r else {
         panic!("{r:?}")
@@ -821,6 +976,42 @@ fn a_timeout_that_loses_to_the_release_answers_the_real_outcome() {
         panic!("{outcome:?}")
     };
     assert!(reason.contains("not confirmed"), "{reason}");
+    assert_eq!(state_of(&fx), VolumeState::Detached, "the volume is free");
+}
+
+/// Review E S6: the device times out again after the helper had answered. The
+/// answer says what the detach did (here: the release was not confirmed), not
+/// the generic "left to expire", and the volume frees itself once the device
+/// finishes.
+#[test]
+fn a_second_timeout_after_the_answer_carries_the_known_outcome() {
+    let fx = fixture_cap("e-second-timeout", Duration::from_secs(4), |r| {
+        r.engine_timeout = Some(Duration::from_secs(120));
+    });
+    call(&fx.daemon, attach_req(|a| a.reclaim = true)).expect("attach");
+    let sh = fx.daemon.remote_of(NAME).expect("the remote half");
+    sh.authority().stop_renewer();
+    fx.host
+        .store()
+        .script(OpKind::Put, "lease", Calls::Every, Fault::Hold);
+    let d = Arc::clone(&fx.daemon);
+    let detach = std::thread::spawn(move || call(&d, detach_req(true, false)));
+    wait_for_a_held_lease_put(&fx);
+    // Two forced timeouts: the first starts the race, the second is the
+    // device's second quiesce after the helper ended.
+    std::fs::write(fx.voldir.join("null-device-engine-timeouts"), b"2").expect("the hook");
+    let e = detach
+        .join()
+        .expect("detach thread")
+        .expect_err("the device did not finish in time");
+    fx.bucket.bucket().release_all();
+    assert_eq!(e.code, ErrorCode::Busy, "{e:?}");
+    assert!(
+        e.message.contains("not confirmed"),
+        "the known outcome is reported: {}",
+        e.message
+    );
+    // The next call that takes the slot finishes the volume.
     assert_eq!(state_of(&fx), VolumeState::Detached, "the volume is free");
 }
 

@@ -134,6 +134,13 @@ pub trait BackendFactory: Send + Sync + fmt::Debug {
     /// True when the host configures backend `id` (answered without I/O).
     fn configured(&self, id: &str) -> bool;
 
+    /// The one configured backend id, `None` when none or several are
+    /// configured: what `volume import` takes when `--backend` is not given
+    /// (design Q4). A factory that does not list its ids answers `None`.
+    fn sole_id(&self) -> Option<String> {
+        None
+    }
+
     /// A client for backend `id` at `url` (a normalised `s3://` URL), sharing
     /// the engine's `clock`.
     ///
@@ -286,6 +293,14 @@ impl ConfigBackends {
 impl BackendFactory for ConfigBackends {
     fn configured(&self, id: &str) -> bool {
         self.backends.contains_key(id)
+    }
+
+    fn sole_id(&self) -> Option<String> {
+        let mut ids = self.backends.keys();
+        match (ids.next(), ids.next()) {
+            (Some(only), None) => Some(only.clone()),
+            _ => None,
+        }
     }
 
     fn open(

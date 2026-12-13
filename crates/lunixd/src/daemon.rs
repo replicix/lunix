@@ -105,10 +105,14 @@ pub struct Daemon {
     /// Volumes with a `Gc` call waiting for a pass on request.
     gc_running: Mutex<std::collections::HashSet<String>>,
     /// Volumes with a detach in flight (the detach's progress cell: a leaf,
-    /// registered before the detach takes the slot). `status`, `list` and
-    /// `attached` answer from it instead of queueing behind the detach, which
-    /// holds the slot for up to its whole bound (review 55 S2).
+    /// registered once the detach holds the slot, review E S2). `status`,
+    /// `list` and `attached` answer from it instead of queueing behind the
+    /// detach, which holds the slot for up to its whole bound (review 55 S2).
     detaching: Mutex<std::collections::HashSet<String>>,
+    /// Stall watchdogs started by detaches (tests: a retried detach starts its
+    /// own).
+    #[cfg(feature = "testsupport")]
+    watchdogs_started: std::sync::atomic::AtomicU64,
     audit: Arc<Audit>,
     /// The progress cell of each attach in flight, registered before the
     /// attach takes the volume's slot (a leaf: `status` reads it while the
@@ -456,6 +460,8 @@ impl Daemon {
             gc_status: Mutex::new(HashMap::new()),
             gc_running: Mutex::new(std::collections::HashSet::new()),
             detaching: Mutex::new(std::collections::HashSet::new()),
+            #[cfg(feature = "testsupport")]
+            watchdogs_started: std::sync::atomic::AtomicU64::new(0),
             quiescing: Arc::new(AtomicBool::new(false)),
             exiting: Arc::new(AtomicBool::new(false)),
             exit_tx: Mutex::new(None),
@@ -1026,7 +1032,9 @@ impl Daemon {
     }
 
     /// [`register_progress`](Self::register_progress) for a long call of
-    /// `kind` (an attach, a backend add): one cell per volume.
+    /// `kind` (an attach, a backend add, an import): one cell per volume. A
+    /// quiesce raises the cell's cancel flag; an import never reads it (it is
+    /// resumable, and runs to its end or to the exit).
     ///
     /// # Errors
     /// `Busy` when a long call of `name` is already registered.
@@ -1460,13 +1468,16 @@ impl Daemon {
 
     fn detach(&self, p: &Detach) -> Result<Response, CtlError> {
         self.entry(&p.name)?;
-        // The detach's progress cell, before the slot is taken (S2): `status`
-        // answers `Detaching` from it while the detach holds the slot.
+        let slot = self.slot(&p.name);
+        let mut g = lock(&slot);
+        // The detach's progress cell, registered under the slot guard and no
+        // earlier (review E S2): a detach queued behind an attach that holds
+        // the slot is not "detaching" yet, so `status` answers from the
+        // attach's cell. It is dropped before the guard. `status` answers
+        // `Detaching` from it while the detach holds the slot.
         let Some(_in_flight) = Running::enter(&self.detaching, &p.name) else {
             return Err(err(ErrorCode::Busy, format!("{} is detaching", p.name)));
         };
-        let slot = self.slot(&p.name);
-        let mut g = lock(&slot);
         self.settle(&p.name, &mut g);
         let live = match &*g {
             Slot::Attached(live) => live,
@@ -1481,6 +1492,10 @@ impl Daemon {
             }
         };
         let shared = live.stack.remote.as_ref().map(Remote::shared);
+        // A volume that got a live `backend add` keeps its lease and its
+        // publisher in `stack.add` and has no remote half: it is not a local
+        // volume, and the detach below drains none of it (review E M1).
+        let live_add = shared.is_none() && live.stack.add.is_finished();
         let mut res = match &shared {
             // A volume with a bucket: the mode cell is set once the stop got
             // through and never before (S2), and a watchdog fails parked
@@ -1496,7 +1511,11 @@ impl Daemon {
                     .detach_after_stop(self.cfg.detach_busy_retry, &|| {
                         sh.set_mode(mode);
                         *lock(&dog) = match StallWatchdog::for_stack(&live.stack, sh) {
-                            Ok(d) => Some(d),
+                            Ok(d) => {
+                                #[cfg(feature = "testsupport")]
+                                self.watchdogs_started.fetch_add(1, Ordering::SeqCst);
+                                Some(d)
+                            }
                             Err(e) => {
                                 tracing::warn!(volume = %p.name, error = %e, "the stall watchdog did not start: parked writes are not failed during this detach");
                                 None
@@ -1517,6 +1536,9 @@ impl Daemon {
         // already started the release, its own answer is the real outcome and
         // is waited for (the release cap), never reported as "left to expire".
         let mut release_in_flight = false;
+        // What the detach answered once the helper ended (known even when the
+        // device then fails to finish).
+        let mut known_outcome: Option<DetachBody> = None;
         if let (
             Err(DeviceError::Ublk(UblkError::Timeout {
                 op: "engine quiesce",
@@ -1527,6 +1549,7 @@ impl Daemon {
         {
             if sh.abandon() == Abandon::ReleaseInFlight {
                 if sh.wait_finished(sh.release_cap()) {
+                    known_outcome = sh.peek_outcome();
                     // The helper ended: the device finishes as after a plain
                     // detach (the quiesce answers at once now).
                     res = live.device.detach(self.cfg.detach_busy_retry);
@@ -1561,6 +1584,19 @@ impl Daemon {
                         "the engine did not stop in time: the volume is detaching in the background and its lease release is still in flight (status shows the volume when it ends)",
                     ));
                 }
+                if let Some(body) = &known_outcome {
+                    // The helper had answered before this second timeout: the
+                    // real outcome is known and is reported, not "left to
+                    // expire" (review E S6).
+                    tracing::error!(volume = %p.name, "the device did not finish after the detach had answered; the detach goes on in the background");
+                    return Err(err(
+                        ErrorCode::Busy,
+                        format!(
+                            "the device did not finish in time after the detach answered ({}): the volume is detaching in the background (status shows the volume when it ends)",
+                            outcome_text(body)
+                        ),
+                    ));
+                }
                 tracing::error!(volume = %p.name, "the engine did not stop within its watchdog; the detach goes on in the background and the lease is left to expire");
                 return Err(err(
                     ErrorCode::Busy,
@@ -1572,20 +1608,34 @@ impl Daemon {
             Err(_) => false,
         };
         if !gone {
+            // A detach that failed after the stop (a drain timeout) leaves the
+            // mode cell at `Quiesce`: a SIGTERM after it is not a handoff and
+            // never releases, and the retry sets its own mode (review E S1).
+            if let Some(sh) = &shared {
+                sh.set_mode(DetachMode::Quiesce);
+            }
             // The layer knows whether TRY_STOP_DEV got through; the quiesce
             // asks it (Device::needs_quiesce), not this error.
             let e = res.err().map(|e| device_error(&e));
             return Err(e.unwrap_or_else(|| err(ErrorCode::Internal, "detach failed")));
         }
-        let outcome = shared.as_ref().map(|sh| {
-            // Written by the thread that ran the quiesce before the device
-            // returned; absent only when the detach never reached it.
-            sh.take_outcome()
-                .unwrap_or_else(|| DetachBody::LeftToExpire {
-                    reason: "the detach left no answer: not released".to_owned(),
-                    unpublished_bytes: u64::MAX,
-                })
-        });
+        let outcome = match &shared {
+            Some(sh) => Some(
+                // Written by the thread that ran the quiesce before the device
+                // returned; absent only when the detach never reached it.
+                sh.take_outcome()
+                    .unwrap_or_else(|| DetachBody::LeftToExpire {
+                        reason: "the detach left no answer: not released".to_owned(),
+                        unpublished_bytes: u64::MAX,
+                    }),
+            ),
+            // The local detach cut the journal, but nothing of a live add was
+            // drained or released: its lease is left to expire (no release,
+            // ever, without the proof) and its publisher stops with the
+            // stack. `None` is a local volume's answer.
+            None if live_add => Some(live_add_outcome(&live.stack)),
+            None => None,
+        };
         let Slot::Attached(live) = std::mem::take(&mut *g) else {
             return Err(err(ErrorCode::Internal, "slot changed"));
         };
@@ -2204,6 +2254,10 @@ impl Daemon {
             tracing::info!("a quiesce started: recovery stops here");
             return false;
         }
+        // Classified once, before the attach: after a failure the probe may no
+        // longer tell (`LOCK` busy, a credential needed) and would lose the
+        // note of a backend volume.
+        let names_a_backend = self.names_a_backend(voldir);
         let opts = AttachOpts::startup(self.cfg.remote.startup_attach_wait);
         match self.bring_up(&e.name, voldir, opts, &progress) {
             Ok((live, recovered, _, _)) => {
@@ -2225,7 +2279,7 @@ impl Daemon {
                 // could not be taken; the operator attaches (`--wait`). Only a
                 // volume that names a backend gets the note: `status` shows it
                 // as the backend's state (review 55 S8).
-                if self.names_a_backend(voldir) == Some(true) {
+                if names_a_backend == Some(true) {
                     let note = if c.code == ErrorCode::BucketUnreachable {
                         "attach needed: bucket unreachable".to_owned()
                     } else {
@@ -2294,6 +2348,12 @@ impl Daemon {
     pub fn recover_attach_for_test(&self, name: &str) -> bool {
         let e = self.entry(name).expect("a registered volume");
         self.recover_attach(&e, Path::new(&e.directory))
+    }
+
+    /// Test hook: how many stall watchdogs the detaches started.
+    #[cfg(feature = "testsupport")]
+    pub fn watchdogs_started_for_test(&self) -> u64 {
+        self.watchdogs_started.load(Ordering::SeqCst)
     }
 
     /// Test hook: the remote half of an attached or detaching volume (a test
@@ -2504,6 +2564,39 @@ enum Failed {
     Orphan { dev_id: u32, error: CtlError },
     /// Anything else; nothing is left.
     Plain(CtlError),
+}
+
+/// What a detach answered, in a sentence.
+fn outcome_text(b: &DetachBody) -> String {
+    match b {
+        DetachBody::Released { final_seq } => format!("lease released at commit {final_seq}"),
+        DetachBody::LeftToExpire { reason, .. } => format!("lease left to expire: {reason}"),
+        DetachBody::Fenced => "lease fenced by another host".to_owned(),
+        DetachBody::Held => "lease held by another host".to_owned(),
+    }
+}
+
+/// The answer of a detach of a volume that got a live `backend add`: the
+/// journal was cut locally, the lease is not released and the remote half
+/// starts at the next attach. A figure that is not known is `u64::MAX`, never
+/// 0.
+fn live_add_outcome(stack: &crate::stack::VolumeStack) -> DetachBody {
+    let tip = stack.engine.tip().0;
+    let unpublished_bytes = stack
+        .add
+        .with_finished(|f| {
+            let s = f.publisher.status();
+            if s.unsynced == 0 && s.authority_tip.is_none_or(|t| t < tip) {
+                u64::MAX
+            } else {
+                s.unsynced
+            }
+        })
+        .unwrap_or(u64::MAX);
+    DetachBody::LeftToExpire {
+        reason: "live add: the remote half starts at next attach".to_owned(),
+        unpublished_bytes,
+    }
 }
 
 /// A volume's entry in `Daemon::gc_running` while a `Gc` call waits.

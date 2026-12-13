@@ -123,6 +123,28 @@ fn detach_publishes_the_final_cut_then_releases() {
     read_chunks(&b.stack, 3);
 }
 
+/// Review E S6: the quiesce after the detach answered (the answer already
+/// read) is a no-op: the detach does not run twice, so it neither overwrites
+/// the answer nor touches the bucket again.
+#[test]
+fn a_quiesce_after_the_answer_never_runs_the_detach_again() {
+    let w = world("d-requiesce", 0);
+    let a = attach_ok(&w);
+    write_chunks(&a.stack, 2);
+    let sh = shared(&a.stack);
+    quiesce_in(&a.stack, detach_mode(Duration::from_secs(30), true)).expect("quiesce");
+    let body = sh.take_outcome().expect("the detach answered");
+    assert!(matches!(body, DetachBody::Released { .. }), "{body:?}");
+    let ops = w.bucket.ops().len();
+    quiesce_in(&a.stack, detach_mode(Duration::from_secs(30), true))
+        .expect("the second quiesce is a no-op");
+    assert!(
+        sh.take_outcome().is_none() && sh.peek_outcome().is_none(),
+        "no second answer"
+    );
+    assert_eq!(w.bucket.ops().len(), ops, "no bucket op of a second run");
+}
+
 /// `release=false` publishes and leaves the lease to expire.
 #[test]
 fn detach_without_release_never_releases() {

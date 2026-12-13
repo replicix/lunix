@@ -725,7 +725,7 @@ pub enum AttachBackendError {
     Config(String),
 }
 
-fn lease_stale_text(lease_epoch: u64, floor: u64) -> String {
+pub(crate) fn lease_stale_text(lease_epoch: u64, floor: u64) -> String {
     format!(
         "the lease (epoch {lease_epoch}) is below the newest verified epoch {floor}: the bucket looks restored from a backup. If that is expected, delete the stale `lease` object by hand (docs: reference/attach-matrix.md, restored bucket), then attach again"
     )

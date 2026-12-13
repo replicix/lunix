@@ -329,6 +329,13 @@ impl BackendFactory for HostBucket {
         self.ids.iter().any(|i| i == id)
     }
 
+    fn sole_id(&self) -> Option<String> {
+        match self.ids.as_slice() {
+            [only] => Some(only.clone()),
+            _ => None,
+        }
+    }
+
     fn open(
         &self,
         id: &str,

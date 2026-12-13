@@ -4,13 +4,18 @@
 //! `backend add` and `volume import` are long calls (`server::is_long_call`):
 //! they run on the call thread (a plain thread: the blocking bucket facade
 //! refuses a runtime context), register a progress cell like an attach does
-//! (so `status` answers `Adding{step}` / `Importing{step}` and a quiesce
-//! cancels them), and read the quiesce and exit flags at every step boundary.
+//! (so `status` answers `Adding{step}` / `Importing{step}`). A quiesce cancels
+//! an add, which reads the quiesce and exit flags at every step boundary; an
+//! import is not cancelled once it started (it is resumable: the next run
+//! continues it); a quiesce refuses a new one like any mutating call.
 //!
 //! * `backend add` runs the library's add on an **attached** local volume (a
-//!   live add: the lease and the publisher stay in the stack's `AddState`) or
-//!   on a **detached** one (the volume is opened without a device, which is
-//!   also how an add interrupted by a restart is resumed). A stuck add whose
+//!   live add: the lease and the publisher stay in the stack's `AddState`; a
+//!   detach of it answers `LeftToExpire`, the remote half starts at the next
+//!   attach) or on a **detached** one (the volume is opened without a device,
+//!   which is also how an add interrupted by a restart is resumed; the stack
+//!   is closed again at the end of the call, its lease left to expire, and
+//!   the next attach needs `--reclaim`). A stuck add whose
 //!   outcome is unknown (`Ambiguous`) is retried 3 times with 1, 2 and 4 s of
 //!   backoff and then answers `Busy`; the session is kept, so the next call
 //!   continues it.
@@ -54,6 +59,22 @@ use crate::stack::{
     VolumeStack,
 };
 
+/// The volume's slot for a short call: `Busy` ("ask again") instead of a wait
+/// when a long call holds it.
+fn try_slot<'a>(
+    slot: &'a std::sync::Mutex<Slot>,
+    name: &str,
+) -> Result<std::sync::MutexGuard<'a, Slot>, CtlError> {
+    match slot.try_lock() {
+        Ok(g) => Ok(g),
+        Err(std::sync::TryLockError::Poisoned(x)) => Ok(x.into_inner()),
+        Err(std::sync::TryLockError::WouldBlock) => Err(err(
+            ErrorCode::Busy,
+            format!("{name} is busy with another call; ask again"),
+        )),
+    }
+}
+
 /// How often an `Ambiguous` add is retried before it answers `Busy` (design
 /// carry 22), and the backoff of the first retry; each next one doubles it.
 const AMBIGUOUS_RETRIES: u32 = 3;
@@ -77,7 +98,10 @@ impl Daemon {
         }
         let e = self.entry(&m.name)?;
         let slot = self.slot(&m.name);
-        let mut g = lock(&slot);
+        // `mode` is a short call: behind a long one (an attach that waits, a
+        // detach) it would outlive the call timeout and still write
+        // `volume.json` after the client gave up (review E S3).
+        let mut g = try_slot(&slot, &m.name)?;
         self.settle(&m.name, &mut g);
         let dir = std::path::Path::new(&e.directory);
         let (has_backend, store) = match &*g {
@@ -155,16 +179,7 @@ impl Daemon {
         let slot = self.slot(&p.name);
         // A long call (an attach, an add) holds the slot and `LOCK`: say so
         // instead of queueing behind it.
-        let g = match slot.try_lock() {
-            Ok(g) => g,
-            Err(std::sync::TryLockError::Poisoned(x)) => x.into_inner(),
-            Err(std::sync::TryLockError::WouldBlock) => {
-                return Err(err(
-                    ErrorCode::Busy,
-                    format!("{} is busy with another call; ask again", p.name),
-                ));
-            }
-        };
+        let g = try_slot(&slot, &p.name)?;
         let config = match &*g {
             Slot::Attached(l) | Slot::Detaching(l) => {
                 let codec: Arc<dyn lunix_iface::crypto::CommitCodec> =
@@ -232,11 +247,18 @@ impl Daemon {
         match &*g {
             Slot::Attached(l) => self.add_on(&l.stack, &a, &normal, &progress),
             Slot::Detached => {
-                // Opened without a device, and closed again: a finished add
-                // leaves its lease to expire, and the attach takes it back
-                // (`Reclaim`, the proof in `state/lease-own`).
+                // Opened without a device and closed again, explicitly: the
+                // renewer stops, the lease handle goes and nothing releases.
+                // The lease is left to expire, and the next attach takes it
+                // back only with `--reclaim` (the proof in `state/lease-own`);
+                // a plain attach answers `LeaseHeld` for one TTL. Nothing
+                // selects `Reclaim` for the operator (design: it is explicit,
+                // never `Steal`).
                 let stack = self.open_for_add(&e, &a, &normal)?;
-                self.add_on(&stack, &a, &normal, &progress)
+                let answer = self.add_on(&stack, &a, &normal, &progress);
+                stack.add.shutdown();
+                drop(stack);
+                answer
             }
             Slot::Detaching(_) | Slot::Orphan { .. } => Err(err(
                 ErrorCode::Busy,
@@ -427,7 +449,7 @@ impl Daemon {
     /// `volume import`: the library's import over the daemon's registry.
     pub(super) fn volume_import(&self, i: VolumeImport) -> Result<Response, CtlError> {
         let (backend_url, uuid) = split_import_url(&i.url)?;
-        let id = i.backend.clone().unwrap_or_else(|| "main".to_owned());
+        let id = import_backend_id(i.backend.as_deref(), self.backends.sole_id())?;
         if !self.backends.configured(&id) {
             return Err(FactoryError::NotConfigured { id }.ctl());
         }
@@ -578,14 +600,27 @@ impl Registrar for DaemonRegistrar<'_> {
     }
 }
 
+/// The backend id of an import: the one asked for, else the only configured
+/// one (design Q4); with several configured, or none, it is required.
+fn import_backend_id(asked: Option<&str>, sole: Option<String>) -> Result<String, CtlError> {
+    match (asked, sole) {
+        (Some(id), _) => Ok(id.to_owned()),
+        (None, Some(only)) => Ok(only),
+        (None, None) => Err(err(
+            ErrorCode::Invalid,
+            "give the backend id (--backend ID): the host does not configure exactly one",
+        )),
+    }
+}
+
 /// `s3://bucket/prefix/<uuid>` is the backend `s3://bucket/prefix` and the
-/// volume `<uuid>`.
+/// volume `<uuid>`. The backend URL is the normalised form, as a `backend add`
+/// URL is.
 fn split_import_url(url: &str) -> Result<(String, VolumeUuid), CtlError> {
     let bad = |why: &str| err(ErrorCode::Invalid, format!("import url: {why}"));
     // Refuses userinfo, query and fragment before the text is looked at.
-    normalise(url).map_err(|x| err(ErrorCode::Invalid, x.to_string()))?;
-    let trimmed = url.trim_end_matches('/');
-    let (head, last) = trimmed
+    let (_, normal) = normalise(url).map_err(|x| err(ErrorCode::Invalid, x.to_string()))?;
+    let (head, last) = normal
         .rsplit_once('/')
         .ok_or_else(|| bad("expected s3://bucket[/prefix]/<volume uuid>"))?;
     let uuid: VolumeUuid = last
@@ -641,6 +676,10 @@ fn sleep_unless(total: Duration, cancelled: &dyn Fn() -> bool) -> bool {
 /// The control error of an add that stopped (design 2.2, carries 23 and 30).
 pub(crate) fn add_run_error(e: &AddRunError) -> CtlError {
     let (code, text) = match e {
+        AddRunError::Add(AddError::Lease(AcquireError::LeaseStale { lease_epoch, floor })) => (
+            ErrorCode::LeaseStale,
+            crate::stack::lease_stale_text(lease_epoch.0, floor.0),
+        ),
         AddRunError::Add(a) => (add_error_code(a), e.to_string()),
         AddRunError::Stuck(reason) => (
             match reason {
@@ -773,6 +812,11 @@ mod tests {
         assert_eq!(u.to_string(), UUID);
         let (b, _) = split_import_url(&format!("s3://bkt/{UUID}/")).expect("trailing slash");
         assert_eq!(b, "s3://bkt");
+        // The backend URL is the normalised form (review E NIT): a stray
+        // slash in front of the prefix does not reach the CONFIG compare.
+        let (b, u) = split_import_url(&format!("s3://bkt//pre/{UUID}")).expect("stray slash");
+        assert_eq!(b, "s3://bkt/pre");
+        assert_eq!(u.to_string(), UUID);
         for bad in [
             "s3://bkt/pre".to_owned(),
             format!("s3://{UUID}"),
@@ -884,5 +928,41 @@ mod tests {
         assert!(add_run_error(&AddRunError::Stuck(StuckReason::Ambiguous))
             .message
             .contains("run backend add again"));
+    }
+
+    /// Design Q4 (review E NIT): the import's backend id is the one asked for,
+    /// else the only configured one, else required (never a silent `main`).
+    #[test]
+    fn the_import_backend_id_is_the_only_configured_one_else_required() {
+        assert_eq!(
+            import_backend_id(Some("x"), Some("y".into())).expect("asked"),
+            "x"
+        );
+        assert_eq!(
+            import_backend_id(None, Some("only".into())).expect("the only one"),
+            "only"
+        );
+        let e = import_backend_id(None, None).expect_err("several or none: required");
+        assert_eq!(e.code, ErrorCode::Invalid);
+        assert!(e.message.contains("--backend"), "{}", e.message);
+    }
+
+    /// Review E NIT (design 2.2): a stale lease met by `backend add` names the
+    /// by-hand recovery, as the attach's answer does.
+    #[test]
+    fn a_stale_lease_in_an_add_names_the_recovery() {
+        use lunix_format::Epoch;
+        let e = add_run_error(&AddRunError::Add(AddError::Lease(
+            AcquireError::LeaseStale {
+                lease_epoch: Epoch(1),
+                floor: Epoch(5),
+            },
+        )));
+        assert_eq!(e.code, ErrorCode::LeaseStale);
+        assert!(
+            e.message.contains("delete the stale `lease` object"),
+            "{}",
+            e.message
+        );
     }
 }

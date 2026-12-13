@@ -183,6 +183,10 @@ pub struct RemoteShared {
     refusal: Mutex<Option<&'static str>>,
     /// The detach's answer, written once by the thread that ran it.
     mailbox: Mutex<Option<DetachBody>>,
+    /// The detach delivered its answer. Unlike the mailbox it survives
+    /// [`take_outcome`](Self::take_outcome), so a quiesce that comes after the
+    /// answer was read never runs the detach a second time (review E S6).
+    delivered: AtomicBool,
     ended: Condvar,
     /// `post` ran.
     stopped: AtomicBool,
@@ -224,6 +228,7 @@ impl RemoteShared {
             release_state: AtomicU8::new(RUNNING),
             refusal: Mutex::new(None),
             mailbox: Mutex::new(None),
+            delivered: AtomicBool::new(false),
             ended: Condvar::new(),
             stopped: AtomicBool::new(false),
         }
@@ -452,7 +457,13 @@ impl RemoteShared {
 
     fn deliver(&self, body: DetachBody) {
         *lock(&self.mailbox) = Some(body);
+        self.delivered.store(true, Ordering::SeqCst);
         self.ended.notify_all();
+    }
+
+    /// The detach's answer without taking it (`None` until it was written).
+    pub fn peek_outcome(&self) -> Option<DetachBody> {
+        lock(&self.mailbox).clone()
     }
 
     /// The detach's answer, once the thread that ran it has written it.
@@ -486,9 +497,11 @@ impl RemoteShared {
     /// The engine's final commit failing (`Quiesce`), or the final cut
     /// failing (`Detach`: the answer is still delivered).
     pub fn run_quiesce(&self, engine: &Engine) -> Result<()> {
-        if self.detach_finished() {
-            // The helper of an earlier call finished after a watchdog gave
-            // it up; everything below ran.
+        if self.delivered.load(Ordering::SeqCst) {
+            // The detach already ran to its answer (the helper of an earlier
+            // call that a watchdog gave up, or a retry after the answer was
+            // read): it is never run twice, which would overwrite the answer
+            // and could release a second time.
             return Ok(());
         }
         let mode = self.mode();

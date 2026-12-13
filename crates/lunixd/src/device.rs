@@ -376,7 +376,7 @@ impl NullDevice {
             .name("null-engine-quiesce".into())
             .spawn(move || answer_after_drop(e, &tx))
             .map_err(|e| DeviceError::Other(e.to_string()))?;
-        match rx.recv_timeout(self.engine_timeout) {
+        match self.await_engine(&rx) {
             Ok(r) => Ok(r.err()),
             Err(mpsc::RecvTimeoutError::Timeout) => Err(DeviceError::Ublk(UblkError::Timeout {
                 op: "engine quiesce",
@@ -388,9 +388,70 @@ impl NullDevice {
         }
     }
 
-    /// Test hook of the retried-detach tests: `null-device-drain-fails-once`
-    /// makes the first detach fail after the stop, as a ublk drain timeout
-    /// does (the marker is removed; the device stays stopping).
+    /// The watchdog's wait for the helper's answer.
+    #[cfg(not(any(test, feature = "testsupport")))]
+    fn await_engine(
+        &self,
+        rx: &mpsc::Receiver<lunix_iface::Result<()>>,
+    ) -> Result<lunix_iface::Result<()>, mpsc::RecvTimeoutError> {
+        rx.recv_timeout(self.engine_timeout)
+    }
+
+    /// The watchdog's wait, with the test hook `null-device-engine-timeouts`:
+    /// a file in the volume directory holding a number N makes the next N
+    /// waits end as a watchdog timeout (the file counts down and goes at 0),
+    /// at the moment the test chooses instead of after `engine_timeout` of
+    /// wall time. A wait that got its answer first still reports the timeout.
+    #[cfg(any(test, feature = "testsupport"))]
+    fn await_engine(
+        &self,
+        rx: &mpsc::Receiver<lunix_iface::Result<()>>,
+    ) -> Result<lunix_iface::Result<()>, mpsc::RecvTimeoutError> {
+        const SLICE: Duration = Duration::from_millis(10);
+        let end = Instant::now() + self.engine_timeout;
+        loop {
+            let left = end.saturating_duration_since(Instant::now());
+            match rx.recv_timeout(left.min(SLICE)) {
+                Ok(r) => {
+                    return if self.take_forced_timeout() {
+                        Err(mpsc::RecvTimeoutError::Timeout)
+                    } else {
+                        Ok(r)
+                    };
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if left <= SLICE || self.take_forced_timeout() {
+                        return Err(mpsc::RecvTimeoutError::Timeout);
+                    }
+                }
+                Err(e @ mpsc::RecvTimeoutError::Disconnected) => return Err(e),
+            }
+        }
+    }
+
+    /// One count of `null-device-engine-timeouts`, if the hook is set.
+    #[cfg(any(test, feature = "testsupport"))]
+    fn take_forced_timeout(&self) -> bool {
+        let path = self.voldir.join("null-device-engine-timeouts");
+        let Some(n) = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|t| t.trim().parse::<u32>().ok())
+            .filter(|n| *n > 0)
+        else {
+            return false;
+        };
+        let updated = if n == 1 {
+            std::fs::remove_file(&path)
+        } else {
+            std::fs::write(&path, (n - 1).to_string())
+        };
+        updated.is_ok()
+    }
+
+    /// Test hook of the retried-detach tests (compiled for tests only):
+    /// `null-device-drain-fails-once` makes the first detach fail after the
+    /// stop, as a ublk drain timeout does (the marker is removed; the device
+    /// stays stopping).
     fn detach(&self, after_stop: &dyn Fn()) -> Result<(), DeviceError> {
         if !self.stopping.load(Ordering::SeqCst) && self.voldir.join("null-device-busy").exists() {
             return Err(DeviceError::Busy);
@@ -403,12 +464,15 @@ impl NullDevice {
         if let Some(t) = crate::lock(&self.thread).take() {
             let _ = t.join();
         }
-        let marker = self.voldir.join("null-device-drain-fails-once");
-        if marker.exists() {
-            std::fs::remove_file(&marker).map_err(|e| DeviceError::Other(e.to_string()))?;
-            return Err(DeviceError::Ublk(UblkError::DrainTimeout {
-                after: self.engine_timeout,
-            }));
+        #[cfg(any(test, feature = "testsupport"))]
+        {
+            let marker = self.voldir.join("null-device-drain-fails-once");
+            if marker.exists() {
+                std::fs::remove_file(&marker).map_err(|e| DeviceError::Other(e.to_string()))?;
+                return Err(DeviceError::Ublk(UblkError::DrainTimeout {
+                    after: self.engine_timeout,
+                }));
+            }
         }
         match self.engine_quiesce()? {
             None => Ok(()),
