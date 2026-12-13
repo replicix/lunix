@@ -669,6 +669,9 @@ pub struct BackendAttached {
     pub rounds: u32,
     /// The slot of this attach's EPOCH commit.
     pub epoch_slot: CommitSeq,
+    /// The confirmed EPOCH claim, for the wire gate's takeover scripts.
+    #[cfg(feature = "testsupport")]
+    pub claimed: Arc<lunix_sync::chain::Claimed>,
 }
 
 impl std::fmt::Debug for BackendAttached {
@@ -1467,6 +1470,8 @@ fn finish(
         set_aside_bytes,
         rounds,
         epoch_slot: claimed.seq(),
+        #[cfg(feature = "testsupport")]
+        claimed: Arc::new(claimed),
     })
 }
 
