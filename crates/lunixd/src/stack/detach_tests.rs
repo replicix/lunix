@@ -266,6 +266,41 @@ fn a_pre_release_step_added_after_the_stops_ran_is_refused() {
     assert_eq!(ran.load(Ordering::SeqCst), 0, "the late stop ran");
 }
 
+/// Review runF S3: a stop added while the stops run is refused and the half
+/// reads not idle; the end of the run must not turn that into idle (only
+/// `Running` becomes the answer), so no release follows.
+#[test]
+fn a_stop_added_while_the_stops_run_keeps_the_half_not_idle() {
+    let w = world("f-sticky-notidle", 0);
+    let a = attach_ok(&w);
+    write_chunks(&a.stack, 1);
+    let sh = shared(&a.stack);
+    let inner = Arc::clone(&sh);
+    let refused = Arc::new(AtomicU64::new(0));
+    let seen = Arc::clone(&refused);
+    sh.add_pre_release_step(
+        "registers-another",
+        Box::new(move |_| {
+            let r = inner.add_pre_release_step("late", Box::new(|_| StepEnd::Idle));
+            if r == Err(RegistryClosed) {
+                seen.fetch_add(1, Ordering::SeqCst);
+            }
+            StepEnd::Idle
+        }),
+    )
+    .expect("the registry is open");
+    assert!(!sh.pre_release(Duration::from_secs(5)), "not idle");
+    assert_eq!(refused.load(Ordering::SeqCst), 1, "state exists: refused");
+    assert!(!sh.pre_release_idle());
+    quiesce_in(&a.stack, detach_mode(Duration::from_secs(30), true)).expect("quiesce");
+    let body = sh.take_outcome().expect("answer");
+    assert!(matches!(body, DetachBody::LeftToExpire { .. }), "{body:?}");
+    assert!(
+        !lease_of(&a.stack).released,
+        "a half that is not idle released"
+    );
+}
+
 /// Review 55 S6: a half that ends with no quiesce (a failed device start, a
 /// dropped stack) runs its stops in `post`, before the publisher stops.
 #[test]

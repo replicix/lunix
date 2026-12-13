@@ -367,12 +367,17 @@ impl RemoteShared {
             tracing::warn!("the remote half's stop passed its bound: no release");
             idle = false;
         }
-        lock(&self.pre).state = if idle {
-            PreState::Idle
-        } else {
-            PreState::NotIdle
-        };
-        idle
+        // Only `Running` becomes the answer: a step added while these ran was
+        // refused and left `NotIdle`, which stays (review runF S3).
+        let mut pre = lock(&self.pre);
+        if pre.state == PreState::Running {
+            pre.state = if idle {
+                PreState::Idle
+            } else {
+                PreState::NotIdle
+            };
+        }
+        pre.state == PreState::Idle
     }
 
     /// A watchdog gives the quiesce up: the helper thread may still run and

@@ -30,13 +30,15 @@ use lunix_cache::evict::{
     SegmentConfig,
 };
 use lunix_cache::readahead::{MapResolver, Readahead, ReadaheadConfig, Resolver};
+use lunix_cache::tier::TieredSegments;
 use lunix_format::local::Tier;
-use lunix_format::Epoch;
+use lunix_format::{Epoch, SegId};
+use lunix_gc::ObjectRef;
 use lunix_iface::clock::Clock;
 use lunix_iface::crypto::CommitCodec;
 use lunix_iface::index::ChunkIndex;
 use lunix_iface::space::{Freed, Ladder, LadderStep, LadderStepKind, SpaceGate, Urgency};
-use lunix_iface::store::GcStateStore;
+use lunix_iface::store::{GcStateStore, VolumeDir};
 use lunix_iface::sync::{AuthorityState, FenceState};
 use lunix_iface::{Error, Result};
 
@@ -208,12 +210,19 @@ impl LadderStep for GatedStep {
 }
 
 /// The evictor's stop: no ladder step runs or starts, the guard is closed, the
-/// trickle is joined; all within `left`. Idle only when each part proved it.
-fn stop_evictor(ev: Arc<Evictor>, guard: &LeaseGuard, gate: &Borrows, left: Duration) -> StepEnd {
+/// trickle is joined; all within `left` on `clock`. Idle only when each part
+/// proved it.
+fn stop_evictor(
+    ev: Arc<Evictor>,
+    guard: &LeaseGuard,
+    gate: &Borrows,
+    left: Duration,
+    clock: &dyn Clock,
+) -> StepEnd {
     guard.close();
-    let started = std::time::Instant::now();
+    let started = clock.monotonic();
     let gate_idle = gate.close_and_wait(left);
-    let remaining = left.saturating_sub(started.elapsed());
+    let remaining = left.saturating_sub(clock.monotonic().saturating_sub(started));
     let (tx, rx) = mpsc::channel::<()>();
     let joiner = std::thread::Builder::new()
         .name("lunixd-evict-stop".into())
@@ -240,6 +249,64 @@ fn stop_evictor(ev: Arc<Evictor>, guard: &LeaseGuard, gate: &Borrows, left: Dura
         );
         StepEnd::NotIdle
     }
+}
+
+/// Proof that the persisted condemned list is in the tier's delete marks: the
+/// evictor opens only with one in hand, so the order (seed, then open) cannot
+/// be swapped (Fable runF S5 (a)).
+struct SkipSetSeeded {
+    seeded: usize,
+}
+
+/// Seeds the condemned list into the tier's marks. `Ok(None)`: the list cannot
+/// be trusted (unreadable, or it does not decode) and no evictor may run.
+fn seed_skip_set(stack: &VolumeStack, tier: &TieredSegments) -> Option<SkipSetSeeded> {
+    let stored = match stack.store.load_condemned() {
+        Ok(s) => s,
+        Err(e) => {
+            tracing::warn!(error = %e, "the condemned list cannot be read: no evictor, the local copies stay");
+            return None;
+        }
+    };
+    let listed: Vec<SegId> = match stored.as_ref() {
+        None => Vec::new(),
+        Some(file) => {
+            let Some(list) = lunix_gc::CondemnedList::from_file(file) else {
+                tracing::warn!(
+                    "the condemned list does not decode: no evictor until the next mark rebuilds it"
+                );
+                return None;
+            };
+            list.entries
+                .keys()
+                .filter_map(|o| match o {
+                    ObjectRef::Segment(s) => Some(*s),
+                    ObjectRef::Pack(_) | ObjectRef::Run(_) | ObjectRef::Commit(_) => None,
+                })
+                .collect()
+        }
+    };
+    let seeded = tier.seed_delete_marks(listed);
+    tracing::debug!(seeded, "the evictor's skip set was seeded");
+    Some(SkipSetSeeded { seeded })
+}
+
+/// The only way this module opens the evictor: with the skip set seeded.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Evictor::open's own list, plus the witness"
+)]
+fn open_seeded(
+    _skip: &SkipSetSeeded,
+    tier: Arc<TieredSegments>,
+    gate: Arc<dyn SpaceGate>,
+    guard: Arc<dyn EvictGuard>,
+    evidence: Evidence,
+    authority: Arc<dyn AuthorityState>,
+    clock: Arc<dyn Clock>,
+    cfg: EvictConfig,
+) -> Result<Arc<Evictor>> {
+    Evictor::open(tier, gate, guard, evidence, authority, clock, cfg)
 }
 
 /// Starts the evictor of an attached backend volume (see the module docs for
@@ -269,26 +336,14 @@ pub(super) fn start_evictor(
             epoch.0
         )));
     }
-    // The skip set (design 4.9, Q12 (a)): seeded before the evictor exists.
-    let stored = match stack.store.load_condemned() {
-        Ok(s) => s,
-        Err(e) => {
-            tracing::warn!(error = %e, "the condemned list cannot be read: no evictor, the local copies stay");
-            return Ok(None);
-        }
-    };
-    if stored
-        .as_ref()
-        .is_some_and(|f| lunix_gc::CondemnedList::from_file(f).is_none())
-    {
-        tracing::warn!(
-            "the condemned list does not decode: no evictor until the next mark rebuilds it"
-        );
-        return Ok(None);
+    if shared.evictor().is_some() {
+        return Err(invalid("the evictor already started"));
     }
-    let listed = lunix_gc::condemned::listed_segments(stored.as_ref());
-    let seeded = tier.seed_delete_marks(listed);
-    tracing::debug!(seeded, "the evictor's skip set was seeded");
+    // The skip set (design 4.9, Q12 (a)): seeded before the evictor exists.
+    let Some(skip) = seed_skip_set(stack, &tier) else {
+        return Ok(None);
+    };
+    let seeded = skip.seeded;
 
     let authority: Arc<dyn AuthorityState> = stack.add.switches.authority.clone();
     let codec: Arc<dyn CommitCodec> = stack.crypto.meta().clone();
@@ -303,12 +358,22 @@ pub(super) fn start_evictor(
         Arc::clone(&authority),
         Arc::clone(&stack.clock),
     ));
-    let role = match stack.json.tier {
-        Tier::Cache => Role::Cache,
-        Tier::Store => Role::Store,
+    // The role is read from the store now, not from the open-time snapshot: a
+    // class C finish wrote it during the open, after `stack.json` was loaded
+    // (Fable runF M2). Absent or unknown reads as `Store`, which never evicts.
+    let role = match VolumeDir::volume_json(&stack.store) {
+        Ok(json) => match json.tier {
+            Tier::Cache => Role::Cache,
+            Tier::Store => Role::Store,
+        },
+        Err(e) => {
+            tracing::warn!(error = %e, "volume.json cannot be read: no evictor, the local copies stay");
+            return Ok(None);
+        }
     };
     let space: Arc<dyn SpaceGate> = stack.space.clone();
-    let ev = Evictor::open(
+    let ev = open_seeded(
+        &skip,
         Arc::new(tier),
         space,
         guard.clone(),
@@ -335,13 +400,20 @@ pub(super) fn start_evictor(
         }),
     );
     let (ev_stop, guard_stop, gate_stop) = (Arc::clone(&ev), Arc::clone(&guard), Arc::clone(&gate));
+    let clock_stop = Arc::clone(&stack.clock);
     let registered = shared.add_pre_release_step(
         "evictor",
-        Box::new(move |left| stop_evictor(ev_stop, &guard_stop, &gate_stop, left)),
+        Box::new(move |left| stop_evictor(ev_stop, &guard_stop, &gate_stop, left, &*clock_stop)),
     );
     if registered.is_err() {
         // The registry already closed: nothing may run that it cannot stop.
-        let _ = stop_evictor(Arc::clone(&ev), &guard, &gate, Duration::from_secs(5));
+        let _ = stop_evictor(
+            Arc::clone(&ev),
+            &guard,
+            &gate,
+            Duration::from_secs(5),
+            &*stack.clock,
+        );
         return Err(invalid("the pre-release registry is closed: no evictor"));
     }
     shared.set_evictor(Arc::clone(&ev));
@@ -380,7 +452,6 @@ impl PersistRole {
 
 impl lunix_sync::backendadd::EvictionSwitch for PersistRole {
     fn enable(&self, role: lunix_sync::backendadd::StoreRole) -> Result<()> {
-        use lunix_iface::store::VolumeDir;
         use lunix_sync::backendadd::StoreRole;
         let want = match role {
             StoreRole::Cache => Tier::Cache,
@@ -485,11 +556,18 @@ pub(super) fn start_readahead(stack: &VolumeStack) -> std::result::Result<(), St
         }
     };
     let ra_stop = Arc::clone(&ra);
+    let runtime = remote.runtime().clone();
+    // Idle only when the pump and its fetches ended: they hold a tier clone,
+    // and with it the volume's LOCK (Fable runF M1).
     let registered = shared.add_pre_release_step(
         "readahead",
-        Box::new(move |_left| {
-            ra_stop.shutdown();
-            StepEnd::Idle
+        Box::new(move |left| {
+            if ra_stop.shutdown_join(&runtime, left) {
+                StepEnd::Idle
+            } else {
+                tracing::warn!("the readahead did not end within its bound");
+                StepEnd::NotIdle
+            }
         }),
     );
     if registered.is_err() {

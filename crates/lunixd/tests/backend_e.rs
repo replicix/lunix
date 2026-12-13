@@ -223,7 +223,9 @@ fn backend_add_on_an_attached_volume_then_detach_and_reclaim() {
     // Review E S4: what the answer says is what the next attach reads.
     assert_eq!(tier_on_disk(&fx), "cache", "the role is durable");
     assert!(b.epoch >= 1, "an epoch was claimed: {b:?}");
-    assert!(!b.evicting, "no evictor before the tier run");
+    // Review runF deviation 1: a live add persists the role but starts no
+    // evictor (no stop registry exists for it); it evicts from the next attach.
+    assert!(!b.evicting, "a live add started an evictor");
     let rows = backend_rows(&fx);
     assert_eq!(rows.len(), 1, "{rows:?}");
     assert_eq!(rows[0].id, "main");

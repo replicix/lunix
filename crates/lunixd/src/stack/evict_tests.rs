@@ -11,22 +11,33 @@ use lunix_cache::evict::{EvictGuard, EvictSyncedStep};
 use lunix_format::local::Tier;
 use lunix_format::{SegId, TimeMs};
 use lunix_gc::{CondemnedEntry, CondemnedList, ObjectRef};
+use lunix_iface::block::BlockEngine;
 use lunix_iface::clock::{Clock, ManualClock, SystemClock};
+use lunix_iface::ctl::DetachBody;
 use lunix_iface::index::ChunkIndex;
 use lunix_iface::space::{LadderStep, Urgency};
 use lunix_iface::store::{GcStateStore, SegmentStore, VolumeDir};
 use lunix_iface::sync::FenceState;
-use lunix_s3fault::{Calls, Fault, OpKind};
+use lunix_s3fault::{Calls, Fault, OpKind, Outcome, Select};
 use lunix_testkit::FakeAuthority;
 
 use super::super::attach::tests::{
-    attach_ok, refuse_commits, world, world_data, world_data_on, World,
+    lease_now, refuse_commits, request, world, world_data, world_data_on, World,
 };
 use super::super::*;
 use super::*;
-use crate::testsupport::{payload, Driver, KeyKind};
+use crate::testsupport::{payload, Driver, KeyKind, VolumeBuilder};
 
 const CHUNK: u64 = 16 << 10;
+
+/// The attach of these tests: the trickle is an hour long, so the only
+/// eviction is the one a test asks for (no live 1 s trickle racing the
+/// assertions).
+fn attach_ok(w: &World) -> BackendAttached {
+    let mut a = request(w, LeaseMode::Reclaim);
+    a.evict.trickle = Duration::from_secs(3600);
+    attach_backend(a).expect("the attach")
+}
 
 // ------------------------------------------------------------------- guard
 
@@ -217,31 +228,52 @@ fn evictor_skips_condemned_after_restart() {
     assert!(left.len() < segs.len(), "something else was evicted");
 }
 
-/// Design 4.9 (S13): the collector left the segment listed because its bucket
-/// copy is gone and the local copy is the last one: it never leaves the disk.
+/// Design 4.9 (S13): the collector left the segment listed. With its bucket
+/// copy gone (HEAD 404) the local copy is the last one and never leaves the
+/// disk; with the bucket copy still there (HEAD answers) only the seed keeps
+/// it, which is the case that tells a seeded evictor from an unseeded one.
 #[test]
 fn evictor_never_takes_the_last_copy_after_s13() {
-    let w = cache_world("f-evict-s13");
-    let a = attach_ok(&w);
-    let segs = local_segments(&a.stack);
-    assert!(segs.len() >= 2, "{segs:?}");
-    drop(a);
-    let last = segs[0];
-    condemn(&w, &[last]);
-    // The bucket answers 404 for that object: no copy to prove.
-    w.host.store().script(
-        OpKind::Head,
-        &format!("segments/{:016x}", last.raw()),
-        Calls::Every,
-        Fault::Status(404),
-    );
-    let a = attach_ok(&w);
-    let freed = evict_all(&a.stack);
-    assert!(freed > 0, "state exists: the other segments were evicted");
-    assert!(
-        local_segments(&a.stack).contains(&last),
-        "the last copy was evicted"
-    );
+    for gone in [true, false] {
+        let w = cache_world(if gone { "f-evict-s13-gone" } else { "f-evict-s13-here" });
+        let a = attach_ok(&w);
+        let segs = local_segments(&a.stack);
+        assert!(segs.len() >= 2, "{segs:?}");
+        drop(a);
+        let last = segs[0];
+        condemn(&w, &[last]);
+        let name = format!("{:016x}", last.raw());
+        if gone {
+            w.host.store().script(
+                OpKind::Head,
+                &format!("segments/{name}"),
+                Calls::Every,
+                Fault::Status(404),
+            );
+        }
+        let a = attach_ok(&w);
+        let seen = w.bucket.ops().len();
+        let freed = evict_all(&a.stack);
+        assert!(freed > 0, "state exists: the other segments were evicted");
+        assert!(
+            local_segments(&a.stack).contains(&last),
+            "the last copy was evicted (gone {gone})"
+        );
+        if !gone {
+            // The bucket vouched for the object, and the copy stayed all the
+            // same: the seed is what kept it.
+            let vouched = w
+                .bucket
+                .ops()
+                .iter()
+                .skip(seen)
+                .filter(|r| {
+                    r.kind == OpKind::Head && r.key.ends_with(&name) && r.outcome == Outcome::Ok
+                })
+                .count();
+            assert!(vouched > 0, "the bucket was not asked: the test proves nothing");
+        }
+    }
 }
 
 /// A condemned list that does not decode cannot say what to skip: no evictor
@@ -298,7 +330,10 @@ fn compact_step_idle_while_fenced() {
         engine: Arc::downgrade(&a.stack.engine),
         runs: Arc::clone(&runs),
         borrows: Arc::clone(&a.stack.borrows),
-        guard: Arc::new(LeaseGuard::compaction(auth, Arc::new(SystemClock))),
+        guard: Arc::new(LeaseGuard::compaction(
+            auth,
+            Arc::new(ManualClock::new(TimeMs(0))),
+        )),
     };
     auth.set_fence(FenceState::Fenced);
     let freed = mk(auth.clone())
@@ -399,7 +434,7 @@ fn eviction_between_upload_and_publish_survives_restart() {
             t0.elapsed() < Duration::from_secs(60),
             "the segment was not uploaded"
         );
-        std::thread::yield_now();
+        std::thread::sleep(Duration::from_millis(5));
     }
     // A pass between the upload and the publish takes nothing of the new commit.
     evict_all(&a.stack);
@@ -428,6 +463,81 @@ fn eviction_between_upload_and_publish_survives_restart() {
         .engine
         .commit_now(true)
         .expect("a cut after the restart");
+    // C-S2: that cut names the evicted segments of the base FULL, which have
+    // no local file; it is published all the same.
+    wait_published(&a.stack);
+}
+
+/// Waits (bounded) until the authority's tip is the engine's tip.
+fn wait_published(stack: &VolumeStack) {
+    let want = stack.engine.tip_view().commit_seq;
+    let remote = stack.remote.as_ref().expect("remote");
+    let t0 = std::time::Instant::now();
+    loop {
+        let tip = remote.publish_status().and_then(|s| s.authority_tip);
+        if tip.is_some_and(|t| t >= want) {
+            return;
+        }
+        assert!(
+            t0.elapsed() < Duration::from_secs(60),
+            "the cut {want:?} did not reach the bucket (authority tip {tip:?})"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// C-S2 with a compaction: the data went cold, new writes make the old
+/// segments garbage, the urgent pass moves what is live out of segments that
+/// have no local file (it reads them from the bucket), and the cuts that name
+/// the outputs are published and survive a restart.
+#[test]
+fn compaction_after_eviction_publishes_and_survives_a_restart() {
+    use lunix_iface::gc::GcControl;
+    let w = cache_world("f-evict-compact");
+    // Only the newest FULL pins the old data.
+    {
+        let probe = probe_volume(&w.tv.voldir, &w.tv.credential()).expect("probe");
+        let meta = probe.unlocked.crypto().meta().clone();
+        let store = lunix_store::LocalVolume::open(
+            &w.tv.voldir,
+            meta,
+            lunix_store::StoreOptions::default(),
+        )
+        .expect("the volume opens");
+        let mut json = store.volume_json().expect("volume.json");
+        json.retain_last = 1;
+        store.store_volume_json(&json).expect("volume.json is stored");
+    }
+    let a = attach_ok(&w);
+    assert!(evict_all(&a.stack) > 0, "state exists: the data went cold");
+    {
+        let mut d = Driver::new(&a.stack).expect("driver");
+        for round in 0..3u64 {
+            for c in 0..7u64 {
+                let st = d.write(0, c * CHUNK, &payload(100 + round * 10 + c, CHUNK as usize), true);
+                assert!(st.is_ok(), "write {c}: {st:?}");
+            }
+            a.stack.engine.commit_now(true).expect("cut");
+        }
+    }
+    wait_published(&a.stack);
+    GcControl::run_urgent(&*a.stack.engine, u64::MAX / 4).expect("the urgent pass");
+    let gc = GcControl::status(&*a.stack.engine);
+    assert!(
+        gc.stats.segments_compacted > 0,
+        "state exists: the pass compacted a segment without a local file: {:?}",
+        gc.stats
+    );
+    a.stack.engine.commit_now(true).expect("the cut that names the outputs");
+    wait_published(&a.stack);
+    drop(a);
+    let a = attach_ok(&w);
+    let mut d = Driver::new(&a.stack).expect("driver");
+    for c in 0..8u64 {
+        let want = if c < 7 { 120 + c } else { 7 + c };
+        let got = d.read(0, c * CHUNK, CHUNK as u32).expect("read");
+        assert_eq!(got, payload(want, CHUNK as usize), "chunk {c}");
+    }
 }
 
 /// The stop of a detach: the evictor's stop is registered, runs in
@@ -503,4 +613,695 @@ fn the_add_persists_the_store_role() {
         let want = if keep { Tier::Store } else { Tier::Cache };
         assert_eq!(json.tier, want, "keep_store {keep}");
     }
+}
+
+// ------------------------------------------------- the role (Fable runF M2)
+
+struct StopAfterConfig;
+
+impl lunix_sync::backendadd::AddPoints for StopAfterConfig {
+    fn hit(&self, name: &'static str) -> lunix_iface::Result<()> {
+        if name == "backendadd.after_config" {
+            Err(Error::Io(std::io::Error::other("the process ended here")))
+        } else {
+            Ok(())
+        }
+    }
+}
+
+/// A volume with data whose add ended past its CONFIG, before step 6 made the
+/// role durable (class C). The disk then says `cache` (an imported volume's
+/// role), and the intent says `keep_store`.
+fn finish_world(name: &str, keep_store: bool) -> World {
+    use crate::testsupport::{HostId, Scratch, TestBucket};
+    use lunix_sync::backendadd::AddConfig;
+    let scratch = Scratch::new(name);
+    let bucket = TestBucket::new();
+    let tv = VolumeBuilder::new(scratch.path())
+        .mode(lunix_format::CryptoMode::Integrity)
+        .chunk_size(16 << 10)
+        .size_bytes(4 << 20)
+        .small_journal(4)
+        .manual()
+        .create()
+        .expect("the volume");
+    let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+    let stack = tv
+        .open_with(|p| p.clock = Some(Arc::clone(&clock)))
+        .expect("open");
+    {
+        let mut d = Driver::new(&stack).expect("driver");
+        for k in 0..2u64 {
+            for c in 0..4u64 {
+                let at = (k * 4 + c) * CHUNK;
+                let st = d.write(0, at, &payload(7 + k * 4 + c, CHUNK as usize), false);
+                assert!(st.is_ok(), "write {c}: {st:?}");
+            }
+            stack.engine.commit_now(true).expect("cut");
+        }
+    }
+    let host = bucket.host(HostId(0));
+    let lease = host
+        .lease_deps(
+            "main",
+            "s3://test-bucket/vol",
+            &tv.uuid,
+            stack.crypto.meta().clone(),
+            Arc::clone(&clock),
+        )
+        .expect("lease deps");
+    let mut cfg = AddConfig::new("main", "s3://test-bucket/vol", 1 << 20);
+    cfg.keep_store = keep_store;
+    let mut req = crate::stack::AddRequest::new(
+        cfg,
+        lease,
+        Arc::new(crate::testsupport::AssumeAuthority),
+        Arc::new(crate::stack::StackLiveSet::new(&stack)),
+        Arc::new(lunix_sync::publish::FsLocalObjects::new(&stack.voldir)),
+    );
+    req.points = Arc::new(StopAfterConfig);
+    assert!(stack.run_add(req).is_err(), "the add ended at its point");
+    let restarted = tv
+        .copy_as("restarted")
+        .expect("the disk as the crash left it");
+    drop(stack);
+    let w = World {
+        _scratch: scratch,
+        bucket,
+        tv: restarted,
+        host: host.with_config(|c| c.call_cap = Duration::from_secs(1)),
+        clock,
+        slot: lunix_format::CommitSeq(0),
+    };
+    set_tier(&w, Tier::Cache);
+    w
+}
+
+/// A class C finish writes the role after `volume.json` was loaded: the
+/// evictor reads it from the store now. `--keep-store` finishes as `store`
+/// and nothing is evicted; a plain add finishes as `cache` and does evict.
+#[test]
+fn a_finish_resume_gives_the_evictor_the_role_the_finish_wrote() {
+    use lunix_cache::evict::Role;
+    use lunix_sync::backendadd::OpenPlan;
+    for keep in [true, false] {
+        let w = finish_world(
+            if keep {
+                "f-finish-keep"
+            } else {
+                "f-finish-add"
+            },
+            keep,
+        );
+        let a = attach_ok(&w);
+        assert_eq!(a.stack.add.plan, OpenPlan::Finish, "class C");
+        assert_eq!(
+            a.stack.json.tier,
+            Tier::Cache,
+            "state exists: the open-time snapshot is the pre-add role"
+        );
+        let want = if keep { Tier::Store } else { Tier::Cache };
+        assert_eq!(a.stack.store.volume_json().expect("json").tier, want);
+        let before = local_segments(&a.stack);
+        assert!(!before.is_empty());
+        let ev = a
+            .stack
+            .remote
+            .as_ref()
+            .expect("remote")
+            .evictor()
+            .expect("an evictor runs");
+        assert_eq!(ev.role(), if keep { Role::Store } else { Role::Cache });
+        drop(ev);
+        let freed = evict_all(&a.stack);
+        if keep {
+            assert_eq!(freed, 0, "a keep-store volume evicted");
+            assert_eq!(local_segments(&a.stack), before);
+        } else {
+            assert!(freed > 0, "a plain add's volume must evict");
+        }
+    }
+}
+
+/// An absent `tier` key reads as `store` (FZ2), and a volume with a backend
+/// and that role never evicts.
+#[test]
+fn a_backend_volume_without_a_tier_key_never_evicts() {
+    let w = world_data("f-evict-no-tier");
+    let path = w.tv.voldir.join("volume.json");
+    let text = std::fs::read_to_string(&path).expect("volume.json");
+    let mut v: serde_json::Value = serde_json::from_str(&text).expect("json");
+    let had = v.as_object_mut().expect("an object").remove("tier");
+    assert!(had.is_some(), "state exists: the add wrote a tier");
+    std::fs::write(&path, serde_json::to_vec_pretty(&v).expect("json")).expect("rewrite");
+    let a = attach_ok(&w);
+    let before = local_segments(&a.stack);
+    assert!(!before.is_empty());
+    assert_eq!(evict_all(&a.stack), 0, "no tier key must mean no eviction");
+    assert_eq!(local_segments(&a.stack), before);
+}
+
+// -------------------------------------------- the readahead join (runF M1)
+
+/// What the ublk layer does at a detach: the engine's quiesce, with a release.
+fn quiesce_release(stack: &VolumeStack) {
+    let sh = stack.remote.as_ref().expect("remote").shared();
+    sh.set_mode(DetachMode::Detach {
+        publish_bound: Some(Duration::from_secs(30)),
+        release: true,
+    });
+    RemoteEngine::new(Arc::clone(&stack.engine), sh)
+        .quiesce()
+        .expect("quiesce");
+}
+
+/// The lease as the bucket holds it, read through the open stack's backend
+/// (the volume's `LOCK` is held).
+fn lease_of(stack: &VolumeStack) -> lunix_format::lease::Lease {
+    let data = stack.remote.as_ref().expect("a remote half").data();
+    let key = data
+        .volume_key(&lunix_format::paths::lease())
+        .expect("the lease key");
+    let got = data.get(&key, 1024).expect("the lease object");
+    stack
+        .crypto
+        .meta()
+        .open_lease(&got.body)
+        .expect("the lease opens")
+}
+
+fn parked_get(w: &World) -> bool {
+    w.bucket
+        .bucket()
+        .held()
+        .iter()
+        .any(|h| h.kind == OpKind::Get && KeyKind::of(&h.key) == KeyKind::Segments)
+}
+
+/// A volume whose data is cold, a stream the readahead follows, and every
+/// segment GET parked: a prefetch is in flight.
+fn with_a_prefetch_held(w: &World, a: &BackendAttached) {
+    assert!(evict_all(&a.stack) > 0, "state exists: the data went cold");
+    let remote = a.stack.remote.as_ref().expect("remote");
+    let ra = remote
+        .shared()
+        .readahead()
+        .expect("the readahead runs")
+        .ra
+        .clone();
+    w.host
+        .store()
+        .script(Select::AnyGet, "segments/", Calls::Every, Fault::Hold);
+    for c in 0..6 {
+        ra.observe(c);
+    }
+    remote.runtime().block_on(ra.flush());
+    let t0 = std::time::Instant::now();
+    while !parked_get(w) {
+        assert!(
+            t0.elapsed() < Duration::from_secs(30),
+            "no prefetch was parked"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// The detach answers with `LOCK` free: the readahead's pump and its held
+/// fetch were ended by the stop, so no tier clone is left (no wait loop).
+#[test]
+fn detach_with_a_prefetch_held_frees_the_lock_at_once() {
+    let w = cache_world("f-ra-lock");
+    let a = attach_ok(&w);
+    with_a_prefetch_held(&w, &a);
+    quiesce_release(&a.stack);
+    let sh = a.stack.remote.as_ref().expect("remote").shared();
+    assert!(sh.pre_release_idle(), "every stop proved its part idle");
+    drop(a);
+    crate::stack::probe_volume(&w.tv.voldir, &w.tv.credential())
+        .expect("LOCK is free right after the stop");
+    w.host.store().release_all();
+}
+
+/// The readahead's stop is idle only when the pump ended: with every worker of
+/// the runtime busy it cannot, so the answer is `NotIdle` (and the detach
+/// leaves the lease to expire). A stop that only aborted would say `Idle`.
+#[test]
+fn the_readahead_stop_is_not_idle_while_the_pump_cannot_end() {
+    use std::sync::atomic::AtomicBool;
+    for blocked in [false, true] {
+        let w = cache_world(if blocked { "f-ra-stuck" } else { "f-ra-free" });
+        let a = attach_ok(&w);
+        let remote = a.stack.remote.as_ref().expect("remote");
+        let sh = remote.shared();
+        let rt = remote.runtime().clone();
+        let release = Arc::new(AtomicBool::new(false));
+        let started = Arc::new(AtomicU64::new(0));
+        let workers = u64::try_from(rt.metrics().num_workers()).expect("workers");
+        assert!(workers > 0);
+        if blocked {
+            // Every worker is held by a task that never yields.
+            for _ in 0..workers {
+                let (release, started) = (Arc::clone(&release), Arc::clone(&started));
+                rt.spawn(async move {
+                    started.fetch_add(1, Ordering::SeqCst);
+                    while !release.load(Ordering::SeqCst) {
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                });
+            }
+            let t0 = std::time::Instant::now();
+            while started.load(Ordering::SeqCst) < workers {
+                assert!(t0.elapsed() < Duration::from_secs(30), "workers not held");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+        let idle = sh.pre_release(Duration::from_millis(400));
+        assert_eq!(idle, !blocked, "blocked {blocked}");
+        release.store(true, Ordering::SeqCst);
+        sh.post();
+    }
+}
+
+// ------------------------------------------------ the stop's proof (runF S6)
+
+struct Counting(Arc<AtomicU64>);
+
+impl LadderStep for Counting {
+    fn run(
+        &mut self,
+        _want: u64,
+        _urgency: Urgency,
+    ) -> lunix_iface::Result<lunix_iface::space::Freed> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Ok(lunix_iface::space::Freed(1))
+    }
+}
+
+/// The registered steps run only while the gate is open: a closed gate frees
+/// nothing and does not call the inner step (the guard is not what stops it).
+#[test]
+fn a_gated_step_runs_only_while_its_gate_is_open() {
+    let calls = Arc::new(AtomicU64::new(0));
+    let gate = Arc::new(Borrows::default());
+    let mut step = GatedStep {
+        inner: Box::new(Counting(Arc::clone(&calls))),
+        gate: Arc::clone(&gate),
+    };
+    assert_eq!(step.run(1, Urgency::Urgent).expect("run").0, 1);
+    assert_eq!(calls.load(Ordering::SeqCst), 1, "state exists: it ran");
+    assert!(gate.close_and_wait(Duration::from_secs(1)));
+    assert_eq!(step.run(1, Urgency::Urgent).expect("run").0, 0);
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "a closed gate ran the step"
+    );
+}
+
+struct Parked {
+    entered: Arc<std::sync::atomic::AtomicBool>,
+    release: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl LadderStep for Parked {
+    fn run(
+        &mut self,
+        _want: u64,
+        _urgency: Urgency,
+    ) -> lunix_iface::Result<lunix_iface::space::Freed> {
+        self.entered.store(true, Ordering::SeqCst);
+        while !self.release.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        Ok(lunix_iface::space::Freed(0))
+    }
+}
+
+/// A ladder step in flight when the stop comes: the stop is not idle within
+/// its bound, and is idle once the step ended.
+#[test]
+fn the_evictor_stop_waits_for_a_ladder_step_in_flight() {
+    use std::sync::atomic::AtomicBool;
+    let w = cache_world("f-evict-inflight");
+    let a = attach_ok(&w);
+    let ev = a
+        .stack
+        .remote
+        .as_ref()
+        .expect("remote")
+        .evictor()
+        .expect("evictor");
+    let authority: Arc<dyn lunix_iface::sync::AuthorityState> =
+        a.stack.add.switches.authority.clone();
+    let guard = LeaseGuard::eviction(authority, Arc::clone(&a.stack.clock));
+    let gate = Arc::new(Borrows::default());
+    let (entered, release) = (
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let mut step = GatedStep {
+        inner: Box::new(Parked {
+            entered: Arc::clone(&entered),
+            release: Arc::clone(&release),
+        }),
+        gate: Arc::clone(&gate),
+    };
+    let runner = std::thread::spawn(move || step.run(1, Urgency::Urgent));
+    let t0 = std::time::Instant::now();
+    while !entered.load(Ordering::SeqCst) {
+        assert!(t0.elapsed() < Duration::from_secs(30), "the step never ran");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let clock = SystemClock;
+    assert_eq!(
+        stop_evictor(
+            Arc::clone(&ev),
+            &guard,
+            &gate,
+            Duration::from_millis(200),
+            &clock
+        ),
+        StepEnd::NotIdle,
+        "a step in flight must keep the stop from claiming idle"
+    );
+    release.store(true, Ordering::SeqCst);
+    runner.join().expect("runner").expect("the step ended");
+    assert_eq!(
+        stop_evictor(ev, &guard, &gate, Duration::from_secs(10), &clock),
+        StepEnd::Idle
+    );
+}
+
+/// The evictor really ends at the stop: after the stop and `post` nothing
+/// holds it (the ladder steps and the feed hold it weakly; the stop closure and
+/// the shared handle are dropped), so its tier clone is gone too.
+#[test]
+fn the_evictor_has_no_owner_left_after_the_stop() {
+    let w = cache_world("f-evict-ends");
+    let a = attach_ok(&w);
+    let sh = a.stack.remote.as_ref().expect("remote").shared();
+    let ev = sh.evictor().expect("the evictor runs");
+    let weak = Arc::downgrade(&ev);
+    drop(ev);
+    assert!(weak.upgrade().is_some(), "state exists: it runs");
+    assert!(sh.pre_release(Duration::from_secs(30)), "idle");
+    sh.post();
+    assert!(
+        weak.upgrade().is_none(),
+        "something still owns the evictor after the stop"
+    );
+}
+
+/// A detach while the real evictor is held in a HEAD (a ladder step in
+/// flight): the stop is not idle, the answer is `LeftToExpire`, and no release
+/// went out.
+#[test]
+fn a_detach_with_the_evictor_held_in_a_head_leaves_the_lease_to_expire() {
+    use lunix_format::local::OnFull;
+    use lunix_iface::space::{ReserveOutcome, SpaceGate, SpaceKind};
+    let w = cache_world("f-evict-head-held");
+    let mut req = request(&w, LeaseMode::Reclaim);
+    req.evict.trickle = Duration::from_secs(3600);
+    req.detach.stop_bound = Duration::from_millis(300);
+    let a = attach_backend(req).expect("the attach");
+    w.host
+        .store()
+        .script(OpKind::Head, "segments/", Calls::Every, Fault::Hold);
+    // A refused reservation starts the ladder on the gate's thread: the
+    // evictor's step runs and parks in its first HEAD.
+    let mut tight = effective_space(
+        &a.stack.json,
+        lunix_iface::block::BlockEngine::size_bytes(&*a.stack.engine),
+    );
+    tight.on_full = OnFull::Error;
+    tight.cache_max = Some(a.stack.space.snapshot().used().max(1));
+    a.stack.space.reconfigure(&tight).expect("tight settings");
+    let out = a
+        .stack
+        .space
+        .reserve(SpaceKind::JournalReserved, 1 << 20, None)
+        .expect("reserve");
+    assert!(matches!(out, ReserveOutcome::NoSpace), "{out:?}");
+    let t0 = std::time::Instant::now();
+    while !w
+        .bucket
+        .bucket()
+        .held()
+        .iter()
+        .any(|h| h.kind == OpKind::Head && KeyKind::of(&h.key) == KeyKind::Segments)
+    {
+        assert!(t0.elapsed() < Duration::from_secs(30), "no HEAD was parked");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    quiesce_release(&a.stack);
+    let sh = a.stack.remote.as_ref().expect("remote").shared();
+    let body = sh.take_outcome().expect("the detach answered");
+    let DetachBody::LeftToExpire { reason, .. } = body else {
+        panic!("{body:?}")
+    };
+    assert!(reason.contains("did not stop idle"), "{reason}");
+    assert!(
+        !lease_of(&a.stack).released,
+        "a release went out with the evictor in flight"
+    );
+    w.host.store().release_all();
+}
+
+/// An evictor that cannot start fails the attach (T1): nothing was released.
+#[test]
+fn a_failing_evictor_start_fails_the_attach_without_a_release() {
+    let w = cache_world("f-evict-start-fails");
+    let mut req = request(&w, LeaseMode::Reclaim);
+    // A zero trickle is refused by the evictor's open.
+    req.evict.trickle = Duration::ZERO;
+    let e = match attach_backend(req) {
+        Ok(_) => panic!("the attach succeeded with an evictor that cannot start"),
+        Err(e) => e,
+    };
+    assert!(format!("{e}").contains("trickle"), "{e}");
+    assert!(!lease_now(&w).released, "T1: an attach path released");
+    // The slot is usable again.
+    drop(attach_ok(&w));
+}
+
+// ---------------------------------------------- the lease guard (runF S7)
+
+/// The guard is the engine's predicate narrowed to `Live`: it never allows
+/// what the engine's own `evict_or_compact_ok` refuses, and differs from it
+/// only in `Fencing`.
+#[test]
+fn the_lease_guard_is_the_engines_predicate_narrowed_to_live() {
+    use lunix_engine::Engine;
+    let (auth, _clock, g) = guard_of(true);
+    for fence in [
+        FenceState::Live,
+        FenceState::Claiming,
+        FenceState::Fencing {
+            since: Duration::ZERO,
+        },
+        FenceState::Fenced,
+    ] {
+        auth.set_fence(fence);
+        let guard_ok = g.check().is_ok();
+        let engine_ok = Engine::fence_allows_evict_or_compact(fence);
+        assert!(
+            !guard_ok || engine_ok,
+            "the guard allows {fence:?}, which the engine refuses"
+        );
+        assert_eq!(
+            guard_ok,
+            fence == FenceState::Live,
+            "{fence:?}: the guard is Live only"
+        );
+        assert_eq!(
+            engine_ok && !guard_ok,
+            matches!(fence, FenceState::Fencing { .. }),
+            "{fence:?}: the narrowing is Fencing and nothing else"
+        );
+    }
+}
+
+/// The production wiring of the compact step: with the lease out of time the
+/// ladder runs but the compact step does not (a guard that always answers Ok
+/// would count a run).
+#[test]
+fn the_ladder_compact_step_is_gated_by_the_volumes_lease() {
+    use lunix_format::local::OnFull;
+    use lunix_iface::space::{ReserveOutcome, SpaceGate, SpaceKind};
+    struct Jump(AtomicU64);
+    impl Clock for Jump {
+        fn now(&self) -> TimeMs {
+            SystemClock.now()
+        }
+        fn monotonic(&self) -> Duration {
+            SystemClock.monotonic() + Duration::from_nanos(self.0.load(Ordering::SeqCst))
+        }
+        fn sleep(&self, d: Duration) {
+            SystemClock.sleep(d);
+        }
+    }
+    let clock = Arc::new(Jump(AtomicU64::new(0)));
+    let w = world_data_on("f-compact-wired", Some(clock.clone()));
+    // A `Store` volume's evictor frees nothing, so the ladder goes on to the
+    // compact step.
+    set_tier(&w, Tier::Store);
+    let a = attach_ok(&w);
+    let stack = &a.stack;
+    let mut tight = effective_space(
+        &stack.json,
+        lunix_iface::block::BlockEngine::size_bytes(&*stack.engine),
+    );
+    tight.on_full = OnFull::Error;
+    tight.cache_max = Some(stack.space.snapshot().used().max(1));
+    stack.space.reconfigure(&tight).expect("tight settings");
+    let kick = || {
+        let out = stack
+            .space
+            .reserve(SpaceKind::JournalReserved, 1 << 20, None)
+            .expect("reserve");
+        assert!(matches!(out, ReserveOutcome::NoSpace), "{out:?}");
+    };
+    let wait = |what: &str, done: &dyn Fn() -> bool| {
+        let t0 = std::time::Instant::now();
+        while !done() {
+            assert!(t0.elapsed() < Duration::from_secs(60), "{what}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    // A live lease: the ladder's compact step runs the urgent pass.
+    let runs = stack.compact_runs.load(Ordering::Acquire);
+    kick();
+    wait("the compact step never ran with a live lease", &|| {
+        stack.compact_runs.load(Ordering::Acquire) > runs
+    });
+    let runs = stack.compact_runs.load(Ordering::Acquire);
+    // The lease is out of time: two more ladder runs (the second starts after
+    // the first ended) and the compact step counted none.
+    clock.0.fetch_add(3600 * 1_000_000_000, Ordering::SeqCst);
+    let ladders = stack.space.ladder_runs();
+    kick();
+    wait("the ladder did not run", &|| stack.space.ladder_runs() > ladders);
+    kick();
+    wait("the ladder did not run twice", &|| {
+        stack.space.ladder_runs() > ladders + 1
+    });
+    assert_eq!(
+        stack.compact_runs.load(Ordering::Acquire),
+        runs,
+        "a compact step ran with the lease out of time"
+    );
+}
+
+// ---------------------------------------------- bucket-only packs (runF S8)
+
+/// The engine's pack store lists the local packs only, and a delete of a
+/// pack only the bucket holds reaches no bucket object: nothing of the
+/// engine's own can remove it (the reaper alone deletes from the bucket).
+#[test]
+fn a_bucket_only_pack_is_neither_listed_nor_deleted_by_the_engines_pack_store() {
+    use lunix_iface::store::{PackRead, PackStore};
+    let w = cache_world("f-pack-only");
+    let a = attach_ok(&w);
+    let uploaded: Vec<String> = w
+        .bucket
+        .ops_of(KeyKind::Packs)
+        .iter()
+        .filter(|r| r.kind == OpKind::Put && r.applied)
+        .map(|r| r.key.clone())
+        .collect();
+    let packs = PackRead::list_packs(&a.stack.store).expect("local packs");
+    let pack = packs
+        .iter()
+        .map(|p| p.pack)
+        .find(|p| {
+            let name = format!("{:016x}", p.raw());
+            uploaded.iter().any(|k| k.ends_with(&name))
+        })
+        .expect("state exists: a local pack the bucket holds");
+    // Only the bucket holds it from here.
+    PackStore::delete_pack(&a.stack.store, pack).expect("the local file goes");
+    let switch = &a.stack.tier_switches.pack_store;
+    assert!(
+        PackRead::list_packs(&**switch)
+            .expect("list")
+            .iter()
+            .all(|p| p.pack != pack),
+        "the engine's pack store lists a pack it cannot read locally"
+    );
+    let seen = w.bucket.ops().len();
+    let _ = PackStore::delete_pack(&**switch, pack);
+    let deletes = w
+        .bucket
+        .ops()
+        .iter()
+        .skip(seen)
+        .filter(|r| r.kind == OpKind::Delete)
+        .count();
+    assert_eq!(
+        deletes, 0,
+        "a delete of a bucket-only pack reached the bucket"
+    );
+    let name = format!("{:016x}", pack.raw());
+    assert!(
+        !w.bucket
+            .ops_of(KeyKind::Packs)
+            .iter()
+            .any(|r| r.kind == OpKind::Delete && r.applied && r.key.ends_with(&name)),
+        "the bucket's pack was deleted"
+    );
+}
+
+/// The queue handlers of a cold, sequential read feed the readahead, which
+/// prefetches ahead of the guest: the guest reads of the prefetched chunks are
+/// counted `prefetch_used` (carry 42).
+#[test]
+fn cold_sequential_read_uses_prefetch() {
+    let w = cache_world("f-cold-seq");
+    let a = attach_ok(&w);
+    assert!(evict_all(&a.stack) > 0, "state exists: the data went cold");
+    let remote = a.stack.remote.as_ref().expect("remote");
+    let sh = remote.shared();
+    let ra = sh.readahead().expect("the readahead runs").ra.clone();
+    let tier = remote.tier().expect("tier");
+    let engine = RemoteEngine::new(Arc::clone(&a.stack.engine), Arc::clone(&sh));
+    let mut d = Driver::through(&a.stack, &engine, a.stack.json.max_io_buf_bytes)
+        .expect("handlers behind the decorator");
+    let read = |d: &mut Driver, c: u64| {
+        let got = d.read(0, c * CHUNK, CHUNK as u32).expect("read");
+        assert_eq!(got, payload(7 + c, CHUNK as usize), "chunk {c}");
+    };
+    // Four sequential reads make the stream; the prefetch goes ahead of it.
+    for c in 0..4 {
+        read(&mut d, c);
+    }
+    remote.runtime().block_on(ra.flush());
+    let t0 = std::time::Instant::now();
+    while tier.stats().prefetch_issued == 0 || ra.status().inflight_requests > 0 {
+        assert!(
+            t0.elapsed() < Duration::from_secs(30),
+            "no prefetch was made: {:?}",
+            tier.stats()
+        );
+        std::thread::sleep(Duration::from_millis(5));
+        remote.runtime().block_on(ra.flush());
+    }
+    for c in 4..8 {
+        read(&mut d, c);
+    }
+    remote.runtime().block_on(ra.flush());
+    assert!(
+        tier.stats().prefetch_used > 0,
+        "the guest read nothing the prefetch had fetched: {:?}",
+        tier.stats()
+    );
+}
+
+/// A second start on a volume whose evictor runs is refused (two evictors
+/// would each believe they own the tier's events).
+#[test]
+fn a_second_evictor_start_is_refused() {
+    let w = cache_world("f-evict-twice");
+    let a = attach_ok(&w);
+    let err = start_evictor(&a.stack, &EvictSettings::default()).expect_err("a second start");
+    assert!(format!("{err}").contains("already started"), "{err}");
 }
