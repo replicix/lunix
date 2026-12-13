@@ -428,6 +428,26 @@ fn open_inputs() -> Inputs {
     }
 }
 
+/// Releases a parked admit when dropped, so a failed assertion in the middle of
+/// the scope does not leave the scope joining a thread that waits for it.
+struct ReleaseOnDrop(Option<std::sync::mpsc::Sender<()>>);
+
+impl ReleaseOnDrop {
+    fn release(&mut self) {
+        if let Some(tx) = self.0.take() {
+            tx.send(()).expect("releases");
+        }
+    }
+}
+
+impl Drop for ReleaseOnDrop {
+    fn drop(&mut self) {
+        if let Some(tx) = self.0.take() {
+            let _ = tx.send(());
+        }
+    }
+}
+
 /// M1 over the real half: an admit the collector has begun (inside the half)
 /// when the detach stops the reaper. The stop waits for it (no release goes
 /// out while it is inside); the admit then queues its DELETE, the stop waits
@@ -462,6 +482,7 @@ fn an_admit_inside_the_half_at_the_stop_is_waited_for_not_raced() {
     let before = deletes(&w);
     let done = std::sync::atomic::AtomicBool::new(false);
     std::thread::scope(|sc| {
+        let mut gate = ReleaseOnDrop(Some(release_tx));
         let admitter = sc.spawn(|| RemoteHalf::admit(&*half, obj, &open_inputs()));
         entered_rx
             .recv_timeout(Duration::from_secs(30))
@@ -470,8 +491,14 @@ fn an_admit_inside_the_half_at_the_stop_is_waited_for_not_raced() {
             quiesce_release(&a.stack);
             done.store(true, std::sync::atomic::Ordering::SeqCst);
         });
+        // The stop reaches the reaper's step well inside this window; blocked
+        // at the gate it leaves the half in place the whole time.
         let t0 = Instant::now();
-        while t0.elapsed() < Duration::from_millis(500) {
+        while t0.elapsed() < Duration::from_secs(4) {
+            assert!(
+                half.is_armed(),
+                "the stop took the half while an admit was inside it"
+            );
             assert!(
                 !done.load(std::sync::atomic::Ordering::SeqCst),
                 "the stop answered with an admit inside the half"
@@ -482,7 +509,7 @@ fn an_admit_inside_the_half_at_the_stop_is_waited_for_not_raced() {
             );
             std::thread::sleep(Duration::from_millis(10));
         }
-        release_tx.send(()).expect("releases");
+        gate.release();
         admitter.join().expect("the admit ended");
         stop.join().expect("the stop ended");
     });
