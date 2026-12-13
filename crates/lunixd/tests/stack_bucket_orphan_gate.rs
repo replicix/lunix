@@ -1738,3 +1738,339 @@ fn the_op_log_check_sees_a_delete_that_was_not_applied() {
     batch.applied = true;
     assert!(!unapplied_batch(&[batch]));
 }
+
+// ------------------------------------------------- hfix2 D1: lost results
+
+/// Fable m16h D1: a DELETE applies, the stop comes before the collector
+/// drained its result, and the next tenure settles the entry. The stop loses
+/// the result by design (`stop_reaper`: nothing steps the collector between
+/// the stop and the release); the entry and the tier's mark stay, which is the
+/// safe state. This module proves the next tenure ends it, for the three kinds
+/// of object the half deletes.
+mod lost_results {
+    use super::*;
+    use lunix_format::{CommitSeq, Epoch, SegId};
+    use lunix_gc::remote::config::RemoteConfig;
+    use lunix_gc::remote::epoch::{HighWaterMark, OrphanRule};
+    use lunix_gc::remote::gate::{Authority as GateAuth, Inputs};
+    use lunix_gc::remote::ports::{
+        Admit, Drained, Gone, KindAnswer, RemoteHalf, RemoteStats, SourceReads, WindowFacts,
+    };
+    use lunix_gc::remote::vouch::MarkStart;
+
+    /// The daemon's half, except that the collector is never told a result:
+    /// the reaper sends and settles, nobody drains.
+    struct HideDrain {
+        inner: Arc<dyn RemoteHalf>,
+    }
+
+    impl RemoteHalf for HideDrain {
+        fn config(&self) -> RemoteConfig {
+            self.inner.config()
+        }
+        fn source_reads(&self) -> Arc<dyn SourceReads> {
+            self.inner.source_reads()
+        }
+        fn verify_source_ids(&self) -> bool {
+            self.inner.verify_source_ids()
+        }
+        fn authority(&self) -> GateAuth {
+            self.inner.authority()
+        }
+        fn orphan_rule(&self, m: HighWaterMark) -> Option<OrphanRule> {
+            self.inner.orphan_rule(m)
+        }
+        fn admit(&self, o: ObjectRef, i: &Inputs) -> Admit {
+            self.inner.admit(o, i)
+        }
+        fn token_epoch(&self) -> Epoch {
+            self.inner.token_epoch()
+        }
+        fn mark_start(&self, s: Duration) -> MarkStart {
+            self.inner.mark_start(s)
+        }
+        fn window(&self) -> Option<WindowFacts> {
+            self.inner.window()
+        }
+        fn commits_listed(&self) -> bool {
+            self.inner.commits_listed()
+        }
+        fn kinds_closed(&self) -> bool {
+            self.inner.kinds_closed()
+        }
+        fn commit_kind(&self, s: CommitSeq) -> KindAnswer {
+            self.inner.commit_kind(s)
+        }
+        fn forget_commit(&self, s: CommitSeq) {
+            self.inner.forget_commit(s);
+        }
+        fn cancel(&self, o: ObjectRef) {
+            self.inner.cancel(o);
+        }
+        fn settled_elsewhere(&self, o: ObjectRef) {
+            self.inner.settled_elsewhere(o);
+        }
+        fn drain(&self) -> Vec<Drained> {
+            Vec::new()
+        }
+        fn finish_segment(&self, s: SegId) -> lunix_iface::Result<u64> {
+            self.inner.finish_segment(s)
+        }
+        fn clear_mark(&self, o: ObjectRef) -> bool {
+            self.inner.clear_mark(o)
+        }
+        fn confirm_gone(&self, s: SegId) -> Gone {
+            self.inner.confirm_gone(s)
+        }
+        fn forget_scanned(&self, o: ObjectRef) {
+            self.inner.forget_scanned(o);
+        }
+        fn stats(&self) -> RemoteStats {
+            self.inner.stats()
+        }
+    }
+
+    /// One condemned object of the test.
+    struct Victim {
+        obj: ObjectRef,
+        /// The bucket key.
+        key: String,
+        /// The local file the object has before the stop, if any.
+        local: Option<PathBuf>,
+    }
+
+    fn seg_ref(id: ObjId) -> SegId {
+        SegId::from_raw(id.raw()).expect("a segment id")
+    }
+
+    fn applied_delete(tb: &lunixd::testsupport::TestBucket, host: &HostBucket, key: &str) -> bool {
+        let me = host.id().name();
+        tb.ops().iter().any(|r| {
+            *r.handle == *me.as_str()
+                && r.applied
+                && match r.kind {
+                    OpKind::Delete => r.key == key,
+                    OpKind::DeleteBatch => r.applied_keys.iter().any(|k| k == key),
+                    _ => false,
+                }
+        })
+    }
+
+    /// Runs passes of the engine's collector until `done` holds (bounded).
+    fn passes_until(
+        a: &BackendAttached,
+        clock: &ManualClock,
+        what: &str,
+        mut done: impl FnMut() -> bool,
+        why: impl Fn() -> String,
+    ) {
+        for n in 0..40 {
+            if done() {
+                return;
+            }
+            with_clock(clock, Duration::from_secs(1), what, || {
+                a.stack.engine.run_pass(false)
+            })
+            .unwrap_or_else(|e| panic!("{what}: pass {n}: {e}"));
+            // The reaper sends on its own thread.
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert!(done(), "{what}: not done after 40 passes: {}", why());
+    }
+
+    fn wait_armed_on_clock(a: &BackendAttached, clock: &ManualClock) {
+        let half = a
+            .stack
+            .remote
+            .as_ref()
+            .expect("a remote part")
+            .shared()
+            .half();
+        with_clock(clock, Duration::from_secs(1), "the half's arming", || {
+            let t0 = Instant::now();
+            while !half.is_armed() {
+                assert!(
+                    t0.elapsed() < Duration::from_secs(100),
+                    "the half was never armed"
+                );
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        });
+    }
+
+    #[test]
+    fn a_result_lost_at_the_stop_is_settled_by_the_next_tenure() {
+        let two = TwoHosts::new("m16h-d1");
+        let o = make_origin(&two, CryptoMode::Plain, 16 << 10);
+        let (clock, tb) = (two.manual().clone(), two.bucket());
+        let host = two.a();
+        let dir = import(&two, &o, &host);
+        let uuid = o.tv.uuid;
+        let be = host
+            .open("main", URL, BackendKind::Data, two.clock())
+            .expect("a client")
+            .for_volume(&uuid);
+        let put = |path: String, body: Vec<u8>| {
+            let key = be.volume_key(&path).expect("a key");
+            be.put_plain(&key, body.into(), Lane::Bulk)
+                .expect("the object lands");
+            key.full().to_owned()
+        };
+        let local = |rel: String, body: &[u8]| {
+            let p = dir.join(rel);
+            std::fs::create_dir_all(p.parent().expect("a directory")).expect("the directory");
+            std::fs::write(&p, body).expect("the local file");
+            p
+        };
+        // Counters no object holds any more and no FULL names (the two known-dead
+        // segments' numbers): below the mark, so the sweep may take them. Each
+        // kind has its own namespace of keys and files, so a number is free
+        // for a pack and a run too (the real allocator never repeats one).
+        let (seg_l, seg_b) = (o.dead[0].clone(), o.dead[1].clone());
+        let (pack_l, pack_b, run_l) = (seg_l.0, seg_b.0, seg_b.0);
+        let junk = vec![0x5a_u8; 4096];
+        let seg_path = |id| paths::segment(id);
+        let victims = vec![
+            // Segment with a local copy (the real sealed bytes) and a bucket copy.
+            Victim {
+                obj: ObjectRef::Segment(seg_ref(seg_l.0)),
+                key: put(seg_path(seg_l.0), seg_l.1.clone()),
+                local: Some(local(paths::local::segment_sealed(seg_l.0), &seg_l.1)),
+            },
+            // Segment only the bucket holds.
+            Victim {
+                obj: ObjectRef::Segment(seg_ref(seg_b.0)),
+                key: put(seg_path(seg_b.0), seg_b.1.clone()),
+                local: None,
+            },
+            Victim {
+                obj: ObjectRef::Pack(pack_l),
+                key: put(paths::map_pack(pack_l), junk.clone()),
+                local: Some(local(paths::local::map_pack_sealed(pack_l), &junk)),
+            },
+            Victim {
+                obj: ObjectRef::Pack(pack_b),
+                key: put(paths::map_pack(pack_b), junk.clone()),
+                local: None,
+            },
+            // A run is swept from the local index's files only (a bucket-only
+            // run is not listed by anything), so it has a local file.
+            Victim {
+                obj: ObjectRef::Run(run_l),
+                key: put(paths::index_run(run_l), junk.clone()),
+                local: Some(local(paths::local::index_run(run_l), &junk)),
+            },
+        ];
+        let tk = seg_key(&two, &o, o.t);
+        for v in &victims {
+            assert!(
+                tb.image().objects().any(|(k, _)| k == v.key),
+                "state exists: {:?} is in the bucket",
+                v.obj
+            );
+            if let Some(p) = &v.local {
+                assert!(p.exists(), "state exists: {p:?}");
+            }
+        }
+
+        // Tenure 1: the DELETEs apply, no result reaches the collector, the
+        // stop comes.
+        let hooks = HalfHooks {
+            wrap: Some(Arc::new(|inner| Arc::new(HideDrain { inner }))),
+            ..HalfHooks::default()
+        };
+        let lease = two.takeover(Takeover::Expire);
+        let a = OnClock::new(attach(&two, &o, &host, &dir, lease, hooks), &clock);
+        wait_armed_on_clock(&a, &clock);
+        passes_until(
+            &a,
+            &clock,
+            "tenure 1",
+            || victims.iter().all(|v| applied_delete(tb, &host, &v.key)),
+            || {
+                let list = condemned_of(&a);
+                victims
+                    .iter()
+                    .map(|v| {
+                        format!(
+                            "{:?}: sent {} listed {}",
+                            v.obj,
+                            applied_delete(tb, &host, &v.key),
+                            list.contains(&v.obj)
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            },
+        );
+        for v in &victims {
+            assert!(
+                !tb.image().objects().any(|(k, _)| k == v.key),
+                "{:?} is gone from the bucket",
+                v.obj
+            );
+            assert!(
+                condemned_of(&a).contains(&v.obj),
+                "{:?} is still on the list: nobody drained its result",
+                v.obj
+            );
+        }
+        drop(a);
+
+        // Tenure 2: the entries, the local files and the marks are settled.
+        let lease = two.takeover(Takeover::Expire);
+        let a = OnClock::new(
+            attach(&two, &o, &host, &dir, lease, HalfHooks::default()),
+            &clock,
+        );
+        let tier = a
+            .stack
+            .remote
+            .as_ref()
+            .expect("remote")
+            .tier()
+            .expect("tier");
+        let listed = condemned_of(&a);
+        for v in &victims {
+            assert!(
+                listed.contains(&v.obj),
+                "state exists: {:?} survives the restart on the list",
+                v.obj
+            );
+            if let ObjectRef::Segment(s) = v.obj {
+                assert!(tier.delete_sent(s), "the mark of {s:?} is seeded as Sent");
+            }
+        }
+        wait_armed_on_clock(&a, &clock);
+        passes_until(
+            &a,
+            &clock,
+            "tenure 2",
+            || {
+                let now = condemned_of(&a);
+                victims.iter().all(|v| !now.contains(&v.obj))
+            },
+            || format!("{:?}", condemned_of(&a)),
+        );
+        for v in &victims {
+            assert!(
+                !tb.image().objects().any(|(k, _)| k == v.key),
+                "{:?} is not in the bucket",
+                v.obj
+            );
+            if let Some(p) = &v.local {
+                assert!(!p.exists(), "the local file of {:?} is gone", v.obj);
+            }
+            if let ObjectRef::Segment(s) = v.obj {
+                assert!(!tier.delete_sent(s), "the mark of {s:?} was cleared");
+            }
+        }
+        assert!(
+            tb.image().objects().any(|(k, _)| k == tk),
+            "T is still in the bucket"
+        );
+        assert!(!delete_attempted(&tb.ops(), &tk), "a DELETE of T was sent");
+        drop(tier);
+        drop(a);
+    }
+}
