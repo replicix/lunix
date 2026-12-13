@@ -1637,7 +1637,7 @@ paths = [
   # Fable m16h STOP (b): S13 in-tenure, the tier mark for every non-definite
   # settle before the collector clears anything.
   "crates/lunix-gc/src/collector.rs",
-  "crates/lunix-gc/src/ports.rs",
+  "crates/lunix-gc/src/remote/ports.rs",
   "crates/lunix-gc/tests/remote_*.rs",
 ]
 exclude = [
