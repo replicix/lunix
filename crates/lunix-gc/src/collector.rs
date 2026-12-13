@@ -94,7 +94,9 @@ use crate::remote::commits::{
 use crate::remote::epoch::{HighWaterMark, OrphanRule};
 use crate::remote::gate::{self, GraceState, Hints, Inputs, Listing, Recheck, Subject, Tier};
 use crate::remote::orphan::above_mark;
-use crate::remote::ports::{Admit, Gone, KindAnswer, RemoteHalf, RemoteStats, Settle};
+use crate::remote::ports::{
+    Admit, CollectorCounts, Gone, KindAnswer, RemoteHalf, RemoteStats, Settle,
+};
 use crate::remote::vouch::{MarkStart, Vouched};
 use lunix_format::commit::CommitKind;
 
@@ -856,12 +858,26 @@ struct RemoteState {
     kinds_failing: bool,
     /// Marks in a row that had a failed kind read.
     kinds_fail_streak: u32,
+    /// Extra passes put off for a failed kind read (RC23), for the status.
+    kind_read_backoffs: u64,
     /// The monotonic instant before which a failed kind read asks for no
     /// extra pass.
     kinds_retry_at: Option<Duration>,
     closed_logged: bool,
     scope_logged: bool,
     config_gone_logged: bool,
+}
+
+impl RemoteState {
+    /// Hands the collector's own counters to the half, which shows them in its
+    /// stats (the engine owns the collector; the status reads the half).
+    fn publish_counts(&self) {
+        self.half.collector_counts(CollectorCounts {
+            uncondemn_after_send: self.uncondemn_after_send,
+            uncondemned_marked: self.uncondemned_marked,
+            kind_read_backoffs: self.kind_read_backoffs,
+        });
+    }
 }
 
 /// The phase-1 collector (`lunix-gc`).
@@ -1097,6 +1113,7 @@ impl Gc {
             kinds_last_pending: false,
             kinds_failing: false,
             kinds_fail_streak: 0,
+            kind_read_backoffs: 0,
             kinds_retry_at: None,
             closed_logged: false,
             scope_logged: false,
@@ -3875,7 +3892,8 @@ impl Gc {
                     "gc: a commit kind did not read; the extra pass is retried after a growing pause"
                 );
             }
-            st.half.kind_read_backoff();
+            st.kind_read_backoffs = st.kind_read_backoffs.saturating_add(1);
+            st.publish_counts();
         } else if !kinds_failed && !kinds_pending {
             // Every kind is known: the streak is over. A mark that only asks
             // again (pending) keeps it.
@@ -4131,6 +4149,7 @@ impl Gc {
         };
         if st.half.mark_stands(obj) {
             st.uncondemned_marked = st.uncondemned_marked.saturating_add(1);
+            st.publish_counts();
             tracing::warn!(
                 obj = ?obj,
                 "gc: an un-condemned object keeps the tier's delete mark; it stays out of the cache and the evictor until a restart"
@@ -4161,6 +4180,7 @@ impl Gc {
                     st.ambiguous.insert(obj, passes);
                     if st.integrity.insert(obj) {
                         st.uncondemn_after_send = st.uncondemn_after_send.saturating_add(1);
+                        st.publish_counts();
                         tracing::error!(
                             obj = ?obj,
                             reason = keep.reason(),
@@ -4171,6 +4191,7 @@ impl Gc {
                 } else if st.ambiguous.contains_key(&obj) {
                     if st.integrity.insert(obj) {
                         st.uncondemn_after_send = st.uncondemn_after_send.saturating_add(1);
+                        st.publish_counts();
                         tracing::error!(
                             obj = ?obj,
                             reason = keep.reason(),
@@ -4316,6 +4337,7 @@ impl Gc {
                         st.ambiguous.insert(d.obj, passes);
                         if st.integrity.insert(d.obj) {
                             st.uncondemn_after_send = st.uncondemn_after_send.saturating_add(1);
+                            st.publish_counts();
                             tracing::error!(
                                 obj = ?d.obj,
                                 "gc: the DELETE of an object found referenced was already sent; the local copy and the entry stay"

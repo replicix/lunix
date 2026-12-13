@@ -454,11 +454,12 @@ pub trait RemoteHalf: Send + Sync {
         false
     }
 
-    /// The collector put off its extra pass because a commit-kind read failed
-    /// again (RC23): the half counts it ([`RemoteStats::kind_read_backoffs`]),
-    /// which is how the figure reaches whoever reads the half's stats. The
-    /// provided answer does nothing.
-    fn kind_read_backoff(&self) {}
+    /// The collector's own counters, as they stand now (absolute values, sent
+    /// at every change). They live in the collector, which only the engine
+    /// reaches; a half that keeps them reports them in [`RemoteHalf::stats`],
+    /// the one place whoever shows the status can read. The provided answer
+    /// drops them.
+    fn collector_counts(&self, _counts: CollectorCounts) {}
 
     /// Stage C: clears the delete mark of `obj` once the object is gone from
     /// the bucket and its local file is unlinked. `false`: ask again later.
@@ -498,6 +499,17 @@ pub enum Gone {
     Present,
     /// The HEAD failed or the re-record failed: nothing changes.
     Failed,
+}
+
+/// The counters the collector keeps itself (see [`RemoteHalf::collector_counts`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct CollectorCounts {
+    /// [`RemoteStats::uncondemn_after_send`].
+    pub uncondemn_after_send: u64,
+    /// [`RemoteStats::uncondemned_marked`].
+    pub uncondemned_marked: u64,
+    /// [`RemoteStats::kind_read_backoffs`].
+    pub kind_read_backoffs: u64,
 }
 
 /// Counters of the remote half, one per distinct cause (design 22).

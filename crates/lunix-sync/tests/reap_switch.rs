@@ -15,8 +15,8 @@ use lunix_gc::remote::config::RemoteConfig;
 use lunix_gc::remote::epoch::{AboveMark, HighWaterMark, OrphanRule};
 use lunix_gc::remote::gate::{Authority, GraceState, Hints, Inputs, Listing, Recheck, Subject};
 use lunix_gc::remote::ports::{
-    Admit, Asked, Drained, Gone, KindAnswer, RemoteHalf, RemoteStats, Settle, SourceAnswer,
-    SourceReads, WindowFacts,
+    Admit, Asked, CollectorCounts, Drained, Gone, KindAnswer, RemoteHalf, RemoteStats, Settle,
+    SourceAnswer, SourceReads, WindowFacts,
 };
 use lunix_gc::remote::vouch::MarkStart;
 use lunix_iface::clock::{Clock, ManualClock};
@@ -264,11 +264,14 @@ fn switch_half_unarmed_answers_every_method() {
     assert!(sw.drain().is_empty());
     assert!(sw.finish_segment(seg(1)).is_err());
     assert!(!sw.mark_stands(obj), "no tier, no mark");
-    sw.kind_read_backoff();
+    sw.collector_counts(CollectorCounts {
+        kind_read_backoffs: 1,
+        ..CollectorCounts::default()
+    });
     assert_eq!(
         sw.stats().kind_read_backoffs,
         1,
-        "counted by the switch itself"
+        "kept by the switch itself"
     );
     assert!(!sw.clear_mark(obj));
     assert_eq!(sw.confirm_gone(seg(1)), Gone::Pending);
@@ -304,7 +307,7 @@ const ROWS: [&str; 23] = [
     "drain",
     "finish_segment",
     "mark_stands",
-    "kind_read_backoff",
+    "collector_counts",
     "clear_mark",
     "confirm_gone",
     "forget_scanned",
@@ -364,7 +367,7 @@ fn an_armed_half_gets_every_call() {
     // The marks are the set's probe, and the backoff count is the switch's own.
     for m in ROWS
         .iter()
-        .filter(|m| !["mark_stands", "kind_read_backoff"].contains(m))
+        .filter(|m| !["mark_stands", "collector_counts"].contains(m))
     {
         assert!(
             seen.iter().any(|s| s == m),
@@ -376,27 +379,44 @@ fn an_armed_half_gets_every_call() {
     assert!(sw.adopt_ports().is_some());
 }
 
-/// RC23: the collector's count of put-off extra passes lives in the switch, so
-/// it survives a swap of the half and reaches the stats the daemon reads.
+/// The collector's own counters live in the switch, so they survive a swap of
+/// the half and reach the stats the daemon reads (RC23, and the un-condemn
+/// counters the status shows).
 #[test]
-fn kind_read_backoffs_are_counted_by_the_switch_across_halves() {
+fn the_collectors_counts_are_kept_by_the_switch_across_halves() {
     let (_c, sw, d) = rig();
     let f = Fake::new(&d);
     sw.arm(set(&f, Duration::ZERO)).expect("arms");
     assert!(sw.adopt_ports().is_some());
     assert_eq!(sw.stats().kind_read_backoffs, 0);
-    sw.kind_read_backoff();
-    sw.kind_read_backoff();
-    assert_eq!(sw.stats().kind_read_backoffs, 2);
+    let counts = CollectorCounts {
+        uncondemn_after_send: 3,
+        uncondemned_marked: 5,
+        kind_read_backoffs: 7,
+    };
+    sw.collector_counts(counts);
+    let s = sw.stats();
+    assert_eq!(
+        (
+            s.uncondemn_after_send,
+            s.uncondemned_marked,
+            s.kind_read_backoffs
+        ),
+        (3, 5, 7)
+    );
     let g = Fake::new(&d);
     sw.offer(set(&g, Duration::ZERO)).expect("offers");
     assert!(sw.adopt_ports().is_some(), "the swap happens");
-    sw.kind_read_backoff();
     assert_eq!(
         sw.stats().kind_read_backoffs,
-        3,
+        7,
         "the count is not the half's"
     );
+    sw.collector_counts(CollectorCounts {
+        kind_read_backoffs: 8,
+        ..counts
+    });
+    assert_eq!(sw.stats().kind_read_backoffs, 8);
 }
 
 /// A probe that answers for one segment.

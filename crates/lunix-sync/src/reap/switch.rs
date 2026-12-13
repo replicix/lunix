@@ -47,8 +47,8 @@ use lunix_gc::remote::config::RemoteConfig;
 use lunix_gc::remote::epoch::{HighWaterMark, OrphanRule};
 use lunix_gc::remote::gate::{Authority, Inputs};
 use lunix_gc::remote::ports::{
-    Admit, Asked, Drained, Gone, KindAnswer, RemoteHalf, RemoteStats, SourceAnswer, SourceReads,
-    WindowFacts,
+    Admit, Asked, CollectorCounts, Drained, Gone, KindAnswer, RemoteHalf, RemoteStats,
+    SourceAnswer, SourceReads, WindowFacts,
 };
 use lunix_gc::remote::vouch::MarkStart;
 use lunix_iface::clock::Clock;
@@ -267,10 +267,10 @@ pub struct SwitchHalf {
     /// `started` is one instant and later marks start later).
     marks_after: AtomicU64,
     last_after: Mutex<Option<Duration>>,
-    /// Extra passes the collector put off after a failed kind read (RC23); a
-    /// counter of the collector's, kept here because this is what the daemon
-    /// can read.
-    kind_backoffs: AtomicU64,
+    /// The collector's own counters, as it last published them: kept here
+    /// because the half is what the daemon's status reads, and across swaps
+    /// because the collector is one for the life of the engine.
+    counts: Mutex<CollectorCounts>,
 }
 
 impl std::fmt::Debug for SwitchHalf {
@@ -293,7 +293,7 @@ impl SwitchHalf {
             state: Mutex::new(State::default()),
             marks_after: AtomicU64::new(0),
             last_after: Mutex::new(None),
-            kind_backoffs: AtomicU64::new(0),
+            counts: Mutex::new(CollectorCounts::default()),
         })
     }
 
@@ -640,13 +640,16 @@ impl RemoteHalf for SwitchHalf {
             Some(a) => a.set.half.stats(),
             None => lock(&self.state).last_stats,
         };
-        // Across halves: the backoff belongs to the collector, not to a half.
-        s.kind_read_backoffs = self.kind_backoffs.load(Ordering::Relaxed);
+        // Across halves: these belong to the collector, not to a half. A half
+        // that counts one itself shows its own when it is higher.
+        let c = *lock(&self.counts);
+        s.uncondemn_after_send = s.uncondemn_after_send.max(c.uncondemn_after_send);
+        s.uncondemned_marked = s.uncondemned_marked.max(c.uncondemned_marked);
+        s.kind_read_backoffs = s.kind_read_backoffs.max(c.kind_read_backoffs);
         s
     }
 
-    fn kind_read_backoff(&self) {
-        // A counter read by status and tests only: no ordering is needed.
-        self.kind_backoffs.fetch_add(1, Ordering::Relaxed);
+    fn collector_counts(&self, counts: CollectorCounts) {
+        *lock(&self.counts) = counts;
     }
 }

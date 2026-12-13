@@ -920,6 +920,8 @@ fn a_cancel_that_wins_lets_the_next_mark_uncondemn() {
 struct Marked {
     inner: Arc<lunix_gc::remote::half::RemoteGc>,
     stands: std::sync::atomic::AtomicBool,
+    /// What the collector published of its own counters.
+    counts: std::sync::Mutex<lunix_gc::remote::ports::CollectorCounts>,
 }
 
 impl lunix_gc::remote::ports::RemoteHalf for Marked {
@@ -984,6 +986,9 @@ impl lunix_gc::remote::ports::RemoteHalf for Marked {
     fn mark_stands(&self, _o: ObjectRef) -> bool {
         self.stands.load(std::sync::atomic::Ordering::SeqCst)
     }
+    fn collector_counts(&self, c: lunix_gc::remote::ports::CollectorCounts) {
+        *self.counts.lock().expect("counts") = c;
+    }
     fn clear_mark(&self, o: ObjectRef) -> bool {
         self.inner.clear_mark(o)
     }
@@ -1009,8 +1014,9 @@ fn an_uncondemn_that_leaves_the_tier_mark_is_counted() {
         let half = Arc::new(Marked {
             inner: Arc::new(half_over(&fake, Duration::ZERO)),
             stands: std::sync::atomic::AtomicBool::new(stands),
+            counts: std::sync::Mutex::new(Default::default()),
         });
-        v.gc = Gc::new(Arc::new(v.store.clone()), v.cfg).with_remote(half);
+        v.gc = Gc::new(Arc::new(v.store.clone()), v.cfg).with_remote(half.clone());
         let dead = dead_segment(&mut v);
         let key = seg_key(dead);
         assert!(until(&mut v, 8, |_| fake.queued().contains(&key)));
@@ -1032,6 +1038,11 @@ fn an_uncondemn_that_leaves_the_tier_mark_is_counted() {
             "counted {counted}, mark stands: {stands}"
         );
         assert!(stands || counted == 0, "no mark, no count");
+        assert_eq!(
+            half.counts.lock().expect("counts").uncondemned_marked,
+            counted,
+            "the count reaches the half"
+        );
     }
 }
 
@@ -1528,6 +1539,30 @@ fn an_unsettled_delete_found_referenced_is_counted_once_per_object() {
     assert!(v.segments().contains(&dead));
 }
 
+/// The collector's un-condemn counters reach the half (and so the status):
+/// the engine owns the collector, the status reads the half's stats.
+#[test]
+fn the_uncondemn_counter_is_published_to_the_half() {
+    let (mut v, fake) = remote_vol(4);
+    let spy = spy_on(&mut v, &fake);
+    let dead = dead_segment(&mut v);
+    let key = seg_key(dead);
+    assert!(until(&mut v, 8, |_| fake.queued().contains(&key)));
+    fake.pump_where(Policy::Ambiguous, |k| k == key);
+    v.step().expect("stage C");
+    pin_commit(&v, lunix_iface::store::PinKind::Snapshot, &[1]);
+    for _ in 0..5 {
+        pass(&mut v);
+    }
+    let published = spy.counts();
+    assert_eq!(published.uncondemn_after_send, 1, "{published:?}");
+    assert_eq!(
+        published.uncondemn_after_send,
+        v.gc.remote_stats().expect("stats").uncondemn_after_send,
+        "the collector's own and the published figure agree"
+    );
+}
+
 /// N12: a CONFIG anchor whose kind is still being read asks for another pass,
 /// even when every other kind is known.
 #[test]
@@ -1563,6 +1598,117 @@ fn idle_commit_vol() -> (Vol, std::sync::Arc<Fake>) {
         floor: tip,
     }));
     (v, fake)
+}
+
+/// A half that forwards to a real one and keeps what the collector publishes
+/// of its own counters (`RemoteHalf::collector_counts`).
+struct Spy {
+    inner: lunix_gc::remote::half::RemoteGc,
+    counts: std::sync::Mutex<lunix_gc::remote::ports::CollectorCounts>,
+}
+
+impl Spy {
+    fn counts(&self) -> lunix_gc::remote::ports::CollectorCounts {
+        *self.counts.lock().expect("counts")
+    }
+}
+
+mod spy_forward {
+    use super::Spy;
+    use lunix_format::{CommitSeq, SegId};
+    use lunix_gc::condemned::ObjectRef;
+    use lunix_gc::remote::config::RemoteConfig;
+    use lunix_gc::remote::epoch::{HighWaterMark, OrphanRule};
+    use lunix_gc::remote::gate::{Authority, Inputs};
+    use lunix_gc::remote::ports::{
+        Admit, CollectorCounts, Drained, Gone, KindAnswer, RemoteHalf, RemoteStats, SourceReads,
+        WindowFacts,
+    };
+    use lunix_gc::remote::vouch::MarkStart;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    impl RemoteHalf for Spy {
+        fn config(&self) -> RemoteConfig {
+            self.inner.config()
+        }
+        fn source_reads(&self) -> Arc<dyn SourceReads> {
+            self.inner.source_reads()
+        }
+        fn verify_source_ids(&self) -> bool {
+            self.inner.verify_source_ids()
+        }
+        fn authority(&self) -> Authority {
+            self.inner.authority()
+        }
+        fn orphan_rule(&self, m: HighWaterMark) -> Option<OrphanRule> {
+            self.inner.orphan_rule(m)
+        }
+        fn admit(&self, o: ObjectRef, i: &Inputs) -> Admit {
+            self.inner.admit(o, i)
+        }
+        fn token_epoch(&self) -> lunix_format::Epoch {
+            self.inner.token_epoch()
+        }
+        fn mark_start(&self, s: Duration) -> MarkStart {
+            self.inner.mark_start(s)
+        }
+        fn window(&self) -> Option<WindowFacts> {
+            self.inner.window()
+        }
+        fn commits_listed(&self) -> bool {
+            self.inner.commits_listed()
+        }
+        fn kinds_closed(&self) -> bool {
+            self.inner.kinds_closed()
+        }
+        fn commit_kind(&self, s: CommitSeq) -> KindAnswer {
+            self.inner.commit_kind(s)
+        }
+        fn forget_commit(&self, s: CommitSeq) {
+            self.inner.forget_commit(s);
+        }
+        fn cancel(&self, o: ObjectRef) {
+            self.inner.cancel(o);
+        }
+        fn settled_elsewhere(&self, o: ObjectRef) {
+            self.inner.settled_elsewhere(o);
+        }
+        fn drain(&self) -> Vec<Drained> {
+            self.inner.drain()
+        }
+        fn finish_segment(&self, s: SegId) -> lunix_iface::Result<u64> {
+            self.inner.finish_segment(s)
+        }
+        fn mark_stands(&self, o: ObjectRef) -> bool {
+            self.inner.mark_stands(o)
+        }
+        fn collector_counts(&self, c: CollectorCounts) {
+            *self.counts.lock().expect("counts") = c;
+        }
+        fn clear_mark(&self, o: ObjectRef) -> bool {
+            self.inner.clear_mark(o)
+        }
+        fn confirm_gone(&self, s: SegId) -> Gone {
+            self.inner.confirm_gone(s)
+        }
+        fn forget_scanned(&self, o: ObjectRef) {
+            self.inner.forget_scanned(o);
+        }
+        fn stats(&self) -> RemoteStats {
+            self.inner.stats()
+        }
+    }
+}
+
+/// `v` with a spy half over `fake` in place of its collector's half.
+fn spy_on(v: &mut Vol, fake: &Arc<Fake>) -> Arc<Spy> {
+    let spy = Arc::new(Spy {
+        inner: remote_common::half_over(fake, Duration::ZERO),
+        counts: std::sync::Mutex::new(Default::default()),
+    });
+    v.gc = Gc::new(Arc::new(v.store.clone()), v.cfg).with_remote(spy.clone());
+    spy
 }
 
 /// S14: a commit-kind thread that is gone is counted, fails the kind and asks
@@ -1628,6 +1774,7 @@ fn retry_gaps(v: &mut Vol) -> Vec<Duration> {
 #[test]
 fn kind_read_failure_backs_off() {
     let (mut v, fake) = idle_commit_vol();
+    let spy = spy_on(&mut v, &fake);
     let fail = |on: bool| {
         for seq in 0..=16 {
             fake.fail_kind(seq, on);
@@ -1642,6 +1789,11 @@ fn kind_read_failure_backs_off() {
     }
     let gaps = retry_gaps(&mut v);
     assert!(gaps.len() >= 3, "state exists: the retries go on: {gaps:?}");
+    let counted = spy.counts().kind_read_backoffs;
+    assert!(
+        counted >= u64::try_from(gaps.len()).expect("fits"),
+        "each put-off retry was published: {counted}"
+    );
     assert!(
         gaps.len() <= 14,
         "an idle hour made {} retries",
