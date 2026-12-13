@@ -121,7 +121,7 @@ fn opening_the_pass_reconciles_before_it_builds_the_policy() {
     assert!(inv.get(segs[0]).is_none() && inv.get(segs[1]).is_none());
     assert_eq!(ev.tracked(), 2);
     // And the door goes on from there.
-    ev.evict(u64::MAX).expect("pass");
+    ev.evict(u64::MAX, &|| true).expect("pass");
     assert!(!r.b.is_local(segs[0]) && !r.b.is_local(segs[1]));
     assert_evict_invariant(&r.b, &segs);
 }
@@ -141,7 +141,7 @@ fn the_segment_policy_is_every_local_segment_oldest_first_in_main() {
     // victim per batch, the oldest segment goes.
     let r = r.restart(f);
     let ev = r.c.evictor(&r.b, pass_cfg());
-    ev.evict(1).expect("pass");
+    ev.evict(1, &|| true).expect("pass");
     assert!(!r.b.is_local(segs[0]), "the oldest id goes first");
     for s in &segs[1..] {
         assert!(r.b.is_local(*s));
@@ -219,7 +219,7 @@ fn a_restart_keeps_the_evicted_segments_readable_and_the_invariant() {
         let segs = r.published(&f, 3);
         let hint = r.b.hint(segs[1], 0);
         let ev = r.c.evictor(&r.b, pass_cfg());
-        ev.evict(u64::MAX).expect("pass");
+        ev.evict(u64::MAX, &|| true).expect("pass");
         assert_eq!(assert_evict_invariant(&r.b, &segs), 3, "{f:?}");
         drop(ev);
         let r = r.restart(&f);
@@ -261,7 +261,7 @@ fn open_builds_the_policy_and_the_tracked_set_from_one_listing() {
     b.charge_segment(late);
     b.upload(late);
     assert_eq!(ev.tracked(), 1, "the late segment is not in the policy yet");
-    ev.evict(u64::MAX).expect("pass");
+    ev.evict(u64::MAX, &|| true).expect("pass");
     assert!(!b.is_local(first));
     assert!(!b.is_local(late), "the diff picked the late segment up");
 }

@@ -90,7 +90,7 @@ fn cell(f: &Fixture, batch: usize) {
         ..pass_cfg()
     };
     let pass = c.evictor(&b, cfg);
-    let Freed(freed) = pass.evict(u64::MAX).expect("the pass");
+    let Freed(freed) = pass.evict(u64::MAX, &|| true).expect("the pass");
     assert!(freed > 0, "{f:?}");
     let evicted: Vec<SegId> = segs.iter().copied().filter(|s| !b.is_local(*s)).collect();
     assert_eq!(
@@ -133,7 +133,9 @@ fn cell(f: &Fixture, batch: usize) {
     let seen = b.bucket.ops().len();
     let ce = CacheEvictor::new(b.tier.clone(), CacheConfig { batch_bytes: 1 }).expect("cache pass");
     let Freed(got) = ce
-        .evict(u64::MAX, &|| Ok(std::collections::BTreeSet::new()))
+        .evict(u64::MAX, &|| Ok(std::collections::BTreeSet::new()), &|| {
+            true
+        })
         .expect("slab pass");
     assert!(got > 0, "{f:?}: the slab pass freed something");
     assert!(ce.stats().evicted >= 4, "{f:?}");
@@ -147,7 +149,7 @@ fn cell(f: &Fixture, batch: usize) {
     // HEAD; the evicted ones are not tracked any more.
     let seen = b.bucket.ops().len();
     assert_eq!(
-        pass.evict(u64::MAX).expect("second pass"),
+        pass.evict(u64::MAX, &|| true).expect("second pass"),
         Freed(0),
         "{f:?}"
     );

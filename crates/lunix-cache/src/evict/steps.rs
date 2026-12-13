@@ -366,6 +366,18 @@ impl Evictor {
         false
     }
 
+    /// The guard's last look, asked by a pass immediately before an unlink
+    /// (steps and slices asked it once at their start). False when it refuses;
+    /// the cause is counted as a guard refusal, like the start-of-step one.
+    pub(super) fn permit(&self) -> bool {
+        if let Err(e) = self.guard.check() {
+            tracing::debug!(error = %e, "evict: the guard refused just before an unlink");
+            bump(&self.counters.refused_guard);
+            return false;
+        }
+        true
+    }
+
     /// The segments a retained local commit names: their sidecars stay.
     pub(super) fn keep(&self) -> Result<BTreeSet<SegId>> {
         self.segments.evidence().local_commit_segments()
@@ -395,7 +407,7 @@ impl Evictor {
             Urgency::Urgent => want.saturating_add(self.cache.batch_bytes()),
             Urgency::Normal => want.max(self.to_low()),
         };
-        self.cache.evict(need, &|| self.keep())
+        self.cache.evict(need, &|| self.keep(), &|| self.permit())
     }
 
     fn synced_step(&self, want: u64, urgency: Urgency) -> Result<Freed> {
@@ -413,7 +425,7 @@ impl Evictor {
             Urgency::Urgent => want,
             Urgency::Normal => want.max(self.to_low()),
         };
-        self.segments.evict(need)
+        self.segments.evict(need, &|| self.permit())
     }
 }
 

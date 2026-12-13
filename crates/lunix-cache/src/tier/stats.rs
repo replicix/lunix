@@ -115,6 +115,8 @@ counters! {
     evict_skipped_reset,
     /// Evictions stopped: the lease was not `Live`, or past `valid_until`.
     evict_skipped_lease,
+    /// Evictions stopped: the evictor's guard refused just before the unlink.
+    evict_skipped_guard,
     /// Evictions skipped: the bucket is not trusted (past the fence grace).
     evict_skipped_untrusted,
     /// Sidecar or inventory writes of an eviction that failed (the file stays).

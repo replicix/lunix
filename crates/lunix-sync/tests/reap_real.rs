@@ -587,7 +587,7 @@ fn the_evictor_skips_a_condemned_segment_and_a_restart_loses_the_mark_safely() {
     // In this tenure: the prep marked it; the pass takes the other one only.
     bed.tier.retire_cache(victim).expect("prep");
     assert!(bed.tier.is_condemned(victim));
-    let freed = evictor(&bed).evict(u64::MAX).expect("pass");
+    let freed = evictor(&bed).evict(u64::MAX, &|| true).expect("pass");
     assert!(freed.0 > 0, "state exists: the pass evicted something");
     assert!(bed.is_local(victim), "the condemned segment is not evicted");
     assert!(!bed.is_local(other), "the other segment was");
@@ -598,7 +598,7 @@ fn the_evictor_skips_a_condemned_segment_and_a_restart_loses_the_mark_safely() {
     assert_eq!(bed.tier.seed_delete_marks([victim]), 1);
     assert!(bed.tier.is_condemned(victim), "the seed is the mark again");
     evictor(&bed)
-        .evict(u64::MAX)
+        .evict(u64::MAX, &|| true)
         .expect("pass after the restart");
     assert!(
         bed.is_local(victim),

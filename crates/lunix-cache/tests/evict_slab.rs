@@ -107,7 +107,7 @@ fn evict_cache_accounts_by_file() {
         // Removing entries releases nothing until a file is empty: asking for
         // one file's worth frees exactly the first file.
         let need = PER_FILE * r.e + FH;
-        let Freed(got) = ce.evict(need, &no_sidecars).expect("pass");
+        let Freed(got) = ce.evict(need, &no_sidecars, &|| true).expect("pass");
         assert!(got >= need, "{f:?}: {got} < {need}");
         assert_eq!(r.cache_used(), used - got, "{f:?}: the ledger gave it back");
         // The six entries of the oldest file are 6E, short of the file with
@@ -135,7 +135,7 @@ fn forced_reclaim_gets_bytes_from_files_that_stay_above_a_quarter() {
     }
     let need = 4 * r.e;
     let used = r.cache_used();
-    let Freed(got) = ce.evict(need, &no_sidecars).expect("pass");
+    let Freed(got) = ce.evict(need, &no_sidecars, &|| true).expect("pass");
     let st = ce.stats();
     assert!(got >= need, "released {got}, wanted {need}");
     assert_eq!(r.cache_used(), used - got);
@@ -168,7 +168,10 @@ fn forced_reclaim_waits_for_the_removed_bytes_to_reach_need() {
     assert_eq!(ce.tracked(), 0);
     let rewrites = r.slab().stats().rewrites;
     let used = r.cache_used();
-    assert_eq!(ce.evict(10 * r.e, &no_sidecars).expect("pass"), Freed(0));
+    assert_eq!(
+        ce.evict(10 * r.e, &no_sidecars, &|| true).expect("pass"),
+        Freed(0)
+    );
     assert_eq!(ce.stats().forced_steps, 0);
     assert_eq!(r.slab().stats().rewrites, rewrites, "nothing was copied");
     assert_eq!(r.cache_used(), used);
@@ -188,7 +191,10 @@ fn evict_cache_frees_nothing_while_the_bucket_is_untrusted() {
         "the fixture is distrusted"
     );
     let used = r.cache_used();
-    assert_eq!(ce.evict(u64::MAX, &no_sidecars).expect("pass"), Freed(0));
+    assert_eq!(
+        ce.evict(u64::MAX, &no_sidecars, &|| true).expect("pass"),
+        Freed(0)
+    );
     assert_eq!(ce.stats().refused_untrusted, 1);
     assert_eq!(ce.stats().evicted, 0);
     assert_eq!(r.slab().stats().entries, 18);
@@ -217,7 +223,7 @@ fn sidecars_do_not_outgrow_the_cache() {
         c.put_full(1, &segs[2..3]);
         b.auth.set_published(Some(CommitSeq(1)), None);
         let pass = c.evictor(&b, pass_cfg());
-        pass.evict(u64::MAX).expect("evict the segments");
+        pass.evict(u64::MAX, &|| true).expect("evict the segments");
         let sidecars = b.tier.sidecars().expect("sidecars");
         assert_eq!(sidecars.ids().len(), 4, "{f:?}: one forced sidecar each");
         let side_bytes = sidecars.stats().bytes;
@@ -228,7 +234,7 @@ fn sidecars_do_not_outgrow_the_cache() {
         let ce = CacheEvictor::new(b.tier.clone(), CacheConfig { batch_bytes: 1 }).expect("ev");
         let ev = c.evidence(&b);
         let Freed(got) = ce
-            .evict(u64::MAX, &|| ev.local_commit_segments())
+            .evict(u64::MAX, &|| ev.local_commit_segments(), &|| true)
             .expect("pass");
         assert_eq!(sidecars.ids(), vec![segs[2]], "{f:?}: the named one stays");
         assert_eq!(got, side_bytes - sidecars.stats().bytes, "{f:?}");
@@ -263,7 +269,7 @@ fn sidecars_do_not_outgrow_the_cache() {
         );
         let dropped = ce.stats().sidecars_dropped;
         assert_eq!(
-            ce.evict(u64::MAX, &|| ev.local_commit_segments())
+            ce.evict(u64::MAX, &|| ev.local_commit_segments(), &|| true)
                 .expect("pass"),
             Freed(0),
             "{f:?}"
@@ -277,7 +283,7 @@ fn sidecars_do_not_outgrow_the_cache() {
         assert!(results.iter().all(|(_, r)| r.is_ok()), "{f:?}: {results:?}");
         assert!(!b.is_local(live), "{f:?}: unlinked");
         let Freed(got) = ce
-            .evict(u64::MAX, &|| ev.local_commit_segments())
+            .evict(u64::MAX, &|| ev.local_commit_segments(), &|| true)
             .expect("second pass");
         assert!(got > 0, "{f:?}: the sidecar is reclaimable now");
         assert!(!sidecars.ids().contains(&live), "{f:?}: and was dropped");
@@ -300,9 +306,11 @@ fn a_failing_keep_does_not_lose_the_released_bytes() {
     let ce = r.evictor(2 * r.e);
     let files_before = r.slab().stats().file_bytes;
     let Freed(got) = ce
-        .evict(u64::MAX, &|| {
-            Err(lunix_iface::Error::Invalid { why: "test keep" })
-        })
+        .evict(
+            u64::MAX,
+            &|| Err(lunix_iface::Error::Invalid { why: "test keep" }),
+            &|| true,
+        )
         .expect("the bytes released are reported, not the error");
     let files_after = r.slab().stats().file_bytes;
     assert!(got > 0, "the slab released files");
@@ -358,7 +366,7 @@ fn the_forced_copy_stays_proportional_to_the_batch_with_realistic_files() {
     let before = b.space.snapshot().by_kind[SpaceKind::Cache.index()];
     let mut released = 0;
     for _ in 0..10 {
-        released += ce.evict(BATCH, &no_sidecars).expect("slice").0;
+        released += ce.evict(BATCH, &no_sidecars, &|| true).expect("slice").0;
     }
     let after = b.space.snapshot().by_kind[SpaceKind::Cache.index()];
     assert_eq!(before - after, released, "the ledger agrees");
@@ -394,10 +402,88 @@ fn adopting_the_slab_keeps_what_the_events_already_announced() {
     ce.inserted(key(4), r.e, Origin::Prefetch);
     ce.adopt_slab();
     assert_eq!(ce.tracked(), 18, "adopted without a duplicate");
-    ce.evict(r.e, &no_sidecars).expect("pass");
+    ce.evict(r.e, &no_sidecars, &|| true).expect("pass");
     assert!(
         !r.slab().contains(&key(5)),
         "the announced prefetch went first"
     );
     assert!(r.slab().contains(&key(0)));
+}
+
+#[test]
+fn the_permit_is_asked_before_every_forced_step() {
+    // Fable runF S7: with a permit that allows `k` asks, the pass reclaims
+    // at most `k` files (each plain or forced step is one ask) and stops at
+    // the first refusal, for every `k` up to what the free pass asks.
+    let f = &cells()[0];
+    let run = |allow: usize| {
+        let r = rig(f);
+        r.fill(18);
+        let ce = r.evictor(2 * r.e);
+        for i in 0..18 {
+            if i % 6 < 3 {
+                ce.slab_hit(&key(i));
+            }
+        }
+        let asked = std::sync::atomic::AtomicUsize::new(0);
+        let permit = || asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < allow;
+        ce.evict(4 * r.e, &no_sidecars, &permit).expect("pass");
+        let st = ce.stats();
+        (
+            asked.load(std::sync::atomic::Ordering::SeqCst),
+            st.plain_steps + st.forced_steps,
+            st.forced_steps,
+        )
+    };
+    let (total, steps, forced) = run(usize::MAX);
+    // One ask per plain or forced step and one per idle plain step: a forced
+    // step that does not ask lowers the count.
+    assert_eq!(
+        total, 7,
+        "asks of the free pass ({steps} steps, {forced} forced)"
+    );
+    assert!(
+        forced >= 1 && steps >= 1,
+        "the free pass forces: {steps} {forced}"
+    );
+    for allow in 0..=total {
+        let (asked, steps, _) = run(allow);
+        assert!(asked <= allow + 1, "allow {allow}: asked again after a no");
+        assert!(
+            steps <= u64::try_from(allow).expect("small"),
+            "allow {allow}: {steps} reclaim steps without a permit each"
+        );
+    }
+}
+
+#[test]
+fn a_refusing_permit_drops_no_sidecar() {
+    // Fable runF S7: the sidecar removals are ask-guarded too.
+    let f = &cells()[0];
+    let run = |allow: usize| {
+        let dir = scratch();
+        let b = EvictBed::new(f, &dir.path().join("vol"), Arc::new(MemDisk::new()));
+        let c = Commits::new();
+        for i in 1..=3 {
+            let s = b.seal(f, i, 2);
+            b.upload(s);
+        }
+        c.evictor(&b, pass_cfg())
+            .evict(u64::MAX, &|| true)
+            .expect("evict the segments");
+        let sidecars = b.tier.sidecars().expect("sidecars");
+        assert_eq!(sidecars.ids().len(), 3, "one forced sidecar each");
+        let ce = CacheEvictor::new(b.tier.clone(), CacheConfig { batch_bytes: 1 }).expect("ev");
+        let asked = std::sync::atomic::AtomicUsize::new(0);
+        ce.evict(u64::MAX, &no_sidecars, &|| {
+            asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < allow
+        })
+        .expect("pass");
+        (3 - sidecars.ids().len(), ce.stats().sidecars_dropped)
+    };
+    // The empty slab asks once for its plain step; each sidecar asks once.
+    assert_eq!(run(usize::MAX), (3, 3));
+    assert_eq!(run(0), (0, 0));
+    assert_eq!(run(1), (0, 0), "only the plain step was allowed");
+    assert_eq!(run(2), (1, 1));
 }

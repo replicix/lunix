@@ -87,6 +87,9 @@ pub enum Skip {
     Reset,
     /// The lease is not `Live` or its clock is at or past `valid_until`.
     Lease,
+    /// The caller's permit (the evictor's guard) refused just before the
+    /// unlink: this segment and the rest of the batch keep their files.
+    Guard,
     /// A host error on this segment alone (its size, its sidecar). The rest
     /// of the batch went on.
     Io,
@@ -321,6 +324,7 @@ impl TieredSegments {
             Skip::Condemned => bump(&c.evict_skipped_condemned),
             Skip::Reset => bump(&c.evict_skipped_reset),
             Skip::Lease => bump(&c.evict_skipped_lease),
+            Skip::Guard => bump(&c.evict_skipped_guard),
             Skip::Io => bump(&c.evict_skipped_io),
             Skip::Unproven => bump(&c.evict_skipped_unproven),
             Skip::NoRecord => bump(&c.evict_skipped_no_record),
@@ -515,19 +519,43 @@ impl TieredSegments {
         })
     }
 
+    /// [`evict_commit_permitted`](Self::evict_commit_permitted) with a permit
+    /// that always says yes: the door's own seam, for callers that have no
+    /// guard. The evictor never uses it.
+    pub fn evict_commit(&self, batch: PreparedBatch) -> Vec<(SegId, Result<EvictOutcome>)> {
+        self.evict_commit_permitted(batch, &|| true)
+    }
+
     /// Steps 6 to 9: unlinks what [`evict_prepare`](Self::evict_prepare)
     /// made durable, one segment at a time. One result per segment of the
     /// batch (the preparation's skips first).
-    pub fn evict_commit(&self, batch: PreparedBatch) -> Vec<(SegId, Result<EvictOutcome>)> {
+    ///
+    /// `permit` is asked immediately before each unlink (the proof and the
+    /// HEADs lie some time behind). Once it says no, nothing more is unlinked
+    /// and the rest of the batch is `Skipped(Guard)`. It must be cheap and
+    /// take no lock the tier holds (it runs outside the persist gate).
+    pub fn evict_commit_permitted(
+        &self,
+        batch: PreparedBatch,
+        permit: &dyn Fn() -> bool,
+    ) -> Vec<(SegId, Result<EvictOutcome>)> {
         let core = &self.shared.core;
         let mut out: Vec<(SegId, Result<EvictOutcome>)> = batch
             .skipped
             .iter()
             .map(|(seg, why)| (*seg, Ok(EvictOutcome::Skipped(*why))))
             .collect();
+        let mut refused = false;
         for ready in batch.ready {
             let seg = ready.ticket.seg;
             crashpoint!("evict.before_unlink");
+            // The last look before the unlink; a refusal ends the batch.
+            refused = refused || !permit();
+            if refused {
+                self.count_skip(Skip::Guard);
+                out.push((seg, Ok(EvictOutcome::Skipped(Skip::Guard))));
+                continue;
+            }
             // A read guard across the checks and the unlink: it excludes the
             // bump of `delete` and the whole of `reset`, and does not stall
             // the persist steps of readers for the length of an unlink.
