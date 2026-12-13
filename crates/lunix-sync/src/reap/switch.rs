@@ -525,7 +525,9 @@ impl RemoteHalf for SwitchHalf {
         let Some(a) = self.current() else {
             return MarkStart::Before;
         };
-        if started < a.confirmed_at {
+        // A mark that began at the very instant of the confirm is `Before`:
+        // that is the safe side, it vouches for and admits nothing.
+        if started <= a.confirmed_at {
             return MarkStart::Before;
         }
         let verdict = a.set.half.mark_start(started);

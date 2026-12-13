@@ -469,8 +469,43 @@ fn the_confirm_instant_is_never_earlier_than_the_sets() {
     clock.advance(Duration::from_secs(500));
     assert_eq!(
         sw.mark_start(clock.monotonic()),
+        MarkStart::Before,
+        "a mark that began at the confirm instant"
+    );
+    clock.advance(Duration::from_millis(1));
+    assert_eq!(
+        sw.mark_start(clock.monotonic()),
         MarkStart::AfterEpochConfirmed
     );
+}
+
+/// A mark that began exactly at the half's confirm instant is `Before` (lead
+/// ruling: the safe side); one tick later it is after.
+#[test]
+fn a_mark_at_the_confirm_instant_is_before() {
+    let (clock, sw, d) = rig();
+    clock.advance(Duration::from_secs(10));
+    let f = Fake::new(&d);
+    sw.arm(set(&f, Duration::ZERO)).expect("arms");
+    assert!(sw.ports().is_some(), "the collector adopts it");
+    let at = sw.confirmed_at().expect("adopted");
+    assert_eq!(sw.mark_start(at), MarkStart::Before, "equal to the confirm");
+    assert_eq!(
+        f.calls
+            .lock()
+            .expect("calls")
+            .iter()
+            .filter(|c| *c == "mark_start")
+            .count(),
+        0,
+        "the half is not asked"
+    );
+    assert_eq!(
+        sw.mark_start(at + Duration::from_nanos(1)),
+        MarkStart::AfterEpochConfirmed,
+        "one tick after the confirm"
+    );
+    assert_eq!(sw.marks_after(), 1);
 }
 
 #[test]
