@@ -82,6 +82,17 @@ const AMBIGUOUS_BACKOFF: Duration = Duration::from_secs(1);
 /// How often a backoff looks at the cancel flag.
 const BACKOFF_SLICE: Duration = Duration::from_millis(100);
 
+/// The longest the add itself runs on its own bounds: the hold budget (half
+/// the volume's full timeout, set in `add_on`) and the backoffs of the
+/// ambiguous retries (1 + 2 + 4 s). The control server's reply bound adds its
+/// margin to this.
+pub(crate) fn add_own_bound(full_timeout: Duration) -> Duration {
+    let backoffs = (0..AMBIGUOUS_RETRIES).fold(Duration::ZERO, |sum, i| {
+        sum.saturating_add(AMBIGUOUS_BACKOFF.saturating_mul(2u32.saturating_pow(i)))
+    });
+    (full_timeout / 2).saturating_add(backoffs)
+}
+
 impl Daemon {
     // ------------------------------------------------------------ mode
 

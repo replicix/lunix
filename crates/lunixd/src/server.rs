@@ -184,8 +184,101 @@ pub fn is_long_call(call: &lunix_iface::ctl::Request) -> bool {
     }
 }
 
-/// Runs a call on its own thread, bounded by the configured timeout (a long
-/// call is not: see below).
+/// How long the reply to a call may take (design 2.1, S8; run J carry).
+///
+/// An ordinary call: `call_timeout_ms`. A long call that has its own bound:
+/// that bound plus `call_timeout_ms` as the margin, so a wait that is set to
+/// an hour is not cut off at ten minutes, and a call whose bound is wrong or
+/// whose step hangs still gets an answer. `None`: no reply bound, only the
+/// client's hang-up ends the wait (a gc pass, which lasts at least its grace
+/// and ends on a detach or a quiesce).
+///
+/// The own bounds: an attach, its `--wait`; a detach, the engine-quiesce
+/// watchdog (the larger of the explicit `timeouts.engine_ms` and the detach
+/// bound, which the config check keeps in step); a backend add, its hold
+/// budget and retry backoffs; an import, none of its own (every call it makes
+/// is bounded by the client's caps), so the margin alone.
+pub fn reply_bound(
+    call: &lunix_iface::ctl::Request,
+    cfg: &crate::config::DaemonConfig,
+) -> Option<Duration> {
+    use lunix_iface::ctl::Request;
+    let margin = cfg.call_timeout;
+    let own = match call {
+        Request::Gc(g) if !g.dry_run => return None,
+        Request::Attach(a) => a.wait_ms.map_or(Duration::ZERO, Duration::from_millis),
+        Request::Detach(_) => {
+            let bound = cfg.remote.detach_bound().unwrap_or(Duration::MAX);
+            cfg.remote.engine_timeout.map_or(bound, |t| t.max(bound))
+        }
+        Request::BackendAdd(_) => crate::daemon::add_own_bound(cfg.full_timeout),
+        Request::VolumeImport(_) => Duration::ZERO,
+        Request::Gc(_)
+        | Request::Ping
+        | Request::VolumeCreate(_)
+        | Request::VolumeList
+        | Request::VolumeStatus(_)
+        | Request::Resize(_)
+        | Request::Space(_)
+        | Request::QuiesceAll
+        | Request::GcStatus(_)
+        | Request::BackendList(_)
+        | Request::Mode(_) => return Some(margin),
+    };
+    Some(own.saturating_add(margin))
+}
+
+/// What ended the wait for a call's reply.
+#[derive(Debug, PartialEq, Eq)]
+enum Waited<T> {
+    Reply(T),
+    /// The reply bound passed; the call goes on in the daemon.
+    TimedOut,
+    /// The client hung up; the call goes on in the daemon.
+    PeerGone,
+    /// The call's thread ended without an answer (a panic).
+    Died,
+}
+
+/// Waits for the reply of a call: until `bound` (none: for ever), looking at
+/// the client every [`PEER_POLL`] for a call that has no ordinary timeout. An
+/// ordinary call is not tied to its client's presence (the answer is just
+/// lost), as before.
+fn wait_reply<T>(
+    rx: &mpsc::Receiver<T>,
+    bound: Option<Duration>,
+    watch_peer: bool,
+    peer_gone: &dyn Fn() -> bool,
+) -> Waited<T> {
+    let end = bound.and_then(|b| std::time::Instant::now().checked_add(b));
+    loop {
+        let slice = match end {
+            Some(end) => {
+                let left = end.saturating_duration_since(std::time::Instant::now());
+                if left.is_zero() {
+                    return Waited::TimedOut;
+                }
+                if watch_peer {
+                    left.min(PEER_POLL)
+                } else {
+                    left
+                }
+            }
+            None => PEER_POLL,
+        };
+        match rx.recv_timeout(slice) {
+            Ok(r) => return Waited::Reply(r),
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if watch_peer && peer_gone() {
+                    return Waited::PeerGone;
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => return Waited::Died,
+        }
+    }
+}
+
+/// Runs a call on its own thread and waits for its reply by [`reply_bound`].
 fn run_call(
     daemon: &Arc<Daemon>,
     peer: Peer,
@@ -197,14 +290,12 @@ fn run_call(
     if matches!(frame.call, lunix_iface::ctl::Request::QuiesceAll) {
         return daemon.handle(peer, frame.call);
     }
-    let timeout = daemon.config().call_timeout;
-    // A long call (`is_long_call`) is not cut off by the call timeout. A gc
-    // pass lasts at least its grace plus a rate-limited compaction and ends
-    // at once when the volume is detached or quiesced; an attach, a detach,
-    // an add and an import carry their own bounds and cancel flags. This
-    // thread stops waiting when the client hangs up; the call thread then
-    // finishes the call, which is bounded and ends on a quiesce.
-    let bounded = !is_long_call(&frame.call);
+    // A long call (`is_long_call`) leaves the ordinary timeout for its own
+    // bound plus a margin (`reply_bound`). A call past its bound gets an error
+    // reply and goes on in the daemon, which is bounded and ends on a quiesce;
+    // this thread also stops waiting when the client hangs up.
+    let bound = reply_bound(&frame.call, daemon.config());
+    let long = is_long_call(&frame.call);
     let (tx, rx) = mpsc::channel();
     let d = Arc::clone(daemon);
     let spawned = std::thread::Builder::new()
@@ -221,35 +312,32 @@ fn run_call(
             After::Continue,
         );
     }
-    if bounded {
-        return match rx.recv_timeout(timeout) {
-            Ok(r) => r,
-            Err(_) => (
-                Err(CtlError::new(
-                    ErrorCode::Internal,
-                    format!(
-                        "the call did not finish within {} ms; it may still complete",
-                        timeout.as_millis()
-                    ),
-                )),
-                After::Continue,
-            ),
-        };
-    }
-    loop {
-        match rx.recv_timeout(PEER_POLL) {
-            Ok(r) => return r,
-            Err(mpsc::RecvTimeoutError::Timeout) if !peer_gone(stream) => {}
-            Err(_) => {
-                return (
-                    Err(CtlError::new(
-                        ErrorCode::Internal,
-                        "the client hung up; the call goes on in the daemon",
-                    )),
-                    After::Continue,
-                )
-            }
-        }
+    match wait_reply(&rx, bound, long, &|| peer_gone(stream)) {
+        Waited::Reply(r) => r,
+        Waited::TimedOut => (
+            Err(CtlError::new(
+                ErrorCode::Internal,
+                format!(
+                    "the call did not finish within {} ms; it may still complete",
+                    bound.map_or(0, |b| b.as_millis())
+                ),
+            )),
+            After::Continue,
+        ),
+        Waited::Died => (
+            Err(CtlError::new(
+                ErrorCode::Internal,
+                "the call ended without an answer",
+            )),
+            After::Continue,
+        ),
+        Waited::PeerGone => (
+            Err(CtlError::new(
+                ErrorCode::Internal,
+                "the client hung up; the call goes on in the daemon",
+            )),
+            After::Continue,
+        ),
     }
 }
 
@@ -376,7 +464,10 @@ mod tests {
         Request, VolumeImport,
     };
 
-    use super::is_long_call;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    use super::{is_long_call, reply_bound, wait_reply, Waited};
 
     fn name() -> NameParam {
         NameParam { name: "v".into() }
@@ -436,5 +527,112 @@ mod tests {
         for r in &short {
             assert!(!is_long_call(r), "{r:?} is bounded");
         }
+    }
+
+    fn cfg() -> crate::config::DaemonConfig {
+        crate::config::DaemonConfig::default()
+    }
+
+    /// Run J carry (design 2.1, S8): every long call has a reply bound made
+    /// of its own bound and the call timeout as margin; a gc pass has none.
+    #[test]
+    fn long_calls_have_a_reply_bound_from_their_own_bound() {
+        let c = cfg();
+        let margin = c.call_timeout;
+        let attach = |wait_ms| {
+            Request::Attach(Attach {
+                wait_ms,
+                ..Attach::default()
+            })
+        };
+        assert_eq!(reply_bound(&attach(None), &c), Some(margin));
+        assert_eq!(
+            reply_bound(&attach(Some(3_600_000)), &c),
+            Some(margin + Duration::from_secs(3600)),
+            "an hour of --wait outlives the ordinary timeout"
+        );
+        // Detach: the 245 s detach bound of the defaults, then more with an
+        // explicit engine timeout above it, never less.
+        assert_eq!(
+            reply_bound(&Request::Detach(Detach::from(name())), &c),
+            Some(margin + Duration::from_secs(245))
+        );
+        let mut big = cfg();
+        big.remote.engine_timeout = Some(Duration::from_secs(900));
+        assert_eq!(
+            reply_bound(&Request::Detach(Detach::from(name())), &big),
+            Some(margin + Duration::from_secs(900))
+        );
+        // The add: half the full timeout plus 1 + 2 + 4 s of backoff.
+        let add = Request::BackendAdd(BackendAdd {
+            name: "v".into(),
+            url: "s3://b/p".into(),
+            id: "main".into(),
+            role: BackendRole::Authority,
+            keep_store: false,
+            ack_plain: false,
+            accept_warnings: false,
+        });
+        assert_eq!(
+            reply_bound(&add, &c),
+            Some(margin + c.full_timeout / 2 + Duration::from_secs(7))
+        );
+        let import = Request::VolumeImport(VolumeImport {
+            name: "v".into(),
+            url: "s3://b/p".into(),
+            dir: "/d".into(),
+            backend: None,
+            credential: None,
+            force: false,
+        });
+        assert_eq!(reply_bound(&import, &c), Some(margin));
+        let gc = |dry_run| {
+            Request::Gc(GcRequest {
+                name: "v".into(),
+                dry_run,
+                remote_scan: false,
+            })
+        };
+        assert_eq!(reply_bound(&gc(false), &c), None);
+        assert_eq!(reply_bound(&gc(true), &c), Some(margin));
+        assert_eq!(reply_bound(&Request::Ping, &c), Some(margin));
+        // Every call that is long has a bound, bar the gc pass.
+        for r in [&attach(None), &add, &import] {
+            assert!(is_long_call(r) && reply_bound(r, &c).is_some());
+        }
+    }
+
+    /// A call that never answers ends at its bound, and a long call whose
+    /// client left ends at the next look at the client.
+    #[test]
+    fn the_wait_for_a_reply_ends_at_its_bound() {
+        let (tx, rx) = mpsc::channel::<u8>();
+        let t0 = std::time::Instant::now();
+        assert_eq!(
+            wait_reply(&rx, Some(Duration::from_millis(150)), true, &|| false),
+            Waited::TimedOut
+        );
+        let took = t0.elapsed();
+        assert!(
+            took >= Duration::from_millis(150) && took < Duration::from_secs(20),
+            "{took:?}"
+        );
+        assert_eq!(
+            wait_reply(&rx, Some(Duration::from_millis(50)), false, &|| true),
+            Waited::TimedOut,
+            "an ordinary call does not look at the client"
+        );
+        tx.send(7).expect("send");
+        assert_eq!(
+            wait_reply(&rx, Some(Duration::from_secs(60)), true, &|| false),
+            Waited::Reply(7)
+        );
+        // No bound: only the client's leaving ends it.
+        assert_eq!(wait_reply(&rx, None, true, &|| true), Waited::PeerGone);
+        drop(tx);
+        assert_eq!(
+            wait_reply(&rx, Some(Duration::from_secs(60)), true, &|| false),
+            Waited::Died
+        );
     }
 }

@@ -884,3 +884,57 @@ fn shutdown_during_add_does_not_hang() {
         "nothing was written before the stop"
     );
 }
+
+/// Run J carry: a long call has a reply bound (its own bound plus the call
+/// timeout), so an add stuck inside a hung bucket call is answered, typed and
+/// with the bound named, and the call goes on in the daemon until it ends.
+#[test]
+fn a_long_call_past_its_bound_gets_a_reply() {
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (go_tx, go_rx) = std::sync::mpsc::channel();
+    let gate = Arc::new(Gate {
+        entered: entered_tx,
+        go: std::sync::Mutex::new(go_rx),
+    });
+    let g = Arc::clone(&gate);
+    let fx = fixture_full(
+        "e-add-bound",
+        CryptoMode::Integrity,
+        |c| {
+            c.call_timeout = Duration::from_secs(1);
+            c.full_timeout = Duration::from_secs(1);
+        },
+        move |inner| Arc::new(Gated { inner, gate: g }),
+    );
+    let sock = fx.scratch.path().join("ctl.sock");
+    let listener = lunixd::server::bind(&sock, None).expect("bind");
+    let d = Arc::clone(&fx.daemon);
+    let server = std::thread::spawn(move || lunixd::server::run(d, listener, |_| {}));
+    let mut adding = connect(&sock);
+    let t0 = Instant::now();
+    send(&mut adding, 1, add_req(|_| {}));
+    entered_rx
+        .recv_timeout(Duration::from_secs(30))
+        .expect("the add reached the doctor");
+    // 1 s margin + 0.5 s hold budget + 1 + 2 + 4 s of retries.
+    let reply = receive(&mut adding, Duration::from_secs(30));
+    let e = reply.expect_err("the bound passed");
+    let took = t0.elapsed();
+    assert_eq!(e.code, ErrorCode::Internal, "{e:?}");
+    assert!(
+        e.message.contains("8500 ms"),
+        "the bound is named: {}",
+        e.message
+    );
+    assert!(
+        took >= Duration::from_millis(8_000),
+        "not before the bound: {took:?}"
+    );
+    // The add is still in the daemon: let it go and end the daemon.
+    go_tx.send(()).expect("let the doctor answer");
+    let d = Arc::clone(&fx.daemon);
+    let quiesce = std::thread::spawn(move || d.quiesce_all().0);
+    quiesce.join().expect("quiesce thread").expect("quiesce");
+    let code = server.join().expect("server thread").expect("server");
+    assert_eq!(code, 0);
+}
