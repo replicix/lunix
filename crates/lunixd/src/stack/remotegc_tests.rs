@@ -181,7 +181,10 @@ fn a_held_delete_leaves_the_lease_to_expire() {
         .iter()
         .any(|h| h.kind == OpKind::Delete)
     {
-        assert!(t0.elapsed() < Duration::from_secs(30), "no DELETE was parked");
+        assert!(
+            t0.elapsed() < Duration::from_secs(30),
+            "no DELETE was parked"
+        );
         std::thread::sleep(Duration::from_millis(5));
     }
     quiesce_release(&a.stack);

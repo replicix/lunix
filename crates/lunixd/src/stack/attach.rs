@@ -436,10 +436,9 @@ pub(super) fn open_remote(c: &RemoteCtx<'_>) -> Result<Remote, StackError> {
         .map_err(|e| invalid(e.to_string()))?;
     // The one grace of the tier and the half; unarmed, the half already runs
     // the remote grace regime.
-    let config = r
-        .gc
-        .config()
-        .map_err(|e| invalid(format!("the remote GC settings: {e}")))?;
+    let config =
+        r.gc.config()
+            .map_err(|e| invalid(format!("the remote GC settings: {e}")))?;
     let half = lunix_sync::reap::switch::SwitchHalf::new(config, Arc::clone(c.clock));
     Ok(Remote {
         shared: Arc::new(RemoteShared::new(

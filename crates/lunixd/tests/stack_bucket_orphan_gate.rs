@@ -915,7 +915,8 @@ fn start_tenure(
     );
     let fulls = local_fulls(st);
     let floor = OpenFloor::new(obj(high_water(&fulls) + 1));
-    let real_confirm = clock.monotonic();
+    // The attach's own EPOCH confirm instant (review m16g H2), not a later read.
+    let real_confirm = a.confirmed_at;
     let confirmed_at = match behaviour {
         Behaviour::Real => real_confirm,
         Behaviour::NeverAdmits => clock.monotonic() + Duration::from_secs(86_400 * 30),
@@ -1191,7 +1192,10 @@ fn assert_after_marks(
     window: &[CommitSeq],
     want: &[u8],
 ) {
-    assert!(!tb.deletes().contains(&tk.to_owned()), "T was deleted in the bucket");
+    assert!(
+        !tb.deletes().contains(&tk.to_owned()),
+        "T was deleted in the bucket"
+    );
     assert!(!delete_attempted(&tb.ops(), tk), "a DELETE of T was sent");
     // The reaper deletes with one single-key DELETE per object (the backend
     // has no batch call), and a single DELETE logs its key whether or not it
@@ -1447,7 +1451,12 @@ fn daemon_tenure(
             std::thread::sleep(Duration::from_millis(2));
         }
     };
-    with_clock(&clock, Duration::from_secs(1), "the half's arming", warm_wait);
+    with_clock(
+        &clock,
+        Duration::from_secs(1),
+        "the half's arming",
+        warm_wait,
+    );
     // (H1) The path was taken: the daemon's steps ran in the by-hand order and
     // the half was unarmed at every step before the last.
     let steps = trace.lock().expect("trace").clone();
@@ -1508,10 +1517,7 @@ fn daemon_tenure(
         let dead_sent = |tb: &lunixd::testsupport::TestBucket| {
             let me = host.id().name();
             tb.ops().iter().any(|r| {
-                *r.handle == *me.as_str()
-                    && r.applied
-                    && r.kind == OpKind::Delete
-                    && r.key == dk
+                *r.handle == *me.as_str() && r.applied && r.kind == OpKind::Delete && r.key == dk
             })
         };
         while !dead_sent(tb)
@@ -1540,7 +1546,7 @@ fn daemon_tenure(
             && r.applied
             && match r.kind {
                 OpKind::Delete => r.key == dk,
-                OpKind::DeleteBatch => r.applied_keys.iter().any(|k| *k == dk),
+                OpKind::DeleteBatch => r.applied_keys.contains(&dk),
                 _ => false,
             }
     });

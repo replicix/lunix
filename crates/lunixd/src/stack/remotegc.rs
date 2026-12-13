@@ -27,6 +27,7 @@
 //! warmer (`Warmer`) and the reaper (`Reaper`). After the reaper's stop ran
 //! idle nothing in the process can send a bucket DELETE.
 
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -213,6 +214,9 @@ struct Ctx {
     hooks: HalfHooks,
     voldir: std::path::PathBuf,
     reapers: Arc<Mutex<Vec<Arc<Reaper>>>>,
+    /// The reaper's stop is registered (once per tenure, before the first
+    /// reaper starts).
+    reaper_stop: std::sync::atomic::AtomicBool,
     warmer: Arc<Mutex<Option<Warmer>>>,
     cancel: Arc<Cancel>,
 }
@@ -330,7 +334,9 @@ fn warm(c: &Ctx, _: &PassFloor) -> Result<WarmDone, Stop> {
 
 fn inventory(c: &Ctx, _: &WarmDone) -> Result<Inventory, Stop> {
     c.check()?;
-    c.tier.rebuild_inventory_now().map_err(failed("inventory"))?;
+    c.tier
+        .rebuild_inventory_now()
+        .map_err(failed("inventory"))?;
     c.trace("inventory");
     Ok(Inventory(()))
 }
@@ -403,6 +409,8 @@ fn build_set(c: &Ctx, scanner: &Arc<Scanner>, r: Roots) -> Result<RemoteSet, Sto
         Arc::clone(scanner),
     ));
     let dir: Arc<dyn VolumeDir> = Arc::new(c.store.clone());
+    // The stop is registered before the first reaper thread starts.
+    register_reaper_stop(c)?;
     let reaper = Arc::new(
         Reaper::builder(
             c.uuid,
@@ -417,14 +425,12 @@ fn build_set(c: &Ctx, scanner: &Arc<Scanner>, r: Roots) -> Result<RemoteSet, Sto
         .map_err(|e| {
             Stop::Failed(
                 "reaper",
-                Error::Io(std::io::Error::other(format!("the reaper did not build: {e}"))),
+                Error::Io(std::io::Error::other(format!(
+                    "the reaper did not build: {e}"
+                ))),
             )
         })?,
     );
-    // The stop is registered in the call that started the worker; one
-    // registration serves every reaper of the tenure (a rebuild adds to the
-    // list the step walks).
-    register_reaper(c, &reaper)?;
     let wiring = HalfWiring {
         config: c.settings.config().map_err(|e| {
             Stop::Failed(
@@ -453,7 +459,9 @@ fn build_set(c: &Ctx, scanner: &Arc<Scanner>, r: Roots) -> Result<RemoteSet, Sto
     let half = build_half(&*c.index, wiring).map_err(|e| {
         Stop::Failed(
             "half",
-            Error::Io(std::io::Error::other(format!("the half did not build: {e}"))),
+            Error::Io(std::io::Error::other(format!(
+                "the half did not build: {e}"
+            ))),
         )
     })?;
     let commits: Arc<dyn CommitStore> = Arc::new(RemoteCommits::new(
@@ -461,11 +469,12 @@ fn build_set(c: &Ctx, scanner: &Arc<Scanner>, r: Roots) -> Result<RemoteSet, Sto
         scanner.clone() as Arc<dyn ScannedCommits>,
         r.cached.clone() as Arc<dyn BucketCommits>,
     ));
-    let packs: Arc<dyn PackStore> =
-        Arc::new(RemotePacks::new(
-            c.pack_store.clone(),
-            scanner.clone() as Arc<dyn ScannedPacks>,
-        ));
+    let packs: Arc<dyn PackStore> = Arc::new(RemotePacks::new(
+        c.pack_store.clone(),
+        scanner.clone() as Arc<dyn ScannedPacks>,
+    ));
+    // Listed only once the half stands: a failed build leaves no reaper behind.
+    lock(&c.reapers).push(reaper);
     c.trace("half");
     Ok(RemoteSet {
         half: Arc::new(half),
@@ -478,13 +487,8 @@ fn build_set(c: &Ctx, scanner: &Arc<Scanner>, r: Roots) -> Result<RemoteSet, Sto
     })
 }
 
-fn register_reaper(c: &Ctx, reaper: &Arc<Reaper>) -> Result<(), Stop> {
-    let first = {
-        let mut list = lock(&c.reapers);
-        list.push(Arc::clone(reaper));
-        list.len() == 1
-    };
-    if !first {
+fn register_reaper_stop(c: &Ctx) -> Result<(), Stop> {
+    if c.reaper_stop.load(Ordering::SeqCst) {
         return Ok(());
     }
     let (list, half) = (Arc::clone(&c.reapers), Arc::clone(&c.half));
@@ -499,7 +503,9 @@ fn register_reaper(c: &Ctx, reaper: &Arc<Reaper>) -> Result<(), Stop> {
                 why: "the pre-release registry is closed: no reaper",
             },
         )
-    })
+    })?;
+    c.reaper_stop.store(true, Ordering::SeqCst);
+    Ok(())
 }
 
 /// The reaper's stop (design 3.2 step 4): no admit reaches it, every key is
@@ -609,16 +615,33 @@ fn run(c: &Ctx) {
         }
     };
     let mut failures = 0u32;
+    let mut scan_failing = false;
     loop {
         if c.cancel.sleep(Duration::from_secs(1)) {
             return;
         }
-        drop(c.half.take_retired());
+        let retired = c.half.take_retired();
+        if !retired.is_empty() {
+            // A swap happened: the reapers before the newest went with their
+            // halves. Dropped here, off every mutex (a drop joins the worker).
+            let old: Vec<Arc<Reaper>> = {
+                let mut list = lock(&c.reapers);
+                let keep = list.len().saturating_sub(1);
+                list.drain(..keep).collect()
+            };
+            drop(retired);
+            drop(old);
+        }
         match ScanStamp::new(&c.voldir).due(c.clock.now(), c.settings.scan) {
             Ok(true) => match live.scanner.run() {
-                Ok(_) => stamp(c),
+                Ok(_) => {
+                    scan_failing = false;
+                    stamp(c);
+                }
                 Err(e) => {
-                    tracing::warn!(volume = %c.name, error = %e, "the periodic scan failed; tried again");
+                    if !std::mem::replace(&mut scan_failing, true) {
+                        tracing::warn!(volume = %c.name, error = %e, "the periodic scan failed; tried again each second until it succeeds");
+                    }
                 }
             },
             Ok(false) => {}
@@ -626,7 +649,7 @@ fn run(c: &Ctx) {
                 tracing::warn!(volume = %c.name, error = %e, "the scan stamp cannot be read");
             }
         }
-        if failures < 2 && half_closed(c) {
+        if failures < 2 && !c.half.offer_pending() && half_closed(c) {
             tracing::error!(volume = %c.name, "a worker of the remote half is gone: the half is rebuilt");
             match rebuild(c, &live) {
                 Ok(()) => failures = 0,
@@ -747,6 +770,7 @@ pub(super) fn start_remote_gc(
         hooks: s.hooks,
         voldir: stack.voldir.clone(),
         reapers: shared.reaper_list(),
+        reaper_stop: std::sync::atomic::AtomicBool::new(false),
         warmer: Arc::new(Mutex::new(None)),
         cancel: Arc::clone(&cancel),
     });

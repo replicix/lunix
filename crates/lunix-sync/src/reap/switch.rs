@@ -295,6 +295,12 @@ impl SwitchHalf {
             .map(|a| a.set.ports.clone())
     }
 
+    /// True while an offered half waits for the collector's `drain` to swap
+    /// it in.
+    pub fn offer_pending(&self) -> bool {
+        lock(&self.state).offered.is_some()
+    }
+
     /// Stops admitting deletes: every `admit` answers `Later` from now on.
     /// Idempotent. A stop and a swap both start here; nothing is queued for the
     /// reaper after it.

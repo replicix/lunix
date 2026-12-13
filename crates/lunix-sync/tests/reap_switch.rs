@@ -11,9 +11,7 @@ use lunix_format::{CommitSeq, Epoch, SegId};
 use lunix_gc::condemned::ObjectRef;
 use lunix_gc::remote::config::RemoteConfig;
 use lunix_gc::remote::epoch::{AboveMark, HighWaterMark, OrphanRule};
-use lunix_gc::remote::gate::{
-    Authority, GraceState, Hints, Inputs, Listing, Recheck, Subject,
-};
+use lunix_gc::remote::gate::{Authority, GraceState, Hints, Inputs, Listing, Recheck, Subject};
 use lunix_gc::remote::ports::{
     Admit, Asked, Drained, Gone, KindAnswer, RemoteHalf, RemoteStats, Settle, SourceAnswer,
     SourceReads, WindowFacts,
@@ -113,9 +111,8 @@ impl RemoteHalf for Fake {
     }
     fn orphan_rule(&self, mark: HighWaterMark) -> Option<OrphanRule> {
         self.note("orphan_rule");
-        let floor = lunix_gc::remote::epoch::OpenFloor::new(
-            lunix_format::ObjId::new(1, 1).expect("an id"),
-        );
+        let floor =
+            lunix_gc::remote::epoch::OpenFloor::new(lunix_format::ObjId::new(1, 1).expect("an id"));
         Some(OrphanRule::new(Epoch(1), floor, mark))
     }
     fn admit(&self, _obj: ObjectRef, _i: &Inputs) -> Admit {
@@ -226,7 +223,11 @@ fn switch_half_unarmed_answers_every_method() {
     let obj = ObjectRef::Segment(seg(1));
     assert_eq!(sw.config(), RemoteConfig::default());
     let src = sw.source_reads();
-    assert_eq!(src.request(seg(1), Vec::new()), Asked::Closed, "refuses reads");
+    assert_eq!(
+        src.request(seg(1), Vec::new()),
+        Asked::Closed,
+        "refuses reads"
+    );
     assert!(src.take(seg(1)).is_none());
     assert!(sw.verify_source_ids());
     assert_eq!(sw.authority(), Authority::NoToken);
@@ -326,7 +327,10 @@ fn an_armed_half_gets_every_call() {
     sw.stats();
     let seen = f.calls.lock().expect("calls").clone();
     for m in ROWS {
-        assert!(seen.iter().any(|s| s == m), "{m} never reached the half: {seen:?}");
+        assert!(
+            seen.iter().any(|s| s == m),
+            "{m} never reached the half: {seen:?}"
+        );
     }
     assert_eq!(sw.admit(obj, &inputs()), Admit::Queued);
     assert_eq!(sw.token_epoch(), Epoch(7));
@@ -360,7 +364,10 @@ fn mark_spanning_arm_never_vouches_or_admits() {
     );
     assert_eq!(sw.marks_after(), 1);
     // The same mark asked again is one mark.
-    assert_eq!(sw.mark_start(clock.monotonic()), MarkStart::AfterEpochConfirmed);
+    assert_eq!(
+        sw.mark_start(clock.monotonic()),
+        MarkStart::AfterEpochConfirmed
+    );
     assert_eq!(sw.marks_after(), 1, "one mark counts once");
 }
 
@@ -440,11 +447,18 @@ fn swap_never_joins_under_the_coordinator_mutex() {
     let b = Fake::new(&d);
     drop(a);
     // `a` lives on in the switch only.
-    assert!(d.lock().expect("dropped").is_empty(), "state exists: a is held");
+    assert!(
+        d.lock().expect("dropped").is_empty(),
+        "state exists: a is held"
+    );
     sw.offer(set(&b, Duration::ZERO)).expect("offers");
     let collector = std::thread::current().id();
     let got = sw.drain();
-    assert_eq!(got.len(), 1, "the old half's last result reaches the collector");
+    assert_eq!(
+        got.len(),
+        1,
+        "the old half's last result reaches the collector"
+    );
     assert!(
         d.lock().expect("dropped").is_empty(),
         "the old half was dropped by the swap itself"
@@ -459,7 +473,11 @@ fn swap_never_joins_under_the_coordinator_mutex() {
     .join()
     .expect("the driver thread");
     let dropped = d.lock().expect("dropped").clone();
-    assert_eq!(dropped, vec![driver], "dropped by the caller of take_retired");
+    assert_eq!(
+        dropped,
+        vec![driver],
+        "dropped by the caller of take_retired"
+    );
     assert_ne!(driver, collector);
     assert!(sw.take_retired().is_empty());
     assert_eq!(sw.token_epoch(), Epoch(7));
@@ -475,14 +493,17 @@ fn closed_admits_queue_nothing() {
     assert_eq!(sw.admit(obj, &inputs()), Admit::Queued);
     sw.close_admits();
     assert_eq!(sw.admit(obj, &inputs()), Admit::Later);
-    assert_eq!(f.admits.load(Ordering::SeqCst), 1, "no admit after the close");
+    assert_eq!(
+        f.admits.load(Ordering::SeqCst),
+        1,
+        "no admit after the close"
+    );
     // The new half after a swap admits again.
     let b = Fake::new(&d);
     sw.offer(set(&b, Duration::ZERO)).expect("offers");
     sw.drain();
     assert_eq!(sw.admit(obj, &inputs()), Admit::Queued);
 }
-
 
 /// A stop takes the armed half for good: the switch answers the closed forms
 /// again, refuses to arm, and the caller drops the half (off every mutex).
@@ -492,7 +513,11 @@ fn shutdown_unarms_for_good() {
     let a = Fake::new(&d);
     sw.arm(set(&a, Duration::ZERO)).expect("arms");
     let obj = ObjectRef::Segment(seg(1));
-    assert_eq!(sw.admit(obj, &inputs()), Admit::Queued, "state exists: armed");
+    assert_eq!(
+        sw.admit(obj, &inputs()),
+        Admit::Queued,
+        "state exists: armed"
+    );
     drop(a);
     let gone = sw.shutdown();
     assert_eq!(gone.len(), 1);
@@ -502,7 +527,10 @@ fn shutdown_unarms_for_good() {
     assert_eq!(sw.authority(), Authority::NoToken);
     assert!(sw.ports().is_none());
     let b = Fake::new(&d);
-    assert_eq!(sw.arm(set(&b, Duration::ZERO)).err(), Some(ArmError::Closed));
+    assert_eq!(
+        sw.arm(set(&b, Duration::ZERO)).err(),
+        Some(ArmError::Closed)
+    );
     assert_eq!(
         sw.offer(set(&b, Duration::ZERO)).err(),
         Some(OfferError::Closed)

@@ -200,7 +200,11 @@ pub fn pre_release_bound(mode: DetachMode, s: &DetachSettings) -> Duration {
 /// that passes the bound is logged once and skipped: the helper is left to
 /// finish on its own, because the process or the slot ends anyway. Returns
 /// whether the join finished in time.
-pub(super) fn bounded_join(what: &'static str, bound: Duration, join: impl FnOnce() + Send + 'static) -> bool {
+pub(super) fn bounded_join(
+    what: &'static str,
+    bound: Duration,
+    join: impl FnOnce() + Send + 'static,
+) -> bool {
     let (tx, rx) = std::sync::mpsc::channel::<()>();
     let spawned = std::thread::Builder::new()
         .name(format!("lunixd-join-{what}"))
@@ -257,7 +261,10 @@ pub struct RemoteShared {
     /// driver arms it, unarmed again once the reaper's stop took it.
     half: Arc<SwitchHalf>,
     /// The reapers of the tenure (the driver adds, the reaper's stop walks).
-    #[cfg_attr(not(feature = "testsupport"), allow(dead_code, reason = "read by tests"))]
+    #[cfg_attr(
+        not(feature = "testsupport"),
+        allow(dead_code, reason = "read by tests")
+    )]
     reapers: Arc<Mutex<Vec<Arc<lunix_sync::reap::Reaper>>>>,
     /// The evictor, once started; dropped by `post` before the tier stops
     /// (it holds a clone of the tier).

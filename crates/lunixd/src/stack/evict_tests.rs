@@ -422,6 +422,34 @@ fn the_evictor_frees_nothing_after_the_lease_ran_out() {
     assert_eq!(local_segments(&a.stack), before);
 }
 
+/// Review m16g H6, through the real lease and fence (no fake guard): a commit
+/// lost to a successor fences the volume's own `Authority` at once, and the
+/// evictor then frees nothing while the lease still has time left, so only the
+/// fence stops it. The same volume evicts without the fence
+/// (`the_evictor_starts_after_the_attach_and_evicts_a_published_segment`).
+#[test]
+fn a_fenced_real_lease_stops_the_evictor() {
+    use lunix_iface::sync::AuthorityState;
+    let w = cache_world("f-evict-real-fence");
+    let a = attach_ok(&w);
+    let before = local_segments(&a.stack);
+    assert!(!before.is_empty(), "the volume has local segments");
+    let sh = a.stack.remote.as_ref().expect("remote").shared();
+    assert_eq!(sh.authority().fence(), FenceState::Live, "state exists");
+    assert!(
+        sh.authority().valid_until().is_some(),
+        "the lease has time left: only the fence refuses"
+    );
+    sh.authority()
+        .note_commit_lost(lunix_format::Epoch(a.lease_epoch + 1));
+    assert_eq!(sh.authority().fence(), FenceState::Fenced);
+    let ev = sh.evictor().expect("the evictor runs");
+    let refused = ev.stats().refused_guard;
+    assert_eq!(evict_all(&a.stack), 0, "a fenced lease evicted");
+    assert!(ev.stats().refused_guard > refused, "the guard refused");
+    assert_eq!(local_segments(&a.stack), before);
+}
+
 /// Review runF S5(b): the evictor frees segment files only. Every local map
 /// pack is still there after a pass that evicted segments, so no pack mark
 /// needs seeding.

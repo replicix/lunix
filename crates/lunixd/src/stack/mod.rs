@@ -97,8 +97,8 @@ pub use evict::{EvictSettings, LeaseGuard, PersistRole};
 pub use floor::DirFloor;
 pub use gcviews::GcViews;
 pub use ladder::{Borrow, Borrows, CompactStep};
-pub use remotegc::{HalfHooks, RemoteGcSettings};
 pub use live::StackLiveSet;
+pub use remotegc::{HalfHooks, RemoteGcSettings};
 pub use switch::{
     AlreadyArmed, GcSegments, SwitchPackStore, SwitchPacks, SwitchSegments, TierSwitches,
 };
