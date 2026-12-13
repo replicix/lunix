@@ -88,7 +88,7 @@ impl GcViews {
     /// this is where the collector adopts a stored or offered half, so the
     /// view and the half's `confirmed_at` are of one moment.
     fn ports(&self) -> Option<GcPorts> {
-        self.half.as_ref().and_then(|h| h.ports())
+        self.half.as_ref().and_then(|h| h.adopt_ports())
     }
 
     /// The map the marks walk for this call.

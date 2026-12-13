@@ -618,6 +618,10 @@ impl RemoteShared {
         // The stops ran: neither holds a tier clone any more.
         drop(lock(&self.evictor).take());
         drop(lock(&self.readahead).take());
+        // A swap the collector was making at the stop leaves its old half in
+        // the retired list after the stop took the rest: nobody else takes it.
+        let late = self.half.take_retired();
+        bounded_join("late-half", self.settings.stop_join, move || drop(late));
         // Each join is bounded and a join that passes its bound is skipped
         // (logged once): the process or the slot ends anyway. They run one
         // after the other, so `post` takes at most `JOINS * stop_join`.

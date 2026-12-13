@@ -1,6 +1,6 @@
 //! `SwitchHalf` (M16 design 3.3, M4): unarmed it never vouches, admits or
 //! deletes; a mark spanning an arm or a swap reads `Before`; the collector's
-//! `ports` call adopts a stored half and makes the swap, and never joins; the
+//! `adopt_ports` call adopts a stored half and makes the swap, and never joins; the
 //! admit gate and the stop's drop proof.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -268,7 +268,7 @@ fn switch_half_unarmed_answers_every_method() {
     assert_eq!(sw.confirm_gone(seg(1)), Gone::Pending);
     sw.forget_scanned(obj);
     assert_eq!(sw.stats(), RemoteStats::default());
-    assert!(sw.ports().is_none());
+    assert!(sw.adopt_ports().is_none());
 }
 
 /// The rows above and the forwarding below are the trait's: read from the
@@ -324,7 +324,7 @@ fn an_armed_half_gets_every_call() {
     let (_c, sw, d) = rig();
     let f = Fake::new(&d);
     sw.arm(set(&f, Duration::ZERO)).expect("arms");
-    assert!(sw.ports().is_some(), "the collector adopts the half");
+    assert!(sw.adopt_ports().is_some(), "the collector adopts the half");
     let obj = ObjectRef::Segment(seg(1));
     sw.config();
     sw.source_reads();
@@ -357,7 +357,7 @@ fn an_armed_half_gets_every_call() {
     }
     assert_eq!(sw.admit(obj, &inputs()), Admit::Queued);
     assert_eq!(sw.token_epoch(), Epoch(7));
-    assert!(sw.ports().is_some());
+    assert!(sw.adopt_ports().is_some());
 }
 
 /// A probe that answers for one segment.
@@ -383,7 +383,7 @@ fn mark_stands_reads_the_sets_probe() {
         !sw.mark_stands(marked),
         "stored, not adopted: nothing stands"
     );
-    assert!(sw.ports().is_some(), "the collector adopts it");
+    assert!(sw.adopt_ports().is_some(), "the collector adopts it");
     assert!(sw.mark_stands(marked));
     assert!(!sw.mark_stands(ObjectRef::Segment(seg(2))));
     assert!(
@@ -421,7 +421,7 @@ fn mark_spanning_arm_never_vouches_or_admits() {
     );
     assert_eq!(f.admits.load(Ordering::SeqCst), 0);
     clock.advance(Duration::from_secs(1));
-    assert!(sw.ports().is_some(), "the collector adopts it");
+    assert!(sw.adopt_ports().is_some(), "the collector adopts it");
     let at = sw.confirmed_at().expect("adopted");
     assert!(
         at >= clock.monotonic(),
@@ -463,7 +463,7 @@ fn the_confirm_instant_is_never_earlier_than_the_sets() {
     let f = Fake::new(&d);
     let later = clock.monotonic() + Duration::from_secs(500);
     sw.arm(set(&f, later)).expect("arms");
-    assert!(sw.ports().is_some());
+    assert!(sw.adopt_ports().is_some());
     assert_eq!(sw.confirmed_at(), Some(later));
     assert_eq!(sw.mark_start(clock.monotonic()), MarkStart::Before);
     clock.advance(Duration::from_secs(500));
@@ -487,7 +487,7 @@ fn a_mark_at_the_confirm_instant_is_before() {
     clock.advance(Duration::from_secs(10));
     let f = Fake::new(&d);
     sw.arm(set(&f, Duration::ZERO)).expect("arms");
-    assert!(sw.ports().is_some(), "the collector adopts it");
+    assert!(sw.adopt_ports().is_some(), "the collector adopts it");
     let at = sw.confirmed_at().expect("adopted");
     assert_eq!(sw.mark_start(at), MarkStart::Before, "equal to the confirm");
     assert_eq!(
@@ -513,7 +513,7 @@ fn mark_spanning_swap_is_before() {
     let (clock, sw, d) = rig();
     let a = Fake::new(&d);
     sw.arm(set(&a, Duration::ZERO)).expect("arms");
-    assert!(sw.ports().is_some());
+    assert!(sw.adopt_ports().is_some());
     clock.advance(Duration::from_secs(5));
     let began = clock.monotonic();
     assert_eq!(sw.mark_start(began), MarkStart::AfterEpochConfirmed);
@@ -524,7 +524,7 @@ fn mark_spanning_swap_is_before() {
     // between does not swap (the view of the running call keeps its half).
     sw.drain();
     assert_eq!(sw.mark_start(began), MarkStart::AfterEpochConfirmed);
-    assert!(sw.ports().is_some());
+    assert!(sw.adopt_ports().is_some());
     assert_eq!(
         sw.mark_start(began),
         MarkStart::Before,
@@ -565,7 +565,7 @@ fn swap_never_joins_under_the_coordinator_mutex() {
         settle: Settle::Deleted,
     });
     sw.arm(set(&a, Duration::ZERO)).expect("arms");
-    assert!(sw.ports().is_some());
+    assert!(sw.adopt_ports().is_some());
     let b = Fake::new(&d);
     drop(a);
     // `a` lives on in the switch only.
@@ -575,7 +575,7 @@ fn swap_never_joins_under_the_coordinator_mutex() {
     );
     sw.offer(set(&b, Duration::ZERO)).expect("offers");
     let collector = std::thread::current().id();
-    assert!(sw.ports().is_some(), "the collector's call swaps");
+    assert!(sw.adopt_ports().is_some(), "the collector's call swaps");
     let got = sw.drain();
     assert_eq!(
         got.len(),
@@ -612,7 +612,7 @@ fn closed_admits_queue_nothing() {
     let (_c, sw, d) = rig();
     let f = Fake::new(&d);
     sw.arm(set(&f, Duration::ZERO)).expect("arms");
-    assert!(sw.ports().is_some());
+    assert!(sw.adopt_ports().is_some());
     let obj = ObjectRef::Segment(seg(1));
     assert_eq!(sw.admit(obj, &inputs()), Admit::Queued);
     sw.close_admits();
@@ -625,7 +625,7 @@ fn closed_admits_queue_nothing() {
     // The new half after a swap admits again.
     let b = Fake::new(&d);
     sw.offer(set(&b, Duration::ZERO)).expect("offers");
-    assert!(sw.ports().is_some());
+    assert!(sw.adopt_ports().is_some());
     assert_eq!(sw.admit(obj, &inputs()), Admit::Queued);
 }
 
@@ -636,7 +636,7 @@ fn shutdown_unarms_for_good() {
     let (_c, sw, d) = rig();
     let a = Fake::new(&d);
     sw.arm(set(&a, Duration::ZERO)).expect("arms");
-    assert!(sw.ports().is_some());
+    assert!(sw.adopt_ports().is_some());
     let obj = ObjectRef::Segment(seg(1));
     assert_eq!(
         sw.admit(obj, &inputs()),
@@ -650,7 +650,7 @@ fn shutdown_unarms_for_good() {
     assert!(!sw.is_armed());
     assert_eq!(sw.admit(obj, &inputs()), Admit::Later);
     assert_eq!(sw.authority(), Authority::NoToken);
-    assert!(sw.ports().is_none());
+    assert!(sw.adopt_ports().is_none());
     let b = Fake::new(&d);
     assert_eq!(
         sw.arm(set(&b, Duration::ZERO)).err(),
@@ -674,7 +674,7 @@ fn close_admits_waits_for_an_admit_inside_the_half() {
     let (release_tx, release_rx) = channel();
     *f.park.lock().expect("park") = Some((entered_tx, release_rx));
     sw.arm(set(&f, Duration::ZERO)).expect("arms");
-    assert!(sw.ports().is_some());
+    assert!(sw.adopt_ports().is_some());
     let obj = ObjectRef::Segment(seg(1));
     let admitter = {
         let sw = Arc::clone(&sw);
@@ -718,7 +718,7 @@ fn a_half_waiting_at_the_close_is_born_closed() {
     let obj = ObjectRef::Segment(seg(1));
     sw.arm(set(&a, Duration::ZERO)).expect("arms");
     sw.close_admits();
-    assert!(sw.ports().is_some(), "adopted");
+    assert!(sw.adopt_ports().is_some(), "adopted");
     assert_eq!(
         sw.admit(obj, &inputs()),
         Admit::Later,
@@ -727,7 +727,7 @@ fn a_half_waiting_at_the_close_is_born_closed() {
     let b = Fake::new(&d);
     sw.offer(set(&b, Duration::ZERO)).expect("offers");
     sw.close_admits();
-    assert!(sw.ports().is_some(), "swapped");
+    assert!(sw.adopt_ports().is_some(), "swapped");
     assert_eq!(
         sw.admit(obj, &inputs()),
         Admit::Later,
@@ -738,7 +738,7 @@ fn a_half_waiting_at_the_close_is_born_closed() {
     // An offer after the close is the rebuild's new half: it admits.
     let c = Fake::new(&d);
     sw.offer(set(&c, Duration::ZERO)).expect("offers");
-    assert!(sw.ports().is_some());
+    assert!(sw.adopt_ports().is_some());
     assert_eq!(sw.admit(obj, &inputs()), Admit::Queued);
 }
 
@@ -750,7 +750,7 @@ fn the_stop_proves_the_half_was_dropped() {
     let (_c, sw, d) = rig();
     let a = Fake::new(&d);
     sw.arm(set(&a, Duration::ZERO)).expect("arms");
-    assert!(sw.ports().is_some());
+    assert!(sw.adopt_ports().is_some());
     drop(a);
     let gone = sw.shutdown();
     assert_eq!(gone.len(), 1, "state exists: a half goes");
@@ -767,7 +767,7 @@ fn the_stop_proves_the_half_was_dropped() {
     let (release_tx, release_rx) = channel();
     *f.park.lock().expect("park") = Some((entered_tx, release_rx));
     sw.arm(set(&f, Duration::ZERO)).expect("arms");
-    assert!(sw.ports().is_some());
+    assert!(sw.adopt_ports().is_some());
     drop(f);
     let admitter = {
         let sw = Arc::clone(&sw);
@@ -803,7 +803,7 @@ fn the_collector_never_drops_the_swapped_half() {
     let (_c, sw, d) = rig();
     let a = Fake::new(&d);
     sw.arm(set(&a, Duration::ZERO)).expect("arms");
-    assert!(sw.ports().is_some());
+    assert!(sw.adopt_ports().is_some());
     let driver_ids = Arc::new(Mutex::new(Vec::new()));
     {
         let (sw2, ids) = (Arc::clone(&sw), Arc::clone(&driver_ids));
@@ -824,7 +824,7 @@ fn the_collector_never_drops_the_swapped_half() {
     let b = Fake::new(&d);
     sw.offer(set(&b, Duration::ZERO)).expect("offers");
     let collector = std::thread::current().id();
-    assert!(sw.ports().is_some(), "the swap");
+    assert!(sw.adopt_ports().is_some(), "the swap");
     assert_eq!(
         driver_ids.lock().expect("ids").len(),
         1,
@@ -857,10 +857,10 @@ fn a_swaps_last_results_wait_for_the_next_drain() {
         settle: Settle::Deleted,
     });
     sw.arm(set(&a, Duration::ZERO)).expect("arms");
-    assert!(sw.ports().is_some());
+    assert!(sw.adopt_ports().is_some());
     let b = Fake::new(&d);
     sw.offer(set(&b, Duration::ZERO)).expect("offers");
-    assert!(sw.ports().is_some());
+    assert!(sw.adopt_ports().is_some());
     assert_eq!(sw.drain().len(), 1, "the collector gets what the swap took");
     assert!(sw.drain().is_empty(), "once");
     a.results.lock().expect("results").clear();
@@ -874,7 +874,7 @@ fn a_swaps_last_results_wait_for_the_next_drain() {
         obj: ObjectRef::Segment(seg(6)),
         settle: Settle::Deleted,
     });
-    assert!(sw.ports().is_some());
+    assert!(sw.adopt_ports().is_some());
     drop(sw.shutdown());
     assert!(
         sw.drain().is_empty(),
@@ -889,7 +889,7 @@ fn the_counters_outlive_the_stop() {
     let (_c, sw, d) = rig();
     let f = Fake::new(&d);
     sw.arm(set(&f, Duration::ZERO)).expect("arms");
-    assert!(sw.ports().is_some(), "the collector adopts it");
+    assert!(sw.adopt_ports().is_some(), "the collector adopts it");
     assert_eq!(sw.stats().deleted, 3, "state exists: the half's counters");
     drop(sw.shutdown());
     assert!(!sw.is_armed());

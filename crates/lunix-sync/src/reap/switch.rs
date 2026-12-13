@@ -13,7 +13,7 @@
 //!
 //! **Marks spanning an arm or a swap read `Before`; the collector adopts.**
 //! [`arm`](SwitchHalf::arm) and [`offer`](SwitchHalf::offer) only store the
-//! set. The first [`ports`](SwitchHalf::ports) call on the collector's thread
+//! set. The first [`adopt_ports`](SwitchHalf::adopt_ports) call on the collector's thread
 //! (every collector call starts with it) adopts it and samples `confirmed_at`
 //! from the shared clock right there, under the wrapper's lock. A step that
 //! built its view before the adoption has the engine's local roots (or the
@@ -33,7 +33,7 @@
 //! **A swap is made on the collector's thread and never joins.** The driver
 //! closes the old half's admits, waits for its reaper to go idle, builds and
 //! warms the new half and [`offer`](SwitchHalf::offer)s it. The collector's
-//! next `ports` call takes the old half's last results, exchanges the pointer
+//! next `adopt_ports` call takes the old half's last results, exchanges the pointer
 //! and only then retires the old half; the driver drops it through
 //! [`take_retired`](SwitchHalf::take_retired), off every mutex.
 
@@ -148,10 +148,10 @@ impl std::fmt::Debug for Armed {
 struct State {
     /// A stop took the half: nothing is armed or offered any more.
     closed: bool,
-    /// The first half, stored by `arm`, adopted by the collector's `ports`.
+    /// The first half, stored by `arm`, adopted by the collector's `adopt_ports`.
     pending: Option<Waiting>,
     armed: Option<Arc<Armed>>,
-    /// The next half, offered by the driver, adopted by the collector's `ports`.
+    /// The next half, offered by the driver, adopted by the collector's `adopt_ports`.
     offered: Option<Waiting>,
     /// Halves a swap replaced: the driver drops them.
     retired: Vec<Arc<Armed>>,
@@ -273,6 +273,7 @@ impl std::fmt::Debug for SwitchHalf {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SwitchHalf")
             .field("armed", &self.is_armed())
+            .field("adopted", &self.is_adopted())
             .finish_non_exhaustive()
     }
 }
@@ -292,7 +293,7 @@ impl SwitchHalf {
     }
 
     /// Stores the first half, once. It is adopted by the first
-    /// [`ports`](Self::ports) call on the collector's thread, which samples
+    /// [`adopt_ports`](Self::adopt_ports) call on the collector's thread, which samples
     /// `confirmed_at` there (module docs); until then the switch answers the
     /// closed forms.
     ///
@@ -353,7 +354,7 @@ impl SwitchHalf {
         }
     }
 
-    /// Offers the next half; the collector's next [`ports`](Self::ports) call
+    /// Offers the next half; the collector's next [`adopt_ports`](Self::adopt_ports) call
     /// swaps it in. An earlier offer nobody took is returned (the caller drops
     /// it).
     ///
@@ -386,19 +387,27 @@ impl SwitchHalf {
     /// switch: the condemned list still names those objects and the next
     /// tenure settles them (a 404 clears the entry).
     pub fn shutdown(&self) -> Retired {
-        let mut st = lock(&self.state);
-        st.closed = true;
-        let mut gone = std::mem::take(&mut st.retired);
-        if let Some(a) = &st.armed {
-            st.last_stats = a.set.half.stats();
+        let (mut gone, sets, taken) = {
+            let mut st = lock(&self.state);
+            st.closed = true;
+            let gone = std::mem::take(&mut st.retired);
+            let taken = st.armed.take();
+            st.stash.clear();
+            let sets: Vec<RemoteSet> = [st.pending.take(), st.offered.take()]
+                .into_iter()
+                .flatten()
+                .map(|w| w.set)
+                .collect();
+            (gone, sets, taken)
+        };
+        // Read outside the state lock (a half's `stats` takes locks of its
+        // own). A status reader may see the empty counters of the closed
+        // switch for the moment between the two locks.
+        if let Some(t) = &taken {
+            let last = t.set.half.stats();
+            lock(&self.state).last_stats = last;
         }
-        gone.extend(st.armed.take());
-        st.stash.clear();
-        let sets = [st.pending.take(), st.offered.take()]
-            .into_iter()
-            .flatten()
-            .map(|w| w.set)
-            .collect();
+        gone.extend(taken);
         Retired(gone, sets)
     }
 
@@ -418,12 +427,13 @@ impl SwitchHalf {
         lock(&self.state).armed.as_ref().map(|a| a.confirmed_at)
     }
 
-    /// The ports of the adopted half's view; `None` while unarmed (the
-    /// collector then reads the engine's local ones). **The collector's
-    /// thread only, once at the start of every call:** it adopts a stored or
+    /// Adopts a stored or offered half and returns the ports of the adopted
+    /// half's view; `None` while unarmed (the collector then reads the
+    /// engine's local ones). It changes the switch (the name says so).
+    /// **The collector's thread only, once at the start of every call:** it adopts a stored or
     /// offered half first (`confirmed_at` is sampled here), so the view and
     /// the half it is paired with agree for the whole call.
-    pub fn ports(&self) -> Option<GcPorts> {
+    pub fn adopt_ports(&self) -> Option<GcPorts> {
         self.adopt();
         lock(&self.state)
             .armed
@@ -579,7 +589,7 @@ impl RemoteHalf for SwitchHalf {
     }
 
     /// The results of the adopted half, after those a swap left in the stash.
-    /// It never swaps: the pointer only changes in [`ports`](SwitchHalf::ports),
+    /// It never swaps: the pointer only changes in [`adopt_ports`](SwitchHalf::adopt_ports),
     /// at the start of a collector call, so a call's view, half and drain
     /// agree.
     fn drain(&self) -> Vec<Drained> {
