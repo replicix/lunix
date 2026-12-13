@@ -562,3 +562,117 @@ fn with_tip_root(a: &BackendAttached) -> lunix_format::commit::MapRoot {
     }
     tip.expect("a FULL").map_root
 }
+
+/// The address of the object a trait-object reference points at.
+fn addr<T: ?Sized>(r: &T) -> usize {
+    (r as *const T).cast::<()>() as usize
+}
+
+/// The call and the addresses of the pins, commits and packs of its view.
+type Seen = Vec<(&'static str, usize, usize, usize)>;
+
+/// A collector that records the ports of every view it is handed.
+struct PortsProbe {
+    seen: Arc<std::sync::Mutex<Seen>>,
+}
+
+impl PortsProbe {
+    fn note(&self, m: &'static str, v: &GcView<'_>) {
+        self.seen
+            .lock()
+            .expect("seen")
+            .push((m, addr(v.pins), addr(v.commits), addr(v.packs)));
+    }
+}
+
+impl Collector for PortsProbe {
+    fn step(&mut self, v: &GcView<'_>, _b: GcBudget) -> lunix_iface::Result<GcProgress> {
+        self.note("step", v);
+        Probe::progress()
+    }
+
+    fn urgent(&mut self, v: &GcView<'_>, _w: u64) -> lunix_iface::Result<GcProgress> {
+        self.note("urgent", v);
+        Probe::progress()
+    }
+
+    fn expedite(
+        &mut self,
+        v: &GcView<'_>,
+        _w: u64,
+        _b: GcBudget,
+    ) -> lunix_iface::Result<GcProgress> {
+        self.note("expedite", v);
+        Probe::progress()
+    }
+
+    fn dry_run(&mut self, v: &GcView<'_>) -> lunix_iface::Result<GcPassSummary> {
+        self.note("dry_run", v);
+        Ok(GcPassSummary::default())
+    }
+
+    fn stats(&self) -> GcStats {
+        GcStats::default()
+    }
+
+    fn propose_dead(&mut self, v: &GcView<'_>, _d: &[DeadSince]) -> bool {
+        self.note("propose_dead", v);
+        false
+    }
+}
+
+/// Design 4.3: once the volume's half is armed, every call into the collector
+/// is made over the half's own ports (the roots, the bucket's commits and the
+/// bucket's packs), not the engine's local ones; unarmed, over the engine's.
+#[test]
+fn the_armed_halfs_ports_reach_every_collector_call() {
+    let fx = fixture("f-gc-ports");
+    let half = fx.a.stack.remote.as_ref().expect("remote").shared().half();
+    let t0 = std::time::Instant::now();
+    while !half.is_armed() {
+        assert!(
+            t0.elapsed() < Duration::from_secs(60),
+            "the half was never armed"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let ports = half.ports().expect("an armed half has ports");
+    let want = (
+        addr(&*ports.pins),
+        addr(&*ports.commits),
+        addr(&*ports.packs),
+    );
+    let budget = GcBudget {
+        max_duration: Duration::from_millis(50),
+        max_bytes: 1 << 20,
+    };
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mut gc = GcViews::new(
+        Box::new(PortsProbe {
+            seen: Arc::clone(&seen),
+        }),
+        fx.a.stack.tier_switches.segments.gc_side(),
+        fx.a.stack.tier_switches.pack_store.clone(),
+        gc_maps(&fx.a),
+        Some(half.clone()),
+    );
+    let engines = with_view(&fx.a, |v| {
+        gc.step(v, budget).expect("step");
+        gc.urgent(v, 1).expect("urgent");
+        gc.expedite(v, 1, budget).expect("expedite");
+        gc.dry_run(v).expect("dry_run");
+        gc.propose_dead(v, &[]);
+        (addr(v.pins), addr(v.commits), addr(v.packs))
+    });
+    assert_ne!(engines.0, want.0, "state exists: the engine's pins differ");
+    assert_ne!(engines.1, want.1, "and its commits");
+    let seen = seen.lock().expect("seen").clone();
+    let names: Vec<&str> = seen.iter().map(|s| s.0).collect();
+    assert_eq!(
+        names,
+        ["step", "urgent", "expedite", "dry_run", "propose_dead"]
+    );
+    for (m, pins, commits, packs) in seen {
+        assert_eq!((pins, commits, packs), want, "{m} read the engine's ports");
+    }
+}

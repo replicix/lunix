@@ -110,6 +110,10 @@ pub struct HalfHooks {
     /// No driver starts: the half stays unarmed (a test that builds its own).
     #[cfg(feature = "testsupport")]
     pub disabled: bool,
+    /// Set by a test: the next poll finds a worker gone and rebuilds the
+    /// half (cleared as it is read).
+    #[cfg(feature = "testsupport")]
+    pub rebuild: Option<Arc<std::sync::atomic::AtomicBool>>,
     /// Called at every step of the tenure with its name and whether the half
     /// was armed at that moment.
     #[cfg(feature = "testsupport")]
@@ -597,6 +601,12 @@ fn rebuild(c: &Ctx, live: &Live) -> Result<(), Stop> {
 
 /// True when a worker of the armed half is gone.
 fn half_closed(c: &Ctx) -> bool {
+    #[cfg(feature = "testsupport")]
+    if let Some(f) = &c.hooks.rebuild {
+        if f.swap(false, Ordering::SeqCst) {
+            return true;
+        }
+    }
     c.half.kinds_closed() || lock(&c.reapers).iter().any(|r| r.is_closed())
 }
 

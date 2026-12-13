@@ -424,8 +424,9 @@ fn the_evictor_frees_nothing_after_the_lease_ran_out() {
 
 /// Review m16g H6, through the real lease and fence (no fake guard): a commit
 /// lost to a successor fences the volume's own `Authority` at once, and the
-/// evictor then frees nothing while the lease still has time left, so only the
-/// fence stops it. The same volume evicts without the fence
+/// evictor then frees nothing. The real lease reports no time left once it is
+/// fenced, so the guard's fence arm and its time check are two walls here; the
+/// test needs one. The same volume evicts without the fence
 /// (`the_evictor_starts_after_the_attach_and_evicts_a_published_segment`).
 #[test]
 fn a_fenced_real_lease_stops_the_evictor() {
@@ -437,8 +438,8 @@ fn a_fenced_real_lease_stops_the_evictor() {
     let sh = a.stack.remote.as_ref().expect("remote").shared();
     assert_eq!(sh.authority().fence(), FenceState::Live, "state exists");
     assert!(
-        sh.authority().valid_until().is_some(),
-        "the lease has time left: only the fence refuses"
+        sh.authority().valid_until().is_some_and(|d| !d.is_zero()),
+        "state exists: the lease has time left until it is fenced"
     );
     sh.authority()
         .note_commit_lost(lunix_format::Epoch(a.lease_epoch + 1));

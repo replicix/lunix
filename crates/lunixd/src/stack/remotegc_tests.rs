@@ -252,3 +252,52 @@ fn crashpoints_forward_to_the_cache_and_mutate_is_never_on() {
         "`mutate` must never be enabled for lunixd"
     );
 }
+
+/// A worker gone (RC15): the driver builds a new half behind the old one and
+/// offers it; the collector's own `drain` swaps it in, the old half is dropped
+/// by the driver, and one reaper is left. A mark that began before the swap
+/// never vouches (`SwitchHalf` tests); here the pieces work together.
+#[test]
+fn a_dead_worker_rebuilds_the_half_and_the_collector_swaps_it_in() {
+    let w = world("h-rebuild", 0);
+    let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut req = request(&w, LeaseMode::Reclaim);
+    req.half_hooks.rebuild = Some(Arc::clone(&flag));
+    let a = attach_backend(req).expect("the attach");
+    let half = wait_armed(&a);
+    let sh = a.stack.remote.as_ref().expect("remote").shared();
+    let first = half.confirmed_at().expect("armed");
+    assert_eq!(sh.reapers().len(), 1, "state exists: one reaper");
+    flag.store(true, std::sync::atomic::Ordering::SeqCst);
+    let t0 = Instant::now();
+    while half.confirmed_at() == Some(first) {
+        assert!(
+            t0.elapsed() < Duration::from_secs(60),
+            "the half was never swapped (offer pending: {}, reapers: {})",
+            half.offer_pending(),
+            sh.reapers().len()
+        );
+        // The test volume has no background ticks: a cut steps the collector
+        // (C10), whose stage C is what `drain` serves.
+        if half.offer_pending() {
+            a.stack
+                .engine
+                .commit_now(true)
+                .expect("a cut steps the collector");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(half.is_armed());
+    while sh.reapers().len() != 1 {
+        assert!(
+            t0.elapsed() < Duration::from_secs(60),
+            "the old reaper was never dropped: {}",
+            sh.reapers().len()
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        sh.pre_release(Duration::from_secs(20)),
+        "and the stop is idle"
+    );
+}
