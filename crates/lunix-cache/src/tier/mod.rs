@@ -869,19 +869,15 @@ impl TieredSegments {
         }
         let mut fresh = 0usize;
         for seg in segs {
-            let key = (Kind::Data, seg.raw());
-            // One lock for the test and the mark: a standing mark (`Sent`
-            // too) is left as it is.
-            if core.gens.bump(key) {
+            // One lock for the test and the mark, and the mark is `Sent`: the
+            // previous process may have sent the DELETE of a listed segment
+            // and never learnt the answer; this process's reaper does not know
+            // it did, so its cancel of an unsent key would remove a plain mark
+            // while that DELETE may still land. Only `clear_delete_mark` (a
+            // 404) removes a `Sent` mark; no other call sees a plain one.
+            if core.gens.bump_sent((Kind::Data, seg.raw())) {
                 fresh = fresh.saturating_add(1);
             }
-            // The previous process may have sent the DELETE of a listed
-            // segment and never learnt the answer; this process's reaper does
-            // not know it did, so its cancel of an unsent key would remove a
-            // plain mark while that DELETE may still land. A seeded mark is
-            // `Sent`: only `clear_delete_mark` (a 404) removes it.
-            let stands = core.gens.mark_sent(key);
-            debug_assert!(stands, "the mark of a seeded segment stands");
         }
         fresh
     }

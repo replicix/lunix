@@ -117,3 +117,33 @@ fn a_seeded_mark_cannot_be_cancelled_only_cleared() {
     assert!(b.tier.clear_delete_mark(seg), "a 404 clears it");
     assert!(!b.tier.is_condemned(seg), "and the mark is gone");
 }
+
+/// Fable m16hfix SHOULD 5: the seed takes one lock for the mark and its `Sent`
+/// state, so a cancel that runs while the seed is in flight (the reaper's
+/// undo of an unsent key) never finds a plain mark to remove. Stress, bounded:
+/// a canceller sweeps the ids the seeder is marking; every seeded mark must
+/// stand afterwards.
+#[test]
+fn a_cancel_racing_the_seed_never_removes_a_mark() {
+    use lunix_format::SegId;
+    let f = &cells()[0];
+    let dir = evict_common::scratch();
+    let b = EvictBed::new(f, &dir.path().join("vol"), Arc::new(MemDisk::new()));
+    let ids: Vec<SegId> = (1..=20_000u64)
+        .map(|n| SegId::from_raw(n).expect("a valid id"))
+        .collect();
+    let done = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            while !done.load(std::sync::atomic::Ordering::Acquire) {
+                for id in &ids {
+                    drop(b.tier.cancel_delete(*id));
+                }
+            }
+        });
+        assert_eq!(b.tier.seed_delete_marks(ids.iter().copied()), ids.len());
+        done.store(true, std::sync::atomic::Ordering::Release);
+    });
+    let missing = ids.iter().filter(|id| !b.tier.is_condemned(**id)).count();
+    assert_eq!(missing, 0, "a cancel removed a seeded mark");
+}

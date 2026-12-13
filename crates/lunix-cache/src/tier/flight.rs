@@ -219,6 +219,23 @@ impl SegGens {
         }
     }
 
+    /// [`bump`](Self::bump) and [`mark_sent`](Self::mark_sent) under one lock:
+    /// the mark of `key` stands as `Sent` when this returns, so a concurrent
+    /// [`cancel`](Self::cancel) or [`clear`](Self::clear) never sees a plain
+    /// mark between the two. A mark that already stands (plain or `Sent`)
+    /// becomes `Sent`. Returns whether the mark is new.
+    pub(crate) fn bump_sent(&self, key: SegKey) -> bool {
+        let mut guard = lock(&self.m);
+        let st = &mut *guard;
+        let fresh = !st.marks.contains_key(&key);
+        if fresh {
+            let g = st.gens.entry(key).or_insert(0);
+            *g = g.saturating_add(1);
+        }
+        st.marks.insert(key, Mark::Sent);
+        fresh
+    }
+
     /// Records that a DELETE of the object of `key` is about to be sent: the
     /// mark becomes `Sent` and [`cancel`](Self::cancel) refuses it from now
     /// on. Written before the send, so a crash or an ambiguous answer after
