@@ -176,7 +176,7 @@ pub type PreReleaseStep = Box<dyn FnOnce(Duration) -> StepEnd + Send>;
 /// The joins of [`RemoteShared::post`]: the publisher, the renewer and the
 /// tier. Each has `remote_stop_join_ms`, so a quiesce reserves
 /// `JOINS * stop_join` for them.
-const JOINS: u32 = 3;
+const JOINS: u32 = crate::config::POST_JOINS;
 
 /// What `pre_release` may use: `stop_bound`, and in a quiesce also only what
 /// the quiesce has left once its best-effort publish drain and the joins of
@@ -292,10 +292,6 @@ pub struct RemoteShared {
     /// driver arms it, unarmed again once the reaper's stop took it.
     half: Arc<SwitchHalf>,
     /// The reapers of the tenure (the driver adds, the reaper's stop walks).
-    #[cfg_attr(
-        not(feature = "testsupport"),
-        allow(dead_code, reason = "read by tests")
-    )]
     reapers: Arc<Mutex<Vec<Arc<lunix_sync::reap::Reaper>>>>,
     /// The evictor, once started; dropped by `post` before the tier stops
     /// (it holds a clone of the tier).

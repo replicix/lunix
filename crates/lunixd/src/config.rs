@@ -72,8 +72,9 @@
 //! | `backend.<id>.profile` | none | the name of a profile of the shared credentials file whose static keys are used when the environment has none |
 //!
 //! The detach bound is `remote_stop_bound_ms + detach_cut_bound_ms +
-//! detach_publish_timeout_ms` plus the 10 s release cap and a 30 s margin
-//! (230 s with the defaults). The credentials themselves are never keys of
+//! detach_publish_timeout_ms + 3 * remote_stop_join_ms` (the three joins of the
+//! stop's last phase) plus the 10 s release cap and a 30 s margin (245 s with
+//! the defaults). The credentials themselves are never keys of
 //! this file.
 //!
 //! The band's middle rate `r_mid` is `max(gc_rate, 16 MiB/s)` of each volume
@@ -95,6 +96,9 @@ pub const MAX_CUT_TARGET_MS: u64 = 60_000;
 
 /// The longest one lease release call takes (the lease backend's call cap).
 pub const RELEASE_CAP: Duration = Duration::from_secs(10);
+/// The bounded joins of the stop's last phase (the publisher, the renewer and
+/// the tier), each up to `remote_stop_join_ms`.
+pub const POST_JOINS: u32 = 3;
 /// Slack added to the detach bound for the engine-quiesce watchdog.
 pub const DETACH_MARGIN: Duration = Duration::from_secs(30);
 
@@ -215,15 +219,22 @@ impl Default for RemoteConfig {
 
 impl RemoteConfig {
     /// What a backend volume's engine quiesce must outlast: the remote stop,
-    /// the final cut, the publish drain, one release call and a margin.
+    /// the final cut, the publish drain, the bounded joins of the stop's last
+    /// phase (`POST_JOINS` of `remote_stop_join_ms`, review m16h D5), one
+    /// release call and a margin.
     ///
     /// # Errors
     /// The sum does not fit a `Duration`.
     pub fn detach_bound(&self) -> Result<Duration, String> {
+        let joins = self
+            .remote_stop_join
+            .checked_mul(POST_JOINS)
+            .ok_or_else(|| "the detach bounds do not add up to a duration".to_owned())?;
         [
             self.remote_stop_bound,
             self.detach_cut_bound,
             self.detach_publish_timeout,
+            joins,
             RELEASE_CAP,
             DETACH_MARGIN,
         ]
@@ -497,7 +508,7 @@ impl DaemonConfig {
         let bound = self.remote.detach_bound()?;
         if self.remote.engine_timeout.is_some_and(|t| t < bound) {
             return Err(format!(
-                "timeouts.engine_ms is below the detach bound of {} ms (remote_stop_bound_ms + detach_cut_bound_ms + detach_publish_timeout_ms + {} ms release cap + {} ms margin)",
+                "timeouts.engine_ms is below the detach bound of {} ms (remote_stop_bound_ms + detach_cut_bound_ms + detach_publish_timeout_ms + {POST_JOINS} * remote_stop_join_ms + {} ms release cap + {} ms margin)",
                 bound.as_millis(),
                 RELEASE_CAP.as_millis(),
                 DETACH_MARGIN.as_millis()
@@ -1294,23 +1305,23 @@ volume_roots = "/a, /b"
     #[test]
     fn engine_timeout_above_detach_bound_validates() {
         let d = RemoteConfig::default();
-        // 40 + 30 + 120 + 10 + 30 s.
-        assert_eq!(d.detach_bound(), Ok(Duration::from_secs(230)));
-        assert_eq!(d.engine_timeout_for(true), Ok(Duration::from_secs(230)));
+        // 40 + 30 + 120 + 3 * 5 + 10 + 30 s.
+        assert_eq!(d.detach_bound(), Ok(Duration::from_secs(245)));
+        assert_eq!(d.engine_timeout_for(true), Ok(Duration::from_secs(245)));
         assert_eq!(d.engine_timeout_for(false), Ok(Duration::from_secs(120)));
-        let e = err_of("timeouts.engine_ms = 229999");
-        assert!(e.contains("230000"), "the sum is named: {e}");
+        let e = err_of("timeouts.engine_ms = 244999");
+        assert!(e.contains("245000"), "the sum is named: {e}");
         assert_eq!(
-            DaemonConfig::parse("timeouts.engine_ms = 230000")
+            DaemonConfig::parse("timeouts.engine_ms = 245000")
                 .expect("equal is enough")
                 .remote
                 .engine_timeout_for(true),
-            Ok(Duration::from_secs(230))
+            Ok(Duration::from_secs(245))
         );
         // The bound follows the other keys, in any order.
         let long = "detach_publish_timeout_ms = 300000\n";
-        assert!(DaemonConfig::parse(&format!("timeouts.engine_ms = 230000\n{long}")).is_err());
-        assert!(DaemonConfig::parse(&format!("{long}timeouts.engine_ms = 410000")).is_ok());
+        assert!(DaemonConfig::parse(&format!("timeouts.engine_ms = 245000\n{long}")).is_err());
+        assert!(DaemonConfig::parse(&format!("{long}timeouts.engine_ms = 425000")).is_ok());
         // An explicit value applies to local volumes too.
         let c = DaemonConfig::parse("timeouts.engine_ms = 500000").expect("ok");
         assert_eq!(
@@ -1321,11 +1332,23 @@ volume_roots = "/a, /b"
         let c = DaemonConfig::parse(long).expect("ok");
         assert_eq!(
             c.remote.engine_timeout_for(true),
-            Ok(Duration::from_secs(410))
+            Ok(Duration::from_secs(425))
         );
         assert_eq!(
             c.remote.engine_timeout_for(false),
             Ok(Duration::from_secs(120))
+        );
+        // D5: the joins of the stop's last phase are in the sum, and the sum
+        // follows `remote_stop_join_ms`.
+        let c = DaemonConfig::parse("remote_stop_join_ms = 15000").expect("ok");
+        assert_eq!(
+            c.remote.detach_bound(),
+            Ok(Duration::from_secs(275)),
+            "40 + 30 + 120 + 3 * 15 + 10 + 30 s"
+        );
+        assert!(
+            DaemonConfig::parse("remote_stop_join_ms = 15000\ntimeouts.engine_ms = 274999")
+                .is_err()
         );
     }
 }
