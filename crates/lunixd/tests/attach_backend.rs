@@ -609,7 +609,7 @@ fn engine_quiesce_timeout_never_releases() {
     let sh = fx.daemon.remote_of(NAME).expect("the remote half");
     let (tx, rx) = std::sync::mpsc::channel::<()>();
     sh.add_pre_release_step(
-        "held",
+        lunixd::stack::StopStage::Reaper,
         Box::new(move |_| {
             let _ = rx.recv_timeout(Duration::from_secs(60));
             lunixd::stack::StepEnd::Idle
@@ -856,7 +856,7 @@ fn status_list_and_attached_answer_during_a_detach() {
     let (hold_tx, hold_rx) = std::sync::mpsc::channel::<()>();
     let (in_tx, in_rx) = std::sync::mpsc::channel::<()>();
     sh.add_pre_release_step(
-        "held",
+        lunixd::stack::StopStage::Reaper,
         Box::new(move |_| {
             let _ = in_tx.send(());
             let _ = hold_rx.recv_timeout(Duration::from_secs(60));

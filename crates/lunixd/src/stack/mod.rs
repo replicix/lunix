@@ -90,7 +90,7 @@ pub use backendadd::{
 pub use destage::{map_error, map_outcome, retry_of, PipelineDestager, PressureThresholds};
 pub use detach::{
     Abandon, DetachMode, DetachSettings, PreReleaseStep, RegistryClosed, RemoteEngine,
-    RemoteShared, StallWatchdog, StepEnd,
+    RemoteShared, StallWatchdog, StepEnd, StopStage,
 };
 pub use evict::{EvictSettings, LeaseGuard, PersistRole};
 pub use floor::DirFloor;

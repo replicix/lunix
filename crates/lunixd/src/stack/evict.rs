@@ -44,7 +44,7 @@ use lunix_iface::{Error, Result};
 
 use crate::config::DaemonConfig;
 
-use super::detach::StepEnd;
+use super::detach::{StepEnd, StopStage};
 use super::ladder::Borrows;
 use super::{invalid, StackError, VolumeStack};
 
@@ -404,7 +404,7 @@ pub(super) fn start_evictor(
     let (ev_stop, guard_stop, gate_stop) = (Arc::clone(&ev), Arc::clone(&guard), Arc::clone(&gate));
     let clock_stop = Arc::clone(&stack.clock);
     let registered = shared.add_pre_release_step(
-        "evictor",
+        StopStage::Evictor,
         Box::new(move |left| stop_evictor(ev_stop, &guard_stop, &gate_stop, left, &*clock_stop)),
     );
     if registered.is_err() {
@@ -562,7 +562,7 @@ pub(super) fn start_readahead(stack: &VolumeStack) -> std::result::Result<(), St
     // Idle only when the pump and its fetches ended: they hold a tier clone,
     // and with it the volume's LOCK (Fable runF M1).
     let registered = shared.add_pre_release_step(
-        "readahead",
+        StopStage::Readahead,
         Box::new(move |left| {
             if ra_stop.shutdown_join(&runtime, left) {
                 StepEnd::Idle

@@ -208,7 +208,7 @@ fn release_refused_until_reaper_idle_and_evictor_joined() {
         let ran = Arc::new(AtomicU64::new(0));
         let r = Arc::clone(&ran);
         sh.add_pre_release_step(
-            "reaper",
+            StopStage::Reaper,
             Box::new(move |_left| {
                 r.fetch_add(1, Ordering::SeqCst);
                 if idle {
@@ -251,7 +251,7 @@ fn a_pre_release_step_added_after_the_stops_ran_is_refused() {
     let ran = Arc::new(AtomicU64::new(0));
     let r = Arc::clone(&ran);
     let refused = sh.add_pre_release_step(
-        "late",
+        StopStage::Reaper,
         Box::new(move |_| {
             r.fetch_add(1, Ordering::SeqCst);
             StepEnd::Idle
@@ -279,9 +279,9 @@ fn a_stop_added_while_the_stops_run_keeps_the_half_not_idle() {
     let refused = Arc::new(AtomicU64::new(0));
     let seen = Arc::clone(&refused);
     sh.add_pre_release_step(
-        "registers-another",
+        StopStage::Driver,
         Box::new(move |_| {
-            let r = inner.add_pre_release_step("late", Box::new(|_| StepEnd::Idle));
+            let r = inner.add_pre_release_step(StopStage::Reaper, Box::new(|_| StepEnd::Idle));
             if r == Err(RegistryClosed) {
                 seen.fetch_add(1, Ordering::SeqCst);
             }
@@ -311,7 +311,7 @@ fn post_runs_the_unrun_stops_before_the_publisher_stops() {
     let seen = Arc::new(Mutex::new(Vec::<bool>::new()));
     let (s2, seen2) = (Arc::clone(&sh), Arc::clone(&seen));
     sh.add_pre_release_step(
-        "evictor",
+        StopStage::Evictor,
         Box::new(move |_| {
             lock(&seen2).push(s2.publish_status().is_some());
             StepEnd::Idle
@@ -505,36 +505,145 @@ fn sigterm_drains_publish_within_bound_and_keeps_lease() {
     read_chunks(&b.stack, 3);
 }
 
-/// `pre_release` in a quiesce has what is left of `quiesce_timeout`, not the
-/// whole `remote_stop_bound`.
+/// Review 55 S5: `pre_release` in a quiesce has what is left of
+/// `quiesce_timeout` after the best-effort publish drain and the joins of
+/// `post`, never the whole `remote_stop_bound`.
+#[test]
+fn pre_release_bound_is_the_quiesce_budget_less_publish_and_joins() {
+    let s = |stop: u64, quiesce: u64, publish: u64, join: u64| DetachSettings {
+        stop_bound: Duration::from_secs(stop),
+        quiesce_timeout: Duration::from_secs(quiesce),
+        quiesce_publish: Duration::from_secs(publish),
+        stop_join: Duration::from_secs(join),
+        ..DetachSettings::default()
+    };
+    let secs = |d: Duration| d.as_secs();
+    // 30 - 5 - 3 joins of 2 s.
+    let a = s(40, 30, 5, 2);
+    assert_eq!(secs(pre_release_bound(DetachMode::Quiesce, &a)), 19);
+    // The sum of the parts fits the quiesce.
+    let sum = pre_release_bound(DetachMode::Quiesce, &a) + a.quiesce_publish + a.stop_join * 3;
+    assert!(sum <= a.quiesce_timeout, "{sum:?}");
+    // A smaller stop bound wins; a budget that is used up leaves nothing.
+    assert_eq!(
+        secs(pre_release_bound(DetachMode::Quiesce, &s(4, 30, 5, 2))),
+        4
+    );
+    assert_eq!(
+        secs(pre_release_bound(DetachMode::Quiesce, &s(40, 10, 5, 2))),
+        0
+    );
+    // A detach has its own bounds (the engine watchdog sums them).
+    assert_eq!(
+        secs(pre_release_bound(
+            detach_mode(Duration::from_secs(1), true),
+            &a
+        )),
+        40
+    );
+}
+
+/// The same through a real quiesce: the first stop is handed the budget.
 #[test]
 fn quiesce_fits_quiesce_timeout() {
     let w = world("d-quiesce-fits", 0);
     let a = attach_with(&w, |a| {
-        a.detach.stop_bound = Duration::from_secs(30);
-        a.detach.quiesce_timeout = Duration::from_millis(300);
+        a.detach.stop_bound = Duration::from_secs(300);
+        a.detach.quiesce_timeout = Duration::from_secs(60);
+        a.detach.quiesce_publish = Duration::from_secs(10);
+        a.detach.stop_join = Duration::from_secs(5);
     });
     let sh = shared(&a.stack);
-    // A stop that uses the whole bound it is given.
+    let given = Arc::new(Mutex::new(None));
+    let g = Arc::clone(&given);
     sh.add_pre_release_step(
-        "slow",
-        Box::new(|left| {
-            std::thread::sleep(left);
-            StepEnd::NotIdle
+        StopStage::Reaper,
+        Box::new(move |left| {
+            *lock(&g) = Some(left);
+            StepEnd::Idle
         }),
     )
     .expect("the registry is open");
-    let t0 = Instant::now();
     RemoteEngine::new(Arc::clone(&a.stack.engine), Arc::clone(&sh))
         .quiesce()
         .expect("quiesce");
+    let left = lock(&given).expect("the stop ran");
+    // 60 - 10 - 3 * 5 = 35 s, less what the clock already used.
     assert!(
-        t0.elapsed() < Duration::from_secs(20),
-        "the stop used the quiesce bound: {:?}",
-        t0.elapsed()
+        left <= Duration::from_secs(35) && left > Duration::from_secs(30),
+        "{left:?}"
     );
-    assert!(!sh.pre_release_idle());
-    assert!(!lease_of(&a.stack).released);
+}
+
+/// Review 55 S5: a join of `post` that hangs is logged and skipped at
+/// `remote_stop_join_ms`; it does not hold the quiesce.
+#[test]
+fn a_hung_join_is_skipped_at_its_bound() {
+    let w = world("d-join-bound", 0);
+    let a = attach_with(&w, |a| {
+        a.detach.stop_join = Duration::from_millis(200);
+    });
+    let sh = shared(&a.stack);
+    let (release, held) = mpsc::channel::<()>();
+    lock(&sh.test_joins).push(Box::new(move || {
+        let _ = held.recv_timeout(Duration::from_secs(20));
+    }));
+    let t0 = Instant::now();
+    sh.post();
+    let took = t0.elapsed();
+    assert!(
+        took < Duration::from_secs(10),
+        "post waited for a hung join: {took:?}"
+    );
+    assert!(
+        took >= Duration::from_millis(200),
+        "the join was not run: {took:?}"
+    );
+    drop(release);
+}
+
+/// Review runF/55: the stops run in the order driver, readahead, warmer,
+/// reaper, evictor whatever the order they registered in, within one bound.
+#[test]
+fn stops_run_in_stage_order_not_registration_order() {
+    let w = world("d-stage-order", 0);
+    let a = attach_ok(&w);
+    let sh = shared(&a.stack);
+    let seen = Arc::new(Mutex::new(Vec::<(StopStage, Duration)>::new()));
+    for stage in [
+        StopStage::Evictor,
+        StopStage::Reaper,
+        StopStage::Warmer,
+        StopStage::Readahead,
+        StopStage::Driver,
+    ] {
+        let seen = Arc::clone(&seen);
+        sh.add_pre_release_step(
+            stage,
+            Box::new(move |left| {
+                lock(&seen).push((stage, left));
+                StepEnd::Idle
+            }),
+        )
+        .expect("the registry is open");
+    }
+    let bound = Duration::from_secs(50);
+    assert!(sh.pre_release(bound), "idle");
+    let got = lock(&seen).clone();
+    assert_eq!(
+        got.iter().map(|(s, _)| *s).collect::<Vec<_>>(),
+        vec![
+            StopStage::Driver,
+            StopStage::Readahead,
+            StopStage::Warmer,
+            StopStage::Reaper,
+            StopStage::Evictor
+        ],
+        "registration order was kept"
+    );
+    // One bound for all of them: what is left never grows.
+    assert!(got.iter().all(|(_, left)| *left <= bound));
+    assert!(got.windows(2).all(|p| p[1].1 <= p[0].1), "{got:?}");
 }
 
 /// A second quiesce after the helper of a given-up one ended answers at once.

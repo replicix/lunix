@@ -64,6 +64,9 @@ pub struct DetachSettings {
     pub quiesce_publish: Duration,
     /// `quiesce_timeout_ms`: what a quiesce has in all.
     pub quiesce_timeout: Duration,
+    /// `remote_stop_join_ms`: the bound of each join of `post` (the
+    /// publisher, the renewer, the tier).
+    pub stop_join: Duration,
     /// `attach_poll_ms`: the slice of every drain (a cancel waits one).
     pub poll: Duration,
 }
@@ -84,6 +87,7 @@ impl DetachSettings {
             stop_bound: cfg.remote.remote_stop_bound,
             quiesce_publish: cfg.remote.quiesce_publish,
             quiesce_timeout: cfg.quiesce_timeout,
+            stop_join: cfg.remote.remote_stop_join,
             poll: cfg.remote.attach_poll,
         }
     }
@@ -134,8 +138,97 @@ pub enum StepEnd {
 #[error("the pre-release steps already ran")]
 pub struct RegistryClosed;
 
+/// The stops of `pre_release`, in the order they run (review runF: an
+/// explicit order, never the order of registration). The driver goes first so
+/// nothing new is armed, the readahead and the warmer next (they hold tier
+/// clones), the reaper before the evictor so its last results reach the
+/// collector, and the evictor last.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum StopStage {
+    /// The remote driver thread.
+    Driver,
+    /// The readahead pump.
+    Readahead,
+    /// The cache warmer.
+    Warmer,
+    /// The reaper (bucket DELETEs).
+    Reaper,
+    /// The evictor.
+    Evictor,
+}
+
+impl StopStage {
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Driver => "driver",
+            Self::Readahead => "readahead",
+            Self::Warmer => "warmer",
+            Self::Reaper => "reaper",
+            Self::Evictor => "evictor",
+        }
+    }
+}
+
 /// One stop of `pre_release`; the argument is what is left of the bound.
 pub type PreReleaseStep = Box<dyn FnOnce(Duration) -> StepEnd + Send>;
+
+/// The joins of [`RemoteShared::post`]: the publisher, the renewer and the
+/// tier. Each has `remote_stop_join_ms`, so a quiesce reserves
+/// `JOINS * stop_join` for them.
+const JOINS: u32 = 3;
+
+/// What `pre_release` may use: `stop_bound`, and in a quiesce also only what
+/// the quiesce has left once its best-effort publish drain and the joins of
+/// `post` took their share (review 55 S5).
+#[must_use]
+pub fn pre_release_bound(mode: DetachMode, s: &DetachSettings) -> Duration {
+    match mode {
+        DetachMode::Quiesce => {
+            let joins = s.stop_join.saturating_mul(JOINS);
+            s.stop_bound.min(
+                s.quiesce_timeout
+                    .saturating_sub(s.quiesce_publish)
+                    .saturating_sub(joins),
+            )
+        }
+        DetachMode::Detach { .. } => s.stop_bound,
+    }
+}
+
+/// Runs `join` on a helper thread and waits at most `bound` for it. A join
+/// that passes the bound is logged once and skipped: the helper is left to
+/// finish on its own, because the process or the slot ends anyway. Returns
+/// whether the join finished in time.
+fn bounded_join(what: &'static str, bound: Duration, join: impl FnOnce() + Send + 'static) -> bool {
+    let (tx, rx) = std::sync::mpsc::channel::<()>();
+    let spawned = std::thread::Builder::new()
+        .name(format!("lunixd-join-{what}"))
+        .spawn(move || {
+            join();
+            // The waiter may have given up: nothing is lost by a closed channel.
+            let _ = tx.send(());
+        });
+    let helper = match spawned {
+        Ok(h) => h,
+        Err(e) => {
+            tracing::warn!(what, error = %e, "no thread for a join: it is skipped");
+            return false;
+        }
+    };
+    if rx.recv_timeout(bound).is_ok() {
+        if helper.join().is_err() {
+            tracing::error!(what, "a join helper panicked");
+        }
+        true
+    } else {
+        tracing::warn!(
+            what,
+            bound_ms = u64::try_from(bound.as_millis()).unwrap_or(u64::MAX),
+            "a join passed its bound: skipped"
+        );
+        false
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PreState {
@@ -147,7 +240,7 @@ enum PreState {
 }
 
 struct Pre {
-    steps: Vec<(&'static str, PreReleaseStep)>,
+    steps: Vec<(StopStage, PreReleaseStep)>,
     state: PreState,
 }
 
@@ -190,6 +283,9 @@ pub struct RemoteShared {
     ended: Condvar,
     /// `post` ran.
     stopped: AtomicBool,
+    /// Extra joins a test makes `post` run, to see them bounded.
+    #[cfg(test)]
+    test_joins: Mutex<Vec<Box<dyn FnOnce() + Send>>>,
 }
 
 impl std::fmt::Debug for RemoteShared {
@@ -231,6 +327,8 @@ impl RemoteShared {
             delivered: AtomicBool::new(false),
             ended: Condvar::new(),
             stopped: AtomicBool::new(false),
+            #[cfg(test)]
+            test_joins: Mutex::new(Vec::new()),
         }
     }
 
@@ -303,7 +401,8 @@ impl RemoteShared {
     }
 
     /// Registers a stop that `pre_release` runs (the reaper, the evictor, the
-    /// remote driver). Steps run in registration order.
+    /// remote driver). Steps run in the order of [`StopStage`], whatever
+    /// the order they were registered in (two of one stage keep theirs).
     ///
     /// The registry closes once its steps ran (by `pre_release`, or by
     /// [`post`](Self::post) when the half ends without a release): a step added
@@ -315,16 +414,19 @@ impl RemoteShared {
     /// [`RegistryClosed`] when the steps already ran.
     pub fn add_pre_release_step(
         &self,
-        name: &'static str,
+        stage: StopStage,
         step: PreReleaseStep,
     ) -> std::result::Result<(), RegistryClosed> {
         let mut pre = lock(&self.pre);
         if pre.state != PreState::NotRun {
             pre.state = PreState::NotIdle;
-            tracing::warn!(step = name, "a stop was registered after the stops ran");
+            tracing::warn!(
+                step = stage.name(),
+                "a stop was registered after the stops ran"
+            );
             return Err(RegistryClosed);
         }
-        pre.steps.push((name, step));
+        pre.steps.push((stage, step));
         Ok(())
     }
 
@@ -353,10 +455,13 @@ impl RemoteShared {
     }
 
     /// Runs `steps` within `bound` in all and records the answer.
-    fn run_steps(&self, steps: Vec<(&'static str, PreReleaseStep)>, bound: Duration) -> bool {
+    fn run_steps(&self, mut steps: Vec<(StopStage, PreReleaseStep)>, bound: Duration) -> bool {
+        // Stable: two steps of one stage keep their registration order.
+        steps.sort_by_key(|(stage, _)| *stage);
         let started = self.clock.monotonic();
         let mut idle = true;
-        for (name, step) in steps {
+        for (stage, step) in steps {
+            let name = stage.name();
             let left = bound.saturating_sub(self.clock.monotonic().saturating_sub(started));
             if step(left) == StepEnd::NotIdle {
                 tracing::warn!(step = name, "the remote half did not stop idle: no release");
@@ -445,18 +550,29 @@ impl RemoteShared {
         // The stops ran: neither holds a tier clone any more.
         drop(lock(&self.evictor).take());
         drop(lock(&self.readahead).take());
+        // Each join is bounded and a join that passes its bound is skipped
+        // (logged once): the process or the slot ends anyway. They run one
+        // after the other, so `post` takes at most `JOINS * stop_join`.
+        let bound = self.settings.stop_join;
         // Taken into a local first: the last handle's drop joins the
         // publisher's threads, which must not happen under the mutex.
         let publisher = lock(&self.publisher).take();
-        drop(publisher);
+        bounded_join("publisher", bound, move || drop(publisher));
         if self.owns_lease.load(Ordering::Acquire) {
-            self.authority.stop_renewer();
+            let authority = self.authority.clone();
+            bounded_join("renewer", bound, move || authority.stop_renewer());
         }
         let tier = lock(&self.tier).take();
-        if let Some(tier) = tier {
-            if let Err(e) = tier.shutdown() {
-                tracing::warn!(error = %e, "the tier did not checkpoint at stop");
+        bounded_join("tier", bound, move || {
+            if let Some(tier) = tier {
+                if let Err(e) = tier.shutdown() {
+                    tracing::warn!(error = %e, "the tier did not checkpoint at stop");
+                }
             }
+        });
+        #[cfg(test)]
+        for join in std::mem::take(&mut *lock(&self.test_joins)) {
+            bounded_join("test", bound, join);
         }
     }
 
@@ -510,11 +626,7 @@ impl RemoteShared {
             return Ok(());
         }
         let mode = self.mode();
-        let bound = match mode {
-            DetachMode::Quiesce => self.settings.stop_bound.min(self.settings.quiesce_timeout),
-            DetachMode::Detach { .. } => self.settings.stop_bound,
-        };
-        self.pre_release(bound);
+        self.pre_release(pre_release_bound(mode, &self.settings));
         match mode {
             DetachMode::Quiesce => {
                 engine.quiesce()?;
