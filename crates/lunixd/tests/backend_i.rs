@@ -381,6 +381,73 @@ fn the_configured_scan_interval_reaches_the_driver() {
     );
 }
 
+/// RC16: the bucket keeps the newest 1024 `gc/` objects. The driver deletes the
+/// oldest beyond that after a scan, 16 a call, through the reaper; the newest
+/// stay. (Evidence objects are put by hand: the scan only reads their names.)
+#[test]
+fn the_driver_prunes_old_evidence_beyond_the_keep() {
+    use lunix_sync::reap::evidence::KEEP;
+    let fx = fixture("i-evidence");
+    call(&fx.daemon, attach_req(|_| {})).expect("attach the local volume");
+    call(&fx.daemon, add_req()).expect("the add");
+    call(&fx.daemon, detach_req()).expect("detach");
+    let be = fx
+        .host
+        .open(
+            "main",
+            URL,
+            BackendKind::Data,
+            Arc::new(lunix_iface::clock::SystemClock),
+        )
+        .expect("a client")
+        .for_volume(&fx.uuid);
+    // 40 above the keep; the newest 1024 are passes 41..=1064.
+    let total = u64::try_from(KEEP).expect("fits") + 40;
+    for pass in 1..=total {
+        let key = be
+            .volume_key(&lunix_format::paths::gc_pass(pass).expect("a pass name"))
+            .expect("key");
+        be.put_plain(&key, vec![1u8; 16].into(), lunix_s3::Lane::Bulk)
+            .expect("an evidence object");
+    }
+    let r = call(&fx.daemon, attach_req(|a| a.reclaim = true)).expect("attach with reclaim");
+    assert!(matches!(r, Response::Attached(_)), "{r:?}");
+    let evidence_deletes = |fx: &Fx| -> Vec<String> {
+        fx.bucket
+            .deletes()
+            .into_iter()
+            .filter(|k| k.contains("/gc/"))
+            .collect()
+    };
+    let t0 = Instant::now();
+    while evidence_deletes(&fx).len() < 40 {
+        assert!(
+            t0.elapsed() < Duration::from_secs(60),
+            "pruned {} of 40",
+            evidence_deletes(&fx).len()
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    // Let a further poll run: nothing more goes.
+    std::thread::sleep(Duration::from_millis(2_500));
+    let gone = evidence_deletes(&fx);
+    assert_eq!(gone.len(), 40, "exactly the excess: {gone:?}");
+    let oldest: Vec<String> = (1..=40u64)
+        .map(|p| lunix_format::paths::gc_pass(p).expect("name"))
+        .collect();
+    for name in &oldest {
+        assert!(
+            gone.iter().any(|k| k.ends_with(name.as_str())),
+            "the oldest {name} went"
+        );
+    }
+    let newest = lunix_format::paths::gc_pass(total).expect("name");
+    assert!(
+        gone.iter().all(|k| !k.ends_with(newest.as_str())),
+        "the newest stays"
+    );
+}
+
 // ------------------------------------------------------------------- audit
 
 fn audit_lines(fx: &Fx) -> Vec<serde_json::Value> {

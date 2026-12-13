@@ -45,6 +45,7 @@ use lunix_gc::remote::packs::{RemotePacks, ScannedPacks};
 use lunix_gc::remote::ports::RemoteHalf;
 use lunix_iface::clock::Clock;
 use lunix_iface::crypto::CommitCodec;
+use lunix_iface::gc::RemoteKey;
 use lunix_iface::index::{ChunkIndex, IndexMode};
 use lunix_iface::store::{CommitStore, PackStore, PinSource, VolumeDir};
 use lunix_iface::sync::AuthorityState;
@@ -53,6 +54,7 @@ use lunix_s3::Backend;
 use lunix_sync::chain::{Claimed, RemoteCommitStore};
 use lunix_sync::import::{NoWarmPoints, WarmDeps, WarmPhase, Warmer};
 use lunix_sync::lease::Authority;
+use lunix_sync::reap::evidence;
 use lunix_sync::reap::half::{
     build_half, CachedCommits, HalfWiring, HeadWorker, KindWorker, LeaseView, RealTier,
     ReaperSender, SourceWorker, TierLocal, TierPrep,
@@ -945,6 +947,49 @@ fn rewarm(c: &Ctx, live: &Live) -> bool {
     true
 }
 
+/// RC16: the bucket keeps the newest [`evidence::KEEP`] `gc/` objects; the
+/// oldest beyond that go, [`evidence::PER_PASS`] per call, through the newest
+/// reaper (every check of a delete: fence, `Live`, epoch, time) on this
+/// thread, so the driver's stop proves none is in flight. True while more
+/// remain and the last call made progress: the next poll goes on.
+fn prune_evidence(c: &Ctx, scanner: &Scanner) -> bool {
+    let passes = scanner.view().evidence;
+    if passes.len() <= evidence::KEEP {
+        return false;
+    }
+    let Some(reaper) = lock(&c.reapers).last().cloned() else {
+        return false;
+    };
+    let fence = match c.auth.delete_fence(c.claimed.token()) {
+        Ok(f) => f,
+        Err(e) => {
+            tracing::debug!(volume = %c.name, error = %e, "no fence: the evidence prune waits for the next scan");
+            return false;
+        }
+    };
+    match evidence::prune(&passes, &*reaper, &fence) {
+        Ok(p) => {
+            for pass in &p.deleted {
+                let key = lunix_format::paths::gc_pass(*pass)
+                    .map_err(Error::from)
+                    .and_then(RemoteKey::new);
+                match key {
+                    Ok(key) => scanner.forget(&key),
+                    Err(e) => {
+                        tracing::warn!(volume = %c.name, pass, error = %e, "an evidence key does not parse");
+                    }
+                }
+            }
+            tracing::debug!(volume = %c.name, deleted = p.deleted.len(), kept = p.kept.len(), over = p.over, "evidence pruned");
+            p.over > 0 && !p.deleted.is_empty()
+        }
+        Err(e) => {
+            tracing::warn!(volume = %c.name, error = %e, "the evidence prune failed; it waits for the next scan");
+            false
+        }
+    }
+}
+
 fn run(c: &Ctx) {
     // Whatever ends this function answers a waiting `gc --remote-scan`.
     let _desk = DeskGuard(Arc::clone(&c.desk));
@@ -973,6 +1018,9 @@ fn run(c: &Ctx) {
     let mut scan_retry_at: Option<Instant> = None;
     // The closing of the half was written to the audit log (once per episode).
     let mut closed_reported = false;
+    // The evidence prune runs after each scan, the tenure's included, and goes
+    // on at every poll while it makes progress.
+    let mut prune_due = true;
     loop {
         if c.cancel.sleep(Duration::from_secs(1)) {
             return;
@@ -995,6 +1043,7 @@ fn run(c: &Ctx) {
                 Ok(()) => {
                     scan_failures = 0;
                     scan_retry_at = None;
+                    prune_due = true;
                     c.desk.finish(Ok(summarise(&live.scanner.view())));
                     if !rewarm(c, &live) {
                         return;
@@ -1010,6 +1059,7 @@ fn run(c: &Ctx) {
                 Ok(()) => {
                     scan_failures = 0;
                     scan_retry_at = None;
+                    prune_due = true;
                     if !rewarm(c, &live) {
                         return;
                     }
@@ -1028,6 +1078,9 @@ fn run(c: &Ctx) {
             Err(e) => {
                 tracing::warn!(volume = %c.name, error = %e, "the scan stamp cannot be read");
             }
+        }
+        if prune_due {
+            prune_due = prune_evidence(c, &live.scanner);
         }
         let (w, reaper) = workers(c, &live);
         c.status.set_workers(w);
