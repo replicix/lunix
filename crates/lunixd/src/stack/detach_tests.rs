@@ -600,13 +600,54 @@ fn a_slow_stop_at_a_quiesce_is_not_idle_and_releases_nothing() {
     RemoteEngine::new(Arc::clone(&a.stack.engine), Arc::clone(&sh))
         .quiesce()
         .expect("quiesce");
+    // The budget is 3 s and the step sleeps what it is left: the quiesce ends
+    // with it, not much after.
     assert!(
-        t0.elapsed() < Duration::from_secs(20),
+        t0.elapsed() < Duration::from_secs(5),
         "the stop used more than the quiesce budget: {:?}",
         t0.elapsed()
     );
     assert!(!sh.pre_release_idle(), "idle after a stop that was not");
     assert!(!lease_of(&a.stack).released, "a quiesce released the lease");
+}
+
+/// The same for a detach that asks for the release (a quiesce never releases,
+/// so only this mode gives the last assert teeth): the stop is bounded by the
+/// stop bound, it answers not idle, and the lease is left to expire.
+#[test]
+fn a_slow_stop_at_a_detach_is_not_idle_and_the_lease_is_left_to_expire() {
+    let w = world("d-detach-slow", 0);
+    let a = attach_with(&w, |a| {
+        a.detach.stop_bound = Duration::from_secs(2);
+        a.detach.stop_join = Duration::from_millis(100);
+    });
+    let sh = shared(&a.stack);
+    sh.add_pre_release_step(
+        StopStage::Reaper,
+        Box::new(|left| {
+            // Inside the bound: only its own answer keeps the lease.
+            std::thread::sleep(left.saturating_sub(Duration::from_millis(500)));
+            StepEnd::NotIdle
+        }),
+    )
+    .expect("the registry is open");
+    sh.set_mode(detach_mode(Duration::from_secs(1), true));
+    let t0 = Instant::now();
+    RemoteEngine::new(Arc::clone(&a.stack.engine), Arc::clone(&sh))
+        .quiesce()
+        .expect("detach");
+    assert!(
+        t0.elapsed() < Duration::from_secs(10),
+        "the stop used more than its bound: {:?}",
+        t0.elapsed()
+    );
+    assert!(!sh.pre_release_idle(), "idle after a stop that was not");
+    let body = sh.take_outcome().expect("the detach answered");
+    assert!(
+        matches!(body, DetachBody::LeftToExpire { .. }),
+        "the detach released over a stop that was not idle: {body:?}"
+    );
+    assert!(!lease_of(&a.stack).released, "the lease was released");
 }
 
 /// Review 55 S5: a join of `post` that hangs is logged and skipped at
