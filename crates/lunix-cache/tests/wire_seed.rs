@@ -89,3 +89,31 @@ fn a_seed_over_a_sent_mark_keeps_it_sent() {
     );
     assert!(b.tier.is_condemned(seg));
 }
+
+/// Fable m16h STOP (b): the persisted list may name a segment whose DELETE the
+/// previous process sent and never saw answered. This process's reaper does
+/// not know that, so its cancel of an unsent key (`cancel_delete`, the path
+/// `Deleter::cancel_unsent` takes) must not remove a seeded mark: the evictor
+/// would otherwise take the local copy while the old DELETE may still land.
+/// Only a 404 (`clear_delete_mark`) removes it.
+#[test]
+fn a_seeded_mark_cannot_be_cancelled_only_cleared() {
+    let f = &cells()[0];
+    let dir = evict_common::scratch();
+    let b = EvictBed::new(f, &dir.path().join("vol"), Arc::new(MemDisk::new()));
+    let seg = b.seal(f, 1, 2);
+    b.upload(seg);
+    assert_eq!(b.tier.seed_delete_marks([seg]), 1);
+    assert!(b.tier.is_condemned(seg), "state exists: a mark stands");
+    assert!(
+        !b.tier.cancel_delete(seg),
+        "a cancel removed a seeded mark: the old DELETE may still land"
+    );
+    assert!(b.tier.is_condemned(seg), "the mark stands");
+    match b.tier.evict_segment(seg) {
+        Ok(EvictOutcome::Skipped(Skip::Condemned)) => {}
+        other => panic!("evicted after a refused cancel: {other:?}"),
+    }
+    assert!(b.tier.clear_delete_mark(seg), "a 404 clears it");
+    assert!(!b.tier.is_condemned(seg), "and the mark is gone");
+}

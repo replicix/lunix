@@ -120,6 +120,10 @@ pub struct HalfHooks {
     #[cfg(feature = "testsupport")]
     #[allow(clippy::type_complexity, reason = "a test callback")]
     pub trace: Option<Arc<dyn Fn(&'static str, bool) + Send + Sync>>,
+    /// Wraps the half the driver builds (a test parks an admit inside it).
+    #[cfg(feature = "testsupport")]
+    #[allow(clippy::type_complexity, reason = "a test callback")]
+    pub wrap: Option<Arc<dyn Fn(Arc<dyn RemoteHalf>) -> Arc<dyn RemoteHalf> + Send + Sync>>,
 }
 
 impl std::fmt::Debug for HalfHooks {
@@ -481,8 +485,14 @@ fn build_set(c: &Ctx, scanner: &Arc<Scanner>, r: Roots) -> Result<RemoteSet, Sto
     // Listed only once the half stands: a failed build leaves no reaper behind.
     lock(&c.reapers).push(reaper);
     c.trace("half");
+    let half: Arc<dyn RemoteHalf> = Arc::new(half);
+    #[cfg(feature = "testsupport")]
+    let half = match &c.hooks.wrap {
+        Some(wrap) => wrap(half),
+        None => half,
+    };
     Ok(RemoteSet {
-        half: Arc::new(half),
+        half,
         ports: GcPorts {
             pins: r.roots,
             commits,

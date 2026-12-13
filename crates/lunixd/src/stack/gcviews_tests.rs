@@ -676,3 +676,222 @@ fn the_armed_halfs_ports_reach_every_collector_call() {
         assert_eq!((pins, commits, packs), want, "{m} read the engine's ports");
     }
 }
+
+// ------------------------------------------------------------ M2: adoption
+
+/// A half that vouches, admits and deletes whatever it is asked (its closed
+/// forms are the switch's, so an answer of this half is the proof that the
+/// switch let the call through).
+struct OpenHalf;
+
+struct OpenSource;
+
+impl lunix_gc::remote::ports::SourceReads for OpenSource {
+    fn request(
+        &self,
+        _s: lunix_format::SegId,
+        _g: Vec<Vec<Hint>>,
+    ) -> lunix_gc::remote::ports::Asked {
+        lunix_gc::remote::ports::Asked::Taken
+    }
+    fn take(&self, _s: lunix_format::SegId) -> Option<lunix_gc::remote::ports::SourceAnswer> {
+        None
+    }
+    fn forget(&self, _s: lunix_format::SegId) {}
+    fn progress(&self) -> u64 {
+        1
+    }
+    fn take_dropped(&self) -> u64 {
+        0
+    }
+}
+
+impl lunix_gc::remote::ports::RemoteHalf for OpenHalf {
+    fn config(&self) -> lunix_gc::remote::config::RemoteConfig {
+        lunix_gc::remote::config::RemoteConfig::default()
+    }
+    fn source_reads(&self) -> Arc<dyn lunix_gc::remote::ports::SourceReads> {
+        Arc::new(OpenSource)
+    }
+    fn verify_source_ids(&self) -> bool {
+        true
+    }
+    fn authority(&self) -> lunix_gc::remote::gate::Authority {
+        lunix_gc::remote::gate::Authority::Confirmed
+    }
+    fn orphan_rule(
+        &self,
+        _m: lunix_gc::remote::epoch::HighWaterMark,
+    ) -> Option<lunix_gc::remote::epoch::OrphanRule> {
+        None
+    }
+    fn admit(
+        &self,
+        _o: lunix_gc::condemned::ObjectRef,
+        _i: &lunix_gc::remote::gate::Inputs,
+    ) -> lunix_gc::remote::ports::Admit {
+        lunix_gc::remote::ports::Admit::Queued
+    }
+    fn token_epoch(&self) -> lunix_format::Epoch {
+        lunix_format::Epoch(7)
+    }
+    fn mark_start(&self, _s: Duration) -> lunix_gc::remote::vouch::MarkStart {
+        lunix_gc::remote::vouch::MarkStart::AfterEpochConfirmed
+    }
+    fn window(&self) -> Option<lunix_gc::remote::ports::WindowFacts> {
+        None
+    }
+    fn commits_listed(&self) -> bool {
+        true
+    }
+    fn kinds_closed(&self) -> bool {
+        false
+    }
+    fn commit_kind(&self, _s: lunix_format::CommitSeq) -> lunix_gc::remote::ports::KindAnswer {
+        lunix_gc::remote::ports::KindAnswer::Gone
+    }
+    fn forget_commit(&self, _s: lunix_format::CommitSeq) {}
+    fn cancel(&self, _o: lunix_gc::condemned::ObjectRef) {}
+    fn settled_elsewhere(&self, _o: lunix_gc::condemned::ObjectRef) {}
+    fn drain(&self) -> Vec<lunix_gc::remote::ports::Drained> {
+        Vec::new()
+    }
+    fn finish_segment(&self, _s: lunix_format::SegId) -> lunix_iface::Result<u64> {
+        Ok(0)
+    }
+    fn clear_mark(&self, _o: lunix_gc::condemned::ObjectRef) -> bool {
+        true
+    }
+    fn confirm_gone(&self, _s: lunix_format::SegId) -> lunix_gc::remote::ports::Gone {
+        lunix_gc::remote::ports::Gone::Absent
+    }
+    fn forget_scanned(&self, _o: lunix_gc::condemned::ObjectRef) {}
+    fn stats(&self) -> lunix_gc::remote::ports::RemoteStats {
+        lunix_gc::remote::ports::RemoteStats::default()
+    }
+}
+
+/// What a probe saw in one call: a mark that began after the clock moved, and
+/// an admit.
+type Seen2 = (
+    lunix_gc::remote::vouch::MarkStart,
+    lunix_gc::remote::ports::Admit,
+);
+
+/// A collector whose first `step` arms the half in the middle of the call
+/// (the driver's `arm`), moves the clock and asks what a mark that begins
+/// then may do.
+struct ArmProbe {
+    half: Arc<SwitchHalf>,
+    clock: Arc<lunix_iface::clock::ManualClock>,
+    set: Option<lunix_sync::reap::switch::RemoteSet>,
+    seen: Arc<std::sync::Mutex<Vec<Seen2>>>,
+}
+
+impl Collector for ArmProbe {
+    fn step(&mut self, _v: &GcView<'_>, _b: GcBudget) -> lunix_iface::Result<GcProgress> {
+        use lunix_iface::clock::Clock;
+        if let Some(set) = self.set.take() {
+            self.half.arm(set).expect("arms in the middle of the call");
+        }
+        self.clock.advance(Duration::from_secs(1));
+        let mark =
+            lunix_gc::remote::ports::RemoteHalf::mark_start(&*self.half, self.clock.monotonic());
+        let admit = lunix_gc::remote::ports::RemoteHalf::admit(
+            &*self.half,
+            lunix_gc::condemned::ObjectRef::Segment(
+                lunix_format::SegId::from_raw(1).expect("an id"),
+            ),
+            &lunix_gc::remote::gate::Inputs {
+                authority: lunix_gc::remote::gate::Authority::Confirmed,
+                listing: lunix_gc::remote::gate::Listing::Condemned,
+                grace: lunix_gc::remote::gate::GraceState::Done,
+                recheck: lunix_gc::remote::gate::Recheck::BeganAfterGraceEnd,
+                index: lunix_iface::index::IndexMode::Complete,
+                subject: lunix_gc::remote::gate::Subject::Segment {
+                    above: lunix_gc::remote::epoch::AboveMark::NotAbove,
+                    hints: lunix_gc::remote::gate::Hints::Free,
+                },
+            },
+        );
+        self.seen.lock().expect("seen").push((mark, admit));
+        Probe::progress()
+    }
+
+    fn urgent(&mut self, v: &GcView<'_>, _w: u64) -> lunix_iface::Result<GcProgress> {
+        self.step(
+            v,
+            GcBudget {
+                max_duration: Duration::from_millis(50),
+                max_bytes: 1 << 20,
+            },
+        )
+    }
+
+    fn dry_run(&mut self, _v: &GcView<'_>) -> lunix_iface::Result<GcPassSummary> {
+        Ok(GcPassSummary::default())
+    }
+
+    fn stats(&self) -> GcStats {
+        GcStats::default()
+    }
+}
+
+/// M2: a half armed in the middle of a collector call is not the half of that
+/// call: the view was built without its ports, so a mark that begins later in
+/// the call reads `Before` and its admit is `Later`; the next call adopts the
+/// half (sampling `confirmed_at` there) and its marks vouch and admit.
+#[test]
+fn a_half_armed_in_the_middle_of_a_call_is_adopted_by_the_next_call() {
+    use lunix_gc::remote::ports::Admit;
+    use lunix_gc::remote::vouch::MarkStart;
+    let fx = fixture("f-gc-adopt");
+    let clock = Arc::new(lunix_iface::clock::ManualClock::new(lunix_format::TimeMs(
+        0,
+    )));
+    let half = SwitchHalf::new(
+        lunix_gc::remote::config::RemoteConfig::default(),
+        clock.clone(),
+    );
+    let store = fx.a.stack.store.clone();
+    let set = lunix_sync::reap::switch::RemoteSet {
+        half: Arc::new(OpenHalf),
+        ports: GcPorts {
+            pins: Arc::new(store.clone()),
+            commits: Arc::new(store),
+            packs: fx.a.stack.tier_switches.pack_store.clone(),
+        },
+        not_before: Duration::ZERO,
+    };
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mut gc = GcViews::new(
+        Box::new(ArmProbe {
+            half: half.clone(),
+            clock,
+            set: Some(set),
+            seen: Arc::clone(&seen),
+        }),
+        fx.a.stack.tier_switches.segments.gc_side(),
+        fx.a.stack.tier_switches.pack_store.clone(),
+        gc_maps(&fx.a),
+        Some(half.clone()),
+    );
+    let budget = GcBudget {
+        max_duration: Duration::from_millis(50),
+        max_bytes: 1 << 20,
+    };
+    with_view(&fx.a, |v| gc.step(v, budget).expect("the first call"));
+    assert!(half.is_armed(), "state exists: the probe armed the half");
+    assert!(!half.is_adopted(), "no collector call has adopted it yet");
+    with_view(&fx.a, |v| gc.step(v, budget).expect("the second call"));
+    assert!(half.is_adopted(), "the next call adopted it");
+    let seen = seen.lock().expect("seen").clone();
+    assert_eq!(
+        seen,
+        vec![
+            (MarkStart::Before, Admit::Later),
+            (MarkStart::AfterEpochConfirmed, Admit::Queued)
+        ],
+        "the call that armed it, then the call that adopted it"
+    );
+}

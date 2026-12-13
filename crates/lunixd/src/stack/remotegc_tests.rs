@@ -320,3 +320,188 @@ fn a_dead_worker_rebuilds_the_half_and_the_collector_swaps_it_in() {
         "and the stop is idle"
     );
 }
+
+// ------------------------------------------------------------ M1: the gate
+
+use lunix_format::{CommitSeq, Epoch, SegId};
+use lunix_gc::condemned::ObjectRef;
+use lunix_gc::remote::config::RemoteConfig;
+use lunix_gc::remote::epoch::{HighWaterMark, OrphanRule};
+use lunix_gc::remote::gate::{Authority as GateAuth, Inputs};
+use lunix_gc::remote::ports::{
+    Admit, Drained, Gone, KindAnswer, RemoteStats, SourceReads, WindowFacts,
+};
+use lunix_gc::remote::vouch::MarkStart;
+
+/// The real half with an `admit` that stops inside it once, until released.
+struct ParkHalf {
+    inner: Arc<dyn RemoteHalf>,
+    entered: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+    release: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+}
+
+impl RemoteHalf for ParkHalf {
+    fn config(&self) -> RemoteConfig {
+        self.inner.config()
+    }
+    fn source_reads(&self) -> Arc<dyn SourceReads> {
+        self.inner.source_reads()
+    }
+    fn verify_source_ids(&self) -> bool {
+        self.inner.verify_source_ids()
+    }
+    fn authority(&self) -> GateAuth {
+        self.inner.authority()
+    }
+    fn orphan_rule(&self, m: HighWaterMark) -> Option<OrphanRule> {
+        self.inner.orphan_rule(m)
+    }
+    fn admit(&self, o: ObjectRef, i: &Inputs) -> Admit {
+        let entered = lock(&self.entered).take();
+        let release = lock(&self.release).take();
+        if let (Some(tx), Some(rx)) = (entered, release) {
+            tx.send(()).expect("the test listens");
+            rx.recv().expect("the test releases");
+        }
+        self.inner.admit(o, i)
+    }
+    fn token_epoch(&self) -> Epoch {
+        self.inner.token_epoch()
+    }
+    fn mark_start(&self, s: Duration) -> MarkStart {
+        self.inner.mark_start(s)
+    }
+    fn window(&self) -> Option<WindowFacts> {
+        self.inner.window()
+    }
+    fn commits_listed(&self) -> bool {
+        self.inner.commits_listed()
+    }
+    fn kinds_closed(&self) -> bool {
+        self.inner.kinds_closed()
+    }
+    fn commit_kind(&self, s: CommitSeq) -> KindAnswer {
+        self.inner.commit_kind(s)
+    }
+    fn forget_commit(&self, s: CommitSeq) {
+        self.inner.forget_commit(s);
+    }
+    fn cancel(&self, o: ObjectRef) {
+        self.inner.cancel(o);
+    }
+    fn settled_elsewhere(&self, o: ObjectRef) {
+        self.inner.settled_elsewhere(o);
+    }
+    fn drain(&self) -> Vec<Drained> {
+        self.inner.drain()
+    }
+    fn finish_segment(&self, s: SegId) -> lunix_iface::Result<u64> {
+        self.inner.finish_segment(s)
+    }
+    fn clear_mark(&self, o: ObjectRef) -> bool {
+        self.inner.clear_mark(o)
+    }
+    fn confirm_gone(&self, s: SegId) -> Gone {
+        self.inner.confirm_gone(s)
+    }
+    fn forget_scanned(&self, o: ObjectRef) {
+        self.inner.forget_scanned(o);
+    }
+    fn stats(&self) -> RemoteStats {
+        self.inner.stats()
+    }
+}
+
+fn open_inputs() -> Inputs {
+    use lunix_gc::remote::epoch::AboveMark;
+    use lunix_gc::remote::gate::{GraceState, Hints, Listing, Recheck, Subject};
+    Inputs {
+        authority: GateAuth::Confirmed,
+        listing: Listing::Condemned,
+        grace: GraceState::Done,
+        recheck: Recheck::BeganAfterGraceEnd,
+        index: lunix_iface::index::IndexMode::Complete,
+        subject: Subject::Segment {
+            above: AboveMark::NotAbove,
+            hints: Hints::Free,
+        },
+    }
+}
+
+/// M1 over the real half: an admit the collector has begun (inside the half)
+/// when the detach stops the reaper. The stop waits for it (no release goes
+/// out while it is inside); the admit then queues its DELETE, the stop waits
+/// that out, and nothing is sent after the stop answered. With a bare flag
+/// the stop answers idle and releases first, and the key lands behind it.
+#[test]
+fn an_admit_inside_the_half_at_the_stop_is_waited_for_not_raced() {
+    let w = world("h-parked-admit", 0);
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let park = Arc::new(Mutex::new(Some((entered_tx, release_rx))));
+    let mut req = request(&w, LeaseMode::Reclaim);
+    req.half_hooks.wrap = Some(Arc::new(move |inner| {
+        let (tx, rx) = lock(&park).take().expect("one half is wrapped");
+        Arc::new(ParkHalf {
+            inner,
+            entered: Mutex::new(Some(tx)),
+            release: Mutex::new(Some(rx)),
+        })
+    }));
+    let a = attach_backend(req).expect("the attach");
+    let half = wait_armed(&a);
+    wait_adopted(&a, &half);
+    let obj = ObjectRef::Segment(SegId::from_raw(4242).expect("an id"));
+    let deletes = |w: &World| {
+        w.bucket
+            .ops()
+            .iter()
+            .filter(|r| r.kind == OpKind::Delete || r.kind == OpKind::DeleteBatch)
+            .count()
+    };
+    let before = deletes(&w);
+    let done = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|sc| {
+        let admitter = sc.spawn(|| RemoteHalf::admit(&*half, obj, &open_inputs()));
+        entered_rx
+            .recv_timeout(Duration::from_secs(30))
+            .expect("the admit is inside the half");
+        let stop = sc.spawn(|| {
+            quiesce_release(&a.stack);
+            done.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
+        let t0 = Instant::now();
+        while t0.elapsed() < Duration::from_millis(500) {
+            assert!(
+                !done.load(std::sync::atomic::Ordering::SeqCst),
+                "the stop answered with an admit inside the half"
+            );
+            assert!(
+                !lease_released(&a.stack),
+                "the lease was released with an admit inside the half"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        release_tx.send(()).expect("releases");
+        admitter.join().expect("the admit ended");
+        stop.join().expect("the stop ended");
+    });
+    let sh = a.stack.remote.as_ref().expect("remote").shared();
+    assert!(sh.pre_release_idle(), "the stop was idle");
+    let after_stop = deletes(&w);
+    assert_eq!(
+        RemoteHalf::admit(&*half, obj, &open_inputs()),
+        Admit::Later,
+        "nothing is admitted after the stop"
+    );
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(
+        deletes(&w),
+        after_stop,
+        "a DELETE went out after the stop answered"
+    );
+    assert!(
+        after_stop >= before,
+        "state exists: the op log is the bucket's"
+    );
+}

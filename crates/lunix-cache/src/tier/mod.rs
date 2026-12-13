@@ -858,7 +858,9 @@ impl TieredSegments {
     /// [`retire_cache`](Self::retire_cache) had run in this life. It touches
     /// only the in-memory marks (no cache, inventory or file), so it may be
     /// called before the evictor starts and while the reaper runs; a mark that
-    /// already stands (also `Sent`) is kept. Returns how many marks were new.
+    /// already stands is kept. Every seeded mark is `Sent`: the last process
+    /// may have sent the DELETE, so [`cancel_delete`](Self::cancel_delete)
+    /// refuses it. Returns how many marks were new.
     /// A tier without a bucket has no marks and no evictor: 0.
     pub fn seed_delete_marks(&self, segs: impl IntoIterator<Item = SegId>) -> usize {
         let core = &self.shared.core;
@@ -867,11 +869,19 @@ impl TieredSegments {
         }
         let mut fresh = 0usize;
         for seg in segs {
+            let key = (Kind::Data, seg.raw());
             // One lock for the test and the mark: a standing mark (`Sent`
             // too) is left as it is.
-            if core.gens.bump((Kind::Data, seg.raw())) {
+            if core.gens.bump(key) {
                 fresh = fresh.saturating_add(1);
             }
+            // The previous process may have sent the DELETE of a listed
+            // segment and never learnt the answer; this process's reaper does
+            // not know it did, so its cancel of an unsent key would remove a
+            // plain mark while that DELETE may still land. A seeded mark is
+            // `Sent`: only `clear_delete_mark` (a 404) removes it.
+            let stands = core.gens.mark_sent(key);
+            debug_assert!(stands, "the mark of a seeded segment stands");
         }
         fresh
     }

@@ -383,7 +383,10 @@ fn mark_spanning_arm_never_vouches_or_admits() {
     clock.advance(Duration::from_secs(1));
     assert!(sw.ports().is_some(), "the collector adopts it");
     let at = sw.confirmed_at().expect("adopted");
-    assert!(at >= clock.monotonic(), "sampled at the adoption, not earlier");
+    assert!(
+        at >= clock.monotonic(),
+        "sampled at the adoption, not earlier"
+    );
     assert_eq!(
         sw.mark_start(began),
         MarkStart::Before,
@@ -586,7 +589,6 @@ fn shutdown_unarms_for_good() {
     assert_eq!(d.lock().expect("dropped").len(), 1);
 }
 
-
 /// M1: `close_admits` does not return while an admit is inside the half, and
 /// no admit reaches the half after it returned.
 #[test]
@@ -642,12 +644,20 @@ fn a_half_waiting_at_the_close_is_born_closed() {
     sw.arm(set(&a, Duration::ZERO)).expect("arms");
     sw.close_admits();
     assert!(sw.ports().is_some(), "adopted");
-    assert_eq!(sw.admit(obj, &inputs()), Admit::Later, "stored, then closed");
+    assert_eq!(
+        sw.admit(obj, &inputs()),
+        Admit::Later,
+        "stored, then closed"
+    );
     let b = Fake::new(&d);
     sw.offer(set(&b, Duration::ZERO)).expect("offers");
     sw.close_admits();
     assert!(sw.ports().is_some(), "swapped");
-    assert_eq!(sw.admit(obj, &inputs()), Admit::Later, "offered, then closed");
+    assert_eq!(
+        sw.admit(obj, &inputs()),
+        Admit::Later,
+        "offered, then closed"
+    );
     assert_eq!(a.admits.load(Ordering::SeqCst), 0);
     assert_eq!(b.admits.load(Ordering::SeqCst), 0);
     // An offer after the close is the rebuild's new half: it admits.
@@ -791,5 +801,8 @@ fn a_swaps_last_results_wait_for_the_next_drain() {
     });
     assert!(sw.ports().is_some());
     drop(sw.shutdown());
-    assert!(sw.drain().is_empty(), "the stop dropped the undrained result");
+    assert!(
+        sw.drain().is_empty(),
+        "the stop dropped the undrained result"
+    );
 }
