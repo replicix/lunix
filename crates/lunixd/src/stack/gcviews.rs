@@ -31,6 +31,9 @@ use lunix_iface::Result;
 
 use super::switch::{GcSegments, SwitchPackStore};
 
+/// The map of the last call with the root and size it was opened for.
+type Walker = (MapRoot, u64, Arc<dyn BlockMap>);
+
 /// A collector that runs over the tier's GC views.
 pub struct GcViews {
     inner: Box<dyn Collector>,
@@ -40,7 +43,7 @@ pub struct GcViews {
     maps: Arc<dyn MapOpener>,
     /// The walking map of the last call, reused while the tip's root and size
     /// stay (opening reads no node, but the map keeps a node cache).
-    walker: Mutex<Option<(MapRoot, u64, Arc<dyn BlockMap>)>>,
+    walker: Mutex<Option<Walker>>,
 }
 
 impl std::fmt::Debug for GcViews {
