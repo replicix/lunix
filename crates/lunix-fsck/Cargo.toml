@@ -27,7 +27,16 @@ lunix-gc.workspace = true
 anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+# --bucket reads the bucket (M15): the chain, the listing, the lease and the
+# cache role's inventory and sidecars. Read only; nothing here writes.
+lunix-sync.workspace = true
+lunix-s3.workspace = true
+lunix-cache.workspace = true
+tokio.workspace = true
+bytes.workspace = true
+blake3.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
 lunix-testkit.workspace = true
+lunix-s3fault.workspace = true

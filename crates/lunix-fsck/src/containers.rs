@@ -43,6 +43,31 @@ pub(crate) struct Container {
 }
 
 impl Container {
+    /// A container as an authenticated footer lists it (`size` is the bytes
+    /// the caller holds of it: the file size, or 0 for a stand-in).
+    pub(crate) fn from_footer(size: u64, f: &lunix_cache::tier::footer::Footer) -> Self {
+        let mut exts: Vec<Ext> = f
+            .body
+            .entries
+            .iter()
+            .map(|e| Ext {
+                off: e.off,
+                clen: e.clen,
+                ulen: e.ulen,
+                codec: e.codec,
+                id: e.chunk_id,
+                live: false,
+            })
+            .collect();
+        exts.sort_unstable_by_key(|e| e.off);
+        Self {
+            size,
+            good: true,
+            extents_len: f.body.extents_len,
+            exts,
+        }
+    }
+
     pub(crate) fn find(&self, off: u32) -> Option<&Ext> {
         self.exts
             .binary_search_by_key(&off, |e| e.off)

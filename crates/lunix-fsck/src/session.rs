@@ -9,7 +9,7 @@ use lunix_crypto::{
     check_attach, AttachError, AttachRequest, Credential, UnlockOptions, VolumeCrypto,
 };
 use lunix_format::keyring::Keyring;
-use lunix_format::local::LocalPinsFile;
+use lunix_format::local::{LocalPinsFile, Pin};
 use lunix_format::paths::{local as lpath, local_keyring_path};
 use lunix_format::volume::VolumeDescriptor;
 use lunix_format::CryptoMode;
@@ -19,7 +19,7 @@ use lunix_store::{read_volume_file, LocalVolume, StoreOptions};
 
 use crate::code;
 use crate::report::{Finding, Sink};
-use crate::Options;
+use crate::{Credentials, Options};
 
 /// An opened, locked volume.
 pub(crate) struct Session {
@@ -142,104 +142,23 @@ pub(crate) fn open(
         None
     };
 
-    let mut cands: Vec<Cand<'_>> = Vec::new();
-    if desc.crypto_mode.is_keyed() {
-        if let Some(p) = &opts.credentials.key_file {
-            cands.push(Cand::KeyFile(p.clone()));
-        }
-        if let Some(p) = &opts.credentials.passphrase {
-            cands.push(Cand::Pass(p.expose()));
-        }
-        let default_key = dir.join(lpath::integrity_key());
-        if default_key.exists()
-            && !cands
-                .iter()
-                .any(|c| matches!(c, Cand::KeyFile(p) if *p == default_key))
-        {
-            cands.push(Cand::KeyFile(default_key));
-        }
-        if cands.is_empty() {
-            sink.push(Finding::new(
-                code::CREDENTIAL,
-                "volume",
-                "the volume is keyed and no credential was given (--key-file, --passphrase-env)",
-            ));
-            return None;
-        }
-    }
-
     let pin = pins.as_ref().and_then(|p| p.pins.pin);
     let seen = pins.as_ref().map_or(0, |p| p.pins.max_keyring_seq);
-    let mut last_err: Option<AttachError> = None;
-    let mut crypto = None;
-    let mut keyring_seq = 0;
-    let attempts = if cands.is_empty() { 1 } else { cands.len() };
-    for i in 0..attempts {
-        let key_holder;
-        let credential = match cands.get(i) {
-            None => None,
-            Some(Cand::Pass(p)) => Some(unlock_credential(desc.crypto_mode, Unlock::Passphrase(p))),
-            Some(Cand::KeyFile(p)) => match KeyFile::read(p) {
-                Ok(k) => {
-                    key_holder = k;
-                    Some(unlock_credential(
-                        desc.crypto_mode,
-                        Unlock::KeyFile(&key_holder),
-                    ))
-                }
-                Err(_) => {
-                    last_err.get_or_insert(AttachError::WrongCredential);
-                    continue;
-                }
-            },
-        };
-        let req = AttachRequest {
-            credential,
-            fingerprint: None,
-            pin,
-            keyring_seq_seen: seen,
-            unlock: UnlockOptions::default(),
-        };
-        match check_attach(&desc, keyring.as_deref(), &req) {
-            Ok(ok) => {
-                keyring_seq = ok.keyring_seq.unwrap_or(0);
-                crypto = Some(ok.crypto);
-                break;
-            }
-            Err(e) => {
-                // A wrong credential is the least informative: keep a better
-                // reason if an earlier or later candidate gave one.
-                if last_err.is_none() || !e.is_wrong_key_class() {
-                    last_err = Some(e);
-                }
-            }
+    let default_key = dir.join(lpath::integrity_key());
+    let (crypto, keyring_seq) = match unlock(
+        &desc,
+        keyring.as_deref(),
+        &opts.credentials,
+        Some(&default_key),
+        pin,
+        seen,
+    ) {
+        Ok(u) => u,
+        Err(f) => {
+            sink.push(f);
+            return None;
         }
-    }
-    let Some(crypto) = crypto else {
-        let (c, msg) = match last_err {
-            Some(AttachError::BadMac) => (
-                code::VOLUME_MAC,
-                "the descriptor MAC or checksum does not verify".to_owned(),
-            ),
-            Some(AttachError::KeyringRollback) => (
-                code::KEYRING_ROLLBACK,
-                "the keyring is older than the highest keyring_seq in state/pins".to_owned(),
-            ),
-            Some(AttachError::NeedCredential) => {
-                (code::CREDENTIAL, "the volume needs a credential".to_owned())
-            }
-            Some(AttachError::WrongCredential) | None => (
-                code::CREDENTIAL,
-                "the credential unwraps no slot (wrong credential, or a damaged keyring)"
-                    .to_owned(),
-            ),
-            Some(AttachError::Format(f)) => (code::KEYRING_PARSE, format!("{f}")),
-            Some(other) => (code::ATTACH, format!("{other}")),
-        };
-        sink.push(Finding::new(c, "volume", msg));
-        return None;
     };
-
     let meta: Arc<dyn MetaCodec> = crypto.meta().clone();
     let store_opts = StoreOptions {
         allow_tmpfs: true,
@@ -283,6 +202,114 @@ pub(crate) fn open(
             .or_else(|| dir.parent().map(Path::to_path_buf))
             .unwrap_or_else(std::env::temp_dir),
     })
+}
+
+/// Unlocks the volume the descriptor and the keyring describe and runs the
+/// attach check (shared with `--bucket`). `default_key` is tried after the
+/// given credentials (a local `integrity.key`); `pin` and `seen` are the
+/// local pin and `max_keyring_seq`. The `Err` is the finding to report.
+pub(crate) fn unlock(
+    desc: &VolumeDescriptor,
+    keyring: Option<&[u8]>,
+    creds: &Credentials,
+    default_key: Option<&Path>,
+    pin: Option<Pin>,
+    seen: u64,
+) -> Result<(VolumeCrypto, u64), Finding> {
+    let mut cands: Vec<Cand<'_>> = Vec::new();
+    if desc.crypto_mode.is_keyed() {
+        if let Some(p) = &creds.key_file {
+            cands.push(Cand::KeyFile(p.clone()));
+        }
+        if let Some(p) = &creds.passphrase {
+            cands.push(Cand::Pass(p.expose()));
+        }
+        if let Some(default_key) = default_key.filter(|k| k.exists()) {
+            if !cands
+                .iter()
+                .any(|c| matches!(c, Cand::KeyFile(p) if *p == default_key))
+            {
+                cands.push(Cand::KeyFile(default_key.to_path_buf()));
+            }
+        }
+        if cands.is_empty() {
+            return Err(Finding::new(
+                code::CREDENTIAL,
+                "volume",
+                "the volume is keyed and no credential was given (--key-file, --passphrase-env)",
+            ));
+        }
+    }
+
+    let mut last_err: Option<AttachError> = None;
+    let mut crypto = None;
+    let mut keyring_seq = 0;
+    let attempts = if cands.is_empty() { 1 } else { cands.len() };
+    for i in 0..attempts {
+        let key_holder;
+        let credential = match cands.get(i) {
+            None => None,
+            Some(Cand::Pass(p)) => Some(unlock_credential(desc.crypto_mode, Unlock::Passphrase(p))),
+            Some(Cand::KeyFile(p)) => match KeyFile::read(p) {
+                Ok(k) => {
+                    key_holder = k;
+                    Some(unlock_credential(
+                        desc.crypto_mode,
+                        Unlock::KeyFile(&key_holder),
+                    ))
+                }
+                Err(_) => {
+                    last_err.get_or_insert(AttachError::WrongCredential);
+                    continue;
+                }
+            },
+        };
+        let req = AttachRequest {
+            credential,
+            fingerprint: None,
+            pin,
+            keyring_seq_seen: seen,
+            unlock: UnlockOptions::default(),
+        };
+        match check_attach(desc, keyring, &req) {
+            Ok(ok) => {
+                keyring_seq = ok.keyring_seq.unwrap_or(0);
+                crypto = Some(ok.crypto);
+                break;
+            }
+            Err(e) => {
+                // A wrong credential is the least informative: keep a better
+                // reason if an earlier or later candidate gave one.
+                if last_err.is_none() || !e.is_wrong_key_class() {
+                    last_err = Some(e);
+                }
+            }
+        }
+    }
+    let Some(crypto) = crypto else {
+        let (c, msg) = match last_err {
+            Some(AttachError::BadMac) => (
+                code::VOLUME_MAC,
+                "the descriptor MAC or checksum does not verify".to_owned(),
+            ),
+            Some(AttachError::KeyringRollback) => (
+                code::KEYRING_ROLLBACK,
+                "the keyring is older than the highest keyring_seq in state/pins".to_owned(),
+            ),
+            Some(AttachError::NeedCredential) => {
+                (code::CREDENTIAL, "the volume needs a credential".to_owned())
+            }
+            Some(AttachError::WrongCredential) | None => (
+                code::CREDENTIAL,
+                "the credential unwraps no slot (wrong credential, or a damaged keyring)"
+                    .to_owned(),
+            ),
+            Some(AttachError::Format(f)) => (code::KEYRING_PARSE, format!("{f}")),
+            Some(other) => (code::ATTACH, format!("{other}")),
+        };
+        return Err(Finding::new(c, "volume", msg));
+    };
+    Ok((crypto, keyring_seq))
 }
 
 fn unlock_credential(mode: CryptoMode, u: Unlock<'_>) -> Credential<'_> {

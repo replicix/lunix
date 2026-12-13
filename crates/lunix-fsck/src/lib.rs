@@ -74,6 +74,7 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+mod bucket;
 mod chain;
 pub mod code;
 mod containers;
@@ -82,6 +83,7 @@ pub mod gc;
 mod indexcheck;
 mod journal;
 mod mapwalk;
+mod remote;
 mod repair;
 mod report;
 mod resolve;
@@ -90,6 +92,7 @@ mod state;
 
 use std::path::{Path, PathBuf};
 
+pub use bucket::{check_bucket, BucketOptions};
 pub use report::{
     CategoryBytes, Finding, Ratios, RepairAction, Report, Severity, Stats, PER_CODE_CAP,
 };
@@ -185,10 +188,27 @@ fn run_checks(s: &session::Session, opts: &Options, sink: &mut Sink) -> Facts {
     let view = indexcheck::open_view(s, sink);
     facts.index_ok = view.is_some();
     mapwalk::walk(s, sink, &mut facts);
+    let cache = remote::apply(s, sink, &mut facts);
     resolve::run(s, view.as_ref(), sink, &mut facts);
     resolve::orphans(sink, &facts);
     if let Some(v) = &view {
-        indexcheck::compare(v, &facts, sink);
+        if cache.without_footer.is_empty() {
+            indexcheck::compare(v, &facts, sink);
+        } else {
+            // Entries that hint at a segment evicted without a footer cannot
+            // be judged; those of every other segment are.
+            let mut compared = Sink::default();
+            indexcheck::compare(v, &facts, &mut compared);
+            for f in compared.findings {
+                if f.code != code::INDEX_EXTRA && f.code != code::INDEX_STALE {
+                    sink.push(f);
+                }
+            }
+            remote::index_residual(v, &facts, &cache.without_footer, sink);
+            facts.uncovered.push(
+                "cache role: index entries that hint at a segment evicted without a footer are not judged".to_owned(),
+            );
+        }
     }
     journal::check(s, sink, &mut facts);
     if s.desc.crypto_mode == lunix_format::CryptoMode::Plain {
@@ -198,12 +218,31 @@ fn run_checks(s: &session::Session, opts: &Options, sink: &mut Sink) -> Facts {
             "a plain volume detects corruption only: no check can detect a writer who recomputed the checksums",
         ));
     }
-    let ctx = gc::GcContext {
+    // GC's mark reads the disk's segment footers: a segment evicted from the
+    // disk would count as zero live bytes and a pass would plan to delete it.
+    // The checks of GC's own files (the condemned list) run as always; the
+    // per-segment figures are compared for the segments on disk only, and the
+    // dry run (a plan over every segment) is not reported while any is absent.
+    let gc_check = gc::check_gc(&gc::GcContext {
         session: s,
         facts: &facts,
         repair: false,
+    });
+    let gc_check = if cache.absent.is_empty() {
+        gc_check
+    } else {
+        facts.uncovered.push(
+            "cache role: the GC dry run is not reported and the live-bytes comparison skips the segments that are not on disk (GC of such a volume runs against the bucket: `--bucket`)".to_owned(),
+        );
+        gc::GcCheck {
+            findings: gc_check
+                .findings
+                .into_iter()
+                .filter(|f| !is_absent_figure(f, &cache.absent))
+                .collect(),
+            dry_run: None,
+        }
     };
-    let gc_check = gc::check_gc(&ctx);
     for f in gc_check.findings {
         sink.push(f);
     }
@@ -224,6 +263,18 @@ fn run_checks(s: &session::Session, opts: &Options, sink: &mut Sink) -> Facts {
     errors.dedup();
     facts.error_codes = errors;
     facts
+}
+
+/// A GC finding that is about a segment absent from the disk (its live bytes
+/// read as zero) or the dry run's plan over all segments.
+fn is_absent_figure(f: &Finding, absent: &std::collections::HashSet<lunix_format::ObjId>) -> bool {
+    if f.code == code::GC_DRY_RUN {
+        return true;
+    }
+    f.code == code::GC_LIVENESS
+        && absent
+            .iter()
+            .any(|id| f.object == lunix_format::paths::local::segment_sealed(*id))
 }
 
 fn uncovered(deep: bool) -> Vec<String> {
