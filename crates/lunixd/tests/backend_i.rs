@@ -1,0 +1,612 @@
+//! M16 run I over the control calls: the status of a volume with a bucket,
+//! `gc --remote-scan`, the refusal of `gc --dry-run`, the audit lines of every
+//! mutating call and the redaction of a planted secret, through
+//! `Daemon::handle` over the fault-store bucket as the daemon's backend
+//! factory (no device: `device = none`).
+
+#![cfg(feature = "testsupport")]
+
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+use lunix_format::local::RegistryEntry;
+use lunix_format::{CryptoMode, VolumeUuid};
+use lunix_iface::ctl::{
+    unsupported, Attach, BackendAdd, BackendRole, BackendStatus, Detach, ErrorCode, EvictionStatus,
+    GcRequest, ModeKind, ModeRequest, NameParam, Request, Resize, Response, VolumeImport,
+};
+use lunixd::audit::Peer;
+use lunixd::bucket::{BackendFactory, BackendKind};
+use lunixd::config::{DaemonConfig, DeviceKind, RemoteConfig};
+use lunixd::daemon::Daemon;
+use lunixd::registry::Registry;
+use lunixd::testsupport::{HostBucket, HostId, Scratch, TestBucket, VolumeBuilder};
+
+const NAME: &str = "iv";
+const URL: &str = "s3://test-bucket/vol";
+
+struct Fx {
+    scratch: Scratch,
+    uuid: VolumeUuid,
+    bucket: TestBucket,
+    host: HostBucket,
+    daemon: Arc<Daemon>,
+}
+
+fn call(d: &Daemon, r: Request) -> Result<Response, lunix_iface::ctl::CtlError> {
+    d.handle(Peer::default(), r).0
+}
+
+fn add_req() -> Request {
+    Request::BackendAdd(BackendAdd {
+        name: NAME.into(),
+        url: URL.into(),
+        id: "main".into(),
+        role: BackendRole::Authority,
+        keep_store: false,
+        ack_plain: false,
+        accept_warnings: false,
+    })
+}
+
+fn attach_req(f: impl FnOnce(&mut Attach)) -> Request {
+    let mut a = Attach {
+        name: NAME.into(),
+        ..Attach::default()
+    };
+    f(&mut a);
+    Request::Attach(a)
+}
+
+fn detach_req() -> Request {
+    Request::Detach(Detach {
+        name: NAME.into(),
+        release: false,
+        no_wait: false,
+    })
+}
+
+fn gc_req(dry_run: bool, remote_scan: bool) -> Request {
+    Request::Gc(GcRequest {
+        name: NAME.into(),
+        dry_run,
+        remote_scan,
+    })
+}
+
+/// A local volume registered in a daemon whose bucket factory is `wrap`.
+fn fixture_with(
+    name: &str,
+    wrap: impl FnOnce(HostBucket) -> Arc<dyn BackendFactory>,
+    tune: impl FnOnce(&mut DaemonConfig),
+) -> Fx {
+    let scratch = Scratch::new(name);
+    let bucket = TestBucket::new();
+    let tv = VolumeBuilder::new(scratch.path().join("vols"))
+        .mode(CryptoMode::Integrity)
+        .chunk_size(16 << 10)
+        .size_bytes(4 << 20)
+        .small_journal(4)
+        .create()
+        .expect("the volume");
+    let mut cfg = DaemonConfig {
+        state_dir: scratch.path().join("state"),
+        socket: scratch.path().join("ctl.sock"),
+        dev_dir: scratch.path().join("dev"),
+        device: DeviceKind::None,
+        harden: false,
+        queues: Some(1),
+        remote: RemoteConfig {
+            attach_poll: Duration::from_millis(200),
+            ..RemoteConfig::default()
+        },
+        ..DaemonConfig::default()
+    };
+    tune(&mut cfg);
+    let mut reg = Registry::load(&cfg.registry()).expect("registry");
+    reg.insert(RegistryEntry {
+        name: NAME.into(),
+        uuid: tv.uuid.to_string(),
+        directory: tv.voldir.to_string_lossy().into_owned(),
+    })
+    .expect("insert");
+    reg.save().expect("save");
+    let host = bucket
+        .host(HostId(0))
+        .with_config(|c| c.call_cap = Duration::from_secs(2));
+    let daemon = Arc::new(
+        Daemon::new(cfg)
+            .expect("daemon")
+            .with_backend_factory(wrap(host.clone())),
+    );
+    Fx {
+        scratch,
+        uuid: tv.uuid,
+        bucket,
+        host,
+        daemon,
+    }
+}
+
+fn fixture(name: &str) -> Fx {
+    fixture_with(name, |h| Arc::new(h), |_| {})
+}
+
+fn status_of(d: &Daemon) -> lunix_iface::ctl::VolumeStatusBody {
+    let st = call(d, Request::VolumeStatus(NameParam { name: NAME.into() })).expect("status");
+    let Response::VolumeStatus(s) = st else {
+        panic!("{st:?}")
+    };
+    *s
+}
+
+fn backend_status_of(d: &Daemon) -> BackendStatus {
+    status_of(d)
+        .backend
+        .expect("a volume with a backend has a backend status")
+}
+
+/// The volume with a backend attached to its bucket: attached local, a live
+/// add, a detach that leaves the lease to expire, an attach that reclaims it.
+fn backend_volume(fx: &Fx) {
+    call(&fx.daemon, attach_req(|_| {})).expect("attach the local volume");
+    call(&fx.daemon, add_req()).expect("the add");
+    call(&fx.daemon, detach_req()).expect("detach");
+    let r = call(&fx.daemon, attach_req(|a| a.reclaim = true)).expect("attach with reclaim");
+    assert!(matches!(r, Response::Attached(_)), "{r:?}");
+}
+
+/// Steps the collector until it adopted the remote half, which is what
+/// `gc --remote-scan` needs (the test volume has no background ticks).
+fn adopt(fx: &Fx) {
+    let shared = fx.daemon.remote_of(NAME).expect("a remote half");
+    let engine = fx.daemon.engine_of(NAME).expect("an engine");
+    let t0 = Instant::now();
+    while !shared.half().is_adopted() {
+        assert!(t0.elapsed() < Duration::from_secs(60), "never adopted");
+        // The driver arms the half first; a cut steps the collector after.
+        if shared.half().is_armed() {
+            engine.commit_now(true).expect("a cut steps the collector");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn wait_status(fx: &Fx, what: &str, f: impl Fn(&BackendStatus) -> bool) -> BackendStatus {
+    let t0 = Instant::now();
+    loop {
+        let s = backend_status_of(&fx.daemon);
+        if f(&s) {
+            return s;
+        }
+        assert!(
+            t0.elapsed() < Duration::from_secs(60),
+            "never: {what}: {s:?}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+// ------------------------------------------------------------------ status
+
+/// A backend gained by a live add runs no remote half and no evictor until its
+/// next attach, and the status says so (design 3.3, runF deviation 1); the add's
+/// own answer says it does not evict.
+#[test]
+fn live_add_status_says_gc_and_eviction_start_at_next_attach() {
+    let fx = fixture("i-live-status");
+    call(&fx.daemon, attach_req(|_| {})).expect("attach the local volume");
+    assert_eq!(
+        status_of(&fx.daemon).backend,
+        None,
+        "state exists: no backend yet"
+    );
+    let r = call(&fx.daemon, add_req()).expect("the add");
+    let Response::BackendAdded(b) = r else {
+        panic!("{r:?}")
+    };
+    assert!(!b.evicting, "a live add started an evictor");
+    let s = backend_status_of(&fx.daemon);
+    assert_eq!(s.eviction, EvictionStatus::StartsAtNextAttach);
+    assert_eq!(s.eviction.text(), "eviction starts at next attach");
+    assert!(s.remote_gc.starts_at_next_attach, "{s:?}");
+    assert!(!s.remote_gc.armed, "{s:?}");
+    assert!(s.authority_epoch >= 1, "the add's lease: {s:?}");
+    assert_eq!(s.attach_note, None);
+}
+
+/// After the next attach the evictor runs and the half is no longer "at next
+/// attach".
+#[test]
+fn an_attached_backend_volume_reports_its_evictor_and_its_half() {
+    let fx = fixture("i-attached-status");
+    backend_volume(&fx);
+    let s = backend_status_of(&fx.daemon);
+    assert_eq!(s.eviction, EvictionStatus::Running, "{s:?}");
+    assert!(!s.remote_gc.starts_at_next_attach, "{s:?}");
+    assert_eq!(s.lease.state, "held");
+    assert!(s.lease.valid_for_ms.is_some_and(|v| v > 0), "{s:?}");
+    assert!(s.authority_epoch >= 2, "{s:?}");
+    adopt(&fx);
+    assert!(
+        wait_status(&fx, "armed", |s| s.remote_gc.armed)
+            .remote_gc
+            .armed
+    );
+}
+
+// ---------------------------------------------------------------------- gc
+
+/// `gc --dry-run` judges commits by the local rule only: on a volume with a
+/// backend it is `unsupported` before any I/O, whether the backend was added
+/// live or the volume attached with it.
+#[test]
+fn gc_dry_run_on_a_backend_volume_is_unsupported_before_any_io() {
+    let fx = fixture("i-dry-run");
+    call(&fx.daemon, attach_req(|_| {})).expect("attach the local volume");
+    // A local volume still dry-runs.
+    let r = call(&fx.daemon, gc_req(true, false)).expect("a local dry run");
+    assert!(matches!(r, Response::Gc(_)), "{r:?}");
+    call(&fx.daemon, add_req()).expect("the add");
+    let ops = fx.bucket.ops().len();
+    let e = call(&fx.daemon, gc_req(true, false)).expect_err("a live add");
+    assert_eq!(e.code, ErrorCode::Unsupported, "{e:?}");
+    assert_eq!(e.message, unsupported::GC_DRY_RUN_WITH_BACKEND);
+    call(&fx.daemon, detach_req()).expect("detach");
+    call(&fx.daemon, attach_req(|a| a.reclaim = true)).expect("attach with reclaim");
+    let ops_now = fx.bucket.ops().len();
+    let e = call(&fx.daemon, gc_req(true, false)).expect_err("an attached backend");
+    assert_eq!(e.code, ErrorCode::Unsupported, "{e:?}");
+    assert_eq!(e.message, unsupported::GC_DRY_RUN_WITH_BACKEND);
+    assert!(ops_now >= ops, "state exists");
+    assert_eq!(
+        fx.bucket.ops().len(),
+        ops_now,
+        "the refusal made no bucket call"
+    );
+}
+
+/// `gc --remote-scan` needs a volume with a backend whose half the collector
+/// adopted; each refusal is typed and answered before any scan.
+#[test]
+fn gc_remote_scan_refusals() {
+    let fx = fixture("i-scan-refuse");
+    // Detached.
+    let e = call(&fx.daemon, gc_req(false, true)).expect_err("detached");
+    assert_eq!(e.code, ErrorCode::Invalid, "{e:?}");
+    call(&fx.daemon, attach_req(|_| {})).expect("attach the local volume");
+    // No backend.
+    let e = call(&fx.daemon, gc_req(false, true)).expect_err("no backend");
+    assert_eq!(e.code, ErrorCode::Invalid, "{e:?}");
+    assert!(e.message.contains("needs a volume with a backend"), "{e:?}");
+    // A backend added live: its half starts at the next attach.
+    call(&fx.daemon, add_req()).expect("the add");
+    let e = call(&fx.daemon, gc_req(false, true)).expect_err("live add");
+    assert_eq!(e.code, ErrorCode::Invalid, "{e:?}");
+    assert!(e.message.contains("next attach"), "{e:?}");
+    call(&fx.daemon, detach_req()).expect("detach");
+    call(&fx.daemon, attach_req(|a| a.reclaim = true)).expect("attach with reclaim");
+    // Attached with a backend, the collector has not adopted the half yet.
+    let shared = fx.daemon.remote_of(NAME).expect("remote");
+    assert!(
+        !shared.half().is_adopted(),
+        "state exists: no step ran, so nothing is adopted"
+    );
+    let e = call(&fx.daemon, gc_req(false, true)).expect_err("not adopted");
+    assert_eq!(e.code, ErrorCode::Busy, "{e:?}");
+    assert!(e.message.contains("not adopted"), "{e:?}");
+}
+
+/// The request makes the driver scan the bucket now, and the answer says what
+/// the scan found. A detach that comes while the call waits ends it typed.
+#[test]
+fn gc_remote_scan_scans_and_a_detach_ends_the_call() {
+    let fx = fixture("i-scan");
+    backend_volume(&fx);
+    adopt(&fx);
+    // A run in the bucket this host never had: only a scan finds it.
+    let be = fx
+        .host
+        .open(
+            "main",
+            URL,
+            BackendKind::Data,
+            Arc::new(lunix_iface::clock::SystemClock),
+        )
+        .expect("a client")
+        .for_volume(&fx.uuid);
+    let before = wait_status(&fx, "the first scan", |s| s.remote_gc.scan_age_ms.is_some());
+    let key = be
+        .volume_key(&lunix_format::paths::index_run(
+            lunix_format::ObjId::new(1, 888_001).expect("an id"),
+        ))
+        .expect("key");
+    be.put_plain(&key, vec![3u8; 64].into(), lunix_s3::Lane::Bulk)
+        .expect("a stray run");
+    let d = Arc::clone(&fx.daemon);
+    let call_thread = std::thread::spawn(move || call(&d, gc_req(false, true)));
+    let after = wait_status(&fx, "the stray run is counted", |s| {
+        s.remote_gc.runs_without_local_file > before.remote_gc.runs_without_local_file
+    });
+    assert_eq!(
+        after.remote_gc.runs_without_local_file,
+        before.remote_gc.runs_without_local_file + 1,
+        "{after:?}"
+    );
+    // The pass that follows the scan waits out its grace: the detach ends it.
+    let r = call(&fx.daemon, detach_req());
+    assert!(r.is_ok(), "{r:?}");
+    let ended = call_thread.join().expect("the gc call");
+    match ended {
+        Ok(Response::Gc(s)) => {
+            let scan = s.scan.expect("the answer carries the scan");
+            assert!(scan.complete, "{scan:?}");
+            assert!(scan.runs >= 1, "{scan:?}");
+        }
+        Err(e) => assert_eq!(e.code, ErrorCode::Busy, "{e:?}"),
+        other => panic!("{other:?}"),
+    }
+}
+
+// ------------------------------------------------------------------- audit
+
+fn audit_lines(fx: &Fx) -> Vec<serde_json::Value> {
+    let log = std::fs::read_to_string(fx.scratch.path().join("state").join("audit.log"))
+        .unwrap_or_default();
+    log.lines()
+        .map(|l| serde_json::from_str(l).expect("a json line"))
+        .collect()
+}
+
+/// The outcome word the audit gives a result.
+fn outcome_of(r: &Result<Response, lunix_iface::ctl::CtlError>) -> &'static str {
+    match r {
+        Ok(_) => "ok",
+        Err(e) if e.code == ErrorCode::Unsupported => "unsupported",
+        Err(_) => "error",
+    }
+}
+
+/// Every mutating call leaves one line with its outcome, an override leaves an
+/// intent line before it, and a call that changes nothing (status, list, a
+/// local dry run) leaves none (design 2.4).
+#[test]
+fn audit_log_lines_for_mutating_calls() {
+    let fx = fixture("i-audit");
+    let mut expected: Vec<(&'static str, &'static str)> = Vec::new();
+    let mut run = |req: Request, method: &'static str, intents: usize| {
+        let r = call(&fx.daemon, req);
+        for _ in 0..intents {
+            expected.push((method, "intent"));
+        }
+        expected.push((method, outcome_of(&r)));
+        r
+    };
+    let none = |fx: &Fx| audit_lines(fx).len();
+    // Calls that change nothing leave no line.
+    call(&fx.daemon, Request::Ping).expect("ping");
+    call(&fx.daemon, Request::VolumeList).expect("list");
+    call(
+        &fx.daemon,
+        Request::VolumeStatus(NameParam { name: NAME.into() }),
+    )
+    .expect("status");
+    call(
+        &fx.daemon,
+        Request::BackendList(NameParam { name: NAME.into() }),
+    )
+    .expect("backend ls");
+    call(
+        &fx.daemon,
+        Request::GcStatus(NameParam { name: NAME.into() }),
+    )
+    .expect("gc status");
+    assert_eq!(none(&fx), 0, "queries are not audited");
+    // The mutating ones, each with its outcome.
+    assert!(run(attach_req(|_| {}), "attach", 0).is_ok());
+    assert!(run(add_req(), "backend_add", 0).is_ok());
+    let _ = run(
+        Request::Mode(ModeRequest {
+            name: NAME.into(),
+            mode: ModeKind::Async,
+            interval_ms: None,
+            max_unsynced: None,
+        }),
+        "mode",
+        0,
+    );
+    let _ = run(
+        Request::Resize(Resize {
+            name: NAME.into(),
+            size_bytes: 8 << 20,
+        }),
+        "resize",
+        0,
+    );
+    // A dry run is not mutating; a real pass with an override leaves its intent.
+    let r = call(&fx.daemon, gc_req(true, false));
+    assert_eq!(outcome_of(&r), "unsupported", "{r:?}");
+    assert!(run(gc_req(false, true), "gc", 1).is_err());
+    assert!(run(detach_req(), "detach", 0).is_ok());
+    let _ = run(attach_req(|a| a.steal = true), "attach", 1);
+    let _ = run(
+        Request::VolumeImport(VolumeImport {
+            name: "imp".into(),
+            url: URL.into(),
+            dir: "/nonexistent-dir".into(),
+            backend: Some("main".into()),
+            credential: None,
+            force: true,
+        }),
+        "volume_import",
+        1,
+    );
+    let _ = run(attach_req(|a| a.floor_override = true), "attach", 1);
+    let lines = audit_lines(&fx);
+    let got: Vec<(String, String)> = lines
+        .iter()
+        .filter(|l| l.get("kind").is_none())
+        .map(|l| {
+            (
+                l["method"].as_str().expect("a method").to_owned(),
+                l["outcome"].as_str().expect("an outcome").to_owned(),
+            )
+        })
+        .collect();
+    let want: Vec<(String, String)> = expected
+        .iter()
+        .map(|(m, o)| ((*m).to_owned(), (*o).to_owned()))
+        .collect();
+    assert_eq!(got, want, "one line per mutating call, intent first");
+    assert!(
+        got.iter().filter(|(_, o)| o == "intent").count() >= 4,
+        "state exists: overrides were exercised"
+    );
+    // The refused floor override is audited as `unsupported`.
+    let last = lines.last().expect("a last line");
+    assert_eq!(last["outcome"], "unsupported");
+    assert_eq!(last["overrides"], serde_json::json!(["floor_override"]));
+}
+
+// -------------------------------------------------------------- redaction
+
+/// Collects every tracing event of the process (the daemon's calls run on
+/// their own threads, so the subscriber is global).
+#[derive(Default)]
+struct Capture(Mutex<Vec<String>>);
+
+struct Text<'a>(&'a mut String);
+
+impl tracing::field::Visit for Text<'_> {
+    fn record_debug(&mut self, f: &tracing::field::Field, v: &dyn std::fmt::Debug) {
+        use std::fmt::Write;
+        let _ = write!(self.0, " {}={v:?}", f.name());
+    }
+}
+
+impl tracing::Subscriber for &'static Capture {
+    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn event(&self, e: &tracing::Event<'_>) {
+        let mut line = e.metadata().target().to_owned();
+        e.record(&mut Text(&mut line));
+        self.0.lock().unwrap_or_else(|p| p.into_inner()).push(line);
+    }
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+fn capture() -> &'static Capture {
+    static C: OnceLock<&'static Capture> = OnceLock::new();
+    C.get_or_init(|| {
+        let c: &'static Capture = Box::leak(Box::default());
+        tracing::subscriber::set_global_default(c).expect("one global subscriber");
+        c
+    })
+}
+
+/// The credentials in the daemon's environment and the secrets in a request's
+/// URL appear nowhere a client or an operator reads: not in a response, in
+/// `status`, in `backend ls`, in the audit log or in a log line. The bucket is
+/// a closed loopback port, so the add fails after the credentials were read.
+#[test]
+fn redaction_no_secret_in_responses_status_audit_or_logs() {
+    use lunixd::bucket::redact::{assert_clean, lookup, sentinel_env, SENTINELS};
+    let cap = capture();
+    let cfg_text = "backend.main.endpoint = \"http://127.0.0.1:1\"\nbackend.main.allow_http = true\nbackend.main.path_style = true\nbackend.main.region = \"us-east-1\"\nbackend.main.env_prefix = \"SMOKE\"";
+    let parsed = DaemonConfig::parse(cfg_text).expect("config parses");
+    let fx = fixture_with(
+        "i-redact",
+        |_| {
+            Arc::new(lunixd::bucket::ConfigBackends::with_sources(
+                &parsed,
+                Arc::new(lunixd::bucket::runtime::BucketRuntime::new(1)),
+                Box::new(lookup(&sentinel_env("SMOKE"))),
+                Box::new(|| None),
+            ))
+        },
+        |c| c.backends = parsed.backends.clone(),
+    );
+    let mut seen = String::new();
+    let mut take = |what: &str, r: &Result<Response, lunix_iface::ctl::CtlError>| {
+        seen.push_str(&format!("{what}: {r:?}\n"));
+    };
+    call(&fx.daemon, attach_req(|_| {})).expect("attach the local volume");
+    // The add reads the credentials and fails at the bucket.
+    let r = call(&fx.daemon, add_req());
+    take("add", &r);
+    assert!(r.is_err(), "nothing listens: {r:?}");
+    // URLs that carry secrets: refused, and never echoed.
+    for url in [
+        "s3://AKIDSECRETUSER:URLSECRETPASSWORD@test-bucket/vol",
+        "s3://test-bucket/vol?X-Amz-Signature=URLSECRETSIGNATURE",
+        "s3://test-bucket/vol#URLSECRETFRAGMENT",
+    ] {
+        let r = call(
+            &fx.daemon,
+            Request::BackendAdd(BackendAdd {
+                name: NAME.into(),
+                url: url.into(),
+                id: "main".into(),
+                role: BackendRole::Authority,
+                keep_store: false,
+                ack_plain: false,
+                accept_warnings: false,
+            }),
+        );
+        take("add with a secret url", &r);
+        assert!(r.is_err(), "{r:?}");
+        let r = call(
+            &fx.daemon,
+            Request::VolumeImport(VolumeImport {
+                name: "imp".into(),
+                url: url.into(),
+                dir: "/nonexistent-dir".into(),
+                backend: Some("main".into()),
+                credential: None,
+                force: false,
+            }),
+        );
+        take("import with a secret url", &r);
+        assert!(r.is_err(), "{r:?}");
+    }
+    let r = call(
+        &fx.daemon,
+        Request::VolumeStatus(NameParam { name: NAME.into() }),
+    );
+    take("status", &r);
+    let r = call(
+        &fx.daemon,
+        Request::BackendList(NameParam { name: NAME.into() }),
+    );
+    take("backend ls", &r);
+    let r = call(&fx.daemon, Request::VolumeList);
+    take("list", &r);
+    let audit = std::fs::read_to_string(fx.scratch.path().join("state").join("audit.log"))
+        .expect("the audit log");
+    assert!(audit.contains("\"backend_add\""), "state exists: {audit}");
+    let logs = cap.0.lock().unwrap_or_else(|p| p.into_inner()).join("\n");
+    assert!(!logs.is_empty(), "state exists: the daemon logged");
+    for (what, text) in [
+        ("responses", &seen),
+        ("audit log", &audit),
+        ("log lines", &logs),
+    ] {
+        assert_eq!(assert_clean(text), Ok(()), "a credential in the {what}");
+        for needle in [
+            "URLSECRETPASSWORD",
+            "URLSECRETSIGNATURE",
+            "URLSECRETFRAGMENT",
+            "AKIDSECRETUSER",
+        ] {
+            assert!(!text.contains(needle), "{needle} in the {what}");
+        }
+    }
+    assert_eq!(SENTINELS.len(), 3, "state exists: the sentinels");
+}
