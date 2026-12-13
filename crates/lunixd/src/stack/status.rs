@@ -185,6 +185,7 @@ fn remote_gc(f: &Figures, adopted: bool) -> RemoteGcStatus {
         uncondemned_marked: s.uncondemned_marked,
         runs_without_local_file: f.runs_without_local_file,
         starts_at_next_attach: false,
+        kind_read_backoffs: s.kind_read_backoffs,
     }
 }
 
@@ -401,6 +402,7 @@ mod tests {
                 deleted: 5,
                 uncondemn_after_send: 7,
                 uncondemned_marked: 11,
+                kind_read_backoffs: 13,
                 ..RemoteStats::default()
             },
             None,
@@ -419,6 +421,7 @@ mod tests {
         assert_eq!(g.sent, 8, "confirmed and unknown deletes were sent");
         assert_eq!(g.uncondemned_after_send, 7);
         assert_eq!(g.uncondemned_marked, 11);
+        assert_eq!(g.kind_read_backoffs, 13);
         assert_eq!(g.runs_without_local_file, 23);
         assert_eq!(g.scan_age_ms, Some(29));
         assert!(!g.starts_at_next_attach);

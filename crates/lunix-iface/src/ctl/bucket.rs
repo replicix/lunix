@@ -354,6 +354,10 @@ pub struct RemoteGcStatus {
     /// attach (a backend gained by a live add).
     #[serde(default)]
     pub starts_at_next_attach: bool,
+    /// Extra passes the collector put off because a commit-kind read failed
+    /// again (the pause doubles up to five minutes).
+    #[serde(default)]
+    pub kind_read_backoffs: u64,
 }
 
 /// Whether the evictor of a volume with a backend runs.

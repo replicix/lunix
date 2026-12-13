@@ -267,6 +267,10 @@ pub struct SwitchHalf {
     /// `started` is one instant and later marks start later).
     marks_after: AtomicU64,
     last_after: Mutex<Option<Duration>>,
+    /// Extra passes the collector put off after a failed kind read (RC23); a
+    /// counter of the collector's, kept here because this is what the daemon
+    /// can read.
+    kind_backoffs: AtomicU64,
 }
 
 impl std::fmt::Debug for SwitchHalf {
@@ -289,6 +293,7 @@ impl SwitchHalf {
             state: Mutex::new(State::default()),
             marks_after: AtomicU64::new(0),
             last_after: Mutex::new(None),
+            kind_backoffs: AtomicU64::new(0),
         })
     }
 
@@ -631,9 +636,17 @@ impl RemoteHalf for SwitchHalf {
     }
 
     fn stats(&self) -> RemoteStats {
-        match self.current() {
+        let mut s = match self.current() {
             Some(a) => a.set.half.stats(),
             None => lock(&self.state).last_stats,
-        }
+        };
+        // Across halves: the backoff belongs to the collector, not to a half.
+        s.kind_read_backoffs = self.kind_backoffs.load(Ordering::Relaxed);
+        s
+    }
+
+    fn kind_read_backoff(&self) {
+        // A counter read by status and tests only: no ordering is needed.
+        self.kind_backoffs.fetch_add(1, Ordering::Relaxed);
     }
 }

@@ -454,6 +454,12 @@ pub trait RemoteHalf: Send + Sync {
         false
     }
 
+    /// The collector put off its extra pass because a commit-kind read failed
+    /// again (RC23): the half counts it ([`RemoteStats::kind_read_backoffs`]),
+    /// which is how the figure reaches whoever reads the half's stats. The
+    /// provided answer does nothing.
+    fn kind_read_backoff(&self) {}
+
     /// Stage C: clears the delete mark of `obj` once the object is gone from
     /// the bucket and its local file is unlinked. `false`: ask again later.
     /// Runs, commits and evidence have no mark: `true`.
@@ -555,6 +561,9 @@ pub struct RemoteStats {
     /// and the evictor until the next restart. No durability impact; the count
     /// says the tenure is degraded for those objects (Fable m16h STOP (a)).
     pub uncondemned_marked: u64,
+    /// Extra passes the collector put off because a commit-kind read failed
+    /// again (RC23, N17): one per failed mark, the pause growing each time.
+    pub kind_read_backoffs: u64,
 }
 
 #[cfg(test)]

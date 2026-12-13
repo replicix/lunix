@@ -1596,6 +1596,107 @@ fn a_dead_kind_worker_is_reported_once_and_asks_for_no_extra_pass() {
     );
 }
 
+/// The starts of the marks of one idle hour, in 10 s ticks, grouped in
+/// retries: the marks within a minute of one another (the ask and the pass
+/// that takes its answer) are one retry. Returns the gaps between retries.
+fn retry_gaps(v: &mut Vol) -> Vec<Duration> {
+    let tick = Duration::from_secs(10);
+    let mut seen = passes_of(v);
+    let mut starts: Vec<Duration> = Vec::new();
+    for _ in 0..360 {
+        v.clock.advance(tick);
+        pass_with(v, tick);
+        let now = passes_of(v);
+        if now > seen {
+            let at = v.clock.monotonic();
+            if starts
+                .last()
+                .is_none_or(|last| at - *last > Duration::from_secs(60))
+            {
+                starts.push(at);
+            }
+            seen = now;
+        }
+    }
+    starts.windows(2).map(|w| w[1] - w[0]).collect()
+}
+
+/// RC23 (N17): a commit-kind read that fails at every mark, its thread alive,
+/// is asked for again after a pause that doubles up to five minutes, not at
+/// every interval: an idle hour costs a handful of retries. A read that works
+/// ends the streak, and the next failure starts the pauses over.
+#[test]
+fn kind_read_failure_backs_off() {
+    let (mut v, fake) = idle_commit_vol();
+    let fail = |on: bool| {
+        for seq in 0..=16 {
+            fake.fail_kind(seq, on);
+        }
+    };
+    fail(true);
+    // Let the garbage of the commits (old map packs) go first.
+    for _ in 0..12 {
+        pass(&mut v);
+        fake.pump(Policy::Deleted);
+        v.step().expect("stage C");
+    }
+    let gaps = retry_gaps(&mut v);
+    assert!(gaps.len() >= 3, "state exists: the retries go on: {gaps:?}");
+    assert!(
+        gaps.len() <= 14,
+        "an idle hour made {} retries",
+        gaps.len() + 1
+    );
+    assert!(
+        gaps.iter().all(|g| *g >= Duration::from_secs(290)),
+        "the streak is at its cap: {gaps:?}"
+    );
+    assert!(
+        gaps.iter().all(|g| *g <= Duration::from_secs(330)),
+        "and never above it: {gaps:?}"
+    );
+    // The reads work again: every kind becomes known, the streak is over.
+    fail(false);
+    for _ in 0..12 {
+        pass(&mut v);
+        fake.pump(Policy::Deleted);
+        v.step().expect("stage C");
+    }
+    assert!(
+        v.gc.condemned().is_empty(),
+        "state exists: the commits went once their kinds were known"
+    );
+    // A new commit has an unknown kind; its reads fail from the start.
+    v.write(0, 900);
+    v.commit().expect("commit");
+    let tip = v.tip.common.commit_seq;
+    fake.set_window(Some(WindowFacts {
+        authority_tip: tip,
+        floor: tip,
+    }));
+    fail(true);
+    for _ in 0..12 {
+        pass(&mut v);
+        fake.pump(Policy::Deleted);
+        v.step().expect("stage C");
+    }
+    let gaps = retry_gaps(&mut v);
+    assert!(gaps.len() >= 3, "state exists: {gaps:?}");
+    assert!(
+        gaps.first().is_some_and(|g| *g < Duration::from_secs(100)),
+        "the pause starts small again after a success: {gaps:?}"
+    );
+    assert!(
+        gaps.windows(2)
+            .all(|w| w[1] + Duration::from_secs(20) >= w[0]),
+        "and grows: {gaps:?}"
+    );
+    assert!(
+        gaps.last().is_some_and(|g| *g >= Duration::from_secs(290)),
+        "up to the cap: {gaps:?}"
+    );
+}
+
 /// S14: the same for the HEAD thread of the `Gone` branch.
 #[test]
 fn a_dead_head_worker_is_reported_and_keeps_the_object_listed() {

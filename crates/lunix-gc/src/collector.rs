@@ -459,6 +459,10 @@ fn is_orphan_deferral(why: &str) -> bool {
 /// own work (time inside units): see [`Gc::min_gap`].
 const DUTY_FACTOR: u32 = 3;
 
+/// The longest pause between two retries of a commit-kind read that keeps
+/// failing (RC23).
+const KIND_RETRY_CAP: Duration = Duration::from_secs(300);
+
 /// A recheck-only pass under pressure follows the last pass at the earliest
 /// after this many times its mark time (the residual cap of the duty cycle;
 /// the regular pass keeps [`DUTY_FACTOR`]).
@@ -847,6 +851,14 @@ struct RemoteState {
     kinds_pending: bool,
     /// The previous mark had a kind still being read.
     kinds_last_pending: bool,
+    /// A kind read failed at the last mark and its thread is alive: another
+    /// pass is wanted, once `kinds_retry_at` has passed (RC23, N17).
+    kinds_failing: bool,
+    /// Marks in a row that had a failed kind read.
+    kinds_fail_streak: u32,
+    /// The monotonic instant before which a failed kind read asks for no
+    /// extra pass.
+    kinds_retry_at: Option<Duration>,
     closed_logged: bool,
     scope_logged: bool,
     config_gone_logged: bool,
@@ -1083,6 +1095,9 @@ impl Gc {
             source_answer_faults: 0,
             kinds_pending: false,
             kinds_last_pending: false,
+            kinds_failing: false,
+            kinds_fail_streak: 0,
+            kinds_retry_at: None,
             closed_logged: false,
             scope_logged: false,
             config_gone_logged: false,
@@ -1669,7 +1684,15 @@ impl Gc {
             || !self.uncertain.is_empty()
             // A commit kind still being read is decided by a later pass,
             // with no trigger of its own (level-triggered, M2).
-            || self.remote.as_ref().is_some_and(|st| st.kinds_pending)
+            // A read that failed is asked for again after a growing pause
+            // (RC23): a bucket that cannot read a kind for the whole tenure
+            // costs a full mark per pause, not per interval. The pause
+            // holds the ask and the pass after it that takes the answer
+            // alike; both wait for the instant the failure set.
+            || self.remote.as_ref().is_some_and(|st| {
+                (st.kinds_pending || st.kinds_failing)
+                    && st.kinds_retry_at.is_none_or(|t| now >= t)
+            })
         {
             return Ok(true);
         }
@@ -3703,6 +3726,8 @@ impl Gc {
         };
         let half = Arc::clone(&st.half);
         let (window, listed) = (st.mark_window, st.mark_listed);
+        let now = view.clock.monotonic();
+        let interval = self.cfg.pass_interval.max(self.min_gap());
         let local: BTreeSet<SegId> = view
             .segments
             .list_local()?
@@ -3831,8 +3856,32 @@ impl Gc {
         // failed (it may work at the next interval). A thread that is gone
         // never answers: no pass is asked for it (S14).
         let thread_gone = st.half.kinds_closed();
-        st.kinds_pending = kinds_pending || st.kinds_last_pending || (kinds_failed && !thread_gone);
+        st.kinds_pending = kinds_pending || st.kinds_last_pending;
         st.kinds_last_pending = kinds_pending;
+        // RC23 (N17): a read that fails again and again is retried at 1, 2,
+        // 4 ... intervals, never more than `KIND_RETRY_CAP` apart; one log
+        // line when it starts, a counter at every extension.
+        st.kinds_failing = kinds_failed && !thread_gone;
+        if st.kinds_failing {
+            st.kinds_fail_streak = st.kinds_fail_streak.saturating_add(1);
+            let step = st.kinds_fail_streak.saturating_sub(1).min(16);
+            let pause = interval
+                .saturating_mul(1u32.checked_shl(step).unwrap_or(u32::MAX))
+                .min(KIND_RETRY_CAP);
+            st.kinds_retry_at = now.checked_add(pause);
+            if st.kinds_fail_streak == 1 {
+                tracing::warn!(
+                    pause_ms = u64::try_from(pause.as_millis()).unwrap_or(u64::MAX),
+                    "gc: a commit kind did not read; the extra pass is retried after a growing pause"
+                );
+            }
+            st.half.kind_read_backoff();
+        } else if !kinds_failed && !kinds_pending {
+            // Every kind is known: the streak is over. A mark that only asks
+            // again (pending) keeps it.
+            st.kinds_fail_streak = 0;
+            st.kinds_retry_at = None;
+        }
         st.bucket_gone = gone;
         st.commit_kept_undecodable = st.commit_kept_undecodable.saturating_add(undecodable);
         // Rows: a `Deleted`, `InFlight` or `Ambiguous` row stays; an

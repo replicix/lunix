@@ -264,16 +264,28 @@ fn switch_half_unarmed_answers_every_method() {
     assert!(sw.drain().is_empty());
     assert!(sw.finish_segment(seg(1)).is_err());
     assert!(!sw.mark_stands(obj), "no tier, no mark");
+    sw.kind_read_backoff();
+    assert_eq!(
+        sw.stats().kind_read_backoffs,
+        1,
+        "counted by the switch itself"
+    );
     assert!(!sw.clear_mark(obj));
     assert_eq!(sw.confirm_gone(seg(1)), Gone::Pending);
     sw.forget_scanned(obj);
-    assert_eq!(sw.stats(), RemoteStats::default());
+    assert_eq!(
+        sw.stats(),
+        RemoteStats {
+            kind_read_backoffs: 1,
+            ..RemoteStats::default()
+        }
+    );
     assert!(sw.adopt_ports().is_none());
 }
 
 /// The rows above and the forwarding below are the trait's: read from the
 /// trait's own source, so a method added there without a row fails here.
-const ROWS: [&str; 22] = [
+const ROWS: [&str; 23] = [
     "config",
     "source_reads",
     "verify_source_ids",
@@ -292,6 +304,7 @@ const ROWS: [&str; 22] = [
     "drain",
     "finish_segment",
     "mark_stands",
+    "kind_read_backoff",
     "clear_mark",
     "confirm_gone",
     "forget_scanned",
@@ -348,8 +361,11 @@ fn an_armed_half_gets_every_call() {
     sw.forget_scanned(obj);
     sw.stats();
     let seen = f.calls.lock().expect("calls").clone();
-    // The marks are the set's probe, not the half's.
-    for m in ROWS.iter().filter(|m| **m != "mark_stands") {
+    // The marks are the set's probe, and the backoff count is the switch's own.
+    for m in ROWS
+        .iter()
+        .filter(|m| !["mark_stands", "kind_read_backoff"].contains(m))
+    {
         assert!(
             seen.iter().any(|s| s == m),
             "{m} never reached the half: {seen:?}"
@@ -358,6 +374,29 @@ fn an_armed_half_gets_every_call() {
     assert_eq!(sw.admit(obj, &inputs()), Admit::Queued);
     assert_eq!(sw.token_epoch(), Epoch(7));
     assert!(sw.adopt_ports().is_some());
+}
+
+/// RC23: the collector's count of put-off extra passes lives in the switch, so
+/// it survives a swap of the half and reaches the stats the daemon reads.
+#[test]
+fn kind_read_backoffs_are_counted_by_the_switch_across_halves() {
+    let (_c, sw, d) = rig();
+    let f = Fake::new(&d);
+    sw.arm(set(&f, Duration::ZERO)).expect("arms");
+    assert!(sw.adopt_ports().is_some());
+    assert_eq!(sw.stats().kind_read_backoffs, 0);
+    sw.kind_read_backoff();
+    sw.kind_read_backoff();
+    assert_eq!(sw.stats().kind_read_backoffs, 2);
+    let g = Fake::new(&d);
+    sw.offer(set(&g, Duration::ZERO)).expect("offers");
+    assert!(sw.adopt_ports().is_some(), "the swap happens");
+    sw.kind_read_backoff();
+    assert_eq!(
+        sw.stats().kind_read_backoffs,
+        3,
+        "the count is not the half's"
+    );
 }
 
 /// A probe that answers for one segment.
