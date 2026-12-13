@@ -144,6 +144,7 @@ fn refused_after_heads(f: &Fixture, mk: impl Fn(&Rig) -> Arc<dyn EvictGuard>) {
     let r = rig(f);
     let segs = r.published(f);
     let heads_before = r.b.count(OpKind::Head);
+    let charged = r.b.segments_charged();
     let ev = r.evictor(mk(&r));
     assert_eq!(run_step(&ev), Freed(0), "{f:?}");
     assert_eq!(
@@ -152,6 +153,20 @@ fn refused_after_heads(f: &Fixture, mk: impl Fn(&Rig) -> Arc<dyn EvictGuard>) {
         "{f:?}: every victim was proven before the refusal"
     );
     assert_eq!(r.local(&segs), segs.len(), "{f:?}: no copy was unlinked");
+    // The preparation's writes stay (sidecars and the inventory records: the
+    // files are still local and the next pass redoes the door); the Segments
+    // ledger is whole and the Cache ledger holds exactly the sidecars.
+    assert_eq!(r.b.segments_charged(), charged, "{f:?}: Segments ledger");
+    let sidecars = r.b.tier.sidecars().expect("sidecars").stats();
+    assert_eq!(
+        r.b.space.snapshot().by_kind[lunix_iface::space::SpaceKind::Cache.index()],
+        sidecars.bytes,
+        "{f:?}: Cache ledger is the sidecars"
+    );
+    assert_eq!(
+        sidecars.files, SEGS,
+        "{f:?}: the sidecars of the preparation remain"
+    );
     let st = ev.stats();
     assert_eq!(st.refused_guard, 1, "{f:?}");
     assert_eq!(st.segments.evicted, 0, "{f:?}");
@@ -231,6 +246,19 @@ fn a_guard_that_refuses_mid_batch_stops_after_the_last_allowed_unlink() {
         assert_eq!(ev.stats().refused_guard, 1, "{f:?}");
         assert_eq!(ev.stats().evicted, 1, "{f:?}");
         assert_evict_invariant(&r.b, &segs);
+        // The refused victims went back to the policy (Fable m16g S3): a
+        // pass with a permit that says yes takes them, and the diff of that
+        // pass has nothing to add (a victim that was lost would be tracked
+        // again as a fresh demand insert and counted).
+        let tracked = ev.stats().tracked;
+        ev.evict(u64::MAX, &|| true).expect("the second pass");
+        assert_eq!(r.local(&segs), 0, "{f:?}: the other two go");
+        assert_eq!(
+            ev.stats().tracked,
+            tracked,
+            "{f:?}: the refused victims were requeued, not re-tracked"
+        );
+        assert_evict_invariant(&r.b, &segs);
     }
 }
 
@@ -286,6 +314,11 @@ fn the_slab_pass_asks_the_permit_before_it_deletes_a_file() {
     assert!(refused.load(Ordering::SeqCst), "the permit was asked");
     assert_eq!(got, 0, "no file was deleted");
     assert_eq!(slab.stats().file_bytes, files);
+    assert_eq!(
+        slab.stats().entries,
+        24,
+        "a refused pass finds the index whole (Fable m16g S1)"
+    );
     // Control: a permit that says yes releases files.
     let Freed(got) = ce.evict(u64::MAX, &none, &|| true).expect("pass");
     assert!(got > 0);

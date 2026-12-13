@@ -62,7 +62,7 @@ fn the_unlink_does_not_stop_the_persist_steps_of_readers() {
         release: Arc::new(Mutex::new(release_rx)),
     });
     std::thread::scope(|s| {
-        let commit = s.spawn(|| b.tier.evict_commit(batch));
+        let commit = s.spawn(|| b.tier.evict_commit_permitted(batch, &|| true));
         entered_rx
             .recv_timeout(Duration::from_secs(20))
             .expect("the unlink started");
@@ -104,7 +104,7 @@ fn one_bad_segment_does_not_fail_the_batch() {
     let sc = b.tier.sidecars().expect("sidecars").stats();
     assert_eq!(sc.files, 2);
     assert_eq!(cache_charged(b), sc.bytes, "Cache ledger");
-    let results = b.tier.evict_commit(batch);
+    let results = b.tier.evict_commit_permitted(batch, &|| true);
     let evicted_n = results
         .iter()
         .filter(|(_, r)| matches!(r, Ok(EvictOutcome::Evicted { .. })))
@@ -142,7 +142,7 @@ fn an_equal_sidecar_is_synced_before_the_record_and_the_unlink() {
         sync.is_some() && sync < record,
         "the sidecar directory is synced before the record: {log:?}"
     );
-    let results = b.tier.evict_commit(batch);
+    let results = b.tier.evict_commit_permitted(batch, &|| true);
     evicted(results[0].1.as_ref().expect("commit").to_owned());
 }
 
@@ -161,7 +161,7 @@ fn a_failed_unlink_sync_releases_the_bytes_and_a_failed_unlink_does_not() {
         .evict_prepare(vec![b.tier.proven_ticket(segs[0])])
         .expect("prepare");
     fb.store.set(DeleteMode::FailAfter);
-    let results = b.tier.evict_commit(batch);
+    let results = b.tier.evict_commit_permitted(batch, &|| true);
     assert_eq!(
         evicted(results[0].1.as_ref().expect("evicted").to_owned()),
         size
@@ -177,7 +177,7 @@ fn a_failed_unlink_sync_releases_the_bytes_and_a_failed_unlink_does_not() {
         .evict_prepare(vec![b.tier.proven_ticket(segs[1])])
         .expect("prepare");
     fb.store.set(DeleteMode::FailBefore);
-    let results = b.tier.evict_commit(batch);
+    let results = b.tier.evict_commit_permitted(batch, &|| true);
     assert!(results[0].1.is_err());
     assert!(b.is_local(segs[1]));
     assert_eq!(b.segments_charged(), before - size, "Segments ledger");
@@ -238,7 +238,7 @@ fn the_unlink_needs_the_record_to_still_exist() {
     // A rebuild or a direct forget drops the record between the steps.
     let inv = b.tier.inventory().expect("inventory");
     assert!(inv.forget(seg).expect("forget"));
-    let results = b.tier.evict_commit(batch);
+    let results = b.tier.evict_commit_permitted(batch, &|| true);
     assert_eq!(
         *results[0].1.as_ref().expect("commit"),
         EvictOutcome::Skipped(Skip::NoRecord)
@@ -272,7 +272,7 @@ fn a_failed_inventory_write_unlinks_nothing_and_a_retry_works() {
     let tickets = segs.iter().map(|s| b.tier.proven_ticket(*s)).collect();
     let batch = b.tier.evict_prepare(tickets).expect("retry");
     assert_eq!(batch.ready(), segs);
-    for (_, r) in b.tier.evict_commit(batch) {
+    for (_, r) in b.tier.evict_commit_permitted(batch, &|| true) {
         evicted(r.expect("commit"));
     }
     assert!(!b.tier.inventory().expect("inventory").disk_unknown());
@@ -293,7 +293,7 @@ fn a_segment_named_twice_is_evicted_once() {
         .evict_prepare(vec![b.tier.proven_ticket(seg), b.tier.proven_ticket(seg)])
         .expect("prepare");
     assert_eq!(batch.ready(), [seg]);
-    let results = b.tier.evict_commit(batch);
+    let results = b.tier.evict_commit_permitted(batch, &|| true);
     assert_eq!(results.len(), 1);
     assert_eq!(b.tier.stats().evicted_segments, 1);
 }
@@ -381,4 +381,101 @@ fn a_power_loss_after_prepare_keeps_every_sidecar_and_record() {
             assert!(b.is_local(*s), "{f:?}: nothing was unlinked");
         }
     }
+}
+
+/// Fable m16g deviation 6: the permit runs outside the persist gate, so the
+/// lease check of the door is made again under the read guard, after it. The
+/// permit here says yes and, as it answers, the lease turns bad.
+#[test]
+fn a_lease_that_ends_after_the_permit_stops_the_unlink() {
+    let f = &cells()[0];
+    let fb = flaky_bed(f);
+    let b = &fb.bed;
+    let seg = sealed(b, f, 1)[0];
+    let batch = b
+        .tier
+        .evict_prepare(vec![b.tier.proven_ticket(seg)])
+        .expect("prepare");
+    assert_eq!(batch.ready(), [seg]);
+    let results = b.tier.evict_commit_permitted(batch, &|| {
+        b.auth.set_fence(FenceState::Claiming);
+        true
+    });
+    assert_eq!(
+        *results[0].1.as_ref().expect("commit"),
+        EvictOutcome::Skipped(Skip::Lease)
+    );
+    assert!(b.is_local(seg), "the file stays");
+    assert_eq!(b.tier.stats().evict_skipped_lease, 1);
+}
+
+/// The cache events of a test whose `reset` parks the resetting thread inside
+/// the tier's persist gate (held for writing), until it is released.
+#[derive(Debug)]
+struct ParkOnReset {
+    entered: Mutex<mpsc::Sender<()>>,
+    release: Mutex<mpsc::Receiver<()>>,
+}
+
+impl lunix_cache::tier::CacheEvents for ParkOnReset {
+    fn inserted(&self, _: &lunix_cache::slab::entry::Key, _: u64, _: lunix_cache::slab::Origin) {}
+    fn slab_hit(&self, _: &lunix_cache::slab::entry::Key) {}
+    fn local_hit(&self, _: SegId) {}
+    fn removed(&self, _: &lunix_cache::slab::entry::Key) {}
+    fn removed_segment(&self, _: SegId) {}
+    fn reset(&self) {
+        self.entered
+            .lock()
+            .expect("entered")
+            .send(())
+            .expect("tell the test");
+        self.release
+            .lock()
+            .expect("release")
+            .recv_timeout(Duration::from_secs(20))
+            .expect("the test releases the writer");
+    }
+}
+
+/// A `reset` holds the persist gate for writing while the door's permit has
+/// already said yes: the unlink waits for the writer and then sees the reset
+/// (and the lease that turned bad meanwhile); it unlinks nothing. The checks
+/// that decide are the ones under the read guard.
+#[test]
+fn a_writer_that_holds_the_gate_stops_an_unlink_whose_permit_is_old() {
+    let f = &cells()[0];
+    let fb = flaky_bed(f);
+    let b = &fb.bed;
+    let seg = sealed(b, f, 1)[0];
+    let batch = b
+        .tier
+        .evict_prepare(vec![b.tier.proven_ticket(seg)])
+        .expect("prepare");
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    b.tier
+        .set_events(Arc::new(ParkOnReset {
+            entered: Mutex::new(entered_tx),
+            release: Mutex::new(release_rx),
+        }))
+        .expect("events");
+    let results = std::thread::scope(|s| {
+        let writer = s.spawn(|| b.tier.reset());
+        entered_rx
+            .recv_timeout(Duration::from_secs(20))
+            .expect("the writer holds the gate");
+        // The permit says yes (it runs outside the gate); the unlink then
+        // waits for the writer.
+        let commit = s.spawn(|| b.tier.evict_commit_permitted(batch, &|| true));
+        b.auth.set_fence(FenceState::Claiming);
+        release_tx.send(()).expect("release the writer");
+        writer.join().expect("writer").expect("reset");
+        commit.join().expect("commit thread")
+    });
+    assert_eq!(
+        *results[0].1.as_ref().expect("commit"),
+        EvictOutcome::Skipped(Skip::Reset),
+        "the reset is seen under the read guard"
+    );
+    assert!(b.is_local(seg), "nothing was unlinked");
 }

@@ -263,9 +263,10 @@ impl CacheEvictor {
     /// called only when sidecars must be dropped: the segments a retained
     /// local commit names, whose sidecars stay. Returns the released bytes.
     ///
-    /// `permit` (the evictor's guard) is asked immediately before every step
-    /// that can delete a slab file and before every sidecar removal. A refusal
-    /// ends the pass with what was released so far; it is not an error.
+    /// `permit` (the evictor's guard) is asked before the first entry removal
+    /// of every batch, immediately before every step that can delete a slab
+    /// file and before every sidecar removal. A refusal ends the pass with
+    /// what was released so far; it is not an error.
     ///
     /// # Errors
     /// The host error of a slab step, a sidecar removal or the listing, or
@@ -309,6 +310,13 @@ impl CacheEvictor {
         let bound = slab.stats().files.saturating_add(1);
         loop {
             while removed < goal {
+                // Entries leave the slab index before the files do; a guard
+                // that is bad must find the index whole (Fable m16g S1), so the
+                // first removal of every batch is asked for, before the pop
+                // takes the victim from the policy.
+                if since_step == 0 && !permit() {
+                    return Ok(Freed(released(slab)));
+                }
                 let Some(victim) = self.pop() else { break };
                 if !slab.remove(&victim.key()) {
                     bump(&self.counters.victim_gone);

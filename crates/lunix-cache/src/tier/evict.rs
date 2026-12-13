@@ -532,8 +532,11 @@ impl TieredSegments {
     ///
     /// `permit` is asked immediately before each unlink (the proof and the
     /// HEADs lie some time behind). Once it says no, nothing more is unlinked
-    /// and the rest of the batch is `Skipped(Guard)`. It must be cheap and
-    /// take no lock the tier holds (it runs outside the persist gate).
+    /// and the rest of the batch is `Skipped(Guard)`. It runs outside the
+    /// persist gate, so it takes no lock the tier holds (the read guard can
+    /// wait out the whole of `reset`, so the answer may be old when the guard
+    /// is taken); the lease and reset checks that decide the unlink are made
+    /// again under the read guard, after the permit.
     pub fn evict_commit_permitted(
         &self,
         batch: PreparedBatch,

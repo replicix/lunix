@@ -1,7 +1,7 @@
 //! The whole-segment eviction pass (M12, design sections 3, 5 and 6): which
 //! local sealed segments the cache drops, in the policy's order, with the
 //! evidence of [`Evidence`] and the durable door of
-//! [`TieredSegments::evict_prepare`] / [`evict_commit`](TieredSegments::evict_commit).
+//! [`TieredSegments::evict_prepare`] / [`evict_commit_permitted`](TieredSegments::evict_commit_permitted).
 //!
 //! # One pass
 //!
@@ -80,7 +80,12 @@ pub struct SegmentStats {
     pub refused_role: u64,
     /// Passes that did nothing: the lease was not `Live`.
     pub refused_not_live: u64,
-    /// Passes that ended early: the guard refused just before an unlink.
+    /// Passes that ended early: the guard refused just before an unlink. A
+    /// detail of this pass; operators read [`EvictStats::refused_guard`]
+    /// (every guard refusal of the evictor, at a step's start or before an
+    /// unlink), and the tier counts the skipped segments (`evict_skipped_guard`).
+    ///
+    /// [`EvictStats::refused_guard`]: super::EvictStats::refused_guard
     pub refused_guard: u64,
     /// Segments the diff added to the policy.
     pub tracked: u64,

@@ -157,7 +157,7 @@ fn child_body() {
     log(&progress, "S 0");
     let tickets: Vec<_> = segs[..2].iter().map(|s| b.tier.proven_ticket(*s)).collect();
     let batch = b.tier.evict_prepare(tickets).expect("prepare");
-    for (_, r) in b.tier.evict_commit(batch) {
+    for (_, r) in b.tier.evict_commit_permitted(batch, &|| true) {
         assert!(matches!(r.expect("commit"), EvictOutcome::Evicted { .. }));
     }
     log(&progress, "A 0");

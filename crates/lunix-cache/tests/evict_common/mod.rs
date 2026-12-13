@@ -356,14 +356,17 @@ impl Door for TieredSegments {
         seg: SegId,
     ) -> lunix_iface::Result<lunix_cache::tier::evict::EvictOutcome> {
         let batch = self.evict_prepare(vec![self.proven_ticket(seg)])?;
-        self.evict_commit(batch).into_iter().next().map_or_else(
-            || {
-                Err(lunix_iface::Error::Invalid {
-                    why: "eviction of one segment gave no result",
-                })
-            },
-            |(_, r)| r,
-        )
+        self.evict_commit_permitted(batch, &|| true)
+            .into_iter()
+            .next()
+            .map_or_else(
+                || {
+                    Err(lunix_iface::Error::Invalid {
+                        why: "eviction of one segment gave no result",
+                    })
+                },
+                |(_, r)| r,
+            )
     }
 }
 

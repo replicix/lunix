@@ -60,7 +60,7 @@ fn ticket_taken_before_the_seed_is_stale() {
     let ticket = b.tier.proven_ticket(seg);
     assert_eq!(b.tier.seed_delete_marks([seg]), 1);
     let batch = b.tier.evict_prepare(vec![ticket]).expect("prepare");
-    let results = b.tier.evict_commit(batch);
+    let results = b.tier.evict_commit_permitted(batch, &|| true);
     assert_eq!(results.len(), 1);
     assert!(
         matches!(&results[0].1, Ok(EvictOutcome::Skipped(Skip::Condemned))),

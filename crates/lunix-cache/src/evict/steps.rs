@@ -79,7 +79,10 @@ pub struct EvictStats {
     pub refused_no_backend: u64,
     /// A step or tick refused: the role is `Store`.
     pub refused_role: u64,
-    /// A step or tick refused: the guard said no.
+    /// A step or tick refused: the guard said no, at its start or just before
+    /// an unlink or a slab step. The counter operators read; the pass and the
+    /// tier counters (`SegmentStats::refused_guard`, `evict_skipped_guard`)
+    /// say where it stopped.
     pub refused_guard: u64,
     /// A step that found the pass mutex taken and freed nothing.
     pub pass_busy: u64,
