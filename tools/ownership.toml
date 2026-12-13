@@ -1620,6 +1620,11 @@ paths = [
   # Fable runF M1: a readahead join so LOCK is free when detach answers.
   "crates/lunix-cache/src/readahead/**",
   "crates/lunix-cache/tests/readahead_*.rs",
+  # Fable runF S7: the evictor re-checks its guard between the bucket proof
+  # and the unlink.
+  "crates/lunix-cache/src/evict/**",
+  "crates/lunix-cache/tests/evict_*.rs",
+  "crates/lunix-cache/tests/evict_common/**",
 ]
 exclude = [
   "crates/lunix-cli/src/doctor.rs",
