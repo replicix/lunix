@@ -494,3 +494,158 @@ fn add_step_without_control_calls_is_typed() {
         Progress::CommitsPut { .. }
     ));
 }
+
+/// A pin source with no pins and a fixed authority tip: what `PublishRoots`
+/// needs to read the window the add leaves behind.
+struct TipOnly(CommitSeq);
+
+impl lunix_iface::store::PinSource for TipOnly {
+    fn roots(&self) -> lunix_iface::Result<Vec<lunix_iface::store::PinRoot>> {
+        Ok(Vec::new())
+    }
+}
+
+impl AuthorityState for TipOnly {
+    fn epoch(&self) -> lunix_format::Epoch {
+        lunix_format::Epoch(1)
+    }
+    fn fence(&self) -> FenceState {
+        FenceState::Live
+    }
+    fn valid_until(&self) -> Option<Duration> {
+        None
+    }
+    fn authority_tip(&self) -> Option<CommitSeq> {
+        Some(self.0)
+    }
+    fn published_cut_seq(&self) -> Option<lunix_format::WriteSeq> {
+        None
+    }
+}
+
+/// A local store that holds nothing: the window must be read from the bucket.
+struct NoLocal;
+
+impl CommitStore for NoLocal {
+    fn put(&self, _: CommitSeq, _: &[u8]) -> lunix_iface::Result<()> {
+        Err(lunix_iface::Error::Refused { why: "no local" })
+    }
+    fn get(&self, _: CommitSeq) -> lunix_iface::Result<Vec<u8>> {
+        Err(lunix_iface::Error::NotFound { what: "commit" })
+    }
+    fn list(&self) -> lunix_iface::Result<Vec<lunix_iface::store::CommitInfo>> {
+        Ok(Vec::new())
+    }
+    fn tip(&self) -> lunix_iface::Result<Option<CommitSeq>> {
+        Ok(None)
+    }
+    fn delete(&self, _: CommitSeq, _: CommitSeq) -> lunix_iface::Result<u64> {
+        Err(lunix_iface::Error::Refused { why: "no local" })
+    }
+    fn set_aside(&self, _: CommitSeq) -> lunix_iface::Result<()> {
+        Err(lunix_iface::Error::Refused { why: "no local" })
+    }
+}
+
+/// A volume of `fulls` cuts with the collector retaining `retain` FULLs.
+fn retained_volume(mode: CryptoMode, retain: u32, fulls: u64) -> (Local, common::Running) {
+    let mut l = Local::new(mode, 64, 2);
+    l.v.tweak_more = Some(Arc::new(move |c| c.retain_last = retain));
+    l.retain = retain as usize;
+    let mut r = l.open();
+    for k in 0..fulls {
+        write_and_cut(&mut r, (k % 6) * 8, 8, 100 * (k + 1));
+    }
+    (l, r)
+}
+
+/// R9 and the window of `PublishRoots`: the retained FULLs' floors are lower
+/// than the newest FULL's, so the window floor is below `c1`. The add publishes
+/// every commit from that floor, and the window reads (from the bucket alone).
+#[test]
+fn add_publishes_the_two_level_window_floor() {
+    for mode in all_modes() {
+        let (l, r) = retained_volume(mode, 3, 8);
+        let (tip, floor) = lunix_sync::backendadd::testsupport::local_window(&r.store, &*l.codec())
+            .expect("the window");
+        let newest_c1 = {
+            let bytes = CommitStore::get(&r.store, tip).expect("tip bytes");
+            match l.codec().open_commit(tip, &bytes).expect("opens") {
+                lunix_format::commit::Commit::Full(f) => f.chain_floor,
+                other => panic!("{mode:?}: the tip is a FULL: {other:?}"),
+            }
+        };
+        assert!(
+            floor < newest_c1,
+            "{mode:?}: an older retained FULL has a lower floor ({floor:?} vs {newest_c1:?})"
+        );
+        let host = l.rig.host("a");
+        let (mut add, _) = session(&l, &r, &host);
+        let steps = run_barrier(&mut add, &l.eng(&r.engine)).expect("the barrier");
+        assert!(
+            matches!(steps.last(), Some(Progress::CommitsPut { .. })),
+            "{mode:?}: {steps:?}"
+        );
+        let on_bucket = bucket_commit_seqs(&host.backend);
+        let want: Vec<u64> = (floor.0..=tip.0).collect();
+        assert_eq!(on_bucket, want, "{mode:?}: [floor, tip] and nothing else");
+        let roots = lunix_sync::reap::window::PublishRoots::new(
+            Arc::new(TipOnly(tip)),
+            Arc::new(TipOnly(tip)),
+            Arc::new(NoLocal),
+            Arc::new(lunix_sync::chain::RemoteCommitStore::new(
+                host.backend.clone(),
+            )),
+            l.codec(),
+        );
+        let read = roots
+            .read()
+            .expect("the window reads from the bucket alone");
+        let window = read.window.expect("a window");
+        assert_eq!(window.floor, floor, "{mode:?}: the add's floor is the window's");
+        drop(add);
+    }
+}
+
+/// The add's floor is a copy of the window's rule: equal to what
+/// `PublishRoots` computes over several histories.
+#[test]
+fn add_window_floor_equals_the_roots_window() {
+    for (retain, fulls) in [(2u32, 3u64), (2, 6), (3, 5), (3, 9), (4, 9), (16, 4)] {
+        let (l, r) = retained_volume(CryptoMode::Integrity, retain, fulls);
+        let (tip, floor) = lunix_sync::backendadd::testsupport::local_window(&r.store, &*l.codec())
+            .expect("the window");
+        let roots = lunix_sync::reap::window::PublishRoots::new(
+            Arc::new(TipOnly(tip)),
+            Arc::new(TipOnly(tip)),
+            Arc::new(r.store.clone()),
+            Arc::new(NoLocal),
+            l.codec(),
+        );
+        let window = roots
+            .read()
+            .expect("the window")
+            .window
+            .expect("a window");
+        assert_eq!(window.tip, tip, "retain {retain} fulls {fulls}");
+        assert_eq!(window.floor, floor, "retain {retain} fulls {fulls}");
+    }
+}
+
+/// A commit of `[floor, c1)` that is gone locally fails the barrier typed; the
+/// window is never silently smaller.
+#[test]
+fn add_barrier_fails_closed_for_a_missing_window_commit() {
+    let (l, r) = retained_volume(CryptoMode::Integrity, 3, 8);
+    let (tip, floor) = lunix_sync::backendadd::testsupport::local_window(&r.store, &*l.codec())
+        .expect("the window");
+    assert!(floor < tip, "a window of several commits");
+    CommitStore::delete(&r.store, floor, tip).expect("the floor commit is removed");
+    let host = l.rig.host("a");
+    let (mut add, _) = session(&l, &r, &host);
+    let err = run_barrier(&mut add, &l.eng(&r.engine)).expect_err("a hole in the window");
+    assert!(
+        matches!(&err, AddError::Local(e) if e.kind() == ErrorKind::Corrupt),
+        "{err:?}"
+    );
+}

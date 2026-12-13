@@ -8,8 +8,9 @@
 //! and runs `lunix_gc::liveness`, which gives the segments with live extents,
 //! the packs a root needs and the sizes. The set is **a superset by
 //! construction**: the copy adds every object a FULL of the window
-//! `[chain_floor ..= tip]` names (`new_segments`, `map_packs`, the map root's
-//! pack, `index_packs`; N-3), because those are what an import of the published
+//! `[floor ..= tip]` (the two-level window floor) names (`new_segments`,
+//! `map_packs`, the map root's pack, `index_packs`; N-3), because those are
+//! what an import of the published
 //! chain fetches. A live object the local store no longer has (a compaction
 //! removed it since the mark) is a **re-mark** (S-7): the round ends as "not
 //! converged" and the next one marks again; an object a window FULL names that
@@ -162,7 +163,13 @@ pub fn named_by_window(
     Ok(out)
 }
 
-/// The local tip and the `chain_floor` of the newest FULL at or below it.
+/// The local tip and the add's window floor: the same two-level floor that
+/// `reap::window::PublishRoots` reads (and GC's `keep_floor`). `c1` is the
+/// `chain_floor` of the newest FULL at or below the tip; the floor is the least
+/// `chain_floor` any FULL of `[c1 ..= tip]` records (R9: the bucket keeps every
+/// commit at or above it). The add publishes `[floor ..= tip]`, so a reader of
+/// the window finds every commit it reads. A copy of the window's rule, kept
+/// equal by `add_window_floor_equals_the_roots_window`.
 ///
 /// # Errors
 /// `Local`, `EmptyLocalChain`.
@@ -175,16 +182,27 @@ pub fn local_window(
         .map_err(AddError::Local)?
         .ok_or(AddError::EmptyLocalChain)?;
     let mut seq = tip;
-    loop {
+    let c1 = loop {
         let bytes = commits.get(seq).map_err(AddError::Local)?;
         if let Commit::Full(f) = codec.open_commit(seq, &bytes).map_err(AddError::Local)? {
-            return Ok((tip, f.chain_floor));
+            break f.chain_floor;
         }
         seq = match seq.0.checked_sub(1) {
             Some(prev) => CommitSeq(prev),
             None => return Err(AddError::EmptyLocalChain),
         };
+    };
+    let mut floor = c1;
+    for n in c1.0..=tip.0 {
+        let bytes = commits.get(CommitSeq(n)).map_err(AddError::Local)?;
+        if let Commit::Full(f) = codec
+            .open_commit(CommitSeq(n), &bytes)
+            .map_err(AddError::Local)?
+        {
+            floor = floor.min(f.chain_floor);
+        }
     }
+    Ok((tip, floor))
 }
 
 fn key_of(obj: ObjRef) -> Result<String, AddError> {

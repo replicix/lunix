@@ -127,7 +127,7 @@ pub enum Progress {
         at_limit: bool,
     },
     /// The barrier ran to the end of 5a: the hold is held, the intent says
-    /// `Barrier`, and the local commits `[chain_floor ..= tip_n]` are on the
+    /// `Barrier`, and the local commits `[floor ..= tip_n]` (two-level) are on the
     /// bucket, each confirmed.
     CommitsPut {
         /// The tip under the hold.
