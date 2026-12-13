@@ -158,6 +158,9 @@ struct State {
     /// The last results of a half a swap replaced: the next `drain` returns
     /// them first.
     stash: Vec<Drained>,
+    /// The counters of the half a stop took, for the status after it (an
+    /// unarmed switch otherwise reports none).
+    last_stats: RemoteStats,
 }
 
 /// Why [`SwitchHalf::arm`] refused.
@@ -386,6 +389,9 @@ impl SwitchHalf {
         let mut st = lock(&self.state);
         st.closed = true;
         let mut gone = std::mem::take(&mut st.retired);
+        if let Some(a) = &st.armed {
+            st.last_stats = a.set.half.stats();
+        }
         gone.extend(st.armed.take());
         st.stash.clear();
         let sets = [st.pending.take(), st.offered.take()]
@@ -613,7 +619,9 @@ impl RemoteHalf for SwitchHalf {
     }
 
     fn stats(&self) -> RemoteStats {
-        self.current()
-            .map_or_else(RemoteStats::default, |a| a.set.half.stats())
+        match self.current() {
+            Some(a) => a.set.half.stats(),
+            None => lock(&self.state).last_stats,
+        }
     }
 }

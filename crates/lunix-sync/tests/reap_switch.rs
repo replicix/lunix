@@ -846,3 +846,17 @@ fn a_swaps_last_results_wait_for_the_next_drain() {
         "the stop dropped the undrained result"
     );
 }
+
+/// Review m16h NIT: the counters of the half a stop took are still reported
+/// (an unarmed switch answered the default, so the status lost them).
+#[test]
+fn the_counters_outlive_the_stop() {
+    let (_c, sw, d) = rig();
+    let f = Fake::new(&d);
+    sw.arm(set(&f, Duration::ZERO)).expect("arms");
+    assert!(sw.ports().is_some(), "the collector adopts it");
+    assert_eq!(sw.stats().deleted, 3, "state exists: the half's counters");
+    drop(sw.shutdown());
+    assert!(!sw.is_armed());
+    assert_eq!(sw.stats().deleted, 3, "the counters outlive the stop");
+}

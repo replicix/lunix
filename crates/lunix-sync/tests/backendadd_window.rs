@@ -427,7 +427,7 @@ fn a_hole_in_the_window_is_corrupt_wherever_it_is() {
             }
             store
         };
-        // No hole: the window is [1, 4].
+        // No hole: the window is [0, 4].
         let (tip, floor) = local_window(&make(99), &*codec).expect("whole");
         assert_eq!((tip, floor), (CommitSeq(4), CommitSeq(0)), "{mode:?}");
         // The walk from the tip down to the newest FULL (3 is an EPOCH).

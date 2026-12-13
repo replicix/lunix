@@ -146,7 +146,8 @@ fn assert_stale_lookup_fix_landed() {
     let at = TWIN
         .find("fn an_index_that_cannot_answer_a_prefix_fails_the_mark_and_loses_nothing")
         .expect("the twin");
-    let before = &TWIN[at.saturating_sub(200)..at];
+    // Bytes, not a `str` slice: 200 bytes back may fall inside a character.
+    let before = String::from_utf8_lossy(&TWIN.as_bytes()[at.saturating_sub(200)..at]);
     let line_start = before.rfind("\n}\n").map_or(0, |i| i + 3);
     assert!(
         !before[line_start..].contains("#[ignore"),
@@ -155,7 +156,8 @@ fn assert_stale_lookup_fix_landed() {
     let at = MARK
         .find("fn an_index_that_cannot_answer_a_prefix_fails_the_stale_lookup_closed")
         .expect("the unit test");
-    let before = &MARK[at.saturating_sub(200)..at];
+    // Bytes, not a `str` slice: 200 bytes back may fall inside a character.
+    let before = String::from_utf8_lossy(&MARK.as_bytes()[at.saturating_sub(200)..at]);
     let line_start = before.rfind("\n}\n").map_or(0, |i| i + 3);
     assert!(
         !before[line_start..].contains("#[ignore"),
@@ -1434,7 +1436,9 @@ fn daemon_tenure(
     // the manual clock, which this thread moves.
     let warm_wait = || {
         let t0 = Instant::now();
-        while !half.is_armed() && behaviour == Behaviour::Real {
+        // The driver traces "arm" before it calls `arm`: wait for the call in
+        // both behaviours (a half that never admits is armed all the same).
+        while !half.is_armed() {
             assert!(
                 t0.elapsed() < Duration::from_secs(100),
                 "the half was never armed: {:?}",

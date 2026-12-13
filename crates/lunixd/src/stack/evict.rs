@@ -373,11 +373,15 @@ pub(super) fn start_evictor(
         Arc::new(stack.store.clone()),
         codec,
     );
-    if settings.guard_margin >= Duration::from_millis(stack.json.lease.ttl_ms) {
+    // A renewal restores a full ttl, so the most lease time the guard ever sees
+    // is the ttl less one renewal interval (review m16h NIT).
+    let lease = shared.authority().config();
+    let most = lease.ttl.saturating_sub(lease.renew);
+    if settings.guard_margin >= most {
         tracing::warn!(
             margin_ms = u64::try_from(settings.guard_margin.as_millis()).unwrap_or(u64::MAX),
-            ttl_ms = stack.json.lease.ttl_ms,
-            "evict_guard_margin_ms is not below the lease ttl: this volume never evicts"
+            most_ms = u64::try_from(most.as_millis()).unwrap_or(u64::MAX),
+            "evict_guard_margin_ms is not below the lease ttl less the renew interval: this volume never evicts"
         );
     }
     let guard = Arc::new(LeaseGuard::eviction(
