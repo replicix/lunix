@@ -1497,6 +1497,17 @@ fn found_referenced_while_the_local_half_waits_keeps_the_local_copy() {
         "the local copy of an object found referenced is kept"
     );
     assert!(v.gc.condemned().contains(&ObjectRef::Segment(dead)));
+    // What a restart would read: the entry is on the persisted list, so the
+    // next life seeds the tier's mark from it (the evictor never takes the
+    // last copy).
+    let stored = lunix_iface::store::GcStateStore::load_condemned(&v.store)
+        .expect("the list loads")
+        .expect("a list was stored");
+    let list = lunix_gc::condemned::CondemnedList::from_file(&stored).expect("it decodes");
+    assert!(
+        list.entries.contains_key(&ObjectRef::Segment(dead)),
+        "an object moved to ambiguous by S13 left the persisted list"
+    );
 }
 
 /// N11: a DELETE of unknown outcome whose object a mark finds referenced is

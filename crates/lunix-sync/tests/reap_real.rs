@@ -611,3 +611,109 @@ fn the_evictor_skips_a_condemned_segment_and_a_restart_loses_the_mark_safely() {
     );
     assert!(bed.invariant(&[]).is_empty(), "no exemption is needed");
 }
+
+/// M1 (STOP b), the reaper side: a segment whose mark was seeded (`Sent`) is
+/// queued and its key is cancelled after the prep and before the wire. The
+/// deleter refuses to send, settles `Unsent(Cancelled)` (never ambiguous, never
+/// stuck), the tier's cancel refuses the `Sent` mark, so the mark stays and the
+/// collector's next mark may un-condemn the entry without the evictor taking
+/// the object. Nothing reaches the bucket.
+#[test]
+fn a_seeded_mark_cancelled_before_the_send_sends_nothing_and_the_mark_stays() {
+    use lunix_gc::remote::ports::{Sender, Settle, Unsent as GcUnsent};
+    use lunix_sync::reap::half::ReaperSender;
+    use lunix_sync::reap::Reaper;
+    use std::sync::{OnceLock, Weak};
+
+    let bed = Bed::new(2);
+    let victim = bed.segs[0];
+    assert_eq!(bed.tier.seed_delete_marks([victim]), 1);
+    let key = rk(&Bed::key(victim));
+    // The hook runs on the worker, after the prep and before the second check:
+    // the key is queued and unsettled, the cancel is the collector's.
+    let slot: Arc<OnceLock<Weak<Reaper>>> = Arc::new(OnceLock::new());
+    let hook_key = key.clone();
+    let hook_slot = slot.clone();
+    let points = CrashAt::watching(move |name| {
+        if name == "gc.remote.after_forget" {
+            let reaper = hook_slot
+                .get()
+                .and_then(Weak::upgrade)
+                .expect("the reaper is set before the submit");
+            assert!(reaper.cancel(&hook_key), "the key is unsettled");
+        }
+    });
+    let reaper = Arc::new(bed.reaper(points.clone()));
+    slot.set(Arc::downgrade(&reaper)).expect("set once");
+    let sender = ReaperSender::new(reaper.clone());
+    sender.submit(&key).expect("queued");
+    assert!(reaper.wait_idle(WAIT), "the key settled");
+    assert!(
+        points.hit_names().contains(&"gc.remote.after_forget"),
+        "state exists: the cancel ran"
+    );
+    let settled = sender.drain();
+    assert_eq!(settled.len(), 1, "{settled:?}");
+    assert_eq!(settled[0].key, key);
+    assert_eq!(
+        settled[0].settle,
+        Settle::Unsent(GcUnsent::Cancelled),
+        "the collector sees an unsent key: it may un-condemn"
+    );
+    let ops = &bed.rig.host.handle;
+    assert_eq!(
+        ops.calls(OpKind::Delete, "") + ops.calls(OpKind::DeleteBatch, ""),
+        0,
+        "no DELETE reached the bucket"
+    );
+    assert!(bed.in_bucket(victim), "the object is still there");
+    assert!(
+        !reaper.may_have_sent(&key),
+        "the reaper did not send it, so it does not claim to have"
+    );
+    assert!(
+        bed.tier.is_condemned(victim),
+        "the seeded mark survives the refused cancel"
+    );
+    assert_eq!(reaper.stats().unsent_cancel, 1);
+}
+
+/// M1 scenario 2: in this tenure the tier's mark is raised to `Sent` BEFORE the
+/// DELETE goes out. A DELETE parked at the bucket is on the wire: the tier's
+/// cancel must already refuse (the evictor's HEAD could otherwise see a 200
+/// and the DELETE land afterwards).
+#[test]
+fn the_mark_is_sent_before_the_delete_is_on_the_wire() {
+    let bed = Bed::new(2);
+    let (victim, live) = (bed.segs[0], bed.segs[1]);
+    let key = rk(&Bed::key(victim));
+    let reaper = bed.reaper(Arc::new(lunix_sync::reap::NoPoints));
+    let handle = &bed.rig.host.handle;
+    handle.hold_all(true);
+    let report = std::thread::scope(|s| {
+        let worker = s.spawn(|| reaper.delete_batch(&bed.fence(), std::slice::from_ref(&key)));
+        let started = std::time::Instant::now();
+        while !bed
+            .rig
+            .bucket
+            .held()
+            .iter()
+            .any(|o| matches!(o.kind, OpKind::Delete | OpKind::DeleteBatch))
+        {
+            assert!(
+                started.elapsed() < WAIT,
+                "the DELETE never reached the bucket"
+            );
+            std::thread::yield_now();
+        }
+        let refused = !bed.tier.cancel_delete(victim);
+        let marked = bed.tier.is_condemned(victim);
+        handle.release_all();
+        let report = worker.join().expect("the batch thread").expect("report");
+        assert!(refused, "the cancel took a mark whose DELETE is on the wire");
+        assert!(marked, "the mark stands while the DELETE is parked");
+        report
+    });
+    assert_eq!(report.deleted, vec![key], "the DELETE went out once released");
+    assert!(!bed.in_bucket(victim) && bed.in_bucket(live));
+}
