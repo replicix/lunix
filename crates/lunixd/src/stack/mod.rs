@@ -34,6 +34,7 @@ mod gcviews;
 mod ladder;
 mod live;
 mod remotegc;
+mod status;
 mod switch;
 
 use std::path::{Path, PathBuf};
@@ -99,6 +100,8 @@ pub use gcviews::GcViews;
 pub use ladder::{Borrow, Borrows, CompactStep};
 pub use live::StackLiveSet;
 pub use remotegc::{HalfHooks, RemoteGcSettings};
+pub(crate) use status::backend_status;
+pub use status::{EventSink, NoEvents, ScanAsk, ScanDesk, StatusCell};
 pub use switch::{
     AlreadyArmed, GcSegments, SwitchPackStore, SwitchPacks, SwitchSegments, TierSwitches,
 };

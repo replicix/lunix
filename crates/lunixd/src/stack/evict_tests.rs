@@ -336,6 +336,12 @@ fn an_undecodable_condemned_list_means_no_evictor() {
         a.stack.remote.as_ref().expect("remote").evictor().is_none(),
         "an evictor runs over a list that cannot be read"
     );
+    let status = backend_status(&a.stack).expect("a backend volume has a status");
+    assert_eq!(
+        status.eviction,
+        lunix_iface::ctl::EvictionStatus::NoEvictorCondemnedList,
+        "the status says why there is no evictor: {status:?}"
+    );
 }
 
 /// The evictor never starts under a scope that is not the lease's epoch.

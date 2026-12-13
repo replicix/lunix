@@ -36,6 +36,7 @@ use lunix_format::{Epoch, SegId};
 use lunix_gc::ObjectRef;
 use lunix_iface::clock::Clock;
 use lunix_iface::crypto::CommitCodec;
+use lunix_iface::ctl::EvictionStatus;
 use lunix_iface::index::ChunkIndex;
 use lunix_iface::space::{Freed, Ladder, LadderStep, LadderStepKind, SpaceGate, Urgency};
 use lunix_iface::store::{GcStateStore, VolumeDir};
@@ -360,6 +361,9 @@ pub(super) fn start_evictor(
     }
     // The skip set (design 4.9, Q12 (a)): seeded before the evictor exists.
     let Some(skip) = seed_skip_set(stack, &tier) else {
+        shared
+            .status()
+            .set_eviction(EvictionStatus::NoEvictorCondemnedList);
         return Ok(None);
     };
     let seeded = skip.seeded;
@@ -448,6 +452,7 @@ pub(super) fn start_evictor(
         return Err(invalid("the pre-release registry is closed: no evictor"));
     }
     shared.set_evictor(Arc::clone(&ev));
+    shared.status().set_eviction(EvictionStatus::Running);
     tracing::info!(role = ?role, seeded, "the evictor started");
     Ok(Some(ev))
 }

@@ -13,6 +13,7 @@ use lunix_iface::gc::RemoteKey;
 use lunix_s3fault::{Calls, Fault, OpKind};
 
 use super::super::attach::tests::{request, world, World};
+use super::super::status::NoEvents;
 use super::super::*;
 use super::*;
 
@@ -236,6 +237,7 @@ fn the_driver_refuses_a_foreign_dedup_scope() {
             settings: RemoteGcSettings::default(),
             poll: Duration::from_millis(50),
             hooks: HalfHooks::default(),
+            events: Arc::new(NoEvents),
         },
     )
     .expect_err("a foreign scope");
@@ -808,14 +810,20 @@ fn a_detach_during_a_held_inventory_list_is_bounded_and_the_reattach_waits() {
 /// the kind reader, a reaper, the HEAD thread, the commit reader.
 #[test]
 fn every_dead_worker_of_the_half_counts() {
-    assert!(
-        !worker_gone(false, false, 0, 0),
+    let w = |kinds, heads, commit_reads| Workers {
+        kinds,
+        heads,
+        commit_reads,
+    };
+    assert_eq!(
+        gone_why(w(false, false, false), false),
+        None,
         "state exists: nothing gone"
     );
-    assert!(worker_gone(true, false, 0, 0), "kinds");
-    assert!(worker_gone(false, true, 0, 0), "a reaper");
-    assert!(worker_gone(false, false, 1, 0), "the HEAD thread");
-    assert!(worker_gone(false, false, 0, 1), "the commit reader");
+    assert_eq!(gone_why(w(true, false, false), false), Some("kinds"));
+    assert_eq!(gone_why(w(false, false, false), true), Some("reaper"));
+    assert_eq!(gone_why(w(false, true, false), false), Some("heads"));
+    assert_eq!(gone_why(w(false, false, true), false), Some("commit_reads"));
 }
 
 /// Review m16h S4: after a periodic scan the commits the window and the
@@ -985,4 +993,332 @@ fn the_half_samples_the_engines_clock() {
         "the half's clock is not the engine's: adopted at {at:?}, attach confirmed at {:?}",
         a.confirmed_at
     );
+}
+
+// ------------------------------------------------------- M16 run I: status
+
+/// The status of the attached volume as `status` builds it.
+fn remote_gc_of(a: &BackendAttached) -> lunix_iface::ctl::RemoteGcStatus {
+    backend_status(&a.stack)
+        .expect("a backend volume has a backend status")
+        .remote_gc
+}
+
+/// Polls `f` over the status until it holds, or fails after a minute.
+fn status_until(
+    a: &BackendAttached,
+    what: &str,
+    f: impl Fn(&lunix_iface::ctl::BackendStatus) -> bool,
+) -> lunix_iface::ctl::BackendStatus {
+    let t0 = Instant::now();
+    loop {
+        let s = backend_status(&a.stack).expect("a backend volume has a backend status");
+        if f(&s) {
+            return s;
+        }
+        assert!(
+            t0.elapsed() < Duration::from_secs(60),
+            "never: {what}: {s:?}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// `armed` is `is_adopted`, not `is_armed` (review m16hfix): a half that is
+/// stored but not yet adopted by the collector cannot be reached by any admit.
+#[test]
+fn status_armed_follows_adoption_not_storage() {
+    let w = world("i-armed", 0);
+    let a = attach_backend(request(&w, LeaseMode::Reclaim)).expect("the attach");
+    let half = wait_armed(&a);
+    // The test volume has no background ticks: the collector has not stepped.
+    assert!(
+        half.is_armed() && !half.is_adopted(),
+        "state exists: stored only"
+    );
+    assert!(!remote_gc_of(&a).armed, "stored is not armed");
+    wait_adopted(&a, &half);
+    assert!(remote_gc_of(&a).armed, "adopted is armed");
+}
+
+/// A half that never came up shows `armed: false` and nothing else set.
+#[test]
+fn status_of_a_half_that_never_started_says_so() {
+    let w = world("i-unarmed", 0);
+    let mut req = request(&w, LeaseMode::Reclaim);
+    req.half_hooks.disabled = true;
+    let a = attach_backend(req).expect("the attach");
+    let s = backend_status(&a.stack).expect("status");
+    assert_eq!(s.remote_gc, lunix_iface::ctl::RemoteGcStatus::default());
+    assert_eq!(s.attach_note, None);
+    assert!(s.authority_epoch > 0, "the lease's epoch: {s:?}");
+    assert_eq!(s.lease.state, "held");
+    assert_eq!(s.fence, "live");
+}
+
+/// The half wrapped with chosen counters and, for its first build only, a
+/// closed kind reader.
+struct StatsHalf {
+    inner: Arc<dyn RemoteHalf>,
+    kinds_closed: bool,
+    stats: RemoteStats,
+}
+
+macro_rules! forward_half {
+    ($($name:ident($($arg:ident: $ty:ty),*) -> $ret:ty;)*) => {
+        $(fn $name(&self, $($arg: $ty),*) -> $ret { self.inner.$name($($arg),*) })*
+    };
+}
+
+impl RemoteHalf for StatsHalf {
+    forward_half! {
+        config() -> RemoteConfig;
+        source_reads() -> Arc<dyn SourceReads>;
+        verify_source_ids() -> bool;
+        authority() -> GateAuth;
+        orphan_rule(m: HighWaterMark) -> Option<OrphanRule>;
+        admit(o: ObjectRef, i: &Inputs) -> Admit;
+        token_epoch() -> Epoch;
+        mark_start(s: Duration) -> MarkStart;
+        window() -> Option<WindowFacts>;
+        commits_listed() -> bool;
+        commit_kind(s: CommitSeq) -> KindAnswer;
+        forget_commit(s: CommitSeq) -> ();
+        cancel(o: ObjectRef) -> ();
+        settled_elsewhere(o: ObjectRef) -> ();
+        drain() -> Vec<Drained>;
+        finish_segment(s: SegId) -> lunix_iface::Result<u64>;
+        clear_mark(o: ObjectRef) -> bool;
+        confirm_gone(s: SegId) -> Gone;
+        forget_scanned(o: ObjectRef) -> ();
+    }
+    fn kinds_closed(&self) -> bool {
+        self.kinds_closed
+    }
+    fn stats(&self) -> RemoteStats {
+        self.stats
+    }
+}
+
+/// The counters of the half reach the status, one field each: what was sent,
+/// what is ambiguous, what was un-condemned after a send, and what was
+/// un-condemned while the tier's mark stands.
+#[test]
+fn status_carries_the_half_counters() {
+    let w = world("i-counters", 0);
+    let mut req = request(&w, LeaseMode::Reclaim);
+    req.half_hooks.wrap = Some(Arc::new(|inner| {
+        Arc::new(StatsHalf {
+            inner,
+            kinds_closed: false,
+            stats: RemoteStats {
+                ambiguous: 3,
+                deleted: 5,
+                uncondemn_after_send: 7,
+                uncondemned_marked: 11,
+                ..RemoteStats::default()
+            },
+        })
+    }));
+    let a = attach_backend(req).expect("the attach");
+    // The counters are the adopted half's.
+    let half = wait_armed(&a);
+    wait_adopted(&a, &half);
+    let s = status_until(&a, "the counters", |s| s.remote_gc.uncondemned_marked == 11);
+    let g = s.remote_gc;
+    assert_eq!(g.ambiguous, 3);
+    assert_eq!(g.sent, 8);
+    assert_eq!(g.uncondemned_after_send, 7);
+    assert!(!g.closed && !g.compaction_off_until_reattach, "{g:?}");
+}
+
+/// A closed worker shows as closed; a rebuild that fails twice leaves the half
+/// closed until the next attach and says compaction is off (design 4.6); the
+/// closing is one `remote_half_closed` audit event, not one per try.
+#[test]
+fn status_says_closed_then_compaction_off_after_two_failed_rebuilds() {
+    let w = world("i-closed", 0);
+    let events = Arc::new(Recorder::default());
+    let fails = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let made = Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let m = Arc::clone(&made);
+    let mut req = request(&w, LeaseMode::Reclaim);
+    req.events = events.clone();
+    req.half_hooks.rebuild_fails = Some(Arc::clone(&fails));
+    req.half_hooks.wrap = Some(Arc::new(move |inner| {
+        let first = m.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0;
+        Arc::new(StatsHalf {
+            inner,
+            kinds_closed: first,
+            stats: RemoteStats::default(),
+        })
+    }));
+    let a = attach_backend(req).expect("the attach");
+    let half = wait_armed(&a);
+    wait_adopted(&a, &half);
+    let s = status_until(&a, "compaction off", |s| {
+        s.remote_gc.compaction_off_until_reattach
+    });
+    let g = s.remote_gc;
+    assert!(g.closed && g.kinds_closed, "{g:?}");
+    assert!(!g.heads_closed && !g.commit_reads_closed, "{g:?}");
+    let closed: Vec<_> = events
+        .lines()
+        .into_iter()
+        .filter(|(n, _)| n == "remote_half_closed")
+        .collect();
+    assert_eq!(closed.len(), 1, "one event per closing: {closed:?}");
+    assert_eq!(closed[0].1["why"], "kinds");
+    // The half stays closed: no third try.
+    std::thread::sleep(Duration::from_millis(2500));
+    assert_eq!(
+        made.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "no rebuild built a half"
+    );
+}
+
+/// A rebuild that works clears `closed` and writes no second event.
+#[test]
+fn status_closed_clears_after_a_good_rebuild() {
+    let w = world("i-reopen", 0);
+    let events = Arc::new(Recorder::default());
+    let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut req = request(&w, LeaseMode::Reclaim);
+    req.events = events.clone();
+    req.half_hooks.rebuild = Some(Arc::clone(&flag));
+    let a = attach_backend(req).expect("the attach");
+    let half = wait_armed(&a);
+    wait_adopted(&a, &half);
+    let first = half.confirmed_at().expect("adopted");
+    flag.store(true, std::sync::atomic::Ordering::SeqCst);
+    let t0 = Instant::now();
+    while half.confirmed_at() == Some(first) {
+        assert!(t0.elapsed() < Duration::from_secs(60), "never swapped");
+        if half.offer_pending() {
+            a.stack
+                .engine
+                .commit_now(true)
+                .expect("a cut steps the collector");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let g = remote_gc_of(&a);
+    assert!(!g.closed && !g.compaction_off_until_reattach, "{g:?}");
+    let names: Vec<String> = events.lines().into_iter().map(|(n, _)| n).collect();
+    assert_eq!(
+        names.iter().filter(|n| *n == "remote_half_closed").count(),
+        1,
+        "{names:?}"
+    );
+    assert_eq!(
+        names.iter().filter(|n| *n == "remote_half_armed").count(),
+        1,
+        "armed once per tenure: {names:?}"
+    );
+}
+
+/// Collects the event lines the driver writes.
+#[derive(Default)]
+struct Recorder(Mutex<Vec<(String, serde_json::Value)>>);
+
+impl Recorder {
+    fn lines(&self) -> Vec<(String, serde_json::Value)> {
+        lock(&self.0).clone()
+    }
+}
+
+impl EventSink for Recorder {
+    fn event(&self, name: &str, fields: serde_json::Value) {
+        lock(&self.0).push((name.to_owned(), fields));
+    }
+}
+
+/// `lease_acquired{mode, epoch}` once the attach holds the lease and
+/// `remote_half_armed{epoch}` once the driver armed the half.
+#[test]
+fn arming_writes_an_audit_event_with_the_epoch() {
+    let w = world("i-armed-event", 0);
+    let events = Arc::new(Recorder::default());
+    let mut req = request(&w, LeaseMode::Reclaim);
+    req.events = events.clone();
+    let a = attach_backend(req).expect("the attach");
+    let _half = wait_armed(&a);
+    let armed: Vec<_> = events
+        .lines()
+        .into_iter()
+        .filter(|(n, _)| n == "remote_half_armed")
+        .collect();
+    assert_eq!(armed.len(), 1, "{armed:?}");
+    assert_eq!(armed[0].1["epoch"], a.lease_epoch);
+    let acquired: Vec<_> = events
+        .lines()
+        .into_iter()
+        .filter(|(n, _)| n == "lease_acquired")
+        .collect();
+    assert_eq!(acquired.len(), 1, "{acquired:?}");
+    assert_eq!(acquired[0].1["epoch"], a.lease_epoch);
+    assert_eq!(acquired[0].1["mode"], "reclaim");
+}
+
+/// A scan on request, failing the test instead of hanging it when the driver
+/// never answers.
+fn scan_on_request(sh: &Arc<RemoteShared>) -> Result<lunix_iface::ctl::ScanSummary, ScanAsk> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let desk = Arc::clone(sh.scan_desk());
+    std::thread::spawn(move || {
+        let _ = tx.send(desk.ask());
+    });
+    rx.recv_timeout(Duration::from_secs(60))
+        .expect("the driver answered the request for a scan")
+}
+
+/// Fable E4: the listed index runs with no local file are counted after each
+/// scan, and a requested scan answers what it found.
+#[test]
+fn status_counts_listed_runs_with_no_local_file() {
+    let w = world("i-runs", 0);
+    let a = attach_backend(request(&w, LeaseMode::Reclaim)).expect("the attach");
+    let half = wait_armed(&a);
+    wait_adopted(&a, &half);
+    let sh = a.stack.remote.as_ref().expect("remote").shared();
+    let before = scan_on_request(&sh).expect("a scan on request");
+    assert!(before.complete, "{before:?}");
+    let base = remote_gc_of(&a).runs_without_local_file;
+    // A run in the bucket that this host never had.
+    let data = a.stack.remote.as_ref().expect("remote").data().clone();
+    let key = data
+        .volume_key(&lunix_format::paths::index_run(
+            ObjId::new(1, 777_001).expect("an id"),
+        ))
+        .expect("the key");
+    data.put_plain(&key, vec![7u8; 64].into(), lunix_s3::Lane::Bulk)
+        .expect("a stray run");
+    let after = scan_on_request(&sh).expect("a second scan");
+    assert_eq!(after.runs, before.runs + 1, "the scan lists the stray run");
+    assert_eq!(
+        remote_gc_of(&a).runs_without_local_file,
+        base + 1,
+        "the stray run has no local file"
+    );
+    assert!(sh.pre_release(Duration::from_secs(20)), "the stop is idle");
+    assert_eq!(
+        scan_on_request(&sh),
+        Err(ScanAsk::Closed),
+        "no scan after the driver ended"
+    );
+}
+
+/// The evictor's state is in the status.
+#[test]
+fn status_says_whether_the_evictor_runs() {
+    let w = world("i-evictor", 0);
+    let a = attach_backend(request(&w, LeaseMode::Reclaim)).expect("the attach");
+    let s = backend_status(&a.stack).expect("status");
+    assert_eq!(
+        s.eviction,
+        lunix_iface::ctl::EvictionStatus::Running,
+        "{s:?}"
+    );
+    assert!(a.stack.remote.as_ref().expect("remote").evictor().is_some());
 }

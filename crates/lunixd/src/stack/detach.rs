@@ -50,6 +50,7 @@ use crate::config::DaemonConfig;
 use crate::lock;
 
 use super::evict::ReadaheadHandle;
+use super::status::{ScanDesk, StatusCell};
 use super::VolumeStack;
 
 /// The bounds of the stop, the detach and the quiesce, from `lunixd.toml`.
@@ -324,6 +325,10 @@ pub struct RemoteShared {
     ended: Condvar,
     /// `post` ran.
     stopped: AtomicBool,
+    /// What `status` reads of the remote half, the evictor and the publisher.
+    status: Arc<StatusCell>,
+    /// Where `gc --remote-scan` leaves its request for the driver.
+    scan_desk: Arc<ScanDesk>,
     /// Extra joins a test makes `post` run, to see them bounded.
     #[cfg(test)]
     test_joins: Mutex<Vec<Box<dyn FnOnce() + Send>>>,
@@ -371,6 +376,8 @@ impl RemoteShared {
             delivered: AtomicBool::new(false),
             ended: Condvar::new(),
             stopped: AtomicBool::new(false),
+            status: Arc::new(StatusCell::new()),
+            scan_desk: Arc::new(ScanDesk::new()),
             #[cfg(test)]
             test_joins: Mutex::new(Vec::new()),
         }
@@ -389,6 +396,16 @@ impl RemoteShared {
     /// The tier, until the stop.
     pub fn tier(&self) -> Option<TieredSegments> {
         lock(&self.tier).clone()
+    }
+
+    /// What `status` reads.
+    pub fn status(&self) -> &Arc<StatusCell> {
+        &self.status
+    }
+
+    /// The desk of `gc --remote-scan`.
+    pub fn scan_desk(&self) -> &Arc<ScanDesk> {
+        &self.scan_desk
     }
 
     /// The settings.

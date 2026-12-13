@@ -674,8 +674,13 @@ fn startup_recovery_of_a_backend_volume_does_not_block_and_says_attach_needed() 
         panic!("{st:?}")
     };
     assert_eq!(s.state, VolumeState::Detached);
-    let note = s.backend.expect("the attach-needed note").lease.state;
+    let backend = s.backend.expect("the attach-needed note");
+    let note = backend.attach_note.expect("the note is its own field");
     assert!(note.contains("attach needed: bucket unreachable"), "{note}");
+    assert_eq!(
+        backend.lease.state, "",
+        "the lease state is the lease's word, not the attach note (review 55 dev 3)"
+    );
     // The operator's attach (Reclaim: this host's own lease) works.
     let again = call(&fx.daemon, attach_req(|a| a.reclaim = true)).expect("attach");
     assert!(matches!(again, Response::Attached(_)), "{again:?}");
@@ -687,7 +692,11 @@ fn startup_recovery_of_a_backend_volume_does_not_block_and_says_attach_needed() 
     let Response::VolumeStatus(s) = s else {
         panic!("{s:?}")
     };
-    assert!(s.backend.is_none(), "the note is gone after an attach");
+    assert_eq!(
+        s.backend.expect("an attached backend volume").attach_note,
+        None,
+        "the note is gone after an attach"
+    );
 }
 
 // ------------------------------------------------------------ run E, part 1

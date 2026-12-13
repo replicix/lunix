@@ -74,6 +74,7 @@ use lunix_sync::reconcile::{
 use super::detach::{DetachSettings, RemoteShared};
 use super::evict::{start_evictor, start_readahead, EvictSettings};
 use super::remotegc::{start_remote_gc, HalfHooks, RemoteGcSettings, Start};
+use super::status::{EventSink, NoEvents};
 use super::{
     invalid, open_volume, unlock, AttachCredential, Borrows, EngineAdd, OpenParams, RemoteOpen,
     StackError, Switches, TierSwitches, Unlocked, VolumeStack,
@@ -631,6 +632,9 @@ pub struct BackendAttach {
     pub gc: RemoteGcSettings,
     /// Test seams of the remote driver (empty outside `testsupport`).
     pub half_hooks: HalfHooks,
+    /// Where the audit event lines go (the daemon's log; none in a test of the
+    /// library).
+    pub events: Arc<dyn EventSink>,
     /// Reconcile crash hook (`NoReconcilePoints` outside tests).
     pub points: Arc<dyn ReconcilePoints>,
     /// EPOCH claim crash hook (`NoPoints` outside tests).
@@ -662,6 +666,7 @@ impl BackendAttach {
             evict: EvictSettings::default(),
             gc: RemoteGcSettings::default(),
             half_hooks: HalfHooks::default(),
+            events: Arc::new(NoEvents),
             points: Arc::new(NoReconcilePoints),
             claim_points: Arc::new(NoClaimPoints),
             publish_points: Arc::new(NoPublishPoints),
@@ -1487,6 +1492,17 @@ fn finish(
         case = ?case,
         "attached with the bucket's lease"
     );
+    host.p.events.event(
+        "lease_acquired",
+        serde_json::json!({
+            "mode": match host.p.mode {
+                LeaseMode::Normal => "normal",
+                LeaseMode::Steal => "steal",
+                LeaseMode::Reclaim => "reclaim",
+            },
+            "epoch": AuthorityState::epoch(&auth).0,
+        }),
+    );
     Ok(BackendAttached {
         stack,
         lease_epoch: AuthorityState::epoch(&auth).0,
@@ -1533,6 +1549,7 @@ fn start_half(
             settings: host.p.gc,
             poll: host.p.detach.poll,
             hooks: host.p.half_hooks.clone(),
+            events: Arc::clone(&host.p.events),
         },
     )
 }

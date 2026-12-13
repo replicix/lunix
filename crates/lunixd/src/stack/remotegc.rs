@@ -64,6 +64,7 @@ use lunix_sync::reap::window::PublishRoots;
 use lunix_sync::reap::{NoPoints, Reaper};
 
 use super::detach::{bounded_join, RemoteShared, StepEnd, StopStage};
+use super::status::{summarise, DeskGuard, EventSink, ScanDesk, StatusCell, Workers};
 use super::{invalid, StackError, VolumeStack};
 use crate::lock;
 
@@ -115,6 +116,10 @@ pub struct HalfHooks {
     /// half (cleared as it is read).
     #[cfg(feature = "testsupport")]
     pub rebuild: Option<Arc<std::sync::atomic::AtomicBool>>,
+    /// Set by a test: while set, a rebuild fails at its start (the closed half
+    /// stays closed; two failures turn compaction off until the next attach).
+    #[cfg(feature = "testsupport")]
+    pub rebuild_fails: Option<Arc<std::sync::atomic::AtomicBool>>,
     /// Called at every step of the tenure with its name and whether the half
     /// was armed at that moment.
     #[cfg(feature = "testsupport")]
@@ -278,9 +283,47 @@ struct Ctx {
     warmer_stop: std::sync::atomic::AtomicBool,
     warmer: Arc<Mutex<Option<Warmer>>>,
     cancel: Arc<Cancel>,
+    /// What `status` reads, refreshed here (design 3.5 "Locks").
+    status: Arc<StatusCell>,
+    /// Where `gc --remote-scan` leaves its request.
+    desk: Arc<ScanDesk>,
+    /// The audit event lines.
+    events: Arc<dyn EventSink>,
+    /// The last refresh of the status cell (real time).
+    refreshed: Mutex<Option<Instant>>,
 }
 
+/// How often the driver refreshes the status cell.
+const REFRESH: Duration = Duration::from_secs(1);
+
 impl Ctx {
+    /// Refreshes the counters of the status cell if the last refresh is a
+    /// second old: called from the stop checks of every wait, so a tenure that
+    /// warms for minutes still shows its publisher and its counters.
+    fn tick(&self) {
+        {
+            let mut at = lock(&self.refreshed);
+            if at.is_some_and(|t| t.elapsed() < REFRESH) {
+                return;
+            }
+            *at = Some(Instant::now());
+        }
+        self.refresh();
+    }
+
+    /// Refreshes the counters now (the poll loop, once a second).
+    fn refresh(&self) {
+        let age = match ScanStamp::new(&self.voldir).load() {
+            Ok(Some(at)) => Some(self.clock.now().0.saturating_sub(at.0)),
+            Ok(None) | Err(_) => None,
+        };
+        self.status.set_counters(
+            self.half.stats(),
+            self.shared.publish_status().as_ref(),
+            age,
+        );
+    }
+
     fn trace(&self, step: &'static str) {
         #[cfg(feature = "testsupport")]
         if let Some(t) = &self.hooks.trace {
@@ -291,6 +334,7 @@ impl Ctx {
     }
 
     fn check(&self) -> Result<(), Stop> {
+        self.tick();
         if self.cancel.is_stopped() {
             Err(Stop::Cancelled)
         } else {
@@ -487,7 +531,29 @@ fn run_scan(c: &Ctx, scanner: &Arc<Scanner>) -> Result<(), Stop> {
     let s = Arc::clone(scanner);
     sliced(c, "scan", move || s.run())?.map_err(failed("scan"))?;
     stamp(c);
+    count_runs_without_local_file(c, scanner);
     Ok(())
+}
+
+/// Fable E4: the index runs the scan listed that have no file here. Space in
+/// the bucket that no pass of this host frees (a run is condemned only when
+/// the index knows it), never a safety question; the status says how many.
+fn count_runs_without_local_file(c: &Ctx, scanner: &Scanner) {
+    let local: std::collections::BTreeSet<lunix_format::RunId> = match c.index.all_runs() {
+        Ok(runs) => runs.into_iter().map(|r| r.id).collect(),
+        Err(e) => {
+            tracing::warn!(volume = %c.name, error = %e, "the local runs cannot be listed: the count of listed runs with no local file keeps its last value");
+            return;
+        }
+    };
+    let missing = scanner
+        .view()
+        .runs
+        .keys()
+        .filter(|id| !local.contains(id))
+        .count();
+    c.status
+        .set_runs_without_local_file(u64::try_from(missing).unwrap_or(u64::MAX));
 }
 
 fn stamp(c: &Ctx) {
@@ -762,6 +828,10 @@ fn tenure(c: &Ctx, p: &mut Progress) -> Result<Live, Stop> {
         .arm(set)
         .map_err(|e| Stop::Failed("arm", Error::Io(std::io::Error::other(e.to_string()))))?;
     tracing::info!(volume = %c.name, "the remote half is armed");
+    c.events.event(
+        "remote_half_armed",
+        serde_json::json!({"epoch": AuthorityState::epoch(&c.auth).0}),
+    );
     Ok(Live {
         scanner: Arc::clone(scanner),
         roots: r,
@@ -789,6 +859,19 @@ fn wait_idle_sliced(c: &Ctx, r: &Reaper) -> Result<bool, Stop> {
 /// collector's next `adopt_ports` call swaps. The old half's admits close first and its reaper
 /// must be idle and settled, so no result is lost at the swap (RC15).
 fn rebuild(c: &Ctx, live: &mut Live) -> Result<(), Stop> {
+    #[cfg(feature = "testsupport")]
+    if c.hooks
+        .rebuild_fails
+        .as_ref()
+        .is_some_and(|f| f.load(Ordering::SeqCst))
+    {
+        return Err(Stop::Failed(
+            "rebuild",
+            Error::Refused {
+                why: "a test makes the rebuild fail",
+            },
+        ));
+    }
     c.half.close_admits();
     let old: Vec<Arc<Reaper>> = lock(&c.reapers).clone();
     for r in &old {
@@ -817,31 +900,54 @@ fn rebuild(c: &Ctx, live: &mut Live) -> Result<(), Stop> {
     Ok(())
 }
 
-/// True when a worker the half stands on is gone: the kind reader, a reaper,
-/// the HEAD thread (a `ConfirmGone` met it dead) or the commit reader (a lookup
-/// met it dead). Each counter is of the half or the memo standing now, so a
-/// rebuild resets it.
-fn worker_gone(kinds: bool, reaper: bool, heads_closed: u64, commit_reads_closed: u64) -> bool {
-    kinds || reaper || heads_closed > 0 || commit_reads_closed > 0
-}
-
-/// True when a worker of the armed half is gone.
-fn half_closed(c: &Ctx, live: &Live) -> bool {
-    #[cfg(feature = "testsupport")]
-    if let Some(f) = &c.hooks.rebuild {
-        if f.swap(false, Ordering::SeqCst) {
-            return true;
-        }
-    }
-    worker_gone(
-        c.half.kinds_closed(),
+/// The closed flags of the workers the armed half stands on, and whether a
+/// reaper is closed.
+fn workers(c: &Ctx, live: &Live) -> (Workers, bool) {
+    (
+        Workers {
+            kinds: c.half.kinds_closed(),
+            heads: c.half.stats().heads_closed > 0,
+            commit_reads: live.roots.cached.commit_reads_closed() > 0,
+        },
         lock(&c.reapers).iter().any(|r| r.is_closed()),
-        c.half.stats().heads_closed,
-        live.roots.cached.commit_reads_closed(),
     )
 }
 
+/// The worker the half stands on that is gone (the kind reader, a reaper, the
+/// HEAD thread a `ConfirmGone` met dead, the commit reader a lookup met dead). `None`
+/// when none is. Each flag is of the half or the memo standing now, so a
+/// rebuild resets it.
+fn gone_why(w: Workers, reaper: bool) -> Option<&'static str> {
+    if w.kinds {
+        Some("kinds")
+    } else if reaper {
+        Some("reaper")
+    } else if w.heads {
+        Some("heads")
+    } else if w.commit_reads {
+        Some("commit_reads")
+    } else {
+        None
+    }
+}
+
+/// Scans again after a scan, for the commits the new listing names (review
+/// m16h S4). False when the driver was stopped.
+fn rewarm(c: &Ctx, live: &Live) -> bool {
+    match warm_up(c, &live.roots, &live.scanner) {
+        Ok(covered) if covered > 0 => c.trace("rewarm"),
+        Ok(_) => {}
+        Err(Stop::Cancelled) => return false,
+        Err(Stop::Failed(step, e)) => {
+            tracing::warn!(volume = %c.name, step, error = %e, "the warm-up after a scan failed; the marks ask for the commits themselves");
+        }
+    }
+    true
+}
+
 fn run(c: &Ctx) {
+    // Whatever ends this function answers a waiting `gc --remote-scan`.
+    let _desk = DeskGuard(Arc::clone(&c.desk));
     // Tried again, after a growing pause, until it stands or the driver is
     // stopped. What a try finished is kept for the next one.
     let mut progress = Progress::default();
@@ -865,6 +971,8 @@ fn run(c: &Ctx) {
     let mut scan_failures = 0u32;
     // The next try of a failing periodic scan (real time).
     let mut scan_retry_at: Option<Instant> = None;
+    // The closing of the half was written to the audit log (once per episode).
+    let mut closed_reported = false;
     loop {
         if c.cancel.sleep(Duration::from_secs(1)) {
             return;
@@ -881,21 +989,29 @@ fn run(c: &Ctx) {
             drop(retired);
             drop(old);
         }
+        if c.desk.take() {
+            // `gc --remote-scan`: this thread is the only one that scans (O8).
+            match run_scan(c, &live.scanner) {
+                Ok(()) => {
+                    scan_failures = 0;
+                    scan_retry_at = None;
+                    c.desk.finish(Ok(summarise(&live.scanner.view())));
+                    if !rewarm(c, &live) {
+                        return;
+                    }
+                }
+                Err(Stop::Cancelled) => return,
+                Err(Stop::Failed(_, e)) => c.desk.finish(Err(e.to_string())),
+            }
+        }
         let waiting = scan_retry_at.is_some_and(|at| Instant::now() < at);
         match ScanStamp::new(&c.voldir).due(c.clock.now(), c.settings.scan) {
             Ok(true) if !waiting => match run_scan(c, &live.scanner) {
                 Ok(()) => {
                     scan_failures = 0;
                     scan_retry_at = None;
-                    // Commits the new listing names are read before a mark
-                    // asks for them (review m16h S4).
-                    match warm_up(c, &live.roots, &live.scanner) {
-                        Ok(covered) if covered > 0 => c.trace("rewarm"),
-                        Ok(_) => {}
-                        Err(Stop::Cancelled) => return,
-                        Err(Stop::Failed(step, e)) => {
-                            tracing::warn!(volume = %c.name, step, error = %e, "the warm-up after a scan failed; the marks ask for the commits themselves");
-                        }
+                    if !rewarm(c, &live) {
+                        return;
                     }
                 }
                 Err(Stop::Cancelled) => return,
@@ -913,18 +1029,49 @@ fn run(c: &Ctx) {
                 tracing::warn!(volume = %c.name, error = %e, "the scan stamp cannot be read");
             }
         }
-        if failures < 2 && !c.half.offer_pending() && half_closed(c, &live) {
+        let (w, reaper) = workers(c, &live);
+        c.status.set_workers(w);
+        let forced = forced_rebuild(c);
+        if failures < 2 && !c.half.offer_pending() && (forced || gone_why(w, reaper).is_some()) {
             tracing::error!(volume = %c.name, "a worker of the remote half is gone: the half is rebuilt");
+            if !closed_reported {
+                closed_reported = true;
+                c.status.set_closed(true, false);
+                c.events.event(
+                    "remote_half_closed",
+                    serde_json::json!({"why": gone_why(w, reaper).unwrap_or("requested")}),
+                );
+            }
             match rebuild(c, &mut live) {
-                Ok(()) => failures = 0,
+                Ok(()) => {
+                    failures = 0;
+                    closed_reported = false;
+                    c.status.set_closed(false, false);
+                }
                 Err(Stop::Cancelled) => return,
                 Err(Stop::Failed(step, e)) => {
                     failures += 1;
+                    // Two failures: the half stays closed until the next attach,
+                    // so `remote_cannot_free()` stays true and compaction is off
+                    // (space, not safety).
+                    c.status.set_closed(true, failures >= 2);
                     tracing::error!(volume = %c.name, step, error = %e, failures, "the rebuild of the remote half failed");
                 }
             }
         }
+        c.refresh();
     }
+}
+
+/// A test asked for a rebuild (the next poll finds a worker gone).
+fn forced_rebuild(c: &Ctx) -> bool {
+    #[cfg(feature = "testsupport")]
+    if let Some(f) = &c.hooks.rebuild {
+        return f.swap(false, Ordering::SeqCst);
+    }
+    #[cfg(not(feature = "testsupport"))]
+    let _ = c;
+    false
 }
 
 // ------------------------------------------------------------------- start
@@ -937,6 +1084,7 @@ pub(super) struct Start {
     pub(super) settings: RemoteGcSettings,
     pub(super) poll: Duration,
     pub(super) hooks: HalfHooks,
+    pub(super) events: Arc<dyn EventSink>,
 }
 
 /// The first id this engine instance could allocate (design seam S8): the
@@ -1025,6 +1173,10 @@ pub(super) fn start_remote_gc(
         warmer_stop: std::sync::atomic::AtomicBool::new(false),
         warmer: Arc::new(Mutex::new(None)),
         cancel: Arc::clone(&cancel),
+        status: Arc::clone(shared.status()),
+        desk: Arc::clone(shared.scan_desk()),
+        events: s.events,
+        refreshed: Mutex::new(None),
     });
     let thread_ctx = Arc::clone(&ctx);
     let handle: JoinHandle<()> = std::thread::Builder::new()

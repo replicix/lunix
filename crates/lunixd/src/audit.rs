@@ -269,6 +269,20 @@ impl Audit {
     }
 }
 
+/// The remote driver's event lines in the daemon's log: a line that cannot be
+/// written is logged, never fatal (the event records a state the driver has
+/// already acted on).
+#[derive(Debug, Clone)]
+pub struct DriverEvents(pub std::sync::Arc<Audit>);
+
+impl crate::stack::EventSink for DriverEvents {
+    fn event(&self, name: &str, fields: serde_json::Value) {
+        if let Err(e) = self.0.event(name, fields) {
+            tracing::warn!(error = %e, event = name, path = %self.0.path.display(), "audit event not written");
+        }
+    }
+}
+
 /// The lease's audit sink over the daemon's log: a steal's intent is on disk
 /// before its CAS, or the steal does not happen.
 #[derive(Debug, Clone)]

@@ -25,7 +25,7 @@ use lunix_iface::crypto::CommitCodec;
 use lunix_iface::ctl::unsupported;
 use lunix_iface::ctl::{
     Attach, AttachCase, Attached, BackendStatus, Compress, CtlError, Detach, DetachBody, ErrorCode,
-    GcPressure, GcRequest, JournalDamagePolicy, LeaseStatus, NameParam, Request, Resize, Response,
+    GcPressure, GcRequest, JournalDamagePolicy, NameParam, Request, Resize, Response,
     RollbackFloorView, SpaceBody, SpaceFigures, SpaceRequest, ThrottleStatus, VolumeCreate,
     VolumeCreated, VolumeMode, VolumeState, VolumeStatusBody, VolumeSummary, WritePathStatus,
     PROTOCOL_VERSION,
@@ -37,7 +37,7 @@ use lunix_iface::ErrorKind;
 use lunix_ublk::config::Timeouts;
 use lunix_ublk::{current_boot_id, UblkConfig, UblkError, DEFAULT_DEPTH};
 
-use crate::audit::{Audit, LeaseAudit, Peer};
+use crate::audit::{Audit, DriverEvents, LeaseAudit, Peer};
 use crate::bucket::runtime::BucketRuntime;
 use crate::bucket::{BackendFactory, ConfigBackends};
 use crate::config::{DaemonConfig, DeviceKind};
@@ -963,17 +963,16 @@ impl Daemon {
                     compression_ratio: ratio(stats.stored_ulen, stats.stored_clen),
                     stats,
                     rollback_floor: Self::floor_view(s.store.rollback_floor().ok().flatten()),
-                    backend: None,
+                    backend: crate::stack::backend_status(s),
                 }
             }
             Slot::Detached => {
                 let mut body = Self::status_unattached(&e, &p.name, None, None)?;
                 if let Some(note) = lock(&self.startup_notes).get(&p.name) {
+                    // The lease has no state here: the note is its own field
+                    // (review 55, deviation 3).
                     body.backend = Some(BackendStatus {
-                        lease: LeaseStatus {
-                            state: note.clone(),
-                            ..LeaseStatus::default()
-                        },
+                        attach_note: Some(note.clone()),
                         ..BackendStatus::default()
                     });
                 }
@@ -1098,6 +1097,7 @@ impl Daemon {
         a.evict = crate::stack::EvictSettings::from_config(&self.cfg);
         a.drain_bound = self.cfg.remote.detach_publish_timeout;
         a.progress = Arc::clone(progress);
+        a.events = Arc::new(DriverEvents(Arc::clone(&self.audit)));
         // A quiesce or an exit ends every attach at its next slice, whether
         // or not its cell is registered (`cancel_attaches` reaches only the
         // registered ones).
@@ -1882,18 +1882,54 @@ impl Daemon {
     /// it; the call holds a borrow (`stack::Borrows`) the detach waits for. One
     /// non-dry call per volume at a time: a second one answers `Busy`.
     fn gc(&self, g: &GcRequest) -> Result<Response, CtlError> {
-        if g.remote_scan {
-            return Err(err(
-                ErrorCode::Invalid,
-                "--remote-scan needs a volume with a backend",
-            ));
-        }
         self.entry(&g.name)?;
-        let (engine, borrows) = {
+        let (engine, borrows, remote) = {
             let slot = self.slot(&g.name);
             let guard = lock(&slot);
             match &*guard {
-                Slot::Attached(l) => (Arc::clone(&l.stack.engine), Arc::clone(&l.stack.borrows)),
+                Slot::Attached(l) => {
+                    let s = &l.stack;
+                    // A live add left the volume with a backend and no half
+                    // until its next attach (Q5).
+                    let live_add = s.remote.is_none() && s.add.is_finished();
+                    let has_backend = s.remote.is_some() || live_add;
+                    // Answered before any I/O and before any state changes
+                    // (M14 N1, Q11): no half-aware dry run exists.
+                    if g.dry_run && has_backend {
+                        return Err(err(
+                            ErrorCode::Unsupported,
+                            unsupported::GC_DRY_RUN_WITH_BACKEND,
+                        ));
+                    }
+                    let desk = if g.remote_scan {
+                        if live_add {
+                            return Err(err(
+                                ErrorCode::Invalid,
+                                "--remote-scan: the remote gc of a backend added to an attached volume starts at its next attach",
+                            ));
+                        }
+                        let Some(remote) = s.remote.as_ref() else {
+                            return Err(err(
+                                ErrorCode::Invalid,
+                                "--remote-scan needs a volume with a backend",
+                            ));
+                        };
+                        let shared = remote.shared();
+                        // The collector adopts the half at its next step: before
+                        // that no pass of it can use a scan (an armed half is
+                        // not an adopted one).
+                        if !shared.half().is_adopted() {
+                            return Err(err(
+                                ErrorCode::Busy,
+                                "--remote-scan: the remote half is not adopted yet (the volume's remote gc is still starting); try again shortly",
+                            ));
+                        }
+                        Some(Arc::clone(shared.scan_desk()))
+                    } else {
+                        None
+                    };
+                    (Arc::clone(&s.engine), Arc::clone(&s.borrows), desk)
+                }
                 _ => {
                     return Err(err(
                         ErrorCode::Invalid,
@@ -1923,11 +1959,28 @@ impl Daemon {
                 )
             })?)
         };
+        // The scan first, on the remote driver's thread (O8: it is the only
+        // one that scans); the pass that follows reads the fresh listing.
+        let scan = match remote {
+            Some(desk) => Some(desk.ask().map_err(|e| match e {
+                crate::stack::ScanAsk::Busy => err(
+                    ErrorCode::Busy,
+                    "a remote scan on request is already waiting",
+                ),
+                crate::stack::ScanAsk::Closed => detaching(),
+                crate::stack::ScanAsk::Failed(why) => err(
+                    ErrorCode::Io,
+                    format!("gc --remote-scan: the scan failed: {why}"),
+                ),
+            })?),
+            None => None,
+        };
         let started = Instant::now();
         let res = engine.run_pass(g.dry_run);
         drop(engine);
         match res {
-            Ok(s) => {
+            Ok(mut s) => {
+                s.scan = scan;
                 tracing::info!(
                     volume = %g.name,
                     dry_run = s.dry_run,
