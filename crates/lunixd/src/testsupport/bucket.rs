@@ -547,6 +547,22 @@ impl TestVolume {
         scratch: &std::path::Path,
         registry: &MapRegistrar,
     ) -> Result<Imported, ImportError> {
+        self.import_into_with(host, url, scratch, registry, None)
+    }
+
+    /// As [`import_into`](Self::import_into), with `json` applied to the new
+    /// `volume.json` (the settings the importing host runs the volume with).
+    ///
+    /// # Errors
+    /// [`ImportError`], or the factory's error as a store error.
+    pub fn import_into_with(
+        &self,
+        host: &HostBucket,
+        url: &str,
+        scratch: &std::path::Path,
+        registry: &MapRegistrar,
+        json: Option<&dyn Fn(&mut lunix_format::local::VolumeJson)>,
+    ) -> Result<Imported, ImportError> {
         use lunix_crypto::keyring::Unlock;
         let clock: Arc<dyn Clock> = Arc::new(SystemClock);
         let backend = host
@@ -585,7 +601,7 @@ impl TestVolume {
             keyring_seq_seen: 0,
             force: false,
             at_commit: None,
-            json: None,
+            json,
         };
         let ports = ImportPorts {
             backend: &backend,

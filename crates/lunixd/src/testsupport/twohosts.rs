@@ -62,7 +62,7 @@ impl TwoHosts {
             scratch: Scratch::new(name),
             lease: LeaseConfig {
                 ttl: Duration::from_secs(86_400),
-                renew: Duration::from_secs(43_200),
+                renew: Duration::from_secs(3_600),
                 skew_allowance: Duration::from_secs(10),
                 fence_grace: Duration::from_secs(30),
             },
