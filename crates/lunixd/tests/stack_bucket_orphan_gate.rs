@@ -955,7 +955,7 @@ fn start_tenure(
         a,
         host: host.clone(),
         clock,
-        confirmed_at: real_confirm,
+        confirmed_at,
         marks: 0,
         mark_began: None,
         t: o.t,

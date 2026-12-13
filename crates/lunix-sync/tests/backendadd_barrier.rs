@@ -602,7 +602,10 @@ fn add_publishes_the_two_level_window_floor() {
             .read()
             .expect("the window reads from the bucket alone");
         let window = read.window.expect("a window");
-        assert_eq!(window.floor, floor, "{mode:?}: the add's floor is the window's");
+        assert_eq!(
+            window.floor, floor,
+            "{mode:?}: the add's floor is the window's"
+        );
         drop(add);
     }
 }
@@ -622,11 +625,7 @@ fn add_window_floor_equals_the_roots_window() {
             Arc::new(NoLocal),
             l.codec(),
         );
-        let window = roots
-            .read()
-            .expect("the window")
-            .window
-            .expect("a window");
+        let window = roots.read().expect("the window").window.expect("a window");
         assert_eq!(window.tip, tip, "retain {retain} fulls {fulls}");
         assert_eq!(window.floor, floor, "retain {retain} fulls {fulls}");
     }
