@@ -71,9 +71,10 @@ fn alive(bed: &Bed) -> usize {
 fn the_join_ends_the_pump_and_its_held_fetches() {
     let (bed, table, chunk_size) = bed_and_table(64);
     let before = alive(&bed);
+    let table = Arc::new(table);
     let ra = Readahead::new(
         &bed.tier,
-        Arc::new(table),
+        table.clone(),
         &bed.handle(),
         ReadaheadConfig::plan(chunk_size),
     )
@@ -99,6 +100,11 @@ fn the_join_ends_the_pump_and_its_held_fetches() {
         alive(&bed),
         before,
         "a task of the readahead outlived the join"
+    );
+    assert_eq!(
+        Arc::strong_count(&table),
+        1,
+        "the pump or a fetch still holds the resolver (and with it the tier)"
     );
     // Again is a no-op that still answers true.
     assert!(ra.shutdown_join(&bed.handle(), Duration::from_secs(10)));
@@ -143,4 +149,33 @@ fn the_join_waits_for_a_lookup_on_a_blocking_thread() {
         1,
         "the readahead let go of the resolver"
     );
+}
+
+/// The join returns only after the pump's task is dropped, so right after it
+/// the resolver the pump held is the test's alone. Repeated, because a stop
+/// that merely aborted would win the race against the runtime's worker now and
+/// then, not always.
+#[test]
+fn the_pump_has_let_go_of_its_resolver_when_the_join_answers() {
+    let (bed, table, chunk_size) = bed_and_table(8);
+    let table = Arc::new(table);
+    for round in 0..300 {
+        let ra = Readahead::new(
+            &bed.tier,
+            table.clone(),
+            &bed.handle(),
+            ReadaheadConfig::plan(chunk_size),
+        )
+        .expect("readahead");
+        assert!(
+            Arc::strong_count(&table) > 1,
+            "state exists: the pump holds the resolver (round {round})"
+        );
+        assert!(ra.shutdown_join(&bed.handle(), Duration::from_secs(10)));
+        assert_eq!(
+            Arc::strong_count(&table),
+            1,
+            "the pump still held the resolver after the join (round {round})"
+        );
+    }
 }
