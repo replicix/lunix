@@ -436,15 +436,17 @@ fn the_permit_is_asked_before_every_forced_step() {
         )
     };
     let (total, steps, forced) = run(usize::MAX);
-    // Every plain or forced step is asked for first, so the asks are at
-    // least the steps (the exact count is the pass's business, not pinned).
+    // Every plain or forced step is asked for first. The asks of the free pass
+    // are pinned again (m16h S10): a forced step that does not ask lowers the
+    // number (the mutant gives 7), and a pass that changes its asks changes it
+    // on purpose, with the reason in the commit.
     assert!(
         forced >= 1 && steps >= 1,
         "the free pass forces: {steps} {forced}"
     );
-    assert!(
-        u64::try_from(total).expect("small") >= steps,
-        "a step ran without its ask: {total} asks, {steps} steps ({forced} forced)"
+    assert_eq!(
+        total, 10,
+        "asks of the free pass ({steps} steps, {forced} forced)"
     );
     for allow in 0..=total {
         let (asked, steps, _) = run(allow);

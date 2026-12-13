@@ -575,6 +575,40 @@ fn quiesce_fits_quiesce_timeout() {
     );
 }
 
+/// Review m16h S10 (the asserts the budget split dropped): a stop that uses
+/// the whole budget it is given ends the quiesce within it, the half is not
+/// idle for it, and nothing releases the lease.
+#[test]
+fn a_slow_stop_at_a_quiesce_is_not_idle_and_releases_nothing() {
+    let w = world("d-quiesce-slow", 0);
+    let a = attach_with(&w, |a| {
+        a.detach.stop_bound = Duration::from_secs(30);
+        a.detach.quiesce_timeout = Duration::from_secs(3);
+        a.detach.quiesce_publish = Duration::ZERO;
+        a.detach.stop_join = Duration::from_millis(100);
+    });
+    let sh = shared(&a.stack);
+    sh.add_pre_release_step(
+        StopStage::Reaper,
+        Box::new(|left| {
+            std::thread::sleep(left);
+            StepEnd::NotIdle
+        }),
+    )
+    .expect("the registry is open");
+    let t0 = Instant::now();
+    RemoteEngine::new(Arc::clone(&a.stack.engine), Arc::clone(&sh))
+        .quiesce()
+        .expect("quiesce");
+    assert!(
+        t0.elapsed() < Duration::from_secs(20),
+        "the stop used more than the quiesce budget: {:?}",
+        t0.elapsed()
+    );
+    assert!(!sh.pre_release_idle(), "idle after a stop that was not");
+    assert!(!lease_of(&a.stack).released, "a quiesce released the lease");
+}
+
 /// Review 55 S5: a join of `post` that hangs is logged and skipped at
 /// `remote_stop_join_ms`; it does not hold the quiesce.
 #[test]
