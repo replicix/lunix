@@ -926,7 +926,10 @@ fn a_bucket_only_source_is_read_through_the_armed_half() {
         }
         let second = counts();
         assert_eq!(second.len(), 2, "a second half was built: {second:?}");
-        assert_eq!(second[1], 0, "state exists: the second half read nothing yet");
+        assert_eq!(
+            second[1], 0,
+            "state exists: the second half read nothing yet"
+        );
         // Cold again, new garbage, and the passes compact a bucket-only
         // source: the request goes through the second half.
         let compacted = GcControl::status(&*a.stack.engine).stats.segments_compacted;
@@ -979,7 +982,7 @@ fn an_unarmed_half_compacts_no_bucket_only_source() {
                 seen.fetch_add(1, Ordering::SeqCst);
                 // Parked until the test drops the sender (a closed channel
                 // answers at once).
-                drop(parked.lock().expect("park").recv());
+                let _ = parked.lock().expect("park").recv();
             }
         }));
         let a = attach_backend(req).expect("the attach");
@@ -1002,8 +1005,7 @@ fn an_unarmed_half_compacts_no_bucket_only_source() {
                 .ops()
                 .iter()
                 .filter(|r| {
-                    matches!(r.kind, OpKind::Get | OpKind::GetRange)
-                        && r.key.contains("segments/")
+                    matches!(r.kind, OpKind::Get | OpKind::GetRange) && r.key.contains("segments/")
                 })
                 .count()
         };

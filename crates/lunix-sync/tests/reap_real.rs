@@ -710,10 +710,17 @@ fn the_mark_is_sent_before_the_delete_is_on_the_wire() {
         let marked = bed.tier.is_condemned(victim);
         handle.release_all();
         let report = worker.join().expect("the batch thread").expect("report");
-        assert!(refused, "the cancel took a mark whose DELETE is on the wire");
+        assert!(
+            refused,
+            "the cancel took a mark whose DELETE is on the wire"
+        );
         assert!(marked, "the mark stands while the DELETE is parked");
         report
     });
-    assert_eq!(report.deleted, vec![key], "the DELETE went out once released");
+    assert_eq!(
+        report.deleted,
+        vec![key],
+        "the DELETE went out once released"
+    );
     assert!(!bed.in_bucket(victim) && bed.in_bucket(live));
 }

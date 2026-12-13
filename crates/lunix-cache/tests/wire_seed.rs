@@ -137,7 +137,7 @@ fn a_cancel_racing_the_seed_never_removes_a_mark() {
         s.spawn(|| {
             while !done.load(std::sync::atomic::Ordering::Acquire) {
                 for id in &ids {
-                    drop(b.tier.cancel_delete(*id));
+                    let _ = b.tier.cancel_delete(*id);
                 }
             }
         });
