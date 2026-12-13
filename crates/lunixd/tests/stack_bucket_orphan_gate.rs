@@ -2283,8 +2283,11 @@ mod lost_results {
             assert!(before > 0, "state exists: the DELETEs were recorded");
             let sh = a.stack.remote.as_ref().expect("remote").shared();
             open.store(true, Ordering::SeqCst);
+            // The bound runs on the manual clock, which `with_clock` moves a
+            // second per 2 ms of real time: an hour of it is seconds of real
+            // time, so a slow step cannot use the bound up.
             let idle = with_clock(&clock, Duration::from_secs(1), "the stop", || {
-                sh.pre_release(Duration::from_secs(40))
+                sh.pre_release(Duration::from_secs(3600))
             });
             assert!(idle, "the stop ended idle");
             let now = condemned_of(&a);
