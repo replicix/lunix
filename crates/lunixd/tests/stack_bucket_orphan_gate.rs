@@ -104,6 +104,10 @@ enum Behaviour {
     /// A half whose token was "confirmed" in the future: every mark began
     /// before the confirm, so it never admits a delete (the control's teeth).
     NeverAdmits,
+    /// The real half, with the daemon's driver parked at its "half" step while
+    /// passes run past the grace, then released in the middle of a pass (the
+    /// daemon's tenure only; M2 of the two-phase arm).
+    ParkedAtHalf,
 }
 
 // ------------------------------------------------------------- entry check
@@ -920,7 +924,7 @@ fn start_tenure(
     // The attach's own EPOCH confirm instant (review m16g H2), not a later read.
     let real_confirm = a.confirmed_at;
     let confirmed_at = match behaviour {
-        Behaviour::Real => real_confirm,
+        Behaviour::Real | Behaviour::ParkedAtHalf => real_confirm,
         Behaviour::NeverAdmits => clock.monotonic() + Duration::from_secs(86_400 * 30),
     };
     let wiring = HalfWiring {
@@ -1387,6 +1391,142 @@ fn condemned_of(a: &BackendAttached) -> BTreeSet<ObjectRef> {
     }
 }
 
+/// The driver's hold at the "half" step.
+#[derive(Default)]
+struct Park {
+    reached: AtomicBool,
+    release: AtomicBool,
+}
+
+impl Drop for Park {
+    fn drop(&mut self) {
+        self.release.store(true, Ordering::SeqCst);
+    }
+}
+
+/// M2 of the two-phase arm, through the daemon's own driver: the driver waits
+/// at its "half" step (the half unarmed), passes run past `gc_remote_grace`
+/// with nothing sent or condemned, then the driver is let go in the middle of
+/// a pass, so the half is stored while a collector call that began without it
+/// is running. Safety asserts only: T is never condemned and nothing of the
+/// bucket is deleted before the collector adopted the half.
+///
+/// What this does not prove: that `confirmed_at` is sampled at the adoption and
+/// not at the arm. Moving the sample to the arm leaves this case green, because
+/// the difference shows only for a mark that began after the arm and before the
+/// adoption, which needs the arm to fall between two steps of one collector call
+/// (a mark begun after the call's own adoption). Timing the release from this
+/// thread cannot hit that window; the unit test
+/// `mark_spanning_arm_never_vouches_or_admits` (lunix-sync, reap_switch) is red
+/// for that mutant. A gate-level proof needs a test hook in the collector's
+/// call (after its adoption, before a mark begins) that releases the park.
+#[allow(clippy::too_many_arguments, reason = "a test step of the gate")]
+fn parked_passes(
+    a: &BackendAttached,
+    clock: &ManualClock,
+    park: &Park,
+    tb: &lunixd::testsupport::TestBucket,
+    host: &HostBucket,
+    tk: &str,
+    dk: &str,
+    dead: ObjId,
+    o: &Origin,
+) -> Option<Duration> {
+    let half = a
+        .stack
+        .remote
+        .as_ref()
+        .expect("a remote part")
+        .shared()
+        .half();
+    let me = host.id().name();
+    let condemned_at = std::cell::Cell::new(None);
+    let deleted = |key: &str| {
+        tb.ops().iter().any(|r| {
+            *r.handle == *me.as_str()
+                && r.applied
+                && match r.kind {
+                    OpKind::Delete => r.key == key,
+                    OpKind::DeleteBatch => r.applied_keys.iter().any(|k| k == key),
+                    _ => false,
+                }
+        })
+    };
+    let check = || {
+        let list = condemned_of(a);
+        assert!(
+            !list.contains(&ObjectRef::Segment(o.t)),
+            "T {:?} was condemned",
+            o.t
+        );
+        if condemned_at.get().is_none() && list.contains(&ObjectRef::Segment(dead)) {
+            condemned_at.set(Some(clock.monotonic()));
+        }
+        assert!(!deleted(tk), "T was sent a DELETE");
+        if deleted(dk) {
+            assert!(
+                half.is_adopted(),
+                "D was deleted before the half was adopted"
+            );
+        }
+    };
+    with_clock(clock, Duration::from_secs(1), "the park", || {
+        let t0 = Instant::now();
+        while !park.reached.load(Ordering::SeqCst) {
+            assert!(
+                t0.elapsed() < Duration::from_secs(100),
+                "the driver never reached its half step"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    });
+    assert!(
+        !half.is_armed(),
+        "state exists: the driver is parked, unarmed"
+    );
+    // Passes without a half, until the clock is past the grace.
+    let start = clock.monotonic();
+    let mut n = 0;
+    while clock.monotonic() - start < REMOTE_GRACE.max(GC_GRACE) * 2 {
+        n += 1;
+        assert!(n < 400, "the clock never passed the grace");
+        with_clock_watch(
+            clock,
+            Duration::from_secs(1),
+            "a pass without the half",
+            || a.stack.engine.run_pass(false),
+            check,
+        )
+        .expect("a pass without the half");
+        check();
+    }
+    assert!(
+        !half.is_armed(),
+        "state exists: still unarmed after the grace"
+    );
+    assert!(!deleted(dk), "state exists: nothing deleted without a half");
+    // One more pass, and the driver is let go inside it.
+    let began = clock.monotonic();
+    let mut released = false;
+    with_clock_watch(
+        clock,
+        Duration::from_secs(1),
+        "a pass the arm falls into",
+        || a.stack.engine.run_pass(false),
+        || {
+            if !released && clock.monotonic() > began {
+                park.release.store(true, Ordering::SeqCst);
+                released = true;
+            }
+            check();
+        },
+    )
+    .expect("a pass the arm falls into");
+    park.release.store(true, Ordering::SeqCst);
+    check();
+    condemned_at.get()
+}
+
 /// One host's turn with the daemon's own half: `attach_backend` starts the
 /// remote driver, which arms the `SwitchHalf` of the engine's collector; the
 /// gate builds no `Reaper`, `LeaseView` or `Gc`, and drives passes through the
@@ -1407,15 +1547,29 @@ fn daemon_tenure(
     let lease = two.takeover(Takeover::Expire);
     let trace: Arc<Mutex<Vec<(&'static str, bool)>>> = Arc::default();
     let tr = trace.clone();
+    let parked = behaviour == Behaviour::ParkedAtHalf;
+    let park = Arc::new(Park::default());
+    let park_gate = Arc::clone(&park);
     let hooks = HalfHooks {
         // The control's teeth: a token "confirmed" in the far future, so every
         // mark began before it (safe direction only).
         confirm_delay: match behaviour {
-            Behaviour::Real => Duration::ZERO,
+            Behaviour::Real | Behaviour::ParkedAtHalf => Duration::ZERO,
             Behaviour::NeverAdmits => Duration::from_secs(86_400 * 3650),
         },
         trace: Some(Arc::new(move |step, armed| {
             tr.lock().expect("trace").push((step, armed));
+            if parked && step == "half" {
+                // The driver thread waits here (bounded) until the test lets it
+                // go on to arm the half.
+                park_gate.reached.store(true, Ordering::SeqCst);
+                let t0 = Instant::now();
+                while !park_gate.release.load(Ordering::SeqCst)
+                    && t0.elapsed() < Duration::from_secs(100)
+                {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+            }
         })),
         ..HalfHooks::default()
     };
@@ -1455,6 +1609,11 @@ fn daemon_tenure(
             std::thread::sleep(Duration::from_millis(2));
         }
     };
+    // The first time D is on the condemned list (the grace runs from there).
+    let mut d_condemned_at: Option<Duration> = None;
+    if parked {
+        d_condemned_at = parked_passes(&a, &clock, &park, tb, host, &tk, &dk, dead, o);
+    }
     with_clock(
         &clock,
         Duration::from_secs(1),
@@ -1492,7 +1651,6 @@ fn daemon_tenure(
         );
     }
     // (6) the marks, driven through the engine's own collector.
-    let mut d_condemned_at: Option<Duration> = None;
     let mut passes = 0;
     for _ in 0..12 {
         passes += 1;
@@ -1569,6 +1727,10 @@ fn daemon_tenure(
 
 /// The whole gate for one configuration.
 fn gate(mode: CryptoMode, cs: u32, builder: HalfBuilder, behaviour: Behaviour) -> Vec<HostReport> {
+    assert!(
+        behaviour != Behaviour::ParkedAtHalf || builder == HalfBuilder::Daemon,
+        "only the daemon's driver can be parked"
+    );
     assert_stale_lookup_fix_landed();
     let two = TwoHosts::new(&format!("m16g-{mode:?}-{}k", cs >> 10).to_lowercase());
     // (1) to (4).
@@ -1643,6 +1805,23 @@ fn stack_bucket_orphan_gate_daemon() {
             r.control()
                 .unwrap_or_else(|e| panic!("{mode:?} {cs}: the positive control failed: {e}"));
         }
+    }
+}
+
+/// M2 through the daemon: its driver is parked at the "half" step while passes
+/// run past the grace, then armed inside a pass. Nothing is deleted before the
+/// collector adopts the half, T is never condemned, and the half then deletes
+/// D after its own marks.
+#[test]
+fn stack_bucket_orphan_gate_daemon_armed_after_the_grace() {
+    let (mode, cs) = configs()[0];
+    let reports = gate(mode, cs, HalfBuilder::Daemon, Behaviour::ParkedAtHalf);
+    assert_eq!(reports.len(), 2, "both hosts took a turn");
+    for r in &reports {
+        assert_eq!(r.via, Some(HalfBuilder::Daemon), "the path");
+        assert_eq!(r.steps, DAEMON_STEPS.to_vec(), "the steps");
+        r.control()
+            .unwrap_or_else(|e| panic!("the positive control failed: {e}"));
     }
 }
 
