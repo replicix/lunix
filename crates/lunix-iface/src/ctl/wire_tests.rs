@@ -162,11 +162,16 @@ fn backend_status() -> BackendStatus {
             ambiguous: 15,
             sent: 16,
             uncondemned_after_send: 17,
+            uncondemned_marked: 19,
+            runs_without_local_file: 20,
+            starts_at_next_attach: true,
         },
         warm: WarmStatus {
             phase: "runs".into(),
             left: 18,
         },
+        eviction: EvictionStatus::NoEvictorCondemnedList,
+        attach_note: Some("attach needed: x".into()),
     }
 }
 

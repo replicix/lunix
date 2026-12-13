@@ -342,6 +342,46 @@ pub struct RemoteGcStatus {
     pub sent: u64,
     /// Objects un-condemned after a delete was sent.
     pub uncondemned_after_send: u64,
+    /// Objects un-condemned while the tier's delete mark of them stands (they
+    /// stay out of the cache and the evictor until the next restart).
+    #[serde(default)]
+    pub uncondemned_marked: u64,
+    /// Index runs the last scan listed that have no local file (space in the
+    /// bucket that no pass of this host will free; never a safety question).
+    #[serde(default)]
+    pub runs_without_local_file: u64,
+    /// The remote half is not running in this process and starts at the next
+    /// attach (a backend gained by a live add).
+    #[serde(default)]
+    pub starts_at_next_attach: bool,
+}
+
+/// Whether the evictor of a volume with a backend runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EvictionStatus {
+    /// The evictor runs.
+    Running,
+    /// Not yet (the attach has not started it).
+    #[default]
+    NotStarted,
+    /// A backend gained by a live add: eviction starts at the next attach.
+    StartsAtNextAttach,
+    /// The persisted condemned list cannot be trusted: no evictor, the local
+    /// copies stay.
+    NoEvictorCondemnedList,
+}
+
+impl EvictionStatus {
+    /// The words `status` prints.
+    pub const fn text(self) -> &'static str {
+        match self {
+            Self::Running => "running",
+            Self::NotStarted => "not started",
+            Self::StartsAtNextAttach => "eviction starts at next attach",
+            Self::NoEvictorCondemnedList => "no evictor: condemned list",
+        }
+    }
 }
 
 /// The warm-up of the lazy index.
@@ -401,6 +441,13 @@ pub struct BackendStatus {
     pub remote_gc: RemoteGcStatus,
     /// The warm-up.
     pub warm: WarmStatus,
+    /// The evictor.
+    #[serde(default)]
+    pub eviction: EvictionStatus,
+    /// Why the volume is not attached (`attach needed: ...`), when it is not.
+    /// Kept apart from `lease.state`, which is the lease's own word.
+    #[serde(default)]
+    pub attach_note: Option<String>,
 }
 
 /// What a remote scan found, by kind (`gc --remote-scan`).
