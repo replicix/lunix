@@ -80,6 +80,22 @@ impl std::fmt::Debug for GcPorts {
     }
 }
 
+/// Whether the tier's delete mark of an object stands (read only).
+pub trait MarkProbe: Send + Sync {
+    /// True while the mark of `obj` stands.
+    fn stands(&self, obj: ObjectRef) -> bool;
+}
+
+/// A tier with no marks: nothing stands.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NoMarks;
+
+impl MarkProbe for NoMarks {
+    fn stands(&self, _obj: ObjectRef) -> bool {
+        false
+    }
+}
+
 /// A half with the ports its collector reads through; what [`SwitchHalf::arm`]
 /// and [`SwitchHalf::offer`] take.
 pub struct RemoteSet {
@@ -91,6 +107,9 @@ pub struct RemoteSet {
     /// attach's). The half's own `confirmed_at` is this or later, never
     /// earlier than the real EPOCH confirm (review m16g H2).
     pub not_before: Duration,
+    /// The tier's delete marks, for the counter of un-condemned objects whose
+    /// mark stays ([`RemoteHalf::mark_stands`]).
+    pub marks: Arc<dyn MarkProbe>,
 }
 
 impl std::fmt::Debug for RemoteSet {
@@ -570,6 +589,10 @@ impl RemoteHalf for SwitchHalf {
                 why: "the remote half is not armed",
             }),
         }
+    }
+
+    fn mark_stands(&self, obj: ObjectRef) -> bool {
+        self.current().is_some_and(|a| a.set.marks.stands(obj))
     }
 
     fn clear_mark(&self, obj: ObjectRef) -> bool {

@@ -916,6 +916,125 @@ fn a_cancel_that_wins_lets_the_next_mark_uncondemn() {
     assert_eq!(v.gc.remote_stats().expect("stats").uncondemn_after_send, 0);
 }
 
+/// A half that forwards to the rig's and answers whether a mark stands.
+struct Marked {
+    inner: Arc<lunix_gc::remote::half::RemoteGc>,
+    stands: std::sync::atomic::AtomicBool,
+}
+
+impl lunix_gc::remote::ports::RemoteHalf for Marked {
+    fn config(&self) -> lunix_gc::remote::config::RemoteConfig {
+        self.inner.config()
+    }
+    fn source_reads(&self) -> Arc<dyn lunix_gc::remote::ports::SourceReads> {
+        self.inner.source_reads()
+    }
+    fn verify_source_ids(&self) -> bool {
+        self.inner.verify_source_ids()
+    }
+    fn authority(&self) -> Authority {
+        self.inner.authority()
+    }
+    fn orphan_rule(
+        &self,
+        m: lunix_gc::remote::epoch::HighWaterMark,
+    ) -> Option<lunix_gc::remote::epoch::OrphanRule> {
+        self.inner.orphan_rule(m)
+    }
+    fn admit(
+        &self,
+        o: ObjectRef,
+        i: &lunix_gc::remote::gate::Inputs,
+    ) -> lunix_gc::remote::ports::Admit {
+        self.inner.admit(o, i)
+    }
+    fn token_epoch(&self) -> lunix_format::Epoch {
+        self.inner.token_epoch()
+    }
+    fn mark_start(&self, s: Duration) -> lunix_gc::remote::vouch::MarkStart {
+        self.inner.mark_start(s)
+    }
+    fn window(&self) -> Option<WindowFacts> {
+        self.inner.window()
+    }
+    fn commits_listed(&self) -> bool {
+        self.inner.commits_listed()
+    }
+    fn kinds_closed(&self) -> bool {
+        self.inner.kinds_closed()
+    }
+    fn commit_kind(&self, s: CommitSeq) -> lunix_gc::remote::ports::KindAnswer {
+        self.inner.commit_kind(s)
+    }
+    fn forget_commit(&self, s: CommitSeq) {
+        self.inner.forget_commit(s);
+    }
+    fn cancel(&self, o: ObjectRef) {
+        self.inner.cancel(o);
+    }
+    fn settled_elsewhere(&self, o: ObjectRef) {
+        self.inner.settled_elsewhere(o);
+    }
+    fn drain(&self) -> Vec<lunix_gc::remote::ports::Drained> {
+        self.inner.drain()
+    }
+    fn finish_segment(&self, s: lunix_format::SegId) -> lunix_iface::Result<u64> {
+        self.inner.finish_segment(s)
+    }
+    fn mark_stands(&self, _o: ObjectRef) -> bool {
+        self.stands.load(std::sync::atomic::Ordering::SeqCst)
+    }
+    fn clear_mark(&self, o: ObjectRef) -> bool {
+        self.inner.clear_mark(o)
+    }
+    fn confirm_gone(&self, s: lunix_format::SegId) -> lunix_gc::remote::ports::Gone {
+        self.inner.confirm_gone(s)
+    }
+    fn forget_scanned(&self, o: ObjectRef) {
+        self.inner.forget_scanned(o);
+    }
+    fn stats(&self) -> lunix_gc::remote::ports::RemoteStats {
+        self.inner.stats()
+    }
+}
+
+/// Fable m16h STOP (a): an object un-condemned while the tier's delete mark of
+/// it stands is counted (the mark is never cleared there: the DELETE of an
+/// earlier life may have landed). The same un-condemn with no mark counts
+/// nothing.
+#[test]
+fn an_uncondemn_that_leaves_the_tier_mark_is_counted() {
+    for stands in [false, true] {
+        let (mut v, fake) = remote_vol(4);
+        let half = Arc::new(Marked {
+            inner: Arc::new(half_over(&fake, Duration::ZERO)),
+            stands: std::sync::atomic::AtomicBool::new(stands),
+        });
+        v.gc = Gc::new(Arc::new(v.store.clone()), v.cfg).with_remote(half);
+        let dead = dead_segment(&mut v);
+        let key = seg_key(dead);
+        assert!(until(&mut v, 8, |_| fake.queued().contains(&key)));
+        pin_commit(&v, lunix_iface::store::PinKind::Snapshot, &[1]);
+        pass(&mut v);
+        fake.pump(Policy::Deleted); // the flag was first: Unsent(Cancelled)
+        v.step().expect("stage C");
+        for _ in 0..3 {
+            pass(&mut v);
+        }
+        assert!(
+            !v.gc.condemned().contains(&ObjectRef::Segment(dead)),
+            "state exists: the object was un-condemned (mark stands: {stands})"
+        );
+        let counted = v.gc.remote_stats().expect("stats").uncondemned_marked;
+        assert_eq!(
+            counted >= 1,
+            stands,
+            "counted {counted}, mark stands: {stands}"
+        );
+        assert!(stands || counted == 0, "no mark, no count");
+    }
+}
+
 /// M1 scenario 2, O10: an abort and a restarted pass in one call do not
 /// submit the key a second time, and its real result is finished, not dropped.
 #[test]

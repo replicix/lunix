@@ -823,6 +823,8 @@ struct RemoteState {
     /// succeeds (N15).
     local_failed: BTreeSet<ObjectRef>,
     local_half_failed: u64,
+    /// Objects un-condemned while the tier's mark of them stands.
+    uncondemned_marked: u64,
     commit_kept_undecodable: u64,
     deferred_stale_hint: u64,
     r8_cuts: u64,
@@ -1067,6 +1069,7 @@ impl Gc {
             integrity: BTreeSet::new(),
             local_failed: BTreeSet::new(),
             local_half_failed: 0,
+            uncondemned_marked: 0,
             commit_kept_undecodable: 0,
             deferred_stale_hint: 0,
             r8_cuts: 0,
@@ -1094,6 +1097,7 @@ impl Gc {
         let mut s = st.half.stats();
         s.uncondemn_after_send = st.uncondemn_after_send;
         s.local_half_failed = st.local_half_failed;
+        s.uncondemned_marked = st.uncondemned_marked;
         s.commit_kept_undecodable = st.commit_kept_undecodable;
         s.deferred_stale_hint = st.deferred_stale_hint;
         s.r8_cuts = st.r8_cuts;
@@ -2562,6 +2566,7 @@ impl Gc {
                 if !self.remote_may_uncondemn(view, obj, keep) {
                     return Ok(0);
                 }
+                self.remote_count_marked(obj);
                 if self.short_wait(view, obj).is_some() {
                     self.reclaim.pgrace_uncondemned += 1;
                 }
@@ -4064,6 +4069,23 @@ impl Gc {
                 q.cancel = CancelWhy::Verdict;
             }
             st.half.cancel(obj);
+        }
+    }
+
+    /// An un-condemn leaves the tier's delete mark of the object standing (a
+    /// seeded or sent mark is never cancelled, and the cancel of a plain one
+    /// is the reaper's): counted, so the degraded tenure shows. Nothing is
+    /// cleared here: the DELETE of an earlier life may have landed.
+    fn remote_count_marked(&mut self, obj: ObjectRef) {
+        let Some(st) = &mut self.remote else {
+            return;
+        };
+        if st.half.mark_stands(obj) {
+            st.uncondemned_marked = st.uncondemned_marked.saturating_add(1);
+            tracing::warn!(
+                obj = ?obj,
+                "gc: an un-condemned object keeps the tier's delete mark; it stays out of the cache and the evictor until a restart"
+            );
         }
     }
 

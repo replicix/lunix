@@ -862,6 +862,7 @@ fn a_half_armed_in_the_middle_of_a_call_is_adopted_by_the_next_call() {
             packs: fx.a.stack.tier_switches.pack_store.clone(),
         },
         not_before: Duration::ZERO,
+        marks: Arc::new(lunix_sync::reap::switch::NoMarks),
     };
     let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
     let mut gc = GcViews::new(

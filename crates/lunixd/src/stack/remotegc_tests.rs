@@ -532,3 +532,41 @@ fn an_admit_inside_the_half_at_the_stop_is_waited_for_not_raced() {
         "state exists: the op log is the bucket's"
     );
 }
+
+/// Fable m16h STOP (a): the half answers whether the tier's delete mark of an
+/// object stands, from the tier itself, without touching the mark (the counter
+/// of un-condemned objects reads it).
+#[test]
+fn the_half_reads_the_tiers_delete_marks_without_touching_them() {
+    let w = world("h-marks", 0);
+    let a = attach_backend(request(&w, LeaseMode::Reclaim)).expect("the attach");
+    let half = wait_armed(&a);
+    wait_adopted(&a, &half);
+    let tier = a
+        .stack
+        .remote
+        .as_ref()
+        .expect("remote")
+        .tier()
+        .expect("tier");
+    let (marked, other) = (
+        SegId::from_raw(4242).expect("an id"),
+        SegId::from_raw(4243).expect("an id"),
+    );
+    let stands = |s: SegId| RemoteHalf::mark_stands(&*half, ObjectRef::Segment(s));
+    assert!(!stands(marked), "no mark yet");
+    assert_eq!(
+        tier.seed_delete_marks([marked]),
+        1,
+        "state exists: one mark"
+    );
+    assert!(tier.delete_marked(marked));
+    assert!(stands(marked), "the half reads the tier's mark");
+    assert!(!stands(other), "only the marked segment");
+    // Reading changed nothing: the seeded mark is still `Sent` (a cancel is
+    // refused) and still there.
+    assert!(!tier.cancel_delete(marked), "the mark is Sent");
+    assert!(stands(marked));
+    assert!(tier.clear_delete_mark(marked));
+    assert!(!stands(marked), "cleared");
+}

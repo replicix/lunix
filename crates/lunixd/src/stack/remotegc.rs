@@ -33,9 +33,10 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use lunix_cache::tier::TieredSegments;
+use lunix_cache::tier::{TieredPacks, TieredSegments};
 use lunix_format::commit::Commit;
 use lunix_format::{ObjId, VolumeUuid};
+use lunix_gc::condemned::ObjectRef;
 use lunix_gc::remote::commit_store::{BucketCommits, RemoteCommits, ScannedCommits};
 use lunix_gc::remote::config::{
     ConfigError, RemoteConfig, RemoteGetRate, DEFAULT_REMOTE_GRACE, DEFAULT_REMOTE_SCAN,
@@ -59,7 +60,7 @@ use lunix_sync::reap::half::{
 };
 use lunix_sync::reap::kinds::BucketKinds;
 use lunix_sync::reap::scan::{BucketReader, ScanStamp, Scanner};
-use lunix_sync::reap::switch::{GcPorts, RemoteSet, SwitchHalf};
+use lunix_sync::reap::switch::{GcPorts, MarkProbe, RemoteSet, SwitchHalf};
 use lunix_sync::reap::window::PublishRoots;
 use lunix_sync::reap::{NoPoints, Reaper};
 
@@ -499,7 +500,28 @@ fn build_set(c: &Ctx, scanner: &Arc<Scanner>, r: Roots) -> Result<RemoteSet, Sto
             packs,
         },
         not_before: c.confirmed_at,
+        marks: Arc::new(TierMarks {
+            segs: c.tier.clone(),
+            packs: c.tier.packs(),
+        }),
     })
+}
+
+/// The tier's delete marks, read without touching them.
+struct TierMarks {
+    segs: TieredSegments,
+    packs: TieredPacks,
+}
+
+impl MarkProbe for TierMarks {
+    fn stands(&self, obj: ObjectRef) -> bool {
+        match obj {
+            ObjectRef::Segment(s) => self.segs.delete_marked(s),
+            ObjectRef::Pack(p) => self.packs.pack_marked(p),
+            // No mark of a run or a commit: nothing is cached for them.
+            ObjectRef::Run(_) | ObjectRef::Commit(_) => false,
+        }
+    }
 }
 
 fn register_reaper_stop(c: &Ctx) -> Result<(), Stop> {

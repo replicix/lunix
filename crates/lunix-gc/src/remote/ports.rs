@@ -446,6 +446,14 @@ pub trait RemoteHalf: Send + Sync {
     /// The local store's.
     fn finish_segment(&self, seg: SegId) -> Result<u64>;
 
+    /// True while the tier's delete mark of `obj` stands. Read only, never a
+    /// reason to clear it: the collector counts un-condemned objects whose mark
+    /// stays ([`RemoteStats::uncondemned_marked`]). The provided answer is
+    /// `false`, a half with no tier.
+    fn mark_stands(&self, _obj: ObjectRef) -> bool {
+        false
+    }
+
     /// Stage C: clears the delete mark of `obj` once the object is gone from
     /// the bucket and its local file is unlinked. `false`: ask again later.
     /// Runs, commits and evidence have no mark: `true`.
@@ -542,6 +550,11 @@ pub struct RemoteStats {
     /// Local halves of a confirmed delete that failed and wait for a retry
     /// (N15); one per failed attempt.
     pub local_half_failed: u64,
+    /// Objects un-condemned while the tier's delete mark of them still stands
+    /// (a seeded or sent mark is never cancelled): they stay out of the cache
+    /// and the evictor until the next restart. No durability impact; the count
+    /// says the tenure is degraded for those objects (Fable m16h STOP (a)).
+    pub uncondemned_marked: u64,
 }
 
 #[cfg(test)]

@@ -22,7 +22,7 @@ use lunix_gc::remote::vouch::MarkStart;
 use lunix_iface::clock::{Clock, ManualClock};
 use lunix_iface::index::IndexMode;
 use lunix_iface::store::PinSource;
-use lunix_sync::reap::switch::{ArmError, GcPorts, OfferError, RemoteSet, SwitchHalf};
+use lunix_sync::reap::switch::{ArmError, GcPorts, MarkProbe, OfferError, RemoteSet, SwitchHalf};
 
 fn seg(n: u64) -> SegId {
     SegId::from_raw(n).expect("a segment id")
@@ -224,6 +224,7 @@ fn set(half: &Arc<Fake>, not_before: Duration) -> RemoteSet {
         half: half.clone(),
         ports: ports(),
         not_before,
+        marks: Arc::new(lunix_sync::reap::switch::NoMarks),
     }
 }
 
@@ -262,6 +263,7 @@ fn switch_half_unarmed_answers_every_method() {
     sw.settled_elsewhere(obj);
     assert!(sw.drain().is_empty());
     assert!(sw.finish_segment(seg(1)).is_err());
+    assert!(!sw.mark_stands(obj), "no tier, no mark");
     assert!(!sw.clear_mark(obj));
     assert_eq!(sw.confirm_gone(seg(1)), Gone::Pending);
     sw.forget_scanned(obj);
@@ -271,7 +273,7 @@ fn switch_half_unarmed_answers_every_method() {
 
 /// The rows above and the forwarding below are the trait's: read from the
 /// trait's own source, so a method added there without a row fails here.
-const ROWS: [&str; 21] = [
+const ROWS: [&str; 22] = [
     "config",
     "source_reads",
     "verify_source_ids",
@@ -289,6 +291,7 @@ const ROWS: [&str; 21] = [
     "settled_elsewhere",
     "drain",
     "finish_segment",
+    "mark_stands",
     "clear_mark",
     "confirm_gone",
     "forget_scanned",
@@ -345,7 +348,8 @@ fn an_armed_half_gets_every_call() {
     sw.forget_scanned(obj);
     sw.stats();
     let seen = f.calls.lock().expect("calls").clone();
-    for m in ROWS {
+    // The marks are the set's probe, not the half's.
+    for m in ROWS.iter().filter(|m| **m != "mark_stands") {
         assert!(
             seen.iter().any(|s| s == m),
             "{m} never reached the half: {seen:?}"
@@ -354,6 +358,42 @@ fn an_armed_half_gets_every_call() {
     assert_eq!(sw.admit(obj, &inputs()), Admit::Queued);
     assert_eq!(sw.token_epoch(), Epoch(7));
     assert!(sw.ports().is_some());
+}
+
+/// A probe that answers for one segment.
+struct Stands(ObjectRef);
+
+impl MarkProbe for Stands {
+    fn stands(&self, obj: ObjectRef) -> bool {
+        obj == self.0
+    }
+}
+
+/// STOP (a): the set's probe answers `mark_stands`, once the collector adopted
+/// the set (the half's own answers are not asked).
+#[test]
+fn mark_stands_reads_the_sets_probe() {
+    let (_c, sw, d) = rig();
+    let f = Fake::new(&d);
+    let marked = ObjectRef::Segment(seg(1));
+    let mut s = set(&f, Duration::ZERO);
+    s.marks = Arc::new(Stands(marked));
+    sw.arm(s).expect("arms");
+    assert!(
+        !sw.mark_stands(marked),
+        "stored, not adopted: nothing stands"
+    );
+    assert!(sw.ports().is_some(), "the collector adopts it");
+    assert!(sw.mark_stands(marked));
+    assert!(!sw.mark_stands(ObjectRef::Segment(seg(2))));
+    assert!(
+        f.calls
+            .lock()
+            .expect("calls")
+            .iter()
+            .all(|c| c != "mark_stands"),
+        "the half is not asked"
+    );
 }
 
 /// A mark that began while the half was unarmed never vouches, although the

@@ -899,6 +899,15 @@ impl TieredSegments {
         core.remote.is_none() || core.gens.cancel((Kind::Data, seg.raw()))
     }
 
+    /// True while a delete mark of `seg` stands. Read only (it never makes a
+    /// mark `Sent` or removes one). A tier without a bucket has no marks:
+    /// `false`.
+    #[must_use]
+    pub fn delete_marked(&self, seg: SegId) -> bool {
+        let core = &self.shared.core;
+        core.remote.is_some() && core.gens.is_deleted((Kind::Data, seg.raw()))
+    }
+
     /// Removes the mark of a segment whose object is gone from the bucket, so
     /// the set of marks stays bounded by the condemned list. It removes it
     /// only when no token of the segment is alive (a fetch, a footer fetch, an
@@ -1269,6 +1278,13 @@ impl TieredPacks {
         );
         side?;
         Ok(())
+    }
+
+    /// True while the mark [`retire_pack`](Self::retire_pack) set stands.
+    #[must_use]
+    pub fn pack_marked(&self, pack: PackId) -> bool {
+        let core = &self.shared.core;
+        core.remote.is_some() && core.gens.is_deleted((Kind::Node, pack.raw()))
     }
 
     /// Removes the mark [`retire_pack`](Self::retire_pack) set, once the pack
