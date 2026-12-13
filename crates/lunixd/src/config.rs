@@ -51,6 +51,9 @@
 //! | `gc_index_cross_check` | `false` | compare every batched index answer with `get` for the same id and fail the mark on a difference (`index_mismatch` in `lunix gc --status`); costs one `get` per id of the batch; for measurement runs and tests |
 //! | `gc_pressure_rate_factor` | 4 | the compaction rate's multiple while writes are slowed (the budget is always 4 times, the grace the floor); 1 ..= 64 |
 //! | `s3_threads` | 4 | worker threads of the bucket runtime (`lunixd-s3`), built at the first backend use; 1 ..= 64 |
+//! | `gc_remote_grace_ms` | 240000 | backend volumes: the one grace of the tier's delete marks and of the remote half of GC (an object that may be in the bucket waits `max(gc_grace, this)`); above 0 |
+//! | `gc_remote_scan_ms` | 604800000 | backend volumes: the longest age of the last full bucket scan before the driver scans again; above 0 |
+//! | `gc_remote_get_rate` | `"gc_rate"` | backend volumes: the bytes per second compaction may GET from the bucket; `"gc_rate"` follows the volume's `gc_rate`, an integer above 0 is explicit |
 //! | `detach_publish_timeout_ms` | 120000 | the bound of a detach's publish drain (M16) |
 //! | `detach_drain_probe_ms` | 5000 | how often a detach with stalled writes probes the device until it is gone |
 //! | `detach_cut_bound_ms` | 30000 | the bound of a detach's final cut |
@@ -189,6 +192,9 @@ pub struct RemoteConfig {
     pub evict_trickle: Duration,
     /// `evict_guard_margin_ms`.
     pub evict_guard_margin: Duration,
+    /// `gc_remote_grace_ms`, `gc_remote_scan_ms`, `gc_remote_get_rate`: the
+    /// one set the tier and the half both get.
+    pub gc: crate::stack::RemoteGcSettings,
 }
 
 /// Smallest `evict_batch_bytes` (review p2-evict S3: a few MiB at least).
@@ -213,6 +219,7 @@ impl Default for RemoteConfig {
             evict_segment_batch: 4,
             evict_trickle: Duration::from_millis(1_000),
             evict_guard_margin: Duration::from_millis(30_000),
+            gc: crate::stack::RemoteGcSettings::default(),
         }
     }
 }
@@ -599,6 +606,20 @@ impl DaemonConfig {
             }
             "evict_trickle_ms" => self.remote.evict_trickle = positive_ms(v)?,
             "evict_guard_margin_ms" => self.remote.evict_guard_margin = positive_ms(v)?,
+            "gc_remote_grace_ms" => self.remote.gc.grace = positive_ms(v)?,
+            "gc_remote_scan_ms" => self.remote.gc.scan = positive_ms(v)?,
+            "gc_remote_get_rate" => {
+                self.remote.gc.get_rate = match v {
+                    Value::Str(w) if w == "gc_rate" => {
+                        lunix_gc::remote::config::RemoteGetRate::SameAsGc
+                    }
+                    Value::Int(r) => lunix_gc::remote::config::RemoteGetRate::BytesPerSecond(
+                        std::num::NonZeroU64::new(r)
+                            .ok_or_else(|| "gc_remote_get_rate must be above 0".to_string())?,
+                    ),
+                    _ => return Err("gc_remote_get_rate must be \"gc_rate\" or a byte rate".into()),
+                }
+            }
             "timeouts.engine_ms" => self.remote.engine_timeout = Some(positive_ms(v)?),
             "state_dir" => self.state_dir = abs(&s(v)?, key)?,
             "socket" => self.socket = abs(&s(v)?, key)?,
@@ -1268,6 +1289,42 @@ volume_roots = "/a, /b"
         ] {
             assert!(DaemonConfig::parse(bad).is_err(), "{bad}");
         }
+    }
+
+    /// M16 Ib item 2: the remote GC keys default to the plan's values, parse,
+    /// and refuse a zero or a word that is not `gc_rate`.
+    #[test]
+    fn the_remote_gc_keys_default_and_validate() {
+        use lunix_gc::remote::config::RemoteGetRate;
+        let d = DaemonConfig::default().remote.gc;
+        assert_eq!(d.grace, Duration::from_secs(240));
+        assert_eq!(d.scan, Duration::from_secs(7 * 24 * 3600));
+        assert_eq!(d.get_rate, RemoteGetRate::SameAsGc);
+        let c = DaemonConfig::parse(
+            "gc_remote_grace_ms = 1500\ngc_remote_scan_ms = 2500\ngc_remote_get_rate = 4096\n",
+        )
+        .expect("parses");
+        assert_eq!(c.remote.gc.grace, Duration::from_millis(1500));
+        assert_eq!(c.remote.gc.scan, Duration::from_millis(2500));
+        assert_eq!(
+            c.remote.gc.get_rate,
+            RemoteGetRate::BytesPerSecond(std::num::NonZeroU64::new(4096).expect("nonzero"))
+        );
+        let c = DaemonConfig::parse("gc_remote_get_rate = \"gc_rate\"").expect("word");
+        assert_eq!(c.remote.gc.get_rate, RemoteGetRate::SameAsGc);
+        for bad in [
+            "gc_remote_grace_ms = 0",
+            "gc_remote_scan_ms = 0",
+            "gc_remote_get_rate = 0",
+            "gc_remote_get_rate = \"fast\"",
+            "gc_remote_get_rate = true",
+            "gc_remote_grace_ms = \"1\"",
+        ] {
+            assert!(DaemonConfig::parse(bad).is_err(), "{bad}");
+        }
+        // Both halves of the daemon read this one value: the settings are
+        // what a config carries into every attach.
+        assert!(c.remote.gc.config().is_ok());
     }
 
     /// Carry 53: the evictor's batch is a few MiB at least and the trickle

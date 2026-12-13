@@ -53,6 +53,7 @@ use crate::stack::{
     OpenParams, ProgressKind, Remote, RemoteEngine, StackError, StallWatchdog, VolumeStack,
 };
 mod backend;
+pub(crate) use backend::add_own_bound;
 
 use crate::{fsio, lock};
 
@@ -1093,6 +1094,7 @@ impl Daemon {
         a.mode = mode;
         a.wait = wait;
         a.poll = self.cfg.remote.attach_poll;
+        a.gc = self.cfg.remote.gc;
         a.detach = DetachSettings::from_config(&self.cfg);
         a.evict = crate::stack::EvictSettings::from_config(&self.cfg);
         a.drain_bound = self.cfg.remote.detach_publish_timeout;

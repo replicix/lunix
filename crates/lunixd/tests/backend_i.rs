@@ -348,6 +348,39 @@ fn gc_remote_scan_scans_and_a_detach_ends_the_call() {
     }
 }
 
+/// Item 2: the config's `gc_remote_scan_ms` is what the driver rescans by.
+/// With a one-second interval the scan's age never gets far past a second
+/// while we watch for five; the default week would let it grow with the time.
+#[test]
+fn the_configured_scan_interval_reaches_the_driver() {
+    let fx = fixture_with(
+        "i-scan-cfg",
+        |h| Arc::new(h),
+        |c| c.remote.gc.scan = Duration::from_secs(1),
+    );
+    backend_volume(&fx);
+    adopt(&fx);
+    wait_status(&fx, "the first scan", |s| s.remote_gc.scan_age_ms.is_some());
+    let t0 = Instant::now();
+    let mut oldest = 0u64;
+    let mut samples = 0u32;
+    while t0.elapsed() < Duration::from_secs(5) {
+        if let Some(a) = backend_status_of(&fx.daemon).remote_gc.scan_age_ms {
+            oldest = oldest.max(a);
+            samples += 1;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(
+        samples > 20,
+        "state exists: the age was read {samples} times"
+    );
+    assert!(
+        oldest < 2_500,
+        "no periodic scan: the age reached {oldest} ms"
+    );
+}
+
 // ------------------------------------------------------------------- audit
 
 fn audit_lines(fx: &Fx) -> Vec<serde_json::Value> {
