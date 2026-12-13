@@ -310,10 +310,11 @@ fn a_gc_request_through_the_engine_never_fills_the_slab() {
 
 /// Every `Collector` method; a method added to the trait without a row here
 /// fails [`the_method_list_is_the_trait`].
-const COLLECTOR_METHODS: [&str; 14] = [
+const COLLECTOR_METHODS: [&str; 15] = [
     "step",
     "urgent",
     "expedite",
+    "drain_remote",
     "dry_run",
     "stats",
     "request_pass",
@@ -370,6 +371,11 @@ impl Collector for Probe {
     ) -> lunix_iface::Result<GcProgress> {
         self.note("expedite");
         Self::progress()
+    }
+
+    fn drain_remote(&mut self, _v: &GcView<'_>) -> lunix_iface::Result<()> {
+        self.note("drain_remote");
+        Ok(())
     }
 
     fn dry_run(&mut self, _v: &GcView<'_>) -> lunix_iface::Result<GcPassSummary> {
@@ -463,6 +469,7 @@ fn gc_views_forwards_every_collector_method() {
         gc.urgent(v, 1).expect("urgent");
         gc.expedite(v, 1, budget).expect("expedite");
         gc.dry_run(v).expect("dry_run");
+        gc.drain_remote(v).expect("drain_remote");
         assert!(
             !gc.propose_dead(v, &[]),
             "propose_dead answered the default, not the collector's"

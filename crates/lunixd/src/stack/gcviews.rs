@@ -238,6 +238,16 @@ impl Collector for GcViews {
         self.inner.expedite(&v, want_bytes, budget)
     }
 
+    fn drain_remote(&mut self, view: &GcView<'_>) -> Result<()> {
+        let map = GcMap {
+            engine: view.map,
+            walker: self.walker(view)?,
+        };
+        let ports = self.ports();
+        let v = with_stores(view, &self.segments, &self.packs, &map, ports.as_ref());
+        self.inner.drain_remote(&v)
+    }
+
     fn dry_run(&mut self, view: &GcView<'_>) -> Result<GcPassSummary> {
         let map = GcMap {
             engine: view.map,

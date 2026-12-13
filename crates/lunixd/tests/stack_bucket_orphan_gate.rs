@@ -1971,6 +1971,8 @@ mod lost_results {
     /// the reaper sends and settles, nobody drains.
     struct HideDrain {
         inner: Arc<dyn RemoteHalf>,
+        /// Set: the results flow to the collector.
+        open: Arc<AtomicBool>,
     }
 
     impl RemoteHalf for HideDrain {
@@ -2020,7 +2022,11 @@ mod lost_results {
             self.inner.settled_elsewhere(o);
         }
         fn drain(&self) -> Vec<Drained> {
-            Vec::new()
+            if self.open.load(Ordering::SeqCst) {
+                self.inner.drain()
+            } else {
+                Vec::new()
+            }
         }
         fn finish_segment(&self, s: SegId) -> lunix_iface::Result<u64> {
             self.inner.finish_segment(s)
@@ -2109,6 +2115,19 @@ mod lost_results {
 
     #[test]
     fn a_result_lost_at_the_stop_is_settled_by_the_next_tenure() {
+        lose_the_results(false);
+    }
+
+    /// Run Ic (design 3.5 step 4): the same applied DELETEs, but the stop
+    /// drains the reaper's results into the collector before the half goes, so
+    /// the entries leave the list in the same tenure and no next tenure has to
+    /// settle them.
+    #[test]
+    fn a_result_applied_before_the_stop_is_drained_at_the_stop() {
+        lose_the_results(true);
+    }
+
+    fn lose_the_results(drain_at_stop: bool) {
         let two = TwoHosts::new("m16h-d1");
         let o = make_origin(&two, CryptoMode::Plain, 16 << 10);
         let (clock, tb) = (two.manual().clone(), two.bucket());
@@ -2197,8 +2216,15 @@ mod lost_results {
 
         // Tenure 1: the DELETEs apply, no result reaches the collector, the
         // stop comes.
+        let open = Arc::new(AtomicBool::new(false));
+        let gate = open.clone();
         let hooks = HalfHooks {
-            wrap: Some(Arc::new(|inner| Arc::new(HideDrain { inner }))),
+            wrap: Some(Arc::new(move |inner| {
+                Arc::new(HideDrain {
+                    inner,
+                    open: gate.clone(),
+                })
+            })),
             ..HalfHooks::default()
         };
         let lease = two.takeover(Takeover::Expire);
@@ -2245,6 +2271,37 @@ mod lost_results {
                     v.obj
                 );
             }
+        }
+        if drain_at_stop {
+            let deletes = || {
+                tb.ops()
+                    .iter()
+                    .filter(|r| matches!(r.kind, OpKind::Delete | OpKind::DeleteBatch))
+                    .count()
+            };
+            let before = deletes();
+            assert!(before > 0, "state exists: the DELETEs were recorded");
+            let sh = a.stack.remote.as_ref().expect("remote").shared();
+            open.store(true, Ordering::SeqCst);
+            let idle = with_clock(&clock, Duration::from_secs(1), "the stop", || {
+                sh.pre_release(Duration::from_secs(40))
+            });
+            assert!(idle, "the stop ended idle");
+            let now = condemned_of(&a);
+            for v in &victims {
+                assert!(
+                    !now.contains(&v.obj),
+                    "{:?} left the list at the stop, in the same tenure",
+                    v.obj
+                );
+                if let Some(p) = &v.local {
+                    assert!(!p.exists(), "the local file of {:?} is gone: {p:?}", v.obj);
+                }
+            }
+            assert_eq!(deletes(), before, "the drain sent no DELETE");
+            assert!(!delete_attempted(&tb.ops(), &tk), "a DELETE of T was sent");
+            drop(a);
+            return;
         }
         drop(a);
 

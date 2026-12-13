@@ -1142,6 +1142,40 @@ impl Engine {
         self.inner.gc_wake.1.notify_all();
     }
 
+    /// One remote-drain step of the collector (`Collector::drain_remote`): the
+    /// results of the remote half's reaper reach the collector before
+    /// `begin_gc_close` ends GC. It starts no pass and no mark and sends no
+    /// DELETE. Bounded by `within` (real time) while it waits for the
+    /// coordinator mutex; the collector's own step runs once it has it.
+    ///
+    /// # Errors
+    /// `Closed` once GC is closed, `Busy` when the mutex is not free within
+    /// `within` or the map is ahead of the tip, `Unsupported` without a
+    /// collector, else the collector's error. Whatever is not drained stays in
+    /// the condemned list for the next tenure.
+    pub fn gc_drain_remote(&self, within: Duration) -> Result<()> {
+        let started = Instant::now();
+        let mut co = loop {
+            match self.inner.coord.try_lock() {
+                Ok(g) => break g,
+                Err(std::sync::TryLockError::Poisoned(p)) => break p.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    let left = within.saturating_sub(started.elapsed());
+                    if left.is_zero() {
+                        return Err(Error::Busy {
+                            what: "the coordinator is held: the remote results are not drained",
+                        });
+                    }
+                    std::thread::sleep(HOT_YIELD.min(left));
+                }
+            }
+        };
+        if self.inner.is_failed() || self.inner.closing.load(Ordering::Acquire) {
+            return Err(Error::Closed);
+        }
+        self.inner.with_collector(&mut co, |c, v| c.drain_remote(v))
+    }
+
     pub(crate) fn stop_threads(&self) {
         if let Some((stop, handles)) = lock(&self.bg).take() {
             *lock(&stop.0) = true;

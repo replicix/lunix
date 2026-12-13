@@ -4603,6 +4603,19 @@ impl Collector for Gc {
         }
     }
 
+    fn drain_remote(&mut self, view: &GcView<'_>) -> Result<()> {
+        if self.remote.is_none() {
+            return Ok(());
+        }
+        self.precheck(view)?;
+        self.facts = None;
+        // Only the results of the reaper: no admit, no mark, no pass.
+        let mut freed = 0u64;
+        let res = self.remote_drain(view, &mut freed);
+        self.facts = None;
+        res
+    }
+
     fn dry_run(&mut self, view: &GcView<'_>) -> Result<GcPassSummary> {
         self.precheck(view)?;
         self.load(view)?;

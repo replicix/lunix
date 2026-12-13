@@ -270,6 +270,9 @@ struct Ctx {
     pins: Arc<dyn PinSource>,
     clock: Arc<dyn Clock>,
     half: Arc<SwitchHalf>,
+    /// For the drain at the stop only; weak, so the driver never keeps the
+    /// engine (and the volume's LOCK) alive.
+    engine: std::sync::Weak<lunix_engine::Engine>,
     shared: Arc<RemoteShared>,
     settings: RemoteGcSettings,
     open_floor: OpenFloor,
@@ -748,9 +751,10 @@ fn register_reaper_stop(c: &Ctx) -> Result<(), Stop> {
         return Ok(());
     }
     let (list, half) = (Arc::clone(&c.reapers), Arc::clone(&c.half));
+    let engine = c.engine.clone();
     let registered = c.shared.add_pre_release_step(
         StopStage::Reaper,
-        Box::new(move |left| stop_reaper(&list, &half, left)),
+        Box::new(move |left| stop_reaper(&list, &half, &engine, left)),
     );
     registered.map_err(|_| {
         Stop::Failed(
@@ -771,13 +775,21 @@ fn register_reaper_stop(c: &Ctx) -> Result<(), Stop> {
 /// so is a half another thread still held when the bound ended (the drop proof
 /// of `Retired::drop_proven`), and then nothing is released.
 ///
-/// The results of the reaper are not handed to the collector here: nothing
-/// steps it between this stop and its close, so a result a stop leaves undrained
-/// is lost with the switch. That is the safe direction: the object stays in the
-/// condemned list, and the next tenure settles it (a 404 of the segment clears
-/// the entry and its mark; a pack or a run that is no longer listed is dropped
-/// from the list for the next scan).
-fn stop_reaper(list: &Mutex<Vec<Arc<Reaper>>>, half: &SwitchHalf, left: Duration) -> StepEnd {
+/// The results of the reaper are handed to the collector before the half goes
+/// (design 3.5 step 4): one drain step through the engine's collector borrow,
+/// while GC is still open (`begin_gc_close` has not run). It sends no DELETE
+/// and starts no mark, and it is bounded by what is left of the stop. A drain
+/// that does not run (the engine is gone or closed, the coordinator stays
+/// held, the map is ahead of the tip) loses nothing that matters: the object
+/// stays in the condemned list, and the next tenure settles it (a 404 of the
+/// segment clears the entry and its mark; a pack or a run that is no longer
+/// listed is dropped from the list for the next scan).
+fn stop_reaper(
+    list: &Mutex<Vec<Arc<Reaper>>>,
+    half: &SwitchHalf,
+    engine: &std::sync::Weak<lunix_engine::Engine>,
+    left: Duration,
+) -> StepEnd {
     // Real time: the waits below are on threads and condvars, not on the
     // volume's clock (which a test moves by hand).
     let started = Instant::now();
@@ -801,6 +813,13 @@ fn stop_reaper(list: &Mutex<Vec<Arc<Reaper>>>, half: &SwitchHalf, left: Duration
         }
     }
     drop(reapers);
+    // Every DELETE has settled and none can start (the gate is closed): the
+    // results go to the collector now, or the half's drop loses them.
+    if let Some(engine) = engine.upgrade() {
+        if let Err(e) = engine.gc_drain_remote(rest()) {
+            tracing::warn!(error = %e, "the remote results were not drained at the stop; the next tenure settles them");
+        }
+    }
     // The half goes (its workers join), then every reaper.
     let parts = half.shutdown();
     let mine = std::mem::take(&mut *lock(list));
@@ -1249,6 +1268,7 @@ pub(super) fn start_remote_gc(
         pins: stack.add.switches.pins.clone(),
         clock: Arc::clone(&stack.clock),
         half,
+        engine: Arc::downgrade(&stack.engine),
         shared: Arc::clone(&shared),
         settings: s.settings,
         open_floor: floor,
