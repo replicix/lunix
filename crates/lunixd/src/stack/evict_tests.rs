@@ -422,6 +422,35 @@ fn the_evictor_frees_nothing_after_the_lease_ran_out() {
     assert_eq!(local_segments(&a.stack), before);
 }
 
+/// Review runF S5(b): the evictor frees segment files only. Every local map
+/// pack is still there after a pass that evicted segments, so no pack mark
+/// needs seeding.
+#[test]
+fn the_evictor_never_unlinks_a_local_pack() {
+    use lunix_iface::store::PackRead;
+    let w = cache_world("f-evict-packs");
+    let a = attach_ok(&w);
+    let ids = |s: &VolumeStack| {
+        let mut v: Vec<_> = PackRead::list_packs(&s.store)
+            .expect("packs")
+            .iter()
+            .map(|p| p.pack)
+            .collect();
+        v.sort();
+        v
+    };
+    let packs = ids(&a.stack);
+    assert!(!packs.is_empty(), "state exists: the volume has map packs");
+    let segments = local_segments(&a.stack);
+    assert!(!segments.is_empty(), "state exists: and local segments");
+    assert!(evict_all(&a.stack) > 0, "state exists: the pass evicted");
+    assert!(
+        local_segments(&a.stack).len() < segments.len(),
+        "segments went"
+    );
+    assert_eq!(ids(&a.stack), packs, "a local map pack was unlinked");
+}
+
 /// Review runF S7, through the production start: the margin of the running
 /// evictor's guard is the configured one. A margin the lease cannot cover frees
 /// nothing and counts a guard refusal; the same volume with a small margin
