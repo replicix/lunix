@@ -18,11 +18,12 @@
 //! from the shared clock right there, under the wrapper's lock. A step that
 //! built its view before the adoption has the engine's local roots (or the
 //! old half's ports) and a mark that begins in it starts before the sampled
-//! instant, so it reads `Before` and never vouches (`mark_start` is `started
-//! >= confirmed_at`); a step that begins after it has the half's own roots and
-//! ports. A view therefore never pairs one half with another's ports. The
-//! instant is never earlier than the set's own `not_before` (the attach's
-//! EPOCH confirm). Until the adoption every method answers the closed form.
+//! instant, so it reads `Before` and never vouches (a mark is `Before` unless
+//! `started >= confirmed_at`); a step that begins after it has the half's own
+//! roots and ports. A view therefore never pairs one half with another's
+//! ports. The instant is never earlier than the set's own `not_before` (the
+//! attach's EPOCH confirm). Until the adoption every method answers the closed
+//! form.
 //!
 //! **Admits are gated.** An `admit` holds the half's gate for reading across
 //! the inner call; [`close_admits`](SwitchHalf::close_admits) takes it for
