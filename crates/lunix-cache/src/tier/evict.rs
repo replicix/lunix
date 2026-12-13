@@ -519,13 +519,6 @@ impl TieredSegments {
         })
     }
 
-    /// [`evict_commit_permitted`](Self::evict_commit_permitted) with a permit
-    /// that always says yes: the door's own seam, for callers that have no
-    /// guard. The evictor never uses it.
-    pub fn evict_commit(&self, batch: PreparedBatch) -> Vec<(SegId, Result<EvictOutcome>)> {
-        self.evict_commit_permitted(batch, &|| true)
-    }
-
     /// Steps 6 to 9: unlinks what [`evict_prepare`](Self::evict_prepare)
     /// made durable, one segment at a time. One result per segment of the
     /// batch (the preparation's skips first).
