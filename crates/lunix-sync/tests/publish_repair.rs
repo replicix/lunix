@@ -387,36 +387,41 @@ fn a_truncated_local_file_is_lost_not_put() {
 
 #[test]
 fn a_timed_out_unapplied_put_is_not_repaired() {
-    let r = ready();
+    // A PUT whose error reaches the publisher (here a refusal, which the
+    // client does not retry itself) did not land: the answer stays `Pending`
+    // and the object stays off the bucket until a later attempt lands it and
+    // a HEAD confirms it.
+    let r = ready_with(true);
     let w = &r.w;
     delete_on_bucket(w, r.seg);
     let key = r.seg.key().expect("key");
-    // Every PUT of the object fails without landing: the client's own
-    // retries end, the publisher sees the error.
     w.host
         .handle
-        .script(OpKind::Put, &key, Calls::Every, Fault::Status(500));
+        .script(OpKind::Put, &key, Calls::Every, Fault::Status(403));
     let sink = w.publisher().repair_sink();
     let start = std::time::Instant::now();
-    let puts = ops_on(w, r.seg, OpKind::Put);
-    let mut attempts = 0;
-    while attempts < 3 {
+    loop {
         let a = sink.repair(gc_ref(r.seg), Gen(0), Duration::ZERO);
         assert_eq!(
             a,
             RepairAnswer::Pending,
-            "a PUT that did not land is not a repair"
+            "a PUT that failed is not a repair"
         );
-        assert!(
-            !w.bucket_keys().contains(&key),
-            "nothing was applied"
-        );
-        attempts = ops_on(w, r.seg, OpKind::Put) - puts;
-        assert!(start.elapsed() < Duration::from_secs(30), "no attempt failed");
+        if w.publisher().status().counters.retries_refused >= 1 {
+            break;
+        }
+        assert!(start.elapsed() < Duration::from_secs(30), "no PUT failed");
         std::thread::sleep(Duration::from_millis(2));
     }
-    // The bucket heals: the next attempt puts it and a HEAD confirms.
+    // The failed attempt is answered `Pending`, with the object still absent.
+    assert_eq!(
+        sink.repair(gc_ref(r.seg), Gen(0), Duration::ZERO),
+        RepairAnswer::Pending
+    );
+    assert!(!w.bucket_keys().contains(&key), "nothing was applied");
+    // The bucket heals; the retry falls due and lands.
     w.host.handle.clear();
+    w.clock.advance(Duration::from_secs(10));
     assert_eq!(
         settle(w, r.seg, Gen(0), Duration::ZERO),
         RepairAnswer::Done
