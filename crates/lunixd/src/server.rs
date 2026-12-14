@@ -12,7 +12,7 @@
 //! stop command (W1); when a quiesce fails the daemon keeps serving and logs.
 
 use std::io;
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, PermissionsExt};
 use std::os::unix::net::UnixStream as StdStream;
 use std::path::Path;
 use std::sync::mpsc;
@@ -29,38 +29,81 @@ use tokio::signal::unix::{signal, SignalKind};
 use crate::audit::Peer;
 use crate::daemon::{After, Daemon};
 
-/// Prepares the socket path: refuses when another daemon answers on it,
-/// removes a stale socket file, creates the parent directory.
+/// Prepares the socket path and binds it: refuses when another daemon answers
+/// on it, removes a stale socket file, creates the parent directory.
+///
+/// The whole sequence runs under an exclusive `flock` of the parent directory
+/// (no extra file; held only while binding, a concurrent start fails with
+/// `WouldBlock` instead of waiting). A socket file is removed only when a
+/// `connect` to it is refused (nobody listens); any other answer, or a path
+/// that is not a socket, is an error. The socket is published without
+/// replacing anything (`link`), so even a start that ignores the lock cannot
+/// take the path from a live daemon.
+///
+/// The socket is bound through `/proc/self/fd/<staging dir>/s`, so the
+/// path length limit of `sun_path` applies to the final path only (it must be
+/// shorter than 108 bytes) and the staging name does not add to it. The
+/// address `local_addr()` reports is that staging path; nothing reads it.
 ///
 /// # Errors
-/// A live daemon on the path, or the file system.
+/// A live daemon or a non-socket on the path, a concurrent start, a path of
+/// 108 bytes or more, or the file system.
 pub fn bind(path: &Path, group: Option<u32>) -> io::Result<std::os::unix::net::UnixListener> {
-    if StdStream::connect(path).is_ok() {
+    if path.as_os_str().len() >= SUN_PATH_MAX {
         return Err(io::Error::new(
-            io::ErrorKind::AddrInUse,
-            "another daemon answers on the control socket",
+            io::ErrorKind::InvalidInput,
+            "the control socket path is 108 bytes or longer",
         ));
     }
+    let name = path
+        .file_name()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "socket path has no name"))?;
+    let dir = match path.parent() {
+        Some(d) if !d.as_os_str().is_empty() => d,
+        _ => Path::new("."),
+    };
+    std::fs::create_dir_all(dir)?;
+    let lock = std::fs::File::open(dir)?;
+    rustix::fs::flock(&lock, rustix::fs::FlockOperation::NonBlockingLockExclusive)
+        .map_err(io::Error::from)?;
+    match StdStream::connect(path) {
+        Ok(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::AddrInUse,
+                "another daemon answers on the control socket",
+            ))
+        }
+        Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => {
+            // Nobody listens: only now a socket file is stale.
+            if let Ok(m) = std::fs::symlink_metadata(path) {
+                if m.file_type().is_socket() {
+                    std::fs::remove_file(path)?;
+                }
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => {
+            // Not a socket, no permission, a loop: not ours to decide.
+            if std::fs::symlink_metadata(path).is_ok() {
+                return Err(e);
+            }
+        }
+    }
     if let Ok(m) = std::fs::symlink_metadata(path) {
-        use std::os::unix::fs::FileTypeExt;
-        if m.file_type().is_socket() {
-            std::fs::remove_file(path)?;
-        } else {
+        if !m.file_type().is_socket() {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
                 "the control socket path exists and is not a socket",
             ));
         }
     }
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
     // No window in which the socket exists with looser permissions, and no
     // process-wide umask change (a thread creating a directory meanwhile would
     // get one without the search bit): bind inside a private staging directory
-    // (0700), set the final mode there, then rename the socket into place.
-    let staging = path.with_file_name(format!(".bind-{}", std::process::id()));
-    // A leftover of a crashed start (it may hold a socket) is ours to remove.
+    // (0700), set the final mode there, then link the socket into place.
+    let staging = dir.join(format!(".{}.bind", name.to_string_lossy()));
+    // A leftover of a crashed start (it may hold a socket) is ours to remove:
+    // the name is fixed and only a holder of the directory lock touches it.
     match std::fs::remove_dir_all(&staging) {
         Ok(()) => {}
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
@@ -68,36 +111,62 @@ pub fn bind(path: &Path, group: Option<u32>) -> io::Result<std::os::unix::net::U
     }
     std::fs::DirBuilder::new().mode(0o700).create(&staging)?;
     let made = bind_staged(&staging, path, group);
-    let removed = std::fs::remove_dir(&staging);
-    let l = made?;
-    removed?;
-    Ok(l)
+    if let Err(e) = std::fs::remove_dir(&staging) {
+        // The socket is published (or the error below is the one to report);
+        // a leftover is swept by the next start.
+        tracing::warn!(error = %e, dir = %staging.display(), "cannot remove the socket staging directory");
+    }
+    made
 }
+
+/// The socket's name inside the staging directory: short, so the path bound
+/// through `/proc/self/fd` stays far below the `sun_path` limit.
+const STAGED_NAME: &str = "s";
+
+/// `sun_path` holds 108 bytes including the terminating NUL.
+const SUN_PATH_MAX: usize = 108;
 
 fn bind_staged(
     staging: &Path,
     path: &Path,
     group: Option<u32>,
 ) -> io::Result<std::os::unix::net::UnixListener> {
-    let name = path
-        .file_name()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "socket path has no name"))?;
-    let tmp = staging.join(name);
-    let l = std::os::unix::net::UnixListener::bind(&tmp)?;
+    let tmp = staging.join(STAGED_NAME);
+    let held = std::fs::File::open(staging)?;
+    let via_fd = std::path::PathBuf::from(format!(
+        "/proc/self/fd/{}",
+        std::os::fd::AsRawFd::as_raw_fd(&held)
+    ))
+    .join(STAGED_NAME);
+    let l = std::os::unix::net::UnixListener::bind(&via_fd)?;
     let mode = if group.is_some() { 0o660 } else { 0o600 };
     let done = (|| {
         std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(mode))?;
         if let Some(gid) = group {
             std::os::unix::fs::chown(&tmp, None, Some(gid))?;
         }
-        std::fs::rename(&tmp, path)
+        publish(&tmp, path)
     })();
     if let Err(e) = done {
         // The error is the one to report; the staged socket must not linger.
-        let _ = std::fs::remove_file(&tmp);
+        if let Err(c) = std::fs::remove_file(&tmp) {
+            tracing::warn!(error = %c, "cannot remove the staged control socket");
+        }
         return Err(e);
     }
     Ok(l)
+}
+
+/// Puts the staged socket at `path` and removes the staged name. `link` fails
+/// with `AlreadyExists` where `rename` would replace what is there; a failed
+/// removal of the staged name after the link is logged, not an error (the
+/// socket is published and the staging directory is swept at the next start).
+fn publish(tmp: &Path, path: &Path) -> io::Result<()> {
+    std::fs::hard_link(tmp, path)?;
+    if let Err(e) = std::fs::remove_file(tmp) {
+        tracing::warn!(error = %e, "cannot remove the staged control socket name");
+    }
+    Ok(())
 }
 
 fn reply(stream: &mut StdStream, frame: &ResponseFrame) -> Result<(), FrameError> {
@@ -516,7 +585,7 @@ mod tests {
     use std::sync::mpsc;
     use std::time::Duration;
 
-    use super::{is_long_call, reply_bound, wait_reply, Waited};
+    use super::{is_long_call, publish, reply_bound, wait_reply, Waited};
 
     fn name() -> NameParam {
         NameParam { name: "v".into() }
@@ -729,5 +798,29 @@ mod tests {
             wait_reply(&rx, Some(Duration::from_secs(60)), true, &|| false),
             Waited::Died
         );
+    }
+
+    /// Kfix MUST 1: publishing the staged socket never replaces what is at the
+    /// path (a second daemon racing the first one's start).
+    #[test]
+    fn publish_does_not_replace_an_existing_path() {
+        let t = tempfile::tempdir().expect("scratch");
+        let staged = t.path().join("staged");
+        let _staged_listener =
+            std::os::unix::net::UnixListener::bind(&staged).expect("bind the staged socket");
+        let live = t.path().join("live");
+        let _live_listener = std::os::unix::net::UnixListener::bind(&live).expect("bind the live");
+        let live_ino = std::os::unix::fs::MetadataExt::ino(&std::fs::metadata(&live).expect("stat"));
+        let e = publish(&staged, &live).expect_err("an occupied path is refused");
+        assert_eq!(e.kind(), std::io::ErrorKind::AlreadyExists);
+        let now = std::os::unix::fs::MetadataExt::ino(&std::fs::metadata(&live).expect("stat"));
+        assert_eq!(now, live_ino, "the live socket is still the one at the path");
+        std::os::unix::net::UnixStream::connect(&live).expect("the live socket still answers");
+        assert!(staged.exists(), "a refused publish leaves the staged name to its caller");
+
+        let free = t.path().join("free");
+        publish(&staged, &free).expect("a free path is taken");
+        assert!(free.exists() && !staged.exists());
+        std::os::unix::net::UnixStream::connect(&free).expect("the published socket answers");
     }
 }
