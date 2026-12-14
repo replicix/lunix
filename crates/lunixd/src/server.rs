@@ -815,13 +815,20 @@ mod tests {
             std::os::unix::net::UnixListener::bind(&staged).expect("bind the staged socket");
         let live = t.path().join("live");
         let _live_listener = std::os::unix::net::UnixListener::bind(&live).expect("bind the live");
-        let live_ino = std::os::unix::fs::MetadataExt::ino(&std::fs::metadata(&live).expect("stat"));
+        let live_ino =
+            std::os::unix::fs::MetadataExt::ino(&std::fs::metadata(&live).expect("stat"));
         let e = publish(&staged, &live).expect_err("an occupied path is refused");
         assert_eq!(e.kind(), std::io::ErrorKind::AlreadyExists);
         let now = std::os::unix::fs::MetadataExt::ino(&std::fs::metadata(&live).expect("stat"));
-        assert_eq!(now, live_ino, "the live socket is still the one at the path");
+        assert_eq!(
+            now, live_ino,
+            "the live socket is still the one at the path"
+        );
         std::os::unix::net::UnixStream::connect(&live).expect("the live socket still answers");
-        assert!(staged.exists(), "a refused publish leaves the staged name to its caller");
+        assert!(
+            staged.exists(),
+            "a refused publish leaves the staged name to its caller"
+        );
 
         let free = t.path().join("free");
         publish(&staged, &free).expect("a free path is taken");

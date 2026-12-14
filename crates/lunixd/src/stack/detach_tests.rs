@@ -960,7 +960,10 @@ fn write_parked_for_the_fence(end: FenceEnd) -> (lunix_iface::block::IoStatus, D
                 // The submit's own wake may be pending, so the first wait
                 // may return; the next one must time out.
                 let quiet = (0..2).any(|_| !d.wait_wake(0, Duration::from_millis(100)));
-                assert!(quiet, "the queue was woken again and again before the watchdog");
+                assert!(
+                    quiet,
+                    "the queue was woken again and again before the watchdog"
+                );
                 loop {
                     if let Some((status, _)) = d.finish(&mut pending) {
                         break status;

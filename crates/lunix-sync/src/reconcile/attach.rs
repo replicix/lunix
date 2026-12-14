@@ -351,15 +351,15 @@ pub fn attach(
             let mut partial = Audit::default();
             let ran = apply_offline_audited(
                 &Offline {
-                dir: deps.dir,
-                meta: deps.meta.clone(),
-                store: deps.store.clone(),
-                codec: deps.codec,
-                remote: &verified,
-                below_config: below,
-                floor_before: floor_at_start,
-                auth: &auth,
-                points: deps.points,
+                    dir: deps.dir,
+                    meta: deps.meta.clone(),
+                    store: deps.store.clone(),
+                    codec: deps.codec,
+                    remote: &verified,
+                    below_config: below,
+                    floor_before: floor_at_start,
+                    auth: &auth,
+                    points: deps.points,
                 },
                 &mut partial,
             );

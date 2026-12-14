@@ -1442,7 +1442,10 @@ fn the_set_aside_line_is_written_for_bytes_alone_or_commits_alone() {
 fn a_put_against_a_hung_store_ends_within_the_call_cap() {
     use lunix_s3fault::{Calls, Fault};
     let w = world("c-put-cap", 0);
-    let host = w.host.clone().with_config(|c| c.call_cap = Duration::from_secs(1));
+    let host = w
+        .host
+        .clone()
+        .with_config(|c| c.call_cap = Duration::from_secs(1));
     let be = host
         .open(
             "main",

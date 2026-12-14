@@ -219,17 +219,27 @@ fn live_add_status_says_gc_and_eviction_start_at_next_attach() {
     // commits meanwhile.
     assert_eq!(s.remote_gc.scan_age_ms, None, "a scan ran: {s:?}");
     assert_eq!(s.remote_gc.sent, 0, "a delete was sent: {s:?}");
-    let lists = || fx.host.store().calls(lunix_s3fault::OpKind::List, "/commits");
+    let lists = || {
+        fx.host
+            .store()
+            .calls(lunix_s3fault::OpKind::List, "/commits")
+    };
     let before = lists();
     std::thread::sleep(Duration::from_millis(2_500));
-    assert_eq!(lists(), before, "something scanned the bucket after the add");
+    assert_eq!(
+        lists(),
+        before,
+        "something scanned the bucket after the add"
+    );
     assert_eq!(
         fx.host.store().calls(lunix_s3fault::OpKind::Delete, ""),
         0,
         "a reaper deleted after the add"
     );
     assert_eq!(
-        fx.host.store().calls(lunix_s3fault::OpKind::DeleteBatch, ""),
+        fx.host
+            .store()
+            .calls(lunix_s3fault::OpKind::DeleteBatch, ""),
         0,
         "a reaper deleted after the add"
     );

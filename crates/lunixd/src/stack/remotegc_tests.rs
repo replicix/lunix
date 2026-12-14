@@ -2036,7 +2036,12 @@ fn a_failed_attach_still_logs_the_lease_it_took() {
     // where the one `lease_acquired` is written, so it stands for it; a mutant
     // that reads `auth.is_some()` instead is equivalent: both are set at that
     // one site, and the sink cannot fail).
-    let at = |name: &str| lines.iter().position(|n| n == name).expect("the line exists");
+    let at = |name: &str| {
+        lines
+            .iter()
+            .position(|n| n == name)
+            .expect("the line exists")
+    };
     assert!(at("lease_acquired") < at("attach_failed"), "{lines:?}");
 }
 
@@ -2077,7 +2082,10 @@ fn attach_failed_why_carries_no_credential_from_a_failing_read() {
     req.half_hooks.disabled = true;
     let e = attach_backend(req).expect_err("a read fails after the lease was taken");
     leak.set_gets(false);
-    assert!(leak.hits() > 0, "state exists: the leaking read was reached");
+    assert!(
+        leak.hits() > 0,
+        "state exists: the leaking read was reached"
+    );
     let lines = lock(&sink.lines).clone();
     let failed = lines
         .iter()
@@ -2085,7 +2093,10 @@ fn attach_failed_why_carries_no_credential_from_a_failing_read() {
         .expect("the failed attach has its end line");
     let why = failed.1["why"].as_str().expect("a why");
     assert!(!why.is_empty(), "{failed:?}");
-    for (what, text) in [("attach_failed.why", why.to_owned()), ("the error", format!("{e:?}"))] {
+    for (what, text) in [
+        ("attach_failed.why", why.to_owned()),
+        ("the error", format!("{e:?}")),
+    ] {
         assert_eq!(assert_clean(&text), Ok(()), "a credential in {what}");
         for (var, needle) in SENTINELS {
             assert!(!text.contains(needle), "{var} in {what}");

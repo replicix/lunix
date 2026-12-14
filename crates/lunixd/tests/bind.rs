@@ -26,7 +26,11 @@ fn a_second_bind_fails_while_the_first_is_alive() {
     assert_eq!(std::fs::metadata(&sock).expect("stat").ino(), ino);
     let _client = UnixStream::connect(&sock).expect("the first daemon still answers");
     first.accept().expect("the first listener accepts it");
-    assert_eq!(entries(t.path()), ["ctl.sock"], "the failed bind left nothing");
+    assert_eq!(
+        entries(t.path()),
+        ["ctl.sock"],
+        "the failed bind left nothing"
+    );
 }
 
 #[test]
@@ -47,7 +51,10 @@ fn a_stale_socket_is_replaced_and_the_new_listener_answers() {
     let sock = t.path().join("ctl.sock");
     drop(lunixd::server::bind(&sock, None).expect("first bind"));
     assert!(
-        std::fs::symlink_metadata(&sock).expect("stale file").file_type().is_socket(),
+        std::fs::symlink_metadata(&sock)
+            .expect("stale file")
+            .file_type()
+            .is_socket(),
         "the dead daemon's socket file is still there"
     );
     let old = std::fs::metadata(&sock).expect("stat").ino();
@@ -88,7 +95,10 @@ fn a_foreign_leftover_staging_directory_is_swept() {
 fn a_path_of_104_bytes_binds_and_one_of_108_is_refused() {
     let t = tempfile::tempdir().expect("scratch");
     let base = t.path().as_os_str().len();
-    assert!(base < 100, "the scratch directory is too deep for this test: {base}");
+    assert!(
+        base < 100,
+        "the scratch directory is too deep for this test: {base}"
+    );
     let name = "a".repeat(104 - base - 1);
     let sock = t.path().join(&name);
     assert_eq!(sock.as_os_str().len(), 104);
@@ -120,5 +130,9 @@ fn the_group_socket_is_0660_with_the_group_and_a_failed_chown_leaves_nothing() {
     let foreign = (1..).find(|g| *g != gid).expect("another gid");
     let e = lunixd::server::bind(&sock, Some(foreign)).expect_err("chown to a foreign group");
     assert_eq!(e.kind(), ErrorKind::PermissionDenied);
-    assert!(entries(t.path()).is_empty(), "nothing left behind: {:?}", entries(t.path()));
+    assert!(
+        entries(t.path()).is_empty(),
+        "nothing left behind: {:?}",
+        entries(t.path())
+    );
 }
