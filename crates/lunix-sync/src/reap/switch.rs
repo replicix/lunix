@@ -19,7 +19,7 @@
 //! built its view before the adoption has the engine's local roots (or the
 //! old half's ports) and a mark that begins in it starts before the sampled
 //! instant, so it reads `Before` and never vouches (a mark is `Before` unless
-//! `started >= confirmed_at`); a step that begins after it has the half's own
+//! `started > confirmed_at`); a step that begins after it has the half's own
 //! roots and ports. A view therefore never pairs one half with another's
 //! ports. The instant is never earlier than the set's own `not_before` (the
 //! attach's EPOCH confirm). Until the adoption every method answers the closed
@@ -207,8 +207,11 @@ impl Retired {
     }
 
     /// Drops every half on this thread (joining its workers) and proves it:
-    /// `false` when another thread still held one after `within`, which then
-    /// drops it last, on its own thread. A stop answers "not idle" for `false`.
+    /// `false` when another thread still held one after `within`. The half is
+    /// then handed to a helper thread that drops it once the holder let go, so
+    /// the holder (the collector, under the coordinator's mutex) never drops
+    /// the last reference and never joins the half's workers, which may be
+    /// waiting out a DELETE (design S3). A stop answers "not idle" for `false`.
     /// A collector call that began before the stop may hold a half for the
     /// length of that call, so the proof waits for it in short slices.
     pub fn drop_proven(self, within: Duration) -> bool {
@@ -225,7 +228,7 @@ impl Retired {
                     }
                     Err(back) if started.elapsed() >= within => {
                         proven = false;
-                        drop(back);
+                        drop_when_alone(back);
                         break;
                     }
                     Err(back) => {
@@ -236,6 +239,35 @@ impl Retired {
             }
         }
         proven
+    }
+}
+
+/// Drops `armed` on a helper thread as soon as it is the only holder. The
+/// holder it waits for is a collector call, which ends within the bucket
+/// calls' own caps; the thread ends with it. If no thread can be made the
+/// handle is dropped here: the old behaviour, a drop by whoever lets go last.
+fn drop_when_alone(armed: Arc<Armed>) {
+    let slot = Arc::new(Mutex::new(Some(armed)));
+    let mine = Arc::clone(&slot);
+    let spawned = std::thread::Builder::new()
+        .name("lunix-half-drop".to_owned())
+        .spawn(move || loop {
+            let Some(a) = lock(&mine).take() else {
+                return;
+            };
+            match Arc::try_unwrap(a) {
+                Ok(only) => {
+                    drop(only);
+                    return;
+                }
+                Err(back) => {
+                    *lock(&mine) = Some(back);
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+        });
+    if spawned.is_err() {
+        drop(lock(&slot).take());
     }
 }
 

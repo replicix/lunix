@@ -894,11 +894,15 @@ fn the_stop_proves_the_half_was_dropped() {
     assert!(d.lock().expect("dropped").is_empty(), "nothing dropped yet");
     release_tx.send(()).expect("releases");
     let (_, id) = admitter.join().expect("admitter");
-    assert_eq!(
-        d.lock().expect("dropped").clone(),
-        vec![id],
-        "the holder dropped it last"
-    );
+    // Review S7: the holder is a collector call under the coordinator's mutex;
+    // it must not be the one that drops the half (that joins its workers).
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while d.lock().expect("dropped").is_empty() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let dropped = d.lock().expect("dropped").clone();
+    assert_eq!(dropped.len(), 1, "the half was dropped once: {dropped:?}");
+    assert_ne!(dropped[0], id, "the holder dropped the half last");
 }
 
 /// SHOULD 1: the old half of a swap is retired only after its last results
