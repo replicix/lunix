@@ -886,6 +886,34 @@ impl Handle {
     }
 }
 
+/// The repair port the half holds: the publisher's state by `Weak`.
+struct WeakSink(std::sync::Weak<Shared>);
+
+impl lunix_gc::remote::ports::RepairSink for WeakSink {
+    fn repair(
+        &self,
+        obj: lunix_gc::ObjectRef,
+        gen: lunix_gc::remote::ports::Gen,
+        not_before: Duration,
+    ) -> lunix_gc::remote::ports::RepairAnswer {
+        match self.0.upgrade() {
+            Some(sh) => Handle(sh).repair(obj, gen, not_before),
+            None => lunix_gc::remote::ports::RepairAnswer::Pending,
+        }
+    }
+
+    fn head_object(
+        &self,
+        obj: lunix_gc::ObjectRef,
+        not_before: Duration,
+    ) -> lunix_gc::remote::ports::ObjHead {
+        match self.0.upgrade() {
+            Some(sh) => Handle(sh).head_object(obj, not_before),
+            None => lunix_gc::remote::ports::ObjHead::Pending,
+        }
+    }
+}
+
 impl lunix_gc::remote::ports::RepairSink for Handle {
     /// Level-triggered and non-blocking (the collector holds its mutex): the
     /// first ask of a generation queues the repair, later asks read its
@@ -1195,8 +1223,13 @@ impl Publisher {
 
     /// The repair port to hand to the collector's half
     /// (`HalfWiring::repair`).
+    ///
+    /// The port holds the publisher's state weakly: the collector's half keeps
+    /// it for the life of the engine, and the state holds clones of the local
+    /// volume, whose `LOCK` must be free as soon as the publisher is gone. A
+    /// port whose publisher is gone answers `Pending` (fail closed).
     pub fn repair_sink(&self) -> Arc<dyn lunix_gc::remote::ports::RepairSink> {
-        Arc::new(Handle(self.sh.clone()))
+        Arc::new(WeakSink(Arc::downgrade(&self.sh)))
     }
 
     /// The repairs queued or running, and the ones the publisher gave up:
