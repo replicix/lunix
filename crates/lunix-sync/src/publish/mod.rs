@@ -85,7 +85,10 @@ use crate::lease::Authority;
 
 pub use aux::bucket_gc_high;
 pub use commit::{decide_occupant, Occupant};
-pub use deps::{AdmittedBytes, Local, LocalObjects, NoPoints, ObjRef, PublishPoints, SyncHint};
+pub use deps::{
+    AdmittedBytes, Distrusted, Local, LocalObjects, NoPoints, ObjRef, PublishPoints, SyncHint,
+    TrustAll,
+};
 pub use hint::{FsSyncHint, MemSyncHint, SyncHintStore};
 pub use local::FsLocalObjects;
 pub use points::POINTS;
@@ -472,6 +475,8 @@ pub(crate) struct Core {
 
 pub(crate) struct Shared {
     pub(crate) d: PublishDeps,
+    /// The probe of [`Publisher::set_distrusted`]; swapped only while `Idle`.
+    distrusted: Mutex<Arc<dyn Distrusted>>,
     pub(crate) cfg: PublishConfig,
     pub(crate) net: Net,
     pub(crate) pins: Mutex<BTreeSet<u64>>,
@@ -860,6 +865,7 @@ impl Publisher {
         let workers = cfg.workers.clamp(1, MAX_UPLOAD_WORKERS);
         let sh = Arc::new(Shared {
             d,
+            distrusted: Mutex::new(Arc::new(TrustAll)),
             cfg,
             net,
             pins: Mutex::new(pins),
@@ -943,6 +949,24 @@ impl Publisher {
             }
         }
         Ok(Self { sh, threads })
+    }
+
+    /// Installs the probe of objects whose bucket copy cannot be trusted (see
+    /// [`Distrusted`]); the default trusts every object. Only while the
+    /// publisher is `Idle`, so no dispatch runs under a half-installed probe.
+    ///
+    /// # Errors
+    /// [`PublishError::NotIdle`].
+    pub fn set_distrusted(
+        &self,
+        probe: Arc<dyn Distrusted>,
+    ) -> std::result::Result<(), PublishError> {
+        let _g = lock(&self.sh.state_lock);
+        if self.sh.state_u8() != S_IDLE {
+            return Err(PublishError::NotIdle);
+        }
+        *lock(&self.sh.distrusted) = probe;
+        Ok(())
     }
 
     /// The observer to hand to the coordinator.
@@ -1304,6 +1328,16 @@ impl Publisher {
 impl Drop for Publisher {
     fn drop(&mut self) {
         self.stop_and_join();
+    }
+}
+
+impl Shared {
+    /// The part of `objs` whose bucket copy cannot be trusted. Called outside
+    /// every publisher lock: the probe may read a file or take the tier's own
+    /// mutex.
+    pub(crate) fn distrusted_of(&self, objs: &[ObjRef]) -> HashSet<ObjRef> {
+        let probe = Arc::clone(&lock(&self.distrusted));
+        probe.distrusted(objs)
     }
 }
 

@@ -353,6 +353,63 @@ pub(super) struct RemoteCtx<'a> {
     pub(super) tier: &'a Arc<TierSwitches>,
 }
 
+/// The publisher's distrust probe: an object whose DELETE may have been sent
+/// is one the condemned list names. The list is the durable record the tier's
+/// delete marks are seeded from, and it names runs, which have no mark. The
+/// probe holds no tier handle: a clone of it would keep the volume's `LOCK`
+/// past the detach. A list that cannot be trusted (unreadable, corrupt)
+/// distrusts every object that has a local file: the publisher can PUT those
+/// again, and nothing else is asked of it (one with no local file stays as the
+/// bucket chain has it).
+struct TierDistrust {
+    store: lunix_store::LocalVolume,
+    local: FsLocalObjects,
+}
+
+impl TierDistrust {
+    fn listed(&self) -> Option<std::collections::HashSet<lunix_gc::ObjectRef>> {
+        use lunix_iface::store::{CondemnedState, GcStateStore};
+        match self.store.condemned_state() {
+            Ok(CondemnedState::Absent) => Some(Default::default()),
+            Ok(CondemnedState::List(file)) => {
+                let list = lunix_gc::CondemnedList::from_file(&file)?;
+                Some(list.entries.keys().copied().collect())
+            }
+            Ok(CondemnedState::Invalid) => None,
+            Err(e) => {
+                tracing::warn!(error = %e, "the condemned list cannot be read: every local object is distrusted");
+                None
+            }
+        }
+    }
+}
+
+impl lunix_sync::publish::Distrusted for TierDistrust {
+    fn distrusted(
+        &self,
+        objs: &[lunix_sync::publish::ObjRef],
+    ) -> std::collections::HashSet<lunix_sync::publish::ObjRef> {
+        use lunix_gc::ObjectRef;
+        use lunix_sync::publish::{LocalObjects, ObjRef};
+        let listed = self.listed();
+        objs.iter()
+            .copied()
+            .filter(|&o| {
+                let named = match o {
+                    ObjRef::Segment(s) => ObjectRef::Segment(s),
+                    ObjRef::MapPack(p) => ObjectRef::Pack(p),
+                    ObjRef::IndexRun(r) => ObjectRef::Run(r),
+                    ObjRef::Evidence(_) => return false,
+                };
+                match &listed {
+                    Some(set) => set.contains(&named),
+                    None => self.local.len(o).is_ok(),
+                }
+            })
+            .collect()
+    }
+}
+
 /// A tier that cannot be built fails the attach typed, naming the volume's
 /// cache directory: a bad cache file is never rebuilt silently.
 fn tier_error(e: TierError, voldir: &Path) -> StackError {
@@ -420,6 +477,12 @@ pub(super) fn open_remote(c: &RemoteCtx<'_>) -> Result<Remote, StackError> {
         PublishConfig::for_backend(r.unsynced_max, &r.data),
     )
     .map_err(|e| invalid(format!("the publisher did not open: {e}")))?;
+    publisher
+        .set_distrusted(Arc::new(TierDistrust {
+            store: c.store.clone(),
+            local: FsLocalObjects::new(c.voldir),
+        }))
+        .map_err(|e| invalid(format!("the publisher's distrust probe was refused: {e}")))?;
 
     // The flip's order (backend add): pins, pressure, observer, then the
     // authority, which reads `Claiming` from that moment on.

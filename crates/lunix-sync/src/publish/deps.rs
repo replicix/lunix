@@ -1,6 +1,7 @@
 //! The seams the publisher is built from. Small, publisher-owned traits: the
 //! engine (M8) and the tests implement them; none needs an iface change.
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 
 use bytes::Bytes;
@@ -92,6 +93,28 @@ pub trait LocalObjects: Send + Sync {
     /// # Errors
     /// As [`len`](Self::len).
     fn open(&self, obj: ObjRef) -> Result<Local>;
+}
+
+/// Which bucket objects the publisher must not trust to be on the bucket.
+///
+/// An object whose DELETE was sent (or may have been: the condemned list, the
+/// tier's delete marks) and that a FULL names again has its local file as the
+/// last copy. The publisher treats it as not present, so the next FULL re-PUTs
+/// it before naming it.
+pub trait Distrusted: Send + Sync {
+    /// The part of `objs` whose bucket copy cannot be trusted. One call per
+    /// FULL, so a probe may read a file once for the whole batch.
+    fn distrusted(&self, objs: &[ObjRef]) -> HashSet<ObjRef>;
+}
+
+/// The default probe: nothing is distrusted.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct TrustAll;
+
+impl Distrusted for TrustAll {
+    fn distrusted(&self, _objs: &[ObjRef]) -> HashSet<ObjRef> {
+        HashSet::new()
+    }
 }
 
 /// Journal bytes admitted since this attach (monotone). M8 implements it over

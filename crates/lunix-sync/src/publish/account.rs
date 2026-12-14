@@ -88,6 +88,63 @@ impl Main {
                 .map_or(e.admitted, |&a| a.max(e.admitted))
         };
         sh.pub_admitted.store(admitted, Ordering::SeqCst);
+        // The present set is pruned before the tip rises: whoever sees the
+        // tip also sees the set this publication left.
+        // Keep what later queued entries still name. Only a FULL prunes: a
+        // non-FULL (EPOCH, CONFIG) names no objects and changes no reference,
+        // so the objects the published chain references stay on the bucket
+        // until a newer FULL drops them, and `present` (seeded from the base
+        // FULL, which may name runs still pending locally) must survive it.
+        // The match is exhaustive on purpose: a new kind must choose.
+        //
+        // Lost side effect: the claim EPOCH used to empty `present`, so the
+        // next FULL re-PUT every locally held object it named, and a bucket
+        // that lost an object under an intact commit (a restore, a lifecycle
+        // rule) was repaired by accident. The seed is now trusted for the
+        // whole tenure, except for an object the `Distrusted` probe names (its
+        // DELETE was or may have been sent): that one is re-PUT. Any other
+        // referenced-but-missing key is not detected by this publisher, and no
+        // remote scan reports it today (a carry).
+        match e.kind {
+            lunix_format::commit::CommitKind::Full => {
+                let mut core = lock(&sh.core);
+                let mut keep: std::collections::HashSet<_> = e.lists.iter().copied().collect();
+                for later in &self.entries {
+                    keep.extend(later.lists.iter().copied());
+                }
+                core.present.retain(|o| keep.contains(o));
+                drop(core);
+                // An object this FULL named that is distrusted now is not
+                // vouched for by the publication: it leaves `present`, so a
+                // later FULL naming it checks (or PUTs) it again once the
+                // distrust ends. An object a queued entry still names stays:
+                // that entry waits for it, and its own dispatch has probed.
+                let later: std::collections::HashSet<_> = self
+                    .entries
+                    .iter()
+                    .flat_map(|later| later.lists.iter().copied())
+                    .collect();
+                let named: Vec<_> = e
+                    .lists
+                    .iter()
+                    .copied()
+                    .filter(|o| !later.contains(o))
+                    .collect();
+                let doubtful = sh.distrusted_of(&named);
+                if !doubtful.is_empty() {
+                    let mut core = lock(&sh.core);
+                    for o in &doubtful {
+                        core.present.remove(o);
+                    }
+                }
+            }
+            lunix_format::commit::CommitKind::Epoch
+            | lunix_format::commit::CommitKind::Config
+            | lunix_format::commit::CommitKind::Transfer
+            | lunix_format::commit::CommitKind::Delta => {
+                debug_assert!(e.lists.is_empty(), "a non-FULL commit names no objects");
+            }
+        }
         // 5. The pin and the tip, together under the pins lock.
         {
             let mut pins = lock(&sh.pins);
@@ -119,35 +176,6 @@ impl Main {
         self.tip = seq;
         self.tip_hash = hash;
         self.tip_epoch = e.epoch;
-        // Keep what later queued entries still name. Only a FULL prunes: a
-        // non-FULL (EPOCH, CONFIG) names no objects and changes no reference,
-        // so the objects the published chain references stay on the bucket
-        // until a newer FULL drops them, and `present` (seeded from the base
-        // FULL, which may name runs still pending locally) must survive it.
-        // The match is exhaustive on purpose: a new kind must choose.
-        //
-        // Lost side effect: the claim EPOCH used to empty `present`, so the
-        // next FULL re-PUT every locally held object it named, and a bucket
-        // that lost an object under an intact commit (a restore, a lifecycle
-        // rule) was repaired by accident. The seed is now trusted for the
-        // whole tenure; a referenced-but-missing key is not detected by this
-        // publisher, and no remote scan reports it today (a carry).
-        match e.kind {
-            lunix_format::commit::CommitKind::Full => {
-                let mut core = lock(&sh.core);
-                let mut keep: std::collections::HashSet<_> = e.lists.iter().copied().collect();
-                for later in &self.entries {
-                    keep.extend(later.lists.iter().copied());
-                }
-                core.present.retain(|o| keep.contains(o));
-            }
-            lunix_format::commit::CommitKind::Epoch
-            | lunix_format::commit::CommitKind::Config
-            | lunix_format::commit::CommitKind::Transfer
-            | lunix_format::commit::CommitKind::Delta => {
-                debug_assert!(e.lists.is_empty(), "a non-FULL commit names no objects");
-            }
-        }
         sh.tip_plus1
             .store(seq.0.saturating_add(1), Ordering::SeqCst);
         sh.bell.notify_all();
