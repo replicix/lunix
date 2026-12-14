@@ -849,7 +849,12 @@ struct RemoteState {
     source_bytes_fetched: u64,
     sources_skipped: u64,
     source_answer_faults: u64,
-    /// A commit kind was not read yet (or failed): another pass is wanted.
+    /// A commit kind was not read yet: another pass is wanted. A failed read
+    /// is `kinds_failing`, not this. The only reader is the wake-up test in
+    /// `regular_due`, which holds both flags behind `kinds_retry_at`: a kind
+    /// that is only pending waits up to `KIND_RETRY_CAP` when another kind
+    /// failed in the same mark. That costs space, never safety (a commit is
+    /// condemned only by a mark that knows every kind; review m16i S12).
     kinds_pending: bool,
     /// The previous mark had a kind still being read.
     kinds_last_pending: bool,
@@ -4608,8 +4613,15 @@ impl Collector for Gc {
             return Ok(());
         }
         self.precheck(view)?;
+        // The condemned list is read before anything is drained or stored: a
+        // collector that never stepped holds an empty list, and a store from it
+        // would replace the persisted one (review m16i S2; `dry_run` loads the
+        // same way).
+        self.load(view)?;
         self.facts = None;
-        // Only the results of the reaper: no admit, no mark, no pass.
+        // Only the results of the reaper: no admit, no mark, no pass. `facts`
+        // is a per-step cache re-read on the next use; a mark in progress keeps
+        // its own state in `phase`, so clearing it cannot break a resumed mark.
         let mut freed = 0u64;
         let res = self.remote_drain(view, &mut freed);
         self.facts = None;
