@@ -12,7 +12,7 @@
 //! stop command (W1); when a quiesce fails the daemon keeps serving and logs.
 
 use std::io;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::os::unix::net::UnixStream as StdStream;
 use std::path::Path;
 use std::sync::mpsc;
@@ -55,15 +55,47 @@ pub fn bind(path: &Path, group: Option<u32>) -> io::Result<std::os::unix::net::U
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    // No window in which the socket exists with looser permissions.
-    let old = rustix::process::umask(rustix::fs::Mode::from_raw_mode(0o177));
-    let bound = std::os::unix::net::UnixListener::bind(path);
-    rustix::process::umask(old);
-    let l = bound?;
+    // No window in which the socket exists with looser permissions, and no
+    // process-wide umask change (a thread creating a directory meanwhile would
+    // get one without the search bit): bind inside a private staging directory
+    // (0700), set the final mode there, then rename the socket into place.
+    let staging = path.with_file_name(format!(".bind-{}", std::process::id()));
+    // A leftover of a crashed start (it may hold a socket) is ours to remove.
+    match std::fs::remove_dir_all(&staging) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    std::fs::DirBuilder::new().mode(0o700).create(&staging)?;
+    let made = bind_staged(&staging, path, group);
+    let removed = std::fs::remove_dir(&staging);
+    let l = made?;
+    removed?;
+    Ok(l)
+}
+
+fn bind_staged(
+    staging: &Path,
+    path: &Path,
+    group: Option<u32>,
+) -> io::Result<std::os::unix::net::UnixListener> {
+    let name = path
+        .file_name()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "socket path has no name"))?;
+    let tmp = staging.join(name);
+    let l = std::os::unix::net::UnixListener::bind(&tmp)?;
     let mode = if group.is_some() { 0o660 } else { 0o600 };
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))?;
-    if let Some(gid) = group {
-        std::os::unix::fs::chown(path, None, Some(gid))?;
+    let done = (|| {
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(mode))?;
+        if let Some(gid) = group {
+            std::os::unix::fs::chown(&tmp, None, Some(gid))?;
+        }
+        std::fs::rename(&tmp, path)
+    })();
+    if let Err(e) = done {
+        // The error is the one to report; the staged socket must not linger.
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
     }
     Ok(l)
 }

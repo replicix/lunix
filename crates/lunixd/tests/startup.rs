@@ -11,8 +11,7 @@ use std::time::{Duration, Instant};
 use lunixd::config::{DaemonConfig, DeviceKind};
 use lunixd::daemon::Daemon;
 
-/// `server::bind` changes the process umask for a moment; a daemon child
-/// spawned by another test in that window would inherit it.
+/// Tests that start a daemon child or signal this process run one at a time.
 static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[test]
@@ -79,4 +78,92 @@ fn a_crashpoints_build_warns_at_start_and_a_normal_build_does_not() {
         cfg!(feature = "crashpoints"),
         "{log}"
     );
+}
+
+fn umask_of_this_process() -> String {
+    std::fs::read_to_string("/proc/self/status")
+        .expect("read /proc/self/status")
+        .lines()
+        .find_map(|l| l.strip_prefix("Umask:"))
+        .expect("Umask line")
+        .trim()
+        .to_owned()
+}
+
+/// Fable-kfix item 0: `bind` must not change the process-wide umask: a thread
+/// creating a directory meanwhile got mode 0600 (no search bit).
+#[test]
+fn bind_leaves_the_process_umask_alone_and_the_socket_private() {
+    use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let Some(t) = common::scratch("bind-umask") else {
+        return;
+    };
+    let before = umask_of_this_process();
+    let stop = Arc::new(AtomicBool::new(false));
+    let watcher = {
+        let stop = Arc::clone(&stop);
+        let want = before.clone();
+        std::thread::spawn(move || {
+            let mut seen = Vec::new();
+            let mut polls = 0_u64;
+            while !stop.load(Ordering::Relaxed) {
+                let now = umask_of_this_process();
+                if now != want {
+                    seen.push(now);
+                }
+                polls += 1;
+            }
+            (polls, seen)
+        })
+    };
+    let dirs = {
+        let stop = Arc::clone(&stop);
+        let base = t.path().join("dirs");
+        std::fs::create_dir(&base).expect("dirs base");
+        std::thread::spawn(move || {
+            let mut bad = Vec::new();
+            let mut made = 0_u64;
+            while !stop.load(Ordering::Relaxed) {
+                let d = base.join(made.to_string());
+                std::fs::create_dir(&d).expect("create a directory");
+                let mode = std::fs::metadata(&d).expect("stat").permissions().mode();
+                if mode & 0o100 == 0 {
+                    bad.push(mode);
+                }
+                made += 1;
+            }
+            (made, bad)
+        })
+    };
+    for i in 0..300 {
+        let sock = t.path().join(format!("s{i}")).join("ctl.sock");
+        let l = lunixd::server::bind(&sock, None).expect("bind");
+        let m = std::fs::symlink_metadata(&sock).expect("socket exists");
+        assert!(m.file_type().is_socket());
+        assert_eq!(m.permissions().mode() & 0o777, 0o600);
+        let names: Vec<_> = std::fs::read_dir(sock.parent().expect("parent"))
+            .expect("list the parent")
+            .map(|e| e.expect("entry").file_name())
+            .collect();
+        assert_eq!(names.len(), 1, "no staging directory is left: {names:?}");
+        drop(l);
+    }
+    stop.store(true, Ordering::Relaxed);
+    let (polls, seen) = watcher.join().expect("umask watcher");
+    let (made, bad) = dirs.join().expect("directory maker");
+    assert!(polls > 0 && made > 0, "the threads ran: {polls} {made}");
+    assert!(
+        seen.is_empty(),
+        "the umask changed {} times during bind, first {:?}",
+        seen.len(),
+        seen.first()
+    );
+    assert!(
+        bad.is_empty(),
+        "{} directories without a search bit, first {:?}",
+        bad.len(),
+        bad.first()
+    );
+    assert_eq!(umask_of_this_process(), before);
 }
