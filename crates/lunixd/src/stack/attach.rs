@@ -913,11 +913,10 @@ struct BackendHost<'a> {
     runtime: tokio::runtime::Handle,
     /// `clock.monotonic()` at the start of the attach.
     started: Duration,
+    /// Set at the one place that writes `lease_acquired` and cleared only by
+    /// `teardown` and `finish`, both after the failure line: `auth.is_some()`
+    /// is "the lease line is in the log" when a failure is reported.
     auth: Option<Authority>,
-    /// True once the `lease_acquired` line is in the log: only then does a
-    /// failure write the `attach_failed` line that ends it (`auth` can be set
-    /// without the line when the event sink fails to be reached).
-    lease_logged: bool,
     stack: Option<VolumeStack>,
     /// What `open_volume` answered when it failed: the driver sees only a
     /// placeholder, the daemon the cause.
@@ -1111,7 +1110,6 @@ impl AttachHost for BackendHost<'_> {
                             "epoch": AuthorityState::epoch(&auth).0,
                         }),
                     );
-                    self.lease_logged = true;
                     auth.start_renewer()
                         .map_err(|e| ReconcileError::Lease(AcquireError::Store(e)))?;
                     return Ok(auth);
@@ -1349,20 +1347,18 @@ pub fn attach_backend(mut p: BackendAttach) -> Result<BackendAttached, AttachBac
         .for_volume(&uuid);
     // The one grace of the tier's marks and the half must outlast a PUT of this
     // host that may still land plus the volume's allowed clock difference. The
-    // PUT's longest life is the call cap of the client this attach built, not
-    // the default one: the call's deadline is the cap, retries included (a
-    // body of many MiB adds its bytes at the minimum rate, which this floor
-    // does not count); the daemon's load check knows only the defaults (review
-    // m16ifix S9, kfix 9 and 10).
+    // PUT's longest life is the deadline span the client this attach built
+    // gives the largest object this host PUTs (`MAX_PUT_BYTES`: the call cap
+    // plus the bytes at the minimum rate, one span for a whole multipart
+    // upload); the daemon's load check knows only the defaults (review
+    // m16ifix S9, kfix 9 and 10, kfix2 S2).
     // The live add reaches no grace: the settings enter only here, and the
     // volume goes through this check at its next attach.
-    let floor = crate::config::gc_remote_grace_floor(
-        data.asynch().config().call_cap,
-        p.lease.config.skew_allowance,
-    );
+    let floor =
+        crate::config::gc_remote_grace_floor(data.asynch().config(), p.lease.config.skew_allowance);
     if p.gc.grace < floor {
         return Err(AttachBackendError::Config(format!(
-            "gc_remote_grace_ms ({} ms) is below {} ms, the data call cap plus this volume's clock-skew allowance",
+            "gc_remote_grace_ms ({} ms) is below {} ms, the data client's longest PUT plus this volume's clock-skew allowance",
             p.gc.grace.as_millis(),
             floor.as_millis()
         )));
@@ -1388,7 +1384,6 @@ pub fn attach_backend(mut p: BackendAttach) -> Result<BackendAttached, AttachBac
         runtime,
         started: clock.monotonic(),
         auth: None,
-        lease_logged: false,
         stack: None,
         open_error: None,
         cancelled: false,
@@ -1480,7 +1475,7 @@ pub fn attach_backend(mut p: BackendAttach) -> Result<BackendAttached, AttachBac
             p.progress.set_waited(host.waited());
             // A failure after `lease_acquired` is in the log too (review
             // m16ifix NIT): the line before it would stand without an end.
-            if host.lease_logged {
+            if host.auth.is_some() {
                 host.p
                     .events
                     .event("attach_failed", serde_json::json!({"why": e.ctl().message}));

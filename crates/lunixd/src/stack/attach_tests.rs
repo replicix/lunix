@@ -1433,15 +1433,9 @@ fn the_set_aside_line_is_written_for_bytes_alone_or_commits_alone() {
     );
 }
 
-/// Kfix SHOULD 10: the grace floor counts the call cap as the longest life of
-/// a PUT of a small body (a mark, a commit): a PUT against a store that holds
-/// every request ends, failed, within the cap the client was built with, retries
-/// included. (A body of many MiB adds its bytes at the minimum rate to the
-/// deadline: the floor does not cover that, see the report.)
-#[test]
-fn a_put_against_a_hung_store_ends_within_the_call_cap() {
-    use lunix_s3fault::{Calls, Fault};
-    let w = world("c-put-cap", 0);
+/// A client of the test host with a call cap of one second, and a key under
+/// the volume's prefix.
+fn capped_client(w: &World) -> (HostBucket, lunix_s3::Backend, lunix_s3::ObjectKey) {
     let host = w
         .host
         .clone()
@@ -1458,6 +1452,17 @@ fn a_put_against_a_hung_store_ends_within_the_call_cap() {
     let key = be
         .volume_key(&paths::lease())
         .expect("a key under the prefix");
+    (host, be, key)
+}
+
+/// Kfix SHOULD 10: a PUT of a small body (a mark, a commit) against a store
+/// that holds every request ends, failed, within the cap the client was built
+/// with. One attempt only: a hold never retries (see the next test for retries).
+#[test]
+fn a_put_against_a_hung_store_ends_within_the_call_cap() {
+    use lunix_s3fault::{Calls, Fault};
+    let w = world("c-put-cap", 0);
+    let (host, be, key) = capped_client(&w);
     host.store()
         .script(OpKind::Put, "", Calls::Every, Fault::Hold);
     let t0 = Instant::now();
@@ -1471,63 +1476,128 @@ fn a_put_against_a_hung_store_ends_within_the_call_cap() {
         "state exists: the PUT really waited on the hold: {took:?}"
     );
     assert!(
-        took < Duration::from_millis(2_500),
-        "a small PUT outlived the call cap (1 s): {took:?}"
+        took < Duration::from_millis(1_600),
+        "a small PUT outlived the call cap (1 s) by more than a margin: {took:?}"
     );
+}
+
+/// Kfix2 SHOULD 3: with retries. Every attempt takes 300 ms and answers 503,
+/// so the client retries; the call still ends, failed, at the cap.
+#[test]
+fn a_put_answered_by_slow_503s_retries_and_ends_within_the_call_cap() {
+    use lunix_s3fault::{Calls, Fault, Latency};
+    let w = world("c-put-503", 0);
+    let (host, be, key) = capped_client(&w);
+    host.store().script(
+        OpKind::Put,
+        "",
+        Calls::Every,
+        Fault::Latency(Latency::Fixed(Duration::from_millis(300))),
+    );
+    host.store()
+        .script(OpKind::Put, "", Calls::Every, Fault::Status(503));
+    let t0 = Instant::now();
+    let r = be.put_plain(&key, vec![1u8; 64].into(), lunix_s3::Lane::Flush);
+    let took = t0.elapsed();
+    let attempts = host.store().calls(OpKind::Put, "");
+    host.store().clear();
+    assert!(r.is_err(), "503s do not succeed: {r:?}");
+    assert!(
+        attempts >= 2,
+        "state exists: the client retried ({attempts} attempts)"
+    );
+    assert!(
+        took < Duration::from_millis(1_600),
+        "a retried small PUT outlived the call cap (1 s) by more than a margin: {took:?}"
+    );
+}
+
+/// The data client's config as the attach builds it from `host`.
+fn data_cfg(w: &World, host: &HostBucket) -> lunix_s3::BackendConfig {
+    host.open(
+        "main",
+        "s3://test-bucket/vol",
+        BackendKind::Data,
+        Arc::clone(&w.clock),
+    )
+    .expect("a client")
+    .asynch()
+    .config()
+    .clone()
 }
 
 /// Review m16ifix S9: the configured grace is checked at the attach against the
 /// volume's own lease allowance, not only the default one the config load
-/// knows: the same grace attaches under a small allowance and is refused, typed
-/// and before the lease is taken, under a large one.
+/// knows: the grace at the floor attaches under a small allowance and is
+/// refused, typed and before the lease is taken, under a large one.
 #[test]
 fn the_remote_grace_is_checked_against_the_volumes_skew_allowance() {
     let w = world("c-grace-floor", 0);
+    let cfg = data_cfg(&w, &w.host);
     let mut small = request(&w, LeaseMode::Reclaim);
-    small.gc.grace = Duration::from_secs(36);
-    assert!(
-        small.lease.config.skew_allowance < Duration::from_secs(6),
-        "state exists: the test volume's allowance"
-    );
-    let before = lease_puts(&w);
+    let small_skew = small.lease.config.skew_allowance;
+    small.gc.grace = crate::config::gc_remote_grace_floor(&cfg, small_skew);
     let mut big = request(&w, LeaseMode::Reclaim);
-    big.gc.grace = Duration::from_secs(36);
-    big.lease.config.skew_allowance = Duration::from_secs(40);
+    big.lease.config.skew_allowance = small_skew + Duration::from_secs(40);
+    big.gc.grace = small.gc.grace;
+    let before = lease_puts(&w);
     let e = expect_err(attach_backend(big), "a grace below the volume's floor");
     assert_eq!(code_of(&e), ErrorCode::Invalid, "{e}");
     assert!(e.ctl().message.contains("gc_remote_grace_ms"), "{e}");
     assert_eq!(lease_puts(&w), before, "the lease was not touched");
-    drop(attach_backend(small).expect("a grace above the floor of a small allowance"));
+    drop(attach_backend(small).expect("a grace at the floor of a small allowance"));
 }
 
-/// Fable kfix SHOULD 9: the floor uses the call cap of the data client the
-/// attach built, not the default one: with a short cap a short grace attaches
-/// (the default cap would refuse it), and a grace below cap plus allowance is
-/// still refused.
+/// Kfix2 SHOULD 2: the floor uses the config of the data client the attach
+/// built, and covers the longest PUT of this host (`MAX_PUT_BYTES` at the
+/// client's minimum rate), not only the call cap: a grace of cap plus
+/// allowance plus a second is refused, the floor itself attaches, and a slower
+/// minimum rate raises the floor.
 #[test]
-fn the_remote_grace_floor_uses_the_built_clients_call_cap() {
+fn the_remote_grace_floor_covers_the_longest_put_of_the_built_client() {
     let w = world("c-grace-cap", 0);
-    let short = w
-        .host
-        .clone()
-        .with_config(|c| c.call_cap = Duration::from_secs(1));
-    let build = |grace: Duration| {
+    let short = w.host.clone().with_config(|c| {
+        c.call_cap = Duration::from_secs(1);
+    });
+    let cfg = data_cfg(&w, &short);
+    let skew = request(&w, LeaseMode::Reclaim).lease.config.skew_allowance;
+    let floor = crate::config::gc_remote_grace_floor(&cfg, skew);
+    let put = lunix_s3::call_span(&cfg, crate::config::MAX_PUT_BYTES);
+    assert!(
+        put > cfg.call_cap + Duration::from_secs(1),
+        "state exists: the longest PUT outlives the call cap: {put:?}"
+    );
+    assert_eq!(floor, put + skew);
+    let build = |factory: &HostBucket, grace: Duration| {
         let mut req = request(&w, LeaseMode::Reclaim);
-        req.factory = Arc::new(short.clone());
+        req.factory = Arc::new(factory.clone());
         req.gc.grace = grace;
         req
     };
-    let skew = request(&w, LeaseMode::Reclaim).lease.config.skew_allowance;
-    assert!(
-        skew < Duration::from_secs(9),
-        "state exists: the test volume's allowance"
-    );
     let e = expect_err(
-        attach_backend(build(Duration::from_millis(500))),
-        "a grace below the cap plus the allowance",
+        attach_backend(build(&short, cfg.call_cap + skew + Duration::from_secs(1))),
+        "a grace that covers the call cap but not the longest PUT",
     );
     assert!(e.ctl().message.contains("gc_remote_grace_ms"), "{e}");
-    drop(attach_backend(build(Duration::from_secs(10))).expect("above the short cap's floor"));
+    let e = expect_err(
+        attach_backend(build(&short, floor - Duration::from_millis(1))),
+        "a grace just below the floor",
+    );
+    assert!(e.ctl().message.contains("gc_remote_grace_ms"), "{e}");
+    drop(attach_backend(build(&short, floor)).expect("the floor itself attaches"));
+
+    let slow = w.host.clone().with_config(|c| {
+        c.call_cap = Duration::from_secs(1);
+        c.min_rate = 1 << 19;
+    });
+    let slow_cfg = data_cfg(&w, &slow);
+    let slow_floor = crate::config::gc_remote_grace_floor(&slow_cfg, skew);
+    assert!(slow_floor > floor, "a slower minimum rate raises the floor");
+    let e = expect_err(
+        attach_backend(build(&slow, floor)),
+        "the old floor under a slower client",
+    );
+    assert!(e.ctl().message.contains("gc_remote_grace_ms"), "{e}");
 }
 
 /// Review m16ifix S2: the daemon's host writes the set-aside line when the
@@ -1569,7 +1639,6 @@ fn the_backend_host_writes_the_set_aside_line_at_offline_done() {
         runtime,
         started: clock.monotonic(),
         auth: None,
-        lease_logged: false,
         stack: None,
         open_error: None,
         cancelled: false,
@@ -1610,7 +1679,7 @@ fn the_backend_host_writes_the_failed_set_aside_line_at_offline_failed() {
                 .push((name.to_owned(), fields));
         }
     }
-    let w = world("c-offline-done", 0);
+    let w = world("c-offline-failed", 0);
     let lines = Arc::new(Lines::default());
     let mut p = request(&w, LeaseMode::Reclaim);
     p.events = lines.clone();
@@ -1633,7 +1702,6 @@ fn the_backend_host_writes_the_failed_set_aside_line_at_offline_failed() {
         runtime,
         started: clock.monotonic(),
         auth: None,
-        lease_logged: false,
         stack: None,
         open_error: None,
         cancelled: false,

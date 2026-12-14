@@ -51,7 +51,7 @@
 //! | `gc_index_cross_check` | `false` | compare every batched index answer with `get` for the same id and fail the mark on a difference (`index_mismatch` in `lunix gc --status`); costs one `get` per id of the batch; for measurement runs and tests |
 //! | `gc_pressure_rate_factor` | 4 | the compaction rate's multiple while writes are slowed (the budget is always 4 times, the grace the floor); 1 ..= 64 |
 //! | `s3_threads` | 4 | worker threads of the bucket runtime (`lunixd-s3`), built at the first backend use; 1 ..= 64 |
-//! | `gc_remote_grace_ms` | 240000 | backend volumes: the one grace of the tier's delete marks and of the remote half of GC (an object that may be in the bucket waits `max(gc_grace, this)`); above 0 |
+//! | `gc_remote_grace_ms` | 240000 | backend volumes: the one grace of the tier's delete marks and of the remote half of GC (an object that may be in the bucket waits `max(gc_grace, this)`); at least 72000 (the data client's longest PUT of a 32 MiB object plus the default clock-skew allowance; an attach refuses a grace below the floor of the client it built) |
 //! | `gc_remote_scan_ms` | 604800000 | backend volumes: the longest age of the last full bucket scan before the driver scans again; above 0 |
 //! | `gc_remote_get_rate` | `"gc_rate"` | backend volumes: the bytes per second compaction may GET from the bucket; `"gc_rate"` follows the volume's `gc_rate`, an integer above 0 is explicit |
 //! | `detach_publish_timeout_ms` | 120000 | the bound of a detach's publish drain (M16) |
@@ -202,19 +202,29 @@ pub const EVICT_BATCH_BYTES_MIN: u64 = 2 << 20;
 /// Largest `evict_segment_batch`.
 pub const EVICT_SEGMENT_BATCH_MAX: u64 = 64;
 
-/// The least `gc_remote_grace_ms`: the data client's longest call (30 s) plus
-/// the default clock-skew allowance (10 s). An object a PUT of this host may
-/// still be putting must have landed or failed before the grace ends, and the
-/// lease's clock may differ from the bucket's by the allowance.
-pub const GC_REMOTE_GRACE_FLOOR: Duration = Duration::from_secs(40);
+/// The largest object this host PUTs: a segment closes once it reaches
+/// [`lunix_store::SEGMENT_TARGET`], so it ends at most one extent (1 MiB) and
+/// its footer (48 bytes per extent, at most 12 MiB for 69-byte extents) over
+/// it, which twice the target covers; packs, runs and commits are smaller.
+pub const MAX_PUT_BYTES: u64 = 2 * lunix_store::SEGMENT_TARGET;
+
+/// The least `gc_remote_grace_ms` of a default backend volume: the data client's
+/// longest PUT (30 s call cap plus [`MAX_PUT_BYTES`] at the client's 1 MiB/s
+/// minimum rate, 32 s) plus the default clock-skew allowance (10 s). An object a
+/// PUT of this host may still be putting must have landed or failed before the
+/// grace ends, and the lease's clock may differ from the bucket's by the
+/// allowance.
+pub const GC_REMOTE_GRACE_FLOOR: Duration = Duration::from_secs(72);
 
 /// The least grace for a volume whose lease allows `skew_allowance` between two
-/// clocks and whose data client's longest call is `call_cap`: the two added.
-/// The attach checks the configured grace against it with the cap of the
-/// client it built (review m16ifix S9, kfix 9); with the defaults it is
-/// [`GC_REMOTE_GRACE_FLOOR`].
-pub fn gc_remote_grace_floor(call_cap: Duration, skew_allowance: Duration) -> Duration {
-    call_cap.saturating_add(skew_allowance)
+/// clocks and whose data client is built with `cfg`: the client's own deadline
+/// span for a PUT of [`MAX_PUT_BYTES`] ([`lunix_s3::call_span`]; a multipart
+/// upload has one deadline for the whole upload, so the body size is the whole
+/// object) plus the allowance. The attach checks the configured grace against
+/// it with the config of the client it built (review m16ifix S9, kfix 9, kfix2
+/// S2); with the defaults it is [`GC_REMOTE_GRACE_FLOOR`].
+pub fn gc_remote_grace_floor(cfg: &lunix_s3::BackendConfig, skew_allowance: Duration) -> Duration {
+    lunix_s3::call_span(cfg, MAX_PUT_BYTES).saturating_add(skew_allowance)
 }
 
 impl Default for RemoteConfig {
@@ -531,7 +541,7 @@ impl DaemonConfig {
         // zero) or one below the floor fails here with its key's name.
         if self.remote.gc.grace < GC_REMOTE_GRACE_FLOOR {
             return Err(format!(
-                "gc_remote_grace_ms is below {} ms (the data call cap plus the clock-skew allowance)",
+                "gc_remote_grace_ms is below {} ms (the longest PUT of the data client plus the clock-skew allowance)",
                 GC_REMOTE_GRACE_FLOOR.as_millis()
             ));
         }
@@ -1328,10 +1338,10 @@ volume_roots = "/a, /b"
         assert_eq!(d.scan, Duration::from_secs(7 * 24 * 3600));
         assert_eq!(d.get_rate, RemoteGetRate::SameAsGc);
         let c = DaemonConfig::parse(
-            "gc_remote_grace_ms = 45000\ngc_remote_scan_ms = 2500\ngc_remote_get_rate = 4096\n",
+            "gc_remote_grace_ms = 90000\ngc_remote_scan_ms = 2500\ngc_remote_get_rate = 4096\n",
         )
         .expect("parses");
-        assert_eq!(c.remote.gc.grace, Duration::from_millis(45_000));
+        assert_eq!(c.remote.gc.grace, Duration::from_millis(90_000));
         assert_eq!(c.remote.gc.scan, Duration::from_millis(2500));
         assert_eq!(
             c.remote.gc.get_rate,
@@ -1342,7 +1352,7 @@ volume_roots = "/a, /b"
         for bad in [
             "gc_remote_grace_ms = 0",
             "gc_remote_grace_ms = 1",
-            "gc_remote_grace_ms = 39999",
+            "gc_remote_grace_ms = 71999",
             "gc_remote_scan_ms = 0",
             "gc_remote_get_rate = 0",
             "gc_remote_get_rate = \"fast\"",
@@ -1352,12 +1362,15 @@ volume_roots = "/a, /b"
             assert!(DaemonConfig::parse(bad).is_err(), "{bad}");
         }
         // The floor itself is allowed (review m16i S10).
-        let at = DaemonConfig::parse("gc_remote_grace_ms = 40000").expect("the floor parses");
+        let at = DaemonConfig::parse("gc_remote_grace_ms = 72000").expect("the floor parses");
         assert_eq!(at.remote.gc.grace, GC_REMOTE_GRACE_FLOOR);
         // The floor of a volume is the same rule with its own allowance.
         assert_eq!(
             gc_remote_grace_floor(
-                crate::bucket::DATA_CALL_CAP,
+                &crate::bucket::backend_config(
+                    crate::bucket::BackendKind::Data,
+                    std::sync::Arc::new(lunix_iface::clock::SystemClock),
+                ),
                 lunix_sync::lease::LeaseConfig::default().skew_allowance
             ),
             GC_REMOTE_GRACE_FLOOR
