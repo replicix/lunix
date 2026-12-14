@@ -225,3 +225,53 @@ fn bucket_live_a_regressed_tip_does_not_make_the_loss_disappear() {
     assert!(!r.has(code::BUCKET_LIVE_RACE), "{}", r.render_text());
     assert_eq!(r.exit_code(), 2, "{}", r.render_text());
 }
+
+#[test]
+fn bucket_live_a_cut_below_chain_floor_leaves_the_older_roots_unjudged() {
+    // retain_last 3: GC keeps the FULLs of commits 2 and 3 below chain_floor.
+    // Round 1 loses the map pack only commit 2's root names; before round 2
+    // commit 3 stops authenticating and the tip advances. Round 2 cannot walk
+    // root 2 any more: what only it names is unknown, so the loss of round 1
+    // is the error, never the owner's GC, and nothing is judged an orphan.
+    let mut s = spec();
+    s.retain_last = 3;
+    s.commits = 6;
+    let f = BucketFix::new(&s);
+    let tip = f.built.known.tip;
+    // One pack per commit: the second is commit 2's.
+    assert_eq!(f.built.known.packs.len(), 6, "one map pack per commit");
+    let obj = f.pack(f.built.known.packs[1]);
+    let mut o = f.opts();
+    o.retain_last = 3;
+    let r = f.check_between_rounds(
+        &o,
+        &probe_of(&f),
+        |h| {
+            h.script(Select::AnyGet, &obj, Calls::First(1), Fault::Status(404));
+        },
+        |f| {
+            let name = f.commit(tip - 3);
+            let len = f.get(&name).len();
+            f.flip(&name, len / 2);
+            f.append_epoch(1);
+        },
+    );
+    assert_eq!(r.tip, Some(tip + 1), "round 2 read at the new tip");
+    assert!(r.has(code::COMMIT_AUTH), "{}", r.render_text());
+    assert!(!r.has(code::BUCKET_LIVE_RACE), "{}", r.render_text());
+    assert!(
+        r.findings
+            .iter()
+            .any(|x| x.code == code::BUCKET_MISSING_OBJECT && x.object == obj),
+        "{}",
+        r.render_text()
+    );
+    assert!(
+        r.uncovered
+            .iter()
+            .any(|u| u.contains("map walk did not complete")),
+        "{:?}",
+        r.uncovered
+    );
+    assert_eq!(r.exit_code(), 2, "{}", r.render_text());
+}

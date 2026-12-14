@@ -43,6 +43,10 @@ pub(super) struct Chain {
     /// manifest at the cut), and every run any retained FULL names.
     pub(super) newest_runs: Vec<ObjId>,
     pub(super) all_runs: HashSet<ObjId>,
+    /// Every retained root down to `gc_floor` was read: false when the walk
+    /// below `chain_floor` stopped at a commit, so older retained FULLs were
+    /// never walked and what only they name is unknown.
+    pub(super) roots_complete: bool,
 }
 
 fn finding(e: &ChainError) -> Finding {
@@ -391,6 +395,8 @@ pub(super) fn load(cx: &Ctx<'_>, out: &mut Out) -> Option<Chain> {
         }
         take(&c);
     }
+    // Every `break` above leaves `seq` above `gc_floor`.
+    let roots_complete = seq <= gc_floor;
     Some(Chain {
         tip_seq: v.tip.seq,
         tip_epoch: v.tip_epoch(),
@@ -400,5 +406,6 @@ pub(super) fn load(cx: &Ctx<'_>, out: &mut Out) -> Option<Chain> {
         packs,
         newest_runs: tip_full.index_packs.clone(),
         all_runs,
+        roots_complete,
     })
 }

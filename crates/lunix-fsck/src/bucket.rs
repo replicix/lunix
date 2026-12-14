@@ -288,7 +288,7 @@ fn pass(cx: &Ctx<'_>, scan: Scan<'_>) -> Pass {
     if let (Some(chain), Some(listing)) = (&chain, &listing) {
         let mut footers = footers::Footers::default();
         let walked = walk::run(cx, chain, listing, &mut footers, &mut out);
-        walked_all = walked.complete;
+        walked_all = walked.complete && chain.roots_complete;
         named.add_walk(&walked);
         runs::check(cx, chain, listing, &mut out);
         if !matches!(scan, Scan::Off) {
