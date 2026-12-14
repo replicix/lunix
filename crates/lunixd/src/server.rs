@@ -12,7 +12,7 @@
 //! stop command (W1); when a quiesce fails the daemon keeps serving and logs.
 
 use std::io;
-use std::os::unix::fs::{DirBuilderExt, FileTypeExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::UnixStream as StdStream;
 use std::path::Path;
 use std::sync::mpsc;
@@ -29,26 +29,69 @@ use tokio::signal::unix::{signal, SignalKind};
 use crate::audit::Peer;
 use crate::daemon::{After, Daemon};
 
+/// A bound control socket and the start lock that guards it. The lock is a
+/// `flock` on a file next to the socket; it lives as long as this value, so a
+/// daemon that has closed its listener but not yet exited still keeps a
+/// restart out.
+#[derive(Debug)]
+pub struct Bound {
+    listener: std::os::unix::net::UnixListener,
+    lock: std::fs::File,
+}
+
+impl Bound {
+    /// The listener.
+    #[must_use]
+    pub fn listener(&self) -> &std::os::unix::net::UnixListener {
+        &self.listener
+    }
+
+    /// Splits the listener from the lock (the lock must then be kept by the
+    /// caller for as long as the daemon runs).
+    #[must_use]
+    pub fn into_parts(self) -> (std::os::unix::net::UnixListener, std::fs::File) {
+        (self.listener, self.lock)
+    }
+}
+
+impl std::ops::Deref for Bound {
+    type Target = std::os::unix::net::UnixListener;
+    fn deref(&self) -> &Self::Target {
+        &self.listener
+    }
+}
+
 /// Prepares the socket path and binds it: refuses when another daemon answers
 /// on it, removes a stale socket file, creates the parent directory.
 ///
-/// The whole sequence runs under an exclusive `flock` of the parent directory
-/// (no extra file; held only while binding, a concurrent start fails with
-/// `WouldBlock` instead of waiting). A socket file is removed only when a
-/// `connect` to it is refused (nobody listens); any other answer, or a path
-/// that is not a socket, is an error. The socket is published without
-/// replacing anything (`link`), so even a start that ignores the lock cannot
-/// take the path from a live daemon.
+/// The whole sequence runs under an exclusive `flock` of a lock file
+/// `.<name>.lock` next to the socket (mode 0600, never unlinked, opened
+/// without following a symlink). The lock is returned with the listener and
+/// held for the life of the daemon (the caller keeps the [`Bound`] until it
+/// exits), so a draining daemon that no longer listens still keeps a second
+/// start out; a concurrent start fails with `WouldBlock` instead of waiting.
+/// A directory lock would let any reader of the directory block every start,
+/// and two sockets in one directory would block each other; the lock file
+/// avoids both. The probe (`connect`) is the second check. A socket file is
+/// removed only when a `connect` to it is refused (nobody listens); any other
+/// answer, or a path that is not a socket, is an error. The socket is
+/// published without replacing anything (`link`), so even a start that
+/// ignores the lock cannot take the path from a live daemon. A binary from
+/// before the lock file takes no lock: against such a start the probe and
+/// the `link` are the only protection (an upgrade must stop the old daemon
+/// first).
 ///
-/// The socket is bound through `/proc/self/fd/<staging dir>/s`, so the
-/// path length limit of `sun_path` applies to the final path only (it must be
-/// shorter than 108 bytes) and the staging name does not add to it. The
-/// address `local_addr()` reports is that staging path; nothing reads it.
+/// The socket is bound at `<staging>/s` when that path fits `sun_path`, and
+/// through `/proc/self/fd/<staging dir>/s` otherwise (then `/proc` must be
+/// mounted); the permission, group and publish steps use the staging
+/// directory's descriptor, never its path. The path of the socket itself must
+/// be shorter than 108 bytes. The address `local_addr()` reports is the
+/// staging path; nothing reads it.
 ///
 /// # Errors
 /// A live daemon or a non-socket on the path, a concurrent start, a path of
 /// 108 bytes or more, or the file system.
-pub fn bind(path: &Path, group: Option<u32>) -> io::Result<std::os::unix::net::UnixListener> {
+pub fn bind(path: &Path, group: Option<u32>) -> io::Result<Bound> {
     if path.as_os_str().len() >= SUN_PATH_MAX {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -63,14 +106,35 @@ pub fn bind(path: &Path, group: Option<u32>) -> io::Result<std::os::unix::net::U
         _ => Path::new("."),
     };
     std::fs::create_dir_all(dir)?;
-    let lock = std::fs::File::open(dir)?;
     // The publish and the mode and group set on the staged socket follow the
     // parent as it is: that is sound only while nobody else can write to it.
-    if lock.metadata()?.permissions().mode() & 0o022 != 0 {
+    let dm = std::fs::metadata(dir)?;
+    if dm.permissions().mode() & 0o022 != 0 {
         tracing::warn!(dir = %dir.display(), "the control socket's directory is writable by group or others");
     }
-    rustix::fs::flock(&lock, rustix::fs::FlockOperation::NonBlockingLockExclusive)
-        .map_err(io::Error::from)?;
+    if dm.uid() != 0 && dm.uid() != rustix::process::geteuid().as_raw() {
+        tracing::warn!(dir = %dir.display(), uid = dm.uid(), "the control socket's directory belongs to neither this user nor root");
+    }
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(dir.join(sibling_name(name, ".", ".lock")))?;
+    rustix::fs::flock(&lock, rustix::fs::FlockOperation::NonBlockingLockExclusive).map_err(
+        |e| {
+            let e = io::Error::from(e);
+            if e.kind() == io::ErrorKind::WouldBlock {
+                io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "another lunixd is starting or running on this socket",
+                )
+            } else {
+                e
+            }
+        },
+    )?;
     match StdStream::connect(path) {
         Ok(_) => {
             return Err(io::Error::new(
@@ -106,9 +170,9 @@ pub fn bind(path: &Path, group: Option<u32>) -> io::Result<std::os::unix::net::U
     // process-wide umask change (a thread creating a directory meanwhile would
     // get one without the search bit): bind inside a private staging directory
     // (0700), set the final mode there, then link the socket into place.
-    let staging = dir.join(format!(".{}.bind", name.to_string_lossy()));
+    let staging = dir.join(sibling_name(name, ".", ".bind"));
     // A leftover of a crashed start (it may hold a socket) is ours to remove:
-    // the name is fixed and only a holder of the directory lock touches it.
+    // the name is fixed and only a holder of the lock touches it.
     match std::fs::remove_dir_all(&staging) {
         Ok(()) => {}
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
@@ -121,40 +185,84 @@ pub fn bind(path: &Path, group: Option<u32>) -> io::Result<std::os::unix::net::U
         // a leftover is swept by the next start.
         tracing::warn!(error = %e, dir = %staging.display(), "cannot remove the socket staging directory");
     }
-    made
+    Ok(Bound {
+        listener: made?,
+        lock,
+    })
 }
 
-/// The socket's name inside the staging directory: short, so the path bound
-/// through `/proc/self/fd` stays far below the `sun_path` limit.
+/// `<prefix><name><suffix>` built from the raw name (a lossy conversion would
+/// make two different non-UTF-8 names share a lock and a staging directory).
+fn sibling_name(name: &std::ffi::OsStr, prefix: &str, suffix: &str) -> std::ffi::OsString {
+    let mut s = std::ffi::OsString::from(prefix);
+    s.push(name);
+    s.push(suffix);
+    s
+}
+
+/// The socket's name inside the staging directory.
 const STAGED_NAME: &str = "s";
 
 /// `sun_path` holds 108 bytes including the terminating NUL.
 const SUN_PATH_MAX: usize = 108;
+
+/// Where to bind the staged socket: `<staging>/s` when that fits `sun_path`,
+/// else through the held directory's descriptor under `/proc`.
+fn bind_path(staging: &Path, held: std::os::fd::RawFd) -> (std::path::PathBuf, bool) {
+    let direct = staging.join(STAGED_NAME);
+    if direct.as_os_str().len() < SUN_PATH_MAX {
+        (direct, false)
+    } else {
+        (
+            std::path::PathBuf::from(format!("/proc/self/fd/{held}")).join(STAGED_NAME),
+            true,
+        )
+    }
+}
 
 fn bind_staged(
     staging: &Path,
     path: &Path,
     group: Option<u32>,
 ) -> io::Result<std::os::unix::net::UnixListener> {
-    let tmp = staging.join(STAGED_NAME);
     let held = std::fs::File::open(staging)?;
-    let via_fd = std::path::PathBuf::from(format!(
-        "/proc/self/fd/{}",
-        std::os::fd::AsRawFd::as_raw_fd(&held)
-    ))
-    .join(STAGED_NAME);
-    let l = std::os::unix::net::UnixListener::bind(&via_fd)?;
-    let mode = if group.is_some() { 0o660 } else { 0o600 };
-    let done = (|| {
-        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(mode))?;
-        if let Some(gid) = group {
-            std::os::unix::fs::chown(&tmp, None, Some(gid))?;
+    let (at, via_proc) = bind_path(staging, std::os::fd::AsRawFd::as_raw_fd(&held));
+    let l = std::os::unix::net::UnixListener::bind(&at).map_err(|e| {
+        if via_proc {
+            io::Error::new(
+                e.kind(),
+                format!("cannot bind through /proc/self/fd (is /proc mounted?): {e}"),
+            )
+        } else {
+            e
         }
-        publish(&tmp, path)
+    })?;
+    let mode = if group.is_some() { 0o660 } else { 0o600 };
+    // Every step names the socket relative to the held directory, so a
+    // staging directory swapped for another one cannot redirect it.
+    let done = (|| {
+        rustix::fs::chmodat(
+            &held,
+            STAGED_NAME,
+            rustix::fs::Mode::from_raw_mode(mode),
+            rustix::fs::AtFlags::empty(),
+        )
+        .map_err(io::Error::from)?;
+        if let Some(gid) = group {
+            rustix::fs::chownat(
+                &held,
+                STAGED_NAME,
+                None,
+                Some(rustix::process::Gid::from_raw(gid)),
+                rustix::fs::AtFlags::SYMLINK_NOFOLLOW,
+            )
+            .map_err(io::Error::from)?;
+        }
+        publish(&held, STAGED_NAME, path)
     })();
     if let Err(e) = done {
         // The error is the one to report; the staged socket must not linger.
-        if let Err(c) = std::fs::remove_file(&tmp) {
+        if let Err(c) = rustix::fs::unlinkat(&held, STAGED_NAME, rustix::fs::AtFlags::empty()) {
             tracing::warn!(error = %c, "cannot remove the staged control socket");
         }
         return Err(e);
@@ -162,13 +270,21 @@ fn bind_staged(
     Ok(l)
 }
 
-/// Puts the staged socket at `path` and removes the staged name. `link` fails
-/// with `AlreadyExists` where `rename` would replace what is there; a failed
-/// removal of the staged name after the link is logged, not an error (the
-/// socket is published and the staging directory is swept at the next start).
-fn publish(tmp: &Path, path: &Path) -> io::Result<()> {
-    std::fs::hard_link(tmp, path)?;
-    if let Err(e) = std::fs::remove_file(tmp) {
+/// Puts the socket `name` of the directory `held` at `path` and removes the
+/// staged name. `link` fails with `AlreadyExists` where `rename` would replace
+/// what is there; a failed removal of the staged name after the link is
+/// logged, not an error (the socket is published and the staging directory is
+/// swept at the next start).
+fn publish(held: &std::fs::File, name: &str, path: &Path) -> io::Result<()> {
+    rustix::fs::linkat(
+        held,
+        name,
+        rustix::fs::CWD,
+        path,
+        rustix::fs::AtFlags::empty(),
+    )
+    .map_err(io::Error::from)?;
+    if let Err(e) = rustix::fs::unlinkat(held, name, rustix::fs::AtFlags::empty()) {
         tracing::warn!(error = %e, "cannot remove the staged control socket name");
     }
     Ok(())
@@ -484,7 +600,7 @@ fn peer_gone(stream: &StdStream) -> bool {
 }
 
 /// Accepts connections and handles signals until a call or a signal asks to
-/// exit; returns the exit code. The listener is already bound (nothing is
+/// exit; returns the exit code. The socket is already bound (nothing is
 /// accepted yet) and the signal handlers are installed before `startup` runs
 /// (startup recovery, M12a review m2), so a `SIGTERM` during recovery is a
 /// quiesce, never the default action.
@@ -493,9 +609,11 @@ fn peer_gone(stream: &StdStream) -> bool {
 /// The listener or the signal setup failed.
 pub fn run(
     daemon: Arc<Daemon>,
-    listener: std::os::unix::net::UnixListener,
+    bound: &Bound,
     startup: impl FnOnce(&Arc<Daemon>) + Send + 'static,
 ) -> io::Result<i32> {
+    // A clone: the caller keeps the original and its lock until it exits.
+    let listener = bound.listener.try_clone()?;
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .max_blocking_threads(256)
@@ -590,7 +708,7 @@ mod tests {
     use std::sync::mpsc;
     use std::time::Duration;
 
-    use super::{is_long_call, publish, reply_bound, wait_reply, Waited};
+    use super::{bind_path, is_long_call, publish, reply_bound, wait_reply, Waited};
 
     fn name() -> NameParam {
         NameParam { name: "v".into() }
@@ -817,7 +935,8 @@ mod tests {
         let _live_listener = std::os::unix::net::UnixListener::bind(&live).expect("bind the live");
         let live_ino =
             std::os::unix::fs::MetadataExt::ino(&std::fs::metadata(&live).expect("stat"));
-        let e = publish(&staged, &live).expect_err("an occupied path is refused");
+        let held = std::fs::File::open(t.path()).expect("open the directory");
+        let e = publish(&held, "staged", &live).expect_err("an occupied path is refused");
         assert_eq!(e.kind(), std::io::ErrorKind::AlreadyExists);
         let now = std::os::unix::fs::MetadataExt::ino(&std::fs::metadata(&live).expect("stat"));
         assert_eq!(
@@ -831,8 +950,32 @@ mod tests {
         );
 
         let free = t.path().join("free");
-        publish(&staged, &free).expect("a free path is taken");
+        publish(&held, "staged", &free).expect("a free path is taken");
         assert!(free.exists() && !staged.exists());
         std::os::unix::net::UnixStream::connect(&free).expect("the published socket answers");
+    }
+
+    /// Kfix SHOULD 1: a staging path that fits `sun_path` is bound directly
+    /// (no `/proc` needed); only a longer one goes through the descriptor.
+    #[test]
+    fn bind_path_uses_proc_only_when_the_staging_path_is_too_long() {
+        let short = std::path::Path::new("/run/lunix/.ctl.sock.bind");
+        assert_eq!(
+            bind_path(short, 7),
+            (
+                std::path::PathBuf::from("/run/lunix/.ctl.sock.bind/s"),
+                false
+            )
+        );
+        // 106 bytes of staging path plus "/s" is 108: too long.
+        let long = std::path::PathBuf::from(format!("/{}", "a".repeat(105)));
+        assert_eq!(long.as_os_str().len(), 106);
+        assert_eq!(
+            bind_path(&long, 7),
+            (std::path::PathBuf::from("/proc/self/fd/7/s"), true)
+        );
+        // 105 plus "/s" is 107: still direct.
+        let edge = std::path::PathBuf::from(format!("/{}", "a".repeat(104)));
+        assert!(!bind_path(&edge, 7).1);
     }
 }

@@ -36,7 +36,7 @@ fn a_signal_during_startup_recovery_exits() {
     let d = Arc::clone(&daemon);
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        let code = lunixd::server::run(d, listener, |_| loop {
+        let code = lunixd::server::run(d, &listener, |_| loop {
             // A recovery that does not end (a slow device, a lock held).
             std::thread::sleep(Duration::from_secs(1));
         });
@@ -146,7 +146,11 @@ fn bind_leaves_the_process_umask_alone_and_the_socket_private() {
             .expect("list the parent")
             .map(|e| e.expect("entry").file_name())
             .collect();
-        assert_eq!(names.len(), 1, "no staging directory is left: {names:?}");
+        assert_eq!(
+            names.len(),
+            2,
+            "only the socket and the lock file are left: {names:?}"
+        );
         drop(l);
     }
     stop.store(true, Ordering::Relaxed);

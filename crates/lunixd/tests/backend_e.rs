@@ -727,7 +727,7 @@ fn long_calls_outlive_call_timeout_and_report_progress() {
     let sock = fx.scratch.path().join("ctl.sock");
     let listener = lunixd::server::bind(&sock, None).expect("bind");
     let d = Arc::clone(&fx.daemon);
-    let server = std::thread::spawn(move || lunixd::server::run(d, listener, |_| {}));
+    let server = std::thread::spawn(move || lunixd::server::run(d, &listener, |_| {}));
     let mut waiting = connect(&sock);
     send(
         &mut waiting,
@@ -909,7 +909,7 @@ fn a_long_call_past_its_bound_gets_a_reply() {
     let sock = fx.scratch.path().join("ctl.sock");
     let listener = lunixd::server::bind(&sock, None).expect("bind");
     let d = Arc::clone(&fx.daemon);
-    let server = std::thread::spawn(move || lunixd::server::run(d, listener, |_| {}));
+    let server = std::thread::spawn(move || lunixd::server::run(d, &listener, |_| {}));
     let mut adding = connect(&sock);
     let t0 = Instant::now();
     send(&mut adding, 1, add_req(|_| {}));
