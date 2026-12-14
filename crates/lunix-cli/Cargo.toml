@@ -25,6 +25,7 @@ lunix-crypto.workspace = true
 lunix-fsck.workspace = true
 lunix-s3.workspace = true
 lunix-format.workspace = true
+tokio.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
