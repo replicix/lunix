@@ -648,9 +648,10 @@ impl Engine {
                     why: "the condemned list does not decode and the index is not whole",
                 }));
             }
-            deps.index.iter_entries(&mut |e| listed.push(e.hint.seg))?;
-            listed.sort_unstable();
-            listed.dedup();
+            // One id per segment, not per entry: a multi-TiB index holds tens
+            // of millions of entries over a few thousand segments.
+            let (segs, _peak) = distinct_segments(|f| deps.index.iter_entries(f))?;
+            listed.extend(segs);
             tracing::warn!(
                 segments = listed.len(),
                 "the condemned list does not decode on a volume with a backend: dedup refuses every indexed segment"
@@ -1348,5 +1349,55 @@ impl BlockEngine for Engine {
         let mut s = self.inner.stats.snapshot();
         s.dirty_leaves = self.inner.map.dirty_leaf_count();
         s
+    }
+}
+
+/// The distinct segments `each` visits, and the most ids held at once. The set
+/// grows with the number of segments, never with the number of entries.
+fn distinct_segments(
+    each: impl FnOnce(&mut dyn FnMut(&lunix_iface::index::IndexedChunk)) -> Result<()>,
+) -> Result<(std::collections::BTreeSet<lunix_format::SegId>, usize)> {
+    let mut set = std::collections::BTreeSet::new();
+    let mut peak = 0usize;
+    each(&mut |e| {
+        set.insert(e.hint.seg);
+        peak = peak.max(set.len());
+    })?;
+    Ok((set, peak))
+}
+
+#[cfg(test)]
+mod distinct_tests {
+    use super::distinct_segments;
+    use lunix_format::{ChunkId, Hint, ObjId};
+    use lunix_iface::index::IndexedChunk;
+
+    /// One million entries over three segments: three ids, and never more than
+    /// three held at once.
+    #[test]
+    fn a_million_entries_over_three_segments_hold_three_ids() {
+        let segs: Vec<ObjId> = (1..=3)
+            .map(|c| ObjId::new(1, c).expect("segment id"))
+            .collect();
+        let (set, peak) = distinct_segments(|f| {
+            for i in 0..1_000_000u32 {
+                let mut id = [0u8; 32];
+                id[..4].copy_from_slice(&i.to_be_bytes());
+                let seg = segs[usize::try_from(i % 3).expect("small")];
+                f(&IndexedChunk {
+                    id: ChunkId(id),
+                    hint: Hint {
+                        seg,
+                        off: 0,
+                        clen: 1,
+                    },
+                    condemned: false,
+                });
+            }
+            Ok(())
+        })
+        .expect("collect");
+        assert_eq!(set.len(), 3, "the three segments");
+        assert_eq!(peak, 3, "never more than one id per segment held");
     }
 }
