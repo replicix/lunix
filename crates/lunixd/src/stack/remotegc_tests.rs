@@ -2133,3 +2133,193 @@ fn an_unwritable_scan_stamp_does_not_scan_at_every_poll() {
         std::thread::sleep(Duration::from_millis(20));
     }
 }
+
+/// Counts the warnings that say the `commits/` listing was incomplete.
+struct IncompleteWarns(Arc<std::sync::atomic::AtomicUsize>);
+
+struct MessageHas(bool);
+
+impl tracing::field::Visit for MessageHas {
+    fn record_debug(&mut self, f: &tracing::field::Field, v: &dyn std::fmt::Debug) {
+        if f.name() == "message" && format!("{v:?}").contains("commits/ listing is incomplete") {
+            self.0 = true;
+        }
+    }
+}
+
+impl tracing::Subscriber for IncompleteWarns {
+    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn event(&self, e: &tracing::Event<'_>) {
+        let mut seen = MessageHas(false);
+        e.record(&mut seen);
+        if seen.0 {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+/// Every applied DELETE of a key of `kind` on the bucket (a single or a batch).
+fn applied_deletes(w: &World, kind: crate::testsupport::KeyKind) -> usize {
+    w.bucket
+        .ops()
+        .iter()
+        .filter(|r| r.applied)
+        .map(|r| match r.kind {
+            OpKind::Delete => usize::from(crate::testsupport::KeyKind::of(&r.key) == kind),
+            OpKind::DeleteBatch => r
+                .applied_keys
+                .iter()
+                .filter(|k| crate::testsupport::KeyKind::of(k) == kind)
+                .count(),
+            _ => 0,
+        })
+        .sum()
+}
+
+/// Liveness of the commit GC in a tenure (run gcdel): a backend volume whose
+/// older commits fall below the window and floors has them deleted from the
+/// bucket by the passes of the tenure, next to the segments the overwrites
+/// left dead. The "commits/ listing is incomplete" warning is allowed only for
+/// marks that began before the half was adopted (the first scan runs at arm).
+#[test]
+fn commit_gc_deletes_commits_in_a_tenure() {
+    use lunix_iface::gc::GcControl;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    use crate::testsupport::KeyKind;
+
+    const CHUNK: u64 = 16 << 10;
+    let pumped = |clock: &lunix_iface::clock::ManualClock, f: &mut dyn FnMut()| {
+        let stop = AtomicBool::new(false);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                while !stop.load(Ordering::SeqCst) {
+                    clock.advance(Duration::from_millis(500));
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+            });
+            // Released on a panic too, so the scope can end.
+            struct Stop<'a>(&'a AtomicBool);
+            impl Drop for Stop<'_> {
+                fn drop(&mut self) {
+                    self.0.store(true, Ordering::SeqCst);
+                }
+            }
+            let _guard = Stop(&stop);
+            f();
+        });
+    };
+    let clock = Arc::new(lunix_iface::clock::ManualClock::new(lunix_format::TimeMs(
+        1_000_000,
+    )));
+    let mut world_slot = None;
+    pumped(&clock, &mut || {
+        world_slot = Some(super::super::attach::tests::world_data_on(
+            "gcdel-commits",
+            Some(clock.clone()),
+        ));
+    });
+    let w = world_slot.expect("the world");
+    // One retained FULL: every older commit is below the floors.
+    let probe = probe_volume(&w.tv.voldir, &w.tv.credential()).expect("probe");
+    let meta = probe.unlocked.crypto().meta().clone();
+    let store =
+        lunix_store::LocalVolume::open(&w.tv.voldir, meta, lunix_store::StoreOptions::default())
+            .expect("the volume opens");
+    let mut json = store.volume_json().expect("volume.json");
+    json.retain_last = 1;
+    store
+        .store_volume_json(&json)
+        .expect("volume.json is stored");
+    drop(store);
+
+    // (adopted before the pass, warnings of the pass)
+    let mut passes: Vec<(bool, usize)> = Vec::new();
+    let (mut commits, mut segments) = (0, 0);
+    pumped(&clock, &mut || {
+        let a = attach_backend(request(&w, LeaseMode::Reclaim)).expect("the attach");
+        let half = wait_armed(&a);
+        for round in 0..6u64 {
+            let mut d = crate::testsupport::Driver::new(&a.stack).expect("driver");
+            for c in 0..7u64 {
+                let st = d.write(
+                    0,
+                    c * CHUNK,
+                    &crate::testsupport::payload(100 + round * 10 + c, CHUNK as usize),
+                    true,
+                );
+                assert!(st.is_ok(), "write {c}: {st:?}");
+            }
+            drop(d);
+            a.stack.engine.commit_now(true).expect("cut");
+        }
+        let want = a.stack.engine.tip_view().commit_seq;
+        let t0 = Instant::now();
+        while a
+            .stack
+            .remote
+            .as_ref()
+            .expect("remote")
+            .publish_status()
+            .and_then(|s| s.authority_tip)
+            .is_none_or(|t| t < want)
+        {
+            assert!(
+                t0.elapsed() < Duration::from_secs(60),
+                "the cuts did not reach the bucket"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let t0 = Instant::now();
+        loop {
+            let adopted = half.is_adopted();
+            let n = Arc::new(AtomicUsize::new(0));
+            tracing::subscriber::with_default(IncompleteWarns(Arc::clone(&n)), || {
+                GcControl::run_pass(&*a.stack.engine, false).expect("a pass");
+            });
+            passes.push((adopted, n.load(Ordering::SeqCst)));
+            commits = applied_deletes(&w, KeyKind::Commits);
+            segments = applied_deletes(&w, KeyKind::Segments);
+            if commits > 0 && segments > 0 {
+                // Passes after the deletes: the listing stays complete.
+                for _ in 0..4 {
+                    let n = Arc::new(AtomicUsize::new(0));
+                    tracing::subscriber::with_default(IncompleteWarns(Arc::clone(&n)), || {
+                        GcControl::run_pass(&*a.stack.engine, false).expect("a pass");
+                    });
+                    passes.push((half.is_adopted(), n.load(Ordering::SeqCst)));
+                }
+                break;
+            }
+            assert!(
+                t0.elapsed() < Duration::from_secs(120),
+                "no commit delete in the tenure (commits {commits}, segments {segments}): {passes:?}"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    });
+    assert!(commits > 0, "state exists: a commits/ DELETE");
+    assert!(segments > 0, "state exists: a segments/ DELETE");
+    let adopted: Vec<_> = passes.iter().filter(|(a, _)| *a).collect();
+    assert!(
+        adopted.len() > 1,
+        "state exists: passes after the adoption: {passes:?}"
+    );
+    // The mark of the first pass after the adoption may have started before
+    // it; every later one began after.
+    for (_, warns) in adopted.iter().skip(1) {
+        assert_eq!(
+            *warns, 0,
+            "an incomplete listing after the adoption: {passes:?}"
+        );
+    }
+}
