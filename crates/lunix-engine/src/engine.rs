@@ -616,18 +616,41 @@ impl Engine {
         // list write and the flag, or a manifest fallback, loses a flag the
         // list still names; an extra flag only blocks dedup. A list that
         // cannot be read fails the open: skipping it would leave the window
-        // open unseen. An undecodable list is lost, as the collector reads it
-        // (no delete follows a lost list); it is said once, here.
+        // open unseen.
+        //
+        // An undecodable list is lost, as the collector reads it (no delete
+        // follows a lost list). On a volume with a backend that is not
+        // enough: a DELETE of an earlier life may have landed for a segment
+        // that is still local and indexed, and a dedup hit on it would be
+        // named by the next FULL with nothing on the bucket behind it. So
+        // every indexed segment is flagged: dedup refuses them all (new data
+        // goes to new segments; compaction replaces the old ones over time).
+        // An index that is not whole (lazy) cannot list its segments, so that
+        // open is refused.
         let stored = deps.gc_state.load_condemned()?;
-        if stored
+        let lost = stored
             .as_ref()
-            .is_some_and(|f| lunix_gc::CondemnedList::from_file(f).is_none())
-        {
+            .is_some_and(|f| lunix_gc::CondemnedList::from_file(f).is_none());
+        if lost {
             tracing::warn!(
                 "the condemned list does not decode: it is treated as lost and the next mark rebuilds it"
             );
         }
-        let listed = lunix_gc::condemned::listed_segments(stored.as_ref());
+        let mut listed = lunix_gc::condemned::listed_segments(stored.as_ref());
+        if lost && epoch != lunix_format::Epoch(0) {
+            if deps.index.mode() != lunix_iface::index::IndexMode::Complete {
+                return Err(OpenError::Store(lunix_iface::Error::Refused {
+                    why: "the condemned list does not decode and the index is not whole",
+                }));
+            }
+            deps.index.iter_entries(&mut |e| listed.push(e.hint.seg))?;
+            listed.sort_unstable();
+            listed.dedup();
+            tracing::warn!(
+                segments = listed.len(),
+                "the condemned list does not decode on a volume with a backend: dedup refuses every indexed segment"
+            );
+        }
         if !listed.is_empty() {
             deps.index.mark_condemned_all(&listed)?;
         }

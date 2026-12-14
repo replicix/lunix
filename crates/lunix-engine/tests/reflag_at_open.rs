@@ -83,6 +83,24 @@ fn an_undecodable_list_opens_and_flags_nothing() {
     assert!(r.index.condemned().expect("condemned").is_empty());
 }
 
+/// Review S2: on a volume with a backend an undecodable list is not "nothing
+/// is condemned": a DELETE of an earlier life may have landed for a segment
+/// that is still indexed, so dedup must refuse every indexed segment.
+#[test]
+fn an_undecodable_list_on_a_backend_volume_flags_every_indexed_segment() {
+    let (mut v, seg) = volume_with_a_segment();
+    let mut bad = list_naming(seg);
+    bad.body.truncate(bad.body.len() - 1);
+    store_list(&mut v, &bad);
+    v.authority = Arc::new(lunix_testkit::FakeAuthority::new(1));
+    let r = v.open().map_err(|e| e.0).expect("the open succeeds");
+    assert_eq!(
+        r.index.condemned().expect("condemned"),
+        vec![seg],
+        "the indexed segment is flagged: no dedup hit may name it"
+    );
+}
+
 /// Counts the warn events of its thread (a minimal subscriber: no extra crate).
 struct Warns(Arc<std::sync::atomic::AtomicUsize>);
 
