@@ -2440,7 +2440,9 @@ name = "lunixd"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "clap",
+ "futures",
  "inventory",
  "libc",
  "lunix-cache",
@@ -2461,6 +2463,7 @@ dependencies = [
  "lunix-sync",
  "lunix-testkit",
  "lunix-ublk",
+ "object_store",
  "rustix 1.1.4",
  "serde",
  "serde_json",
