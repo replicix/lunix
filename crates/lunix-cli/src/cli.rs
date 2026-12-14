@@ -282,8 +282,9 @@ pub struct AttachArgs {
     pub allow_unverifiable_fork: bool,
 
     /// Volume with a backend: wait for a held lease or an unreachable bucket
-    /// for DUR (default with no value: the lease ttl plus two clock-skew
-    /// allowances, 110s at the daemon's defaults)
+    /// for DUR (default with no value: 110s, the lease ttl plus two clock-skew
+    /// allowances at the daemon's default settings; the request carries a
+    /// duration only, so give DUR when the daemon is configured otherwise)
     #[arg(
         long,
         value_name = "DUR",

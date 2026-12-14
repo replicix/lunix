@@ -1,0 +1,35 @@
+volume           vol1 (uuid 11111111-2222-3333-4444-555555555555)
+state            attached
+mode             integrity
+size             200 GiB (214748364800 bytes)
+chunk size       64 KiB
+device           /dev/lunix/vol1
+last commit      seq 12, 2026-11-14 10:40:30 UTC
+rollback floor   seq 12, tip abababababababababababababababababababababababababababababababab
+journal          4 KiB of 1 GiB used
+dedup ratio      2.50
+compression      n/a
+reads            0 ops, 0 B
+writes           0 ops, 0 B
+other ops        0 flush, 0 discard, 0 write-zeroes
+chunks           0 total, 0 zero, 0 dedup hits
+commits          0
+space used       0 B of 0 B
+host free        0 B
+space by kind    segments 0 B, cache 0 B, map 0 B, index 0 B, commits 0 B, journal 0 B, headroom 0 B
+bucket lease     held, authority epoch 7, valid for 25 s, holder host-a
+bucket fence     armed
+bucket publish   publishing
+bucket unsynced  3 MiB of at most 64 MiB, oldest 1.5 s
+bucket commits   published cut seq 39, authority tip seq 41
+bucket index     lazy, 12 runs left
+bucket warm      runs, 13 left
+bucket requests  101 get, 102 put, 103 list, 104 head, 105 delete, 6 failed, 8 hedged
+bucket cache     hit ratio 0.88, slab 5 GiB, 9 segments evicted, 10 remote read timeouts, 11 cold read-modify-writes
+bucket eviction  running
+bucket trust     remote state trusted for deletes, outage exposure 2 MiB
+bucket set aside 4 KiB (4096 bytes) of unpublished commits
+remote gc        armed, last scan 90 s ago, 31 deletes sent, 2 ambiguous
+gc uncondemned   3 after a delete was sent, 4 still marked
+gc orphan runs   5 index runs in the bucket have no local file (space no pass of this host frees)
+gc backoffs      6 passes put off by commit reads that failed

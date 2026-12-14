@@ -5,10 +5,10 @@ use std::io::{self, Write};
 use lunix_format::local::FreeFloor;
 use lunix_format::local::OnFull;
 use lunix_iface::ctl::{
-    AttachCase, Attached, BackendAdded, BackendRole, BackendRow, BackendRowState, DetachBody,
-    GcPressure, ImportIndex, ModeApplied, ModeKind, ScanSummary, SpaceBody, SpaceFigures,
-    ThrottleStatus, VolumeCreated, VolumeImported, VolumeMode, VolumeState, VolumeStatusBody,
-    VolumeSummary, VolumeTier,
+    AttachCase, Attached, BackendAdded, BackendRole, BackendRow, BackendRowState, BackendStatus,
+    DetachBody, GcPressure, ImportIndex, IndexState, ModeApplied, ModeKind, RemoteGcStatus,
+    ScanSummary, SpaceBody, SpaceFigures, ThrottleStatus, VolumeCreated, VolumeImported,
+    VolumeMode, VolumeState, VolumeStatusBody, VolumeSummary, VolumeTier,
 };
 use lunix_iface::gc::{GcPassSummary, GcState, GcStatusSnapshot, RefsState};
 use lunix_iface::space::ThrottleState;
@@ -230,7 +230,21 @@ pub fn backend_added(out: &mut dyn Write, name: &str, a: &BackendAdded) -> io::R
         tier_name(a.tier),
         a.epoch,
         if a.evicting { ", evicting" } else { "" }
-    )
+    )?;
+    // The remote half of the collector exists only in a process that attached
+    // with the backend; the bucket keeps what is garbage until then.
+    writeln!(
+        out,
+        "note: the remote garbage collector starts at the next attach; until then the bucket keeps its garbage"
+    )?;
+    if !a.evicting {
+        writeln!(
+            out,
+            "note: {}",
+            lunix_iface::ctl::EvictionStatus::StartsAtNextAttach.text()
+        )?;
+    }
+    Ok(())
 }
 
 fn row_state(s: BackendRowState) -> &'static str {
@@ -457,7 +471,189 @@ pub fn status(out: &mut dyn Write, s: &VolumeStatusBody) -> io::Result<()> {
         )?;
     }
     figures(out, &s.space)?;
-    throttle(out, &s.throttle)
+    throttle(out, &s.throttle)?;
+    if let Some(b) = &s.backend {
+        backend_status(out, b)?;
+    }
+    Ok(())
+}
+
+/// The bucket side of `status`: the lease, the publisher, the index, the
+/// cache, the evictor and the remote half of the collector, one `bucket ...`
+/// line each; the attach note comes first when the volume is not attached.
+fn backend_status(out: &mut dyn Write, b: &BackendStatus) -> io::Result<()> {
+    if let Some(note) = &b.attach_note {
+        kv(out, "bucket", note)?;
+    }
+    let mut lease = format!("{}, authority epoch {}", b.lease.state, b.authority_epoch);
+    if let Some(ms) = b.lease.valid_for_ms {
+        lease.push_str(&format!(", valid for {}", human_ms(ms)));
+    }
+    if let Some(h) = &b.lease.holder {
+        lease.push_str(&format!(", holder {h}"));
+    }
+    kv(out, "bucket lease", &lease)?;
+    if !b.fence.is_empty() {
+        kv(out, "bucket fence", &b.fence)?;
+    }
+    let mut publish = b.publish.state.clone();
+    if let Some(f) = &b.publish.fatal {
+        publish.push_str(&format!(", stopped by: {f}"));
+    }
+    kv(out, "bucket publish", &publish)?;
+    kv(
+        out,
+        "bucket unsynced",
+        &format!(
+            "{} of at most {}, oldest {}",
+            format_bytes(b.unsynced_bytes),
+            format_bytes(b.unsynced_max),
+            human_ms(b.rpo_age_ms)
+        ),
+    )?;
+    kv(
+        out,
+        "bucket commits",
+        &format!(
+            "published cut seq {}, authority tip seq {}",
+            b.published_cut_seq, b.authority_tip
+        ),
+    )?;
+    kv(
+        out,
+        "bucket index",
+        &match b.index_state {
+            IndexState::Complete => "complete".to_owned(),
+            IndexState::Lazy { runs_left } => format!("lazy, {runs_left} runs left"),
+        },
+    )?;
+    kv(
+        out,
+        "bucket warm",
+        &format!("{}, {} left", b.warm.phase, b.warm.left),
+    )?;
+    let r = &b.requests;
+    kv(
+        out,
+        "bucket requests",
+        &format!(
+            "{} get, {} put, {} list, {} head, {} delete, {} failed, {} hedged",
+            r.get, r.put, r.list, r.head, r.delete, r.errors, b.hedges
+        ),
+    )?;
+    kv(
+        out,
+        "bucket cache",
+        &format!(
+            "hit ratio {}, slab {}, {} segments evicted, {} remote read timeouts, {} cold read-modify-writes",
+            b.cache_hit_ratio
+                .map_or_else(|| "n/a".to_owned(), |r| format!("{r:.2}")),
+            format_bytes(b.slab_bytes),
+            b.evicted_segments,
+            b.remote_read_timeouts,
+            b.cold_rmw
+        ),
+    )?;
+    kv(out, "bucket eviction", b.eviction.text())?;
+    kv(
+        out,
+        "bucket trust",
+        &format!(
+            "remote state {}, outage exposure {}",
+            if b.remote_trusted {
+                "trusted for deletes"
+            } else {
+                "not trusted for deletes"
+            },
+            format_bytes(b.outage_exposure)
+        ),
+    )?;
+    if b.set_aside_bytes > 0 {
+        kv(
+            out,
+            "bucket set aside",
+            &format!(
+                "{} of unpublished commits",
+                size_with_bytes(b.set_aside_bytes)
+            ),
+        )?;
+    }
+    remote_gc(out, &b.remote_gc)
+}
+
+/// The remote half of the collector: its state in one line, then one line
+/// for each condition an operator can act on or must know about.
+fn remote_gc(out: &mut dyn Write, g: &RemoteGcStatus) -> io::Result<()> {
+    let state = if g.starts_at_next_attach {
+        "remote gc starts at next attach"
+    } else if g.closed {
+        "closed"
+    } else if g.armed {
+        "armed"
+    } else {
+        "not armed"
+    };
+    let scan = g.scan_age_ms.map_or_else(
+        || "no scan yet".to_owned(),
+        |ms| format!("last scan {} ago", human_ms(ms)),
+    );
+    kv(
+        out,
+        "remote gc",
+        &format!(
+            "{state}, {scan}, {} deletes sent, {} ambiguous",
+            g.sent, g.ambiguous
+        ),
+    )?;
+    if g.compaction_off_until_reattach {
+        kv(
+            out,
+            "gc compaction",
+            "off until the next attach (the remote half closed)",
+        )?;
+    }
+    let closed: Vec<&str> = [
+        (g.kinds_closed, "kind evidence"),
+        (g.heads_closed, "head evidence"),
+        (g.commit_reads_closed, "commit reads"),
+    ]
+    .into_iter()
+    .filter_map(|(c, name)| c.then_some(name))
+    .collect();
+    if !closed.is_empty() {
+        kv(out, "gc closed", &closed.join(", "))?;
+    }
+    if g.uncondemned_after_send > 0 || g.uncondemned_marked > 0 {
+        kv(
+            out,
+            "gc uncondemned",
+            &format!(
+                "{} after a delete was sent, {} still marked",
+                g.uncondemned_after_send, g.uncondemned_marked
+            ),
+        )?;
+    }
+    if g.runs_without_local_file > 0 {
+        kv(
+            out,
+            "gc orphan runs",
+            &format!(
+                "{} index runs in the bucket have no local file (space no pass of this host frees)",
+                g.runs_without_local_file
+            ),
+        )?;
+    }
+    if g.kind_read_backoffs > 0 {
+        kv(
+            out,
+            "gc backoffs",
+            &format!(
+                "{} passes put off by commit reads that failed",
+                g.kind_read_backoffs
+            ),
+        )?;
+    }
+    Ok(())
 }
 
 /// Milliseconds for the throttle line: `850 ms`, `42 s`, `2.4 s`; the long
