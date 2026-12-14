@@ -383,28 +383,37 @@ fn settle(last: Pass, earlier: Vec<Held>) -> Out {
         // Named at the tip this pass read: a real loss.
         last.out.sink.push(f);
     }
-    let mut kept: Vec<Finding> = Vec::new();
+    // One finding per object; its verdict over the rounds is the worst: a
+    // `Lost` in any round stands over a `Race` of another.
+    let mut kept: Vec<(Finding, bool)> = Vec::new();
     for held in earlier {
         for f in held.findings {
-            // The same object lost in several rounds is one finding.
-            if reproduced.contains(&f.object) || kept.iter().any(|k| k.object == f.object) {
+            if reproduced.contains(&f.object) {
                 continue;
             }
-            match verdict(held.tip, &last, live, &f.object) {
-                Verdict::ReadAgain => {}
-                Verdict::Race => kept.push(Finding::new(
-                    code::BUCKET_LIVE_RACE,
-                    f.object.clone(),
-                    format!(
-                        "{} while the owner's lease is live; the tip advanced and no longer names the object (the owner's GC): {}",
-                        f.code, f.message
+            let (finding, lost) = match verdict(held.tip, &last, live, &f.object) {
+                Verdict::ReadAgain => continue,
+                Verdict::Race => (
+                    Finding::new(
+                        code::BUCKET_LIVE_RACE,
+                        f.object.clone(),
+                        format!(
+                            "{} while the owner's lease is live; the tip advanced and no longer names the object (the owner's GC): {}",
+                            f.code, f.message
+                        ),
                     ),
-                )),
-                Verdict::Lost => kept.push(f),
+                    false,
+                ),
+                Verdict::Lost => (f, true),
+            };
+            match kept.iter_mut().find(|(k, _)| k.object == finding.object) {
+                Some(slot) if lost && !slot.1 => *slot = (finding, lost),
+                Some(_) => {}
+                None => kept.push((finding, lost)),
             }
         }
     }
-    for f in kept {
+    for (f, _) in kept {
         last.out.sink.push(f);
     }
     last.out
@@ -633,6 +642,28 @@ mod tests {
         );
         assert!(got.contains(&(code::BUCKET_LIVE_RACE, s(1))), "{got:?}");
         assert_eq!(got.len(), 2, "segment 2 is named and readable now: {got:?}");
+    }
+
+    #[test]
+    fn an_object_lost_in_several_rounds_is_an_error_when_any_round_says_lost() {
+        // Round A (tip 5) can be the owner's GC, round B (tip 6, the tip the
+        // last pass read) cannot: the tip stood still. Either order, `Lost`.
+        let last = || pass_of(6, orphans::Named::of(&[seg(3)], 0..=9), true, &[]);
+        for rounds in [[5, 6], [6, 5]] {
+            let held_rounds = rounds
+                .iter()
+                .map(|&t| held(t, vec![missing(seg(1))]))
+                .collect();
+            let got = codes(&settle(last(), held_rounds));
+            assert_eq!(
+                got,
+                vec![(code::BUCKET_MISSING_OBJECT, s(1))],
+                "rounds read at {rounds:?}"
+            );
+        }
+        // Control: with only the tip-5 round it is the warning.
+        let got = codes(&settle(last(), vec![held(5, vec![missing(seg(1))])]));
+        assert_eq!(got, vec![(code::BUCKET_LIVE_RACE, s(1))]);
     }
 
     #[test]
