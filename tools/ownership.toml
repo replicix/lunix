@@ -1766,4 +1766,9 @@ paths = [
   "crates/lunix-testkit/src/**",
   "crates/lunix-sync/src/reap/scan.rs",
   "crates/lunixd/tests/stack_bucket_lost.rs",
+  # Lead grant 4, run A2: a distinct not-durable exit code and the unhidden
+  # gc --bucket-compare in the help text and its snapshots.
+  "crates/lunix-cli/src/error.rs",
+  "crates/lunix-cli/tests/help.rs",
+  "crates/lunix-cli/tests/snapshots/**",
 ]
