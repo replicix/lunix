@@ -716,6 +716,13 @@ fn cold_and_garbage(a: &BackendAttached, fill: bool) {
 /// failure of a test that uses it with a lease error on a loaded host is this:
 /// rerun it before reading it as a bug. The speed is what gets a 240 s remote
 /// grace past in about a second.
+///
+/// The tests that run on this clock (review m16i F7; a rerun on a lease error
+/// applies to these alone, never as a general policy):
+/// `compaction_after_eviction_publishes_and_survives_a_restart`,
+/// `a_bucket_only_source_is_read_through_the_armed_half`,
+/// `an_unarmed_half_compacts_no_bucket_only_source` and the world builder
+/// `cold_compaction_world` (every test that calls it).
 fn pumped<R>(clock: &ManualClock, step: Duration, f: impl FnOnce() -> R) -> R {
     struct Stop<'a>(&'a std::sync::atomic::AtomicBool);
     impl Drop for Stop<'_> {

@@ -256,6 +256,18 @@ fn one_grace_serves_the_tier_and_the_half() {
         lunix_gc::remote::ports::RemoteHalf::config(&*half).remote_grace(),
         Duration::from_secs(777)
     );
+    let tier = a
+        .stack
+        .remote
+        .as_ref()
+        .expect("remote")
+        .tier()
+        .expect("tier");
+    assert_eq!(
+        tier.remote_grace(),
+        Duration::from_secs(777),
+        "and the tier"
+    );
 }
 
 /// `lunixd`'s `crashpoints` forwards to the cache's (design 4.10): the points
@@ -570,6 +582,7 @@ fn a_hung_admit_does_not_hold_the_stop_past_its_bound() {
     let half = wait_armed(&a);
     wait_adopted(&a, &half);
     let obj = ObjectRef::Segment(SegId::from_raw(4243).expect("an id"));
+    let deletes_before = delete_ops(&w);
     let done = std::sync::atomic::AtomicBool::new(false);
     std::thread::scope(|sc| {
         let mut gate = ReleaseOnDrop(Some(release_tx));
@@ -598,6 +611,16 @@ fn a_hung_admit_does_not_hold_the_stop_past_its_bound() {
         admitter.join().expect("the admit ended");
         stop.join().expect("the stop ended");
     });
+    // Review m16i S4: the admit came back after the stop gave up and tried to
+    // queue its key; the reaper's queue was closed at the give-up, so no
+    // DELETE goes out behind the stop (design 4.7: the reaper does not outlive
+    // the stop).
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(
+        delete_ops(&w),
+        deletes_before,
+        "a late admit's DELETE went out after the stop answered"
+    );
     let sh = a.stack.remote.as_ref().expect("remote").shared();
     assert!(!sh.pre_release_idle(), "idle with an admit inside the half");
     let body = sh.take_outcome().expect("the detach answered");
@@ -700,7 +723,7 @@ fn status_maps_what_the_driver_publishes() {
     assert_eq!(s.evicted_segments, 6);
     assert_eq!(s.remote_read_timeouts, 8);
     assert!(!s.remote_trusted);
-    assert_eq!(s.index_state, IndexState::Lazy { runs_left: 5 });
+    assert_eq!(s.index_state, IndexState::Lazy { runs_left: Some(5) });
     assert_eq!((s.warm.phase.as_str(), s.warm.left), ("segments", 8));
 }
 
@@ -1405,6 +1428,16 @@ fn status_closed_clears_after_a_good_rebuild() {
     let first = half.confirmed_at().expect("adopted");
     flag.store(true, std::sync::atomic::Ordering::SeqCst);
     let t0 = Instant::now();
+    // Offered and not yet adopted: the closed flag stands until the swap (the
+    // workers `status` reports are still the old half's).
+    while !half.offer_pending() {
+        assert!(t0.elapsed() < Duration::from_secs(60), "never offered");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        remote_gc_of(&a).closed,
+        "closed was cleared at the offer, not at the adoption"
+    );
     while half.confirmed_at() == Some(first) {
         assert!(t0.elapsed() < Duration::from_secs(60), "never swapped");
         if half.offer_pending() {
@@ -1415,8 +1448,26 @@ fn status_closed_clears_after_a_good_rebuild() {
         }
         std::thread::sleep(Duration::from_millis(10));
     }
+    // Cleared by the driver's next poll after the swap, not at the offer.
+    let s = status_until(&a, "the half is open again", |s| !s.remote_gc.closed);
+    assert!(!s.remote_gc.compaction_off_until_reattach, "{s:?}");
+    // Review m16i S9: the counters of the real half and the real commit memo
+    // (no wrapper) start at zero after the rebuild: several polls later, with
+    // the collector stepped, the new half is still the standing one.
+    let t1 = Instant::now();
+    while t1.elapsed() < Duration::from_secs(4) {
+        a.stack
+            .engine
+            .commit_now(true)
+            .expect("a cut steps the collector");
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    assert!(!half.offer_pending(), "a counter outlived its half");
     let g = remote_gc_of(&a);
-    assert!(!g.closed && !g.compaction_off_until_reattach, "{g:?}");
+    assert!(
+        !g.closed && !g.heads_closed && !g.commit_reads_closed && !g.kinds_closed,
+        "{g:?}"
+    );
     let names: Vec<String> = events.lines().into_iter().map(|(n, _)| n).collect();
     assert_eq!(
         names.iter().filter(|n| *n == "remote_half_closed").count(),
@@ -1496,7 +1547,9 @@ fn status_counts_listed_runs_with_no_local_file() {
     let sh = a.stack.remote.as_ref().expect("remote").shared();
     let before = scan_on_request(&sh).expect("a scan on request");
     assert!(before.complete, "{before:?}");
-    let base = remote_gc_of(&a).runs_without_local_file;
+    let base = remote_gc_of(&a)
+        .runs_without_local_file
+        .expect("a scan of a whole index counted the runs");
     // A run in the bucket that this host never had.
     let data = a.stack.remote.as_ref().expect("remote").data().clone();
     let key = data
@@ -1510,7 +1563,7 @@ fn status_counts_listed_runs_with_no_local_file() {
     assert_eq!(after.runs, before.runs + 1, "the scan lists the stray run");
     assert_eq!(
         remote_gc_of(&a).runs_without_local_file,
-        base + 1,
+        Some(base + 1),
         "the stray run has no local file"
     );
     assert!(sh.pre_release(Duration::from_secs(20)), "the stop is idle");
@@ -1533,4 +1586,329 @@ fn status_says_whether_the_evictor_runs() {
         "{s:?}"
     );
     assert!(a.stack.remote.as_ref().expect("remote").evictor().is_some());
+}
+
+// ------------------------------------------------ ifix: the review m16i
+
+use crate::bucket::BackendFactory;
+use lunix_iface::gc::{DeleteFence, DeleteReport, RemoteDeleter};
+use lunix_iface::sync::FenceState;
+use lunix_sync::reap::evidence::KEEP;
+
+/// `count` evidence objects of the volume's bucket (names only: the scan
+/// lists them), put before the attach.
+fn put_evidence(w: &World, count: usize) {
+    let be = w
+        .host
+        .open(
+            "main",
+            "s3://test-bucket/vol",
+            crate::bucket::BackendKind::Data,
+            Arc::clone(&w.clock),
+        )
+        .expect("a client")
+        .for_volume(&w.tv.uuid);
+    for pass in 1..=u64::try_from(count).expect("fits") {
+        let key = be
+            .volume_key(&lunix_format::paths::gc_pass(pass).expect("a pass name"))
+            .expect("key");
+        be.put_plain(&key, vec![1u8; 16].into(), lunix_s3::Lane::Bulk)
+            .expect("an evidence object");
+    }
+}
+
+/// Every DELETE the bucket's op log holds (a single or a batch), not a view
+/// of it.
+fn delete_ops(w: &World) -> usize {
+    w.bucket
+        .ops()
+        .iter()
+        .filter(|r| matches!(r.kind, OpKind::Delete | OpKind::DeleteBatch))
+        .count()
+}
+
+/// Waits until the driver traced `step`.
+fn wait_traced(seen: &Mutex<Vec<&'static str>>, step: &str) {
+    let t0 = Instant::now();
+    while !lock(seen).contains(&step) {
+        assert!(
+            t0.elapsed() < Duration::from_secs(60),
+            "the driver never reached {step}: {:?}",
+            lock(seen)
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// A trace hook that records every step and parks the driver at `arm` until
+/// the returned sender is used.
+fn park_at_arm(
+    req: &mut BackendAttach,
+) -> (Arc<Mutex<Vec<&'static str>>>, std::sync::mpsc::Sender<()>) {
+    let seen: Arc<Mutex<Vec<&'static str>>> = Arc::default();
+    let (tx, rx) = std::sync::mpsc::channel::<()>();
+    let (rec, rx) = (Arc::clone(&seen), Mutex::new(Some(rx)));
+    req.half_hooks.trace = Some(Arc::new(move |step, _| {
+        lock(&rec).push(step);
+        if step == "arm" {
+            let parked = lock(&rx).take();
+            if let Some(rx) = parked {
+                // A bounded park: a test that fails must not hang the driver.
+                let _ = rx.recv_timeout(Duration::from_secs(60));
+            }
+        }
+    }));
+    (seen, tx)
+}
+
+/// M1 scenario 1 (keys): the evidence prune reaches the reaper only with
+/// `gc/<pass:016x>` names. Any other key (another directory, `gc/space/`, a
+/// name that is not 16 lower-case hex digits) is refused with the whole batch,
+/// before the reaper sees it.
+#[test]
+fn the_evidence_prune_deletes_only_gc_evidence_names() {
+    struct Rec(Mutex<Vec<String>>);
+    impl RemoteDeleter for Rec {
+        fn delete_batch(
+            &self,
+            _fence: &DeleteFence,
+            keys: &[RemoteKey],
+        ) -> lunix_iface::Result<DeleteReport> {
+            lock(&self.0).extend(keys.iter().map(|k| k.as_str().to_owned()));
+            Ok(DeleteReport::default())
+        }
+    }
+    let inner = Rec(Mutex::default());
+    let guard = EvidenceOnly(&inner);
+    let fence = DeleteFence {
+        epoch: Epoch(1),
+        valid_until: Duration::from_secs(3600),
+    };
+    let key = |s: &str| RemoteKey::new(s).expect("a key");
+    let good = [key("gc/0000000000000001"), key("gc/00000000000000ff")];
+    guard
+        .delete_batch(&fence, &good)
+        .expect("evidence names pass");
+    assert_eq!(lock(&inner.0).len(), 2, "state exists: the names went on");
+    for bad in [
+        "segments/0000000000000001",
+        "commits/0000000000000001",
+        "index/0000000000000001",
+        "gc/space/0000000000000001",
+        "gc/00000000000000FF",
+        "gc/000000000000000g",
+        "gc/1",
+        "gc/0000000000000001/x",
+        "lease",
+    ] {
+        let before = lock(&inner.0).len();
+        let e = guard
+            .delete_batch(&fence, &[good[0].clone(), key(bad)])
+            .expect_err(bad);
+        assert!(matches!(e, Error::Refused { .. }), "{bad}: {e:?}");
+        assert_eq!(
+            lock(&inner.0).len(),
+            before,
+            "{bad}: a batch with a foreign key reached the reaper"
+        );
+    }
+}
+
+/// M1 scenario 2 (fence): with the lease latched off `Live` before the prune
+/// asks for its fence (a rival's commit seen at the slot), the prune sends no
+/// DELETE. The driver parks at `arm`, so the first prune after the arm is the
+/// one that runs under the latch; every DELETE of the op log is counted.
+#[test]
+fn a_fenced_owner_prunes_nothing() {
+    let w = world("i-prune-fence", 0);
+    put_evidence(&w, KEEP + 8);
+    let mut req = request(&w, LeaseMode::Reclaim);
+    let (seen, go) = park_at_arm(&mut req);
+    let a = attach_backend(req).expect("the attach");
+    let sh = a.stack.remote.as_ref().expect("remote").shared();
+    wait_traced(&seen, "arm");
+    let before = delete_ops(&w);
+    sh.authority().note_commit_lost(Epoch(u64::MAX));
+    assert_ne!(
+        AuthorityState::fence(sh.authority()),
+        FenceState::Live,
+        "state exists: the lease is fenced"
+    );
+    go.send(()).expect("the driver is parked");
+    wait_traced(&seen, "prune");
+    // Several polls of the driver later.
+    std::thread::sleep(Duration::from_millis(2_500));
+    assert_eq!(
+        delete_ops(&w),
+        before,
+        "a fenced owner sent a DELETE (the op log counts every kind)"
+    );
+    let listed = w
+        .bucket
+        .image()
+        .objects()
+        .filter(|(k, _)| k.contains("/gc/"))
+        .count();
+    assert!(listed > KEEP, "the evidence is all still there: {listed}");
+}
+
+/// M1 (closed): a reaper whose queue is closed (a dead worker, or the stop)
+/// is not asked to prune at all: the prune is not even attempted.
+#[test]
+fn a_closed_reaper_is_not_asked_to_prune() {
+    let w = world("i-prune-closed", 0);
+    put_evidence(&w, KEEP + 8);
+    let mut req = request(&w, LeaseMode::Reclaim);
+    let (seen, go) = park_at_arm(&mut req);
+    let a = attach_backend(req).expect("the attach");
+    let sh = a.stack.remote.as_ref().expect("remote").shared();
+    wait_traced(&seen, "arm");
+    let before = delete_ops(&w);
+    sh.reapers().pop().expect("the real reaper").close_queue();
+    go.send(()).expect("the driver is parked");
+    let _half = wait_armed(&a);
+    std::thread::sleep(Duration::from_millis(2_500));
+    assert!(
+        !lock(&seen).contains(&"prune"),
+        "the prune was attempted over a closed reaper: {:?}",
+        lock(&seen)
+    );
+    assert_eq!(delete_ops(&w), before, "a DELETE went out");
+}
+
+/// M1 scenario 3 (stop): the driver is inside the prune's DELETE (held at the
+/// bucket) when the detach releases. The stop is not idle, nothing is
+/// released and the answer is `left_to_expire`.
+#[test]
+fn a_held_evidence_delete_leaves_the_lease_to_expire() {
+    let w = world("i-prune-held", 0);
+    put_evidence(&w, KEEP + 8);
+    w.host
+        .store()
+        .script(OpKind::Delete, "gc/", Calls::Every, Fault::Hold);
+    w.host
+        .store()
+        .script(OpKind::DeleteBatch, "", Calls::Every, Fault::Hold);
+    let mut req = request(&w, LeaseMode::Reclaim);
+    req.detach.stop_bound = Duration::from_millis(300);
+    let a = attach_backend(req).expect("the attach");
+    let t0 = Instant::now();
+    while !w
+        .bucket
+        .bucket()
+        .held()
+        .iter()
+        .any(|h| matches!(h.kind, OpKind::Delete | OpKind::DeleteBatch))
+    {
+        assert!(
+            t0.elapsed() < Duration::from_secs(60),
+            "the prune's DELETE was never parked"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    quiesce_release(&a.stack);
+    let sh = a.stack.remote.as_ref().expect("remote").shared();
+    let body = sh.take_outcome().expect("the detach answered");
+    let DetachBody::LeftToExpire { reason, .. } = body else {
+        panic!("{body:?}")
+    };
+    assert!(reason.contains("did not stop idle"), "{reason}");
+    assert!(
+        !lease_released(&a.stack),
+        "a release went out with the prune's DELETE on the wire"
+    );
+    w.host.store().release_all();
+}
+
+/// Review m16i S1: the stop's drain waits for the coordinator a quarter of
+/// what is left of the bound, never more than 2 s.
+#[test]
+fn the_stop_drain_wait_is_a_quarter_of_the_rest_and_capped() {
+    assert_eq!(drain_wait(Duration::ZERO), Duration::ZERO);
+    assert_eq!(drain_wait(Duration::from_secs(4)), Duration::from_secs(1));
+    assert_eq!(drain_wait(Duration::from_secs(8)), Duration::from_secs(2));
+    assert_eq!(drain_wait(Duration::from_secs(3_600)), DRAIN_CAP);
+}
+
+/// M2: what the daemon has no source for is absent, not zero: the request
+/// error count, the RPO age and the outage exposure; and the figures of a
+/// volume whose driver never ran are not ones that read healthy. The index is
+/// reported from the attach on (here a whole one), with no driver.
+#[test]
+fn status_has_no_figure_for_what_it_cannot_know() {
+    let w = world("i-unknown", 0);
+    let mut req = request(&w, LeaseMode::Reclaim);
+    req.half_hooks.disabled = true;
+    let a = attach_backend(req).expect("the attach");
+    let s = backend_status(&a.stack).expect("status");
+    assert_eq!(s.rpo_age_ms, None, "{s:?}");
+    assert_eq!(s.outage_exposure, None, "{s:?}");
+    assert_eq!(s.requests.errors, None, "{s:?}");
+    assert_eq!(
+        s.remote_gc.runs_without_local_file, None,
+        "no scan counted them yet"
+    );
+    assert_eq!(
+        s.index_state,
+        lunix_iface::ctl::IndexState::Complete,
+        "the attach published the index's mode (no driver ran)"
+    );
+    assert_eq!(s.lease.state, "held");
+}
+
+/// `lease_acquired` is written at P2, not at the end of the attach: an attach
+/// that took the lease (and consumed an epoch) and then failed is in the log.
+/// The attach is cancelled the moment the line is written.
+#[test]
+fn a_failed_attach_still_logs_the_lease_it_took() {
+    struct CancelOnLease {
+        lines: Mutex<Vec<String>>,
+        cancel: Arc<std::sync::atomic::AtomicBool>,
+    }
+    impl EventSink for CancelOnLease {
+        fn event(&self, name: &str, _fields: serde_json::Value) {
+            lock(&self.lines).push(name.to_owned());
+            if name == "lease_acquired" {
+                self.cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+    }
+    let w = world("i-lease-line", 0);
+    let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let sink = Arc::new(CancelOnLease {
+        lines: Mutex::default(),
+        cancel: Arc::clone(&cancel),
+    });
+    let mut req = request(&w, LeaseMode::Reclaim);
+    req.events = sink.clone();
+    req.half_hooks.disabled = true;
+    let flag = Arc::clone(&cancel);
+    req.cancel = Arc::new(move || flag.load(std::sync::atomic::Ordering::SeqCst));
+    attach_backend(req).expect_err("the attach is cancelled after the lease was taken");
+    let lines = lock(&sink.lines).clone();
+    assert_eq!(
+        lines.iter().filter(|n| *n == "lease_acquired").count(),
+        1,
+        "the lease and its epoch are in the log: {lines:?}"
+    );
+}
+
+/// Review m16i NIT: a scan stamp that cannot be written does not make every
+/// poll scan again: the instant is kept in memory for the tenure.
+#[test]
+fn an_unwritable_scan_stamp_does_not_scan_at_every_poll() {
+    let w = world("i-stamp", 0);
+    // `store` creates `remote-scan.tmp`: a directory there makes it fail.
+    std::fs::create_dir_all(w.tv.voldir.join("state/gc/remote-scan.tmp")).expect("a blocker");
+    let a = attach_backend(request(&w, LeaseMode::Reclaim)).expect("the attach");
+    let _half = wait_armed(&a);
+    let lists = || w.host.store().calls(OpKind::List, "/commits");
+    let base = lists();
+    assert!(base > 0, "state exists: the tenure scanned");
+    std::thread::sleep(Duration::from_millis(3_500));
+    assert_eq!(
+        lists(),
+        base,
+        "a scan every poll: the stamp that could not be written is forgotten"
+    );
 }

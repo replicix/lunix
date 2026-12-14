@@ -1176,7 +1176,7 @@ later, see the end of this section):
 
 | setting | default | meaning |
 |---|---|---|
-| `gc_remote_grace` | 240 s | grace of an object that may be in the bucket; the delete waits `max(gc_grace, gc_remote_grace)`; must be above zero |
+| `gc_remote_grace` | 240 s | grace of an object that may be in the bucket; the delete waits `max(gc_grace, gc_remote_grace)`; at least 40 s (the data client's longest call, 30 s, plus the 10 s clock-skew allowance); refused at load below that |
 | `gc_remote_scan` | 7 days | longest age of the last full bucket scan before an attach scans again; above zero |
 | `gc_remote_get_rate` | `gc_rate` | bytes per second compaction may GET from the bucket |
 

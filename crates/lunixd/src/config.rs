@@ -202,6 +202,12 @@ pub const EVICT_BATCH_BYTES_MIN: u64 = 2 << 20;
 /// Largest `evict_segment_batch`.
 pub const EVICT_SEGMENT_BATCH_MAX: u64 = 64;
 
+/// The least `gc_remote_grace_ms`: the data client's longest call (30 s) plus
+/// the default clock-skew allowance (10 s). An object a PUT of this host may
+/// still be putting must have landed or failed before the grace ends, and the
+/// lease's clock may differ from the bucket's by the allowance.
+pub const GC_REMOTE_GRACE_FLOOR: Duration = Duration::from_secs(40);
+
 impl Default for RemoteConfig {
     fn default() -> Self {
         Self {
@@ -512,6 +518,18 @@ impl DaemonConfig {
         if delay_set && t.max_delay > self.full_timeout {
             return Err("throttle_max_delay_ms is above full_timeout_ms".into());
         }
+        // At load, not at the first attach: a value the half would refuse (a
+        // zero) or one below the floor fails here with its key's name.
+        if self.remote.gc.grace < GC_REMOTE_GRACE_FLOOR {
+            return Err(format!(
+                "gc_remote_grace_ms is below {} ms (the data call cap plus the clock-skew allowance)",
+                GC_REMOTE_GRACE_FLOOR.as_millis()
+            ));
+        }
+        self.remote
+            .gc
+            .config()
+            .map_err(|e| format!("the gc_remote_* settings: {e}"))?;
         let bound = self.remote.detach_bound()?;
         if self.remote.engine_timeout.is_some_and(|t| t < bound) {
             return Err(format!(
@@ -1301,10 +1319,10 @@ volume_roots = "/a, /b"
         assert_eq!(d.scan, Duration::from_secs(7 * 24 * 3600));
         assert_eq!(d.get_rate, RemoteGetRate::SameAsGc);
         let c = DaemonConfig::parse(
-            "gc_remote_grace_ms = 1500\ngc_remote_scan_ms = 2500\ngc_remote_get_rate = 4096\n",
+            "gc_remote_grace_ms = 45000\ngc_remote_scan_ms = 2500\ngc_remote_get_rate = 4096\n",
         )
         .expect("parses");
-        assert_eq!(c.remote.gc.grace, Duration::from_millis(1500));
+        assert_eq!(c.remote.gc.grace, Duration::from_millis(45_000));
         assert_eq!(c.remote.gc.scan, Duration::from_millis(2500));
         assert_eq!(
             c.remote.gc.get_rate,
@@ -1314,6 +1332,8 @@ volume_roots = "/a, /b"
         assert_eq!(c.remote.gc.get_rate, RemoteGetRate::SameAsGc);
         for bad in [
             "gc_remote_grace_ms = 0",
+            "gc_remote_grace_ms = 1",
+            "gc_remote_grace_ms = 39999",
             "gc_remote_scan_ms = 0",
             "gc_remote_get_rate = 0",
             "gc_remote_get_rate = \"fast\"",
@@ -1322,6 +1342,9 @@ volume_roots = "/a, /b"
         ] {
             assert!(DaemonConfig::parse(bad).is_err(), "{bad}");
         }
+        // The floor itself is allowed (review m16i S10).
+        let at = DaemonConfig::parse("gc_remote_grace_ms = 40000").expect("the floor parses");
+        assert_eq!(at.remote.gc.grace, GC_REMOTE_GRACE_FLOOR);
         // Both halves of the daemon read this one value: the settings are
         // what a config carries into every attach.
         assert!(c.remote.gc.config().is_ok());

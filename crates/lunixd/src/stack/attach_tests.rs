@@ -1380,6 +1380,59 @@ fn the_attach_keeps_the_claim_and_a_confirm_time_not_before_it() {
     assert_eq!(a.claimed.seq(), a.epoch_slot, "the claim is the attach's");
 }
 
+/// Review m16i S6: a round that discarded journal bytes and set no commit
+/// aside writes the line too; a round that discarded nothing writes none.
+#[test]
+fn the_set_aside_line_is_written_for_bytes_alone_or_commits_alone() {
+    use lunix_sync::reconcile::{AsideCommit, Audit as Round, JournalScan};
+    #[derive(Default)]
+    struct Lines(std::sync::Mutex<Vec<(String, serde_json::Value)>>);
+    impl super::super::status::EventSink for Lines {
+        fn event(&self, name: &str, fields: serde_json::Value) {
+            self.0
+                .lock()
+                .expect("lines")
+                .push((name.to_owned(), fields));
+        }
+    }
+    let lines = Lines::default();
+    log_set_aside(&lines, &Round::default());
+    assert!(
+        lines.0.lock().expect("lines").is_empty(),
+        "nothing set aside"
+    );
+    let journal_only = Round {
+        journal: JournalScan {
+            files: 1,
+            bytes: 4_096,
+        },
+        ..Round::default()
+    };
+    log_set_aside(&lines, &journal_only);
+    let commit_only = Round {
+        aside: vec![AsideCommit {
+            seq: CommitSeq(9),
+            bytes: 30,
+        }],
+        ..Round::default()
+    };
+    log_set_aside(&lines, &commit_only);
+    let got = lines.0.lock().expect("lines").clone();
+    assert_eq!(
+        got,
+        vec![
+            (
+                "reconcile_set_aside".to_owned(),
+                serde_json::json!({"bytes": 4096, "commits": 0})
+            ),
+            (
+                "reconcile_set_aside".to_owned(),
+                serde_json::json!({"bytes": 30, "commits": 1})
+            ),
+        ]
+    );
+}
+
 /// M16 Ib item 7: the set-aside figure of an attach counts the journal each
 /// reconcile discarded and every commit it set aside, over all its rounds; the
 /// commit count is what the `reconcile_set_aside` event carries.

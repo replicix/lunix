@@ -88,7 +88,8 @@ struct Figures {
     kinds_closed: bool,
     heads_closed: bool,
     commit_reads_closed: bool,
-    runs_without_local_file: u64,
+    /// `None` until a scan of a whole index counted them.
+    runs_without_local_file: Option<u64>,
     scan_age_ms: Option<u64>,
     stats: RemoteStats,
     publish: PublishFigures,
@@ -138,7 +139,9 @@ impl StatusCell {
     }
 
     /// The index's state and the warm-up's, as the driver read them: `warm`
-    /// is `None` when no warmer exists (the index was whole at the start).
+    /// is `None` when no warmer exists (the index was whole at the start, or
+    /// the warmer has not started yet). Published at the attach and at every
+    /// tick, so a volume that never arms still says what its index is.
     pub(super) fn set_warm(&self, lazy: bool, warm: Option<&WarmStatus>) {
         let (left, phase) = match warm {
             Some(w) => (
@@ -150,11 +153,13 @@ impl StatusCell {
                 .unwrap_or(u64::MAX),
                 warm_word(&w.phase),
             ),
+            // A lazy index with no warmer is not complete: its warm-up has not
+            // started (and nothing says how much is left).
+            None if lazy => (0, "not started"),
             None => (0, "complete"),
         };
-        let runs_left = warm.map_or(0, |w| {
-            u64::try_from(w.runs_total.saturating_sub(w.runs_done)).unwrap_or(u64::MAX)
-        });
+        let runs_left = warm
+            .map(|w| u64::try_from(w.runs_total.saturating_sub(w.runs_done)).unwrap_or(u64::MAX));
         lock(&self.figures).warm = Some(WarmFigures {
             index: if lazy {
                 IndexState::Lazy { runs_left }
@@ -187,8 +192,10 @@ impl StatusCell {
         f.commit_reads_closed = w.commit_reads;
     }
 
-    /// Listed index runs with no local file, as of the last scan.
-    pub(super) fn set_runs_without_local_file(&self, n: u64) {
+    /// Listed index runs with no local file, as of the last scan; `None`
+    /// while the index is lazy (every run not yet fetched would count) or
+    /// before a scan counted them.
+    pub(super) fn set_runs_without_local_file(&self, n: Option<u64>) {
         lock(&self.figures).runs_without_local_file = n;
     }
 
@@ -254,8 +261,9 @@ fn request_counts(s: &BackendStats) -> RequestCounts {
         list: s.requests_of(ReqKind::List),
         head: s.requests_of(ReqKind::Head),
         delete: s.requests_of(ReqKind::Delete),
-        // The client counts no failed call as such: no source.
-        errors: 0,
+        // The client counts no failed call as such: no source, so no figure
+        // (a zero would read as "no errors", review m16i M2).
+        errors: None,
     }
 }
 
@@ -264,6 +272,18 @@ fn fence_word(f: FenceState) -> &'static str {
     match f {
         FenceState::Claiming => "claiming",
         FenceState::Live => "live",
+        FenceState::Fencing { .. } => "fencing",
+        FenceState::Fenced => "fenced",
+    }
+}
+
+/// The lease's own word: `held` only while the lease is `Live` with time left
+/// (review m16i NIT: "held" was also said while fencing and at zero time).
+fn lease_word(f: FenceState, valid_for_ms: Option<u64>) -> &'static str {
+    match f {
+        FenceState::Claiming => "claiming",
+        FenceState::Live if valid_for_ms == Some(0) => "expired",
+        FenceState::Live => "held",
         FenceState::Fencing { .. } => "fencing",
         FenceState::Fenced => "fenced",
     }
@@ -296,7 +316,7 @@ fn remote_gc(f: &Figures, adopted: bool) -> RemoteGcStatus {
 /// `status.backend` of an attached volume: `None` for a volume with no
 /// backend. Reads atomics and the cell only; never the slot mutex (the caller
 /// holds it by `try_lock`), the tier, the publisher or the bucket.
-pub(crate) fn backend_status(stack: &VolumeStack) -> Option<BackendStatus> {
+pub fn backend_status(stack: &VolumeStack) -> Option<BackendStatus> {
     if let Some(remote) = stack.remote.as_ref() {
         let shared = remote.shared();
         let auth = shared.authority();
@@ -308,10 +328,11 @@ pub(crate) fn backend_status(stack: &VolumeStack) -> Option<BackendStatus> {
             .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
         let (tier, warm) = (fig.tier, fig.warm.clone());
         let fenced = fence.is_fenced();
+        let lease_state = lease_word(fence, valid_for);
         return Some(BackendStatus {
             authority_epoch: AuthorityState::epoch(auth).0,
             lease: LeaseStatus {
-                state: if fenced { "fenced" } else { "held" }.to_owned(),
+                state: lease_state.to_owned(),
                 valid_for_ms: valid_for,
                 holder: Some(auth.owner().host.clone()),
             },
@@ -320,7 +341,14 @@ pub(crate) fn backend_status(stack: &VolumeStack) -> Option<BackendStatus> {
             unsynced_max: fig.publish.unsynced_max,
             authority_tip: AuthorityState::authority_tip(auth).map_or(0, |s| s.0),
             published_cut_seq: AuthorityState::published_cut_seq(auth).map_or(0, |w| w.0),
-            index_state: warm.as_ref().map_or(IndexState::Complete, |w| w.index),
+            // No source for either: absent, never a zero that reads healthy.
+            rpo_age_ms: None,
+            outage_exposure: None,
+            // Published at the attach and at every tick; until then the index
+            // is not known to be whole.
+            index_state: warm
+                .as_ref()
+                .map_or(IndexState::Lazy { runs_left: None }, |w| w.index),
             requests: request_counts(&remote.data().stats()),
             hedges: remote.data().stats().hedges_fired(),
             cache_hit_ratio: tier.and_then(|t| t.cache_hit_ratio),
@@ -354,7 +382,7 @@ pub(crate) fn backend_status(stack: &VolumeStack) -> Option<BackendStatus> {
         BackendStatus {
             authority_epoch: AuthorityState::epoch(auth).0,
             lease: LeaseStatus {
-                state: if fence.is_fenced() { "fenced" } else { "held" }.to_owned(),
+                state: lease_word(fence, None).to_owned(),
                 ..LeaseStatus::default()
             },
             fence: fence_word(fence).to_owned(),
@@ -421,6 +449,18 @@ impl ScanDesk {
     /// # Errors
     /// [`ScanAsk`].
     pub fn ask(&self) -> Result<ScanSummary, ScanAsk> {
+        self.ask_until(&|| false)
+    }
+
+    /// As [`ask`](Self::ask), and the wait also ends, `Closed`, when `give_up`
+    /// holds (looked at every 200 ms): a detach that is waiting for the call's
+    /// borrow of the engine must not wait for a driver that is slow to end
+    /// (review m16i S5). The request is withdrawn (or, when the driver took
+    /// it, its answer is dropped), so the desk is free for the next call.
+    ///
+    /// # Errors
+    /// [`ScanAsk`].
+    pub fn ask_until(&self, give_up: &dyn Fn() -> bool) -> Result<ScanSummary, ScanAsk> {
         let mut st = lock(&self.state);
         match *st {
             Desk::Closed => return Err(ScanAsk::Closed),
@@ -438,6 +478,15 @@ impl ScanDesk {
                 }
                 Desk::Closed => return Err(ScanAsk::Closed),
                 Desk::Idle | Desk::Asked | Desk::Running => {
+                    // `give_up` is the caller's own flag: a leaf read, no lock
+                    // of the desk is taken inside it.
+                    if give_up() {
+                        // Idle: the driver's `finish` of a request it took
+                        // answers only a `Running` desk, so a late answer is
+                        // dropped and cannot stick as `Done`.
+                        *st = Desk::Idle;
+                        return Err(ScanAsk::Closed);
+                    }
                     st = self
                         .cv
                         .wait_timeout(st, Duration::from_millis(200))
@@ -518,7 +567,7 @@ mod tests {
             heads: true,
             commit_reads: true,
         });
-        cell.set_runs_without_local_file(23);
+        cell.set_runs_without_local_file(Some(23));
         cell.set_counters(
             RemoteStats {
                 ambiguous: 3,
@@ -545,7 +594,7 @@ mod tests {
         assert_eq!(g.uncondemned_after_send, 7);
         assert_eq!(g.uncondemned_marked, 11);
         assert_eq!(g.kind_read_backoffs, 13);
-        assert_eq!(g.runs_without_local_file, 23);
+        assert_eq!(g.runs_without_local_file, Some(23));
         assert_eq!(g.scan_age_ms, Some(29));
         assert!(!g.starts_at_next_attach);
         // And each flag alone reaches only its own field.
@@ -590,7 +639,7 @@ mod tests {
         };
         c.set_warm(true, Some(&w));
         let f = c.snapshot().warm.expect("warm figures");
-        assert_eq!(f.index, IndexState::Lazy { runs_left: 7 });
+        assert_eq!(f.index, IndexState::Lazy { runs_left: Some(7) });
         assert_eq!(f.phase, "runs");
         assert_eq!(f.left, 7 + 4, "runs and segments left");
         for (phase, word) in [
@@ -601,6 +650,14 @@ mod tests {
         ] {
             assert_eq!(warm_word(&phase), word);
         }
+        // No warmer yet over a lazy index: not complete, and the runs left are
+        // not known (review m16i M2 and NIT).
+        c.set_warm(true, None);
+        let f = c.snapshot().warm.expect("warm figures");
+        assert_eq!(
+            (f.index, f.phase.as_str()),
+            (IndexState::Lazy { runs_left: None }, "not started")
+        );
         // No warmer, and a whole index: complete, nothing left.
         c.set_warm(false, None);
         let f = c.snapshot().warm.expect("warm figures");
@@ -656,6 +713,21 @@ mod tests {
         let (state, why) = publish_words(&PublishState::Stopped(fatal));
         assert_eq!(state, "stopped");
         assert!(why.is_some_and(|w| w.contains('k')));
+    }
+
+    /// The lease says `held` only while it is `Live` with time left.
+    #[test]
+    fn the_lease_word_is_held_only_while_live_with_time_left() {
+        let since = Duration::ZERO;
+        assert_eq!(lease_word(FenceState::Live, Some(1)), "held");
+        assert_eq!(lease_word(FenceState::Live, None), "held");
+        assert_eq!(lease_word(FenceState::Live, Some(0)), "expired");
+        assert_eq!(
+            lease_word(FenceState::Fencing { since }, Some(9)),
+            "fencing"
+        );
+        assert_eq!(lease_word(FenceState::Claiming, None), "claiming");
+        assert_eq!(lease_word(FenceState::Fenced, Some(0)), "fenced");
     }
 
     #[test]
@@ -721,6 +793,50 @@ mod tests {
         assert_eq!(asker.join().expect("asker"), Err(ScanAsk::Closed));
         assert_eq!(desk.ask(), Err(ScanAsk::Closed));
         assert!(desk.is_closed());
+    }
+
+    /// Review m16i S5: an asker whose caller must let go (a detach waits for
+    /// its borrow of the engine) ends `Closed` although the driver took the
+    /// request and never answers; the desk is free again, and the late answer
+    /// of the abandoned request does not stick as a result nobody takes.
+    #[test]
+    fn an_ask_gives_up_when_told_to_and_leaves_the_desk_free() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let desk = Arc::new(ScanDesk::new());
+        let give_up = Arc::new(AtomicBool::new(false));
+        let (d, g) = (Arc::clone(&desk), Arc::clone(&give_up));
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(d.ask_until(&|| g.load(Ordering::SeqCst)));
+        });
+        let t0 = std::time::Instant::now();
+        while !desk.take() {
+            assert!(t0.elapsed() < Duration::from_secs(30), "never asked");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // The driver took the request and is stuck in a bucket call.
+        give_up.store(true, Ordering::SeqCst);
+        let ended = rx
+            .recv_timeout(Duration::from_secs(30))
+            .expect("the ask ended although the driver never answered");
+        assert_eq!(ended, Err(ScanAsk::Closed));
+        // The driver's late answer finds no request to answer.
+        desk.finish(Ok(ScanSummary::default()));
+        // The desk takes the next request, which is answered normally.
+        let d = Arc::clone(&desk);
+        let asker = std::thread::spawn(move || d.ask());
+        let t0 = std::time::Instant::now();
+        while !desk.take() {
+            assert!(t0.elapsed() < Duration::from_secs(30), "never asked again");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let found = ScanSummary {
+            runs: 2,
+            complete: true,
+            ..ScanSummary::default()
+        };
+        desk.finish(Ok(found));
+        assert_eq!(asker.join().expect("asker"), Ok(found));
     }
 
     #[test]

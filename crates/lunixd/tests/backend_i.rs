@@ -325,15 +325,21 @@ fn gc_remote_scan_scans_and_a_detach_ends_the_call() {
         .expect("a stray run");
     let d = Arc::clone(&fx.daemon);
     let call_thread = std::thread::spawn(move || call(&d, gc_req(false, true)));
+    let base = before
+        .remote_gc
+        .runs_without_local_file
+        .expect("a scan of a whole index counted the runs");
     let after = wait_status(&fx, "the stray run is counted", |s| {
-        s.remote_gc.runs_without_local_file > before.remote_gc.runs_without_local_file
+        s.remote_gc.runs_without_local_file > Some(base)
     });
     assert_eq!(
         after.remote_gc.runs_without_local_file,
-        before.remote_gc.runs_without_local_file + 1,
+        Some(base + 1),
         "{after:?}"
     );
-    // The pass that follows the scan waits out its grace: the detach ends it.
+    // The pass that follows the scan waits out its grace: the detach ends it
+    // typed; a pass that was quick enough answers with the scan (both arms
+    // run in practice, so both are checked).
     let r = call(&fx.daemon, detach_req());
     assert!(r.is_ok(), "{r:?}");
     let ended = call_thread.join().expect("the gc call");
@@ -412,29 +418,31 @@ fn the_driver_prunes_old_evidence_beyond_the_keep() {
     }
     let r = call(&fx.daemon, attach_req(|a| a.reclaim = true)).expect("attach with reclaim");
     assert!(matches!(r, Response::Attached(_)), "{r:?}");
-    let evidence_deletes = |fx: &Fx| -> Vec<String> {
-        fx.bucket
-            .deletes()
-            .into_iter()
-            .filter(|k| k.contains("/gc/"))
-            .collect()
-    };
+    // The whole op log, not a view of it (review m16i M1): every DELETE the
+    // bucket ever saw must be one of the 40 oldest `gc/` keys.
+    let all_deletes = |fx: &Fx| -> Vec<String> { fx.bucket.deletes() };
     let t0 = Instant::now();
-    while evidence_deletes(&fx).len() < 40 {
+    while all_deletes(&fx).len() < 40 {
         assert!(
             t0.elapsed() < Duration::from_secs(60),
             "pruned {} of 40",
-            evidence_deletes(&fx).len()
+            all_deletes(&fx).len()
         );
         std::thread::sleep(Duration::from_millis(50));
     }
     // Let a further poll run: nothing more goes.
     std::thread::sleep(Duration::from_millis(2_500));
-    let gone = evidence_deletes(&fx);
+    let gone = all_deletes(&fx);
     assert_eq!(gone.len(), 40, "exactly the excess: {gone:?}");
     let oldest: Vec<String> = (1..=40u64)
         .map(|p| lunix_format::paths::gc_pass(p).expect("name"))
         .collect();
+    for k in &gone {
+        assert!(
+            oldest.iter().any(|name| k.ends_with(&format!("/{name}"))),
+            "a DELETE of a key that is not one of the 40 oldest gc/ objects: {k}"
+        );
+    }
     for name in &oldest {
         assert!(
             gone.iter().any(|k| k.ends_with(name.as_str())),
@@ -709,4 +717,53 @@ fn redaction_no_secret_in_responses_status_audit_or_logs() {
         }
     }
     assert_eq!(SENTINELS.len(), 3, "state exists: the sentinels");
+}
+
+/// Review m16i S7: the free-text paths of a volume that has a bucket carry no
+/// credential: the answer of a scan that failed ("the scan failed: {why}",
+/// from the bucket's own error), the status of the volume, the audit lines the
+/// driver wrote and the log lines (the capture reads the fields of every
+/// event). The bucket is the fault store (403 on the listing): it holds no
+/// credential, so this test proves the paths are reached and read through the
+/// same checks as the failed add of the closed-port test, not that a planted
+/// secret is scrubbed from them; a fatal publisher stop is not forced here (it
+/// needs a lost local object).
+#[test]
+fn redaction_covers_the_driver_text_of_a_backend_volume() {
+    use lunix_s3fault::{Calls, Fault, OpKind};
+    use lunixd::bucket::redact::assert_clean;
+    let cap = capture();
+    let fx = fixture("i-redact-driver");
+    backend_volume(&fx);
+    adopt(&fx);
+    fx.host
+        .store()
+        .script(OpKind::List, "", Calls::Every, Fault::Status(403));
+    let e = call(&fx.daemon, gc_req(false, true)).expect_err("the scan fails");
+    fx.host.store().clear();
+    assert!(
+        e.message.contains("the scan failed"),
+        "state exists: the scan's own text was reached: {e:?}"
+    );
+    let status = format!("{:?}", backend_status_of(&fx.daemon));
+    let r = call(&fx.daemon, detach_req());
+    assert!(r.is_ok(), "{r:?}");
+    let audit = std::fs::read_to_string(fx.scratch.path().join("state").join("audit.log"))
+        .expect("the audit log");
+    assert!(
+        audit.contains("remote_half_armed"),
+        "state exists: the driver's event lines are in the log: {audit}"
+    );
+    let logs = cap.0.lock().unwrap_or_else(|p| p.into_inner()).join("\n");
+    for (what, text) in [
+        ("the scan's answer", format!("{e:?}")),
+        ("status", status),
+        ("audit log", audit),
+        ("log lines", logs),
+    ] {
+        assert_eq!(assert_clean(&text), Ok(()), "a credential in the {what}");
+        for needle in ["AKIDSECRETUSER", "URLSECRETPASSWORD", "URLSECRETSIGNATURE"] {
+            assert!(!text.contains(needle), "{needle} in the {what}");
+        }
+    }
 }

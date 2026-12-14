@@ -270,6 +270,40 @@ fn an_unreachable_bucket_is_typed_and_frees_the_slot() {
     assert!(matches!(r, Response::Attached(_)), "{r:?}");
 }
 
+/// `--wait` with no value (ifix extra): the request carries no duration, the
+/// daemon waits as long as its own default for the volume. A down bucket is
+/// retried, not refused at once as it is with no wait.
+#[test]
+fn an_attach_with_the_default_wait_keeps_trying_a_down_bucket() {
+    let fx = fixture("c-ctl-defwait");
+    fx.host
+        .store()
+        .script(Select::Any, "", Calls::Every, Fault::Status(503));
+    let d = Arc::clone(&fx.daemon);
+    let waiting = std::thread::spawn(move || {
+        call(
+            &d,
+            attach_req(|a| {
+                a.reclaim = true;
+                a.wait_default = true;
+            }),
+        )
+    });
+    // Several polls of the attach (200 ms each): a call that refused at once
+    // would have answered long ago.
+    std::thread::sleep(Duration::from_millis(2_500));
+    assert!(
+        !waiting.is_finished(),
+        "the attach gave up: the default wait was ignored"
+    );
+    fx.host.store().clear();
+    let r = waiting
+        .join()
+        .expect("attach thread")
+        .expect("the attach comes up once the bucket answers");
+    assert!(matches!(r, Response::Attached(_)), "{r:?}");
+}
+
 #[test]
 fn steal_and_reclaim_exclude_each_other() {
     let fx = fixture("c-ctl-both");

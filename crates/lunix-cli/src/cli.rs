@@ -30,6 +30,7 @@ Exit codes:
   8  bucket unreachable
   9  lease held by another host (wait with --wait, or see --steal)
  10  detach --release did not release the lease (left to expire, or fenced)
+ 11  the daemon stopped waiting for a long call, which goes on there (see `lunix status`)
 
 Sizes are digits with an optional K, M, G or T suffix (powers of 1024).
 Secrets are read from a terminal prompt, --passphrase-fd or a key file, never from
@@ -282,18 +283,17 @@ pub struct AttachArgs {
     pub allow_unverifiable_fork: bool,
 
     /// Volume with a backend: wait for a held lease or an unreachable bucket
-    /// for DUR (default with no value: 110s, the lease ttl plus two clock-skew
-    /// allowances at the daemon's default settings; the request carries a
-    /// duration only, so give DUR when the daemon is configured otherwise)
+    /// for DUR (with no value: as long as the daemon's own default for the
+    /// volume, its lease ttl plus two clock-skew allowances)
     #[arg(
         long,
         value_name = "DUR",
         num_args = 0..=1,
         require_equals = true,
         default_missing_value = DEFAULT_WAIT,
-        value_parser = parse_duration_ms,
+        value_parser = parse_wait,
     )]
-    pub wait: Option<u64>,
+    pub wait: Option<WaitArg>,
 
     /// takes a lease that is still live; the other host's unpublished commits are lost when it is fenced, and its in-flight bucket deletes may still land: this voids the delete fence of that host (needs --yes)
     #[arg(long, conflicts_with = "reclaim")]
@@ -308,8 +308,30 @@ pub struct AttachArgs {
     pub yes: bool,
 }
 
-/// What `--wait` alone means, as a duration the parser reads.
-pub const DEFAULT_WAIT: &str = "110s";
+/// What `--wait` alone means: the token the parser reads as "the daemon's
+/// default" (the request carries `wait_default`, no duration).
+pub const DEFAULT_WAIT: &str = "default";
+
+/// The value of `--wait`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WaitArg {
+    /// `--wait` alone (or `--wait=default`): the daemon's default wait.
+    Default,
+    /// `--wait=DUR`, in milliseconds.
+    Ms(u64),
+}
+
+/// `default`, or a duration (`500ms`, `60s`, `5m`, `1h`).
+///
+/// # Errors
+/// A message naming the problem.
+pub fn parse_wait(s: &str) -> Result<WaitArg, String> {
+    if s == DEFAULT_WAIT {
+        Ok(WaitArg::Default)
+    } else {
+        parse_duration_ms(s).map(WaitArg::Ms)
+    }
+}
 
 /// `lunix detach`
 #[derive(Debug, Args)]

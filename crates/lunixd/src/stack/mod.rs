@@ -82,9 +82,9 @@ use lunix_sync::publish::PublishPoints;
 
 pub(crate) use attach::lease_stale_text;
 pub use attach::{
-    attach_backend, chain_ctl, lease_config, newest_local_config, probe_volume, AttachBackendError,
-    AttachProgress, AttachStep, BackendAttach, BackendAttached, LeaseMode, LeaseSetup,
-    LocalBackend, ProgressKind, Remote, VolumeProbe,
+    attach_backend, chain_ctl, default_attach_wait, lease_config, newest_local_config,
+    probe_volume, AttachBackendError, AttachProgress, AttachStep, BackendAttach, BackendAttached,
+    LeaseMode, LeaseSetup, LocalBackend, ProgressKind, Remote, VolumeProbe,
 };
 pub use backendadd::{
     AddCtl, AddOpen, AddRequest, AddRunError, AddState, AddStep, EngineAdd, Switches,
@@ -100,7 +100,7 @@ pub use gcviews::GcViews;
 pub use ladder::{Borrow, Borrows, CompactStep};
 pub use live::StackLiveSet;
 pub use remotegc::{HalfHooks, RemoteGcSettings};
-pub(crate) use status::backend_status;
+pub use status::backend_status;
 pub use status::{EventSink, NoEvents, ScanAsk, ScanDesk, StatusCell};
 pub use switch::{
     AlreadyArmed, GcSegments, SwitchPackStore, SwitchPacks, SwitchSegments, TierSwitches,

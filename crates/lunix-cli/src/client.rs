@@ -86,14 +86,15 @@ impl Client {
 /// How long to wait for the reply to `req`: not at all for the calls whose
 /// duration the daemon bounds itself (`QuiesceAll`; the bucket calls that
 /// leave the daemon's call timeout: `backend add`, `volume import`, `detach`,
-/// and `attach --wait`). Everything else waits `timeout`.
+/// and `attach --wait`, with or without a value). Everything else waits
+/// `timeout`.
 pub fn read_timeout(req: &Request, timeout: Duration) -> Option<Duration> {
     match req {
         Request::QuiesceAll
         | Request::BackendAdd(_)
         | Request::VolumeImport(_)
         | Request::Detach(_) => None,
-        Request::Attach(a) if a.wait_ms.is_some() => None,
+        Request::Attach(a) if a.wait_ms.is_some() || a.wait_default => None,
         _ => Some(timeout),
     }
 }
@@ -161,6 +162,11 @@ mod tests {
             wait_ms: Some(1),
             ..Attach::default()
         };
+        let waiting_default = Attach {
+            name: "v".into(),
+            wait_default: true,
+            ..Attach::default()
+        };
         let plain = Attach {
             name: "v".into(),
             ..Attach::default()
@@ -170,7 +176,8 @@ mod tests {
             ("add", Request::BackendAdd(add)),
             ("import", Request::VolumeImport(import)),
             ("detach", Request::Detach(detach)),
-            ("attach --wait", Request::Attach(waiting)),
+            ("attach --wait=DUR", Request::Attach(waiting)),
+            ("attach --wait", Request::Attach(waiting_default)),
         ] {
             assert_eq!(read_timeout(&req, T), None, "{what}");
         }

@@ -273,8 +273,9 @@ pub enum IndexState {
     Complete,
     /// Runs still being fetched.
     Lazy {
-        /// Runs left to fetch.
-        runs_left: u64,
+        /// Runs left to fetch; absent while no warm-up has counted them yet.
+        #[serde(default)]
+        runs_left: Option<u64>,
     },
 }
 
@@ -304,8 +305,9 @@ pub struct RequestCounts {
     pub head: u64,
     /// DELETEs.
     pub delete: u64,
-    /// Calls that failed.
-    pub errors: u64,
+    /// Calls that failed; absent: the client keeps no such count.
+    #[serde(default)]
+    pub errors: Option<u64>,
 }
 
 /// The publisher.
@@ -347,9 +349,11 @@ pub struct RemoteGcStatus {
     #[serde(default)]
     pub uncondemned_marked: u64,
     /// Index runs the last scan listed that have no local file (space in the
-    /// bucket that no pass of this host will free; never a safety question).
+    /// bucket that no pass of this host will free; never a safety question);
+    /// absent until a scan counted them, and while the index is lazy (every
+    /// run not yet fetched would count).
     #[serde(default)]
-    pub runs_without_local_file: u64,
+    pub runs_without_local_file: Option<u64>,
     /// The remote half is not running in this process and starts at the next
     /// attach (a backend gained by a live add).
     #[serde(default)]
@@ -410,8 +414,10 @@ pub struct BackendStatus {
     pub unsynced_bytes: u64,
     /// The bound on those bytes.
     pub unsynced_max: u64,
-    /// Age of the oldest unpublished commit, milliseconds (saturating).
-    pub rpo_age_ms: u64,
+    /// Age of the oldest unpublished commit, milliseconds (saturating); absent:
+    /// the daemon has no source for it (it is not zero).
+    #[serde(default)]
+    pub rpo_age_ms: Option<u64>,
     /// The authority's tip `commit_seq`.
     pub authority_tip: u64,
     /// The last published cut's `commit_seq`.
@@ -435,8 +441,10 @@ pub struct BackendStatus {
     pub cold_rmw: u64,
     /// The remote state is trusted for deletes.
     pub remote_trusted: bool,
-    /// Bytes at risk of loss in an outage.
-    pub outage_exposure: u64,
+    /// Bytes at risk of loss in an outage; absent: the daemon has no source for
+    /// it (it is not zero).
+    #[serde(default)]
+    pub outage_exposure: Option<u64>,
     /// Bytes set aside by the last reconcile.
     pub set_aside_bytes: u64,
     /// The publisher.

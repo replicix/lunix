@@ -45,7 +45,7 @@ use lunix_gc::remote::packs::{RemotePacks, ScannedPacks};
 use lunix_gc::remote::ports::RemoteHalf;
 use lunix_iface::clock::Clock;
 use lunix_iface::crypto::CommitCodec;
-use lunix_iface::gc::RemoteKey;
+use lunix_iface::gc::{DeleteFence, DeleteReport, RemoteDeleter, RemoteKey};
 use lunix_iface::index::{ChunkIndex, IndexMode};
 use lunix_iface::store::{CommitStore, PackStore, PinSource, VolumeDir};
 use lunix_iface::sync::AuthorityState;
@@ -296,6 +296,9 @@ struct Ctx {
     events: Arc<dyn EventSink>,
     /// The last refresh of the status cell (real time).
     refreshed: Mutex<Option<Instant>>,
+    /// The (real) instant of the last scan whose stamp file could not be
+    /// written; `None` when the stamp stands.
+    unstamped: Mutex<Option<Instant>>,
 }
 
 /// How often the driver refreshes the status cell.
@@ -316,11 +319,17 @@ impl Ctx {
         self.refresh();
     }
 
-    /// Refreshes what only the driver may read: the tier's figures (a tier
-    /// call can wait for a lock, so never the status call) and the index
-    /// warm-up's. Called by the poll loop, once a second, after it armed.
+    /// Refreshes what only the driver may read from the tier: its figures (a
+    /// tier call can wait for a lock, so never the status call). Called by the
+    /// poll loop, once a second, after it armed.
     fn refresh_tier(&self) {
         self.status.set_tier(&self.tier.status());
+    }
+
+    /// The index's mode and the warm-up's, published from the first tick on
+    /// (not only after the half armed: a lazy index warms for a long time and
+    /// a half that never arms must not read as a whole index).
+    fn refresh_warm(&self) {
         let w = lock(&self.warmer).as_ref().map(Warmer::status);
         self.status
             .set_warm(self.index.mode() != IndexMode::Complete, w.as_ref());
@@ -328,6 +337,7 @@ impl Ctx {
 
     /// Refreshes the counters now (the poll loop, once a second).
     fn refresh(&self) {
+        self.refresh_warm();
         let age = match ScanStamp::new(&self.voldir).load() {
             Ok(Some(at)) => Some(self.clock.now().0.saturating_sub(at.0)),
             Ok(None) | Err(_) => None,
@@ -554,6 +564,12 @@ fn run_scan(c: &Ctx, scanner: &Arc<Scanner>) -> Result<(), Stop> {
 /// the bucket that no pass of this host frees (a run is condemned only when
 /// the index knows it), never a safety question; the status says how many.
 fn count_runs_without_local_file(c: &Ctx, scanner: &Scanner) {
+    // A lazy index lists only the runs it fetched: every other listed run
+    // would count, and the figure would be wrong until the warm-up ended.
+    if c.index.mode() != IndexMode::Complete {
+        c.status.set_runs_without_local_file(None);
+        return;
+    }
     let local: std::collections::BTreeSet<lunix_format::RunId> = match c.index.all_runs() {
         Ok(runs) => runs.into_iter().map(|r| r.id).collect(),
         Err(e) => {
@@ -568,13 +584,25 @@ fn count_runs_without_local_file(c: &Ctx, scanner: &Scanner) {
         .filter(|id| !local.contains(id))
         .count();
     c.status
-        .set_runs_without_local_file(u64::try_from(missing).unwrap_or(u64::MAX));
+        .set_runs_without_local_file(Some(u64::try_from(missing).unwrap_or(u64::MAX)));
 }
 
 fn stamp(c: &Ctx) {
-    if let Err(e) = ScanStamp::new(&c.voldir).store(c.clock.now()) {
-        tracing::warn!(error = %e, volume = %c.name, "the scan stamp was not written: the next attach scans again");
+    match ScanStamp::new(&c.voldir).store(c.clock.now()) {
+        Ok(()) => *lock(&c.unstamped) = None,
+        Err(e) => {
+            // Without the file every poll would find the scan due: the
+            // instant of this scan is kept in memory for this tenure.
+            *lock(&c.unstamped) = Some(Instant::now());
+            tracing::warn!(error = %e, volume = %c.name, "the scan stamp was not written: the next attach scans again");
+        }
     }
+}
+
+/// True while a scan whose stamp could not be written is younger than the scan
+/// interval (real time): the poll does not scan again for it.
+fn scanned_unstamped(c: &Ctx) -> bool {
+    lock(&c.unstamped).is_some_and(|at| at.elapsed() < c.settings.scan)
 }
 
 /// Reads every commit the window and the listing name into the memo (4.4): at
@@ -768,6 +796,18 @@ fn register_reaper_stop(c: &Ctx) -> Result<(), Stop> {
     Ok(())
 }
 
+/// The most the stop's drain waits for the coordinator (review m16i S1): the
+/// drain is a convenience (what it does not do the next tenure settles), so a
+/// coordinator held by a compaction must not use up the stop's bound and leave
+/// the shutdown, the joins and the drop proof no time (`NotIdle`, no release).
+const DRAIN_CAP: Duration = Duration::from_secs(2);
+
+/// How long the stop's drain waits for the coordinator when `rest` of the
+/// stop's bound is left: a quarter of it, never more than [`DRAIN_CAP`].
+fn drain_wait(rest: Duration) -> Duration {
+    (rest / 4).min(DRAIN_CAP)
+}
+
 /// The reaper's stop (design 3.2 step 4): no admit reaches the half (the gate
 /// is closed and no admit is inside), every key is settled, and the half and
 /// the reaper are dropped (their workers joined) within `left`. Idle only when
@@ -775,15 +815,24 @@ fn register_reaper_stop(c: &Ctx) -> Result<(), Stop> {
 /// so is a half another thread still held when the bound ended (the drop proof
 /// of `Retired::drop_proven`), and then nothing is released.
 ///
+/// The queues are closed (without a join) as soon as the reapers are idle and
+/// again, with no wait, when the admit gate could not be closed in time: from
+/// then on a late submit or a direct batch (the evidence prune) answers
+/// `Closed`, so no DELETE starts after the stop answered (design 4.7; review
+/// m16i M1, S4). A batch that started before the close is unsettled, and the
+/// second `wait_idle` covers it.
+///
 /// The results of the reaper are handed to the collector before the half goes
 /// (design 3.5 step 4): one drain step through the engine's collector borrow,
 /// while GC is still open (`begin_gc_close` has not run). It sends no DELETE
-/// and starts no mark, and it is bounded by what is left of the stop. A drain
-/// that does not run (the engine is gone or closed, the coordinator stays
-/// held, the map is ahead of the tip) loses nothing that matters: the object
-/// stays in the condemned list, and the next tenure settles it (a 404 of the
-/// segment clears the entry and its mark; a pack or a run that is no longer
-/// listed is dropped from the list for the next scan).
+/// and starts no mark, and its wait for the coordinator is capped at
+/// [`DRAIN_CAP`] and by what is left of the stop. A drain that does not run
+/// (the engine is gone or closed, the coordinator stays held, the map is ahead
+/// of the tip: a stop during a cut; plain writes do not move the map) loses
+/// nothing that matters: the object stays in
+/// the condemned list, and the next tenure settles it (a 404 of the segment
+/// clears the entry and its mark; a pack or a run that is no longer listed is
+/// dropped from the list for the next scan).
 fn stop_reaper(
     list: &Mutex<Vec<Arc<Reaper>>>,
     half: &SwitchHalf,
@@ -800,6 +849,10 @@ fn stop_reaper(
         tracing::warn!(
             "an admit did not leave the remote half within the stop's bound: no release"
         );
+        // The admit may return later and queue its key: the queues refuse it.
+        for r in lock(list).iter() {
+            r.close_queue();
+        }
         return StepEnd::NotIdle;
     }
     let reapers: Vec<Arc<Reaper>> = lock(list).clone();
@@ -809,6 +862,22 @@ fn stop_reaper(
                 pending = r.pending(),
                 "a bucket DELETE did not end within the stop's bound: no release"
             );
+            for r in &reapers {
+                r.close_queue();
+            }
+            return StepEnd::NotIdle;
+        }
+        // Idle: no submit and no direct batch may start from here on, and one
+        // that slipped in between is unsettled and waited for.
+        r.close_queue();
+        if !r.wait_idle(rest()) {
+            tracing::warn!(
+                pending = r.pending(),
+                "a bucket DELETE started at the stop and did not end within its bound: no release"
+            );
+            for r in &reapers {
+                r.close_queue();
+            }
             return StepEnd::NotIdle;
         }
     }
@@ -816,8 +885,15 @@ fn stop_reaper(
     // Every DELETE has settled and none can start (the gate is closed): the
     // results go to the collector now, or the half's drop loses them.
     if let Some(engine) = engine.upgrade() {
-        if let Err(e) = engine.gc_drain_remote(rest()) {
-            tracing::warn!(error = %e, "the remote results were not drained at the stop; the next tenure settles them");
+        match engine.gc_drain_remote(drain_wait(rest())) {
+            Ok(()) => {}
+            // A stop during a cut, or a coordinator held past the drain wait.
+            Err(e @ Error::Busy { .. }) => {
+                tracing::info!(error = %e, "the remote results were not drained at the stop; the next tenure settles them");
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "the remote results were not drained at the stop; the next tenure settles them");
+            }
         }
     }
     // The half goes (its workers join), then every reaper.
@@ -903,6 +979,25 @@ fn wait_idle_sliced(c: &Ctx, r: &Reaper) -> Result<bool, Stop> {
     }
 }
 
+/// Closes the admit gate of the standing half in slices that look at the stop
+/// flag, for at most the stop bound (review m16i NIT: a rebuild waiting for a
+/// hung admit must not outlast a stop of the driver). False: an admit is still
+/// inside when the bound ended.
+fn close_admits_sliced(c: &Ctx) -> Result<bool, Stop> {
+    let started = Instant::now();
+    let bound = c.shared.settings().stop_bound;
+    loop {
+        c.check()?;
+        let left = bound.saturating_sub(started.elapsed());
+        if c.half.close_admits_within(left.min(SLICE)) {
+            return Ok(true);
+        }
+        if left <= SLICE {
+            return Ok(false);
+        }
+    }
+}
+
 /// A rebuild after a worker died: steps 5 and 6 again, then the offer; the
 /// collector's next `adopt_ports` call swaps. The old half's admits close first and its reaper
 /// must be idle and settled, so no result is lost at the swap (RC15).
@@ -920,7 +1015,7 @@ fn rebuild(c: &Ctx, live: &mut Live) -> Result<(), Stop> {
             },
         ));
     }
-    if !c.half.close_admits_within(c.shared.settings().stop_bound) {
+    if !close_admits_sliced(c)? {
         return Err(Stop::Failed(
             "rebuild",
             Error::Refused {
@@ -1000,11 +1095,45 @@ fn rewarm(c: &Ctx, live: &Live) -> bool {
     true
 }
 
+/// True for `gc/<pass:016x>` and nothing else: the one name an evidence prune
+/// may delete. `gc/space/...` and every other directory fail.
+fn is_evidence_key(key: &str) -> bool {
+    key.strip_prefix("gc/").is_some_and(|name| {
+        name.len() == 16 && name.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    })
+}
+
+/// The deleter the evidence prune goes through: the reaper, behind a check that
+/// every key is an evidence name. The prune is a DELETE outside admit, grace and
+/// the marks (design 6, B7), so its keys are confined here and not only by the
+/// helper that builds them (review m16i M1): a key of any other kind is refused
+/// before the reaper sees it.
+struct EvidenceOnly<'a>(&'a dyn RemoteDeleter);
+
+impl RemoteDeleter for EvidenceOnly<'_> {
+    fn delete_batch(
+        &self,
+        fence: &DeleteFence,
+        keys: &[RemoteKey],
+    ) -> lunix_iface::Result<DeleteReport> {
+        if let Some(bad) = keys.iter().find(|k| !is_evidence_key(k.as_str())) {
+            tracing::error!(key = %bad.as_str(), "the evidence prune met a key that is not a gc/ evidence name: nothing is deleted");
+            return Err(Error::Refused {
+                why: "the evidence prune met a key that is not a gc/ evidence name",
+            });
+        }
+        self.0.delete_batch(fence, keys)
+    }
+}
+
 /// RC16: the bucket keeps the newest [`evidence::KEEP`] `gc/` objects; the
 /// oldest beyond that go, [`evidence::PER_PASS`] per call, through the newest
 /// reaper (every check of a delete: fence, `Live`, epoch, time) on this
-/// thread, so the driver's stop proves none is in flight. True while more
-/// remain and the last call made progress: the next poll goes on.
+/// thread, so the driver's stop proves none is in flight: the driver's join
+/// ends only after this call returns, and the reaper's `wait_idle` counts a
+/// direct batch as unsettled while it runs. A closed reaper (a dead worker, or
+/// the stop closed its queue) prunes nothing. True while more remain and the
+/// last call made progress: the next poll goes on.
 fn prune_evidence(c: &Ctx, scanner: &Scanner) -> bool {
     let passes = scanner.view().evidence;
     if passes.len() <= evidence::KEEP {
@@ -1013,6 +1142,12 @@ fn prune_evidence(c: &Ctx, scanner: &Scanner) -> bool {
     let Some(reaper) = lock(&c.reapers).last().cloned() else {
         return false;
     };
+    if reaper.is_closed() {
+        return false;
+    }
+    // A test point: the prune is about to ask for its fence (a name the tenure
+    // never traces, so the order tests are unaffected).
+    c.trace("prune");
     let fence = match c.auth.delete_fence(c.claimed.token()) {
         Ok(f) => f,
         Err(e) => {
@@ -1020,7 +1155,7 @@ fn prune_evidence(c: &Ctx, scanner: &Scanner) -> bool {
             return false;
         }
     };
-    match evidence::prune(&passes, &*reaper, &fence) {
+    match evidence::prune(&passes, &EvidenceOnly(&*reaper), &fence) {
         Ok(p) => {
             for pass in &p.deleted {
                 let key = lunix_format::paths::gc_pass(*pass)
@@ -1080,7 +1215,11 @@ fn run(c: &Ctx) {
         }
         let retired = c.half.take_retired();
         if !retired.is_empty() {
-            // A swap happened: the reapers before the newest went with their
+            // A swap happened: the offered half is the standing one now, so the
+            // half is no longer closed (not at the offer: until the collector
+            // adopted it the old half's workers are the ones `status` reports).
+            c.status.set_closed(false, false);
+            // The reapers before the newest went with their
             // halves. Dropped here, off every mutex (a drop joins the worker).
             let old: Vec<Arc<Reaper>> = {
                 let mut list = lock(&c.reapers);
@@ -1106,7 +1245,7 @@ fn run(c: &Ctx) {
                 Err(Stop::Failed(_, e)) => c.desk.finish(Err(e.to_string())),
             }
         }
-        let waiting = scan_retry_at.is_some_and(|at| Instant::now() < at);
+        let waiting = scan_retry_at.is_some_and(|at| Instant::now() < at) || scanned_unstamped(c);
         match ScanStamp::new(&c.voldir).due(c.clock.now(), c.settings.scan) {
             Ok(true) if !waiting => match run_scan(c, &live.scanner) {
                 Ok(()) => {
@@ -1152,7 +1291,6 @@ fn run(c: &Ctx) {
                 Ok(()) => {
                     failures = 0;
                     closed_reported = false;
-                    c.status.set_closed(false, false);
                 }
                 Err(Stop::Cancelled) => return,
                 Err(Stop::Failed(step, e)) => {
@@ -1162,6 +1300,12 @@ fn run(c: &Ctx) {
                     // (space, not safety).
                     c.status.set_closed(true, failures >= 2);
                     tracing::error!(volume = %c.name, step, error = %e, failures, "the rebuild of the remote half failed");
+                    if failures == 2 {
+                        c.events.event(
+                            "remote_compaction_off",
+                            serde_json::json!({"why": "the remote half could not be rebuilt twice", "until": "the next attach"}),
+                        );
+                    }
                 }
             }
         }
@@ -1285,6 +1429,7 @@ pub(super) fn start_remote_gc(
         desk: Arc::clone(shared.scan_desk()),
         events: s.events,
         refreshed: Mutex::new(None),
+        unstamped: Mutex::new(None),
     });
     let thread_ctx = Arc::clone(&ctx);
     let handle: JoinHandle<()> = std::thread::Builder::new()

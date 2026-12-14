@@ -2113,9 +2113,32 @@ mod lost_results {
         });
     }
 
+    /// How the first tenure of `lose_the_results` ends.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Ending {
+        /// A drop with no stop: nobody drained the results.
+        Dropped,
+        /// The stop drains the results into the collector.
+        DrainAtStop,
+        /// Writes since the last cut (review m16i S3, the common case of a
+        /// detach: the final cut comes after this step). The in-memory map
+        /// moves at a cut, not at a write, so the map is still at the tip and
+        /// the drain runs all the same.
+        DirtyMapAtStop,
+    }
+
     #[test]
     fn a_result_lost_at_the_stop_is_settled_by_the_next_tenure() {
-        lose_the_results(false);
+        lose_the_results(Ending::Dropped);
+    }
+
+    /// Review m16i S3 (F4): a stop with writes since the last cut is idle and
+    /// drains: the reviewer's premise (a dirty map, so `Busy`) does not hold,
+    /// because the map moves at a cut. Only a stop during a cut finds the map
+    /// ahead of the tip, and that case loses nothing (the entries stay listed).
+    #[test]
+    fn a_stop_with_writes_since_the_last_cut_is_idle_and_drains() {
+        lose_the_results(Ending::DirtyMapAtStop);
     }
 
     /// Run Ic (design 3.5 step 4): the same applied DELETEs, but the stop
@@ -2124,10 +2147,10 @@ mod lost_results {
     /// settle them.
     #[test]
     fn a_result_applied_before_the_stop_is_drained_at_the_stop() {
-        lose_the_results(true);
+        lose_the_results(Ending::DrainAtStop);
     }
 
-    fn lose_the_results(drain_at_stop: bool) {
+    fn lose_the_results(ending: Ending) {
         let two = TwoHosts::new("m16h-d1");
         let o = make_origin(&two, CryptoMode::Plain, 16 << 10);
         let (clock, tb) = (two.manual().clone(), two.bucket());
@@ -2169,6 +2192,30 @@ mod lost_results {
             ids.len(),
             "the five objects have five distinct ids: {ids:?}"
         );
+        // 5 and 8 are gaps of the allocator's sequence (review m16i NIT): the
+        // volume holds nothing under them, in the bucket or here.
+        for (what, path, local) in [
+            (
+                "pack 5",
+                paths::map_pack(pack_l),
+                paths::local::map_pack_sealed(pack_l),
+            ),
+            (
+                "run 8",
+                paths::index_run(run_l),
+                paths::local::index_run(run_l),
+            ),
+        ] {
+            let full = be.volume_key(&path).expect("a key").full().to_owned();
+            assert!(
+                !tb.image().objects().any(|(k, _)| k == full),
+                "{what} is in the bucket: it is not a gap"
+            );
+            assert!(
+                !dir.join(&local).exists(),
+                "{what} has a local file: it is not a gap"
+            );
+        }
         let junk = vec![0x5a_u8; 4096];
         let seg_path = |id| paths::segment(id);
         let victims = vec![
@@ -2272,7 +2319,7 @@ mod lost_results {
                 );
             }
         }
-        if drain_at_stop {
+        if ending != Ending::Dropped {
             let deletes = || {
                 tb.ops()
                     .iter()
@@ -2282,6 +2329,15 @@ mod lost_results {
             let before = deletes();
             assert!(before > 0, "state exists: the DELETEs were recorded");
             let sh = a.stack.remote.as_ref().expect("remote").shared();
+            if ending == Ending::DirtyMapAtStop {
+                // A write since the last cut: the map is ahead of the tip.
+                let mut d = Driver::new(&a.stack).expect("driver");
+                let st = d.write(0, 0, &payload(9_001, 16 << 10), false);
+                assert!(st.is_ok(), "the write: {st:?}");
+            }
+            // What the drain must not touch: no pass, no mark.
+            let passes = || a.stack.engine.gc_status_handle().get().stats.passes;
+            let (passes_before, marks_before) = (passes(), sh.half().marks_after());
             open.store(true, Ordering::SeqCst);
             // The bound runs on the manual clock, which `with_clock` moves a
             // second per 2 ms of real time: an hour of it is seconds of real
@@ -2302,6 +2358,16 @@ mod lost_results {
                 }
             }
             assert_eq!(deletes(), before, "the drain sent no DELETE");
+            assert_eq!(
+                passes(),
+                passes_before,
+                "the drain finished or began a pass"
+            );
+            assert_eq!(
+                sh.half().marks_after(),
+                marks_before,
+                "the drain began a mark"
+            );
             assert!(!delete_attempted(&tb.ops(), &tk), "a DELETE of T was sent");
             drop(a);
             return;
@@ -2375,6 +2441,7 @@ mod lost_results {
 /// goes on in the by-hand order.
 mod warmer_start {
     use super::*;
+    use lunix_iface::ctl::IndexState;
     use lunix_s3fault::{Calls, Fault};
 
     #[test]
@@ -2407,6 +2474,23 @@ mod warmer_start {
             .expect("a remote part")
             .shared()
             .half();
+        // Review m16i M2: the driver is parked before arming on a lazy index,
+        // and `status` says so (never `Complete`), with no figure for what it
+        // cannot know and no count of orphan runs (a lazy index would count
+        // every run it has not fetched).
+        let s = lunixd::stack::backend_status(&a.stack).expect("a backend status");
+        assert!(
+            matches!(s.index_state, IndexState::Lazy { .. }),
+            "a lazy index reads {:?} before the half arms",
+            s.index_state
+        );
+        assert!(!s.remote_gc.armed, "state exists: parked before arming");
+        assert_eq!(
+            (s.rpo_age_ms, s.outage_exposure, s.requests.errors),
+            (None, None, None),
+            "figures with no source are absent"
+        );
+        assert_eq!(s.remote_gc.runs_without_local_file, None);
         with_clock(&clock, Duration::from_secs(1), "the warm", || {
             let t0 = Instant::now();
             while a.stack.index.mode() != IndexMode::Complete {
@@ -2418,6 +2502,20 @@ mod warmer_start {
             }
         });
         assert!(!half.is_armed(), "armed over a pass-floor seed that failed");
+        // The driver's tick publishes the whole index while it is parked.
+        let t0 = Instant::now();
+        loop {
+            let s = lunixd::stack::backend_status(&a.stack).expect("a backend status");
+            if s.index_state == IndexState::Complete {
+                break;
+            }
+            assert!(
+                t0.elapsed() < Duration::from_secs(60),
+                "the whole index still reads {:?}",
+                s.index_state
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
         assert!(
             trace.lock().expect("trace").is_empty(),
             "a step ran past the failed seed: {:?}",

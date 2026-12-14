@@ -227,6 +227,9 @@ pub struct AttachOpts {
     /// A volume with a bucket: how long to wait for a held lease or an
     /// unreachable bucket.
     wait: Option<Duration>,
+    /// `--wait` with no value: wait as long as the volume's own lease constants
+    /// say (`default_attach_wait`) when `wait` is not set.
+    wait_default: bool,
     /// The operator asked for `--steal` or `--reclaim`: refused for a volume
     /// with no backend.
     lease_flag: bool,
@@ -275,6 +278,7 @@ impl AttachOpts {
             }),
             allow_unverifiable_fork: a.allow_unverifiable_fork,
             wait: a.wait_ms.map(Duration::from_millis),
+            wait_default: a.wait_default,
             lease_flag: a.steal || a.reclaim,
             lease_mode: if a.steal {
                 LeaseMode::Steal
@@ -556,6 +560,20 @@ impl Daemon {
             tracing::warn!(volume = %name, "a call still holds the engine after the detach; LOCK is released when it ends");
         }
         drop(stack);
+    }
+
+    /// What `attach --wait` with no value waits for `name` (the volume's own
+    /// lease constants). A volume that cannot be read answers with the default
+    /// constants: the attach itself fails at once with the real reason.
+    pub fn attach_default_wait(&self, name: &str) -> Duration {
+        let json = self
+            .entry(name)
+            .ok()
+            .and_then(|e| volume_json_unlocked(Path::new(&e.directory)).ok());
+        let config = json.map_or_else(lunix_sync::lease::LeaseConfig::default, |j| {
+            crate::stack::lease_config(&j)
+        });
+        crate::stack::default_attach_wait(&config)
     }
 
     fn entry(&self, name: &str) -> Result<RegistryEntry, CtlError> {
@@ -1320,8 +1338,13 @@ impl Daemon {
             );
         }
         let (stack, report) = if probe.backend.is_some() {
+            let wait = o.wait.or_else(|| {
+                o.wait_default.then(|| {
+                    crate::stack::default_attach_wait(&crate::stack::lease_config(&probe.json))
+                })
+            });
             let request = self
-                .backend_attach(name, op, probe, o.lease_mode, o.wait, progress)
+                .backend_attach(name, op, probe, o.lease_mode, wait, progress)
                 .map_err(Failed::Plain)?;
             let attached = attach_backend(request).map_err(|e| Failed::Plain(e.ctl()))?;
             let report = BackendReport {
@@ -1964,17 +1987,20 @@ impl Daemon {
         // The scan first, on the remote driver's thread (O8: it is the only
         // one that scans); the pass that follows reads the fresh listing.
         let scan = match remote {
-            Some(desk) => Some(desk.ask().map_err(|e| match e {
-                crate::stack::ScanAsk::Busy => err(
-                    ErrorCode::Busy,
-                    "a remote scan on request is already waiting",
-                ),
-                crate::stack::ScanAsk::Closed => detaching(),
-                crate::stack::ScanAsk::Failed(why) => err(
-                    ErrorCode::Io,
-                    format!("gc --remote-scan: the scan failed: {why}"),
-                ),
-            })?),
+            Some(desk) => Some(
+                desk.ask_until(&|| borrows.is_closed() || self.quiescing.load(Ordering::Acquire))
+                    .map_err(|e| match e {
+                        crate::stack::ScanAsk::Busy => err(
+                            ErrorCode::Busy,
+                            "a remote scan on request is already waiting",
+                        ),
+                        crate::stack::ScanAsk::Closed => detaching(),
+                        crate::stack::ScanAsk::Failed(why) => err(
+                            ErrorCode::Io,
+                            format!("gc --remote-scan: the scan failed: {why}"),
+                        ),
+                    })?,
+            ),
             None => None,
         };
         let started = Instant::now();

@@ -388,7 +388,11 @@ fn attach(
         credential: None,
         on_journal_damage: a.on_journal_damage.map(Into::into),
         allow_unverifiable_fork: a.allow_unverifiable_fork,
-        wait_ms: a.wait,
+        wait_ms: match a.wait {
+            Some(crate::cli::WaitArg::Ms(ms)) => Some(ms),
+            Some(crate::cli::WaitArg::Default) | None => None,
+        },
+        wait_default: a.wait == Some(crate::cli::WaitArg::Default),
         steal: a.steal,
         reclaim: a.reclaim,
         ..Attach::default()

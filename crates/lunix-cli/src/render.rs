@@ -508,7 +508,8 @@ fn backend_status(out: &mut dyn Write, b: &BackendStatus) -> io::Result<()> {
             "{} of at most {}, oldest {}",
             format_bytes(b.unsynced_bytes),
             format_bytes(b.unsynced_max),
-            human_ms(b.rpo_age_ms)
+            // Absent is "n/a", never a zero that reads as "nothing unpublished".
+            b.rpo_age_ms.map_or_else(|| "n/a".to_owned(), human_ms)
         ),
     )?;
     kv(
@@ -524,7 +525,8 @@ fn backend_status(out: &mut dyn Write, b: &BackendStatus) -> io::Result<()> {
         "bucket index",
         &match b.index_state {
             IndexState::Complete => "complete".to_owned(),
-            IndexState::Lazy { runs_left } => format!("lazy, {runs_left} runs left"),
+            IndexState::Lazy { runs_left: Some(n) } => format!("lazy, {n} runs left"),
+            IndexState::Lazy { runs_left: None } => "lazy, runs left not counted yet".to_owned(),
         },
     )?;
     kv(
@@ -538,7 +540,13 @@ fn backend_status(out: &mut dyn Write, b: &BackendStatus) -> io::Result<()> {
         "bucket requests",
         &format!(
             "{} get, {} put, {} list, {} head, {} delete, {} failed, {} hedged",
-            r.get, r.put, r.list, r.head, r.delete, r.errors, b.hedges
+            r.get,
+            r.put,
+            r.list,
+            r.head,
+            r.delete,
+            r.errors.map_or_else(|| "n/a".to_owned(), |n| n.to_string()),
+            b.hedges
         ),
     )?;
     kv(
@@ -565,7 +573,8 @@ fn backend_status(out: &mut dyn Write, b: &BackendStatus) -> io::Result<()> {
             } else {
                 "not trusted for deletes"
             },
-            format_bytes(b.outage_exposure)
+            b.outage_exposure
+                .map_or_else(|| "n/a".to_owned(), format_bytes)
         ),
     )?;
     if b.set_aside_bytes > 0 {
@@ -633,13 +642,13 @@ fn remote_gc(out: &mut dyn Write, g: &RemoteGcStatus) -> io::Result<()> {
             ),
         )?;
     }
-    if g.runs_without_local_file > 0 {
+    // Absent (not counted yet, or the index is lazy) says nothing.
+    if let Some(n) = g.runs_without_local_file.filter(|n| *n > 0) {
         kv(
             out,
             "gc orphan runs",
             &format!(
-                "{} index runs in the bucket have no local file (space no pass of this host frees)",
-                g.runs_without_local_file
+                "{n} index runs in the bucket have no local file (space no pass of this host frees)"
             ),
         )?;
     }

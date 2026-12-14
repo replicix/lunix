@@ -259,6 +259,11 @@ pub struct Attach {
     /// an unreachable bucket (none when absent).
     #[serde(default)]
     pub wait_ms: Option<u64>,
+    /// Backend volume: wait for the daemon's configured default (the lease ttl
+    /// plus the clock-skew allowances it runs with), as `--wait` with no value
+    /// asks. Ignored when `wait_ms` is set.
+    #[serde(default)]
+    pub wait_default: bool,
     /// Backend volume: take the lease from a live holder. Audited.
     #[serde(default)]
     pub steal: bool,
@@ -521,6 +526,11 @@ pub enum ErrorCode {
     ClockSkew,
     /// A bug or an unclassified failure (exit 1).
     Internal,
+    /// A long call outlived the daemon's reply bound for it. The call is not
+    /// cancelled and not failed: it goes on in the daemon and ends on its own
+    /// bounds (`volume_status` shows it); its result, a detach's lease
+    /// hand-off included, is not known to the caller (exit 11).
+    StillRunning,
     /// A code a newer daemon sent that this client does not know (exit 1).
     #[serde(other)]
     Unknown,
@@ -531,7 +541,7 @@ impl ErrorCode {
     /// space, 6 downgrade, wrong key, rollback or fork, 7 journal damage, 2
     /// usage, 1 anything else. Bucket codes: `unsupported`, `backend_not_configured`
     /// and `clock_skew` 2, `lease_stale` and `epoch_below_pin` 6,
-    /// `bucket_unreachable` 8, `lease_held` 9.
+    /// `bucket_unreachable` 8, `lease_held` 9, `still_running` 11.
     pub fn exit_code(self) -> u8 {
         match self {
             Self::Busy => 3,
@@ -548,6 +558,7 @@ impl ErrorCode {
             Self::BucketUnreachable => 8,
             Self::LeaseHeld => 9,
             Self::Invalid | Self::Unsupported | Self::BackendNotConfigured | Self::ClockSkew => 2,
+            Self::StillRunning => 11,
             Self::Io | Self::Internal | Self::Unknown => 1,
         }
     }

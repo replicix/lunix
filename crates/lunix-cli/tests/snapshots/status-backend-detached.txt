@@ -21,14 +21,14 @@ bucket           attach needed: bucket unreachable
 bucket lease     none, authority epoch 7
 bucket fence     armed
 bucket publish   publishing, stopped by: lease lost
-bucket unsynced  3 MiB of at most 64 MiB, oldest 1.5 s
+bucket unsynced  3 MiB of at most 64 MiB, oldest n/a
 bucket commits   published cut seq 39, authority tip seq 41
-bucket index     complete
+bucket index     lazy, runs left not counted yet
 bucket warm      runs, 13 left
-bucket requests  101 get, 102 put, 103 list, 104 head, 105 delete, 6 failed, 8 hedged
+bucket requests  101 get, 102 put, 103 list, 104 head, 105 delete, n/a failed, 8 hedged
 bucket cache     hit ratio n/a, slab 5 GiB, 9 segments evicted, 10 remote read timeouts, 11 cold read-modify-writes
 bucket eviction  no evictor: condemned list
-bucket trust     remote state not trusted for deletes, outage exposure 2 MiB
+bucket trust     remote state not trusted for deletes, outage exposure n/a
 remote gc        remote gc starts at next attach, no scan yet, 0 deletes sent, 0 ambiguous
 gc compaction    off until the next attach (the remote half closed)
 gc closed        kind evidence, head evidence, commit reads

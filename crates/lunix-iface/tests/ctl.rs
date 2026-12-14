@@ -114,6 +114,7 @@ fn attach() -> impl Strategy<Value = Attach> {
             any::<bool>(),
             any::<bool>(),
             any::<bool>(),
+            any::<bool>(),
         ),
     )
         .prop_map(
@@ -126,7 +127,7 @@ fn attach() -> impl Strategy<Value = Attach> {
                 credential,
                 on_journal_damage,
                 allow_unverifiable_fork,
-                (wait_ms, steal, reclaim, floor_override),
+                (wait_ms, wait_default, steal, reclaim, floor_override),
             )| Attach {
                 name,
                 queues,
@@ -137,6 +138,7 @@ fn attach() -> impl Strategy<Value = Attach> {
                 on_journal_damage,
                 allow_unverifiable_fork,
                 wait_ms,
+                wait_default,
                 steal,
                 reclaim,
                 floor_override,

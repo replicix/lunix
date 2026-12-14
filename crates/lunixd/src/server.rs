@@ -193,26 +193,38 @@ pub fn is_long_call(call: &lunix_iface::ctl::Request) -> bool {
 /// client's hang-up ends the wait (a gc pass, which lasts at least its grace
 /// and ends on a detach or a quiesce).
 ///
-/// The own bounds: an attach, its `--wait`; a detach, the engine-quiesce
+/// The own bounds: an attach, its `--wait` (or the default one) and the
+/// drain of a backlog (`detach_publish_timeout`); a detach, the engine-quiesce
 /// watchdog (the larger of the explicit `timeouts.engine_ms` and the detach
 /// bound, which the config check keeps in step); a backend add, its hold
-/// budget and retry backoffs; an import, none of its own (every call it makes
-/// is bounded by the client's caps), so the margin alone.
+/// budget and retry backoffs; an import, none (its length grows with the
+/// volume): `None`, only the client's hang-up ends the wait.
 pub fn reply_bound(
     call: &lunix_iface::ctl::Request,
     cfg: &crate::config::DaemonConfig,
+    default_wait: &dyn Fn(&str) -> Duration,
 ) -> Option<Duration> {
     use lunix_iface::ctl::Request;
     let margin = cfg.call_timeout;
     let own = match call {
         Request::Gc(g) if !g.dry_run => return None,
-        Request::Attach(a) => a.wait_ms.map_or(Duration::ZERO, Duration::from_millis),
+        // The wait for a lease or a bucket, then the drain of a backlog the
+        // reconcile may need (`detach_publish_timeout`, the attach's
+        // `drain_bound`), then the margin.
+        Request::Attach(a) => match (a.wait_ms, a.wait_default) {
+            (Some(ms), _) => Duration::from_millis(ms),
+            (None, true) => default_wait(&a.name),
+            (None, false) => Duration::ZERO,
+        }
+        .saturating_add(cfg.remote.detach_publish_timeout),
         Request::Detach(_) => {
             let bound = cfg.remote.detach_bound().unwrap_or(Duration::MAX);
             cfg.remote.engine_timeout.map_or(bound, |t| t.max(bound))
         }
         Request::BackendAdd(_) => crate::daemon::add_own_bound(cfg.full_timeout),
-        Request::VolumeImport(_) => Duration::ZERO,
+        // An import's length grows with the volume and has no bound of its own:
+        // only the client's hang-up ends the wait (`run_call` watches it).
+        Request::VolumeImport(_) => return None,
         Request::Gc(_)
         | Request::Ping
         | Request::VolumeCreate(_)
@@ -291,10 +303,14 @@ fn run_call(
         return daemon.handle(peer, frame.call);
     }
     // A long call (`is_long_call`) leaves the ordinary timeout for its own
-    // bound plus a margin (`reply_bound`). A call past its bound gets an error
-    // reply and goes on in the daemon, which is bounded and ends on a quiesce;
-    // this thread also stops waiting when the client hangs up.
-    let bound = reply_bound(&frame.call, daemon.config());
+    // bound plus a margin (`reply_bound`). A call past its bound gets the typed
+    // `still_running` error (not `internal`: a script must not read it as a
+    // failure, the call may complete) and goes on in the daemon, which is
+    // bounded and ends on a quiesce; this thread also stops waiting when the
+    // client hangs up.
+    let bound = reply_bound(&frame.call, daemon.config(), &|n| {
+        daemon.attach_default_wait(n)
+    });
     let long = is_long_call(&frame.call);
     let (tx, rx) = mpsc::channel();
     let d = Arc::clone(daemon);
@@ -315,13 +331,10 @@ fn run_call(
     match wait_reply(&rx, bound, long, &|| peer_gone(stream)) {
         Waited::Reply(r) => r,
         Waited::TimedOut => (
-            Err(CtlError::new(
-                ErrorCode::Internal,
-                format!(
-                    "the call did not finish within {} ms; it may still complete",
-                    bound.map_or(0, |b| b.as_millis())
-                ),
-            )),
+            Err(still_running(&format!(
+                "the call did not finish within {} ms",
+                bound.map_or(0, |b| b.as_millis())
+            ))),
             After::Continue,
         ),
         Waited::Died => (
@@ -331,14 +344,18 @@ fn run_call(
             )),
             After::Continue,
         ),
-        Waited::PeerGone => (
-            Err(CtlError::new(
-                ErrorCode::Internal,
-                "the client hung up; the call goes on in the daemon",
-            )),
-            After::Continue,
-        ),
+        Waited::PeerGone => (Err(still_running("the client hung up")), After::Continue),
     }
+}
+
+/// The answer for a call the daemon stopped waiting for. The call is neither
+/// cancelled nor failed: a detach may still release its lease, an attach may
+/// still come up. `volume_status` shows how far it is.
+fn still_running(why: &str) -> CtlError {
+    CtlError::new(
+        ErrorCode::StillRunning,
+        format!("{why}; the call is still running in the daemon and may complete (see volume status); its result is not known here"),
+    )
 }
 
 /// How often a call without a timeout checks that its client is still there.
@@ -539,28 +556,35 @@ mod tests {
     fn long_calls_have_a_reply_bound_from_their_own_bound() {
         let c = cfg();
         let margin = c.call_timeout;
+        // An attach also waits for the drain of a backlog (`drain_bound`).
+        let drain = c.remote.detach_publish_timeout;
+        let none = |_: &str| Duration::ZERO;
         let attach = |wait_ms| {
             Request::Attach(Attach {
                 wait_ms,
                 ..Attach::default()
             })
         };
-        assert_eq!(reply_bound(&attach(None), &c), Some(margin));
         assert_eq!(
-            reply_bound(&attach(Some(3_600_000)), &c),
-            Some(margin + Duration::from_secs(3600)),
+            reply_bound(&attach(None), &c, &none),
+            Some(margin + drain),
+            "the drain of a backlog is inside the attach's bound"
+        );
+        assert_eq!(
+            reply_bound(&attach(Some(3_600_000)), &c, &none),
+            Some(margin + drain + Duration::from_secs(3600)),
             "an hour of --wait outlives the ordinary timeout"
         );
         // Detach: the 245 s detach bound of the defaults, then more with an
         // explicit engine timeout above it, never less.
         assert_eq!(
-            reply_bound(&Request::Detach(Detach::from(name())), &c),
+            reply_bound(&Request::Detach(Detach::from(name())), &c, &none),
             Some(margin + Duration::from_secs(245))
         );
         let mut big = cfg();
         big.remote.engine_timeout = Some(Duration::from_secs(900));
         assert_eq!(
-            reply_bound(&Request::Detach(Detach::from(name())), &big),
+            reply_bound(&Request::Detach(Detach::from(name())), &big, &none),
             Some(margin + Duration::from_secs(900))
         );
         // The add: half the full timeout plus 1 + 2 + 4 s of backoff.
@@ -574,7 +598,7 @@ mod tests {
             accept_warnings: false,
         });
         assert_eq!(
-            reply_bound(&add, &c),
+            reply_bound(&add, &c, &none),
             Some(margin + c.full_timeout / 2 + Duration::from_secs(7))
         );
         let import = Request::VolumeImport(VolumeImport {
@@ -585,7 +609,36 @@ mod tests {
             credential: None,
             force: false,
         });
-        assert_eq!(reply_bound(&import, &c), Some(margin));
+        assert_eq!(
+            reply_bound(&import, &c, &none),
+            None,
+            "an import has no bound of its own: the peer watch only"
+        );
+        // `--wait` with no value: the volume's own default wait, asked by name.
+        let default = |n: &str| {
+            assert_eq!(n, "v", "the volume's name is asked");
+            Duration::from_secs(110)
+        };
+        let waiting_default = Request::Attach(Attach {
+            name: "v".into(),
+            wait_default: true,
+            ..Attach::default()
+        });
+        assert_eq!(
+            reply_bound(&waiting_default, &c, &default),
+            Some(margin + drain + Duration::from_secs(110))
+        );
+        // An explicit `--wait` wins over the default.
+        let both = Request::Attach(Attach {
+            name: "v".into(),
+            wait_ms: Some(5_000),
+            wait_default: true,
+            ..Attach::default()
+        });
+        assert_eq!(
+            reply_bound(&both, &c, &default),
+            Some(margin + drain + Duration::from_secs(5))
+        );
         let gc = |dry_run| {
             Request::Gc(GcRequest {
                 name: "v".into(),
@@ -593,13 +646,23 @@ mod tests {
                 remote_scan: false,
             })
         };
-        assert_eq!(reply_bound(&gc(false), &c), None);
-        assert_eq!(reply_bound(&gc(true), &c), Some(margin));
-        assert_eq!(reply_bound(&Request::Ping, &c), Some(margin));
+        assert_eq!(reply_bound(&gc(false), &c, &none), None);
+        assert_eq!(reply_bound(&gc(true), &c, &none), Some(margin));
+        assert_eq!(reply_bound(&Request::Ping, &c, &none), Some(margin));
         // Every call that is long has a bound, bar the gc pass.
-        for r in [&attach(None), &add, &import] {
-            assert!(is_long_call(r) && reply_bound(r, &c).is_some());
+        for r in [&attach(None), &add] {
+            assert!(is_long_call(r) && reply_bound(r, &c, &none).is_some());
         }
+    }
+
+    /// A call the daemon stops waiting for answers `still_running`, never
+    /// `internal`: a script must not read it as a failed call (review m16i S8).
+    #[test]
+    fn a_call_past_its_bound_is_still_running_not_internal() {
+        let e = super::still_running("the call did not finish within 5 ms");
+        assert_eq!(e.code, lunix_iface::ctl::ErrorCode::StillRunning);
+        assert_eq!(e.code.exit_code(), 11);
+        assert!(e.message.contains("still running"), "{}", e.message);
     }
 
     /// A call that never answers ends at its bound, and a long call whose

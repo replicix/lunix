@@ -598,6 +598,15 @@ pub fn lease_config(json: &VolumeJson) -> LeaseConfig {
     }
 }
 
+/// What `attach --wait` with no value waits: the lease's ttl plus two
+/// clock-skew allowances, the time a dead holder's lease takes to be taken
+/// over, with the volume's own constants.
+pub fn default_attach_wait(config: &LeaseConfig) -> Duration {
+    config
+        .ttl
+        .saturating_add(config.skew_allowance.saturating_mul(2))
+}
+
 /// What one attach is given.
 pub struct BackendAttach {
     /// The open's settings (credential, queues, tweaks), without the remote
@@ -1076,6 +1085,20 @@ impl AttachHost for BackendHost<'_> {
                     // Kept at once: a renewer that fails to start is still a
                     // lease this host holds, and the teardown must see it.
                     self.auth = Some(auth.clone());
+                    // At P2, not at the end of the attach: an attach that took
+                    // the lease and consumed an epoch and then failed is in the
+                    // log too.
+                    self.p.events.event(
+                        "lease_acquired",
+                        serde_json::json!({
+                            "mode": match self.p.mode {
+                                LeaseMode::Normal => "normal",
+                                LeaseMode::Steal => "steal",
+                                LeaseMode::Reclaim => "reclaim",
+                            },
+                            "epoch": AuthorityState::epoch(&auth).0,
+                        }),
+                    );
                     auth.start_renewer()
                         .map_err(|e| ReconcileError::Lease(AcquireError::Store(e)))?;
                     return Ok(auth);
@@ -1100,6 +1123,12 @@ impl AttachHost for BackendHost<'_> {
                 Err(e) => return Err(ReconcileError::Lease(e)),
             }
         }
+    }
+
+    fn offline_done(&mut self, audit: &lunix_sync::reconcile::Audit) {
+        // Written when the round ends, so an attach that fails later (T1) still
+        // leaves the line (design 3.4 P3).
+        log_set_aside(&*self.p.events, audit);
     }
 
     fn quiesce(&mut self) -> Result<(), ReconcileError> {
@@ -1460,14 +1489,15 @@ fn finish(
         host.teardown();
         return Err(AttachBackendError::Unrenewable(fence));
     }
-    let (set_aside_bytes, set_aside_commits) = set_aside_totals(&audits);
+    let (set_aside_bytes, _) = set_aside_totals(&audits);
     if let Some(r) = stack.remote.as_ref() {
-        r.shared().status().set_set_aside(set_aside_bytes);
-    }
-    if set_aside_commits > 0 {
-        host.p.events.event(
-            "reconcile_set_aside",
-            serde_json::json!({"bytes": set_aside_bytes, "commits": set_aside_commits}),
+        let shared = r.shared();
+        let status = shared.status();
+        status.set_set_aside(set_aside_bytes);
+        // The index's mode from the attach on, not from the half's arming.
+        status.set_warm(
+            stack.index.mode() != lunix_iface::index::IndexMode::Complete,
+            None,
         );
     }
     // After the attach: the readahead, then the evictor. A start that fails
@@ -1491,17 +1521,6 @@ fn finish(
         case = ?case,
         "attached with the bucket's lease"
     );
-    host.p.events.event(
-        "lease_acquired",
-        serde_json::json!({
-            "mode": match host.p.mode {
-                LeaseMode::Normal => "normal",
-                LeaseMode::Steal => "steal",
-                LeaseMode::Reclaim => "reclaim",
-            },
-            "epoch": AuthorityState::epoch(&auth).0,
-        }),
-    );
     Ok(BackendAttached {
         stack,
         lease_epoch: AuthorityState::epoch(&auth).0,
@@ -1512,6 +1531,19 @@ fn finish(
         claimed,
         confirmed_at,
     })
+}
+
+/// The `reconcile_set_aside` line of one offline round. A round that discarded
+/// journal bytes and set no commit aside is as much a loss as one that did, so
+/// either one writes it (review m16i S6).
+pub(crate) fn log_set_aside(events: &dyn EventSink, audit: &lunix_sync::reconcile::Audit) {
+    let (bytes, commits) = set_aside_totals(std::slice::from_ref(audit));
+    if bytes > 0 || commits > 0 {
+        events.event(
+            "reconcile_set_aside",
+            serde_json::json!({"bytes": bytes, "commits": commits}),
+        );
+    }
 }
 
 /// What the reconciles of an attach set aside: the bytes (the journal they

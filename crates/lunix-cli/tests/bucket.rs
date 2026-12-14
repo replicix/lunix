@@ -61,11 +61,15 @@ fn attach_requests(env: &Env) -> Vec<Attach> {
 
 #[test]
 fn attach_wait_steal_reclaim_reach_the_request() {
-    for (args, wait, steal, reclaim) in [
-        (vec!["attach", "vol1"], None, false, false),
+    // `--wait` alone asks for the daemon's own default (`wait_default`), it
+    // does not carry a duration the CLI made up.
+    for (args, wait, wait_default, steal, reclaim) in [
+        (vec!["attach", "vol1"], None, false, false, false),
+        (vec!["attach", "vol1", "--wait"], None, true, false, false),
         (
-            vec!["attach", "vol1", "--wait"],
-            Some(110_000),
+            vec!["attach", "vol1", "--wait=default"],
+            None,
+            true,
             false,
             false,
         ),
@@ -74,11 +78,19 @@ fn attach_wait_steal_reclaim_reach_the_request() {
             Some(300_000),
             false,
             false,
+            false,
         ),
-        (vec!["attach", "vol1", "--reclaim"], None, false, true),
+        (
+            vec!["attach", "vol1", "--reclaim"],
+            None,
+            false,
+            false,
+            true,
+        ),
         (
             vec!["attach", "vol1", "--steal", "--yes"],
             None,
+            false,
             true,
             false,
         ),
@@ -91,8 +103,14 @@ fn attach_wait_steal_reclaim_reach_the_request() {
         assert_eq!(reqs.len(), 1, "{args:?}");
         let a = &reqs[0];
         assert_eq!(
-            (a.wait_ms, a.steal, a.reclaim, a.floor_override),
-            (wait, steal, reclaim, false),
+            (
+                a.wait_ms,
+                a.wait_default,
+                a.steal,
+                a.reclaim,
+                a.floor_override
+            ),
+            (wait, wait_default, steal, reclaim, false),
             "{args:?}"
         );
     }
@@ -972,17 +990,19 @@ fn backend_status_full() -> BackendStatus {
         fence: "armed".into(),
         unsynced_bytes: 3 << 20,
         unsynced_max: 64 << 20,
-        rpo_age_ms: 1_500,
+        rpo_age_ms: Some(1_500),
         authority_tip: 41,
         published_cut_seq: 39,
-        index_state: IndexState::Lazy { runs_left: 12 },
+        index_state: IndexState::Lazy {
+            runs_left: Some(12),
+        },
         requests: RequestCounts {
             get: 101,
             put: 102,
             list: 103,
             head: 104,
             delete: 105,
-            errors: 6,
+            errors: Some(6),
         },
         hedges: 8,
         cache_hit_ratio: Some(0.875),
@@ -991,7 +1011,7 @@ fn backend_status_full() -> BackendStatus {
         remote_read_timeouts: 10,
         cold_rmw: 11,
         remote_trusted: true,
-        outage_exposure: 2 << 20,
+        outage_exposure: Some(2 << 20),
         set_aside_bytes: 4096,
         publish: PublishStatus {
             state: "publishing".into(),
@@ -1009,7 +1029,7 @@ fn backend_status_full() -> BackendStatus {
             sent: 31,
             uncondemned_after_send: 3,
             uncondemned_marked: 4,
-            runs_without_local_file: 5,
+            runs_without_local_file: Some(5),
             starts_at_next_attach: false,
             kind_read_backoffs: 6,
         },
@@ -1093,7 +1113,12 @@ fn status_says_why_a_backend_volume_is_not_attached_or_not_collecting() {
         ..RemoteGcStatus::default()
     };
     b.publish.fatal = Some("lease lost".into());
-    b.index_state = IndexState::Complete;
+    // The figures the daemon has no source for are absent, and print as such
+    // (review m16i M2), not as a zero that reads healthy.
+    b.index_state = IndexState::Lazy { runs_left: None };
+    b.rpo_age_ms = None;
+    b.outage_exposure = None;
+    b.requests.errors = None;
     b.set_aside_bytes = 0;
     b.remote_trusted = false;
     let env = Env::new();
@@ -1111,6 +1136,10 @@ fn status_says_why_a_backend_volume_is_not_attached_or_not_collecting() {
         "hit ratio n/a",
         "not trusted for deletes",
         "no scan yet",
+        "oldest n/a",
+        "n/a failed",
+        "outage exposure n/a",
+        "lazy, runs left not counted yet",
     ] {
         assert!(o.stdout.contains(want), "missing {want:?} in\n{}", o.stdout);
     }

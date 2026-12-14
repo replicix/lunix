@@ -920,7 +920,7 @@ fn a_long_call_past_its_bound_gets_a_reply() {
     let reply = receive(&mut adding, Duration::from_secs(30));
     let e = reply.expect_err("the bound passed");
     let took = t0.elapsed();
-    assert_eq!(e.code, ErrorCode::Internal, "{e:?}");
+    assert_eq!(e.code, ErrorCode::StillRunning, "{e:?}");
     assert!(
         e.message.contains("8500 ms"),
         "the bound is named: {}",

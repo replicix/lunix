@@ -126,17 +126,17 @@ fn backend_status() -> BackendStatus {
         fence: "none".into(),
         unsynced_bytes: 1,
         unsynced_max: 2,
-        rpo_age_ms: 3,
+        rpo_age_ms: Some(3),
         authority_tip: 4,
         published_cut_seq: 5,
-        index_state: IndexState::Lazy { runs_left: 6 },
+        index_state: IndexState::Lazy { runs_left: Some(6) },
         requests: RequestCounts {
             get: 1,
             put: 2,
             list: 3,
             head: 4,
             delete: 5,
-            errors: 6,
+            errors: Some(6),
         },
         hedges: 7,
         cache_hit_ratio: Some(0.5),
@@ -145,7 +145,7 @@ fn backend_status() -> BackendStatus {
         remote_read_timeouts: 10,
         cold_rmw: 11,
         remote_trusted: true,
-        outage_exposure: 12,
+        outage_exposure: Some(12),
         set_aside_bytes: 13,
         publish: PublishStatus {
             state: "idle".into(),
@@ -163,7 +163,7 @@ fn backend_status() -> BackendStatus {
             sent: 16,
             uncondemned_after_send: 17,
             uncondemned_marked: 19,
-            runs_without_local_file: 20,
+            runs_without_local_file: Some(20),
             starts_at_next_attach: true,
             kind_read_backoffs: 21,
         },
@@ -249,6 +249,36 @@ fn status_sub_structures_and_new_states_round_trip() {
         serde_json::from_value::<ScanSummary>(v).expect("parse scan"),
         scan
     );
+}
+
+/// An unsourced figure is absent, never a zero (review m16i M2): the fields
+/// default to `None` when an older daemon omits them, and a `None` survives a
+/// round trip as absent.
+#[test]
+fn unsourced_status_figures_are_absent_not_zero() {
+    let bare: BackendStatus = serde_json::from_value(serde_json::json!({
+        "authority_epoch": 1, "lease": {"state": "held"}, "fence": "live",
+        "unsynced_bytes": 0, "unsynced_max": 0, "authority_tip": 0,
+        "published_cut_seq": 0, "index_state": {"lazy": {}},
+        "requests": {"get": 0, "put": 0, "list": 0, "head": 0, "delete": 0},
+        "hedges": 0, "slab_bytes": 0, "evicted_segments": 0,
+        "remote_read_timeouts": 0, "cold_rmw": 0, "remote_trusted": false,
+        "set_aside_bytes": 0, "publish": {"state": "idle"},
+        "remote_gc": {"armed": false, "closed": false,
+            "compaction_off_until_reattach": false, "kinds_closed": false,
+            "heads_closed": false, "commit_reads_closed": false,
+            "ambiguous": 0, "sent": 0, "uncondemned_after_send": 0},
+        "warm": {"phase": "", "left": 0}
+    }))
+    .expect("an answer without the unsourced figures parses");
+    assert_eq!(bare.rpo_age_ms, None);
+    assert_eq!(bare.outage_exposure, None);
+    assert_eq!(bare.requests.errors, None);
+    assert_eq!(bare.remote_gc.runs_without_local_file, None);
+    assert_eq!(bare.index_state, IndexState::Lazy { runs_left: None });
+    let v = serde_json::to_value(&bare).expect("serialise");
+    let back: BackendStatus = serde_json::from_value(v).expect("parse");
+    assert_eq!(back, bare);
 }
 
 #[test]
@@ -355,6 +385,7 @@ fn ctl_schema_has_no_secret_field() {
         on_journal_damage: Some(JournalDamagePolicy::Wipe),
         allow_unverifiable_fork: true,
         wait_ms: Some(1),
+        wait_default: true,
         steal: true,
         reclaim: true,
         floor_override: true,
