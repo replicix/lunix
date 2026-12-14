@@ -175,3 +175,69 @@ async fn a_backend_over_a_given_store_has_no_probe() {
     .expect("backend");
     assert_eq!(b.server_time_ms().await, Err(ServerTimeError::NoProbe));
 }
+
+/// A provider that never answers.
+#[derive(Debug)]
+struct Stuck;
+
+#[async_trait]
+impl CredentialProvider for Stuck {
+    type Credential = AwsCredential;
+
+    async fn get_credential(&self) -> object_store::Result<Arc<AwsCredential>> {
+        std::future::pending().await
+    }
+}
+
+fn short_cap() -> BackendConfig {
+    BackendConfig {
+        call_cap: std::time::Duration::from_millis(400),
+        ..BackendConfig::default()
+    }
+}
+
+/// Review S4: the probe is one call of at most `call_cap`, whatever stalls: a
+/// credential provider that never answers, or a bucket that accepts the
+/// connection and says nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_probe_ends_within_the_call_cap() {
+    let outer = std::time::Duration::from_secs(10);
+
+    // The provider is asked at every probe; open_with does not ask it.
+    let b = AsyncBackend::open_with(
+        "t",
+        &spec(1),
+        Some(Arc::new(Stuck)),
+        tokio::runtime::Handle::current(),
+        short_cap(),
+    )
+    .await
+    .expect("open");
+    let r = tokio::time::timeout(outer, b.server_time_ms())
+        .await
+        .expect("a provider that never answers held the probe past the cap");
+    assert_eq!(r, Err(ServerTimeError::Unreachable));
+
+    // A bucket that accepts and never replies.
+    let l = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = l.local_addr().expect("addr").port();
+    let creds = S3Credentials {
+        access_key_id: "AKIDSTATIC".into(),
+        secret_access_key: "never-on-the-wire".into(),
+        session_token: None,
+    };
+    let b = AsyncBackend::open(
+        "t",
+        &spec(port),
+        Some(creds),
+        tokio::runtime::Handle::current(),
+        short_cap(),
+    )
+    .await
+    .expect("open");
+    let r = tokio::time::timeout(outer, b.server_time_ms())
+        .await
+        .expect("a silent bucket held the probe past the cap");
+    assert_eq!(r, Err(ServerTimeError::Unreachable));
+    drop(l);
+}

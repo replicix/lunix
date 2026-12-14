@@ -199,7 +199,8 @@ impl AsyncBackend {
     /// The bucket's own clock in Unix milliseconds (second resolution): the
     /// `Date` of one signed HEAD of the bucket, signed with the credentials
     /// this backend opened with, on the backend's clock. One request, no
-    /// retry; the caller decides what a failure means.
+    /// retry, at most `call_cap` long (an overrun is `Unreachable`); the
+    /// caller decides what a failure means.
     ///
     /// # Errors
     /// [`ServerTimeError`]: no probe (a backend over a given store), no
@@ -207,7 +208,14 @@ impl AsyncBackend {
     /// `Date`.
     pub async fn server_time_ms(&self) -> std::result::Result<i64, ServerTimeError> {
         let probe = self.probe.as_ref().ok_or(ServerTimeError::NoProbe)?;
-        probe.read(Arc::clone(&self.core.cfg.clock)).await
+        // One call is one `call_cap` at most, the credential lookup included
+        // (a provider that never answers must not hold the attach).
+        tokio::time::timeout(
+            self.core.cfg.call_cap,
+            probe.read(Arc::clone(&self.core.cfg.clock)),
+        )
+        .await
+        .unwrap_or(Err(ServerTimeError::Unreachable))
     }
 
     /// A backend over one store behind every pool (tests, fault store).
