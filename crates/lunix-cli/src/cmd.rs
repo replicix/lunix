@@ -125,11 +125,13 @@ fn detach(c: &mut Client, a: &DetachArgs, out: &mut dyn Write) -> Result<(), Fai
         _ => return Err(unexpected("detach").into()),
     };
     render::detached(out, &a.name, outcome.as_ref())?;
-    // Not durable is never a success, with or without `--release`: the local
-    // copy may be the last one of an object the bucket lacks.
+    // Not durable is never a success, with or without `--release` (exit 10,
+    // the not-released code): the local copy may be the last one of an object
+    // the bucket lacks.
     if matches!(outcome, Some(DetachBody::NotDurable { .. })) {
-        return Err(CliError::NotDurable(
-            "the volume is not durable: keep the local copy (see above)".to_owned(),
+        return Err(CliError::NotReleased(
+            "the volume is not durable and the lease was not released: keep the local copy (see above)"
+                .to_owned(),
         )
         .into());
     }
