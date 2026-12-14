@@ -136,6 +136,23 @@ struct Mutation {
     ring_since: Option<std::time::Duration>,
 }
 
+impl Mutation {
+    /// True while no part of the request is in the journal. `next_block` and
+    /// `outstanding` move together at the one append site of `advance`
+    /// (`next_block += blocks; outstanding += 1`, for writes and for hole
+    /// records alike), so an outstanding part implies an advanced
+    /// `next_block`: it alone tells, and a path that appends a part must
+    /// advance it there.
+    fn unstarted(&self, req: &IoRequest) -> bool {
+        let unstarted = self.next_block == req.offset_bytes / BLOCK;
+        debug_assert!(
+            !unstarted || self.outstanding == 0,
+            "an outstanding part advanced next_block"
+        );
+        unstarted
+    }
+}
+
 struct ReadState {
     buf: Vec<u8>,
     pending: u32,
@@ -738,6 +755,8 @@ impl Queue {
             };
             match self.lane.append(slot, lba, data) {
                 Ok(app) => {
+                    // `Mutation::unstarted` reads this: every appended part
+                    // advances it here.
                     m.next_block += blocks;
                     m.outstanding += 1;
                     inner.journal_charged.fetch_add(charged, Ordering::AcqRel);
@@ -1200,15 +1219,14 @@ impl Queue {
     }
 
     /// Fails with EIO the parked mutations with no part appended to the
-    /// journal (nothing outstanding, nothing taken from the range); a write
+    /// journal (nothing taken from the range); a write
     /// with any part in the journal, or already acknowledged, is never failed
     /// here. Returns true when it failed any.
     fn fail_unstarted_parked(&mut self, done: &mut dyn Completer) -> bool {
         let unstarted = |reqs: &HashMap<Tag, Req>, tag: &Tag| {
             matches!(
                 reqs.get(tag),
-                Some(Req { req, kind: Kind::Mutate(m), .. })
-                    if m.outstanding == 0 && m.next_block == req.offset_bytes / BLOCK
+                Some(Req { req, kind: Kind::Mutate(m), .. }) if m.unstarted(req)
             )
         };
         let tags: Vec<Tag> = self

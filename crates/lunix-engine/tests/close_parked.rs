@@ -111,3 +111,53 @@ fn a_partially_appended_write_is_not_failed_by_the_close() {
     assert!(!r.is_done(t), "a write with a part in the journal stays");
     drop(r.stop());
 }
+
+/// A part appended but not yet completed (outstanding): the close must not
+/// fail the write, whatever the order of the completion and the close.
+#[test]
+fn a_write_with_a_part_still_outstanding_is_not_failed_by_the_close() {
+    let (v, a) = setup(256, 64, JournalMode::Manual, 1);
+    let mut r = v.open().map_err(|e| e.0).expect("open");
+    let blocks = 512usize;
+    let t = r.submit(
+        0,
+        IoOp::Write,
+        false,
+        0,
+        u32::try_from(blocks * BLOCK).expect("len"),
+        &pattern(8, blocks * BLOCK),
+    );
+    pump(&mut r);
+    assert_eq!(v.hooks.take_seqs().len(), 1, "one part is in the journal");
+    // The fence arrives and the close runs before the append completes.
+    a.set_fence(fencing());
+    r.engine.begin_close(Duration::ZERO);
+    pump(&mut r);
+    assert!(!r.is_done(t), "an outstanding part keeps the write");
+    drop(r.stop());
+}
+
+/// A multi-record discard with its first hole record appended and completed:
+/// the later records wait, and the close leaves the discard alone.
+#[test]
+fn a_discard_with_a_hole_record_appended_is_not_failed_by_the_close() {
+    let (mut v, a) = setup(64, 64, JournalMode::Manual, 1);
+    v.tweak = |c| {
+        c.map_fanout = 4;
+        c.max_leaves_per_cut = 2;
+    };
+    let mut r = v.open().map_err(|e| e.0).expect("open");
+    let t = r.submit(0, IoOp::Discard, false, 0, 64 * CS, &[]);
+    pump(&mut r);
+    assert!(!r.is_done(t), "the discard is several records");
+    assert_eq!(v.hooks.take_seqs().len(), 1, "one hole record is appended");
+    r.journal.set_nospace(true);
+    assert_eq!(r.journal.complete_appends(LaneId(0), 1), 1);
+    pump(&mut r);
+    assert!(!r.is_done(t), "the next record waits for the ring");
+    a.set_fence(fencing());
+    r.engine.begin_close(Duration::ZERO);
+    pump(&mut r);
+    assert!(!r.is_done(t), "a discard with a record in the journal stays");
+    drop(r.stop());
+}
