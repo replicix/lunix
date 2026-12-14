@@ -164,11 +164,9 @@ fn a_stop_with_no_time_reports_a_closure_it_did_not_wait_for() {
         .recv_timeout(Duration::from_secs(30))
         .expect("the insert closure is parked in the pool");
     let started = std::time::Instant::now();
-    bed.tier
-        .shutdown_within(Duration::ZERO)
-        .expect("shutdown");
+    bed.tier.shutdown_within(Duration::ZERO).expect("shutdown");
     assert!(
-        started.elapsed() < Duration::from_secs(20),
+        started.elapsed() < Duration::from_secs(3),
         "a zero bound waited for the closure"
     );
     release_tx.send(()).expect("release");
