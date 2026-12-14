@@ -139,6 +139,11 @@ impl Grace {
         g
     }
 
+    /// The configured fence grace (`gc_remote_grace`).
+    pub(crate) fn configured(&self) -> Duration {
+        self.grace
+    }
+
     /// Remembers the newest `valid_until` while the lease is not fenced.
     fn observe(&self) {
         if self.state.fence().is_fenced() {

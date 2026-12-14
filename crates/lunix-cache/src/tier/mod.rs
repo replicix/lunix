@@ -516,6 +516,12 @@ impl TieredSegments {
         self.shared.core.counters.snapshot()
     }
 
+    /// The fence grace this tier runs with (`gc_remote_grace`): the daemon's
+    /// one value for the tier and the remote half of GC.
+    pub fn remote_grace(&self) -> Duration {
+        self.shared.core.grace.configured()
+    }
+
     /// The counters and the state of the cache files.
     pub fn status(&self) -> MissStatus {
         let c = &self.shared.core;

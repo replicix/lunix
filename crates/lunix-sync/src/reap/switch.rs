@@ -271,6 +271,11 @@ pub struct SwitchHalf {
     /// `started` is one instant and later marks start later).
     marks_after: AtomicU64,
     last_after: Mutex<Option<Duration>>,
+    /// `state.armed.is_some()`, mirrored for a reader that must not take the
+    /// state lock (`status`: cells and atomics only). Written under the state
+    /// lock, so it never disagrees with the state for longer than that
+    /// critical section.
+    adopted_now: AtomicBool,
     /// The collector's own counters, as it last published them: kept here
     /// because the half is what the daemon's status reads, and across swaps
     /// because the collector is one for the life of the engine.
@@ -297,6 +302,7 @@ impl SwitchHalf {
             state: Mutex::new(State::default()),
             marks_after: AtomicU64::new(0),
             last_after: Mutex::new(None),
+            adopted_now: AtomicBool::new(false),
             counts: Mutex::new(CollectorCounts::default()),
         })
     }
@@ -347,6 +353,7 @@ impl SwitchHalf {
             if st.armed.is_none() {
                 if let Some(w) = st.pending.take() {
                     st.armed = Some(self.adopted(w));
+                    self.adopted_now.store(true, Ordering::SeqCst);
                 }
                 return;
             }
@@ -402,6 +409,7 @@ impl SwitchHalf {
             st.closed = true;
             let gone = std::mem::take(&mut st.retired);
             let taken = st.armed.take();
+            self.adopted_now.store(false, Ordering::SeqCst);
             st.stash.clear();
             let sets: Vec<RemoteSet> = [st.pending.take(), st.offered.take()]
                 .into_iter()
@@ -429,7 +437,7 @@ impl SwitchHalf {
 
     /// True once the collector adopted a half (the closed forms end there).
     pub fn is_adopted(&self) -> bool {
-        lock(&self.state).armed.is_some()
+        self.adopted_now.load(Ordering::SeqCst)
     }
 
     /// The instant the current half was adopted; `None` before.

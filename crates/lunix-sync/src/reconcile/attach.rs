@@ -129,6 +129,10 @@ pub trait AttachHost {
     fn drain_slice(&self) -> Option<Duration> {
         None
     }
+    /// An offline run finished: what it discarded and set aside, before the
+    /// rounds go on. Called at once, not at the end of the attach, so a host
+    /// can record it even when a later step fails. The default ignores it.
+    fn offline_done(&mut self, _audit: &Audit) {}
     /// Gives an attempt up: shuts the publisher down, abandons the engine
     /// (`Engine::abandon(hold)`, which writes nothing) and drops everything
     /// that holds the volume `LOCK`.
@@ -350,6 +354,7 @@ pub fn attach(
                 points: deps.points,
             })?;
             if let OfflineOutcome::Done { audit, .. } = out {
+                host.offline_done(&audit);
                 audits.push(audit);
             }
             continue;

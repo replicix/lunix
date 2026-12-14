@@ -724,3 +724,70 @@ fn the_mark_is_sent_before_the_delete_is_on_the_wire() {
     );
     assert!(!bed.in_bucket(victim) && bed.in_bucket(live));
 }
+
+/// Review m16i S9: the same through the queued worker path (`submit`, the path
+/// the collector's keys take), not only the direct batch: the mark is `Sent`
+/// before the DELETE is on the wire.
+#[test]
+fn the_queued_worker_marks_sent_before_the_delete_is_on_the_wire() {
+    let bed = Bed::new(2);
+    let (victim, live) = (bed.segs[0], bed.segs[1]);
+    let key = rk(&Bed::key(victim));
+    let reaper = bed.reaper(Arc::new(lunix_sync::reap::NoPoints));
+    let handle = &bed.rig.host.handle;
+    handle.hold_all(true);
+    reaper.submit(key.clone()).expect("queued");
+    let started = std::time::Instant::now();
+    while !bed
+        .rig
+        .bucket
+        .held()
+        .iter()
+        .any(|o| matches!(o.kind, OpKind::Delete | OpKind::DeleteBatch))
+    {
+        assert!(
+            started.elapsed() < WAIT,
+            "the worker's DELETE never reached the bucket"
+        );
+        std::thread::yield_now();
+    }
+    let refused = !bed.tier.cancel_delete(victim);
+    let marked = bed.tier.is_condemned(victim);
+    handle.release_all();
+    assert!(reaper.wait_idle(WAIT), "the key settled");
+    assert!(
+        refused,
+        "the cancel took a mark whose DELETE is on the wire"
+    );
+    assert!(marked, "the mark stands while the DELETE is parked");
+    assert!(!bed.in_bucket(victim) && bed.in_bucket(live));
+    assert_eq!(reaper.drain().len(), 1, "one settled key");
+}
+
+/// Review m16i M1/S4: `close_queue` closes the queue without joining the
+/// worker: a later `submit` and a later direct batch (the evidence prune)
+/// answer `Closed`, nothing is sent, and the reaper is idle at once.
+#[test]
+fn a_closed_queue_refuses_a_submit_and_a_direct_batch() {
+    use lunix_sync::reap::SubmitError;
+    let bed = Bed::new(2);
+    let victim = bed.segs[0];
+    let key = rk(&Bed::key(victim));
+    let reaper = bed.reaper(Arc::new(lunix_sync::reap::NoPoints));
+    assert!(!reaper.is_closed(), "state exists: open before");
+    reaper.close_queue();
+    assert!(reaper.is_closed());
+    assert_eq!(reaper.submit(key.clone()).err(), Some(SubmitError::Closed));
+    let e = reaper
+        .delete_batch(&bed.fence(), std::slice::from_ref(&key))
+        .expect_err("a direct batch after the close");
+    assert!(matches!(e, lunix_iface::Error::Closed), "{e:?}");
+    assert!(reaper.wait_idle(WAIT), "idle");
+    let ops = &bed.rig.host.handle;
+    assert_eq!(
+        ops.calls(OpKind::Delete, "") + ops.calls(OpKind::DeleteBatch, ""),
+        0,
+        "nothing was sent"
+    );
+    assert!(bed.in_bucket(victim));
+}
