@@ -74,6 +74,7 @@
 //! ```
 
 mod bucket;
+mod leak;
 mod threadkind;
 mod twohosts;
 
@@ -81,6 +82,7 @@ pub use bucket::{
     AssumeAuthority, BackendOpts, BackendSetupError, BackendVolume, HostBucket, HostId, KeyKind,
     MapRegistrar, Prefill, TestBucket,
 };
+pub use leak::ListLeak;
 pub use threadkind::{ThreadProbe, QUEUE_THREAD_PREFIX};
 pub use twohosts::{Takeover, TwoHosts, START_WALL_MS};
 

@@ -26,6 +26,7 @@ use lunix_sync::import::{
 use lunix_sync::lease::{AuditEvent, AuditSink, LeaseConfig, MemLeaseOwn, Owner};
 use lunix_sync::publish::FsLocalObjects;
 
+use super::leak::{Leaky, ListLeak};
 use super::threadkind::{Probed, ThreadProbe};
 use super::{TestVolume, VolumeBuilder};
 use crate::bucket::{backend_config, BackendFactory, BackendKind, FactoryError};
@@ -160,6 +161,7 @@ impl TestBucket {
                 built: Arc::new(Mutex::new(Vec::new())),
                 tweak: None,
                 probe: None,
+                leak: None,
             })
             .clone()
     }
@@ -230,6 +232,7 @@ pub struct HostBucket {
     built: Arc<Mutex<Vec<(BackendKind, Duration)>>>,
     tweak: Option<Tweak>,
     probe: Option<Arc<ThreadProbe>>,
+    leak: Option<Arc<ListLeak>>,
 }
 
 impl std::fmt::Debug for HostBucket {
@@ -290,6 +293,17 @@ impl HostBucket {
         let probe = ThreadProbe::new();
         self.probe = Some(Arc::clone(&probe));
         (self, probe)
+    }
+
+    /// The same host with a [`ListLeak`] in front of the store of every client
+    /// it builds from now on: while the switch is on, a listing fails with a
+    /// text that echoes `body`, the way a provider's error body can echo a
+    /// credential. The switch starts off.
+    #[must_use]
+    pub fn with_list_leak(mut self, body: &str) -> (Self, Arc<ListLeak>) {
+        let leak = ListLeak::new(body);
+        self.leak = Some(Arc::clone(&leak));
+        (self, leak)
     }
 
     /// The `(kind, call_cap)` of every client the factory built, in order
@@ -370,6 +384,10 @@ impl BackendFactory for HostBucket {
         let store: Arc<dyn object_store::ObjectStore> = match &self.probe {
             Some(p) => Probed::wrap(self.store.clone(), Arc::clone(p)),
             None => self.store.clone(),
+        };
+        let store = match &self.leak {
+            Some(l) => Leaky::wrap(store, Arc::clone(l)),
+            None => store,
         };
         Backend::from_store(id, &spec.prefix, store, self.rt.handle().clone(), cfg).map_err(
             |source| FactoryError::Open {

@@ -791,3 +791,42 @@ fn a_closed_queue_refuses_a_submit_and_a_direct_batch() {
     );
     assert!(bed.in_bucket(victim));
 }
+
+/// Review m16ifix S6: the evidence prune's direct batch counts as unsettled
+/// while its DELETE is parked at the bucket, so the stop's `wait_idle` is false
+/// until the DELETE ends (the `prune_evidence` doc relies on it).
+#[test]
+fn wait_idle_is_false_while_a_direct_batch_is_held() {
+    let bed = Bed::new(2);
+    let victim = bed.segs[0];
+    let key = rk(&Bed::key(victim));
+    let reaper = bed.reaper(Arc::new(lunix_sync::reap::NoPoints));
+    assert!(reaper.wait_idle(Duration::from_millis(50)), "idle before");
+    let handle = &bed.rig.host.handle;
+    handle.hold_all(true);
+    std::thread::scope(|s| {
+        let worker = s.spawn(|| reaper.delete_batch(&bed.fence(), std::slice::from_ref(&key)));
+        let started = std::time::Instant::now();
+        while !bed
+            .rig
+            .bucket
+            .held()
+            .iter()
+            .any(|o| matches!(o.kind, OpKind::Delete | OpKind::DeleteBatch))
+        {
+            assert!(
+                started.elapsed() < WAIT,
+                "the DELETE never reached the bucket"
+            );
+            std::thread::yield_now();
+        }
+        let idle_while_held = reaper.wait_idle(Duration::from_millis(100));
+        handle.release_all();
+        worker.join().expect("the batch thread").expect("report");
+        assert!(
+            !idle_while_held,
+            "wait_idle was true with a direct batch parked at the bucket"
+        );
+    });
+    assert!(reaper.wait_idle(WAIT), "idle once the batch ended");
+}

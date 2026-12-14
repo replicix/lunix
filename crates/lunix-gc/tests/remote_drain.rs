@@ -72,13 +72,39 @@ fn queued() -> (Vol, Arc<Fake>, lunix_format::SegId) {
     (v, fake, dead)
 }
 
+/// A dead segment of block `block`, written over seeds from `seed`.
+fn dead_segment_of(v: &mut Vol, block: u64, seed: u64) -> lunix_format::SegId {
+    v.write(block, seed);
+    v.commit().expect("commit");
+    let dead = v.hint(block).seg;
+    for s in seed + 1..seed + 7 {
+        v.write(block, s);
+        v.commit().expect("commit");
+    }
+    dead
+}
+
 /// A collector that never stepped (a stop before its first step) holds an
-/// empty list: the drain loads the persisted one first, and stores nothing, so
-/// the persisted list stays byte for byte what it was (it seeds the evictor's
-/// skip set).
+/// empty list: the drain loads the persisted one first, so both listed entries
+/// are in the list afterwards. A drain that skipped the load would leave it
+/// empty (review m16ifix NIT: the byte-identical list of one entry held without
+/// the load). A fresh half has no inflight map, so the results that waited at
+/// the reaper are not applied by this drain; the next tenure settles them.
 #[test]
 fn a_drain_on_a_collector_that_never_stepped_loads_the_list_and_keeps_it() {
-    let (v, fake, dead) = queued();
+    let (mut v, fake) = remote_vol(4);
+    let first = dead_segment_of(&mut v, 0, 1);
+    let second = dead_segment_of(&mut v, 1, 20);
+    let (k1, k2) = (seg_key(first), seg_key(second));
+    fake.put_in_bucket(&k1);
+    fake.put_in_bucket(&k2);
+    assert!(
+        until(&mut v, 12, |_| {
+            let q = fake.queued();
+            q.contains(&k1) && q.contains(&k2)
+        }),
+        "state exists: both dead segments are queued"
+    );
     let before = v
         .store
         .load_condemned()
@@ -89,7 +115,8 @@ fn a_drain_on_a_collector_that_never_stepped_loads_the_list_and_keeps_it() {
     assert!(fresh.condemned().is_empty(), "state exists: not loaded yet");
     with_view(&v, |view| fresh.drain_remote(view)).expect("a drain step");
     assert!(
-        fresh.condemned().contains(&ObjectRef::Segment(dead)),
+        fresh.condemned().contains(&ObjectRef::Segment(first))
+            && fresh.condemned().contains(&ObjectRef::Segment(second)),
         "the drain read the persisted list"
     );
     let after = v

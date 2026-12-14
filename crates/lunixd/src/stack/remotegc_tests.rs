@@ -608,7 +608,14 @@ fn a_hung_admit_does_not_hold_the_stop_past_its_bound() {
             "the lease was released with an admit inside the half"
         );
         gate.release();
-        admitter.join().expect("the admit ended");
+        // Review m16ifix S6, the positive control: the late admit did try to
+        // submit, and the closed queue refused it (so the no-DELETE assertion
+        // below is not vacuous).
+        assert_eq!(
+            admitter.join().expect("the admit ended"),
+            Admit::Closed,
+            "the late admit was not refused at the submit"
+        );
         stop.join().expect("the stop ended");
     });
     // Review m16i S4: the admit came back after the stop gave up and tried to
@@ -1411,6 +1418,15 @@ fn status_says_closed_then_compaction_off_after_two_failed_rebuilds() {
         1,
         "no rebuild built a half"
     );
+    // Review m16ifix NIT: the second failure wrote its own event, once. There
+    // is no "on again" line: the half stays off until the next attach.
+    let off: Vec<_> = events
+        .lines()
+        .into_iter()
+        .filter(|(n, _)| n == "remote_compaction_off")
+        .collect();
+    assert_eq!(off.len(), 1, "one event for the second failure: {off:?}");
+    assert_eq!(off[0].1["until"], "the next attach");
 }
 
 /// A rebuild that works clears `closed` and writes no second event.
@@ -1451,9 +1467,11 @@ fn status_closed_clears_after_a_good_rebuild() {
     // Cleared by the driver's next poll after the swap, not at the offer.
     let s = status_until(&a, "the half is open again", |s| !s.remote_gc.closed);
     assert!(!s.remote_gc.compaction_off_until_reattach, "{s:?}");
-    // Review m16i S9: the counters of the real half and the real commit memo
-    // (no wrapper) start at zero after the rebuild: several polls later, with
-    // the collector stepped, the new half is still the standing one.
+    // Review m16i S9 (comment corrected, m16ifix S7): the closure here came
+    // from the forced-rebuild flag, so the real commit memo's counter was never
+    // non-zero and this does not show it starts at zero. It shows only that
+    // several polls later, with the collector stepped, the new half is still
+    // the standing one and nothing closed it again.
     let t1 = Instant::now();
     while t1.elapsed() < Duration::from_secs(4) {
         a.stack
@@ -1479,6 +1497,33 @@ fn status_closed_clears_after_a_good_rebuild() {
         1,
         "armed once per tenure: {names:?}"
     );
+}
+
+/// Review m16ifix S8: the count of listed runs with no local file is taken again
+/// when the warm-up ends (the poll that sees the index go from lazy to
+/// complete), not only at the next scan. (A lazy index cannot be driven through
+/// a world here; the predicate is what the poll asks.)
+#[test]
+fn the_run_count_is_retaken_when_the_warm_up_ends() {
+    assert!(warm_just_ended(true, false));
+    assert!(!warm_just_ended(true, true), "still warming");
+    assert!(!warm_just_ended(false, false), "always whole");
+    assert!(!warm_just_ended(false, true), "never goes back");
+}
+
+/// Review m16ifix S5: the adoption of an offered half clears `closed` only when
+/// no failed rebuild stands and no worker of the standing half is gone. (The
+/// sequence is not reachable end to end: a rebuild runs only with no offer
+/// pending and its success resets the count, so the rule is pinned at the
+/// predicate the driver's retirement branch asks.)
+#[test]
+fn an_adoption_clears_closed_only_over_a_whole_half() {
+    assert!(may_clear_closed(0, None), "whole: cleared");
+    assert!(!may_clear_closed(1, None), "a failed rebuild stands");
+    assert!(!may_clear_closed(2, None), "compaction is off");
+    for why in ["kinds", "reaper", "heads", "commit_reads"] {
+        assert!(!may_clear_closed(0, Some(why)), "{why} is gone");
+    }
 }
 
 /// Collects the event lines the driver writes.
@@ -1522,6 +1567,14 @@ fn arming_writes_an_audit_event_with_the_epoch() {
     assert_eq!(acquired.len(), 1, "{acquired:?}");
     assert_eq!(acquired[0].1["epoch"], a.lease_epoch);
     assert_eq!(acquired[0].1["mode"], "reclaim");
+    // Review m16ifix NIT: and the end of the attach is in the log, once.
+    let done: Vec<_> = events
+        .lines()
+        .into_iter()
+        .filter(|(n, _)| n == "attach_completed")
+        .collect();
+    assert_eq!(done.len(), 1, "{done:?}");
+    assert_eq!(done[0].1["epoch"], a.lease_epoch);
 }
 
 /// A scan on request, failing the test instead of hanging it when the driver
@@ -1820,6 +1873,32 @@ fn a_held_evidence_delete_leaves_the_lease_to_expire() {
     w.host.store().release_all();
 }
 
+/// Review m16ifix D2: a coordinator held across the whole stop (a long commit or
+/// compaction) costs the drain its capped wait, not the stop's bound: the stop
+/// still answers idle, with time left for the joins and the drop proof. With
+/// the drain waiting for `rest()` it would use the whole bound and answer
+/// `NotIdle` (nothing released).
+#[test]
+fn a_held_coordinator_costs_the_stop_only_the_drain_cap() {
+    let w = world("h-held-coordinator", 0);
+    let a = attach_backend(request(&w, LeaseMode::Reclaim)).expect("the attach");
+    let half = wait_armed(&a);
+    wait_adopted(&a, &half);
+    let sh = a.stack.remote.as_ref().expect("remote").shared();
+    let bound = Duration::from_secs(8);
+    let hold = a.stack.engine.hold_coordinator();
+    let t0 = Instant::now();
+    let idle = sh.pre_release(bound);
+    let took = t0.elapsed();
+    drop(hold);
+    assert!(
+        took >= DRAIN_CAP,
+        "state exists: the drain waited for the held coordinator: {took:?}"
+    );
+    assert!(idle, "the stop was not idle after {took:?}");
+    assert!(took < bound, "the stop used its whole bound: {took:?}");
+}
+
 /// Review m16i S1: the stop's drain waits for the coordinator a quarter of
 /// what is left of the bound, never more than 2 s.
 #[test]
@@ -1892,6 +1971,13 @@ fn a_failed_attach_still_logs_the_lease_it_took() {
         1,
         "the lease and its epoch are in the log: {lines:?}"
     );
+    // Review m16ifix NIT: the failure after it is too, and no completion.
+    assert_eq!(
+        lines.iter().filter(|n| *n == "attach_failed").count(),
+        1,
+        "the end of the failed attach is in the log: {lines:?}"
+    );
+    assert!(!lines.iter().any(|n| n == "attach_completed"), "{lines:?}");
 }
 
 /// Review m16i NIT: a scan stamp that cannot be written does not make every
@@ -1912,4 +1998,14 @@ fn an_unwritable_scan_stamp_does_not_scan_at_every_poll() {
         base,
         "a scan every poll: the stamp that could not be written is forgotten"
     );
+    // Review m16ifix NIT: the scan is known in memory, so the status has its
+    // age, not "no scan yet".
+    let t0 = Instant::now();
+    while remote_gc_of(&a).scan_age_ms.is_none() {
+        assert!(
+            t0.elapsed() < Duration::from_secs(30),
+            "no scan age with an unwritable stamp"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }

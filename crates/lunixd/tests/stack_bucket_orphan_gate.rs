@@ -2330,7 +2330,8 @@ mod lost_results {
             assert!(before > 0, "state exists: the DELETEs were recorded");
             let sh = a.stack.remote.as_ref().expect("remote").shared();
             if ending == Ending::DirtyMapAtStop {
-                // A write since the last cut: the map is ahead of the tip.
+                // A write since the last cut: the in-memory map moves at a cut,
+                // so it is still at the tip and the drain runs.
                 let mut d = Driver::new(&a.stack).expect("driver");
                 let st = d.write(0, 0, &payload(9_001, 16 << 10), false);
                 assert!(st.is_ok(), "the write: {st:?}");

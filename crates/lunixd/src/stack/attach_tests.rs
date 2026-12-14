@@ -1433,6 +1433,91 @@ fn the_set_aside_line_is_written_for_bytes_alone_or_commits_alone() {
     );
 }
 
+/// Review m16ifix S9: the configured grace is checked at the attach against the
+/// volume's own lease allowance, not only the default one the config load
+/// knows: the same grace attaches under a small allowance and is refused, typed
+/// and before the lease is taken, under a large one.
+#[test]
+fn the_remote_grace_is_checked_against_the_volumes_skew_allowance() {
+    let w = world("c-grace-floor", 0);
+    let mut small = request(&w, LeaseMode::Reclaim);
+    small.gc.grace = Duration::from_secs(36);
+    assert!(
+        small.lease.config.skew_allowance < Duration::from_secs(6),
+        "state exists: the test volume's allowance"
+    );
+    let before = lease_puts(&w);
+    let mut big = request(&w, LeaseMode::Reclaim);
+    big.gc.grace = Duration::from_secs(36);
+    big.lease.config.skew_allowance = Duration::from_secs(20);
+    let e = expect_err(attach_backend(big), "a grace below the volume's floor");
+    assert_eq!(code_of(&e), ErrorCode::Invalid, "{e}");
+    assert!(e.ctl().message.contains("gc_remote_grace_ms"), "{e}");
+    assert_eq!(lease_puts(&w), before, "the lease was not touched");
+    drop(attach_backend(small).expect("a grace above the floor of a small allowance"));
+}
+
+/// Review m16ifix S2: the daemon's host writes the set-aside line when the
+/// driver calls `offline_done` (the trait's default ignores it, so dropping
+/// the override stays green without this).
+#[test]
+fn the_backend_host_writes_the_set_aside_line_at_offline_done() {
+    use lunix_sync::reconcile::{AttachHost, Audit as Round, JournalScan};
+    #[derive(Default)]
+    struct Lines(std::sync::Mutex<Vec<(String, serde_json::Value)>>);
+    impl super::super::status::EventSink for Lines {
+        fn event(&self, name: &str, fields: serde_json::Value) {
+            self.0
+                .lock()
+                .expect("lines")
+                .push((name.to_owned(), fields));
+        }
+    }
+    let w = world("c-offline-done", 0);
+    let lines = Arc::new(Lines::default());
+    let mut p = request(&w, LeaseMode::Reclaim);
+    p.events = lines.clone();
+    let clock = Arc::clone(&w.clock);
+    let open = |kind| {
+        p.factory
+            .open("main", "s3://test-bucket/vol", kind, Arc::clone(&clock))
+            .expect("a client")
+            .for_volume(&w.tv.uuid)
+    };
+    let (data, lease) = (open(BackendKind::Data), open(BackendKind::Lease));
+    let runtime = p.factory.runtime().expect("a runtime");
+    let mut host = BackendHost {
+        p: &p,
+        clock: Arc::clone(&clock),
+        uuid: w.tv.uuid,
+        unsynced_max: 1 << 20,
+        data,
+        lease,
+        runtime,
+        started: clock.monotonic(),
+        auth: None,
+        stack: None,
+        open_error: None,
+        cancelled: false,
+        stuck: None,
+        release_wait: Duration::from_secs(1),
+    };
+    host.offline_done(&Round {
+        journal: JournalScan {
+            files: 1,
+            bytes: 4_096,
+        },
+        ..Round::default()
+    });
+    assert_eq!(
+        lines.0.lock().expect("lines").clone(),
+        vec![(
+            "reconcile_set_aside".to_owned(),
+            serde_json::json!({"bytes": 4096, "commits": 0})
+        )]
+    );
+}
+
 /// M16 Ib item 7: the set-aside figure of an attach counts the journal each
 /// reconcile discarded and every commit it set aside, over all its rounds; the
 /// commit count is what the `reconcile_set_aside` event carries.

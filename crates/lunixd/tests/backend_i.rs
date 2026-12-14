@@ -719,28 +719,44 @@ fn redaction_no_secret_in_responses_status_audit_or_logs() {
     assert_eq!(SENTINELS.len(), 3, "state exists: the sentinels");
 }
 
-/// Review m16i S7: the free-text paths of a volume that has a bucket carry no
-/// credential: the answer of a scan that failed ("the scan failed: {why}",
-/// from the bucket's own error), the status of the volume, the audit lines the
-/// driver wrote and the log lines (the capture reads the fields of every
-/// event). The bucket is the fault store (403 on the listing): it holds no
-/// credential, so this test proves the paths are reached and read through the
-/// same checks as the failed add of the closed-port test, not that a planted
-/// secret is scrubbed from them; a fatal publisher stop is not forced here (it
-/// needs a lost local object).
+/// Review m16i S7 and m16ifix S1: the free-text paths of a volume that has a
+/// bucket carry no credential: the answer of a scan that failed ("the scan
+/// failed: {why}", from the bucket's own error), the status of the volume, the
+/// audit lines the driver wrote and the log lines (the capture reads the
+/// fields of every event). The listing fails with a provider-style 403 body
+/// that echoes the three sentinels (the access key id of a real S3 body), so
+/// the needle loop can fail: it fails when the client's error text lets the
+/// body through. A fatal publisher stop is not forced here (it needs a lost
+/// local object).
 #[test]
 fn redaction_covers_the_driver_text_of_a_backend_volume() {
-    use lunix_s3fault::{Calls, Fault, OpKind};
-    use lunixd::bucket::redact::assert_clean;
+    use lunixd::bucket::redact::{assert_clean, SENTINELS};
     let cap = capture();
-    let fx = fixture("i-redact-driver");
+    let body = format!(
+        "<Error><Code>InvalidAccessKeyId</Code><AWSAccessKeyId>{}</AWSAccessKeyId>\
+         <Message>{} {}</Message></Error>",
+        SENTINELS[0].1, SENTINELS[1].1, SENTINELS[2].1
+    );
+    let leak = Mutex::new(None);
+    let fx = fixture_with(
+        "i-redact-driver",
+        |h| {
+            let (h, l) = h.with_list_leak(&body);
+            *leak.lock().expect("leak slot") = Some(l);
+            Arc::new(h)
+        },
+        |_| {},
+    );
+    let leak = leak
+        .lock()
+        .expect("leak slot")
+        .take()
+        .expect("the factory was wrapped");
     backend_volume(&fx);
     adopt(&fx);
-    fx.host
-        .store()
-        .script(OpKind::List, "", Calls::Every, Fault::Status(403));
+    leak.set(true);
     let e = call(&fx.daemon, gc_req(false, true)).expect_err("the scan fails");
-    fx.host.store().clear();
+    leak.set(false);
     assert!(
         e.message.contains("the scan failed"),
         "state exists: the scan's own text was reached: {e:?}"
@@ -762,8 +778,61 @@ fn redaction_covers_the_driver_text_of_a_backend_volume() {
         ("log lines", logs),
     ] {
         assert_eq!(assert_clean(&text), Ok(()), "a credential in the {what}");
-        for needle in ["AKIDSECRETUSER", "URLSECRETPASSWORD", "URLSECRETSIGNATURE"] {
-            assert!(!text.contains(needle), "{needle} in the {what}");
+        for (var, needle) in SENTINELS {
+            assert!(!text.contains(needle), "{var} in the {what}");
         }
     }
+}
+
+/// Review m16ifix S3 (m16i S5 at the call site): `gc --remote-scan` waits for
+/// the driver's scan, and the driver is stuck in a held LIST. A detach starts:
+/// the gc call gives up with a typed `Busy` within about a second (its wait
+/// watches the volume's borrows), not after the bucket client's call cap, and
+/// the detach itself is bounded. Mutant: `ask_until(&|| false)` at the call
+/// site answers the call's own scan failure (`Io`) only once the cap has run.
+#[test]
+fn a_held_listing_does_not_pin_a_detach_behind_a_remote_scan() {
+    use lunix_iface::ctl::ErrorCode;
+    use lunix_s3fault::{Calls, Fault, OpKind};
+    let fx = fixture("i-held-list");
+    backend_volume(&fx);
+    adopt(&fx);
+    fx.host
+        .store()
+        .script(OpKind::List, "", Calls::Every, Fault::Hold);
+    let d = Arc::clone(&fx.daemon);
+    let gc = std::thread::spawn(move || call(&d, gc_req(false, true)));
+    let t0 = Instant::now();
+    while !fx
+        .bucket
+        .bucket()
+        .held()
+        .iter()
+        .any(|h| h.kind == OpKind::List)
+    {
+        assert!(t0.elapsed() < Duration::from_secs(30), "no listing parked");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let started = Instant::now();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let d = Arc::clone(&fx.daemon);
+    let detach = std::thread::spawn(move || {
+        let r = call(&d, detach_req());
+        let _ = tx.send(());
+        r
+    });
+    let r = gc.join().expect("gc thread");
+    let took = started.elapsed();
+    let e = r.expect_err("the scan call ends with the detach");
+    assert_eq!(e.code, ErrorCode::Busy, "{e:?}");
+    assert!(
+        took < Duration::from_millis(1_500),
+        "the gc call gave up with the detach, not with the call cap: {took:?}"
+    );
+    let ended = rx.recv_timeout(Duration::from_secs(30));
+    fx.host.store().clear();
+    fx.bucket.bucket().release_all();
+    ended.expect("the detach is bounded");
+    let r = detach.join().expect("detach thread");
+    assert!(r.is_ok(), "{r:?}");
 }

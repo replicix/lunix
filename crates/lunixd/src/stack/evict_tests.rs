@@ -1128,6 +1128,21 @@ fn the_status_shows_the_tiers_figures() {
     assert_eq!(s.remote_read_timeouts, m.miss.remote_read_timeouts);
     assert_eq!(s.remote_trusted, m.remote_trusted);
     assert!(s.remote_trusted, "a live lease trusts the bucket: {s:?}");
+    // Review m16ifix NIT (F3): the hedge figure is the data client's own count
+    // (it can only have grown since the status was read).
+    let fired = a
+        .stack
+        .remote
+        .as_ref()
+        .expect("remote")
+        .data()
+        .stats()
+        .hedges_fired();
+    assert!(
+        s.hedges <= fired,
+        "{} hedges shown, {fired} fired",
+        s.hedges
+    );
     // A write inside an evicted chunk reads the bucket first.
     a.stack.engine.release_read_cache();
     let mut d = Driver::new(&a.stack).expect("driver");
