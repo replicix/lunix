@@ -62,6 +62,7 @@ fn requests() -> Vec<Request> {
             accept_warnings: true,
         }),
         Request::BackendList(NameParam { name: "v".into() }),
+        Request::GcBucketCompare(NameParam { name: "v".into() }),
         Request::VolumeImport(VolumeImport {
             name: "v".into(),
             url: "s3://bucket/prefix".into(),
@@ -166,6 +167,13 @@ fn backend_status() -> BackendStatus {
             runs_without_local_file: Some(20),
             starts_at_next_attach: true,
             kind_read_backoffs: 21,
+            repair: RepairStatus {
+                queued: 22,
+                done: 23,
+                lost: 24,
+            },
+            unproven: 25,
+            list_lost: true,
         },
         warm: WarmStatus {
             phase: "runs".into(),
@@ -228,6 +236,10 @@ fn status_sub_structures_and_new_states_round_trip() {
         DetachBody::LeftToExpire {
             reason: "bound".into(),
             unpublished_bytes: 9,
+        },
+        DetachBody::NotDurable {
+            repairs_pending: 3,
+            list_lost: true,
         },
         DetachBody::Fenced,
         DetachBody::Held,
@@ -477,6 +489,10 @@ fn unsupported_texts_are_verbatim() {
     assert_eq!(u::KEEP_STORE_STALE, "attach of a keep-store volume that is behind the bucket needs hydration; it arrives in phase 5; re-import it as a cache volume");
     assert_eq!(u::GC_DRY_RUN_WITH_BACKEND, "gc --dry-run on a volume with a backend judges commits by the local rule only; use fsck --bucket");
     assert_eq!(
+        u::GC_BUCKET_COMPARE,
+        "gc --bucket-compare: comes with the lost-list marker (M17 A2)"
+    );
+    assert_eq!(
         u::IMPORT_AT_COMMIT,
         "import --at-commit: arrives in phase 4"
     );
@@ -485,7 +501,7 @@ fn unsupported_texts_are_verbatim() {
 #[test]
 fn unsupported_texts_name_what_they_refuse_and_fit_an_error() {
     use super::unsupported as u;
-    assert_eq!(u::ALL.len(), 9);
+    assert_eq!(u::ALL.len(), 10);
     for (lead, text) in u::ALL {
         assert!(!text.is_empty());
         assert!(text.starts_with(lead), "{text:?} must start with {lead:?}");

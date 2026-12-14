@@ -208,6 +208,14 @@ pub fn detached(out: &mut dyn Write, name: &str, o: Option<&DetachBody>) -> io::
             sanitize(reason),
             unpublished_text(*unpublished_bytes)
         ),
+        Some(DetachBody::NotDurable {
+            repairs_pending,
+            list_lost,
+        }) => writeln!(
+            out,
+            "detached {name}; not durable, the lease was not released ({}); keep the local copy",
+            not_durable_why(*repairs_pending, *list_lost)
+        ),
         Some(DetachBody::Fenced) => {
             writeln!(out, "detached {name}; the lease was fenced by another host")
         }
@@ -215,6 +223,23 @@ pub fn detached(out: &mut dyn Write, name: &str, o: Option<&DetachBody>) -> io::
             writeln!(out, "detached {name}; the lease is held by another host")
         }
     }
+}
+
+/// The causes of a not-durable detach, in words.
+fn not_durable_why(repairs_pending: u64, list_lost: bool) -> String {
+    let mut why = Vec::new();
+    if repairs_pending > 0 {
+        why.push(format!(
+            "{repairs_pending} repairs of referenced bucket objects pending"
+        ));
+    }
+    if list_lost {
+        why.push("the condemned list was lost".to_owned());
+    }
+    if why.is_empty() {
+        why.push("not proven durable".to_owned());
+    }
+    why.join(", ")
 }
 
 /// True when the detach released the lease, or had none to release.
@@ -659,6 +684,33 @@ fn remote_gc(out: &mut dyn Write, g: &RemoteGcStatus) -> io::Result<()> {
             &format!(
                 "{n} index runs in the bucket have no local file (space no pass of this host frees)"
             ),
+        )?;
+    }
+    if g.repair.queued > 0 || g.repair.done > 0 || g.repair.lost > 0 {
+        kv(
+            out,
+            "gc repair",
+            &format!(
+                "{} queued, {} done, {} lost",
+                g.repair.queued, g.repair.done, g.repair.lost
+            ),
+        )?;
+    }
+    if g.unproven > 0 {
+        kv(
+            out,
+            "evict unproven",
+            &format!(
+                "{} segments absent from the bucket at the local size (kept local)",
+                g.unproven
+            ),
+        )?;
+    }
+    if g.list_lost {
+        kv(
+            out,
+            "gc list lost",
+            "the condemned list was lost: every entry is proven against the bucket first",
         )?;
     }
     if g.kind_read_backoffs > 0 {

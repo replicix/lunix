@@ -10,8 +10,8 @@ use lunix_iface::ctl::{
     Attach, AttachCase, BackendAdd, BackendAdded, BackendRole, BackendRow, BackendRowState,
     BackendStatus, Credential, Detach, DetachBody, ErrorCode, EvictionStatus, GcRequest,
     ImportIndex, IndexState, LeaseStatus, ModeApplied, ModeKind, ModeRequest, NameParam,
-    PublishStatus, RemoteGcStatus, Request, RequestCounts, Response, ScanSummary, VolumeImport,
-    VolumeImported, VolumeMode, VolumeTier, WarmStatus,
+    PublishStatus, RemoteGcStatus, RepairStatus, Request, RequestCounts, Response, ScanSummary,
+    VolumeImport, VolumeImported, VolumeMode, VolumeTier, WarmStatus,
 };
 use lunix_iface::gc::GcPassSummary;
 
@@ -311,6 +311,111 @@ fn detach_release_exits_10_unless_the_lease_was_released() {
     let env = Env::new();
     detach_reply(&env, None);
     assert_eq!(env.run(&["detach", "vol1", "--release"]).code, 0);
+}
+
+#[test]
+fn a_not_durable_detach_exits_10_with_or_without_release() {
+    let body = DetachBody::NotDurable {
+        repairs_pending: 2,
+        list_lost: false,
+    };
+    for args in [vec!["detach", "vol1"], vec!["detach", "vol1", "--release"]] {
+        let env = Env::new();
+        detach_reply(&env, Some(body.clone()));
+        let o = env.run(&args);
+        assert_eq!(o.code, 10, "{args:?}: {}", o.stderr);
+        assert!(
+            o.stdout.starts_with("detached vol1; not durable"),
+            "{}",
+            o.stdout
+        );
+        assert!(
+            o.stdout
+                .contains("2 repairs of referenced bucket objects pending"),
+            "{}",
+            o.stdout
+        );
+        assert!(o.stdout.contains("keep the local copy"), "{}", o.stdout);
+        assert!(o.stderr.contains("not durable"), "{}", o.stderr);
+    }
+    let env = Env::new();
+    detach_reply(
+        &env,
+        Some(DetachBody::NotDurable {
+            repairs_pending: 0,
+            list_lost: true,
+        }),
+    );
+    let o = env.run(&["detach", "vol1"]);
+    assert_eq!(o.code, 10, "{}", o.stderr);
+    assert!(
+        o.stdout.contains("the condemned list was lost"),
+        "{}",
+        o.stdout
+    );
+}
+
+#[test]
+fn status_shows_the_repair_queue_the_unproven_count_and_the_lost_list() {
+    let mut b = backend_status_full();
+    b.remote_gc.repair = RepairStatus {
+        queued: 3,
+        done: 4,
+        lost: 1,
+    };
+    b.remote_gc.unproven = 7;
+    b.remote_gc.list_lost = true;
+    let env = Env::new();
+    env.ok("VolumeStatus", status_with(b));
+    let o = env.run(&["status", "vol1"]);
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    for want in [
+        "3 queued, 4 done, 1 lost",
+        "7 segments absent from the bucket",
+        "the condemned list was lost",
+    ] {
+        assert!(o.stdout.contains(want), "{want}: {}", o.stdout);
+    }
+    // Nothing to say prints nothing.
+    let env = Env::new();
+    env.ok("VolumeStatus", status_with(backend_status_full()));
+    let o = env.run(&["status", "vol1"]);
+    for absent in ["gc repair", "evict unproven", "gc list lost"] {
+        assert!(!o.stdout.contains(absent), "{absent}: {}", o.stdout);
+    }
+}
+
+#[test]
+fn gc_bucket_compare_sends_its_own_request_and_shows_the_refusal() {
+    let env = Env::new();
+    env.err(
+        "GcBucketCompare",
+        ErrorCode::Unsupported,
+        unsupported::GC_BUCKET_COMPARE,
+    );
+    let o = env.run(&["gc", "vol1", "--bucket-compare"]);
+    assert_eq!(o.code, 2, "{}", o.stderr);
+    assert!(
+        o.stderr.contains(unsupported::GC_BUCKET_COMPARE),
+        "{}",
+        o.stderr
+    );
+    assert_eq!(
+        env.server.requests(),
+        vec![Request::GcBucketCompare(NameParam {
+            name: "vol1".into()
+        })]
+    );
+    // It stands alone: no pass, no dry run, no scan, no status with it.
+    for other in ["--dry-run", "--remote-scan", "--status"] {
+        let env = Env::new();
+        assert_eq!(
+            env.run(&["gc", "vol1", "--bucket-compare", other]).code,
+            2,
+            "{other}"
+        );
+        assert!(env.server.requests().is_empty(), "{other}");
+    }
 }
 
 // ---- backend ------------------------------------------------------------
@@ -1032,6 +1137,9 @@ fn backend_status_full() -> BackendStatus {
             runs_without_local_file: Some(5),
             starts_at_next_attach: false,
             kind_read_backoffs: 6,
+            repair: RepairStatus::default(),
+            unproven: 0,
+            list_lost: false,
         },
         warm: WarmStatus {
             phase: "runs".into(),

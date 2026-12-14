@@ -414,6 +414,7 @@ pub fn is_long_call(call: &lunix_iface::ctl::Request) -> bool {
         | Request::Space(_)
         | Request::QuiesceAll
         | Request::GcStatus(_)
+        | Request::GcBucketCompare(_)
         | Request::BackendList(_)
         | Request::Mode(_) => false,
     }
@@ -469,6 +470,7 @@ pub fn reply_bound(
         | Request::Space(_)
         | Request::QuiesceAll
         | Request::GcStatus(_)
+        | Request::GcBucketCompare(_)
         | Request::BackendList(_)
         | Request::Mode(_) => return Some(margin),
     };

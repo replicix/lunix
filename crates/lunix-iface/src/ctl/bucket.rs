@@ -265,6 +265,17 @@ pub enum DetachBody {
         /// Bytes not yet published.
         unpublished_bytes: u64,
     },
+    /// The detach finished but the volume is not durable: a referenced
+    /// object's bucket copy may be gone and its repair is still pending, or
+    /// the condemned list of an earlier life was lost (M17). The lease is not
+    /// released and the local copy is the last one of those objects: nothing
+    /// may be destroyed on the strength of this detach.
+    NotDurable {
+        /// Objects whose repair is pending.
+        repairs_pending: u64,
+        /// The condemned list was lost (A2; false until the marker exists).
+        list_lost: bool,
+    },
     /// The lease was fenced by another host.
     Fenced,
     /// The lease is held by another host.
@@ -369,6 +380,28 @@ pub struct RemoteGcStatus {
     /// again (the pause doubles up to five minutes).
     #[serde(default)]
     pub kind_read_backoffs: u64,
+    /// The repair of referenced objects whose DELETE may have landed.
+    #[serde(default)]
+    pub repair: RepairStatus,
+    /// Segments the evictor found absent from the bucket at the local size
+    /// (it keeps their local copy); this tenure.
+    #[serde(default)]
+    pub unproven: u64,
+    /// The condemned list of an earlier life was lost and the marker stands
+    /// (false until the lost-list marker exists, M17 A2).
+    #[serde(default)]
+    pub list_lost: bool,
+}
+
+/// The collector-to-publisher repair queue (M17).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct RepairStatus {
+    /// Repairs pending now (a gauge).
+    pub queued: u64,
+    /// Repairs confirmed and unlisted, this tenure.
+    pub done: u64,
+    /// Objects the repair gave up on, this tenure.
+    pub lost: u64,
 }
 
 /// Whether the evictor of a volume with a backend runs.

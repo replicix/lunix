@@ -365,6 +365,9 @@ impl Ctx {
             (None, Ok(Some(at))) => Some(self.clock.now().0.saturating_sub(at.0)),
             (None, Ok(None) | Err(_)) => None,
         };
+        if let Some(ev) = self.shared.evictor() {
+            self.status.set_unproven(ev.evidence_stats().unproven);
+        }
         self.status.set_counters(
             self.half.stats(),
             self.shared.publish_status().as_ref(),
@@ -1443,6 +1446,13 @@ pub(super) fn start_remote_gc(
     let half = shared.half();
     if half.is_armed() {
         return Err(invalid("the remote half is already armed"));
+    }
+    // A repair's put and loss reach the audit log (`gc_repair_put`,
+    // `gc_repair_lost`) through the driver's own sink.
+    if !shared.set_repair_events(Arc::new(crate::audit::RepairAudit(Arc::clone(&s.events)))) {
+        return Err(invalid(
+            "the publisher is not in place: its repairs would not be audited",
+        ));
     }
     let floor = open_floor(stack)?;
     #[cfg(feature = "testsupport")]

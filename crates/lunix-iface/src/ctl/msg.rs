@@ -76,6 +76,9 @@ pub enum Request {
     Gc(GcRequest),
     /// GC state.
     GcStatus(NameParam),
+    /// Compare the volume's local sealed objects with the bucket once, on
+    /// demand (M17 A2's compare; it has no delete power).
+    GcBucketCompare(NameParam),
     /// Add a bucket to a local volume.
     BackendAdd(BackendAdd),
     /// The backends of a volume's newest CONFIG.
@@ -355,7 +358,10 @@ impl Request {
     pub fn validate(&self) -> Result<(), RequestInvalid> {
         match self {
             Self::Ping | Self::VolumeList | Self::QuiesceAll => Ok(()),
-            Self::VolumeStatus(p) | Self::GcStatus(p) | Self::BackendList(p) => name_ok(&p.name),
+            Self::VolumeStatus(p)
+            | Self::GcStatus(p)
+            | Self::GcBucketCompare(p)
+            | Self::BackendList(p) => name_ok(&p.name),
             Self::Detach(d) => {
                 name_ok(&d.name)?;
                 // A release is a publish-then-release; `no_wait` skips the

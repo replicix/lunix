@@ -33,7 +33,7 @@ environment, and no bucket credential is a CLI concept.
 | 7 | journal damage found and the attach asked to refuse |
 | 8 | bucket unreachable |
 | 9 | lease held by another host (`--wait`, or see `--steal`) |
-| 10 | `detach --release` did not release the lease: `left_to_expire`, `fenced` or `held` |
+| 10 | `detach --release` did not release the lease: `left_to_expire`, `fenced` or `held`; and a `detach` that answered `not_durable`, with or without `--release` |
 | 11 | `still_running`: the daemon stopped waiting for a call, which goes on there (see `lunix status`) |
 
 Failures print `lunix: CLASS: MESSAGE` on stderr, then, for an attach, a
@@ -117,7 +117,12 @@ attach that fails after the EPOCH was written has consumed an epoch.
 
 Prints `detached NAME` and, for a backend volume, one of: `lease released at
 commit N`; `the lease was left to expire (REASON; N not published)`; `the lease
-was fenced by another host`; `the lease is held by another host`. Reasons:
+was fenced by another host`; `the lease is held by another host`; `not durable, the lease was not released
+(N repairs of referenced bucket objects pending, the condemned list was lost);
+keep the local copy` (exit 10 always, not only with `--release`: a referenced
+object's bucket copy may be gone and this volume's local copy is the last one,
+so nothing may be destroyed or imported on the strength of this detach; retry
+the detach once `status` shows `gc repair` with nothing queued). Reasons:
 `--no-wait`, the final commit did not reach the bucket within the publish bound,
 publication stopped, the lease release was not confirmed (or the stop of the
 remote half was not idle), the final cut did not cover the journal, the chain
@@ -183,6 +188,10 @@ Unsourced figures print `n/a`, never zero. `--json` prints the wire body
 
 - `resize NAME SIZE`: grow only.
 - `space NAME [--floor X] [--on-full wait|error] [--full-timeout T] [--cache-max SIZE] [--json]`: no option is a query.
+- `gc NAME --bucket-compare`: compares the local sealed objects with the bucket
+  once, without deleting. Until the lost-list marker exists (M17 A2) the daemon
+  answers `unsupported` (exit 2). Excludes `--dry-run`, `--status`,
+  `--remote-scan`.
 - `gc NAME [--dry-run] [--status] [--remote-scan] [--json]`: a pass on request, a
   dry run (changes nothing), or the collector's state. `--remote-scan` (a volume
   with a backend, with the half adopted) lists the bucket first and prints what

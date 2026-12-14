@@ -1207,6 +1207,11 @@ in the ledger are local bytes: an object that is not on the local disk weighs
 | `gc.remote.after_delete_batch` | the DELETE returned, no local step: the next pass sends again (200 for a missing key is `Deleted`) and the local half follows; an evicted segment is closed by a 404 from the HEAD |
 | `gc.remote.commit_delete.after` | the remote commit is gone, the local one may remain: ascending order keeps higher commits present, the local delete is retried |
 | `gc.remote.after_evidence_put` | the local evidence object is durable; the publisher uploads it later, and a lost one costs only evidence |
+| `gc.remote.repair.before_unlist` | a repair is confirmed, the entry is still on the stored list: the next pass repeats the decision (HEAD, unlist) |
+| `gc.remote.repair.after_unlist` | the entry and its flag are gone and the object is on the bucket: nothing is listed again |
+| `sync.repair.before_put` | the publisher verified the local copy, nothing was sent: the collector's next ask repairs again |
+| `sync.repair.after_put` | the object is on the bucket, the confirming HEAD was not made: the next ask finds 200 at the local size |
+| `sync.repair.after_head` | the repair is confirmed in memory only: the next ask confirms it again |
 | `compact.fetch.after_get` | the scratch is memory only and nothing is written; the next pass fetches the source again |
 
 The invariant at every point: no object a root names is missing from both
@@ -1261,6 +1266,15 @@ volume is attached again** (space, not safety: nothing is deleted from a half
 that is closed, and no compaction runs while no delete can land). A commit-kind
 read that fails the whole tenure backs the extra pass off (a doubling pause up
 to five minutes, counted as `kind_read_backoffs`).
+
+A repair of a referenced object whose DELETE may have landed is audited:
+`gc_repair_put` (the publisher put the object back from its local copy) and
+`gc_repair_lost` (no copy left, or another size under the same id; publication
+halts). Both carry the bucket-relative key only (`segments/<id>`), never a URL
+or a credential. Status `remote_gc.repair{queued, done, lost}` counts the
+repairs, `remote_gc.unproven` the segments the evictor kept because the bucket
+did not hold them at the local size, and a detach with a repair queued answers
+`not_durable`.
 
 The driver also scans again when the stamp says a scan is due (every
 `gc_remote_scan_ms`), after a failed periodic scan with a growing pause, and on

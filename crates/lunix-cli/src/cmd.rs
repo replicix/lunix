@@ -7,8 +7,8 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use lunix_iface::ctl::{
-    Attach, BackendAdd, Credential, Detach, GcRequest, ModeRequest, NameParam, Request, Resize,
-    Response, SpaceRequest, VolumeCreate, VolumeImport, VolumeStatusBody,
+    Attach, BackendAdd, Credential, Detach, DetachBody, GcRequest, ModeRequest, NameParam, Request,
+    Resize, Response, SpaceRequest, VolumeCreate, VolumeImport, VolumeStatusBody,
 };
 use serde::Serialize;
 
@@ -125,6 +125,14 @@ fn detach(c: &mut Client, a: &DetachArgs, out: &mut dyn Write) -> Result<(), Fai
         _ => return Err(unexpected("detach").into()),
     };
     render::detached(out, &a.name, outcome.as_ref())?;
+    // Not durable is never a success, with or without `--release`: the local
+    // copy may be the last one of an object the bucket lacks.
+    if matches!(outcome, Some(DetachBody::NotDurable { .. })) {
+        return Err(CliError::NotDurable(
+            "the volume is not durable: keep the local copy (see above)".to_owned(),
+        )
+        .into());
+    }
     if a.release && !render::released(outcome.as_ref()) {
         return Err(CliError::NotReleased(
             "--release was given and the lease was not released (see above)".to_owned(),
@@ -536,6 +544,14 @@ fn gc(c: &mut Client, a: &GcArgs, out: &mut dyn Write) -> Result<(), Failure> {
             }
             _ => Err(unexpected("gc status").into()),
         };
+    }
+    if a.bucket_compare {
+        // Answered `unsupported` until the lost-list marker exists (M17 A2).
+        // Any answer but an error is not one this client knows yet.
+        c.call(Request::GcBucketCompare(NameParam {
+            name: a.name.clone(),
+        }))?;
+        return Err(unexpected("gc --bucket-compare").into());
     }
     match c.call(Request::Gc(GcRequest {
         name: a.name.clone(),

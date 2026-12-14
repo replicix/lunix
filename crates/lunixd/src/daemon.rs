@@ -652,6 +652,7 @@ impl Daemon {
             Request::QuiesceAll => return self.quiesce_all(),
             Request::Gc(g) => self.gc(&g),
             Request::GcStatus(p) => self.gc_status(&p),
+            Request::GcBucketCompare(p) => self.gc_bucket_compare(&p),
             Request::BackendAdd(a) => self.backend_add(a),
             Request::BackendList(p) => self.backend_list(&p),
             Request::VolumeImport(i) => self.volume_import(i),
@@ -2047,6 +2048,14 @@ impl Daemon {
         }
     }
 
+    /// `GcBucketCompare`: the compare of the local sealed objects with the
+    /// bucket needs the lost-list marker's accounting (M17 A2); until then it
+    /// is refused before any I/O.
+    fn gc_bucket_compare(&self, p: &NameParam) -> Result<Response, CtlError> {
+        self.entry(&p.name)?;
+        Err(err(ErrorCode::Unsupported, unsupported::GC_BUCKET_COMPARE))
+    }
+
     /// `GcStatus`: the collector's last published status, without waiting
     /// for the volume's mutex. A volume that is not attached is idle.
     fn gc_status(&self, p: &NameParam) -> Result<Response, CtlError> {
@@ -2693,6 +2702,12 @@ fn outcome_text(b: &DetachBody) -> String {
     match b {
         DetachBody::Released { final_seq } => format!("lease released at commit {final_seq}"),
         DetachBody::LeftToExpire { reason, .. } => format!("lease left to expire: {reason}"),
+        DetachBody::NotDurable {
+            repairs_pending,
+            list_lost,
+        } => format!(
+            "not durable: {repairs_pending} repairs pending, list lost {list_lost}; lease not released"
+        ),
         DetachBody::Fenced => "lease fenced by another host".to_owned(),
         DetachBody::Held => "lease held by another host".to_owned(),
     }

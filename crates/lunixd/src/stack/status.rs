@@ -18,7 +18,7 @@ use lunix_gc::remote::ports::RemoteStats;
 use lunix_iface::block::BlockEngine;
 use lunix_iface::ctl::{
     BackendStatus, EvictionStatus, IndexState, LeaseStatus, PublishStatus as PublishWire,
-    RemoteGcStatus, RequestCounts, ScanSummary, WarmStatus as WarmWire,
+    RemoteGcStatus, RepairStatus, RequestCounts, ScanSummary, WarmStatus as WarmWire,
 };
 use lunix_iface::sync::{AuthorityState, FenceState};
 use lunix_s3::{BackendStats, ReqKind};
@@ -92,6 +92,8 @@ struct Figures {
     runs_without_local_file: Option<u64>,
     scan_age_ms: Option<u64>,
     stats: RemoteStats,
+    /// The evictor's `Unproven` verdicts this tenure (kept after it stops).
+    unproven: u64,
     publish: PublishFigures,
     eviction: EvictionStatus,
 }
@@ -215,6 +217,12 @@ impl StatusCell {
         lock(&self.figures).runs_without_local_file = n;
     }
 
+    /// The evictor's count of segments the bucket does not hold at the local
+    /// size.
+    pub(super) fn set_unproven(&self, n: u64) {
+        lock(&self.figures).unproven = n;
+    }
+
     /// The counters of the half and the publisher, and the scan's age.
     pub(super) fn set_counters(
         &self,
@@ -326,6 +334,14 @@ fn remote_gc(f: &Figures, adopted: bool) -> RemoteGcStatus {
         runs_without_local_file: f.runs_without_local_file,
         starts_at_next_attach: false,
         kind_read_backoffs: s.kind_read_backoffs,
+        repair: RepairStatus {
+            queued: s.repairs_pending,
+            done: s.repaired,
+            lost: s.repair_lost,
+        },
+        unproven: f.unproven,
+        // The lost-list marker comes with M17 A2.
+        list_lost: false,
     }
 }
 
@@ -580,11 +596,15 @@ mod tests {
                 uncondemn_after_send: 7,
                 uncondemned_marked: 11,
                 kind_read_backoffs: 13,
+                repairs_pending: 31,
+                repaired: 37,
+                repair_lost: 41,
                 ..RemoteStats::default()
             },
             None,
             Some(29),
         );
+        cell.set_unproven(43);
         let g = remote_gc(&cell.snapshot(), true);
         assert!(
             g.armed && g.closed && g.compaction_off_until_reattach,
@@ -599,6 +619,12 @@ mod tests {
         assert_eq!(g.uncondemned_after_send, 7);
         assert_eq!(g.uncondemned_marked, 11);
         assert_eq!(g.kind_read_backoffs, 13);
+        assert_eq!(
+            (g.repair.queued, g.repair.done, g.repair.lost),
+            (31, 37, 41)
+        );
+        assert_eq!(g.unproven, 43);
+        assert!(!g.list_lost, "the marker comes with A2");
         assert_eq!(g.runs_without_local_file, Some(23));
         assert_eq!(g.scan_age_ms, Some(29));
         assert!(!g.starts_at_next_attach);

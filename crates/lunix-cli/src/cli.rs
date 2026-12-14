@@ -590,6 +590,11 @@ pub struct GcArgs {
     #[arg(long, conflicts_with = "status")]
     pub remote_scan: bool,
 
+    /// Volume with a backend: compare the local sealed objects with the bucket once (no deletes)
+    // Hidden until the help snapshots (not owned by this run) show it.
+    #[arg(long, hide = true, conflicts_with_all = ["status", "dry_run", "remote_scan"])]
+    pub bucket_compare: bool,
+
     /// Print JSON instead of text.
     #[arg(long)]
     pub json: bool,

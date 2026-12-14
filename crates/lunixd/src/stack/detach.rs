@@ -339,6 +339,9 @@ pub struct RemoteShared {
     release_state: AtomicU8,
     /// Why the last release was refused.
     refusal: Mutex<Option<&'static str>>,
+    /// The release was refused because the volume is not durable: the
+    /// repairs pending and the lost-list marker, as the answer states them.
+    not_durable: Mutex<Option<NotDurable>>,
     /// The detach's answer, written once by the thread that ran it.
     mailbox: Mutex<Option<DetachBody>>,
     /// The detach delivered its answer. Unlike the mailbox it survives
@@ -404,6 +407,7 @@ impl RemoteShared {
             }),
             release_state: AtomicU8::new(RUNNING),
             refusal: Mutex::new(None),
+            not_durable: Mutex::new(None),
             mailbox: Mutex::new(None),
             delivered: AtomicBool::new(false),
             ended: Condvar::new(),
@@ -491,6 +495,22 @@ impl RemoteShared {
     /// The publisher's repair port for the collector's half.
     pub(super) fn repair_sink(&self) -> Arc<dyn lunix_gc::remote::ports::RepairSink> {
         Arc::clone(&self.repair)
+    }
+
+    /// Tells the publisher where its repairs are audited. False when the
+    /// publisher is not in place (the attach driver holds it), which the
+    /// caller reports.
+    pub(super) fn set_repair_events(
+        &self,
+        events: Arc<dyn lunix_sync::publish::RepairEvents>,
+    ) -> bool {
+        match self.publisher() {
+            Some(p) => {
+                p.set_repair_events(events);
+                true
+            }
+            None => false,
+        }
     }
 
     fn publisher(&self) -> Option<Arc<Publisher>> {
@@ -656,6 +676,19 @@ impl RemoteShared {
         g.is_some()
     }
 
+    /// Records a refusal that the answer must state as `NotDurable`.
+    fn refuse_not_durable(&self, nd: NotDurable) -> Error {
+        *lock(&self.not_durable) = Some(nd);
+        tracing::warn!(
+            repairs_pending = nd.repairs_pending,
+            list_lost = nd.list_lost,
+            "detach: not durable, the lease is not released"
+        );
+        Error::Refused {
+            why: "not durable: not released",
+        }
+    }
+
     fn refuse(&self, why: &'static str) -> Error {
         *lock(&self.refusal) = Some(why);
         tracing::warn!(why, "detach: the lease is not released");
@@ -803,9 +836,22 @@ impl RemoteShared {
                 // Copied out: the guard is a leaf and must not be held across
                 // the engine's status (a call into other locks).
                 let refusal = *lock(&self.refusal);
+                let not_durable = *lock(&self.not_durable);
                 let (body, failed) = match result {
                     Ok(o) => (
-                        body_of(o, release, refusal, engine.async_status().authority_tip),
+                        // The release ran after a drain that succeeded, so a
+                        // recorded not-durable refusal is the reason the lease
+                        // was left to expire.
+                        match (
+                            not_durable,
+                            body_of(o, release, refusal, engine.async_status().authority_tip),
+                        ) {
+                            (Some(nd), DetachBody::LeftToExpire { .. }) => DetachBody::NotDurable {
+                                repairs_pending: nd.repairs_pending,
+                                list_lost: nd.list_lost,
+                            },
+                            (_, body) => body,
+                        },
                         None,
                     ),
                     Err(e) => {
@@ -925,6 +971,13 @@ fn reason(why: ExpireReason, release_asked: bool, refusal: Option<&str>) -> Stri
     }
 }
 
+/// Why a detach is not durable (the `NotDurable` answer's two figures).
+#[derive(Clone, Copy, Debug)]
+struct NotDurable {
+    repairs_pending: u64,
+    list_lost: bool,
+}
+
 /// The publisher and the lease as the engine's detach needs them.
 struct PubLink<'a> {
     sh: &'a RemoteShared,
@@ -973,9 +1026,11 @@ impl DetachLink for PubLink<'_> {
         // local copy and import" would lose the last copy of the object.
         let stats = lunix_gc::remote::ports::RemoteHalf::stats(&*self.sh.half);
         if stats.repairs_pending > 0 {
-            return Err(self.sh.refuse(
-                "not durable: a repair of a referenced object is pending (remote_gc.repair.queued): not released",
-            ));
+            return Err(self.sh.refuse_not_durable(NotDurable {
+                repairs_pending: stats.repairs_pending,
+                // The lost-list marker comes with M17 A2.
+                list_lost: false,
+            }));
         }
         // The last check, and the one that counts: from here a watchdog finds
         // the release in flight and waits for it.
