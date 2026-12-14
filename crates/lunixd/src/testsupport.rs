@@ -74,12 +74,14 @@
 //! ```
 
 mod bucket;
+mod threadkind;
 mod twohosts;
 
 pub use bucket::{
     AssumeAuthority, BackendOpts, BackendSetupError, BackendVolume, HostBucket, HostId, KeyKind,
     MapRegistrar, Prefill, TestBucket,
 };
+pub use threadkind::{ThreadProbe, QUEUE_THREAD_PREFIX};
 pub use twohosts::{Takeover, TwoHosts, START_WALL_MS};
 
 use std::collections::HashMap;
@@ -728,6 +730,16 @@ impl Completer for Completions {
     }
 }
 
+/// A request [`Driver::submit`] handed over and [`Driver::finish`] has not
+/// collected.
+#[derive(Debug)]
+pub struct Submitted {
+    tag: Tag,
+    len: u32,
+    buf: Vec<u8>,
+    inline: Option<IoStatus>,
+}
+
 /// Drives an engine's queue handlers directly, the way a ublk queue hands
 /// requests over, one request at a time (each completes before the next is
 /// submitted), so the order of the writes is the order of their
@@ -943,6 +955,57 @@ impl Driver {
             }
         }
         (status, out)
+    }
+
+    /// Submits one request on queue `q` and returns at once, as a queue thread
+    /// hands a request over: [`finish`](Self::finish) collects it. Meant for a
+    /// request the engine answers later (a read that waits for the bucket);
+    /// until it is collected, [`run`](Self::run) must not be used on this
+    /// driver after the request could have completed.
+    pub fn submit(&mut self, q: usize, op: IoOp, offset_bytes: u64, len: u32) -> Submitted {
+        let tag = Tag(self.next % self.depth);
+        self.next = self.next.wrapping_add(1);
+        let req = IoRequest {
+            tag,
+            op,
+            fua: false,
+            offset_bytes,
+            len,
+        };
+        let mut buf = vec![0u8; len as usize];
+        let qi = q % self.queues.len();
+        self.queues[qi].on_request(req, &mut buf, &mut self.done);
+        let inline = self
+            .done
+            .completed
+            .iter()
+            .position(|(t, _)| *t == tag)
+            .map(|i| self.done.completed.swap_remove(i).1);
+        Submitted {
+            tag,
+            len,
+            buf,
+            inline,
+        }
+    }
+
+    /// Polls every handler once and returns the status and the data of
+    /// `pending` when it has completed.
+    pub fn finish(&mut self, pending: &mut Submitted) -> Option<(IoStatus, Vec<u8>)> {
+        if let Some(status) = pending.inline.take() {
+            return Some((status, std::mem::take(&mut pending.buf)));
+        }
+        for h in &mut self.queues {
+            h.poll(&mut self.done);
+        }
+        let i = self
+            .done
+            .completed
+            .iter()
+            .position(|(t, _)| *t == pending.tag)?;
+        let status = self.done.completed.swap_remove(i).1;
+        let data = self.done.tag_buf(pending.tag)[..pending.len as usize].to_vec();
+        Some((status, data))
     }
 
     /// A write of `data` at `offset_bytes`.

@@ -26,6 +26,7 @@ use lunix_sync::import::{
 use lunix_sync::lease::{AuditEvent, AuditSink, LeaseConfig, MemLeaseOwn, Owner};
 use lunix_sync::publish::FsLocalObjects;
 
+use super::threadkind::{Probed, ThreadProbe};
 use super::{TestVolume, VolumeBuilder};
 use crate::bucket::{backend_config, BackendFactory, BackendKind, FactoryError};
 use crate::lock;
@@ -158,6 +159,7 @@ impl TestBucket {
                 offset: Arc::new(Mutex::new(None)),
                 built: Arc::new(Mutex::new(Vec::new())),
                 tweak: None,
+                probe: None,
             })
             .clone()
     }
@@ -227,6 +229,7 @@ pub struct HostBucket {
     offset: Arc<Mutex<Option<ClockOffset>>>,
     built: Arc<Mutex<Vec<(BackendKind, Duration)>>>,
     tweak: Option<Tweak>,
+    probe: Option<Arc<ThreadProbe>>,
 }
 
 impl std::fmt::Debug for HostBucket {
@@ -277,6 +280,16 @@ impl HostBucket {
     pub fn with_config(mut self, f: impl Fn(&mut BackendConfig) + Send + Sync + 'static) -> Self {
         self.tweak = Some(Arc::new(f));
         self
+    }
+
+    /// The same host with a [`ThreadProbe`] in front of the store of every
+    /// client it builds from now on: the probe keeps the bucket calls made on
+    /// a queue thread.
+    #[must_use]
+    pub fn with_thread_probe(mut self) -> (Self, Arc<ThreadProbe>) {
+        let probe = ThreadProbe::new();
+        self.probe = Some(Arc::clone(&probe));
+        (self, probe)
     }
 
     /// The `(kind, call_cap)` of every client the factory built, in order
@@ -354,17 +367,16 @@ impl BackendFactory for HostBucket {
             f(&mut cfg);
         }
         lock(&self.built).push((kind, cfg.call_cap));
-        Backend::from_store(
-            id,
-            &spec.prefix,
-            self.store.clone(),
-            self.rt.handle().clone(),
-            cfg,
+        let store: Arc<dyn object_store::ObjectStore> = match &self.probe {
+            Some(p) => Probed::wrap(self.store.clone(), Arc::clone(p)),
+            None => self.store.clone(),
+        };
+        Backend::from_store(id, &spec.prefix, store, self.rt.handle().clone(), cfg).map_err(
+            |source| FactoryError::Open {
+                id: id.to_owned(),
+                source,
+            },
         )
-        .map_err(|source| FactoryError::Open {
-            id: id.to_owned(),
-            source,
-        })
     }
 
     fn runtime(&self) -> Result<tokio::runtime::Handle, FactoryError> {
