@@ -85,16 +85,17 @@ impl Client {
 
 /// How long to wait for the reply to `req`: not at all for the calls whose
 /// duration the daemon bounds itself (`QuiesceAll`; the bucket calls that
-/// leave the daemon's call timeout: `backend add`, `volume import`, `detach`,
-/// and `attach --wait`, with or without a value). Everything else waits
-/// `timeout`.
+/// leave the daemon's call timeout: `backend add`, `volume import`, `detach`
+/// and every `attach`: a plain one drains a backlog on the way, up to the
+/// daemon's own bound, so the daemon always answers first). Everything else
+/// waits `timeout`.
 pub fn read_timeout(req: &Request, timeout: Duration) -> Option<Duration> {
     match req {
         Request::QuiesceAll
         | Request::BackendAdd(_)
         | Request::VolumeImport(_)
-        | Request::Detach(_) => None,
-        Request::Attach(a) if a.wait_ms.is_some() || a.wait_default => None,
+        | Request::Detach(_)
+        | Request::Attach(_) => None,
         _ => Some(timeout),
     }
 }
@@ -178,12 +179,12 @@ mod tests {
             ("detach", Request::Detach(detach)),
             ("attach --wait=DUR", Request::Attach(waiting)),
             ("attach --wait", Request::Attach(waiting_default)),
+            ("attach", Request::Attach(plain)),
         ] {
             assert_eq!(read_timeout(&req, T), None, "{what}");
         }
         for (what, req) in [
             ("list", Request::VolumeList),
-            ("attach", Request::Attach(plain)),
             ("ls", Request::BackendList(NameParam { name: "v".into() })),
         ] {
             assert_eq!(read_timeout(&req, T), Some(T), "{what}");
