@@ -1030,6 +1030,18 @@ fn class_c_restart_attaches_and_publishes() {
         !w.tv.voldir.join("state").join("backend-add").exists(),
         "the add's intent went at the open"
     );
+    // The epoch is claimed: the authority is the lease's and the tip is the
+    // EPOCH commit the add put before the crash (this is the cold attach path:
+    // probe, attach_backend, open_volume).
+    {
+        let remote = a.stack.remote.as_ref().expect("remote");
+        assert_eq!(
+            AuthorityState::epoch(remote.authority()).0,
+            a.lease_epoch,
+            "the epoch is claimed"
+        );
+        assert!(a.lease_epoch > 0, "a backend epoch");
+    }
     // The volume now publishes: a cut reaches the bucket.
     let mut d = Driver::new(&a.stack).expect("driver");
     let st = d.write(0, 0, &payload(9, 16 << 10), true);
@@ -1867,4 +1879,62 @@ fn the_probe_names_an_unreadable_local_commit() {
         "{e}"
     );
     assert!(e.to_string().contains(&n.to_string()), "{e}");
+}
+
+/// The volume's store with a count of the condemned-state reads.
+struct CountingGc {
+    inner: lunix_store::LocalVolume,
+    reads: AtomicU64,
+}
+
+impl lunix_iface::store::GcStateStore for CountingGc {
+    fn load_condemned(&self) -> lunix_iface::Result<Option<lunix_format::gcfile::Condemned>> {
+        self.inner.load_condemned()
+    }
+    fn condemned_state(&self) -> lunix_iface::Result<lunix_iface::store::CondemnedState> {
+        self.reads.fetch_add(1, Ordering::SeqCst);
+        self.inner.condemned_state()
+    }
+    fn store_condemned(&self, list: &lunix_format::gcfile::Condemned) -> lunix_iface::Result<()> {
+        self.inner.store_condemned(list)
+    }
+    fn put_evidence(&self, pass: u64, lines: &[u8]) -> lunix_iface::Result<()> {
+        self.inner.put_evidence(pass, lines)
+    }
+    fn evidence_passes(&self) -> lunix_iface::Result<Vec<u64>> {
+        self.inner.evidence_passes()
+    }
+    fn delete_evidence(&self, pass: u64) -> lunix_iface::Result<bool> {
+        self.inner.delete_evidence(pass)
+    }
+    fn seed_pass_floor(&self, high: u64) {
+        self.inner.seed_pass_floor(high);
+    }
+    fn next_pass(&self) -> lunix_iface::Result<u64> {
+        self.inner.next_pass()
+    }
+}
+
+/// Review S5: the distrust probe asked about no object reads no list; one
+/// asked about an object does.
+#[test]
+fn the_distrust_probe_reads_no_list_for_an_empty_object_list() {
+    use lunix_sync::publish::{Distrusted as _, ObjRef};
+    let w = world("s5-probe", 0);
+    let a = attach_ok(&w);
+    let probe = TierDistrust {
+        store: CountingGc {
+            inner: a.stack.store.clone(),
+            reads: AtomicU64::new(0),
+        },
+        local: lunix_sync::publish::FsLocalObjects::new(&a.stack.voldir),
+    };
+    assert!(probe.distrusted(&[]).is_empty());
+    assert_eq!(probe.store.reads.load(Ordering::SeqCst), 0, "no list read");
+    let _ = probe.distrusted(&[ObjRef::Evidence(1)]);
+    assert_eq!(
+        probe.store.reads.load(Ordering::SeqCst),
+        1,
+        "a non-empty list is judged against the list"
+    );
 }

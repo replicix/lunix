@@ -337,8 +337,11 @@ impl Daemon {
         let mut op = self.tuned_params(dir, queues);
         op.unlocked = Some(probe.unlocked.clone());
         op.clock = Some(Arc::clone(&clock));
-        // A resume of an add past its flip needs the lease before the engine
-        // opens (class B); the request is the one the intent names.
+        // A class-B resume (the add's EPOCH is installed, no CONFIG names the
+        // backend yet) needs the lease before the engine opens; the request is
+        // the one the intent names. Once the CONFIG names the backend the
+        // volume is not opened here (`probe.backend` is set): the attach path
+        // finishes it (class C).
         let mut cfg = AddConfig::new(&a.id, &a.url, probe.json.commit.unsynced_max);
         cfg.keep_store = a.keep_store;
         cfg.ack_plain = a.ack_plain;

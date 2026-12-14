@@ -758,6 +758,11 @@ impl RemoteShared {
             return Ok(());
         }
         let mode = self.mode();
+        // In Detach mode the guard stands before the stops run: a panic in a
+        // stop must still answer, or the slot stays `Detaching`. It acts only
+        // while no answer was delivered, so every return path that delivered
+        // (the normal one) leaves it silent.
+        let _unwind = matches!(mode, DetachMode::Detach { .. }).then(|| AnswerOnUnwind(self));
         self.pre_release(pre_release_bound(mode, &self.settings));
         match mode {
             DetachMode::Quiesce => {
@@ -775,7 +780,6 @@ impl RemoteShared {
                 publish_bound,
                 release,
             } => {
-                let _unwind = AnswerOnUnwind(self);
                 #[cfg(test)]
                 assert!(
                     !self.test_panic.load(Ordering::SeqCst),

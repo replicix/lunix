@@ -1128,3 +1128,37 @@ fn a_panicking_detach_helper_still_delivers_left_to_expire() {
     );
     assert!(!lease_of(&a.stack).released, "nothing released");
 }
+
+/// Review S6: a panic in a pre-release step (before the cut) still delivers
+/// left-to-expire in Detach mode, and nothing releases.
+#[test]
+fn a_panic_in_a_stop_step_still_delivers_left_to_expire() {
+    let w = world("d-step-panic", 0);
+    let a = attach_ok(&w);
+    write_chunks(&a.stack, 1);
+    let sh = shared(&a.stack);
+    sh.add_pre_release_step(
+        StopStage::Reaper,
+        Box::new(|_| panic!("test: a stop step panics")),
+    )
+    .expect("the step is registered");
+    let st = Arc::clone(&a.stack.engine);
+    let sh2 = Arc::clone(&sh);
+    sh.set_mode(detach_mode(Duration::from_secs(30), true));
+    let r = std::thread::spawn(move || RemoteEngine::new(st, sh2).quiesce()).join();
+    assert!(r.is_err(), "the step panicked");
+    let body = sh
+        .take_outcome()
+        .expect("an answer was delivered on unwind");
+    assert!(
+        matches!(
+            &body,
+            DetachBody::LeftToExpire {
+                unpublished_bytes: u64::MAX,
+                ..
+            }
+        ),
+        "{body:?}"
+    );
+    assert!(!lease_of(&a.stack).released, "nothing released");
+}
