@@ -168,6 +168,21 @@ fn no_queue_thread_blocks_over_the_new_paths() {
                 // is in the bucket only.
                 let local = stack.store.list_local().expect("the local segments");
                 assert!(local.is_empty(), "state exists: local segments {local:?}");
+                // No local segment is not yet "not in the cache": nothing was
+                // served from the local store or the slab either.
+                let served = stack
+                    .remote
+                    .as_ref()
+                    .expect("a remote half")
+                    .shared()
+                    .tier()
+                    .expect("the tier")
+                    .stats();
+                assert_eq!(
+                    (served.local_hits, served.slab_hits),
+                    (0, 0),
+                    "state exists: the cache served nothing yet"
+                );
                 timed("a 4 KiB write inside a remote chunk", &mut || {
                     let st = d.write(0, 7 * CS64, &write_pattern(), false);
                     assert!(st.is_ok(), "write inside chunk 7: {st:?}");
@@ -251,6 +266,9 @@ fn no_queue_thread_blocks_over_the_new_paths() {
         host_b.store().release_all();
         // A queue that died does not listen: its panic is the report.
         let listening = release_tx.send(()).is_ok();
+        // Inside the scope a queue that never ends cannot be abandoned: the
+        // scope's join waits for it after this assert fires, so the assert
+        // only names the cause and the test job's own timeout ends the run.
         let t0 = Instant::now();
         while !queue.is_finished() {
             assert!(

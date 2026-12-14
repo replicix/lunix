@@ -350,6 +350,8 @@ impl Model {
         drop(d);
         let body = detach_release(b);
         assert!(matches!(body, DetachBody::Released { .. }), "{body:?}");
+        // The detach and the second attach touched keys too.
+        self.assert_families_known();
     }
 }
 

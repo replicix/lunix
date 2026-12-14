@@ -848,6 +848,9 @@ fn detach_with_stalled_writes_fails_them_and_deletes_the_device() {
     let engine = Arc::clone(&stack.engine);
     let failed = std::thread::scope(|sc| {
         let (done_tx, done_rx) = mpsc::channel();
+        // The writer says when its quiet check is over: the watchdog is armed
+        // after that, not after a wall-clock guess.
+        let (armed_tx, armed_rx) = mpsc::channel::<()>();
         let st = &stack;
         let writer = sc.spawn(move || {
             let mut d = Driver::new(st).expect("driver");
@@ -954,8 +957,8 @@ fn write_parked_for_the_fence(end: FenceEnd) -> (lunix_iface::block::IoStatus, D
                 // The request is handed over and the thread sleeps on the
                 // queue's wake fd, as a queue thread does.
                 let mut pending = d.submit(0, IoOp::Write, 0, CHUNK as u32);
-                // Before the watchdog is armed (the test thread arms it after
-                // 300 ms) the queue sleeps: a wake that came by itself, at
+                // Before the watchdog is armed (the test thread arms it when
+                // this thread says so) the queue sleeps: a wake that came by itself, at
                 // a period, would let the test pass without the watchdog.
                 // The submit's own wake may be pending, so the first wait
                 // may return; the next one must time out.
@@ -964,6 +967,7 @@ fn write_parked_for_the_fence(end: FenceEnd) -> (lunix_iface::block::IoStatus, D
                     quiet,
                     "the queue was woken again and again before the watchdog"
                 );
+                let _ = armed_tx.send(());
                 loop {
                     if let Some((status, _)) = d.finish(&mut pending) {
                         break status;
@@ -974,6 +978,7 @@ fn write_parked_for_the_fence(end: FenceEnd) -> (lunix_iface::block::IoStatus, D
                     );
                 }
             } else {
+                let _ = armed_tx.send(());
                 d.write(0, 0, &payload(1, CHUNK as usize), true)
             };
             let _ = done_tx.send(status);
@@ -987,6 +992,9 @@ fn write_parked_for_the_fence(end: FenceEnd) -> (lunix_iface::block::IoStatus, D
             lunix_iface::space::PressureLevel::Stalled,
             "the unsynced bytes are not at B_max: only the fence parks this write"
         );
+        armed_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the writer finished its quiet check");
         let mut dog = None;
         match end {
             FenceEnd::Resolves => jump.jump(grace),
