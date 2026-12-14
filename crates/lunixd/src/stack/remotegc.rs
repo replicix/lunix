@@ -303,6 +303,10 @@ struct Ctx {
     /// The (real) instant of the last scan whose stamp file could not be
     /// written; `None` when the stamp stands.
     unstamped: Mutex<Option<Instant>>,
+    /// Step helpers a stop abandoned (they hold the tier and the store, so
+    /// `LOCK`): the driver's stop joins them, bounded. Not in the `Ctx` by
+    /// `Arc` cycle: the stop step holds this list, not the `Ctx`.
+    strays: Arc<Mutex<Vec<JoinHandle<()>>>>,
 }
 
 /// How often the driver refreshes the status cell.
@@ -388,7 +392,7 @@ impl Ctx {
 /// the slicing of the S1 drain). A step the stop abandons ends on its own: it
 /// only reads the bucket (or writes the tier's own inventory, which a stopped
 /// tier refuses) and every call it makes is bounded by the backend's own
-/// timeouts.
+/// timeouts. The driver's stop joins such a helper (`strays`).
 fn sliced<T: Send + 'static>(
     c: &Ctx,
     step: &'static str,
@@ -415,7 +419,15 @@ fn sliced<T: Send + 'static>(
                 let _ = helper.join();
                 return Ok(v);
             }
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => c.check()?,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                if let Err(stop) = c.check() {
+                    // The helper outlives the stop and holds the tier and the
+                    // store: the driver's stop joins it, so `Detached` is not
+                    // answered while `LOCK` is still held.
+                    lock(&c.strays).push(helper);
+                    return Err(stop);
+                }
+            }
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
                 return Err(Stop::Failed(
                     step,
@@ -1434,6 +1446,7 @@ pub(super) fn start_remote_gc(
         .file_name()
         .map_or_else(|| "volume".to_owned(), |n| n.to_string_lossy().into_owned());
     let cancel = Arc::new(Cancel::default());
+    let strays: Arc<Mutex<Vec<JoinHandle<()>>>> = Arc::new(Mutex::new(Vec::new()));
     let ctx = Arc::new(Ctx {
         uuid: stack.desc.volume_uuid,
         name: name.clone(),
@@ -1469,6 +1482,7 @@ pub(super) fn start_remote_gc(
         events: s.events,
         refreshed: Mutex::new(None),
         unstamped: Mutex::new(None),
+        strays: Arc::clone(&strays),
     });
     let thread_ctx = Arc::clone(&ctx);
     let handle: JoinHandle<()> = std::thread::Builder::new()
@@ -1481,20 +1495,40 @@ pub(super) fn start_remote_gc(
     let early_cancel = Arc::clone(&cancel);
     shared.set_driver_cancel(Box::new(move || early_cancel.stop()));
     let (stop_cancel, stop_handle) = (Arc::clone(&cancel), Arc::clone(&handle));
+    let stop_strays = Arc::clone(&strays);
     let registered = shared.add_pre_release_step(
         StopStage::Driver,
         Box::new(move |left| {
+            let began = Instant::now();
             stop_cancel.stop();
             let taken = lock(&stop_handle).take();
-            let Some(h) = taken else {
-                return StepEnd::Idle;
-            };
-            let ended = bounded_join("remote-driver", left, move || {
-                if h.join().is_err() {
-                    tracing::error!("the remote driver panicked");
-                }
+            let driver_ended = taken.is_none_or(|h| {
+                bounded_join("remote-driver", left, move || {
+                    if h.join().is_err() {
+                        tracing::error!("the remote driver panicked");
+                    }
+                })
             });
-            if ended {
+            // The step helpers the driver left behind are joined within what
+            // is left, so a call that ends at once frees `LOCK` before
+            // `Detached` is answered. A call that does not end (a held bucket
+            // request) is skipped and does not hold the release back: it only
+            // reads, and the volume stays locked until it returns (m16h S7).
+            let helpers = std::mem::take(&mut *lock(&stop_strays));
+            if !helpers.is_empty() {
+                bounded_join(
+                    "remote-step-helpers",
+                    // A quarter of what is left: the stops after the driver
+                    // (reaper, evictor) need the rest of the bound.
+                    left.saturating_sub(began.elapsed()) / 4,
+                    move || {
+                        for h in helpers {
+                            let _ = h.join();
+                        }
+                    },
+                );
+            }
+            if driver_ended {
                 StepEnd::Idle
             } else {
                 StepEnd::NotIdle

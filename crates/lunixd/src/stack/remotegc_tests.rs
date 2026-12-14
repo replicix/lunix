@@ -969,11 +969,12 @@ fn a_try_that_got_further_starts_the_pause_over() {
     assert_eq!(p.witnesses(), 1);
 }
 
-/// m16hfix SHOULD 4: a detach while the inventory's LIST is held. The driver's
-/// helper thread for the call is abandoned at the stop (a join that passes its
-/// bound is skipped), and it keeps a tier clone, so the volume's LOCK stays held:
-/// the detach is bounded, a re-attach is refused with a typed error while the
-/// call is held, and succeeds once it is released. (`warm_up` and `roots.read()`
+/// m16hfix SHOULD 4: a detach while the inventory's LIST is held. The helper
+/// thread for the call is abandoned at the stop (the stop joins it only within
+/// what is left of its bound, final review S1, and a call that does not end
+/// does not hold the release back), and it keeps a tier clone, so the volume's
+/// LOCK stays held: the detach is bounded, a re-attach is refused with a typed
+/// error while the call is held, and succeeds once it is released. (`warm_up` and `roots.read()`
 /// are not sliced like the LIST and the scan: they are only checked between
 /// calls, which the backend's 10 s call cap bounds.)
 #[test]
@@ -2361,4 +2362,55 @@ fn commit_gc_deletes_commits_in_a_tenure() {
             "an incomplete listing after the adoption: {passes:?}"
         );
     }
+}
+
+/// Final review S1: the stop joins the step helper of the driver, so the
+/// volume's `LOCK` is free as soon as `Detached` is answered (carry 52). The
+/// LIST is held at the stop and ends a moment later, inside the stop's bound.
+#[test]
+fn a_detach_joins_the_step_helper_so_the_lock_is_free_at_once() {
+    let w = world("h-join-helper", 0);
+    let mut req = request(&w, LeaseMode::Reclaim);
+    req.detach.stop_bound = Duration::from_secs(20);
+    w.host
+        .store()
+        .script(OpKind::List, "segments", Calls::Every, Fault::Hold);
+    let a = attach_backend(req).expect("the attach");
+    let t0 = Instant::now();
+    while !w
+        .bucket
+        .bucket()
+        .held()
+        .iter()
+        .any(|h| h.kind == OpKind::List && h.key.contains("segments"))
+    {
+        assert!(
+            t0.elapsed() < Duration::from_secs(30),
+            "the inventory's LIST was never held"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let host = w.host.clone();
+    let releaser = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(1500));
+        host.store().release_all();
+        host.store().clear();
+    });
+    let t1 = Instant::now();
+    quiesce_release(&a.stack);
+    let waited = t1.elapsed();
+    releaser.join().expect("the releaser");
+    assert!(
+        waited >= Duration::from_millis(1000),
+        "the stop waited for the helper: {waited:?}"
+    );
+    let sh = a.stack.remote.as_ref().expect("remote").shared();
+    let body = sh.take_outcome().expect("the detach answered");
+    assert!(
+        matches!(body, DetachBody::Released { .. }),
+        "the stop was idle once the helper ended: {body:?}"
+    );
+    drop(a);
+    probe_volume(&w.tv.voldir, &w.tv.credential())
+        .unwrap_or_else(|e| panic!("LOCK is held after the detach answered: {e}"));
 }
