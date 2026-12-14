@@ -1655,6 +1655,8 @@ paths = [
   "crates/lunix-sync/src/publish/deps.rs",
   "crates/lunix-iface/src/store.rs",
   "crates/lunix-store/src/gcstate.rs",
+  # Lead (M16 merge): the wire tests join the CI stack step.
+  "tools/ci.sh",
 ]
 exclude = [
   "crates/lunix-cli/src/doctor.rs",

@@ -70,6 +70,14 @@ after a FULL, `e85998e4` unstarted writes parked for the fence fail at the close
 - **kfix2 (Fable):** FIX-THEN-CONTINUE, one MUST (the start lock was a directory `flock` dropped at bind return); fixed in `kfix3` with a
   lock file held until exit, and the grace floor widened to the longest PUT.
 - **kfix3 (Fable):** CONTINUE, no MUST; its SHOULDs and NITs landed in `nfix`.
+- **Whole branch (Opus, two halves):** FIX-THEN-MERGE. Daemon M1 (class-B add resume) not real: a CONFIG naming the backend makes the
+  plan `Finish`, which the attach path completes (cold test `class_c_restart_attaches_and_publishes`). M2 (a stuck engine's hold dropped)
+  fixed: the hold is kept until restart and the offline steps refuse. Library S1 (an object whose DELETE landed and that is referenced
+  again is never re-PUT) fixed for objects a FULL names again (distrust probe over the condemned list); S2 (a lost condemned list lets
+  dedup into a deleted segment) fixed with `CondemnedState` and flag-all; the rest fixed or carried (`fina`, `finb`, `finc`).
+- **Final round (Fable):** FIX-THEN-MERGE, one MUST (the flag-all collected one id per index entry, an OOM on a large volume); fixed in
+  `find` (one id per segment). Lead answer to its S1: the evictor removes a local copy only after a HEAD answers 200 with the same size
+  (`lunix-cache` `evict/evidence.rs`), so an object whose DELETE landed is never evicted; the persisted lost-list marker is carried.
 - Review texts are in the lead's directory.
 - **Lead rulings:** Q1, Q2, Q5, Q7, Q17 as Fable; Q6, Q9, Q10 accepted; Q12 grants (a) and (b) land before run F; Q13 required; the design
   answers to Q3 (flat dotted keys), Q4 (backend id, endpoint not bound by the CONFIG URL), Q18 (reconcile (d) set-aside is automatic, audited).
@@ -231,6 +239,22 @@ Where the code (or a later lead note) differs from design rev 2 plus its addendu
 - Explicit-stop clock advance in the tests.
 - `outage_exposure` has no source.
 - A detach before the warmer has armed (C1) answers `left_to_expire`.
+
+### From the final reviews (Opus whole-branch, Fable final round)
+
+- First M17 item: a collector-to-publisher repair queue, so a segment or map pack whose DELETE landed after its introducing FULL and that is found referenced is PUT again (today only objects a FULL names again are re-PUT); plus a referenced-but-missing check in `fsck --bucket`. Release note: after such an event the bucket may lack an object until then; the local copy stays pinned (the evictor needs HEAD 200 with the same size).
+- A persisted "condemned list was lost" marker, cleared only by a pass that checked every local object against a bucket LIST; while it stands, no evictor and every local object distrusted (Fable m16fin S1).
+- Run repair when the list entry is dropped by a mark before the next FULL; a collector-driven distrust test (S2). Required `condemned_state` and an explicit has-backend flag (S3). A lazy index with a lost list refuses the open: a tenure-wide "no dedup into segments that existed at open" switch instead (S4). Re-PUT once per tenure (S5 remainder).
+- A daemon-tested panic path for every stop step; `drop_when_alone` backoff and end.
+- Daemon S4 remainder: skip the CONFIG scan on volumes that never had one (needs a state marker: format decision); share the rule with `check.rs`; confirm fsck clears a damaged old commit.
+- Server-side bound of `gc --remote-scan` tested (S8).
+- Credentials: explicit `chain = true` instead of the silent fall-through; `skew.rs` typed `NoDate` and a config-error variant for `RawS3::new`.
+- Orphan path: the code drops the renewer (lease expires); amend design 3.4 row 7.
+- Stuck engine: drop it once alone instead of leaking until restart; later attaches say why the volume is locked.
+- Inventory LIST: a cancel check between pages, so a stopped driver overhangs one call cap at most; a held bucket call can keep LOCK after Detached (a reopen answers Busy).
+- Budgets: repeat the quiesce budget check at backend attach (a backend volume needs no backend key); require one `remote_stop_join_ms` of headroom; enforce the 5 s commit reserve; tier join gets a share of the bound; unit file `TimeoutStopSec` against 45 s per device.
+- Release notes: default `quiesce_timeout_ms` 45 s; `timeouts.engine_ms` 245000..249999 now refused; grace floor 72 s; wire incompat of `Detached`/`VolumeState`; an older lunixd takes no start lock.
+- `AttachHost::offline_failed` required; non-blocking stale-socket probe; upload-entry body bound check in lunix-s3; gc lazy refusal its own error kind.
 
 ## Carries to M18
 
