@@ -12,104 +12,20 @@ mod remote_common;
 use std::sync::Arc;
 use std::time::Duration;
 
-use lunix_gc::condemned::{CondemnedList, ObjectRef};
-use lunix_gc::config::{GcHooks, NoHooks};
+use lunix_gc::condemned::CondemnedList;
+use lunix_gc::config::NoHooks;
 use lunix_gc::remote::ports::Gen;
 use lunix_gc::Gc;
 use lunix_iface::clock::Clock;
-use lunix_iface::index::ChunkIndex;
-use lunix_iface::store::{GcStateStore, PinKind, PinRoot};
+use lunix_iface::store::GcStateStore;
+use remote_common::repair_scene::{
+    flagged, landed_after_a_lost_cancel, listed, listed_on_disk, pass, reference,
+    restart_collector, until, StopAt,
+};
 use remote_common::{
-    dead_segment, half_over, pass_with, remote_vol, seg_key, urgent, Fake, Policy, RepairMode, Vol,
+    dead_segment, half_over, remote_vol, seg_key, urgent, Fake, Policy, RepairMode, Vol,
     REPAIR_FLOOR,
 };
-
-const STEP: Duration = Duration::from_secs(100);
-
-/// A pass with time between passes (the tests that watch the not-before time
-/// use `short_pass`).
-fn pass(v: &mut Vol) {
-    v.clock.advance(Duration::from_secs(300));
-    pass_with(v, STEP);
-}
-
-/// Passes until `done` holds, at most `max`.
-fn until(v: &mut Vol, max: usize, mut done: impl FnMut(&Vol) -> bool) -> bool {
-    for _ in 0..max {
-        if done(v) {
-            return true;
-        }
-        pass(v);
-    }
-    done(v)
-}
-
-/// The first FULL names every segment again: the next mark finds the dead
-/// segment referenced.
-fn reference(v: &Vol, on: bool) {
-    let roots = if on {
-        vec![PinRoot {
-            kind: PinKind::Snapshot,
-            name: "1".to_owned(),
-            commit_seq: lunix_format::CommitSeq(1),
-            deadline: None,
-        }]
-    } else {
-        Vec::new()
-    };
-    v.store.set_pins(roots);
-}
-
-fn listed(v: &Vol, seg: lunix_format::SegId) -> bool {
-    v.gc.condemned().contains(&ObjectRef::Segment(seg))
-}
-
-fn flagged(v: &Vol, seg: lunix_format::SegId) -> bool {
-    v.index.condemned().expect("flags").contains(&seg)
-}
-
-/// A dead segment whose DELETE is on the wire when a pin names the segment
-/// again: the cancel loses, the DELETE lands, and the result is an integrity
-/// event, the local file and the entry stay.
-fn landed_after_a_lost_cancel(v: &mut Vol, fake: &Arc<Fake>) -> lunix_format::SegId {
-    let dead = dead_segment(v);
-    let key = seg_key(dead);
-    let size = lunix_iface::store::SegmentStore::size(&v.store, dead)
-        .expect("size")
-        .expect("the file is local");
-    fake.bucket().put(&key, size);
-    assert!(until(v, 8, |_| fake.queued().contains(&key)));
-    fake.put_on_wire();
-    reference(v, true);
-    for _ in 0..3 {
-        pass(v);
-    }
-    assert!(fake.cancels() >= 1, "the un-condemn set the flag");
-    fake.pump(Policy::Deleted); // the request was already out
-    v.step().expect("stage C");
-    assert!(!fake.in_bucket(&key), "the DELETE landed");
-    assert!(
-        v.segments().contains(&dead) && listed(v, dead),
-        "the local copy and the entry stay"
-    );
-    dead
-}
-
-/// Restarts the collector over the same store: the list is read from disk, so
-/// every entry is a seeded one. The fake loses what a dead process loses.
-fn restart_collector(v: &mut Vol, fake: &Arc<Fake>, hooks: Arc<dyn GcHooks>) {
-    fake.forget_inflight();
-    v.gc = Gc::with_hooks(Arc::new(v.store.clone()), v.cfg, hooks)
-        .with_remote(Arc::new(half_over(fake, v.clock.monotonic())));
-}
-
-struct StopAt(&'static str);
-
-impl GcHooks for StopAt {
-    fn crash_at(&self, point: &'static str) -> bool {
-        point == self.0
-    }
-}
 
 #[test]
 fn uncondemn_after_send_keeps_the_entry_until_repaired() {
@@ -517,15 +433,6 @@ fn a_kill_before_the_unlist_repeats_the_decision() {
     restart_collector(&mut v, &fake, Arc::new(NoHooks));
     assert!(until(&mut v, 10, |v| !listed(v, dead)));
     assert!(fake.in_bucket(&seg_key(dead)));
-}
-
-/// The stored list names `seg` (what a restart would read).
-fn listed_on_disk(v: &Vol, seg: lunix_format::SegId) -> bool {
-    match v.store.condemned_state().expect("state") {
-        lunix_iface::store::CondemnedState::List(f) => CondemnedList::from_file(&f)
-            .is_some_and(|l| l.entries.contains_key(&ObjectRef::Segment(seg))),
-        _ => false,
-    }
 }
 
 #[test]

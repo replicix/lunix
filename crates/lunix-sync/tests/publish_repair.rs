@@ -19,7 +19,7 @@ use lunix_iface::clock::Clock;
 use lunix_iface::gc::DeleteFence;
 use lunix_iface::{Error, Result};
 use lunix_s3fault::{Calls, Fault, OpKind};
-use lunix_sync::publish::{Drained, LocalVerify, ObjRef, PublishState, REPAIR_POINTS};
+use lunix_sync::publish::{Drained, LocalVerify, ObjRef, PublishState, RepairEvents, POINTS};
 use publish_common::*;
 
 /// The whole-file check of the tests: an object the test marked bad does not
@@ -193,6 +193,51 @@ fn repair_puts_a_deleted_segment_and_a_deleted_map_pack() {
     assert_eq!(c.repairs_done, 2);
     // The check ran for both, before their PUTs.
     assert!(r.verify.asked.lock().expect("asked").len() >= 2);
+}
+
+/// What the publisher told the audit listener.
+#[derive(Default)]
+struct Told(Mutex<Vec<String>>);
+
+impl RepairEvents for Told {
+    fn put(&self, key: &str) {
+        self.0.lock().expect("told").push(format!("put {key}"));
+    }
+    fn lost(&self, key: &str) {
+        self.0.lock().expect("told").push(format!("lost {key}"));
+    }
+}
+
+#[test]
+fn the_audit_listener_hears_a_put_once_and_a_loss_once() {
+    // A put: one line, the bucket-relative key.
+    let r = ready();
+    let told = Arc::new(Told::default());
+    r.w.publisher().set_repair_events(told.clone());
+    delete_on_bucket(&r.w, r.seg);
+    assert_eq!(
+        settle(&r.w, r.seg, Gen(0), Duration::ZERO),
+        RepairAnswer::Done
+    );
+    // Asked again after `Done`: nothing is put twice, nothing is told twice.
+    assert_eq!(
+        settle(&r.w, r.seg, Gen(0), Duration::ZERO),
+        RepairAnswer::Done
+    );
+    let key = r.seg.key().expect("key");
+    assert_eq!(*told.0.lock().expect("told"), vec![format!("put {key}")]);
+    // A loss: no local copy, the object is gone from the bucket.
+    let r = ready();
+    let told = Arc::new(Told::default());
+    r.w.publisher().set_repair_events(told.clone());
+    delete_on_bucket(&r.w, r.seg);
+    assert!(r.w.objs.remove(r.seg));
+    assert_eq!(
+        settle(&r.w, r.seg, Gen(0), Duration::ZERO),
+        RepairAnswer::Lost
+    );
+    let key = r.seg.key().expect("key");
+    assert_eq!(*told.0.lock().expect("told"), vec![format!("lost {key}")]);
 }
 
 #[test]
@@ -624,7 +669,13 @@ fn repair_crash_sweep() {
     // process dies there, restarts, and the collector's next ask repairs the
     // object. The object is never absent from the bucket with its local copy
     // gone (I-R1), and at the end it is on the bucket.
-    for point in REPAIR_POINTS {
+    let repair_points: Vec<&str> = POINTS
+        .iter()
+        .copied()
+        .filter(|p| p.starts_with("sync.repair."))
+        .collect();
+    assert_eq!(repair_points.len(), 3, "the repair points are in POINTS");
+    for point in repair_points {
         for nth in [1u64, 2] {
             let mut r = ready();
             let objs = [r.seg, r.pack];

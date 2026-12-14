@@ -301,11 +301,10 @@ impl Sender for ReaperSender {
     }
 
     fn drain(&self) -> Vec<Settled> {
-        let settled_at = self.reaper.now();
         self.reaper
-            .drain()
+            .drain_stamped()
             .into_iter()
-            .map(|s| Settled {
+            .map(|(s, settled_at)| Settled {
                 settled_at,
                 key: s.key,
                 settle: match s.outcome {

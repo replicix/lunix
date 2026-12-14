@@ -452,6 +452,9 @@ fn remote_first_then_local_at_every_collector_point() {
         if *point == "gc.remote.after_forget" {
             continue; // the tier prep's point: tests/reap_half.rs and run F
         }
+        if point.starts_with("gc.remote.repair.") {
+            continue; // a plain delete never reaches them: remote_crash.rs
+        }
         let (mut v, fake) = remote_vol(4);
         let _ = dead_segment(&mut v);
         let tip = v.tip.common.commit_seq;

@@ -53,13 +53,6 @@ macro_rules! point {
     }};
 }
 
-macro_rules! repair_hit {
-    ($sh:expr, $name:literal) => {{
-        lunix_iface::crashpoint!($name);
-        $sh.hit($name)
-    }};
-}
-
 mod account;
 mod aux;
 mod commit;
@@ -93,12 +86,12 @@ use crate::lease::Authority;
 pub use aux::bucket_gc_high;
 pub use commit::{decide_occupant, Occupant};
 pub use deps::{
-    AdmittedBytes, Distrusted, Local, LocalObjects, LocalVerify, NoPoints, NoVerify, ObjRef,
-    PublishPoints, SyncHint, TrustAll,
+    AdmittedBytes, Distrusted, Local, LocalObjects, LocalVerify, NoPoints, NoRepairEvents,
+    NoVerify, ObjRef, PublishPoints, RepairEvents, SyncHint, TrustAll,
 };
 pub use hint::{FsSyncHint, MemSyncHint, SyncHintStore};
 pub use local::FsLocalObjects;
-pub use points::{POINTS, REPAIR_POINTS};
+pub use points::POINTS;
 
 use net::{Net, Permit};
 
@@ -560,6 +553,8 @@ pub(crate) struct Shared {
     distrusted: Mutex<Arc<dyn Distrusted>>,
     /// The whole-file check before a repair PUT ([`Publisher::set_repair_verify`]).
     pub(crate) verify: Mutex<Arc<dyn LocalVerify>>,
+    /// Where a repair's put and loss are told ([`Publisher::set_repair_events`]).
+    pub(crate) repair_events: Mutex<Arc<dyn RepairEvents>>,
     pub(crate) cfg: PublishConfig,
     pub(crate) net: Net,
     pub(crate) pins: Mutex<BTreeSet<u64>>,
@@ -1100,6 +1095,7 @@ impl Publisher {
             d,
             distrusted: Mutex::new(Arc::new(TrustAll)),
             verify: Mutex::new(Arc::new(NoVerify)),
+            repair_events: Mutex::new(Arc::new(NoRepairEvents)),
             cfg,
             net,
             pins: Mutex::new(pins),
@@ -1219,6 +1215,12 @@ impl Publisher {
         }
         *lock(&self.sh.verify) = check;
         Ok(())
+    }
+
+    /// Installs the listener for a repair's put and loss (the audit log of
+    /// the daemon). A plain swap of a handle: allowed in any state.
+    pub fn set_repair_events(&self, events: Arc<dyn RepairEvents>) {
+        *lock(&self.sh.repair_events) = events;
     }
 
     /// The repair port to hand to the collector's half

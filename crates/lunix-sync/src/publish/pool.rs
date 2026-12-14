@@ -270,7 +270,7 @@ fn repair_one(sh: &Shared, obj: ObjRef) -> Result<Step, Halt> {
         Err(e) if retryable(&e) => return Ok(Step::Retry),
         Err(e) => return Err(sh.stop_with(StopReason::Local(format!("open: {e}")))),
     };
-    repair_hit!(sh, "sync.repair.before_put")?;
+    point!(sh, "sync.repair.before_put")?;
     let permit = sh.permit(Class::Object)?;
     match sh.net.put_object(permit, obj, local) {
         Ok(Created::Created) => {
@@ -279,6 +279,8 @@ fn repair_one(sh: &Shared, obj: ObjRef) -> Result<Step, Halt> {
                 key,
                 "gc_repair_put: a referenced object was put back from its local copy"
             );
+            let events = Arc::clone(&lock(&sh.repair_events));
+            events.put(&key);
         }
         Ok(Created::Exists { size }) if size == len => {}
         Ok(Created::Exists { size }) => {
@@ -298,12 +300,12 @@ fn repair_one(sh: &Shared, obj: ObjRef) -> Result<Step, Halt> {
         }
         Err(e) => return Err(sh.stop_with(StopReason::Local(format!("put: {e}")))),
     }
-    repair_hit!(sh, "sync.repair.after_put")?;
+    point!(sh, "sync.repair.after_put")?;
     let permit = sh.permit(Class::Object)?;
     sh.c.head_checks.fetch_add(1, Ordering::SeqCst);
     match sh.net.head(permit, obj) {
         Ok(Some(size)) if size == len => {
-            repair_hit!(sh, "sync.repair.after_head")?;
+            point!(sh, "sync.repair.after_head")?;
             Ok(Step::Done)
         }
         Ok(Some(size)) => Ok(lose(
@@ -333,6 +335,17 @@ fn lost(sh: &Shared, key: String) -> Step {
 /// The repair cannot go on: publication stops with `reason` and the object is
 /// `Lost` for the collector.
 fn lose(sh: &Shared, reason: StopReason) -> Step {
+    // Told before the stop: the audit line names the object whatever halts.
+    let lost_key = match &reason {
+        StopReason::ReferencedObjectLost { key } | StopReason::SizeMismatch { key, .. } => {
+            Some(key.clone())
+        }
+        _ => None,
+    };
+    if let Some(key) = lost_key {
+        let events = Arc::clone(&lock(&sh.repair_events));
+        events.lost(&key);
+    }
     // The halt it returns is the stop itself: the caller answers `Lost`.
     let _stopped = sh.stop_with(reason);
     Step::Lost

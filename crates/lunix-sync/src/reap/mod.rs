@@ -69,7 +69,6 @@ use std::time::Duration;
 
 use lunix_format::VolumeUuid;
 use lunix_gc::condemned::MAX_ENTRIES;
-use lunix_iface::clock::Clock;
 use lunix_iface::gc::{DeleteFence, DeleteReport, RemoteDeleter, RemoteKey};
 use lunix_iface::store::VolumeDir;
 use lunix_iface::sync::AuthorityState;
@@ -362,7 +361,9 @@ impl ReaperBuilder {
         // the list is. A failed conversion would make the queue empty-capped,
         // which only refuses (fail closed).
         let cap = usize::try_from(MAX_ENTRIES).unwrap_or(0);
-        let queue = Arc::new(Queue::new(cap));
+        // The queue stamps each settle on the clock the lease and the backend
+        // run on (N3), the clock the collector's view reads too.
+        let queue = Arc::new(Queue::new(cap, clock));
         let handle = {
             let (q, d) = (Arc::clone(&queue), Arc::clone(&deleter));
             std::thread::Builder::new()
@@ -374,7 +375,6 @@ impl ReaperBuilder {
             queue,
             deleter,
             stats,
-            clock,
             worker: Mutex::new(Some(handle)),
         })
     }
@@ -391,9 +391,6 @@ pub struct Reaper {
     queue: Arc<Queue>,
     deleter: Arc<Deleter>,
     stats: Arc<Stats>,
-    /// The clock the lease and the backend run on: the one that stamps the
-    /// time a result is taken ([`Reaper::now`]).
-    clock: Arc<dyn Clock>,
     worker: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -485,14 +482,15 @@ impl Reaper {
     }
 
     /// Takes every result so far (stage C).
-    /// The monotonic time on the reaper's clock: what a result drained now is
-    /// stamped with (never earlier than the result itself, so the not-before
-    /// time of a repair only ever comes later).
-    pub fn now(&self) -> Duration {
-        self.clock.monotonic()
+    pub fn drain(&self) -> Vec<Settled> {
+        self.queue.drain().into_iter().map(|(s, _)| s).collect()
     }
 
-    pub fn drain(&self) -> Vec<Settled> {
+    /// Takes every result so far with the time each one settled, on the
+    /// monotonic clock the lease and the backend run on: the worker stamped
+    /// it when the key settled, not when it is taken (the anchor of a
+    /// repair's not-before time).
+    pub fn drain_stamped(&self) -> Vec<(Settled, Duration)> {
         self.queue.drain()
     }
 

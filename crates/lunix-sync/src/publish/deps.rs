@@ -122,6 +122,25 @@ impl LocalVerify for NoVerify {
     }
 }
 
+/// What the publisher tells the daemon's audit log about a repair. The keys
+/// are bucket-relative (`segments/<id>`): no URL, no credential, nothing of
+/// the bucket's address.
+pub trait RepairEvents: Send + Sync {
+    /// A referenced object was put back from its local copy.
+    fn put(&self, key: &str);
+    /// A referenced object has no copy left to put back (publication halts).
+    fn lost(&self, key: &str);
+}
+
+/// The default: nobody listens.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct NoRepairEvents;
+
+impl RepairEvents for NoRepairEvents {
+    fn put(&self, _key: &str) {}
+    fn lost(&self, _key: &str) {}
+}
+
 /// Which bucket objects the publisher must not trust to be on the bucket.
 ///
 /// An object whose DELETE was sent (or may have been: the condemned list, the

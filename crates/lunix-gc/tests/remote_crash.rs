@@ -75,6 +75,11 @@ fn cycle(w: &mut World) -> lunix_iface::Result<()> {
     w.v.step().map(|_| ())
 }
 
+/// A crash point of the collector's repair of a referenced object.
+fn is_repair_point(point: &str) -> bool {
+    point.starts_with("gc.remote.repair.")
+}
+
 /// The condemned list never keeps an object gone from both sides (S6).
 fn assert_no_dead_entries(w: &World, what: &str) {
     let present = w.present();
@@ -103,7 +108,9 @@ fn assert_no_dead_entries(w: &World, what: &str) {
 fn remote_first_then_local() {
     for fault in [None, Some(Fault::AppliedThen)] {
         for point in lunix_gc::remote::CRASH_POINTS {
-            if *point == "gc.remote.after_forget" {
+            if *point == "gc.remote.after_forget" || is_repair_point(point) {
+                // The tier prep's point, and the repair points, which a plain
+                // delete never reaches: `repair_points_crash_sweep` below.
                 continue;
             }
             let what = format!("{point} fault={fault:?}");
@@ -301,6 +308,68 @@ fn ambiguous_and_already_gone_after_an_uncondemn_cancel_keep_the_local_copy() {
         assert!(
             v.gc.condemned().contains(&ObjectRef::Segment(dead)),
             "{policy:?}: and its entry"
+        );
+    }
+}
+
+/// M17 A1, I-R1: killed at each repair point of the collector, an object the
+/// bucket's chain still names is never absent from the bucket and absent from
+/// the stored list while its local copy exists; a restarted collector
+/// converges (entry and flag gone, the object on the bucket, the local copy
+/// kept). Every repair point of `CRASH_POINTS` is swept, and each must be
+/// reached.
+#[test]
+fn repair_points_crash_sweep() {
+    use remote_common::repair_scene::{
+        flagged, landed_after_a_lost_cancel, listed, listed_on_disk, pass, restart_collector,
+        StopAt,
+    };
+    use remote_common::RepairMode;
+    let points: Vec<&'static str> = lunix_gc::remote::CRASH_POINTS
+        .iter()
+        .copied()
+        .filter(|p| is_repair_point(p))
+        .collect();
+    assert!(
+        points.len() >= 2,
+        "the repair points are listed in CRASH_POINTS: {points:?}"
+    );
+    for point in points {
+        let (mut v, fake) = remote_vol(4);
+        let dead = landed_after_a_lost_cancel(&mut v, &fake);
+        let key = seg_key(dead);
+        fake.set_repair(RepairMode::PutDone);
+        restart_collector(&mut v, &fake, Arc::new(StopAt(point)));
+        let mut crashed = false;
+        for _ in 0..40 {
+            v.clock.advance(Duration::from_secs(300));
+            if v.step().is_err() {
+                crashed = true;
+                break;
+            }
+        }
+        assert!(crashed, "{point}: the collector reached the point");
+        // I-R1 at the kill: the object is on the bucket or still listed, and
+        // its local copy stands.
+        assert!(
+            fake.in_bucket(&key) || listed_on_disk(&v, dead),
+            "{point}: the object is neither on the bucket nor listed"
+        );
+        assert!(
+            v.segments().contains(&dead),
+            "{point}: the local copy stands"
+        );
+        // The restart converges.
+        restart_collector(&mut v, &fake, Arc::new(NoHooks));
+        for _ in 0..10 {
+            pass(&mut v);
+        }
+        assert!(!listed(&v, dead), "{point}: no entry after the restart");
+        assert!(!flagged(&v, dead), "{point}: no flag after the restart");
+        assert!(fake.in_bucket(&key), "{point}: the object is on the bucket");
+        assert!(
+            v.segments().contains(&dead),
+            "{point}: the local copy is kept"
         );
     }
 }
