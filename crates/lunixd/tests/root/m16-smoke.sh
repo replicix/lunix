@@ -41,7 +41,7 @@ bash "$here/../../../../spikes/common/ublk-leftovers.sh" > "$OUT/leftovers-start
 : > "$CREATED_DEVICES"
 script_cap "${SCRIPT_CAP:-2400}"
 lsmod | grep -q '^ublk_drv ' || { modprobe ublk_drv && add_cleanup 'rmmod ublk_drv'; }
-rm -rf "$ST" "$VOLS" "$VOLS2"; mkdir -p "$ST" "$VOLS" "$VOLS2" "$MNT"
+rm -rf "$ST" "$LUNIX_SPIKE_DIR/m16-smoke-state2" "$VOLS" "$VOLS2"; mkdir -p "$ST" "$VOLS" "$VOLS2" "$MNT"
 SOCK="$ST/ctl.sock"
 
 R="$OUT/results.md"; : > "$R"; say() { echo "$*" | tee -a "$R"; }
@@ -177,13 +177,15 @@ say "# M16 device smoke ($(date -u +%FT%TZ), kernel $(uname -r | cut -d- -f1), $
 df_guard "$LUNIX_SPIKE_DIR" "${SMOKE_GIB:-8}" || exit 2
 minio_up || exit 2
 write_config
-URL="s3://$LUNIX_S3_TEST_BUCKET/m16-smoke"
+URL="s3://$LUNIX_S3_TEST_BUCKET/m16-smoke"   # the backend; an import names s3://bucket/prefix/<uuid>
 START=$(date +%s)
 start_lunixd || exit 1
 
 say ""; say "## create, attach, add the bucket under fio load"
-ctlj "{\"method\":\"volume_create\",\"params\":{\"name\":\"smoke\",\"dir\":\"$VOLS\",\"size_bytes\":$((4 << 30)),\"chunk_size\":65536}}" | grep -q '"volume_created"'
+ctlj "{\"method\":\"volume_create\",\"params\":{\"name\":\"smoke\",\"dir\":\"$VOLS\",\"size_bytes\":$((4 << 30)),\"chunk_size\":65536}}" | tee "$OUT/create.json" | grep -q '"volume_created"'
 expect "volume_create (integrity default, 4 GiB, 64 KiB chunks)" $?
+UUID=$(jq -r '.ok.uuid // empty' "$OUT/create.json"); [ -n "$UUID" ]; expect "the volume has a uuid" $?
+[ -n "$UUID" ] || exit 1
 ctlj '{"method":"attach","params":{"name":"smoke","queues":4}}' | grep -q '"attached"'
 expect "attach (local volume)" $?
 DEV=$(attached_dev smoke); [ -b "$DEV" ]; expect "device $DEV exists" $?
@@ -220,16 +222,35 @@ sync
 timeout -k 5 90 umount "$MNT" || wedged "umount timed out"
 fsck.ext4 -fn "$DEV" > "$OUT/fsck1.txt" 2>&1; expect "fsck.ext4 -fn clean" $?
 
-say ""; say "## detach with release"
-t0=$(date +%s%N)
-ctlj '{"method":"detach","params":{"name":"smoke","release":true}}' | tee "$OUT/detach1.json" | grep -q '"released"'
-expect "detach --release: lease released ($(( ($(date +%s%N) - t0) / 1000000 )) ms): $(jq -c '.ok' "$OUT/detach1.json" 2>/dev/null | cut -c1-120)" $?
+say ""; say "## detach after the live add, re-attach (the remote half starts), detach with release"
+# A detach of a volume that got a live add cuts the journal locally and leaves the lease to expire: the
+# remote half starts at the next attach (daemon.rs live_add_outcome). The attach publishes the backlog.
+ctlj '{"method":"detach","params":{"name":"smoke","release":true}}' | tee "$OUT/detach0.json" | jq -e '.ok.outcome.left_to_expire' >/dev/null
+expect "detach after the live add answers left_to_expire: $(jq -c '.ok.outcome' "$OUT/detach0.json" 2>/dev/null | cut -c1-160)" $?
 for i in $(seq 1 100); do [ -e "$DEV" ] || break; sleep 0.1; done
 [ ! -e "$DEV" ]; expect "the device is gone" $?
-
-say ""; say "## import into a second directory, attach, verify"
 t0=$(date +%s%N)
-ctlj "{\"method\":\"volume_import\",\"params\":{\"name\":\"smoke2\",\"url\":\"$URL\",\"dir\":\"$VOLS2\",\"backend\":\"smoke\"}}" | tee "$OUT/import.json" | grep -q '"volume_imported"'
+ctlj '{"method":"attach","params":{"name":"smoke","queues":4}}' | tee "$OUT/attach1.json" | grep -q '"attached"'
+expect "re-attach with the backend ($(( ($(date +%s%N) - t0) / 1000000 )) ms): $(jq -c '.ok | {lease_epoch, case, set_aside_bytes, rounds}' "$OUT/attach1.json" 2>/dev/null)" $?
+DEV=$(attached_dev smoke); [ -b "$DEV" ]; expect "device $DEV exists" $?
+[ -n "$DEV" ] || exit 1
+mount -o nosuid,nodev "$DEV" "$MNT"; expect "mount after the re-attach" $?
+taskset -c "$FIO_CPUS" fio --name=w --rw=write --verify_only=1 "${FIO_COMMON[@]}" --output="$OUT/fio-verify0.txt" >/dev/null 2>&1
+expect "fio verify-only after the re-attach (rc $?)" $?
+timeout -k 5 90 umount "$MNT" || wedged "umount timed out"
+t0=$(date +%s%N)
+ctlj '{"method":"detach","params":{"name":"smoke","release":true}}' | tee "$OUT/detach1.json" | jq -e '.ok.outcome.released' >/dev/null
+expect "detach --release: lease released ($(( ($(date +%s%N) - t0) / 1000000 )) ms): $(jq -c '.ok.outcome' "$OUT/detach1.json" 2>/dev/null | cut -c1-160)" $?
+for i in $(seq 1 100); do [ -e "$DEV" ] || break; sleep 0.1; done
+[ ! -e "$DEV" ]; expect "the device is gone" $?
+stop_lunixd; expect "first daemon exits on SIGTERM" $?
+
+say ""; say "## second daemon (own state directory): import into a second directory, attach, verify"
+# One daemon refuses a uuid it already registers, so the import is made by a second daemon, as a second host would.
+ST="$LUNIX_SPIKE_DIR/m16-smoke-state2"; need_safe "$ST"; rm -rf "$ST"; mkdir -p "$ST"; SOCK="$ST/ctl.sock"
+write_config; start_lunixd || exit 1
+t0=$(date +%s%N)
+ctlj "{\"method\":\"volume_import\",\"params\":{\"name\":\"smoke2\",\"url\":\"$URL/$UUID\",\"dir\":\"$VOLS2\",\"backend\":\"smoke\"}}" | tee "$OUT/import.json" | grep -q '"volume_imported"'
 expect "volume_import into the second directory ($(( ($(date +%s%N) - t0) / 1000000 )) ms): $(jq -c '.ok' "$OUT/import.json" 2>/dev/null | cut -c1-160)" $?
 t0=$(date +%s%N)
 ctlj '{"method":"attach","params":{"name":"smoke2","queues":4}}' | tee "$OUT/attach2.json" | grep -q '"attached"'
@@ -244,11 +265,11 @@ timeout -k 5 90 umount "$MNT" || wedged "umount timed out"
 fsck.ext4 -fn "$DEV2" > "$OUT/fsck2.txt" 2>&1; expect "fsck.ext4 -fn clean on the imported volume" $?
 
 say ""; say "## second detach, daemon exit, leftovers, bucket emptied, MinIO stopped"
-ctlj '{"method":"detach","params":{"name":"smoke2","release":true}}' | tee "$OUT/detach2.json" | grep -q '"released"'
-expect "second detach --release: lease released: $(jq -c '.ok' "$OUT/detach2.json" 2>/dev/null | cut -c1-120)" $?
+ctlj '{"method":"detach","params":{"name":"smoke2","release":true}}' | tee "$OUT/detach2.json" | jq -e '.ok.outcome.released' >/dev/null
+expect "second detach --release: lease released: $(jq -c '.ok.outcome' "$OUT/detach2.json" 2>/dev/null | cut -c1-120)" $?
 for i in $(seq 1 100); do [ -e "$DEV2" ] || break; sleep 0.1; done
 [ ! -e "$DEV2" ]; expect "the second device is gone" $?
-stop_lunixd; expect "lunixd exits on SIGTERM (quiesce of no device)" $?
+stop_lunixd; expect "second daemon exits on SIGTERM (quiesce of no device)" $?
 grep -qF -f <(printf '%s\n' "$SMOKE_ACCESS_KEY_ID" "$SMOKE_SECRET_ACCESS_KEY") "$OUT"/lunixd.*.log "$OUT"/*.json; [ $? = 1 ]; expect "neither credential value in the daemon log or any reply" $?
 bash "$here/../../../../spikes/common/ublk-leftovers.sh" > "$OUT/leftovers-end.txt" 2>&1
 expect "ublk leftovers check ($(tail -1 "$OUT/leftovers-end.txt"))" $?
