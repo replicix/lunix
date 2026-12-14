@@ -32,7 +32,7 @@ use lunix_format::CryptoMode;
 use lunix_iface::clock::{Clock, SystemClock};
 use lunix_iface::ctl::DetachBody;
 use lunix_iface::store::CommitStore;
-use lunix_s3fault::{Calls, Fault, Latency, Select};
+use lunix_s3fault::{Calls, Fault, Latency, Outcome, Select};
 use lunixd::stack::{backend_status, BackendAttached, LeaseMode};
 use lunixd::testsupport::{
     BackendOpts, Driver, HostBucket, HostId, Scratch, TestBucket, TestRng, TestVolume,
@@ -42,6 +42,27 @@ use wire_k::{attach_tuned, detach_release, import, wait_index_complete, Oracle};
 
 const SIZE: u64 = 4 << 20;
 const DEFAULT_CASES: u64 = 4;
+
+/// Every family of keys the volume keeps in the bucket (`lunix_format::paths`
+/// remote names), the lease apart. A partition faults them all; `finish`
+/// checks that the run touched no key outside this list and the lease, so a
+/// new family cannot slip out of the partition unnoticed (Fable kfix SHOULD 7).
+const FAMILIES: [&str; 14] = [
+    "/volume",
+    "/head",
+    "/commits",
+    "/segments",
+    "/map",
+    "/index",
+    "/heat",
+    "/dicts",
+    "/snapshots",
+    "/readers",
+    "/holds",
+    "/gc",
+    "/families",
+    "/sync",
+];
 
 fn env_or(name: &str, default: u64) -> u64 {
     std::env::var(name)
@@ -70,7 +91,11 @@ struct Model {
     partitioned: bool,
     restarts: u64,
     partitions: u64,
-    _bucket: TestBucket,
+    /// Calls the partitions answered with a 503, all partitions added.
+    faulted: u64,
+    /// Where the log of the bucket stood when the open partition began.
+    partition_mark: usize,
+    bucket: TestBucket,
 }
 
 impl Model {
@@ -114,7 +139,9 @@ impl Model {
             partitioned: false,
             restarts: 0,
             partitions: 0,
-            _bucket: bucket,
+            faulted: 0,
+            partition_mark: 0,
+            bucket,
         };
         m.inject_delay();
         m.live = Some(m.attach(LeaseMode::Reclaim));
@@ -183,19 +210,43 @@ impl Model {
     fn partition(&mut self, on: bool) {
         if on && !self.partitioned {
             self.partitions += 1;
+            self.partition_mark = self.bucket.bucket().ops().len();
             // Every family of data the volume keeps, but not the lease: a
             // slow runner would otherwise fence the model, and the seed would
             // not reproduce the run (Fable kfix NIT).
-            for prefix in ["commits/", "segments/", "map/", "index/", "gc/"] {
+            for family in FAMILIES {
                 self.host
                     .store()
-                    .script(Select::Any, prefix, Calls::Every, Fault::Status(503));
+                    .script(Select::Any, family, Calls::Every, Fault::Status(503));
             }
         } else if !on && self.partitioned {
+            let hit = self.bucket.bucket().ops()[self.partition_mark..]
+                .iter()
+                .filter(|o| o.outcome == Outcome::Status(503))
+                .count();
+            // Summed over the run and asserted there: a partition may end
+            // before any call reached it, but a pattern that matches no key
+            // would leave every partition empty.
+            self.faulted += u64::try_from(hit).expect("a count");
             self.host.store().clear();
             self.inject_delay();
         }
         self.partitioned = on;
+    }
+
+    /// Every key the run touched is in a known family or is the lease.
+    fn assert_families_known(&self) {
+        for o in self.bucket.bucket().ops() {
+            if o.key.is_empty() || o.key.ends_with("/lease") {
+                continue;
+            }
+            assert!(
+                FAMILIES.iter().any(|f| o.key.contains(f)),
+                "{}: key {:?} is in no known family: add it to FAMILIES so a partition faults it",
+                self.tag,
+                o.key
+            );
+        }
     }
 
     fn assert_device(&mut self, what: &str) {
@@ -265,6 +316,7 @@ impl Model {
         assert!(st.is_ok(), "{}: flush", self.tag);
         self.live().a.stack.engine.commit_now(true).expect("a cut");
         self.wait_published();
+        self.assert_families_known();
         self.assert_device("the device before the detach");
         // `detach --release`, then the volume attaches again on its host.
         let Live { d, a } = self.live.take().expect("live");
@@ -303,7 +355,7 @@ impl Model {
 
 fn run_model(mode: CryptoMode, cs: u32) {
     let cases = env_or("LUNIX_BUCKET_MODEL_CASES", DEFAULT_CASES);
-    let (mut restarts, mut partitions) = (0, 0);
+    let (mut restarts, mut partitions, mut faulted) = (0, 0, 0);
     for case in 0..cases {
         let seed = 0x00b0_c4e7 ^ (case << 8) ^ u64::from(cs) ^ ((mode as u64) << 40);
         let mut m = Model::new(mode, cs, seed);
@@ -321,9 +373,10 @@ fn run_model(mode: CryptoMode, cs: u32) {
         m.finish();
         restarts += m.restarts;
         partitions += m.partitions;
+        faulted += m.faulted;
     }
     assert!(
-        restarts > 0 && partitions > 0,
+        restarts > 0 && partitions > 0 && faulted > 0,
         "{mode:?} chunk {cs}: the cases reached no restart ({restarts}) or no partition \
          ({partitions}): the model does not exercise its arms"
     );

@@ -189,15 +189,20 @@ mod tests {
                 let _ = be2.get(&key2, 1 << 20);
                 let _ = be2.put_plain(&key2, vec![1u8].into(), lunix_s3::Lane::Flush);
                 let _ = be2.list("commits/", None, 10);
+                let fence = lunix_iface::gc::DeleteFence {
+                    epoch: lunix_format::Epoch(1),
+                    valid_until: std::time::Duration::from_secs(3600),
+                };
+                let _ = be2.delete(&key2, &fence);
             })
             .expect("a thread")
             .join()
             .expect("joined");
         let seen = probe.on_queue_threads();
-        // A HEAD is a `get_opts` of the store, so it shows as a get: four
-        // calls, three kinds, each under the queue thread's name.
-        assert_eq!(seen.len(), 4, "{seen:?}");
-        for op in ["get", "put", "list"] {
+        // A HEAD is a `get_opts` of the store, so it shows as a get: five
+        // calls, four kinds, each under the queue thread's name.
+        assert_eq!(seen.len(), 5, "{seen:?}");
+        for op in ["get", "put", "list", "delete"] {
             assert!(
                 seen.iter()
                     .any(|s| s.starts_with(op) && s.contains("lunix-q3")),

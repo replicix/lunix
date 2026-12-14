@@ -33,6 +33,7 @@ use lunix_format::CryptoMode;
 use lunix_iface::block::IoOp;
 use lunix_iface::clock::{Clock, SystemClock};
 use lunix_iface::ctl::DetachBody;
+use lunix_iface::store::SegmentStore;
 use lunixd::stack::{backend_status, LeaseMode, RemoteEngine, VolumeStack};
 use lunixd::testsupport::{
     close, payload, BackendOpts, Driver, HostId, Scratch, TestBucket, VolumeBuilder,
@@ -45,6 +46,8 @@ const SIZE: u64 = 4 << 20;
 /// What a request of the queue may take while the bucket is held (a request
 /// that needs no bucket takes milliseconds).
 const QUEUE_BOUND: Duration = Duration::from_secs(2);
+/// How long the queue thread may take for its whole run with the bucket held.
+const QUEUE_DEADLINE: Duration = Duration::from_secs(60);
 /// What `status` may take.
 const STATUS_BOUND: Duration = Duration::from_millis(500);
 
@@ -55,6 +58,14 @@ fn prefill(stack: &VolumeStack) {
         let st = d.write(0, c * CS64, &payload(500 + c, CS as usize), true);
         assert!(st.is_ok(), "prefill {c}: {st:?}");
     }
+}
+
+/// The 4 KiB the queue writes inside chunk 7: a pattern that is neither zero
+/// (a discard's bytes) nor the chunk's own payload.
+fn write_pattern() -> Vec<u8> {
+    (0..4096u32)
+        .map(|i| u8::try_from(i % 251).expect("below 251") | 1)
+        .collect()
 }
 
 /// `status` calls on this thread until `stop` says so; the slowest answer.
@@ -152,8 +163,13 @@ fn no_queue_thread_blocks_over_the_new_paths() {
                 // them and they are acknowledged at once; the read of the
                 // chunk the destage needs is the coordinator's, never this
                 // thread's.
+                // The state the write meets: the imported volume holds no
+                // segment of its own, so chunk 7 (and every prefilled chunk)
+                // is in the bucket only.
+                let local = stack.store.list_local().expect("the local segments");
+                assert!(local.is_empty(), "state exists: local segments {local:?}");
                 timed("a 4 KiB write inside a remote chunk", &mut || {
-                    let st = d.write(0, 7 * CS64, &[0u8; 4096], false);
+                    let st = d.write(0, 7 * CS64, &write_pattern(), false);
                     assert!(st.is_ok(), "write inside chunk 7: {st:?}");
                 });
                 timed("a discard inside a remote chunk", &mut || {
@@ -205,7 +221,7 @@ fn no_queue_thread_blocks_over_the_new_paths() {
                 // The write and the discard zeroed their blocks of chunk 7
                 // and left the rest of the remote chunk alone.
                 let mut want = payload(500 + 7, CS as usize);
-                want[..4096].fill(0);
+                want[..4096].copy_from_slice(&write_pattern());
                 want[8192..12288].fill(0);
                 let got = d.read(0, 7 * CS64, CS).expect("read chunk 7");
                 assert_eq!(got, want, "chunk 7 after the write and the discard");
@@ -215,17 +231,34 @@ fn no_queue_thread_blocks_over_the_new_paths() {
         host_b.hold_all(true);
         go_tx.send(()).expect("the queue listens");
         // Status while the queue works.
+        // The watch ends when the queue reports, when it is gone (a panic in
+        // its asserts drops the sender: the join below then shows it), or at
+        // the deadline (a queue call that never returns).
         let done = std::cell::Cell::new(false);
+        let began = Instant::now();
         let (worst_status, calls) = watch_status(stack, &|| {
-            if let Ok(w) = held_rx.try_recv() {
-                eprintln!("worst queue request with the bucket held: {w:?}");
-                done.set(true);
+            match held_rx.try_recv() {
+                Ok(w) => {
+                    eprintln!("worst queue request with the bucket held: {w:?}");
+                    done.set(true);
+                }
+                Err(mpsc::TryRecvError::Disconnected) => done.set(true),
+                Err(mpsc::TryRecvError::Empty) => {}
             }
-            done.get()
+            done.get() || began.elapsed() > QUEUE_DEADLINE
         });
         host_b.hold_all(false);
         host_b.store().release_all();
-        release_tx.send(()).expect("the queue listens");
+        // A queue that died does not listen: its panic is the report.
+        let listening = release_tx.send(()).is_ok();
+        let t0 = Instant::now();
+        while !queue.is_finished() {
+            assert!(
+                t0.elapsed() < Duration::from_secs(30),
+                "the queue thread did not end (still listening: {listening})"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
         queue.join().expect("the queue thread ended");
         (worst_status, calls)
     });
