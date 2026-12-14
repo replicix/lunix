@@ -1831,7 +1831,8 @@ fn the_stop_drain_wait_is_a_quarter_of_the_rest_and_capped() {
 }
 
 /// M2: what the daemon has no source for is absent, not zero: the request
-/// error count, the RPO age and the outage exposure; and the figures of a
+/// error count and the outage exposure (the RPO age has one, run K: an idle
+/// volume has nothing unpublished); and the figures of a
 /// volume whose driver never ran are not ones that read healthy. The index is
 /// reported from the attach on (here a whole one), with no driver.
 #[test]
@@ -1841,7 +1842,7 @@ fn status_has_no_figure_for_what_it_cannot_know() {
     req.half_hooks.disabled = true;
     let a = attach_backend(req).expect("the attach");
     let s = backend_status(&a.stack).expect("status");
-    assert_eq!(s.rpo_age_ms, None, "{s:?}");
+    assert_eq!(s.rpo_age_ms, Some(0), "{s:?}");
     assert_eq!(s.outage_exposure, None, "{s:?}");
     assert_eq!(s.requests.errors, None, "{s:?}");
     assert_eq!(

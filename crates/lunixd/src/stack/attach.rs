@@ -74,6 +74,7 @@ use lunix_sync::reconcile::{
 use super::detach::{DetachSettings, RemoteShared};
 use super::evict::{start_evictor, start_readahead, EvictSettings};
 use super::remotegc::{start_remote_gc, HalfHooks, RemoteGcSettings, Start};
+use super::rpo::{RpoObserver, RpoTrack};
 use super::status::{EventSink, NoEvents};
 use super::{
     invalid, open_volume, unlock, AttachCredential, Borrows, EngineAdd, OpenParams, RemoteOpen,
@@ -429,8 +430,13 @@ pub(super) fn open_remote(c: &RemoteCtx<'_>) -> Result<Remote, StackError> {
     sw.pressure
         .arm(publisher.pressure())
         .map_err(|e| invalid(e.to_string()))?;
+    // The publisher's observer, behind the one that tells `rpo_age_ms`.
+    let rpo = Arc::new(RpoTrack::default());
     sw.observer
-        .arm(publisher.observer())
+        .arm(Arc::new(RpoObserver::new(
+            publisher.observer(),
+            Arc::clone(&rpo),
+        )))
         .map_err(|e| invalid(e.to_string()))?;
     sw.authority
         .arm_last(&r.authority, &sw.pins, &sw.pressure, &sw.observer)
@@ -441,16 +447,18 @@ pub(super) fn open_remote(c: &RemoteCtx<'_>) -> Result<Remote, StackError> {
         r.gc.config()
             .map_err(|e| invalid(format!("the remote GC settings: {e}")))?;
     let half = lunix_sync::reap::switch::SwitchHalf::new(config, Arc::clone(c.clock));
+    let shared = Arc::new(RemoteShared::new(
+        r.authority.clone(),
+        tier,
+        publisher,
+        r.detach.clone(),
+        Arc::clone(&r.cancel),
+        Arc::clone(c.clock),
+        half,
+    ));
+    shared.status().set_rpo(rpo);
     Ok(Remote {
-        shared: Arc::new(RemoteShared::new(
-            r.authority.clone(),
-            tier,
-            publisher,
-            r.detach.clone(),
-            Arc::clone(&r.cancel),
-            Arc::clone(c.clock),
-            half,
-        )),
+        shared,
         data: r.data.clone(),
         runtime: r.runtime.clone(),
         tier_switches: Arc::clone(c.tier),

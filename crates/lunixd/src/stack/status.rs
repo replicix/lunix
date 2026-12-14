@@ -11,7 +11,7 @@
 //!   driver, the only thread that scans (O8), and waits for the answer.
 //! * [`EventSink`]: where the driver writes the audit event lines.
 
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Duration;
 
 use lunix_cache::tier::MissStatus;
@@ -27,6 +27,7 @@ use lunix_sync::import::{WarmPhase, WarmStatus};
 use lunix_sync::publish::{PublishState, PublishStatus};
 use lunix_sync::reap::scan::ScanView;
 
+use super::rpo::RpoTrack;
 use super::VolumeStack;
 use crate::lock;
 
@@ -100,6 +101,8 @@ struct Figures {
 #[derive(Debug, Default)]
 pub struct StatusCell {
     figures: Mutex<Figures>,
+    /// The commits the observer told, for `rpo_age_ms`; set once at the attach.
+    rpo: OnceLock<Arc<RpoTrack>>,
 }
 
 /// The driver's own view of its workers, one poll.
@@ -114,6 +117,17 @@ impl StatusCell {
     /// An empty cell: nothing armed, no evictor, no figures.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// The commit track `rpo_age_ms` reads, once set.
+    pub(super) fn rpo(&self) -> Option<&Arc<RpoTrack>> {
+        self.rpo.get()
+    }
+
+    /// The commit track `rpo_age_ms` reads (once; a second one is ignored).
+    pub(super) fn set_rpo(&self, track: Arc<RpoTrack>) {
+        // A cell is built for one attach and given one track.
+        let _ = self.rpo.set(track);
     }
 
     /// Bytes the reconcile of the attach set aside (until the operator deletes
@@ -341,8 +355,16 @@ pub fn backend_status(stack: &VolumeStack) -> Option<BackendStatus> {
             unsynced_max: fig.publish.unsynced_max,
             authority_tip: AuthorityState::authority_tip(auth).map_or(0, |s| s.0),
             published_cut_seq: AuthorityState::published_cut_seq(auth).map_or(0, |w| w.0),
-            // No source for either: absent, never a zero that reads healthy.
-            rpo_age_ms: None,
+            // From the oldest unpublished commit; absent when the track cannot
+            // tell. `outage_exposure` has no source: absent, never a zero that
+            // reads healthy.
+            rpo_age_ms: shared.status().rpo().and_then(|t| {
+                t.age_ms(
+                    stack.engine.tip().0,
+                    AuthorityState::authority_tip(auth),
+                    stack.clock.now(),
+                )
+            }),
             outage_exposure: None,
             // Published at the attach and at every tick; until then the index
             // is not known to be whole.

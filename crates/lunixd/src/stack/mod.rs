@@ -34,6 +34,7 @@ mod gcviews;
 mod ladder;
 mod live;
 mod remotegc;
+mod rpo;
 mod status;
 mod switch;
 
