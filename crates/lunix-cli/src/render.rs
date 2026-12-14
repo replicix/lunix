@@ -62,6 +62,15 @@ fn size_with_bytes(n: u64) -> String {
     }
 }
 
+/// An unpublished-bytes count; `u64::MAX` is the wire's "unknown".
+fn unpublished_text(n: u64) -> String {
+    if n == u64::MAX {
+        "unknown".to_owned()
+    } else {
+        size_with_bytes(n)
+    }
+}
+
 /// `volume create` result.
 pub fn created(out: &mut dyn Write, v: &VolumeCreated) -> io::Result<()> {
     writeln!(
@@ -197,7 +206,7 @@ pub fn detached(out: &mut dyn Write, name: &str, o: Option<&DetachBody>) -> io::
             out,
             "detached {name}; the lease was left to expire ({}; {} not published)",
             sanitize(reason),
-            size_with_bytes(*unpublished_bytes)
+            unpublished_text(*unpublished_bytes)
         ),
         Some(DetachBody::Fenced) => {
             writeln!(out, "detached {name}; the lease was fenced by another host")
@@ -1206,5 +1215,22 @@ mod reclaim_tests {
             t.contains("mean 1000 ms, max 1500 ms over 3 deletes"),
             "{t}"
         );
+    }
+
+    #[test]
+    fn an_unknown_unpublished_count_prints_unknown() {
+        let left = |n| DetachBody::LeftToExpire {
+            reason: "the bucket stopped answering".into(),
+            unpublished_bytes: n,
+        };
+        let mut out = Vec::new();
+        detached(&mut out, "v", Some(&left(u64::MAX))).expect("render");
+        let t = String::from_utf8(out).expect("utf8");
+        assert!(t.contains("; unknown not published)"), "{t}");
+        assert!(!t.contains("18446744073709551615"), "{t}");
+        let mut out = Vec::new();
+        detached(&mut out, "v", Some(&left(4096))).expect("render");
+        let t = String::from_utf8(out).expect("utf8");
+        assert!(t.contains("4 KiB (4096 bytes) not published"), "{t}");
     }
 }

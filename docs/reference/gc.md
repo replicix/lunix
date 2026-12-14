@@ -1175,7 +1175,7 @@ Library settings (`RemoteConfig`; the daemon keys are `gc_remote_grace_ms`,
 
 | setting | default | meaning |
 |---|---|---|
-| `gc_remote_grace` | 240 s | grace of an object that may be in the bucket; the delete waits `max(gc_grace, gc_remote_grace)`; at least the deadline of the largest PUT of the data client plus the clock-skew allowance; refused at load and at attach below that |
+| `gc_remote_grace` | 240 s | grace of an object that may be in the bucket; the delete waits `max(gc_grace, gc_remote_grace)`; at least the client's call span for the largest PUT (32 MiB) plus the lease's clock-skew allowance (72 s with the defaults, the documented minimum); refused at load and at attach below that |
 | `gc_remote_scan` | 7 days | longest age of the last full bucket scan before an attach scans again; above zero |
 | `gc_remote_get_rate` | `gc_rate` | bytes per second compaction may GET from the bucket |
 
@@ -1270,9 +1270,10 @@ the newest 1024 objects (only keys of the form `gc/<16 hex digits>`; skipped on
 a closed reaper).
 
 **One grace.** `gc_remote_grace_ms` (default 240 s) is the one grace of both the
-tier's delete marks and the half. It has a floor: the deadline of the largest
-PUT of the data client (its call cap plus the body at the minimum rate) plus the
-clock-skew allowance, so that an object a PUT of this host may still be putting
+tier's delete marks and the half. It has a floor: the client's call span for
+the largest PUT (32 MiB: its call cap plus the body at the minimum rate) plus
+the lease's clock-skew allowance, 72 s with the defaults (the default floor and
+the documented minimum), so that an object a PUT of this host may still be putting
 has landed or failed before the grace ends. It is checked at config load against
 the defaults and again at every attach against the client that attach built and
 the volume's skew allowance, and refused below it. A volume that gained its

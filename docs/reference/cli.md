@@ -278,9 +278,10 @@ value is an error. The phase 1 keys are tabled in the module doc of
 | `evict_guard_margin_ms` | 30000 | lease time the evictor's guard needs before it frees a local copy; keep it below `lease.ttl_ms` |
 | `timeouts.engine_ms` | derived | the engine's final-commit watchdog. Unset: 120000 for a local volume and the detach bound for a backend volume. A value below that bound is refused at load |
 
-`gc_remote_grace_ms` has a floor: the deadline of the largest PUT of the data
-client (its call cap plus the body at the minimum rate) plus the clock-skew
-allowance, so that an object a PUT of this host may still be putting has landed
+`gc_remote_grace_ms` has a floor: the client's call span for the largest PUT
+(32 MiB: its call cap plus the body at the minimum rate) plus the lease's
+clock-skew allowance, 72 s with the defaults (the default floor and the
+documented minimum; the default grace is 240 s), so that an object a PUT of this host may still be putting has landed
 or failed before the grace ends. It is checked at config load against the
 defaults and again at each attach against the client that attach built and the
 volume's skew allowance; a value below it is refused. The same single value is

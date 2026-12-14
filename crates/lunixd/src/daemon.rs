@@ -188,6 +188,21 @@ pub(crate) fn attach_error_code(a: &AttachError) -> ErrorCode {
     }
 }
 
+/// The engine's refusal of a pass while the index is lazy (its `why`). Only
+/// this refusal is a retry-later case: the other refusals of the collector
+/// (an abandoned pass, a safety rule) are not, and stay `io`.
+const GC_INDEX_LAZY: &str = "the index is lazy";
+
+/// The control error of a failed pass on request.
+fn gc_error(e: &lunix_iface::Error) -> CtlError {
+    match e {
+        lunix_iface::Error::Refused { why } if why.starts_with(GC_INDEX_LAZY) => {
+            err(ErrorCode::Busy, "gc: the index is still loading, ask again")
+        }
+        _ => err(store_code(e.kind()), format!("gc: {e}")),
+    }
+}
+
 fn store_code(k: ErrorKind) -> ErrorCode {
     match k {
         ErrorKind::Busy => ErrorCode::Busy,
@@ -2019,7 +2034,7 @@ impl Daemon {
                 Ok(Response::Gc(s))
             }
             Err(lunix_iface::Error::Closed) => Err(detaching()),
-            Err(e) => Err(err(store_code(e.kind()), format!("gc: {e}"))),
+            Err(e) => Err(gc_error(&e)),
         }
     }
 
@@ -2733,6 +2748,23 @@ const COORD_PERIOD: Duration = Duration::from_millis(100);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gc_on_a_lazy_index_answers_busy_other_refusals_stay_io() {
+        let lazy = lunix_iface::Error::Refused {
+            why: "the index is lazy: gc waits until it is whole",
+        };
+        let e = gc_error(&lazy);
+        assert_eq!(e.code, ErrorCode::Busy, "{e:?}");
+        assert!(
+            e.message.contains("index is still loading, ask again"),
+            "{e:?}"
+        );
+        let other = lunix_iface::Error::Refused {
+            why: "the requested gc pass was abandoned (see the log)",
+        };
+        assert_eq!(gc_error(&other).code, ErrorCode::Io);
+    }
 
     #[test]
     fn the_ring_bound_at_quiesce_is_two_thirds_of_quiesce_timeout() {

@@ -1464,6 +1464,8 @@ fn closed_is_not_cleared_by_the_adoption_of_a_half_with_a_gone_worker() {
             .filter(|s| **s == "closed_cleared")
             .count()
     };
+    // How often the dead-half window was seen: the assert in it must have run.
+    let mut seen_dead = 0u32;
     while cleared() == 0 {
         assert!(
             t0.elapsed() < Duration::from_secs(120),
@@ -1472,6 +1474,7 @@ fn closed_is_not_cleared_by_the_adoption_of_a_half_with_a_gone_worker() {
         // While the dead half stands (built, not yet replaced) the figure
         // says closed: the adoption cleared nothing.
         if made.load(std::sync::atomic::Ordering::SeqCst) == 2 && cleared() == 0 {
+            seen_dead += 1;
             assert!(
                 remote_gc_of(&a).closed,
                 "closed was cleared by the adoption of the half with a gone worker"
@@ -1485,6 +1488,10 @@ fn closed_is_not_cleared_by_the_adoption_of_a_half_with_a_gone_worker() {
         }
         std::thread::sleep(Duration::from_millis(10));
     }
+    assert!(
+        seen_dead > 0,
+        "the window of the dead half standing was never seen: the closed assert did not run"
+    );
     assert_eq!(
         made.load(std::sync::atomic::Ordering::SeqCst),
         3,
@@ -2032,10 +2039,9 @@ fn a_failed_attach_still_logs_the_lease_it_took() {
         "the end of the failed attach is in the log: {lines:?}"
     );
     assert!(!lines.iter().any(|n| n == "attach_completed"), "{lines:?}");
-    // Kfix SHOULD 9: the end follows the lease line (`lease_logged` is set
-    // where the one `lease_acquired` is written, so it stands for it; a mutant
-    // that reads `auth.is_some()` instead is equivalent: both are set at that
-    // one site, and the sink cannot fail).
+    // Kfix SHOULD 9: the end follows the lease line (attach reads `auth` for
+    // the end line; `lease_acquired` is written where `auth` is set, and the
+    // sink cannot fail, so the order below is the order of those two sites).
     let at = |name: &str| {
         lines
             .iter()

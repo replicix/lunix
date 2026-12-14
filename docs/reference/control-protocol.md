@@ -199,7 +199,10 @@ their progress:
 
 A long call without a bound checks every second that the client is still there;
 a client that hung up gets nothing and the call goes on. `quiesce_all` runs
-without a timeout and exits the daemon. The `lunix` client sets no read timeout
+without a timeout and exits the daemon. It first asks every remote driver to
+stop (a volume whose slot is busy stops its own driver in its own quiesce), so a
+`gc --remote-scan` call waiting on a later volume's driver does not sit behind
+the quiesces of the earlier volumes. The `lunix` client sets no read timeout
 for `attach`, `detach`, `backend_add`, `volume_import` and `quiesce_all`.
 
 Calls that mutate wait behind a running quiesce (`busy`, "a quiesce of every
@@ -264,7 +267,8 @@ only; the peer's uid, gid and pid (`SO_PEERCRED`) are recorded in the audit log.
 - The mode is 0600; with `socket_group` it is 0660 with that group.
 - Start order: the parent directory is created. A lock file `.<name>.lock` next
   to the socket (mode 0600, never unlinked) is locked with `flock` and the lock
-  is held for the whole life of the listener; a second daemon on the same socket
+  is held until the daemon exits (a draining daemon that no longer listens still
+  keeps it); a second daemon on the same socket
   fails with "another lunixd is starting or running on this socket". A parent
   directory writable by group or others is logged as a warning.
 - Under the lock the daemon connects to the path. A live answer is an error
@@ -279,6 +283,9 @@ only; the peer's uid, gid and pid (`SO_PEERCRED`) are recorded in the audit log.
   `link` (never a rename, so it can never replace a live socket) followed by
   unlinking the staged name. No umask is changed. A failure to remove the staged
   name after the link is logged; the next start sweeps it.
+- Mixed versions: an older `lunixd` takes no start lock, so against it only the
+  connect probe and the `link` protect a live socket. Do not run an old and a new
+  binary on one socket directory during an upgrade; stop the old daemon first.
 
 ## audit.log
 
@@ -310,7 +317,7 @@ recorded with `outcome: "error"` and `code: "invalid"`.
 | `lease_acquired` | `mode` (`normal`, `steal`, `reclaim`), `epoch` | at P2 of an attach, so an attach that took the lease and then failed is in the log too |
 | `attach_completed` | `epoch, rounds` | an attach with a backend finished |
 | `attach_failed` | `why` | an attach failed after `lease_acquired`, or in the last steps |
-| `reconcile_set_aside` | `bytes, commits`, and `then:"failed"` | one line per offline reconcile round that discarded journal bytes or set commits aside (bytes or commits above zero). `then:"failed"` marks a run that failed after it discarded; its figures are upper bounds: not all of the bytes or commits may have been discarded |
+| `reconcile_set_aside` | `bytes, commits`, and `then:"failed"` | one line per offline reconcile round that discarded journal bytes or set commits aside (bytes or commits above zero). `then:"failed"` marks a run that failed after it discarded; its figures are upper bounds: not all of the bytes or commits may have been discarded (a destroy that failed is still counted, and a retry counts it again). Never sum a failed line with a later done line |
 | `remote_half_armed` | `epoch` | the remote half of GC was armed |
 | `remote_half_closed` | `why` | a worker of the half is gone; the driver rebuilds the half |
 | `remote_compaction_off` | `why, until` | two rebuilds failed: compaction stays off until the next attach |
