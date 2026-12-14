@@ -837,3 +837,61 @@ fn a_held_listing_does_not_pin_a_detach_behind_a_remote_scan() {
     let r = detach.join().expect("detach thread");
     assert!(r.is_ok(), "{r:?}");
 }
+
+/// Kfix SHOULD 4: the same held listing under `QuiesceAll` (a shutdown): the
+/// gc call ends with a typed `Busy` within about a second, not at the bucket
+/// client's call cap, and the quiesce itself is bounded. The call has no
+/// give-up predicate of its own (the borrow watch never fired first, kfix
+/// SHOULD 6): a quiesce cancels the remote driver, whose end closes the scan
+/// desk. This test is what pins that: a quiesce that stopped cancelling the
+/// driver leaves the call at the cap, over the bound asserted here.
+#[test]
+fn a_held_listing_does_not_pin_a_quiesce_behind_a_remote_scan() {
+    use lunix_iface::ctl::ErrorCode;
+    use lunix_s3fault::{Calls, Fault, OpKind};
+    let fx = fixture("i-held-quiesce");
+    backend_volume(&fx);
+    adopt(&fx);
+    // A quiesce asks the server to exit: this test has none, so the request
+    // goes nowhere instead of ending the test process.
+    let (exit_tx, _exit_rx) = tokio::sync::mpsc::unbounded_channel::<i32>();
+    fx.daemon.set_exit_sender(exit_tx);
+    fx.host
+        .store()
+        .script(OpKind::List, "", Calls::Every, Fault::Hold);
+    let d = Arc::clone(&fx.daemon);
+    let gc = std::thread::spawn(move || call(&d, gc_req(false, true)));
+    let t0 = Instant::now();
+    while !fx
+        .bucket
+        .bucket()
+        .held()
+        .iter()
+        .any(|h| h.kind == OpKind::List)
+    {
+        assert!(t0.elapsed() < Duration::from_secs(30), "no listing parked");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let started = Instant::now();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let d = Arc::clone(&fx.daemon);
+    let quiesce = std::thread::spawn(move || {
+        let r = d.handle(Peer::default(), Request::QuiesceAll).0;
+        let _ = tx.send(());
+        r
+    });
+    let r = gc.join().expect("gc thread");
+    let took = started.elapsed();
+    let e = r.expect_err("the scan call ends with the quiesce");
+    assert_eq!(e.code, ErrorCode::Busy, "{e:?}");
+    assert!(
+        took < Duration::from_millis(1_500),
+        "the gc call gave up with the quiesce, not with the call cap: {took:?}"
+    );
+    let ended = rx.recv_timeout(Duration::from_secs(30));
+    fx.host.store().clear();
+    fx.bucket.bucket().release_all();
+    ended.expect("the quiesce is bounded");
+    let r = quiesce.join().expect("quiesce thread");
+    assert!(matches!(r, Ok(Response::Quiesced { .. })), "{r:?}");
+}
