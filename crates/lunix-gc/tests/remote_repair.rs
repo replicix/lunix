@@ -1,0 +1,575 @@
+//! M17 A1: the collector's repair of a referenced object whose DELETE may have
+//! landed. The entry stays listed (with its index flag and the tier's mark)
+//! until a HEAD at a pass after the not-before time says 200 with the local
+//! file's size and, when the publisher was asked to put the object back, the
+//! repair is `Done`.
+//!
+//! The real `Gc` runs over the phase 1 volume and the fakes of `remote_common`;
+//! the fake publisher answers `repair` and `head_object` from its bucket.
+
+mod remote_common;
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use lunix_gc::condemned::{CondemnedList, ObjectRef};
+use lunix_gc::config::{GcHooks, NoHooks};
+use lunix_gc::remote::ports::Gen;
+use lunix_gc::Gc;
+use lunix_iface::clock::Clock;
+use lunix_iface::index::ChunkIndex;
+use lunix_iface::store::{GcStateStore, PinKind, PinRoot};
+use remote_common::{
+    dead_segment, half_over, pass_with, remote_vol, seg_key, urgent, Fake, Policy, RepairMode, Vol,
+    REPAIR_FLOOR,
+};
+
+const STEP: Duration = Duration::from_secs(100);
+
+/// A pass with time between passes (the tests that watch the not-before time
+/// use `short_pass`).
+fn pass(v: &mut Vol) {
+    v.clock.advance(Duration::from_secs(300));
+    pass_with(v, STEP);
+}
+
+/// Passes until `done` holds, at most `max`.
+fn until(v: &mut Vol, max: usize, mut done: impl FnMut(&Vol) -> bool) -> bool {
+    for _ in 0..max {
+        if done(v) {
+            return true;
+        }
+        pass(v);
+    }
+    done(v)
+}
+
+/// The first FULL names every segment again: the next mark finds the dead
+/// segment referenced.
+fn reference(v: &Vol, on: bool) {
+    let roots = if on {
+        vec![PinRoot {
+            kind: PinKind::Snapshot,
+            name: "1".to_owned(),
+            commit_seq: lunix_format::CommitSeq(1),
+            deadline: None,
+        }]
+    } else {
+        Vec::new()
+    };
+    v.store.set_pins(roots);
+}
+
+fn listed(v: &Vol, seg: lunix_format::SegId) -> bool {
+    v.gc.condemned().contains(&ObjectRef::Segment(seg))
+}
+
+fn flagged(v: &Vol, seg: lunix_format::SegId) -> bool {
+    v.index.condemned().expect("flags").contains(&seg)
+}
+
+/// A dead segment whose DELETE is on the wire when a pin names the segment
+/// again: the cancel loses, the DELETE lands, and the result is an integrity
+/// event, the local file and the entry stay.
+fn landed_after_a_lost_cancel(v: &mut Vol, fake: &Arc<Fake>) -> lunix_format::SegId {
+    let dead = dead_segment(v);
+    let key = seg_key(dead);
+    let size = lunix_iface::store::SegmentStore::size(&v.store, dead)
+        .expect("size")
+        .expect("the file is local");
+    fake.bucket().put(&key, size);
+    assert!(until(v, 8, |_| fake.queued().contains(&key)));
+    fake.put_on_wire();
+    reference(v, true);
+    for _ in 0..3 {
+        pass(v);
+    }
+    assert!(fake.cancels() >= 1, "the un-condemn set the flag");
+    fake.pump(Policy::Deleted); // the request was already out
+    v.step().expect("stage C");
+    assert!(!fake.in_bucket(&key), "the DELETE landed");
+    assert!(
+        v.segments().contains(&dead) && listed(v, dead),
+        "the local copy and the entry stay"
+    );
+    dead
+}
+
+/// Restarts the collector over the same store: the list is read from disk, so
+/// every entry is a seeded one. The fake loses what a dead process loses.
+fn restart_collector(v: &mut Vol, fake: &Arc<Fake>, hooks: Arc<dyn GcHooks>) {
+    fake.forget_inflight();
+    v.gc = Gc::with_hooks(Arc::new(v.store.clone()), v.cfg, hooks)
+        .with_remote(Arc::new(half_over(fake, v.clock.monotonic())));
+}
+
+struct StopAt(&'static str);
+
+impl GcHooks for StopAt {
+    fn crash_at(&self, point: &'static str) -> bool {
+        point == self.0
+    }
+}
+
+#[test]
+fn uncondemn_after_send_keeps_the_entry_until_repaired() {
+    let (mut v, fake) = remote_vol(4);
+    let dead = landed_after_a_lost_cancel(&mut v, &fake);
+    let key = seg_key(dead);
+    assert!(flagged(&v, dead), "the index flag stands");
+    let stats = v.gc.remote_stats().expect("stats");
+    assert!(stats.uncondemn_after_send >= 1, "the event is counted");
+    // The publisher is busy: the entry, the flag and the file stay across
+    // passes, however many.
+    fake.set_repair(RepairMode::Pending);
+    for _ in 0..4 {
+        pass(&mut v);
+    }
+    assert!(
+        listed(&v, dead) && flagged(&v, dead) && v.segments().contains(&dead),
+        "nothing leaves while the repair is pending"
+    );
+    assert!(
+        !fake.repair_asks().is_empty(),
+        "the publisher was asked (the bucket copy is absent)"
+    );
+    assert!(
+        v.gc.remote_stats().expect("stats").repairs_pending >= 1,
+        "the pending repair is counted"
+    );
+    // The publisher puts it back; the collector's own HEAD confirms at a
+    // later pass, and only then does the entry leave.
+    fake.set_repair(RepairMode::PutDone);
+    assert!(
+        until(&mut v, 8, |v| !listed(v, dead)),
+        "the entry leaves after the repair is confirmed"
+    );
+    assert!(fake.in_bucket(&key), "the object is on the bucket again");
+    assert!(
+        !flagged(&v, dead),
+        "the index flag is cleared with the entry"
+    );
+    assert!(v.segments().contains(&dead), "the local file never left");
+    let s = v.gc.remote_stats().expect("stats");
+    assert_eq!(s.repairs_pending, 0, "{s:?}");
+    assert!(s.repaired >= 1 && s.repair_lost == 0, "{s:?}");
+    assert!(
+        !fake.unlinked().contains(&dead.raw()),
+        "no local unlink happened"
+    );
+}
+
+#[test]
+fn a_seeded_entry_is_headed_before_it_is_dropped() {
+    // 404: the bucket lacks the object -> the repair path (the publisher is
+    // asked), and the entry stays until it is repaired.
+    let (mut v, fake) = remote_vol(4);
+    let dead = dead_segment(&mut v);
+    assert!(until(&mut v, 8, |v| listed(v, dead)));
+    restart_collector(&mut v, &fake, Arc::new(NoHooks));
+    reference(&v, true);
+    for _ in 0..4 {
+        pass(&mut v);
+    }
+    assert!(
+        listed(&v, dead),
+        "a seeded entry is not dropped while the bucket lacks the object"
+    );
+    assert!(
+        fake.head_asks().iter().any(|(k, _)| *k == seg_key(dead)),
+        "the HEAD was made"
+    );
+    assert!(!fake.repair_asks().is_empty(), "404 -> repair path");
+    fake.set_repair(RepairMode::PutDone);
+    assert!(until(&mut v, 8, |v| !listed(v, dead)));
+    assert!(fake.in_bucket(&seg_key(dead)));
+
+    // 200 with the local size: dropped as today, no repair asked.
+    let (mut v, fake) = remote_vol(4);
+    let dead = dead_segment(&mut v);
+    assert!(until(&mut v, 8, |v| listed(v, dead)));
+    let size = lunix_iface::store::SegmentStore::size(&v.store, dead)
+        .expect("size")
+        .expect("local");
+    fake.bucket().put(&seg_key(dead), size);
+    restart_collector(&mut v, &fake, Arc::new(NoHooks));
+    reference(&v, true);
+    assert!(until(&mut v, 8, |v| !listed(v, dead)));
+    assert!(
+        fake.repair_asks().is_empty(),
+        "200 with the local size needs no repair"
+    );
+    // The flag goes with the entry, at the next flush.
+    assert!(until(&mut v, 4, |v| !flagged(v, dead)));
+
+    // 200 with another size: the repair path.
+    let (mut v, fake) = remote_vol(4);
+    let dead = dead_segment(&mut v);
+    assert!(until(&mut v, 8, |v| listed(v, dead)));
+    fake.bucket().put(&seg_key(dead), 1);
+    restart_collector(&mut v, &fake, Arc::new(NoHooks));
+    reference(&v, true);
+    for _ in 0..4 {
+        pass(&mut v);
+    }
+    assert!(listed(&v, dead), "another size is not the object");
+    assert!(!fake.repair_asks().is_empty());
+}
+
+#[test]
+fn a_head_error_defers() {
+    let (mut v, fake) = remote_vol(4);
+    let dead = dead_segment(&mut v);
+    assert!(until(&mut v, 8, |v| listed(v, dead)));
+    let size = lunix_iface::store::SegmentStore::size(&v.store, dead)
+        .expect("size")
+        .expect("local");
+    fake.bucket().put(&seg_key(dead), size);
+    restart_collector(&mut v, &fake, Arc::new(NoHooks));
+    fake.fail_repair_heads(true);
+    reference(&v, true);
+    for _ in 0..3 {
+        pass(&mut v);
+    }
+    assert!(!fake.head_asks().is_empty(), "the HEAD was made");
+    assert!(listed(&v, dead), "a failed HEAD concludes nothing");
+    assert!(fake.repair_asks().is_empty(), "and asks for no repair");
+    fake.fail_repair_heads(false);
+    assert!(
+        until(&mut v, 8, |v| !listed(v, dead)),
+        "the next HEAD decides"
+    );
+}
+
+#[test]
+fn repair_waits_for_the_drained_result_of_a_queued_key() {
+    let (mut v, fake) = remote_vol(4);
+    let dead = dead_segment(&mut v);
+    let key = seg_key(dead);
+    assert!(until(&mut v, 8, |_| fake.queued().contains(&key)));
+    reference(&v, true);
+    for _ in 0..3 {
+        pass(&mut v);
+    }
+    assert!(fake.cancels() >= 1);
+    assert!(
+        fake.repair_asks().is_empty() && fake.head_asks().is_empty(),
+        "a key the reaper holds is never repaired or headed"
+    );
+    assert!(listed(&v, dead));
+}
+
+/// Passes until the collector asks the bucket anything, at most `max`; every
+/// pass before it, that ends before `anchor + F`, asked nothing. Returns the
+/// passes that waited.
+fn waits_until_due(v: &mut Vol, fake: &Arc<Fake>, anchor: Duration, max: usize) -> usize {
+    let mut waited = 0;
+    for _ in 0..max {
+        if !fake.head_asks().is_empty() || !fake.repair_asks().is_empty() {
+            break;
+        }
+        pass(v);
+        let asked = !fake.head_asks().is_empty() || !fake.repair_asks().is_empty();
+        if !asked {
+            waited += 1;
+        } else {
+            // The ask came in this pass: the clock it saw was at or after the
+            // not-before time.
+            assert!(
+                fake.head_asks()
+                    .iter()
+                    .all(|(_, at)| *at >= anchor + REPAIR_FLOOR),
+                "a HEAD before the not-before time: {:?} (anchor {anchor:?})",
+                fake.head_asks()
+            );
+        }
+    }
+    assert!(
+        !fake.head_asks().is_empty(),
+        "the HEAD was made once the time came"
+    );
+    waited
+}
+
+#[test]
+fn restart_mid_wait_does_not_head_early() {
+    let (mut v, fake) = remote_vol(4);
+    let dead = dead_segment(&mut v);
+    assert!(until(&mut v, 8, |v| listed(v, dead)));
+    restart_collector(&mut v, &fake, Arc::new(NoHooks));
+    reference(&v, true);
+    // The restart is the anchor of every key nobody remembers: nothing is
+    // asked before it plus the floor, however many passes run.
+    let started = v.clock.monotonic();
+    let waited = waits_until_due(&mut v, &fake, started, 12);
+    assert!(waited >= 1, "a pass saw the entry and waited: {waited}");
+    assert!(listed(&v, dead));
+    // A second restart in the middle of a wait restarts the clock: it never
+    // shortens it.
+    let (mut v, fake) = remote_vol(4);
+    let dead = dead_segment(&mut v);
+    assert!(until(&mut v, 8, |v| listed(v, dead)));
+    restart_collector(&mut v, &fake, Arc::new(NoHooks));
+    reference(&v, true);
+    pass(&mut v);
+    assert!(fake.head_asks().is_empty(), "inside the first wait");
+    restart_collector(&mut v, &fake, Arc::new(NoHooks));
+    let second = v.clock.monotonic();
+    let waited = waits_until_due(&mut v, &fake, second, 12);
+    assert!(
+        waited >= 1,
+        "the second start waited a full floor: {waited}"
+    );
+}
+
+#[test]
+fn a_deleted_result_waits_from_its_settle_time_and_a_retry_moves_it_later() {
+    let (mut v, fake) = remote_vol(4);
+    let dead = dead_segment(&mut v);
+    let key = seg_key(dead);
+    assert!(until(&mut v, 8, |_| fake.queued().contains(&key)));
+    fake.put_on_wire();
+    // First attempt: ambiguous, at T1.
+    fake.pump(Policy::Ambiguous);
+    v.step().expect("stage C");
+    let t1 = v.clock.monotonic();
+    // Second attempt after a fresh verdict, with a pin that loses the cancel
+    // race: deleted, at T2.
+    assert!(until(&mut v, 8, |_| fake.queued().contains(&key)));
+    fake.put_on_wire();
+    reference(&v, true);
+    pass(&mut v);
+    assert!(fake.cancels() >= 1);
+    fake.pump(Policy::Deleted);
+    v.step().expect("stage C");
+    let t2 = v.clock.monotonic();
+    assert!(t2 > t1, "the attempts are apart");
+    assert!(listed(&v, dead));
+    // T1 + F is long past; T2 + F is not: the retried attempt anchors the wait.
+    let waited = waits_until_due(&mut v, &fake, t2, 12);
+    assert!(waited >= 1, "the entry waited for T2 + F: {waited}");
+    assert!(listed(&v, dead));
+}
+
+#[test]
+fn a_recondemn_during_repair_is_not_admitted() {
+    let (mut v, fake) = remote_vol(4);
+    let dead = landed_after_a_lost_cancel(&mut v, &fake);
+    let key = seg_key(dead);
+    fake.set_repair(RepairMode::Pending);
+    for _ in 0..3 {
+        pass(&mut v);
+    }
+    assert!(!fake.repair_asks().is_empty());
+    // A later mark finds the object unreferenced again: the repair is
+    // pending, so no DELETE goes out over it.
+    reference(&v, false);
+    for _ in 0..4 {
+        pass(&mut v);
+    }
+    assert!(
+        !fake.queued().contains(&key),
+        "no admit while the repair is pending"
+    );
+    assert!(listed(&v, dead));
+    // The repair is done: the object is dead again and is admitted.
+    fake.set_repair(RepairMode::Done);
+    assert!(
+        until(&mut v, 8, |_| fake.queued().contains(&key)),
+        "after Done the object is judged and sent again"
+    );
+}
+
+#[test]
+fn a_second_delete_after_repair_is_repaired_again() {
+    let (mut v, fake) = remote_vol(4);
+    let dead = landed_after_a_lost_cancel(&mut v, &fake);
+    let key = seg_key(dead);
+    fake.set_repair(RepairMode::PutDone);
+    assert!(until(&mut v, 8, |v| !listed(v, dead)), "repaired");
+    let first: Vec<Gen> = fake.repair_asks().iter().map(|a| a.1).collect();
+    assert!(!first.is_empty());
+    // Dead again, condemned again, sent again, referenced again.
+    reference(&v, false);
+    assert!(
+        until(&mut v, 12, |_| fake.queued().contains(&key)),
+        "condemned and queued again"
+    );
+    fake.put_on_wire();
+    reference(&v, true);
+    for _ in 0..3 {
+        pass(&mut v);
+    }
+    fake.pump(Policy::Deleted);
+    v.step().expect("stage C");
+    assert!(!fake.in_bucket(&key), "the second DELETE landed");
+    fake.set_repair(RepairMode::PutDone);
+    assert!(until(&mut v, 10, |v| !listed(v, dead)));
+    assert!(fake.in_bucket(&key), "repaired again");
+    let gens: Vec<Gen> = fake.repair_asks().iter().map(|a| a.1).collect();
+    assert!(
+        gens.iter().any(|g| !first.contains(g)),
+        "the second repair is a new generation: {gens:?} vs {first:?}"
+    );
+    assert!(
+        v.gc.remote_stats().expect("stats").repaired >= 2,
+        "two repairs of the same key"
+    );
+}
+
+#[test]
+fn a_flag_rebuilt_entry_is_headed() {
+    let (mut v, fake) = remote_vol(4);
+    let dead = dead_segment(&mut v);
+    assert!(until(&mut v, 8, |v| listed(v, dead)));
+    // The list is lost but the index flag stands: reconciliation adopts the
+    // flagged segment as an entry nobody remembers.
+    v.store
+        .store_condemned(&CondemnedList::default().to_file().expect("empty list"))
+        .expect("stored");
+    restart_collector(&mut v, &fake, Arc::new(NoHooks));
+    reference(&v, true);
+    for _ in 0..4 {
+        pass(&mut v);
+    }
+    assert!(listed(&v, dead), "the adopted entry is not dropped blind");
+    assert!(
+        fake.head_asks().iter().any(|(k, _)| *k == seg_key(dead)),
+        "it is headed first"
+    );
+}
+
+#[test]
+fn a_lost_repair_stays_listed_and_is_counted() {
+    let (mut v, fake) = remote_vol(4);
+    let dead = landed_after_a_lost_cancel(&mut v, &fake);
+    fake.set_repair(RepairMode::Lost);
+    for _ in 0..5 {
+        pass(&mut v);
+    }
+    assert!(listed(&v, dead) && flagged(&v, dead) && v.segments().contains(&dead));
+    let s = v.gc.remote_stats().expect("stats");
+    assert!(s.repair_lost >= 1 && s.repaired == 0, "{s:?}");
+    assert!(
+        s.repairs_pending >= 1,
+        "still pending for the detach answer"
+    );
+}
+
+#[test]
+fn unlist_clears_flag_and_ambiguous() {
+    // A kill at `after_unlist`: the entry and the flag are gone, the object is
+    // on the bucket, and no pass lists it again.
+    let (mut v, fake) = remote_vol(4);
+    let dead = landed_after_a_lost_cancel(&mut v, &fake);
+    fake.set_repair(RepairMode::PutDone);
+    v.gc = {
+        // The same collector state cannot move into a hooked one: restart.
+        fake.forget_inflight();
+        Gc::with_hooks(
+            Arc::new(v.store.clone()),
+            v.cfg,
+            Arc::new(StopAt("gc.remote.repair.after_unlist")),
+        )
+        .with_remote(Arc::new(half_over(&fake, Duration::ZERO)))
+    };
+    let mut crashed = false;
+    for _ in 0..40 {
+        v.clock.advance(Duration::from_secs(300));
+        if v.step().is_err() {
+            crashed = true;
+            break;
+        }
+    }
+    assert!(crashed, "the collector reached after_unlist");
+    restart_collector(&mut v, &fake, Arc::new(NoHooks));
+    for _ in 0..6 {
+        pass(&mut v);
+    }
+    assert!(!listed(&v, dead), "no entry after the restart");
+    assert!(!flagged(&v, dead), "no flag after the restart");
+    assert!(fake.in_bucket(&seg_key(dead)));
+    assert!(v.segments().contains(&dead));
+}
+
+#[test]
+fn a_kill_before_the_unlist_repeats_the_decision() {
+    let (mut v, fake) = remote_vol(4);
+    let dead = landed_after_a_lost_cancel(&mut v, &fake);
+    fake.set_repair(RepairMode::PutDone);
+    fake.forget_inflight();
+    v.gc = Gc::with_hooks(
+        Arc::new(v.store.clone()),
+        v.cfg,
+        Arc::new(StopAt("gc.remote.repair.before_unlist")),
+    )
+    .with_remote(Arc::new(half_over(&fake, Duration::ZERO)));
+    let mut crashed = false;
+    for _ in 0..40 {
+        v.clock.advance(Duration::from_secs(300));
+        if v.step().is_err() {
+            crashed = true;
+            break;
+        }
+    }
+    assert!(crashed, "the collector reached before_unlist");
+    assert!(listed_on_disk(&v, dead), "the entry is still stored");
+    restart_collector(&mut v, &fake, Arc::new(NoHooks));
+    assert!(until(&mut v, 10, |v| !listed(v, dead)));
+    assert!(fake.in_bucket(&seg_key(dead)));
+}
+
+/// The stored list names `seg` (what a restart would read).
+fn listed_on_disk(v: &Vol, seg: lunix_format::SegId) -> bool {
+    match v.store.condemned_state().expect("state") {
+        lunix_iface::store::CondemnedState::List(f) => CondemnedList::from_file(&f)
+            .is_some_and(|l| l.entries.contains_key(&ObjectRef::Segment(seg))),
+        _ => false,
+    }
+}
+
+#[test]
+fn a_fresh_entry_is_dropped_without_a_head() {
+    // The allow-list: listed by this tenure, never admitted. Nothing asks the
+    // bucket anything.
+    let (mut v, fake) = remote_vol(4);
+    let dead = dead_segment(&mut v);
+    assert!(until(&mut v, 8, |v| listed(v, dead)));
+    let key = seg_key(dead);
+    // The key is queued; the pin cancels it before it is sent.
+    assert!(until(&mut v, 8, |_| fake.queued().contains(&key)));
+    reference(&v, true);
+    pass(&mut v);
+    assert!(fake.cancels() >= 1);
+    fake.pump(Policy::Deleted); // the flag came first: `Unsent(Cancelled)`
+    assert!(until(&mut v, 8, |v| !listed(v, dead)));
+    assert!(fake.head_asks().is_empty() && fake.repair_asks().is_empty());
+    assert!(!fake.sent().contains(&key), "nothing was sent");
+}
+
+/// S4: the DELETE landed, but an abandoned pass had bound the key to its
+/// verdict. The local file is the last copy: it stays, the entry stays, and
+/// only a fresh `Delete` verdict, answered 404, finishes the local half.
+#[test]
+fn a_cancelled_key_that_landed_keeps_its_local_copy() {
+    let (mut v, fake) = remote_vol(4);
+    let dead = dead_segment(&mut v);
+    let key = seg_key(dead);
+    assert!(until(&mut v, 8, |_| fake.queued().contains(&key)));
+    fake.put_on_wire();
+    urgent(&mut v, 1).expect("an abandoned pass cancels every queued key");
+    fake.pump(Policy::Deleted);
+    v.step().expect("stage C");
+    assert!(
+        v.segments().contains(&dead) && listed(&v, dead),
+        "the file and the entry stay"
+    );
+    assert!(
+        !fake.unlinked().contains(&dead.raw()),
+        "no local unlink of a landed but cancelled key"
+    );
+    assert!(until(&mut v, 8, |_| fake.queued().contains(&key)));
+    fake.pump(Policy::AlreadyGone);
+    v.step().expect("stage C");
+    assert!(fake.unlinked().contains(&dead.raw()), "now it finishes");
+}
