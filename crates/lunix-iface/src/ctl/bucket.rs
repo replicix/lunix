@@ -536,6 +536,10 @@ impl ModeRequest {
         if self.interval_ms == Some(0) {
             return Err(RequestInvalid("interval_ms"));
         }
+        // `volume.json` refuses 0, so a persisted 0 would stop the next attach.
+        if self.max_unsynced == Some(0) {
+            return Err(RequestInvalid("max_unsynced"));
+        }
         Ok(())
     }
 }

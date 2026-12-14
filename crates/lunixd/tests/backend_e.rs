@@ -710,6 +710,35 @@ fn audit_lines_for_the_backend_calls() {
     assert!(!log.contains("secret"), "no secret in the log");
 }
 
+/// Final review NIT: a URL with userinfo is refused without echoing it in the
+/// reply or in the audit log, for an add and for an import.
+#[test]
+fn a_url_with_userinfo_is_never_echoed_or_logged() {
+    let fx = fixture("e-redact", CryptoMode::Integrity);
+    let e =
+        call(&fx.daemon, add_req(|a| a.url = "s3://AK:SECRET@b/p".into())).expect_err("userinfo");
+    assert_eq!(e.code, ErrorCode::Invalid, "{e:?}");
+    assert!(!e.message.contains("SECRET"), "{}", e.message);
+    assert!(!e.message.contains("AK:"), "{}", e.message);
+    let e = call(
+        &fx.daemon,
+        Request::VolumeImport(VolumeImport {
+            name: "imp".into(),
+            url: format!("s3://AK:SECRET@b/p/{}", fx.uuid),
+            dir: "/nonexistent-dir".into(),
+            backend: Some("main".into()),
+            credential: None,
+            force: false,
+        }),
+    )
+    .expect_err("userinfo");
+    assert!(!e.message.contains("SECRET"), "{}", e.message);
+    let log =
+        std::fs::read_to_string(fx.scratch.path().join("state").join("audit.log")).expect("log");
+    assert!(!log.is_empty(), "the refused calls were audited");
+    assert!(!log.contains("SECRET"), "no secret in the log: {log}");
+}
+
 // ------------------------------------------------------------ long calls
 
 /// A long call outlives `call_timeout_ms` and its progress is answered by

@@ -102,6 +102,12 @@ pub fn resolve(
         Err(e) => return Err(CredentialError::Env(e.to_string())),
     }
     let Some(profile) = &conf.profile else {
+        // Documented step 3, but easy to reach by a misspelt variable: say so.
+        tracing::info!(
+            backend = id,
+            env_prefix = %prefix,
+            "no credentials in the environment and no profile: the AWS credential chain decides"
+        );
         return Ok(Credentials::Chain);
     };
     let text = file().ok_or_else(|| CredentialError::FileUnreadable {

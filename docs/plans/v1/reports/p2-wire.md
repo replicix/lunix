@@ -205,6 +205,13 @@ Where the code (or a later lead note) differs from design rev 2 plus its addendu
 - The carry 79 doc lines (N18 to N20) are in gc.md ("Records of the half"), where they belong, not in attach-matrix.md; attach-matrix.md
   points to them.
 - `doctor` has its own exit codes (0, 1, 2) beside the generic table; `fsck` has 0, 1, 2 and 64.
+- Release note, wire incompatibility: `Response::Detached` changed from a unit to a struct variant and the `VolumeState` variants now carry
+  data, so an old CLI and a new daemon (or the reverse) do not decode each other: a successful detach shows as a protocol error. Accepted
+  under the no-compat rule; upgrade both together.
+- The control layer rejects `detach` with `release` and `no_wait` both set, and `mode` with `max_unsynced` 0 (`volume.json` refuses 0).
+- The stop's last phase has four bounded joins (`POST_JOINS` 4: the retired half, publisher, renewer, tier); the detach bound is 250 s with
+  the defaults. A quiesce reserves 5 s for the engine's local final commit, so `quiesce_timeout_ms` defaults to 45 s (was 30 s), and a daemon
+  with a backend refuses at load a `quiesce_timeout_ms` that is not above `quiesce_publish_ms + 4 * remote_stop_join_ms + 5 s`.
 
 ## Carries to M17
 

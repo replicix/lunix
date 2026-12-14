@@ -356,7 +356,15 @@ impl Request {
         match self {
             Self::Ping | Self::VolumeList | Self::QuiesceAll => Ok(()),
             Self::VolumeStatus(p) | Self::GcStatus(p) | Self::BackendList(p) => name_ok(&p.name),
-            Self::Detach(d) => name_ok(&d.name),
+            Self::Detach(d) => {
+                name_ok(&d.name)?;
+                // A release is a publish-then-release; `no_wait` skips the
+                // publish: the two cannot both be honoured, so neither wins.
+                if d.release && d.no_wait {
+                    return Err(RequestInvalid("release with no_wait"));
+                }
+                Ok(())
+            }
             Self::BackendAdd(a) => {
                 name_ok(&a.name)?;
                 a.validate()

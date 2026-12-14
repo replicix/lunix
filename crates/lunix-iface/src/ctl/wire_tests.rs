@@ -325,6 +325,31 @@ fn new_requests_are_validated() {
         max_unsynced: None,
     };
     assert!(Request::Mode(m).validate().is_err());
+    // `volume.json` refuses a zero bound: it is refused before it persists.
+    let m = ModeRequest {
+        name: "v".into(),
+        mode: ModeKind::Async,
+        interval_ms: None,
+        max_unsynced: Some(0),
+    };
+    assert!(Request::Mode(m.clone()).validate().is_err());
+    let m = ModeRequest {
+        max_unsynced: Some(1),
+        ..m
+    };
+    Request::Mode(m).validate().expect("a positive bound");
+    // A release that does not wait for its publish contradicts itself.
+    let d = |release, no_wait| {
+        Request::Detach(Detach {
+            name: "v".into(),
+            release,
+            no_wait,
+        })
+    };
+    assert!(d(true, true).validate().is_err());
+    for (release, no_wait) in [(true, false), (false, true), (false, false)] {
+        d(release, no_wait).validate().expect("a consistent detach");
+    }
     let i = VolumeImport {
         name: "v".into(),
         url: "s3://b".into(),
