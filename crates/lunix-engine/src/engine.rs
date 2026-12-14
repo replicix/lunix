@@ -609,56 +609,93 @@ impl Engine {
         }
         let points = Points::new(Arc::clone(&deps.hooks));
         let collector = deps.collector.take();
+        // A condemned list that is lost (M17 A2) is one that does not decode,
+        // one that is absent on a volume that has had a backend tenure
+        // (`state/gc/tenure`, an explicit record: a fresh import has none and
+        // its absent list is nothing), or any list while the marker
+        // `state/gc/lost` stands. On a volume with a backend a lost list is
+        // not "re-mark": a DELETE of an earlier life may have landed for a
+        // segment that is still local and indexed, and a dedup hit on it would
+        // be named by the next FULL with nothing on the bucket behind it.
+        //
+        // So, in this order, all of it before anything else of the open can
+        // react: the lease epoch must be above every id epoch the directory
+        // holds (else the open is refused: the dedup floor below would not
+        // separate this tenure's ids from the earlier ones); the marker is
+        // written durably (the knowledge outlives every later step and every
+        // caller); after the recovery, every indexed segment of a whole index
+        // is flagged; and the tenure's dedup floor refuses every hit in a
+        // segment of an earlier epoch, on the complete path (an un-condemn
+        // clears a flag within the tenure) and on the lazy one (no flag
+        // exists: nothing is refused for a lazy index any more, the floor
+        // stands in).
+        //
+        // A list or a marker that cannot be read fails the open: reading
+        // either as "not lost" would open the window unseen, and reading it
+        // as "lost" would write a marker on an I/O error.
+        let tenure = deps.gc_state.backend_tenure()?;
+        let marker = deps.gc_state.list_lost()?;
+        let (stored, file_lost) = match deps.gc_state.condemned_state()? {
+            lunix_iface::store::CondemnedState::Absent => (None, tenure),
+            lunix_iface::store::CondemnedState::Invalid => (None, true),
+            lunix_iface::store::CondemnedState::List(f) => (Some(f), false),
+        };
+        let undecodable = stored
+            .as_ref()
+            .is_some_and(|f| lunix_gc::CondemnedList::from_file(f).is_none());
+        let lost = marker || file_lost || undecodable;
+        let on_backend = epoch != lunix_format::Epoch(0);
+        if lost {
+            tracing::warn!(
+                marker,
+                tenure,
+                "the condemned list is lost: it is treated as such and the next mark rebuilds it"
+            );
+        }
+        if lost && on_backend {
+            // R2 (i), read before the recovery allocates anything of this epoch.
+            let mut seen: u64 = 0;
+            for s in deps.segments.list_local()? {
+                seen = seen.max(s.seg.epoch());
+            }
+            for p in deps.packs.list_packs()? {
+                seen = seen.max(p.pack.epoch());
+            }
+            for r in deps.index.all_runs()? {
+                seen = seen.max(r.id.epoch());
+            }
+            if seen >= epoch.0 {
+                return Err(OpenError::Store(lunix_iface::Error::Refused {
+                    why: "the condemned list is lost and the lease epoch is not above every id epoch of the directory",
+                }));
+            }
+        }
+        if lost && (on_backend || tenure) && !marker {
+            deps.gc_state.mark_list_lost()?;
+            points.hit("gc.lost.after_marker")?;
+        }
         let rec = recover(&cfg, &deps, &points)?;
         // Carry 68: the index's condemned flags are re-derived from the GC's
         // list before anything can look a chunk up for dedup (the destager
         // runs only at a cut, after this open returns). A crash between the
         // list write and the flag, or a manifest fallback, loses a flag the
-        // list still names; an extra flag only blocks dedup. A list that
-        // cannot be read fails the open: skipping it would leave the window
-        // open unseen.
-        //
-        // An undecodable list is lost, as the collector reads it (no delete
-        // follows a lost list). On a volume with a backend that is not
-        // enough: a DELETE of an earlier life may have landed for a segment
-        // that is still local and indexed, and a dedup hit on it would be
-        // named by the next FULL with nothing on the bucket behind it. So
-        // every indexed segment is flagged: dedup refuses them all (new data
-        // goes to new segments; compaction replaces the old ones over time).
-        // An index that is not whole (lazy) cannot list its segments, so that
-        // open is refused.
-        let (stored, file_lost) = match deps.gc_state.condemned_state()? {
-            lunix_iface::store::CondemnedState::Absent => (None, false),
-            lunix_iface::store::CondemnedState::Invalid => (None, true),
-            lunix_iface::store::CondemnedState::List(f) => (Some(f), false),
-        };
-        let lost = file_lost
-            || stored
-                .as_ref()
-                .is_some_and(|f| lunix_gc::CondemnedList::from_file(f).is_none());
-        if lost {
-            tracing::warn!(
-                "the condemned list does not decode: it is treated as lost and the next mark rebuilds it"
-            );
-        }
+        // list still names; an extra flag only blocks dedup.
         let mut listed = lunix_gc::condemned::listed_segments(stored.as_ref());
-        if lost && epoch != lunix_format::Epoch(0) {
-            if deps.index.mode() != lunix_iface::index::IndexMode::Complete {
-                return Err(OpenError::Store(lunix_iface::Error::Refused {
-                    why: "the condemned list does not decode and the index is not whole",
-                }));
-            }
+        if lost && on_backend && deps.index.mode() == lunix_iface::index::IndexMode::Complete {
             // One id per segment, not per entry: a multi-TiB index holds tens
             // of millions of entries over a few thousand segments.
             let (segs, _peak) = distinct_segments(|f| deps.index.iter_entries(f))?;
             listed.extend(segs);
             tracing::warn!(
                 segments = listed.len(),
-                "the condemned list does not decode on a volume with a backend: dedup refuses every indexed segment"
+                "the condemned list is lost on a volume with a backend: dedup refuses every indexed segment"
             );
         }
         if !listed.is_empty() {
             deps.index.mark_condemned_all(&listed)?;
+        }
+        if lost && on_backend {
+            deps.index.set_dedup_floor_epoch(epoch.0)?;
         }
         let stats = Arc::new(Counters::default());
         if let Some(s) = &rec.stats {

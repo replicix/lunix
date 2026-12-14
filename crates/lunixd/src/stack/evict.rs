@@ -282,6 +282,23 @@ struct SkipSetSeeded {
 /// be trusted (unreadable, or it does not decode) and no evictor may run.
 fn seed_skip_set(stack: &VolumeStack, tier: &TieredSegments) -> Option<SkipSetSeeded> {
     use lunix_iface::store::CondemnedState;
+    // While the lost-list marker stands no object leaves the skip set: a list
+    // that decodes still proves nothing about the DELETEs of an earlier life
+    // (M17 A2). The clearing pass removes the marker; the evictor starts at the
+    // next attach. A marker that cannot be read stands.
+    match stack.store.list_lost() {
+        Ok(false) => {}
+        Ok(true) => {
+            tracing::warn!(
+                "the condemned list of an earlier life was lost: no evictor until the clearing pass accounts for every local object"
+            );
+            return None;
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "the lost-list marker cannot be read: no evictor, the local copies stay");
+            return None;
+        }
+    }
     let stored = match stack.store.condemned_state() {
         Ok(CondemnedState::Absent) => None,
         Ok(CondemnedState::List(file)) => Some(file),

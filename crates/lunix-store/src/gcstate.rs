@@ -3,6 +3,7 @@
 
 use std::fs;
 use std::path::Path;
+use std::sync::atomic::Ordering;
 
 use lunix_format::gcfile::{Condemned, GcPassBody};
 use lunix_format::paths::{self, local as lpath};
@@ -21,6 +22,36 @@ use crate::volume::LocalVolume;
 const MAX_PIN_FILE: u64 = 4096 + 128;
 
 impl LocalVolume {
+    /// True when the empty marker file `rel` exists. Any entry of that name
+    /// counts (a marker is its existence); a read error is an error, never
+    /// "absent".
+    fn marker_stands(&self, rel: &str) -> Result<bool> {
+        match fs::symlink_metadata(self.inner.path(rel)) {
+            Ok(_) => Ok(true),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(io_err(e)),
+        }
+    }
+
+    /// Creates the empty marker file `rel` durably (temp file, `fdatasync`,
+    /// rename, directory `fsync`). One that stands is synced again: an earlier
+    /// call may have stopped between the rename and the directory sync.
+    fn write_marker(&self, rel: &str) -> Result<()> {
+        let dir = self.inner.path("state/gc");
+        if self.marker_stands(rel)? {
+            return self.inner.fs.fsync_dir(&dir).map_err(io_err);
+        }
+        let name = rel.strip_prefix("state/gc/").unwrap_or(rel);
+        publish(
+            &self.inner,
+            &dir,
+            name,
+            &[],
+            Publish::Replace,
+            &STATE_POINTS,
+        )
+    }
+
     /// Reads one pin object, authenticates it as `kind` under its
     /// bucket-relative `name`, and returns the body.
     fn open_pin(&self, dir: &Path, file: &str, kind: ObjectKind, name: &str) -> Result<Vec<u8>> {
@@ -149,6 +180,18 @@ impl GcStateStore for LocalVolume {
     }
 
     fn store_condemned(&self, list: &Condemned) -> Result<()> {
+        // The knowledge that the file being replaced was unusable (or absent
+        // after a backend tenure) must outlive the replacement, whoever the
+        // caller is (engine open, a pass, offline gc, a repair): the marker
+        // is written first. The file is read once per instance; after that
+        // it is one this instance wrote.
+        if !self.inner.list_checked.load(Ordering::SeqCst) {
+            match self.condemned_state()? {
+                CondemnedState::Invalid => self.mark_list_lost()?,
+                CondemnedState::Absent if self.backend_tenure()? => self.mark_list_lost()?,
+                CondemnedState::Absent | CondemnedState::List(_) => {}
+            }
+        }
         let mut bytes = Vec::new();
         list.encode(&mut bytes)?;
         publish(
@@ -158,7 +201,34 @@ impl GcStateStore for LocalVolume {
             &bytes,
             Publish::Replace,
             &STATE_POINTS,
-        )
+        )?;
+        self.inner.list_checked.store(true, Ordering::SeqCst);
+        Ok(())
+    }
+
+    fn list_lost(&self) -> Result<bool> {
+        self.marker_stands(&lpath::state_gc_lost())
+    }
+
+    fn mark_list_lost(&self) -> Result<()> {
+        self.write_marker(&lpath::state_gc_lost())?;
+        // The marker is durable; whatever the caller does next may be cut
+        // short, and the next open finds it standing.
+        lunix_iface::crashpoint!("gc.lost.after_marker");
+        Ok(())
+    }
+
+    fn clear_list_lost(&self) -> Result<()> {
+        crate::fsops::unlink_durable(&self.inner, &self.inner.path(&lpath::state_gc_lost()))
+            .map(|_| ())
+    }
+
+    fn backend_tenure(&self) -> Result<bool> {
+        self.marker_stands(&lpath::state_gc_tenure())
+    }
+
+    fn mark_backend_tenure(&self) -> Result<()> {
+        self.write_marker(&lpath::state_gc_tenure())
     }
 
     fn put_evidence(&self, pass: u64, lines: &[u8]) -> Result<()> {
@@ -243,5 +313,134 @@ mod tests {
             CondemnedState::Invalid
         );
         assert_eq!(vol.load_condemned().expect("load"), None);
+    }
+
+    fn list() -> Condemned {
+        Condemned {
+            body_ver: 1,
+            body: b"x".to_vec(),
+        }
+    }
+
+    fn marker(dir: &std::path::Path) -> std::path::PathBuf {
+        dir.join("state/gc/lost")
+    }
+
+    /// The marker is an empty file: created whole, idempotent, removed whole;
+    /// a torn temp file of a crashed writer is no marker.
+    #[test]
+    fn the_lost_marker_is_an_empty_file_created_and_cleared_atomically() {
+        let dir = tempdir();
+        let vol = create(dir.path(), CryptoMode::Plain, 16 * 1024, test_opts());
+        assert!(!vol.list_lost().expect("read"), "a fresh volume has none");
+        // A temp file a crashed writer left is not the marker.
+        std::fs::write(dir.path().join("state/gc/lost.tmp"), b"torn").expect("tmp");
+        assert!(!vol.list_lost().expect("read"), "a torn temp is ignored");
+        vol.mark_list_lost().expect("mark");
+        assert!(vol.list_lost().expect("read"));
+        assert_eq!(
+            std::fs::metadata(marker(dir.path())).expect("stat").len(),
+            0,
+            "the marker is empty: its existence is the state"
+        );
+        assert!(
+            !dir.path().join("state/gc/lost.tmp").exists(),
+            "the write replaced the stale temp"
+        );
+        vol.mark_list_lost().expect("marking twice is fine");
+        vol.clear_list_lost().expect("clear");
+        assert!(!vol.list_lost().expect("read"));
+        vol.clear_list_lost().expect("clearing twice is fine");
+        assert!(!marker(dir.path()).exists());
+    }
+
+    /// S7: a caller that replaces an unusable list leaves the marker behind,
+    /// written before the replacement.
+    #[test]
+    fn store_condemned_over_invalid_writes_the_marker_first() {
+        let dir = tempdir();
+        let vol = create(dir.path(), CryptoMode::Plain, 16 * 1024, test_opts());
+        std::fs::write(dir.path().join("state/gc/condemned"), b"not a list").expect("damage");
+        assert_eq!(
+            vol.condemned_state().expect("state"),
+            CondemnedState::Invalid
+        );
+        // A replacement that cannot complete (its temp name is a directory):
+        // the marker is already there.
+        std::fs::create_dir(dir.path().join("state/gc/condemned.tmp")).expect("blocker");
+        vol.store_condemned(&list()).expect_err("the write is blocked");
+        assert!(
+            vol.list_lost().expect("read"),
+            "the marker stands before the replacement is written"
+        );
+        std::fs::remove_dir(dir.path().join("state/gc/condemned.tmp")).expect("unblock");
+        vol.store_condemned(&list()).expect("store");
+        assert_eq!(
+            vol.condemned_state().expect("state"),
+            CondemnedState::List(list()),
+            "the list is replaced"
+        );
+        assert!(vol.list_lost().expect("read"), "and the marker stays");
+    }
+
+    /// A good list, replaced over and over, never brings the marker in, and a
+    /// replacement never takes one away.
+    #[test]
+    fn store_condemned_writes_no_marker_over_a_good_list_and_never_clears_one() {
+        let dir = tempdir();
+        let vol = create(dir.path(), CryptoMode::Plain, 16 * 1024, test_opts());
+        vol.store_condemned(&list()).expect("first");
+        vol.store_condemned(&list()).expect("second");
+        assert!(!vol.list_lost().expect("read"));
+        vol.mark_list_lost().expect("mark");
+        vol.store_condemned(&list()).expect("third");
+        assert!(vol.list_lost().expect("read"), "only the clearing pass clears");
+    }
+
+    /// M3: an absent list is lost after a backend tenure and nothing before.
+    #[test]
+    fn an_absent_list_after_a_tenure_marks_on_replacement_and_a_fresh_one_does_not() {
+        let dir = tempdir();
+        let vol = create(dir.path(), CryptoMode::Plain, 16 * 1024, test_opts());
+        assert!(!vol.backend_tenure().expect("read"));
+        vol.store_condemned(&list())
+            .expect("a fresh volume's first list");
+        assert!(!vol.list_lost().expect("read"), "no tenure, no marker");
+
+        // A volume whose tenure is recorded and whose list is gone.
+        let dir = tempdir();
+        let vol = create(dir.path(), CryptoMode::Plain, 16 * 1024, test_opts());
+        vol.mark_backend_tenure().expect("tenure");
+        assert!(vol.backend_tenure().expect("read"));
+        assert_eq!(vol.condemned_state().expect("state"), CondemnedState::Absent);
+        vol.store_condemned(&list()).expect("store");
+        assert!(
+            vol.list_lost().expect("read"),
+            "the list was gone after a tenure: lost"
+        );
+    }
+
+    /// The tenure record is explicit: nothing but `mark_backend_tenure`
+    /// writes it, and it is an empty file like the marker.
+    #[test]
+    fn the_tenure_record_is_explicit_and_empty() {
+        let dir = tempdir();
+        let vol = create(dir.path(), CryptoMode::Plain, 16 * 1024, test_opts());
+        vol.store_condemned(&list()).expect("store");
+        vol.mark_list_lost().expect("mark");
+        vol.put_evidence(1, b"{}\n").expect("evidence");
+        assert!(
+            !vol.backend_tenure().expect("read"),
+            "a list, a marker and a pass do not say there was a tenure"
+        );
+        vol.mark_backend_tenure().expect("tenure");
+        assert_eq!(
+            std::fs::metadata(dir.path().join("state/gc/tenure"))
+                .expect("stat")
+                .len(),
+            0
+        );
+        vol.mark_backend_tenure().expect("twice is fine");
+        assert!(vol.backend_tenure().expect("read"));
     }
 }

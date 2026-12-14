@@ -12,6 +12,9 @@ pub const EXIT_GENERIC: u8 = 1;
 pub const EXIT_USAGE: u8 = 2;
 /// Exit code: `detach --release` ended without releasing the lease.
 pub const EXIT_NOT_RELEASED: u8 = 10;
+/// Exit code: a `detach` that finished but left the volume not durable (a
+/// referenced bucket object may be missing, or the condemned list was lost).
+pub const EXIT_NOT_DURABLE: u8 = 12;
 
 /// Why a command failed. Never carries a secret: messages name fields, not
 /// values.
@@ -39,6 +42,10 @@ pub enum CliError {
     /// (exit 10).
     #[error("{0}")]
     NotReleased(String),
+    /// `detach` finished but the volume is not durable: the local copy may be
+    /// the last one of an object the bucket lacks (exit 12).
+    #[error("{0}")]
+    NotDurable(String),
     /// Anything else (exit 1).
     #[error("{0}")]
     Other(String),
@@ -50,6 +57,7 @@ impl CliError {
         match self {
             Self::Usage(_) => EXIT_USAGE,
             Self::NotReleased(_) => EXIT_NOT_RELEASED,
+            Self::NotDurable(_) => EXIT_NOT_DURABLE,
             Self::Daemon(e) => e.code.exit_code(),
             Self::Connect { .. } | Self::Protocol(_) | Self::Other(_) => EXIT_GENERIC,
         }
@@ -62,6 +70,7 @@ impl CliError {
             Self::Daemon(e) => code_name(e.code),
             Self::Usage(_) => "usage",
             Self::NotReleased(_) => "not_released",
+            Self::NotDurable(_) => "not_durable",
             _ => "error",
         }
     }
@@ -164,6 +173,14 @@ mod tests {
         let e = CliError::NotReleased("x".into());
         assert_eq!(e.exit_code(), 10);
         assert_eq!(e.class(), "not_released");
+    }
+
+    #[test]
+    fn not_durable_is_exit_12_and_not_the_not_released_code() {
+        let e = CliError::NotDurable("x".into());
+        assert_eq!(e.exit_code(), 12);
+        assert_ne!(e.exit_code(), CliError::NotReleased("x".into()).exit_code());
+        assert_eq!(e.class(), "not_durable");
     }
 
     #[test]

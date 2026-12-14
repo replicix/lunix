@@ -4,8 +4,8 @@ use lunix_format::local::{FreeFloor, OnFull, SpaceSettings};
 use serde::{Deserialize, Serialize};
 
 use super::bucket::{
-    AttachCase, BackendAdd, BackendAdded, BackendRow, BackendStatus, Detach, DetachBody,
-    ModeApplied, ModeKind, ModeRequest, VolumeImport, VolumeImported,
+    AttachCase, BackendAdd, BackendAdded, BackendRow, BackendStatus, BucketCompare, Detach,
+    DetachBody, ModeApplied, ModeKind, ModeRequest, VolumeImport, VolumeImported,
 };
 use super::secret::Secret;
 use super::PROTOCOL_VERSION;
@@ -685,6 +685,8 @@ pub enum Response {
     Gc(GcPassSummary),
     /// Answer to `gc_status`.
     GcStatus(Box<GcStatusSnapshot>),
+    /// Answer to `gc_bucket_compare`.
+    GcBucketCompare(BucketCompare),
     /// Answer to `backend_add`.
     BackendAdded(BackendAdded),
     /// Answer to `backend_list`.

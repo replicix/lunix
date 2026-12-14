@@ -113,6 +113,21 @@ fn responses() -> Vec<Response> {
             mode: ModeKind::WriteThrough,
             applied: ModeApplied::NextAttach,
         },
+        Response::GcBucketCompare(BucketCompare {
+            complete: true,
+            local: 9,
+            on_bucket: 5,
+            this_tenure: 1,
+            listed: 1,
+            repaired: 1,
+            repairing: 0,
+            lost: 0,
+            unaccounted: 1,
+            not_before_ms: Some(1500),
+            marked: false,
+            cleared: false,
+            list_lost: true,
+        }),
     ]
 }
 
@@ -488,10 +503,6 @@ fn unsupported_texts_are_verbatim() {
     );
     assert_eq!(u::KEEP_STORE_STALE, "attach of a keep-store volume that is behind the bucket needs hydration; it arrives in phase 5; re-import it as a cache volume");
     assert_eq!(u::GC_DRY_RUN_WITH_BACKEND, "gc --dry-run on a volume with a backend judges commits by the local rule only; use fsck --bucket");
-    assert_eq!(
-        u::GC_BUCKET_COMPARE,
-        "gc --bucket-compare: comes with the lost-list marker (M17 A2)"
-    );
     assert_eq!(
         u::IMPORT_AT_COMMIT,
         "import --at-commit: arrives in phase 4"

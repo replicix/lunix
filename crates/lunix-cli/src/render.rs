@@ -6,7 +6,7 @@ use lunix_format::local::FreeFloor;
 use lunix_format::local::OnFull;
 use lunix_iface::ctl::{
     AttachCase, Attached, BackendAdded, BackendRole, BackendRow, BackendRowState, BackendStatus,
-    DetachBody, GcPressure, ImportIndex, IndexState, ModeApplied, ModeKind, RemoteGcStatus,
+    BucketCompare, DetachBody, GcPressure, ImportIndex, IndexState, ModeApplied, ModeKind, RemoteGcStatus,
     ScanSummary, SpaceBody, SpaceFigures, ThrottleStatus, VolumeCreated, VolumeImported,
     VolumeMode, VolumeState, VolumeStatusBody, VolumeSummary, VolumeTier,
 };
@@ -901,6 +901,49 @@ pub fn gc_summary(out: &mut dyn Write, name: &str, g: &GcPassSummary) -> io::Res
         Some(s) => scan_summary(out, s),
         None => Ok(()),
     }
+}
+
+/// `gc --bucket-compare` result.
+pub fn bucket_compare(out: &mut dyn Write, name: &str, r: &BucketCompare) -> io::Result<()> {
+    writeln!(
+        out,
+        "bucket compare for {} ({} local sealed objects):",
+        sanitize(name),
+        r.local
+    )?;
+    kv(out, "complete", if r.complete { "yes" } else { "no" })?;
+    kv(out, "on the bucket", &r.on_bucket.to_string())?;
+    kv(out, "this tenure's", &r.this_tenure.to_string())?;
+    kv(out, "on the list", &r.listed.to_string())?;
+    kv(out, "repaired", &r.repaired.to_string())?;
+    kv(out, "repairing", &r.repairing.to_string())?;
+    kv(out, "lost", &r.lost.to_string())?;
+    kv(out, "unaccounted", &r.unaccounted.to_string())?;
+    if let Some(ms) = r.not_before_ms {
+        kv(
+            out,
+            "not before",
+            &format!("{} (nothing is repaired or cleared yet)", human_ms(ms)),
+        )?;
+    }
+    if r.marked {
+        kv(
+            out,
+            "marker",
+            "written: objects the bucket lacks were found",
+        )?;
+    } else if r.cleared {
+        kv(
+            out,
+            "marker",
+            "cleared: every local sealed object is accounted for",
+        )?;
+    } else if r.list_lost {
+        kv(out, "marker", "stands")?;
+    } else {
+        kv(out, "marker", "none")?;
+    }
+    Ok(())
 }
 
 /// `gc --status` result.

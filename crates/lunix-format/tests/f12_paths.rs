@@ -133,6 +133,8 @@ fn every_path_for_fixed_ids() {
         local::state_device(),
         local::state_pins(),
         local::state_gc_condemned(),
+        local::state_gc_lost(),
+        local::state_gc_tenure(),
         local::integrity_key(),
         local::index_manifest(),
     ];

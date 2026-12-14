@@ -30,14 +30,11 @@ pub const KEEP_STORE_STALE: &str = "attach of a keep-store volume that is behind
 /// `gc --dry-run` on a volume with a backend (M14 N1).
 pub const GC_DRY_RUN_WITH_BACKEND: &str = "gc --dry-run on a volume with a backend judges commits by the local rule only; use fsck --bucket";
 
-/// `gc --bucket-compare` until the lost-list marker exists (M17 A2).
-pub const GC_BUCKET_COMPARE: &str = "gc --bucket-compare: comes with the lost-list marker (M17 A2)";
-
 /// `import --at-commit`.
 pub const IMPORT_AT_COMMIT: &str = "import --at-commit: arrives in phase 4";
 
 /// Every text with the words it must start with.
-pub const ALL: [(&str, &str); 10] = [
+pub const ALL: [(&str, &str); 9] = [
     ("attach --floor-override", FLOOR_OVERRIDE),
     ("mode sync", MODE_SYNC),
     ("mode write-through", MODE_WRITE_THROUGH),
@@ -46,6 +43,5 @@ pub const ALL: [(&str, &str); 10] = [
     ("backend role mirror", BACKEND_ROLE_MIRROR),
     ("attach of a keep-store volume", KEEP_STORE_STALE),
     ("gc --dry-run", GC_DRY_RUN_WITH_BACKEND),
-    ("gc --bucket-compare", GC_BUCKET_COMPARE),
     ("import --at-commit", IMPORT_AT_COMMIT),
 ];

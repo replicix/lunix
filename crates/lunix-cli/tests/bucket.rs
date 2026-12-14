@@ -314,7 +314,7 @@ fn detach_release_exits_10_unless_the_lease_was_released() {
 }
 
 #[test]
-fn a_not_durable_detach_exits_10_with_or_without_release() {
+fn a_not_durable_detach_exits_12_with_or_without_release() {
     let body = DetachBody::NotDurable {
         repairs_pending: 2,
         list_lost: false,
@@ -323,7 +323,7 @@ fn a_not_durable_detach_exits_10_with_or_without_release() {
         let env = Env::new();
         detach_reply(&env, Some(body.clone()));
         let o = env.run(&args);
-        assert_eq!(o.code, 10, "{args:?}: {}", o.stderr);
+        assert_eq!(o.code, 12, "{args:?}: {}", o.stderr);
         assert!(
             o.stdout.starts_with("detached vol1; not durable"),
             "{}",
@@ -347,7 +347,7 @@ fn a_not_durable_detach_exits_10_with_or_without_release() {
         }),
     );
     let o = env.run(&["detach", "vol1"]);
-    assert_eq!(o.code, 10, "{}", o.stderr);
+    assert_eq!(o.code, 12, "{}", o.stderr);
     assert!(
         o.stdout.contains("the condemned list was lost"),
         "{}",
@@ -386,26 +386,47 @@ fn status_shows_the_repair_queue_the_unproven_count_and_the_lost_list() {
 }
 
 #[test]
-fn gc_bucket_compare_sends_its_own_request_and_shows_the_refusal() {
+fn gc_bucket_compare_sends_its_own_request_and_prints_the_typed_answer() {
+    use lunix_iface::ctl::BucketCompare;
+    let answer = BucketCompare {
+        complete: true,
+        local: 12,
+        on_bucket: 7,
+        this_tenure: 1,
+        listed: 1,
+        repaired: 2,
+        repairing: 0,
+        lost: 0,
+        unaccounted: 1,
+        not_before_ms: Some(1500),
+        marked: false,
+        cleared: false,
+        list_lost: true,
+    };
     let env = Env::new();
-    env.err(
-        "GcBucketCompare",
-        ErrorCode::Unsupported,
-        unsupported::GC_BUCKET_COMPARE,
-    );
+    env.ok("GcBucketCompare", Response::GcBucketCompare(answer.clone()));
     let o = env.run(&["gc", "vol1", "--bucket-compare"]);
-    assert_eq!(o.code, 2, "{}", o.stderr);
-    assert!(
-        o.stderr.contains(unsupported::GC_BUCKET_COMPARE),
-        "{}",
-        o.stderr
-    );
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    common::assert_snapshot("gc-bucket-compare.txt", &o.stdout);
     assert_eq!(
         env.server.requests(),
         vec![Request::GcBucketCompare(NameParam {
             name: "vol1".into()
         })]
     );
+    // JSON is the wire body.
+    let env = Env::new();
+    env.ok("GcBucketCompare", Response::GcBucketCompare(answer.clone()));
+    let o = env.run(&["gc", "vol1", "--bucket-compare", "--json"]);
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    let back: BucketCompare = serde_json::from_str(&o.stdout).expect("the wire body");
+    assert_eq!(back, answer);
+    // A refusal of the daemon shows as its own error.
+    let env = Env::new();
+    env.err("GcBucketCompare", ErrorCode::Invalid, "needs a backend");
+    let o = env.run(&["gc", "vol1", "--bucket-compare"]);
+    assert_eq!(o.code, 2, "{}", o.stderr);
+    assert!(o.stderr.contains("needs a backend"), "{}", o.stderr);
     // It stands alone: no pass, no dry run, no scan, no status with it.
     for other in ["--dry-run", "--remote-scan", "--status"] {
         let env = Env::new();

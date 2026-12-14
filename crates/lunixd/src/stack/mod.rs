@@ -102,7 +102,7 @@ pub use ladder::{Borrow, Borrows, CompactStep};
 pub use live::StackLiveSet;
 pub use remotegc::{HalfHooks, RemoteGcSettings};
 pub use status::backend_status;
-pub use status::{EventSink, NoEvents, ScanAsk, ScanDesk, StatusCell};
+pub use status::{CompareDesk, EventSink, NoEvents, ScanAsk, ScanDesk, StatusCell};
 pub use switch::{
     AlreadyArmed, GcSegments, SwitchPackStore, SwitchPacks, SwitchSegments, TierSwitches,
 };

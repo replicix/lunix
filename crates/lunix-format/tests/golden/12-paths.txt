@@ -32,5 +32,7 @@ local-only     state/checkpoint
 local-only     state/device
 local-only     state/pins
 local-only     state/gc/condemned
+local-only     state/gc/lost
+local-only     state/gc/tenure
 local-only     integrity.key
 local-only     index/manifest

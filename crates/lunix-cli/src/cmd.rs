@@ -125,11 +125,11 @@ fn detach(c: &mut Client, a: &DetachArgs, out: &mut dyn Write) -> Result<(), Fai
         _ => return Err(unexpected("detach").into()),
     };
     render::detached(out, &a.name, outcome.as_ref())?;
-    // Not durable is never a success, with or without `--release` (exit 10,
-    // the not-released code): the local copy may be the last one of an object
-    // the bucket lacks.
+    // Not durable is never a success, with or without `--release` (exit 12,
+    // its own code, not the not-released one): the local copy may be the last
+    // one of an object the bucket lacks.
     if matches!(outcome, Some(DetachBody::NotDurable { .. })) {
-        return Err(CliError::NotReleased(
+        return Err(CliError::NotDurable(
             "the volume is not durable and the lease was not released: keep the local copy (see above)"
                 .to_owned(),
         )
@@ -548,12 +548,19 @@ fn gc(c: &mut Client, a: &GcArgs, out: &mut dyn Write) -> Result<(), Failure> {
         };
     }
     if a.bucket_compare {
-        // Answered `unsupported` until the lost-list marker exists (M17 A2).
-        // Any answer but an error is not one this client knows yet.
-        c.call(Request::GcBucketCompare(NameParam {
+        return match c.call(Request::GcBucketCompare(NameParam {
             name: a.name.clone(),
-        }))?;
-        return Err(unexpected("gc --bucket-compare").into());
+        }))? {
+            Response::GcBucketCompare(r) => {
+                if a.json {
+                    json_out(out, &r)
+                } else {
+                    render::bucket_compare(out, &a.name, &r)?;
+                    Ok(())
+                }
+            }
+            _ => Err(unexpected("gc --bucket-compare").into()),
+        };
     }
     match c.call(Request::Gc(GcRequest {
         name: a.name.clone(),

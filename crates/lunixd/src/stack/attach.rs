@@ -357,8 +357,8 @@ pub(super) struct RemoteCtx<'a> {
 /// is one the condemned list names. The list is the durable record the tier's
 /// delete marks are seeded from, and it names runs, which have no mark. The
 /// probe holds no tier handle: a clone of it would keep the volume's `LOCK`
-/// past the detach. A list that cannot be trusted (unreadable, corrupt)
-/// distrusts every object that has a local file: the publisher can PUT those
+/// past the detach. A list that cannot be trusted (unreadable, corrupt, or
+/// any list while the lost-list marker stands) distrusts every object that has a local file: the publisher can PUT those
 /// again, and nothing else is asked of it (one with no local file stays as the
 /// bucket chain has it).
 struct TierDistrust<S> {
@@ -369,6 +369,18 @@ struct TierDistrust<S> {
 impl<S: lunix_iface::store::GcStateStore> TierDistrust<S> {
     fn listed(&self) -> Option<std::collections::HashSet<lunix_gc::ObjectRef>> {
         use lunix_iface::store::CondemnedState;
+        // While the lost-list marker stands the list proves nothing about the
+        // DELETEs of an earlier life, whatever it decodes to (M17 A2): every
+        // object with a local file is distrusted. A marker that cannot be read
+        // stands.
+        match self.store.list_lost() {
+            Ok(false) => {}
+            Ok(true) => return None,
+            Err(e) => {
+                tracing::warn!(error = %e, "the lost-list marker cannot be read: every local object is distrusted");
+                return None;
+            }
+        }
         match self.store.condemned_state() {
             Ok(CondemnedState::Absent) => Some(Default::default()),
             Ok(CondemnedState::List(file)) => {
@@ -547,6 +559,10 @@ pub(super) fn open_remote(c: &RemoteCtx<'_>) -> Result<Remote, StackError> {
         half,
     ));
     shared.status().set_rpo(rpo);
+    // The marker is read from its path at a detach and from this figure by
+    // `status` (refreshed by the driver and the compare).
+    shared.set_marker_path(c.voldir);
+    shared.status().set_list_lost(shared.list_lost());
     Ok(Remote {
         shared,
         data: r.data.clone(),

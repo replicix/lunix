@@ -852,6 +852,9 @@ struct RemoteState {
     unlisted_by_repair: Vec<ObjectRef>,
     repaired: u64,
     repair_lost_keys: BTreeSet<ObjectRef>,
+    /// `state/gc/tenure` stands (written or found by this collector): no
+    /// admit comes before it.
+    tenure_recorded: bool,
     /// The commit verdicts of the last complete mark (C5).
     commit_verdicts: BTreeMap<CommitSeq, CommitVerdict>,
     /// The rows of the ascending commit order; `Deleted` rows stay for the
@@ -1146,6 +1149,7 @@ impl Gc {
             unlisted_by_repair: Vec::new(),
             repaired: 0,
             repair_lost_keys: BTreeSet::new(),
+            tenure_recorded: false,
             commit_verdicts: BTreeMap::new(),
             commit_rows: BTreeMap::new(),
             local: BTreeSet::new(),
@@ -4020,6 +4024,10 @@ impl Gc {
     /// Stage A: the extra conditions of rule 3 and the hand-over to the
     /// reaper. Deletes nothing (C14); the object stays on the list.
     fn remote_admit(&mut self, view: &GcView<'_>, obj: ObjectRef) -> Result<u64> {
+        if self.remote.is_none() {
+            return Err(Error::invalid("remote admit without a half"));
+        }
+        self.remote_record_tenure(view)?;
         let Some(st) = &self.remote else {
             return Err(Error::invalid("remote admit without a half"));
         };
@@ -4290,11 +4298,50 @@ impl Gc {
 
     /// The persisted "condemned list was lost" marker (`state/gc/lost`).
     ///
-    /// **Hook for A2.** While the marker stands every entry goes through the
-    /// HEAD of [`remote_may_uncondemn`](Self::remote_may_uncondemn), none
-    /// drops on the allow-list. A1 has no marker: `false`.
-    fn remote_list_lost(&self, _view: &GcView<'_>) -> bool {
-        false
+    /// While it stands every entry goes through the HEAD of
+    /// [`remote_may_uncondemn`](Self::remote_may_uncondemn), none drops on the
+    /// allow-list. A marker that cannot be read is read as standing: the HEAD
+    /// costs one request, a dropped entry may cost the last copy.
+    fn remote_list_lost(&self, view: &GcView<'_>) -> bool {
+        match view.state.list_lost() {
+            Ok(lost) => lost,
+            Err(e) => {
+                tracing::warn!(error = %e, "gc: the lost-list marker cannot be read; read as standing");
+                true
+            }
+        }
+    }
+
+    /// Records, once per tenure and before the first DELETE can be admitted,
+    /// that this volume has had a backend tenure (`state/gc/tenure`): from
+    /// then on an absent condemned list is a lost one. The list is written
+    /// first, so the record never stands without a file the record's reader
+    /// would miss; both are durable before the first object is handed to the
+    /// reaper. An error stops the admit (fail closed: no DELETE without the
+    /// record).
+    fn remote_record_tenure(&mut self, view: &GcView<'_>) -> Result<()> {
+        let Some(st) = &self.remote else {
+            return Ok(());
+        };
+        if st.tenure_recorded {
+            return Ok(());
+        }
+        if !view.state.backend_tenure()? {
+            // An absent file is written (empty or not) so that the record has
+            // a list to say was lost; a file that is there (or unusable: the
+            // store's own rule writes the marker) is left to its own writer.
+            if matches!(
+                view.state.condemned_state()?,
+                lunix_iface::store::CondemnedState::Absent
+            ) {
+                self.store_list(view)?;
+            }
+            view.state.mark_backend_tenure()?;
+        }
+        if let Some(st) = &mut self.remote {
+            st.tenure_recorded = true;
+        }
+        Ok(())
     }
 
     /// An un-condemn of a segment or pack whose bucket copy may be gone.

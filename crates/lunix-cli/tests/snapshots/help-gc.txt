@@ -6,10 +6,11 @@ Arguments:
   <NAME>  The volume name
 
 Options:
-      --dry-run        Change nothing; report what a pass would do
-      --socket <PATH>  The control socket of lunixd [default: /run/lunix/ctl.sock]
-      --status         Show the collector's state instead of running a pass
-      --timeout <T>    How long to wait for the daemon's reply (500ms, 60s, 5m, 1h); attach and gc can be slow, so the default is generous [default: 10m]
-      --remote-scan    Volume with a backend: also list the bucket and report what it holds by kind
-      --json           Print JSON instead of text
-  -h, --help           Print help
+      --dry-run         Change nothing; report what a pass would do
+      --socket <PATH>   The control socket of lunixd [default: /run/lunix/ctl.sock]
+      --status          Show the collector's state instead of running a pass
+      --timeout <T>     How long to wait for the daemon's reply (500ms, 60s, 5m, 1h); attach and gc can be slow, so the default is generous [default: 10m]
+      --remote-scan     Volume with a backend: also list the bucket and report what it holds by kind
+      --bucket-compare  Volume with a backend: compare the local sealed objects with the bucket once (no deletes)
+      --json            Print JSON instead of text
+  -h, --help            Print help

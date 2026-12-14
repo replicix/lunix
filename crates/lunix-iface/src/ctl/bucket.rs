@@ -273,7 +273,7 @@ pub enum DetachBody {
     NotDurable {
         /// Objects whose repair is pending.
         repairs_pending: u64,
-        /// The condemned list was lost (A2; false until the marker exists).
+        /// The condemned list was lost: the marker `state/gc/lost` stands.
         list_lost: bool,
     },
     /// The lease was fenced by another host.
@@ -388,8 +388,51 @@ pub struct RemoteGcStatus {
     #[serde(default)]
     pub unproven: u64,
     /// The condemned list of an earlier life was lost and the marker stands
-    /// (false until the lost-list marker exists, M17 A2).
+    /// (`state/gc/lost`, M17 A2).
     #[serde(default)]
+    pub list_lost: bool,
+}
+
+/// The answer of `gc --bucket-compare` (M17 A2): every local sealed object
+/// (segment, map pack, index run) compared with one complete LIST of the
+/// bucket, a LIST absence confirmed by a HEAD. It has no delete power: it asks
+/// the publisher to put back what the bucket lacks, and it removes the
+/// lost-list marker only when every object is accounted for.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct BucketCompare {
+    /// The LIST read every directory to its end. A compare that is not
+    /// complete accounts for nothing and clears nothing.
+    pub complete: bool,
+    /// Local sealed objects looked at.
+    pub local: u64,
+    /// Objects on the bucket at the local size.
+    pub on_bucket: u64,
+    /// Objects of this tenure's own epoch (the publisher uploads them).
+    pub this_tenure: u64,
+    /// Objects a standing condemned-list entry covers (the collector owns
+    /// them).
+    pub listed: u64,
+    /// Objects the publisher put back and confirmed (HEAD 200, local size).
+    pub repaired: u64,
+    /// Objects missing from the bucket whose repair is still asked.
+    pub repairing: u64,
+    /// Objects that cannot be repaired (no local copy that verifies, or
+    /// another size under the same id): publication has stopped loudly.
+    pub lost: u64,
+    /// Objects not accounted for that no repair can fix now (an index run the
+    /// bucket lacks waits for the next FULL that names it).
+    pub unaccounted: u64,
+    /// Milliseconds left before the not-before time (process start plus the
+    /// remote grace floor); `None` once it passed. Nothing is repaired or
+    /// cleared before it.
+    #[serde(default)]
+    pub not_before_ms: Option<u64>,
+    /// This compare wrote the lost-list marker (it found objects missing with
+    /// no marker standing).
+    pub marked: bool,
+    /// This compare removed the marker.
+    pub cleared: bool,
+    /// The marker stands after the compare.
     pub list_lost: bool,
 }
 

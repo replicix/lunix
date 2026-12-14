@@ -50,7 +50,7 @@ use crate::config::DaemonConfig;
 use crate::lock;
 
 use super::evict::ReadaheadHandle;
-use super::status::{ScanDesk, StatusCell};
+use super::status::{CompareDesk, ScanDesk, StatusCell};
 use super::VolumeStack;
 
 /// The bounds of the stop, the detach and the quiesce, from `lunixd.toml`.
@@ -355,6 +355,12 @@ pub struct RemoteShared {
     status: Arc<StatusCell>,
     /// Where `gc --remote-scan` leaves its request for the driver.
     scan_desk: Arc<ScanDesk>,
+    /// Where `gc --bucket-compare` leaves its request for the driver.
+    compare_desk: Arc<CompareDesk>,
+    /// The lost-list marker's path (`state/gc/lost`), set once by the attach.
+    /// A path, not a store handle: a clone of the store would keep the
+    /// volume's `LOCK` past the detach.
+    marker: std::sync::OnceLock<std::path::PathBuf>,
     /// Asks the remote driver to stop, without joining it (set when the driver
     /// starts); `QuiesceAll` calls it for every volume before any per-volume
     /// work, so a caller waiting on the driver's scan desk of a later volume
@@ -414,6 +420,8 @@ impl RemoteShared {
             stopped: AtomicBool::new(false),
             status: Arc::new(StatusCell::new()),
             scan_desk: Arc::new(ScanDesk::new()),
+            compare_desk: Arc::new(CompareDesk::new()),
+            marker: std::sync::OnceLock::new(),
             driver_cancel: Mutex::new(None),
             #[cfg(test)]
             test_joins: Mutex::new(Vec::new()),
@@ -445,6 +453,37 @@ impl RemoteShared {
     /// The desk of `gc --remote-scan`.
     pub fn scan_desk(&self) -> &Arc<ScanDesk> {
         &self.scan_desk
+    }
+
+    /// The desk of `gc --bucket-compare`.
+    pub fn compare_desk(&self) -> &Arc<CompareDesk> {
+        &self.compare_desk
+    }
+
+    /// Tells the shared half where the lost-list marker is (once, at the
+    /// attach; a second call is ignored).
+    pub(super) fn set_marker_path(&self, voldir: &std::path::Path) {
+        // One attach builds one `RemoteShared`.
+        let _ = self
+            .marker
+            .set(voldir.join(lunix_format::paths::local::state_gc_lost()));
+    }
+
+    /// True while the lost-list marker stands, read from the file itself (the
+    /// status figure can be a second old). A marker whose state cannot be read
+    /// stands: the answer fails closed.
+    pub fn list_lost(&self) -> bool {
+        let Some(path) = self.marker.get() else {
+            return false;
+        };
+        match std::fs::symlink_metadata(path) {
+            Ok(_) => true,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(e) => {
+                tracing::warn!(error = %e, "the lost-list marker cannot be read; read as standing");
+                true
+            }
+        }
     }
 
     /// Registers how to ask the remote driver to stop (once per tenure).
@@ -1025,11 +1064,11 @@ impl DetachLink for PubLink<'_> {
         // tell the operator the bucket holds everything, and "destroy the
         // local copy and import" would lose the last copy of the object.
         let stats = lunix_gc::remote::ports::RemoteHalf::stats(&*self.sh.half);
-        if stats.repairs_pending > 0 {
+        let list_lost = self.sh.list_lost();
+        if stats.repairs_pending > 0 || list_lost {
             return Err(self.sh.refuse_not_durable(NotDurable {
                 repairs_pending: stats.repairs_pending,
-                // The lost-list marker comes with M17 A2.
-                list_lost: false,
+                list_lost,
             }));
         }
         // The last check, and the one that counts: from here a watchdog finds

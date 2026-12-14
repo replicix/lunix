@@ -42,12 +42,16 @@ use lunix_gc::remote::config::{
 };
 use lunix_gc::remote::epoch::OpenFloor;
 use lunix_gc::remote::packs::{RemotePacks, ScannedPacks};
-use lunix_gc::remote::ports::RemoteHalf;
+use lunix_gc::remote::ports::{Gen, RemoteHalf, RepairAnswer};
 use lunix_iface::clock::Clock;
 use lunix_iface::crypto::CommitCodec;
-use lunix_iface::gc::{DeleteFence, DeleteReport, RemoteDeleter, RemoteKey};
+use lunix_iface::ctl::BucketCompare;
+use lunix_iface::gc::{DeleteFence, DeleteReport, RemoteDeleter, RemoteKey, RemoteObjects};
 use lunix_iface::index::{ChunkIndex, IndexMode};
-use lunix_iface::store::{CommitStore, PackStore, PinSource, VolumeDir};
+use lunix_iface::store::{
+    CommitStore, CondemnedState, GcStateStore, PackRead, PackStore, PinSource, SegmentStore,
+    VolumeDir,
+};
 use lunix_iface::sync::AuthorityState;
 use lunix_iface::Error;
 use lunix_s3::Backend;
@@ -60,13 +64,15 @@ use lunix_sync::reap::half::{
     ReaperSender, SourceWorker, TierLocal, TierPrep,
 };
 use lunix_sync::reap::kinds::BucketKinds;
-use lunix_sync::reap::scan::{BucketReader, ScanStamp, Scanner};
+use lunix_sync::reap::scan::{BucketReader, ObjectInventory, ScanStamp, Scanner};
 use lunix_sync::reap::switch::{GcPorts, MarkProbe, RemoteSet, SwitchHalf};
 use lunix_sync::reap::window::PublishRoots;
 use lunix_sync::reap::{NoPoints, Reaper};
 
 use super::detach::{bounded_join, RemoteShared, StepEnd, StopStage};
-use super::status::{summarise, DeskGuard, EventSink, ScanDesk, StatusCell, Workers};
+use super::status::{
+    summarise, CompareDesk, DeskGuard, EventSink, ScanDesk, StatusCell, Workers,
+};
 use super::{invalid, StackError, VolumeStack};
 use crate::lock;
 
@@ -131,6 +137,11 @@ pub struct HalfHooks {
     #[cfg(feature = "testsupport")]
     #[allow(clippy::type_complexity, reason = "a test callback")]
     pub trace: Option<Arc<dyn Fn(&'static str, bool) + Send + Sync>>,
+    /// Called at the crash points of the clearing pass (`gc.lost.before_clear`,
+    /// `gc.lost.after_clear`); `true` stops the driver there, as a kill would.
+    #[cfg(feature = "testsupport")]
+    #[allow(clippy::type_complexity, reason = "a test callback")]
+    pub lost_stop: Option<Arc<dyn Fn(&'static str) -> bool + Send + Sync>>,
     /// Wraps the half the driver builds (a test parks an admit inside it).
     #[cfg(feature = "testsupport")]
     #[allow(clippy::type_complexity, reason = "a test callback")]
@@ -302,6 +313,8 @@ struct Ctx {
     status: Arc<StatusCell>,
     /// Where `gc --remote-scan` leaves its request.
     desk: Arc<ScanDesk>,
+    /// Where `gc --bucket-compare` leaves its request.
+    compare_desk: Arc<CompareDesk>,
     /// The audit event lines.
     events: Arc<dyn EventSink>,
     /// The last refresh of the status cell (real time).
@@ -368,6 +381,7 @@ impl Ctx {
         if let Some(ev) = self.shared.evictor() {
             self.status.set_unproven(ev.evidence_stats().unproven);
         }
+        self.status.set_list_lost(self.shared.list_lost());
         self.status.set_counters(
             self.half.stats(),
             self.shared.publish_status().as_ref(),
@@ -1222,7 +1236,10 @@ fn prune_evidence(c: &Ctx, scanner: &Scanner) -> bool {
 
 fn run(c: &Ctx) {
     // Whatever ends this function answers a waiting `gc --remote-scan`.
-    let _desk = DeskGuard(Arc::clone(&c.desk));
+    let _desk = DeskGuard(Arc::clone(&c.desk), Arc::clone(&c.compare_desk));
+    // The not-before anchor of the compare: this driver's start (re-derived at
+    // every start, so a kill mid-wait restarts the clock and never shortens it).
+    let started = c.clock.monotonic();
     // Tried again, after a growing pause, until it stands or the driver is
     // stopped. What a try finished is kept for the next one.
     let mut progress = Progress::default();
@@ -1251,6 +1268,10 @@ fn run(c: &Ctx) {
     // The evidence prune runs after each scan, the tenure's included, and goes
     // on at every poll while it makes progress.
     let mut prune_due = true;
+    // The clearing pass: due while the marker stands, paced by the same
+    // doubling pause as the other retries.
+    let mut lost_next: Option<Instant> = None;
+    let mut lost_tries = 0u32;
     // The tenure came up through `warm`, so the index is `Complete`, and the
     // count of listed runs with no local file was taken by the tenure's scan
     // (`run_scan`) with a whole index. Nothing returns an index to lazy within
@@ -1305,6 +1326,34 @@ fn run(c: &Ctx) {
                 }
                 Err(Stop::Cancelled) => return,
                 Err(Stop::Failed(_, e)) => c.desk.finish(Err(e.to_string())),
+            }
+        }
+        if c.compare_desk.take() {
+            // `gc --bucket-compare`: the same compare as the clearing pass.
+            match compare(c, started, true) {
+                Ok(r) => c.compare_desk.finish(Ok(r)),
+                Err(Stop::Cancelled) => return,
+                Err(Stop::Failed(_, e)) => c.compare_desk.finish(Err(e.to_string())),
+            }
+        }
+        if c.shared.list_lost() && lost_next.is_none_or(|at| Instant::now() >= at) {
+            match compare(c, started, true) {
+                Ok(r) if r.cleared || !r.list_lost => {
+                    lost_tries = 0;
+                    lost_next = None;
+                }
+                Ok(_) => {
+                    lost_tries = lost_tries.saturating_add(1);
+                    lost_next = Instant::now().checked_add(backoff(c.poll, lost_tries));
+                }
+                Err(Stop::Cancelled) => return,
+                Err(Stop::Failed(step, e)) => {
+                    if lost_tries == 0 {
+                        tracing::warn!(volume = %c.name, step, error = %e, "the clearing pass failed; tried again after a growing pause");
+                    }
+                    lost_tries = lost_tries.saturating_add(1);
+                    lost_next = Instant::now().checked_add(backoff(c.poll, lost_tries));
+                }
             }
         }
         let waiting = scan_retry_at.is_some_and(|at| Instant::now() < at) || scanned_unstamped(c);
@@ -1385,6 +1434,241 @@ fn forced_rebuild(c: &Ctx) -> bool {
     #[cfg(not(feature = "testsupport"))]
     let _ = c;
     false
+}
+
+
+// ------------------------------------------------- the compare (M17 A2)
+
+/// The repair generation the compare asks under. The collector asks for the
+/// entries of its own list and the compare skips those, so the two never ask
+/// for one object.
+const COMPARE_GEN: Gen = Gen(u64::MAX);
+
+/// What the compare knows of one local sealed object.
+#[derive(Clone, Copy, Debug)]
+struct Local {
+    obj: ObjectRef,
+    id: lunix_format::ObjId,
+    size: u64,
+}
+
+impl Local {
+    fn key(&self) -> Result<RemoteKey, Error> {
+        let name = match self.obj {
+            ObjectRef::Segment(i) => lunix_format::paths::segment(i),
+            ObjectRef::Pack(i) => lunix_format::paths::map_pack(i),
+            ObjectRef::Run(i) => lunix_format::paths::index_run(i),
+            ObjectRef::Commit(_) => {
+                return Err(Error::Invalid {
+                    why: "a commit is not a sealed object of the compare",
+                })
+            }
+        };
+        RemoteKey::new(name)
+    }
+
+    fn listed_size(&self, inv: &ObjectInventory) -> Option<u64> {
+        let map = match self.obj {
+            ObjectRef::Segment(_) => &inv.segments,
+            ObjectRef::Pack(_) => &inv.packs,
+            ObjectRef::Run(_) | ObjectRef::Commit(_) => &inv.runs,
+        };
+        map.get(&self.id).copied()
+    }
+}
+
+/// Every local sealed object: segments and map packs with a local file, and
+/// the index runs of the local index. Nothing is read from an index entry or a
+/// mark: this needs none (M4).
+fn local_objects(c: &Ctx) -> Result<Vec<Local>, Error> {
+    let mut out = Vec::new();
+    for s in SegmentStore::list_local(&c.store)? {
+        out.push(Local {
+            obj: ObjectRef::Segment(s.seg),
+            id: s.seg,
+            size: s.size_bytes,
+        });
+    }
+    for p in PackRead::list_packs(&c.store)? {
+        out.push(Local {
+            obj: ObjectRef::Pack(p.pack),
+            id: p.pack,
+            size: p.size_bytes,
+        });
+    }
+    for r in c.index.all_runs()? {
+        out.push(Local {
+            obj: ObjectRef::Run(r.id),
+            id: r.id,
+            size: r.size_bytes,
+        });
+    }
+    Ok(out)
+}
+
+/// The objects a standing list entry covers: the collector owns them (its own
+/// HEAD, repair and DELETE rules). A list that cannot be used covers nothing:
+/// the compare then asks for more proof, never less.
+fn listed_objects(c: &Ctx) -> Result<std::collections::BTreeSet<ObjectRef>, Error> {
+    Ok(match c.store.condemned_state()? {
+        CondemnedState::Absent | CondemnedState::Invalid => Default::default(),
+        CondemnedState::List(f) => lunix_gc::CondemnedList::from_file(&f)
+            .map(|l| l.entries.keys().copied().collect())
+            .unwrap_or_default(),
+    })
+}
+
+impl Ctx {
+    /// A crash point of the clearing pass: the process crash point and the
+    /// test stop. `Err` stops the driver as a kill would.
+    fn lost_point(&self, name: &'static str) -> Result<(), Stop> {
+        #[cfg(feature = "testsupport")]
+        if let Some(h) = &self.hooks.lost_stop {
+            if h(name) {
+                self.cancel.stop();
+                return Err(Stop::Cancelled);
+            }
+        }
+        let _ = name;
+        Ok(())
+    }
+}
+
+/// The compare of the local sealed objects with the bucket (design 2.3
+/// "Clearing pass"), run by the driver thread only.
+///
+/// One complete LIST of `segments/`, `map/` and `index/`; no index and no
+/// mark. Every local sealed object must be **accounted for**: on the bucket at
+/// the local size; awaiting first publication (an id of this tenure's epoch:
+/// the publisher uploads it); covered by a standing list entry (the collector
+/// owns it); or put back by the publisher and confirmed. A LIST absence is
+/// confirmed by a HEAD first (a listing can lag). A segment or map pack the
+/// bucket lacks is asked of the publisher (`repair`, under the same authority
+/// checks as the collector's); an index run it lacks waits for the FULL that
+/// names it again. `started + F` (F the shared remote grace floor) is the
+/// not-before time: nothing is repaired or cleared before it.
+///
+/// With the marker standing, every object accounted, the repair queue empty
+/// and the LIST complete, `clear` removes the marker (`gc.lost.before_clear`,
+/// `gc.lost.after_clear`). A compare that finds objects missing with no marker
+/// standing writes the marker (an out-of-band loss, S6): the dedup floor rises
+/// at once, and the evictor, the distrust and the detach answer follow the
+/// marker from the next read on.
+fn compare(c: &Ctx, started: Duration, clear: bool) -> Result<BucketCompare, Stop> {
+    c.check()?;
+    let epoch = AuthorityState::epoch(&c.auth).0;
+    let not_before = started.saturating_add(c.repair_floor);
+    let now = c.clock.monotonic();
+    let left = not_before.checked_sub(now).filter(|d| !d.is_zero());
+    let mut out = BucketCompare {
+        not_before_ms: left.map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX)),
+        ..BucketCompare::default()
+    };
+    let reader = BucketReader::new(c.data.clone());
+    let inv = {
+        let (r, cancel) = (reader.clone(), Arc::clone(&c.cancel));
+        sliced(c, "compare-list", move || {
+            r.inventory(&|| cancel.is_stopped())
+        })?
+        .map_err(failed("compare"))?
+    };
+    out.complete = true;
+    let local = local_objects(c).map_err(failed("compare"))?;
+    let listed = listed_objects(c).map_err(failed("compare"))?;
+    out.local = u64::try_from(local.len()).unwrap_or(u64::MAX);
+    // 1. what the LIST, the list and the epoch account for.
+    let mut absent: Vec<Local> = Vec::new();
+    for o in &local {
+        if o.listed_size(&inv) == Some(o.size) {
+            out.on_bucket += 1;
+        } else if listed.contains(&o.obj) {
+            out.listed += 1;
+        } else if o.id.epoch() == epoch {
+            out.this_tenure += 1;
+        } else {
+            absent.push(*o);
+        }
+    }
+    // 2. A LIST absence is confirmed by a HEAD (a listing can lag, and a
+    // HEAD error concludes nothing).
+    let heads = {
+        let (r, work) = (reader.clone(), absent.clone());
+        sliced(c, "compare-head", move || {
+            work.iter()
+                .map(|o| o.key().and_then(|k| r.head(&k)))
+                .collect::<Vec<_>>()
+        })?
+    };
+    let mut missing: Vec<Local> = Vec::new();
+    for (o, h) in absent.iter().zip(heads) {
+        match h {
+            Ok(Some(n)) if n == o.size => out.on_bucket += 1,
+            // Absent, or another size under the id: the repair decides.
+            Ok(_) => missing.push(*o),
+            Err(e) => {
+                tracing::warn!(volume = %c.name, obj = ?o.obj, error = %e, "the compare's HEAD failed: the object stays unaccounted");
+                out.unaccounted += 1;
+            }
+        }
+    }
+    // 3. what the bucket lacks: an out-of-band loss with no marker is the
+    // marker's own trigger.
+    let mut stands = c.store.list_lost().map_err(failed("compare"))?;
+    if !stands && !missing.is_empty() {
+        c.store.mark_list_lost().map_err(failed("compare"))?;
+        c.index
+            .set_dedup_floor_epoch(epoch)
+            .map_err(failed("compare"))?;
+        c.status.set_list_lost(true);
+        stands = true;
+        out.marked = true;
+        tracing::error!(
+            volume = %c.name,
+            missing = missing.len(),
+            "the compare found local objects the bucket lacks: the lost-list marker is written"
+        );
+        c.events.event(
+            "gc_lost_marked",
+            serde_json::json!({"missing": u64::try_from(missing.len()).unwrap_or(u64::MAX)}),
+        );
+    }
+    for o in &missing {
+        let answer = match (o.obj, &c.repair) {
+            (ObjectRef::Segment(_) | ObjectRef::Pack(_), Some(r)) => {
+                r.repair(o.obj, COMPARE_GEN, not_before)
+            }
+            (ObjectRef::Segment(_) | ObjectRef::Pack(_), None) => RepairAnswer::Pending,
+            (ObjectRef::Run(_) | ObjectRef::Commit(_), _) => {
+                out.unaccounted += 1;
+                continue;
+            }
+        };
+        match answer {
+            RepairAnswer::Done => out.repaired += 1,
+            RepairAnswer::Pending => out.repairing += 1,
+            RepairAnswer::Lost => out.lost += 1,
+        }
+    }
+    // 4. Clear.
+    let drained = c.half.stats().repairs_pending == 0;
+    let accounted = out.unaccounted == 0 && out.repairing == 0 && out.lost == 0;
+    if clear && stands && accounted && drained && left.is_none() {
+        c.lost_point("gc.lost.before_clear")?;
+        lunix_iface::crashpoint!("gc.lost.before_clear");
+        c.store.clear_list_lost().map_err(failed("compare"))?;
+        lunix_iface::crashpoint!("gc.lost.after_clear");
+        c.status.set_list_lost(false);
+        out.cleared = true;
+        stands = false;
+        tracing::info!(volume = %c.name, local = out.local, "the lost-list marker is cleared: every local sealed object is accounted for");
+        c.events.event(
+            "gc_lost_cleared",
+            serde_json::json!({"local": out.local, "on_bucket": out.on_bucket, "repaired": out.repaired}),
+        );
+        c.lost_point("gc.lost.after_clear")?;
+    }
+    out.list_lost = stands;
+    Ok(out)
 }
 
 // ------------------------------------------------------------------- start
@@ -1502,6 +1786,7 @@ pub(super) fn start_remote_gc(
         cancel: Arc::clone(&cancel),
         status: Arc::clone(shared.status()),
         desk: Arc::clone(shared.scan_desk()),
+        compare_desk: Arc::clone(shared.compare_desk()),
         events: s.events,
         refreshed: Mutex::new(None),
         unstamped: Mutex::new(None),

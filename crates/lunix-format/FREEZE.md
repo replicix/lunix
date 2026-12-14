@@ -234,3 +234,16 @@ golden changes; `volume.json` keys, bytes and validation (`gc_grace_ms >=
 evidence envelope are unchanged. Maintainer sign-off 2026-11-26 (rule
 change, no layout change), given with the approval of the rule and the
 choice to record it as an ADR-32 amendment plus this entry.
+
+**Local-only markers `state/gc/lost` and `state/gc/tenure` (M17 A2,
+2026-12-15; FZ4 exception).** Two new **empty** local-only files in `state/gc/`,
+never uploaded, whose existence is the whole state (on-disk-formats.md §16,
+§22). `state/gc/lost` says the condemned list of an earlier life may have lost
+the record of a DELETE; `state/gc/tenure` says the volume has had a backend
+tenure, so an absent list is lost and not new. `paths::local::state_gc_lost`
+and `state_gc_tenure` are the only code of the change; the condemned envelope,
+the evidence object and every other byte are as before. Deleting either file by
+hand only reverts to the behaviour of M16. User approval 2026-12-14 for the
+first (the lead's Q1 ruling) and for "other format changes that make A2
+simpler or safer" in the M17 run brief (Lunix is in progress, no
+compatibility).

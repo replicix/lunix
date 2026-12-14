@@ -33,8 +33,9 @@ environment, and no bucket credential is a CLI concept.
 | 7 | journal damage found and the attach asked to refuse |
 | 8 | bucket unreachable |
 | 9 | lease held by another host (`--wait`, or see `--steal`) |
-| 10 | `detach --release` did not release the lease: `left_to_expire`, `fenced` or `held`; and a `detach` that answered `not_durable`, with or without `--release` |
+| 10 | `detach --release` did not release the lease: `left_to_expire`, `fenced` or `held` |
 | 11 | `still_running`: the daemon stopped waiting for a call, which goes on there (see `lunix status`) |
+| 12 | `detach` finished but the volume is not durable (`not_durable`: a referenced bucket object may be missing, or the condemned list was lost), with or without `--release`: keep the local copy |
 
 Failures print `lunix: CLASS: MESSAGE` on stderr, then, for an attach, a
 `hint:` line when there is advice (`lease_held`, `bucket_unreachable`,
@@ -119,7 +120,7 @@ Prints `detached NAME` and, for a backend volume, one of: `lease released at
 commit N`; `the lease was left to expire (REASON; N not published)`; `the lease
 was fenced by another host`; `the lease is held by another host`; `not durable, the lease was not released
 (N repairs of referenced bucket objects pending, the condemned list was lost);
-keep the local copy` (exit 10 always, not only with `--release`: a referenced
+keep the local copy` (exit 12 always, not only with `--release`; it is not the exit 10 of a lease left to expire: a referenced
 object's bucket copy may be gone and this volume's local copy is the last one,
 so nothing may be destroyed or imported on the strength of this detach; retry
 the detach once `status` shows `gc repair` with nothing queued). Reasons:
@@ -188,10 +189,19 @@ Unsourced figures print `n/a`, never zero. `--json` prints the wire body
 
 - `resize NAME SIZE`: grow only.
 - `space NAME [--floor X] [--on-full wait|error] [--full-timeout T] [--cache-max SIZE] [--json]`: no option is a query.
-- `gc NAME --bucket-compare`: compares the local sealed objects with the bucket
-  once, without deleting. Until the lost-list marker exists (M17 A2) the daemon
-  answers `unsupported` (exit 2). Excludes `--dry-run`, `--status`,
-  `--remote-scan`.
+- `gc NAME --bucket-compare [--json]`: compares every local sealed object
+  (segment, map pack, index run) with one complete LIST of the bucket, once, and
+  deletes nothing (a volume with a backend, its remote half adopted; it excludes
+  `--dry-run`, `--status`, `--remote-scan`). A LIST absence is confirmed by a
+  HEAD; a segment or map pack the bucket lacks is asked of the publisher (put
+  back from the local copy, then confirmed), an index run it lacks waits for the
+  next FULL that names it. Prints how many objects are on the bucket, of this
+  tenure, on the condemned list, repaired, repairing, lost and unaccounted, the
+  time left before the not-before time (process start plus the remote grace
+  floor: nothing is repaired or cleared before it), and what happened to the
+  lost-list marker: it stands, it was written (objects the bucket lacks were
+  found while none stood), or it was cleared (every object accounted for, the
+  list complete, no repair pending).
 - `gc NAME [--dry-run] [--status] [--remote-scan] [--json]`: a pass on request, a
   dry run (changes nothing), or the collector's state. `--remote-scan` (a volume
   with a backend, with the half adopted) lists the bucket first and prints what

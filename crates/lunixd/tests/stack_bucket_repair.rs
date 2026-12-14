@@ -117,7 +117,7 @@ fn detach_with_a_pending_repair_is_not_clean() {
             list_lost,
         } => {
             assert_eq!(repairs_pending, 1, "the typed answer counts the repairs");
-            assert!(!list_lost, "the marker comes with A2");
+            assert!(!list_lost, "no marker stands in this scenario");
         }
         other => panic!("a pending repair must not detach clean: {other:?}"),
     }

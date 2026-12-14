@@ -2049,11 +2049,75 @@ impl Daemon {
     }
 
     /// `GcBucketCompare`: the compare of the local sealed objects with the
-    /// bucket needs the lost-list marker's accounting (M17 A2); until then it
-    /// is refused before any I/O.
+    /// bucket (M17 A2, S6), run once on request by the remote driver, the same
+    /// compare the clearing pass runs. It has no delete power: it asks the
+    /// publisher to put back what the bucket lacks, writes the lost-list marker
+    /// when it finds objects missing with none standing, and removes it only
+    /// when every local sealed object is accounted for.
     fn gc_bucket_compare(&self, p: &NameParam) -> Result<Response, CtlError> {
         self.entry(&p.name)?;
-        Err(err(ErrorCode::Unsupported, unsupported::GC_BUCKET_COMPARE))
+        let (borrows, desk) = {
+            let slot = self.slot(&p.name);
+            let guard = lock(&slot);
+            match &*guard {
+                Slot::Attached(l) => {
+                    let s = &l.stack;
+                    let Some(remote) = s.remote.as_ref() else {
+                        return Err(if s.add.is_finished() {
+                            err(
+                                ErrorCode::Invalid,
+                                "--bucket-compare: the remote gc of a backend added to an attached volume starts at its next attach",
+                            )
+                        } else {
+                            err(
+                                ErrorCode::Invalid,
+                                "--bucket-compare needs a volume with a backend",
+                            )
+                        });
+                    };
+                    let shared = remote.shared();
+                    // The driver answers the desk from its poll loop, after
+                    // the half is adopted.
+                    if !shared.half().is_adopted() {
+                        return Err(err(
+                            ErrorCode::Busy,
+                            "--bucket-compare: the remote half is not adopted yet (the volume's remote gc is still starting); try again shortly",
+                        ));
+                    }
+                    (Arc::clone(&s.borrows), Arc::clone(shared.compare_desk()))
+                }
+                _ => {
+                    return Err(err(
+                        ErrorCode::Invalid,
+                        format!("attach {} first: gc runs on an attached volume", p.name),
+                    ))
+                }
+            }
+        };
+        let detaching = || {
+            err(
+                ErrorCode::Busy,
+                format!(
+                    "{} was detached or quiesced while the compare ran",
+                    p.name
+                ),
+            )
+        };
+        let Some(_borrow) = borrows.enter() else {
+            return Err(detaching());
+        };
+        match desk.ask() {
+            Ok(c) => Ok(Response::GcBucketCompare(c)),
+            Err(crate::stack::ScanAsk::Busy) => Err(err(
+                ErrorCode::Busy,
+                "a bucket compare on request is already waiting",
+            )),
+            Err(crate::stack::ScanAsk::Closed) => Err(detaching()),
+            Err(crate::stack::ScanAsk::Failed(why)) => Err(err(
+                ErrorCode::Io,
+                format!("gc --bucket-compare: the compare failed: {why}"),
+            )),
+        }
     }
 
     /// `GcStatus`: the collector's last published status, without waiting

@@ -1308,6 +1308,30 @@ fixed here so that a version mismatch is detected:
 A reader that finds an unknown version or a bad CRC treats the list as
 lost and re-marks. `gc/space/<commit_seq:016x>` stays reserved.
 
+**`state/gc/lost` and `state/gc/tenure`** (M17 A2, user-approved 2026-12-14;
+the FZ4 exception for local-only markers): two **empty** local-only files,
+never uploaded, whose existence is the whole state. Each is created by
+writing `<name>.tmp`, `fsync`, rename, directory `fsync`; a `.tmp` left by a
+crash is ignored and removed at the next write.
+
+- `state/gc/tenure`: this volume has had a backend tenure. It is written
+  once, before the first remote GC pass of a tenure can admit a DELETE, and
+  never removed by Lunix. With it, an **absent** `state/gc/condemned` is a
+  list that was lost (removed by hand, by a repair or by a tool), not a list
+  nothing was ever written to; without it (a fresh import, a volume that
+  never had a backend) an absent list is nothing.
+- `state/gc/lost`: the condemned list of an earlier life may have lost the
+  record of a DELETE that landed. It is written, durably, **before** anything
+  else reacts, whenever a list is found undecodable (`Invalid`) or absent
+  after a tenure, and before `store_condemned` replaces an undecodable list.
+  While it stands: the dedup floor refuses every segment of an earlier epoch,
+  no evictor runs, every object with a local file is distrusted, every list
+  entry is HEADed before it is dropped, and a graceful detach answers
+  `NotDurable`. Only the clearing pass removes it, after a complete LIST of
+  the bucket accounts for every local sealed object (`docs/reference/gc.md`).
+  Deleting either file by hand only reverts to the behaviour of M16 (no
+  knowledge of a lost list).
+
 ## 17. Index run (freeze item 13)
 
 `index/<pack:016x>` (locally `index/<pack:016x>`): an immutable sorted run
@@ -1641,7 +1665,7 @@ of `[A-Za-z0-9._-]`, not starting with `.`; `<host>` is 1 ..= 64 of
 | `dicts/<id:08x>` | `dicts/<id:08x>` | 11 | |
 | `sync/<backend-id>/progress` | — | — | advisory |
 | `families/<family-id>/keyring` (relative to `<prefix>/lunix/v1/`) | `<dir>/families/<family-id>/keyring` | 13 (MAC only) | |
-| — | `volume.json`, `LOCK`, `journal/q<lane:02x>-<ordinal:08x>.j`, `cache/`, `state/checkpoint`, `state/device`, `state/pins`, `state/floor-resets.log` ([§20.1](#201-statefloor-resetslog-the-audit-of-floor-lowerings)), `state/gc/condemned` | — | local only |
+| — | `volume.json`, `LOCK`, `journal/q<lane:02x>-<ordinal:08x>.j`, `cache/`, `state/checkpoint`, `state/device`, `state/pins`, `state/floor-resets.log` ([§20.1](#201-statefloor-resetslog-the-audit-of-floor-lowerings)), `state/gc/condemned`, `state/gc/lost`, `state/gc/tenure` ([§16](#16-gc-files-gcpass-and-stategccondemned-freeze-item-15)) | — | local only |
 | — | `integrity.key` (that is `<dir>/<volume-uuid>/integrity.key`) | — | local only, never uploaded: the 32 raw bytes of the auto-created key-file slot (slot kind 2) of an `integrity` volume made by `volume create` without a passphrase; file mode 0600 |
 
 Temporary files end in `.tmp` and are deleted at open. The paths module maps

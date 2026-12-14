@@ -69,6 +69,73 @@ impl BucketReader {
     }
 }
 
+/// The object directories of one volume as a LIST saw them, with sizes
+/// (M17 A2: the compare of the local sealed objects with the bucket).
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub struct ObjectInventory {
+    /// `segments/` ids with their sizes.
+    pub segments: BTreeMap<ObjId, u64>,
+    /// `map/` ids with their sizes.
+    pub packs: BTreeMap<ObjId, u64>,
+    /// `index/` ids with their sizes.
+    pub runs: BTreeMap<ObjId, u64>,
+    /// Keys the strict parser did not know for their directory (counted,
+    /// never an object).
+    pub unknown: u64,
+}
+
+impl BucketReader {
+    /// A complete LIST of `segments/`, `map/` and `index/`, every page of each
+    /// (no new request kind: the same paged LIST as the scan, one more
+    /// prefix). `stop` is asked between pages: a `true` ends the call with
+    /// `Closed`, so an inventory that was cut short is an error and never a
+    /// smaller set that could read as "complete".
+    ///
+    /// # Errors
+    /// The first page error; `Closed` when `stop` fired; `Refused` for a
+    /// cursor that did not advance.
+    pub fn inventory(&self, stop: &dyn Fn() -> bool) -> Result<ObjectInventory> {
+        let mut out = ObjectInventory::default();
+        for (prefix, kind) in [
+            ("segments/", Kind::Segment),
+            ("map/", Kind::Pack),
+            ("index/", Kind::Run),
+        ] {
+            let mut cursor: Option<String> = None;
+            loop {
+                if stop() {
+                    return Err(Error::Closed);
+                }
+                let limit = self.backend.asynch().config().list_max;
+                let page = self.backend.list(prefix, cursor.as_deref(), limit)?;
+                for e in page.entries {
+                    let parsed = keys::classify(&e.key).filter(|p| p.kind == kind);
+                    let id = parsed.and_then(|p| ObjId::from_raw(p.raw).ok());
+                    match (kind, id) {
+                        (Kind::Segment, Some(id)) => out.segments.insert(id, e.size),
+                        (Kind::Pack, Some(id)) => out.packs.insert(id, e.size),
+                        (Kind::Run, Some(id)) => out.runs.insert(id, e.size),
+                        _ => {
+                            out.unknown = out.unknown.saturating_add(1);
+                            None
+                        }
+                    };
+                }
+                match page.next {
+                    Some(next) if cursor.as_deref().is_some_and(|c| next.as_str() <= c) => {
+                        return Err(Error::Refused {
+                            why: "the LIST cursor did not advance",
+                        })
+                    }
+                    Some(next) => cursor = Some(next),
+                    None => break,
+                }
+            }
+        }
+        Ok(out)
+    }
+}
+
 impl RemoteObjects for BucketReader {
     fn list_page(&self, dir: RemoteDir, after: Option<&str>) -> Result<RemotePage> {
         let limit = self.backend.asynch().config().list_max;

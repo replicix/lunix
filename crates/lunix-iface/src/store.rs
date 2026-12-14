@@ -553,7 +553,68 @@ pub trait GcStateStore: Send + Sync {
     }
 
     /// Replaces the condemned list atomically (tmp, fsync, rename, dir fsync).
+    ///
+    /// A store with a durable `state/gc/` writes the lost-list marker
+    /// ([`mark_list_lost`](Self::mark_list_lost)) first when the file it
+    /// replaces is [`CondemnedState::Invalid`], so no caller can overwrite an
+    /// unusable list and lose the knowledge that it was one (M17 A2, S7).
     fn store_condemned(&self, list: &Condemned) -> Result<()>;
+
+    /// True while the lost-list marker (`state/gc/lost`) stands: the
+    /// condemned list of an earlier life may have lost the record of a DELETE
+    /// that landed. Existence is the whole state.
+    ///
+    /// The default has no durable state and says `false`; every store that
+    /// keeps one (`LocalVolume`, the testkit's `MemStore`) overrides all five
+    /// marker methods, and the contract tests of those stores pin it. (The
+    /// methods are not required because test doubles in crates this change
+    /// does not own implement the trait.)
+    ///
+    /// # Errors
+    /// An I/O error other than the marker being absent: the caller fails
+    /// closed (reads it as lost) and never as "not lost".
+    fn list_lost(&self) -> Result<bool> {
+        Ok(false)
+    }
+
+    /// Writes the lost-list marker durably (an empty file: tmp, fsync, rename,
+    /// dir fsync). Idempotent. See [`list_lost`](Self::list_lost) for the
+    /// default.
+    ///
+    /// # Errors
+    /// The write or a sync failed: the marker is not known to stand.
+    fn mark_list_lost(&self) -> Result<()> {
+        Ok(())
+    }
+
+    /// Removes the lost-list marker durably (unlink, dir fsync). Only the
+    /// clearing pass calls it. Idempotent.
+    ///
+    /// # Errors
+    /// The unlink or the sync failed: the marker may still stand.
+    fn clear_list_lost(&self) -> Result<()> {
+        Ok(())
+    }
+
+    /// True when the volume has had a backend tenure (`state/gc/tenure`): an
+    /// absent condemned list is then a list that was lost, not one nothing was
+    /// ever written to. The record is explicit and persistent; nothing is
+    /// inferred from side effects (M17 A2, Q16).
+    ///
+    /// # Errors
+    /// As [`list_lost`](Self::list_lost).
+    fn backend_tenure(&self) -> Result<bool> {
+        Ok(false)
+    }
+
+    /// Records the backend tenure durably, **before** the first remote GC
+    /// pass of a tenure can admit a DELETE. Idempotent.
+    ///
+    /// # Errors
+    /// The write or a sync failed: no remote GC pass may run.
+    fn mark_backend_tenure(&self) -> Result<()> {
+        Ok(())
+    }
 
     /// Writes `gc/<pass:016x>`: the pass's JSON `lines` wrapped as the frozen
     /// `{ver: 1, bytes}` body and sealed through the `MetaCodec`. Create-only

@@ -177,6 +177,8 @@ pub struct LsmIndex {
     stats: ReadCounters,
     /// The dedup scope (`ChunkIndex::set_dedup_scope`): memory only.
     scope: AtomicU64,
+    /// The dedup floor (`ChunkIndex::set_dedup_floor_epoch`): memory only.
+    floor: AtomicU64,
     /// The segments vouched for dedup (`ChunkIndex::vouch_for_dedup`): memory
     /// only, the set of the last mark. A leaf lock: never held while taking
     /// another.
@@ -738,6 +740,7 @@ impl LsmIndex {
             report,
             stats: ReadCounters::default(),
             scope: AtomicU64::new(0),
+            floor: AtomicU64::new(0),
             vouched: Mutex::new(BTreeSet::new()),
         })
     }
@@ -1090,6 +1093,18 @@ impl ChunkIndex for LsmIndex {
 
     fn dedup_scope(&self) -> u64 {
         self.scope.load(Ordering::SeqCst)
+    }
+
+    fn set_dedup_floor_epoch(&self, epoch: u64) -> Result<()> {
+        // Under the vouch lock, like the scope: a lookup sees the floor or
+        // the vouch set it was decided under. `fetch_max`: it never falls.
+        let _vouched = self.vouched.lock().unwrap_or_else(|p| p.into_inner());
+        self.floor.fetch_max(epoch, Ordering::SeqCst);
+        Ok(())
+    }
+
+    fn dedup_floor_epoch(&self) -> u64 {
+        self.floor.load(Ordering::SeqCst)
     }
 
     fn mode(&self) -> IndexMode {
@@ -1477,7 +1492,10 @@ impl ChunkIndex for LsmIndex {
             let vouched = self.vouched.lock().unwrap_or_else(|p| p.into_inner());
             // The scope is read under the lock `set_dedup_scope` holds while
             // it raises it and clears the set.
-            h.hint.seg.epoch() >= self.scope.load(Ordering::SeqCst) || vouched.contains(&h.hint.seg)
+            let seg = h.hint.seg;
+            // The floor first: it refuses what the vouch would let through.
+            seg.epoch() >= self.floor.load(Ordering::SeqCst)
+                && (seg.epoch() >= self.scope.load(Ordering::SeqCst) || vouched.contains(&seg))
         }))
     }
 
@@ -2298,5 +2316,120 @@ mod lazy_tests {
             "an insert and a read were stopped while absorb ran its lookups"
         );
         handle.join().expect("writer thread");
+    }
+
+    // ------------------------------------------------------- the dedup floor
+
+    fn hint_in(epoch: u64, s: u64) -> Hint {
+        Hint {
+            seg: ObjId::new(epoch, s).expect("seg"),
+            off: 0,
+            clen: 500,
+        }
+    }
+
+    fn hit_seg(ix: &LsmIndex, id: ChunkId) -> Option<SegId> {
+        ix.get_for_dedup(&id).expect("dedup").map(|h| h.hint.seg)
+    }
+
+    /// The floor refuses a segment of an earlier epoch whatever the vouch
+    /// says; the scope alone lets a vouched one through (the control).
+    #[test]
+    fn the_floor_refuses_a_hit_of_an_earlier_epoch_even_when_it_is_vouched() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let ix = open_test(dir.path());
+        let (old, new) = (cid_of(1), cid_of(2));
+        ix.insert(old, hint_in(1, 5)).expect("insert");
+        ix.insert(new, hint_in(2, 6)).expect("insert");
+        ix.set_dedup_scope(2);
+        ix.vouch_for_dedup(2, &[ObjId::new(1, 5).expect("seg")]);
+        assert_eq!(
+            hit_seg(&ix, old),
+            Some(ObjId::new(1, 5).expect("seg")),
+            "control: the vouch lets the earlier epoch through"
+        );
+        assert_eq!(ix.dedup_floor_epoch(), 0);
+        ix.set_dedup_floor_epoch(2).expect("floor");
+        assert_eq!(ix.dedup_floor_epoch(), 2);
+        assert_eq!(hit_seg(&ix, old), None, "the floor refuses the vouched hit");
+        assert_eq!(
+            hit_seg(&ix, new),
+            Some(ObjId::new(2, 6).expect("seg")),
+            "a segment of the floor's epoch is not below it"
+        );
+        // A later vouch cannot lift it either.
+        ix.vouch_for_dedup(2, &[ObjId::new(1, 5).expect("seg")]);
+        assert_eq!(hit_seg(&ix, old), None);
+    }
+
+    /// It only rises, and a raise of the scope does not touch it.
+    #[test]
+    fn the_floor_only_rises_and_the_scope_does_not_move_it() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let ix = open_test(dir.path());
+        ix.set_dedup_floor_epoch(3).expect("floor");
+        ix.set_dedup_floor_epoch(1).expect("a lower floor");
+        assert_eq!(ix.dedup_floor_epoch(), 3, "never lowered");
+        ix.set_dedup_scope(9);
+        assert_eq!(ix.dedup_floor_epoch(), 3, "the scope is another gate");
+    }
+
+    /// Every way an entry reaches the index after the floor stands leaves the
+    /// floor in force (R2 iii): `insert`, `relocate`, the flag clear of an
+    /// un-condemn (R2 ii: the complete-index path), the vouch, `persist` (the
+    /// entry is then answered from a run) and `absorb` (footers of old
+    /// segments).
+    #[test]
+    fn every_write_path_leaves_the_floor_in_force() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let ix = open_test(dir.path());
+        ix.set_dedup_scope(3);
+        ix.set_dedup_floor_epoch(3).expect("floor");
+        let old_seg = ObjId::new(1, 5).expect("seg");
+        let this = hint_in(3, 9);
+
+        // insert: an entry of an earlier epoch is refused, one of this epoch is not.
+        let a = cid_of(10);
+        ix.insert(a, hint_in(1, 5)).expect("insert");
+        assert_eq!(hit_seg(&ix, a), None, "insert");
+        let b = cid_of(11);
+        ix.insert(b, this).expect("insert");
+        assert_eq!(hit_seg(&ix, b), Some(this.seg), "control: this epoch hits");
+
+        // relocate: moved onto a segment of an earlier epoch, it stays refused;
+        // moved onto this tenure's, it hits.
+        let c = cid_of(12);
+        ix.insert(c, hint_in(3, 8)).expect("insert");
+        assert!(ix
+            .relocate(&c, &hint_in(3, 8), &hint_in(2, 7))
+            .expect("relocate"));
+        assert_eq!(hit_seg(&ix, c), None, "relocate onto an earlier epoch");
+        assert!(ix
+            .relocate(&c, &hint_in(2, 7), &this)
+            .expect("relocate again"));
+        assert_eq!(hit_seg(&ix, c), Some(this.seg), "relocate onto this epoch");
+
+        // un-condemn: the flag goes, the floor stays.
+        ix.mark_condemned_all(&[old_seg]).expect("flag");
+        ix.unmark_condemned_all(&[old_seg]).expect("unflag");
+        ix.mark_condemned(old_seg).expect("flag");
+        ix.unmark_condemned(old_seg).expect("unflag");
+        assert_eq!(hit_seg(&ix, a), None, "un-condemn");
+
+        // vouch.
+        ix.vouch_for_dedup(3, &[old_seg]);
+        assert_eq!(hit_seg(&ix, a), None, "vouch");
+
+        // persist: the entries are answered from a run now.
+        ix.persist(ObjId::new(3, 9).expect("seg")).expect("persist");
+        assert_eq!(hit_seg(&ix, a), None, "persist");
+        assert_eq!(hit_seg(&ix, b), Some(this.seg), "persist keeps this epoch");
+
+        // absorb: a footer of an old segment brings its entry in.
+        let d = cid_of(13);
+        let (s5, fb) = footer_of(5, d);
+        ix.absorb(&[(s5, fb)]).expect("absorb");
+        assert!(ix.get(&d).expect("get").is_some(), "the footer entry is in");
+        assert_eq!(hit_seg(&ix, d), None, "absorb");
     }
 }

@@ -1,0 +1,11 @@
+bucket compare for vol1 (12 local sealed objects):
+complete         yes
+on the bucket    7
+this tenure's    1
+on the list      1
+repaired         2
+repairing        0
+lost             0
+unaccounted      1
+not before       1.5 s (nothing is repaired or cleared yet)
+marker           stands

@@ -94,6 +94,9 @@ struct Figures {
     stats: RemoteStats,
     /// The evictor's `Unproven` verdicts this tenure (kept after it stops).
     unproven: u64,
+    /// The lost-list marker stands (set at the attach, refreshed by the
+    /// driver and by the compare).
+    list_lost: bool,
     publish: PublishFigures,
     eviction: EvictionStatus,
 }
@@ -223,6 +226,11 @@ impl StatusCell {
         lock(&self.figures).unproven = n;
     }
 
+    /// Whether the lost-list marker stands.
+    pub(super) fn set_list_lost(&self, lost: bool) {
+        lock(&self.figures).list_lost = lost;
+    }
+
     /// The counters of the half and the publisher, and the scan's age.
     pub(super) fn set_counters(
         &self,
@@ -340,8 +348,7 @@ fn remote_gc(f: &Figures, adopted: bool) -> RemoteGcStatus {
             lost: s.repair_lost,
         },
         unproven: f.unproven,
-        // The lost-list marker comes with M17 A2.
-        list_lost: false,
+        list_lost: f.list_lost,
     }
 }
 
@@ -437,13 +444,13 @@ pub fn backend_status(stack: &VolumeStack) -> Option<BackendStatus> {
 
 // -------------------------------------------------------------- scan desk
 
-/// What `gc --remote-scan` waits for.
+/// What a request on a desk waits for.
 #[derive(Debug, PartialEq, Eq)]
-enum Desk {
+enum Desk<T> {
     Idle,
     Asked,
     Running,
-    Done(Result<ScanSummary, String>),
+    Done(Result<T, String>),
     Closed,
 }
 
@@ -458,14 +465,19 @@ pub enum ScanAsk {
     Failed(String),
 }
 
-/// A one-slot desk between the call thread and the driver.
+/// A one-slot desk between the call thread and the driver. `gc --remote-scan`
+/// leaves its request on the `ScanSummary` desk, `gc --bucket-compare` on the
+/// [`CompareDesk`]; the driver answers both on its own thread.
 #[derive(Debug)]
-pub struct ScanDesk {
-    state: Mutex<Desk>,
+pub struct ScanDesk<T = ScanSummary> {
+    state: Mutex<Desk<T>>,
     cv: Condvar,
 }
 
-impl Default for ScanDesk {
+/// The desk of `gc --bucket-compare`.
+pub type CompareDesk = ScanDesk<lunix_iface::ctl::BucketCompare>;
+
+impl<T> Default for ScanDesk<T> {
     fn default() -> Self {
         Self {
             state: Mutex::new(Desk::Idle),
@@ -474,7 +486,7 @@ impl Default for ScanDesk {
     }
 }
 
-impl ScanDesk {
+impl<T> ScanDesk<T> {
     /// An open desk.
     pub fn new() -> Self {
         Self::default()
@@ -490,7 +502,7 @@ impl ScanDesk {
     ///
     /// # Errors
     /// [`ScanAsk`].
-    pub fn ask(&self) -> Result<ScanSummary, ScanAsk> {
+    pub fn ask(&self) -> Result<T, ScanAsk> {
         let mut st = lock(&self.state);
         match *st {
             Desk::Closed => return Err(ScanAsk::Closed),
@@ -520,7 +532,7 @@ impl ScanDesk {
     /// The driver: takes a waiting request, if any.
     pub(super) fn take(&self) -> bool {
         let mut st = lock(&self.state);
-        if *st == Desk::Asked {
+        if matches!(*st, Desk::Asked) {
             *st = Desk::Running;
             true
         } else {
@@ -529,9 +541,9 @@ impl ScanDesk {
     }
 
     /// The driver: answers the request it took.
-    pub(super) fn finish(&self, res: Result<ScanSummary, String>) {
+    pub(super) fn finish(&self, res: Result<T, String>) {
         let mut st = lock(&self.state);
-        if *st == Desk::Running {
+        if matches!(*st, Desk::Running) {
             *st = Desk::Done(res);
             self.cv.notify_all();
         }
@@ -545,16 +557,17 @@ impl ScanDesk {
 
     /// True once closed.
     pub fn is_closed(&self) -> bool {
-        *lock(&self.state) == Desk::Closed
+        matches!(*lock(&self.state), Desk::Closed)
     }
 }
 
-/// Closes the desk when the driver's `run` ends, however it ends.
-pub(super) struct DeskGuard(pub(super) Arc<ScanDesk>);
+/// Closes the desks when the driver's `run` ends, however it ends.
+pub(super) struct DeskGuard(pub(super) Arc<ScanDesk>, pub(super) Arc<CompareDesk>);
 
 impl Drop for DeskGuard {
     fn drop(&mut self) {
         self.0.close();
+        self.1.close();
     }
 }
 
@@ -605,6 +618,7 @@ mod tests {
             Some(29),
         );
         cell.set_unproven(43);
+        cell.set_list_lost(true);
         let g = remote_gc(&cell.snapshot(), true);
         assert!(
             g.armed && g.closed && g.compaction_off_until_reattach,
@@ -624,7 +638,9 @@ mod tests {
             (31, 37, 41)
         );
         assert_eq!(g.unproven, 43);
-        assert!(!g.list_lost, "the marker comes with A2");
+        assert!(g.list_lost, "the marker's figure reaches the status");
+        cell.set_list_lost(false);
+        assert!(!remote_gc(&cell.snapshot(), true).list_lost);
         assert_eq!(g.runs_without_local_file, Some(23));
         assert_eq!(g.scan_age_ms, Some(29));
         assert!(!g.starts_at_next_attach);
@@ -818,12 +834,15 @@ mod tests {
             assert!(t0.elapsed() < Duration::from_secs(30), "never asked");
             std::thread::sleep(Duration::from_millis(5));
         }
+        let compare = Arc::new(CompareDesk::new());
         {
-            let _g = DeskGuard(Arc::clone(&desk));
+            let _g = DeskGuard(Arc::clone(&desk), Arc::clone(&compare));
         }
         assert_eq!(asker.join().expect("asker"), Err(ScanAsk::Closed));
         assert_eq!(desk.ask(), Err(ScanAsk::Closed));
         assert!(desk.is_closed());
+        assert!(compare.is_closed(), "the driver's end closes both desks");
+        assert_eq!(compare.ask(), Err(ScanAsk::Closed));
     }
 
     #[test]
