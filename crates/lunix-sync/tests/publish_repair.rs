@@ -422,10 +422,7 @@ fn a_timed_out_unapplied_put_is_not_repaired() {
     // The bucket heals; the retry falls due and lands.
     w.host.handle.clear();
     w.clock.advance(Duration::from_secs(10));
-    assert_eq!(
-        settle(w, r.seg, Gen(0), Duration::ZERO),
-        RepairAnswer::Done
-    );
+    assert_eq!(settle(w, r.seg, Gen(0), Duration::ZERO), RepairAnswer::Done);
     assert!(w.bucket_keys().contains(&key));
 }
 
