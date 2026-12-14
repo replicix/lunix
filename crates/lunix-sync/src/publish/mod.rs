@@ -1336,6 +1336,11 @@ impl Shared {
     /// every publisher lock: the probe may read a file or take the tier's own
     /// mutex.
     pub(crate) fn distrusted_of(&self, objs: &[ObjRef]) -> HashSet<ObjRef> {
+        // An entry with no objects (a DELTA, an EPOCH) asks nothing: no probe,
+        // so no list read.
+        if objs.is_empty() {
+            return HashSet::new();
+        }
         let probe = Arc::clone(&lock(&self.distrusted));
         probe.distrusted(objs)
     }

@@ -361,14 +361,14 @@ pub(super) struct RemoteCtx<'a> {
 /// distrusts every object that has a local file: the publisher can PUT those
 /// again, and nothing else is asked of it (one with no local file stays as the
 /// bucket chain has it).
-struct TierDistrust {
-    store: lunix_store::LocalVolume,
+struct TierDistrust<S> {
+    store: S,
     local: FsLocalObjects,
 }
 
-impl TierDistrust {
+impl<S: lunix_iface::store::GcStateStore> TierDistrust<S> {
     fn listed(&self) -> Option<std::collections::HashSet<lunix_gc::ObjectRef>> {
-        use lunix_iface::store::{CondemnedState, GcStateStore};
+        use lunix_iface::store::CondemnedState;
         match self.store.condemned_state() {
             Ok(CondemnedState::Absent) => Some(Default::default()),
             Ok(CondemnedState::List(file)) => {
@@ -384,13 +384,19 @@ impl TierDistrust {
     }
 }
 
-impl lunix_sync::publish::Distrusted for TierDistrust {
+impl<S: lunix_iface::store::GcStateStore + Send + Sync> lunix_sync::publish::Distrusted
+    for TierDistrust<S>
+{
     fn distrusted(
         &self,
         objs: &[lunix_sync::publish::ObjRef],
     ) -> std::collections::HashSet<lunix_sync::publish::ObjRef> {
         use lunix_gc::ObjectRef;
         use lunix_sync::publish::{LocalObjects, ObjRef};
+        // No object, nothing to judge: the list is not read.
+        if objs.is_empty() {
+            return Default::default();
+        }
         let listed = self.listed();
         objs.iter()
             .copied()

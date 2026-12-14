@@ -179,3 +179,51 @@ fn a_full_does_not_keep_an_object_present_that_is_distrusted_at_its_publication(
     assert!(w.names(b.0).contains(&key));
     assert!(w.bucket_keys().contains(&key), "the run was PUT again");
 }
+
+/// Review S5: an entry that names no object asks the probe nothing (the real
+/// probe reads the condemned list on every call).
+struct Counting {
+    calls: std::sync::atomic::AtomicUsize,
+    empty: std::sync::atomic::AtomicUsize,
+}
+
+impl Distrusted for Counting {
+    fn distrusted(&self, objs: &[ObjRef]) -> HashSet<ObjRef> {
+        use std::sync::atomic::Ordering::SeqCst;
+        self.calls.fetch_add(1, SeqCst);
+        if objs.is_empty() {
+            self.empty.fetch_add(1, SeqCst);
+        }
+        HashSet::new()
+    }
+}
+
+#[test]
+fn an_entry_with_no_objects_does_not_call_the_probe() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let mut w = World::new(CryptoMode::Integrity, 16_384);
+    let (_flags, _obj) = opened(&mut w);
+    let probe = Arc::new(Counting {
+        calls: Default::default(),
+        empty: Default::default(),
+    });
+    w.publisher()
+        .set_distrusted(probe.clone())
+        .expect("the probe is installed while idle");
+    go_live(&w);
+    let with = w.feed(Feed::default());
+    w.wait_published(with.0);
+    assert!(probe.calls.load(SeqCst) > 0, "an entry with objects asks");
+    let none = w.feed(Feed {
+        segs: 0,
+        packs: 0,
+        new_run: false,
+        ..Feed::default()
+    });
+    w.wait_published(none.0);
+    assert_eq!(
+        probe.empty.load(SeqCst),
+        0,
+        "no call with an empty object list"
+    );
+}
