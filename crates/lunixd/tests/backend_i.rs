@@ -926,7 +926,12 @@ fn a_held_listing_does_not_pin_a_quiesce_behind_a_remote_scan() {
         .store()
         .script(OpKind::List, "", Calls::Every, Fault::Hold);
     let d = Arc::clone(&fx.daemon);
-    let gc = std::thread::spawn(move || call(&d, gc_req(false, true)));
+    // The wait for the call is bounded: a desk close that does not wake it
+    // fails this test instead of hanging it.
+    let (gtx, grx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = gtx.send(call(&d, gc_req(false, true)));
+    });
     let t0 = Instant::now();
     while !fx
         .bucket
@@ -946,7 +951,9 @@ fn a_held_listing_does_not_pin_a_quiesce_behind_a_remote_scan() {
         let _ = tx.send(());
         r
     });
-    let r = gc.join().expect("gc thread");
+    let r = grx
+        .recv_timeout(Duration::from_secs(8))
+        .expect("the scan call ended with the quiesce");
     let took = started.elapsed();
     let e = r.expect_err("the scan call ends with the quiesce");
     assert_eq!(e.code, ErrorCode::Busy, "{e:?}");
