@@ -8,9 +8,10 @@ use common::{attached, status_body, Env};
 use lunix_iface::ctl::unsupported;
 use lunix_iface::ctl::{
     Attach, AttachCase, BackendAdd, BackendAdded, BackendRole, BackendRow, BackendRowState,
-    Credential, Detach, DetachBody, ErrorCode, GcRequest, ImportIndex, ModeApplied, ModeKind,
-    ModeRequest, NameParam, Request, Response, ScanSummary, VolumeImport, VolumeImported,
-    VolumeMode, VolumeTier,
+    BackendStatus, Credential, Detach, DetachBody, ErrorCode, EvictionStatus, GcRequest,
+    ImportIndex, IndexState, LeaseStatus, ModeApplied, ModeKind, ModeRequest, NameParam,
+    PublishStatus, RemoteGcStatus, Request, RequestCounts, Response, ScanSummary, VolumeImport,
+    VolumeImported, VolumeMode, VolumeTier, WarmStatus,
 };
 use lunix_iface::gc::GcPassSummary;
 
@@ -837,6 +838,331 @@ fn doctor_exits_2_for_a_bad_target_and_a_refused_one() {
     );
     assert_eq!(o.code, 2, "{}{}", o.stdout, o.stderr);
     assert!(env.server.requests().is_empty(), "doctor needs no daemon");
+}
+
+// ---- fsck --bucket -------------------------------------------------------
+
+const BUCKET_URL: &str = "s3://bkt/p?region=r&endpoint=http://127.0.0.1:9&allow_http=1";
+const FSCK_UUID: &str = "41414141-4141-4141-4141-414141414141";
+
+/// A volume directory `<root>/<uuid>/volume.json` for `lunix fsck v1 --dir`.
+fn fsck_root(env: &Env) -> std::path::PathBuf {
+    let root = env.dir.path().join("vols");
+    let dir = root.join(FSCK_UUID);
+    std::fs::create_dir_all(&dir).unwrap();
+    let json = lunix_format::local::VolumeJson::new("v1", &dir.to_string_lossy());
+    std::fs::write(dir.join("volume.json"), json.to_json_pretty().unwrap()).unwrap();
+    root
+}
+
+#[test]
+fn fsck_bucket_flag_rules_are_usage_errors_exit_64() {
+    let env = Env::new();
+    let root = fsck_root(&env);
+    let dir = root.to_string_lossy().into_owned();
+    let cases: Vec<Vec<&str>> = vec![
+        vec![
+            "fsck", "v1", "--dir", &dir, "--bucket", BUCKET_URL, "--repair",
+        ],
+        vec![
+            "fsck",
+            "v1",
+            "--dir",
+            &dir,
+            "--bucket",
+            BUCKET_URL,
+            "--rebuild-index",
+        ],
+        vec![
+            "fsck", "v1", "--dir", &dir, "--bucket", BUCKET_URL, "--sample", "10",
+        ],
+        vec![
+            "fsck", "v1", "--dir", &dir, "--bucket", BUCKET_URL, "--deep", "--sample", "0%",
+        ],
+        vec![
+            "fsck", "v1", "--dir", &dir, "--bucket", BUCKET_URL, "--rate", "0",
+        ],
+        vec![
+            "fsck",
+            "v1",
+            "--dir",
+            &dir,
+            "--bucket",
+            BUCKET_URL,
+            "--retain-last",
+            "0",
+        ],
+        vec![
+            "fsck", "v1", "--dir", &dir, "--bucket", BUCKET_URL, "--volume", "x",
+        ],
+        vec!["fsck", "v1", "--dir", &dir, "--volume", FSCK_UUID],
+        vec!["fsck", "v1", "--dir", &dir, "--rate", "5"],
+    ];
+    for args in cases {
+        let o = env.run(&args);
+        assert_eq!(o.code, 64, "{args:?}: {}{}", o.stdout, o.stderr);
+    }
+    assert!(
+        env.server.requests().is_empty(),
+        "no daemon call was needed"
+    );
+}
+
+#[test]
+fn fsck_bucket_refuses_a_url_with_credentials_without_echoing_it() {
+    let env = Env::new();
+    let root = fsck_root(&env);
+    let o = env.run(&[
+        "fsck",
+        "v1",
+        "--dir",
+        &root.to_string_lossy(),
+        "--bucket",
+        "s3://AKIDSENTINEL:SECRETSENTINEL@bkt/p",
+    ]);
+    assert_eq!(o.code, 64, "{}", o.stderr);
+    for text in [&o.stdout, &o.stderr] {
+        assert!(!text.contains("SENTINEL"), "{text}");
+    }
+}
+
+#[test]
+fn fsck_bucket_with_an_unreachable_bucket_exits_2_and_leaks_no_key() {
+    // One run (the client retries a refused connection for a while): the
+    // JSON document carries the process exit code.
+    let env = Env::new();
+    let root = fsck_root(&env);
+    let o = env.run_env(
+        &[
+            "fsck",
+            "v1",
+            "--dir",
+            &root.to_string_lossy(),
+            "--bucket",
+            BUCKET_URL,
+            "--json",
+        ],
+        &[
+            ("LUNIX_S3_FSCK_ACCESS_KEY_ID", "AKIDSENTINEL000"),
+            ("LUNIX_S3_FSCK_SECRET_ACCESS_KEY", "SECRETSENTINEL000"),
+        ],
+    );
+    assert_eq!(o.code, 2, "{}{}", o.stdout, o.stderr);
+    let doc: serde_json::Value = serde_json::from_str(&o.stdout).expect("json");
+    assert_eq!(doc["exit"], 2, "{}", o.stdout);
+    for text in [&o.stdout, &o.stderr] {
+        assert!(!text.contains("SENTINEL"), "{text}");
+    }
+    assert!(
+        env.server.requests().is_empty(),
+        "the bucket check needs no daemon"
+    );
+}
+
+// ---- status.backend and the add notices -----------------------------------
+
+fn backend_status_full() -> BackendStatus {
+    BackendStatus {
+        authority_epoch: 7,
+        lease: LeaseStatus {
+            state: "held".into(),
+            valid_for_ms: Some(25_000),
+            holder: Some("host-a".into()),
+        },
+        fence: "armed".into(),
+        unsynced_bytes: 3 << 20,
+        unsynced_max: 64 << 20,
+        rpo_age_ms: 1_500,
+        authority_tip: 41,
+        published_cut_seq: 39,
+        index_state: IndexState::Lazy { runs_left: 12 },
+        requests: RequestCounts {
+            get: 101,
+            put: 102,
+            list: 103,
+            head: 104,
+            delete: 105,
+            errors: 6,
+        },
+        hedges: 8,
+        cache_hit_ratio: Some(0.875),
+        slab_bytes: 5 << 30,
+        evicted_segments: 9,
+        remote_read_timeouts: 10,
+        cold_rmw: 11,
+        remote_trusted: true,
+        outage_exposure: 2 << 20,
+        set_aside_bytes: 4096,
+        publish: PublishStatus {
+            state: "publishing".into(),
+            fatal: None,
+        },
+        remote_gc: RemoteGcStatus {
+            armed: true,
+            closed: false,
+            compaction_off_until_reattach: false,
+            kinds_closed: false,
+            heads_closed: false,
+            commit_reads_closed: false,
+            scan_age_ms: Some(90_000),
+            ambiguous: 2,
+            sent: 31,
+            uncondemned_after_send: 3,
+            uncondemned_marked: 4,
+            runs_without_local_file: 5,
+            starts_at_next_attach: false,
+            kind_read_backoffs: 6,
+        },
+        warm: WarmStatus {
+            phase: "runs".into(),
+            left: 13,
+        },
+        eviction: EvictionStatus::Running,
+        attach_note: None,
+    }
+}
+
+fn status_with(b: BackendStatus) -> Response {
+    let mut body = status_body("vol1", VolumeMode::Integrity);
+    body.backend = Some(b);
+    Response::VolumeStatus(Box::new(body))
+}
+
+#[test]
+fn status_prints_every_backend_field() {
+    let env = Env::new();
+    env.ok("VolumeStatus", status_with(backend_status_full()));
+    let o = env.run(&["status", "vol1"]);
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    common::assert_snapshot("status-backend.txt", &o.stdout);
+    // Each figure appears once under its own words.
+    for want in [
+        "authority epoch 7",
+        "valid for 25 s",
+        "holder host-a",
+        "armed",
+        "3 MiB of at most 64 MiB",
+        "published cut seq 39",
+        "authority tip seq 41",
+        "lazy, 12 runs left",
+        "runs, 13 left",
+        "101 get, 102 put, 103 list, 104 head, 105 delete, 6 failed, 8 hedged",
+        "hit ratio 0.88",
+        "slab 5 GiB",
+        "9 segments evicted",
+        "10 remote read timeouts",
+        "11 cold read-modify-writes",
+        "bucket eviction  running",
+        "trusted for deletes",
+        "outage exposure 2 MiB",
+        "4 KiB (4096 bytes) of unpublished commits",
+        "last scan 90 s ago",
+        "31 deletes sent, 2 ambiguous",
+        "3 after a delete was sent, 4 still marked",
+        "5 index runs in the bucket have no local file",
+        "6 passes put off",
+    ] {
+        assert!(o.stdout.contains(want), "missing {want:?} in\n{}", o.stdout);
+    }
+    // No backend, no backend lines.
+    let env = Env::new();
+    plain_status(&env, VolumeMode::Integrity);
+    let o = env.run(&["status", "vol1"]);
+    assert!(!o.stdout.contains("bucket"), "{}", o.stdout);
+    assert!(!o.stdout.contains("remote gc"), "{}", o.stdout);
+}
+
+#[test]
+fn status_says_why_a_backend_volume_is_not_attached_or_not_collecting() {
+    let mut b = backend_status_full();
+    b.attach_note = Some("attach needed: bucket unreachable".into());
+    b.lease.state = "none".into();
+    b.lease.valid_for_ms = None;
+    b.lease.holder = None;
+    b.cache_hit_ratio = None;
+    b.eviction = EvictionStatus::NoEvictorCondemnedList;
+    b.remote_gc = RemoteGcStatus {
+        armed: false,
+        closed: true,
+        compaction_off_until_reattach: true,
+        kinds_closed: true,
+        heads_closed: true,
+        commit_reads_closed: true,
+        scan_age_ms: None,
+        starts_at_next_attach: true,
+        ..RemoteGcStatus::default()
+    };
+    b.publish.fatal = Some("lease lost".into());
+    b.index_state = IndexState::Complete;
+    b.set_aside_bytes = 0;
+    b.remote_trusted = false;
+    let env = Env::new();
+    env.ok("VolumeStatus", status_with(b.clone()));
+    let o = env.run(&["status", "vol1"]);
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    common::assert_snapshot("status-backend-detached.txt", &o.stdout);
+    for want in [
+        "bucket           attach needed: bucket unreachable",
+        "no evictor: condemned list",
+        "remote gc starts at next attach",
+        "off until the next attach",
+        "kind evidence, head evidence, commit reads",
+        "stopped by: lease lost",
+        "hit ratio n/a",
+        "not trusted for deletes",
+        "no scan yet",
+    ] {
+        assert!(o.stdout.contains(want), "missing {want:?} in\n{}", o.stdout);
+    }
+    assert!(!o.stdout.contains("set aside"), "{}", o.stdout);
+    // The other eviction words and the closed state without the restart note.
+    for (e, text) in [
+        (EvictionStatus::NotStarted, "not started"),
+        (
+            EvictionStatus::StartsAtNextAttach,
+            "eviction starts at next attach",
+        ),
+    ] {
+        let mut b2 = b.clone();
+        b2.eviction = e;
+        b2.remote_gc.starts_at_next_attach = false;
+        let env = Env::new();
+        env.ok("VolumeStatus", status_with(b2));
+        let o = env.run(&["status", "vol1"]);
+        assert!(o.stdout.contains(text), "{text}: {}", o.stdout);
+        assert!(
+            !o.stdout.contains("starts at next attach, "),
+            "{}",
+            o.stdout
+        );
+        assert!(o.stdout.contains("closed, no scan yet"), "{}", o.stdout);
+    }
+}
+
+#[test]
+fn backend_add_notices_follow_what_the_daemon_started() {
+    let env = Env::new();
+    plain_status(&env, VolumeMode::Integrity);
+    added(&env);
+    let o = env.run(&["backend", "add", "vol1", "s3://bkt/pre"]);
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    common::assert_snapshot("backend-added.txt", &o.stdout);
+    assert!(!o.stdout.contains("eviction starts"), "{}", o.stdout);
+
+    let env = Env::new();
+    plain_status(&env, VolumeMode::Integrity);
+    env.ok(
+        "BackendAdd",
+        Response::BackendAdded(BackendAdded {
+            id: "main".into(),
+            tier: VolumeTier::Cache,
+            epoch: 3,
+            evicting: false,
+        }),
+    );
+    let o = env.run(&["backend", "add", "vol1", "s3://bkt/pre"]);
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    common::assert_snapshot("backend-added-no-evictor.txt", &o.stdout);
 }
 
 // ---- no credential in any output ---------------------------------------
