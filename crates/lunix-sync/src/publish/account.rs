@@ -124,13 +124,29 @@ impl Main {
         // so the objects the published chain references stay on the bucket
         // until a newer FULL drops them, and `present` (seeded from the base
         // FULL, which may name runs still pending locally) must survive it.
-        if e.kind == lunix_format::commit::CommitKind::Full {
-            let mut core = lock(&sh.core);
-            let mut keep: std::collections::HashSet<_> = e.lists.iter().copied().collect();
-            for later in &self.entries {
-                keep.extend(later.lists.iter().copied());
+        // The match is exhaustive on purpose: a new kind must choose.
+        //
+        // Lost side effect: the claim EPOCH used to empty `present`, so the
+        // next FULL re-PUT every locally held object it named, and a bucket
+        // that lost an object under an intact commit (a restore, a lifecycle
+        // rule) was repaired by accident. The seed is now trusted for the
+        // whole tenure; a referenced-but-missing key is the remote scan's to
+        // report, not this publisher's.
+        match e.kind {
+            lunix_format::commit::CommitKind::Full => {
+                let mut core = lock(&sh.core);
+                let mut keep: std::collections::HashSet<_> = e.lists.iter().copied().collect();
+                for later in &self.entries {
+                    keep.extend(later.lists.iter().copied());
+                }
+                core.present.retain(|o| keep.contains(o));
             }
-            core.present.retain(|o| keep.contains(o));
+            lunix_format::commit::CommitKind::Epoch
+            | lunix_format::commit::CommitKind::Config
+            | lunix_format::commit::CommitKind::Transfer
+            | lunix_format::commit::CommitKind::Delta => {
+                debug_assert!(e.lists.is_empty(), "a non-FULL commit names no objects");
+            }
         }
         sh.tip_plus1
             .store(seq.0.saturating_add(1), Ordering::SeqCst);

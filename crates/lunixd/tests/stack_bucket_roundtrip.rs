@@ -196,6 +196,24 @@ fn roundtrip_with(mode: CryptoMode, cs: u32, lazy: bool) {
             matches!(lazy_at_cut, IndexState::Lazy { .. }),
             "the cut did not come before the warm-up ended: {lazy_at_cut:?}"
         );
+        // The cut is published while the index is still lazy: a warm-up that
+        // ended in between would pass without exercising the present set.
+        let t0 = std::time::Instant::now();
+        let tip = b.stack.engine.tip().0;
+        while b.stack.engine.async_status().authority_tip != Some(tip) {
+            assert!(
+                t0.elapsed() < Duration::from_secs(60),
+                "the cut made while lazy was not published"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let lazy_at_publish = lunixd::stack::backend_status(&b.stack)
+            .expect("a backend volume")
+            .index_state;
+        assert!(
+            matches!(lazy_at_publish, IndexState::Lazy { .. }),
+            "the warm-up ended before the cut was published: {lazy_at_publish:?}"
+        );
         {
             let mut d = Driver::new(&b.stack).expect("driver");
             oracle.assert_device(&mut d, "on the second host, after the cut");
@@ -206,6 +224,22 @@ fn roundtrip_with(mode: CryptoMode, cs: u32, lazy: bool) {
             "the detach during the warm-up published and released: {body:?}"
         );
         host_b.store().clear();
+        // A third host imports what the lazy host published: the end-to-end
+        // proof that no object its FULL named was skipped (run K P1, the
+        // present set), by an oracle read of every write.
+        let host_c = capped(HostId(2));
+        let imported = import(&tv, &host_c, &scratch.path().join("c"));
+        let c = attach(&tv, &imported, &host_c, &clock, LeaseMode::Normal);
+        {
+            let mut d = Driver::new(&c.stack).expect("driver");
+            oracle.assert_device(&mut d, "on the third host");
+        }
+        wait_index_complete(&c);
+        let body = detach_release(c);
+        assert!(
+            matches!(body, DetachBody::Released { .. }),
+            "the third host released: {body:?}"
+        );
         return;
     }
     {
