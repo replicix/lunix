@@ -1,0 +1,203 @@
+//! M16 run K, `stack_bucket_roundtrip` (design section 9): a local volume gets
+//! a backend under write load, takes more writes, is detached and attached
+//! again so that the final detach publishes and releases, is imported on a
+//! second host from the bucket alone, attached there, and read back equal to
+//! an oracle of every write. Three crypto modes x two chunk sizes, over the
+//! fault-store bucket, through the daemon's own attach and detach functions.
+//!
+//! The first detach of a volume that got its backend by a live add keeps the
+//! lease (the add's publisher is not drained by a detach, review E M1), so the
+//! release comes from the second attach's detach, as in the daemon.
+//!
+//! ```text
+//! cargo test --release -p lunixd --features testsupport --test stack_bucket_roundtrip
+//! ```
+
+#![cfg(feature = "testsupport")]
+
+mod wire_k;
+
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use lunix_format::CryptoMode;
+use lunix_iface::clock::{Clock, SystemClock};
+use lunix_iface::ctl::DetachBody;
+use lunix_s3fault::{Calls, Fault, Latency, Select};
+use lunix_sync::backendadd::AddConfig;
+use lunix_sync::publish::FsLocalObjects;
+use lunixd::stack::{AddRequest, LeaseMode, StackLiveSet};
+use lunixd::testsupport::{
+    close, AssumeAuthority, Driver, HostId, Scratch, TestBucket, VolumeBuilder,
+};
+use wire_k::{attach, detach_release, import, wait_index_complete, Oracle, URL};
+
+const SIZE: u64 = 4 << 20;
+
+fn roundtrip(mode: CryptoMode, cs: u32) {
+    let scratch = Scratch::new("k-roundtrip");
+    let bucket = TestBucket::new();
+    // The lease's calls are capped so that a renewal fits the short lease.
+    let capped = |h: HostId| {
+        bucket
+            .host(h)
+            .with_config(|c| c.call_cap = Duration::from_secs(1))
+    };
+    let (host_a, host_b) = (capped(HostId(0)), capped(HostId(1)));
+    let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+    let tv = VolumeBuilder::new(scratch.path().join("a"))
+        .mode(mode)
+        .chunk_size(cs)
+        .size_bytes(SIZE)
+        .small_journal(4)
+        .create()
+        .expect("the local volume");
+    let stack = tv
+        .open_with(|p| p.clock = Some(Arc::clone(&clock)))
+        .expect("open");
+    let mut oracle = Oracle::new(SIZE, cs, 0x5eed ^ u64::from(cs));
+
+    // History the add must copy: sealed segments and a commit.
+    {
+        let mut d = Driver::new(&stack).expect("driver");
+        for _ in 0..60 {
+            oracle.write(&mut d, false);
+        }
+    }
+    stack.engine.commit_now(true).expect("a cut before the add");
+
+    // `backend add` under write load. The bucket's PUTs are slow enough that
+    // the add outlasts a few writes of the load.
+    host_a.store().script(
+        Select::AnyPut,
+        "",
+        Calls::Every,
+        Fault::Latency(Latency::Fixed(Duration::from_millis(5))),
+    );
+    let lease = host_a
+        .lease_deps(
+            "main",
+            URL,
+            &tv.uuid,
+            stack.crypto.meta().clone(),
+            Arc::clone(&clock),
+        )
+        .expect("lease deps");
+    let mut cfg = AddConfig::new("main", URL, 1 << 20);
+    cfg.ack_plain = mode == CryptoMode::Plain;
+    let req = AddRequest::new(
+        cfg,
+        lease,
+        Arc::new(AssumeAuthority),
+        Arc::new(StackLiveSet::new(&stack)),
+        Arc::new(FsLocalObjects::new(&stack.voldir)),
+    );
+    let stop = AtomicBool::new(false);
+    let writes = AtomicU64::new(0);
+    let (mut oracle, during) = std::thread::scope(|sc| {
+        let st = &stack;
+        let (stop, writes) = (&stop, &writes);
+        let load = sc.spawn(move || {
+            let mut d = Driver::new(st).expect("driver");
+            while !stop.load(Ordering::SeqCst) {
+                oracle.write(&mut d, false);
+                writes.fetch_add(1, Ordering::SeqCst);
+            }
+            oracle
+        });
+        // The load is running before the add starts.
+        while writes.load(Ordering::SeqCst) < 10 {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let before = writes.load(Ordering::SeqCst);
+        stack.run_add(req).expect("the add under load");
+        let during = writes.load(Ordering::SeqCst) - before;
+        stop.store(true, Ordering::SeqCst);
+        (load.join().expect("the load thread"), during)
+    });
+    host_a.store().clear();
+    assert!(during > 0, "no write completed while the add ran");
+
+    // More writes after the add (the live add's publisher takes them), then
+    // the local detach: the final cut, the lease left to expire.
+    {
+        let mut d = Driver::new(&stack).expect("driver");
+        for i in 0..30 {
+            oracle.write(&mut d, i % 7 == 0);
+        }
+        oracle.discard(&mut d);
+        let st = d.flush(0);
+        assert!(st.is_ok(), "flush: {st:?}");
+        oracle.assert_device(&mut d, "after the add");
+    }
+    close(stack).expect("the local detach");
+
+    // The attach to the bucket takes the volume's own lease back and
+    // publishes what the add's publisher had not; the detach with `--release`
+    // drains and releases.
+    let a = attach(&tv, &tv, &host_a, &clock, LeaseMode::Reclaim);
+    {
+        let mut d = Driver::new(&a.stack).expect("driver");
+        oracle.assert_device(&mut d, "after the attach");
+        for _ in 0..20 {
+            oracle.write(&mut d, false);
+        }
+        let st = d.flush(0);
+        assert!(st.is_ok(), "flush: {st:?}");
+    }
+    let body = detach_release(a);
+    assert!(
+        matches!(body, DetachBody::Released { .. }),
+        "the detach published everything and released: {body:?}"
+    );
+
+    // Another host: the import reads the bucket alone, the lease is free (no
+    // steal), and every read of the attached volume is a remote one.
+    let imported = import(&tv, &host_b, &scratch.path().join("b"));
+    let b = attach(&tv, &imported, &host_b, &clock, LeaseMode::Normal);
+    {
+        let mut d = Driver::new(&b.stack).expect("driver");
+        oracle.assert_device(&mut d, "on the second host");
+    }
+    // A detach right after the attach, while the warm-up still fetches the
+    // index runs, stops the publisher ("the local file for index/... is
+    // gone") and leaves the lease to expire: reported with run K, not
+    // exercised here.
+    wait_index_complete(&b);
+    let body = detach_release(b);
+    assert!(
+        matches!(body, DetachBody::Released { .. }),
+        "the second host released again: {body:?}"
+    );
+}
+
+#[test]
+fn stack_bucket_roundtrip_plain_16k() {
+    roundtrip(CryptoMode::Plain, 16 << 10);
+}
+
+#[test]
+fn stack_bucket_roundtrip_plain_64k() {
+    roundtrip(CryptoMode::Plain, 64 << 10);
+}
+
+#[test]
+fn stack_bucket_roundtrip_integrity_16k() {
+    roundtrip(CryptoMode::Integrity, 16 << 10);
+}
+
+#[test]
+fn stack_bucket_roundtrip_integrity_64k() {
+    roundtrip(CryptoMode::Integrity, 64 << 10);
+}
+
+#[test]
+fn stack_bucket_roundtrip_encrypted_16k() {
+    roundtrip(CryptoMode::Encrypted, 16 << 10);
+}
+
+#[test]
+fn stack_bucket_roundtrip_encrypted_64k() {
+    roundtrip(CryptoMode::Encrypted, 64 << 10);
+}
