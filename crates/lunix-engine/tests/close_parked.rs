@@ -95,6 +95,23 @@ fn a_nonzero_bound_keeps_an_unstarted_write_parked_until_it_elapsed() {
     drop(r.stop());
 }
 
+/// Review P7: the timer thread's signal reaches a queue that holds a write
+/// parked for the fence, so the close bound is judged with no other event.
+/// (The harness polls the queues by hand: this proves the timer addresses the
+/// queue; the failing itself is the first test.)
+#[test]
+fn the_ring_timer_reaches_a_queue_with_a_write_parked_for_the_fence() {
+    let (v, a) = setup(16, 64, JournalMode::Immediate, 64);
+    let mut r = v.open().map_err(|e| e.0).expect("open");
+    assert_eq!(r.engine.ring_timer_tick(), 0, "nothing parked: no wake");
+    a.set_fence(fencing());
+    let t = r.submit(0, IoOp::Write, false, 0, 4096, &pattern(1, BLOCK));
+    pump(&mut r);
+    assert!(!r.is_done(t), "state exists: parked for the fence");
+    assert_eq!(r.engine.ring_timer_tick(), 1, "the timer woke the queue");
+    drop(r.stop());
+}
+
 #[test]
 fn a_partially_appended_write_is_not_failed_by_the_close() {
     // Appends complete by hand and the lane holds one: the first 256-block
