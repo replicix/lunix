@@ -214,6 +214,7 @@ fn bucket_live_a_regressed_tip_does_not_make_the_loss_disappear() {
         },
         |f| f.delete(&f.commit(tip)),
     );
+    assert_eq!(r.tip, Some(tip - 1), "round 2 read at the regressed tip");
     let seg = f.seg(id);
     assert!(
         r.findings
