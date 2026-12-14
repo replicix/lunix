@@ -95,7 +95,8 @@ use crate::remote::epoch::{HighWaterMark, OrphanRule};
 use crate::remote::gate::{self, GraceState, Hints, Inputs, Listing, Recheck, Subject, Tier};
 use crate::remote::orphan::above_mark;
 use crate::remote::ports::{
-    Admit, CollectorCounts, Gone, KindAnswer, RemoteHalf, RemoteStats, Settle,
+    Admit, CollectorCounts, Gen, Gone, KindAnswer, ObjHead, RemoteHalf, RemoteStats, RepairAnswer,
+    Settle,
 };
 use crate::remote::vouch::{MarkStart, Vouched};
 use lunix_format::commit::CommitKind;
@@ -784,6 +785,13 @@ struct Queued {
     /// Why the key's cancel flag was set, if it was. Only the result of the
     /// key tells whether it was sent (M1).
     cancel: CancelWhy,
+    /// The entry was listed by this tenure and no DELETE of it was possibly
+    /// sent before this admit: an `Unsent` result gives it back to the
+    /// allow-list of [`Gc::remote_may_uncondemn`].
+    fresh: bool,
+    /// When the key settled with a result that may have reached the bucket
+    /// (the anchor of the not-before time of a repair).
+    settled_at: Option<Duration>,
 }
 
 /// Why a queued key was cancelled (review 47 M1, S5).
@@ -812,8 +820,38 @@ struct RemoteState {
     /// Remotely and locally deleted, delete mark not cleared yet (a token is
     /// alive): asked again at every drain, never a reason to cancel (O5).
     clear_later: BTreeSet<ObjectRef>,
-    /// Objects whose DELETE settled `Ambiguous` in this tenure.
+    /// Objects whose DELETE settled `Ambiguous` in this tenure, or whose
+    /// landed DELETE was cancelled by a later verdict (S4).
     ambiguous: BTreeMap<ObjectRef, u64>,
+    /// When a key whose DELETE may have been sent last settled: the anchor of
+    /// its not-before time (`settled_at + F`). Keys with no entry here
+    /// anchor on `started`.
+    settled_at: BTreeMap<ObjectRef, Duration>,
+    /// The monotonic time this collector first ran with the half: the anchor
+    /// of every key nobody remembers. Re-derived at every start, so a restart
+    /// mid-wait restarts the clock (never shortens it).
+    started: Option<Duration>,
+    /// Entries listed by this tenure whose DELETE was never possibly sent:
+    /// the only ones an un-condemn drops without a HEAD (M4).
+    fresh: BTreeSet<ObjectRef>,
+    /// Objects whose repair has begun and is not unlisted yet. An admit of
+    /// such a key waits (M2).
+    repairing: BTreeSet<ObjectRef>,
+    /// Objects the publisher was asked to repair (a HEAD found the bucket
+    /// copy absent or of another size): asked at every pass until `Done` or
+    /// `Lost`, and cleared when an admit revokes the repaired trust.
+    asked: BTreeSet<ObjectRef>,
+    /// The generation of the repair asks; bumped whenever an admit revokes the
+    /// repaired trust of a key.
+    repair_gen: Gen,
+    /// Keys unlisted by a repair this tenure (their repaired trust is revoked
+    /// by the next admit).
+    repaired_keys: BTreeSet<ObjectRef>,
+    /// Keys unlisted by a repair since the last list store: the crash point
+    /// after the store.
+    unlisted_by_repair: Vec<ObjectRef>,
+    repaired: u64,
+    repair_lost_keys: BTreeSet<ObjectRef>,
     /// The commit verdicts of the last complete mark (C5).
     commit_verdicts: BTreeMap<CommitSeq, CommitVerdict>,
     /// The rows of the ascending commit order; `Deleted` rows stay for the
@@ -881,6 +919,9 @@ impl RemoteState {
             uncondemn_after_send: self.uncondemn_after_send,
             uncondemned_marked: self.uncondemned_marked,
             kind_read_backoffs: self.kind_read_backoffs,
+            repairs_pending: u64::try_from(self.repairing.len()).unwrap_or(u64::MAX),
+            repaired: self.repaired,
+            repair_lost: u64::try_from(self.repair_lost_keys.len()).unwrap_or(u64::MAX),
         });
     }
 }
@@ -1095,6 +1136,16 @@ impl Gc {
             finish_later: BTreeMap::new(),
             clear_later: BTreeSet::new(),
             ambiguous: BTreeMap::new(),
+            settled_at: BTreeMap::new(),
+            started: None,
+            fresh: BTreeSet::new(),
+            repairing: BTreeSet::new(),
+            asked: BTreeSet::new(),
+            repair_gen: Gen::default(),
+            repaired_keys: BTreeSet::new(),
+            unlisted_by_repair: Vec::new(),
+            repaired: 0,
+            repair_lost_keys: BTreeSet::new(),
             commit_verdicts: BTreeMap::new(),
             commit_rows: BTreeMap::new(),
             local: BTreeSet::new(),
@@ -1142,6 +1193,9 @@ impl Gc {
         s.source_bytes_fetched = st.source_bytes_fetched;
         s.sources_skipped = st.sources_skipped;
         s.source_answer_faults = st.source_answer_faults;
+        s.repairs_pending = u64::try_from(st.repairing.len()).unwrap_or(u64::MAX);
+        s.repaired = st.repaired;
+        s.repair_lost = u64::try_from(st.repair_lost_keys.len()).unwrap_or(u64::MAX);
         Some(s)
     }
 
@@ -1360,6 +1414,10 @@ impl Gc {
             .and_then(CondemnedList::from_file)
             .unwrap_or_default();
         self.grace = self.list.entries.keys().map(|o| (*o, now)).collect();
+        if let Some(st) = &mut self.remote {
+            // The anchor of every key nobody remembers (M1): this start.
+            st.started.get_or_insert(now);
+        }
         self.loaded = true;
         Ok(())
     }
@@ -1492,6 +1550,19 @@ impl Gc {
     fn store_list(&mut self, view: &GcView<'_>) -> Result<()> {
         view.state.store_condemned(&self.list.to_file()?)?;
         self.list_dirty = false;
+        if self
+            .remote
+            .as_ref()
+            .is_some_and(|st| !st.unlisted_by_repair.is_empty())
+        {
+            // The list is stored without the repaired entries (and their
+            // flags were cleared before it): a restart finds no entry, no
+            // flag, and the object on the bucket.
+            if let Some(st) = &mut self.remote {
+                st.unlisted_by_repair.clear();
+            }
+            point!(self.points, "gc.remote.repair.after_unlist");
+        }
         Ok(())
     }
 
@@ -2489,6 +2560,17 @@ impl Gc {
                 },
             );
             self.grace.insert(obj, Duration::MAX);
+            if let Some(st) = &mut self.remote {
+                // Listed by this tenure and never possibly sent: the only
+                // kind of entry an un-condemn drops without a HEAD (M4).
+                if !st.ambiguous.contains_key(&obj)
+                    && !st.settled_at.contains_key(&obj)
+                    && !st.repaired_keys.contains(&obj)
+                    && !st.asked.contains(&obj)
+                {
+                    st.fresh.insert(obj);
+                }
+            }
         }
         self.store_list(view)?;
         point!(self.points, "gc.condemn.after_list_write");
@@ -2608,7 +2690,7 @@ impl Gc {
                 Ok(0)
             }
             Verdict::Uncondemn(keep) => {
-                if !self.remote_may_uncondemn(view, obj, keep) {
+                if !self.remote_may_uncondemn(view, obj, keep)? {
                     return Ok(0);
                 }
                 self.remote_count_marked(obj);
@@ -3946,6 +4028,38 @@ impl Gc {
             return Ok(0);
         }
         let half = Arc::clone(&st.half);
+        if st.repairing.contains(&obj) {
+            // A repair is pending (M2): a later mark that finds the object
+            // unreferenced again cannot send a DELETE over it. Done, the
+            // repair is over and the admit goes on (its repaired trust is
+            // revoked when the key is handed to the reaper).
+            let anchor = st
+                .settled_at
+                .get(&obj)
+                .copied()
+                .or(st.started)
+                .unwrap_or_else(|| view.clock.monotonic());
+            let not_before = anchor.saturating_add(half.repair_floor());
+            let done = st.asked.contains(&obj)
+                && half.repair(obj, st.repair_gen, not_before) == RepairAnswer::Done;
+            if !done {
+                self.defer(
+                    view,
+                    obj,
+                    "remote delete: a repair is pending",
+                    Deferral::Retry,
+                );
+                return Ok(0);
+            }
+            if let Some(st) = &mut self.remote {
+                st.repairing.remove(&obj);
+                st.publish_counts();
+            }
+        }
+        let Some(st) = &self.remote else {
+            return Ok(0);
+        };
+        let half = Arc::clone(&st.half);
         // Design 9, review 47 M3: the index dedups at the token's epoch, or no
         // object is sent.
         if view.index.dedup_scope() != half.token_epoch().0 {
@@ -4048,6 +4162,8 @@ impl Gc {
                             run,
                             bytes,
                             cancel: CancelWhy::No,
+                            fresh: false,
+                            settled_at: None,
                         },
                     ),
                     gate::Decision::Defer(cond) => {
@@ -4061,12 +4177,22 @@ impl Gc {
         match half.admit(obj, &inputs) {
             Admit::Queued => {
                 if let Some(st) = &mut self.remote {
+                    let fresh = st.fresh.remove(&obj);
+                    // Handing the key to the reaper revokes whatever the
+                    // repair established for it: a later repair of this key
+                    // is a new generation (M2).
+                    let revoked = st.repaired_keys.remove(&obj) | st.asked.remove(&obj);
+                    if revoked {
+                        st.repair_gen = st.repair_gen.next();
+                    }
                     st.queued.insert(
                         obj,
                         Queued {
                             run,
                             bytes,
                             cancel: CancelWhy::No,
+                            fresh,
+                            settled_at: None,
                         },
                     );
                     if let ObjectRef::Commit(c) = obj {
@@ -4162,60 +4288,180 @@ impl Gc {
         }
     }
 
-    /// An un-condemn of an object whose DELETE may have been sent is an
-    /// integrity event (S2): the entry and the tier's mark stay. A queued key
-    /// gets its cancel flag and the un-condemn waits for the key's result: an
-    /// `Unsent` result lets the next mark un-condemn it, a `Deleted` or
-    /// `Ambiguous` one is the integrity event (M1). Never decided from a
-    /// cancel answer.
-    fn remote_may_uncondemn(&mut self, view: &GcView<'_>, obj: ObjectRef, keep: Keep) -> bool {
+    /// The persisted "condemned list was lost" marker (`state/gc/lost`).
+    ///
+    /// **Hook for A2.** While the marker stands every entry goes through the
+    /// HEAD of [`remote_may_uncondemn`](Self::remote_may_uncondemn), none
+    /// drops on the allow-list. A1 has no marker: `false`.
+    fn remote_list_lost(&self, _view: &GcView<'_>) -> bool {
+        false
+    }
+
+    /// An un-condemn of a segment or pack whose bucket copy may be gone.
+    ///
+    /// * A queued key gets its cancel flag and the un-condemn waits for the
+    ///   key's result (M1); never decided from a cancel answer.
+    /// * Only an entry listed by this tenure whose DELETE was never possibly
+    ///   sent (the allow-list, `fresh`) leaves the list at once (M4).
+    /// * Every other entry (a result of `Deleted`, `AlreadyGone` or
+    ///   `Ambiguous`, a landed key whose local half was stopped, a seeded or
+    ///   flag-rebuilt entry, any entry while the lost marker stands) stays
+    ///   listed, with its index flag and the tier's mark, until a HEAD of the
+    ///   bucket at a pass **after** its not-before time (`settled_at + F`, or
+    ///   the start of this collector for a key nobody remembers) says 200 with
+    ///   the local file's size, and, when the publisher was asked to repair
+    ///   it, the repair is `Done` (M2). A 404 or another size asks the
+    ///   publisher; an error or a pending answer defers. Runs and commits are
+    ///   re-PUT by the FULL that names them and keep today's rule.
+    fn remote_may_uncondemn(
+        &mut self,
+        view: &GcView<'_>,
+        obj: ObjectRef,
+        keep: Keep,
+    ) -> Result<bool> {
+        let now = view.clock.monotonic();
         let passes = self.stats.passes;
-        let reason: Option<&'static str> = match &mut self.remote {
-            None => None,
-            Some(st) => {
-                if let Some(q) = st.queued.get_mut(&obj) {
-                    q.cancel = CancelWhy::Uncondemn;
-                    st.half.cancel(obj);
-                    Some("remote delete: cancelling, the result is pending")
-                } else if st.finish_later.remove(&obj).is_some() {
-                    // The bucket copy is gone and the local half has not
-                    // finished: it is stopped here, so whatever the local
-                    // side still holds is the last copy (S13).
-                    st.local_failed.remove(&obj);
-                    st.ambiguous.insert(obj, passes);
-                    if st.integrity.insert(obj) {
-                        st.uncondemn_after_send = st.uncondemn_after_send.saturating_add(1);
-                        st.publish_counts();
-                        tracing::error!(
-                            obj = ?obj,
-                            reason = keep.reason(),
-                            "gc: an object whose bucket copy is deleted was found referenced; its local half is stopped and what is left locally is the last copy"
-                        );
-                    }
-                    Some("remote delete: un-condemn after a send")
-                } else if st.ambiguous.contains_key(&obj) {
-                    if st.integrity.insert(obj) {
-                        st.uncondemn_after_send = st.uncondemn_after_send.saturating_add(1);
-                        st.publish_counts();
-                        tracing::error!(
-                            obj = ?obj,
-                            reason = keep.reason(),
-                            "gc: an object with an unsettled remote DELETE was found referenced; it stays listed"
-                        );
-                    }
-                    Some("remote delete: un-condemn after a send")
-                } else {
-                    None
-                }
+        let list_lost = self.remote_list_lost(view);
+        let local_bytes = self
+            .ctx
+            .as_ref()
+            .and_then(|c| c.liveness.as_ref())
+            .and_then(|l| object_bytes(l, obj))
+            .or_else(|| self.list.entries.get(&obj).map(|e| e.bytes));
+        let repairable = matches!(obj, ObjectRef::Segment(_) | ObjectRef::Pack(_));
+        let Some(st) = &mut self.remote else {
+            return Ok(true);
+        };
+        let half = Arc::clone(&st.half);
+        let count_event = |st: &mut RemoteState, what: &'static str| {
+            if st.integrity.insert(obj) {
+                st.uncondemn_after_send = st.uncondemn_after_send.saturating_add(1);
+                st.publish_counts();
+                tracing::error!(obj = ?obj, reason = keep.reason(), "{what}");
             }
         };
-        match reason {
-            Some(why) => {
-                self.defer(view, obj, why, Deferral::Retry);
-                false
-            }
-            None => true,
+        if let Some(q) = st.queued.get_mut(&obj) {
+            q.cancel = CancelWhy::Uncondemn;
+            st.half.cancel(obj);
+            self.defer(
+                view,
+                obj,
+                "remote delete: cancelling, the result is pending",
+                Deferral::Retry,
+            );
+            return Ok(false);
         }
+        let mut known_sent = false;
+        if let Some(q) = st.finish_later.remove(&obj) {
+            // The bucket copy is gone and the local half has not finished: it
+            // is stopped here, so whatever the local side still holds is the
+            // last copy (S13).
+            st.local_failed.remove(&obj);
+            st.ambiguous.insert(obj, passes);
+            st.settled_at
+                .entry(obj)
+                .or_insert(q.settled_at.unwrap_or(now));
+            count_event(
+                st,
+                "gc: an object whose bucket copy is deleted was found referenced; its local half is stopped and what is left locally is the last copy",
+            );
+            known_sent = true;
+        } else if st.ambiguous.contains_key(&obj) {
+            st.settled_at.entry(obj).or_insert(now);
+            count_event(
+                st,
+                "gc: an object with an unsettled remote DELETE was found referenced; it stays listed",
+            );
+            known_sent = true;
+        }
+        if !repairable {
+            // Runs and commits: today's rule. A key that may have been sent
+            // stays; the others drop (the FULL that names a run re-PUTs it).
+            if known_sent {
+                self.defer(
+                    view,
+                    obj,
+                    "remote delete: un-condemn after a send",
+                    Deferral::Retry,
+                );
+                return Ok(false);
+            }
+            return Ok(true);
+        }
+        if !known_sent && !st.repairing.contains(&obj) && st.fresh.contains(&obj) && !list_lost {
+            st.fresh.remove(&obj);
+            return Ok(true);
+        }
+        // The repair path. The entry, the flag and the tier's mark stay.
+        let anchor = st
+            .settled_at
+            .get(&obj)
+            .copied()
+            .or(st.started)
+            .unwrap_or(now);
+        let not_before = anchor.saturating_add(half.repair_floor());
+        if st.repairing.insert(obj) {
+            st.publish_counts();
+        }
+        let why: Option<&'static str> = if now < not_before {
+            Some("remote repair: waiting for the not-before time")
+        } else if let Some(local) = local_bytes {
+            match half.head_object(obj, not_before) {
+                ObjHead::Pending => Some("remote repair: the HEAD is pending"),
+                ObjHead::Failed => Some("remote repair: the HEAD failed"),
+                head @ (ObjHead::Present(_) | ObjHead::Absent) => {
+                    let equal = head == ObjHead::Present(local);
+                    if !equal || st.asked.contains(&obj) {
+                        st.asked.insert(obj);
+                        match half.repair(obj, st.repair_gen, not_before) {
+                            RepairAnswer::Pending => Some("remote repair: asked, pending"),
+                            RepairAnswer::Lost => {
+                                if st.repair_lost_keys.insert(obj) {
+                                    st.publish_counts();
+                                    tracing::error!(
+                                        obj = ?obj,
+                                        "gc: a referenced object is gone from the bucket and cannot be repaired; it stays listed"
+                                    );
+                                }
+                                Some("remote repair: lost")
+                            }
+                            RepairAnswer::Done if equal => None,
+                            // The publisher is done; this pass's HEAD was
+                            // taken before its result: the next pass looks
+                            // again (M2).
+                            RepairAnswer::Done => Some("remote repair: done, confirming by HEAD"),
+                        }
+                    } else {
+                        None
+                    }
+                }
+            }
+        } else {
+            Some("remote repair: no local size to compare")
+        };
+        if let Some(why) = why {
+            self.defer(view, obj, why, Deferral::Retry);
+            return Ok(false);
+        }
+        // Unlist: the flag is cleared and the list stored by the flush that
+        // follows; the order of the memory is documented there.
+        point!(self.points, "gc.remote.repair.before_unlist");
+        let Some(st) = &mut self.remote else {
+            return Ok(true);
+        };
+        if st.asked.remove(&obj) {
+            st.repaired = st.repaired.saturating_add(1);
+            st.repaired_keys.insert(obj);
+        }
+        st.ambiguous.remove(&obj);
+        st.settled_at.remove(&obj);
+        st.integrity.remove(&obj);
+        st.local_failed.remove(&obj);
+        st.fresh.remove(&obj);
+        st.repairing.remove(&obj);
+        st.unlisted_by_repair.push(obj);
+        st.publish_counts();
+        Ok(true)
     }
 
     /// An abort of the pass binds every queued key to its verdict (S2): every
@@ -4230,6 +4476,18 @@ impl Gc {
                 q.cancel = CancelWhy::Abort;
             }
             st.half.cancel(*obj);
+        }
+    }
+
+    /// An entry that leaves the list for a reason other than a delete or an
+    /// un-condemn forgets what the repair kept for it.
+    fn remote_forget_state(&mut self, obj: ObjectRef) {
+        if let Some(st) = &mut self.remote {
+            st.fresh.remove(&obj);
+            st.repairing.remove(&obj);
+            st.asked.remove(&obj);
+            st.settled_at.remove(&obj);
+            st.publish_counts();
         }
     }
 
@@ -4248,6 +4506,7 @@ impl Gc {
         }
         let half = Arc::clone(&st.half);
         let ObjectRef::Segment(seg) = obj else {
+            self.remote_forget_state(obj);
             if let Some(st) = &mut self.remote {
                 st.unlisted_dropped = st.unlisted_dropped.saturating_add(1);
             }
@@ -4265,6 +4524,7 @@ impl Gc {
         };
         match half.confirm_gone(seg) {
             Gone::Absent => {
+                self.remote_forget_state(obj);
                 half.settled_elsewhere(obj);
                 half.forget_scanned(obj);
                 if !half.clear_mark(obj) {
@@ -4338,6 +4598,15 @@ impl Gc {
             match d.settle {
                 Settle::Deleted | Settle::AlreadyGone | Settle::Ambiguous => {
                     let deleted = d.settle != Settle::Ambiguous;
+                    // The request may have reached the bucket: the anchor of
+                    // any repair's not-before time (a retried attempt moves
+                    // it later, never earlier).
+                    let at = st
+                        .settled_at
+                        .get(&d.obj)
+                        .copied()
+                        .map_or(d.settled_at, |t| t.max(d.settled_at));
+                    st.settled_at.insert(d.obj, at);
                     if q.cancel == CancelWhy::Uncondemn {
                         st.ambiguous.insert(d.obj, passes);
                         if st.integrity.insert(d.obj) {
@@ -4348,8 +4617,26 @@ impl Gc {
                                 "gc: the DELETE of an object found referenced was already sent; the local copy and the entry stay"
                             );
                         }
+                    } else if deleted
+                        && q.cancel != CancelWhy::No
+                        && matches!(d.obj, ObjectRef::Segment(_) | ObjectRef::Pack(_))
+                    {
+                        // S4: the DELETE landed but a later verdict (or an
+                        // abandoned pass) bound the key: the local file is
+                        // the last copy and stays. The key is held like an
+                        // ambiguous one (the not-before and HEAD rules
+                        // apply); a fresh `Delete` verdict sends it again, a
+                        // 404 settles `AlreadyGone`, and then the local half
+                        // finishes.
+                        st.ambiguous.insert(d.obj, passes);
                     } else if deleted {
-                        st.finish_later.insert(d.obj, q);
+                        st.finish_later.insert(
+                            d.obj,
+                            Queued {
+                                settled_at: Some(at),
+                                ..q
+                            },
+                        );
                     } else {
                         st.ambiguous.insert(d.obj, passes);
                     }
@@ -4364,6 +4651,11 @@ impl Gc {
                     }
                 }
                 Settle::Unsent(_) => {
+                    // Nothing was sent: the entry is again one no DELETE
+                    // ever left for.
+                    if q.fresh && self.list.entries.contains_key(&d.obj) {
+                        st.fresh.insert(d.obj);
+                    }
                     if let ObjectRef::Commit(c) = d.obj {
                         if let Some(row) = st.commit_rows.get_mut(&c) {
                             row.state = DeleteState::NotSent;
@@ -4482,7 +4774,11 @@ impl Gc {
         if let Some(st) = &mut self.remote {
             st.finish_later.remove(&obj);
             st.ambiguous.remove(&obj);
+            st.settled_at.remove(&obj);
             st.integrity.remove(&obj);
+            st.fresh.remove(&obj);
+            st.repairing.remove(&obj);
+            st.asked.remove(&obj);
             if !cleared {
                 st.clear_later.insert(obj);
             }

@@ -308,6 +308,10 @@ pub struct RemoteShared {
     /// core, so no clone of it may outlive the stop.
     tier: Mutex<Option<TieredSegments>>,
     publisher: Mutex<Option<Arc<Publisher>>>,
+    /// The publisher's repair port, taken when the publisher was built: the
+    /// attach driver holds the publisher itself for its rounds, so the port is
+    /// not looked up through it later.
+    repair: Arc<dyn lunix_gc::remote::ports::RepairSink>,
     /// The remote half the collector was built with: unarmed until the remote
     /// driver arms it, unarmed again once the reaper's stop took it.
     half: Arc<SwitchHalf>,
@@ -383,6 +387,7 @@ impl RemoteShared {
         Self {
             authority,
             tier: Mutex::new(Some(tier)),
+            repair: publisher.repair_sink(),
             publisher: Mutex::new(Some(Arc::new(publisher))),
             half,
             reapers: Arc::default(),
@@ -481,6 +486,11 @@ impl RemoteShared {
     /// stop.
     pub fn publish_status(&self) -> Option<PublishStatus> {
         self.publisher().map(|p| p.status())
+    }
+
+    /// The publisher's repair port for the collector's half.
+    pub(super) fn repair_sink(&self) -> Arc<dyn lunix_gc::remote::ports::RepairSink> {
+        Arc::clone(&self.repair)
     }
 
     fn publisher(&self) -> Option<Arc<Publisher>> {
@@ -954,6 +964,17 @@ impl DetachLink for PubLink<'_> {
         if !self.sh.pre_release_idle() {
             return Err(self.sh.refuse(
                 "the remote half did not stop idle (reaper, evictor or driver): not released",
+            ));
+        }
+        // Not durable (M6): a referenced object whose bucket copy may be gone
+        // has its repair pending, or the condemned list of an earlier life
+        // was lost. The lease is left to expire: a clean answer here would
+        // tell the operator the bucket holds everything, and "destroy the
+        // local copy and import" would lose the last copy of the object.
+        let stats = lunix_gc::remote::ports::RemoteHalf::stats(&*self.sh.half);
+        if stats.repairs_pending > 0 {
+            return Err(self.sh.refuse(
+                "not durable: a repair of a referenced object is pending (remote_gc.repair.queued): not released",
             ));
         }
         // The last check, and the one that counts: from here a watchdog finds

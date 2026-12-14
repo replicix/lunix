@@ -15,8 +15,8 @@ use lunix_gc::remote::config::RemoteConfig;
 use lunix_gc::remote::epoch::{AboveMark, HighWaterMark, OrphanRule};
 use lunix_gc::remote::gate::{Authority, GraceState, Hints, Inputs, Listing, Recheck, Subject};
 use lunix_gc::remote::ports::{
-    Admit, Asked, CollectorCounts, Drained, Gone, KindAnswer, RemoteHalf, RemoteStats, Settle,
-    SourceAnswer, SourceReads, WindowFacts,
+    Admit, Asked, CollectorCounts, Drained, Gen, Gone, KindAnswer, ObjHead, RemoteHalf,
+    RemoteStats, RepairAnswer, Settle, SourceAnswer, SourceReads, WindowFacts,
 };
 use lunix_gc::remote::vouch::MarkStart;
 use lunix_iface::clock::{Clock, ManualClock};
@@ -193,6 +193,27 @@ impl RemoteHalf for Fake {
     fn forget_scanned(&self, _o: ObjectRef) {
         self.note("forget_scanned");
     }
+    fn repair(
+        &self,
+        _obj: lunix_gc::ObjectRef,
+        _gen: lunix_gc::remote::ports::Gen,
+        _not_before: std::time::Duration,
+    ) -> lunix_gc::remote::ports::RepairAnswer {
+        self.note("repair");
+        lunix_gc::remote::ports::RepairAnswer::Pending
+    }
+    fn head_object(
+        &self,
+        _obj: lunix_gc::ObjectRef,
+        _not_before: std::time::Duration,
+    ) -> lunix_gc::remote::ports::ObjHead {
+        self.note("head_object");
+        lunix_gc::remote::ports::ObjHead::Pending
+    }
+    fn repair_floor(&self) -> std::time::Duration {
+        self.note("repair_floor");
+        std::time::Duration::ZERO
+    }
     fn stats(&self) -> RemoteStats {
         self.note("stats");
         RemoteStats {
@@ -276,6 +297,14 @@ fn switch_half_unarmed_answers_every_method() {
     assert!(!sw.clear_mark(obj));
     assert_eq!(sw.confirm_gone(seg(1)), Gone::Pending);
     sw.forget_scanned(obj);
+    // Fail closed: nothing is repaired, no HEAD is made, nothing is ever due.
+    assert_eq!(
+        sw.repair(obj, Gen(1), Duration::ZERO),
+        RepairAnswer::Pending,
+        "an unarmed half repairs nothing"
+    );
+    assert_eq!(sw.head_object(obj, Duration::ZERO), ObjHead::Pending);
+    assert_eq!(sw.repair_floor(), Duration::MAX);
     assert_eq!(
         sw.stats(),
         RemoteStats {
@@ -288,7 +317,7 @@ fn switch_half_unarmed_answers_every_method() {
 
 /// The rows above and the forwarding below are the trait's: read from the
 /// trait's own source, so a method added there without a row fails here.
-const ROWS: [&str; 23] = [
+const ROWS: [&str; 26] = [
     "config",
     "source_reads",
     "verify_source_ids",
@@ -311,6 +340,9 @@ const ROWS: [&str; 23] = [
     "clear_mark",
     "confirm_gone",
     "forget_scanned",
+    "repair",
+    "head_object",
+    "repair_floor",
     "stats",
 ];
 
@@ -362,6 +394,9 @@ fn an_armed_half_gets_every_call() {
     assert!(sw.clear_mark(obj));
     sw.confirm_gone(seg(1));
     sw.forget_scanned(obj);
+    sw.repair(obj, Gen(1), Duration::ZERO);
+    sw.head_object(obj, Duration::ZERO);
+    sw.repair_floor();
     sw.stats();
     let seen = f.calls.lock().expect("calls").clone();
     // The marks are the set's probe, and the backoff count is the switch's own.
@@ -393,6 +428,7 @@ fn the_collectors_counts_are_kept_by_the_switch_across_halves() {
         uncondemn_after_send: 3,
         uncondemned_marked: 5,
         kind_read_backoffs: 7,
+        ..CollectorCounts::default()
     };
     sw.collector_counts(counts);
     let s = sw.stats();
@@ -622,6 +658,7 @@ fn swap_never_joins_under_the_coordinator_mutex() {
     a.results.lock().expect("results").push(Drained {
         obj: ObjectRef::Segment(seg(4)),
         settle: Settle::Deleted,
+        settled_at: Duration::ZERO,
     });
     sw.arm(set(&a, Duration::ZERO)).expect("arms");
     assert!(sw.adopt_ports().is_some());
@@ -965,6 +1002,7 @@ fn a_swaps_last_results_wait_for_the_next_drain() {
     a.results.lock().expect("results").push(Drained {
         obj: ObjectRef::Segment(seg(4)),
         settle: Settle::Deleted,
+        settled_at: Duration::ZERO,
     });
     sw.arm(set(&a, Duration::ZERO)).expect("arms");
     assert!(sw.adopt_ports().is_some());
@@ -978,11 +1016,13 @@ fn a_swaps_last_results_wait_for_the_next_drain() {
     c.results.lock().expect("results").push(Drained {
         obj: ObjectRef::Segment(seg(5)),
         settle: Settle::Deleted,
+        settled_at: Duration::ZERO,
     });
     sw.offer(set(&c, Duration::ZERO)).expect("offers");
     b.results.lock().expect("results").push(Drained {
         obj: ObjectRef::Segment(seg(6)),
         settle: Settle::Deleted,
+        settled_at: Duration::ZERO,
     });
     assert!(sw.adopt_ports().is_some());
     drop(sw.shutdown());

@@ -876,6 +876,24 @@ impl lunix_gc::remote::ports::RemoteHalf for CountHalf {
     fn forget_scanned(&self, o: lunix_gc::ObjectRef) {
         self.inner.forget_scanned(o);
     }
+    fn repair(
+        &self,
+        obj: lunix_gc::ObjectRef,
+        gen: lunix_gc::remote::ports::Gen,
+        not_before: std::time::Duration,
+    ) -> lunix_gc::remote::ports::RepairAnswer {
+        self.inner.repair(obj, gen, not_before)
+    }
+    fn head_object(
+        &self,
+        obj: lunix_gc::ObjectRef,
+        not_before: std::time::Duration,
+    ) -> lunix_gc::remote::ports::ObjHead {
+        self.inner.head_object(obj, not_before)
+    }
+    fn repair_floor(&self) -> std::time::Duration {
+        self.inner.repair_floor()
+    }
     fn stats(&self) -> lunix_gc::remote::ports::RemoteStats {
         self.inner.stats()
     }

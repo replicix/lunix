@@ -69,6 +69,7 @@ use std::time::Duration;
 
 use lunix_format::VolumeUuid;
 use lunix_gc::condemned::MAX_ENTRIES;
+use lunix_iface::clock::Clock;
 use lunix_iface::gc::{DeleteFence, DeleteReport, RemoteDeleter, RemoteKey};
 use lunix_iface::store::VolumeDir;
 use lunix_iface::sync::AuthorityState;
@@ -352,7 +353,7 @@ impl ReaperBuilder {
             auth: self.auth,
             claimed: self.claimed,
             dir: self.dir,
-            clock,
+            clock: Arc::clone(&clock),
             prep: self.prep,
             points: self.points,
             stats: Arc::clone(&stats),
@@ -373,6 +374,7 @@ impl ReaperBuilder {
             queue,
             deleter,
             stats,
+            clock,
             worker: Mutex::new(Some(handle)),
         })
     }
@@ -389,6 +391,9 @@ pub struct Reaper {
     queue: Arc<Queue>,
     deleter: Arc<Deleter>,
     stats: Arc<Stats>,
+    /// The clock the lease and the backend run on: the one that stamps the
+    /// time a result is taken ([`Reaper::now`]).
+    clock: Arc<dyn Clock>,
     worker: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -480,6 +485,13 @@ impl Reaper {
     }
 
     /// Takes every result so far (stage C).
+    /// The monotonic time on the reaper's clock: what a result drained now is
+    /// stamped with (never earlier than the result itself, so the not-before
+    /// time of a repair only ever comes later).
+    pub fn now(&self) -> Duration {
+        self.clock.monotonic()
+    }
+
     pub fn drain(&self) -> Vec<Settled> {
         self.queue.drain()
     }

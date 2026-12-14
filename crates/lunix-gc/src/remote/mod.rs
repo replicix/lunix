@@ -135,6 +135,15 @@ pub const CRASH_POINTS: &[&str] = &[
     "gc.remote.after_evidence_put",
 ];
 
+/// The crash points of the collector's repair of a referenced object whose
+/// DELETE may have landed (M17 A1): before the entry leaves the list, and
+/// after the list is stored without it. A separate list from [`CRASH_POINTS`]:
+/// the sweeps over that list run a plain delete, which never reaches these.
+pub const REPAIR_POINTS: &[&str] = &[
+    "gc.remote.repair.before_unlist",
+    "gc.remote.repair.after_unlist",
+];
+
 pub mod commit_store;
 pub mod commits;
 pub mod config;

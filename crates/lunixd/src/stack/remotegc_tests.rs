@@ -424,6 +424,24 @@ impl RemoteHalf for ParkHalf {
     fn forget_scanned(&self, o: ObjectRef) {
         self.inner.forget_scanned(o);
     }
+    fn repair(
+        &self,
+        obj: lunix_gc::ObjectRef,
+        gen: lunix_gc::remote::ports::Gen,
+        not_before: std::time::Duration,
+    ) -> lunix_gc::remote::ports::RepairAnswer {
+        self.inner.repair(obj, gen, not_before)
+    }
+    fn head_object(
+        &self,
+        obj: lunix_gc::ObjectRef,
+        not_before: std::time::Duration,
+    ) -> lunix_gc::remote::ports::ObjHead {
+        self.inner.head_object(obj, not_before)
+    }
+    fn repair_floor(&self) -> std::time::Duration {
+        self.inner.repair_floor()
+    }
     fn stats(&self) -> RemoteStats {
         let mut s = self.inner.stats();
         s.heads_closed = s.heads_closed.saturating_add(self.heads_closed);
@@ -1337,6 +1355,24 @@ impl RemoteHalf for StatsHalf {
     }
     fn kinds_closed(&self) -> bool {
         self.kinds_closed
+    }
+    fn repair(
+        &self,
+        obj: lunix_gc::ObjectRef,
+        gen: lunix_gc::remote::ports::Gen,
+        not_before: std::time::Duration,
+    ) -> lunix_gc::remote::ports::RepairAnswer {
+        self.inner.repair(obj, gen, not_before)
+    }
+    fn head_object(
+        &self,
+        obj: lunix_gc::ObjectRef,
+        not_before: std::time::Duration,
+    ) -> lunix_gc::remote::ports::ObjHead {
+        self.inner.head_object(obj, not_before)
+    }
+    fn repair_floor(&self) -> std::time::Duration {
+        self.inner.repair_floor()
     }
     fn stats(&self) -> RemoteStats {
         self.stats

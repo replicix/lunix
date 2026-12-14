@@ -998,6 +998,24 @@ impl lunix_gc::remote::ports::RemoteHalf for Marked {
     fn forget_scanned(&self, o: ObjectRef) {
         self.inner.forget_scanned(o);
     }
+    fn repair(
+        &self,
+        obj: lunix_gc::ObjectRef,
+        gen: lunix_gc::remote::ports::Gen,
+        not_before: std::time::Duration,
+    ) -> lunix_gc::remote::ports::RepairAnswer {
+        self.inner.repair(obj, gen, not_before)
+    }
+    fn head_object(
+        &self,
+        obj: lunix_gc::ObjectRef,
+        not_before: std::time::Duration,
+    ) -> lunix_gc::remote::ports::ObjHead {
+        self.inner.head_object(obj, not_before)
+    }
+    fn repair_floor(&self) -> std::time::Duration {
+        self.inner.repair_floor()
+    }
     fn stats(&self) -> lunix_gc::remote::ports::RemoteStats {
         self.inner.stats()
     }
@@ -1047,7 +1065,11 @@ fn an_uncondemn_that_leaves_the_tier_mark_is_counted() {
 }
 
 /// M1 scenario 2, O10: an abort and a restarted pass in one call do not
-/// submit the key a second time, and its real result is finished, not dropped.
+/// submit the key a second time. Its real result is not dropped (S4, M17 A1):
+/// the DELETE landed but the verdict was withdrawn, so the local file stays as
+/// the last copy; a later fresh `Delete` verdict sends the key again, the
+/// bucket answers 404 (`AlreadyGone`) and only then does the local half
+/// finish.
 #[test]
 fn a_cancelled_key_is_not_resubmitted_before_its_result_is_drained() {
     let (mut v, fake) = remote_vol(4);
@@ -1064,8 +1086,23 @@ fn a_cancelled_key_is_not_resubmitted_before_its_result_is_drained() {
     fake.pump(Policy::Deleted);
     v.step().expect("stage C");
     assert!(
+        !fake.unlinked().contains(&dead.raw()),
+        "a landed key whose verdict was withdrawn keeps its local copy"
+    );
+    assert!(
+        v.segments().contains(&dead) && v.gc.condemned().contains(&ObjectRef::Segment(dead)),
+        "the file and the entry stay"
+    );
+    // A fresh `Delete` verdict sends the key again; the bucket has no copy.
+    assert!(
+        until(&mut v, 8, |_| fake.queued().contains(&key)),
+        "decided Delete again and sent again"
+    );
+    fake.pump(Policy::AlreadyGone);
+    v.step().expect("stage C");
+    assert!(
         fake.unlinked().contains(&dead.raw()),
-        "the real result was finished"
+        "the local half finishes after the 404"
     );
     assert!(!v.gc.condemned().contains(&ObjectRef::Segment(dead)));
 }
@@ -1694,6 +1731,24 @@ mod spy_forward {
         }
         fn forget_scanned(&self, o: ObjectRef) {
             self.inner.forget_scanned(o);
+        }
+        fn repair(
+            &self,
+            obj: lunix_gc::ObjectRef,
+            gen: lunix_gc::remote::ports::Gen,
+            not_before: std::time::Duration,
+        ) -> lunix_gc::remote::ports::RepairAnswer {
+            self.inner.repair(obj, gen, not_before)
+        }
+        fn head_object(
+            &self,
+            obj: lunix_gc::ObjectRef,
+            not_before: std::time::Duration,
+        ) -> lunix_gc::remote::ports::ObjHead {
+            self.inner.head_object(obj, not_before)
+        }
+        fn repair_floor(&self) -> std::time::Duration {
+            self.inner.repair_floor()
         }
         fn stats(&self) -> RemoteStats {
             self.inner.stats()

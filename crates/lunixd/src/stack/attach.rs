@@ -416,6 +416,24 @@ impl<S: lunix_iface::store::GcStateStore + Send + Sync> lunix_sync::publish::Dis
     }
 }
 
+/// The whole-file check of a local object before a repair PUT: the footer
+/// authenticates and the extent region hashes to its `seg_hash`, exactly what
+/// `lunixd check` does (the PUT is create-only: a bad body would stay).
+struct StoreVerify(LocalVolume);
+
+impl lunix_sync::publish::LocalVerify for StoreVerify {
+    fn verify(&self, obj: lunix_sync::publish::ObjRef) -> lunix_iface::Result<()> {
+        use lunix_sync::publish::ObjRef;
+        match obj {
+            ObjRef::Segment(id) => self.0.verify_segment(id),
+            ObjRef::MapPack(id) => self.0.verify_pack(id),
+            ObjRef::IndexRun(_) | ObjRef::Evidence(_) => Err(Error::Unsupported {
+                what: "only segments and map packs are repaired",
+            }),
+        }
+    }
+}
+
 /// A tier that cannot be built fails the attach typed, naming the volume's
 /// cache directory: a bad cache file is never rebuilt silently.
 fn tier_error(e: TierError, voldir: &Path) -> StackError {
@@ -489,6 +507,9 @@ pub(super) fn open_remote(c: &RemoteCtx<'_>) -> Result<Remote, StackError> {
             local: FsLocalObjects::new(c.voldir),
         }))
         .map_err(|e| invalid(format!("the publisher's distrust probe was refused: {e}")))?;
+    publisher
+        .set_repair_verify(Arc::new(StoreVerify(c.store.clone())))
+        .map_err(|e| invalid(format!("the publisher's repair check was refused: {e}")))?;
 
     // The flip's order (backend add): pins, pressure, observer, then the
     // authority, which reads `Claiming` from that moment on.

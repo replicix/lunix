@@ -27,8 +27,9 @@ use lunix_gc::remote::gate::Authority;
 use lunix_gc::remote::half::DedupProof;
 use lunix_gc::remote::half::{HalfParts, RemoteGc};
 use lunix_gc::remote::ports::{
-    Asked, AuthorityRead, HeadAnswer, Heads, KindAnswer, KindReads, LocalSide, OwnEpoch, Sender,
-    Settle, Settled, SourceAnswer, SourceReads, SubmitFail, Unsent, WindowFacts,
+    Asked, AuthorityRead, Gen, HeadAnswer, Heads, KindAnswer, KindReads, LocalSide, ObjHead,
+    OwnEpoch, RepairAnswer, RepairSink, Sender, Settle, Settled, SourceAnswer, SourceReads,
+    SubmitFail, Unsent, WindowFacts,
 };
 use lunix_gc::remote::queue::key_of;
 use lunix_gc::Gc;
@@ -41,6 +42,26 @@ pub use common::Vol;
 
 /// The remote grace of the rig: longer than the volume's `GRACE` (60 s).
 pub const REMOTE_GRACE: Duration = Duration::from_secs(240);
+
+/// The remote grace floor of the rig (the wiring's shared function in a
+/// shipped build). Longer than the rig's grace, so that the not-before time
+/// still lies ahead when the first verdict of a restarted collector comes.
+pub const REPAIR_FLOOR: Duration = Duration::from_secs(600);
+
+/// What the fake publisher answers a repair.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum RepairMode {
+    /// Not done (the publisher is busy or not there).
+    #[default]
+    Pending,
+    /// PUTs the object into the bucket at its local size and answers `Done`
+    /// (from the first ask after the not-before time).
+    PutDone,
+    /// `Done` without touching the bucket.
+    Done,
+    /// The object cannot be repaired.
+    Lost,
+}
 
 /// How the fake reaper settles a key on `pump`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -118,6 +139,20 @@ struct Inner {
     source_fail: BTreeMap<u64, lunix_iface::ErrorKind>,
     /// Rewrites the bytes the bucket serves (a tampered or swapped extent).
     source_rewrite: Option<SourceRewrite>,
+    /// The clock the fake stamps settles with (the volume's).
+    clock: Option<Arc<dyn lunix_iface::clock::Clock>>,
+    /// What the fake publisher answers a repair.
+    repair_mode: RepairMode,
+    /// Every repair ask: the key, the generation and the not-before time.
+    repair_asks: Vec<(String, Gen, Duration)>,
+    /// Every HEAD ask of the repair: the key and the clock when it was asked.
+    head_asks: Vec<(String, Duration)>,
+    /// The next HEAD answers, before the bucket's own.
+    head_script: VecDeque<ObjHead>,
+    /// Every HEAD of the repair fails while set.
+    head_fail: bool,
+    /// The repaired objects, with the generation they were repaired for.
+    repaired: BTreeMap<String, Gen>,
 }
 
 /// What a test makes of the bytes of one extent before the fake serves it.
@@ -195,6 +230,36 @@ impl Fake {
     /// How many queued keys the collector cancelled before they were sent.
     pub fn cancels(&self) -> u64 {
         lock(&self.inner).cancels
+    }
+
+    /// The clock settles are stamped with.
+    pub fn set_clock(&self, clock: Arc<dyn lunix_iface::clock::Clock>) {
+        lock(&self.inner).clock = Some(clock);
+    }
+
+    /// What the fake publisher answers a repair.
+    pub fn set_repair(&self, mode: RepairMode) {
+        lock(&self.inner).repair_mode = mode;
+    }
+
+    /// Every repair ask so far: the key, the generation, the not-before time.
+    pub fn repair_asks(&self) -> Vec<(String, Gen, Duration)> {
+        lock(&self.inner).repair_asks.clone()
+    }
+
+    /// Every HEAD ask of the repair so far, with the clock at the ask.
+    pub fn head_asks(&self) -> Vec<(String, Duration)> {
+        lock(&self.inner).head_asks.clone()
+    }
+
+    /// Every HEAD of the repair fails (an error, not an answer) while set.
+    pub fn fail_repair_heads(&self, on: bool) {
+        lock(&self.inner).head_fail = on;
+    }
+
+    /// The next HEAD answers of the repair, in order, before the bucket's.
+    pub fn script_heads(&self, answers: &[ObjHead]) {
+        lock(&self.inner).head_script = answers.iter().copied().collect();
     }
 
     pub fn set_authority(&self, a: Authority) {
@@ -477,10 +542,100 @@ impl Fake {
                     }
                 }
             };
-            g.settled.push(Settled { key, settle });
+            let settled_at = g.clock.as_ref().map_or(Duration::ZERO, |c| c.monotonic());
+            g.settled.push(Settled {
+                key,
+                settle,
+                settled_at,
+            });
         }
         g.queue = kept;
         n
+    }
+}
+
+/// The key of an object, as the bucket names it.
+fn key_str(obj: ObjectRef) -> String {
+    key_of(obj).expect("key").as_str().to_owned()
+}
+
+impl Fake {
+    /// The local size of a segment or pack, as the volume's store lists it.
+    fn local_size(&self, obj: ObjectRef) -> Option<u64> {
+        match obj {
+            ObjectRef::Segment(s) => SegmentStore::list(&self.store)
+                .ok()?
+                .into_iter()
+                .find(|i| i.seg == s)
+                .map(|i| i.size_bytes),
+            ObjectRef::Pack(p) => lunix_iface::store::PackRead::list_packs(&self.store)
+                .ok()?
+                .into_iter()
+                .find(|i| i.pack == p)
+                .map(|i| i.size_bytes),
+            ObjectRef::Run(_) | ObjectRef::Commit(_) => None,
+        }
+    }
+
+    fn now(&self) -> Duration {
+        lock(&self.inner)
+            .clock
+            .as_ref()
+            .map_or(Duration::ZERO, |c| c.monotonic())
+    }
+}
+
+impl RepairSink for Fake {
+    fn repair(&self, obj: ObjectRef, gen: Gen, not_before: Duration) -> RepairAnswer {
+        let key = key_str(obj);
+        let now = self.now();
+        let size = self.local_size(obj);
+        let mut g = lock(&self.inner);
+        g.repair_asks.push((key.clone(), gen, not_before));
+        if now < not_before {
+            return RepairAnswer::Pending;
+        }
+        match g.repair_mode {
+            RepairMode::Pending => RepairAnswer::Pending,
+            RepairMode::Lost => RepairAnswer::Lost,
+            RepairMode::Done => {
+                g.repaired.insert(key, gen);
+                RepairAnswer::Done
+            }
+            RepairMode::PutDone => {
+                if g.repaired.get(&key) == Some(&gen) {
+                    return RepairAnswer::Done;
+                }
+                let Some(size) = size else {
+                    return RepairAnswer::Lost;
+                };
+                g.repaired.insert(key.clone(), gen);
+                drop(g);
+                self.bucket.put(&key, size);
+                RepairAnswer::Done
+            }
+        }
+    }
+
+    fn head_object(&self, obj: ObjectRef, not_before: Duration) -> ObjHead {
+        let key = key_str(obj);
+        let now = self.now();
+        let mut g = lock(&self.inner);
+        g.head_asks.push((key.clone(), now));
+        if now < not_before {
+            return ObjHead::Pending;
+        }
+        if g.head_fail {
+            return ObjHead::Failed;
+        }
+        if let Some(a) = g.head_script.pop_front() {
+            return a;
+        }
+        drop(g);
+        match self.bucket.size_of(&key) {
+            Some(n) => ObjHead::Present(n),
+            None => ObjHead::Absent,
+        }
     }
 }
 
@@ -786,6 +941,7 @@ pub fn remote_vol(extents_per_segment: u64) -> (Vol, Arc<Fake>) {
 pub fn remote_vol_scope0(extents_per_segment: u64) -> (Vol, Arc<Fake>) {
     let mut v = Vol::new(extents_per_segment);
     let fake = Fake::new(v.store.clone());
+    fake.set_clock(v.clock.clone());
     let half = half_over(&fake, Duration::ZERO);
     v.gc = Gc::new(Arc::new(v.store.clone()), v.cfg).with_remote(Arc::new(half));
     (v, fake)
@@ -802,6 +958,7 @@ pub fn remote_vol_sized(
     let mut v = Vol::sized(extents_per_segment, chunks);
     v.index.set_dedup_scope(1);
     let fake = Fake::new(v.store.clone());
+    fake.set_clock(v.clock.clone());
     let half = half_with_config(&fake, Duration::ZERO, ObjId::new(1, 1).expect("id"), config);
     v.gc = Gc::new(Arc::new(v.store.clone()), v.cfg).with_remote(Arc::new(half));
     (v, fake)
@@ -850,6 +1007,8 @@ pub fn half_with_config(
         heads: fake.clone(),
         kinds: fake.clone(),
         source: fake.clone(),
+        repair: Some(fake.clone()),
+        repair_floor: REPAIR_FLOOR,
     })
 }
 

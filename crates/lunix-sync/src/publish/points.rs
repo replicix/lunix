@@ -15,3 +15,14 @@ pub const POINTS: &[&str] = &[
     "sync.account.after_hint",
     "sync.evidence.after_put",
 ];
+
+/// The crash points of the repair of an object the collector found
+/// referenced after its DELETE may have landed (M17 A1). A separate list from
+/// [`POINTS`]: the crash matrix over that list runs a plain workload, which
+/// never repairs. Hit through `repair_hit!` (not the macro of [`POINTS`]) for the same
+/// reason: `publish_crash.rs` lists the sites of that macro in this directory.
+pub const REPAIR_POINTS: &[&str] = &[
+    "sync.repair.before_put",
+    "sync.repair.after_put",
+    "sync.repair.after_head",
+];

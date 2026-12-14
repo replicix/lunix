@@ -284,6 +284,12 @@ struct Ctx {
     poll: Duration,
     hooks: HalfHooks,
     voldir: std::path::PathBuf,
+    /// The publisher's repair port: a referenced object whose DELETE may have
+    /// landed is put back from its local copy through it.
+    repair: Option<Arc<dyn lunix_gc::remote::ports::RepairSink>>,
+    /// The remote grace floor of this attach (the one shared function of
+    /// `config`): the least wait before a repair sends anything.
+    repair_floor: Duration,
     reapers: Arc<Mutex<Vec<Arc<Reaper>>>>,
     /// The reaper's stop is registered (once per tenure, before the first
     /// reaper starts).
@@ -740,6 +746,8 @@ fn build_set(c: &Ctx, scanner: &Arc<Scanner>, r: &Roots) -> Result<RemoteSet, St
             .map_err(failed("kinds"))?,
         ),
         source: Arc::new(SourceWorker::start(seams).map_err(failed("source"))?),
+        repair: c.repair.clone(),
+        repair_floor: c.repair_floor,
     };
     let half = build_half(&*c.index, wiring).map_err(|e| {
         Stop::Failed(
@@ -1472,6 +1480,11 @@ pub(super) fn start_remote_gc(
         poll: s.poll,
         hooks: s.hooks,
         voldir: stack.voldir.clone(),
+        repair: Some(shared.repair_sink()),
+        repair_floor: crate::config::gc_remote_grace_floor(
+            remote.data().asynch().config(),
+            shared.authority().config().skew_allowance,
+        ),
         reapers: shared.reaper_list(),
         reaper_stop: std::sync::atomic::AtomicBool::new(false),
         warmer_stop: std::sync::atomic::AtomicBool::new(false),
