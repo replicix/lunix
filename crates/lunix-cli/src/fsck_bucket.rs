@@ -93,7 +93,10 @@ pub(crate) fn plan(args: &FsckArgs, err: &mut dyn Write) -> Result<Plan, CliErro
         .bucket
         .clone()
         .ok_or_else(|| CliError::Other("no bucket given".to_owned()))?;
-    refuse_credentials(&url)?;
+    crate::cmd::refuse_url_credentials(
+        &url,
+        "they come from LUNIX_S3_FSCK_ACCESS_KEY_ID and LUNIX_S3_FSCK_SECRET_ACCESS_KEY",
+    )?;
     let mut opts = BucketOptions {
         deep: args.deep,
         rate_bytes_per_sec: match args.rate {
@@ -168,19 +171,6 @@ pub(crate) fn plan(args: &FsckArgs, err: &mut dyn Write) -> Result<Plan, CliErro
         local,
         opts,
     })
-}
-
-/// Refuses a URL with `user:secret@` without echoing it.
-fn refuse_credentials(url: &str) -> Result<(), CliError> {
-    let rest = url.split_once("://").map_or(url, |(_, r)| r);
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
-    if authority.contains('@') {
-        return Err(CliError::Usage(
-            "the bucket URL must not carry credentials (user:password@): they come from LUNIX_S3_FSCK_ACCESS_KEY_ID and LUNIX_S3_FSCK_SECRET_ACCESS_KEY"
-                .to_owned(),
-        ));
-    }
-    Ok(())
 }
 
 enum Opened {

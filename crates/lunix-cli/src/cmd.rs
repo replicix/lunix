@@ -136,18 +136,19 @@ fn detach(c: &mut Client, a: &DetachArgs, out: &mut dyn Write) -> Result<(), Fai
 
 /// Refuses a bucket URL that carries credentials, without echoing it: a
 /// secret typed here must reach neither the daemon, nor a log, nor the
-/// screen. The daemon reads its keys from its own environment.
-fn refuse_url_credentials(url: &str) -> Result<(), CliError> {
+/// screen. `keys_from` says where the keys come from instead.
+pub(crate) fn refuse_url_credentials(url: &str, keys_from: &str) -> Result<(), CliError> {
     let rest = url.split_once("://").map_or(url, |(_, r)| r);
     let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
     if authority.contains('@') {
-        return Err(CliError::Usage(
-            "the bucket URL must not carry credentials (user:password@): the daemon reads its keys from its own environment"
-                .to_owned(),
-        ));
+        return Err(CliError::Usage(format!(
+            "the bucket URL must not carry credentials (user:password@): {keys_from}"
+        )));
     }
     Ok(())
 }
+
+const DAEMON_KEYS: &str = "the daemon reads its keys from its own environment";
 
 fn backend_add(
     c: &mut Client,
@@ -155,7 +156,7 @@ fn backend_add(
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> Result<(), Failure> {
-    refuse_url_credentials(&a.url)?;
+    refuse_url_credentials(&a.url, DAEMON_KEYS)?;
     let mut req = BackendAdd {
         name: a.name.clone(),
         url: a.url,
@@ -213,7 +214,7 @@ fn import(
     if a.force {
         crate::warn::require_yes("--force", crate::warn::FORCE_CONSEQUENCE, a.yes, err)?;
     }
-    refuse_url_credentials(&a.url)?;
+    refuse_url_credentials(&a.url, DAEMON_KEYS)?;
     let key_file = a
         .key_file
         .as_deref()

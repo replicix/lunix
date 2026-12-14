@@ -87,8 +87,11 @@ impl Client {
 /// duration the daemon bounds itself (`QuiesceAll`; the bucket calls that
 /// leave the daemon's call timeout: `backend add`, `volume import`, `detach`
 /// and every `attach`: a plain one drains a backlog on the way, up to the
-/// daemon's own bound, so the daemon always answers first). Everything else
-/// waits `timeout`.
+/// daemon's own bound, so the daemon always answers first; and `gc
+/// --remote-scan`, whose LIST of a large bucket has no length of its own: the
+/// daemon answers when the scan ends or the volume closes, and a CLI that
+/// gave up earlier would report a failure while the scan went on). Everything
+/// else waits `timeout`.
 pub fn read_timeout(req: &Request, timeout: Duration) -> Option<Duration> {
     match req {
         Request::QuiesceAll
@@ -96,6 +99,7 @@ pub fn read_timeout(req: &Request, timeout: Duration) -> Option<Duration> {
         | Request::VolumeImport(_)
         | Request::Detach(_)
         | Request::Attach(_) => None,
+        Request::Gc(g) if g.remote_scan => None,
         _ => Some(timeout),
     }
 }
@@ -132,11 +136,21 @@ fn frame_err(e: FrameError) -> CliError {
 
 #[cfg(test)]
 mod tests {
-    use lunix_iface::ctl::{Attach, BackendAdd, BackendRole, Detach, NameParam, VolumeImport};
+    use lunix_iface::ctl::{
+        Attach, BackendAdd, BackendRole, Detach, GcRequest, NameParam, VolumeImport,
+    };
 
     use super::*;
 
     const T: Duration = Duration::from_secs(5);
+
+    fn gc(remote_scan: bool) -> GcRequest {
+        GcRequest {
+            name: "v".into(),
+            dry_run: false,
+            remote_scan,
+        }
+    }
 
     #[test]
     fn long_calls_wait_without_a_timeout_and_the_rest_with_one() {
@@ -180,12 +194,14 @@ mod tests {
             ("attach --wait=DUR", Request::Attach(waiting)),
             ("attach --wait", Request::Attach(waiting_default)),
             ("attach", Request::Attach(plain)),
+            ("gc --remote-scan", Request::Gc(gc(true))),
         ] {
             assert_eq!(read_timeout(&req, T), None, "{what}");
         }
         for (what, req) in [
             ("list", Request::VolumeList),
             ("ls", Request::BackendList(NameParam { name: "v".into() })),
+            ("gc", Request::Gc(gc(false))),
         ] {
             assert_eq!(read_timeout(&req, T), Some(T), "{what}");
         }
