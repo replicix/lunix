@@ -1262,6 +1262,7 @@ fn run(c: &Ctx) {
             let (w, reaper) = workers(c, &live);
             if may_clear_closed(failures, gone_why(w, reaper)) {
                 c.status.set_closed(false, false);
+                c.trace("closed_cleared");
             }
         }
         if c.desk.take() {

@@ -147,6 +147,19 @@ fn no_queue_thread_blocks_over_the_new_paths() {
                         reads.push((c, d.submit(0, IoOp::Read, c * CS64, CS)));
                     });
                 }
+                // A 4 KiB write and a discard inside a chunk the volume holds
+                // only in the bucket (Fable kfix SHOULD 5): the journal takes
+                // them and they are acknowledged at once; the read of the
+                // chunk the destage needs is the coordinator's, never this
+                // thread's.
+                timed("a 4 KiB write inside a remote chunk", &mut || {
+                    let st = d.write(0, 7 * CS64, &[0u8; 4096], false);
+                    assert!(st.is_ok(), "write inside chunk 7: {st:?}");
+                });
+                timed("a discard inside a remote chunk", &mut || {
+                    let st = d.discard(0, 7 * CS64 + 8192, 4096);
+                    assert!(st.is_ok(), "discard inside chunk 7: {st:?}");
+                });
                 // The queue goes on: writes, reads of what it wrote, a flush.
                 for i in 0..12u64 {
                     let c = 40 + i;
@@ -189,6 +202,13 @@ fn no_queue_thread_blocks_over_the_new_paths() {
                     assert!(status.is_ok(), "read of chunk {c}: {status:?}");
                     assert_eq!(data, payload(500 + *c, CS as usize), "chunk {c}");
                 }
+                // The write and the discard zeroed their blocks of chunk 7
+                // and left the rest of the remote chunk alone.
+                let mut want = payload(500 + 7, CS as usize);
+                want[..4096].fill(0);
+                want[8192..12288].fill(0);
+                let got = d.read(0, 7 * CS64, CS).expect("read chunk 7");
+                assert_eq!(got, want, "chunk 7 after the write and the discard");
             })
             .expect("the queue thread");
         ready_rx.recv().expect("the queue is up");

@@ -209,11 +209,12 @@ pub const EVICT_SEGMENT_BATCH_MAX: u64 = 64;
 pub const GC_REMOTE_GRACE_FLOOR: Duration = Duration::from_secs(40);
 
 /// The least grace for a volume whose lease allows `skew_allowance` between two
-/// clocks: the data client's longest call plus that allowance. The attach
-/// checks the configured grace against it (review m16ifix S9); with the
-/// default allowance it is [`GC_REMOTE_GRACE_FLOOR`].
-pub fn gc_remote_grace_floor(skew_allowance: Duration) -> Duration {
-    crate::bucket::DATA_CALL_CAP.saturating_add(skew_allowance)
+/// clocks and whose data client's longest call is `call_cap`: the two added.
+/// The attach checks the configured grace against it with the cap of the
+/// client it built (review m16ifix S9, kfix 9); with the defaults it is
+/// [`GC_REMOTE_GRACE_FLOOR`].
+pub fn gc_remote_grace_floor(call_cap: Duration, skew_allowance: Duration) -> Duration {
+    call_cap.saturating_add(skew_allowance)
 }
 
 impl Default for RemoteConfig {
@@ -1355,7 +1356,10 @@ volume_roots = "/a, /b"
         assert_eq!(at.remote.gc.grace, GC_REMOTE_GRACE_FLOOR);
         // The floor of a volume is the same rule with its own allowance.
         assert_eq!(
-            gc_remote_grace_floor(lunix_sync::lease::LeaseConfig::default().skew_allowance),
+            gc_remote_grace_floor(
+                crate::bucket::DATA_CALL_CAP,
+                lunix_sync::lease::LeaseConfig::default().skew_allowance
+            ),
             GC_REMOTE_GRACE_FLOOR
         );
         // Both halves of the daemon read this one value: the settings are

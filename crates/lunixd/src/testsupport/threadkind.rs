@@ -177,20 +177,34 @@ mod tests {
         let _ = be.head(&key);
         assert!(probe.calls() > 0, "the probe saw the call");
         assert_eq!(probe.on_queue_threads(), Vec::<String>::new());
-        // A queue thread.
+        // A queue thread: every kind of call the clients make is named, not
+        // only HEAD (a hedged or spawned GET would show a worker's name, so
+        // the control must see the caller's for each).
         let be2 = be.clone();
         let key2 = key.clone();
         std::thread::Builder::new()
             .name("lunix-q3".into())
             .spawn(move || {
                 let _ = be2.head(&key2);
+                let _ = be2.get(&key2, 1 << 20);
+                let _ = be2.put_plain(&key2, vec![1u8].into(), lunix_s3::Lane::Flush);
+                let _ = be2.list("commits/", None, 10);
             })
             .expect("a thread")
             .join()
             .expect("joined");
         let seen = probe.on_queue_threads();
-        assert_eq!(seen.len(), 1, "{seen:?}");
-        assert!(seen[0].contains("lunix-q3"), "{seen:?}");
+        // A HEAD is a `get_opts` of the store, so it shows as a get: four
+        // calls, three kinds, each under the queue thread's name.
+        assert_eq!(seen.len(), 4, "{seen:?}");
+        for op in ["get", "put", "list"] {
+            assert!(
+                seen.iter()
+                    .any(|s| s.starts_with(op) && s.contains("lunix-q3")),
+                "no {op} named: {seen:?}"
+            );
+        }
+        let named = seen.len();
         // A read helper is not a queue thread.
         let be3 = be.clone();
         std::thread::Builder::new()
@@ -201,6 +215,6 @@ mod tests {
             .expect("a thread")
             .join()
             .expect("joined");
-        assert_eq!(probe.on_queue_threads().len(), 1);
+        assert_eq!(probe.on_queue_threads().len(), named);
     }
 }

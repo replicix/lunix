@@ -2535,5 +2535,19 @@ mod warmer_start {
             .map(|(n, _)| *n)
             .collect();
         assert_eq!(steps, DAEMON_STEPS.to_vec(), "the by-hand order, once");
+        // The warm-up is over and the scan counted: the figure was `None`
+        // while the index was lazy and is a number now (Fable kfix SHOULD 7).
+        let t0 = Instant::now();
+        loop {
+            let s = lunixd::stack::backend_status(&a.stack).expect("a backend status");
+            if s.remote_gc.runs_without_local_file.is_some() {
+                break;
+            }
+            assert!(
+                t0.elapsed() < Duration::from_secs(30),
+                "the runs with no local file were never counted after the warm-up"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 }

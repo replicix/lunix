@@ -183,9 +183,14 @@ impl Model {
     fn partition(&mut self, on: bool) {
         if on && !self.partitioned {
             self.partitions += 1;
-            self.host
-                .store()
-                .script(Select::Any, "", Calls::Every, Fault::Status(503));
+            // Every family of data the volume keeps, but not the lease: a
+            // slow runner would otherwise fence the model, and the seed would
+            // not reproduce the run (Fable kfix NIT).
+            for prefix in ["commits/", "segments/", "map/", "index/", "gc/"] {
+                self.host
+                    .store()
+                    .script(Select::Any, prefix, Calls::Every, Fault::Status(503));
+            }
         } else if !on && self.partitioned {
             self.host.store().clear();
             self.inject_delay();

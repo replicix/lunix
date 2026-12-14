@@ -1449,12 +1449,42 @@ fn the_remote_grace_is_checked_against_the_volumes_skew_allowance() {
     let before = lease_puts(&w);
     let mut big = request(&w, LeaseMode::Reclaim);
     big.gc.grace = Duration::from_secs(36);
-    big.lease.config.skew_allowance = Duration::from_secs(20);
+    big.lease.config.skew_allowance = Duration::from_secs(40);
     let e = expect_err(attach_backend(big), "a grace below the volume's floor");
     assert_eq!(code_of(&e), ErrorCode::Invalid, "{e}");
     assert!(e.ctl().message.contains("gc_remote_grace_ms"), "{e}");
     assert_eq!(lease_puts(&w), before, "the lease was not touched");
     drop(attach_backend(small).expect("a grace above the floor of a small allowance"));
+}
+
+/// Fable kfix SHOULD 9: the floor uses the call cap of the data client the
+/// attach built, not the default one: with a short cap a short grace attaches
+/// (the default cap would refuse it), and a grace below cap plus allowance is
+/// still refused.
+#[test]
+fn the_remote_grace_floor_uses_the_built_clients_call_cap() {
+    let w = world("c-grace-cap", 0);
+    let short = w
+        .host
+        .clone()
+        .with_config(|c| c.call_cap = Duration::from_secs(1));
+    let build = |grace: Duration| {
+        let mut req = request(&w, LeaseMode::Reclaim);
+        req.factory = Arc::new(short.clone());
+        req.gc.grace = grace;
+        req
+    };
+    let skew = request(&w, LeaseMode::Reclaim).lease.config.skew_allowance;
+    assert!(
+        skew < Duration::from_secs(9),
+        "state exists: the test volume's allowance"
+    );
+    let e = expect_err(
+        attach_backend(build(Duration::from_millis(500))),
+        "a grace below the cap plus the allowance",
+    );
+    assert!(e.ctl().message.contains("gc_remote_grace_ms"), "{e}");
+    drop(attach_backend(build(Duration::from_secs(10))).expect("above the short cap's floor"));
 }
 
 /// Review m16ifix S2: the daemon's host writes the set-aside line when the
@@ -1496,6 +1526,7 @@ fn the_backend_host_writes_the_set_aside_line_at_offline_done() {
         runtime,
         started: clock.monotonic(),
         auth: None,
+        lease_logged: false,
         stack: None,
         open_error: None,
         cancelled: false,

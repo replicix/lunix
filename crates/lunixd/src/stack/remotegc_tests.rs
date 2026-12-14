@@ -1429,6 +1429,64 @@ fn status_says_closed_then_compaction_off_after_two_failed_rebuilds() {
     assert_eq!(off[0].1["until"], "the next attach");
 }
 
+/// Fable kfix SHOULD 10 (m16ifix S5 at the driver): the half the driver offers
+/// has a worker that is already gone when it is adopted (its kind reader is
+/// closed). The adoption retires the old half, but `closed` is not cleared
+/// for a half that is not whole: only the rebuild after it, whose half is
+/// whole, clears it, once.
+#[test]
+fn closed_is_not_cleared_by_the_adoption_of_a_half_with_a_gone_worker() {
+    let w = world("i-gone-offered", 0);
+    let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let made = Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let steps: Arc<Mutex<Vec<&'static str>>> = Arc::default();
+    let (m, rec) = (Arc::clone(&made), Arc::clone(&steps));
+    let mut req = request(&w, LeaseMode::Reclaim);
+    req.half_hooks.rebuild = Some(Arc::clone(&flag));
+    req.half_hooks.trace = Some(Arc::new(move |step, _| lock(&rec).push(step)));
+    req.half_hooks.wrap = Some(Arc::new(move |inner| {
+        // The second half built (the first rebuild's) is dead on arrival.
+        let dead = m.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 1;
+        Arc::new(StatsHalf {
+            inner,
+            kinds_closed: dead,
+            stats: RemoteStats::default(),
+        })
+    }));
+    let a = attach_backend(req).expect("the attach");
+    let half = wait_armed(&a);
+    wait_adopted(&a, &half);
+    flag.store(true, std::sync::atomic::Ordering::SeqCst);
+    let t0 = Instant::now();
+    let cleared = || {
+        lock(&steps)
+            .iter()
+            .filter(|s| **s == "closed_cleared")
+            .count()
+    };
+    while cleared() == 0 {
+        assert!(
+            t0.elapsed() < Duration::from_secs(120),
+            "closed was never cleared"
+        );
+        if half.offer_pending() {
+            a.stack
+                .engine
+                .commit_now(true)
+                .expect("a cut steps the collector");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        made.load(std::sync::atomic::Ordering::SeqCst),
+        3,
+        "the dead half was replaced by a third one before closed cleared"
+    );
+    assert_eq!(cleared(), 1, "closed cleared once, at the whole half");
+    let s = status_until(&a, "the half is open again", |s| !s.remote_gc.closed);
+    assert!(!s.remote_gc.kinds_closed, "{s:?}");
+}
+
 /// A rebuild that works clears `closed` and writes no second event.
 #[test]
 fn status_closed_clears_after_a_good_rebuild() {
