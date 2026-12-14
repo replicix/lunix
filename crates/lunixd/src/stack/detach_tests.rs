@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use lunix_engine::ExpireReason;
 use lunix_format::{paths, CommitSeq};
-use lunix_iface::block::BlockEngine;
+use lunix_iface::block::{BlockEngine, IoOp};
 use lunix_iface::ctl::DetachBody;
 use lunix_s3fault::OpKind;
 
@@ -905,8 +905,12 @@ fn detach_with_stalled_writes_fails_them_and_deletes_the_device() {
 enum FenceEnd {
     /// The grace runs out: the lease is `Fenced` (EROFS).
     Resolves,
-    /// The close bound runs out on the watchdog's `begin_close(ZERO)` (EIO).
+    /// The stall watchdog of the detach (`StallWatchdog::for_stack`) sees the
+    /// lease not `Live` and closes; the close bound runs out at once (EIO).
     Watchdog,
+    /// As `Watchdog`, with a queue that sleeps on its wake fd and never polls:
+    /// the close must wake it.
+    WatchdogIdleQueue,
 }
 
 /// A write parked for the fence (Fable 55 S7): a lease that ran out on this
@@ -946,7 +950,22 @@ fn write_parked_for_the_fence(end: FenceEnd) -> (lunix_iface::block::IoStatus, D
         let st = &stack;
         let writer = sc.spawn(move || {
             let mut d = Driver::new(st).expect("driver");
-            let status = d.write(0, 0, &payload(1, CHUNK as usize), true);
+            let status = if matches!(end, FenceEnd::WatchdogIdleQueue) {
+                // The request is handed over and the thread sleeps on the
+                // queue's wake fd, as a queue thread does.
+                let mut pending = d.submit(0, IoOp::Write, 0, CHUNK as u32);
+                loop {
+                    if let Some((status, _)) = d.finish(&mut pending) {
+                        break status;
+                    }
+                    assert!(
+                        d.wait_wake(0, Duration::from_secs(10)),
+                        "the sleeping queue was never woken"
+                    );
+                }
+            } else {
+                d.write(0, 0, &payload(1, CHUNK as usize), true)
+            };
             let _ = done_tx.send(status);
         });
         assert!(
@@ -958,9 +977,15 @@ fn write_parked_for_the_fence(end: FenceEnd) -> (lunix_iface::block::IoStatus, D
             lunix_iface::space::PressureLevel::Stalled,
             "the unsynced bytes are not at B_max: only the fence parks this write"
         );
+        let mut dog = None;
         match end {
             FenceEnd::Resolves => jump.jump(grace),
-            FenceEnd::Watchdog => engine.begin_close(Duration::ZERO),
+            // The detach as the daemon runs it: the watchdog probes, sees a
+            // lease that is not `Live`, and closes. No `begin_close` here.
+            FenceEnd::Watchdog | FenceEnd::WatchdogIdleQueue => {
+                dog =
+                    Some(StallWatchdog::for_stack(&stack, &shared(&stack)).expect("the watchdog"));
+            }
         }
         let got = done_rx.recv_timeout(Duration::from_secs(10));
         if got.is_err() {
@@ -970,6 +995,9 @@ fn write_parked_for_the_fence(end: FenceEnd) -> (lunix_iface::block::IoStatus, D
         }
         let got = got.expect("the parked write was failed");
         writer.join().expect("writer");
+        if let Some(dog) = dog {
+            dog.stop();
+        }
         got
     });
     quiesce_in(&stack, detach_mode(Duration::from_millis(500), true)).expect("quiesce");
@@ -990,13 +1018,26 @@ fn a_write_parked_for_the_fence_ends_with_the_fence_and_the_detach_keeps_the_lea
     );
 }
 
-/// Run K P2 (design 3.5): the watchdog's `begin_close` fails a write that
+/// Run K P2 (design 3.5): the real watchdog (`for_stack`, no manual
+/// `begin_close`) fails a write that
 /// still waits for the fence once the bound has run out, with EIO; the lease
 /// is still in its grace, so the detach does not answer `Fenced` and keeps the
 /// lease.
 #[test]
 fn a_write_parked_for_the_fence_is_failed_by_the_close_and_the_detach_keeps_the_lease() {
     let (status, body) = write_parked_for_the_fence(FenceEnd::Watchdog);
+    assert_eq!(status.errno(), Some(libc::EIO), "{status:?}");
+    assert!(
+        matches!(body, DetachBody::LeftToExpire { .. }),
+        "the unpublished tail is left to expire: {body:?}"
+    );
+}
+
+/// Fable-kfix SHOULD 1: the same with a queue that never polls (asleep on its
+/// wake fd): the watchdog's close wakes it, the write ends with EIO.
+#[test]
+fn a_sleeping_queue_is_woken_by_the_watchdog_close() {
+    let (status, body) = write_parked_for_the_fence(FenceEnd::WatchdogIdleQueue);
     assert_eq!(status.errno(), Some(libc::EIO), "{status:?}");
     assert!(
         matches!(body, DetachBody::LeftToExpire { .. }),

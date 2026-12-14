@@ -991,6 +991,21 @@ impl Driver {
         }
     }
 
+    /// Blocks (no polling of the handler) until queue `q`'s wake fd is
+    /// readable or `timeout` ran out; true when it was signalled. What a
+    /// queue thread asleep in its ring does between requests.
+    pub fn wait_wake(&self, q: usize, timeout: Duration) -> bool {
+        use rustix::event::{poll, PollFd, PollFlags, Timespec};
+        let qi = q % self.queues.len();
+        let fd = self.queues[qi].wake_fd();
+        let mut fds = [PollFd::new(&fd, PollFlags::IN)];
+        let ts = Timespec {
+            tv_sec: i64::try_from(timeout.as_secs()).unwrap_or(i64::MAX),
+            tv_nsec: i64::from(timeout.subsec_nanos()),
+        };
+        matches!(poll(&mut fds, Some(&ts)), Ok(n) if n > 0)
+    }
+
     /// Polls every handler once and returns the status and the data of
     /// `pending` when it has completed.
     pub fn finish(&mut self, pending: &mut Submitted) -> Option<(IoStatus, Vec<u8>)> {
