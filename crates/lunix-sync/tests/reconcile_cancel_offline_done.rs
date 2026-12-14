@@ -101,12 +101,40 @@ impl AttachHost for Noting<'_> {
     fn offline_done(&mut self, audit: &Audit) {
         self.note(format!("offline_done:{}", audit.aside.len()));
     }
+    fn offline_failed(&mut self, discarded: &Audit) {
+        self.note(format!("offline_failed:{}", discarded.aside.len()));
+    }
     fn abandon(&mut self, opened: Opened) {
         self.inner.abandon(opened);
     }
 }
 
+/// Ends the run with an error at the `n`-th hit of one named point.
+struct KillAt {
+    name: &'static str,
+    hits: std::sync::atomic::AtomicU32,
+    n: u32,
+}
+
+impl ReconcilePoints for KillAt {
+    fn hit(&self, name: &'static str) -> lunix_iface::Result<()> {
+        if name == self.name
+            && self.hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1 == self.n
+        {
+            return Err(lunix_iface::Error::Refused { why: "killed" });
+        }
+        Ok(())
+    }
+}
+
 fn run(host: &mut Noting<'_>) -> Result<Attached, ReconcileError> {
+    run_points(host, &NoPts)
+}
+
+fn run_points(
+    host: &mut Noting<'_>,
+    points: &dyn ReconcilePoints,
+) -> Result<Attached, ReconcileError> {
     let w = host.inner.w;
     let (_, normal) = lunix_sync::backendadd::url::normalise(&w.url).expect("the bucket url");
     let backend = host.inner.backend.clone();
@@ -122,7 +150,7 @@ fn run(host: &mut Noting<'_>) -> Result<Attached, ReconcileError> {
             volume_hash: vol_hash(w),
             normal_url: &normal,
             force: false,
-            points: &NoPts,
+            points,
             claim_points: &NoClaimPoints,
             drain_bound: Duration::from_secs(3600),
         },
@@ -176,5 +204,34 @@ fn offline_done_precedes_a_failing_later_step() {
             "open".to_owned()
         ],
         "the hook ran before the failing open"
+    );
+}
+
+/// Kfix SHOULD 6: an offline run that fails after it discarded something tells
+/// the host what went, before the error leaves the driver (the host writes the
+/// line `then: failed`). The run is ended at its second set-aside step, so the
+/// audit holds the first commit only: each step records before the next one
+/// runs. The host's own line is checked in lunixd (`attach_tests`).
+#[test]
+fn a_failing_offline_run_tells_the_host_what_it_discarded() {
+    let w = Bucket::new(CryptoMode::Integrity, CHUNK);
+    let s = setup(&w, w.dir.path(), Scene::DivergedFull);
+    assert!(
+        s.aside.len() >= 2,
+        "state exists: the run sets at least two commits aside: {}",
+        s.aside.len()
+    );
+    let mut h = Noting::new(DiskHost::new(&w, &s.dir, "a", new_clock()), false);
+    let kill = KillAt {
+        name: "reconcile.after_aside",
+        hits: std::sync::atomic::AtomicU32::new(0),
+        n: 1,
+    };
+    let err = run_points(&mut h, &kill).expect_err("the run is killed after the first aside");
+    assert!(matches!(err, ReconcileError::Point(_)), "{err}");
+    assert_eq!(
+        h.calls(),
+        ["quiesce".to_owned(), "offline_failed:1".to_owned()],
+        "the host heard of the one commit set aside, and no engine opened"
     );
 }

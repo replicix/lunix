@@ -7,7 +7,7 @@
 //! | P2 | the lease, with its renewer started at once ([`AttachHost::acquire`]) |
 //! | P3 | refresh the chain, R4, raise the pins, then the authority check on the newest CONFIG (S8) |
 //! | **P3.5** | **[`decide`] from the two commit stores only.** No engine, no journal |
-//! | P3.6 | offline: join every user of the tier ([`AttachHost::quiesce`]), [`apply_offline`], back to P3 |
+//! | P3.6 | offline: join every user of the tier ([`AttachHost::quiesce`]), [`apply_offline`](super::apply_offline), back to P3 |
 //! | P4 | the publisher, then the engine **held** ([`AttachHost::open`]) |
 //! | P5 | online: [`apply_online`] for (a), (b), (c); the authority check again after (c) |
 //! | P6 | the publisher at the reconciled tip, the EPOCH claim, confirm, drop the hold |
@@ -51,7 +51,7 @@ use lunix_store::{LocalVolume, StoreOptions};
 use super::audit::Audit;
 use super::drain::{drain_sliced, DrainCtl, SlicedDrain};
 use super::engine::ReconcileEngine;
-use super::offline::{apply_offline, Offline, OfflineOutcome};
+use super::offline::{apply_offline_audited, Offline, OfflineOutcome};
 use super::online::{apply_online_ctl, publish_error, Online};
 use super::plan::{decide, repair_local_chain, BelowConfig, Case, Decision};
 use super::{ReconcileError, ReconcilePoints};
@@ -133,6 +133,12 @@ pub trait AttachHost {
     /// rounds go on. Called at once, not at the end of the attach, so a host
     /// can record it even when a later step fails. The default ignores it.
     fn offline_done(&mut self, _audit: &Audit) {}
+    /// An offline run failed: what its steps had discarded until then (empty
+    /// when it failed before the first destructive act), called before the
+    /// error leaves the driver, so a host can write the durable line with the
+    /// outcome `failed`: the next attach decides again from what is left and
+    /// would not know. The default ignores it.
+    fn offline_failed(&mut self, _discarded: &Audit) {}
     /// Gives an attempt up: shuts the publisher down, abandons the engine
     /// (`Engine::abandon(hold)`, which writes nothing) and drops everything
     /// that holds the volume `LOCK`.
@@ -342,7 +348,9 @@ pub fn attach(
         if decision.is_offline() {
             // P3.6.
             host.quiesce()?;
-            let out = apply_offline(&Offline {
+            let mut partial = Audit::default();
+            let ran = apply_offline_audited(
+                &Offline {
                 dir: deps.dir,
                 meta: deps.meta.clone(),
                 store: deps.store.clone(),
@@ -352,7 +360,18 @@ pub fn attach(
                 floor_before: floor_at_start,
                 auth: &auth,
                 points: deps.points,
-            })?;
+                },
+                &mut partial,
+            );
+            let out = match ran {
+                Ok(o) => o,
+                Err(e) => {
+                    // What the failed run had discarded reaches the host
+                    // before the error does (kfix SHOULD 6).
+                    host.offline_failed(&partial);
+                    return Err(e);
+                }
+            };
             if let OfflineOutcome::Done { audit, .. } = out {
                 host.offline_done(&audit);
                 audits.push(audit);

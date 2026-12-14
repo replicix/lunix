@@ -1549,6 +1549,75 @@ fn the_backend_host_writes_the_set_aside_line_at_offline_done() {
     );
 }
 
+/// Kfix SHOULD 6: the daemon's host writes the set-aside line with `then:
+/// failed` when the driver calls `offline_failed` (the trait's default ignores
+/// it), and writes nothing for a run that discarded nothing. The driver's call
+/// is proved in lunix-sync (`reconcile_cancel_offline_done`); this is the
+/// host's half.
+#[test]
+fn the_backend_host_writes_the_failed_set_aside_line_at_offline_failed() {
+    use lunix_sync::reconcile::{AttachHost, Audit as Round, JournalScan};
+    #[derive(Default)]
+    struct Lines(std::sync::Mutex<Vec<(String, serde_json::Value)>>);
+    impl super::super::status::EventSink for Lines {
+        fn event(&self, name: &str, fields: serde_json::Value) {
+            self.0
+                .lock()
+                .expect("lines")
+                .push((name.to_owned(), fields));
+        }
+    }
+    let w = world("c-offline-done", 0);
+    let lines = Arc::new(Lines::default());
+    let mut p = request(&w, LeaseMode::Reclaim);
+    p.events = lines.clone();
+    let clock = Arc::clone(&w.clock);
+    let open = |kind| {
+        p.factory
+            .open("main", "s3://test-bucket/vol", kind, Arc::clone(&clock))
+            .expect("a client")
+            .for_volume(&w.tv.uuid)
+    };
+    let (data, lease) = (open(BackendKind::Data), open(BackendKind::Lease));
+    let runtime = p.factory.runtime().expect("a runtime");
+    let mut host = BackendHost {
+        p: &p,
+        clock: Arc::clone(&clock),
+        uuid: w.tv.uuid,
+        unsynced_max: 1 << 20,
+        data,
+        lease,
+        runtime,
+        started: clock.monotonic(),
+        auth: None,
+        lease_logged: false,
+        stack: None,
+        open_error: None,
+        cancelled: false,
+        stuck: None,
+        release_wait: Duration::from_secs(1),
+    };
+    host.offline_failed(&Round::default());
+    assert!(
+        lines.0.lock().expect("lines").is_empty(),
+        "a run that discarded nothing writes no line"
+    );
+    host.offline_failed(&Round {
+        journal: JournalScan {
+            files: 1,
+            bytes: 4_096,
+        },
+        ..Round::default()
+    });
+    assert_eq!(
+        lines.0.lock().expect("lines").clone(),
+        vec![(
+            "reconcile_set_aside".to_owned(),
+            serde_json::json!({"bytes": 4096, "commits": 0, "then": "failed"})
+        )]
+    );
+}
+
 /// M16 Ib item 7: the set-aside figure of an attach counts the journal each
 /// reconcile discarded and every commit it set aside, over all its rounds; the
 /// commit count is what the `reconcile_set_aside` event carries.

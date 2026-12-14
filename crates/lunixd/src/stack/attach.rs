@@ -1144,6 +1144,13 @@ impl AttachHost for BackendHost<'_> {
         log_set_aside(&*self.p.events, audit);
     }
 
+    fn offline_failed(&mut self, discarded: &lunix_sync::reconcile::Audit) {
+        // The run discarded local state and then failed: the next attach
+        // decides again from what is left, so this line is the durable record
+        // of what went (kfix SHOULD 6).
+        log_set_aside_then_failed(&*self.p.events, discarded);
+    }
+
     fn quiesce(&mut self) -> Result<(), ReconcileError> {
         self.p.progress.set_step(AttachStep::Offline);
         // Between rounds nothing holds the tier or the store: `abandon` ended
@@ -1594,6 +1601,21 @@ pub(crate) fn log_set_aside(events: &dyn EventSink, audit: &lunix_sync::reconcil
         events.event(
             "reconcile_set_aside",
             serde_json::json!({"bytes": bytes, "commits": commits}),
+        );
+    }
+}
+
+/// The same line for a run that failed after it discarded (`then: failed`);
+/// written only when something went.
+pub(crate) fn log_set_aside_then_failed(
+    events: &dyn EventSink,
+    audit: &lunix_sync::reconcile::Audit,
+) {
+    let (bytes, commits) = set_aside_totals(std::slice::from_ref(audit));
+    if bytes > 0 || commits > 0 {
+        events.event(
+            "reconcile_set_aside",
+            serde_json::json!({"bytes": bytes, "commits": commits, "then": "failed"}),
         );
     }
 }
