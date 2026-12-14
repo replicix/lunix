@@ -345,8 +345,12 @@ pub(super) fn load(cx: &Ctx<'_>, out: &mut Out) -> Option<Chain> {
     // orphans.
     let mut child = v.chain_floor_common;
     let mut seq = v.chain_floor;
+    // Cleared at every break: the loop decrements `seq` before it reads, so a
+    // failure on the commit at `gc_floor` itself leaves `seq == gc_floor`.
+    let mut roots_complete = true;
     while seq > gc_floor {
         let Some(below) = seq.0.checked_sub(1).map(CommitSeq) else {
+            roots_complete = false;
             break;
         };
         seq = below;
@@ -358,6 +362,7 @@ pub(super) fn load(cx: &Ctx<'_>, out: &mut Out) -> Option<Chain> {
                     name(seq),
                     "a commit inside GC's retained set below chain_floor is missing from the bucket: its map root is not walked",
                 ));
+                roots_complete = false;
                 break;
             }
             Err(e) => {
@@ -366,6 +371,7 @@ pub(super) fn load(cx: &Ctx<'_>, out: &mut Out) -> Option<Chain> {
                     name(seq),
                     format!("read a commit below chain_floor: {e}"),
                 ));
+                roots_complete = false;
                 break;
             }
         };
@@ -375,6 +381,7 @@ pub(super) fn load(cx: &Ctx<'_>, out: &mut Out) -> Option<Chain> {
                 name(seq),
                 "a commit inside GC's retained set below chain_floor does not authenticate: its map root is not walked",
             ));
+            roots_complete = false;
             break;
         };
         if check_child(c.common(), &codec.object_hash(&bytes), &child).is_err() {
@@ -383,6 +390,7 @@ pub(super) fn load(cx: &Ctx<'_>, out: &mut Out) -> Option<Chain> {
                 name(seq),
                 "a commit inside GC's retained set below chain_floor does not link to the commit above it: its map root is not walked",
             ));
+            roots_complete = false;
             break;
         }
         child = *c.common();
@@ -395,8 +403,6 @@ pub(super) fn load(cx: &Ctx<'_>, out: &mut Out) -> Option<Chain> {
         }
         take(&c);
     }
-    // Every `break` above leaves `seq` above `gc_floor`.
-    let roots_complete = seq <= gc_floor;
     Some(Chain {
         tip_seq: v.tip.seq,
         tip_epoch: v.tip_epoch(),
