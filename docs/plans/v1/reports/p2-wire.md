@@ -57,8 +57,20 @@ after a FULL, `e85998e4` unstarted writes parked for the fence fail at the close
 - **Review 54 (Fable, run C):** FIX-THEN-CONTINUE, one MUST (a detach of a backend volume answered as a local one); fixed. SHOULDs: the tier
   stop and the volume `LOCK`, the leaked hold, startup cancel, the hot `Reclaim` loop, `list` blocking: fixed.
 - **Review 55 (Fable, run D):** CONTINUE, no MUST. The release has one site; the quiesce, SIGTERM and watchdog paths never release.
-- Later runs (F, G, H, I, K) were reviewed by Fable or Opus under the token-cut rules; their findings were taken in the fix rounds named in
-  the commit messages (`runF M1..`, `hfix1..4`, `m16i`, `m16ifix`, `kfix`, `kfix2`). Their text is in the lead's directory.
+- **Run E (Opus):** FIX-THEN-CONTINUE, two MUSTs (a detach after a live `backend add` answered as a local volume; an engine change outside
+  the run's ownership, granted by the lead); fixed with the SHOULDs.
+- **Run F (Fable):** FIX-THEN-CONTINUE, two MUSTs (readahead stop did not join, so `LOCK` could outlive the detach answer; the evictor role
+  was read from the open-time snapshot); fixed.
+- **Run G (Fable):** FIX-THEN-CONTINUE; findings taken before H.
+- **Run H (Fable), then H fix (Fable):** FIX-THEN-CONTINUE twice; the half is armed only after both MUSTs and the STOP item were resolved.
+- **Run I (Fable), then I fix (Fable):** FIX-THEN-CONTINUE (the new `DELETE` path), then CONTINUE.
+- **Runs K, ifix2, pfix (Fable):** FIX-THEN-CONTINUE, one MUST (`rpo_age_ms` could read too small after the track dropped commits); fixed in
+  `kfix`.
+- **kfix (Fable):** FIX-THEN-CONTINUE, one MUST (the control socket publish replaced the path); fixed in `kfix2`.
+- **kfix2 (Fable):** FIX-THEN-CONTINUE, one MUST (the start lock was a directory `flock` dropped at bind return); fixed in `kfix3` with a
+  lock file held until exit, and the grace floor widened to the longest PUT.
+- **kfix3 (Fable):** CONTINUE, no MUST; its SHOULDs and NITs landed in `nfix`.
+- Review texts are in the lead's directory.
 - **Lead rulings:** Q1, Q2, Q5, Q7, Q17 as Fable; Q6, Q9, Q10 accepted; Q12 grants (a) and (b) land before run F; Q13 required; the design
   answers to Q3 (flat dotted keys), Q4 (backend id, endpoint not bound by the CONFIG URL), Q18 (reconcile (d) set-aside is automatic, audited).
 
@@ -169,19 +181,17 @@ RSS per attached backend volume of this shape.
 
 Where the code (or a later lead note) differs from design rev 2 plus its addendum:
 
-- The control socket start (design addendum: a non-blocking `flock` of the parent directory; staging and `link`) is being changed in a
-  parallel fix run: the reference documents the lead's note (a `.<name>.lock` file next to the socket, never unlinked, locked for the whole
-  life of the listener; the staging directory bound directly and through `/proc/self/fd` only when the path would be too long). The code
-  at the commit this page was written from still locks the directory.
-- The floor of `gc_remote_grace_ms` is documented as the deadline of the largest PUT (call cap plus body at the minimum rate) plus the skew
-  allowance, per the lead; the code at this commit checks the built client's call cap plus the skew allowance (the load-time floor 40 s),
-  and the design addendum left the PUT deadline open.
+- The control socket start differs from the design addendum (directory `flock`): after review a `.<name>.lock` file next to the socket
+  (0600, never unlinked) is locked for the life of the listener (until process exit); the staging directory is bound directly and through
+  `/proc/self/fd` only when the path would be too long; publish is by `link`, never by rename (`kfix2`, `kfix3`, `nfix`).
+- The floor of `gc_remote_grace_ms` is the client's own deadline for the largest PUT (32 MiB, twice the segment target; call cap plus body
+  at the minimum rate) plus the skew allowance: 72 s by default (the addendum had call cap plus skew, 40 s). The default grace is 240 s.
 - `reconcile_set_aside` with `then:"failed"` is documented as upper bounds, per the lead.
-- `gc` on a volume whose index is still lazy: the design says `busy`; the code answers `io` (the engine's refusal is an `ErrorKind::Refused`
-  which `store_code` maps to `Io`).
+- `gc` on a volume whose index is still lazy answers `busy` ("the index is still loading, ask again"), matched on the engine's refusal
+  text, because the engine's error kind is the generic `Refused` (`nfix`).
 - `DetachBody::Held` exists on the wire but the daemon never sends it: an engine `Held` or `Claiming` outcome is answered
   `left_to_expire` with a reason.
-- An unknown `unpublished_bytes` is `u64::MAX` on the wire and prints as 18446744073709551615 bytes in the CLI.
+- An unknown `unpublished_bytes` is `u64::MAX` on the wire; the CLI prints `unknown` (`nfix`).
 - `lunix detach --release` sends the same request as a plain detach (the daemon releases by default); the flag only turns a non-release into
   exit 10. `--no-wait` sends `release: false` and `no_wait: true`.
 - A real `gc` pass is a long call with no reply bound (design 2.1 named only `BackendAdd`, `VolumeImport`, `Attach`, `Detach`); a call past
@@ -207,6 +217,10 @@ Where the code (or a later lead note) differs from design rev 2 plus its addendu
 - Readahead refresh at the FULL cut.
 - `delete_pack` order is untested.
 - Share the grace floor code between the config load and the attach.
+- A body-size check (`<= MAX_PUT_BYTES`) at the `lunix-s3` upload entry for every lane; today a const assert bounds segments only.
+- `AttachHost::offline_failed` becomes a required method (the test hosts in `lunix-sync/tests/import_common` implement it).
+- A non-blocking connect for the stale-socket probe (needs the `rustix` `net` feature).
+- The `gc` lazy-index refusal gets its own engine error kind instead of a text match.
 - Explicit-stop clock advance in the tests.
 - `outage_exposure` has no source.
 - A detach before the warmer has armed (C1) answers `left_to_expire`.
@@ -219,7 +233,6 @@ Where the code (or a later lead note) differs from design rev 2 plus its addendu
 - The `hedges` assertion is vacuous.
 - The `remote_drain` result pump.
 - Live-add tier grace: a live `backend add` does not reach the grace check until the next attach.
-- The grace floor against the deadline of a large PUT, if it is not fixed by then.
 - A live add does not start the evictor until the next attach.
 - The accidental bucket repair at claim is lost: the publisher's `present` set is seeded at the claim and trusted for the whole tenure, so a
   claim no longer re-PUTs objects the next FULL names.
