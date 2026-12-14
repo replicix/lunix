@@ -119,8 +119,12 @@ impl Main {
         self.tip = seq;
         self.tip_hash = hash;
         self.tip_epoch = e.epoch;
-        // Keep what later queued entries still name.
-        {
+        // Keep what later queued entries still name. Only a FULL prunes: a
+        // non-FULL (EPOCH, CONFIG) names no objects and changes no reference,
+        // so the objects the published chain references stay on the bucket
+        // until a newer FULL drops them, and `present` (seeded from the base
+        // FULL, which may name runs still pending locally) must survive it.
+        if e.kind == lunix_format::commit::CommitKind::Full {
             let mut core = lock(&sh.core);
             let mut keep: std::collections::HashSet<_> = e.lists.iter().copied().collect();
             for later in &self.entries {
