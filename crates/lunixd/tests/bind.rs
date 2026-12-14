@@ -8,16 +8,11 @@ use std::os::unix::net::{UnixListener, UnixStream};
 
 /// The process's supplementary groups (a chown to one of them would succeed).
 fn supplementary_groups() -> Vec<u32> {
-    std::fs::read_to_string("/proc/self/status")
-        .expect("read the process status")
-        .lines()
-        .find_map(|l| l.strip_prefix("Groups:"))
-        .map(|g| {
-            g.split_whitespace()
-                .filter_map(|x| x.parse().ok())
-                .collect()
-        })
-        .unwrap_or_default()
+    rustix::process::getgroups()
+        .expect("getgroups")
+        .into_iter()
+        .map(|g| g.as_raw())
+        .collect()
 }
 
 fn entries(dir: &std::path::Path) -> Vec<String> {
@@ -143,6 +138,29 @@ fn a_held_start_lock_fails_the_bind_and_the_lock_file_is_private() {
     drop(other);
     drop(lunixd::server::bind(&sock, None).expect("bind once the lock is free"));
     assert!(lock_path.exists(), "the lock file is never unlinked");
+}
+
+/// A lock file left by an earlier run with a looser mode is made private; the
+/// bind does not accept it as it is. (A foreign-owned one is refused, which
+/// needs a second user: not tested here.)
+#[test]
+fn a_lock_file_with_a_loose_mode_is_made_private() {
+    let t = tempfile::tempdir().expect("scratch");
+    let sock = t.path().join("ctl.sock");
+    let lock_path = t.path().join(".ctl.sock.lock");
+    std::fs::write(&lock_path, b"").expect("an old lock file");
+    std::fs::set_permissions(&lock_path, std::fs::Permissions::from_mode(0o666))
+        .expect("loosen the mode");
+    let b = lunixd::server::bind(&sock, None).expect("bind over the old lock file");
+    assert_eq!(
+        std::fs::metadata(&lock_path)
+            .expect("the lock file exists")
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+    drop(b);
 }
 
 /// Two sockets in one directory do not block each other.

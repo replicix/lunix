@@ -1110,6 +1110,11 @@ impl AttachHost for BackendHost<'_> {
                             "epoch": AuthorityState::epoch(&auth).0,
                         }),
                     );
+                    #[cfg(feature = "testsupport")]
+                    if self.p.half_hooks.renewer_taken {
+                        auth.start_renewer()
+                            .expect("the test's renewer starts first");
+                    }
                     auth.start_renewer()
                         .map_err(|e| ReconcileError::Lease(AcquireError::Store(e)))?;
                     return Ok(auth);

@@ -122,6 +122,10 @@ pub struct HalfHooks {
     /// stays closed; two failures turn compaction off until the next attach).
     #[cfg(feature = "testsupport")]
     pub rebuild_fails: Option<Arc<std::sync::atomic::AtomicBool>>,
+    /// Set by a test: a renewer already runs when the attach starts its own, so
+    /// that start fails (`Busy`) right after `lease_acquired`.
+    #[cfg(feature = "testsupport")]
+    pub renewer_taken: bool,
     /// Called at every step of the tenure with its name and whether the half
     /// was armed at that moment.
     #[cfg(feature = "testsupport")]

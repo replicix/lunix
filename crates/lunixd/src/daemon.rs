@@ -2088,11 +2088,14 @@ impl Daemon {
         // waiting on a later volume's driver would otherwise sit behind the
         // earlier volumes' quiesces. A slot that is busy is skipped (its own
         // quiesce stops its driver).
-        for (_, s) in &slots {
+        for (name, s) in &slots {
             let g = match s.try_lock() {
                 Ok(g) => g,
                 Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
-                Err(std::sync::TryLockError::WouldBlock) => continue,
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    tracing::debug!(volume = %name, "quiesce: slot busy, its remote driver is left to its own quiesce");
+                    continue;
+                }
             };
             if let Slot::Attached(live) | Slot::Detaching(live) = &*g {
                 if let Some(remote) = &live.stack.remote {

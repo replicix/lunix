@@ -202,11 +202,39 @@ pub const EVICT_BATCH_BYTES_MIN: u64 = 2 << 20;
 /// Largest `evict_segment_batch`.
 pub const EVICT_SEGMENT_BATCH_MAX: u64 = 64;
 
-/// The largest object this host PUTs: a segment closes once it reaches
-/// [`lunix_store::SEGMENT_TARGET`], so it ends at most one extent (1 MiB) and
-/// its footer (48 bytes per extent, at most 12 MiB for 69-byte extents) over
-/// it, which twice the target covers; packs, runs and commits are smaller.
+/// Room for the container header and the footer envelope beyond the counted
+/// parts of [`SEGMENT_WORST_BYTES`].
+const SEGMENT_SLACK_BYTES: u64 = 4096;
+
+/// The most a sealed segment can hold, from the format's constants: it closes
+/// once its extents reach [`lunix_store::SEGMENT_TARGET`], so the last extent
+/// (at most `MAX_DATA_ULEN` plus the encrypted overhead) ends over the target;
+/// the footer has one entry per extent, and the most extents are the shortest
+/// ones ([`lunix_format::segment::MIN_EXTENT_LEN`]).
+pub const SEGMENT_WORST_BYTES: u64 = segment_worst_bytes(lunix_store::SEGMENT_TARGET);
+
+/// [`SEGMENT_WORST_BYTES`] for a segment target.
+const fn segment_worst_bytes(target: u64) -> u64 {
+    let extents_len = target
+        + lunix_format::segment::MAX_DATA_ULEN as u64
+        + lunix_format::mode::OVH_ENCRYPTED as u64;
+    let count = extents_len.div_ceil(lunix_format::segment::MIN_EXTENT_LEN);
+    extents_len
+        + count * lunix_format::segment::ENTRY_LEN as u64
+        + lunix_format::segment::FOOTER_FIXED_LEN as u64
+        + lunix_format::segment::TRAILER_LEN as u64
+        + SEGMENT_SLACK_BYTES
+}
+
+/// The largest object this host PUTs, the figure the grace floor is built on:
+/// twice the segment target, which [`SEGMENT_WORST_BYTES`] must stay under
+/// (checked at compile time); packs, runs and commits are smaller.
 pub const MAX_PUT_BYTES: u64 = 2 * lunix_store::SEGMENT_TARGET;
+
+const _: () = assert!(
+    SEGMENT_WORST_BYTES <= MAX_PUT_BYTES,
+    "a sealed segment can outgrow the bound the grace floor assumes"
+);
 
 /// The least `gc_remote_grace_ms` of a default backend volume: the data client's
 /// longest PUT (30 s call cap plus [`MAX_PUT_BYTES`] at the client's 1 MiB/s
@@ -951,6 +979,18 @@ fn abs(s: &str, key: &str) -> Result<PathBuf, String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_segment_of_minimum_size_extents_seals_within_the_put_bound() {
+        // The worst case is derived from the format's constants (a model of the
+        // sealing rule, not a real segment): more than the target, because of
+        // the footer, and at most the bound.
+        let target = lunix_store::SEGMENT_TARGET;
+        let worst = segment_worst_bytes(target);
+        assert!(worst > target, "{worst}");
+        assert!(worst <= MAX_PUT_BYTES, "{worst} over {MAX_PUT_BYTES}");
+        assert!(MAX_PUT_BYTES > std::hint::black_box(target));
+    }
+
     use super::*;
 
     #[test]

@@ -122,6 +122,19 @@ pub fn bind(path: &Path, group: Option<u32>) -> io::Result<Bound> {
         .mode(0o600)
         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
         .open(dir.join(sibling_name(name, ".", ".lock")))?;
+    // `mode` applies only at creation: a lock file that was there before may
+    // be shared or foreign, and a file anyone can open for writing lets
+    // another user hold the lock and block every start.
+    let st = rustix::fs::fstat(&lock)?;
+    if st.st_uid != rustix::process::geteuid().as_raw() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "the start lock file belongs to another user",
+        ));
+    }
+    if st.st_mode & 0o777 != 0o600 {
+        rustix::fs::fchmod(&lock, rustix::fs::Mode::from_raw_mode(0o600))?;
+    }
     rustix::fs::flock(&lock, rustix::fs::FlockOperation::NonBlockingLockExclusive).map_err(
         |e| {
             let e = io::Error::from(e);
@@ -609,11 +622,12 @@ fn peer_gone(stream: &StdStream) -> bool {
 /// The listener or the signal setup failed.
 pub fn run(
     daemon: Arc<Daemon>,
-    bound: &Bound,
+    listener: std::os::unix::net::UnixListener,
     startup: impl FnOnce(&Arc<Daemon>) + Send + 'static,
 ) -> io::Result<i32> {
-    // A clone: the caller keeps the original and its lock until it exits.
-    let listener = bound.listener.try_clone()?;
+    // By value: the listener closes when this returns, so a client that
+    // connects after that is refused, not left waiting. The caller keeps the
+    // start lock (from `Bound::into_parts`) until it exits.
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .max_blocking_threads(256)

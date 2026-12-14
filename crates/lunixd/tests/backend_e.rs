@@ -725,9 +725,14 @@ fn long_calls_outlive_call_timeout_and_report_progress() {
     call(&fx.daemon, add_req(|_| {})).expect("the add");
     std::fs::remove_file(fx.voldir.join("state").join("lease-own")).expect("drop the proof");
     let sock = fx.scratch.path().join("ctl.sock");
-    let listener = lunixd::server::bind(&sock, None).expect("bind");
+    let (listener, lock) = lunixd::server::bind(&sock, None)
+        .expect("bind")
+        .into_parts();
     let d = Arc::clone(&fx.daemon);
-    let server = std::thread::spawn(move || lunixd::server::run(d, &listener, |_| {}));
+    let server = std::thread::spawn(move || {
+        let _lock = lock;
+        lunixd::server::run(d, listener, |_| {})
+    });
     let mut waiting = connect(&sock);
     send(
         &mut waiting,
@@ -907,9 +912,14 @@ fn a_long_call_past_its_bound_gets_a_reply() {
         move |inner| Arc::new(Gated { inner, gate: g }),
     );
     let sock = fx.scratch.path().join("ctl.sock");
-    let listener = lunixd::server::bind(&sock, None).expect("bind");
+    let (listener, lock) = lunixd::server::bind(&sock, None)
+        .expect("bind")
+        .into_parts();
     let d = Arc::clone(&fx.daemon);
-    let server = std::thread::spawn(move || lunixd::server::run(d, &listener, |_| {}));
+    let server = std::thread::spawn(move || {
+        let _lock = lock;
+        lunixd::server::run(d, listener, |_| {})
+    });
     let mut adding = connect(&sock);
     let t0 = Instant::now();
     send(&mut adding, 1, add_req(|_| {}));

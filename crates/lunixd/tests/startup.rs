@@ -31,12 +31,15 @@ fn a_signal_during_startup_recovery_exits() {
         ..DaemonConfig::default()
     };
     let daemon = Arc::new(Daemon::new(cfg).unwrap());
-    let listener =
-        lunixd::server::bind(&daemon.config().socket, daemon.config().socket_group).unwrap();
+    let (listener, lock) =
+        lunixd::server::bind(&daemon.config().socket, daemon.config().socket_group)
+            .unwrap()
+            .into_parts();
     let d = Arc::clone(&daemon);
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        let code = lunixd::server::run(d, &listener, |_| loop {
+        let _lock = lock;
+        let code = lunixd::server::run(d, listener, |_| loop {
             // A recovery that does not end (a slow device, a lock held).
             std::thread::sleep(Duration::from_secs(1));
         });

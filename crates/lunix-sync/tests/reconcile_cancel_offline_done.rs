@@ -331,6 +331,17 @@ fn a_set_aside_that_fails_after_the_rename_is_reported() {
         1,
         "the commit that was moved before the failed sync is reported"
     );
+    // The rename did happen: the commit is at the aside name, not at its own.
+    let name = format!("{:016x}", h.failed[0].aside[0].seq.0);
+    let commits = s.dir.join("state").join("commits");
+    assert!(
+        commits.join(format!("{name}.aside")).exists(),
+        "the commit is at the aside location"
+    );
+    assert!(
+        !commits.join(&name).exists(),
+        "nothing is left at the commit's own name"
+    );
 }
 
 /// A segment delete that fails is in the failed line (recorded before the

@@ -1278,7 +1278,9 @@ has landed or failed before the grace ends. It is checked at config load against
 the defaults and again at every attach against the client that attach built and
 the volume's skew allowance, and refused below it. A volume that gained its
 backend by a live `backend add` does not go through that check until its next
-attach.
+attach. The floor bounds the client's wait for a PUT, not a commit on the
+server after the client gave up (for example the completion of a multipart
+upload): it assumes the server does not land an object later than the call span.
 
 **Stop.** Before a lease release (and at a quiesce) the stop runs in order: the
 driver, the readahead, the warmer, the half's admits close, the reaper is waited

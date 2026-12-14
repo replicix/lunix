@@ -2051,6 +2051,39 @@ fn a_failed_attach_still_logs_the_lease_it_took() {
     assert!(at("lease_acquired") < at("attach_failed"), "{lines:?}");
 }
 
+/// Kfix3 SHOULD 1: a renewer that fails to start (a second start is `Busy`)
+/// after the lease was taken ends the attach with the lease line, then the
+/// failure line; the teardown stops the renewer and releases nothing (a failed
+/// attach never releases: the lease expires).
+#[test]
+fn a_failing_renewer_start_logs_the_lease_then_the_failure_and_releases_nothing() {
+    struct Lines(Mutex<Vec<String>>);
+    impl EventSink for Lines {
+        fn event(&self, name: &str, _fields: serde_json::Value) {
+            lock(&self.0).push(name.to_owned());
+        }
+    }
+    let w = world("i-renewer-fails", 0);
+    let sink = Arc::new(Lines(Mutex::default()));
+    let mut req = request(&w, LeaseMode::Reclaim);
+    req.events = sink.clone();
+    req.half_hooks.disabled = true;
+    req.half_hooks.renewer_taken = true;
+    attach_backend(req).expect_err("the second renewer start fails");
+    let lines = lock(&sink.0).clone();
+    let pos = |name: &str| lines.iter().position(|n| n == name);
+    let (acquired, failed) = (pos("lease_acquired"), pos("attach_failed"));
+    assert!(
+        acquired.is_some() && failed.is_some() && acquired < failed,
+        "{lines:?}"
+    );
+    assert!(!lines.iter().any(|n| n == "attach_completed"), "{lines:?}");
+    assert!(
+        !super::super::attach::tests::lease_now(&w).released,
+        "a failed attach released the lease"
+    );
+}
+
 /// Kfix NIT (the carry of m16ifix S8): `attach_failed.why` is free text in the
 /// audit log. The reads fail with a provider-style 403 body that echoes the
 /// three sentinels the moment the lease line is written, so the attach fails

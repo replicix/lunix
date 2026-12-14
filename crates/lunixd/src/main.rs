@@ -164,8 +164,9 @@ fn serve(cli: &Cli) -> anyhow::Result<i32> {
         .context("control socket")?;
     tracing::info!(socket = %daemon.config().socket.display(), "lunixd started");
     daemon.spawn_idle_trim();
-    let code = lunixd::server::run(Arc::clone(&daemon), &bound, |d| d.recover_on_start())?;
-    // Still under the start lock (`bound` lives to the end of this function).
+    let (listener, _start_lock) = bound.into_parts();
+    let code = lunixd::server::run(Arc::clone(&daemon), listener, |d| d.recover_on_start())?;
+    // Still under the start lock (`_start_lock` lives to the end of this function).
     let _ = std::fs::remove_file(&daemon.config().socket);
     // Test builds: with LUNIX_CRASH_COUNT set, write the hit count of every crash
     // point (M15 picks the middle and last hit of a workload from it). A no-op

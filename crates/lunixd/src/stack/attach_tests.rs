@@ -1436,10 +1436,13 @@ fn the_set_aside_line_is_written_for_bytes_alone_or_commits_alone() {
 /// A client of the test host with a call cap of one second, and a key under
 /// the volume's prefix.
 fn capped_client(w: &World) -> (HostBucket, lunix_s3::Backend, lunix_s3::ObjectKey) {
-    let host = w
-        .host
-        .clone()
-        .with_config(|c| c.call_cap = Duration::from_secs(1));
+    let host = w.host.clone().with_config(|c| {
+        c.call_cap = Duration::from_secs(1);
+        // Short backoffs: the retries last until the cap, not until a
+        // doubling backoff outgrows it (a longer deadline then shows).
+        c.backoff_base = Duration::from_millis(20);
+        c.backoff_max = Duration::from_millis(50);
+    });
     let be = host
         .open(
             "main",
@@ -1505,6 +1508,10 @@ fn a_put_answered_by_slow_503s_retries_and_ends_within_the_call_cap() {
     assert!(
         attempts >= 2,
         "state exists: the client retried ({attempts} attempts)"
+    );
+    assert!(
+        took >= Duration::from_millis(600),
+        "the latency applied (a script that replaced the other answers at once): {took:?}"
     );
     assert!(
         took < Duration::from_millis(1_600),

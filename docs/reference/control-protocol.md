@@ -286,6 +286,13 @@ only; the peer's uid, gid and pid (`SO_PEERCRED`) are recorded in the audit log.
 - Mixed versions: an older `lunixd` takes no start lock, so against it only the
   connect probe and the `link` protect a live socket. Do not run an old and a new
   binary on one socket directory during an upgrade; stop the old daemon first.
+- Upgrade: the load-time floor of `gc_remote_grace_ms` moved from 40 s to 72 s
+  (see [cli.md](cli.md)). A config with a value in 40000 to 71999 now makes the
+  daemon refuse to start, local-only volumes included, and the error names the
+  key. Raise it (the default is 240000) before the upgrade.
+- The direct bind goes by path: a staging directory swapped for another one
+  after the sweep puts the socket elsewhere (the permission step then fails
+  cleanly, and the stray socket stays until it is removed by hand).
 
 ## audit.log
 
