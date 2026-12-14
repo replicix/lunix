@@ -224,14 +224,15 @@ fsck.ext4 -fn "$DEV" > "$OUT/fsck1.txt" 2>&1; expect "fsck.ext4 -fn clean" $?
 
 say ""; say "## detach after the live add, re-attach (the remote half starts), detach with release"
 # A detach of a volume that got a live add cuts the journal locally and leaves the lease to expire: the
-# remote half starts at the next attach (daemon.rs live_add_outcome). The attach publishes the backlog.
+# remote half starts at the next attach (daemon.rs live_add_outcome); this host still holds the lease, so the
+# attach is a --reclaim. The attach publishes the backlog.
 ctlj '{"method":"detach","params":{"name":"smoke","release":true}}' | tee "$OUT/detach0.json" | jq -e '.ok.outcome.left_to_expire' >/dev/null
-expect "detach after the live add answers left_to_expire: $(jq -c '.ok.outcome' "$OUT/detach0.json" 2>/dev/null | cut -c1-160)" $?
+rc=$?; expect "detach after the live add answers left_to_expire: $(jq -c '.ok.outcome' "$OUT/detach0.json" 2>/dev/null | cut -c1-160)" $rc
 for i in $(seq 1 100); do [ -e "$DEV" ] || break; sleep 0.1; done
 [ ! -e "$DEV" ]; expect "the device is gone" $?
 t0=$(date +%s%N)
-ctlj '{"method":"attach","params":{"name":"smoke","queues":4}}' | tee "$OUT/attach1.json" | grep -q '"attached"'
-expect "re-attach with the backend ($(( ($(date +%s%N) - t0) / 1000000 )) ms): $(jq -c '.ok | {lease_epoch, case, set_aside_bytes, rounds}' "$OUT/attach1.json" 2>/dev/null)" $?
+ctlj '{"method":"attach","params":{"name":"smoke","queues":4,"reclaim":true}}' | tee "$OUT/attach1.json" | grep -q '"attached"'
+rc=$?; expect "re-attach --reclaim with the backend ($(( ($(date +%s%N) - t0) / 1000000 )) ms): $(jq -c '.ok | {lease_epoch, case, set_aside_bytes, rounds}' "$OUT/attach1.json" 2>/dev/null)" $rc
 DEV=$(attached_dev smoke); [ -b "$DEV" ]; expect "device $DEV exists" $?
 [ -n "$DEV" ] || exit 1
 mount -o nosuid,nodev "$DEV" "$MNT"; expect "mount after the re-attach" $?
@@ -240,7 +241,7 @@ expect "fio verify-only after the re-attach (rc $?)" $?
 timeout -k 5 90 umount "$MNT" || wedged "umount timed out"
 t0=$(date +%s%N)
 ctlj '{"method":"detach","params":{"name":"smoke","release":true}}' | tee "$OUT/detach1.json" | jq -e '.ok.outcome.released' >/dev/null
-expect "detach --release: lease released ($(( ($(date +%s%N) - t0) / 1000000 )) ms): $(jq -c '.ok.outcome' "$OUT/detach1.json" 2>/dev/null | cut -c1-160)" $?
+rc=$?; expect "detach --release: lease released ($(( ($(date +%s%N) - t0) / 1000000 )) ms): $(jq -c '.ok.outcome' "$OUT/detach1.json" 2>/dev/null | cut -c1-160)" $rc
 for i in $(seq 1 100); do [ -e "$DEV" ] || break; sleep 0.1; done
 [ ! -e "$DEV" ]; expect "the device is gone" $?
 stop_lunixd; expect "first daemon exits on SIGTERM" $?
@@ -251,7 +252,7 @@ ST="$LUNIX_SPIKE_DIR/m16-smoke-state2"; need_safe "$ST"; rm -rf "$ST"; mkdir -p 
 write_config; start_lunixd || exit 1
 t0=$(date +%s%N)
 ctlj "{\"method\":\"volume_import\",\"params\":{\"name\":\"smoke2\",\"url\":\"$URL/$UUID\",\"dir\":\"$VOLS2\",\"backend\":\"smoke\"}}" | tee "$OUT/import.json" | grep -q '"volume_imported"'
-expect "volume_import into the second directory ($(( ($(date +%s%N) - t0) / 1000000 )) ms): $(jq -c '.ok' "$OUT/import.json" 2>/dev/null | cut -c1-160)" $?
+rc=$?; expect "volume_import into the second directory ($(( ($(date +%s%N) - t0) / 1000000 )) ms): $(jq -c '.ok' "$OUT/import.json" 2>/dev/null | cut -c1-160)" $rc
 t0=$(date +%s%N)
 ctlj '{"method":"attach","params":{"name":"smoke2","queues":4}}' | tee "$OUT/attach2.json" | grep -q '"attached"'
 expect "attach of the imported volume ($(( ($(date +%s%N) - t0) / 1000000 )) ms)" $?
@@ -266,7 +267,7 @@ fsck.ext4 -fn "$DEV2" > "$OUT/fsck2.txt" 2>&1; expect "fsck.ext4 -fn clean on th
 
 say ""; say "## second detach, daemon exit, leftovers, bucket emptied, MinIO stopped"
 ctlj '{"method":"detach","params":{"name":"smoke2","release":true}}' | tee "$OUT/detach2.json" | jq -e '.ok.outcome.released' >/dev/null
-expect "second detach --release: lease released: $(jq -c '.ok.outcome' "$OUT/detach2.json" 2>/dev/null | cut -c1-120)" $?
+rc=$?; expect "second detach --release: lease released: $(jq -c '.ok.outcome' "$OUT/detach2.json" 2>/dev/null | cut -c1-120)" $rc
 for i in $(seq 1 100); do [ -e "$DEV2" ] || break; sleep 0.1; done
 [ ! -e "$DEV2" ]; expect "the second device is gone" $?
 stop_lunixd; expect "second daemon exits on SIGTERM (quiesce of no device)" $?
