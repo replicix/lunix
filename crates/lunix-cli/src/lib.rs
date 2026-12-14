@@ -13,6 +13,7 @@ pub mod cmd;
 pub mod doctor;
 pub mod error;
 pub mod fsck;
+pub mod fsck_bucket;
 pub mod key;
 pub mod parse;
 pub mod render;

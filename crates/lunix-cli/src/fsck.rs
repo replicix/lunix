@@ -74,6 +74,41 @@ pub struct FsckArgs {
     #[arg(long, requires = "repair")]
     pub repair_pins: bool,
 
+    /// Check the volume's bucket instead of the local copy: s3://BUCKET[/PREFIX]
+    /// with the usual `?region=..&endpoint=..`. Read only (it writes nothing
+    /// and works on an attached volume); the S3 credentials come from
+    /// LUNIX_S3_FSCK_ACCESS_KEY_ID and LUNIX_S3_FSCK_SECRET_ACCESS_KEY (or the
+    /// AWS chain), and LUNIX_S3_FSCK_{ENDPOINT,REGION,PATH_STYLE,ALLOW_HTTP}
+    /// fill what the URL does not say. A local copy of the volume, when there
+    /// is one, gives the rollback floor and the expected leftovers.
+    #[arg(
+        long,
+        value_name = "URL",
+        conflicts_with_all = [
+            "rebuild_index", "repair", "gc", "truncate_tip", "reset_floor",
+            "delete_orphans", "repair_pins",
+        ]
+    )]
+    pub bucket: Option<String>,
+
+    /// With --bucket: the volume's uuid in the bucket, for a volume that has
+    /// no local copy (otherwise it is the local copy's).
+    #[arg(long, value_name = "UUID", requires = "bucket")]
+    pub volume: Option<String>,
+
+    /// With --bucket --deep: open about N percent of the extents (1 to 100).
+    #[arg(long, value_name = "N%", requires_all = ["bucket", "deep"])]
+    pub sample: Option<String>,
+
+    /// With --bucket: pace the bulk reads to this many bytes a second.
+    #[arg(long, value_name = "BYTES", requires = "bucket")]
+    pub rate: Option<u64>,
+
+    /// With --bucket: the volume's retain_last, for the expected chain floor
+    /// (the local copy's, else 2).
+    #[arg(long, value_name = "N", requires = "bucket")]
+    pub retain_last: Option<u32>,
+
     /// A key file to unlock the volume with.
     #[arg(long, value_name = "FILE")]
     pub key_file: Option<PathBuf>,
@@ -126,14 +161,32 @@ pub(crate) fn run_fsck_to(args: FsckArgs, out: &mut dyn Write, err: &mut dyn Wri
 }
 
 fn fsck(args: &FsckArgs, out: &mut dyn Write, err: &mut dyn Write) -> Result<u8, CliError> {
+    if args.bucket.is_some() {
+        return crate::fsck_bucket::run(args, out, err);
+    }
     let dir = locate(&args.name, args.dir.as_deref(), &args.socket)?;
     ensure_detached(&args.name, &args.socket, err)?;
     let passphrase = args.pass.read(false)?;
     let opts = options(args, passphrase);
     let report = lunix_fsck::check(&dir, &opts);
     let code = exit_code(&report);
-    if args.json {
-        // The document's `exit` is the process exit code.
+    print_report(&report, code, args.json, out)?;
+    if !args.json {
+        for h in hints(&report, &args.name) {
+            writeln!(out, "hint: {h}")?;
+        }
+    }
+    Ok(code)
+}
+
+/// Prints `report` as text or as JSON whose `exit` is the process exit code.
+pub(crate) fn print_report(
+    report: &Report,
+    code: u8,
+    json: bool,
+    out: &mut dyn Write,
+) -> Result<(), CliError> {
+    if json {
         let mut doc: serde_json::Value = serde_json::from_str(&report.to_json())
             .map_err(|_| CliError::Other("cannot encode the output".into()))?;
         doc["exit"] = serde_json::Value::from(code);
@@ -142,16 +195,13 @@ fn fsck(args: &FsckArgs, out: &mut dyn Write, err: &mut dyn Write) -> Result<u8,
         writeln!(out, "{text}")?;
     } else {
         write!(out, "{}", report.render_text())?;
-        for h in hints(&report, &args.name) {
-            writeln!(out, "hint: {h}")?;
-        }
     }
-    Ok(code)
+    Ok(())
 }
 
 /// The process exit code of a report: the library's, except that a run that
 /// could not look (volume locked, no working credential) is not "errors found".
-fn exit_code(report: &Report) -> u8 {
+pub(crate) fn exit_code(report: &Report) -> u8 {
     if report.has("busy") {
         3
     } else if report.has("credential") || report.has("keyring_rollback") {
@@ -316,7 +366,7 @@ fn scan(name: &str, root: &Path) -> Result<PathBuf, CliError> {
     }
 }
 
-fn read_volume_json(dir: &Path) -> Option<lunix_format::local::VolumeJson> {
+pub(crate) fn read_volume_json(dir: &Path) -> Option<lunix_format::local::VolumeJson> {
     let mut text = String::new();
     std::fs::File::open(dir.join("volume.json"))
         .ok()?
@@ -451,6 +501,11 @@ mod tests {
                 reset_floor: false,
                 delete_orphans: false,
                 repair_pins: false,
+                bucket: None,
+                volume: None,
+                sample: None,
+                rate: None,
+                retain_last: None,
                 key_file: None,
                 pass: PassphraseArgs::default(),
                 json: false,
