@@ -520,11 +520,14 @@ fn pre_release_bound_is_the_quiesce_budget_less_publish_and_joins() {
         ..DetachSettings::default()
     };
     let secs = |d: Duration| d.as_secs();
-    // 30 - 5 - 3 joins of 2 s.
+    // 30 - 5 (final commit) - 5 - 4 joins of 2 s.
     let a = s(40, 30, 5, 2);
-    assert_eq!(secs(pre_release_bound(DetachMode::Quiesce, &a)), 19);
+    assert_eq!(secs(pre_release_bound(DetachMode::Quiesce, &a)), 12);
     // The sum of the parts fits the quiesce.
-    let sum = pre_release_bound(DetachMode::Quiesce, &a) + a.quiesce_publish + a.stop_join * 3;
+    let sum = pre_release_bound(DetachMode::Quiesce, &a)
+        + crate::config::QUIESCE_COMMIT
+        + a.quiesce_publish
+        + a.stop_join * crate::config::POST_JOINS;
     assert!(sum <= a.quiesce_timeout, "{sum:?}");
     // A smaller stop bound wins; a budget that is used up leaves nothing.
     assert_eq!(
@@ -570,9 +573,9 @@ fn quiesce_fits_quiesce_timeout() {
         .quiesce()
         .expect("quiesce");
     let left = lock(&given).expect("the stop ran");
-    // 60 - 10 - 3 * 5 = 35 s, less what the clock already used.
+    // 60 - 5 (final commit) - 10 - 4 * 5 = 25 s, less what the clock already used.
     assert!(
-        left <= Duration::from_secs(35) && left > Duration::from_secs(30),
+        left <= Duration::from_secs(25) && left > Duration::from_secs(20),
         "{left:?}"
     );
 }
@@ -1094,4 +1097,34 @@ fn a_join_with_no_thread_runs_on_the_callers() {
         r.store(true, Ordering::SeqCst);
     }));
     assert!(ran.load(Ordering::SeqCst));
+}
+
+/// Final review S3: a detach helper that panics before it delivers still
+/// answers (left to expire), so the slot does not stay `Detaching` until a
+/// restart; the lease is not released.
+#[test]
+fn a_panicking_detach_helper_still_delivers_left_to_expire() {
+    let w = world("d-panic", 0);
+    let a = attach_ok(&w);
+    write_chunks(&a.stack, 1);
+    let sh = shared(&a.stack);
+    sh.test_panic.store(true, Ordering::SeqCst);
+    let st = Arc::clone(&a.stack.engine);
+    let sh2 = Arc::clone(&sh);
+    sh.set_mode(detach_mode(Duration::from_secs(30), true));
+    let r = std::thread::spawn(move || RemoteEngine::new(st, sh2).quiesce()).join();
+    assert!(r.is_err(), "the helper panicked");
+    assert!(sh.detach_finished(), "an answer was delivered on unwind");
+    let body = sh.take_outcome().expect("the answer");
+    assert!(
+        matches!(
+            &body,
+            DetachBody::LeftToExpire {
+                unpublished_bytes: u64::MAX,
+                ..
+            }
+        ),
+        "{body:?}"
+    );
+    assert!(!lease_of(&a.stack).released, "nothing released");
 }

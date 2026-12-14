@@ -813,11 +813,11 @@ mod tests {
             Some(margin + drain + Duration::from_secs(3600)),
             "an hour of --wait outlives the ordinary timeout"
         );
-        // Detach: the 245 s detach bound of the defaults, then more with an
+        // Detach: the 250 s detach bound of the defaults, then more with an
         // explicit engine timeout above it, never less.
         assert_eq!(
             reply_bound(&Request::Detach(Detach::from(name())), &c, &none),
-            Some(margin + Duration::from_secs(245))
+            Some(margin + Duration::from_secs(250))
         );
         let mut big = cfg();
         big.remote.engine_timeout = Some(Duration::from_secs(900));

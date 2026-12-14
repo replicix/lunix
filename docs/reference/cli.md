@@ -288,9 +288,14 @@ volume's skew allowance; a value below it is refused. The same single value is
 the grace of the tier and of the half.
 
 The detach bound is `remote_stop_bound_ms + detach_cut_bound_ms +
-detach_publish_timeout_ms + 3 x remote_stop_join_ms` plus the 10 s release cap
-and a 30 s margin (245 s with the defaults). The three joins are those of the
-stop's last phase.
+detach_publish_timeout_ms + 4 x remote_stop_join_ms` plus the 10 s release cap
+and a 30 s margin (250 s with the defaults). The four joins are those of the
+stop's last phase (the retired half, the publisher, the renewer, the tier).
+
+With a backend configured, `quiesce_timeout_ms` (default 45000) must exceed
+`quiesce_publish_ms + 4 x remote_stop_join_ms` plus 5 s reserved for the
+engine's local final commit (30 s with the defaults), or the load is refused;
+the rest is the budget of the remote stop.
 
 ### Unit file environment
 

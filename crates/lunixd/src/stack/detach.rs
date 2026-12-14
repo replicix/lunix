@@ -174,14 +174,14 @@ impl StopStage {
 /// One stop of `pre_release`; the argument is what is left of the bound.
 pub type PreReleaseStep = Box<dyn FnOnce(Duration) -> StepEnd + Send>;
 
-/// The joins of [`RemoteShared::post`]: the publisher, the renewer and the
-/// tier. Each has `remote_stop_join_ms`, so a quiesce reserves
+/// The joins of [`RemoteShared::post`]: the retired half, the publisher, the
+/// renewer and the tier. Each has `remote_stop_join_ms`, so a quiesce reserves
 /// `JOINS * stop_join` for them.
 const JOINS: u32 = crate::config::POST_JOINS;
 
 /// What `pre_release` may use: `stop_bound`, and in a quiesce also only what
-/// the quiesce has left once its best-effort publish drain and the joins of
-/// `post` took their share (review 55 S5).
+/// the quiesce has left once the local final commit, its best-effort publish
+/// drain and the joins of `post` took their share (review 55 S5, final S2).
 #[must_use]
 pub fn pre_release_bound(mode: DetachMode, s: &DetachSettings) -> Duration {
     match mode {
@@ -189,11 +189,30 @@ pub fn pre_release_bound(mode: DetachMode, s: &DetachSettings) -> Duration {
             let joins = s.stop_join.saturating_mul(JOINS);
             s.stop_bound.min(
                 s.quiesce_timeout
+                    .saturating_sub(crate::config::QUIESCE_COMMIT)
                     .saturating_sub(s.quiesce_publish)
                     .saturating_sub(joins),
             )
         }
         DetachMode::Detach { .. } => s.stop_bound,
+    }
+}
+
+/// Delivers a "left to expire" answer when the detach helper unwinds before it
+/// delivered its own: the slot would otherwise stay `Detaching` until a
+/// restart (every retry answers `Busy`). The release state is untouched, so
+/// nothing releases.
+struct AnswerOnUnwind<'a>(&'a RemoteShared);
+
+impl Drop for AnswerOnUnwind<'_> {
+    fn drop(&mut self) {
+        if !self.0.delivered.load(Ordering::SeqCst) {
+            tracing::error!("detach: the helper ended abnormally; the lease is left to expire");
+            self.0.deliver(DetachBody::LeftToExpire {
+                reason: "the detach helper ended abnormally".to_owned(),
+                unpublished_bytes: u64::MAX,
+            });
+        }
     }
 }
 
@@ -337,6 +356,9 @@ pub struct RemoteShared {
     /// Extra joins a test makes `post` run, to see them bounded.
     #[cfg(test)]
     test_joins: Mutex<Vec<Box<dyn FnOnce() + Send>>>,
+    /// Makes the detach helper panic before its final cut, so it never delivers.
+    #[cfg(test)]
+    test_panic: AtomicBool,
 }
 
 impl std::fmt::Debug for RemoteShared {
@@ -386,6 +408,8 @@ impl RemoteShared {
             driver_cancel: Mutex::new(None),
             #[cfg(test)]
             test_joins: Mutex::new(Vec::new()),
+            #[cfg(test)]
+            test_panic: AtomicBool::new(false),
         }
     }
 
@@ -737,15 +761,26 @@ impl RemoteShared {
         self.pre_release(pre_release_bound(mode, &self.settings));
         match mode {
             DetachMode::Quiesce => {
-                engine.quiesce()?;
-                self.quiesce_drain(engine);
+                // A failed final commit still stops the renewer, the publisher
+                // and the tier: nothing keeps running after the half was
+                // stopped.
+                let result = engine.quiesce();
+                if result.is_ok() {
+                    self.quiesce_drain(engine);
+                }
                 self.post();
-                Ok(())
+                result
             }
             DetachMode::Detach {
                 publish_bound,
                 release,
             } => {
+                let _unwind = AnswerOnUnwind(self);
+                #[cfg(test)]
+                assert!(
+                    !self.test_panic.load(Ordering::SeqCst),
+                    "test: the detach helper panics"
+                );
                 let link = PubLink {
                     sh: self,
                     release: release && publish_bound.is_some(),

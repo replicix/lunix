@@ -19,7 +19,7 @@
 //! | `queues` | `min(8, cpus / 4)` | queues of a new device when the attach names none |
 //! | `cpus` | none | default CPU list of the queue threads |
 //! | `call_timeout_ms` | 600000 | per-call timeout of the control server |
-//! | `quiesce_timeout_ms` | 30000 | `QUIESCE_DEV` wait per device |
+//! | `quiesce_timeout_ms` | 45000 | `QUIESCE_DEV` wait per device |
 //! | `detach_busy_retry_ms` | 3000 | how long a detach retries `TRY_STOP_DEV` (udev's probe) |
 //! | `journal_max` | `volume.json` default | `journal_max` of new volumes |
 //! | `destage_workers` | the pool's default, `max(2, cpus / 2)` | destage pool worker threads per attached volume; 1 ..= 64 |
@@ -75,9 +75,12 @@
 //! | `backend.<id>.profile` | none | the name of a profile of the shared credentials file whose static keys are used when the environment has none |
 //!
 //! The detach bound is `remote_stop_bound_ms + detach_cut_bound_ms +
-//! detach_publish_timeout_ms + 3 * remote_stop_join_ms` (the three joins of the
-//! stop's last phase) plus the 10 s release cap and a 30 s margin (245 s with
-//! the defaults). The credentials themselves are never keys of
+//! detach_publish_timeout_ms + 4 * remote_stop_join_ms` (the four joins of the
+//! stop's last phase) plus the 10 s release cap and a 30 s margin (250 s with
+//! the defaults). With a backend configured, `quiesce_timeout_ms` must exceed
+//! `quiesce_publish_ms + 4 * remote_stop_join_ms` plus a 5 s reserve for the
+//! local final commit (30 s with the defaults); what is left is the budget of
+//! the remote stop. The credentials themselves are never keys of
 //! this file.
 //!
 //! The band's middle rate `r_mid` is `max(gc_rate, 16 MiB/s)` of each volume
@@ -99,9 +102,12 @@ pub const MAX_CUT_TARGET_MS: u64 = 60_000;
 
 /// The longest one lease release call takes (the lease backend's call cap).
 pub const RELEASE_CAP: Duration = Duration::from_secs(10);
-/// The bounded joins of the stop's last phase (the publisher, the renewer and
-/// the tier), each up to `remote_stop_join_ms`.
-pub const POST_JOINS: u32 = 3;
+/// The bounded joins of the stop's last phase (the retired half, the
+/// publisher, the renewer and the tier), each up to `remote_stop_join_ms`.
+pub const POST_JOINS: u32 = 4;
+/// What a quiesce reserves for the engine's local final commit, which has no
+/// bound of its own (disk work; the engine watchdog is the backstop).
+pub const QUIESCE_COMMIT: Duration = Duration::from_secs(5);
 /// Slack added to the detach bound for the engine-quiesce watchdog.
 pub const DETACH_MARGIN: Duration = Duration::from_secs(30);
 
@@ -303,6 +309,22 @@ impl RemoteConfig {
         .ok_or_else(|| "the detach bounds do not add up to a duration".to_owned())
     }
 
+    /// What a quiesce spends outside the remote stop: the publish drain, the
+    /// local final commit and every join of `post`.
+    ///
+    /// # Errors
+    /// The sum does not fit a `Duration`.
+    pub fn quiesce_fixed(&self) -> Result<Duration, String> {
+        let joins = self
+            .remote_stop_join
+            .checked_mul(POST_JOINS)
+            .ok_or_else(|| "the quiesce bounds do not add up to a duration".to_owned())?;
+        [self.quiesce_publish, QUIESCE_COMMIT, joins]
+            .into_iter()
+            .try_fold(Duration::ZERO, Duration::checked_add)
+            .ok_or_else(|| "the quiesce bounds do not add up to a duration".to_owned())
+    }
+
     /// The engine-quiesce watchdog of a volume: the explicit value, else the
     /// ublk layer's default for a local volume and the detach bound for a
     /// backend volume.
@@ -425,7 +447,7 @@ impl Default for DaemonConfig {
             queues: None,
             cpus: None,
             call_timeout: Duration::from_secs(600),
-            quiesce_timeout: Duration::from_secs(30),
+            quiesce_timeout: Duration::from_secs(45),
             detach_busy_retry: Duration::from_secs(3),
             journal_max: None,
             journal_resident_max: None,
@@ -577,6 +599,21 @@ impl DaemonConfig {
             .gc
             .config()
             .map_err(|e| format!("the gc_remote_* settings: {e}"))?;
+        // A quiesce of a backend volume runs the remote stop, the local final
+        // commit, the publish drain and every join of `post` inside
+        // `quiesce_timeout_ms`; a sum that does not leave room refuses here
+        // instead of saturating the stop's budget to nothing at SIGTERM.
+        if !self.backends.is_empty() {
+            let fixed = self.remote.quiesce_fixed()?;
+            if fixed >= self.quiesce_timeout {
+                return Err(format!(
+                    "quiesce_timeout_ms ({} ms) is not above quiesce_publish_ms + {POST_JOINS} * remote_stop_join_ms + {} ms for the final commit ({} ms)",
+                    self.quiesce_timeout.as_millis(),
+                    QUIESCE_COMMIT.as_millis(),
+                    fixed.as_millis()
+                ));
+            }
+        }
         let bound = self.remote.detach_bound()?;
         if self.remote.engine_timeout.is_some_and(|t| t < bound) {
             return Err(format!(
@@ -1455,23 +1492,23 @@ volume_roots = "/a, /b"
     #[test]
     fn engine_timeout_above_detach_bound_validates() {
         let d = RemoteConfig::default();
-        // 40 + 30 + 120 + 3 * 5 + 10 + 30 s.
-        assert_eq!(d.detach_bound(), Ok(Duration::from_secs(245)));
-        assert_eq!(d.engine_timeout_for(true), Ok(Duration::from_secs(245)));
+        // 40 + 30 + 120 + 4 * 5 + 10 + 30 s.
+        assert_eq!(d.detach_bound(), Ok(Duration::from_secs(250)));
+        assert_eq!(d.engine_timeout_for(true), Ok(Duration::from_secs(250)));
         assert_eq!(d.engine_timeout_for(false), Ok(Duration::from_secs(120)));
-        let e = err_of("timeouts.engine_ms = 244999");
-        assert!(e.contains("245000"), "the sum is named: {e}");
+        let e = err_of("timeouts.engine_ms = 249999");
+        assert!(e.contains("250000"), "the sum is named: {e}");
         assert_eq!(
-            DaemonConfig::parse("timeouts.engine_ms = 245000")
+            DaemonConfig::parse("timeouts.engine_ms = 250000")
                 .expect("equal is enough")
                 .remote
                 .engine_timeout_for(true),
-            Ok(Duration::from_secs(245))
+            Ok(Duration::from_secs(250))
         );
         // The bound follows the other keys, in any order.
         let long = "detach_publish_timeout_ms = 300000\n";
-        assert!(DaemonConfig::parse(&format!("timeouts.engine_ms = 245000\n{long}")).is_err());
-        assert!(DaemonConfig::parse(&format!("{long}timeouts.engine_ms = 425000")).is_ok());
+        assert!(DaemonConfig::parse(&format!("timeouts.engine_ms = 250000\n{long}")).is_err());
+        assert!(DaemonConfig::parse(&format!("{long}timeouts.engine_ms = 430000")).is_ok());
         // An explicit value applies to local volumes too.
         let c = DaemonConfig::parse("timeouts.engine_ms = 500000").expect("ok");
         assert_eq!(
@@ -1482,7 +1519,7 @@ volume_roots = "/a, /b"
         let c = DaemonConfig::parse(long).expect("ok");
         assert_eq!(
             c.remote.engine_timeout_for(true),
-            Ok(Duration::from_secs(425))
+            Ok(Duration::from_secs(430))
         );
         assert_eq!(
             c.remote.engine_timeout_for(false),
@@ -1493,12 +1530,32 @@ volume_roots = "/a, /b"
         let c = DaemonConfig::parse("remote_stop_join_ms = 15000").expect("ok");
         assert_eq!(
             c.remote.detach_bound(),
-            Ok(Duration::from_secs(275)),
-            "40 + 30 + 120 + 3 * 15 + 10 + 30 s"
+            Ok(Duration::from_secs(290)),
+            "40 + 30 + 120 + 4 * 15 + 10 + 30 s"
         );
         assert!(
-            DaemonConfig::parse("remote_stop_join_ms = 15000\ntimeouts.engine_ms = 274999")
+            DaemonConfig::parse("remote_stop_join_ms = 15000\ntimeouts.engine_ms = 289999")
                 .is_err()
         );
+    }
+
+    /// Final review S2: with a backend configured the quiesce's fixed parts
+    /// (publish drain, local final commit, every join of `post`) must leave
+    /// room inside `quiesce_timeout_ms`; the defaults do.
+    #[test]
+    fn quiesce_budget_adds_up_at_load() {
+        let d = RemoteConfig::default();
+        // 5 s drain + 5 s final commit + 4 * 5 s joins.
+        assert_eq!(d.quiesce_fixed(), Ok(Duration::from_secs(30)));
+        let b = "backend.main.path_style = true\n";
+        let c = DaemonConfig::parse(b).expect("the defaults fit");
+        assert!(c.remote.quiesce_fixed().expect("sum") < c.quiesce_timeout);
+        let e = err_of(&format!("{b}quiesce_timeout_ms = 30000"));
+        assert!(e.contains("quiesce_timeout_ms"), "{e}");
+        assert!(DaemonConfig::parse(&format!("{b}quiesce_timeout_ms = 30001")).is_ok());
+        let e = err_of(&format!("{b}remote_stop_join_ms = 9000"));
+        assert!(e.contains("quiesce_timeout_ms"), "{e}");
+        // No backend: a local-only daemon keeps its short quiesce timeouts.
+        assert!(DaemonConfig::parse("quiesce_timeout_ms = 500").is_ok());
     }
 }
