@@ -81,13 +81,40 @@ fn bucket_evidence_of_the_real_gc_is_read_and_its_condemned_ids_are_leftovers() 
     // The evidence as written reads: a clean volume, no `bucket_evidence`.
     let r = f.check(&f.opts());
     assert!(!r.has(code::BUCKET_EVIDENCE), "{}", r.render_text());
-    // Only the index run the repair's rebuild left (no retained FULL names
-    // it) and the note about the missing floor: nothing about segments.
+    // Only the one index run no commit of the bucket names any more (the run
+    // of the commit GC deleted; exactly that key) and the note about the
+    // missing floor: nothing about segments.
+    let tip = f.built.known.tip;
+    let named: Vec<String> = (1..=tip)
+        .filter(|&q| f.exists(&f.commit(q)))
+        .flat_map(|q| {
+            let bytes = f.get(&f.commit(q));
+            match lunix_iface::crypto::CommitCodec::open_commit(
+                &**f.built.crypto.meta(),
+                lunix_format::CommitSeq(q),
+                &bytes,
+            ) {
+                Ok(lunix_format::commit::Commit::Full(full)) => full.index_packs,
+                _ => Vec::new(),
+            }
+        })
+        .map(lunix_format::paths::index_run)
+        .collect();
+    assert!(!named.is_empty(), "the commits name index runs");
+    let left: Vec<String> = f
+        .built
+        .known
+        .runs
+        .iter()
+        .map(|&id| lunix_format::paths::index_run(id))
+        .filter(|k| f.exists(k) && !named.contains(k))
+        .collect();
+    assert_eq!(left.len(), 1, "one run is named by no commit: {left:?}");
     let other: Vec<_> = r
         .findings
         .iter()
         .filter(|x| x.code != code::NO_FLOOR)
-        .filter(|x| !(x.code == code::BUCKET_ORPHAN && x.object.starts_with("index/")))
+        .filter(|x| !(x.code == code::BUCKET_ORPHAN && x.object == left[0]))
         .map(|x| format!("{} {}", x.code, x.object))
         .collect();
     assert!(other.is_empty(), "{other:?}");
