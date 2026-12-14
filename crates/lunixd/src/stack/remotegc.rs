@@ -338,6 +338,10 @@ impl Ctx {
     /// Refreshes the counters now (the poll loop, once a second).
     fn refresh(&self) {
         self.refresh_warm();
+        // The commit track is otherwise pruned by `status` calls only.
+        if let Some(track) = self.status.rpo() {
+            track.prune(AuthorityState::authority_tip(&self.auth));
+        }
         // A scan whose stamp could not be written is kept in memory: it is the
         // newest scan, and the figure must not read "no scan yet" after it.
         let unstamped = lock(&self.unstamped)

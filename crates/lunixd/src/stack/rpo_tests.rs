@@ -152,3 +152,38 @@ fn rpo_age_grows_while_the_bucket_is_held() {
     wait_published(&stack);
     assert_eq!(rpo(&stack), Some(0), "nothing unpublished is 0");
 }
+
+/// Fable-kfix MUST 1: the driver's refresh prunes the track, so a volume no
+/// one polls does not hold published commits (no `status` call is made here).
+#[test]
+fn rpo_track_is_pruned_by_the_driver_without_a_status_call() {
+    let w = world_on("k-rpo-prune", 0, false, None);
+    let a = attach_ok(&w);
+    let stack = a.stack;
+    write_cut(&stack, 2);
+    let track = Arc::clone(
+        stack
+            .remote
+            .as_ref()
+            .expect("a backend volume")
+            .shared()
+            .status()
+            .rpo()
+            .expect("the track is armed at the attach"),
+    );
+    let t0 = Instant::now();
+    let tip = stack.engine.tip().0;
+    // Published, as the engine's own status says (not `backend_status`).
+    while stack.engine.async_status().authority_tip != Some(tip) {
+        assert!(t0.elapsed() < Duration::from_secs(30), "not published");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    while track.held() != 0 {
+        assert!(
+            t0.elapsed() < Duration::from_secs(30),
+            "the published commits stay in the track: {}",
+            track.held()
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}

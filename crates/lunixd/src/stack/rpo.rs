@@ -25,7 +25,16 @@ const TRACK_CAP: usize = 4096;
 /// `created_at` of the commits told to the observer, until published.
 #[derive(Debug, Default)]
 pub struct RpoTrack {
-    told: Mutex<BTreeMap<CommitSeq, TimeMs>>,
+    told: Mutex<Told>,
+}
+
+#[derive(Debug, Default)]
+struct Told {
+    commits: BTreeMap<CommitSeq, TimeMs>,
+    /// The highest commit `note` refused at the cap: until the authority tip
+    /// reaches it, a commit above the tip is unknown, and a younger one that
+    /// fits later must not stand for it.
+    refused: Option<CommitSeq>,
 }
 
 impl RpoTrack {
@@ -33,19 +42,34 @@ impl RpoTrack {
     /// short leaf lock, no I/O).
     fn note(&self, seq: CommitSeq, created_at: TimeMs) {
         let mut told = lock(&self.told);
-        if told.len() < TRACK_CAP {
-            told.insert(seq, created_at);
+        if told.commits.len() < TRACK_CAP {
+            told.commits.insert(seq, created_at);
+        } else {
+            told.refused = told.refused.max(Some(seq));
         }
     }
 
-    /// `created_at` of the oldest commit above `tip` that was told; the ones at
-    /// or below `tip` are forgotten.
-    fn oldest_above(&self, tip: Option<CommitSeq>) -> Option<TimeMs> {
+    /// Forgets the commits at or below `tip` (the authority's newest), and the
+    /// refusal once the tip has reached it. Also called from the driver's
+    /// refresh, so a volume nobody polls does not hold a full map.
+    pub(super) fn prune(&self, tip: Option<CommitSeq>) {
         let mut told = lock(&self.told);
+        Self::prune_locked(&mut told, tip);
+    }
+
+    /// Commits held (tests).
+    #[cfg(all(test, feature = "testsupport"))]
+    pub(super) fn held(&self) -> usize {
+        lock(&self.told).commits.len()
+    }
+
+    fn prune_locked(told: &mut Told, tip: Option<CommitSeq>) {
         if let Some(tip) = tip {
-            *told = told.split_off(&CommitSeq(tip.0.saturating_add(1)));
+            told.commits = told.commits.split_off(&CommitSeq(tip.0.saturating_add(1)));
+            if told.refused.is_some_and(|r| r <= tip) {
+                told.refused = None;
+            }
         }
-        told.values().next().copied()
     }
 
     /// The figure for `status`: `local_tip` is the engine's newest durable
@@ -64,11 +88,20 @@ impl RpoTrack {
         authority_tip: Option<CommitSeq>,
         now: TimeMs,
     ) -> Option<u64> {
-        let oldest = self.oldest_above(authority_tip);
+        let mut told = lock(&self.told);
+        Self::prune_locked(&mut told, authority_tip);
         if local_tip <= authority_tip.unwrap_or(CommitSeq(0)) {
             return Some(0);
         }
-        oldest.map(|t| now.0.saturating_sub(t.0))
+        // A commit the track refused is above the tip and older than whatever
+        // fits now: the oldest one kept is not the oldest one waiting.
+        if told.refused.is_some() {
+            return None;
+        }
+        told.commits
+            .values()
+            .next()
+            .map(|t| now.0.saturating_sub(t.0))
     }
 }
 
@@ -117,7 +150,10 @@ mod tests {
             r.age_ms(CommitSeq(3), Some(CommitSeq(3)), t(3_601_000)),
             Some(0)
         );
-        assert!(lock(&r.told).is_empty(), "the published commit is pruned");
+        assert!(
+            lock(&r.told).commits.is_empty(),
+            "the published commit is pruned"
+        );
     }
 
     #[test]
@@ -161,8 +197,46 @@ mod tests {
             r.note(CommitSeq(i + 1), t(i));
         }
         let told = lock(&r.told);
-        assert_eq!(told.len(), TRACK_CAP);
-        assert_eq!(told.keys().next(), Some(&CommitSeq(1)));
+        assert_eq!(told.commits.len(), TRACK_CAP);
+        assert_eq!(told.commits.keys().next(), Some(&CommitSeq(1)));
+    }
+
+    /// Fable-kfix MUST 1: after commits were refused at the cap, a younger
+    /// commit that fits must not stand for them.
+    #[test]
+    fn a_refused_commit_keeps_the_figure_absent_until_the_tip_passes_it() {
+        let cap = u64::try_from(TRACK_CAP).expect("a small cap");
+        let r = RpoTrack::default();
+        for i in 1..=cap {
+            r.note(CommitSeq(i), t(i));
+        }
+        // Everything held is published; ten more are refused or dropped.
+        let tip = Some(CommitSeq(cap));
+        for i in 1..=10 {
+            r.note(CommitSeq(cap + i), t(1_000_000 + i));
+        }
+        assert_eq!(r.age_ms(CommitSeq(cap + 10), tip, t(9_000_000)), None);
+        // The status call pruned the map: a younger commit now fits.
+        r.note(CommitSeq(cap + 11), t(8_999_000));
+        assert_eq!(
+            r.age_ms(CommitSeq(cap + 11), tip, t(9_000_000)),
+            None,
+            "the dropped commits are older than the one that fits"
+        );
+        // Once the authority holds the refused ones, the kept one is the oldest.
+        assert_eq!(
+            r.age_ms(CommitSeq(cap + 11), Some(CommitSeq(cap + 10)), t(9_000_000)),
+            Some(1_000)
+        );
+    }
+
+    #[test]
+    fn the_driver_prune_empties_a_map_nobody_polls() {
+        let r = RpoTrack::default();
+        r.note(CommitSeq(1), t(1));
+        r.note(CommitSeq(2), t(2));
+        r.prune(Some(CommitSeq(2)));
+        assert!(lock(&r.told).commits.is_empty());
     }
 }
 
