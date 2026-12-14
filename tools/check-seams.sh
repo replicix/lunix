@@ -22,6 +22,18 @@
 # retire a segment over a tier. A leaf impl may keep the default. The line is
 # drawn by the forward of one seam: `.list_local()` for a store (a leaf lists
 # itself), `.iter_entries(` for an index.
+#
+# The evict surface (p2-evict S4 and p2-miss S7, M16 carries 52 and 40):
+#  * `CacheEvictor` and `SegmentEvictor` are named only under
+#    crates/lunix-cache/src/evict/ (the `Evictor` there is the one door; a
+#    caller that holds the pieces could run a pass the guard and the pass mutex
+#    never saw). Tests directories are exempt.
+#  * `lunixd` (crates/lunixd/src) does not name the tier internals the miss
+#    design keeps out of the public list: the modules tier::{fetch, flight,
+#    footer, plan, stats, verify}, slab::{entry, file, index, io, scan},
+#    inventory::sidecar, and `Fetcher`, `MERGE_MAX`, `check_data`,
+#    `check_node`, `open_footer`, `open_whole`, `parse_trailer`. Line comments
+#    are not read.
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -82,4 +94,27 @@ for spec in "${seams[@]}"; do
     ' "$f" || bad=1
   done
 done
+
+# --- the evict surface
+strip() { sed 's,//.*,,' "$1"; }
+evict_dir="crates/lunix-cache/src/evict/"
+for f in $(grep -rlE '\b(CacheEvictor|SegmentEvictor)\b' crates --include=*.rs | grep -vE '/tests?/' || true); do
+  case "$f" in "$evict_dir"*) continue ;; esac
+  if strip "$f" | grep -qE '\b(CacheEvictor|SegmentEvictor)\b'; then
+    echo "$f: names CacheEvictor or SegmentEvictor outside $evict_dir" >&2
+    bad=1
+  fi
+done
+hidden_mod='(tier::(fetch|flight|footer|plan|stats|verify)|slab::(entry|file|index|io|scan)|inventory::sidecar)'
+hidden_in_braces='(tier|slab|inventory)::[{][^}]*\b(fetch|flight|footer|plan|stats|verify|entry|file|index|io|scan|sidecar)\b'
+hidden_id='\b(Fetcher|MERGE_MAX|check_data|check_node|open_footer|open_whole|parse_trailer)\b'
+if [ -d crates/lunixd/src ]; then
+  for f in $(find crates/lunixd/src -name '*.rs' | sort); do
+    one="$(strip "$f" | tr '\n' ' ')"
+    if printf '%s' "$one" | grep -qE "lunix_cache::$hidden_mod|lunix_cache::$hidden_in_braces|\b$hidden_mod\b|$hidden_id"; then
+      echo "$f: names a lunix-cache tier internal (see the evict surface rule)" >&2
+      bad=1
+    fi
+  done
+fi
 exit "$bad"

@@ -8,8 +8,9 @@
 //! and runs `lunix_gc::liveness`, which gives the segments with live extents,
 //! the packs a root needs and the sizes. The set is **a superset by
 //! construction**: the copy adds every object a FULL of the window
-//! `[chain_floor ..= tip]` names (`new_segments`, `map_packs`, the map root's
-//! pack, `index_packs`; N-3), because those are what an import of the published
+//! `[floor ..= tip]` (the two-level window floor) names (`new_segments`,
+//! `map_packs`, the map root's pack, `index_packs`; N-3), because those are
+//! what an import of the published
 //! chain fetches. A live object the local store no longer has (a compaction
 //! removed it since the mark) is a **re-mark** (S-7): the round ends as "not
 //! converged" and the next one marks again; an object a window FULL names that
@@ -162,10 +163,20 @@ pub fn named_by_window(
     Ok(out)
 }
 
-/// The local tip and the `chain_floor` of the newest FULL at or below it.
+/// The local tip and the add's window floor: the same two-level floor that
+/// `reap::window::PublishRoots` reads (and GC's `keep_floor`). `c1` is the
+/// `chain_floor` of the newest FULL at or below the tip; the floor is the least
+/// `chain_floor` any FULL of `[c1 ..= tip]` records (R9: the bucket keeps every
+/// commit at or above it). The add publishes `[floor ..= tip]`, so a reader of
+/// the window finds every commit it reads. A copy of the window's rule (the
+/// code is not shared while `reap/window.rs` is outside this milestone's
+/// grant), kept equal by `add_window_floor_matches_the_roots_window_and_keep_floor`:
+/// the same commits answer the same way, a missing commit is damage, and a
+/// DELTA fails the window as `Unsupported`.
 ///
 /// # Errors
-/// `Local`, `EmptyLocalChain`.
+/// `Local` (`Corrupt` for a commit of the range that is gone locally;
+/// `Unsupported` for a DELTA), `EmptyLocalChain`.
 pub fn local_window(
     commits: &dyn CommitStore,
     codec: &dyn CommitCodec,
@@ -175,15 +186,58 @@ pub fn local_window(
         .map_err(AddError::Local)?
         .ok_or(AddError::EmptyLocalChain)?;
     let mut seq = tip;
-    loop {
-        let bytes = commits.get(seq).map_err(AddError::Local)?;
-        if let Commit::Full(f) = codec.open_commit(seq, &bytes).map_err(AddError::Local)? {
-            return Ok((tip, f.chain_floor));
+    let c1 = loop {
+        // The format refuses a FULL whose floor is above itself, so the range
+        // `[c1, tip]` below is never empty.
+        if let Commit::Full(f) = window_commit(commits, codec, seq)? {
+            break f.chain_floor;
         }
         seq = match seq.0.checked_sub(1) {
             Some(prev) => CommitSeq(prev),
             None => return Err(AddError::EmptyLocalChain),
         };
+    };
+    let mut floor = c1;
+    for n in c1.0..=tip.0 {
+        if let Commit::Full(f) = window_commit(commits, codec, CommitSeq(n))? {
+            floor = floor.min(f.chain_floor);
+        }
+    }
+    Ok((tip, floor))
+}
+
+/// One commit of the window from the local store.
+fn window_commit(
+    commits: &dyn CommitStore,
+    codec: &dyn CommitCodec,
+    seq: CommitSeq,
+) -> Result<Commit, AddError> {
+    let bytes = commits.get(seq).map_err(|e| window_missing(e, seq))?;
+    match codec.open_commit(seq, &bytes).map_err(AddError::Local)? {
+        Commit::Delta(_) => Err(AddError::Local(Error::Unsupported {
+            what: "a DELTA commit in the add window",
+        })),
+        other => Ok(other),
+    }
+}
+
+/// The error of a read of window commit `seq`. The window floor is two-level
+/// (R9): a commit of `[floor, tip]` that is gone locally is damage, whatever
+/// part of the window it is in, never a smaller window. Every read of a window
+/// commit of the add goes through this one mapping.
+pub(super) fn window_missing(e: Error, seq: CommitSeq) -> AddError {
+    match e {
+        Error::NotFound { .. } => {
+            tracing::warn!(
+                seq = seq.0,
+                "an add window commit is missing from the local store"
+            );
+            AddError::Local(Error::Corrupt {
+                what: "add commit window",
+                detail: "a commit of the window is missing from the local store",
+            })
+        }
+        other => AddError::Local(other),
     }
 }
 

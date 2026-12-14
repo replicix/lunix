@@ -94,7 +94,9 @@ use crate::remote::commits::{
 use crate::remote::epoch::{HighWaterMark, OrphanRule};
 use crate::remote::gate::{self, GraceState, Hints, Inputs, Listing, Recheck, Subject, Tier};
 use crate::remote::orphan::above_mark;
-use crate::remote::ports::{Admit, Gone, KindAnswer, RemoteHalf, RemoteStats, Settle};
+use crate::remote::ports::{
+    Admit, CollectorCounts, Gone, KindAnswer, RemoteHalf, RemoteStats, Settle,
+};
 use crate::remote::vouch::{MarkStart, Vouched};
 use lunix_format::commit::CommitKind;
 
@@ -458,6 +460,10 @@ fn is_orphan_deferral(why: &str) -> bool {
 /// A pipelined pass is followed at the earliest after this many times its
 /// own work (time inside units): see [`Gc::min_gap`].
 const DUTY_FACTOR: u32 = 3;
+
+/// The longest pause between two retries of a commit-kind read that keeps
+/// failing (RC23).
+const KIND_RETRY_CAP: Duration = Duration::from_secs(300);
 
 /// A recheck-only pass under pressure follows the last pass at the earliest
 /// after this many times its mark time (the residual cap of the duty cycle;
@@ -823,6 +829,8 @@ struct RemoteState {
     /// succeeds (N15).
     local_failed: BTreeSet<ObjectRef>,
     local_half_failed: u64,
+    /// Objects un-condemned while the tier's mark of them stands.
+    uncondemned_marked: u64,
     commit_kept_undecodable: u64,
     deferred_stale_hint: u64,
     r8_cuts: u64,
@@ -841,13 +849,40 @@ struct RemoteState {
     source_bytes_fetched: u64,
     sources_skipped: u64,
     source_answer_faults: u64,
-    /// A commit kind was not read yet (or failed): another pass is wanted.
+    /// A commit kind was not read yet: another pass is wanted. A failed read
+    /// is `kinds_failing`, not this. The only reader is the wake-up test in
+    /// `regular_due`, which holds both flags behind `kinds_retry_at`: a kind
+    /// that is only pending waits up to `KIND_RETRY_CAP` when another kind
+    /// failed in the same mark. That costs space, never safety (a commit is
+    /// condemned only by a mark that knows every kind; review m16i S12).
     kinds_pending: bool,
     /// The previous mark had a kind still being read.
     kinds_last_pending: bool,
+    /// A kind read failed at the last mark and its thread is alive: another
+    /// pass is wanted, once `kinds_retry_at` has passed (RC23, N17).
+    kinds_failing: bool,
+    /// Marks in a row that had a failed kind read.
+    kinds_fail_streak: u32,
+    /// Extra passes put off for a failed kind read (RC23), for the status.
+    kind_read_backoffs: u64,
+    /// The monotonic instant before which a failed kind read asks for no
+    /// extra pass.
+    kinds_retry_at: Option<Duration>,
     closed_logged: bool,
     scope_logged: bool,
     config_gone_logged: bool,
+}
+
+impl RemoteState {
+    /// Hands the collector's own counters to the half, which shows them in its
+    /// stats (the engine owns the collector; the status reads the half).
+    fn publish_counts(&self) {
+        self.half.collector_counts(CollectorCounts {
+            uncondemn_after_send: self.uncondemn_after_send,
+            uncondemned_marked: self.uncondemned_marked,
+            kind_read_backoffs: self.kind_read_backoffs,
+        });
+    }
 }
 
 /// The phase-1 collector (`lunix-gc`).
@@ -1067,6 +1102,7 @@ impl Gc {
             integrity: BTreeSet::new(),
             local_failed: BTreeSet::new(),
             local_half_failed: 0,
+            uncondemned_marked: 0,
             commit_kept_undecodable: 0,
             deferred_stale_hint: 0,
             r8_cuts: 0,
@@ -1080,6 +1116,10 @@ impl Gc {
             source_answer_faults: 0,
             kinds_pending: false,
             kinds_last_pending: false,
+            kinds_failing: false,
+            kinds_fail_streak: 0,
+            kind_read_backoffs: 0,
+            kinds_retry_at: None,
             closed_logged: false,
             scope_logged: false,
             config_gone_logged: false,
@@ -1094,6 +1134,7 @@ impl Gc {
         let mut s = st.half.stats();
         s.uncondemn_after_send = st.uncondemn_after_send;
         s.local_half_failed = st.local_half_failed;
+        s.uncondemned_marked = st.uncondemned_marked;
         s.commit_kept_undecodable = st.commit_kept_undecodable;
         s.deferred_stale_hint = st.deferred_stale_hint;
         s.r8_cuts = st.r8_cuts;
@@ -1665,7 +1706,15 @@ impl Gc {
             || !self.uncertain.is_empty()
             // A commit kind still being read is decided by a later pass,
             // with no trigger of its own (level-triggered, M2).
-            || self.remote.as_ref().is_some_and(|st| st.kinds_pending)
+            // A read that failed is asked for again after a growing pause
+            // (RC23): a bucket that cannot read a kind for the whole tenure
+            // costs a full mark per pause, not per interval. The pause
+            // holds the ask and the pass after it that takes the answer
+            // alike; both wait for the instant the failure set.
+            || self.remote.as_ref().is_some_and(|st| {
+                (st.kinds_pending || st.kinds_failing)
+                    && st.kinds_retry_at.is_none_or(|t| now >= t)
+            })
         {
             return Ok(true);
         }
@@ -2562,6 +2611,7 @@ impl Gc {
                 if !self.remote_may_uncondemn(view, obj, keep) {
                     return Ok(0);
                 }
+                self.remote_count_marked(obj);
                 if self.short_wait(view, obj).is_some() {
                     self.reclaim.pgrace_uncondemned += 1;
                 }
@@ -3698,6 +3748,8 @@ impl Gc {
         };
         let half = Arc::clone(&st.half);
         let (window, listed) = (st.mark_window, st.mark_listed);
+        let now = view.clock.monotonic();
+        let interval = self.cfg.pass_interval.max(self.min_gap());
         let local: BTreeSet<SegId> = view
             .segments
             .list_local()?
@@ -3826,8 +3878,33 @@ impl Gc {
         // failed (it may work at the next interval). A thread that is gone
         // never answers: no pass is asked for it (S14).
         let thread_gone = st.half.kinds_closed();
-        st.kinds_pending = kinds_pending || st.kinds_last_pending || (kinds_failed && !thread_gone);
+        st.kinds_pending = kinds_pending || st.kinds_last_pending;
         st.kinds_last_pending = kinds_pending;
+        // RC23 (N17): a read that fails again and again is retried at 1, 2,
+        // 4 ... intervals, never more than `KIND_RETRY_CAP` apart; one log
+        // line when it starts, a counter at every extension.
+        st.kinds_failing = kinds_failed && !thread_gone;
+        if st.kinds_failing {
+            st.kinds_fail_streak = st.kinds_fail_streak.saturating_add(1);
+            let step = st.kinds_fail_streak.saturating_sub(1).min(16);
+            let pause = interval
+                .saturating_mul(1u32.checked_shl(step).unwrap_or(u32::MAX))
+                .min(KIND_RETRY_CAP);
+            st.kinds_retry_at = now.checked_add(pause);
+            if st.kinds_fail_streak == 1 {
+                tracing::warn!(
+                    pause_ms = u64::try_from(pause.as_millis()).unwrap_or(u64::MAX),
+                    "gc: a commit kind did not read; the extra pass is retried after a growing pause"
+                );
+            }
+            st.kind_read_backoffs = st.kind_read_backoffs.saturating_add(1);
+            st.publish_counts();
+        } else if !kinds_failed && !kinds_pending {
+            // Every kind is known: the streak is over. A mark that only asks
+            // again (pending) keeps it.
+            st.kinds_fail_streak = 0;
+            st.kinds_retry_at = None;
+        }
         st.bucket_gone = gone;
         st.commit_kept_undecodable = st.commit_kept_undecodable.saturating_add(undecodable);
         // Rows: a `Deleted`, `InFlight` or `Ambiguous` row stays; an
@@ -4067,6 +4144,24 @@ impl Gc {
         }
     }
 
+    /// An un-condemn leaves the tier's delete mark of the object standing (a
+    /// seeded or sent mark is never cancelled, and the cancel of a plain one
+    /// is the reaper's): counted, so the degraded tenure shows. Nothing is
+    /// cleared here: the DELETE of an earlier life may have landed.
+    fn remote_count_marked(&mut self, obj: ObjectRef) {
+        let Some(st) = &mut self.remote else {
+            return;
+        };
+        if st.half.mark_stands(obj) {
+            st.uncondemned_marked = st.uncondemned_marked.saturating_add(1);
+            st.publish_counts();
+            tracing::warn!(
+                obj = ?obj,
+                "gc: an un-condemned object keeps the tier's delete mark; it stays out of the cache and the evictor until a restart"
+            );
+        }
+    }
+
     /// An un-condemn of an object whose DELETE may have been sent is an
     /// integrity event (S2): the entry and the tier's mark stay. A queued key
     /// gets its cancel flag and the un-condemn waits for the key's result: an
@@ -4090,6 +4185,7 @@ impl Gc {
                     st.ambiguous.insert(obj, passes);
                     if st.integrity.insert(obj) {
                         st.uncondemn_after_send = st.uncondemn_after_send.saturating_add(1);
+                        st.publish_counts();
                         tracing::error!(
                             obj = ?obj,
                             reason = keep.reason(),
@@ -4100,6 +4196,7 @@ impl Gc {
                 } else if st.ambiguous.contains_key(&obj) {
                     if st.integrity.insert(obj) {
                         st.uncondemn_after_send = st.uncondemn_after_send.saturating_add(1);
+                        st.publish_counts();
                         tracing::error!(
                             obj = ?obj,
                             reason = keep.reason(),
@@ -4245,6 +4342,7 @@ impl Gc {
                         st.ambiguous.insert(d.obj, passes);
                         if st.integrity.insert(d.obj) {
                             st.uncondemn_after_send = st.uncondemn_after_send.saturating_add(1);
+                            st.publish_counts();
                             tracing::error!(
                                 obj = ?d.obj,
                                 "gc: the DELETE of an object found referenced was already sent; the local copy and the entry stay"
@@ -4508,6 +4606,26 @@ impl Collector for Gc {
                 }
             }
         }
+    }
+
+    fn drain_remote(&mut self, view: &GcView<'_>) -> Result<()> {
+        if self.remote.is_none() {
+            return Ok(());
+        }
+        self.precheck(view)?;
+        // The condemned list is read before anything is drained or stored: a
+        // collector that never stepped holds an empty list, and a store from it
+        // would replace the persisted one (review m16i S2; `dry_run` loads the
+        // same way).
+        self.load(view)?;
+        self.facts = None;
+        // Only the results of the reaper: no admit, no mark, no pass. `facts`
+        // is a per-step cache re-read on the next use; a mark in progress keeps
+        // its own state in `phase`, so clearing it cannot break a resumed mark.
+        let mut freed = 0u64;
+        let res = self.remote_drain(view, &mut freed);
+        self.facts = None;
+        res
     }
 
     fn dry_run(&mut self, view: &GcView<'_>) -> Result<GcPassSummary> {

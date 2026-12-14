@@ -519,11 +519,38 @@ impl PinSource for PinUnion {
     }
 }
 
+/// What [`GcStateStore::condemned_state`] found.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CondemnedState {
+    /// No list file: nothing was ever condemned here, or a rebuild removed it.
+    Absent,
+    /// A file that is not a usable list (corrupt, over the cap, undecodable).
+    Invalid,
+    /// The list.
+    List(Condemned),
+}
+
 /// Local GC state (`state/gc/`, `gc/`).
 pub trait GcStateStore: Send + Sync {
     /// The condemned list; `Ok(None)` when absent or undecodable (it is a hint:
     /// the caller re-marks).
     fn load_condemned(&self) -> Result<Option<Condemned>>;
+
+    /// The condemned list, telling an absent file from one that is there and
+    /// cannot be used (cut short, too long, undecodable). A caller on a volume
+    /// with a backend must not read the second as the first: a DELETE of an
+    /// earlier life may be what the lost list recorded. The default has only
+    /// [`load_condemned`](Self::load_condemned)'s answer and so cannot tell
+    /// them apart; a store that can overrides it.
+    ///
+    /// # Errors
+    /// As [`load_condemned`](Self::load_condemned).
+    fn condemned_state(&self) -> Result<CondemnedState> {
+        Ok(match self.load_condemned()? {
+            None => CondemnedState::Absent,
+            Some(list) => CondemnedState::List(list),
+        })
+    }
 
     /// Replaces the condemned list atomically (tmp, fsync, rename, dir fsync).
     fn store_condemned(&self, list: &Condemned) -> Result<()>;

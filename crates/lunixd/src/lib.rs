@@ -9,6 +9,7 @@
 //! | [`device`] | the ublk device (or none) in front of an engine |
 //! | [`daemon`] | the volumes and the control-call handlers |
 //! | [`server`] | the control socket and the signals |
+//! | [`bucket`] | the bucket runtime, the backend factory and credential resolution (M16) |
 //! | [`audit`], [`log`] | the audit log and the stderr subscriber |
 //! | [`trim`] | idle heap trimming (the memory gate after a workload) |
 //! | [`check`] | `lunixd check`, the offline store self-check (stand-in for `lunix fsck` until M14) |
@@ -23,6 +24,7 @@
 #![deny(unsafe_code)]
 
 pub mod audit;
+pub mod bucket;
 pub mod check;
 pub mod config;
 pub mod daemon;

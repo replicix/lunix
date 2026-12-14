@@ -1568,6 +1568,100 @@ paths = [
   "crates/lunixd/tests/async_*.rs",
 ]
 
+[wire]
+paths = [
+  "crates/lunixd/**",
+  "crates/lunix-cli/**",
+  "crates/lunix-iface/src/ctl/**",
+  "docs/reference/control-protocol.md",
+  "docs/reference/cli.md",
+  "docs/plans/v1/reports/p2-wire.md",
+  "tools/ownership.toml",
+  # Lead grants (M16 design rev 2, section 10): SwitchHalf (run H), the evictor
+  # skip-set seed and the flight-map close (before run F), the lunix-s3 Date
+  # accessor (L0), the evict-surface seams rule (L0), the docs (run N).
+  "crates/lunix-sync/src/reap/switch.rs",
+  "crates/lunix-sync/src/reap/mod.rs",
+  "crates/lunix-sync/tests/reap_switch.rs",
+  "crates/lunix-sync/tests/reap_real.rs",
+  "crates/lunix-cache/src/tier/core.rs",
+  "crates/lunix-cache/src/tier/evict.rs",
+  "crates/lunix-cache/src/tier/mod.rs",
+  "crates/lunix-cache/src/tier/flight.rs",
+  "crates/lunix-cache/src/tier/footers.rs",
+  "crates/lunix-cache/tests/wire_*.rs",
+  "crates/lunix-s3/src/skew.rs",
+  "crates/lunix-s3/src/lib.rs",
+  "crates/lunix-s3/tests/skew_server_time.rs",
+  "tools/check-seams.sh",
+  "tools/tests/**",
+  "docs/reference/gc.md",
+  "docs/reference/attach-matrix.md",
+  # L0 commit 4 (ctl field changes): the literals and the GC summary type.
+  "crates/lunix-iface/tests/ctl.rs",
+  "crates/lunix-testkit/tests/fake_ctl.rs",
+  "crates/lunix-iface/src/gc.rs",
+  # Fable 54: tier stop frees LOCK at once (S1); stop item 1: the clock probe
+  # through the volume's own Backend (server time from a signed HEAD); stop
+  # item 2: a cancel hook in attach reconcile for the sliced drain (run D).
+  "crates/lunix-cache/src/tier/**",
+  "crates/lunix-cache/tests/tier_*.rs",
+  "crates/lunix-s3/src/backend.rs",
+  "crates/lunix-s3/src/exec.rs",
+  "crates/lunix-s3/tests/server_time_*.rs",
+  "crates/lunix-sync/src/reconcile/**",
+  "crates/lunix-sync/tests/reconcile_cancel*.rs",
+  # Carry 68 (run D entry test red): re-apply the GC condemned list to the
+  # index flags at engine open, before the destager's first dedup lookup.
+  "crates/lunix-engine/Cargo.toml",
+  "crates/lunix-engine/src/engine.rs",
+  "crates/lunix-engine/tests/reflag_*.rs",
+  "crates/lunix-gc/src/condemned.rs",
+  # Fable runF M1: a readahead join so LOCK is free when detach answers.
+  "crates/lunix-cache/src/readahead/**",
+  "crates/lunix-cache/tests/readahead_*.rs",
+  # Fable runF S7: the evictor re-checks its guard between the bucket proof
+  # and the unlink.
+  "crates/lunix-cache/src/evict/**",
+  "crates/lunix-cache/tests/evict_*.rs",
+  "crates/lunix-cache/tests/evict_common/**",
+  # Run G gate red (R9): the add publishes commits from the window's two-level
+  # floor, the floor PublishRoots reads.
+  "crates/lunix-sync/src/backendadd/**",
+  "crates/lunix-sync/tests/backendadd_*.rs",
+  "crates/lunix-sync/tests/backendadd_common/**",
+  # Fable m16g S6: check-features rejects testsupport in the lunixd binary.
+  "tools/check-features.sh",
+  # Fable m16g deviation 5: the last caller of the unguarded evict_commit.
+  "crates/lunix-cache/tests/remote_delete_marks.rs",
+  # Fable m16h STOP (b): S13 in-tenure, the tier mark for every non-definite
+  # settle before the collector clears anything.
+  "crates/lunix-gc/src/collector.rs",
+  "crates/lunix-gc/src/remote/ports.rs",
+  "crates/lunix-gc/tests/remote_*.rs",
+  # Run K finding P1: the publisher keeps its present set across non-FULL
+  # commits (an imported lazy volume stopped at its first FULL cut).
+  "crates/lunix-sync/src/publish/account.rs",
+  "crates/lunix-sync/tests/publish_present*.rs",
+  # Run K item 3: begin_close fails unstarted fence-parked writes.
+  "crates/lunix-engine/src/full.rs",
+  "crates/lunix-engine/src/queue.rs",
+  "crates/lunix-engine/tests/close_parked*.rs",
+  # Final Opus review (lead grant, finc): S1 the publisher must re-PUT an
+  # object whose DELETE may have landed (distrusted probe); S2 the store
+  # tells a corrupt condemned list from an absent one (additive method).
+  "crates/lunix-sync/src/publish/mod.rs",
+  "crates/lunix-sync/src/publish/core.rs",
+  "crates/lunix-sync/src/publish/deps.rs",
+  "crates/lunix-iface/src/store.rs",
+  "crates/lunix-store/src/gcstate.rs",
+  # Lead (M16 merge): the wire tests join the CI stack step.
+  "tools/ci.sh",
+]
+exclude = [
+  "crates/lunix-cli/src/doctor.rs",
+]
+
 [fsck2]
 paths = [
   "crates/lunix-fsck/src/bucket.rs",

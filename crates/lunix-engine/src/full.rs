@@ -334,6 +334,15 @@ impl FullState {
         );
         self.closing.store(true, Ordering::Release);
     }
+
+    /// True once `begin_close` was called and its bound has run out at `now`.
+    pub(crate) fn close_bound_elapsed(&self, now: Duration) -> bool {
+        self.closing.load(Ordering::Acquire) && {
+            let close_at = Duration::from_millis(self.close_at_ms.load(Ordering::Relaxed));
+            let bound = Duration::from_millis(self.close_bound_ms.load(Ordering::Relaxed));
+            now.saturating_sub(close_at) >= bound
+        }
+    }
 }
 
 fn ms(d: Duration) -> u64 {

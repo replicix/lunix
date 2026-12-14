@@ -1,0 +1,3 @@
+note: the bucket does not hold this volume's key. To import the volume on
+another host you need its key file (integrity.key) or a passphrase slot; keep a
+copy of it.

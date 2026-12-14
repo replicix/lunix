@@ -51,6 +51,7 @@ fn attach_req(name: &str, cred: Option<Credential>) -> Request {
         credential: cred,
         on_journal_damage: None,
         allow_unverifiable_fork: false,
+        ..Attach::default()
     })
 }
 
@@ -339,6 +340,7 @@ fn every_request_type_returns_its_documented_result_and_secrets_stay_out() {
         Request::Gc(GcRequest {
             name: "i".into(),
             dry_run: true,
+            remote_scan: false,
         }),
     )) {
         Response::Gc(s) => assert!(s.dry_run && s.pass == 0, "{s:?}"),
@@ -354,6 +356,7 @@ fn every_request_type_returns_its_documented_result_and_secrets_stay_out() {
             Request::Gc(GcRequest {
                 name: "p".into(),
                 dry_run: false,
+                remote_scan: false,
             })
         ))
         .0,
@@ -367,7 +370,7 @@ fn every_request_type_returns_its_documented_result_and_secrets_stay_out() {
     let idir = voldir_of(&mut d, "i");
     std::fs::write(idir.join("null-device-busy"), b"").unwrap();
     assert_eq!(
-        code(call(&mut d, Request::Detach(name("i")))).0,
+        code(call(&mut d, Request::Detach(name("i").into()))).0,
         ErrorCode::Busy
     );
     assert!(
@@ -375,11 +378,11 @@ fn every_request_type_returns_its_documented_result_and_secrets_stay_out() {
     );
     std::fs::remove_file(idir.join("null-device-busy")).unwrap();
     assert!(matches!(
-        ok(call(&mut d, Request::Detach(name("i")))),
-        Response::Detached
+        ok(call(&mut d, Request::Detach(name("i").into()))),
+        Response::Detached { outcome: None }
     ));
     assert_eq!(
-        code(call(&mut d, Request::Detach(name("i")))).0,
+        code(call(&mut d, Request::Detach(name("i").into()))).0,
         ErrorCode::Invalid
     );
 
@@ -389,8 +392,8 @@ fn every_request_type_returns_its_documented_result_and_secrets_stay_out() {
         Response::Attached(_)
     ));
     assert!(matches!(
-        ok(call(&mut d, Request::Detach(name("e")))),
-        Response::Detached
+        ok(call(&mut d, Request::Detach(name("e").into()))),
+        Response::Detached { outcome: None }
     ));
 
     // Framing and version errors.
@@ -515,10 +518,10 @@ fn a_percentage_cap_is_in_force_at_every_attach() {
         r => panic!("{r:?}"),
     }
     check(&mut d, 2 * SIZE, "after the grow");
-    ok(d.call(Request::Detach(name("c"))));
+    ok(d.call(Request::Detach(name("c").into())));
     ok(d.call(attach_req("c", None)));
     check(&mut d, 2 * SIZE, "after a re-attach");
-    ok(d.call(Request::Detach(name("c"))));
+    ok(d.call(Request::Detach(name("c").into())));
     // Detached: an absolute cap replaces the percentage in the file.
     let b = body(ok(d.call(space("c", Some(1 << 30), None))));
     assert_eq!(
@@ -579,7 +582,7 @@ fn downgrade_cases_over_the_socket() {
         ok(d.call(attach_req("e", Some(pass_cred("right"))))),
         Response::Attached(_)
     ));
-    ok(d.call(Request::Detach(name("e"))));
+    ok(d.call(Request::Detach(name("e").into())));
 
     // The default integrity volume (key file beside it) needs nothing; a
     // wrong fingerprint is WrongKmk.
@@ -597,7 +600,7 @@ fn downgrade_cases_over_the_socket() {
         ok(d.call(attach_req("i", None))),
         Response::Attached(_)
     ));
-    ok(d.call(Request::Detach(name("i"))));
+    ok(d.call(Request::Detach(name("i").into())));
 
     // Plain: no credential works; any credential is Downgrade (key material
     // declares an encrypted volume; a fingerprint a keyed one).
@@ -627,7 +630,7 @@ fn downgrade_cases_over_the_socket() {
         ok(d.call(attach_req("p", None))),
         Response::Attached(_)
     ));
-    ok(d.call(Request::Detach(name("p"))));
+    ok(d.call(Request::Detach(name("p").into())));
 
     // An integrity volume given an encryption credential (key material
     // without a declared mode means "encrypted"): Downgrade; the same key
@@ -647,7 +650,7 @@ fn downgrade_cases_over_the_socket() {
         ok(d.call(attach_req("i", Some(kcred(Some(VolumeMode::Integrity)))))),
         Response::Attached(_)
     ));
-    ok(d.call(Request::Detach(name("i"))));
+    ok(d.call(Request::Detach(name("i").into())));
     // An integrity volume with a passphrase slot, attached by declaring the
     // mode (request D), on any host.
     ok(d.call(create_req(
@@ -666,7 +669,7 @@ fn downgrade_cases_over_the_socket() {
         ok(d.call(attach_req("ip", Some(ic)))),
         Response::Attached(_)
     ));
-    ok(d.call(Request::Detach(name("ip"))));
+    ok(d.call(Request::Detach(name("ip").into())));
 
     // A plain volume put where an integrity volume was (same uuid, same
     // directory, its pin kept): the pin records a stronger mode, Downgrade.
@@ -740,13 +743,13 @@ fn rollback_and_fork_over_the_socket_in_all_modes() {
         // First attach on this host: succeeds, with the notice in the log.
         ok(d.call(attach_req(n, cred())));
         grow(&mut d, n, SIZE + 16 * u64::from(CS)); // commit 1
-        ok(d.call(Request::Detach(name(n))));
+        ok(d.call(Request::Detach(name(n).into())));
         let a = vols.join(format!("fork-{n}"));
         cp(&dir, &a);
         ok(d.call(attach_req(n, cred())));
         grow(&mut d, n, SIZE + 32 * u64::from(CS)); // commit 2
         grow(&mut d, n, SIZE + 48 * u64::from(CS)); // commit 3 = floor
-        ok(d.call(Request::Detach(name(n))));
+        ok(d.call(Request::Detach(name(n).into())));
         let honest = t.path().join(format!("honest-{n}"));
         cp(&commits(&dir), &honest);
 
@@ -782,7 +785,7 @@ fn rollback_and_fork_over_the_socket_in_all_modes() {
             }
             r => panic!("{r:?}"),
         }
-        ok(d.call(Request::Detach(name(n))));
+        ok(d.call(Request::Detach(name(n).into())));
         // The floor is shown for a detached volume too.
         match ok(d.call(Request::VolumeStatus(name(n)))) {
             Response::VolumeStatus(s) => {
@@ -797,7 +800,7 @@ fn rollback_and_fork_over_the_socket_in_all_modes() {
             Response::Attached(a) => assert!(a.first_attach, "{n}"),
             r => panic!("{r:?}"),
         }
-        ok(d.call(Request::Detach(name(n))));
+        ok(d.call(Request::Detach(name(n).into())));
     }
     assert!(
         d.log_text().contains("first attach on this host"),

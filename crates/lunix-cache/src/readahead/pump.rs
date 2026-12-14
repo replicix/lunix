@@ -146,6 +146,7 @@ impl Pump {
             let h = self.set.spawn(fetch(
                 self.tier.clone(),
                 Arc::clone(&self.resolver),
+                Arc::clone(&self.shared),
                 issue.chunks.clone(),
             ));
             self.jobs.insert(h.id(), (issue, bytes));
@@ -203,10 +204,22 @@ impl Pump {
 /// One request: resolves the chunks, leaves out what is here already, and
 /// reads the rest as one batch of the prefetch view (the planner merges the
 /// neighbours into ranged GETs).
-async fn fetch(tier: TieredSegments, resolver: Arc<dyn Resolver>, chunks: Range<u64>) -> Fetched {
+async fn fetch(
+    tier: TieredSegments,
+    resolver: Arc<dyn Resolver>,
+    shared: Arc<Shared>,
+    chunks: Range<u64>,
+) -> Fetched {
     let t = tier.clone();
     let span = chunks.end.saturating_sub(chunks.start);
-    let resolved = tokio::task::spawn_blocking(move || resolve(&t, &*resolver, chunks)).await;
+    // Counted from here to the end of the closure, which a cancelled request
+    // cannot stop: `shutdown_join` waits for it (it holds a tier clone).
+    let live = Blocking::enter(&shared);
+    let resolved = tokio::task::spawn_blocking(move || {
+        let _live = live;
+        resolve(&t, &*resolver, chunks)
+    })
+    .await;
     let Ok(resolved) = resolved else {
         tracing::warn!("readahead: the lookup of a request panicked");
         return Fetched {
@@ -243,6 +256,23 @@ async fn fetch(tier: TieredSegments, resolver: Arc<dyn Resolver>, chunks: Range<
         }
     }
     out
+}
+
+/// One lookup on a blocking thread, counted in [`Shared::blocking`] until it
+/// ends.
+struct Blocking(Arc<Shared>);
+
+impl Blocking {
+    fn enter(shared: &Arc<Shared>) -> Self {
+        shared.blocking.fetch_add(1, Ordering::SeqCst);
+        Self(Arc::clone(shared))
+    }
+}
+
+impl Drop for Blocking {
+    fn drop(&mut self) {
+        self.0.blocking.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 struct Resolved {

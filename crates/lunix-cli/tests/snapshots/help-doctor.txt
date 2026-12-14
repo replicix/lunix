@@ -1,0 +1,20 @@
+Probe a bucket: may it be an authority, and how fast is it
+
+Usage: lunix doctor [OPTIONS] <URL>
+
+Arguments:
+  <URL>  The bucket to probe
+
+Options:
+      --json           Print the report as JSON instead of a table
+      --socket <PATH>  The control socket of lunixd [default: /run/lunix/ctl.sock]
+      --thorough       The full P0.10 sweep: 20 create and 100 swap rounds, 16 MiB objects
+      --timeout <T>    How long to wait for the daemon's reply (500ms, 60s, 5m, 1h); attach and gc can be slow, so the default is generous [default: 10m]
+      --id <ID>        Names the environment variables the credentials are read from (`LUNIX_S3_<ID>_ACCESS_KEY_ID` and so on) [default: doctor]
+  -h, --help           Print help
+
+The bucket is s3://BUCKET[/PREFIX][?region=R&endpoint=URL&path_style=1&allow_http=1].
+Everything the probe writes goes under PREFIX/lunix-doctor/<run-id>/ and is removed.
+A default run sends at most 400 requests and moves at most 64 MiB; --thorough raises
+that to 10000 requests and 3 GB.
+Exit codes: 0 authority-capable, 1 capable with warnings, 2 not capable or cannot run.

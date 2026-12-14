@@ -610,6 +610,56 @@ impl Engine {
         let points = Points::new(Arc::clone(&deps.hooks));
         let collector = deps.collector.take();
         let rec = recover(&cfg, &deps, &points)?;
+        // Carry 68: the index's condemned flags are re-derived from the GC's
+        // list before anything can look a chunk up for dedup (the destager
+        // runs only at a cut, after this open returns). A crash between the
+        // list write and the flag, or a manifest fallback, loses a flag the
+        // list still names; an extra flag only blocks dedup. A list that
+        // cannot be read fails the open: skipping it would leave the window
+        // open unseen.
+        //
+        // An undecodable list is lost, as the collector reads it (no delete
+        // follows a lost list). On a volume with a backend that is not
+        // enough: a DELETE of an earlier life may have landed for a segment
+        // that is still local and indexed, and a dedup hit on it would be
+        // named by the next FULL with nothing on the bucket behind it. So
+        // every indexed segment is flagged: dedup refuses them all (new data
+        // goes to new segments; compaction replaces the old ones over time).
+        // An index that is not whole (lazy) cannot list its segments, so that
+        // open is refused.
+        let (stored, file_lost) = match deps.gc_state.condemned_state()? {
+            lunix_iface::store::CondemnedState::Absent => (None, false),
+            lunix_iface::store::CondemnedState::Invalid => (None, true),
+            lunix_iface::store::CondemnedState::List(f) => (Some(f), false),
+        };
+        let lost = file_lost
+            || stored
+                .as_ref()
+                .is_some_and(|f| lunix_gc::CondemnedList::from_file(f).is_none());
+        if lost {
+            tracing::warn!(
+                "the condemned list does not decode: it is treated as lost and the next mark rebuilds it"
+            );
+        }
+        let mut listed = lunix_gc::condemned::listed_segments(stored.as_ref());
+        if lost && epoch != lunix_format::Epoch(0) {
+            if deps.index.mode() != lunix_iface::index::IndexMode::Complete {
+                return Err(OpenError::Store(lunix_iface::Error::Refused {
+                    why: "the condemned list does not decode and the index is not whole",
+                }));
+            }
+            // One id per segment, not per entry: a multi-TiB index holds tens
+            // of millions of entries over a few thousand segments.
+            let (segs, _peak) = distinct_segments(|f| deps.index.iter_entries(f))?;
+            listed.extend(segs);
+            tracing::warn!(
+                segments = listed.len(),
+                "the condemned list does not decode on a volume with a backend: dedup refuses every indexed segment"
+            );
+        }
+        if !listed.is_empty() {
+            deps.index.mark_condemned_all(&listed)?;
+        }
         let stats = Arc::new(Counters::default());
         if let Some(s) = &rec.stats {
             stats.restore(s);
@@ -1019,10 +1069,13 @@ impl Engine {
     /// `EvictSynced` and `Compact` steps must ask this (M13 wires it: nothing
     /// calls it today) and free nothing while it is false.
     pub fn evict_or_compact_ok(&self) -> bool {
-        matches!(
-            self.inner.authority.fence(),
-            FenceState::Live | FenceState::Fencing { .. }
-        )
+        Self::fence_allows_evict_or_compact(self.inner.authority.fence())
+    }
+
+    /// The predicate of [`evict_or_compact_ok`](Self::evict_or_compact_ok) for
+    /// a fence state, so a caller with its own guard can be tested against it.
+    pub fn fence_allows_evict_or_compact(fence: FenceState) -> bool {
+        matches!(fence, FenceState::Live | FenceState::Fencing { .. })
     }
 
     /// The `JournalReserved` bytes the engine believes it holds.
@@ -1116,6 +1169,40 @@ impl Engine {
         self.inner.closing.store(true, Ordering::Release);
         let _g = lock(&self.inner.gc_wake.0);
         self.inner.gc_wake.1.notify_all();
+    }
+
+    /// One remote-drain step of the collector (`Collector::drain_remote`): the
+    /// results of the remote half's reaper reach the collector before
+    /// `begin_gc_close` ends GC. It starts no pass and no mark and sends no
+    /// DELETE. Bounded by `within` (real time) while it waits for the
+    /// coordinator mutex; the collector's own step runs once it has it.
+    ///
+    /// # Errors
+    /// `Closed` once GC is closed, `Busy` when the mutex is not free within
+    /// `within` or the map is ahead of the tip, `Unsupported` without a
+    /// collector, else the collector's error. Whatever is not drained stays in
+    /// the condemned list for the next tenure.
+    pub fn gc_drain_remote(&self, within: Duration) -> Result<()> {
+        let started = Instant::now();
+        let mut co = loop {
+            match self.inner.coord.try_lock() {
+                Ok(g) => break g,
+                Err(std::sync::TryLockError::Poisoned(p)) => break p.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    let left = within.saturating_sub(started.elapsed());
+                    if left.is_zero() {
+                        return Err(Error::Busy {
+                            what: "the coordinator is held: the remote results are not drained",
+                        });
+                    }
+                    std::thread::sleep(HOT_YIELD.min(left));
+                }
+            }
+        };
+        if self.inner.is_failed() || self.inner.closing.load(Ordering::Acquire) {
+            return Err(Error::Closed);
+        }
+        self.inner.with_collector(&mut co, |c, v| c.drain_remote(v))
     }
 
     pub(crate) fn stop_threads(&self) {
@@ -1262,5 +1349,55 @@ impl BlockEngine for Engine {
         let mut s = self.inner.stats.snapshot();
         s.dirty_leaves = self.inner.map.dirty_leaf_count();
         s
+    }
+}
+
+/// The distinct segments `each` visits, and the most ids held at once. The set
+/// grows with the number of segments, never with the number of entries.
+fn distinct_segments(
+    each: impl FnOnce(&mut dyn FnMut(&lunix_iface::index::IndexedChunk)) -> Result<()>,
+) -> Result<(std::collections::BTreeSet<lunix_format::SegId>, usize)> {
+    let mut set = std::collections::BTreeSet::new();
+    let mut peak = 0usize;
+    each(&mut |e| {
+        set.insert(e.hint.seg);
+        peak = peak.max(set.len());
+    })?;
+    Ok((set, peak))
+}
+
+#[cfg(test)]
+mod distinct_tests {
+    use super::distinct_segments;
+    use lunix_format::{ChunkId, Hint, ObjId};
+    use lunix_iface::index::IndexedChunk;
+
+    /// One million entries over three segments: three ids, and never more than
+    /// three held at once.
+    #[test]
+    fn a_million_entries_over_three_segments_hold_three_ids() {
+        let segs: Vec<ObjId> = (1..=3)
+            .map(|c| ObjId::new(1, c).expect("segment id"))
+            .collect();
+        let (set, peak) = distinct_segments(|f| {
+            for i in 0..1_000_000u32 {
+                let mut id = [0u8; 32];
+                id[..4].copy_from_slice(&i.to_be_bytes());
+                let seg = segs[usize::try_from(i % 3).expect("small")];
+                f(&IndexedChunk {
+                    id: ChunkId(id),
+                    hint: Hint {
+                        seg,
+                        off: 0,
+                        clen: 1,
+                    },
+                    condemned: false,
+                });
+            }
+            Ok(())
+        })
+        .expect("collect");
+        assert_eq!(set.len(), 3, "the three segments");
+        assert_eq!(peak, 3, "never more than one id per segment held");
     }
 }

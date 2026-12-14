@@ -1,0 +1,1 @@
+detached vol1; the lease is held by another host

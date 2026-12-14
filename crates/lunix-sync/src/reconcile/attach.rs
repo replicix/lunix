@@ -7,7 +7,7 @@
 //! | P2 | the lease, with its renewer started at once ([`AttachHost::acquire`]) |
 //! | P3 | refresh the chain, R4, raise the pins, then the authority check on the newest CONFIG (S8) |
 //! | **P3.5** | **[`decide`] from the two commit stores only.** No engine, no journal |
-//! | P3.6 | offline: join every user of the tier ([`AttachHost::quiesce`]), [`apply_offline`], back to P3 |
+//! | P3.6 | offline: join every user of the tier ([`AttachHost::quiesce`]), [`apply_offline`](super::apply_offline), back to P3 |
 //! | P4 | the publisher, then the engine **held** ([`AttachHost::open`]) |
 //! | P5 | online: [`apply_online`] for (a), (b), (c); the authority check again after (c) |
 //! | P6 | the publisher at the reconciled tip, the EPOCH claim, confirm, drop the hold |
@@ -49,9 +49,10 @@ use lunix_s3::Backend;
 use lunix_store::{LocalVolume, StoreOptions};
 
 use super::audit::Audit;
+use super::drain::{drain_sliced, DrainCtl, SlicedDrain};
 use super::engine::ReconcileEngine;
-use super::offline::{apply_offline, Offline, OfflineOutcome};
-use super::online::{apply_online, publish_error, Online};
+use super::offline::{apply_offline_audited, Offline, OfflineOutcome};
+use super::online::{apply_online_ctl, publish_error, Online};
 use super::plan::{decide, repair_local_chain, BelowConfig, Case, Decision};
 use super::{ReconcileError, ReconcilePoints};
 use crate::chain::{
@@ -62,7 +63,7 @@ use crate::import::authority;
 use crate::import::config::{newest_config, FoundConfig};
 use crate::import::ImportError;
 use crate::lease::{AttachFloor, Authority};
-use crate::publish::{Drained, Publisher};
+use crate::publish::Publisher;
 
 /// P3 to P3.6 may run this many rounds per attach (N2).
 pub const MAX_ROUNDS: u32 = 4;
@@ -117,6 +118,27 @@ pub trait AttachHost {
     /// # Errors
     /// The open's error.
     fn open(&mut self, auth: &Authority) -> Result<Opened, ReconcileError>;
+    /// The attach was asked to stop (a shutdown, an operator cancel). Asked
+    /// between two drain slices and at the top of every round; `true` ends the
+    /// attach with [`ReconcileError::Cancelled`]. The default never cancels.
+    fn cancelled(&self) -> bool {
+        false
+    }
+    /// The size of one drain slice between two cancel checks; `None` (the
+    /// default) drains in one piece, as a host without a cancel does.
+    fn drain_slice(&self) -> Option<Duration> {
+        None
+    }
+    /// An offline run finished: what it discarded and set aside, before the
+    /// rounds go on. Called at once, not at the end of the attach, so a host
+    /// can record it even when a later step fails. The default ignores it.
+    fn offline_done(&mut self, _audit: &Audit) {}
+    /// An offline run failed: what its steps had discarded until then (empty
+    /// when it failed before the first destructive act), called before the
+    /// error leaves the driver, so a host can write the durable line with the
+    /// outcome `failed`: the next attach decides again from what is left and
+    /// would not know. The default ignores it.
+    fn offline_failed(&mut self, _discarded: &Audit) {}
     /// Gives an attempt up: shuts the publisher down, abandons the engine
     /// (`Engine::abandon(hold)`, which writes nothing) and drops everything
     /// that holds the volume `LOCK`.
@@ -288,6 +310,9 @@ pub fn attach(
     let mut round = 0u32;
     loop {
         round += 1;
+        if host.cancelled() {
+            return Err(ReconcileError::Cancelled);
+        }
         if round > MAX_ROUNDS {
             return Err(ReconcileError::NotConverging { rounds: MAX_ROUNDS });
         }
@@ -323,18 +348,32 @@ pub fn attach(
         if decision.is_offline() {
             // P3.6.
             host.quiesce()?;
-            let out = apply_offline(&Offline {
-                dir: deps.dir,
-                meta: deps.meta.clone(),
-                store: deps.store.clone(),
-                codec: deps.codec,
-                remote: &verified,
-                below_config: below,
-                floor_before: floor_at_start,
-                auth: &auth,
-                points: deps.points,
-            })?;
+            let mut partial = Audit::default();
+            let ran = apply_offline_audited(
+                &Offline {
+                    dir: deps.dir,
+                    meta: deps.meta.clone(),
+                    store: deps.store.clone(),
+                    codec: deps.codec,
+                    remote: &verified,
+                    below_config: below,
+                    floor_before: floor_at_start,
+                    auth: &auth,
+                    points: deps.points,
+                },
+                &mut partial,
+            );
+            let out = match ran {
+                Ok(o) => o,
+                Err(e) => {
+                    // What the failed run had discarded reaches the host
+                    // before the error does (kfix SHOULD 6).
+                    host.offline_failed(&partial);
+                    return Err(e);
+                }
+            };
             if let OfflineOutcome::Done { audit, .. } = out {
+                host.offline_done(&audit);
                 audits.push(audit);
             }
             continue;
@@ -371,9 +410,14 @@ fn online(
 ) -> Result<Attempt, ReconcileError> {
     // P4.
     let opened = host.open(auth)?;
+    let cancel = || host.cancelled();
+    let ctl = DrainCtl {
+        slice: host.drain_slice(),
+        cancel: &cancel,
+    };
     let steps = || -> Result<ReconciledTip, ReconcileError> {
         // P5.
-        let tip = apply_online(
+        let tip = apply_online_ctl(
             decision,
             verified,
             &Online {
@@ -387,6 +431,7 @@ fn online(
                 points: deps.points,
                 drain_bound: deps.drain_bound,
             },
+            &ctl,
         )?;
         if decision.case() == Case::Adopt {
             authority_check(deps, store, verified)?;
@@ -395,14 +440,15 @@ fn online(
         // the reconciled tip.
         if decision.case() != Case::Backlog {
             opened.publisher.begin(&tip, 0).map_err(publish_error)?;
-            match opened.publisher.drain(tip.link().seq, deps.drain_bound) {
-                Ok(Drained::Done) => {}
-                Ok(Drained::TimedOut { tip: at }) => {
+            match drain_sliced(&opened.publisher, tip.link().seq, deps.drain_bound, &ctl) {
+                Ok(SlicedDrain::Done) => {}
+                Ok(SlicedDrain::TimedOut { tip: at }) => {
                     return Err(ReconcileError::DrainTimeout {
                         tip: at,
                         target: tip.link().seq,
                     })
                 }
+                Ok(SlicedDrain::Cancelled) => return Err(ReconcileError::Cancelled),
                 Err(e) => return Err(publish_error(e)),
             }
         }

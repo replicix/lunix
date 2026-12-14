@@ -22,11 +22,13 @@ use lunix_format::{CommitSeq, CryptoMode, IdLen};
 use lunix_iface::block::BlockEngine;
 use lunix_iface::clock::{Clock, SystemClock};
 use lunix_iface::crypto::CommitCodec;
+use lunix_iface::ctl::unsupported;
 use lunix_iface::ctl::{
-    Attach, Attached, Compress, CtlError, ErrorCode, GcPressure, GcRequest, JournalDamagePolicy,
-    NameParam, Request, Resize, Response, RollbackFloorView, SpaceBody, SpaceFigures, SpaceRequest,
-    ThrottleStatus, VolumeCreate, VolumeCreated, VolumeMode, VolumeState, VolumeStatusBody,
-    VolumeSummary, WritePathStatus, PROTOCOL_VERSION,
+    Attach, AttachCase, Attached, BackendStatus, Compress, CtlError, Detach, DetachBody, ErrorCode,
+    GcPressure, GcRequest, JournalDamagePolicy, NameParam, Request, Resize, Response,
+    RollbackFloorView, SpaceBody, SpaceFigures, SpaceRequest, ThrottleStatus, VolumeCreate,
+    VolumeCreated, VolumeMode, VolumeState, VolumeStatusBody, VolumeSummary, WritePathStatus,
+    PROTOCOL_VERSION,
 };
 use lunix_iface::gc::GcControl;
 use lunix_iface::space::{SpaceEvents, SpaceGate};
@@ -35,7 +37,9 @@ use lunix_iface::ErrorKind;
 use lunix_ublk::config::Timeouts;
 use lunix_ublk::{current_boot_id, UblkConfig, UblkError, DEFAULT_DEPTH};
 
-use crate::audit::{Audit, Peer};
+use crate::audit::{Audit, DriverEvents, LeaseAudit, Peer};
+use crate::bucket::runtime::BucketRuntime;
+use crate::bucket::{BackendFactory, ConfigBackends};
 use crate::config::{DaemonConfig, DeviceKind};
 use crate::device::{
     delete_dead, kernel_has_device, probe_recorded, start_ublk, Device, DeviceError, DeviceParams,
@@ -43,9 +47,14 @@ use crate::device::{
 };
 use crate::registry::Registry;
 use crate::stack::{
-    create_volume, effective_space, lock_volume, open_volume, read_pins_unlocked, unlock,
-    AttachCredential, CreateParams, FastRecheck, OpenParams, StackError, VolumeStack,
+    attach_backend, create_volume, effective_space, lock_volume, open_volume, probe_volume,
+    read_pins_unlocked, unlock, Abandon, AttachCredential, AttachProgress, AttachStep,
+    BackendAttach, CreateParams, DetachMode, DetachSettings, FastRecheck, LeaseMode, LeaseSetup,
+    OpenParams, ProgressKind, Remote, RemoteEngine, StackError, StallWatchdog, VolumeStack,
 };
+mod backend;
+pub(crate) use backend::add_own_bound;
+
 use crate::{fsio, lock};
 
 /// A volume the daemon serves.
@@ -69,6 +78,11 @@ enum Slot {
         dev_id: u32,
         why: String,
     },
+    /// A detach whose engine quiesce passed its watchdog (design 3.5, M5):
+    /// the helper thread still runs and may still publish. The slot is never
+    /// reused, re-attached or released while it runs, and nothing releases
+    /// the lease; [`Daemon::settle`] frees it once the helper ended.
+    Detaching(Box<Live>),
 }
 
 /// What a handled call asks the server to do after replying.
@@ -91,14 +105,39 @@ pub struct Daemon {
     gc_status: Mutex<HashMap<String, GcStatusHandle>>,
     /// Volumes with a `Gc` call waiting for a pass on request.
     gc_running: Mutex<std::collections::HashSet<String>>,
-    audit: Audit,
+    /// Volumes with a detach in flight (the detach's progress cell: a leaf,
+    /// registered once the detach holds the slot, review E S2). `status`,
+    /// `list` and `attached` answer from it instead of queueing behind the
+    /// detach, which holds the slot for up to its whole bound (review 55 S2).
+    detaching: Mutex<std::collections::HashSet<String>>,
+    /// Stall watchdogs started by detaches (tests: a retried detach starts its
+    /// own).
+    #[cfg(feature = "testsupport")]
+    watchdogs_started: std::sync::atomic::AtomicU64,
+    audit: Arc<Audit>,
+    /// The progress cell of each attach in flight, registered before the
+    /// attach takes the volume's slot (a leaf: `status` reads it while the
+    /// slot is held).
+    attach_progress: Mutex<HashMap<String, Arc<AttachProgress>>>,
     /// Set before a quiesce takes its snapshot: mutating calls are refused
     /// (cleared again when the quiesce fails without freezing anything).
-    quiescing: AtomicBool,
-    exiting: AtomicBool,
+    // `Arc`: an attach's cancel check (`BackendAttach::cancel`) reads both.
+    quiescing: Arc<AtomicBool>,
+    exiting: Arc<AtomicBool>,
     /// Where an exit request goes (the server's main loop). The exit never
     /// depends on a reply being written (M12a review M2).
     exit_tx: Mutex<Option<tokio::sync::mpsc::UnboundedSender<i32>>>,
+    /// How a backend id becomes a bucket client (`ConfigBackends` in
+    /// production). Declared before `bucket_runtime`: the clients go first.
+    backends: Arc<dyn BackendFactory>,
+    /// The bucket runtime, built at the first backend use and stopped last.
+    bucket_runtime: Arc<BucketRuntime>,
+    /// One plain thread per backend volume the startup recovers (it may wait
+    /// on the bucket, so it never runs before the socket is ready).
+    recover_threads: Mutex<Vec<std::thread::JoinHandle<()>>>,
+    /// Why a volume the startup could not attach stays detached (`status`
+    /// says "attach needed: ..."); cleared by a successful attach.
+    startup_notes: Mutex<HashMap<String, String>>,
 }
 
 impl std::fmt::Debug for Daemon {
@@ -110,7 +149,7 @@ impl std::fmt::Debug for Daemon {
 }
 
 /// How long a detach waits for a call to let go of the engine.
-const ENGINE_RELEASE_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+pub(crate) const ENGINE_RELEASE_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 
 fn err(code: ErrorCode, msg: impl Into<String>) -> CtlError {
     CtlError::new(code, msg)
@@ -119,29 +158,49 @@ fn err(code: ErrorCode, msg: impl Into<String>) -> CtlError {
 /// The control error for a stack failure.
 pub fn stack_error(e: &StackError) -> CtlError {
     let code = match e {
-        StackError::Attach(a) => match a {
-            AttachError::Downgrade | AttachError::BadMac | AttachError::KeyringRollback => {
-                ErrorCode::Downgrade
-            }
-            AttachError::WrongKmk | AttachError::WrongCredential => ErrorCode::WrongKmk,
-            AttachError::NeedCredential
-            | AttachError::ModeMismatch
-            | AttachError::Unsupported(_) => ErrorCode::Invalid,
-            AttachError::Format(_) => ErrorCode::Io,
-            _ => ErrorCode::Internal,
-        },
+        StackError::Attach(a) => attach_error_code(a),
         StackError::Rollback { .. } => ErrorCode::Rollback,
         StackError::Fork { .. } => ErrorCode::Fork,
         StackError::ForkUnverifiable { .. } => ErrorCode::ForkUnverifiable,
         StackError::JournalDamage => ErrorCode::JournalDamage,
         StackError::Invalid(_) => ErrorCode::Invalid,
-        StackError::Store(s) => store_code(s.kind()),
+        StackError::Store(s) | StackError::LocalCommit { source: s, .. } => store_code(s.kind()),
         StackError::Open(o) => match o {
             lunix_engine::OpenError::Config(_) => ErrorCode::Invalid,
             _ => ErrorCode::Io,
         },
     };
     err(code, e.to_string())
+}
+
+/// The control code of an attach check's refusal.
+pub(crate) fn attach_error_code(a: &AttachError) -> ErrorCode {
+    match a {
+        AttachError::Downgrade | AttachError::BadMac | AttachError::KeyringRollback => {
+            ErrorCode::Downgrade
+        }
+        AttachError::WrongKmk | AttachError::WrongCredential => ErrorCode::WrongKmk,
+        AttachError::NeedCredential | AttachError::ModeMismatch | AttachError::Unsupported(_) => {
+            ErrorCode::Invalid
+        }
+        AttachError::Format(_) => ErrorCode::Io,
+        _ => ErrorCode::Internal,
+    }
+}
+
+/// The engine's refusal of a pass while the index is lazy (its `why`). Only
+/// this refusal is a retry-later case: the other refusals of the collector
+/// (an abandoned pass, a safety rule) are not, and stay `io`.
+const GC_INDEX_LAZY: &str = "the index is lazy";
+
+/// The control error of a failed pass on request.
+fn gc_error(e: &lunix_iface::Error) -> CtlError {
+    match e {
+        lunix_iface::Error::Refused { why } if why.starts_with(GC_INDEX_LAZY) => {
+            err(ErrorCode::Busy, "gc: the index is still loading, ask again")
+        }
+        _ => err(store_code(e.kind()), format!("gc: {e}")),
+    }
 }
 
 fn store_code(k: ErrorKind) -> ErrorCode {
@@ -180,10 +239,38 @@ pub struct AttachOpts {
     credential: AttachCredential,
     on_journal_damage: Option<OnJournalDamage>,
     allow_unverifiable_fork: bool,
+    /// A volume with a bucket: how long to wait for a held lease or an
+    /// unreachable bucket.
+    wait: Option<Duration>,
+    /// `--wait` with no value: wait as long as the volume's own lease constants
+    /// say (`default_attach_wait`) when `wait` is not set.
+    wait_default: bool,
+    /// The operator asked for `--steal` or `--reclaim`: refused for a volume
+    /// with no backend.
+    lease_flag: bool,
+    /// A volume with a bucket: how the lease is taken.
+    lease_mode: LeaseMode,
 }
 
 impl AttachOpts {
+    /// What startup recovery attaches with: no wait, and a lease of this
+    /// host's own is taken back (`Reclaim`, never `Steal`; design S6).
+    fn startup(wait: Duration) -> Self {
+        Self {
+            wait: (!wait.is_zero()).then_some(wait),
+            lease_flag: false,
+            lease_mode: LeaseMode::Reclaim,
+            ..Self::default()
+        }
+    }
+
     fn from_request(a: Attach) -> Result<Self, CtlError> {
+        if a.steal && a.reclaim {
+            return Err(err(
+                ErrorCode::Invalid,
+                "--steal and --reclaim exclude each other",
+            ));
+        }
         let mut credential = AttachCredential::default();
         if let Some(c) = a.credential {
             credential.passphrase = c.passphrase;
@@ -205,6 +292,16 @@ impl AttachOpts {
                 JournalDamagePolicy::Refuse => OnJournalDamage::Refuse,
             }),
             allow_unverifiable_fork: a.allow_unverifiable_fork,
+            wait: a.wait_ms.map(Duration::from_millis),
+            wait_default: a.wait_default,
+            lease_flag: a.steal || a.reclaim,
+            lease_mode: if a.steal {
+                LeaseMode::Steal
+            } else if a.reclaim {
+                LeaseMode::Reclaim
+            } else {
+                LeaseMode::Normal
+            },
         })
     }
 }
@@ -371,17 +468,45 @@ impl Daemon {
             .iter()
             .map(|e| (e.name.clone(), Arc::new(Mutex::new(Slot::Detached))))
             .collect();
+        let bucket_runtime = Arc::new(BucketRuntime::new(cfg.remote.s3_threads));
+        let backends: Arc<dyn BackendFactory> =
+            Arc::new(ConfigBackends::new(&cfg, Arc::clone(&bucket_runtime)));
         Ok(Self {
-            audit: Audit::new(cfg.audit_log()),
+            audit: Arc::new(Audit::new(cfg.audit_log())),
+            attach_progress: Mutex::new(HashMap::new()),
             cfg,
             registry: Mutex::new(registry),
             slots: Mutex::new(slots),
             gc_status: Mutex::new(HashMap::new()),
             gc_running: Mutex::new(std::collections::HashSet::new()),
-            quiescing: AtomicBool::new(false),
-            exiting: AtomicBool::new(false),
+            detaching: Mutex::new(std::collections::HashSet::new()),
+            #[cfg(feature = "testsupport")]
+            watchdogs_started: std::sync::atomic::AtomicU64::new(0),
+            quiescing: Arc::new(AtomicBool::new(false)),
+            exiting: Arc::new(AtomicBool::new(false)),
             exit_tx: Mutex::new(None),
+            backends,
+            bucket_runtime,
+            recover_threads: Mutex::new(Vec::new()),
+            startup_notes: Mutex::new(HashMap::new()),
         })
+    }
+
+    /// The backend factory.
+    pub fn backends(&self) -> &Arc<dyn BackendFactory> {
+        &self.backends
+    }
+
+    /// The bucket runtime (not built until a backend is first used).
+    pub fn bucket_runtime(&self) -> &Arc<BucketRuntime> {
+        &self.bucket_runtime
+    }
+
+    /// Replaces the backend factory (tests run the flow over the fault store).
+    #[must_use]
+    pub fn with_backend_factory(mut self, f: Arc<dyn BackendFactory>) -> Self {
+        self.backends = f;
+        self
     }
 
     /// Where exit requests go (the server's main loop).
@@ -452,6 +577,20 @@ impl Daemon {
         drop(stack);
     }
 
+    /// What `attach --wait` with no value waits for `name` (the volume's own
+    /// lease constants). A volume that cannot be read answers with the default
+    /// constants: the attach itself fails at once with the real reason.
+    pub fn attach_default_wait(&self, name: &str) -> Duration {
+        let json = self
+            .entry(name)
+            .ok()
+            .and_then(|e| volume_json_unlocked(Path::new(&e.directory)).ok());
+        let config = json.map_or_else(lunix_sync::lease::LeaseConfig::default, |j| {
+            crate::stack::lease_config(&j)
+        });
+        crate::stack::default_attach_wait(&config)
+    }
+
     fn entry(&self, name: &str) -> Result<RegistryEntry, CtlError> {
         lock(&self.registry)
             .find(name)
@@ -466,7 +605,7 @@ impl Daemon {
         let audit_req = mutating.then(|| req.clone());
         // An override is audited before it can take effect, so a crash during
         // the attach still leaves the line (M12a re-review nit).
-        if matches!(&req, Request::Attach(a) if a.allow_unverifiable_fork) {
+        if mutating && !crate::audit::overrides(&req).is_empty() {
             self.audit.record_intent(peer, &req);
         }
         let (res, after) = if self.exiting.load(Ordering::Acquire) {
@@ -513,6 +652,10 @@ impl Daemon {
             Request::QuiesceAll => return self.quiesce_all(),
             Request::Gc(g) => self.gc(&g),
             Request::GcStatus(p) => self.gc_status(&p),
+            Request::BackendAdd(a) => self.backend_add(a),
+            Request::BackendList(p) => self.backend_list(&p),
+            Request::VolumeImport(i) => self.volume_import(i),
+            Request::Mode(m) => self.mode(&m),
         };
         (res, After::Continue)
     }
@@ -624,9 +767,31 @@ impl Daemon {
         let mut volumes = Vec::with_capacity(entries.len());
         for e in entries {
             let slot = self.slot(&e.name);
-            let g = lock(&slot);
+            // An attach or a detach holds the slot for its whole wait: such a volume is
+            // read from its files like a detached one, so one waiting attach
+            // never blocks `list` for the others (as `status` does).
+            let g = match slot.try_lock() {
+                Ok(g) => g,
+                Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    if self.is_detaching(&e.name) || self.attach_progress_of(&e.name).is_some() {
+                        if let Ok(p) = peek(Path::new(&e.directory)) {
+                            volumes.push(VolumeSummary {
+                                name: e.name,
+                                uuid: e.uuid,
+                                dir: e.directory,
+                                size_bytes: p.size,
+                                mode: VolumeMode::from(p.desc.crypto_mode),
+                                device: None,
+                            });
+                        }
+                        continue;
+                    }
+                    lock(&slot)
+                }
+            };
             let (size, mode, device) = match &*g {
-                Slot::Attached(l) => (
+                Slot::Attached(l) | Slot::Detaching(l) => (
                     l.stack.engine.size_bytes(),
                     l.stack.desc.crypto_mode,
                     self.device_path(&e.name, l),
@@ -663,10 +828,88 @@ impl Daemon {
         })
     }
 
+    /// The body of a volume that is not attached: from the files on disk
+    /// (`orphan` is the id of a device a failed start left in the kernel,
+    /// `attaching` the state of an attach in progress).
+    fn status_unattached(
+        e: &RegistryEntry,
+        name: &str,
+        orphan: Option<u32>,
+        attaching: Option<VolumeState>,
+    ) -> Result<VolumeStatusBody, CtlError> {
+        let dir = Path::new(&e.directory);
+        let pk = peek(dir)?;
+        let floor = read_pins_unlocked(dir)
+            .map_err(|x| stack_error(&x))?
+            .and_then(|f| f.floor);
+        Ok(VolumeStatusBody {
+            name: name.to_owned(),
+            uuid: e.uuid.clone(),
+            // A device left in the kernel after a failed start: not
+            // attached, not usable until a restart recovers it.
+            state: match (attaching, orphan) {
+                (Some(state), _) => state,
+                (None, Some(_)) => VolumeState::ReadOnly,
+                (None, None) => VolumeState::Detached,
+            },
+            size_bytes: pk.size,
+            chunk_size: pk.desc.chunk_size,
+            mode: pk.desc.crypto_mode.into(),
+            device: orphan.map(|id| format!("/dev/ublkb{id}")),
+            stats: Default::default(),
+            space: SpaceFigures::default(),
+            throttle: ThrottleStatus::default(),
+            journal_used: 0,
+            journal_capacity: 0,
+            journal_marks_written: 0,
+            journal_marks_skipped: 0,
+            write_path: WritePathStatus::default(),
+            locked_bytes: 0,
+            last_commit_seq: pk.tip.map_or(0, |t| t.0),
+            last_commit_ms: None,
+            dedup_ratio: None,
+            compression_ratio: None,
+            rollback_floor: Self::floor_view(floor),
+            backend: None,
+        })
+    }
+
     fn status(&self, p: &NameParam) -> Result<Response, CtlError> {
-        let e = self.entry(&p.name)?;
+        let e = match self.entry(&p.name) {
+            Ok(e) => e,
+            // A volume being imported has no registry entry yet.
+            Err(not_found) => {
+                return match self.importing_status(&p.name) {
+                    Some(body) => Ok(Response::VolumeStatus(Box::new(body))),
+                    None => Err(not_found),
+                };
+            }
+        };
         let slot = self.slot(&p.name);
-        let g = lock(&slot);
+        // An attach holds the slot for as long as it waits for a lease or a
+        // bucket: `status` answers from its progress cell instead of queueing
+        // behind it (design 3.4).
+        let g = match slot.try_lock() {
+            Ok(g) => g,
+            Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) if self.is_detaching(&p.name) => {
+                // Checked first: an attach queued behind the detach has
+                // registered its cell too, but the detach is what holds the slot.
+                let state = VolumeState::Detaching;
+                let body = Self::status_unattached(&e, &p.name, None, Some(state))?;
+                return Ok(Response::VolumeStatus(Box::new(body)));
+            }
+            Err(std::sync::TryLockError::WouldBlock) => match self.attach_progress_of(&p.name) {
+                Some(cell) => {
+                    let state = Self::progress_state(&cell);
+                    let body = Self::status_unattached(&e, &p.name, None, Some(state))?;
+                    return Ok(Response::VolumeStatus(Box::new(body)));
+                }
+                None => lock(&slot),
+            },
+        };
+        let mut g = g;
+        self.settle(&p.name, &mut g);
         let body = match &*g {
             Slot::Attached(l) => {
                 let s = &l.stack;
@@ -754,66 +997,174 @@ impl Daemon {
                     compression_ratio: ratio(stats.stored_ulen, stats.stored_clen),
                     stats,
                     rollback_floor: Self::floor_view(s.store.rollback_floor().ok().flatten()),
+                    backend: crate::stack::backend_status(s),
                 }
             }
-            Slot::Detached | Slot::Orphan { .. } => {
-                let dir = Path::new(&e.directory);
-                let pk = peek(dir)?;
-                let floor = read_pins_unlocked(dir)
-                    .map_err(|x| stack_error(&x))?
-                    .and_then(|f| f.floor);
-                let orphan = match &*g {
-                    Slot::Orphan { dev_id, .. } => Some(*dev_id),
-                    _ => None,
-                };
-                VolumeStatusBody {
-                    name: p.name.clone(),
-                    uuid: e.uuid,
-                    // A device left in the kernel after a failed start: not
-                    // attached, not usable until a restart recovers it.
-                    state: if orphan.is_some() {
-                        VolumeState::ReadOnly
-                    } else {
-                        VolumeState::Detached
-                    },
-                    size_bytes: pk.size,
-                    chunk_size: pk.desc.chunk_size,
-                    mode: pk.desc.crypto_mode.into(),
-                    device: orphan.map(|id| format!("/dev/ublkb{id}")),
-                    stats: Default::default(),
-                    space: SpaceFigures::default(),
-                    throttle: ThrottleStatus::default(),
-                    journal_used: 0,
-                    journal_capacity: 0,
-                    journal_marks_written: 0,
-                    journal_marks_skipped: 0,
-                    write_path: WritePathStatus::default(),
-                    locked_bytes: 0,
-                    last_commit_seq: pk.tip.map_or(0, |t| t.0),
-                    last_commit_ms: None,
-                    dedup_ratio: None,
-                    compression_ratio: None,
-                    rollback_floor: Self::floor_view(floor),
+            Slot::Detached => {
+                let mut body = Self::status_unattached(&e, &p.name, None, None)?;
+                if let Some(note) = lock(&self.startup_notes).get(&p.name) {
+                    // The lease has no state here: the note is its own field
+                    // (review 55, deviation 3).
+                    body.backend = Some(BackendStatus {
+                        attach_note: Some(note.clone()),
+                        ..BackendStatus::default()
+                    });
                 }
+                body
             }
+            Slot::Orphan { dev_id, .. } => {
+                Self::status_unattached(&e, &p.name, Some(*dev_id), None)?
+            }
+            Slot::Detaching(l) => Self::status_unattached(
+                &e,
+                &p.name,
+                l.device.dev_id(),
+                Some(VolumeState::Detaching),
+            )?,
         };
         Ok(Response::VolumeStatus(Box::new(body)))
     }
 
     // ------------------------------------------------------------ attach
 
+    /// What `status` says of a long call from its cell.
+    fn progress_state(cell: &AttachProgress) -> VolumeState {
+        let (step, waited) = cell.snapshot();
+        let step = step.name().to_owned();
+        match cell.kind() {
+            ProgressKind::Attach => VolumeState::Attaching {
+                step,
+                waited_ms: u64::try_from(waited.as_millis()).unwrap_or(u64::MAX),
+            },
+            ProgressKind::Add => VolumeState::Adding { step },
+            ProgressKind::Import => VolumeState::Importing { step },
+        }
+    }
+
+    /// True while a detach of `name` is in flight.
+    fn is_detaching(&self, name: &str) -> bool {
+        lock(&self.detaching).contains(name)
+    }
+
+    /// The progress cell of the attach running on `name`, if one is.
+    fn attach_progress_of(&self, name: &str) -> Option<Arc<AttachProgress>> {
+        lock(&self.attach_progress).get(name).cloned()
+    }
+
+    /// Registers the progress cell of an attach of `name` (a control call or
+    /// the startup recovery): `status` and `list` answer from it while the
+    /// attach holds the slot, and a quiesce cancels it. The guard removes it.
+    ///
+    /// # Errors
+    /// `Busy` when an attach of `name` is already registered.
+    fn register_progress<'a>(
+        &'a self,
+        name: &'a str,
+    ) -> Result<(Arc<AttachProgress>, ProgressGuard<'a>), CtlError> {
+        self.register_progress_of(name, ProgressKind::Attach)
+    }
+
+    /// [`register_progress`](Self::register_progress) for a long call of
+    /// `kind` (an attach, a backend add, an import): one cell per volume. A
+    /// quiesce raises the cell's cancel flag; an import never reads it (it is
+    /// resumable, and runs to its end or to the exit).
+    ///
+    /// # Errors
+    /// `Busy` when a long call of `name` is already registered.
+    fn register_progress_of<'a>(
+        &'a self,
+        name: &'a str,
+        kind: ProgressKind,
+    ) -> Result<(Arc<AttachProgress>, ProgressGuard<'a>), CtlError> {
+        let mut cells = lock(&self.attach_progress);
+        if cells.contains_key(name) {
+            return Err(err(
+                ErrorCode::Busy,
+                format!("a long call of {name} is already running"),
+            ));
+        }
+        let cell = Arc::new(AttachProgress::of(kind));
+        cells.insert(name.to_owned(), Arc::clone(&cell));
+        Ok((
+            cell,
+            ProgressGuard {
+                cells: &self.attach_progress,
+                name,
+            },
+        ))
+    }
+
+    /// Asks every attach in flight to stop at its next slice boundary.
+    fn cancel_attaches(&self) {
+        for cell in lock(&self.attach_progress).values() {
+            cell.cancel();
+        }
+    }
+
+    /// What `attach_backend` is given for `name`: the open's settings, the
+    /// lease's owner, constants, proof and audit, the waits and the cell.
+    fn backend_attach(
+        &self,
+        name: &str,
+        open: OpenParams,
+        probe: crate::stack::VolumeProbe,
+        mode: LeaseMode,
+        wait: Option<Duration>,
+        progress: &Arc<AttachProgress>,
+    ) -> Result<BackendAttach, CtlError> {
+        let voldir = open.voldir.clone();
+        let lease = LeaseSetup {
+            owner: lunix_sync::lease::Owner {
+                host: lease_host()?,
+                cluster: String::new(),
+            },
+            config: crate::stack::lease_config(&probe.json),
+            own: Arc::new(lunix_sync::lease::FsLeaseOwn::new(&voldir)),
+            audit: Arc::new(LeaseAudit(Arc::clone(&self.audit))),
+        };
+        tracing::debug!(volume = name, "attach with a bucket");
+        let mut a = BackendAttach::new(open, probe, Arc::clone(&self.backends), lease);
+        a.mode = mode;
+        a.wait = wait;
+        a.poll = self.cfg.remote.attach_poll;
+        a.gc = self.cfg.remote.gc;
+        a.detach = DetachSettings::from_config(&self.cfg);
+        a.evict = crate::stack::EvictSettings::from_config(&self.cfg);
+        a.drain_bound = self.cfg.remote.detach_publish_timeout;
+        a.progress = Arc::clone(progress);
+        a.events = Arc::new(DriverEvents(Arc::clone(&self.audit)));
+        // A quiesce or an exit ends every attach at its next slice, whether
+        // or not its cell is registered (`cancel_attaches` reaches only the
+        // registered ones).
+        let (quiescing, exiting) = (Arc::clone(&self.quiescing), Arc::clone(&self.exiting));
+        a.cancel =
+            Arc::new(move || quiescing.load(Ordering::Acquire) || exiting.load(Ordering::Acquire));
+        Ok(a)
+    }
+
     fn attach(&self, a: Attach) -> Result<Response, CtlError> {
+        // Answered before any I/O (M1): no lease waiver exists in phase 2.
+        if a.floor_override {
+            return Err(err(ErrorCode::Unsupported, unsupported::FLOOR_OVERRIDE));
+        }
         let e = self.entry(&a.name)?;
         let name = a.name.clone();
         let opts = AttachOpts::from_request(a)?;
+        // Registered before the slot is taken: `status` finds the cell
+        // whenever it finds the slot held by this attach.
+        let (progress, _registered) = self.register_progress(&name)?;
         let slot = self.slot(&name);
         let mut g = lock(&slot);
         if self.quiescing.load(Ordering::Acquire) {
             return Err(err(ErrorCode::Busy, "a quiesce of every device is running"));
         }
+        self.settle(&name, &mut g);
         match &*g {
             Slot::Attached(_) => {
                 return Err(err(ErrorCode::Busy, format!("{name} is already attached")));
+            }
+            Slot::Detaching(_) => {
+                return Err(err(ErrorCode::Busy, format!("{name} is detaching")));
             }
             Slot::Orphan { dev_id, why } => {
                 return Err(err(
@@ -823,8 +1174,8 @@ impl Daemon {
             }
             Slot::Detached => {}
         }
-        match self.bring_up(&name, Path::new(&e.directory), opts) {
-            Ok((live, recovered, first_attach)) => {
+        match self.bring_up(&name, Path::new(&e.directory), opts, &progress) {
+            Ok((live, recovered, first_attach, report)) => {
                 let (queues, depth) = live.device.geometry();
                 let resp = Attached {
                     device: self.device_path(&name, &live).unwrap_or_default(),
@@ -833,6 +1184,10 @@ impl Daemon {
                     depth,
                     recovered,
                     first_attach,
+                    lease_epoch: report.as_ref().map(|r| r.lease_epoch),
+                    case: report.as_ref().map(|r| r.case),
+                    set_aside_bytes: report.as_ref().map_or(0, |r| r.set_aside_bytes),
+                    rounds: report.as_ref().map_or(0, |r| r.rounds),
                 };
                 tracing::info!(
                     volume = %name,
@@ -840,6 +1195,7 @@ impl Daemon {
                     "attached; queue and journal I/O memory locked"
                 );
                 self.note_engine(&name, &live);
+                lock(&self.startup_notes).remove(&name);
                 *g = Slot::Attached(Box::new(live));
                 Ok(Response::Attached(resp))
             }
@@ -854,6 +1210,32 @@ impl Daemon {
         }
     }
 
+    /// The open's settings from the daemon's configuration, for an attach or
+    /// an add on a detached volume (the caller adds the credential and the
+    /// per-call options).
+    fn tuned_params(&self, voldir: &Path, queues: u16) -> OpenParams {
+        let mut op = OpenParams::new(voldir.to_path_buf(), queues);
+        op.on_journal_damage = self.cfg.on_journal_damage;
+        op.lock_memory = self.cfg.harden;
+        op.destage_workers = self.cfg.destage_workers;
+        op.journal_resident_max = self.cfg.journal_resident_max;
+        op.cut_target = self.cfg.cut_target;
+        op.full_timeout = self.cfg.full_timeout;
+        op.throttle = self.cfg.throttle;
+        op.gc_pressure_rate_factor = self.cfg.gc_pressure_rate_factor;
+        op.gc_condemn_on_cut = self.cfg.gc_condemn_on_cut;
+        op.gc_pressure_grace = self.cfg.gc_pressure_grace;
+        op.gc_resolve_batch = self.cfg.gc_resolve_batch;
+        op.gc_mark_mem = self.cfg.gc_mark_mem;
+        op.gc_index_cross_check = self.cfg.gc_index_cross_check;
+        op.gc_fast_recheck = if self.cfg.gc_fast_recheck {
+            FastRecheck::On(self.cfg.gc_fast_recheck_delay)
+        } else {
+            FastRecheck::Off
+        };
+        op
+    }
+
     /// Opens the volume and puts a device in front of it (create or recover).
     /// Returns the live volume, whether the device was recovered, and whether
     /// this host had no floor (`first_attach`).
@@ -862,7 +1244,8 @@ impl Daemon {
         name: &str,
         voldir: &Path,
         o: AttachOpts,
-    ) -> Result<(Live, bool, bool), Failed> {
+        progress: &Arc<AttachProgress>,
+    ) -> Result<(Live, bool, bool, Option<BackendReport>), Failed> {
         let started_at = Instant::now();
         let record = device_record_unlocked(voldir)
             .filter(|r| current_boot_id().is_ok_and(|b| b == r.boot_id));
@@ -948,28 +1331,15 @@ impl Daemon {
                 ),
             )));
         }
-        let mut op = OpenParams::new(voldir.to_path_buf(), queues);
+        progress.set_step(AttachStep::Probe);
+        let probe =
+            probe_volume(voldir, &o.credential).map_err(|e| Failed::Plain(stack_error(&e)))?;
+        let mut op = self.tuned_params(voldir, queues);
+        op.unlocked = Some(probe.unlocked.clone());
         op.credential = o.credential;
         op.max_io_buf_bytes = Some(max_buf);
         op.on_journal_damage = o.on_journal_damage.unwrap_or(self.cfg.on_journal_damage);
-        op.lock_memory = self.cfg.harden;
-        op.destage_workers = self.cfg.destage_workers;
-        op.journal_resident_max = self.cfg.journal_resident_max;
-        op.cut_target = self.cfg.cut_target;
         op.allow_unverifiable_fork = o.allow_unverifiable_fork;
-        op.full_timeout = self.cfg.full_timeout;
-        op.throttle = self.cfg.throttle;
-        op.gc_pressure_rate_factor = self.cfg.gc_pressure_rate_factor;
-        op.gc_condemn_on_cut = self.cfg.gc_condemn_on_cut;
-        op.gc_pressure_grace = self.cfg.gc_pressure_grace;
-        op.gc_resolve_batch = self.cfg.gc_resolve_batch;
-        op.gc_mark_mem = self.cfg.gc_mark_mem;
-        op.gc_index_cross_check = self.cfg.gc_index_cross_check;
-        op.gc_fast_recheck = if self.cfg.gc_fast_recheck {
-            FastRecheck::On(self.cfg.gc_fast_recheck_delay)
-        } else {
-            FastRecheck::Off
-        };
         if self.cfg.gc_pressure_grace.is_some() && !self.cfg.gc_fast_recheck {
             tracing::warn!(
                 volume = name,
@@ -982,7 +1352,34 @@ impl Daemon {
                 "attach with the operator override allow_unverifiable_fork (audited)"
             );
         }
-        let stack = open_volume(op).map_err(|e| Failed::Plain(stack_error(&e)))?;
+        let (stack, report) = if probe.backend.is_some() {
+            let wait = o.wait.or_else(|| {
+                o.wait_default.then(|| {
+                    crate::stack::default_attach_wait(&crate::stack::lease_config(&probe.json))
+                })
+            });
+            let request = self
+                .backend_attach(name, op, probe, o.lease_mode, wait, progress)
+                .map_err(Failed::Plain)?;
+            let attached = attach_backend(request).map_err(|e| Failed::Plain(e.ctl()))?;
+            let report = BackendReport {
+                lease_epoch: attached.lease_epoch,
+                case: attach_case(attached.case),
+                set_aside_bytes: attached.set_aside_bytes,
+                rounds: attached.rounds,
+            };
+            (attached.stack, Some(report))
+        } else {
+            if o.lease_flag {
+                return Err(Failed::Plain(err(
+                    ErrorCode::Invalid,
+                    "--steal and --reclaim need a volume with a backend",
+                )));
+            }
+            progress.set_step(AttachStep::Open);
+            let stack = open_volume(op).map_err(|e| Failed::Plain(stack_error(&e)))?;
+            (stack, None)
+        };
         // LOCK is held and the credential passed: now a DEAD device of this
         // volume may be deleted (M10 re-review R4).
         if let Some(r) = dead_own {
@@ -1000,27 +1397,52 @@ impl Daemon {
             swept_segments = rep.sweep.deleted_segments.len(),
             "volume opened"
         );
+        // A backend volume's engine quiesce must outlast the whole detach
+        // (the explicit value was validated at load): the watchdog fires
+        // first on a bucket that stopped answering only past that bound.
+        let timeouts = Timeouts {
+            engine: self
+                .cfg
+                .remote
+                .engine_timeout_for(stack.remote.is_some())
+                .map_err(|why| Failed::Plain(err(ErrorCode::Invalid, why)))?,
+            ..Timeouts::default()
+        };
         let dp = DeviceParams {
             queues,
             depth,
             max_io_buf_bytes: max_buf,
             chunk_bytes: stack.desc.chunk_size,
             cpus,
-            timeouts: Timeouts::default(),
+            timeouts,
         };
+        // A backend volume's device gets the decorator whose quiesce stops
+        // the remote half around the final cut; a local volume the engine.
+        let block: Arc<dyn BlockEngine> = match &stack.remote {
+            Some(r) => Arc::new(RemoteEngine::new(Arc::clone(&stack.engine), r.shared())),
+            None => stack.engine.clone(),
+        };
+        progress.set_step(AttachStep::Device);
         let started = match self.cfg.device {
-            DeviceKind::Ublk => start_ublk(&stack.engine, &stack.store, &dp),
-            DeviceKind::None => {
-                NullDevice::start(Arc::clone(&stack.engine), voldir, &dp).map(|d| Started {
-                    device: Device::Null(d),
-                    recovered: false,
-                })
-            }
+            DeviceKind::Ublk => start_ublk(block, &stack.store, &dp),
+            DeviceKind::None => NullDevice::start(block, voldir, &dp).map(|d| Started {
+                device: Device::Null(d),
+                recovered: false,
+            }),
         };
         let Started { device, recovered } = match started {
             Ok(s) => s,
             Err(e) => {
                 let ctl = device_error(&e);
+                // `attach_completed` was written when the stack came up: a
+                // failure after it ends the attach's lines the same way.
+                if report.is_some() {
+                    crate::stack::EventSink::event(
+                        &DriverEvents(Arc::clone(&self.audit)),
+                        "attach_failed",
+                        serde_json::json!({"why": ctl.message}),
+                    );
+                }
                 if let DeviceError::Ublk(u) = &e {
                     if let Some(id) = u.dev_id() {
                         if kernel_has_device(id) {
@@ -1061,6 +1483,7 @@ impl Daemon {
             },
             recovered,
             first_attach,
+            report,
         ))
     }
 
@@ -1092,17 +1515,98 @@ impl Daemon {
 
     // ------------------------------------------------------------ detach
 
-    fn detach(&self, p: &NameParam) -> Result<Response, CtlError> {
+    fn detach(&self, p: &Detach) -> Result<Response, CtlError> {
         self.entry(&p.name)?;
         let slot = self.slot(&p.name);
         let mut g = lock(&slot);
-        let Slot::Attached(live) = &*g else {
-            return Err(err(
-                ErrorCode::Invalid,
-                format!("{} is not attached", p.name),
-            ));
+        // The detach's progress cell, registered under the slot guard and no
+        // earlier (review E S2): a detach queued behind an attach that holds
+        // the slot is not "detaching" yet, so `status` answers from the
+        // attach's cell. It is dropped before the guard. `status` answers
+        // `Detaching` from it while the detach holds the slot.
+        let Some(_in_flight) = Running::enter(&self.detaching, &p.name) else {
+            return Err(err(ErrorCode::Busy, format!("{} is detaching", p.name)));
         };
-        let res = live.device.detach(self.cfg.detach_busy_retry);
+        self.settle(&p.name, &mut g);
+        let live = match &*g {
+            Slot::Attached(live) => live,
+            Slot::Detaching(_) => {
+                return Err(err(ErrorCode::Busy, format!("{} is detaching", p.name)));
+            }
+            _ => {
+                return Err(err(
+                    ErrorCode::Invalid,
+                    format!("{} is not attached", p.name),
+                ));
+            }
+        };
+        let shared = live.stack.remote.as_ref().map(Remote::shared);
+        // A volume that got a live `backend add` keeps its lease and its
+        // publisher in `stack.add` and has no remote half: it is not a local
+        // volume, and the detach below drains none of it (review E M1).
+        let live_add = shared.is_none() && live.stack.add.is_finished();
+        let mut res = match &shared {
+            // A volume with a bucket: the mode cell is set once the stop got
+            // through and never before (S2), and a watchdog fails parked
+            // writes while the queues drain (S5).
+            Some(sh) => {
+                let dog = Mutex::new(None);
+                let mode = DetachMode::Detach {
+                    publish_bound: (!p.no_wait).then_some(self.cfg.remote.detach_publish_timeout),
+                    release: p.release && !p.no_wait,
+                };
+                let r = live
+                    .device
+                    .detach_after_stop(self.cfg.detach_busy_retry, &|| {
+                        sh.set_mode(mode);
+                        *lock(&dog) = match StallWatchdog::for_stack(&live.stack, sh) {
+                            Ok(d) => {
+                                #[cfg(feature = "testsupport")]
+                                self.watchdogs_started.fetch_add(1, Ordering::SeqCst);
+                                Some(d)
+                            }
+                            Err(e) => {
+                                tracing::warn!(volume = %p.name, error = %e, "the stall watchdog did not start: parked writes are not failed during this detach");
+                                None
+                            }
+                        };
+                    });
+                // The detach returned (or gave up): stop the probe.
+                if let Some(d) = lock(&dog).take() {
+                    d.stop();
+                }
+                r
+            }
+            None => live.device.detach(self.cfg.detach_busy_retry),
+        };
+        // The engine's quiesce passed its watchdog (design 3.5, M5). One
+        // compare-exchange decides who wins against the helper's release
+        // (S3): when the watchdog wins nothing releases; when the helper had
+        // already started the release, its own answer is the real outcome and
+        // is waited for (the release cap), never reported as "left to expire".
+        let mut release_in_flight = false;
+        // What the detach answered once the helper ended (known even when the
+        // device then fails to finish).
+        let mut known_outcome: Option<DetachBody> = None;
+        if let (
+            Err(DeviceError::Ublk(UblkError::Timeout {
+                op: "engine quiesce",
+                ..
+            })),
+            Some(sh),
+        ) = (&res, &shared)
+        {
+            if sh.abandon() == Abandon::ReleaseInFlight {
+                if sh.wait_finished(sh.release_cap()) {
+                    known_outcome = sh.peek_outcome();
+                    // The helper ended: the device finishes as after a plain
+                    // detach (the quiesce answers at once now).
+                    res = live.device.detach(self.cfg.detach_busy_retry);
+                } else {
+                    release_in_flight = true;
+                }
+            }
+        }
         let gone = match &res {
             Ok(()) => true,
             Err(DeviceError::Busy) => {
@@ -1111,31 +1615,138 @@ impl Daemon {
                     "the device is busy (mounted or open); nothing changed",
                 ))
             }
+            // The engine's quiesce passed its watchdog: the helper thread
+            // still runs, may still publish and never releases. The slot
+            // is kept, terminal, until the helper ends.
+            Err(DeviceError::Ublk(UblkError::Timeout {
+                op: "engine quiesce",
+                ..
+            })) => {
+                let Slot::Attached(live) = std::mem::take(&mut *g) else {
+                    return Err(err(ErrorCode::Internal, "slot changed"));
+                };
+                *g = Slot::Detaching(live);
+                if release_in_flight {
+                    tracing::error!(volume = %p.name, "the engine did not stop within its watchdog while the lease release was in flight; the detach goes on in the background");
+                    return Err(err(
+                        ErrorCode::Busy,
+                        "the engine did not stop in time: the volume is detaching in the background and its lease release is still in flight (status shows the volume when it ends)",
+                    ));
+                }
+                if let Some(body) = &known_outcome {
+                    // The helper had answered before this second timeout: the
+                    // real outcome is known and is reported, not "left to
+                    // expire" (review E S6).
+                    tracing::error!(volume = %p.name, "the device did not finish after the detach had answered; the detach goes on in the background");
+                    return Err(err(
+                        ErrorCode::Busy,
+                        format!(
+                            "the device did not finish in time after the detach answered ({}): the volume is detaching in the background (status shows the volume when it ends)",
+                            outcome_text(body)
+                        ),
+                    ));
+                }
+                tracing::error!(volume = %p.name, "the engine did not stop within its watchdog; the detach goes on in the background and the lease is left to expire");
+                return Err(err(
+                    ErrorCode::Busy,
+                    "the engine did not stop in time: the volume is detaching in the background and the lease is left to expire",
+                ));
+            }
             // The final commit failed but the device was deleted.
             Err(DeviceError::Ublk(UblkError::Engine(_)) | DeviceError::Engine(_)) => true,
             Err(_) => false,
         };
         if !gone {
+            // A detach that failed after the stop (a drain timeout) leaves the
+            // mode cell at `Quiesce`: a SIGTERM after it is not a handoff and
+            // never releases, and the retry sets its own mode (review E S1).
+            if let Some(sh) = &shared {
+                sh.set_mode(DetachMode::Quiesce);
+            }
             // The layer knows whether TRY_STOP_DEV got through; the quiesce
             // asks it (Device::needs_quiesce), not this error.
             let e = res.err().map(|e| device_error(&e));
             return Err(e.unwrap_or_else(|| err(ErrorCode::Internal, "detach failed")));
         }
+        let outcome = match &shared {
+            Some(sh) => Some(
+                // Written by the thread that ran the quiesce before the device
+                // returned; absent only when the detach never reached it.
+                sh.take_outcome()
+                    .unwrap_or_else(|| DetachBody::LeftToExpire {
+                        reason: "the detach left no answer: not released".to_owned(),
+                        unpublished_bytes: u64::MAX,
+                    }),
+            ),
+            // The local detach cut the journal, but nothing of a live add was
+            // drained or released: its lease is left to expire (no release,
+            // ever, without the proof) and its publisher stops with the
+            // stack. `None` is a local volume's answer.
+            None if live_add => Some(live_add_outcome(&live.stack)),
+            None => None,
+        };
         let Slot::Attached(live) = std::mem::take(&mut *g) else {
             return Err(err(ErrorCode::Internal, "slot changed"));
         };
+        Self::finish_detach(&p.name, *live, &self.gc_status);
+        match res {
+            Ok(()) => Ok(Response::Detached { outcome }),
+            // A volume with a bucket answers with what the detach did, also
+            // when the final cut failed (the body says so).
+            Err(_) if outcome.is_some() => Ok(Response::Detached { outcome }),
+            Err(e) => Err(device_error(&e)),
+        }
+    }
+
+    /// What follows a detach that deleted the device: the link, the device
+    /// record, the status handle, then the stack (`LOCK` is free when the
+    /// call returns).
+    fn finish_detach(name: &str, live: Live, gc_status: &Mutex<HashMap<String, GcStatusHandle>>) {
         if let Some(l) = &live.link {
             Self::remove_link(l);
         }
         if let Err(e) = live.stack.store.clear_device_record() {
-            tracing::warn!(volume = %p.name, error = %e, "state/device not removed (the next start sees the device gone and clears it)");
+            tracing::warn!(volume = %name, error = %e, "state/device not removed (the next start sees the device gone and clears it)");
         }
-        lock(&self.gc_status).remove(&p.name);
-        Self::release(&p.name, *live);
-        match res {
-            Ok(()) => Ok(Response::Detached),
-            Err(e) => Err(device_error(&e)),
+        lock(gc_status).remove(name);
+        Self::release(name, live);
+    }
+
+    /// Frees a `Detaching` slot whose helper thread ended: the device is
+    /// deleted (the quiesce answers at once now) and the stack released.
+    /// Called by every call that takes the slot; a helper still running
+    /// leaves the slot as it is.
+    fn settle(&self, name: &str, g: &mut Slot) {
+        let Slot::Detaching(live) = &*g else {
+            return;
+        };
+        let finished = live
+            .stack
+            .remote
+            .as_ref()
+            .is_none_or(|r| r.shared().detach_finished());
+        if !finished {
+            return;
         }
+        match live.device.detach(self.cfg.detach_busy_retry) {
+            Ok(()) | Err(DeviceError::Engine(_) | DeviceError::Ublk(UblkError::Engine(_))) => {}
+            Err(e) => {
+                tracing::warn!(volume = %name, error = %e, "the detaching volume could not be finished yet");
+                return;
+            }
+        }
+        let Slot::Detaching(live) = std::mem::take(g) else {
+            return;
+        };
+        // The answer of a detach nobody waited for: the only record of how it
+        // ended (released, left to expire, fenced).
+        let outcome = live
+            .stack
+            .remote
+            .as_ref()
+            .and_then(|r| r.shared().take_outcome());
+        tracing::info!(volume = %name, ?outcome, "the background detach ended; the volume is free");
+        Self::finish_detach(name, *live, &self.gc_status);
     }
 
     // ------------------------------------------------------------ resize, space
@@ -1286,6 +1897,7 @@ impl Daemon {
                     figures: SpaceFigures::from(&st.space.snapshot()),
                 }))
             }
+            Slot::Detaching(_) => Err(err(ErrorCode::Busy, format!("{} is detaching", s.name))),
             Slot::Detached | Slot::Orphan { .. } => {
                 let path = Path::new(&e.directory).join(lpath::volume_json());
                 let text = std::fs::read_to_string(&path)
@@ -1320,11 +1932,53 @@ impl Daemon {
     /// non-dry call per volume at a time: a second one answers `Busy`.
     fn gc(&self, g: &GcRequest) -> Result<Response, CtlError> {
         self.entry(&g.name)?;
-        let (engine, borrows) = {
+        let (engine, borrows, remote) = {
             let slot = self.slot(&g.name);
             let guard = lock(&slot);
             match &*guard {
-                Slot::Attached(l) => (Arc::clone(&l.stack.engine), Arc::clone(&l.stack.borrows)),
+                Slot::Attached(l) => {
+                    let s = &l.stack;
+                    // A live add left the volume with a backend and no half
+                    // until its next attach (Q5).
+                    let live_add = s.remote.is_none() && s.add.is_finished();
+                    let has_backend = s.remote.is_some() || live_add;
+                    // Answered before any I/O and before any state changes
+                    // (M14 N1, Q11): no half-aware dry run exists.
+                    if g.dry_run && has_backend {
+                        return Err(err(
+                            ErrorCode::Unsupported,
+                            unsupported::GC_DRY_RUN_WITH_BACKEND,
+                        ));
+                    }
+                    let desk = if g.remote_scan {
+                        if live_add {
+                            return Err(err(
+                                ErrorCode::Invalid,
+                                "--remote-scan: the remote gc of a backend added to an attached volume starts at its next attach",
+                            ));
+                        }
+                        let Some(remote) = s.remote.as_ref() else {
+                            return Err(err(
+                                ErrorCode::Invalid,
+                                "--remote-scan needs a volume with a backend",
+                            ));
+                        };
+                        let shared = remote.shared();
+                        // The collector adopts the half at its next step: before
+                        // that no pass of it can use a scan (an armed half is
+                        // not an adopted one).
+                        if !shared.half().is_adopted() {
+                            return Err(err(
+                                ErrorCode::Busy,
+                                "--remote-scan: the remote half is not adopted yet (the volume's remote gc is still starting); try again shortly",
+                            ));
+                        }
+                        Some(Arc::clone(shared.scan_desk()))
+                    } else {
+                        None
+                    };
+                    (Arc::clone(&s.engine), Arc::clone(&s.borrows), desk)
+                }
                 _ => {
                     return Err(err(
                         ErrorCode::Invalid,
@@ -1354,11 +2008,28 @@ impl Daemon {
                 )
             })?)
         };
+        // The scan first, on the remote driver's thread (O8: it is the only
+        // one that scans); the pass that follows reads the fresh listing.
+        let scan = match remote {
+            Some(desk) => Some(desk.ask().map_err(|e| match e {
+                crate::stack::ScanAsk::Busy => err(
+                    ErrorCode::Busy,
+                    "a remote scan on request is already waiting",
+                ),
+                crate::stack::ScanAsk::Closed => detaching(),
+                crate::stack::ScanAsk::Failed(why) => err(
+                    ErrorCode::Io,
+                    format!("gc --remote-scan: the scan failed: {why}"),
+                ),
+            })?),
+            None => None,
+        };
         let started = Instant::now();
         let res = engine.run_pass(g.dry_run);
         drop(engine);
         match res {
-            Ok(s) => {
+            Ok(mut s) => {
+                s.scan = scan;
                 tracing::info!(
                     volume = %g.name,
                     dry_run = s.dry_run,
@@ -1372,7 +2043,7 @@ impl Daemon {
                 Ok(Response::Gc(s))
             }
             Err(lunix_iface::Error::Closed) => Err(detaching()),
-            Err(e) => Err(err(store_code(e.kind()), format!("gc: {e}"))),
+            Err(e) => Err(gc_error(&e)),
         }
     }
 
@@ -1381,7 +2052,7 @@ impl Daemon {
     fn gc_status(&self, p: &NameParam) -> Result<Response, CtlError> {
         self.entry(&p.name)?;
         let st = lock(&self.gc_status).get(&p.name).map(GcStatusHandle::get);
-        Ok(Response::GcStatus(st.unwrap_or_default()))
+        Ok(Response::GcStatus(Box::new(st.unwrap_or_default())))
     }
 
     // ------------------------------------------------------------ quiesce, startup
@@ -1413,11 +2084,34 @@ impl Daemon {
                 After::Continue,
             );
         }
+        // An attach waiting for a lease or a bucket holds its slot: tell it to
+        // stop before this call queues on every slot.
+        self.cancel_attaches();
         let mut slots: Vec<(String, Arc<Mutex<Slot>>)> = lock(&self.slots)
             .iter()
             .map(|(k, v)| (k.clone(), Arc::clone(v)))
             .collect();
         slots.sort_by(|a, b| a.0.cmp(&b.0));
+        // Every remote driver is asked to stop before any per-volume work: the
+        // volumes quiesce one after the other, and a `gc --remote-scan` call
+        // waiting on a later volume's driver would otherwise sit behind the
+        // earlier volumes' quiesces. A slot that is busy is skipped (its own
+        // quiesce stops its driver).
+        for (name, s) in &slots {
+            let g = match s.try_lock() {
+                Ok(g) => g,
+                Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    tracing::debug!(volume = %name, "quiesce: slot busy, its remote driver is left to its own quiesce");
+                    continue;
+                }
+            };
+            if let Slot::Attached(live) | Slot::Detaching(live) = &*g {
+                if let Some(remote) = &live.stack.remote {
+                    remote.shared().cancel_driver();
+                }
+            }
+        }
         let guards: Vec<(String, MutexGuard<'_, Slot>)> =
             slots.iter().map(|(n, s)| (n.clone(), lock(s))).collect();
         let t = self.cfg.quiesce_timeout;
@@ -1454,6 +2148,12 @@ impl Daemon {
                     }
                 }
                 Slot::Orphan { dev_id, .. } => orphans.push(*dev_id),
+                // The helper of a detach that passed its watchdog is not
+                // waited for: the lease is not released and the journal is
+                // replayed by the next attach, as after a kill.
+                Slot::Detaching(_) => {
+                    tracing::warn!(volume = %name, "a detach is still running at quiesce; it is left to the exit (no release)");
+                }
                 Slot::Detached => {}
             }
         }
@@ -1545,7 +2245,7 @@ impl Daemon {
     /// A volume that needs a credential (encrypted, or integrity without its
     /// own key file) is left for an explicit attach. Recovery stops as soon as
     /// a quiesce starts, and re-checks that under each slot lock.
-    pub fn recover_on_start(&self) {
+    pub fn recover_on_start(self: &Arc<Self>) {
         let entries: Vec<RegistryEntry> = lock(&self.registry).entries().to_vec();
         for e in entries {
             if self.quiescing.load(Ordering::Acquire) {
@@ -1588,31 +2288,137 @@ impl Daemon {
             } else {
                 tracing::info!(volume = %e.name, "device record from another boot: the volume was attached; attaching it again with a new device");
             }
-            let started = Instant::now();
-            let slot = self.slot(&e.name);
-            let mut g = lock(&slot);
-            if self.quiescing.load(Ordering::Acquire) {
-                tracing::info!("a quiesce started: recovery stops here");
+            // A volume with a bucket may wait on it: its own thread, started
+            // here, after which the socket is ready (design 3.1). A local
+            // volume is attached in line, as before.
+            if !self.recover_volume(e, voldir) {
                 return;
             }
-            match self.bring_up(&e.name, &voldir, AttachOpts::default()) {
-                Ok((live, recovered, _)) => {
-                    tracing::info!(volume = %e.name, recovered, stall_ms = started.elapsed().as_millis() as u64, "volume recovered at start");
-                    self.note_engine(&e.name, &live);
-                    *g = Slot::Attached(Box::new(live));
-                }
-                Err(Failed::Orphan { dev_id, error }) => {
-                    tracing::error!(volume = %e.name, dev_id, error = %error.message, "volume not recovered at start: its device is left in the kernel");
-                    *g = Slot::Orphan {
-                        dev_id,
-                        why: error.message,
+        }
+    }
+
+    /// Recovers one volume: a volume with a bucket on its own thread, any
+    /// other in line. `false`: a quiesce started, stop here.
+    fn recover_volume(self: &Arc<Self>, e: RegistryEntry, voldir: PathBuf) -> bool {
+        // Only a volume known to be local is attached in line: one the probe
+        // could not read (a transient error) may name a bucket and wait on it,
+        // so it gets the thread too (it must never hold the socket).
+        if self.names_a_backend(&voldir) == Some(false) {
+            self.recover_attach(&e, &voldir)
+        } else {
+            self.spawn_recovery(e, voldir);
+            true
+        }
+    }
+
+    /// Whether the volume's newest local CONFIG names a backend: `None` when
+    /// the probe could not tell (a credential is needed, `LOCK` is busy, a
+    /// read failed), which is never read as "local".
+    fn names_a_backend(&self, voldir: &Path) -> Option<bool> {
+        probe_volume(voldir, &AttachCredential::default())
+            .ok()
+            .map(|p| p.backend.is_some())
+    }
+
+    /// The startup recovery of one volume with a bucket, on a plain thread
+    /// that the daemon keeps ([`Daemon::join_recovery`]).
+    fn spawn_recovery(self: &Arc<Self>, e: RegistryEntry, voldir: PathBuf) {
+        let d = Arc::clone(self);
+        let name = e.name.clone();
+        let spawned = std::thread::Builder::new()
+            .name("lunixd-recover".into())
+            .spawn(move || {
+                d.recover_attach(&e, &voldir);
+            });
+        match spawned {
+            Ok(h) => lock(&self.recover_threads).push(h),
+            Err(x) => {
+                tracing::error!(volume = %name, error = %x, "cannot start the recovery thread; attach the volume");
+            }
+        }
+    }
+
+    /// Test hook: how many recovery threads the startup started and not yet
+    /// joined.
+    #[cfg(feature = "testsupport")]
+    pub fn recovery_threads_for_test(&self) -> usize {
+        lock(&self.recover_threads).len()
+    }
+
+    /// Waits for every recovery thread (tests; the process exit does not).
+    pub fn join_recovery(&self) {
+        let handles = std::mem::take(&mut *lock(&self.recover_threads));
+        for h in handles {
+            if h.join().is_err() {
+                tracing::error!("a recovery thread panicked");
+            }
+        }
+    }
+
+    /// Attaches one volume the startup recovery found (a backend volume waits
+    /// for its lease up to `startup_attach_wait`, with its progress cell
+    /// registered like any attach's). `false`: a quiesce started, stop here.
+    fn recover_attach(&self, e: &RegistryEntry, voldir: &Path) -> bool {
+        let started = Instant::now();
+        // Registered before the slot is taken, as `attach` does: `status`
+        // answers from the cell while the recovery waits for its lease, and
+        // a quiesce cancels it.
+        let (progress, _registered) = match self.register_progress(&e.name) {
+            Ok(r) => r,
+            Err(c) => {
+                tracing::warn!(volume = %e.name, error = %c.message, "recovery skipped");
+                return true;
+            }
+        };
+        let slot = self.slot(&e.name);
+        let mut g = lock(&slot);
+        if self.quiescing.load(Ordering::Acquire) {
+            tracing::info!("a quiesce started: recovery stops here");
+            return false;
+        }
+        // Classified once, before the attach: after a failure the probe may no
+        // longer tell (`LOCK` busy, a credential needed) and would lose the
+        // note of a backend volume.
+        let names_a_backend = self.names_a_backend(voldir);
+        let opts = AttachOpts::startup(self.cfg.remote.startup_attach_wait);
+        match self.bring_up(&e.name, voldir, opts, &progress) {
+            Ok((live, recovered, _, _)) => {
+                tracing::info!(volume = %e.name, recovered, stall_ms = started.elapsed().as_millis() as u64, "volume recovered at start");
+                self.note_engine(&e.name, &live);
+                lock(&self.startup_notes).remove(&e.name);
+                *g = Slot::Attached(Box::new(live));
+            }
+            Err(Failed::Orphan { dev_id, error }) => {
+                tracing::error!(volume = %e.name, dev_id, error = %error.message, "volume not recovered at start: its device is left in the kernel");
+                *g = Slot::Orphan {
+                    dev_id,
+                    why: error.message,
+                };
+            }
+            Err(Failed::Plain(c)) => {
+                tracing::error!(volume = %e.name, code = ?c.code, error = %c.message, "volume not recovered at start; attach it (with its credential)");
+                // No engine, no queue and no write path start on a lease that
+                // could not be taken; the operator attaches (`--wait`). Only a
+                // volume that names a backend gets the note: `status` shows it
+                // as the backend's state (review 55 S8).
+                if names_a_backend == Some(true) {
+                    let note = if c.code == ErrorCode::BucketUnreachable {
+                        "attach needed: bucket unreachable".to_owned()
+                    } else {
+                        format!("attach needed: {}", c.message)
                     };
-                }
-                Err(Failed::Plain(c)) => {
-                    tracing::error!(volume = %e.name, code = ?c.code, error = %c.message, "volume not recovered at start; attach it (with its credential)");
+                    lock(&self.startup_notes).insert(e.name.clone(), note);
                 }
             }
         }
+        true
+    }
+
+    /// True while a quiesce is running or has succeeded (mutating calls are
+    /// refused). Tests wait on it.
+    #[cfg(feature = "testsupport")]
+    pub fn is_quiescing(&self) -> bool {
+        self.quiescing.load(Ordering::Acquire)
     }
 
     /// True once `QuiesceAll` succeeded.
@@ -1628,9 +2434,74 @@ impl Daemon {
             .collect();
         slots
             .into_iter()
-            .filter(|(_, s)| matches!(*lock(s), Slot::Attached(_)))
+            .filter(|(k, s)| match s.try_lock() {
+                Ok(g) => matches!(*g, Slot::Attached(_)),
+                Err(std::sync::TryLockError::Poisoned(p)) => {
+                    matches!(*p.into_inner(), Slot::Attached(_))
+                }
+                // An attach in flight is not attached yet and a detach in
+                // flight is not attached any more; any other call that holds
+                // the slot is waited for.
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    !self.is_detaching(k)
+                        && self.attach_progress_of(k).is_none()
+                        && matches!(*lock(s), Slot::Attached(_))
+                }
+            })
             .map(|(k, _)| k)
             .collect()
+    }
+
+    /// Test hook: raises the quiesce flag **without** cancelling the registered
+    /// attaches, to show that an attach reads the flag itself at its slice
+    /// boundaries (its cell is not the only way it hears of a quiesce).
+    #[cfg(feature = "testsupport")]
+    pub fn raise_quiesce_flag_for_test(&self) {
+        self.quiescing.store(true, Ordering::Release);
+    }
+
+    /// Test hook: the startup recovery's attach of `name` (the device kind of
+    /// a test daemon is `None`, which `recover_on_start` skips). Returns
+    /// `false` when a quiesce stopped it.
+    ///
+    /// # Panics
+    /// When `name` is not in the registry.
+    #[cfg(feature = "testsupport")]
+    pub fn recover_attach_for_test(&self, name: &str) -> bool {
+        let e = self.entry(name).expect("a registered volume");
+        self.recover_attach(&e, Path::new(&e.directory))
+    }
+
+    /// Test hook: how many stall watchdogs the detaches started.
+    #[cfg(feature = "testsupport")]
+    pub fn watchdogs_started_for_test(&self) -> u64 {
+        self.watchdogs_started.load(Ordering::SeqCst)
+    }
+
+    /// Test hook: the remote half of an attached or detaching volume (a test
+    /// registers a pre-release step or reads the mode cell).
+    #[cfg(feature = "testsupport")]
+    pub fn remote_of(&self, name: &str) -> Option<Arc<crate::stack::RemoteShared>> {
+        let slot = self.slot(name);
+        let g = lock(&slot);
+        match &*g {
+            Slot::Attached(l) | Slot::Detaching(l) => l.stack.remote.as_ref().map(Remote::shared),
+            _ => None,
+        }
+    }
+
+    /// Test hook: what the startup recovery does for `name` once the device
+    /// checks passed (a test daemon's device kind is `None`, which
+    /// `recover_on_start` skips): a volume with a bucket is recovered on its
+    /// own thread, any other in line.
+    ///
+    /// # Panics
+    /// When `name` is not in the registry.
+    #[cfg(feature = "testsupport")]
+    pub fn recover_start_for_test(self: &Arc<Self>, name: &str) -> bool {
+        let e = self.entry(name).expect("a registered volume");
+        let dir = PathBuf::from(&e.directory);
+        self.recover_volume(e, dir)
     }
 
     /// Test hook: the engine of an attached volume (a test holds its
@@ -1749,11 +2620,105 @@ fn guards_name(slots: &[(String, Arc<Mutex<Slot>>)], i: usize) -> &str {
 }
 
 /// Why `bring_up` failed.
+/// What an attach with a bucket reports to the `Attached` answer.
+struct BackendReport {
+    lease_epoch: u64,
+    case: AttachCase,
+    set_aside_bytes: u64,
+    rounds: u32,
+}
+
+fn attach_case(c: lunix_sync::reconcile::Case) -> AttachCase {
+    use lunix_sync::reconcile::Case;
+    match c {
+        Case::Same => AttachCase::Same,
+        Case::Backlog => AttachCase::Backlog,
+        Case::Adopt => AttachCase::Adopt,
+        Case::Diverged => AttachCase::Diverged,
+        Case::Stale => AttachCase::Stale,
+    }
+}
+
+/// Takes an attach's progress cell out of the map when the attach ends.
+struct ProgressGuard<'a> {
+    cells: &'a Mutex<HashMap<String, Arc<AttachProgress>>>,
+    name: &'a str,
+}
+
+impl Drop for ProgressGuard<'_> {
+    fn drop(&mut self) {
+        lock(self.cells).remove(self.name);
+    }
+}
+
+/// This host's name as a lease owner: 1 to 64 of `[a-z0-9.-]`.
+///
+/// # Errors
+/// The kernel's host name cannot be read, or is empty.
+pub fn lease_host() -> Result<String, CtlError> {
+    let raw = std::fs::read_to_string("/proc/sys/kernel/hostname").map_err(|e| {
+        err(
+            ErrorCode::Io,
+            format!("the host name (the lease owner) cannot be read: {e}"),
+        )
+    })?;
+    let host: String = raw
+        .trim()
+        .to_lowercase()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_lowercase() || c.is_ascii_digit() || c == '.' || c == '-' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .take(64)
+        .collect();
+    if host.is_empty() {
+        return Err(err(ErrorCode::Io, "the host name is empty"));
+    }
+    Ok(host)
+}
+
 enum Failed {
     /// A device was left in the kernel (a tombstone is kept).
     Orphan { dev_id: u32, error: CtlError },
     /// Anything else; nothing is left.
     Plain(CtlError),
+}
+
+/// What a detach answered, in a sentence.
+fn outcome_text(b: &DetachBody) -> String {
+    match b {
+        DetachBody::Released { final_seq } => format!("lease released at commit {final_seq}"),
+        DetachBody::LeftToExpire { reason, .. } => format!("lease left to expire: {reason}"),
+        DetachBody::Fenced => "lease fenced by another host".to_owned(),
+        DetachBody::Held => "lease held by another host".to_owned(),
+    }
+}
+
+/// The answer of a detach of a volume that got a live `backend add`: the
+/// journal was cut locally, the lease is not released and the remote half
+/// starts at the next attach. A figure that is not known is `u64::MAX`, never
+/// 0.
+fn live_add_outcome(stack: &crate::stack::VolumeStack) -> DetachBody {
+    let tip = stack.engine.tip().0;
+    let unpublished_bytes = stack
+        .add
+        .with_finished(|f| {
+            let s = f.publisher.status();
+            if s.unsynced == 0 && s.authority_tip.is_none_or(|t| t < tip) {
+                u64::MAX
+            } else {
+                s.unsynced
+            }
+        })
+        .unwrap_or(u64::MAX);
+    DetachBody::LeftToExpire {
+        reason: "live add: the remote half starts at next attach".to_owned(),
+        unpublished_bytes,
+    }
 }
 
 /// A volume's entry in `Daemon::gc_running` while a `Gc` call waits.
@@ -1795,6 +2760,23 @@ const COORD_PERIOD: Duration = Duration::from_millis(100);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gc_on_a_lazy_index_answers_busy_other_refusals_stay_io() {
+        let lazy = lunix_iface::Error::Refused {
+            why: "the index is lazy: gc waits until it is whole",
+        };
+        let e = gc_error(&lazy);
+        assert_eq!(e.code, ErrorCode::Busy, "{e:?}");
+        assert!(
+            e.message.contains("index is still loading, ask again"),
+            "{e:?}"
+        );
+        let other = lunix_iface::Error::Refused {
+            why: "the requested gc pass was abandoned (see the log)",
+        };
+        assert_eq!(gc_error(&other).code, ErrorCode::Io);
+    }
 
     #[test]
     fn the_ring_bound_at_quiesce_is_two_thirds_of_quiesce_timeout() {

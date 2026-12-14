@@ -27,6 +27,7 @@ expect 0 "features: clean tree passes" bash "$tools/check-features.sh" --input "
 expect 1 "features: crashpoints on lunix-store fails" bash "$tools/check-features.sh" --input "$here/fixtures/cargo-tree-violation.txt"
 expect 1 "features: tripwire on lunix-engine fails" bash "$tools/check-features.sh" --input "$here/fixtures/cargo-tree-violation2.txt"
 expect 1 "features: lunix-gc/mutate on a normal edge of lunixd fails" bash "$tools/check-features.sh" --input "$here/fixtures/cargo-tree-violation-mutate.txt"
+expect 1 "features: testsupport on lunixd's normal edge fails" bash "$tools/check-features.sh" --input "$here/fixtures/cargo-tree-violation-testsupport.txt"
 
 # dependency rule: the engine side is free of lunix-s3 and tokio
 expect 0 "features: engine-side crates free of lunix-s3 and tokio pass" bash "$tools/check-features.sh" --input "$here/fixtures/cargo-tree-ok.txt" --deps-input "$here/fixtures/deps-ok.txt"
@@ -231,6 +232,33 @@ mkseam ixleaf "impl ChunkIndex for L {
     fn iter_entries(&self) { self.scan() }
 }"
 expect 0 "seams: a leaf index may keep the defaults" seams "$sm/ixleaf"
+
+# --- the evict surface (p2-evict S4, p2-miss S7)
+mkfile() { # <tree> <path> <body>
+  mkdir -p "$sm/$1/$(dirname "$2")"
+  printf '%s\n' "$3" > "$sm/$1/$2"
+}
+mkfile evok crates/lunix-cache/src/evict/cache.rs 'pub struct CacheEvictor; pub struct SegmentEvictor;'
+mkfile evok crates/lunix-cache/tests/t.rs 'use lunix_cache::evict::CacheEvictor;'
+mkfile evok crates/lunixd/src/a.rs 'use lunix_cache::tier::{TierConfig, TierDeps, TieredSegments};
+// a comment may name SegmentEvictor and tier::fetch::Fetcher
+use lunix_cache::evict::{EvictConfig, Evictor};'
+expect 0 "seams: evictors under evict/ and a narrow lunixd pass" seams "$sm/evok"
+mkfile evout crates/lunix-sync/src/x.rs 'use lunix_cache::evict::CacheEvictor;'
+expect 1 "seams: CacheEvictor named outside evict/ fails" seams "$sm/evout"
+mkfile evseg crates/lunixd/src/x.rs 'fn f(e: &lunix_cache::evict::SegmentEvictor) {}'
+expect 1 "seams: SegmentEvictor named in lunixd fails" seams "$sm/evseg"
+mkfile evtier crates/lunixd/src/x.rs 'use lunix_cache::tier::fetch::Fetcher;'
+expect 1 "seams: lunixd naming tier::fetch fails" seams "$sm/evtier"
+mkfile evbrace crates/lunixd/src/x.rs 'use lunix_cache::tier::{
+    TierDeps,
+    plan,
+};'
+expect 1 "seams: lunixd naming a hidden tier module in a brace list fails" seams "$sm/evbrace"
+mkfile evslab crates/lunixd/src/x.rs 'use lunix_cache::slab::file;'
+expect 1 "seams: lunixd naming slab::file fails" seams "$sm/evslab"
+mkfile evid crates/lunixd/src/x.rs 'fn g() { let _ = MERGE_MAX; }'
+expect 1 "seams: lunixd naming a hidden tier constant fails" seams "$sm/evid"
 
 # --- the ownership base is origin/main, not a stale local main
 repo="$tmp/repo"

@@ -120,7 +120,7 @@ fn ticket_across_retire_and_cancel_is_not_evicted() {
     assert!(!b.tier.is_condemned(seg));
 
     let batch = b.tier.evict_prepare(vec![ticket]).expect("prepare");
-    let results = b.tier.evict_commit(batch);
+    let results = b.tier.evict_commit_permitted(batch, &|| true);
     assert_eq!(results.len(), 1);
     match &results[0].1 {
         Ok(EvictOutcome::Skipped(Skip::Condemned)) => {}

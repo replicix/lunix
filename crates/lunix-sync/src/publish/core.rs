@@ -237,10 +237,19 @@ impl Main {
             let e = &self.entries[i];
             (e.lists.clone(), e.from_edge)
         };
+        // The probe runs before the core lock is taken (it may take the tier's
+        // own mutex). A distrusted object (its DELETE was or may have been
+        // sent) is not present: it leaves the set here, so the entry waits for
+        // the re-PUT the same way it waits for a new object, and the FULL
+        // naming it is not sent before the object is back on the bucket.
+        let distrusted = self.sh.distrusted_of(&lists);
         let mut need: Vec<ObjRef> = Vec::new();
         {
-            let core = lock(&self.sh.core);
+            let mut core = lock(&self.sh.core);
             for &obj in &lists {
+                if distrusted.contains(&obj) {
+                    core.present.remove(&obj);
+                }
                 if !core.present.contains(&obj) {
                     need.push(obj);
                 }

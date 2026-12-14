@@ -1,0 +1,12 @@
+Add a bucket to a local volume, or list a volume's backends
+
+Usage: lunix backend [OPTIONS] <COMMAND>
+
+Commands:
+  add  Add a bucket to a local volume (the credentials come from the daemon's environment)
+  ls   List the backends of a volume's newest CONFIG (no bucket call)
+
+Options:
+      --socket <PATH>  The control socket of lunixd [default: /run/lunix/ctl.sock]
+      --timeout <T>    How long to wait for the daemon's reply (500ms, 60s, 5m, 1h); attach and gc can be slow, so the default is generous [default: 10m]
+  -h, --help           Print help

@@ -1,0 +1,1 @@
+detached vol1; the lease was left to expire (the bucket stopped answering; 5 MiB (5242880 bytes) not published)

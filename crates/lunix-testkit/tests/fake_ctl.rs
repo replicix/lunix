@@ -31,16 +31,19 @@ fn ping_is_answered_and_scripts_apply_in_order() {
     assert_eq!(r.id, 1);
     assert!(matches!(r.result, Outcome::Ok(Response::Pong { .. })));
 
-    server.respond("Detach", Outcome::Ok(Response::Detached));
+    server.respond("Detach", Outcome::Ok(Response::Detached { outcome: None }));
     server.respond_once(
         "Detach",
         Outcome::Err(CtlError::new(ErrorCode::Busy, "in use")),
     );
-    let first = call(&mut conn, 2, Request::Detach(name("v1")));
+    let first = call(&mut conn, 2, Request::Detach(name("v1").into()));
     assert!(matches!(first.result, Outcome::Err(ref e) if e.code == ErrorCode::Busy));
-    let second = call(&mut conn, 3, Request::Detach(name("v1")));
+    let second = call(&mut conn, 3, Request::Detach(name("v1").into()));
     assert_eq!(second.id, 3);
-    assert!(matches!(second.result, Outcome::Ok(Response::Detached)));
+    assert!(matches!(
+        second.result,
+        Outcome::Ok(Response::Detached { .. })
+    ));
 
     let unscripted = call(&mut conn, 4, Request::VolumeList);
     assert!(matches!(unscripted.result, Outcome::Err(ref e) if e.code == ErrorCode::Internal));
@@ -57,7 +60,11 @@ fn invalid_requests_and_bad_frames_get_invalid_errors() {
     let mut conn = UnixStream::connect(&path).unwrap();
 
     // A name that fails `Request::validate`.
-    let r = call(&mut conn, 5, Request::Detach(name("bad name/with slash")));
+    let r = call(
+        &mut conn,
+        5,
+        Request::Detach(name("bad name/with slash").into()),
+    );
     assert!(matches!(r.result, Outcome::Err(ref e) if e.code == ErrorCode::Invalid));
     // Wrong protocol version.
     let mut frame = RequestFrame::new(6, Request::Ping);

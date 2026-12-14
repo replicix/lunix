@@ -136,6 +136,25 @@ struct Mutation {
     ring_since: Option<std::time::Duration>,
 }
 
+impl Mutation {
+    /// True while no part of the request is in the journal. `next_block` and
+    /// `outstanding` move together at the one append site of `advance`
+    /// (`next_block += blocks; outstanding += 1`, for writes and for hole
+    /// records alike), so an outstanding part implies an advanced
+    /// `next_block`: it alone tells, and a path that appends a part must
+    /// advance it there.
+    fn unstarted(&self, req: &IoRequest) -> bool {
+        let at_start = self.next_block == req.offset_bytes / BLOCK;
+        debug_assert!(
+            !at_start || self.outstanding == 0,
+            "an outstanding part advanced next_block"
+        );
+        // Both, also in release: a broken invariant must fail toward "started"
+        // (the request is not completed as unstarted on a reused tag).
+        at_start && self.outstanding == 0
+    }
+}
+
 struct ReadState {
     buf: Vec<u8>,
     pending: u32,
@@ -738,6 +757,8 @@ impl Queue {
             };
             match self.lane.append(slot, lba, data) {
                 Ok(app) => {
+                    // `Mutation::unstarted` reads this: every appended part
+                    // advances it here.
                     m.next_block += blocks;
                     m.outstanding += 1;
                     inner.journal_charged.fetch_add(charged, Ordering::AcqRel);
@@ -1199,6 +1220,33 @@ impl Queue {
         failed
     }
 
+    /// Fails with EIO the parked mutations with no part appended to the
+    /// journal (nothing taken from the range); a write
+    /// with any part in the journal, or already acknowledged, is never failed
+    /// here. Returns true when it failed any.
+    fn fail_unstarted_parked(&mut self, done: &mut dyn Completer) -> bool {
+        let unstarted = |reqs: &HashMap<Tag, Req>, tag: &Tag| {
+            matches!(
+                reqs.get(tag),
+                Some(Req { req, kind: Kind::Mutate(m), .. }) if m.unstarted(req)
+            )
+        };
+        let tags: Vec<Tag> = self
+            .parked
+            .iter()
+            .chain(self.parked_holes.iter())
+            .filter(|t| unstarted(&self.reqs, t))
+            .copied()
+            .collect();
+        for &tag in &tags {
+            self.fail(tag, EIO, done);
+        }
+        let reqs = &self.reqs;
+        self.parked.retain(|t| reqs.contains_key(t));
+        self.parked_holes.retain(|t| reqs.contains_key(t));
+        !tags.is_empty()
+    }
+
     fn retry_parked(&mut self, done: &mut dyn Completer) -> bool {
         // A stopped or read-only engine fails what it parked at once
         // (ADR-32): nothing would ever admit it.
@@ -1219,6 +1267,7 @@ impl Queue {
             self.set_ring_count(0);
             return true;
         }
+        let mut failed_unstarted = false;
         match self.inner.admission() {
             Admission::Open => {
                 // The fence park or the stall ended: every request waits from
@@ -1235,7 +1284,19 @@ impl Queue {
                     self.rebase_parked();
                 }
             }
-            Admission::Park => {}
+            // A closing engine does not wait out a fence for writes that
+            // have not started (design 3.5): once the close bound has run
+            // out they fail, the rest stay parked.
+            Admission::Park => {
+                if any_parked
+                    && self
+                        .inner
+                        .full
+                        .close_bound_elapsed(self.inner.clock.monotonic())
+                {
+                    failed_unstarted = self.fail_unstarted_parked(done);
+                }
+            }
             // Fenced: what waits is refused, as the host failure refuses it
             // (EROFS, not EIO: the lease, not the disk).
             Admission::Refuse => {
@@ -1272,7 +1333,7 @@ impl Queue {
                 self.inner.note_ring_wait(w);
             }
         }
-        let mut progressed = false;
+        let mut progressed = failed_unstarted;
         for holes in [true, false] {
             loop {
                 let q = if holes {

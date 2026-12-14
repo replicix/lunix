@@ -3,6 +3,10 @@
 use lunix_format::local::{FreeFloor, OnFull, SpaceSettings};
 use serde::{Deserialize, Serialize};
 
+use super::bucket::{
+    AttachCase, BackendAdd, BackendAdded, BackendRow, BackendStatus, Detach, DetachBody,
+    ModeApplied, ModeKind, ModeRequest, VolumeImport, VolumeImported,
+};
 use super::secret::Secret;
 use super::PROTOCOL_VERSION;
 use crate::gc::{GcPassSummary, GcStatusSnapshot};
@@ -61,7 +65,7 @@ pub enum Request {
     /// Attach (create or recover the device).
     Attach(Attach),
     /// Detach.
-    Detach(NameParam),
+    Detach(Detach),
     /// Grow.
     Resize(Resize),
     /// Read or change the space policy.
@@ -72,6 +76,14 @@ pub enum Request {
     Gc(GcRequest),
     /// GC state.
     GcStatus(NameParam),
+    /// Add a bucket to a local volume.
+    BackendAdd(BackendAdd),
+    /// The backends of a volume's newest CONFIG.
+    BackendList(NameParam),
+    /// Make a local volume from a bucket.
+    VolumeImport(VolumeImport),
+    /// Change a volume's durability mode.
+    Mode(ModeRequest),
 }
 
 /// A request that names a volume.
@@ -215,7 +227,7 @@ pub enum JournalDamagePolicy {
 }
 
 /// `attach`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Attach {
     /// The volume.
@@ -243,6 +255,24 @@ pub struct Attach {
     /// chain from the tip back to the floor cannot be walked. Audited.
     #[serde(default)]
     pub allow_unverifiable_fork: bool,
+    /// Backend volume: wait up to this many milliseconds for a held lease or
+    /// an unreachable bucket (none when absent).
+    #[serde(default)]
+    pub wait_ms: Option<u64>,
+    /// Backend volume: wait for the daemon's configured default (the lease ttl
+    /// plus the clock-skew allowances it runs with), as `--wait` with no value
+    /// asks. Ignored when `wait_ms` is set.
+    #[serde(default)]
+    pub wait_default: bool,
+    /// Backend volume: take the lease from a live holder. Audited.
+    #[serde(default)]
+    pub steal: bool,
+    /// Backend volume: retake this host's own lease after a crash. Audited.
+    #[serde(default)]
+    pub reclaim: bool,
+    /// Reserved: the daemon answers `unsupported` before any I/O (M1).
+    #[serde(default)]
+    pub floor_override: bool,
 }
 
 /// `resize`.
@@ -284,6 +314,9 @@ pub struct GcRequest {
     /// Change nothing; report what a pass would do.
     #[serde(default)]
     pub dry_run: bool,
+    /// Backend volume: list the bucket and report what it holds by kind.
+    #[serde(default)]
+    pub remote_scan: bool,
 }
 
 fn valid_name(s: &str) -> bool {
@@ -322,7 +355,31 @@ impl Request {
     pub fn validate(&self) -> Result<(), RequestInvalid> {
         match self {
             Self::Ping | Self::VolumeList | Self::QuiesceAll => Ok(()),
-            Self::VolumeStatus(p) | Self::Detach(p) | Self::GcStatus(p) => name_ok(&p.name),
+            Self::VolumeStatus(p) | Self::GcStatus(p) | Self::BackendList(p) => name_ok(&p.name),
+            Self::Detach(d) => {
+                name_ok(&d.name)?;
+                // A release is a publish-then-release; `no_wait` skips the
+                // publish: the two cannot both be honoured, so neither wins.
+                if d.release && d.no_wait {
+                    return Err(RequestInvalid("release with no_wait"));
+                }
+                Ok(())
+            }
+            Self::BackendAdd(a) => {
+                name_ok(&a.name)?;
+                a.validate()
+            }
+            Self::VolumeImport(i) => {
+                name_ok(&i.name)?;
+                if !valid_path(&i.dir) {
+                    return Err(RequestInvalid("dir"));
+                }
+                i.validate()
+            }
+            Self::Mode(m) => {
+                name_ok(&m.name)?;
+                m.validate()
+            }
             Self::Resize(r) => {
                 name_ok(&r.name)?;
                 if r.size_bytes == 0 || !r.size_bytes.is_multiple_of(4096) {
@@ -410,7 +467,7 @@ impl Request {
 }
 
 impl Credential {
-    fn validate(&self) -> Result<(), RequestInvalid> {
+    pub(super) fn validate(&self) -> Result<(), RequestInvalid> {
         if self.key_file.as_deref().is_some_and(|p| !valid_path(p)) {
             return Err(RequestInvalid("key_file"));
         }
@@ -456,8 +513,32 @@ pub enum ErrorCode {
     Invalid,
     /// A host I/O error (exit 1).
     Io,
+    /// The request is well formed but this release does not do it; the
+    /// message says what to do instead (exit 2).
+    Unsupported,
+    /// A bucket call kept failing transiently past its bound (exit 8).
+    BucketUnreachable,
+    /// A live lease of another host holds the bucket (exit 9).
+    LeaseHeld,
+    /// Rollback evidence in the lease: its epoch is below the chain tip's
+    /// (exit 6).
+    LeaseStale,
+    /// The chain tip's epoch is below the epoch pinned on this host; never
+    /// waived (exit 6).
+    EpochBelowPin,
+    /// The volume's CONFIG names a backend `lunixd.toml` does not configure
+    /// (exit 2).
+    BackendNotConfigured,
+    /// The bucket's `Date` differs from this host's clock by more than the
+    /// allowance (exit 2).
+    ClockSkew,
     /// A bug or an unclassified failure (exit 1).
     Internal,
+    /// A long call outlived the daemon's reply bound for it. The call is not
+    /// cancelled and not failed: it goes on in the daemon and ends on its own
+    /// bounds (`volume_status` shows it); its result, a detach's lease
+    /// hand-off included, is not known to the caller (exit 11).
+    StillRunning,
     /// A code a newer daemon sent that this client does not know (exit 1).
     #[serde(other)]
     Unknown,
@@ -466,7 +547,9 @@ pub enum ErrorCode {
 impl ErrorCode {
     /// The `lunix` process exit code for this error: 3 busy, 4 not found, 5 no
     /// space, 6 downgrade, wrong key, rollback or fork, 7 journal damage, 2
-    /// usage, 1 anything else.
+    /// usage, 1 anything else. Bucket codes: `unsupported`, `backend_not_configured`
+    /// and `clock_skew` 2, `lease_stale` and `epoch_below_pin` 6,
+    /// `bucket_unreachable` 8, `lease_held` 9, `still_running` 11.
     pub fn exit_code(self) -> u8 {
         match self {
             Self::Busy => 3,
@@ -476,9 +559,14 @@ impl ErrorCode {
             | Self::WrongKmk
             | Self::Rollback
             | Self::Fork
-            | Self::ForkUnverifiable => 6,
+            | Self::ForkUnverifiable
+            | Self::LeaseStale
+            | Self::EpochBelowPin => 6,
             Self::JournalDamage => 7,
-            Self::Invalid => 2,
+            Self::BucketUnreachable => 8,
+            Self::LeaseHeld => 9,
+            Self::Invalid | Self::Unsupported | Self::BackendNotConfigured | Self::ClockSkew => 2,
+            Self::StillRunning => 11,
             Self::Io | Self::Internal | Self::Unknown => 1,
         }
     }
@@ -570,7 +658,11 @@ pub enum Response {
     /// Answer to `attach`.
     Attached(Attached),
     /// Answer to `detach`.
-    Detached,
+    Detached {
+        /// How it ended on the bucket side; absent for a local volume.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        outcome: Option<DetachBody>,
+    },
     /// Answer to `resize`.
     Resized {
         /// The size now.
@@ -586,7 +678,23 @@ pub enum Response {
     /// Answer to `gc`.
     Gc(GcPassSummary),
     /// Answer to `gc_status`.
-    GcStatus(GcStatusSnapshot),
+    GcStatus(Box<GcStatusSnapshot>),
+    /// Answer to `backend_add`.
+    BackendAdded(BackendAdded),
+    /// Answer to `backend_list`.
+    BackendList {
+        /// The backends of the newest CONFIG.
+        backends: Vec<BackendRow>,
+    },
+    /// Answer to `volume_import`.
+    VolumeImported(VolumeImported),
+    /// Answer to `mode`.
+    Mode {
+        /// The mode now configured.
+        mode: ModeKind,
+        /// When it takes effect.
+        applied: ModeApplied,
+    },
 }
 
 /// `volume_created`.
@@ -625,7 +733,7 @@ pub struct VolumeSummary {
 }
 
 /// Where a volume is in its life.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum VolumeState {
     /// Not attached.
@@ -636,6 +744,25 @@ pub enum VolumeState {
     Recovering,
     /// Read-only after a fatal host I/O error.
     ReadOnly,
+    /// An attach with a backend is in progress.
+    Attaching {
+        /// The step it is at.
+        step: String,
+        /// Milliseconds it has waited (for a lease or a dead bucket).
+        waited_ms: u64,
+    },
+    /// A detach is publishing and stopping.
+    Detaching,
+    /// A `backend_add` is running.
+    Adding {
+        /// The step it is at.
+        step: String,
+    },
+    /// A `volume_import` is running.
+    Importing {
+        /// The step it is at.
+        step: String,
+    },
 }
 
 /// The ledger as the socket reports it.
@@ -822,6 +949,19 @@ pub struct Attached {
     /// No rollback floor existed on this host: a rollback of history before
     /// this attach cannot be detected (ADR-31). The floor is recorded now.
     pub first_attach: bool,
+    /// The lease epoch held; absent for a local volume.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lease_epoch: Option<u64>,
+    /// How the attach reconciled local state with the bucket; absent for a
+    /// local volume.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub case: Option<AttachCase>,
+    /// Bytes the reconcile set aside.
+    #[serde(default)]
+    pub set_aside_bytes: u64,
+    /// Reconcile rounds the attach took.
+    #[serde(default)]
+    pub rounds: u32,
 }
 
 /// The rollback floor of `state/pins` (ADR-31) as the socket reports it.
@@ -996,4 +1136,8 @@ pub struct VolumeStatusBody {
     /// none was ever recorded.
     #[serde(default)]
     pub rollback_floor: Option<RollbackFloorView>,
+    /// The bucket side of a volume with a backend; absent (and omitted on the
+    /// wire) for a local volume, and in an answer of an older daemon.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backend: Option<BackendStatus>,
 }

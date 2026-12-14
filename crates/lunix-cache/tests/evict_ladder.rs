@@ -6,7 +6,7 @@
 mod evict_common;
 mod miss_common;
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
@@ -702,4 +702,124 @@ fn dropping_the_evictor_never_waits_for_the_trickle() {
     );
     dropper.join().expect("dropper");
     wait_until("the evictor is gone", || weak.strong_count() == 0);
+}
+
+/// A guard that says yes to its first `n` asks and no to every one after.
+struct Allow(AtomicUsize);
+
+impl EvictGuard for Allow {
+    fn check(&self) -> lunix_iface::Result<()> {
+        let yes = self
+            .0
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+            .is_ok();
+        if yes {
+            Ok(())
+        } else {
+            Err(lunix_iface::Error::Refused { why: "test guard" })
+        }
+    }
+}
+
+impl Rig {
+    fn evictor_allowing(&self, n: usize) -> Arc<Evictor> {
+        Evictor::open(
+            self.b.tier.clone(),
+            self.b.space.clone(),
+            Arc::new(Allow(AtomicUsize::new(n))),
+            self.c.evidence(&self.b),
+            self.b.auth.clone(),
+            self.b.clock.clone(),
+            EvictConfig {
+                role: Role::Cache,
+                trickle_interval: SLEEPY,
+                cache: CacheConfig {
+                    batch_bytes: PER_FILE * self.e,
+                },
+                segments: pass_cfg(),
+            },
+        )
+        .expect("open the evictor")
+    }
+
+    fn entries(&self) -> u64 {
+        self.b.tier.slab().expect("slab").stats().entries
+    }
+}
+
+/// Fable m16g S2: the cache step's own permit. The guard is fine at the start
+/// of the step and bad from then on: no slab file is deleted and no entry
+/// leaves the index. (Mutation: `&|| true` in `Evictor::cache_step`.)
+#[test]
+fn the_cache_step_asks_the_guard_again_before_it_frees() {
+    let f = &cells()[0];
+    let r = rig(f, mem_gate(f, 40));
+    r.fill(235);
+    let (used, entries) = (r.used(), r.entries());
+    assert_eq!(entries, 235);
+    let ev = r.evictor_allowing(1);
+    let mut step = EvictCacheStep::new(&ev);
+    assert_eq!(step.run(u64::MAX, Urgency::Urgent).expect("step"), Freed(0));
+    assert_eq!(r.used(), used, "no slab file was deleted");
+    assert_eq!(r.entries(), entries, "the index is whole");
+    assert_eq!(ev.stats().refused_guard, 1, "one refusal, after the start");
+    ev.shutdown();
+    // Control: a guard that stays good frees.
+    let r = rig(f, mem_gate(f, 40));
+    r.fill(235);
+    let ev = r.evictor_allowing(usize::MAX);
+    let mut step = EvictCacheStep::new(&ev);
+    assert!(step.run(r.e, Urgency::Urgent).expect("step").0 > 0);
+    assert_eq!(ev.stats().refused_guard, 0);
+    ev.shutdown();
+}
+
+/// Fable m16g S2: the trickle slice's two calls. The guard is good for the
+/// start of the slice only: the slab pass and the segment pass both ask again
+/// and find it bad; neither a slab file nor a published segment is touched.
+/// (The segment pass's preparation writes sidecars before its permit refuses;
+/// they are not an unlink and are not compared.) Mutations: `&|| true` at the
+/// cache call, `&|| true` at the segments call of `trickle_until`.
+#[test]
+fn the_trickle_slice_asks_the_guard_again_in_both_passes() {
+    let f = &cells()[0];
+    let setup = || {
+        let r = rig(f, mem_gate(f, 40));
+        r.fill(235);
+        let segs: Vec<SegId> = (1..=3)
+            .map(|i| {
+                let s = r.b.seal(f, i, 2);
+                r.b.upload(s);
+                s
+            })
+            .collect();
+        assert!(
+            Marks::of(&r.b.space.snapshot()).trickle_due(r.used()),
+            "the fixture is above HIGH"
+        );
+        (r, segs)
+    };
+    let (r, segs) = setup();
+    let files = r.b.tier.slab().expect("slab").stats().file_bytes;
+    let entries = r.entries();
+    let ev = r.evictor_allowing(1);
+    assert_eq!(ev.trickle_tick().expect("tick"), Freed(0));
+    assert_eq!(
+        r.b.tier.slab().expect("slab").stats().file_bytes,
+        files,
+        "no slab file was deleted"
+    );
+    assert_eq!(r.entries(), entries, "the index is whole");
+    assert!(
+        segs.iter().all(|s| r.b.is_local(*s)),
+        "no published segment was unlinked"
+    );
+    assert!(ev.stats().refused_guard >= 1);
+    assert_eq!(ev.stats().trickle_slices, 1);
+    ev.shutdown();
+    // Control: with a good guard the same tick frees.
+    let (r, _segs) = setup();
+    let ev = r.evictor_allowing(usize::MAX);
+    assert!(ev.trickle_tick().expect("tick").0 > 0);
+    ev.shutdown();
 }

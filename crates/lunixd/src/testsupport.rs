@@ -73,6 +73,19 @@
 //! # }
 //! ```
 
+mod bucket;
+mod leak;
+mod threadkind;
+mod twohosts;
+
+pub use bucket::{
+    AssumeAuthority, BackendOpts, BackendSetupError, BackendVolume, HostBucket, HostId, KeyKind,
+    MapRegistrar, Prefill, TestBucket,
+};
+pub use leak::ListLeak;
+pub use threadkind::{ThreadProbe, QUEUE_THREAD_PREFIX};
+pub use twohosts::{Takeover, TwoHosts, START_WALL_MS};
+
 use std::collections::HashMap;
 use std::fs::OpenOptions;
 use std::os::unix::fs::FileExt;
@@ -719,6 +732,16 @@ impl Completer for Completions {
     }
 }
 
+/// A request [`Driver::submit`] handed over and [`Driver::finish`] has not
+/// collected.
+#[derive(Debug)]
+pub struct Submitted {
+    tag: Tag,
+    len: u32,
+    buf: Vec<u8>,
+    inline: Option<IoStatus>,
+}
+
 /// Drives an engine's queue handlers directly, the way a ublk queue hands
 /// requests over, one request at a time (each completes before the next is
 /// submitted), so the order of the writes is the order of their
@@ -779,11 +802,24 @@ impl Driver {
     /// # Errors
     /// The engine refused a handler.
     pub fn with_buf(stack: &VolumeStack, max_io_buf_bytes: u32) -> Result<Self, Error> {
+        Self::through(stack, &*stack.engine, max_io_buf_bytes)
+    }
+
+    /// Like [`with_buf`](Self::with_buf) with the handlers of `engine`, which
+    /// must be `stack`'s engine behind a decorator (a `RemoteEngine`).
+    ///
+    /// # Errors
+    /// The engine refused a handler.
+    pub fn through(
+        stack: &VolumeStack,
+        engine: &dyn BlockEngine,
+        max_io_buf_bytes: u32,
+    ) -> Result<Self, Error> {
         let n = stack.journal.lanes();
         let depth = 64;
         let mut queues = Vec::with_capacity(usize::from(n));
         for q in 0..n {
-            queues.push(stack.engine.queue_handler(&QueueConfig {
+            queues.push(engine.queue_handler(&QueueConfig {
                 queue: QueueId(q),
                 nr_queues: n,
                 depth,
@@ -921,6 +957,72 @@ impl Driver {
             }
         }
         (status, out)
+    }
+
+    /// Submits one request on queue `q` and returns at once, as a queue thread
+    /// hands a request over: [`finish`](Self::finish) collects it. Meant for a
+    /// request the engine answers later (a read that waits for the bucket);
+    /// until it is collected, [`run`](Self::run) must not be used on this
+    /// driver after the request could have completed.
+    pub fn submit(&mut self, q: usize, op: IoOp, offset_bytes: u64, len: u32) -> Submitted {
+        let tag = Tag(self.next % self.depth);
+        self.next = self.next.wrapping_add(1);
+        let req = IoRequest {
+            tag,
+            op,
+            fua: false,
+            offset_bytes,
+            len,
+        };
+        let mut buf = vec![0u8; len as usize];
+        let qi = q % self.queues.len();
+        self.queues[qi].on_request(req, &mut buf, &mut self.done);
+        let inline = self
+            .done
+            .completed
+            .iter()
+            .position(|(t, _)| *t == tag)
+            .map(|i| self.done.completed.swap_remove(i).1);
+        Submitted {
+            tag,
+            len,
+            buf,
+            inline,
+        }
+    }
+
+    /// Blocks (no polling of the handler) until queue `q`'s wake fd is
+    /// readable or `timeout` ran out; true when it was signalled. What a
+    /// queue thread asleep in its ring does between requests.
+    pub fn wait_wake(&self, q: usize, timeout: Duration) -> bool {
+        use rustix::event::{poll, PollFd, PollFlags, Timespec};
+        let qi = q % self.queues.len();
+        let fd = self.queues[qi].wake_fd();
+        let mut fds = [PollFd::new(&fd, PollFlags::IN)];
+        let ts = Timespec {
+            tv_sec: i64::try_from(timeout.as_secs()).unwrap_or(i64::MAX),
+            tv_nsec: i64::from(timeout.subsec_nanos()),
+        };
+        matches!(poll(&mut fds, Some(&ts)), Ok(n) if n > 0)
+    }
+
+    /// Polls every handler once and returns the status and the data of
+    /// `pending` when it has completed.
+    pub fn finish(&mut self, pending: &mut Submitted) -> Option<(IoStatus, Vec<u8>)> {
+        if let Some(status) = pending.inline.take() {
+            return Some((status, std::mem::take(&mut pending.buf)));
+        }
+        for h in &mut self.queues {
+            h.poll(&mut self.done);
+        }
+        let i = self
+            .done
+            .completed
+            .iter()
+            .position(|(t, _)| *t == pending.tag)?;
+        let status = self.done.completed.swap_remove(i).1;
+        let data = self.done.tag_buf(pending.tag)[..pending.len as usize].to_vec();
+        Some((status, data))
     }
 
     /// A write of `data` at `offset_bytes`.

@@ -1,0 +1,16 @@
+gc pass 3 finished for vol1:
+condemned        0 segments
+deleted          0 segments
+map packs        0
+index runs       0
+commits          0
+compacted        0 segments
+freed            0 B
+rewrote          0 B
+remote scan:
+map packs        4
+index runs       5
+commits          6
+gc evidence      7
+unknown keys     1
+complete         yes

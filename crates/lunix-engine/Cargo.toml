@@ -19,6 +19,7 @@ testsupport = []
 
 [dependencies]
 lunix-format.workspace = true
+lunix-gc.workspace = true
 lunix-iface.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
@@ -26,7 +27,6 @@ tracing.workspace = true
 [dev-dependencies]
 proptest.workspace = true
 lunix-testkit.workspace = true
-lunix-gc.workspace = true
 lunix-sync.workspace = true
 lunix-s3.workspace = true
 lunix-s3fault.workspace = true

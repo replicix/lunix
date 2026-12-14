@@ -6,6 +6,8 @@ Arguments:
   <NAME>  The volume name
 
 Options:
+      --release        exit non-zero unless the lease was released (exit 10 when it was left to expire or fenced)
       --socket <PATH>  The control socket of lunixd [default: /run/lunix/ctl.sock]
+      --no-wait        does not publish the final commit and does not release the lease; the lease expires on its own
       --timeout <T>    How long to wait for the daemon's reply (500ms, 60s, 5m, 1h); attach and gc can be slow, so the default is generous [default: 10m]
   -h, --help           Print help

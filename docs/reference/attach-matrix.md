@@ -309,3 +309,75 @@ A host with no floor cannot detect a rollback to an older valid chain (row
 120), the history counterpart of row 63. A purely local volume cannot be
 protected from someone who can write its local disk, who can also rewrite
 `state/pins` and `integrity.key` (on-disk-formats.md §20).
+
+## Attach of a volume with a bucket
+
+Tables A to E decide the local checks. A volume with a bucket then goes through
+the attach flow of `lunixd` (chain and R4 check against the bucket, lease,
+reconcile, engine open held, EPOCH claim, then the device). The typed answers
+are in [control-protocol.md](control-protocol.md#errors); the flags in
+[cli.md](cli.md#attach-name). Four rules apply to every attach of this kind:
+
+- **No attach path releases the lease.** An attach that fails after the lease
+  was taken stops the renewer and drops the lease handle without a release. The
+  lease expires after one ttl, and this host takes it back at once with
+  `attach --reclaim` (it proves ownership from its local record, `state/lease-own`).
+  A failed attach can hold acknowledged journal data, a half-drained backlog or a
+  recovered journal that nothing proves is on the authority, so a release would let
+  another host swap at once. Only a bounded `detach` releases, and only when its
+  final FULL, which covers every write, is on the authority.
+- **An attach that fails after the EPOCH PUT consumes an epoch.** The epoch
+  space is 2^24 - 1 per volume. This is why a restart that finds the bucket
+  unreachable does not retry on its own: the volume stays detached
+  (`attach needed: bucket unreachable`) and the operator attaches with `--wait`.
+- **A second endpoint serving a replica of the same bucket would give a second
+  lease.** The endpoint in `lunixd.toml` is not bound by the URL signed into the
+  CONFIG, and the lease lives in the bucket it reaches. An operator must not point
+  two hosts at two copies of one bucket name; that splits the authority.
+- **The clock is checked at every attach.** The bucket's `Date` against this
+  host's wall clock must differ by less than the volume's `skew_allowance`, or the
+  attach answers `clock_skew` (exit 2).
+
+### Restored bucket
+
+A bucket restored from a backup holds a `lease` object whose epoch is below the
+epoch of the newest commit the host verified. The attach answers `lease_stale`
+(exit 6) with a text that names this recovery, and `attach --floor-override`
+answers `unsupported` before any I/O (there is no waiver in phase 2).
+
+1. Make sure no host is attached to the bucket (`lunix status`, the lease
+   `holder`), and that the restored chain is the one you want. A chain below
+   this host's rollback floor is `rollback` or `fork` (Table E) and a chain
+   whose epoch is below `state/pins` `max_epoch` is `epoch_below_pin`; neither is
+   waived by anything on this page.
+2. Delete the stale `lease` object of the bucket by hand, with the provider's own
+   tools.
+3. Attach again. With no lease the attach takes the `Absent` path, which mints a
+   lease epoch above every floor and every epoch the chain used for object ids,
+   then runs the reconcile as usual.
+
+Deleting a live lease is the operator's steal without the audit line; do it only
+for a lease that is stale by evidence.
+
+### After a live `backend add`
+
+`backend add` on an attached volume starts the tier and the evictor but not the
+remote half (GC against the bucket), which starts at the next attach. A `detach` right
+after such an add therefore never releases: it answers `left_to_expire`. To hand
+the volume over:
+
+1. `lunix detach NAME` (the lease is left to expire; the local final commit is
+   durable).
+2. `lunix attach NAME --reclaim` (retakes this host's own lease at once from the
+   local record, and publishes any backlog).
+3. `lunix detach NAME --release`, which now publishes the final commit and
+   releases.
+
+Until the re-attach the bucket keeps the garbage it would otherwise lose; local
+GC never sends a DELETE without the half.
+
+### Remote half records
+
+The three rules of the half's memory (a remembered 404 of a commit, a segment
+stopped by an un-condemn after a send, a pending local half) are in
+[gc.md](gc.md#the-daemon-wiring-lunixd).

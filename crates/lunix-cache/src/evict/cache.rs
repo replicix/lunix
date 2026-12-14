@@ -117,6 +117,17 @@ fn lock(m: &Mutex<S3Fifo<Key>>) -> MutexGuard<'_, S3Fifo<Key>> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// What one plain maintain step did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Plain {
+    /// It reclaimed a file.
+    Reclaimed,
+    /// No file was worth a step.
+    Idle,
+    /// The permit refused; nothing was touched.
+    Refused,
+}
+
 /// The slab-entry pass.
 pub struct CacheEvictor {
     tier: std::sync::Arc<TieredSegments>,
@@ -252,11 +263,21 @@ impl CacheEvictor {
     /// called only when sidecars must be dropped: the segments a retained
     /// local commit names, whose sidecars stay. Returns the released bytes.
     ///
+    /// `permit` (the evictor's guard) is asked before the first entry removal
+    /// of every batch, immediately before every step that can delete a slab
+    /// file and before every sidecar removal. A refusal ends the pass with
+    /// what was released so far; it is not an error.
+    ///
     /// # Errors
     /// The host error of a slab step, a sidecar removal or the listing, or
     /// `keep`'s error (the sidecars are then not touched). What was released
     /// before the error stays released.
-    pub fn evict(&self, need: u64, keep: &dyn Fn() -> Result<BTreeSet<SegId>>) -> Result<Freed> {
+    pub fn evict(
+        &self,
+        need: u64,
+        keep: &dyn Fn() -> Result<BTreeSet<SegId>>,
+        permit: &dyn Fn() -> bool,
+    ) -> Result<Freed> {
         bump(&self.counters.passes);
         if need == 0 {
             return Ok(Freed(0));
@@ -289,6 +310,13 @@ impl CacheEvictor {
         let bound = slab.stats().files.saturating_add(1);
         loop {
             while removed < goal {
+                // Entries leave the slab index before the files do; a guard
+                // that is bad must find the index whole (Fable m16g S1), so the
+                // first removal of every batch is asked for, before the pop
+                // takes the victim from the policy.
+                if since_step == 0 && !permit() {
+                    return Ok(Freed(released(slab)));
+                }
                 let Some(victim) = self.pop() else { break };
                 if !slab.remove(&victim.key()) {
                     bump(&self.counters.victim_gone);
@@ -299,12 +327,19 @@ impl CacheEvictor {
                 since_step = since_step.saturating_add(victim.bytes());
                 if since_step >= self.cfg.batch_bytes {
                     since_step = 0;
-                    self.plain(slab)?;
+                    if self.plain(slab, permit)? == Plain::Refused {
+                        return Ok(Freed(released(slab)));
+                    }
                 }
             }
             for _ in 0..bound {
-                if released(slab) >= need || !self.plain(slab)? {
+                if released(slab) >= need {
                     break;
+                }
+                match self.plain(slab, permit)? {
+                    Plain::Reclaimed => {}
+                    Plain::Idle => break,
+                    Plain::Refused => return Ok(Freed(released(slab))),
                 }
             }
             // The policy ran dry before `goal`: no more to remove or force.
@@ -315,6 +350,9 @@ impl CacheEvictor {
                 let short = need.saturating_sub(released(slab));
                 if short == 0 {
                     break;
+                }
+                if !permit() {
+                    return Ok(Freed(released(slab)));
                 }
                 match slab.maintain_step_forced(short, copy_cap)? {
                     Maintained::Idle => break,
@@ -340,7 +378,7 @@ impl CacheEvictor {
         let mut total = released(slab);
         if total < need {
             let mut dropped = 0u64;
-            let r = self.drop_sidecars(need - total, keep, &mut dropped);
+            let r = self.drop_sidecars(need - total, keep, permit, &mut dropped);
             total = total.saturating_add(dropped);
             if let Err(e) = r {
                 // What the slab and the sidecars already released stays
@@ -355,13 +393,16 @@ impl CacheEvictor {
         Ok(Freed(total))
     }
 
-    /// One plain maintain step. True when it reclaimed a file.
-    fn plain(&self, slab: &Slab) -> Result<bool> {
+    /// One plain maintain step, after the permit.
+    fn plain(&self, slab: &Slab, permit: &dyn Fn() -> bool) -> Result<Plain> {
+        if !permit() {
+            return Ok(Plain::Refused);
+        }
         match slab.maintain_step()? {
-            Maintained::Idle => Ok(false),
+            Maintained::Idle => Ok(Plain::Idle),
             Maintained::Deleted { .. } | Maintained::Rewritten { .. } => {
                 bump(&self.counters.plain_steps);
-                Ok(true)
+                Ok(Plain::Reclaimed)
             }
         }
     }
@@ -373,6 +414,7 @@ impl CacheEvictor {
         &self,
         want: u64,
         keep: &dyn Fn() -> Result<BTreeSet<SegId>>,
+        permit: &dyn Fn() -> bool,
         dropped: &mut u64,
     ) -> Result<()> {
         let (Some(sidecars), Some(inventory)) = (self.tier.sidecars(), self.tier.inventory())
@@ -402,6 +444,9 @@ impl CacheEvictor {
             }
             if !evicted.contains(&id) || local.contains(&id) || named.contains(&id) {
                 continue;
+            }
+            if !permit() {
+                break;
             }
             let before = sidecars.stats().bytes;
             if sidecars.remove(id)? {

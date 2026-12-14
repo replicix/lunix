@@ -63,7 +63,7 @@ fn evicted_segment_footer_for_gc_without_get() {
         let segs = r.published(&f, 1);
         let footer = r.b.vol.footer(segs[0]).expect("footer");
         let ev = r.c.evictor(&r.b, pass_cfg());
-        let Freed(n) = ev.evict(1).expect("pass");
+        let Freed(n) = ev.evict(1, &|| true).expect("pass");
         assert!(n > 0, "{f:?}");
         assert!(!r.b.is_local(segs[0]), "{f:?}");
         let gets = r.b.count(OpKind::Get) + r.b.count(OpKind::GetRange);
@@ -86,7 +86,7 @@ fn evict_never_calls_delete() {
         let segs = r.published(&f, 4);
         let before = r.b.bucket.ops().len();
         let ev = r.c.evictor(&r.b, pass_cfg());
-        ev.evict(u64::MAX).expect("pass");
+        ev.evict(u64::MAX, &|| true).expect("pass");
         assert_eq!(r.local(&segs), 0, "{f:?}: all were published and cold");
         assert_eq!(r.b.count(OpKind::Delete), 0, "{f:?}");
         assert_eq!(
@@ -114,15 +114,15 @@ fn write_only_volume_evicts() {
     let ev = r.c.evictor(&r.b, pass_cfg());
     assert_eq!(ev.tracked(), 0, "nothing was announced");
     let segs = r.published(f, 5);
-    ev.evict(u64::MAX).expect("pass");
+    ev.evict(u64::MAX, &|| true).expect("pass");
     assert_eq!(r.local(&segs), 0);
     assert_eq!(ev.stats().tracked, 5);
     // A segment that vanishes from the disk leaves the policy.
     let extra = r.b.seal(f, 9, 2);
-    ev.evict(1).expect("pass");
+    ev.evict(1, &|| true).expect("pass");
     assert_eq!(ev.stats().tracked, 6);
     r.b.tier.delete(extra).expect("GC deletes it");
-    ev.evict(1).expect("pass");
+    ev.evict(1, &|| true).expect("pass");
     assert_eq!(ev.stats().untracked, 1);
     assert_evict_invariant(&r.b, &segs);
 }
@@ -133,7 +133,7 @@ fn the_pass_frees_about_what_was_asked() {
     let r = rig(f);
     let segs = r.published(f, 6);
     let ev = r.c.evictor(&r.b, pass_cfg());
-    let Freed(n) = ev.evict(1).expect("pass");
+    let Freed(n) = ev.evict(1, &|| true).expect("pass");
     assert!(n > 0);
     assert_eq!(
         ev.stats().evicted,
@@ -151,13 +151,13 @@ fn pinned_segments_stay_and_the_rest_go() {
         // Commit 1 is above the tip (none confirmed) and names segment 2.
         r.c.put_full(1, &segs[1..2]);
         let ev = r.c.evictor(&r.b, pass_cfg());
-        ev.evict(u64::MAX).expect("pass");
+        ev.evict(u64::MAX, &|| true).expect("pass");
         assert!(r.b.is_local(segs[1]), "{f:?}: pinned");
         assert_eq!(r.local(&segs), 1, "{f:?}");
         assert_eq!(ev.evidence().stats().pinned_above_tip, 1, "{f:?}");
         // Once the commit is published it is not a pin any more.
         r.b.auth.set_published(Some(CommitSeq(1)), None);
-        ev.evict(u64::MAX).expect("pass");
+        ev.evict(u64::MAX, &|| true).expect("pass");
         assert_eq!(r.local(&segs), 0, "{f:?}");
     }
 }
@@ -169,17 +169,17 @@ fn a_404_is_not_asked_again_inside_its_time() {
     // Sealed, not uploaded: the bucket answers 404.
     let segs: Vec<_> = (1..=3).map(|i| r.b.seal(f, i, 2)).collect();
     let ev = r.c.evictor(&r.b, pass_cfg());
-    ev.evict(u64::MAX).expect("pass");
+    ev.evict(u64::MAX, &|| true).expect("pass");
     assert_eq!(r.b.count(OpKind::Head), 3);
     assert_eq!(r.local(&segs), 3);
-    ev.evict(u64::MAX).expect("pass");
+    ev.evict(u64::MAX, &|| true).expect("pass");
     assert_eq!(r.b.count(OpKind::Head), 3, "inside the memo: no request");
     assert_eq!(ev.stats().memo_skips, 3);
     r.b.clock.advance(Duration::from_secs(11));
     for s in &segs {
         r.b.upload(*s);
     }
-    ev.evict(u64::MAX).expect("pass");
+    ev.evict(u64::MAX, &|| true).expect("pass");
     assert_eq!(r.local(&segs), 0, "after the memo they are asked again");
     assert_eq!(r.b.count(OpKind::Head), 6);
 }
@@ -194,7 +194,7 @@ fn the_head_cap_ends_the_pass() {
         ..pass_cfg()
     };
     let ev = r.c.evictor(&r.b, cfg);
-    ev.evict(u64::MAX).expect("pass");
+    ev.evict(u64::MAX, &|| true).expect("pass");
     assert_eq!(r.b.count(OpKind::Head), 2);
     assert_eq!(ev.stats().head_cap_hits, 1);
     assert_eq!(r.local(&segs), 5);
@@ -216,7 +216,11 @@ fn fencing_never_evicts() {
         let ev = r.c.evictor(&r.b, pass_cfg());
         let heads = r.b.count(OpKind::Head);
         let writes = r.b.tier.inventory().expect("inventory").stats().writes;
-        assert_eq!(ev.evict(u64::MAX).expect("pass"), Freed(0), "{state:?}");
+        assert_eq!(
+            ev.evict(u64::MAX, &|| true).expect("pass"),
+            Freed(0),
+            "{state:?}"
+        );
         assert_eq!(r.local(&segs), 3, "{state:?}");
         assert_eq!(r.b.count(OpKind::Head), heads, "{state:?}: no request");
         assert_eq!(
@@ -233,7 +237,7 @@ fn fencing_never_evicts() {
     let segs = r.published(f, 2);
     r.b.clock.advance(LEASE + Duration::from_secs(1));
     let ev = r.c.evictor(&r.b, pass_cfg());
-    assert_eq!(ev.evict(u64::MAX).expect("pass"), Freed(0));
+    assert_eq!(ev.evict(u64::MAX, &|| true).expect("pass"), Freed(0));
     assert_eq!(r.local(&segs), 2);
     assert!(r.b.tier.sidecars().expect("sidecars").ids().is_empty());
 }
@@ -244,7 +248,7 @@ struct PassStep(Arc<lunix_cache::evict::SegmentEvictor>);
 
 impl LadderStep for PassStep {
     fn run(&mut self, want: u64, _: Urgency) -> lunix_iface::Result<Freed> {
-        self.0.evict(want)
+        self.0.evict(want, &|| true)
     }
 }
 
@@ -355,7 +359,7 @@ fn the_pin_set_is_read_once_per_pass_and_once_per_batch() {
             ..pass_cfg()
         },
     );
-    ev.evict(u64::MAX).expect("pass");
+    ev.evict(u64::MAX, &|| true).expect("pass");
     assert_eq!(r.local(&segs), 0);
     assert_eq!(reads(&pins), 3, "one at the start, one per batch");
 }
@@ -371,7 +375,7 @@ fn pinned_victims_are_bounded_per_pass() {
         ..pass_cfg()
     };
     let (ev, pins) = counting_pass(&r, cfg);
-    assert_eq!(ev.evict(u64::MAX).expect("pass"), Freed(0));
+    assert_eq!(ev.evict(u64::MAX, &|| true).expect("pass"), Freed(0));
     assert_eq!(ev.stats().pin_cap_hits, 1);
     assert_eq!(ev.evidence().stats().pinned_above_tip, 2, "two looked at");
     assert_eq!(r.b.count(OpKind::Head), 0, "a pinned victim costs no HEAD");
@@ -386,13 +390,17 @@ fn the_pass_refuses_under_role_store_and_an_unknown_role() {
     let ev = r.c.evictor(&r.b, pass_cfg());
     for name in ["store", "bogus", ""] {
         ev.set_role(Role::from_name(name));
-        assert_eq!(ev.evict(u64::MAX).expect("pass"), Freed(0), "{name:?}");
+        assert_eq!(
+            ev.evict(u64::MAX, &|| true).expect("pass"),
+            Freed(0),
+            "{name:?}"
+        );
     }
     assert_eq!(ev.stats().refused_role, 3);
     assert_eq!(r.local(&segs), 3);
     assert_eq!(r.b.count(OpKind::Head), 0, "no request");
     ev.set_role(Role::from_name("cache"));
-    ev.evict(u64::MAX).expect("pass");
+    ev.evict(u64::MAX, &|| true).expect("pass");
     assert_eq!(r.local(&segs), 0);
 }
 
@@ -414,7 +422,8 @@ fn a_head_error_after_some_proofs_ends_the_pass_and_keeps_the_invariant() {
                 ..pass_cfg()
             },
         );
-        ev.evict(u64::MAX).expect_err("the pass ends in an error");
+        ev.evict(u64::MAX, &|| true)
+            .expect_err("the pass ends in an error");
         assert_eq!(ev.stats().failed_passes, 1, "{f:?}");
         assert_eq!(r.local(&segs[..2]), 0, "{f:?}: proven members are evicted");
         assert!(r.b.is_local(segs[2]), "{f:?}");
@@ -505,7 +514,7 @@ fn a_pin_or_a_delete_in_the_middle_of_a_batch_is_seen() {
         tier.delete(s0).expect("GC deletes the first");
         c.put_full(1, &[s1]);
     });
-    ev.evict(u64::MAX).expect("the pass");
+    ev.evict(u64::MAX, &|| true).expect("the pass");
     assert!(r.b.is_local(segs[1]), "pinned after its HEAD: stays");
     assert!(!r.b.is_local(segs[2]), "the third was evicted");
     let st = ev.stats();
@@ -535,7 +544,7 @@ fn a_file_that_vanishes_before_the_door_is_dropped_and_the_batch_goes_on() {
     let ev = hooked_pass(&r, move || {
         std::fs::remove_file(file).expect("remove the file");
     });
-    ev.evict(u64::MAX).expect("the pass");
+    ev.evict(u64::MAX, &|| true).expect("the pass");
     assert!(!r.b.is_local(segs[2]));
     assert!(!r.b.is_local(segs[1]));
     assert_eq!(ev.stats().evicted, 2);

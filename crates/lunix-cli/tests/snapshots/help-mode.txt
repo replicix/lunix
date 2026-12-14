@@ -1,0 +1,36 @@
+Change a volume's durability mode
+
+Usage: lunix mode [OPTIONS] <NAME> <MODE>
+
+Arguments:
+  <NAME>
+          The volume name
+
+  <MODE>
+          The mode wanted
+
+          Possible values:
+          - async:         Publish behind the local commit
+          - local:         No backend
+          - sync:          Phase 3: the daemon answers unsupported
+          - write-through: Phase 3: the daemon answers unsupported
+
+Options:
+      --interval <T>
+          async only: the publish interval, such as 30s (the daemon's default when absent)
+
+      --socket <PATH>
+          The control socket of lunixd
+          
+          [default: /run/lunix/ctl.sock]
+
+      --max-unsynced <SIZE>
+          async only: the most bytes that may be committed locally and not yet published, such as 1G (the daemon's default when absent)
+
+      --timeout <T>
+          How long to wait for the daemon's reply (500ms, 60s, 5m, 1h); attach and gc can be slow, so the default is generous
+          
+          [default: 10m]
+
+  -h, --help
+          Print help (see a summary with '-h')

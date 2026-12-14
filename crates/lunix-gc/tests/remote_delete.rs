@@ -916,6 +916,136 @@ fn a_cancel_that_wins_lets_the_next_mark_uncondemn() {
     assert_eq!(v.gc.remote_stats().expect("stats").uncondemn_after_send, 0);
 }
 
+/// A half that forwards to the rig's and answers whether a mark stands.
+struct Marked {
+    inner: Arc<lunix_gc::remote::half::RemoteGc>,
+    stands: std::sync::atomic::AtomicBool,
+    /// What the collector published of its own counters.
+    counts: std::sync::Mutex<lunix_gc::remote::ports::CollectorCounts>,
+}
+
+impl lunix_gc::remote::ports::RemoteHalf for Marked {
+    fn config(&self) -> lunix_gc::remote::config::RemoteConfig {
+        self.inner.config()
+    }
+    fn source_reads(&self) -> Arc<dyn lunix_gc::remote::ports::SourceReads> {
+        self.inner.source_reads()
+    }
+    fn verify_source_ids(&self) -> bool {
+        self.inner.verify_source_ids()
+    }
+    fn authority(&self) -> Authority {
+        self.inner.authority()
+    }
+    fn orphan_rule(
+        &self,
+        m: lunix_gc::remote::epoch::HighWaterMark,
+    ) -> Option<lunix_gc::remote::epoch::OrphanRule> {
+        self.inner.orphan_rule(m)
+    }
+    fn admit(
+        &self,
+        o: ObjectRef,
+        i: &lunix_gc::remote::gate::Inputs,
+    ) -> lunix_gc::remote::ports::Admit {
+        self.inner.admit(o, i)
+    }
+    fn token_epoch(&self) -> lunix_format::Epoch {
+        self.inner.token_epoch()
+    }
+    fn mark_start(&self, s: Duration) -> lunix_gc::remote::vouch::MarkStart {
+        self.inner.mark_start(s)
+    }
+    fn window(&self) -> Option<WindowFacts> {
+        self.inner.window()
+    }
+    fn commits_listed(&self) -> bool {
+        self.inner.commits_listed()
+    }
+    fn kinds_closed(&self) -> bool {
+        self.inner.kinds_closed()
+    }
+    fn commit_kind(&self, s: CommitSeq) -> lunix_gc::remote::ports::KindAnswer {
+        self.inner.commit_kind(s)
+    }
+    fn forget_commit(&self, s: CommitSeq) {
+        self.inner.forget_commit(s);
+    }
+    fn cancel(&self, o: ObjectRef) {
+        self.inner.cancel(o);
+    }
+    fn settled_elsewhere(&self, o: ObjectRef) {
+        self.inner.settled_elsewhere(o);
+    }
+    fn drain(&self) -> Vec<lunix_gc::remote::ports::Drained> {
+        self.inner.drain()
+    }
+    fn finish_segment(&self, s: lunix_format::SegId) -> lunix_iface::Result<u64> {
+        self.inner.finish_segment(s)
+    }
+    fn mark_stands(&self, _o: ObjectRef) -> bool {
+        self.stands.load(std::sync::atomic::Ordering::SeqCst)
+    }
+    fn collector_counts(&self, c: lunix_gc::remote::ports::CollectorCounts) {
+        *self.counts.lock().expect("counts") = c;
+    }
+    fn clear_mark(&self, o: ObjectRef) -> bool {
+        self.inner.clear_mark(o)
+    }
+    fn confirm_gone(&self, s: lunix_format::SegId) -> lunix_gc::remote::ports::Gone {
+        self.inner.confirm_gone(s)
+    }
+    fn forget_scanned(&self, o: ObjectRef) {
+        self.inner.forget_scanned(o);
+    }
+    fn stats(&self) -> lunix_gc::remote::ports::RemoteStats {
+        self.inner.stats()
+    }
+}
+
+/// Fable m16h STOP (a): an object un-condemned while the tier's delete mark of
+/// it stands is counted (the mark is never cleared there: the DELETE of an
+/// earlier life may have landed). The same un-condemn with no mark counts
+/// nothing.
+#[test]
+fn an_uncondemn_that_leaves_the_tier_mark_is_counted() {
+    for stands in [false, true] {
+        let (mut v, fake) = remote_vol(4);
+        let half = Arc::new(Marked {
+            inner: Arc::new(half_over(&fake, Duration::ZERO)),
+            stands: std::sync::atomic::AtomicBool::new(stands),
+            counts: std::sync::Mutex::new(Default::default()),
+        });
+        v.gc = Gc::new(Arc::new(v.store.clone()), v.cfg).with_remote(half.clone());
+        let dead = dead_segment(&mut v);
+        let key = seg_key(dead);
+        assert!(until(&mut v, 8, |_| fake.queued().contains(&key)));
+        pin_commit(&v, lunix_iface::store::PinKind::Snapshot, &[1]);
+        pass(&mut v);
+        fake.pump(Policy::Deleted); // the flag was first: Unsent(Cancelled)
+        v.step().expect("stage C");
+        for _ in 0..3 {
+            pass(&mut v);
+        }
+        assert!(
+            !v.gc.condemned().contains(&ObjectRef::Segment(dead)),
+            "state exists: the object was un-condemned (mark stands: {stands})"
+        );
+        let counted = v.gc.remote_stats().expect("stats").uncondemned_marked;
+        assert_eq!(
+            counted >= 1,
+            stands,
+            "counted {counted}, mark stands: {stands}"
+        );
+        assert!(stands || counted == 0, "no mark, no count");
+        assert_eq!(
+            half.counts.lock().expect("counts").uncondemned_marked,
+            counted,
+            "the count reaches the half"
+        );
+    }
+}
+
 /// M1 scenario 2, O10: an abort and a restarted pass in one call do not
 /// submit the key a second time, and its real result is finished, not dropped.
 #[test]
@@ -1378,6 +1508,17 @@ fn found_referenced_while_the_local_half_waits_keeps_the_local_copy() {
         "the local copy of an object found referenced is kept"
     );
     assert!(v.gc.condemned().contains(&ObjectRef::Segment(dead)));
+    // What a restart would read: the entry is on the persisted list, so the
+    // next life seeds the tier's mark from it (the evictor never takes the
+    // last copy).
+    let stored = lunix_iface::store::GcStateStore::load_condemned(&v.store)
+        .expect("the list loads")
+        .expect("a list was stored");
+    let list = lunix_gc::condemned::CondemnedList::from_file(&stored).expect("it decodes");
+    assert!(
+        list.entries.contains_key(&ObjectRef::Segment(dead)),
+        "an object moved to ambiguous by S13 left the persisted list"
+    );
 }
 
 /// N11: a DELETE of unknown outcome whose object a mark finds referenced is
@@ -1396,6 +1537,30 @@ fn an_unsettled_delete_found_referenced_is_counted_once_per_object() {
     }
     assert_eq!(v.gc.remote_stats().expect("stats").uncondemn_after_send, 1);
     assert!(v.segments().contains(&dead));
+}
+
+/// The collector's un-condemn counters reach the half (and so the status):
+/// the engine owns the collector, the status reads the half's stats.
+#[test]
+fn the_uncondemn_counter_is_published_to_the_half() {
+    let (mut v, fake) = remote_vol(4);
+    let spy = spy_on(&mut v, &fake);
+    let dead = dead_segment(&mut v);
+    let key = seg_key(dead);
+    assert!(until(&mut v, 8, |_| fake.queued().contains(&key)));
+    fake.pump_where(Policy::Ambiguous, |k| k == key);
+    v.step().expect("stage C");
+    pin_commit(&v, lunix_iface::store::PinKind::Snapshot, &[1]);
+    for _ in 0..5 {
+        pass(&mut v);
+    }
+    let published = spy.counts();
+    assert_eq!(published.uncondemn_after_send, 1, "{published:?}");
+    assert_eq!(
+        published.uncondemn_after_send,
+        v.gc.remote_stats().expect("stats").uncondemn_after_send,
+        "the collector's own and the published figure agree"
+    );
 }
 
 /// N12: a CONFIG anchor whose kind is still being read asks for another pass,
@@ -1435,6 +1600,117 @@ fn idle_commit_vol() -> (Vol, std::sync::Arc<Fake>) {
     (v, fake)
 }
 
+/// A half that forwards to a real one and keeps what the collector publishes
+/// of its own counters (`RemoteHalf::collector_counts`).
+struct Spy {
+    inner: lunix_gc::remote::half::RemoteGc,
+    counts: std::sync::Mutex<lunix_gc::remote::ports::CollectorCounts>,
+}
+
+impl Spy {
+    fn counts(&self) -> lunix_gc::remote::ports::CollectorCounts {
+        *self.counts.lock().expect("counts")
+    }
+}
+
+mod spy_forward {
+    use super::Spy;
+    use lunix_format::{CommitSeq, SegId};
+    use lunix_gc::condemned::ObjectRef;
+    use lunix_gc::remote::config::RemoteConfig;
+    use lunix_gc::remote::epoch::{HighWaterMark, OrphanRule};
+    use lunix_gc::remote::gate::{Authority, Inputs};
+    use lunix_gc::remote::ports::{
+        Admit, CollectorCounts, Drained, Gone, KindAnswer, RemoteHalf, RemoteStats, SourceReads,
+        WindowFacts,
+    };
+    use lunix_gc::remote::vouch::MarkStart;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    impl RemoteHalf for Spy {
+        fn config(&self) -> RemoteConfig {
+            self.inner.config()
+        }
+        fn source_reads(&self) -> Arc<dyn SourceReads> {
+            self.inner.source_reads()
+        }
+        fn verify_source_ids(&self) -> bool {
+            self.inner.verify_source_ids()
+        }
+        fn authority(&self) -> Authority {
+            self.inner.authority()
+        }
+        fn orphan_rule(&self, m: HighWaterMark) -> Option<OrphanRule> {
+            self.inner.orphan_rule(m)
+        }
+        fn admit(&self, o: ObjectRef, i: &Inputs) -> Admit {
+            self.inner.admit(o, i)
+        }
+        fn token_epoch(&self) -> lunix_format::Epoch {
+            self.inner.token_epoch()
+        }
+        fn mark_start(&self, s: Duration) -> MarkStart {
+            self.inner.mark_start(s)
+        }
+        fn window(&self) -> Option<WindowFacts> {
+            self.inner.window()
+        }
+        fn commits_listed(&self) -> bool {
+            self.inner.commits_listed()
+        }
+        fn kinds_closed(&self) -> bool {
+            self.inner.kinds_closed()
+        }
+        fn commit_kind(&self, s: CommitSeq) -> KindAnswer {
+            self.inner.commit_kind(s)
+        }
+        fn forget_commit(&self, s: CommitSeq) {
+            self.inner.forget_commit(s);
+        }
+        fn cancel(&self, o: ObjectRef) {
+            self.inner.cancel(o);
+        }
+        fn settled_elsewhere(&self, o: ObjectRef) {
+            self.inner.settled_elsewhere(o);
+        }
+        fn drain(&self) -> Vec<Drained> {
+            self.inner.drain()
+        }
+        fn finish_segment(&self, s: SegId) -> lunix_iface::Result<u64> {
+            self.inner.finish_segment(s)
+        }
+        fn mark_stands(&self, o: ObjectRef) -> bool {
+            self.inner.mark_stands(o)
+        }
+        fn collector_counts(&self, c: CollectorCounts) {
+            *self.counts.lock().expect("counts") = c;
+        }
+        fn clear_mark(&self, o: ObjectRef) -> bool {
+            self.inner.clear_mark(o)
+        }
+        fn confirm_gone(&self, s: SegId) -> Gone {
+            self.inner.confirm_gone(s)
+        }
+        fn forget_scanned(&self, o: ObjectRef) {
+            self.inner.forget_scanned(o);
+        }
+        fn stats(&self) -> RemoteStats {
+            self.inner.stats()
+        }
+    }
+}
+
+/// `v` with a spy half over `fake` in place of its collector's half.
+fn spy_on(v: &mut Vol, fake: &Arc<Fake>) -> Arc<Spy> {
+    let spy = Arc::new(Spy {
+        inner: remote_common::half_over(fake, Duration::ZERO),
+        counts: std::sync::Mutex::new(Default::default()),
+    });
+    v.gc = Gc::new(Arc::new(v.store.clone()), v.cfg).with_remote(spy.clone());
+    spy
+}
+
 /// S14: a commit-kind thread that is gone is counted, fails the kind and asks
 /// for no extra pass: an idle volume does not mark at every interval for ever.
 #[test]
@@ -1463,6 +1739,113 @@ fn a_dead_kind_worker_is_reported_once_and_asks_for_no_extra_pass() {
     assert_eq!(passes_of(&v), before, "no extra pass for a dead thread");
     assert!(
         commit_keys(&fake).is_empty() && fake.sent().iter().all(|k| !k.starts_with("commits/"))
+    );
+}
+
+/// The starts of the marks of one idle hour, in 10 s ticks, grouped in
+/// retries: the marks within a minute of one another (the ask and the pass
+/// that takes its answer) are one retry. Returns the gaps between retries.
+fn retry_gaps(v: &mut Vol) -> Vec<Duration> {
+    let tick = Duration::from_secs(10);
+    let mut seen = passes_of(v);
+    let mut starts: Vec<Duration> = Vec::new();
+    for _ in 0..360 {
+        v.clock.advance(tick);
+        pass_with(v, tick);
+        let now = passes_of(v);
+        if now > seen {
+            let at = v.clock.monotonic();
+            if starts
+                .last()
+                .is_none_or(|last| at - *last > Duration::from_secs(60))
+            {
+                starts.push(at);
+            }
+            seen = now;
+        }
+    }
+    starts.windows(2).map(|w| w[1] - w[0]).collect()
+}
+
+/// RC23 (N17): a commit-kind read that fails at every mark, its thread alive,
+/// is asked for again after a pause that doubles up to five minutes, not at
+/// every interval: an idle hour costs a handful of retries. A read that works
+/// ends the streak, and the next failure starts the pauses over.
+#[test]
+fn kind_read_failure_backs_off() {
+    let (mut v, fake) = idle_commit_vol();
+    let spy = spy_on(&mut v, &fake);
+    let fail = |on: bool| {
+        for seq in 0..=16 {
+            fake.fail_kind(seq, on);
+        }
+    };
+    fail(true);
+    // Let the garbage of the commits (old map packs) go first.
+    for _ in 0..12 {
+        pass(&mut v);
+        fake.pump(Policy::Deleted);
+        v.step().expect("stage C");
+    }
+    let gaps = retry_gaps(&mut v);
+    assert!(gaps.len() >= 3, "state exists: the retries go on: {gaps:?}");
+    let counted = spy.counts().kind_read_backoffs;
+    assert!(
+        counted >= u64::try_from(gaps.len()).expect("fits"),
+        "each put-off retry was published: {counted}"
+    );
+    assert!(
+        gaps.len() <= 14,
+        "an idle hour made {} retries",
+        gaps.len() + 1
+    );
+    assert!(
+        gaps.iter().all(|g| *g >= Duration::from_secs(290)),
+        "the streak is at its cap: {gaps:?}"
+    );
+    assert!(
+        gaps.iter().all(|g| *g <= Duration::from_secs(330)),
+        "and never above it: {gaps:?}"
+    );
+    // The reads work again: every kind becomes known, the streak is over.
+    fail(false);
+    for _ in 0..12 {
+        pass(&mut v);
+        fake.pump(Policy::Deleted);
+        v.step().expect("stage C");
+    }
+    assert!(
+        v.gc.condemned().is_empty(),
+        "state exists: the commits went once their kinds were known"
+    );
+    // A new commit has an unknown kind; its reads fail from the start.
+    v.write(0, 900);
+    v.commit().expect("commit");
+    let tip = v.tip.common.commit_seq;
+    fake.set_window(Some(WindowFacts {
+        authority_tip: tip,
+        floor: tip,
+    }));
+    fail(true);
+    for _ in 0..12 {
+        pass(&mut v);
+        fake.pump(Policy::Deleted);
+        v.step().expect("stage C");
+    }
+    let gaps = retry_gaps(&mut v);
+    assert!(gaps.len() >= 3, "state exists: {gaps:?}");
+    assert!(
+        gaps.first().is_some_and(|g| *g < Duration::from_secs(100)),
+        "the pause starts small again after a success: {gaps:?}"
+    );
+    assert!(
+        gaps.windows(2)
+            .all(|w| w[1] + Duration::from_secs(20) >= w[0]),
+        "and grows: {gaps:?}"
+    );
+    assert!(
+        gaps.last().is_some_and(|g| *g >= Duration::from_secs(290)),
+        "up to the cap: {gaps:?}"
     );
 }
 

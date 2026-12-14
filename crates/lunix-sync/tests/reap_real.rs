@@ -549,12 +549,11 @@ fn kills_at_every_reaper_point_on_the_real_tier_converge_with_the_oracle() {
 }
 
 /// O13 and design row 36: a segment the tier condemned in this tenure is
-/// never evicted (the mark). The mark is memory only: after a restart it is
-/// gone, and until M16 gives the evictor the condemned list the segment can be
-/// evicted. That is waste and never a loss: the door proves the object by a
-/// HEAD first, the record is written, and the invariant holds without any
-/// exemption; the K5 HEAD of the collector re-records it. This test pins both
-/// halves, so M16's skip set flips only the second.
+/// never evicted (the mark). The mark is memory only and is gone after a
+/// restart, so the daemon seeds the persisted condemned list into the new
+/// tier's marks before its evictor starts (M16 run F, `seed_delete_marks`):
+/// the second half of this test flips from "the evictor takes it (waste, not
+/// loss)" to "the evictor still skips it".
 #[test]
 fn the_evictor_skips_a_condemned_segment_and_a_restart_loses_the_mark_safely() {
     use lunix_cache::evict::{Evidence, Role, SegmentConfig, SegmentEvictor};
@@ -588,24 +587,246 @@ fn the_evictor_skips_a_condemned_segment_and_a_restart_loses_the_mark_safely() {
     // In this tenure: the prep marked it; the pass takes the other one only.
     bed.tier.retire_cache(victim).expect("prep");
     assert!(bed.tier.is_condemned(victim));
-    let freed = evictor(&bed).evict(u64::MAX).expect("pass");
+    let freed = evictor(&bed).evict(u64::MAX, &|| true).expect("pass");
     assert!(freed.0 > 0, "state exists: the pass evicted something");
     assert!(bed.is_local(victim), "the condemned segment is not evicted");
     assert!(!bed.is_local(other), "the other segment was");
     // A restart: the mark is gone.
     bed = bed.restart();
     assert!(!bed.tier.is_condemned(victim), "the mark is memory only");
+    // The daemon's step: the persisted condemned list is the skip set.
+    assert_eq!(bed.tier.seed_delete_marks([victim]), 1);
+    assert!(bed.tier.is_condemned(victim), "the seed is the mark again");
     evictor(&bed)
-        .evict(u64::MAX)
+        .evict(u64::MAX, &|| true)
         .expect("pass after the restart");
     assert!(
-        !bed.is_local(victim),
-        "until M16 the evictor takes it (waste, not loss)"
+        bed.is_local(victim),
+        "a seeded segment is not evicted after a restart"
+    );
+    assert!(bed.in_bucket(victim), "and the bucket still holds it");
+    assert!(
+        !bed.recorded(victim),
+        "nothing was recorded for a segment that stayed"
+    );
+    assert!(bed.invariant(&[]).is_empty(), "no exemption is needed");
+}
+
+/// M1 (STOP b), the reaper side: a segment whose mark was seeded (`Sent`) is
+/// queued and its key is cancelled after the prep and before the wire. The
+/// deleter refuses to send, settles `Unsent(Cancelled)` (never ambiguous, never
+/// stuck), the tier's cancel refuses the `Sent` mark, so the mark stays and the
+/// collector's next mark may un-condemn the entry without the evictor taking
+/// the object. Nothing reaches the bucket.
+#[test]
+fn a_seeded_mark_cancelled_before_the_send_sends_nothing_and_the_mark_stays() {
+    use lunix_gc::remote::ports::{Sender, Settle, Unsent as GcUnsent};
+    use lunix_sync::reap::half::ReaperSender;
+    use lunix_sync::reap::Reaper;
+    use std::sync::{OnceLock, Weak};
+
+    let bed = Bed::new(2);
+    let victim = bed.segs[0];
+    assert_eq!(bed.tier.seed_delete_marks([victim]), 1);
+    let key = rk(&Bed::key(victim));
+    // The hook runs on the worker, after the prep and before the second check:
+    // the key is queued and unsettled, the cancel is the collector's.
+    let slot: Arc<OnceLock<Weak<Reaper>>> = Arc::new(OnceLock::new());
+    let hook_key = key.clone();
+    let hook_slot = slot.clone();
+    let points = CrashAt::watching(move |name| {
+        if name == "gc.remote.after_forget" {
+            let reaper = hook_slot
+                .get()
+                .and_then(Weak::upgrade)
+                .expect("the reaper is set before the submit");
+            assert!(reaper.cancel(&hook_key), "the key is unsettled");
+        }
+    });
+    let reaper = Arc::new(bed.reaper(points.clone()));
+    slot.set(Arc::downgrade(&reaper)).expect("set once");
+    let sender = ReaperSender::new(reaper.clone());
+    sender.submit(&key).expect("queued");
+    assert!(reaper.wait_idle(WAIT), "the key settled");
+    assert!(
+        points.hit_names().contains(&"gc.remote.after_forget"),
+        "state exists: the cancel ran"
+    );
+    let settled = sender.drain();
+    assert_eq!(settled.len(), 1, "{settled:?}");
+    assert_eq!(settled[0].key, key);
+    assert_eq!(
+        settled[0].settle,
+        Settle::Unsent(GcUnsent::Cancelled),
+        "the collector sees an unsent key: it may un-condemn"
+    );
+    let ops = &bed.rig.host.handle;
+    assert_eq!(
+        ops.calls(OpKind::Delete, "") + ops.calls(OpKind::DeleteBatch, ""),
+        0,
+        "no DELETE reached the bucket"
+    );
+    assert!(bed.in_bucket(victim), "the object is still there");
+    assert!(
+        !reaper.may_have_sent(&key),
+        "the reaper did not send it, so it does not claim to have"
     );
     assert!(
-        bed.in_bucket(victim),
-        "the object was proven by a HEAD first"
+        bed.tier.is_condemned(victim),
+        "the seeded mark survives the refused cancel"
     );
-    assert!(bed.recorded(victim), "and recorded when it left the disk");
-    assert!(bed.invariant(&[]).is_empty(), "no exemption is needed");
+    assert_eq!(reaper.stats().unsent_cancel, 1);
+}
+
+/// M1 scenario 2: in this tenure the tier's mark is raised to `Sent` BEFORE the
+/// DELETE goes out. A DELETE parked at the bucket is on the wire: the tier's
+/// cancel must already refuse (the evictor's HEAD could otherwise see a 200
+/// and the DELETE land afterwards).
+#[test]
+fn the_mark_is_sent_before_the_delete_is_on_the_wire() {
+    let bed = Bed::new(2);
+    let (victim, live) = (bed.segs[0], bed.segs[1]);
+    let key = rk(&Bed::key(victim));
+    let reaper = bed.reaper(Arc::new(lunix_sync::reap::NoPoints));
+    let handle = &bed.rig.host.handle;
+    handle.hold_all(true);
+    let report = std::thread::scope(|s| {
+        let worker = s.spawn(|| reaper.delete_batch(&bed.fence(), std::slice::from_ref(&key)));
+        let started = std::time::Instant::now();
+        while !bed
+            .rig
+            .bucket
+            .held()
+            .iter()
+            .any(|o| matches!(o.kind, OpKind::Delete | OpKind::DeleteBatch))
+        {
+            assert!(
+                started.elapsed() < WAIT,
+                "the DELETE never reached the bucket"
+            );
+            std::thread::yield_now();
+        }
+        let refused = !bed.tier.cancel_delete(victim);
+        let marked = bed.tier.is_condemned(victim);
+        handle.release_all();
+        let report = worker.join().expect("the batch thread").expect("report");
+        assert!(
+            refused,
+            "the cancel took a mark whose DELETE is on the wire"
+        );
+        assert!(marked, "the mark stands while the DELETE is parked");
+        report
+    });
+    assert_eq!(
+        report.deleted,
+        vec![key],
+        "the DELETE went out once released"
+    );
+    assert!(!bed.in_bucket(victim) && bed.in_bucket(live));
+}
+
+/// Review m16i S9: the same through the queued worker path (`submit`, the path
+/// the collector's keys take), not only the direct batch: the mark is `Sent`
+/// before the DELETE is on the wire.
+#[test]
+fn the_queued_worker_marks_sent_before_the_delete_is_on_the_wire() {
+    let bed = Bed::new(2);
+    let (victim, live) = (bed.segs[0], bed.segs[1]);
+    let key = rk(&Bed::key(victim));
+    let reaper = bed.reaper(Arc::new(lunix_sync::reap::NoPoints));
+    let handle = &bed.rig.host.handle;
+    handle.hold_all(true);
+    reaper.submit(key.clone()).expect("queued");
+    let started = std::time::Instant::now();
+    while !bed
+        .rig
+        .bucket
+        .held()
+        .iter()
+        .any(|o| matches!(o.kind, OpKind::Delete | OpKind::DeleteBatch))
+    {
+        assert!(
+            started.elapsed() < WAIT,
+            "the worker's DELETE never reached the bucket"
+        );
+        std::thread::yield_now();
+    }
+    let refused = !bed.tier.cancel_delete(victim);
+    let marked = bed.tier.is_condemned(victim);
+    handle.release_all();
+    assert!(reaper.wait_idle(WAIT), "the key settled");
+    assert!(
+        refused,
+        "the cancel took a mark whose DELETE is on the wire"
+    );
+    assert!(marked, "the mark stands while the DELETE is parked");
+    assert!(!bed.in_bucket(victim) && bed.in_bucket(live));
+    assert_eq!(reaper.drain().len(), 1, "one settled key");
+}
+
+/// Review m16i M1/S4: `close_queue` closes the queue without joining the
+/// worker: a later `submit` and a later direct batch (the evidence prune)
+/// answer `Closed`, nothing is sent, and the reaper is idle at once.
+#[test]
+fn a_closed_queue_refuses_a_submit_and_a_direct_batch() {
+    use lunix_sync::reap::SubmitError;
+    let bed = Bed::new(2);
+    let victim = bed.segs[0];
+    let key = rk(&Bed::key(victim));
+    let reaper = bed.reaper(Arc::new(lunix_sync::reap::NoPoints));
+    assert!(!reaper.is_closed(), "state exists: open before");
+    reaper.close_queue();
+    assert!(reaper.is_closed());
+    assert_eq!(reaper.submit(key.clone()).err(), Some(SubmitError::Closed));
+    let e = reaper
+        .delete_batch(&bed.fence(), std::slice::from_ref(&key))
+        .expect_err("a direct batch after the close");
+    assert!(matches!(e, lunix_iface::Error::Closed), "{e:?}");
+    assert!(reaper.wait_idle(WAIT), "idle");
+    let ops = &bed.rig.host.handle;
+    assert_eq!(
+        ops.calls(OpKind::Delete, "") + ops.calls(OpKind::DeleteBatch, ""),
+        0,
+        "nothing was sent"
+    );
+    assert!(bed.in_bucket(victim));
+}
+
+/// Review m16ifix S6: the evidence prune's direct batch counts as unsettled
+/// while its DELETE is parked at the bucket, so the stop's `wait_idle` is false
+/// until the DELETE ends (the `prune_evidence` doc relies on it).
+#[test]
+fn wait_idle_is_false_while_a_direct_batch_is_held() {
+    let bed = Bed::new(2);
+    let victim = bed.segs[0];
+    let key = rk(&Bed::key(victim));
+    let reaper = bed.reaper(Arc::new(lunix_sync::reap::NoPoints));
+    assert!(reaper.wait_idle(Duration::from_millis(50)), "idle before");
+    let handle = &bed.rig.host.handle;
+    handle.hold_all(true);
+    std::thread::scope(|s| {
+        let worker = s.spawn(|| reaper.delete_batch(&bed.fence(), std::slice::from_ref(&key)));
+        let started = std::time::Instant::now();
+        while !bed
+            .rig
+            .bucket
+            .held()
+            .iter()
+            .any(|o| matches!(o.kind, OpKind::Delete | OpKind::DeleteBatch))
+        {
+            assert!(
+                started.elapsed() < WAIT,
+                "the DELETE never reached the bucket"
+            );
+            std::thread::yield_now();
+        }
+        let idle_while_held = reaper.wait_idle(Duration::from_millis(100));
+        handle.release_all();
+        worker.join().expect("the batch thread").expect("report");
+        assert!(
+            !idle_while_held,
+            "wait_idle was true with a direct batch parked at the bucket"
+        );
+    });
+    assert!(reaper.wait_idle(WAIT), "idle once the batch ended");
 }

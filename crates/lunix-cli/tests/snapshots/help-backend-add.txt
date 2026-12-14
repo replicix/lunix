@@ -1,0 +1,47 @@
+Add a bucket to a local volume (the credentials come from the daemon's environment)
+
+Usage: lunix backend add [OPTIONS] <NAME> <URL>
+
+Arguments:
+  <NAME>
+          The volume name
+
+  <URL>
+          The bucket, s3://BUCKET[/PREFIX]; it carries no credentials
+
+Options:
+      --id <ID>
+          The backend id (letters, digits, `.`, `_`, `-`)
+          
+          [default: main]
+
+      --socket <PATH>
+          The control socket of lunixd
+          
+          [default: /run/lunix/ctl.sock]
+
+      --role <ROLE>
+          The role of the backend
+
+          Possible values:
+          - authority: Holds the authority
+          - mirror:    A mirror (not supported yet; the daemon says so)
+          
+          [default: authority]
+
+      --timeout <T>
+          How long to wait for the daemon's reply (500ms, 60s, 5m, 1h); attach and gc can be slow, so the default is generous
+          
+          [default: 10m]
+
+      --accept-warnings
+          Accept the warnings of the add's preflight (separate from --yes)
+
+      --keep-store
+          keeps a full local replica; evicts nothing; cannot be changed back without phase 5
+
+      --yes
+          Answer the plain-volume warning without a terminal (needed when stdin is not one)
+
+  -h, --help
+          Print help (see a summary with '-h')

@@ -1,0 +1,34 @@
+volume           vol1 (uuid 11111111-2222-3333-4444-555555555555)
+state            attached
+mode             integrity
+size             200 GiB (214748364800 bytes)
+chunk size       64 KiB
+device           /dev/lunix/vol1
+last commit      seq 12, 2026-11-14 10:40:30 UTC
+rollback floor   seq 12, tip abababababababababababababababababababababababababababababababab
+journal          4 KiB of 1 GiB used
+dedup ratio      2.50
+compression      n/a
+reads            0 ops, 0 B
+writes           0 ops, 0 B
+other ops        0 flush, 0 discard, 0 write-zeroes
+chunks           0 total, 0 zero, 0 dedup hits
+commits          0
+space used       0 B of 0 B
+host free        0 B
+space by kind    segments 0 B, cache 0 B, map 0 B, index 0 B, commits 0 B, journal 0 B, headroom 0 B
+bucket           attach needed: bucket unreachable
+bucket lease     none, authority epoch 7
+bucket fence     armed
+bucket publish   publishing, stopped by: lease lost
+bucket unsynced  3 MiB of at most 64 MiB, oldest n/a
+bucket commits   published cut seq 39, authority tip seq 41
+bucket index     lazy, runs left not counted yet
+bucket warm      runs, 13 left
+bucket requests  101 get, 102 put, 103 list, 104 head, 105 delete, n/a failed, 8 hedged
+bucket cache     hit ratio n/a, slab 5 GiB, 9 segments evicted, 10 remote read timeouts, 11 cold read-modify-writes
+bucket eviction  no evictor: condemned list
+bucket trust     remote state not trusted for deletes, outage exposure n/a
+remote gc        remote gc starts at next attach, no scan yet, 0 deletes sent, 0 ambiguous
+gc compaction    off until the next attach (the remote half closed)
+gc closed        kind evidence, head evidence, commit reads

@@ -17,10 +17,13 @@
 //! has a bound checked by [`msg::Request::validate`]; servers call it before
 //! acting.
 
+pub mod bucket;
 pub mod frame;
 pub mod msg;
 pub mod secret;
+pub mod unsupported;
 
+pub use bucket::*;
 pub use frame::{
     encode_frame, frame_len, from_payload, read_frame, to_payload, write_frame, FrameError,
     MAX_FRAME,
@@ -30,3 +33,6 @@ pub use secret::Secret;
 
 /// The protocol version this crate speaks.
 pub const PROTOCOL_VERSION: u32 = 1;
+
+#[cfg(test)]
+mod wire_tests;

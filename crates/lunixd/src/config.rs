@@ -19,7 +19,7 @@
 //! | `queues` | `min(8, cpus / 4)` | queues of a new device when the attach names none |
 //! | `cpus` | none | default CPU list of the queue threads |
 //! | `call_timeout_ms` | 600000 | per-call timeout of the control server |
-//! | `quiesce_timeout_ms` | 30000 | `QUIESCE_DEV` wait per device |
+//! | `quiesce_timeout_ms` | 45000 | `QUIESCE_DEV` wait per device |
 //! | `detach_busy_retry_ms` | 3000 | how long a detach retries `TRY_STOP_DEV` (udev's probe) |
 //! | `journal_max` | `volume.json` default | `journal_max` of new volumes |
 //! | `destage_workers` | the pool's default, `max(2, cpus / 2)` | destage pool worker threads per attached volume; 1 ..= 64 |
@@ -50,6 +50,38 @@
 //! | `gc_mark_mem_mb` | 1024 | MiB the entry buffers of all marks of the process may hold (56 bytes per map entry, 72 more for an entry whose index copy is elsewhere, plus a small first block per segment); the bound is divided by the marks that exist, and a mark over its share resolves what it holds and goes on, so a 70 M entry mark (4 GiB unbounded) takes a few passes over the index more; at least 16, `unbounded` is the explicit no-bound setting |
 //! | `gc_index_cross_check` | `false` | compare every batched index answer with `get` for the same id and fail the mark on a difference (`index_mismatch` in `lunix gc --status`); costs one `get` per id of the batch; for measurement runs and tests |
 //! | `gc_pressure_rate_factor` | 4 | the compaction rate's multiple while writes are slowed (the budget is always 4 times, the grace the floor); 1 ..= 64 |
+//! | `s3_threads` | 4 | worker threads of the bucket runtime (`lunixd-s3`), built at the first backend use; 1 ..= 64 |
+//! | `gc_remote_grace_ms` | 240000 | backend volumes: the one grace of the tier's delete marks and of the remote half of GC (an object that may be in the bucket waits `max(gc_grace, this)`); at least 72000 (the data client's longest PUT of a 32 MiB object plus the default clock-skew allowance; an attach refuses a grace below the floor of the client it built) |
+//! | `gc_remote_scan_ms` | 604800000 | backend volumes: the longest age of the last full bucket scan before the driver scans again; above 0 |
+//! | `gc_remote_get_rate` | `"gc_rate"` | backend volumes: the bytes per second compaction may GET from the bucket; `"gc_rate"` follows the volume's `gc_rate`, an integer above 0 is explicit |
+//! | `detach_publish_timeout_ms` | 120000 | the bound of a detach's publish drain (M16) |
+//! | `detach_drain_probe_ms` | 5000 | how often a detach with stalled writes probes the device until it is gone |
+//! | `detach_cut_bound_ms` | 30000 | the bound of a detach's final cut |
+//! | `remote_stop_bound_ms` | 40000 | the bound of the remote half's stop before a release (one DELETE call caps at 30 s) |
+//! | `remote_stop_join_ms` | 5000 | the bound of each join while the remote half stops |
+//! | `quiesce_publish_ms` | 5000 | best-effort publish drain at a quiesce; 0 turns it off |
+//! | `attach_poll_ms` | 2000 | the slice of every wait loop of an attach (SIGTERM waits at most one slice) |
+//! | `startup_attach_wait_ms` | 0 | how long the startup recovery of a backend volume waits for the bucket |
+//! | `evict_batch_bytes` | 8388608 | slab-entry bytes the evictor drops per maintain step, and beyond what a step was asked for; at least 2 MiB (a pass's forced copy and the plain rewrite stay small against the 64 MiB slab file) |
+//! | `evict_segment_batch` | 4 | segments proven (HEAD) and made durable together by one eviction pass; 1 ..= 64 |
+//! | `evict_trickle_ms` | 1000 | how long the evictor's background trickle sleeps after a tick |
+//! | `evict_guard_margin_ms` | 30000 | the lease time the evictor's guard requires before it frees a local copy: it covers one batch of HEADs between the bucket proof and the unlink. Keep it below `lease.ttl_ms` of the volumes, or they never evict |
+//! | `timeouts.engine_ms` | derived | the engine's final-commit watchdog of a device. Unset: 120000 for a local volume, and the detach bound (below) for a backend volume. An explicit value below that bound is refused at load, whatever the volumes |
+//! | `backend.<id>.endpoint` | none | endpoint URL of a non-AWS provider (`http://` needs `allow_http`) |
+//! | `backend.<id>.region` | none | region; unset leaves it to the AWS chain |
+//! | `backend.<id>.path_style` | `false` | path-style addressing |
+//! | `backend.<id>.allow_http` | `false` | allow a plain `http://` endpoint (loopback MinIO) |
+//! | `backend.<id>.env_prefix` | `LUNIX_S3_<ID>` | the environment-variable prefix of the backend's credentials: `<prefix>_ACCESS_KEY_ID`, `_SECRET_ACCESS_KEY`, `_SESSION_TOKEN`. `<ID>` is the id upper-cased, every other character `_`. Two backends may not share a prefix |
+//! | `backend.<id>.profile` | none | the name of a profile of the shared credentials file whose static keys are used when the environment has none |
+//!
+//! The detach bound is `remote_stop_bound_ms + detach_cut_bound_ms +
+//! detach_publish_timeout_ms + 4 * remote_stop_join_ms` (the four joins of the
+//! stop's last phase) plus the 10 s release cap and a 30 s margin (250 s with
+//! the defaults). With a backend configured, `quiesce_timeout_ms` must exceed
+//! `quiesce_publish_ms + 4 * remote_stop_join_ms` plus a 5 s reserve for the
+//! local final commit (30 s with the defaults); what is left is the budget of
+//! the remote stop. The credentials themselves are never keys of
+//! this file.
 //!
 //! The band's middle rate `r_mid` is `max(gc_rate, 16 MiB/s)` of each volume
 //! (`volume.json`), not a daemon key. The per-volume policy keys
@@ -68,6 +100,20 @@ pub const MIN_CUT_TARGET_MS: u64 = 10;
 /// See [`MIN_CUT_TARGET_MS`].
 pub const MAX_CUT_TARGET_MS: u64 = 60_000;
 
+/// The longest one lease release call takes (the lease backend's call cap).
+pub const RELEASE_CAP: Duration = Duration::from_secs(10);
+/// The bounded joins of the stop's last phase (the retired half, the
+/// publisher, the renewer and the tier), each up to `remote_stop_join_ms`.
+pub const POST_JOINS: u32 = 4;
+/// What a quiesce reserves for the engine's local final commit, which has no
+/// bound of its own (disk work; the engine watchdog is the backstop).
+pub const QUIESCE_COMMIT: Duration = Duration::from_secs(5);
+/// Slack added to the detach bound for the engine-quiesce watchdog.
+pub const DETACH_MARGIN: Duration = Duration::from_secs(30);
+
+/// Most bucket runtime threads the config accepts.
+pub const MAX_S3_THREADS: u64 = 64;
+
 /// Default config path.
 pub const DEFAULT_CONFIG: &str = "/etc/lunix/lunixd.toml";
 
@@ -79,6 +125,219 @@ pub enum DeviceKind {
     /// No block device: the engine runs, lanes open, nothing serves I/O.
     /// For the control-plane tests that run without root.
     None,
+}
+
+/// One `backend.<id>.*` block of the file: how to reach a bucket, never the
+/// credentials (those come from the environment, see `bucket::creds`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BackendConf {
+    /// `backend.<id>.endpoint`.
+    pub endpoint: Option<String>,
+    /// `backend.<id>.region`.
+    pub region: Option<String>,
+    /// `backend.<id>.path_style`.
+    pub path_style: bool,
+    /// `backend.<id>.allow_http`.
+    pub allow_http: bool,
+    /// `backend.<id>.env_prefix`; `None` is `LUNIX_S3_<ID>`.
+    pub env_prefix: Option<String>,
+    /// `backend.<id>.profile`.
+    pub profile: Option<String>,
+}
+
+impl BackendConf {
+    /// The environment-variable prefix of backend `id`'s credentials.
+    pub fn env_prefix_for(&self, id: &str) -> String {
+        match &self.env_prefix {
+            Some(p) => p.clone(),
+            None => {
+                let up: String = id
+                    .chars()
+                    .map(|c| {
+                        if c.is_ascii_alphanumeric() {
+                            c.to_ascii_uppercase()
+                        } else {
+                            '_'
+                        }
+                    })
+                    .collect();
+                format!("LUNIX_S3_{up}")
+            }
+        }
+    }
+}
+
+/// The bucket-side bounds of the daemon (M16).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemoteConfig {
+    /// Threads of the bucket runtime.
+    pub s3_threads: usize,
+    /// Publish drain of a detach.
+    pub detach_publish_timeout: Duration,
+    /// Probe period of a detach with stalled writes.
+    pub detach_drain_probe: Duration,
+    /// Final cut of a detach.
+    pub detach_cut_bound: Duration,
+    /// Stop of the remote half before a release.
+    pub remote_stop_bound: Duration,
+    /// Each join while it stops.
+    pub remote_stop_join: Duration,
+    /// Best-effort publish drain at a quiesce (zero: off).
+    pub quiesce_publish: Duration,
+    /// Slice of an attach's wait loops.
+    pub attach_poll: Duration,
+    /// Startup recovery's wait for the bucket.
+    pub startup_attach_wait: Duration,
+    /// An explicit `timeouts.engine_ms`.
+    pub engine_timeout: Option<Duration>,
+    /// `evict_batch_bytes`.
+    pub evict_batch_bytes: u64,
+    /// `evict_segment_batch`.
+    pub evict_segment_batch: usize,
+    /// `evict_trickle_ms`.
+    pub evict_trickle: Duration,
+    /// `evict_guard_margin_ms`.
+    pub evict_guard_margin: Duration,
+    /// `gc_remote_grace_ms`, `gc_remote_scan_ms`, `gc_remote_get_rate`: the
+    /// one set the tier and the half both get.
+    pub gc: crate::stack::RemoteGcSettings,
+}
+
+/// Smallest `evict_batch_bytes` (review p2-evict S3: a few MiB at least).
+pub const EVICT_BATCH_BYTES_MIN: u64 = 2 << 20;
+/// Largest `evict_segment_batch`.
+pub const EVICT_SEGMENT_BATCH_MAX: u64 = 64;
+
+/// Room for the container header and the footer envelope beyond the counted
+/// parts of [`SEGMENT_WORST_BYTES`].
+const SEGMENT_SLACK_BYTES: u64 = 4096;
+
+/// The most a sealed segment can hold, from the format's constants: it closes
+/// once its extents reach [`lunix_store::SEGMENT_TARGET`], so the last extent
+/// (at most `MAX_DATA_ULEN` plus the encrypted overhead) ends over the target;
+/// the footer has one entry per extent, and the most extents are the shortest
+/// ones ([`lunix_format::segment::MIN_EXTENT_LEN`]).
+pub const SEGMENT_WORST_BYTES: u64 = segment_worst_bytes(lunix_store::SEGMENT_TARGET);
+
+/// [`SEGMENT_WORST_BYTES`] for a segment target.
+const fn segment_worst_bytes(target: u64) -> u64 {
+    let extents_len = target
+        + lunix_format::segment::MAX_DATA_ULEN as u64
+        + lunix_format::mode::OVH_ENCRYPTED as u64;
+    let count = extents_len.div_ceil(lunix_format::segment::MIN_EXTENT_LEN);
+    extents_len
+        + count * lunix_format::segment::ENTRY_LEN as u64
+        + lunix_format::segment::FOOTER_FIXED_LEN as u64
+        + lunix_format::segment::TRAILER_LEN as u64
+        + SEGMENT_SLACK_BYTES
+}
+
+/// The largest object this host PUTs, the figure the grace floor is built on:
+/// twice the segment target, which [`SEGMENT_WORST_BYTES`] must stay under
+/// (checked at compile time); packs, runs and commits are smaller.
+pub const MAX_PUT_BYTES: u64 = 2 * lunix_store::SEGMENT_TARGET;
+
+const _: () = assert!(
+    SEGMENT_WORST_BYTES <= MAX_PUT_BYTES,
+    "a sealed segment can outgrow the bound the grace floor assumes"
+);
+
+/// The least `gc_remote_grace_ms` of a default backend volume: the data client's
+/// longest PUT (30 s call cap plus [`MAX_PUT_BYTES`] at the client's 1 MiB/s
+/// minimum rate, 32 s) plus the default clock-skew allowance (10 s). An object a
+/// PUT of this host may still be putting must have landed or failed before the
+/// grace ends, and the lease's clock may differ from the bucket's by the
+/// allowance.
+pub const GC_REMOTE_GRACE_FLOOR: Duration = Duration::from_secs(72);
+
+/// The least grace for a volume whose lease allows `skew_allowance` between two
+/// clocks and whose data client is built with `cfg`: the client's own deadline
+/// span for a PUT of [`MAX_PUT_BYTES`] ([`lunix_s3::call_span`]; a multipart
+/// upload has one deadline for the whole upload, so the body size is the whole
+/// object) plus the allowance. The attach checks the configured grace against
+/// it with the config of the client it built (review m16ifix S9, kfix 9, kfix2
+/// S2); with the defaults it is [`GC_REMOTE_GRACE_FLOOR`].
+pub fn gc_remote_grace_floor(cfg: &lunix_s3::BackendConfig, skew_allowance: Duration) -> Duration {
+    lunix_s3::call_span(cfg, MAX_PUT_BYTES).saturating_add(skew_allowance)
+}
+
+impl Default for RemoteConfig {
+    fn default() -> Self {
+        Self {
+            s3_threads: 4,
+            detach_publish_timeout: Duration::from_millis(120_000),
+            detach_drain_probe: Duration::from_millis(5_000),
+            detach_cut_bound: Duration::from_millis(30_000),
+            remote_stop_bound: Duration::from_millis(40_000),
+            remote_stop_join: Duration::from_millis(5_000),
+            quiesce_publish: Duration::from_millis(5_000),
+            attach_poll: Duration::from_millis(2_000),
+            startup_attach_wait: Duration::ZERO,
+            engine_timeout: None,
+            evict_batch_bytes: 8 << 20,
+            evict_segment_batch: 4,
+            evict_trickle: Duration::from_millis(1_000),
+            evict_guard_margin: Duration::from_millis(30_000),
+            gc: crate::stack::RemoteGcSettings::default(),
+        }
+    }
+}
+
+impl RemoteConfig {
+    /// What a backend volume's engine quiesce must outlast: the remote stop,
+    /// the final cut, the publish drain, the bounded joins of the stop's last
+    /// phase (`POST_JOINS` of `remote_stop_join_ms`, review m16h D5), one
+    /// release call and a margin.
+    ///
+    /// # Errors
+    /// The sum does not fit a `Duration`.
+    pub fn detach_bound(&self) -> Result<Duration, String> {
+        let joins = self
+            .remote_stop_join
+            .checked_mul(POST_JOINS)
+            .ok_or_else(|| "the detach bounds do not add up to a duration".to_owned())?;
+        [
+            self.remote_stop_bound,
+            self.detach_cut_bound,
+            self.detach_publish_timeout,
+            joins,
+            RELEASE_CAP,
+            DETACH_MARGIN,
+        ]
+        .into_iter()
+        .try_fold(Duration::ZERO, Duration::checked_add)
+        .ok_or_else(|| "the detach bounds do not add up to a duration".to_owned())
+    }
+
+    /// What a quiesce spends outside the remote stop: the publish drain, the
+    /// local final commit and every join of `post`.
+    ///
+    /// # Errors
+    /// The sum does not fit a `Duration`.
+    pub fn quiesce_fixed(&self) -> Result<Duration, String> {
+        let joins = self
+            .remote_stop_join
+            .checked_mul(POST_JOINS)
+            .ok_or_else(|| "the quiesce bounds do not add up to a duration".to_owned())?;
+        [self.quiesce_publish, QUIESCE_COMMIT, joins]
+            .into_iter()
+            .try_fold(Duration::ZERO, Duration::checked_add)
+            .ok_or_else(|| "the quiesce bounds do not add up to a duration".to_owned())
+    }
+
+    /// The engine-quiesce watchdog of a volume: the explicit value, else the
+    /// ublk layer's default for a local volume and the detach bound for a
+    /// backend volume.
+    ///
+    /// # Errors
+    /// [`Self::detach_bound`] failed.
+    pub fn engine_timeout_for(&self, backend: bool) -> Result<Duration, String> {
+        match (self.engine_timeout, backend) {
+            (Some(t), _) => Ok(t),
+            (None, true) => self.detach_bound(),
+            (None, false) => Ok(lunix_ublk::config::Timeouts::default().engine),
+        }
+    }
 }
 
 /// A parsed configuration.
@@ -165,6 +424,10 @@ pub struct DaemonConfig {
     /// Compare every batched index answer with `get` (`gc_index_cross_check`,
     /// default off; costs one `get` per id and fails the mark on a difference).
     pub gc_index_cross_check: bool,
+    /// The bucket-side bounds and the bucket runtime size.
+    pub remote: RemoteConfig,
+    /// The `backend.<id>.*` blocks, by id.
+    pub backends: std::collections::BTreeMap<String, BackendConf>,
 }
 
 /// Most destage worker threads the config accepts.
@@ -184,7 +447,7 @@ impl Default for DaemonConfig {
             queues: None,
             cpus: None,
             call_timeout: Duration::from_secs(600),
-            quiesce_timeout: Duration::from_secs(30),
+            quiesce_timeout: Duration::from_secs(45),
             detach_busy_retry: Duration::from_secs(3),
             journal_max: None,
             journal_resident_max: None,
@@ -209,6 +472,8 @@ impl Default for DaemonConfig {
             gc_resolve_batch: None,
             gc_mark_mem: None,
             gc_index_cross_check: false,
+            remote: RemoteConfig::default(),
+            backends: std::collections::BTreeMap::new(),
         }
     }
 }
@@ -322,6 +587,63 @@ impl DaemonConfig {
         if delay_set && t.max_delay > self.full_timeout {
             return Err("throttle_max_delay_ms is above full_timeout_ms".into());
         }
+        // At load, not at the first attach: a value the half would refuse (a
+        // zero) or one below the floor fails here with its key's name.
+        if self.remote.gc.grace < GC_REMOTE_GRACE_FLOOR {
+            return Err(format!(
+                "gc_remote_grace_ms is below {} ms (the longest PUT of the data client plus the clock-skew allowance)",
+                GC_REMOTE_GRACE_FLOOR.as_millis()
+            ));
+        }
+        self.remote
+            .gc
+            .config()
+            .map_err(|e| format!("the gc_remote_* settings: {e}"))?;
+        // A quiesce of a backend volume runs the remote stop, the local final
+        // commit, the publish drain and every join of `post` inside
+        // `quiesce_timeout_ms`; a sum that does not leave room refuses here
+        // instead of saturating the stop's budget to nothing at SIGTERM.
+        if !self.backends.is_empty() {
+            let fixed = self.remote.quiesce_fixed()?;
+            if fixed >= self.quiesce_timeout {
+                return Err(format!(
+                    "quiesce_timeout_ms ({} ms) is not above quiesce_publish_ms + {POST_JOINS} * remote_stop_join_ms + {} ms for the final commit ({} ms)",
+                    self.quiesce_timeout.as_millis(),
+                    QUIESCE_COMMIT.as_millis(),
+                    fixed.as_millis()
+                ));
+            }
+        }
+        let bound = self.remote.detach_bound()?;
+        if self.remote.engine_timeout.is_some_and(|t| t < bound) {
+            return Err(format!(
+                "timeouts.engine_ms is below the detach bound of {} ms (remote_stop_bound_ms + detach_cut_bound_ms + detach_publish_timeout_ms + {POST_JOINS} * remote_stop_join_ms + {} ms release cap + {} ms margin)",
+                bound.as_millis(),
+                RELEASE_CAP.as_millis(),
+                DETACH_MARGIN.as_millis()
+            ));
+        }
+        // Checked here, not per key, so the order of the keys does not matter.
+        for (id, b) in &self.backends {
+            if b.endpoint
+                .as_deref()
+                .is_some_and(|e| e.starts_with("http://"))
+                && !b.allow_http
+            {
+                return Err(format!(
+                    "backend.{id}.endpoint is a plain http:// URL; set backend.{id}.allow_http"
+                ));
+            }
+        }
+        let mut seen: std::collections::BTreeMap<String, &str> = std::collections::BTreeMap::new();
+        for (id, b) in &self.backends {
+            if let Some(other) = seen.insert(b.env_prefix_for(id), id) {
+                return Err(format!(
+                    "backends {other:?} and {id:?} share the credential prefix {:?}; set backend.<id>.env_prefix",
+                    b.env_prefix_for(id)
+                ));
+            }
+        }
         Ok(())
     }
 
@@ -339,7 +661,68 @@ impl DaemonConfig {
             _ => Err(format!("{key} must be true or false")),
         };
         let ms = |v: Value| n(v).map(Duration::from_millis);
+        let positive_ms = |v: Value| -> Result<Duration, String> {
+            match n(v)? {
+                0 => Err(format!("{key} must be above 0")),
+                t => Ok(Duration::from_millis(t)),
+            }
+        };
+        if let Some(rest) = key.strip_prefix("backend.") {
+            return self.set_backend(rest, v);
+        }
         match key {
+            "s3_threads" => {
+                let t = n(v)?;
+                if !(1..=MAX_S3_THREADS).contains(&t) {
+                    return Err(format!("s3_threads must be 1 to {MAX_S3_THREADS}"));
+                }
+                self.remote.s3_threads =
+                    usize::try_from(t).map_err(|_| "s3_threads does not fit".to_string())?;
+            }
+            "detach_publish_timeout_ms" => self.remote.detach_publish_timeout = positive_ms(v)?,
+            "detach_drain_probe_ms" => self.remote.detach_drain_probe = positive_ms(v)?,
+            "detach_cut_bound_ms" => self.remote.detach_cut_bound = positive_ms(v)?,
+            "remote_stop_bound_ms" => self.remote.remote_stop_bound = positive_ms(v)?,
+            "remote_stop_join_ms" => self.remote.remote_stop_join = positive_ms(v)?,
+            "quiesce_publish_ms" => self.remote.quiesce_publish = ms(v)?,
+            "attach_poll_ms" => self.remote.attach_poll = positive_ms(v)?,
+            "startup_attach_wait_ms" => self.remote.startup_attach_wait = ms(v)?,
+            "evict_batch_bytes" => {
+                let b = n(v)?;
+                if b < EVICT_BATCH_BYTES_MIN {
+                    return Err(format!(
+                        "evict_batch_bytes must be at least {EVICT_BATCH_BYTES_MIN}"
+                    ));
+                }
+                self.remote.evict_batch_bytes = b;
+            }
+            "evict_segment_batch" => {
+                let b = n(v)?;
+                if !(1..=EVICT_SEGMENT_BATCH_MAX).contains(&b) {
+                    return Err(format!(
+                        "evict_segment_batch must be 1 to {EVICT_SEGMENT_BATCH_MAX}"
+                    ));
+                }
+                self.remote.evict_segment_batch = usize::try_from(b)
+                    .map_err(|_| "evict_segment_batch does not fit".to_string())?;
+            }
+            "evict_trickle_ms" => self.remote.evict_trickle = positive_ms(v)?,
+            "evict_guard_margin_ms" => self.remote.evict_guard_margin = positive_ms(v)?,
+            "gc_remote_grace_ms" => self.remote.gc.grace = positive_ms(v)?,
+            "gc_remote_scan_ms" => self.remote.gc.scan = positive_ms(v)?,
+            "gc_remote_get_rate" => {
+                self.remote.gc.get_rate = match v {
+                    Value::Str(w) if w == "gc_rate" => {
+                        lunix_gc::remote::config::RemoteGetRate::SameAsGc
+                    }
+                    Value::Int(r) => lunix_gc::remote::config::RemoteGetRate::BytesPerSecond(
+                        std::num::NonZeroU64::new(r)
+                            .ok_or_else(|| "gc_remote_get_rate must be above 0".to_string())?,
+                    ),
+                    _ => return Err("gc_remote_get_rate must be \"gc_rate\" or a byte rate".into()),
+                }
+            }
+            "timeouts.engine_ms" => self.remote.engine_timeout = Some(positive_ms(v)?),
             "state_dir" => self.state_dir = abs(&s(v)?, key)?,
             "socket" => self.socket = abs(&s(v)?, key)?,
             "socket_group" => {
@@ -548,6 +931,55 @@ impl DaemonConfig {
         Ok(())
     }
 
+    /// One `backend.<rest>` key: `<id>.<field>`; an id may contain dots, a
+    /// field never does.
+    fn set_backend(&mut self, rest: &str, v: Value) -> Result<(), String> {
+        let (id, field) = rest
+            .rsplit_once('.')
+            .ok_or_else(|| "backend keys are backend.<id>.<field>".to_string())?;
+        if !lunix_iface::ctl::valid_backend_id(id) {
+            return Err(format!("backend id {id:?} is not valid"));
+        }
+        let key = format!("backend.{id}.{field}");
+        let s = |v: Value| match v {
+            Value::Str(s) if !s.is_empty() => Ok(s),
+            _ => Err(format!("{key} must be a non-empty string")),
+        };
+        let b = |v: Value| match v {
+            Value::Bool(b) => Ok(b),
+            _ => Err(format!("{key} must be true or false")),
+        };
+        let conf = self.backends.entry(id.to_owned()).or_default();
+        match field {
+            "endpoint" => {
+                let e = s(v)?;
+                if !(e.starts_with("https://") || e.starts_with("http://")) {
+                    return Err(format!("{key} must start with http:// or https://"));
+                }
+                conf.endpoint = Some(e);
+            }
+            "region" => conf.region = Some(s(v)?),
+            "path_style" => conf.path_style = b(v)?,
+            "allow_http" => conf.allow_http = b(v)?,
+            "env_prefix" => {
+                let p = s(v)?;
+                if !p
+                    .bytes()
+                    .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == b'_')
+                    || p.starts_with(|c: char| c.is_ascii_digit())
+                {
+                    return Err(format!(
+                        "{key} must be an environment variable prefix such as LUNIX_S3_MAIN"
+                    ));
+                }
+                conf.env_prefix = Some(p);
+            }
+            "profile" => conf.profile = Some(s(v)?),
+            other => return Err(format!("unknown backend key {other:?}")),
+        }
+        Ok(())
+    }
+
     /// Reads `path`; a missing file at the default path gives the defaults.
     ///
     /// # Errors
@@ -584,6 +1016,18 @@ fn abs(s: &str, key: &str) -> Result<PathBuf, String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_segment_of_minimum_size_extents_seals_within_the_put_bound() {
+        // The worst case is derived from the format's constants (a model of the
+        // sealing rule, not a real segment): more than the target, because of
+        // the footer, and at most the bound.
+        let target = lunix_store::SEGMENT_TARGET;
+        let worst = segment_worst_bytes(target);
+        assert!(worst > target, "{worst}");
+        assert!(worst <= MAX_PUT_BYTES, "{worst} over {MAX_PUT_BYTES}");
+        assert!(MAX_PUT_BYTES > std::hint::black_box(target));
+    }
+
     use super::*;
 
     #[test]
@@ -832,5 +1276,286 @@ volume_roots = "/a, /b"
         let p = Path::new("/nonexistent/lunixd.toml");
         assert!(DaemonConfig::load(p, false).is_ok());
         assert!(DaemonConfig::load(p, true).is_err());
+    }
+    // ------------------------------------------------------- M16 run A keys
+
+    fn err_of(t: &str) -> String {
+        DaemonConfig::parse(t).expect_err(t).why
+    }
+
+    #[test]
+    fn backend_keys_parse_with_dotted_ids() {
+        let c = DaemonConfig::parse(
+            "backend.main.endpoint = \"https://s3.example\"\n\
+             backend.main.region = \"eu-west-1\"\n\
+             backend.main.path_style = true\n\
+             backend.my.id-2.allow_http = true\n\
+             backend.my.id-2.endpoint = \"http://127.0.0.1:9000\"\n\
+             backend.my.id-2.env_prefix = \"SMOKE\"\n\
+             backend.my.id-2.profile = \"lunix\"\n",
+        )
+        .expect("parses");
+        assert_eq!(c.backends.len(), 2);
+        let m = &c.backends["main"];
+        assert_eq!(m.endpoint.as_deref(), Some("https://s3.example"));
+        assert_eq!(m.region.as_deref(), Some("eu-west-1"));
+        assert!(m.path_style && !m.allow_http);
+        assert_eq!(m.env_prefix_for("main"), "LUNIX_S3_MAIN");
+        let d = &c.backends["my.id-2"];
+        assert!(d.allow_http);
+        assert_eq!(d.env_prefix_for("my.id-2"), "SMOKE");
+        assert_eq!(d.profile.as_deref(), Some("lunix"));
+        assert_eq!(
+            BackendConf::default().env_prefix_for("eu-west.1"),
+            "LUNIX_S3_EU_WEST_1"
+        );
+    }
+
+    #[test]
+    fn backend_keys_are_validated() {
+        for bad in [
+            "backend.main = 1",
+            "backend.main.bogus = true",
+            "backend.Main.region = \"x\"",
+            "backend..region = \"x\"",
+            "backend.main.endpoint = \"s3.example\"",
+            "backend.main.endpoint = 5",
+            "backend.main.region = \"\"",
+            "backend.main.path_style = \"yes\"",
+            "backend.main.allow_http = 1",
+            "backend.main.env_prefix = \"lower\"",
+            "backend.main.env_prefix = \"1ABC\"",
+            "backend.main.env_prefix = \"A-B\"",
+            "backend.main.secret_access_key = \"x\"",
+        ] {
+            assert!(DaemonConfig::parse(bad).is_err(), "{bad}");
+        }
+        // A plain http endpoint needs allow_http, whatever the key order.
+        let http = "backend.m.endpoint = \"http://127.0.0.1:9000\"\n";
+        assert!(err_of(http).contains("allow_http"));
+        assert!(DaemonConfig::parse(&format!("{http}backend.m.allow_http = true")).is_ok());
+        assert!(DaemonConfig::parse(&format!("backend.m.allow_http = true\n{http}")).is_ok());
+    }
+
+    #[test]
+    fn no_backend_key_can_carry_a_credential() {
+        for k in [
+            "access_key_id",
+            "secret_access_key",
+            "session_token",
+            "password",
+        ] {
+            let e = err_of(&format!("backend.main.{k} = \"canary\""));
+            assert!(e.contains("unknown backend key"), "{k}: {e}");
+            assert!(!e.contains("canary"), "{e}");
+        }
+    }
+
+    #[test]
+    fn two_backends_may_not_share_a_credential_prefix() {
+        let e = err_of("backend.a-b.region = \"x\"\nbackend.a_b.region = \"x\"");
+        assert!(e.contains("share the credential prefix"), "{e}");
+        let e = err_of("backend.one.env_prefix = \"SAME\"\nbackend.two.env_prefix = \"SAME\"");
+        assert!(e.contains("SAME"), "{e}");
+        // An explicit prefix that differs resolves the clash.
+        assert!(DaemonConfig::parse(
+            "backend.a-b.region = \"x\"\nbackend.a_b.region = \"x\"\nbackend.a_b.env_prefix = \"OTHER\""
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn the_remote_bounds_default_and_validate() {
+        let d = RemoteConfig::default();
+        assert_eq!(DaemonConfig::default().remote, d);
+        assert_eq!(d.s3_threads, 4);
+        assert_eq!(d.detach_publish_timeout, Duration::from_millis(120_000));
+        assert_eq!(d.detach_drain_probe, Duration::from_millis(5_000));
+        assert_eq!(d.detach_cut_bound, Duration::from_millis(30_000));
+        assert_eq!(d.remote_stop_bound, Duration::from_millis(40_000));
+        assert_eq!(d.remote_stop_join, Duration::from_millis(5_000));
+        assert_eq!(d.quiesce_publish, Duration::from_millis(5_000));
+        assert_eq!(d.attach_poll, Duration::from_millis(2_000));
+        assert_eq!(d.startup_attach_wait, Duration::ZERO);
+        let c = DaemonConfig::parse(
+            "s3_threads = 8\ndetach_publish_timeout_ms = 1000\ndetach_drain_probe_ms = 10\n\
+             detach_cut_bound_ms = 20\nremote_stop_bound_ms = 30\nremote_stop_join_ms = 40\n\
+             quiesce_publish_ms = 0\nattach_poll_ms = 50\nstartup_attach_wait_ms = 60\n",
+        )
+        .expect("parses");
+        assert_eq!(c.remote.s3_threads, 8);
+        assert_eq!(c.remote.detach_publish_timeout, Duration::from_millis(1000));
+        assert_eq!(c.remote.quiesce_publish, Duration::ZERO);
+        assert_eq!(c.remote.startup_attach_wait, Duration::from_millis(60));
+        assert_eq!(c.remote.attach_poll, Duration::from_millis(50));
+        for bad in [
+            "s3_threads = 0",
+            "s3_threads = 65",
+            "s3_threads = \"4\"",
+            "detach_publish_timeout_ms = 0",
+            "detach_drain_probe_ms = 0",
+            "detach_cut_bound_ms = 0",
+            "remote_stop_bound_ms = 0",
+            "remote_stop_join_ms = 0",
+            "attach_poll_ms = 0",
+            "timeouts.engine_ms = 0",
+            "quiesce_publish_ms = true",
+        ] {
+            assert!(DaemonConfig::parse(bad).is_err(), "{bad}");
+        }
+    }
+
+    /// M16 Ib item 2: the remote GC keys default to the plan's values, parse,
+    /// and refuse a zero or a word that is not `gc_rate`.
+    #[test]
+    fn the_remote_gc_keys_default_and_validate() {
+        use lunix_gc::remote::config::RemoteGetRate;
+        let d = DaemonConfig::default().remote.gc;
+        assert_eq!(d.grace, Duration::from_secs(240));
+        assert_eq!(d.scan, Duration::from_secs(7 * 24 * 3600));
+        assert_eq!(d.get_rate, RemoteGetRate::SameAsGc);
+        let c = DaemonConfig::parse(
+            "gc_remote_grace_ms = 90000\ngc_remote_scan_ms = 2500\ngc_remote_get_rate = 4096\n",
+        )
+        .expect("parses");
+        assert_eq!(c.remote.gc.grace, Duration::from_millis(90_000));
+        assert_eq!(c.remote.gc.scan, Duration::from_millis(2500));
+        assert_eq!(
+            c.remote.gc.get_rate,
+            RemoteGetRate::BytesPerSecond(std::num::NonZeroU64::new(4096).expect("nonzero"))
+        );
+        let c = DaemonConfig::parse("gc_remote_get_rate = \"gc_rate\"").expect("word");
+        assert_eq!(c.remote.gc.get_rate, RemoteGetRate::SameAsGc);
+        for bad in [
+            "gc_remote_grace_ms = 0",
+            "gc_remote_grace_ms = 1",
+            "gc_remote_grace_ms = 71999",
+            "gc_remote_scan_ms = 0",
+            "gc_remote_get_rate = 0",
+            "gc_remote_get_rate = \"fast\"",
+            "gc_remote_get_rate = true",
+            "gc_remote_grace_ms = \"1\"",
+        ] {
+            assert!(DaemonConfig::parse(bad).is_err(), "{bad}");
+        }
+        // The floor itself is allowed (review m16i S10).
+        let at = DaemonConfig::parse("gc_remote_grace_ms = 72000").expect("the floor parses");
+        assert_eq!(at.remote.gc.grace, GC_REMOTE_GRACE_FLOOR);
+        // The floor of a volume is the same rule with its own allowance.
+        assert_eq!(
+            gc_remote_grace_floor(
+                &crate::bucket::backend_config(
+                    crate::bucket::BackendKind::Data,
+                    std::sync::Arc::new(lunix_iface::clock::SystemClock),
+                ),
+                lunix_sync::lease::LeaseConfig::default().skew_allowance
+            ),
+            GC_REMOTE_GRACE_FLOOR
+        );
+        // Both halves of the daemon read this one value: the settings are
+        // what a config carries into every attach.
+        assert!(c.remote.gc.config().is_ok());
+    }
+
+    /// Carry 53: the evictor's batch is a few MiB at least and the trickle
+    /// sleeps one second.
+    #[test]
+    fn evictor_config_defaults() {
+        let d = RemoteConfig::default();
+        assert_eq!(d.evict_batch_bytes, 8 << 20);
+        assert!(d.evict_batch_bytes >= EVICT_BATCH_BYTES_MIN);
+        assert_eq!(d.evict_segment_batch, 4);
+        assert_eq!(d.evict_trickle, Duration::from_secs(1));
+        assert_eq!(d.evict_guard_margin, Duration::from_secs(30));
+        let c = DaemonConfig::parse(
+            "evict_batch_bytes = 4194304\nevict_segment_batch = 8\nevict_trickle_ms = 250\n\
+             evict_guard_margin_ms = 5000\n",
+        )
+        .expect("parses");
+        assert_eq!(c.remote.evict_batch_bytes, 4 << 20);
+        assert_eq!(c.remote.evict_segment_batch, 8);
+        assert_eq!(c.remote.evict_trickle, Duration::from_millis(250));
+        assert_eq!(c.remote.evict_guard_margin, Duration::from_secs(5));
+        for bad in [
+            "evict_batch_bytes = 1048576",
+            "evict_batch_bytes = 0",
+            "evict_segment_batch = 0",
+            "evict_segment_batch = 65",
+            "evict_trickle_ms = 0",
+            "evict_guard_margin_ms = 0",
+            "evict_trickle_ms = \"1\"",
+        ] {
+            assert!(DaemonConfig::parse(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn engine_timeout_above_detach_bound_validates() {
+        let d = RemoteConfig::default();
+        // 40 + 30 + 120 + 4 * 5 + 10 + 30 s.
+        assert_eq!(d.detach_bound(), Ok(Duration::from_secs(250)));
+        assert_eq!(d.engine_timeout_for(true), Ok(Duration::from_secs(250)));
+        assert_eq!(d.engine_timeout_for(false), Ok(Duration::from_secs(120)));
+        let e = err_of("timeouts.engine_ms = 249999");
+        assert!(e.contains("250000"), "the sum is named: {e}");
+        assert_eq!(
+            DaemonConfig::parse("timeouts.engine_ms = 250000")
+                .expect("equal is enough")
+                .remote
+                .engine_timeout_for(true),
+            Ok(Duration::from_secs(250))
+        );
+        // The bound follows the other keys, in any order.
+        let long = "detach_publish_timeout_ms = 300000\n";
+        assert!(DaemonConfig::parse(&format!("timeouts.engine_ms = 250000\n{long}")).is_err());
+        assert!(DaemonConfig::parse(&format!("{long}timeouts.engine_ms = 430000")).is_ok());
+        // An explicit value applies to local volumes too.
+        let c = DaemonConfig::parse("timeouts.engine_ms = 500000").expect("ok");
+        assert_eq!(
+            c.remote.engine_timeout_for(false),
+            Ok(Duration::from_secs(500))
+        );
+        // Unset: derived from the keys, per kind.
+        let c = DaemonConfig::parse(long).expect("ok");
+        assert_eq!(
+            c.remote.engine_timeout_for(true),
+            Ok(Duration::from_secs(430))
+        );
+        assert_eq!(
+            c.remote.engine_timeout_for(false),
+            Ok(Duration::from_secs(120))
+        );
+        // D5: the joins of the stop's last phase are in the sum, and the sum
+        // follows `remote_stop_join_ms`.
+        let c = DaemonConfig::parse("remote_stop_join_ms = 15000").expect("ok");
+        assert_eq!(
+            c.remote.detach_bound(),
+            Ok(Duration::from_secs(290)),
+            "40 + 30 + 120 + 4 * 15 + 10 + 30 s"
+        );
+        assert!(
+            DaemonConfig::parse("remote_stop_join_ms = 15000\ntimeouts.engine_ms = 289999")
+                .is_err()
+        );
+    }
+
+    /// Final review S2: with a backend configured the quiesce's fixed parts
+    /// (publish drain, local final commit, every join of `post`) must leave
+    /// room inside `quiesce_timeout_ms`; the defaults do.
+    #[test]
+    fn quiesce_budget_adds_up_at_load() {
+        let d = RemoteConfig::default();
+        // 5 s drain + 5 s final commit + 4 * 5 s joins.
+        assert_eq!(d.quiesce_fixed(), Ok(Duration::from_secs(30)));
+        let b = "backend.main.path_style = true\n";
+        let c = DaemonConfig::parse(b).expect("the defaults fit");
+        assert!(c.remote.quiesce_fixed().expect("sum") < c.quiesce_timeout);
+        let e = err_of(&format!("{b}quiesce_timeout_ms = 30000"));
+        assert!(e.contains("quiesce_timeout_ms"), "{e}");
+        assert!(DaemonConfig::parse(&format!("{b}quiesce_timeout_ms = 30001")).is_ok());
+        let e = err_of(&format!("{b}remote_stop_join_ms = 9000"));
+        assert!(e.contains("quiesce_timeout_ms"), "{e}");
+        // No backend: a local-only daemon keeps its short quiesce timeouts.
+        assert!(DaemonConfig::parse("quiesce_timeout_ms = 500").is_ok());
     }
 }

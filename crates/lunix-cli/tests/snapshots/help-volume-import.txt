@@ -1,0 +1,20 @@
+Make a local volume from a bucket
+
+Usage: lunix volume import [OPTIONS] --dir <DIR> <NAME> <URL>
+
+Arguments:
+  <NAME>  The new volume's name
+  <URL>   The bucket, s3://BUCKET[/PREFIX]; it carries no credentials
+
+Options:
+      --dir <DIR>           The directory that will hold the volume (made absolute here)
+      --socket <PATH>       The control socket of lunixd [default: /run/lunix/ctl.sock]
+      --backend <ID>        The backend id the volume gets (the daemon's default, main, when absent)
+      --timeout <T>         How long to wait for the daemon's reply (500ms, 60s, 5m, 1h); attach and gc can be slow, so the default is generous [default: 10m]
+      --key-file <FILE>     A key file the daemon reads to unlock the volume
+      --passphrase          Use a passphrase. It is prompted on the terminal without echo, or read from --passphrase-fd; it is never taken from the command line or the environment
+      --passphrase-fd <FD>  Read the passphrase from this file descriptor (implies --passphrase). The descriptor must be a file or a pipe; one trailing newline is removed
+      --fingerprint <HEX>   The key fingerprint you expect, 32 lowercase hex digits
+      --force               imports a volume whose CONFIG says it is detached from its backends (needs --yes)
+      --yes                 Confirms --force after its consequence is printed (a terminal answer alone does not)
+  -h, --help                Print help

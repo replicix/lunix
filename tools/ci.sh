@@ -120,6 +120,13 @@ for t in stack_support stack_model stack_gc stack_gc_ladder stack_gc_rate stack_
 done
 LUNIX_STACK_REQUIRE_FSCK=1 cargo test -j "$jobs" --release -p lunixd --features testsupport "${stack_tests[@]}"
 
+step "lunixd wire (M16): the backend attach, detach, control socket and bucket stack tests in release (lead, M16 merge)"
+wire_tests=()
+for t in attach_backend backend_e backend_efix backend_i bind clock_probe startup shutdown stack_bucket_roundtrip stack_bucket_model stack_bucket_orphan_gate stack_bucket_queue stack_bucket_distrust; do
+  [ -f "crates/lunixd/tests/$t.rs" ] && wire_tests+=(--test "$t")
+done
+LUNIX_STACK_REQUIRE_FSCK=1 cargo test -j "$jobs" --release -p lunixd --features testsupport "${wire_tests[@]}"
+
 step "lunixd with crashpoints: a write after a kill between C6 and C9 and the recovery does not stall (milestone jcut)"
 cargo test -j "$jobs" --release -p lunixd --features testsupport,crashpoints --test stack_ring_recover
 

@@ -126,6 +126,21 @@ fn io(op: &'static str) -> impl FnOnce(std::io::Error) -> ReconcileError {
 /// a height of the window differs from the bucket's; [`ReconcileError::Local`]
 /// and the errors of [`decide`]; [`ReconcileError::Point`].
 pub fn apply_offline(on: &Offline<'_>) -> Result<OfflineOutcome, ReconcileError> {
+    apply_offline_audited(on, &mut Audit::default())
+}
+
+/// As [`apply_offline`], and `audit` holds what the steps had discarded when
+/// the run ended in an error (kfix SHOULD 6): the driver hands it to the host
+/// (`AttachHost::offline_failed`), which writes the durable line. On success
+/// the audit moves into the outcome and `audit` is left empty.
+///
+/// # Errors
+/// As [`apply_offline`].
+pub(super) fn apply_offline_audited(
+    on: &Offline<'_>,
+    audit: &mut Audit,
+) -> Result<OfflineOutcome, ReconcileError> {
+    *audit = Audit::default();
     require_held(on.auth)?;
     let vol = LocalVolume::open(on.dir, on.meta.clone(), on.store.clone()).map_err(|e| {
         if e.kind() == ErrorKind::Busy {
@@ -162,23 +177,41 @@ pub fn apply_offline(on: &Offline<'_>) -> Result<OfflineOutcome, ReconcileError>
         return Err(ReconcileError::KeepStoreStale);
     }
     let (pending, absorb) = index_lists(on.codec, on.remote)?;
-    let mut audit = Audit {
-        compared: decision.k().is_some(),
-        attached_before: on.floor_before.is_some(),
-        ..Audit::default()
+    audit.compared = decision.k().is_some();
+    audit.attached_before = on.floor_before.is_some();
+
+    let ran = (|| {
+        step_journal(&vol, on, fs, audit)?;
+        step_cache(on, fs, audit)?;
+        step_index(&vol, on, &pending, &absorb)?;
+        step_segments(&vol, on, &absorb, audit)?;
+        step_aside(&vol, on, &decision, audit)?;
+        step_window(&vol, on, audit)
+    })();
+    // A run that fails after it discarded something still tells what it had
+    // discarded (kfix SHOULD 8): the log here, and the audit to the driver
+    // (kfix SHOULD 6), because the next attach decides again from what is
+    // left. Each step puts into `audit` before it destroys (the journal, a
+    // segment, a commit set aside) or, for the cache, right after each single
+    // removal, so a failure in the middle of a step still reports what went.
+    // The figures of a failed run are therefore upper bounds: a destroy that
+    // failed was still counted (the retry counts it again if it is still
+    // there), so a `failed` line must not be summed with the `done` line of a
+    // later run; the `done` line is exact for its own run. The window step
+    // (step 6) destroys nothing.
+    let what = if ran.is_ok() {
+        "attach reconcile discarded local state"
+    } else {
+        "attach reconcile discarded local state and then failed"
     };
-
-    step_journal(&vol, on, fs, &mut audit)?;
-    step_cache(on, fs, &mut audit)?;
-    step_index(&vol, on, &pending, &absorb)?;
-    step_segments(&vol, on, &absorb, &mut audit)?;
-    step_aside(&vol, on, &decision, &mut audit)?;
-    step_window(&vol, on, &mut audit)?;
-
     for line in audit.lines() {
-        tracing::warn!(line = %line, "attach reconcile discarded local state");
+        tracing::warn!(line = %line, "{what}");
     }
-    Ok(OfflineOutcome::Done { decision, audit })
+    ran?;
+    Ok(OfflineOutcome::Done {
+        decision,
+        audit: std::mem::take(audit),
+    })
 }
 
 /// Step 1.
@@ -190,10 +223,11 @@ fn step_journal(
 ) -> Result<(), ReconcileError> {
     require_held(on.auth)?;
     let scan = audit::scan_journal(on.dir)?;
+    // Before the first destructive act: "up to" is what the line says.
+    audit.journal = scan;
     local("zero the checkpoint", vol.zero())?;
     audit::remove_journal(on.dir, fs)?;
     remove_condemned(on.dir, fs)?;
-    audit.journal = scan;
     audit.stray_journal = audit::stray_journal(on.dir)?;
     point!(on.points, "reconcile.after_journal")
 }
@@ -217,7 +251,7 @@ fn remove_condemned(dir: &Path, fs: &dyn FsOps) -> Result<(), ReconcileError> {
 /// Step 2.
 fn step_cache(on: &Offline<'_>, fs: &dyn FsOps, audit: &mut Audit) -> Result<(), ReconcileError> {
     require_held(on.auth)?;
-    (audit.cache_entries, audit.cache_bytes) = wipe_cache(on.dir, fs)?;
+    wipe_cache(on.dir, fs, audit)?;
     point!(on.points, "reconcile.after_cache_wipe")
 }
 
@@ -227,7 +261,7 @@ fn step_cache(on: &Offline<'_>, fs: &dyn FsOps, audit: &mut Audit) -> Result<(),
 /// forgets a record only when its segment is still local), and the slab and
 /// sidecars heal themselves. A missing `cache/` is nothing to wipe; a link or
 /// a file in its place is refused.
-fn wipe_cache(dir: &Path, fs: &dyn FsOps) -> Result<(u32, u64), ReconcileError> {
+fn wipe_cache(dir: &Path, fs: &dyn FsOps, audit: &mut Audit) -> Result<(), ReconcileError> {
     let cache = dir.join("cache");
     match std::fs::symlink_metadata(&cache) {
         Ok(m) if m.file_type().is_dir() => {}
@@ -239,7 +273,7 @@ fn wipe_cache(dir: &Path, fs: &dyn FsOps) -> Result<(u32, u64), ReconcileError> 
                 },
             })
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((0, 0)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(io("look at cache/")(e)),
     }
     let mut names = Vec::new();
@@ -249,25 +283,25 @@ fn wipe_cache(dir: &Path, fs: &dyn FsOps) -> Result<(u32, u64), ReconcileError> 
     }
     // The inventory (and its temporary) first, then the rest in name order.
     names.sort_by_key(|n| (!n.to_string_lossy().starts_with("inventory"), n.clone()));
-    let mut removed = 0u32;
-    let mut bytes = 0u64;
     for name in names {
         let path = cache.join(&name);
         let meta = std::fs::symlink_metadata(&path).map_err(io("look at a cache entry"))?;
-        bytes = bytes.saturating_add(tree_bytes(&path, &meta));
+        let bytes = tree_bytes(&path, &meta);
         let r = if meta.file_type().is_dir() {
             std::fs::remove_dir_all(&path)
         } else {
             std::fs::remove_file(&path)
         };
         match r {
-            Ok(()) => removed = removed.saturating_add(1),
+            Ok(()) => {
+                audit.cache_entries = audit.cache_entries.saturating_add(1);
+                audit.cache_bytes = audit.cache_bytes.saturating_add(bytes);
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(io("remove a cache entry")(e)),
         }
     }
-    fs.fsync_dir(&cache).map_err(io("sync cache/"))?;
-    Ok((removed, bytes))
+    fs.fsync_dir(&cache).map_err(io("sync cache/"))
 }
 
 /// The bytes of a file, or of the files under a directory; links count for
@@ -325,8 +359,10 @@ fn step_segments(
             audit.segments_kept.push(seg);
             continue;
         }
-        local("delete a local segment", SegmentStore::delete(vol, seg))?;
+        // Recorded before the delete: a failure in it still reports the
+        // segment (an upper bound, see `apply_offline_audited`).
         audit.segments_deleted.push(seg);
+        local("delete a local segment", SegmentStore::delete(vol, seg))?;
     }
     point!(on.points, "reconcile.after_segments")
 }
@@ -359,11 +395,14 @@ fn step_aside(
             .collect();
     for seq in decision.aside() {
         require_held(on.auth)?;
-        local("set a local commit aside", vol.set_aside(seq))?;
+        // Recorded before the move: a failure between the rename and the
+        // sync still reports the commit (an upper bound, see
+        // `apply_offline_audited`).
         audit.aside.push(AsideCommit {
             seq,
             bytes: sizes.get(&seq).copied().unwrap_or(0),
         });
+        local("set a local commit aside", vol.set_aside(seq))?;
         point!(on.points, "reconcile.after_aside")?;
     }
     Ok(())

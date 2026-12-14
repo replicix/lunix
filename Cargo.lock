@@ -2090,6 +2090,7 @@ dependencies = [
  "lunix-iface",
  "lunix-index",
  "lunix-map",
+ "lunix-s3",
  "lunix-store",
  "lunix-testkit",
  "proptest",
@@ -2097,6 +2098,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "thiserror 2.0.21",
+ "tokio",
 ]
 
 [[package]]
@@ -2438,9 +2440,12 @@ name = "lunixd"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "clap",
+ "futures",
  "inventory",
  "libc",
+ "lunix-cache",
  "lunix-crypto",
  "lunix-destage",
  "lunix-engine",
@@ -2458,6 +2463,7 @@ dependencies = [
  "lunix-sync",
  "lunix-testkit",
  "lunix-ublk",
+ "object_store",
  "rustix 1.1.4",
  "serde",
  "serde_json",

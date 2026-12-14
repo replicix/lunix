@@ -1,7 +1,7 @@
 //! The whole-segment eviction pass (M12, design sections 3, 5 and 6): which
 //! local sealed segments the cache drops, in the policy's order, with the
 //! evidence of [`Evidence`] and the durable door of
-//! [`TieredSegments::evict_prepare`] / [`evict_commit`](TieredSegments::evict_commit).
+//! [`TieredSegments::evict_prepare`] / [`evict_commit_permitted`](TieredSegments::evict_commit_permitted).
 //!
 //! # One pass
 //!
@@ -80,6 +80,13 @@ pub struct SegmentStats {
     pub refused_role: u64,
     /// Passes that did nothing: the lease was not `Live`.
     pub refused_not_live: u64,
+    /// Passes that ended early: the guard refused just before an unlink. A
+    /// detail of this pass; operators read [`EvictStats::refused_guard`]
+    /// (every guard refusal of the evictor, at a step's start or before an
+    /// unlink), and the tier counts the skipped segments (`evict_skipped_guard`).
+    ///
+    /// [`EvictStats::refused_guard`]: super::EvictStats::refused_guard
+    pub refused_guard: u64,
     /// Segments the diff added to the policy.
     pub tracked: u64,
     /// Segments the diff dropped from the policy (gone from the disk).
@@ -106,6 +113,7 @@ struct Counters {
     refused_no_backend: AtomicU64,
     refused_role: AtomicU64,
     refused_not_live: AtomicU64,
+    refused_guard: AtomicU64,
     tracked: AtomicU64,
     untracked: AtomicU64,
     memo_skips: AtomicU64,
@@ -227,6 +235,7 @@ impl SegmentEvictor {
             refused_no_backend: get(&c.refused_no_backend),
             refused_role: get(&c.refused_role),
             refused_not_live: get(&c.refused_not_live),
+            refused_guard: get(&c.refused_guard),
             tracked: get(&c.tracked),
             untracked: get(&c.untracked),
             memo_skips: get(&c.memo_skips),
@@ -330,11 +339,16 @@ impl SegmentEvictor {
     /// Frees about `want_bytes` by evicting cold, published segments. Returns
     /// the bytes freed net of the sidecars written.
     ///
+    /// `permit` is the evictor's guard, asked immediately before every unlink
+    /// (the start-of-pass checks are old by then: up to `head_cap` HEADs lie
+    /// between). A refusal unlinks nothing more and ends the pass with what
+    /// was freed so far; it is not an error.
+    ///
     /// # Errors
     /// The local listing, or the first error that ended the pass: a HEAD
     /// that failed, a pin that could not be read, the door's host errors.
     /// Segments evicted before it stay evicted.
-    pub fn evict(&self, want_bytes: u64) -> Result<Freed> {
+    pub fn evict(&self, want_bytes: u64, permit: &dyn Fn() -> bool) -> Result<Freed> {
         bump(&self.counters.passes);
         if !self.armed.load(Ordering::Acquire) {
             bump(&self.counters.refused_role);
@@ -441,10 +455,14 @@ impl SegmentEvictor {
                 }
             };
             if !batch.is_empty() {
-                let (net, err) = self.door(batch);
+                let (net, err, refused) = self.door(batch, permit);
                 freed = freed.saturating_add(net);
                 if failure.is_none() {
                     failure = err;
+                }
+                if refused {
+                    bump(&self.counters.refused_guard);
+                    break;
                 }
             }
         }
@@ -486,9 +504,13 @@ impl SegmentEvictor {
         }
     }
 
-    /// Makes a proven batch durable and unlinks it. Returns the net bytes and
-    /// the first error.
-    fn door(&self, batch: Vec<(Victim<SegId>, EvictTicket)>) -> (u64, Option<Error>) {
+    /// Makes a proven batch durable and unlinks it. Returns the net bytes, the
+    /// first error and whether the permit refused.
+    fn door(
+        &self,
+        batch: Vec<(Victim<SegId>, EvictTicket)>,
+        permit: &dyn Fn() -> bool,
+    ) -> (u64, Option<Error>, bool) {
         let mut victims: BTreeMap<SegId, Victim<SegId>> = BTreeMap::new();
         let mut tickets = Vec::with_capacity(batch.len());
         for (v, t) in batch {
@@ -501,12 +523,13 @@ impl SegmentEvictor {
                 for (_, v) in victims {
                     self.requeue(v);
                 }
-                return (0, Some(e));
+                return (0, Some(e), false);
             }
         };
         let mut net = 0u64;
         let mut failure = None;
-        for (seg, result) in self.tier.evict_commit(prepared) {
+        let mut refused = false;
+        for (seg, result) in self.tier.evict_commit_permitted(prepared, permit) {
             let victim = victims.remove(&seg);
             match result {
                 Ok(EvictOutcome::Evicted { freed, sidecar }) => {
@@ -517,6 +540,12 @@ impl SegmentEvictor {
                 Ok(EvictOutcome::Skipped(Skip::Condemned | Skip::NotLocal)) => {
                     bump(&self.counters.victim_gone);
                     self.forget(seg);
+                }
+                Ok(EvictOutcome::Skipped(Skip::Guard)) => {
+                    refused = true;
+                    if let Some(v) = victim {
+                        self.requeue(v);
+                    }
                 }
                 Ok(EvictOutcome::Skipped(_)) => {
                     bump(&self.counters.door_skips);
@@ -536,6 +565,6 @@ impl SegmentEvictor {
         for (_, v) in victims {
             self.requeue(v);
         }
-        (net, failure)
+        (net, failure, refused)
     }
 }

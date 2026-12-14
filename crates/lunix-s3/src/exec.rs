@@ -25,6 +25,17 @@ use crate::stats::{BackendStats, LaneKind, StatsCore};
 use crate::types::{ReadClass, Version};
 use crate::window::{BudgetGuard, ByteBudget, ShareLimiter, Window};
 
+/// The longest life of one call that moves `bytes`: the call cap plus the time
+/// the bytes need at `min_rate`. It is the client's own deadline span (a
+/// multipart upload has one such span for the whole upload, parts and
+/// completion included), exported so the daemon's grace floor uses the same
+/// number.
+#[must_use]
+pub fn call_span(cfg: &BackendConfig, bytes: u64) -> Duration {
+    cfg.call_cap
+        .saturating_add(Duration::from_secs(bytes / cfg.min_rate.max(1)))
+}
+
 /// The stores of a backend, one per pool, so that a bulk upload cannot hold a
 /// connection a commit needs.
 ///
@@ -273,11 +284,7 @@ impl Core {
     /// bytes need at `min_rate` (a 16 MiB body cannot move in 30 s on a slow
     /// link; bodies of a few KiB get the plain cap).
     pub(crate) fn deadline(&self, bytes: u64) -> Instant {
-        Instant::now()
-            + self
-                .cfg
-                .call_cap
-                .saturating_add(Duration::from_secs(bytes / self.cfg.min_rate.max(1)))
+        Instant::now() + call_span(&self.cfg, bytes)
     }
 
     pub(crate) fn attempt_limit(&self, bytes: u64) -> Duration {

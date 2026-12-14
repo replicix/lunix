@@ -22,12 +22,12 @@
 //!   null device nothing is ever in flight).
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use lunix_engine::Engine;
 use lunix_format::local::DeviceRecord;
 use lunix_iface::block::{BlockEngine, QueueConfig, QueueId};
 use lunix_iface::store::VolumeDir;
@@ -164,23 +164,37 @@ impl Device {
     /// [`DeviceError::Busy`], or the layer's error (the engine's final commit
     /// failing still deletes the device).
     pub fn detach(&self, busy_retry: Duration) -> Result<(), DeviceError> {
+        self.detach_after_stop(busy_retry, &|| {})
+    }
+
+    /// [`Device::detach`] with `after_stop` run once the stop got through
+    /// (`TRY_STOP_DEV` succeeded, or the null device's busy marker is absent)
+    /// and before the engine's final commit. The backend flow sets its mode
+    /// cell there: **never before**, so a detach that answered `Busy` leaves
+    /// the cell at `Quiesce` (design 3.5, S2). It runs again for a device that
+    /// is already stopping (a retried call whose first drain failed), so the
+    /// retry's own mode and watchdog replace the first call's (review 55 S1).
+    ///
+    /// # Errors
+    /// As [`Device::detach`].
+    pub fn detach_after_stop(
+        &self,
+        busy_retry: Duration,
+        after_stop: &dyn Fn(),
+    ) -> Result<(), DeviceError> {
         match self {
             Self::Ublk(d) => {
-                let start = Instant::now();
-                loop {
-                    match d.detach() {
-                        Ok(()) => return Ok(()),
-                        Err(UblkError::Busy { .. }) => {
-                            if start.elapsed() >= busy_retry {
-                                return Err(DeviceError::Busy);
-                            }
-                            std::thread::sleep(Duration::from_millis(200));
-                        }
-                        Err(e) => return Err(e.into()),
-                    }
-                }
+                stop_through(
+                    d.lifecycle(),
+                    busy_retry,
+                    || d.try_stop(),
+                    after_stop,
+                    &|| std::thread::sleep(Duration::from_millis(200)),
+                )?;
+                // The device is `Stopping` now: `detach` skips the stop.
+                Ok(d.detach()?)
             }
-            Self::Null(n) => n.detach(),
+            Self::Null(n) => n.detach(after_stop),
         }
     }
 
@@ -222,14 +236,56 @@ impl Device {
     }
 }
 
+/// The stop phase of a ublk detach: `TRY_STOP_DEV` while the device serves
+/// (retried while `Busy` for at most `busy_retry`), then `after_stop`. A device
+/// that is already `Stopping` (an earlier call got through the stop and failed
+/// later, e.g. a drain timeout) runs `after_stop` again without a second stop:
+/// the retry's mode cell and watchdog must replace the first call's. Any other
+/// lifecycle runs neither (the layer answers it).
+fn stop_through(
+    life: DeviceLifecycle,
+    busy_retry: Duration,
+    mut try_stop: impl FnMut() -> Result<(), UblkError>,
+    after_stop: &dyn Fn(),
+    pause: &dyn Fn(),
+) -> Result<(), DeviceError> {
+    match life {
+        DeviceLifecycle::Serving => {
+            let start = Instant::now();
+            loop {
+                match try_stop() {
+                    Ok(()) => break,
+                    Err(UblkError::Busy { .. }) => {
+                        if start.elapsed() >= busy_retry {
+                            return Err(DeviceError::Busy);
+                        }
+                        pause();
+                    }
+                    Err(e) => return Err(e.into()),
+                }
+            }
+            after_stop();
+        }
+        DeviceLifecycle::Stopping => after_stop(),
+        DeviceLifecycle::Quiescing | DeviceLifecycle::Deleted => {}
+    }
+    Ok(())
+}
+
 /// The device of `device = "none"`: queue handlers on one parked thread.
 pub struct NullDevice {
-    engine: Arc<Engine>,
+    engine: Arc<dyn BlockEngine>,
+    /// `timeouts.engine`: the watchdog of the engine's final commit, as the
+    /// ublk layer has it.
+    engine_timeout: Duration,
     voldir: PathBuf,
     queues: u16,
     depth: u16,
     stop: Mutex<Option<mpsc::Sender<()>>>,
     thread: Mutex<Option<JoinHandle<()>>>,
+    /// The stop got through (as a ublk device's `Stopping`): a retried detach
+    /// skips the busy check and the thread join.
+    stopping: AtomicBool,
 }
 
 impl NullDevice {
@@ -238,7 +294,7 @@ impl NullDevice {
     /// # Errors
     /// A handler that could not be built (bad lane count, journal error).
     pub fn start(
-        engine: Arc<Engine>,
+        engine: Arc<dyn BlockEngine>,
         voldir: &Path,
         p: &DeviceParams,
     ) -> Result<Self, DeviceError> {
@@ -284,11 +340,13 @@ impl NullDevice {
         }
         Ok(Self {
             engine,
+            engine_timeout: p.timeouts.engine,
             voldir: voldir.to_path_buf(),
             queues,
             depth,
             stop: Mutex::new(Some(stop_tx)),
             thread: Mutex::new(Some(thread)),
+            stopping: AtomicBool::new(false),
         })
     }
 
@@ -305,22 +363,133 @@ impl NullDevice {
         if self.voldir.join("null-device-quiesce-fails").exists() {
             return Err(DeviceError::Ublk(UblkError::QuiesceTimeout));
         }
-        Ok(self.engine.quiesce().err().map(|e| e.to_string()))
+        Ok(self.engine_quiesce()?.map(|e| e.to_string()))
     }
 
-    fn detach(&self) -> Result<(), DeviceError> {
-        if self.voldir.join("null-device-busy").exists() {
+    /// The engine's final commit under the watchdog of `timeouts.engine`, as
+    /// `UblkDevice` runs it: on expiry the helper thread is left running and
+    /// the caller gets `UblkError::Timeout`.
+    fn engine_quiesce(&self) -> Result<Option<lunix_iface::Error>, DeviceError> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        let e = Arc::clone(&self.engine);
+        std::thread::Builder::new()
+            .name("null-engine-quiesce".into())
+            .spawn(move || answer_after_drop(e, &tx))
+            .map_err(|e| DeviceError::Other(e.to_string()))?;
+        match self.await_engine(&rx) {
+            Ok(r) => Ok(r.err()),
+            Err(mpsc::RecvTimeoutError::Timeout) => Err(DeviceError::Ublk(UblkError::Timeout {
+                op: "engine quiesce",
+                after: self.engine_timeout,
+            })),
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                Err(DeviceError::Other("the engine quiesce thread died".into()))
+            }
+        }
+    }
+
+    /// The watchdog's wait for the helper's answer.
+    #[cfg(not(any(test, feature = "testsupport")))]
+    fn await_engine(
+        &self,
+        rx: &mpsc::Receiver<lunix_iface::Result<()>>,
+    ) -> Result<lunix_iface::Result<()>, mpsc::RecvTimeoutError> {
+        rx.recv_timeout(self.engine_timeout)
+    }
+
+    /// The watchdog's wait, with the test hook `null-device-engine-timeouts`:
+    /// a file in the volume directory holding a number N makes the next N
+    /// waits end as a watchdog timeout (the file counts down and goes at 0),
+    /// at the moment the test chooses instead of after `engine_timeout` of
+    /// wall time. A wait that got its answer first still reports the timeout.
+    #[cfg(any(test, feature = "testsupport"))]
+    fn await_engine(
+        &self,
+        rx: &mpsc::Receiver<lunix_iface::Result<()>>,
+    ) -> Result<lunix_iface::Result<()>, mpsc::RecvTimeoutError> {
+        const SLICE: Duration = Duration::from_millis(10);
+        let end = Instant::now() + self.engine_timeout;
+        loop {
+            let left = end.saturating_duration_since(Instant::now());
+            match rx.recv_timeout(left.min(SLICE)) {
+                Ok(r) => {
+                    return if self.take_forced_timeout() {
+                        Err(mpsc::RecvTimeoutError::Timeout)
+                    } else {
+                        Ok(r)
+                    };
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if left <= SLICE || self.take_forced_timeout() {
+                        return Err(mpsc::RecvTimeoutError::Timeout);
+                    }
+                }
+                Err(e @ mpsc::RecvTimeoutError::Disconnected) => return Err(e),
+            }
+        }
+    }
+
+    /// One count of `null-device-engine-timeouts`, if the hook is set.
+    #[cfg(any(test, feature = "testsupport"))]
+    fn take_forced_timeout(&self) -> bool {
+        let path = self.voldir.join("null-device-engine-timeouts");
+        let Some(n) = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|t| t.trim().parse::<u32>().ok())
+            .filter(|n| *n > 0)
+        else {
+            return false;
+        };
+        let updated = if n == 1 {
+            std::fs::remove_file(&path)
+        } else {
+            std::fs::write(&path, (n - 1).to_string())
+        };
+        updated.is_ok()
+    }
+
+    /// Test hook of the retried-detach tests (compiled for tests only):
+    /// `null-device-drain-fails-once` makes the first detach fail after the
+    /// stop, as a ublk drain timeout does (the marker is removed; the device
+    /// stays stopping).
+    fn detach(&self, after_stop: &dyn Fn()) -> Result<(), DeviceError> {
+        if !self.stopping.load(Ordering::SeqCst) && self.voldir.join("null-device-busy").exists() {
             return Err(DeviceError::Busy);
         }
+        self.stopping.store(true, Ordering::SeqCst);
+        after_stop();
         if let Some(tx) = crate::lock(&self.stop).take() {
             let _ = tx.send(());
         }
         if let Some(t) = crate::lock(&self.thread).take() {
             let _ = t.join();
         }
-        self.engine.quiesce()?;
-        Ok(())
+        #[cfg(any(test, feature = "testsupport"))]
+        {
+            let marker = self.voldir.join("null-device-drain-fails-once");
+            if marker.exists() {
+                std::fs::remove_file(&marker).map_err(|e| DeviceError::Other(e.to_string()))?;
+                return Err(DeviceError::Ublk(UblkError::DrainTimeout {
+                    after: self.engine_timeout,
+                }));
+            }
+        }
+        match self.engine_quiesce()? {
+            None => Ok(()),
+            Some(e) => Err(e.into()),
+        }
     }
+}
+
+/// The helper thread's end: the engine's quiesce, then the engine handle is
+/// dropped **before** the answer is sent, so the caller that wakes on the
+/// answer cannot find a clone of the engine (and through it the volume's
+/// `LOCK`) still held by this thread (review 55 S4). The receiver is gone
+/// after a watchdog timeout; the value is then dropped.
+fn answer_after_drop(e: Arc<dyn BlockEngine>, tx: &mpsc::SyncSender<lunix_iface::Result<()>>) {
+    let r = e.quiesce();
+    drop(e);
+    let _ = tx.send(r);
 }
 
 impl Drop for NullDevice {
@@ -388,12 +557,12 @@ fn delete_dead_own_device(rec: &DeviceRecord, timeouts: Timeouts) {
 /// The layer's error. `UblkError::Busy` (a live server still runs) is passed
 /// on; an identity refusal falls back to a new device.
 pub fn start_ublk(
-    engine: &Arc<Engine>,
+    engine: Arc<dyn BlockEngine>,
     store: &LocalVolume,
     p: &DeviceParams,
 ) -> Result<Started, DeviceError> {
     let cfg = ublk_config(store, p);
-    let dyn_engine: Arc<dyn BlockEngine> = engine.clone();
+    let dyn_engine = engine;
     if let Some(rec) = store.device_record()? {
         let same_boot = current_boot_id().is_ok_and(|b| b == rec.boot_id);
         if rec.volume_uuid == store.uuid() && same_boot {
@@ -477,4 +646,120 @@ pub fn kernel_has_device(dev_id: u32) -> bool {
         RingControl::new(Timeouts::default()).dev_info(dev_id),
         Err(UblkError::Ctl { errno, .. }) if errno.0 == libc::ENOENT || errno.0 == libc::ENODEV
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+    use std::sync::atomic::AtomicUsize;
+
+    use lunix_iface::block::{QueueHandler, ResizeHook};
+    use lunix_iface::stats::EngineStats;
+
+    use super::*;
+
+    fn run(life: DeviceLifecycle) -> (Result<(), DeviceError>, usize, usize) {
+        let (stops, marks) = (Cell::new(0usize), Cell::new(0usize));
+        let r = stop_through(
+            life,
+            Duration::ZERO,
+            || {
+                stops.set(stops.get() + 1);
+                Ok(())
+            },
+            &|| marks.set(marks.get() + 1),
+            &|| {},
+        );
+        (r, stops.get(), marks.get())
+    }
+
+    /// Review 55 S1: a device already `Stopping` (an earlier detach got through
+    /// `TRY_STOP_DEV` and failed later) runs `after_stop` again, without a
+    /// second stop, so the retry's mode and watchdog are set.
+    #[test]
+    fn after_stop_runs_for_a_serving_and_for_a_stopping_device() {
+        let (r, stops, marks) = run(DeviceLifecycle::Serving);
+        assert!(r.is_ok());
+        assert_eq!((stops, marks), (1, 1), "serving: one stop, then the mark");
+        let (r, stops, marks) = run(DeviceLifecycle::Stopping);
+        assert!(r.is_ok());
+        assert_eq!((stops, marks), (0, 1), "stopping: no stop, the mark again");
+        for life in [DeviceLifecycle::Quiescing, DeviceLifecycle::Deleted] {
+            let (r, stops, marks) = run(life);
+            assert!(r.is_ok());
+            assert_eq!((stops, marks), (0, 0), "{life:?}: nothing here");
+        }
+    }
+
+    /// A stop that stays `Busy` past the retry window answers `Busy` and
+    /// never marks (the mode cell stays `Quiesce`, S2).
+    #[test]
+    fn a_busy_stop_never_marks() {
+        let marks = Cell::new(0usize);
+        let r = stop_through(
+            DeviceLifecycle::Serving,
+            Duration::ZERO,
+            || Err(UblkError::Busy { what: "test" }),
+            &|| marks.set(marks.get() + 1),
+            &|| {},
+        );
+        assert!(matches!(r, Err(DeviceError::Busy)), "{r:?}");
+        assert_eq!(marks.get(), 0);
+    }
+
+    /// An engine that notes whether the helper's answer had already been sent
+    /// when its last handle was dropped.
+    struct Spy {
+        rx: Arc<Mutex<mpsc::Receiver<lunix_iface::Result<()>>>>,
+        answered_first: Arc<AtomicUsize>,
+    }
+
+    impl Drop for Spy {
+        fn drop(&mut self) {
+            if crate::lock(&self.rx).try_recv().is_ok() {
+                self.answered_first.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+    }
+
+    impl BlockEngine for Spy {
+        fn size_bytes(&self) -> u64 {
+            0
+        }
+        fn queue_handler(&self, _: &QueueConfig) -> lunix_iface::Result<Box<dyn QueueHandler>> {
+            Err(lunix_iface::Error::Closed)
+        }
+        fn grow(&self, _: u64) -> lunix_iface::Result<()> {
+            Ok(())
+        }
+        fn set_on_resize(&self, _: Arc<dyn ResizeHook>) {}
+        fn quiesce(&self) -> lunix_iface::Result<()> {
+            Ok(())
+        }
+        fn stats(&self) -> EngineStats {
+            EngineStats::default()
+        }
+    }
+
+    /// Review 55 S4: the null device's helper drops the engine before it
+    /// sends the answer; after the answer nothing of the helper holds the
+    /// engine or the volume's `LOCK`.
+    #[test]
+    fn the_helper_drops_the_engine_before_it_answers() {
+        let (tx, rx) = mpsc::sync_channel(1);
+        let seen = Arc::new(AtomicUsize::new(0));
+        let spy = Spy {
+            rx: Arc::new(Mutex::new(rx)),
+            answered_first: Arc::clone(&seen),
+        };
+        let rx = Arc::clone(&spy.rx);
+        let e: Arc<dyn BlockEngine> = Arc::new(spy);
+        answer_after_drop(e, &tx);
+        assert_eq!(
+            seen.load(Ordering::SeqCst),
+            0,
+            "the engine was dropped after the answer was sent"
+        );
+        assert!(crate::lock(&rx).try_recv().is_ok(), "the answer was sent");
+    }
 }

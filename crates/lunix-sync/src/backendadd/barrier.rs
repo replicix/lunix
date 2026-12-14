@@ -16,8 +16,8 @@
 //!   upper bound `tip_n` (S-8). The hold is **not** carried into a restart
 //!   (S-3): a restart in `Barrier` runs as `Copying`, because no EPOCH exists.
 //!   `backendadd.after_intent_barrier`.
-//! * **5a** the commits `[chain_floor(n) ..= n]` on `Lane::Flush`, in flight
-//!   together (D5: the volume is not a volume until the CONFIG, so the order
+//! * **5a** the commits `[floor(n) ..= n]` (the window's two-level floor, R9)
+//!   on `Lane::Flush`, in flight together (D5: the volume is not a volume until the CONFIG, so the order
 //!   of landing is immaterial), **every one confirmed** (created, or `Exists`
 //!   and a byte-equal GET) before the barrier may go on (S-12). The budget is
 //!   checked last. `backendadd.after_commits`.
@@ -171,7 +171,7 @@ pub(crate) fn put_window(
 }
 
 fn put_one(data: &Backend, commits: &dyn CommitStore, seq: CommitSeq) -> Result<(), AddError> {
-    let bytes = commits.get(seq).map_err(AddError::Local)?;
+    let bytes = commits.get(seq).map_err(|e| copy::window_missing(e, seq))?;
     let key = data
         .volume_key(&paths::commit(seq))
         .map_err(AddError::Store)?;

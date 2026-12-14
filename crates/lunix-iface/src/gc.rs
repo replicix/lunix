@@ -22,6 +22,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::clock::Clock;
 use crate::crypto::{CommitCodec, ExtentCodec};
+use crate::ctl::ScanSummary;
 use crate::error::{Error, Result};
 use crate::index::ChunkIndex;
 use crate::map::BlockMap;
@@ -208,6 +209,9 @@ pub struct GcPassSummary {
     pub bytes_freed: u64,
     /// Bytes compaction rewrote (dry run: would rewrite).
     pub bytes_moved: u64,
+    /// `gc --remote-scan`: what the bucket listing found; absent otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scan: Option<ScanSummary>,
 }
 
 /// The collector, driven by the coordinator.
@@ -239,6 +243,22 @@ pub trait Collector: Send {
     ) -> Result<GcProgress> {
         let _ = budget;
         self.urgent(view, want_bytes)
+    }
+
+    /// One remote-drain step: takes the results the remote half's reaper has
+    /// settled into the collector (a delete that was applied is finished
+    /// locally and leaves the condemned list). It never starts a pass or a
+    /// mark and never sends a DELETE. The daemon calls it at a stop, after
+    /// the reaper is idle and before the collector closes. Coordinator
+    /// thread only. The default does nothing (a collector without a remote
+    /// half).
+    ///
+    /// # Errors
+    /// `Io`/`Corrupt`/`Auth` from the stores; what was not drained stays
+    /// for the next tenure.
+    fn drain_remote(&mut self, view: &GcView<'_>) -> Result<()> {
+        let _ = view;
+        Ok(())
     }
 
     /// What a pass would condemn and compact, changing nothing

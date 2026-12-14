@@ -122,7 +122,7 @@ fn never_evicts_unpublished() {
                         r.b.auth.set_published(Some(CommitSeq(tip)), None);
                     }
                     Op::Pass => {
-                        ev.evict(u64::MAX).expect("pass");
+                        ev.evict(u64::MAX, &|| true).expect("pass");
                         passes_with_work += 1;
                     }
                 }
@@ -146,7 +146,7 @@ fn never_evicts_unpublished() {
                 .set_published(Some(CommitSeq(u64::try_from(N).expect("small"))), None);
             // (Past the unproven memo of the earlier passes.)
             r.b.clock.advance(std::time::Duration::from_secs(11));
-            ev.evict(u64::MAX).expect("pass");
+            ev.evict(u64::MAX, &|| true).expect("pass");
             for (i, s) in segs.iter().enumerate() {
                 if let Some(s) = s {
                     prop_assert_eq!(r.b.is_local(*s), !uploaded[i], "segment {}", i);
@@ -167,7 +167,11 @@ fn unpublished_upload_then_restart_keeps_the_file() {
         r.c.put_full(1, &[seg]);
         r.b.upload(seg);
         let ev = r.c.evictor(&r.b, pass_cfg());
-        assert_eq!(ev.evict(u64::MAX).expect("pass"), Freed(0), "{f:?}");
+        assert_eq!(
+            ev.evict(u64::MAX, &|| true).expect("pass"),
+            Freed(0),
+            "{f:?}"
+        );
         assert!(r.b.is_local(seg), "{f:?}: pinned by its unpublished commit");
         assert_eq!(ev.evidence().stats().pinned_above_tip, 1, "{f:?}");
         drop(ev);
@@ -178,13 +182,17 @@ fn unpublished_upload_then_restart_keeps_the_file() {
         // restart still keeps it.
         let r = r.restart(&f);
         let ev = r.c.evictor(&r.b, pass_cfg());
-        assert_eq!(ev.evict(u64::MAX).expect("pass"), Freed(0), "{f:?}");
+        assert_eq!(
+            ev.evict(u64::MAX, &|| true).expect("pass"),
+            Freed(0),
+            "{f:?}"
+        );
         let size = u64::try_from(r.b.object_of(seg).len()).expect("len");
         assert_eq!(r.b.vol.size(seg).expect("stat"), Some(size), "{f:?}");
         assert!(r.b.tier.inventory().expect("inventory").get(seg).is_none());
         // Once the commit is published it goes.
         r.b.auth.set_published(Some(CommitSeq(1)), None);
-        ev.evict(u64::MAX).expect("pass");
+        ev.evict(u64::MAX, &|| true).expect("pass");
         assert!(!r.b.is_local(seg), "{f:?}");
     }
 }
@@ -207,13 +215,13 @@ fn never_evicts_cut_pinned() {
         r.b.auth.set_published(Some(CommitSeq(0)), None);
         r.c.put_full(0, &[]);
         let ev = r.c.evictor(&r.b, pass_cfg());
-        ev.evict(u64::MAX).expect("pass");
+        ev.evict(u64::MAX, &|| true).expect("pass");
         assert!(r.b.is_local(cut_out), "{f:?}: not in the bucket");
         assert!(r.b.is_local(pending), "{f:?}: its commit is above the tip");
         // `done` is named by commit 2, above the tip 0: pinned too.
         assert!(r.b.is_local(done), "{f:?}");
         r.b.auth.set_published(Some(CommitSeq(2)), None);
-        ev.evict(u64::MAX).expect("pass");
+        ev.evict(u64::MAX, &|| true).expect("pass");
         assert!(r.b.is_local(cut_out), "{f:?}: still not in the bucket");
         assert!(!r.b.is_local(pending), "{f:?}: published now");
         assert!(!r.b.is_local(done), "{f:?}");
@@ -237,7 +245,7 @@ fn open_read_survives_eviction() {
         // A reader that opened the file before the unlink keeps its bytes.
         let loc = r.b.vol.locate(&hint).expect("locate");
         let ev = r.c.evictor(&r.b, pass_cfg());
-        ev.evict(u64::MAX).expect("pass");
+        ev.evict(u64::MAX, &|| true).expect("pass");
         assert!(!r.b.is_local(seg), "{f:?}");
         let mut held = vec![0u8; usize::try_from(loc.len).expect("len")];
         std::fs::File::from(loc.fd.try_clone().expect("dup"))
@@ -319,7 +327,11 @@ fn local_only_never_evicts() {
         )
         .expect("open");
         assert_eq!(pass.tracked(), 3, "{f:?}: the policy is full of segments");
-        assert_eq!(pass.evict(u64::MAX).expect("pass"), Freed(0), "{f:?}");
+        assert_eq!(
+            pass.evict(u64::MAX, &|| true).expect("pass"),
+            Freed(0),
+            "{f:?}"
+        );
         for s in &segs {
             assert!(b.vol.size(*s).expect("stat").is_some(), "{f:?}: unlinked");
         }

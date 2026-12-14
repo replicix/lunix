@@ -43,6 +43,7 @@ fn attach(d: &mut Daemon, name: &str) -> Outcome {
         credential: None,
         on_journal_damage: None,
         allow_unverifiable_fork: false,
+        ..Attach::default()
     }))
 }
 
@@ -148,6 +149,7 @@ fn quiesce_all_outliving_the_call_timeout_still_replies_and_exits() {
                 credential: None,
                 on_journal_damage: None,
                 allow_unverifiable_fork: false,
+                ..Attach::default()
             }),
         );
         let payload = lunix_iface::ctl::to_payload(&frame).unwrap();

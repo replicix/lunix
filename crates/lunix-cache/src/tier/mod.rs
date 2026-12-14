@@ -55,9 +55,13 @@ mod run;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::future::Future;
 use std::path::PathBuf;
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Duration;
+
+/// The production file access of the cache files ([`TierDeps::io`]); re-exported
+/// so the daemon names it without naming the hidden `slab::io` module.
+pub use crate::slab::io::OsIo;
 
 use bytes::Bytes;
 use lunix_format::node::{NodeLoc, MAX_NODE_EXTENT_LEN};
@@ -72,8 +76,8 @@ use lunix_iface::store::{
 use lunix_iface::sync::AuthorityState;
 use lunix_iface::{Error, Result};
 use lunix_s3::{AsyncBackend, ReadClass};
-use tokio::runtime::Handle;
-use tokio::sync::mpsc;
+use tokio::runtime::{Handle, RuntimeFlavor};
+use tokio::sync::{mpsc, Notify};
 use tokio::task::JoinHandle;
 
 use crate::inventory::sidecar::{SidecarStats, Sidecars};
@@ -84,7 +88,7 @@ use crate::slab::{Origin, Slab, SlabConfig, SlabStats};
 
 use self::core::{lock, Core, Grace, Remote};
 use self::fetch::Fetcher;
-use self::flight::{collect, FlightMap, Item, SegGens};
+use self::flight::{run_collector, FlightMap, Item, SegGens};
 use self::run::Dispatcher;
 use self::stats::Counters;
 pub use self::stats::MissStats;
@@ -236,6 +240,8 @@ struct Shared {
     core: Arc<Core>,
     tx: Option<mpsc::Sender<Vec<Item>>>,
     task: Mutex<Option<JoinHandle<()>>>,
+    /// Ends the collector (and the request tasks it owns).
+    stop: Arc<Notify>,
 }
 
 impl Shared {
@@ -260,17 +266,63 @@ impl Shared {
         self.block(self.core.fetch_extents(tx, keys, class))
     }
 
-    fn stop(&self) {
+    /// Stops the collector and waits until it, every request task it started
+    /// and every blocking closure those tasks handed to the pool ended: they
+    /// own the core and with it the local volume, so `LOCK` is free when this
+    /// returns `true`. The wait is bounded by `bound`, taken from the caller
+    /// (an aborted task's closure cannot be cancelled, so it must be waited
+    /// for); `false` means something was still running (it ends on its own,
+    /// `LOCK` follows).
+    ///
+    /// The wait polls instead of blocking: this runs from blocking pool
+    /// threads, where `block_on` is refused. A caller on a runtime worker
+    /// passes a zero bound: sleeping there would starve the very collector
+    /// being waited for. On a current-thread runtime nothing else can run
+    /// while we wait, so there the call does not wait either.
+    fn stop(&self, bound: Duration) -> bool {
         self.core.flights.close();
-        if let Some(t) = lock(&self.task).take() {
-            t.abort();
+        let task = lock(&self.task).take();
+        if task.is_some() {
+            self.stop.notify_one();
         }
+        let may_wait = Handle::try_current()
+            .map_or(true, |h| h.runtime_flavor() != RuntimeFlavor::CurrentThread);
+        let bound = if may_wait { bound } else { Duration::ZERO };
+        let deadline = std::time::Instant::now() + bound;
+        let mut clean = true;
+        if let Some(task) = task {
+            while !task.is_finished() {
+                if std::time::Instant::now() >= deadline {
+                    task.abort();
+                    clean = false;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        // Tasks the collector aborted may have left closures in the pool.
+        while self.core.in_blocking.load(Ordering::SeqCst) != 0 {
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        clean
     }
 }
 
 impl Drop for Shared {
     fn drop(&mut self) {
-        self.stop();
+        // A drop on a runtime thread (a worker or a blocking thread of the
+        // bucket runtime) does not wait; the explicit stop does.
+        let bound = if Handle::try_current().is_ok() {
+            Duration::ZERO
+        } else {
+            self.core.cfg.read_timeout
+        };
+        if !self.stop(bound) {
+            tracing::warn!("the tier's collector was still running at drop");
+        }
     }
 }
 
@@ -364,16 +416,26 @@ impl TieredSegments {
             gate: RwLock::new(()),
             reset_gen: AtomicU64::new(0),
             events: OnceLock::new(),
+            in_blocking: Arc::new(AtomicUsize::new(0)),
             space: Arc::clone(&deps.space),
             grace: Grace::new(deps.authority, deps.clock, cfg.remote_grace),
             rt: deps.runtime.clone(),
         });
+        let stop = Arc::new(Notify::new());
         let (tx, task) = if has_remote {
             let (tx, rx) = mpsc::channel(cfg.pending_max);
             let d = Arc::new(Dispatcher {
                 core: Arc::clone(&core),
             });
-            (Some(tx), Some(deps.runtime.spawn(collect(rx, d))))
+            (
+                Some(tx),
+                Some(deps.runtime.spawn(run_collector(
+                    Arc::clone(&core.flights),
+                    rx,
+                    d,
+                    Arc::clone(&stop),
+                ))),
+            )
         } else {
             (None, None)
         };
@@ -382,6 +444,7 @@ impl TieredSegments {
                 core,
                 tx,
                 task: Mutex::new(task),
+                stop,
             }),
             class: ReadClass::Demand,
         })
@@ -472,6 +535,12 @@ impl TieredSegments {
         self.shared.core.counters.snapshot()
     }
 
+    /// The fence grace this tier runs with (`gc_remote_grace`): the daemon's
+    /// one value for the tier and the remote half of GC.
+    pub fn remote_grace(&self) -> Duration {
+        self.shared.core.grace.configured()
+    }
+
     /// The counters and the state of the cache files.
     pub fn status(&self) -> MissStatus {
         let c = &self.shared.core;
@@ -493,7 +562,20 @@ impl TieredSegments {
     /// # Errors
     /// The host error of the checkpoint.
     pub fn shutdown(&self) -> Result<()> {
-        self.shared.stop();
+        self.shutdown_within(self.shared.core.cfg.read_timeout)
+    }
+
+    /// As [`shutdown`](Self::shutdown), waiting at most `bound` for the
+    /// collector, its request tasks and their blocking closures to end.
+    ///
+    /// # Errors
+    /// The host error of the checkpoint.
+    pub fn shutdown_within(&self, bound: Duration) -> Result<()> {
+        if !self.shared.stop(bound) {
+            tracing::warn!(
+                "the tier's collector was still running at stop; LOCK is released when it ends"
+            );
+        }
         match &self.shared.core.remote {
             Some(r) => r.slab.shutdown(),
             None => Ok(()),
@@ -804,6 +886,36 @@ impl TieredSegments {
         core.remote.is_none() || core.gens.mark_sent((Kind::Data, seg.raw()))
     }
 
+    /// Puts the delete mark on every segment of `segs`: the persisted
+    /// condemned list of a restarted process, so the evictor skips them
+    /// (`Skip::Condemned`) and a late fetch persists nothing, as if
+    /// [`retire_cache`](Self::retire_cache) had run in this life. It touches
+    /// only the in-memory marks (no cache, inventory or file), so it may be
+    /// called before the evictor starts and while the reaper runs; a mark that
+    /// already stands is kept. Every seeded mark is `Sent`: the last process
+    /// may have sent the DELETE, so [`cancel_delete`](Self::cancel_delete)
+    /// refuses it. Returns how many marks were new.
+    /// A tier without a bucket has no marks and no evictor: 0.
+    pub fn seed_delete_marks(&self, segs: impl IntoIterator<Item = SegId>) -> usize {
+        let core = &self.shared.core;
+        if core.remote.is_none() {
+            return 0;
+        }
+        let mut fresh = 0usize;
+        for seg in segs {
+            // One lock for the test and the mark, and the mark is `Sent`: the
+            // previous process may have sent the DELETE of a listed segment
+            // and never learnt the answer; this process's reaper does not know
+            // it did, so its cancel of an unsent key would remove a plain mark
+            // while that DELETE may still land. Only `clear_delete_mark` (a
+            // 404) removes a `Sent` mark; no other call sees a plain one.
+            if core.gens.bump_sent((Kind::Data, seg.raw())) {
+                fresh = fresh.saturating_add(1);
+            }
+        }
+        fresh
+    }
+
     /// Undoes the mark of [`retire_cache`](Self::retire_cache) for a segment
     /// that stays: tokens taken from now on are current again; a token taken
     /// before the mark (an evict ticket, a fetch) stays stale. Returns `false`
@@ -815,6 +927,15 @@ impl TieredSegments {
     pub fn cancel_delete(&self, seg: SegId) -> bool {
         let core = &self.shared.core;
         core.remote.is_none() || core.gens.cancel((Kind::Data, seg.raw()))
+    }
+
+    /// True while a delete mark of `seg` stands. Read only (it never makes a
+    /// mark `Sent` or removes one). A tier without a bucket has no marks:
+    /// `false`.
+    #[must_use]
+    pub fn delete_marked(&self, seg: SegId) -> bool {
+        let core = &self.shared.core;
+        core.remote.is_some() && core.gens.is_deleted((Kind::Data, seg.raw()))
     }
 
     /// Removes the mark of a segment whose object is gone from the bucket, so
@@ -1187,6 +1308,13 @@ impl TieredPacks {
         );
         side?;
         Ok(())
+    }
+
+    /// True while the mark [`retire_pack`](Self::retire_pack) set stands.
+    #[must_use]
+    pub fn pack_marked(&self, pack: PackId) -> bool {
+        let core = &self.shared.core;
+        core.remote.is_some() && core.gens.is_deleted((Kind::Node, pack.raw()))
     }
 
     /// Removes the mark [`retire_pack`](Self::retire_pack) set, once the pack

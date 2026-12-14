@@ -445,6 +445,45 @@ fn check_is_clean_and_finds_a_damaged_extent() {
     assert!(!r.is_clean(), "damage found: {r:?}");
 }
 
+/// Fable 54 S6: a tip that does not authenticate is a report, not an error
+/// (the refusal for a volume with a backend must not read it first).
+#[test]
+fn check_reports_a_tip_that_does_not_authenticate() {
+    let Some(t) = scratch("chk-tip") else { return };
+    let mode = CryptoMode::Integrity;
+    let v = create(t.path(), mode, 64 << 10);
+    let s = open(&v, mode);
+    let mut d = Driver::new(&s.engine, 2, 1 << 20);
+    let mut model = vec![0u8; SIZE as usize];
+    fill(&mut d, 64 << 10, 0, 4, 7, &mut model);
+    assert!(d.flush().is_ok());
+    close(s, d);
+    let cred = AttachCredential::default();
+    assert!(lunixd::check::check_volume(&v.voldir, &cred)
+        .unwrap()
+        .is_clean());
+    let mut commits: Vec<_> = std::fs::read_dir(v.voldir.join("state").join("commits"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .collect();
+    commits.sort();
+    let tip = commits.last().expect("a commit file").clone();
+    let mut b = std::fs::read(&tip).unwrap();
+    let mid = b.len() / 2;
+    b[mid] ^= 0x40;
+    std::fs::write(&tip, &b).unwrap();
+    let r = lunixd::check::check_volume(&v.voldir, &cred)
+        .expect("a damaged tip is a report, not an error");
+    assert!(!r.is_clean(), "{r:?}");
+    assert!(
+        r.problems
+            .iter()
+            .any(|p| p.contains("does not authenticate")),
+        "{r:?}"
+    );
+}
+
 /// Review "needs a run" 5: more queues than lanes on an existing volume. A
 /// volume used with 2 queues, closed, then opened with 4 at the same
 /// `journal_max`: the new lanes get their files, the data is all there.

@@ -1,0 +1,2 @@
+imported volume vol2 (uuid 11111111-2222-3333-4444-555555555555, integrity, tip commit 42); the local store is a cache of the bucket
+the index loads in the background; gc waits until it is whole

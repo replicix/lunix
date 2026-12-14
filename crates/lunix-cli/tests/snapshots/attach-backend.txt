@@ -1,0 +1,3 @@
+attached vol1 as /dev/lunix/vol1 (4 queues, depth 128)
+backend: lease epoch 7, reconcile diverged (2 rounds)
+backend: set aside 3 MiB (3145728 bytes) of this host's unpublished commits

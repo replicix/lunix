@@ -54,7 +54,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use bytes::Bytes;
 use lunix_iface::Error;
 use lunix_s3::ReadClass;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, watch, Notify};
 use tokio::task::{JoinError, JoinSet};
 
 use crate::slab::entry::{Key, Kind};
@@ -205,14 +205,35 @@ impl SegGens {
     /// Marks `key`: every token of it taken before, and every token taken
     /// while the mark stands, is stale. A mark that already stands (also a
     /// `Sent` one) is kept as it is.
-    pub(crate) fn bump(&self, key: SegKey) {
+    /// Returns whether the mark is new.
+    pub(crate) fn bump(&self, key: SegKey) -> bool {
         let mut guard = lock(&self.m);
         let st = &mut *guard;
         if let std::collections::hash_map::Entry::Vacant(e) = st.marks.entry(key) {
             e.insert(Mark::Marked);
             let g = st.gens.entry(key).or_insert(0);
             *g = g.saturating_add(1);
+            true
+        } else {
+            false
         }
+    }
+
+    /// [`bump`](Self::bump) and [`mark_sent`](Self::mark_sent) under one lock:
+    /// the mark of `key` stands as `Sent` when this returns, so a concurrent
+    /// [`cancel`](Self::cancel) or [`clear`](Self::clear) never sees a plain
+    /// mark between the two. A mark that already stands (plain or `Sent`)
+    /// becomes `Sent`. Returns whether the mark is new.
+    pub(crate) fn bump_sent(&self, key: SegKey) -> bool {
+        let mut guard = lock(&self.m);
+        let st = &mut *guard;
+        let fresh = !st.marks.contains_key(&key);
+        if fresh {
+            let g = st.gens.entry(key).or_insert(0);
+            *g = g.saturating_add(1);
+        }
+        st.marks.insert(key, Mark::Sent);
+        fresh
     }
 
     /// Records that a DELETE of the object of `key` is about to be sent: the
@@ -725,12 +746,21 @@ pub(crate) trait Dispatch: Send + Sync + 'static {
     fn task_failed(&self, err: &JoinError);
 }
 
-/// The collector: runs until every sender is gone, then returns, which drops
-/// (aborts) the tasks it started.
-pub(crate) async fn collect(mut rx: mpsc::Receiver<Vec<Item>>, d: Arc<dyn Dispatch>) {
+/// The collector: runs until every sender is gone or `stop` is notified, then
+/// aborts the tasks it started **and waits until they ended**: a request task
+/// owns an `Arc<Core>` (and with it the local volume and its `LOCK`), so the
+/// end of this future is the point from which the tier holds nothing.
+pub(crate) async fn collect(
+    mut rx: mpsc::Receiver<Vec<Item>>,
+    d: Arc<dyn Dispatch>,
+    stop: Arc<Notify>,
+) {
     let mut tasks: JoinSet<()> = JoinSet::new();
     loop {
         tokio::select! {
+            // `notify_one` stores a permit, so a stop sent before this future
+            // first ran is not lost.
+            () = stop.notified() => break,
             Some(done) = tasks.join_next(), if !tasks.is_empty() => {
                 if let Err(e) = done {
                     d.task_failed(&e);
@@ -745,6 +775,32 @@ pub(crate) async fn collect(mut rx: mpsc::Receiver<Vec<Item>>, d: Arc<dyn Dispat
             }
         }
     }
+    tasks.shutdown().await;
+}
+
+/// Closes the flight map when dropped.
+struct CloseOnEnd(Arc<FlightMap>);
+
+impl Drop for CloseOnEnd {
+    fn drop(&mut self) {
+        self.0.close();
+    }
+}
+
+/// [`collect`], and whichever way it ends (a stop, every sender gone, a panic
+/// of the dispatcher, the runtime dropping the task) the flight map is closed
+/// (N13): the flights it still holds, the batch the dispatcher died on and
+/// whatever was queued get `Closed` at once instead of waiting for their
+/// deadline, and no read joins a flight nobody will run. `close` is
+/// idempotent, so the tier's own stop (which closes first) is unchanged.
+pub(crate) async fn run_collector(
+    flights: Arc<FlightMap>,
+    rx: mpsc::Receiver<Vec<Item>>,
+    d: Arc<dyn Dispatch>,
+    stop: Arc<Notify>,
+) {
+    let _end = CloseOnEnd(flights);
+    collect(rx, d, stop).await;
 }
 
 #[cfg(test)]
@@ -1117,7 +1173,59 @@ mod tests {
         let fake = Arc::new(Fake {
             batches: Mutex::new(Vec::new()),
         });
-        collect(rx, fake.clone()).await;
+        collect(rx, fake.clone(), Arc::new(Notify::new())).await;
         assert_eq!(*lock(&fake.batches), vec![5]);
+    }
+
+    /// A dispatcher that dies on its first batch.
+    struct Dies;
+
+    impl Dispatch for Dies {
+        fn dispatch(&self, _batch: Vec<Item>, _tasks: &mut JoinSet<()>) {
+            panic!("the dispatcher died");
+        }
+
+        fn task_failed(&self, _err: &JoinError) {}
+    }
+
+    /// N13: the collector's task dies on its first batch. The flights of that
+    /// batch and of what was queued behind it are completed `Closed` at once
+    /// and the map refuses new ones.
+    #[tokio::test]
+    async fn a_dead_collector_closes_the_map() {
+        let (m, g) = (Arc::new(FlightMap::default()), Arc::new(SegGens::default()));
+        let (tx, rx) = mpsc::channel(8);
+        let a = new_flight(&m, &g, key(0, 100), ReadClass::Demand);
+        let b = new_flight(&m, &g, key(4096, 100), ReadClass::Demand);
+        for f in [&a, &b] {
+            tx.send(vec![Item {
+                flight: Arc::clone(f),
+                class: ReadClass::Demand,
+            }])
+            .await
+            .expect("queue");
+        }
+        let task = tokio::spawn(run_collector(
+            Arc::clone(&m),
+            rx,
+            Arc::new(Dies),
+            Arc::new(Notify::new()),
+        ));
+        assert!(task.await.expect_err("the task panicked").is_panic());
+        assert!(
+            m.is_closed(),
+            "the map stayed open after the collector died"
+        );
+        assert_eq!(m.len(), 0);
+        for f in [&a, &b] {
+            assert!(matches!(
+                tokio::time::timeout(Duration::from_secs(5), f.wait()).await,
+                Ok(Err(FlightError::Closed))
+            ));
+        }
+        assert!(matches!(
+            m.join_or_create(key(8192, 100), ReadClass::Demand, &g, 0, &|_| false),
+            Join::Closed
+        ));
     }
 }

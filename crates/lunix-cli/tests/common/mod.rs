@@ -37,6 +37,25 @@ impl Env {
         run_with(&self.socket(), args, None, self.dir.path())
     }
 
+    /// Like `run` with extra environment variables for the process.
+    pub fn run_env(&self, args: &[&str], envs: &[(&str, &str)]) -> Out {
+        let mut cmd = Command::new(BIN);
+        cmd.arg("--socket")
+            .arg(self.socket())
+            .args(args)
+            .envs(envs.iter().copied())
+            .current_dir(self.dir.path())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .stdin(Stdio::null());
+        finish(
+            cmd.spawn()
+                .expect("spawn lunix")
+                .wait_with_output()
+                .expect("wait"),
+        )
+    }
+
     pub fn run_stdin(&self, args: &[&str], stdin: &[u8]) -> Out {
         run_with(&self.socket(), args, Some(stdin), self.dir.path())
     }
@@ -140,6 +159,7 @@ pub fn status_body(name: &str, mode: VolumeMode) -> VolumeStatusBody {
             max_commit_seq: 12,
             tip_hash: "ab".repeat(32),
         }),
+        backend: None,
     }
 }
 
@@ -151,5 +171,9 @@ pub fn attached() -> Attached {
         depth: 128,
         recovered: false,
         first_attach: false,
+        lease_epoch: None,
+        case: None,
+        set_aside_bytes: 0,
+        rounds: 0,
     }
 }

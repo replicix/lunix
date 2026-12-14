@@ -166,9 +166,12 @@ impl Evictor {
                 break;
             };
             bump(&self.counters.trickle_slices);
-            let mut freed = self.cache.evict(slice, &|| self.keep())?.0;
+            let mut freed = self
+                .cache
+                .evict(slice, &|| self.keep(), &|| self.permit())?
+                .0;
             let synced = if freed < slice {
-                self.segments.evict(slice - freed)
+                self.segments.evict(slice - freed, &|| self.permit())
             } else {
                 Ok(Freed(0))
             };

@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use lunix_format::bytes::{Put, Reader};
 use lunix_format::gcfile::{Condemned, CONDEMNED_MAX_BODY};
-use lunix_format::{CommitSeq, FormatError, ObjId, TimeMs};
+use lunix_format::{CommitSeq, FormatError, ObjId, SegId, TimeMs};
 
 const WHAT: &str = "condemned list";
 
@@ -188,6 +188,23 @@ impl CondemnedList {
         }
         Self::decode_body(&file.body).ok()
     }
+}
+
+/// The segments named by a stored list, in id order: what an open flags in
+/// the index again. A list that is lost (`None`, as for
+/// [`CondemnedList::from_file`]) names none.
+pub fn listed_segments(file: Option<&Condemned>) -> Vec<SegId> {
+    file.and_then(CondemnedList::from_file)
+        .map(|l| {
+            l.entries
+                .keys()
+                .filter_map(|o| match o {
+                    ObjectRef::Segment(s) => Some(*s),
+                    ObjectRef::Pack(_) | ObjectRef::Run(_) | ObjectRef::Commit(_) => None,
+                })
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// When each entry's grace started, on the collector's monotonic clock.

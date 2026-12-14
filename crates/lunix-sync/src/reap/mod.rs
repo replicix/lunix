@@ -58,6 +58,7 @@ pub mod keys;
 pub mod kinds;
 pub mod passfloor;
 pub mod scan;
+pub mod switch;
 pub mod window;
 mod worker;
 
@@ -466,6 +467,16 @@ impl Reaper {
     /// answers `Closed`: the owner builds a new reaper (review 45 S7).
     pub fn is_closed(&self) -> bool {
         self.queue.is_closed()
+    }
+
+    /// Closes the queue without joining the worker: a later `submit` or
+    /// `delete_batch` answers `Closed`, a key still queued settles
+    /// `Unsent(Closed)` (the condemned list stays the record) and a running
+    /// batch stops at its next key. A request already on the wire still ends
+    /// with its own answer. `Drop` joins the worker as before. For a stop that
+    /// must let no DELETE start after it answered (review m16i M1, S4).
+    pub fn close_queue(&self) {
+        self.queue.close();
     }
 
     /// Takes every result so far (stage C).
