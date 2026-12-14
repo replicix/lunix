@@ -510,8 +510,10 @@ pub fn newest_local_config(
     let mut infos = CommitStore::list(store)?;
     infos.sort_by_key(|i| std::cmp::Reverse(i.seq));
     for info in infos {
-        let bytes = CommitStore::get(store, info.seq)?;
-        if let Commit::Config(c) = codec.open_commit(info.seq, &bytes)? {
+        let seq = info.seq;
+        let at = |source| StackError::LocalCommit { seq, source };
+        let bytes = CommitStore::get(store, seq).map_err(at)?;
+        if let Commit::Config(c) = codec.open_commit(seq, &bytes).map_err(at)? {
             return Ok(Some(c));
         }
     }
@@ -1036,10 +1038,17 @@ impl BackendHost<'_> {
                 borrows,
             } = s;
             if let Err(s) = give_up_engine(engine, hold, &borrows, self.release_wait) {
+                // Dropping the hold would let the still-running engine cut on a
+                // state the reconcile set aside. Leaking both keeps the hold in
+                // force and `LOCK` taken until the process ends: the volume
+                // stays locked until a restart, which is the safe side. (A
+                // graveyard static would add a global for the same effect.)
                 tracing::error!(
-                    "the engine of an abandoned attach round is still shared at the end of the attach; its hold is dropped"
+                    "the engine of an abandoned attach round is still shared at the end of the attach; its hold is kept and the volume stays locked until restart"
                 );
-                drop(s);
+                let Stuck { engine, hold, .. } = s;
+                std::mem::forget(hold);
+                std::mem::forget(engine);
             }
         }
     }
@@ -1160,6 +1169,13 @@ impl AttachHost for BackendHost<'_> {
         // every user (publisher, engine, tier), and the evictor, the
         // readahead pump and the warmer start only after the attach returned.
         debug_assert!(self.stack.is_none(), "a round's stack outlived its abandon");
+        if self.stuck.is_some() {
+            // The old engine still has the journal open and owns `LOCK`: the
+            // offline steps would set aside what it can still cut.
+            return Err(ReconcileError::Precondition {
+                why: "the engine of an abandoned round is still in use",
+            });
+        }
         self.check_cancel()
     }
 

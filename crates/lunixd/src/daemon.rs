@@ -164,7 +164,7 @@ pub fn stack_error(e: &StackError) -> CtlError {
         StackError::ForkUnverifiable { .. } => ErrorCode::ForkUnverifiable,
         StackError::JournalDamage => ErrorCode::JournalDamage,
         StackError::Invalid(_) => ErrorCode::Invalid,
-        StackError::Store(s) => store_code(s.kind()),
+        StackError::Store(s) | StackError::LocalCommit { source: s, .. } => store_code(s.kind()),
         StackError::Open(o) => match o {
             lunix_engine::OpenError::Config(_) => ErrorCode::Invalid,
             _ => ErrorCode::Io,
@@ -1434,6 +1434,15 @@ impl Daemon {
             Ok(s) => s,
             Err(e) => {
                 let ctl = device_error(&e);
+                // `attach_completed` was written when the stack came up: a
+                // failure after it ends the attach's lines the same way.
+                if report.is_some() {
+                    crate::stack::EventSink::event(
+                        &DriverEvents(Arc::clone(&self.audit)),
+                        "attach_failed",
+                        serde_json::json!({"why": ctl.message}),
+                    );
+                }
                 if let DeviceError::Ublk(u) = &e {
                     if let Some(id) = u.dev_id() {
                         if kernel_has_device(id) {

@@ -1775,3 +1775,96 @@ fn set_aside_totals_add_the_journal_and_the_commits_of_every_round() {
     assert_eq!(set_aside_totals(std::slice::from_ref(&one)), (1_034, 2));
     assert_eq!(set_aside_totals(&[one, two]), (1_534, 3));
 }
+
+/// Final review M2: while an abandoned round's engine is still shared, the
+/// next round's offline steps are refused (the engine has the journal open and
+/// owns `LOCK`), and the end of the attach keeps its hold: a cut under the
+/// borrower would run on a state the reconcile is about to set aside.
+#[test]
+fn a_stuck_engine_refuses_quiesce_and_keeps_its_hold_past_teardown() {
+    use lunix_sync::reconcile::AttachHost;
+    let w = world("c-stuck-quiesce", 0);
+    // Before the attach: the request probes the volume, which takes `LOCK`.
+    let p = request(&w, LeaseMode::Reclaim);
+    let a = attach_ok(&w);
+    let VolumeStack {
+        engine, borrows, ..
+    } = a.stack;
+    let hold = engine.hold().expect("a hold (the attach's was dropped)");
+    let extra = Arc::clone(&engine);
+    let stuck = give_up_engine(engine, hold, &borrows, Duration::from_millis(50))
+        .expect_err("another holder still has the engine");
+    let clock = Arc::clone(&w.clock);
+    let open = |kind| {
+        p.factory
+            .open("main", "s3://test-bucket/vol", kind, Arc::clone(&clock))
+            .expect("a client")
+            .for_volume(&w.tv.uuid)
+    };
+    let (data, lease) = (open(BackendKind::Data), open(BackendKind::Lease));
+    let runtime = p.factory.runtime().expect("a runtime");
+    let mut host = BackendHost {
+        p: &p,
+        clock: Arc::clone(&clock),
+        uuid: w.tv.uuid,
+        unsynced_max: 1 << 20,
+        data,
+        lease,
+        runtime,
+        started: clock.monotonic(),
+        auth: None,
+        stack: None,
+        open_error: None,
+        cancelled: false,
+        stuck: Some(stuck),
+        release_wait: Duration::from_millis(50),
+    };
+    assert!(
+        matches!(host.quiesce(), Err(ReconcileError::Precondition { .. })),
+        "no offline step under a still-shared engine"
+    );
+    drop(host);
+    assert!(
+        matches!(extra.hold(), Err(Error::Busy { .. })),
+        "the hold survives the end of the attach while the engine is shared"
+    );
+}
+
+/// Final review S4: the probe fails closed on a local commit newer than the
+/// newest CONFIG that cannot be read (a damaged CONFIG would hide a backend),
+/// and names the commit, so the operator can act on it.
+#[test]
+fn the_probe_names_an_unreadable_local_commit() {
+    let scratch = Scratch::new("c-probe-damaged");
+    let tv = builder(scratch.path()).create().expect("volume");
+    {
+        let stack = tv.open().expect("open");
+        let mut d = Driver::new(&stack).expect("driver");
+        let st = d.write(0, 0, &payload(3, 16 << 10), true);
+        assert!(st.is_ok(), "write: {st:?}");
+        stack.engine.commit_now(true).expect("cut");
+        drop(d);
+        crate::testsupport::close(stack).expect("close");
+    }
+    probe_volume(&tv.voldir, &tv.credential()).expect("an intact volume probes");
+    let seq = {
+        let mut names: Vec<_> = std::fs::read_dir(tv.voldir.join("state").join("commits"))
+            .expect("the commit directory")
+            .map(|e| e.expect("entry").file_name().into_string().expect("utf8"))
+            .collect();
+        names.sort();
+        names.pop().expect("a commit")
+    };
+    let path = tv.voldir.join("state").join("commits").join(&seq);
+    let mut bytes = std::fs::read(&path).expect("the tip commit");
+    let mid = bytes.len() / 2;
+    bytes[mid] ^= 0xff;
+    std::fs::write(&path, &bytes).expect("damage it");
+    let e = probe_volume(&tv.voldir, &tv.credential()).expect_err("fails closed");
+    let n = u64::from_str_radix(&seq, 16).expect("hex name");
+    assert!(
+        matches!(&e, StackError::LocalCommit { seq, .. } if seq.0 == n),
+        "{e}"
+    );
+    assert!(e.to_string().contains(&n.to_string()), "{e}");
+}

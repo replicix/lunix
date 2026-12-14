@@ -149,6 +149,17 @@ pub enum StackError {
         "journal damage found and on_journal_damage = refuse; the journal is untouched for fsck"
     )]
     JournalDamage,
+    /// A local commit newer than the newest CONFIG cannot be read while the
+    /// attach looks for the volume's backend: the attach fails closed (a
+    /// damaged CONFIG would hide a backend) and says which commit.
+    #[error("local commit {} cannot be read while looking for the volume's backend (run fsck): {source}", .seq.0)]
+    LocalCommit {
+        /// The commit that failed.
+        seq: CommitSeq,
+        /// Why.
+        #[source]
+        source: Error,
+    },
     /// A request the volume or this build cannot take.
     #[error("{0}")]
     Invalid(String),
