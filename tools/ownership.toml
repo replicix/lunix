@@ -1684,3 +1684,33 @@ paths = [
   "docs/reference/fsck.md",
   "docs/plans/v1/reports/p2-fsck2.md",
 ]
+
+[exit2c]
+paths = [
+  # M17 carry fixes (runs A-D, design m17 rev 2). Lead grants, run A1:
+  # the collector-to-publisher repair queue and the NotDurable detach answer.
+  "crates/lunix-gc/src/collector.rs",
+  "crates/lunix-gc/src/remote/ports.rs",
+  "crates/lunix-gc/src/remote/half.rs",
+  "crates/lunix-gc/src/points.rs",
+  "crates/lunix-gc/tests/remote_repair.rs",
+  "crates/lunix-sync/src/reap/half.rs",
+  "crates/lunix-sync/src/reap/switch.rs",
+  "crates/lunix-sync/src/reap/mod.rs",
+  "crates/lunix-sync/src/publish/mod.rs",
+  "crates/lunix-sync/src/publish/core.rs",
+  "crates/lunix-sync/src/publish/deps.rs",
+  "crates/lunix-sync/src/publish/pool.rs",
+  "crates/lunix-sync/src/publish/points.rs",
+  "crates/lunix-sync/src/publish/account.rs",
+  "crates/lunix-sync/tests/publish_repair.rs",
+  "crates/lunix-sync/tests/reap_switch.rs",
+  "crates/lunix-sync/tests/reap_half.rs",
+  "crates/lunix-model/tests/repair_one_object.rs",
+  "crates/lunixd/src/stack/attach.rs",
+  "crates/lunixd/src/stack/status.rs",
+  "crates/lunixd/src/control.rs",
+  "crates/lunixd/src/server.rs",
+  "crates/lunixd/tests/stack_bucket_repair.rs",
+  "crates/lunix-iface/src/ctl/**",
+]
