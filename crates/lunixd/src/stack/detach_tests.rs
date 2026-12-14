@@ -900,15 +900,19 @@ fn detach_with_stalled_writes_fails_them_and_deletes_the_device() {
     drop(attach_ok(&w));
 }
 
-/// Writes parked for the fence (Fable 55 S7): a lease that ran out on this
-/// host's clock parks every write without a deadline. The watchdog's close
-/// does not fail such a write (it holds no space and no ring wait: the
-/// stalled-writes test above is the one the probe's first clause serves);
-/// the park ends when the fence resolves, here by the grace running out
-/// (`Fenced`: EROFS), and the detach then answers `Fenced` and keeps the
-/// lease.
-#[test]
-fn a_write_parked_for_the_fence_ends_with_the_fence_and_the_detach_keeps_the_lease() {
+/// How a write parked for the fence ends.
+#[derive(Clone, Copy)]
+enum FenceEnd {
+    /// The grace runs out: the lease is `Fenced` (EROFS).
+    Resolves,
+    /// The close bound runs out on the watchdog's `begin_close(ZERO)` (EIO).
+    Watchdog,
+}
+
+/// A write parked for the fence (Fable 55 S7): a lease that ran out on this
+/// host's clock parks every write without a deadline; returns the write's
+/// status and the detach answer.
+fn write_parked_for_the_fence(end: FenceEnd) -> (lunix_iface::block::IoStatus, DetachBody) {
     let jump = JumpClock::new();
     let w = world_on("d-fencing", 0, false, Some(jump.clone()));
     let a = attach_with(&w, |a| {
@@ -954,27 +958,50 @@ fn a_write_parked_for_the_fence_ends_with_the_fence_and_the_detach_keeps_the_lea
             lunix_iface::space::PressureLevel::Stalled,
             "the unsynced bytes are not at B_max: only the fence parks this write"
         );
-        let dog = StallWatchdog::for_stack(&stack, &shared(&stack)).expect("the watchdog");
-        // The grace runs out.
-        jump.jump(grace);
+        match end {
+            FenceEnd::Resolves => jump.jump(grace),
+            FenceEnd::Watchdog => engine.begin_close(Duration::ZERO),
+        }
         let got = done_rx.recv_timeout(Duration::from_secs(10));
         if got.is_err() {
             // Do not hang the scope on a write that was never failed.
             engine.begin_close(Duration::ZERO);
+            jump.jump(grace);
         }
-        let got = got.expect("the parked write was failed when the fence resolved");
+        let got = got.expect("the parked write was failed");
         writer.join().expect("writer");
-        dog.stop();
         got
     });
-    assert!(!status.is_ok(), "the parked write was refused: {status:?}");
     quiesce_in(&stack, detach_mode(Duration::from_millis(500), true)).expect("quiesce");
     let body = shared(&stack).take_outcome().expect("answer");
+    assert!(!lease_of(&stack).released);
+    (status, body)
+}
+
+/// The park ends when the fence resolves, here by the grace running out
+/// (`Fenced`: EROFS), and the detach then answers `Fenced` and keeps the lease.
+#[test]
+fn a_write_parked_for_the_fence_ends_with_the_fence_and_the_detach_keeps_the_lease() {
+    let (status, body) = write_parked_for_the_fence(FenceEnd::Resolves);
+    assert_eq!(status.errno(), Some(libc::EROFS), "{status:?}");
     assert!(
         matches!(body, DetachBody::Fenced),
         "a fenced lease is never released by the detach: {body:?}"
     );
-    assert!(!lease_of(&stack).released);
+}
+
+/// Run K P2 (design 3.5): the watchdog's `begin_close` fails a write that
+/// still waits for the fence once the bound has run out, with EIO; the lease
+/// is still in its grace, so the detach does not answer `Fenced` and keeps the
+/// lease.
+#[test]
+fn a_write_parked_for_the_fence_is_failed_by_the_close_and_the_detach_keeps_the_lease() {
+    let (status, body) = write_parked_for_the_fence(FenceEnd::Watchdog);
+    assert_eq!(status.errno(), Some(libc::EIO), "{status:?}");
+    assert!(
+        matches!(body, DetachBody::LeftToExpire { .. }),
+        "the unpublished tail is left to expire: {body:?}"
+    );
 }
 
 /// Review m16h S8: with no thread to join on, the join runs on the caller's

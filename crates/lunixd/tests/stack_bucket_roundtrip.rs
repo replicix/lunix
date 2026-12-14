@@ -23,7 +23,7 @@ use std::time::Duration;
 
 use lunix_format::CryptoMode;
 use lunix_iface::clock::{Clock, SystemClock};
-use lunix_iface::ctl::DetachBody;
+use lunix_iface::ctl::{DetachBody, IndexState};
 use lunix_s3fault::{Calls, Fault, Latency, Select};
 use lunix_sync::backendadd::AddConfig;
 use lunix_sync::publish::FsLocalObjects;
@@ -36,6 +36,13 @@ use wire_k::{attach, detach_release, import, wait_index_complete, Oracle, URL};
 const SIZE: u64 = 4 << 20;
 
 fn roundtrip(mode: CryptoMode, cs: u32) {
+    roundtrip_with(mode, cs, false);
+}
+
+/// `lazy`: the second host's GETs are slow, and its first full cut and the
+/// detach with `--release` come while the index warm-up still runs (run K P1:
+/// the publisher kept its present set across the claim EPOCH).
+fn roundtrip_with(mode: CryptoMode, cs: u32, lazy: bool) {
     let scratch = Scratch::new("k-roundtrip");
     let bucket = TestBucket::new();
     // The lease's calls are capped so that a renewal fits the short lease.
@@ -155,15 +162,56 @@ fn roundtrip(mode: CryptoMode, cs: u32) {
     // Another host: the import reads the bucket alone, the lease is free (no
     // steal), and every read of the attached volume is a remote one.
     let imported = import(&tv, &host_b, &scratch.path().join("b"));
+    if lazy {
+        host_b.store().script(
+            Select::AnyGet,
+            "",
+            Calls::Every,
+            Fault::Latency(Latency::Fixed(Duration::from_millis(400))),
+        );
+    }
     let b = attach(&tv, &imported, &host_b, &clock, LeaseMode::Normal);
+    if lazy {
+        let st = lunixd::stack::backend_status(&b.stack).expect("a backend volume");
+        assert!(
+            matches!(st.index_state, IndexState::Lazy { .. }),
+            "the warm-up has not finished: {:?}",
+            st.index_state
+        );
+        // No read before the cut: a read would fetch runs and shorten the
+        // warm-up.
+        {
+            let mut d = Driver::new(&b.stack).expect("driver");
+            for _ in 0..10 {
+                oracle.write(&mut d, false);
+            }
+            let st = d.flush(0);
+            assert!(st.is_ok(), "flush: {st:?}");
+        }
+        let lazy_at_cut = lunixd::stack::backend_status(&b.stack)
+            .expect("a backend volume")
+            .index_state;
+        b.stack.engine.commit_now(true).expect("a cut while lazy");
+        assert!(
+            matches!(lazy_at_cut, IndexState::Lazy { .. }),
+            "the cut did not come before the warm-up ended: {lazy_at_cut:?}"
+        );
+        {
+            let mut d = Driver::new(&b.stack).expect("driver");
+            oracle.assert_device(&mut d, "on the second host, after the cut");
+        }
+        let body = detach_release(b);
+        assert!(
+            matches!(body, DetachBody::Released { .. }),
+            "the detach during the warm-up published and released: {body:?}"
+        );
+        host_b.store().clear();
+        return;
+    }
     {
         let mut d = Driver::new(&b.stack).expect("driver");
         oracle.assert_device(&mut d, "on the second host");
     }
-    // A detach right after the attach, while the warm-up still fetches the
-    // index runs, stops the publisher ("the local file for index/... is
-    // gone") and leaves the lease to expire: reported with run K, not
-    // exercised here.
     wait_index_complete(&b);
     let body = detach_release(b);
     assert!(
@@ -200,4 +248,14 @@ fn stack_bucket_roundtrip_encrypted_16k() {
 #[test]
 fn stack_bucket_roundtrip_encrypted_64k() {
     roundtrip(CryptoMode::Encrypted, 64 << 10);
+}
+
+#[test]
+fn stack_bucket_roundtrip_lazy_detach_plain_16k() {
+    roundtrip_with(CryptoMode::Plain, 16 << 10, true);
+}
+
+#[test]
+fn stack_bucket_roundtrip_lazy_detach_integrity_64k() {
+    roundtrip_with(CryptoMode::Integrity, 64 << 10, true);
 }
