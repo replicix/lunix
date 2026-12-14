@@ -191,9 +191,14 @@ pub(super) fn apply_offline_audited(
     // A run that fails after it discarded something still tells what it had
     // discarded (kfix SHOULD 8): the log here, and the audit to the driver
     // (kfix SHOULD 6), because the next attach decides again from what is
-    // left. Each step puts into `audit` before it destroys (the journal, the
-    // cache entry) or right after each single removal, so a failure in the
-    // middle of a step still reports what went.
+    // left. Each step puts into `audit` before it destroys (the journal, a
+    // segment, a commit set aside) or, for the cache, right after each single
+    // removal, so a failure in the middle of a step still reports what went.
+    // The figures of a failed run are therefore upper bounds: a destroy that
+    // failed was still counted (the retry counts it again if it is still
+    // there), so a `failed` line must not be summed with the `done` line of a
+    // later run; the `done` line is exact for its own run. The window step
+    // (step 6) destroys nothing.
     let what = if ran.is_ok() {
         "attach reconcile discarded local state"
     } else {
@@ -354,8 +359,10 @@ fn step_segments(
             audit.segments_kept.push(seg);
             continue;
         }
-        local("delete a local segment", SegmentStore::delete(vol, seg))?;
+        // Recorded before the delete: a failure in it still reports the
+        // segment (an upper bound, see `apply_offline_audited`).
         audit.segments_deleted.push(seg);
+        local("delete a local segment", SegmentStore::delete(vol, seg))?;
     }
     point!(on.points, "reconcile.after_segments")
 }
@@ -388,11 +395,14 @@ fn step_aside(
             .collect();
     for seq in decision.aside() {
         require_held(on.auth)?;
-        local("set a local commit aside", vol.set_aside(seq))?;
+        // Recorded before the move: a failure between the rename and the
+        // sync still reports the commit (an upper bound, see
+        // `apply_offline_audited`).
         audit.aside.push(AsideCommit {
             seq,
             bytes: sizes.get(&seq).copied().unwrap_or(0),
         });
+        local("set a local commit aside", vol.set_aside(seq))?;
         point!(on.points, "reconcile.after_aside")?;
     }
     Ok(())

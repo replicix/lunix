@@ -49,6 +49,8 @@ struct Noting<'w> {
     calls: Arc<Mutex<Vec<String>>>,
     fail_open: bool,
     auth: Option<Authority>,
+    /// What the driver handed to `offline_failed`, in order.
+    failed: Vec<Audit>,
 }
 
 impl<'w> Noting<'w> {
@@ -58,6 +60,7 @@ impl<'w> Noting<'w> {
             calls: Arc::new(Mutex::new(Vec::new())),
             fail_open,
             auth: None,
+            failed: Vec::new(),
         }
     }
 
@@ -103,6 +106,7 @@ impl AttachHost for Noting<'_> {
     }
     fn offline_failed(&mut self, discarded: &Audit) {
         self.note(format!("offline_failed:{}", discarded.aside.len()));
+        self.failed.push(discarded.clone());
     }
     fn abandon(&mut self, opened: Opened) {
         self.inner.abandon(opened);
@@ -135,6 +139,51 @@ fn run_points(
     host: &mut Noting<'_>,
     points: &dyn ReconcilePoints,
 ) -> Result<Attached, ReconcileError> {
+    run_with(host, points, Arc::new(RealFs))
+}
+
+/// The real file system, except that one operation fails on one directory
+/// (nothing is changed by the failing call itself: a `sync` after a rename
+/// fails with the rename done, an `unlink` fails with the file in place).
+#[derive(Debug)]
+struct FailFs {
+    sync_dir: Option<&'static str>,
+    unlink_in: Option<&'static str>,
+}
+
+fn dir_is(path: &std::path::Path, name: &str) -> bool {
+    path.file_name().is_some_and(|n| n == name)
+}
+
+impl lunix_store::FsOps for FailFs {
+    fn fdatasync(&self, file: &std::fs::File) -> std::io::Result<()> {
+        RealFs.fdatasync(file)
+    }
+    fn rename(&self, from: &std::path::Path, to: &std::path::Path, noreplace: bool) -> std::io::Result<()> {
+        RealFs.rename(from, to, noreplace)
+    }
+    fn fsync_dir(&self, dir: &std::path::Path) -> std::io::Result<()> {
+        if self.sync_dir.is_some_and(|n| dir_is(dir, n)) {
+            return Err(std::io::Error::other("the test fails this sync"));
+        }
+        RealFs.fsync_dir(dir)
+    }
+    fn unlink(&self, path: &std::path::Path) -> std::io::Result<()> {
+        if self
+            .unlink_in
+            .is_some_and(|n| path.parent().is_some_and(|p| dir_is(p, n)))
+        {
+            return Err(std::io::Error::other("the test fails this unlink"));
+        }
+        RealFs.unlink(path)
+    }
+}
+
+fn run_with(
+    host: &mut Noting<'_>,
+    points: &dyn ReconcilePoints,
+    fs: Arc<dyn lunix_store::FsOps>,
+) -> Result<Attached, ReconcileError> {
     let w = host.inner.w;
     let (_, normal) = lunix_sync::backendadd::url::normalise(&w.url).expect("the bucket url");
     let backend = host.inner.backend.clone();
@@ -143,7 +192,7 @@ fn run_points(
         &AttachDeps {
             dir: &dir,
             meta: w.crypto.meta().clone(),
-            store: build::store_options(Arc::new(RealFs)),
+            store: build::store_options(fs),
             codec: w.codec(),
             backend: &backend,
             volume: w.uuid(),
@@ -209,7 +258,7 @@ fn offline_done_precedes_a_failing_later_step() {
 
 /// Kfix SHOULD 6: an offline run that fails after it discarded something tells
 /// the host what went, before the error leaves the driver (the host writes the
-/// line `then: failed`). The run is ended at its second set-aside step, so the
+/// line `then: failed`). The run is ended after its first set-aside step, so the
 /// audit holds the first commit only: each step records before the next one
 /// runs. The host's own line is checked in lunixd (`attach_tests`).
 #[test]
@@ -233,5 +282,96 @@ fn a_failing_offline_run_tells_the_host_what_it_discarded() {
         h.calls(),
         ["quiesce".to_owned(), "offline_failed:1".to_owned()],
         "the host heard of the one commit set aside, and no engine opened"
+    );
+}
+
+/// Kfix2 SHOULD 5: each destructive step records before it destroys. The
+/// journal removal fails at the directory sync, after the files are gone:
+/// the failed line still carries the journal bytes (a mutant that records the
+/// scan after the removal reports none).
+#[test]
+fn a_failing_journal_removal_still_reports_the_journal_it_scanned() {
+    let w = Bucket::new(CryptoMode::Integrity, CHUNK);
+    let s = setup(&w, w.dir.path(), Scene::DivergedFull);
+    seed_state(&w, &s.dir);
+    let mut h = Noting::new(DiskHost::new(&w, &s.dir, "a", new_clock()), false);
+    let fs = FailFs {
+        sync_dir: Some("journal"),
+        unlink_in: None,
+    };
+    let err = run_with(&mut h, &NoPts, Arc::new(fs)).expect_err("the journal sync fails");
+    assert!(matches!(err, ReconcileError::Local { .. }), "{err}");
+    assert_eq!(h.failed.len(), 1, "the host heard of the failed run once");
+    let j = h.failed[0].journal;
+    assert_eq!(j.files, 3, "state exists: the scan saw the ring files");
+    assert_eq!(j.bytes, 4096 + 4096 + 512);
+}
+
+/// A set-aside that fails at the directory sync after the rename is in the
+/// failed line (recorded before the move).
+#[test]
+fn a_set_aside_that_fails_after_the_rename_is_reported() {
+    let w = Bucket::new(CryptoMode::Integrity, CHUNK);
+    let s = setup(&w, w.dir.path(), Scene::DivergedFull);
+    let mut h = Noting::new(DiskHost::new(&w, &s.dir, "a", new_clock()), false);
+    let fs = FailFs {
+        sync_dir: Some("commits"),
+        unlink_in: None,
+    };
+    let err = run_with(&mut h, &NoPts, Arc::new(fs)).expect_err("the commit directory sync fails");
+    assert!(matches!(err, ReconcileError::Local { .. }), "{err}");
+    assert_eq!(h.failed.len(), 1);
+    assert_eq!(
+        h.failed[0].aside.len(),
+        1,
+        "the commit that was moved before the failed sync is reported"
+    );
+}
+
+/// A segment delete that fails is in the failed line (recorded before the
+/// delete: an upper bound).
+#[test]
+fn a_segment_delete_that_fails_is_reported() {
+    let w = Bucket::new(CryptoMode::Integrity, CHUNK);
+    let s = setup(&w, w.dir.path(), Scene::DivergedFull);
+    // A local segment no FULL names: the run deletes it.
+    let stray = {
+        use lunix_format::{ChunkId, Codec, ExtentKind, Level};
+        use lunix_iface::crypto::EncodingDesc;
+        use lunix_iface::store::SegmentStore;
+        let vol = build::open_volume(&w, &s.dir);
+        let mut sw = vol.open_segment().expect("open a segment");
+        let id = ChunkId([3; 32]);
+        let mut ext = Vec::new();
+        w.crypto
+            .extents()
+            .seal(
+                ExtentKind::Data,
+                &id,
+                &EncodingDesc {
+                    codec: Codec::Raw,
+                    level: Level(0),
+                    ulen: 64,
+                    dict_id: None,
+                },
+                &[3u8; 64],
+                &mut ext,
+            )
+            .expect("seal an extent");
+        sw.append_extent(&id, None, &ext).expect("append");
+        sw.seal(None).expect("seal").seg
+    };
+    let mut h = Noting::new(DiskHost::new(&w, &s.dir, "a", new_clock()), false);
+    let fs = FailFs {
+        sync_dir: None,
+        unlink_in: Some("segments"),
+    };
+    let err = run_with(&mut h, &NoPts, Arc::new(fs)).expect_err("a segment unlink fails");
+    assert!(matches!(err, ReconcileError::Local { .. }), "{err}");
+    assert_eq!(h.failed.len(), 1);
+    assert_eq!(
+        h.failed[0].segments_deleted,
+        [stray],
+        "the segment whose delete failed is reported"
     );
 }
