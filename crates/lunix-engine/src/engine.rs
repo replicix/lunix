@@ -627,10 +627,15 @@ impl Engine {
         // goes to new segments; compaction replaces the old ones over time).
         // An index that is not whole (lazy) cannot list its segments, so that
         // open is refused.
-        let stored = deps.gc_state.load_condemned()?;
-        let lost = stored
-            .as_ref()
-            .is_some_and(|f| lunix_gc::CondemnedList::from_file(f).is_none());
+        let (stored, file_lost) = match deps.gc_state.condemned_state()? {
+            lunix_iface::store::CondemnedState::Absent => (None, false),
+            lunix_iface::store::CondemnedState::Invalid => (None, true),
+            lunix_iface::store::CondemnedState::List(f) => (Some(f), false),
+        };
+        let lost = file_lost
+            || stored
+                .as_ref()
+                .is_some_and(|f| lunix_gc::CondemnedList::from_file(f).is_none());
         if lost {
             tracing::warn!(
                 "the condemned list does not decode: it is treated as lost and the next mark rebuilds it"

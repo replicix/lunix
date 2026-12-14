@@ -281,8 +281,16 @@ struct SkipSetSeeded {
 /// Seeds the condemned list into the tier's marks. `Ok(None)`: the list cannot
 /// be trusted (unreadable, or it does not decode) and no evictor may run.
 fn seed_skip_set(stack: &VolumeStack, tier: &TieredSegments) -> Option<SkipSetSeeded> {
-    let stored = match stack.store.load_condemned() {
-        Ok(s) => s,
+    use lunix_iface::store::CondemnedState;
+    let stored = match stack.store.condemned_state() {
+        Ok(CondemnedState::Absent) => None,
+        Ok(CondemnedState::List(file)) => Some(file),
+        Ok(CondemnedState::Invalid) => {
+            tracing::warn!(
+                "the condemned list is corrupt: no evictor until the next mark rebuilds it"
+            );
+            return None;
+        }
         Err(e) => {
             tracing::warn!(error = %e, "the condemned list cannot be read: no evictor, the local copies stay");
             return None;

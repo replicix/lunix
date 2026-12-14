@@ -8,7 +8,7 @@ use lunix_format::gcfile::{Condemned, GcPassBody};
 use lunix_format::paths::{self, local as lpath};
 use lunix_format::pins::{HoldPin, ReaderPin, SnapshotPin};
 use lunix_format::{ObjectKind, VolumeUuid};
-use lunix_iface::store::{GcStateStore, PinKind, PinRoot, PinSource};
+use lunix_iface::store::{CondemnedState, GcStateStore, PinKind, PinRoot, PinSource};
 use lunix_iface::{Error, Result};
 
 use crate::fsops::{
@@ -124,22 +124,26 @@ impl GcStateStore for LocalVolume {
     }
 
     fn load_condemned(&self) -> Result<Option<Condemned>> {
-        let path = self.inner.path(&lpath::state_gc_condemned());
         // It is a hint: absent, oversized or undecodable all mean "re-mark".
+        Ok(match self.condemned_state()? {
+            CondemnedState::Absent | CondemnedState::Invalid => None,
+            CondemnedState::List(list) => Some(list),
+        })
+    }
+
+    fn condemned_state(&self) -> Result<CondemnedState> {
+        let path = self.inner.path(&lpath::state_gc_condemned());
         match read_capped(
             &path,
             u64::from(lunix_format::gcfile::CONDEMNED_MAX_BODY) + 64,
             "condemned list",
         ) {
-            Ok(bytes) => Ok(Condemned::decode(&bytes).ok()),
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    lunix_iface::ErrorKind::NotFound | lunix_iface::ErrorKind::Corrupt
-                ) =>
-            {
-                Ok(None)
-            }
+            Ok(bytes) => Ok(match Condemned::decode(&bytes) {
+                Ok(list) => CondemnedState::List(list),
+                Err(_) => CondemnedState::Invalid,
+            }),
+            Err(e) if e.kind() == lunix_iface::ErrorKind::NotFound => Ok(CondemnedState::Absent),
+            Err(e) if e.kind() == lunix_iface::ErrorKind::Corrupt => Ok(CondemnedState::Invalid),
             Err(e) => Err(e),
         }
     }
@@ -189,5 +193,55 @@ impl GcStateStore for LocalVolume {
         let name =
             paths::gc_pass(pass).map_err(|_| Error::invalid("gc pass must be at least 1"))?;
         crate::fsops::unlink_durable(&self.inner, &self.inner.path(&name))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use lunix_format::gcfile::Condemned;
+    use lunix_format::CryptoMode;
+    use lunix_iface::store::{CondemnedState, GcStateStore};
+
+    use crate::tests::{create, tempdir, test_opts};
+
+    /// Final review S2: an absent file, a corrupt one and a list are three
+    /// answers; `load_condemned` keeps its `None` for the first two.
+    #[test]
+    fn condemned_state_tells_a_corrupt_file_from_an_absent_one() {
+        let dir = tempdir();
+        let vol = create(dir.path(), CryptoMode::Plain, 16 * 1024, test_opts());
+        assert_eq!(
+            vol.condemned_state().expect("absent"),
+            CondemnedState::Absent
+        );
+
+        let list = Condemned {
+            body_ver: 1,
+            body: b"x".to_vec(),
+        };
+        vol.store_condemned(&list).expect("store");
+        assert_eq!(
+            vol.condemned_state().expect("list"),
+            CondemnedState::List(list.clone())
+        );
+
+        let p = dir.path().join("state/gc/condemned");
+        let mut b = std::fs::read(&p).expect("read");
+        b[20] ^= 1;
+        std::fs::write(&p, b).expect("write");
+        assert_eq!(
+            vol.condemned_state().expect("corrupt"),
+            CondemnedState::Invalid
+        );
+        assert_eq!(vol.load_condemned().expect("load"), None);
+
+        // Over the cap: the read itself refuses it.
+        let cap = usize::try_from(lunix_format::gcfile::CONDEMNED_MAX_BODY).expect("fits") + 65;
+        std::fs::write(&p, vec![0u8; cap]).expect("write");
+        assert_eq!(
+            vol.condemned_state().expect("oversized"),
+            CondemnedState::Invalid
+        );
+        assert_eq!(vol.load_condemned().expect("load"), None);
     }
 }

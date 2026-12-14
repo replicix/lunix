@@ -12,7 +12,7 @@ use lunix_format::gcfile::Condemned;
 use lunix_format::{SegId, TimeMs};
 use lunix_gc::{CondemnedEntry, CondemnedList, ObjectRef};
 use lunix_iface::index::ChunkIndex;
-use lunix_iface::store::GcStateStore;
+use lunix_iface::store::{CondemnedState, GcStateStore};
 use lunix_iface::{Error, Result};
 use lunix_testkit::{
     FlatOverlay, JournalMode, MemIndex, MemJournal, MemSpace, MemSpaceConfig, MemStore,
@@ -183,9 +183,12 @@ impl GcStateStore for Unreadable {
     }
 }
 
-#[test]
-fn a_list_that_cannot_be_read_fails_the_open() {
-    let (v, _seg) = volume_with_a_segment();
+/// Deps over the volume's stopped image with `gc_state` as the GC state store,
+/// and the index they open on.
+fn deps_over(
+    v: &Vol,
+    gc_state: impl FnOnce(MemStore) -> Arc<dyn GcStateStore>,
+) -> (EngineDeps, Arc<MemIndex>) {
     let store = MemStore::from_image(&v.store);
     let index = Arc::new(MemIndex::from_image(store.mem_ids(), &v.index));
     let journal = Arc::new(MemJournal::from_image(&v.journal));
@@ -207,7 +210,7 @@ fn a_list_that_cannot_be_read_fails_the_open() {
         commits: Arc::new(g.clone()),
         checkpoint: Arc::new(store.clone()),
         pins: Arc::new(store.clone()),
-        gc_state: Arc::new(Unreadable(store.clone())),
+        gc_state: gc_state(store.clone()),
         floor: v.floor.clone(),
         journal: Arc::new(GJournal {
             inner: Arc::clone(&journal),
@@ -235,9 +238,76 @@ fn a_list_that_cannot_be_read_fails_the_open() {
         pressure: v.pressure.clone(),
         hooks: v.hooks.clone(),
     };
+    (deps, index)
+}
+
+#[test]
+fn a_list_that_cannot_be_read_fails_the_open() {
+    let (v, _seg) = volume_with_a_segment();
+    let (deps, _index) = deps_over(&v, |s| Arc::new(Unreadable(s)));
     match Engine::open(v.config(), deps) {
         Err(OpenError::Store(_)) => {}
         Err(e) => panic!("another error: {e}"),
         Ok(_) => panic!("the open must fail"),
     }
+}
+
+/// The store, but its condemned file is there and unusable (as a corrupt file
+/// of `LocalVolume`): `load_condemned` says `None` like for an absent one,
+/// `condemned_state` tells them apart.
+struct CorruptFile(MemStore);
+
+impl GcStateStore for CorruptFile {
+    fn load_condemned(&self) -> Result<Option<Condemned>> {
+        Ok(None)
+    }
+    fn condemned_state(&self) -> Result<CondemnedState> {
+        Ok(CondemnedState::Invalid)
+    }
+    fn store_condemned(&self, list: &Condemned) -> Result<()> {
+        self.0.store_condemned(list)
+    }
+    fn put_evidence(&self, pass: u64, lines: &[u8]) -> Result<()> {
+        self.0.put_evidence(pass, lines)
+    }
+    fn evidence_passes(&self) -> Result<Vec<u64>> {
+        self.0.evidence_passes()
+    }
+    fn delete_evidence(&self, pass: u64) -> Result<bool> {
+        self.0.delete_evidence(pass)
+    }
+    fn seed_pass_floor(&self, high: u64) {
+        self.0.seed_pass_floor(high);
+    }
+    fn next_pass(&self) -> Result<u64> {
+        self.0.next_pass()
+    }
+}
+
+/// Final review S2: a corrupt condemned file on a backend volume is as lost as
+/// an undecodable list: every indexed segment is flagged. On a local volume it
+/// is only a hint to re-mark: nothing is flagged.
+#[test]
+fn a_corrupt_condemned_file_on_a_backend_volume_flags_every_indexed_segment() {
+    let (mut v, seg) = volume_with_a_segment();
+    v.authority = Arc::new(lunix_testkit::FakeAuthority::new(1));
+    let (deps, index) = deps_over(&v, |s| Arc::new(CorruptFile(s)));
+    let _engine = Engine::open(v.config(), deps)
+        .map_err(|e| e.to_string())
+        .expect("the open succeeds");
+    assert_eq!(
+        index.condemned().expect("condemned"),
+        vec![seg],
+        "the indexed segment is flagged: no dedup hit may name it"
+    );
+}
+
+#[test]
+fn a_corrupt_condemned_file_on_a_local_volume_flags_nothing() {
+    let (v, _seg) = volume_with_a_segment();
+    let (deps, index) = deps_over(&v, |s| Arc::new(CorruptFile(s)));
+    let _engine = Engine::open(v.config(), deps)
+        .map_err(|e| e.to_string())
+        .expect("the open succeeds");
+    assert!(index.condemned().expect("condemned").is_empty());
 }
