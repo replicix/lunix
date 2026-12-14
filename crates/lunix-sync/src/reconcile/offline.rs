@@ -168,16 +168,26 @@ pub fn apply_offline(on: &Offline<'_>) -> Result<OfflineOutcome, ReconcileError>
         ..Audit::default()
     };
 
-    step_journal(&vol, on, fs, &mut audit)?;
-    step_cache(on, fs, &mut audit)?;
-    step_index(&vol, on, &pending, &absorb)?;
-    step_segments(&vol, on, &absorb, &mut audit)?;
-    step_aside(&vol, on, &decision, &mut audit)?;
-    step_window(&vol, on, &mut audit)?;
-
+    let ran = (|| {
+        step_journal(&vol, on, fs, &mut audit)?;
+        step_cache(on, fs, &mut audit)?;
+        step_index(&vol, on, &pending, &absorb)?;
+        step_segments(&vol, on, &absorb, &mut audit)?;
+        step_aside(&vol, on, &decision, &mut audit)?;
+        step_window(&vol, on, &mut audit)
+    })();
+    // A run that fails after it discarded something still tells what it had
+    // discarded (kfix SHOULD 8): the caller gets no audit from an error, and
+    // the next attach decides again from what is left.
+    let what = if ran.is_ok() {
+        "attach reconcile discarded local state"
+    } else {
+        "attach reconcile discarded local state and then failed"
+    };
     for line in audit.lines() {
-        tracing::warn!(line = %line, "attach reconcile discarded local state");
+        tracing::warn!(line = %line, "{what}");
     }
+    ran?;
     Ok(OfflineOutcome::Done { decision, audit })
 }
 
