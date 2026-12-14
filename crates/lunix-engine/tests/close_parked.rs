@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use common::*;
-use lunix_iface::block::IoOp;
+use lunix_iface::block::{IoOp, Tag};
 use lunix_iface::journal::LaneId;
 use lunix_iface::sync::FenceState;
 use lunix_testkit::{FakeAuthority, JournalMode, MemJournalConfig};
@@ -48,6 +48,22 @@ fn fencing() -> FenceState {
     FenceState::Fencing {
         since: Duration::from_secs(1),
     }
+}
+
+/// An unstarted write parked for the fence, beside the request under test: the
+/// control that the close ran and had something to fail (a test of "the close
+/// leaves this one alone" is vacuous when the close does nothing at all).
+fn parked_control(r: &mut Running) -> Tag {
+    let t = r.submit(0, IoOp::Write, false, 3 << 20, 4096, &pattern(99, BLOCK));
+    pump(r);
+    assert!(!r.is_done(t), "state exists: the control write is parked");
+    t
+}
+
+fn assert_control_failed(r: &mut Running, t: Tag, what: &str) {
+    assert!(r.is_done(t), "{what}: the close failed the control write");
+    let done = r.wait(&[t]);
+    assert_eq!(done[0].0.errno(), Some(EIO), "{what}: {done:?}");
 }
 
 #[test]
@@ -106,8 +122,10 @@ fn a_partially_appended_write_is_not_failed_by_the_close() {
     pump(&mut r);
     assert!(!r.is_done(t), "the second part still waits for the ring");
     a.set_fence(fencing());
+    let control = parked_control(&mut r);
     r.engine.begin_close(Duration::ZERO);
     pump(&mut r);
+    assert_control_failed(&mut r, control, "partial write");
     assert!(!r.is_done(t), "a write with a part in the journal stays");
     drop(r.stop());
 }
@@ -131,8 +149,10 @@ fn a_write_with_a_part_still_outstanding_is_not_failed_by_the_close() {
     assert_eq!(v.hooks.take_seqs().len(), 1, "one part is in the journal");
     // The fence arrives and the close runs before the append completes.
     a.set_fence(fencing());
+    let control = parked_control(&mut r);
     r.engine.begin_close(Duration::ZERO);
     pump(&mut r);
+    assert_control_failed(&mut r, control, "outstanding part");
     assert!(!r.is_done(t), "an outstanding part keeps the write");
     drop(r.stop());
 }

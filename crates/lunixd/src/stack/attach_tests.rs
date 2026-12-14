@@ -1433,6 +1433,46 @@ fn the_set_aside_line_is_written_for_bytes_alone_or_commits_alone() {
     );
 }
 
+/// Kfix SHOULD 10: the grace floor counts the call cap as the longest life of
+/// a PUT of a small body (a mark, a commit): a PUT against a store that holds
+/// every request ends, failed, within the cap the client was built with, retries
+/// included. (A body of many MiB adds its bytes at the minimum rate to the
+/// deadline: the floor does not cover that, see the report.)
+#[test]
+fn a_put_against_a_hung_store_ends_within_the_call_cap() {
+    use lunix_s3fault::{Calls, Fault};
+    let w = world("c-put-cap", 0);
+    let host = w.host.clone().with_config(|c| c.call_cap = Duration::from_secs(1));
+    let be = host
+        .open(
+            "main",
+            "s3://test-bucket/vol",
+            BackendKind::Data,
+            Arc::clone(&w.clock),
+        )
+        .expect("a client")
+        .for_volume(&w.tv.uuid);
+    let key = be
+        .volume_key(&paths::lease())
+        .expect("a key under the prefix");
+    host.store()
+        .script(OpKind::Put, "", Calls::Every, Fault::Hold);
+    let t0 = Instant::now();
+    let r = be.put_plain(&key, vec![1u8; 64].into(), lunix_s3::Lane::Flush);
+    let took = t0.elapsed();
+    host.store().clear();
+    w.bucket.bucket().release_all();
+    assert!(r.is_err(), "a held PUT does not succeed: {r:?}");
+    assert!(
+        took >= Duration::from_millis(900),
+        "state exists: the PUT really waited on the hold: {took:?}"
+    );
+    assert!(
+        took < Duration::from_millis(2_500),
+        "a small PUT outlived the call cap (1 s): {took:?}"
+    );
+}
+
 /// Review m16ifix S9: the configured grace is checked at the attach against the
 /// volume's own lease allowance, not only the default one the config load
 /// knows: the same grace attaches under a small allowance and is refused, typed

@@ -954,6 +954,13 @@ fn write_parked_for_the_fence(end: FenceEnd) -> (lunix_iface::block::IoStatus, D
                 // The request is handed over and the thread sleeps on the
                 // queue's wake fd, as a queue thread does.
                 let mut pending = d.submit(0, IoOp::Write, 0, CHUNK as u32);
+                // Before the watchdog is armed (the test thread arms it after
+                // 300 ms) the queue sleeps: a wake that came by itself, at
+                // a period, would let the test pass without the watchdog.
+                // The submit's own wake may be pending, so the first wait
+                // may return; the next one must time out.
+                let quiet = (0..2).any(|_| !d.wait_wake(0, Duration::from_millis(100)));
+                assert!(quiet, "the queue was woken again and again before the watchdog");
                 loop {
                     if let Some((status, _)) = d.finish(&mut pending) {
                         break status;
@@ -989,9 +996,13 @@ fn write_parked_for_the_fence(end: FenceEnd) -> (lunix_iface::block::IoStatus, D
         }
         let got = done_rx.recv_timeout(Duration::from_secs(10));
         if got.is_err() {
-            // Do not hang the scope on a write that was never failed.
+            // Do not hang the scope on a write that was never failed, and do
+            // not leave the watchdog thread running either.
             engine.begin_close(Duration::ZERO);
             jump.jump(grace);
+            if let Some(dog) = dog.take() {
+                dog.stop();
+            }
         }
         let got = got.expect("the parked write was failed");
         writer.join().expect("writer");

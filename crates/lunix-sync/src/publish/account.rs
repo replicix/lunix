@@ -130,8 +130,8 @@ impl Main {
         // next FULL re-PUT every locally held object it named, and a bucket
         // that lost an object under an intact commit (a restore, a lifecycle
         // rule) was repaired by accident. The seed is now trusted for the
-        // whole tenure; a referenced-but-missing key is the remote scan's to
-        // report, not this publisher's.
+        // whole tenure; a referenced-but-missing key is not detected by this
+        // publisher, and no remote scan reports it today (a carry).
         match e.kind {
             lunix_format::commit::CommitKind::Full => {
                 let mut core = lock(&sh.core);

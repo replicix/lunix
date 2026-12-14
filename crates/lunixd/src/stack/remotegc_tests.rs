@@ -1469,6 +1469,14 @@ fn closed_is_not_cleared_by_the_adoption_of_a_half_with_a_gone_worker() {
             t0.elapsed() < Duration::from_secs(120),
             "closed was never cleared"
         );
+        // While the dead half stands (built, not yet replaced) the figure
+        // says closed: the adoption cleared nothing.
+        if made.load(std::sync::atomic::Ordering::SeqCst) == 2 && cleared() == 0 {
+            assert!(
+                remote_gc_of(&a).closed,
+                "closed was cleared by the adoption of the half with a gone worker"
+            );
+        }
         if half.offer_pending() {
             a.stack
                 .engine
@@ -1555,18 +1563,6 @@ fn status_closed_clears_after_a_good_rebuild() {
         1,
         "armed once per tenure: {names:?}"
     );
-}
-
-/// Review m16ifix S8: the count of listed runs with no local file is taken again
-/// when the warm-up ends (the poll that sees the index go from lazy to
-/// complete), not only at the next scan. (A lazy index cannot be driven through
-/// a world here; the predicate is what the poll asks.)
-#[test]
-fn the_run_count_is_retaken_when_the_warm_up_ends() {
-    assert!(warm_just_ended(true, false));
-    assert!(!warm_just_ended(true, true), "still warming");
-    assert!(!warm_just_ended(false, false), "always whole");
-    assert!(!warm_just_ended(false, true), "never goes back");
 }
 
 /// Review m16ifix S5: the adoption of an offered half clears `closed` only when
@@ -2036,6 +2032,65 @@ fn a_failed_attach_still_logs_the_lease_it_took() {
         "the end of the failed attach is in the log: {lines:?}"
     );
     assert!(!lines.iter().any(|n| n == "attach_completed"), "{lines:?}");
+    // Kfix SHOULD 9: the end follows the lease line (`lease_logged` is set
+    // where the one `lease_acquired` is written, so it stands for it; a mutant
+    // that reads `auth.is_some()` instead is equivalent: both are set at that
+    // one site, and the sink cannot fail).
+    let at = |name: &str| lines.iter().position(|n| n == name).expect("the line exists");
+    assert!(at("lease_acquired") < at("attach_failed"), "{lines:?}");
+}
+
+/// Kfix NIT (the carry of m16ifix S8): `attach_failed.why` is free text in the
+/// audit log. The reads fail with a provider-style 403 body that echoes the
+/// three sentinels the moment the lease line is written, so the attach fails
+/// after `lease_acquired`; the line that ends it, and the error the caller
+/// gets, carry none of them.
+#[test]
+fn attach_failed_why_carries_no_credential_from_a_failing_read() {
+    use crate::bucket::redact::{assert_clean, SENTINELS};
+    struct FailReads {
+        lines: Mutex<Vec<(String, serde_json::Value)>>,
+        leak: Arc<crate::testsupport::ListLeak>,
+    }
+    impl EventSink for FailReads {
+        fn event(&self, name: &str, fields: serde_json::Value) {
+            lock(&self.lines).push((name.to_owned(), fields));
+            if name == "lease_acquired" {
+                self.leak.set_gets(true);
+            }
+        }
+    }
+    let body = format!(
+        "<Error><Code>InvalidAccessKeyId</Code><AWSAccessKeyId>{}</AWSAccessKeyId>\
+         <Message>{} {}</Message></Error>",
+        SENTINELS[0].1, SENTINELS[1].1, SENTINELS[2].1
+    );
+    let w = world("i-failed-why", 0);
+    let (host, leak) = w.host.clone().with_list_leak(&body);
+    let sink = Arc::new(FailReads {
+        lines: Mutex::default(),
+        leak: Arc::clone(&leak),
+    });
+    let mut req = request(&w, LeaseMode::Reclaim);
+    req.factory = Arc::new(host);
+    req.events = sink.clone();
+    req.half_hooks.disabled = true;
+    let e = attach_backend(req).expect_err("a read fails after the lease was taken");
+    leak.set_gets(false);
+    assert!(leak.hits() > 0, "state exists: the leaking read was reached");
+    let lines = lock(&sink.lines).clone();
+    let failed = lines
+        .iter()
+        .find(|(n, _)| n == "attach_failed")
+        .expect("the failed attach has its end line");
+    let why = failed.1["why"].as_str().expect("a why");
+    assert!(!why.is_empty(), "{failed:?}");
+    for (what, text) in [("attach_failed.why", why.to_owned()), ("the error", format!("{e:?}"))] {
+        assert_eq!(assert_clean(&text), Ok(()), "a credential in {what}");
+        for (var, needle) in SENTINELS {
+            assert!(!text.contains(needle), "{var} in {what}");
+        }
+    }
 }
 
 /// Review m16i NIT: a scan stamp that cannot be written does not make every

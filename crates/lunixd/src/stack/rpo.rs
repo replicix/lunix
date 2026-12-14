@@ -101,8 +101,11 @@ impl RpoTrack {
     ///
     /// * nothing above the authority tip: `Some(0)`;
     /// * the oldest commit above it known: its age on the monotonic clock;
-    /// * commits above it that this track never saw (more than its cap, or a
-    ///   commit from before the observer was armed): `None`.
+    /// * a commit above it that the track refused (more than its cap): `None`;
+    /// * nothing above it known (all of them from before the observer was
+    ///   armed): `None`; but when a later commit was noted, it stands in for
+    ///   the older unseen ones and the figure under-reports (the age of the
+    ///   oldest commit the track knows, not of the oldest waiting).
     ///
     /// Journal writes not yet cut into a commit are `unsynced_bytes`' to say.
     pub fn age_ms(&self, local_tip: CommitSeq, authority_tip: Option<CommitSeq>) -> Option<u64> {

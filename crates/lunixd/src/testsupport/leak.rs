@@ -4,7 +4,7 @@
 //! daemon's replies, audit and logs is whatever the client lets through.
 
 use std::fmt;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -19,6 +19,10 @@ use object_store::{
 #[derive(Debug)]
 pub struct ListLeak {
     on: AtomicBool,
+    /// Reads (GET and HEAD) fail the same way.
+    gets: AtomicBool,
+    /// How many calls the leak failed.
+    hits: AtomicU64,
     body: String,
 }
 
@@ -26,6 +30,8 @@ impl ListLeak {
     pub(super) fn new(body: &str) -> Arc<Self> {
         Arc::new(Self {
             on: AtomicBool::new(false),
+            gets: AtomicBool::new(false),
+            hits: AtomicU64::new(0),
             body: body.to_owned(),
         })
     }
@@ -35,8 +41,26 @@ impl ListLeak {
         self.on.store(on, Ordering::SeqCst);
     }
 
+    /// Turns the failing reads (GET and HEAD) on or off.
+    pub fn set_gets(&self, on: bool) {
+        self.gets.store(on, Ordering::SeqCst);
+    }
+
+    /// How many calls the leak has failed.
+    pub fn hits(&self) -> u64 {
+        self.hits.load(Ordering::SeqCst)
+    }
+
     fn failure(&self) -> Option<object_store::Error> {
-        self.on
+        self.fail(&self.on)
+    }
+
+    fn get_failure(&self) -> Option<object_store::Error> {
+        self.fail(&self.gets)
+    }
+
+    fn fail(&self, switch: &AtomicBool) -> Option<object_store::Error> {
+        switch
             .load(Ordering::SeqCst)
             .then(|| object_store::Error::Generic {
                 store: "S3",
@@ -44,6 +68,9 @@ impl ListLeak {
                     "Server returned non-2xx status code: 403 Forbidden: {}",
                     self.body
                 ))),
+            })
+            .inspect(|_| {
+                self.hits.fetch_add(1, Ordering::SeqCst);
             })
     }
 }
@@ -96,6 +123,9 @@ impl ObjectStore for Leaky {
         location: &Path,
         options: GetOptions,
     ) -> object_store::Result<GetResult> {
+        if let Some(e) = self.leak.get_failure() {
+            return Err(e);
+        }
         self.inner.get_opts(location, options).await
     }
 

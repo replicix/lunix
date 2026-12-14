@@ -1349,9 +1349,11 @@ pub fn attach_backend(mut p: BackendAttach) -> Result<BackendAttached, AttachBac
         .for_volume(&uuid);
     // The one grace of the tier's marks and the half must outlast a PUT of this
     // host that may still land plus the volume's allowed clock difference. The
-    // PUT's longest life is the call cap of the client this attach built (a
-    // retried call lives no longer than that), not the default one; the
-    // daemon's load check knows only the defaults (review m16ifix S9, kfix 9).
+    // PUT's longest life is the call cap of the client this attach built, not
+    // the default one: the call's deadline is the cap, retries included (a
+    // body of many MiB adds its bytes at the minimum rate, which this floor
+    // does not count); the daemon's load check knows only the defaults (review
+    // m16ifix S9, kfix 9 and 10).
     // The live add reaches no grace: the settings enter only here, and the
     // volume goes through this check at its next attach.
     let floor = crate::config::gc_remote_grace_floor(

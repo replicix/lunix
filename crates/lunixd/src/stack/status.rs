@@ -191,10 +191,13 @@ impl StatusCell {
 
     /// The half is closed (a worker of it is gone); `compaction_off` once the
     /// rebuild failed twice and the half stays closed until the next attach.
-    pub(super) fn set_closed(&self, closed: bool, compaction_off: bool) {
+    /// Returns whether the half was closed before.
+    pub(super) fn set_closed(&self, closed: bool, compaction_off: bool) -> bool {
         let mut f = lock(&self.figures);
+        let was = f.closed;
         f.closed = closed;
         f.compaction_off = compaction_off;
+        was
     }
 
     /// The workers' closed flags of the half standing now.

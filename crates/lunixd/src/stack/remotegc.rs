@@ -1090,11 +1090,6 @@ fn gone_why(w: Workers, reaper: bool) -> Option<&'static str> {
     }
 }
 
-/// The index went from lazy to complete between two polls.
-fn warm_just_ended(was_lazy: bool, lazy: bool) -> bool {
-    was_lazy && !lazy
-}
-
 /// Whether the adoption of an offered half clears `closed`: no failed rebuild
 /// stands and none of the standing half's workers is gone.
 fn may_clear_closed(failures: u32, gone: Option<&'static str>) -> bool {
@@ -1229,19 +1224,20 @@ fn run(c: &Ctx) {
     // The evidence prune runs after each scan, the tenure's included, and goes
     // on at every poll while it makes progress.
     let mut prune_due = true;
-    // The index was lazy at the last poll: its warm-up ending is the moment the
-    // count of listed runs with no local file becomes knowable (review
-    // m16ifix S8), not the next scan a week later.
-    let mut was_lazy = c.index.mode() != IndexMode::Complete;
+    // The tenure came up through `warm`, so the index is `Complete`, and the
+    // count of listed runs with no local file was taken by the tenure's scan
+    // (`run_scan`) with a whole index. Nothing returns an index to lazy within
+    // a tenure: only `replace_pending`, the offline reconcile of an attach,
+    // does, before the engine opens; a rebuilt half and a re-adoption leave the
+    // index alone. So no poll has a warm-up ending to recount for (kfix X4).
+    debug_assert!(
+        c.index.mode() == IndexMode::Complete,
+        "the driver's tenure runs on a complete index"
+    );
     loop {
         if c.cancel.sleep(Duration::from_secs(1)) {
             return;
         }
-        let lazy = c.index.mode() != IndexMode::Complete;
-        if warm_just_ended(was_lazy, lazy) {
-            count_runs_without_local_file(c, &live.scanner);
-        }
-        was_lazy = lazy;
         let retired = c.half.take_retired();
         if !retired.is_empty() {
             // The reapers before the newest went with their halves. Dropped
@@ -1261,8 +1257,11 @@ fn run(c: &Ctx) {
             // below, which clears them again at its own swap (review m16ifix S5).
             let (w, reaper) = workers(c, &live);
             if may_clear_closed(failures, gone_why(w, reaper)) {
-                c.status.set_closed(false, false);
-                c.trace("closed_cleared");
+                // Traced on the transition only: a swap of a half that was not
+                // closed clears nothing.
+                if c.status.set_closed(false, false) {
+                    c.trace("closed_cleared");
+                }
             }
         }
         if c.desk.take() {

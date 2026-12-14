@@ -144,12 +144,14 @@ impl Mutation {
     /// `next_block`: it alone tells, and a path that appends a part must
     /// advance it there.
     fn unstarted(&self, req: &IoRequest) -> bool {
-        let unstarted = self.next_block == req.offset_bytes / BLOCK;
+        let at_start = self.next_block == req.offset_bytes / BLOCK;
         debug_assert!(
-            !unstarted || self.outstanding == 0,
+            !at_start || self.outstanding == 0,
             "an outstanding part advanced next_block"
         );
-        unstarted
+        // Both, also in release: a broken invariant must fail toward "started"
+        // (the request is not completed as unstarted on a reused tag).
+        at_start && self.outstanding == 0
     }
 }
 

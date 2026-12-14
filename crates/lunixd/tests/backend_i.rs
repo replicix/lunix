@@ -213,6 +213,26 @@ fn live_add_status_says_gc_and_eviction_start_at_next_attach() {
     assert!(!s.remote_gc.armed, "{s:?}");
     assert!(s.authority_epoch >= 1, "the add's lease: {s:?}");
     assert_eq!(s.attach_note, None);
+    // Kfix X6: the live add reaches no grace setting, so it must run no remote
+    // collector or reaper before its next attach (which checks the grace): no
+    // scan has run, no delete was sent, and nothing lists the bucket's
+    // commits meanwhile.
+    assert_eq!(s.remote_gc.scan_age_ms, None, "a scan ran: {s:?}");
+    assert_eq!(s.remote_gc.sent, 0, "a delete was sent: {s:?}");
+    let lists = || fx.host.store().calls(lunix_s3fault::OpKind::List, "/commits");
+    let before = lists();
+    std::thread::sleep(Duration::from_millis(2_500));
+    assert_eq!(lists(), before, "something scanned the bucket after the add");
+    assert_eq!(
+        fx.host.store().calls(lunix_s3fault::OpKind::Delete, ""),
+        0,
+        "a reaper deleted after the add"
+    );
+    assert_eq!(
+        fx.host.store().calls(lunix_s3fault::OpKind::DeleteBatch, ""),
+        0,
+        "a reaper deleted after the add"
+    );
 }
 
 /// After the next attach the evictor runs and the half is no longer "at next

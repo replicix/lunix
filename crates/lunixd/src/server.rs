@@ -64,6 +64,11 @@ pub fn bind(path: &Path, group: Option<u32>) -> io::Result<std::os::unix::net::U
     };
     std::fs::create_dir_all(dir)?;
     let lock = std::fs::File::open(dir)?;
+    // The publish and the mode and group set on the staged socket follow the
+    // parent as it is: that is sound only while nobody else can write to it.
+    if lock.metadata()?.permissions().mode() & 0o022 != 0 {
+        tracing::warn!(dir = %dir.display(), "the control socket's directory is writable by group or others");
+    }
     rustix::fs::flock(&lock, rustix::fs::FlockOperation::NonBlockingLockExclusive)
         .map_err(io::Error::from)?;
     match StdStream::connect(path) {
