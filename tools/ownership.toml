@@ -1647,6 +1647,14 @@ paths = [
   "crates/lunix-engine/src/full.rs",
   "crates/lunix-engine/src/queue.rs",
   "crates/lunix-engine/tests/close_parked*.rs",
+  # Final Opus review (lead grant, finc): S1 the publisher must re-PUT an
+  # object whose DELETE may have landed (distrusted probe); S2 the store
+  # tells a corrupt condemned list from an absent one (additive method).
+  "crates/lunix-sync/src/publish/mod.rs",
+  "crates/lunix-sync/src/publish/core.rs",
+  "crates/lunix-sync/src/publish/deps.rs",
+  "crates/lunix-iface/src/store.rs",
+  "crates/lunix-store/src/gcstate.rs",
 ]
 exclude = [
   "crates/lunix-cli/src/doctor.rs",
