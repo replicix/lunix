@@ -1639,6 +1639,14 @@ paths = [
   "crates/lunix-gc/src/collector.rs",
   "crates/lunix-gc/src/remote/ports.rs",
   "crates/lunix-gc/tests/remote_*.rs",
+  # Run K finding P1: the publisher keeps its present set across non-FULL
+  # commits (an imported lazy volume stopped at its first FULL cut).
+  "crates/lunix-sync/src/publish/account.rs",
+  "crates/lunix-sync/tests/publish_present*.rs",
+  # Run K item 3: begin_close fails unstarted fence-parked writes.
+  "crates/lunix-engine/src/full.rs",
+  "crates/lunix-engine/src/queue.rs",
+  "crates/lunix-engine/tests/close_parked*.rs",
 ]
 exclude = [
   "crates/lunix-cli/src/doctor.rs",
