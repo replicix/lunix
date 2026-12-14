@@ -848,9 +848,6 @@ fn detach_with_stalled_writes_fails_them_and_deletes_the_device() {
     let engine = Arc::clone(&stack.engine);
     let failed = std::thread::scope(|sc| {
         let (done_tx, done_rx) = mpsc::channel();
-        // The writer says when its quiet check is over: the watchdog is armed
-        // after that, not after a wall-clock guess.
-        let (armed_tx, armed_rx) = mpsc::channel::<()>();
         let st = &stack;
         let writer = sc.spawn(move || {
             let mut d = Driver::new(st).expect("driver");
@@ -950,6 +947,9 @@ fn write_parked_for_the_fence(end: FenceEnd) -> (lunix_iface::block::IoStatus, D
     let engine = Arc::clone(&stack.engine);
     let status = std::thread::scope(|sc| {
         let (done_tx, done_rx) = mpsc::channel();
+        // The writer says when its quiet check is over: the watchdog is armed
+        // after that, not after a wall-clock guess.
+        let (armed_tx, armed_rx) = mpsc::channel::<()>();
         let st = &stack;
         let writer = sc.spawn(move || {
             let mut d = Driver::new(st).expect("driver");
