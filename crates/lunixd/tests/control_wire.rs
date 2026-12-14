@@ -71,12 +71,25 @@ fn lease_options_need_a_backend() {
         assert_eq!(code, ErrorCode::Invalid);
         assert!(msg.contains("need a volume with a backend"), "{msg}");
     }
+    // An unknown volume is `not_found` (the volume is looked up first).
     let (code, _) = err(d.call(Request::Gc(GcRequest {
         name: "nope".into(),
         dry_run: false,
         remote_scan: true,
     })));
+    assert_eq!(code, ErrorCode::NotFound);
+    // A remote scan of an attached volume with no backend is invalid.
+    assert!(matches!(
+        d.call(attach("plain", |_| {})),
+        Outcome::Ok(Response::Attached(_))
+    ));
+    let (code, msg) = err(d.call(Request::Gc(GcRequest {
+        name: "plain".into(),
+        dry_run: false,
+        remote_scan: true,
+    })));
     assert_eq!(code, ErrorCode::Invalid);
+    assert!(msg.contains("needs a volume with a backend"), "{msg}");
 }
 
 #[test]
