@@ -329,6 +329,11 @@ pub struct RemoteShared {
     status: Arc<StatusCell>,
     /// Where `gc --remote-scan` leaves its request for the driver.
     scan_desk: Arc<ScanDesk>,
+    /// Asks the remote driver to stop, without joining it (set when the driver
+    /// starts); `QuiesceAll` calls it for every volume before any per-volume
+    /// work, so a caller waiting on the driver's scan desk of a later volume
+    /// is not held behind the earlier volumes' quiesces.
+    driver_cancel: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
     /// Extra joins a test makes `post` run, to see them bounded.
     #[cfg(test)]
     test_joins: Mutex<Vec<Box<dyn FnOnce() + Send>>>,
@@ -378,6 +383,7 @@ impl RemoteShared {
             stopped: AtomicBool::new(false),
             status: Arc::new(StatusCell::new()),
             scan_desk: Arc::new(ScanDesk::new()),
+            driver_cancel: Mutex::new(None),
             #[cfg(test)]
             test_joins: Mutex::new(Vec::new()),
         }
@@ -406,6 +412,19 @@ impl RemoteShared {
     /// The desk of `gc --remote-scan`.
     pub fn scan_desk(&self) -> &Arc<ScanDesk> {
         &self.scan_desk
+    }
+
+    /// Registers how to ask the remote driver to stop (once per tenure).
+    pub(super) fn set_driver_cancel(&self, f: Box<dyn Fn() + Send + Sync>) {
+        *lock(&self.driver_cancel) = Some(f);
+    }
+
+    /// Asks the remote driver to stop and returns at once; the driver's stop
+    /// step (stage `Driver`) still joins it. A no-op when no driver runs.
+    pub fn cancel_driver(&self) {
+        if let Some(f) = &*lock(&self.driver_cancel) {
+            f();
+        }
     }
 
     /// The settings.

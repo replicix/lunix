@@ -25,6 +25,23 @@ use lunixd::testsupport::{HostBucket, HostId, Scratch, TestBucket, VolumeBuilder
 const NAME: &str = "iv";
 const URL: &str = "s3://test-bucket/vol";
 
+/// The bucket client's call cap in the held-listing tests: well above the
+/// 1.5 s bound they assert, so a call that ends within it did not wait for the
+/// cap (kfix2 SHOULD 6).
+const LONG_CAP: Duration = Duration::from_secs(10);
+const _: () = assert!(LONG_CAP.as_secs() >= 6);
+
+/// Releases every hold of the bucket when dropped, so a failed assert cannot
+/// leave a parked request that hangs the fixture's teardown.
+struct ReleaseOnDrop<'a>(&'a Fx);
+
+impl Drop for ReleaseOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.host.store().clear();
+        self.0.bucket.bucket().release_all();
+    }
+}
+
 struct Fx {
     scratch: Scratch,
     uuid: VolumeUuid,
@@ -242,6 +259,16 @@ fn live_add_status_says_gc_and_eviction_start_at_next_attach() {
             .calls(lunix_s3fault::OpKind::DeleteBatch, ""),
         0,
         "a reaper deleted after the add"
+    );
+    // The control: the same counter does rise once the next attach runs (it
+    // reads the bucket's commits), so the flat count above was not a counter
+    // that never moves.
+    call(&fx.daemon, detach_req()).expect("detach");
+    call(&fx.daemon, attach_req(|a| a.reclaim = true)).expect("attach with reclaim");
+    assert!(
+        lists() > before,
+        "state exists: the attach lists the commits ({} after {before})",
+        lists()
     );
 }
 
@@ -825,7 +852,11 @@ fn redaction_covers_the_driver_text_of_a_backend_volume() {
 fn a_held_listing_does_not_pin_a_detach_behind_a_remote_scan() {
     use lunix_iface::ctl::ErrorCode;
     use lunix_s3fault::{Calls, Fault, OpKind};
-    let fx = fixture("i-held-list");
+    let fx = fixture_with(
+        "i-held-list",
+        |h| Arc::new(h.with_config(|c| c.call_cap = LONG_CAP)),
+        |_| {},
+    );
     backend_volume(&fx);
     adopt(&fx);
     fx.host
@@ -879,13 +910,18 @@ fn a_held_listing_does_not_pin_a_detach_behind_a_remote_scan() {
 fn a_held_listing_does_not_pin_a_quiesce_behind_a_remote_scan() {
     use lunix_iface::ctl::ErrorCode;
     use lunix_s3fault::{Calls, Fault, OpKind};
-    let fx = fixture("i-held-quiesce");
+    let fx = fixture_with(
+        "i-held-quiesce",
+        |h| Arc::new(h.with_config(|c| c.call_cap = LONG_CAP)),
+        |_| {},
+    );
     backend_volume(&fx);
     adopt(&fx);
     // A quiesce asks the server to exit: this test has none, so the request
     // goes nowhere instead of ending the test process.
     let (exit_tx, _exit_rx) = tokio::sync::mpsc::unbounded_channel::<i32>();
     fx.daemon.set_exit_sender(exit_tx);
+    let _release = ReleaseOnDrop(&fx);
     fx.host
         .store()
         .script(OpKind::List, "", Calls::Every, Fault::Hold);
@@ -924,4 +960,196 @@ fn a_held_listing_does_not_pin_a_quiesce_behind_a_remote_scan() {
     ended.expect("the quiesce is bounded");
     let r = quiesce.join().expect("quiesce thread");
     assert!(matches!(r, Ok(Response::Quiesced { .. })), "{r:?}");
+}
+
+// ----------------------------------------------- two volumes at a quiesce
+
+/// Two local volumes `va` and `vb`, each with its own bucket prefix, in one
+/// daemon.
+fn two_volumes(name: &str) -> Fx {
+    let scratch = Scratch::new(name);
+    let bucket = TestBucket::new();
+    let mut cfg = DaemonConfig {
+        state_dir: scratch.path().join("state"),
+        socket: scratch.path().join("ctl.sock"),
+        dev_dir: scratch.path().join("dev"),
+        device: DeviceKind::None,
+        harden: false,
+        queues: Some(1),
+        remote: RemoteConfig {
+            attach_poll: Duration::from_millis(200),
+            quiesce_publish: Duration::from_secs(3),
+            ..RemoteConfig::default()
+        },
+        ..DaemonConfig::default()
+    };
+    cfg.quiesce_timeout = Duration::from_secs(20);
+    let mut reg = Registry::load(&cfg.registry()).expect("registry");
+    let mut first = None;
+    for n in ["va", "vb"] {
+        let tv = VolumeBuilder::new(scratch.path().join("vols").join(n))
+            .mode(CryptoMode::Integrity)
+            .chunk_size(16 << 10)
+            .size_bytes(4 << 20)
+            .small_journal(4)
+            .create()
+            .expect("the volume");
+        reg.insert(RegistryEntry {
+            name: n.into(),
+            uuid: tv.uuid.to_string(),
+            directory: tv.voldir.to_string_lossy().into_owned(),
+        })
+        .expect("insert");
+        first.get_or_insert(tv.uuid);
+    }
+    reg.save().expect("save");
+    let host = bucket
+        .host(HostId(0))
+        .with_config(|c| c.call_cap = LONG_CAP);
+    let daemon = Arc::new(
+        Daemon::new(cfg)
+            .expect("daemon")
+            .with_backend_factory(Arc::new(host.clone())),
+    );
+    Fx {
+        scratch,
+        uuid: first.expect("a volume"),
+        bucket,
+        host,
+        daemon,
+    }
+}
+
+fn backend_volume_named(fx: &Fx, n: &str) {
+    let req = |r: fn(String) -> Request| call(&fx.daemon, r(n.to_owned()));
+    req(|name| {
+        Request::Attach(Attach {
+            name,
+            ..Attach::default()
+        })
+    })
+    .expect("attach the local volume");
+    call(
+        &fx.daemon,
+        Request::BackendAdd(BackendAdd {
+            name: n.into(),
+            url: format!("s3://test-bucket/{n}"),
+            id: "main".into(),
+            role: BackendRole::Authority,
+            keep_store: false,
+            ack_plain: false,
+            accept_warnings: false,
+        }),
+    )
+    .expect("the add");
+    req(|name| {
+        Request::Detach(Detach {
+            name,
+            release: false,
+            no_wait: false,
+        })
+    })
+    .expect("detach");
+    let r = req(|name| {
+        Request::Attach(Attach {
+            name,
+            reclaim: true,
+            ..Attach::default()
+        })
+    })
+    .expect("attach with reclaim");
+    assert!(matches!(r, Response::Attached(_)), "{r:?}");
+    let shared = fx.daemon.remote_of(n).expect("a remote half");
+    let engine = fx.daemon.engine_of(n).expect("an engine");
+    let t0 = Instant::now();
+    while !shared.half().is_adopted() {
+        assert!(t0.elapsed() < Duration::from_secs(60), "never adopted");
+        if shared.half().is_armed() {
+            engine.commit_now(true).expect("a cut steps the collector");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Kfix2 SHOULD 6: with two volumes, a scan call on the second one ends with
+/// the quiesce's start, not after the first volume's quiesce. The first
+/// volume's quiesce is made slow (its publication is held, the drain waits its
+/// bound of 3 s), so a driver that is cancelled only in its own volume's turn
+/// leaves the call parked for those seconds. The mutants of this test: a
+/// quiesce that does not cancel the driver (the call ends at the cap), a
+/// cancel that waits for the volume's turn (the call ends after 3 s), and a
+/// desk close that does not notify (the call never ends: the wait for it is
+/// bounded here).
+#[test]
+fn a_scan_on_a_later_volume_does_not_wait_for_an_earlier_volumes_quiesce() {
+    use lunix_s3fault::{Calls, Fault, OpKind};
+    let fx = two_volumes("i-two-quiesce");
+    backend_volume_named(&fx, "va");
+    backend_volume_named(&fx, "vb");
+    let (exit_tx, _exit_rx) = tokio::sync::mpsc::unbounded_channel::<i32>();
+    fx.daemon.set_exit_sender(exit_tx);
+    let _release = ReleaseOnDrop(&fx);
+    // The first volume's publication, and the second volume's listing.
+    fx.host
+        .store()
+        .script(OpKind::Put, "va/", Calls::Every, Fault::Hold);
+    // A cut whose commit cannot be published: the quiesce's drain waits.
+    fx.daemon
+        .engine_of("va")
+        .expect("an engine")
+        .commit_now(true)
+        .expect("a cut");
+    fx.host
+        .store()
+        .script(OpKind::List, "vb/", Calls::Every, Fault::Hold);
+    let (gtx, grx) = std::sync::mpsc::channel();
+    let d = Arc::clone(&fx.daemon);
+    std::thread::spawn(move || {
+        let r = call(
+            &d,
+            Request::Gc(GcRequest {
+                name: "vb".into(),
+                dry_run: false,
+                remote_scan: true,
+            }),
+        );
+        let _ = gtx.send((Instant::now(), r));
+    });
+    let t0 = Instant::now();
+    while !fx
+        .bucket
+        .bucket()
+        .held()
+        .iter()
+        .any(|h| h.kind == OpKind::List)
+    {
+        assert!(t0.elapsed() < Duration::from_secs(30), "no listing parked");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let started = Instant::now();
+    let (qtx, qrx) = std::sync::mpsc::channel();
+    let d = Arc::clone(&fx.daemon);
+    std::thread::spawn(move || {
+        let r = d.handle(Peer::default(), Request::QuiesceAll).0;
+        let _ = qtx.send((Instant::now(), r));
+    });
+    let (gc_end, r) = grx
+        .recv_timeout(Duration::from_secs(8))
+        .expect("the scan call ended with the quiesce's start");
+    let e = r.expect_err("the scan call ends with the quiesce");
+    assert_eq!(e.code, ErrorCode::Busy, "{e:?}");
+    let gc_took = gc_end.duration_since(started);
+    assert!(
+        gc_took < Duration::from_millis(1_500),
+        "the scan call waited for an earlier volume's quiesce: {gc_took:?}"
+    );
+    let (q_end, r) = qrx
+        .recv_timeout(Duration::from_secs(60))
+        .expect("the quiesce is bounded");
+    assert!(matches!(r, Ok(Response::Quiesced { .. })), "{r:?}");
+    let q_took = q_end.duration_since(started);
+    assert!(
+        q_took >= Duration::from_millis(2_500),
+        "state exists: the first volume's quiesce really was slow, so the scan call ended before it: {q_took:?}"
+    );
 }

@@ -2068,6 +2068,23 @@ impl Daemon {
             .map(|(k, v)| (k.clone(), Arc::clone(v)))
             .collect();
         slots.sort_by(|a, b| a.0.cmp(&b.0));
+        // Every remote driver is asked to stop before any per-volume work: the
+        // volumes quiesce one after the other, and a `gc --remote-scan` call
+        // waiting on a later volume's driver would otherwise sit behind the
+        // earlier volumes' quiesces. A slot that is busy is skipped (its own
+        // quiesce stops its driver).
+        for (_, s) in &slots {
+            let g = match s.try_lock() {
+                Ok(g) => g,
+                Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => continue,
+            };
+            if let Slot::Attached(live) | Slot::Detaching(live) = &*g {
+                if let Some(remote) = &live.stack.remote {
+                    remote.shared().cancel_driver();
+                }
+            }
+        }
         let guards: Vec<(String, MutexGuard<'_, Slot>)> =
             slots.iter().map(|(n, s)| (n.clone(), lock(s))).collect();
         let t = self.cfg.quiesce_timeout;

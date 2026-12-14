@@ -1474,6 +1474,8 @@ pub(super) fn start_remote_gc(
     // Registered in the call that started it. The driver goes first at the
     // stop, so nothing new is armed behind the other stops.
     let handle = Arc::new(Mutex::new(Some(handle)));
+    let early_cancel = Arc::clone(&cancel);
+    shared.set_driver_cancel(Box::new(move || early_cancel.stop()));
     let (stop_cancel, stop_handle) = (Arc::clone(&cancel), Arc::clone(&handle));
     let registered = shared.add_pre_release_step(
         StopStage::Driver,
