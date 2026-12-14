@@ -1086,8 +1086,8 @@ epoch only after a mark of this tenure found the tip root hinting into it,
 with the id confirmed in the segment's footer. Until then a hit in an
 earlier-epoch segment is a miss and the write makes a new copy. The remote half
 refuses to be built unless the index dedups at exactly the token's epoch;
-raising that scope at open is the engine's work (M16, see the end of this
-section).
+the daemon raises that scope to the lease epoch at open, before any cut, and
+again before every cut (it only rises).
 
 Inventory records and listing sizes choose candidates and weigh the bucket;
 they are never proof that an object exists or may go. A record is dropped
@@ -1141,8 +1141,7 @@ judge. The scan lists `map/`, `index/`, `commits/` and `gc/` by pages. A key
 the strict parser does not know for its directory is counted and never
 becomes a candidate. A scan is due when its stamp
 (`state/gc/remote-scan`, a hint) is older than `gc_remote_scan`; the driver
-that scans at attach and on request is not wired yet (see the end of this
-section). A deleted pack or commit is not listed again for the rest of the
+thread scans at arm, when due and on request (see "The daemon wiring"). A deleted pack or commit is not listed again for the rest of the
 tenure. Incomplete multipart uploads are not objects: a LIST does not return
 them and nothing here removes them.
 
@@ -1171,12 +1170,12 @@ deletes what is eligible.
 
 ### Settings and counters
 
-Library settings (`RemoteConfig`; the daemon keys and the CLI are wired
-later, see the end of this section):
+Library settings (`RemoteConfig`; the daemon keys are `gc_remote_grace_ms`,
+`gc_remote_scan_ms` and `gc_remote_get_rate`, see [cli.md](cli.md#lunixdtoml)):
 
 | setting | default | meaning |
 |---|---|---|
-| `gc_remote_grace` | 240 s | grace of an object that may be in the bucket; the delete waits `max(gc_grace, gc_remote_grace)`; at least 40 s (the data client's longest call, 30 s, plus the 10 s clock-skew allowance); refused at load below that |
+| `gc_remote_grace` | 240 s | grace of an object that may be in the bucket; the delete waits `max(gc_grace, gc_remote_grace)`; at least the deadline of the largest PUT of the data client plus the clock-skew allowance; refused at load and at attach below that |
 | `gc_remote_scan` | 7 days | longest age of the last full bucket scan before an attach scans again; above zero |
 | `gc_remote_get_rate` | `gc_rate` | bytes per second compaction may GET from the bucket |
 
@@ -1213,14 +1212,104 @@ in the ledger are local bytes: an object that is not on the local disk weighs
 The invariant at every point: no object a root names is missing from both
 the local store and the bucket.
 
-### Not yet wired
+### The daemon wiring (`lunixd`)
 
-The reaper, the half and their tests run in the library and test rigs. The
-daemon wiring is not part of this milestone: starting the reaper thread, the
-drain at shutdown, `gc --remote-scan`, the `gc_remote_*` keys in `lunixd.toml`,
-the evictor's skip set after a restart, and the call of the tier's
-`build_half` (the function exists; the daemon does not call it). Also M16: the
-scan driver that scans at attach and on request, `passfloor::seed` at attach,
-and the raise of the index dedup scope to the lease epoch at open and at every
-arm of the switch.
-`fsck --bucket` and the bucket orphan report come later too.
+A volume with a backend runs the remote half in `lunixd`. The collector of the
+engine is built at open with an unarmed switch (`SwitchHalf`): unarmed it never
+vouches, never admits and never deletes. Every admit answers `Later`, every
+commit-kind and listing question answers "not known", and the grace regime is
+already `max(gc_grace, gc_remote_grace)`.
+
+After the attach returned, the **remote driver** thread `lunixd-remote-<volume>`
+brings one tenure up in this order, each step needing the result of the one
+before it, and holds no daemon lock across a bucket call:
+
+1. `passfloor::seed`: seeds the pass number above every `gc/<pass>` evidence
+   object of an earlier owner (a LIST failure leaves the half unarmed).
+2. The warm-up: the index warmer runs to the end, so the index is `complete`
+   (a volume whose index is whole needs none). While the index is lazy, `gc`
+   is refused.
+3. The tier's inventory of the bucket, built once per tenure (the only
+   `rebuild_inventory_now` of the process; never on a runtime thread).
+4. The first scan of the bucket (`Scanner::run`, at arm), which stamps
+   `state/gc/remote-scan`. A scan whose stamp is older than `gc_remote_scan_ms`
+   (default 7 days) at the arm is run again.
+5. The commit reads: `PublishRoots`, the commit memo, and the warm-up of every
+   non-local window FULL and every listed commit the local store lacks.
+6. The reaper, the lease view and the half, over the confirmed claim.
+7. Arm: the switch stores the half. The collector **adopts** it at its next
+   step and samples the half's confirm instant there, on its own thread.
+   A mark that began at or before that instant reads `Before`, so a mark that
+   spans the arm never vouches for a delete. Status `remote_gc.armed` is true
+   from adoption, not from storage.
+
+Until adoption the collector logs `gc: the commits/ listing is incomplete; no
+commit is deleted in this pass` at every pass. That is expected: the unarmed half
+cannot say that commits were listed. It means no commit is deleted yet, not that
+anything is wrong. After adoption the warning stops.
+
+After that the driver polls the closed state of the half's workers (reaper,
+kinds, heads, commit reads) once a second. On any closed flag it logs an
+error, writes the audit event `remote_half_closed`, shows
+`remote_gc.closed`, and **rebuilds** the half: the driver closes the old half's
+admits, waits for its reaper to be idle, builds and fully warms a new half, and
+offers it; the collector's next step swaps the pointer, and the driver drops the old half off every
+mutex. If the rebuild fails twice the half stays closed until the next attach,
+`remote_gc.compaction_off_until_reattach` is set, the audit event
+`remote_compaction_off` is written, and **compaction stays off until the
+volume is attached again** (space, not safety: nothing is deleted from a half
+that is closed, and no compaction runs while no delete can land). A commit-kind
+read that fails the whole tenure backs the extra pass off (a doubling pause up
+to five minutes, counted as `kind_read_backoffs`).
+
+The driver also scans again when the stamp says a scan is due (every
+`gc_remote_scan_ms`), after a failed periodic scan with a growing pause, and on
+`gc --remote-scan` (the only way a request reaches the scanner: the call waits
+on a desk the driver serves). After each scan it prunes `gc/` evidence beyond
+the newest 1024 objects (only keys of the form `gc/<16 hex digits>`; skipped on
+a closed reaper).
+
+**One grace.** `gc_remote_grace_ms` (default 240 s) is the one grace of both the
+tier's delete marks and the half. It has a floor: the deadline of the largest
+PUT of the data client (its call cap plus the body at the minimum rate) plus the
+clock-skew allowance, so that an object a PUT of this host may still be putting
+has landed or failed before the grace ends. It is checked at config load against
+the defaults and again at every attach against the client that attach built and
+the volume's skew allowance, and refused below it. A volume that gained its
+backend by a live `backend add` does not go through that check until its next
+attach.
+
+**Stop.** Before a lease release (and at a quiesce) the stop runs in order: the
+driver, the readahead, the warmer, the half's admits close, the reaper is waited
+idle and its settled results are drained into the collector (the daemon's
+`gc_drain_remote`, bounded), then the half's workers are joined and the evictor
+stops. After that nothing in the process can send a bucket DELETE or evict, and
+the lease release is refused unless the reaper is idle and the evictor joined.
+A result lost at a stop is settled by the next tenure.
+
+**Live add.** A volume that gains a backend by `backend add` while attached keeps a
+collector with no half until its next attach. Local GC never sends a DELETE without
+a half, so this costs space in the bucket and nothing else; status says `remote gc
+starts at next attach`.
+
+**Records of the half.** Three rules of its memory:
+
+- A commit the bucket answered 404 for is remembered as absent for the
+  tenure (`RemoteCommitStore` never does). This is sound because the collector
+  asks only for commits that were published before they were named. A store that
+  answered a false 404 for a pinned FULL would stop every mark until the half is
+  rebuilt.
+- An object whose bucket copy is deleted and whose local half was still
+  unfinished, found referenced, is stopped there: the log line says its local
+  half is stopped and that what is left locally is the last copy. It is counted
+  in `uncondemned_after_send` and kept out of the evictor.
+- A confirmed remote delete whose local half fails (or is refused by the store)
+  stays pending and is retried at every step; it is logged once and counted
+  (`local_half_failed`) and does not make the step write the index and the
+  condemned list again.
+
+The daemon keys are `gc_remote_grace_ms`, `gc_remote_scan_ms` and
+`gc_remote_get_rate` ([cli.md](cli.md#lunixdtoml)); the request is `gc` with
+`remote_scan` ([control-protocol.md](control-protocol.md)); `lunix gc --status`
+and `volume_status` show the counters. `fsck --bucket` ([fsck.md](fsck.md))
+checks the bucket read only.
