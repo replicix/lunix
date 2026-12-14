@@ -7,6 +7,13 @@
 //! Where the design names a state but not its values (`lease.state`,
 //! `publish.state`, `warm.phase`, `fence`), the field is a short string the
 //! daemon sets from a fixed vocabulary.
+//!
+//! `lease.state` is one of `claiming` (the lease is held and this attach's EPOCH
+//! is not confirmed yet: writes park), `held` (live, with time left),
+//! `expired` (live, but no time left: the renewal is overdue), `fencing` (no
+//! renewal by the deadline: writes park, a renewal returns to `held`) and
+//! `fenced` (another epoch took the lease, or the grace ran out: read-only
+//! until a detach and a fresh attach).
 
 use serde::{Deserialize, Serialize};
 

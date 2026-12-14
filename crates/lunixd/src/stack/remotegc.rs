@@ -338,9 +338,14 @@ impl Ctx {
     /// Refreshes the counters now (the poll loop, once a second).
     fn refresh(&self) {
         self.refresh_warm();
-        let age = match ScanStamp::new(&self.voldir).load() {
-            Ok(Some(at)) => Some(self.clock.now().0.saturating_sub(at.0)),
-            Ok(None) | Err(_) => None,
+        // A scan whose stamp could not be written is kept in memory: it is the
+        // newest scan, and the figure must not read "no scan yet" after it.
+        let unstamped = lock(&self.unstamped)
+            .map(|t| u64::try_from(t.elapsed().as_millis()).unwrap_or(u64::MAX));
+        let age = match (unstamped, ScanStamp::new(&self.voldir).load()) {
+            (Some(ms), _) => Some(ms),
+            (None, Ok(Some(at))) => Some(self.clock.now().0.saturating_sub(at.0)),
+            (None, Ok(None) | Err(_)) => None,
         };
         self.status.set_counters(
             self.half.stats(),
@@ -1081,6 +1086,17 @@ fn gone_why(w: Workers, reaper: bool) -> Option<&'static str> {
     }
 }
 
+/// The index went from lazy to complete between two polls.
+fn warm_just_ended(was_lazy: bool, lazy: bool) -> bool {
+    was_lazy && !lazy
+}
+
+/// Whether the adoption of an offered half clears `closed`: no failed rebuild
+/// stands and none of the standing half's workers is gone.
+fn may_clear_closed(failures: u32, gone: Option<&'static str>) -> bool {
+    failures == 0 && gone.is_none()
+}
+
 /// Scans again after a scan, for the commits the new listing names (review
 /// m16h S4). False when the driver was stopped.
 fn rewarm(c: &Ctx, live: &Live) -> bool {
@@ -1209,18 +1225,23 @@ fn run(c: &Ctx) {
     // The evidence prune runs after each scan, the tenure's included, and goes
     // on at every poll while it makes progress.
     let mut prune_due = true;
+    // The index was lazy at the last poll: its warm-up ending is the moment the
+    // count of listed runs with no local file becomes knowable (review
+    // m16ifix S8), not the next scan a week later.
+    let mut was_lazy = c.index.mode() != IndexMode::Complete;
     loop {
         if c.cancel.sleep(Duration::from_secs(1)) {
             return;
         }
+        let lazy = c.index.mode() != IndexMode::Complete;
+        if warm_just_ended(was_lazy, lazy) {
+            count_runs_without_local_file(c, &live.scanner);
+        }
+        was_lazy = lazy;
         let retired = c.half.take_retired();
         if !retired.is_empty() {
-            // A swap happened: the offered half is the standing one now, so the
-            // half is no longer closed (not at the offer: until the collector
-            // adopted it the old half's workers are the ones `status` reports).
-            c.status.set_closed(false, false);
-            // The reapers before the newest went with their
-            // halves. Dropped here, off every mutex (a drop joins the worker).
+            // The reapers before the newest went with their halves. Dropped
+            // here, off every mutex (a drop joins the worker).
             let old: Vec<Arc<Reaper>> = {
                 let mut list = lock(&c.reapers);
                 let keep = list.len().saturating_sub(1);
@@ -1228,6 +1249,16 @@ fn run(c: &Ctx) {
             };
             drop(retired);
             drop(old);
+            // A swap happened: the offered half is the standing one now, so the
+            // half is no longer closed (not at the offer: until the collector
+            // adopted it the old half's workers are the ones `status` reports).
+            // Only when the standing half is whole: a failed rebuild, or a
+            // worker of the adopted half gone, leaves the flags to the rebuild
+            // below, which clears them again at its own swap (review m16ifix S5).
+            let (w, reaper) = workers(c, &live);
+            if may_clear_closed(failures, gone_why(w, reaper)) {
+                c.status.set_closed(false, false);
+            }
         }
         if c.desk.take() {
             // `gc --remote-scan`: this thread is the only one that scans (O8).

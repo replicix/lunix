@@ -1316,6 +1316,17 @@ pub fn attach_backend(mut p: BackendAttach) -> Result<BackendAttached, AttachBac
             invalid("commit.unsynced_max is zero: the engine would refuse its own EPOCH").into(),
         );
     }
+    // The one grace of the tier's marks and the half must outlast a PUT of this
+    // host that may still land plus the volume's allowed clock difference; the
+    // daemon's load check knows only the default allowance (review m16ifix S9).
+    let floor = crate::config::gc_remote_grace_floor(p.lease.config.skew_allowance);
+    if p.gc.grace < floor {
+        return Err(AttachBackendError::Config(format!(
+            "gc_remote_grace_ms ({} ms) is below {} ms, the data call cap plus this volume's clock-skew allowance",
+            p.gc.grace.as_millis(),
+            floor.as_millis()
+        )));
+    }
     // The probe unlocked the volume: the passphrase or key is not kept for the
     // whole wait.
     p.open.credential = AttachCredential::default();
@@ -1445,12 +1456,32 @@ pub fn attach_backend(mut p: BackendAttach) -> Result<BackendAttached, AttachBac
             // The whole wait, not the last slice's start: a slice that ends in
             // a retried request can be a second long.
             p.progress.set_waited(host.waited());
+            // A failure after `lease_acquired` is in the log too (review
+            // m16ifix NIT): the line before it would stand without an end.
+            if host.auth.is_some() {
+                host.p
+                    .events
+                    .event("attach_failed", serde_json::json!({"why": e.ctl().message}));
+            }
             // T0 or T1: the host knows what it holds.
             host.teardown();
             return Err(e);
         }
     };
-    finish(&mut host, done)
+    let events = Arc::clone(&host.p.events);
+    match finish(&mut host, done) {
+        Ok(a) => {
+            events.event(
+                "attach_completed",
+                serde_json::json!({"epoch": a.lease_epoch, "rounds": a.rounds}),
+            );
+            Ok(a)
+        }
+        Err(e) => {
+            events.event("attach_failed", serde_json::json!({"why": e.ctl().message}));
+            Err(e)
+        }
+    }
 }
 
 /// After the driver returned: put the publisher back, and refuse a lease that
