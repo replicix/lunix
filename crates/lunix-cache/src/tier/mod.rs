@@ -55,7 +55,7 @@ mod run;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::future::Future;
 use std::path::PathBuf;
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Duration;
 
@@ -266,43 +266,61 @@ impl Shared {
         self.block(self.core.fetch_extents(tx, keys, class))
     }
 
-    /// Stops the collector and waits until it, and every request task it
-    /// started, ended: they own the core and with it the local volume, so
-    /// `LOCK` is free when this returns `true`. The wait is bounded by
-    /// `read_timeout`; `false` means the task was still running (it ends on
-    /// its own, `LOCK` follows).
+    /// Stops the collector and waits until it, every request task it started
+    /// and every blocking closure those tasks handed to the pool ended: they
+    /// own the core and with it the local volume, so `LOCK` is free when this
+    /// returns `true`. The wait is bounded by `bound`, taken from the caller
+    /// (an aborted task's closure cannot be cancelled, so it must be waited
+    /// for); `false` means something was still running (it ends on its own,
+    /// `LOCK` follows).
     ///
-    /// The wait polls the handle instead of blocking on it: this runs from
-    /// blocking pool threads and from `Drop`, where `block_on` is refused. On
-    /// a current-thread runtime nothing else can run while we wait, so there
-    /// the call does not wait.
-    fn stop(&self) -> bool {
+    /// The wait polls instead of blocking: this runs from blocking pool
+    /// threads, where `block_on` is refused. A caller on a runtime worker
+    /// passes a zero bound: sleeping there would starve the very collector
+    /// being waited for. On a current-thread runtime nothing else can run
+    /// while we wait, so there the call does not wait either.
+    fn stop(&self, bound: Duration) -> bool {
         self.core.flights.close();
-        let Some(task) = lock(&self.task).take() else {
-            return true;
-        };
-        self.stop.notify_one();
+        let task = lock(&self.task).take();
+        if task.is_some() {
+            self.stop.notify_one();
+        }
         let may_wait = Handle::try_current()
             .map_or(true, |h| h.runtime_flavor() != RuntimeFlavor::CurrentThread);
-        if !may_wait {
-            task.abort();
-            return false;
+        let bound = if may_wait { bound } else { Duration::ZERO };
+        let deadline = std::time::Instant::now() + bound;
+        let mut clean = true;
+        if let Some(task) = task {
+            while !task.is_finished() {
+                if std::time::Instant::now() >= deadline {
+                    task.abort();
+                    clean = false;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
         }
-        let deadline = std::time::Instant::now() + self.core.cfg.read_timeout;
-        while !task.is_finished() {
+        // Tasks the collector aborted may have left closures in the pool.
+        while self.core.in_blocking.load(Ordering::SeqCst) != 0 {
             if std::time::Instant::now() >= deadline {
-                task.abort();
                 return false;
             }
             std::thread::sleep(Duration::from_millis(1));
         }
-        true
+        clean
     }
 }
 
 impl Drop for Shared {
     fn drop(&mut self) {
-        if !self.stop() {
+        // A drop on a runtime thread (a worker or a blocking thread of the
+        // bucket runtime) does not wait; the explicit stop does.
+        let bound = if Handle::try_current().is_ok() {
+            Duration::ZERO
+        } else {
+            self.core.cfg.read_timeout
+        };
+        if !self.stop(bound) {
             tracing::warn!("the tier's collector was still running at drop");
         }
     }
@@ -398,6 +416,7 @@ impl TieredSegments {
             gate: RwLock::new(()),
             reset_gen: AtomicU64::new(0),
             events: OnceLock::new(),
+            in_blocking: Arc::new(AtomicUsize::new(0)),
             space: Arc::clone(&deps.space),
             grace: Grace::new(deps.authority, deps.clock, cfg.remote_grace),
             rt: deps.runtime.clone(),
@@ -543,7 +562,16 @@ impl TieredSegments {
     /// # Errors
     /// The host error of the checkpoint.
     pub fn shutdown(&self) -> Result<()> {
-        if !self.shared.stop() {
+        self.shutdown_within(self.shared.core.cfg.read_timeout)
+    }
+
+    /// As [`shutdown`](Self::shutdown), waiting at most `bound` for the
+    /// collector, its request tasks and their blocking closures to end.
+    ///
+    /// # Errors
+    /// The host error of the checkpoint.
+    pub fn shutdown_within(&self, bound: Duration) -> Result<()> {
+        if !self.shared.stop(bound) {
             tracing::warn!(
                 "the tier's collector was still running at stop; LOCK is released when it ends"
             );

@@ -697,7 +697,7 @@ impl RemoteShared {
         let tier = lock(&self.tier).take();
         bounded_join("tier", bound, move || {
             if let Some(tier) = tier {
-                if let Err(e) = tier.shutdown() {
+                if let Err(e) = tier.shutdown_within(bound) {
                     tracing::warn!(error = %e, "the tier did not checkpoint at stop");
                 }
             }

@@ -38,7 +38,7 @@
 //! the same, so a refusal that comes while the insert is still to be made
 //! stops it instead of finding nothing to remove.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{
     Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard,
 };
@@ -217,6 +217,28 @@ pub(crate) struct Core {
     pub(crate) space: Arc<dyn SpaceGate>,
     pub(crate) grace: Grace,
     pub(crate) rt: Handle,
+    /// Closures of [`Core::blocking`] that have not returned. An aborted
+    /// request task drops its future but not the closure it already handed to
+    /// the blocking pool, which keeps an `Arc<Core>` (the local volume and its
+    /// `LOCK`) until it returns: the tier's stop waits for this to reach zero.
+    pub(crate) in_blocking: Arc<AtomicUsize>,
+}
+
+/// One closure of [`Core::blocking`] in flight; dropped after the closure's
+/// own `Arc<Core>`.
+struct InBlocking(Arc<AtomicUsize>);
+
+impl InBlocking {
+    fn enter(counter: &Arc<AtomicUsize>) -> Self {
+        counter.fetch_add(1, Ordering::SeqCst);
+        Self(Arc::clone(counter))
+    }
+}
+
+impl Drop for InBlocking {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 impl Core {
@@ -227,9 +249,17 @@ impl Core {
         F: FnOnce(&Core) -> T + Send + 'static,
     {
         let me = Arc::clone(self);
-        tokio::task::spawn_blocking(move || f(&me))
-            .await
-            .map_err(|_panicked| super::fetch::remote_failed())
+        let live = InBlocking::enter(&self.in_blocking);
+        tokio::task::spawn_blocking(move || {
+            let out = f(&me);
+            // The core goes first: when the count reads zero, this closure
+            // no longer holds the local volume.
+            drop(me);
+            drop(live);
+            out
+        })
+        .await
+        .map_err(|_panicked| super::fetch::remote_failed())
     }
 
     /// The local store, then the slab, on the calling (blocking) thread.
