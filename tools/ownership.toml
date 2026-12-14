@@ -1729,4 +1729,41 @@ paths = [
   "crates/lunixd/src/stack/gcviews_tests.rs",
   "crates/lunixd/src/stack/remotegc_tests.rs",
   "crates/lunixd/tests/stack_bucket_orphan_gate.rs",
+  # Lead grant 3, run A1b (A1 leftovers): the typed NotDurable answer, the
+  # repair/unproven/list_lost status fields and the bucket-compare flag in
+  # the CLI, the settle stamp in the reaper worker, the repair crash points
+  # in the existing crash lists, the audit events, the collector-driven
+  # distrust test.
+  "crates/lunix-cli/src/render.rs",
+  "crates/lunix-cli/src/cli.rs",
+  "crates/lunix-cli/src/cmd.rs",
+  "crates/lunix-cli/src/client.rs",
+  "crates/lunix-cli/tests/bucket.rs",
+  "crates/lunix-sync/src/reap/worker.rs",
+  "crates/lunix-sync/tests/publish_crash.rs",
+  "crates/lunix-sync/tests/publish_present_distrust.rs",
+  "crates/lunix-gc/tests/remote_crash.rs",
+  "crates/lunixd/src/audit.rs",
+  "docs/reference/cli.md",
+  "docs/reference/control-protocol.md",
+  "docs/reference/gc.md",
+  # Lead grant 3, run A2: the lost-list marker, the explicit backend-tenure
+  # record, the dedup floor and the clearing pass (format changes allowed
+  # until v1, user 2026-12-14).
+  "crates/lunix-format/src/**",
+  "crates/lunix-format/tests/**",
+  "crates/lunix-format/FREEZE.md",
+  "docs/reference/on-disk-formats.md",
+  "crates/lunix-iface/src/store.rs",
+  "crates/lunix-iface/src/index.rs",
+  "crates/lunix-store/src/gcstate.rs",
+  "crates/lunix-store/src/volume.rs",
+  "crates/lunix-index/src/lib.rs",
+  "crates/lunix-engine/src/engine.rs",
+  "crates/lunix-engine/src/config.rs",
+  "crates/lunix-engine/src/deps.rs",
+  "crates/lunix-engine/tests/lost_marker.rs",
+  "crates/lunix-testkit/src/**",
+  "crates/lunix-sync/src/reap/scan.rs",
+  "crates/lunixd/tests/stack_bucket_lost.rs",
 ]
