@@ -391,30 +391,37 @@ fn a_timed_out_unapplied_put_is_not_repaired() {
     let w = &r.w;
     delete_on_bucket(w, r.seg);
     let key = r.seg.key().expect("key");
-    // The first PUT of the repair times out without landing.
+    // Every PUT of the object fails without landing: the client's own
+    // retries end, the publisher sees the error.
     w.host
         .handle
-        .script(OpKind::Put, &key, Calls::First(1), Fault::Timeout);
+        .script(OpKind::Put, &key, Calls::Every, Fault::Status(500));
     let sink = w.publisher().repair_sink();
-    let first = sink.repair(gc_ref(r.seg), Gen(0), Duration::ZERO);
-    assert_eq!(first, RepairAnswer::Pending);
-    // Whatever the timing, the answer is never `Done` until a HEAD sees the
-    // object at the local size.
     let start = std::time::Instant::now();
-    loop {
+    let puts = ops_on(w, r.seg, OpKind::Put);
+    let mut attempts = 0;
+    while attempts < 3 {
         let a = sink.repair(gc_ref(r.seg), Gen(0), Duration::ZERO);
-        let there = w.bucket_keys().contains(&key);
-        if a == RepairAnswer::Done {
-            assert!(there, "Done without the object on the bucket");
-            break;
-        }
-        assert!(start.elapsed() < Duration::from_secs(30), "never settled");
+        assert_eq!(
+            a,
+            RepairAnswer::Pending,
+            "a PUT that did not land is not a repair"
+        );
+        assert!(
+            !w.bucket_keys().contains(&key),
+            "nothing was applied"
+        );
+        attempts = ops_on(w, r.seg, OpKind::Put) - puts;
+        assert!(start.elapsed() < Duration::from_secs(30), "no attempt failed");
         std::thread::sleep(Duration::from_millis(2));
     }
-    assert!(
-        ops_on(w, r.seg, OpKind::Put) >= 2,
-        "the unapplied PUT was retried"
+    // The bucket heals: the next attempt puts it and a HEAD confirms.
+    w.host.handle.clear();
+    assert_eq!(
+        settle(w, r.seg, Gen(0), Duration::ZERO),
+        RepairAnswer::Done
     );
+    assert!(w.bucket_keys().contains(&key));
 }
 
 #[test]
