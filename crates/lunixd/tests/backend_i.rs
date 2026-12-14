@@ -786,10 +786,11 @@ fn redaction_covers_the_driver_text_of_a_backend_volume() {
 
 /// Review m16ifix S3 (m16i S5 at the call site): `gc --remote-scan` waits for
 /// the driver's scan, and the driver is stuck in a held LIST. A detach starts:
-/// the gc call gives up with a typed `Busy` within about a second (its wait
-/// watches the volume's borrows), not after the bucket client's call cap, and
-/// the detach itself is bounded. Mutant: `ask_until(&|| false)` at the call
-/// site answers the call's own scan failure (`Io`) only once the cap has run.
+/// the gc call gives up with a typed `Busy` within about a second, not after the
+/// bucket client's call cap, and the detach itself is bounded. What ends the
+/// wait is the driver's stop closing the scan desk (kfix SHOULD 6: the call has
+/// no give-up predicate of its own: the borrow gate closes only after the
+/// device and the driver are gone, so a borrow watch never woke it first).
 #[test]
 fn a_held_listing_does_not_pin_a_detach_behind_a_remote_scan() {
     use lunix_iface::ctl::ErrorCode;

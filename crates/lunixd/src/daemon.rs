@@ -1987,20 +1987,17 @@ impl Daemon {
         // The scan first, on the remote driver's thread (O8: it is the only
         // one that scans); the pass that follows reads the fresh listing.
         let scan = match remote {
-            Some(desk) => Some(
-                desk.ask_until(&|| borrows.is_closed() || self.quiescing.load(Ordering::Acquire))
-                    .map_err(|e| match e {
-                        crate::stack::ScanAsk::Busy => err(
-                            ErrorCode::Busy,
-                            "a remote scan on request is already waiting",
-                        ),
-                        crate::stack::ScanAsk::Closed => detaching(),
-                        crate::stack::ScanAsk::Failed(why) => err(
-                            ErrorCode::Io,
-                            format!("gc --remote-scan: the scan failed: {why}"),
-                        ),
-                    })?,
-            ),
+            Some(desk) => Some(desk.ask().map_err(|e| match e {
+                crate::stack::ScanAsk::Busy => err(
+                    ErrorCode::Busy,
+                    "a remote scan on request is already waiting",
+                ),
+                crate::stack::ScanAsk::Closed => detaching(),
+                crate::stack::ScanAsk::Failed(why) => err(
+                    ErrorCode::Io,
+                    format!("gc --remote-scan: the scan failed: {why}"),
+                ),
+            })?),
             None => None,
         };
         let started = Instant::now();

@@ -100,12 +100,6 @@ impl Borrows {
         Some(Borrow(self))
     }
 
-    /// True once the detach closed the gate: a borrow that waits on something
-    /// should let go (review m16i S5).
-    pub fn is_closed(&self) -> bool {
-        crate::lock(&self.st).1
-    }
-
     /// Closes the gate and waits up to `limit` for the borrows to end.
     /// `false`: a borrow still runs after `limit` (the engine and `LOCK`
     /// outlive the detach until it ends).
