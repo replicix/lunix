@@ -88,10 +88,7 @@ fn a_full_that_drops_a_run_prunes_it_from_the_present_set() {
     };
 
     // FULL 7 drops the run (a compaction): the manifest no longer names it.
-    w.manifest
-        .lock()
-        .expect("manifest")
-        .retain(|&r| r != run);
+    w.manifest.lock().expect("manifest").retain(|&r| r != run);
     let seven = w.feed(Feed::default());
     assert_eq!(seven.0, 7);
     w.wait_published(7);

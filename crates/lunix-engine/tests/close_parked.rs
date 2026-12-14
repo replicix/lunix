@@ -178,6 +178,9 @@ fn a_discard_with_a_hole_record_appended_is_not_failed_by_the_close() {
     a.set_fence(fencing());
     r.engine.begin_close(Duration::ZERO);
     pump(&mut r);
-    assert!(!r.is_done(t), "a discard with a record in the journal stays");
+    assert!(
+        !r.is_done(t),
+        "a discard with a record in the journal stays"
+    );
     drop(r.stop());
 }
