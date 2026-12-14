@@ -186,6 +186,9 @@ ctlj "{\"method\":\"volume_create\",\"params\":{\"name\":\"smoke\",\"dir\":\"$VO
 expect "volume_create (integrity default, 4 GiB, 64 KiB chunks)" $?
 UUID=$(jq -r '.ok.uuid // empty' "$OUT/create.json"); [ -n "$UUID" ]; expect "the volume has a uuid" $?
 [ -n "$UUID" ] || exit 1
+KEYFILE=$(jq -r '.ok.key_file // empty' "$OUT/create.json"); [ -f "$KEYFILE" ]; expect "the generated integrity key file exists" $?
+[ -f "$KEYFILE" ] || exit 1
+CRED="{\"key_file\":\"$KEYFILE\",\"mode\":\"integrity\"}"   # the key stays on the host: it is not in the bucket
 ctlj '{"method":"attach","params":{"name":"smoke","queues":4}}' | grep -q '"attached"'
 expect "attach (local volume)" $?
 DEV=$(attached_dev smoke); [ -b "$DEV" ]; expect "device $DEV exists" $?
@@ -251,10 +254,10 @@ say ""; say "## second daemon (own state directory): import into a second direct
 ST="$LUNIX_SPIKE_DIR/m16-smoke-state2"; need_safe "$ST"; rm -rf "$ST"; mkdir -p "$ST"; SOCK="$ST/ctl.sock"
 write_config; start_lunixd || exit 1
 t0=$(date +%s%N)
-ctlj "{\"method\":\"volume_import\",\"params\":{\"name\":\"smoke2\",\"url\":\"$URL/$UUID\",\"dir\":\"$VOLS2\",\"backend\":\"smoke\"}}" | tee "$OUT/import.json" | grep -q '"volume_imported"'
+ctlj "{\"method\":\"volume_import\",\"params\":{\"name\":\"smoke2\",\"url\":\"$URL/$UUID\",\"dir\":\"$VOLS2\",\"backend\":\"smoke\",\"credential\":$CRED}}" | tee "$OUT/import.json" | grep -q '"volume_imported"'
 rc=$?; expect "volume_import into the second directory ($(( ($(date +%s%N) - t0) / 1000000 )) ms): $(jq -c '.ok' "$OUT/import.json" 2>/dev/null | cut -c1-160)" $rc
 t0=$(date +%s%N)
-ctlj '{"method":"attach","params":{"name":"smoke2","queues":4}}' | tee "$OUT/attach2.json" | grep -q '"attached"'
+ctlj "{\"method\":\"attach\",\"params\":{\"name\":\"smoke2\",\"queues\":4,\"credential\":$CRED}}" | tee "$OUT/attach2.json" | grep -q '"attached"'
 expect "attach of the imported volume ($(( ($(date +%s%N) - t0) / 1000000 )) ms)" $?
 DEV2=$(attached_dev smoke2); [ -b "$DEV2" ]; expect "device $DEV2 exists" $?
 [ -n "$DEV2" ] || exit 1
