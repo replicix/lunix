@@ -1713,4 +1713,20 @@ paths = [
   "crates/lunixd/src/server.rs",
   "crates/lunixd/tests/stack_bucket_repair.rs",
   "crates/lunix-iface/src/ctl/**",
+  # Lead grant 2 (run A1 stop report): the required `repair` method in every
+  # RemoteHalf test double, the settle time in the gc test fixture, the
+  # NotDurable detach answer and the bucket-compare verb in the daemon, the
+  # evictor's unproven count, the half wiring and the remote module list.
+  "crates/lunix-gc/src/remote/mod.rs",
+  "crates/lunix-gc/tests/remote_delete.rs",
+  "crates/lunix-gc/tests/remote_common/mod.rs",
+  "crates/lunixd/src/daemon.rs",
+  "crates/lunixd/src/daemon/backend.rs",
+  "crates/lunixd/src/stack/detach.rs",
+  "crates/lunixd/src/stack/evict.rs",
+  "crates/lunixd/src/stack/remotegc.rs",
+  "crates/lunixd/src/stack/evict_tests.rs",
+  "crates/lunixd/src/stack/gcviews_tests.rs",
+  "crates/lunixd/src/stack/remotegc_tests.rs",
+  "crates/lunixd/tests/stack_bucket_orphan_gate.rs",
 ]
