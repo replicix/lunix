@@ -159,7 +159,12 @@ impl lunix_store::FsOps for FailFs {
     fn fdatasync(&self, file: &std::fs::File) -> std::io::Result<()> {
         RealFs.fdatasync(file)
     }
-    fn rename(&self, from: &std::path::Path, to: &std::path::Path, noreplace: bool) -> std::io::Result<()> {
+    fn rename(
+        &self,
+        from: &std::path::Path,
+        to: &std::path::Path,
+        noreplace: bool,
+    ) -> std::io::Result<()> {
         RealFs.rename(from, to, noreplace)
     }
     fn fsync_dir(&self, dir: &std::path::Path) -> std::io::Result<()> {
