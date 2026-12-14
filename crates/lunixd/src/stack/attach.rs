@@ -431,7 +431,7 @@ pub(super) fn open_remote(c: &RemoteCtx<'_>) -> Result<Remote, StackError> {
         .arm(publisher.pressure())
         .map_err(|e| invalid(e.to_string()))?;
     // The publisher's observer, behind the one that tells `rpo_age_ms`.
-    let rpo = Arc::new(RpoTrack::default());
+    let rpo = Arc::new(RpoTrack::new(Arc::clone(c.clock)));
     sw.observer
         .arm(Arc::new(RpoObserver::new(
             publisher.observer(),
@@ -914,6 +914,10 @@ struct BackendHost<'a> {
     /// `clock.monotonic()` at the start of the attach.
     started: Duration,
     auth: Option<Authority>,
+    /// True once the `lease_acquired` line is in the log: only then does a
+    /// failure write the `attach_failed` line that ends it (`auth` can be set
+    /// without the line when the event sink fails to be reached).
+    lease_logged: bool,
     stack: Option<VolumeStack>,
     /// What `open_volume` answered when it failed: the driver sees only a
     /// placeholder, the daemon the cause.
@@ -1107,6 +1111,7 @@ impl AttachHost for BackendHost<'_> {
                             "epoch": AuthorityState::epoch(&auth).0,
                         }),
                     );
+                    self.lease_logged = true;
                     auth.start_renewer()
                         .map_err(|e| ReconcileError::Lease(AcquireError::Store(e)))?;
                     return Ok(auth);
@@ -1316,17 +1321,6 @@ pub fn attach_backend(mut p: BackendAttach) -> Result<BackendAttached, AttachBac
             invalid("commit.unsynced_max is zero: the engine would refuse its own EPOCH").into(),
         );
     }
-    // The one grace of the tier's marks and the half must outlast a PUT of this
-    // host that may still land plus the volume's allowed clock difference; the
-    // daemon's load check knows only the default allowance (review m16ifix S9).
-    let floor = crate::config::gc_remote_grace_floor(p.lease.config.skew_allowance);
-    if p.gc.grace < floor {
-        return Err(AttachBackendError::Config(format!(
-            "gc_remote_grace_ms ({} ms) is below {} ms, the data call cap plus this volume's clock-skew allowance",
-            p.gc.grace.as_millis(),
-            floor.as_millis()
-        )));
-    }
     // The probe unlocked the volume: the passphrase or key is not kept for the
     // whole wait.
     p.open.credential = AttachCredential::default();
@@ -1346,6 +1340,24 @@ pub fn attach_backend(mut p: BackendAttach) -> Result<BackendAttached, AttachBac
             Arc::clone(&clock),
         )?
         .for_volume(&uuid);
+    // The one grace of the tier's marks and the half must outlast a PUT of this
+    // host that may still land plus the volume's allowed clock difference. The
+    // PUT's longest life is the call cap of the client this attach built (a
+    // retried call lives no longer than that), not the default one; the
+    // daemon's load check knows only the defaults (review m16ifix S9, kfix 9).
+    // The live add reaches no grace: the settings enter only here, and the
+    // volume goes through this check at its next attach.
+    let floor = crate::config::gc_remote_grace_floor(
+        data.asynch().config().call_cap,
+        p.lease.config.skew_allowance,
+    );
+    if p.gc.grace < floor {
+        return Err(AttachBackendError::Config(format!(
+            "gc_remote_grace_ms ({} ms) is below {} ms, the data call cap plus this volume's clock-skew allowance",
+            p.gc.grace.as_millis(),
+            floor.as_millis()
+        )));
+    }
     let lease = p
         .factory
         .open(
@@ -1367,6 +1379,7 @@ pub fn attach_backend(mut p: BackendAttach) -> Result<BackendAttached, AttachBac
         runtime,
         started: clock.monotonic(),
         auth: None,
+        lease_logged: false,
         stack: None,
         open_error: None,
         cancelled: false,
@@ -1458,7 +1471,7 @@ pub fn attach_backend(mut p: BackendAttach) -> Result<BackendAttached, AttachBac
             p.progress.set_waited(host.waited());
             // A failure after `lease_acquired` is in the log too (review
             // m16ifix NIT): the line before it would stand without an end.
-            if host.auth.is_some() {
+            if host.lease_logged {
                 host.p
                     .events
                     .event("attach_failed", serde_json::json!({"why": e.ctl().message}));

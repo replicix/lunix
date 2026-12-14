@@ -12,7 +12,6 @@
 //! * [`EventSink`]: where the driver writes the audit event lines.
 
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
-use std::time::Duration;
 
 use lunix_cache::tier::MissStatus;
 use lunix_gc::remote::ports::RemoteStats;
@@ -343,6 +342,8 @@ pub fn backend_status(stack: &VolumeStack) -> Option<BackendStatus> {
         let (tier, warm) = (fig.tier, fig.warm.clone());
         let fenced = fence.is_fenced();
         let lease_state = lease_word(fence, valid_for);
+        // One read for the figure and for the RPO age.
+        let authority_tip = AuthorityState::authority_tip(auth);
         return Some(BackendStatus {
             authority_epoch: AuthorityState::epoch(auth).0,
             lease: LeaseStatus {
@@ -353,18 +354,15 @@ pub fn backend_status(stack: &VolumeStack) -> Option<BackendStatus> {
             fence: fence_word(fence).to_owned(),
             unsynced_bytes: fig.publish.unsynced,
             unsynced_max: fig.publish.unsynced_max,
-            authority_tip: AuthorityState::authority_tip(auth).map_or(0, |s| s.0),
+            authority_tip: authority_tip.map_or(0, |s| s.0),
             published_cut_seq: AuthorityState::published_cut_seq(auth).map_or(0, |w| w.0),
             // From the oldest unpublished commit; absent when the track cannot
             // tell. `outage_exposure` has no source: absent, never a zero that
             // reads healthy.
-            rpo_age_ms: shared.status().rpo().and_then(|t| {
-                t.age_ms(
-                    stack.engine.tip().0,
-                    AuthorityState::authority_tip(auth),
-                    stack.clock.now(),
-                )
-            }),
+            rpo_age_ms: shared
+                .status()
+                .rpo()
+                .and_then(|t| t.age_ms(stack.engine.tip().0, authority_tip)),
             outage_exposure: None,
             // Published at the attach and at every tick; until then the index
             // is not known to be whole.
@@ -466,23 +464,14 @@ impl ScanDesk {
     /// Asks the driver for a scan and waits for it. The wait ends when the
     /// driver answers or closes the desk: the scan itself is bounded by the
     /// bucket client's own timeouts, and a driver that ends answers (see
-    /// [`DeskGuard`]).
+    /// [`DeskGuard`]). A detach, a quiesce or a shutdown stops the driver, and
+    /// its stop closes the desk within one slice, so the caller needs no
+    /// give-up of its own (review kfix SHOULD 6: the borrow watch of m16i S5
+    /// never fired before the desk closed).
     ///
     /// # Errors
     /// [`ScanAsk`].
     pub fn ask(&self) -> Result<ScanSummary, ScanAsk> {
-        self.ask_until(&|| false)
-    }
-
-    /// As [`ask`](Self::ask), and the wait also ends, `Closed`, when `give_up`
-    /// holds (looked at every 200 ms): a detach that is waiting for the call's
-    /// borrow of the engine must not wait for a driver that is slow to end
-    /// (review m16i S5). The request is withdrawn (or, when the driver took
-    /// it, its answer is dropped), so the desk is free for the next call.
-    ///
-    /// # Errors
-    /// [`ScanAsk`].
-    pub fn ask_until(&self, give_up: &dyn Fn() -> bool) -> Result<ScanSummary, ScanAsk> {
         let mut st = lock(&self.state);
         match *st {
             Desk::Closed => return Err(ScanAsk::Closed),
@@ -500,20 +489,10 @@ impl ScanDesk {
                 }
                 Desk::Closed => return Err(ScanAsk::Closed),
                 Desk::Idle | Desk::Asked | Desk::Running => {
-                    // `give_up` is the caller's own flag: a leaf read, no lock
-                    // of the desk is taken inside it.
-                    if give_up() {
-                        // Idle: the driver's `finish` of a request it took
-                        // answers only a `Running` desk, so a late answer is
-                        // dropped and cannot stick as `Done`.
-                        *st = Desk::Idle;
-                        return Err(ScanAsk::Closed);
-                    }
                     st = self
                         .cv
-                        .wait_timeout(st, Duration::from_millis(200))
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .0;
+                        .wait(st)
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
                 }
             }
         }
@@ -577,6 +556,7 @@ pub(super) fn summarise(v: &ScanView) -> ScanSummary {
 mod tests {
     use super::*;
     use lunix_sync::publish::StopReason;
+    use std::time::Duration;
 
     /// Every figure of the cell reaches its own field of the answer: no field
     /// is fixed, swapped with another or dropped (one distinct value each).
@@ -815,50 +795,6 @@ mod tests {
         assert_eq!(asker.join().expect("asker"), Err(ScanAsk::Closed));
         assert_eq!(desk.ask(), Err(ScanAsk::Closed));
         assert!(desk.is_closed());
-    }
-
-    /// Review m16i S5: an asker whose caller must let go (a detach waits for
-    /// its borrow of the engine) ends `Closed` although the driver took the
-    /// request and never answers; the desk is free again, and the late answer
-    /// of the abandoned request does not stick as a result nobody takes.
-    #[test]
-    fn an_ask_gives_up_when_told_to_and_leaves_the_desk_free() {
-        use std::sync::atomic::{AtomicBool, Ordering};
-        let desk = Arc::new(ScanDesk::new());
-        let give_up = Arc::new(AtomicBool::new(false));
-        let (d, g) = (Arc::clone(&desk), Arc::clone(&give_up));
-        let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let _ = tx.send(d.ask_until(&|| g.load(Ordering::SeqCst)));
-        });
-        let t0 = std::time::Instant::now();
-        while !desk.take() {
-            assert!(t0.elapsed() < Duration::from_secs(30), "never asked");
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        // The driver took the request and is stuck in a bucket call.
-        give_up.store(true, Ordering::SeqCst);
-        let ended = rx
-            .recv_timeout(Duration::from_secs(30))
-            .expect("the ask ended although the driver never answered");
-        assert_eq!(ended, Err(ScanAsk::Closed));
-        // The driver's late answer finds no request to answer.
-        desk.finish(Ok(ScanSummary::default()));
-        // The desk takes the next request, which is answered normally.
-        let d = Arc::clone(&desk);
-        let asker = std::thread::spawn(move || d.ask());
-        let t0 = std::time::Instant::now();
-        while !desk.take() {
-            assert!(t0.elapsed() < Duration::from_secs(30), "never asked again");
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        let found = ScanSummary {
-            runs: 2,
-            complete: true,
-            ..ScanSummary::default()
-        };
-        desk.finish(Ok(found));
-        assert_eq!(asker.join().expect("asker"), Ok(found));
     }
 
     #[test]

@@ -117,10 +117,11 @@ fn rpo_age_idle_hour_does_not_jump() {
 }
 
 /// With the bucket held the figure is the age of the oldest unpublished commit
-/// and grows with the wall clock; a wall clock that steps back reads 0; once
-/// the bucket answers and the commit is published it is 0 again.
+/// on the monotonic clock: it grows with real time, a step of the wall clock
+/// (forward or back) moves nothing, and once the bucket answers and the commit
+/// is published it is 0 again.
 #[test]
-fn rpo_age_grows_while_the_bucket_is_held() {
+fn rpo_age_grows_while_the_bucket_is_held_and_ignores_the_wall() {
     let clock = WallClock::new();
     let w = world_on("k-rpo-held", 0, false, Some(clock.clone()));
     let a = attach_ok(&w);
@@ -132,21 +133,35 @@ fn rpo_age_grows_while_the_bucket_is_held() {
     write_cut(&stack, 1);
     let first = rpo(&stack).expect("known");
     assert!(first < 10_000, "just cut: {first} ms");
-    clock.step(60_000);
-    let a1 = rpo(&stack).expect("known");
-    assert!((60_000..70_000).contains(&a1), "a minute older: {a1} ms");
-    // A second, newer commit does not make the figure younger.
-    write_cut(&stack, 1);
-    clock.step(60_000);
-    let a2 = rpo(&stack).expect("known");
+    // An hour forward on the wall: not an age.
+    clock.step(HOUR_MS);
+    let stepped = rpo(&stack).expect("known");
     assert!(
-        (120_000..130_000).contains(&a2),
-        "the oldest still counts: {a2} ms"
+        stepped < 60_000,
+        "the wall step is not an age: {stepped} ms"
     );
-    // A wall step back saturates.
+    // Real time passes: the figure grows (bounded poll).
+    let t0 = Instant::now();
+    while rpo(&stack).expect("known") < first + 1_000 {
+        assert!(t0.elapsed() < Duration::from_secs(30), "the age never grew");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    // A second, newer commit does not make the figure younger.
+    let before = rpo(&stack).expect("known");
+    write_cut(&stack, 1);
+    let after = rpo(&stack).expect("known");
+    assert!(
+        after >= before,
+        "the oldest still counts: {before} then {after}"
+    );
+    // A wall step back reads the same figure, not 0.
     clock.step(-3 * HOUR_MS);
-    assert_eq!(rpo(&stack), Some(0), "a wall step back never wraps");
-    clock.step(3 * HOUR_MS);
+    let back = rpo(&stack).expect("known");
+    assert!(
+        back >= after,
+        "a wall step back is not a zero: {after} then {back}"
+    );
+    clock.step(2 * HOUR_MS);
     // The bucket answers again: the backlog is published.
     w.host.store().clear();
     wait_published(&stack);
