@@ -43,18 +43,18 @@ impl AuditSink for NullAudit {
 /// A clock whose monotonic time can be pushed forward: a host that was paused,
 /// or whose lease ran out while it was away.
 #[derive(Debug)]
-struct JumpClock {
+pub(in crate::stack) struct JumpClock {
     jump_ns: AtomicU64,
 }
 
 impl JumpClock {
-    fn new() -> Arc<Self> {
+    pub(in crate::stack) fn new() -> Arc<Self> {
         Arc::new(Self {
             jump_ns: AtomicU64::new(0),
         })
     }
 
-    fn jump(&self, by: Duration) {
+    pub(in crate::stack) fn jump(&self, by: Duration) {
         self.jump_ns.fetch_add(
             u64::try_from(by.as_nanos()).expect("a short jump"),
             Ordering::SeqCst,

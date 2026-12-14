@@ -14,7 +14,9 @@ use lunix_iface::block::BlockEngine;
 use lunix_iface::ctl::DetachBody;
 use lunix_s3fault::OpKind;
 
-use super::super::attach::tests::{attach_ok, request, world, world_with, World};
+use super::super::attach::tests::{
+    attach_ok, request, world, world_on, world_with, JumpClock, World,
+};
 use super::super::*;
 use super::*;
 use crate::testsupport::{payload, Driver, KeyKind};
@@ -896,6 +898,83 @@ fn detach_with_stalled_writes_fails_them_and_deletes_the_device() {
     // `LOCK` is free: the volume attaches again.
     w.host.store().clear();
     drop(attach_ok(&w));
+}
+
+/// Writes parked for the fence (Fable 55 S7): a lease that ran out on this
+/// host's clock parks every write without a deadline. The watchdog's close
+/// does not fail such a write (it holds no space and no ring wait: the
+/// stalled-writes test above is the one the probe's first clause serves);
+/// the park ends when the fence resolves, here by the grace running out
+/// (`Fenced`: EROFS), and the detach then answers `Fenced` and keeps the
+/// lease.
+#[test]
+fn a_write_parked_for_the_fence_ends_with_the_fence_and_the_detach_keeps_the_lease() {
+    let jump = JumpClock::new();
+    let w = world_on("d-fencing", 0, false, Some(jump.clone()));
+    let a = attach_with(&w, |a| {
+        a.poll = Duration::from_millis(100);
+        a.detach.poll = Duration::from_millis(100);
+        a.detach.drain_probe = Duration::from_millis(50);
+        a.lease.config.fence_grace = Duration::from_secs(3600);
+    });
+    // No renewal can land: the lease is not extended behind the jump.
+    w.host.store().script(
+        OpKind::Put,
+        &paths::lease(),
+        lunix_s3fault::Calls::Every,
+        lunix_s3fault::Fault::Status(503),
+    );
+    let stack = a.stack;
+    let until = AuthorityState::valid_until(shared(&stack).authority())
+        .expect("a lease end after the attach");
+    let grace = Duration::from_secs(3600);
+    jump.jump(until.saturating_sub(stack.clock.monotonic()) + Duration::from_secs(1));
+    assert!(
+        matches!(
+            AuthorityState::fence(shared(&stack).authority()),
+            FenceState::Fencing { .. }
+        ),
+        "the lease must be in its grace, not live and not fenced"
+    );
+    let engine = Arc::clone(&stack.engine);
+    let status = std::thread::scope(|sc| {
+        let (done_tx, done_rx) = mpsc::channel();
+        let st = &stack;
+        let writer = sc.spawn(move || {
+            let mut d = Driver::new(st).expect("driver");
+            let status = d.write(0, 0, &payload(1, CHUNK as usize), true);
+            let _ = done_tx.send(status);
+        });
+        assert!(
+            done_rx.recv_timeout(Duration::from_millis(300)).is_err(),
+            "the write completed while the lease was fencing"
+        );
+        assert_ne!(
+            engine.async_status().level,
+            lunix_iface::space::PressureLevel::Stalled,
+            "the unsynced bytes are not at B_max: only the fence parks this write"
+        );
+        let dog = StallWatchdog::for_stack(&stack, &shared(&stack)).expect("the watchdog");
+        // The grace runs out.
+        jump.jump(grace);
+        let got = done_rx.recv_timeout(Duration::from_secs(10));
+        if got.is_err() {
+            // Do not hang the scope on a write that was never failed.
+            engine.begin_close(Duration::ZERO);
+        }
+        let got = got.expect("the parked write was failed when the fence resolved");
+        writer.join().expect("writer");
+        dog.stop();
+        got
+    });
+    assert!(!status.is_ok(), "the parked write was refused: {status:?}");
+    quiesce_in(&stack, detach_mode(Duration::from_millis(500), true)).expect("quiesce");
+    let body = shared(&stack).take_outcome().expect("answer");
+    assert!(
+        matches!(body, DetachBody::Fenced),
+        "a fenced lease is never released by the detach: {body:?}"
+    );
+    assert!(!lease_of(&stack).released);
 }
 
 /// Review m16h S8: with no thread to join on, the join runs on the caller's
