@@ -567,3 +567,78 @@ fn the_tenure_is_recorded_before_the_first_admit() {
     );
     assert!(!v.store.list_lost().expect("marker"), "and no marker");
 }
+
+// ------------------------------------------------------------------ M17 A2c
+
+/// S1: a key that waits for the not-before time (nothing was asked of the
+/// publisher) whose verdict flips to Delete is admitted; it is not deferred
+/// for the rest of the tenure. Mutation: remove the admit-when-not-asked rule
+/// (the key stays deferred by "a repair is pending", no DELETE is queued, and
+/// `repairs_pending` stays at 1).
+#[test]
+fn a_key_waiting_for_the_not_before_time_is_admitted_when_the_reference_goes() {
+    let (mut v, fake) = remote_vol(4);
+    let dead = dead_segment(&mut v);
+    let key = seg_key(dead);
+    assert!(until(&mut v, 8, |v| listed(v, dead)));
+    restart_collector(&mut v, &fake, Arc::new(NoHooks));
+    reference(&v, true);
+    pass(&mut v);
+    assert!(
+        fake.head_asks().is_empty() && fake.repair_asks().is_empty(),
+        "one pass inside the wait asks nothing"
+    );
+    assert!(listed(&v, dead), "the entry stays");
+    assert!(
+        v.gc.remote_stats().expect("stats").repairs_pending >= 1,
+        "the key is waiting, counted as pending"
+    );
+    // The reference goes: the verdict is Delete again.
+    reference(&v, false);
+    assert!(
+        until(&mut v, 16, |_| fake.queued().contains(&key)),
+        "the key is admitted, not deferred for ever"
+    );
+    assert_eq!(
+        v.gc.remote_stats().expect("stats").repairs_pending,
+        0,
+        "nothing is pending any more"
+    );
+}
+
+/// P2: a key the reaper settled with a DELETE that landed under a cancelled
+/// verdict (S4) is held, not finished: with no `Delete` verdict for it, however
+/// many passes run, the entry, the flag and the local file stay.
+#[test]
+fn an_s4_key_survives_many_passes_without_a_delete_verdict() {
+    let (mut v, fake) = remote_vol(4);
+    let dead = dead_segment(&mut v);
+    let key = seg_key(dead);
+    assert!(until(&mut v, 8, |_| fake.queued().contains(&key)));
+    fake.put_on_wire();
+    urgent(&mut v, 1).expect("an abandoned pass cancels every queued key");
+    fake.pump(Policy::Deleted);
+    v.step().expect("stage C");
+    // Referenced again: the verdict is never Delete while the pin stands.
+    reference(&v, true);
+    for n in 0..8 {
+        pass(&mut v);
+        assert!(
+            v.segments().contains(&dead) && listed(&v, dead) && flagged(&v, dead),
+            "pass {n}: the entry, the flag and the file stay"
+        );
+        assert!(
+            !fake.unlinked().contains(&dead.raw()),
+            "pass {n}: the local half did not finish"
+        );
+    }
+    // The reference goes and the publisher has put the object back (the
+    // repair the referenced passes asked for): a fresh Delete verdict is sent,
+    // answered 404, and finishes the local half.
+    reference(&v, false);
+    fake.set_repair(RepairMode::PutDone);
+    assert!(until(&mut v, 16, |_| fake.queued().contains(&key)));
+    fake.pump(Policy::AlreadyGone);
+    v.step().expect("stage C");
+    assert!(fake.unlinked().contains(&dead.raw()), "now it finishes");
+}

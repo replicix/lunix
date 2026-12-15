@@ -407,14 +407,19 @@ pub struct BucketCompare {
     pub local: u64,
     /// Objects on the bucket at the local size.
     pub on_bucket: u64,
-    /// Objects of this tenure's own epoch (the publisher uploads them).
+    /// Objects of this tenure's own epoch, or named only by a commit above
+    /// the published tip (the publisher uploads them).
     pub this_tenure: u64,
-    /// Objects a standing condemned-list entry covers (the collector owns
-    /// them).
+    /// Objects a standing condemned-list entry covers that neither the LIST
+    /// nor a HEAD shows on the bucket at the local size: the collector owns
+    /// them and the clear waits (also counted in `unaccounted`). A covered
+    /// object the bucket does show is counted in `on_bucket`.
     pub listed: u64,
     /// Objects the publisher put back and confirmed (HEAD 200, local size).
+    /// A `Done` the pass's own HEAD contradicts is never counted here.
     pub repaired: u64,
-    /// Objects missing from the bucket whose repair is still asked.
+    /// Objects missing from the bucket whose repair is still asked (a `Done`
+    /// that this pass's HEAD contradicts included: it is asked again).
     pub repairing: u64,
     /// Objects that cannot be repaired (no local copy that verifies, or
     /// another size under the same id): publication has stopped loudly.

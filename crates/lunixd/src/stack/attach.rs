@@ -557,11 +557,11 @@ pub(super) fn open_remote(c: &RemoteCtx<'_>) -> Result<Remote, StackError> {
         Arc::clone(&r.cancel),
         Arc::clone(c.clock),
         half,
+        c.voldir,
     ));
     shared.status().set_rpo(rpo);
     // The marker is read from its path at a detach and from this figure by
     // `status` (refreshed by the driver and the compare).
-    shared.set_marker_path(c.voldir);
     shared.status().set_list_lost(shared.list_lost());
     Ok(Remote {
         shared,

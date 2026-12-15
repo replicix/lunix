@@ -17,7 +17,9 @@ use lunix_iface::store::{CommitStore, SegmentStore};
 use lunix_iface::Error;
 use lunix_sync::reap::scan::ObjectInventory;
 
-use super::{account, ask_repairs, local_objects_of, marks_loss, Local};
+use super::{
+    account, ask_repairs, compare_gen, local_objects_of, marks_loss, withdraw_asks, Known, Local,
+};
 use crate::testsupport::{payload, Driver, Scratch, VolumeBuilder};
 
 /// This tenure's lease epoch; the objects below are of an earlier one.
@@ -33,14 +35,39 @@ fn seg(counter: u64) -> Local {
     }
 }
 
-/// The publisher's repair port: records what it was asked, answers `Done`.
+/// The publisher's repair port: records what it was asked and withdrawn,
+/// answers `Done` (a cached answer of an earlier loss of the key) unless
+/// `pending`.
 #[derive(Default)]
-struct Asked(Mutex<Vec<ObjectRef>>);
+struct Asked {
+    asks: Mutex<Vec<(ObjectRef, Gen)>>,
+    withdrawn: Mutex<Vec<(ObjectRef, Gen)>>,
+    pending: bool,
+}
+
+impl Asked {
+    fn objects(&self) -> Vec<ObjectRef> {
+        self.asks
+            .lock()
+            .expect("asked")
+            .iter()
+            .map(|(o, _)| *o)
+            .collect()
+    }
+}
 
 impl RepairSink for Asked {
-    fn repair(&self, obj: ObjectRef, _gen: Gen, _not_before: Duration) -> RepairAnswer {
-        self.0.lock().expect("asked").push(obj);
-        RepairAnswer::Done
+    fn repair(&self, obj: ObjectRef, gen: Gen, _not_before: Duration) -> RepairAnswer {
+        self.asks.lock().expect("asked").push((obj, gen));
+        if self.pending {
+            RepairAnswer::Pending
+        } else {
+            RepairAnswer::Done
+        }
+    }
+
+    fn withdraw(&self, obj: ObjectRef, gen: Gen) {
+        self.withdrawn.lock().expect("withdrawn").push((obj, gen));
     }
 
     fn head_object(&self, _obj: ObjectRef, _not_before: Duration) -> ObjHead {
@@ -55,25 +82,46 @@ fn run(
     local: &[Local],
     head: impl Fn(&Local) -> Result<Option<u64>, Error>,
 ) -> (BucketCompare, usize, Vec<ObjectRef>, bool) {
+    run_with(local, &BTreeSet::new(), &BTreeSet::new(), head)
+}
+
+fn run_with(
+    local: &[Local],
+    listed: &BTreeSet<ObjectRef>,
+    above: &BTreeSet<ObjectRef>,
+    head: impl Fn(&Local) -> Result<Option<u64>, Error>,
+) -> (BucketCompare, usize, Vec<ObjectRef>, bool) {
     let heads = Cell::new(0usize);
     let mut out = BucketCompare::default();
     let missing = account(
         local,
-        &ObjectInventory::default(),
-        &BTreeSet::new(),
-        TENURE,
+        &Known {
+            inv: &ObjectInventory::default(),
+            listed,
+            above,
+            epoch: TENURE,
+        },
         &|o| {
             heads.set(heads.get() + 1);
             head(o)
         },
+        &|| false,
         "t",
         &mut out,
     );
     let marked = marks_loss(false, &missing);
-    let sink = Asked::default();
-    ask_repairs(&missing, Some(&sink), Duration::ZERO, &mut out);
-    let asked = sink.0.into_inner().expect("asked");
-    (out, heads.get(), asked, marked)
+    let sink = Asked {
+        pending: true,
+        ..Asked::default()
+    };
+    ask_repairs(
+        &missing,
+        Some(&sink),
+        Duration::ZERO,
+        compare_gen(0),
+        &mut out,
+    );
+    (out, heads.get(), sink.objects(), marked)
 }
 
 /// M-A2-15: the LIST lacks O, a HEAD that finds it at the local size accounts
@@ -99,7 +147,7 @@ fn a_list_absence_with_a_head_404_or_another_size_is_repaired() {
         assert!(marked, "{answer:?}: no marker stands, the loss writes it");
         assert_eq!(heads, 1);
         assert_eq!(asked, vec![o.obj], "{answer:?}: the repair is asked");
-        assert_eq!((out.repaired, out.on_bucket), (1, 0), "{answer:?}");
+        assert_eq!((out.repairing, out.on_bucket), (1, 0), "{answer:?}");
     }
 }
 
@@ -112,8 +160,8 @@ fn a_head_error_leaves_the_object_unaccounted_and_unrepaired() {
     assert!(!marked && asked.is_empty(), "{asked:?}");
 }
 
-/// An object the LIST shows at its size, one a list entry covers and one of
-/// this tenure's epoch cost no HEAD and no repair.
+/// An object the LIST shows at its size and one of this tenure's epoch cost no
+/// HEAD and no repair.
 #[test]
 fn only_a_list_absence_costs_a_head() {
     let (listed, covered, mine) = (seg(4), seg(5), {
@@ -129,18 +177,22 @@ fn only_a_list_absence_costs_a_head() {
     let mut out = BucketCompare::default();
     let heads = Cell::new(0usize);
     let missing = account(
-        &[listed, covered, mine],
-        &inv,
-        &BTreeSet::from([covered.obj]),
-        TENURE,
+        &[listed, mine],
+        &Known {
+            inv: &inv,
+            listed: &BTreeSet::from([covered.obj]),
+            above: &BTreeSet::new(),
+            epoch: TENURE,
+        },
         &|_| {
             heads.set(heads.get() + 1);
             Ok(None)
         },
+        &|| false,
         "t",
         &mut out,
     );
-    assert_eq!((out.on_bucket, out.listed, out.this_tenure), (1, 1, 1));
+    assert_eq!((out.on_bucket, out.listed, out.this_tenure), (1, 0, 1));
     assert!(missing.is_empty());
     assert_eq!(heads.get(), 0);
 }
@@ -216,17 +268,172 @@ fn an_object_named_only_by_an_older_full_is_still_compared() {
         let mut out = BucketCompare::default();
         let missing = account(
             &segs,
-            &ObjectInventory::default(),
-            &BTreeSet::new(),
-            u64::MAX,
+            &Known {
+                inv: &ObjectInventory::default(),
+                listed: &BTreeSet::new(),
+                above: &BTreeSet::new(),
+                epoch: u64::MAX,
+            },
             &|_| Ok(None),
+            &|| false,
             "t",
             &mut out,
         );
-        let sink = Asked::default();
-        ask_repairs(&missing, Some(&sink), Duration::ZERO, &mut out);
-        (out, (), sink.0.into_inner().expect("asked"))
+        let sink = Asked {
+            pending: true,
+            ..Asked::default()
+        };
+        ask_repairs(
+            &missing,
+            Some(&sink),
+            Duration::ZERO,
+            compare_gen(0),
+            &mut out,
+        );
+        (out, (), sink.objects())
     };
     assert!(asked.contains(&ObjectRef::Segment(old)), "asked: {asked:?}");
-    assert_eq!(out.repaired, u64::try_from(segs.len()).expect("count"));
+    assert_eq!(out.repairing, u64::try_from(segs.len()).expect("count"));
+}
+
+/// M1 a: an object a list entry covers that neither the LIST nor a HEAD shows
+/// at the local size is the collector's to resolve: it blocks the clear
+/// (`unaccounted`), is not asked of the publisher and does not write the
+/// marker. Mutation: count a listed object before the LIST/HEAD proof.
+#[test]
+fn a_listed_object_the_bucket_lacks_blocks_the_clear_and_is_not_asked() {
+    let o = seg(7);
+    for answer in [None, Some(SIZE + 1)] {
+        let (out, heads, asked, marked) =
+            run_with(&[o], &BTreeSet::from([o.obj]), &BTreeSet::new(), |_| {
+                Ok(answer)
+            });
+        assert_eq!(heads, 1, "{answer:?}: the claim is checked by a HEAD");
+        assert_eq!(
+            (out.listed, out.unaccounted, out.on_bucket),
+            (1, 1, 0),
+            "{answer:?}"
+        );
+        assert!(
+            asked.is_empty() && !marked,
+            "{answer:?}: the collector owns it: {asked:?}"
+        );
+    }
+    // The same entry with the object on the bucket (a HEAD at the size, or the
+    // LIST) accounts for it.
+    let (out, _, _, _) = run_with(&[o], &BTreeSet::from([o.obj]), &BTreeSet::new(), |_| {
+        Ok(Some(SIZE))
+    });
+    assert_eq!((out.on_bucket, out.unaccounted, out.listed), (1, 0, 0));
+    let mut inv = ObjectInventory::default();
+    inv.segments.insert(o.id, SIZE);
+    let mut out = BucketCompare::default();
+    let missing = account(
+        &[o],
+        &Known {
+            inv: &inv,
+            listed: &BTreeSet::from([o.obj]),
+            above: &BTreeSet::new(),
+            epoch: TENURE,
+        },
+        &|_| panic!("the LIST shows it: no HEAD"),
+        &|| false,
+        "t",
+        &mut out,
+    );
+    assert!(missing.is_empty());
+    assert_eq!((out.on_bucket, out.unaccounted), (1, 0));
+}
+
+/// M1 b: a `Done` for an object this pass's own HEAD found absent is the
+/// publisher's cached answer of an earlier loss. It is not accounted
+/// (`repairing`, not `repaired`), the caller is told to bump the generation,
+/// and the next ask goes out under another generation. Mutation: count `Done`
+/// as repaired.
+#[test]
+fn a_done_the_pass_head_contradicts_is_not_accounted_and_the_next_ask_is_afresh() {
+    let o = seg(8);
+    let sink = Asked::default();
+    let mut out = BucketCompare::default();
+    let contradicted = ask_repairs(&[o], Some(&sink), Duration::ZERO, compare_gen(0), &mut out);
+    assert!(
+        contradicted,
+        "the Done is contradicted by the HEAD that sent it here"
+    );
+    assert_eq!((out.repaired, out.repairing, out.lost), (0, 1, 0));
+    // The caller bumps; the next ask is another generation.
+    let mut out = BucketCompare::default();
+    ask_repairs(&[o], Some(&sink), Duration::ZERO, compare_gen(1), &mut out);
+    let asks = sink.asks.lock().expect("asks");
+    assert_eq!(asks.len(), 2);
+    assert_ne!(asks[0].1, asks[1].1, "a new compare generation");
+}
+
+/// S3: an object only a commit above the published tip names is awaiting
+/// publication whatever epoch its id carries.
+#[test]
+fn an_earlier_epoch_object_above_the_tip_awaits_publication() {
+    let (o, p) = (seg(9), seg(10));
+    let (out, heads, asked, marked) =
+        run_with(&[o, p], &BTreeSet::new(), &BTreeSet::from([o.obj]), |_| {
+            Ok(None)
+        });
+    assert_eq!(out.this_tenure, 1, "the one above the tip waits");
+    assert_eq!(heads, 1, "only the other costs a HEAD");
+    assert_eq!(asked, vec![p.obj]);
+    assert!(marked);
+}
+
+/// S3: an ask of an object that is no longer missing (listed by the collector
+/// since, or on the bucket) is withdrawn under the generation it was asked.
+#[test]
+fn an_ask_that_is_no_longer_missing_is_withdrawn() {
+    let (a, b) = (seg(11), seg(12));
+    let mut asked =
+        std::collections::BTreeMap::from([(a.obj, compare_gen(0)), (b.obj, compare_gen(2))]);
+    let sink = Asked::default();
+    withdraw_asks(&mut asked, &[a], Some(&sink));
+    assert_eq!(asked.keys().copied().collect::<Vec<_>>(), vec![a.obj]);
+    assert_eq!(
+        *sink.withdrawn.lock().expect("withdrawn"),
+        vec![(b.obj, compare_gen(2))]
+    );
+}
+
+/// S5: the HEAD loop looks at the stop flag between objects.
+#[test]
+fn the_head_loop_stops_between_objects() {
+    let locals = [seg(13), seg(14), seg(15)];
+    let heads = Cell::new(0usize);
+    let mut out = BucketCompare::default();
+    let missing = account(
+        &locals,
+        &Known {
+            inv: &ObjectInventory::default(),
+            listed: &BTreeSet::new(),
+            above: &BTreeSet::new(),
+            epoch: TENURE,
+        },
+        &|_| {
+            heads.set(heads.get() + 1);
+            Ok(None)
+        },
+        &|| heads.get() >= 1,
+        "t",
+        &mut out,
+    );
+    assert_eq!(heads.get(), 1, "no HEAD after the stop");
+    assert_eq!(missing.len(), 1);
+    assert_eq!(out.unaccounted, 2, "the rest concludes nothing");
+}
+
+/// P3: the reaper and the collector's view share one clock object; two clocks
+/// are refused. Mutation: `one_clock` accepts any pair.
+#[test]
+fn the_reaper_and_the_view_must_share_one_clock() {
+    use lunix_iface::clock::{Clock, SystemClock};
+    let a: std::sync::Arc<dyn Clock> = std::sync::Arc::new(SystemClock);
+    let b: std::sync::Arc<dyn Clock> = std::sync::Arc::new(SystemClock);
+    assert!(super::one_clock(&a, &std::sync::Arc::clone(&a)).is_ok());
+    assert!(super::one_clock(&a, &b).is_err(), "two clock objects");
 }

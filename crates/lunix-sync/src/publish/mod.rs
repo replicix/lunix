@@ -907,6 +907,12 @@ impl lunix_gc::remote::ports::RepairSink for WeakSink {
             None => lunix_gc::remote::ports::ObjHead::Pending,
         }
     }
+
+    fn withdraw(&self, obj: lunix_gc::ObjectRef, gen: lunix_gc::remote::ports::Gen) {
+        if let Some(sh) = self.0.upgrade() {
+            Handle(sh).withdraw(obj, gen);
+        }
+    }
 }
 
 impl lunix_gc::remote::ports::RepairSink for Handle {
@@ -963,6 +969,18 @@ impl lunix_gc::remote::ports::RepairSink for Handle {
         RepairAnswer::Pending
     }
 
+    /// Removes the ask of `gen`: a worker that runs it finds no entry when it
+    /// lands and its result is discarded (`run_repair`).
+    fn withdraw(&self, obj: lunix_gc::ObjectRef, gen: lunix_gc::remote::ports::Gen) {
+        let Some(obj) = repair_obj(obj) else {
+            return;
+        };
+        let mut core = lock(&self.0.core);
+        if core.repairs.get(&obj).is_some_and(|e| e.gen == gen) {
+            core.repairs.remove(&obj);
+        }
+    }
+
     fn head_object(
         &self,
         obj: lunix_gc::ObjectRef,
@@ -975,16 +993,19 @@ impl lunix_gc::remote::ports::RepairSink for Handle {
         let sh = &self.0;
         let mut core = lock(&sh.core);
         let core_gen = core.gen;
+        // An ask is bound to the not-before time it was made under: a HEAD that
+        // ran before `not_before` (a DELETE may have landed since) answers
+        // nothing for this ask and is asked again.
         match core.head_asks.get(&obj).copied() {
             Some(HeadEntry {
                 core_gen: g,
+                due,
                 state: HeadState::Answered(a),
-                ..
-            }) if g == core_gen => {
+            }) if g == core_gen && due >= not_before => {
                 core.head_asks.remove(&obj);
                 return a;
             }
-            Some(e) if e.core_gen == core_gen => return ObjHead::Pending,
+            Some(e) if e.core_gen == core_gen && e.due >= not_before => return ObjHead::Pending,
             _ => {}
         }
         if !self.can_run() {
@@ -1232,16 +1253,6 @@ impl Publisher {
     /// port whose publisher is gone answers `Pending` (fail closed).
     pub fn repair_sink(&self) -> Arc<dyn lunix_gc::remote::ports::RepairSink> {
         Arc::new(WeakSink(Arc::downgrade(&self.sh)))
-    }
-
-    /// The repairs queued or running, and the ones the publisher gave up:
-    /// the part of the status the detach answer reads.
-    pub fn repairs_open(&self) -> usize {
-        lock(&self.sh.core)
-            .repairs
-            .values()
-            .filter(|e| matches!(e.state, RepairState::Queued | RepairState::Running))
-            .count()
     }
 
     /// Whether `obj` is in the set of objects this tenure knows to be on the

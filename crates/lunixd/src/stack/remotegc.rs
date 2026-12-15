@@ -28,7 +28,7 @@
 //! warmer (`Warmer`) and the reaper (`Reaper`). After the reaper's stop ran
 //! idle nothing in the process can send a bucket DELETE.
 
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -303,6 +303,13 @@ struct Ctx {
     /// The reaper's stop is registered (once per tenure, before the first
     /// reaper starts).
     reaper_stop: std::sync::atomic::AtomicBool,
+    /// How often a `Done` of the compare's repair was contradicted by the
+    /// pass's own HEAD: the compare's generation counts down from
+    /// `COMPARE_GEN` by this.
+    compare_bumps: AtomicU64,
+    /// What the compare asked of the publisher, by object, and under which
+    /// generation (to withdraw an ask that is no longer missing).
+    compare_asked: Mutex<std::collections::BTreeMap<ObjectRef, Gen>>,
     /// The warmer's stop is registered (once per tenure).
     warmer_stop: std::sync::atomic::AtomicBool,
     warmer: Arc<Mutex<Option<Warmer>>>,
@@ -715,6 +722,10 @@ fn build_set(c: &Ctx, scanner: &Arc<Scanner>, r: &Roots) -> Result<RemoteSet, St
         Arc::clone(scanner),
     ));
     let dir: Arc<dyn VolumeDir> = Arc::new(c.store.clone());
+    // The reaper stamps each settle on the authority's clock and the collector
+    // reads the not-before time on the view's clock: one base, or a settle
+    // time would silently move the not-before time earlier (P3).
+    one_clock(c.auth.clock(), &c.clock)?;
     // The stop is registered before the first reaper thread starts.
     register_reaper_stop(c)?;
     let reaper = Arc::new(
@@ -1423,6 +1434,22 @@ fn run(c: &Ctx) {
     }
 }
 
+/// The reaper's settle stamps and the collector's `GcView` must read one
+/// clock object (P3); a half built over two would compare times of different
+/// bases. Refused, fail closed.
+fn one_clock(reaper: &Arc<dyn Clock>, view: &Arc<dyn Clock>) -> Result<(), Stop> {
+    if Arc::ptr_eq(reaper, view) {
+        Ok(())
+    } else {
+        Err(Stop::Failed(
+            "reaper",
+            Error::Io(std::io::Error::other(
+                "the reaper and the collector's view read different clocks",
+            )),
+        ))
+    }
+}
+
 /// A test asked for a rebuild (the next poll finds a worker gone).
 fn forced_rebuild(c: &Ctx) -> bool {
     #[cfg(feature = "testsupport")]
@@ -1440,6 +1467,14 @@ fn forced_rebuild(c: &Ctx) -> bool {
 /// entries of its own list and the compare skips those, so the two never ask
 /// for one object.
 const COMPARE_GEN: Gen = Gen(u64::MAX);
+
+/// The generation the compare asks under now: `COMPARE_GEN` less the number of
+/// times a `Done` was contradicted by the pass's own HEAD (M1 b). A new
+/// generation makes the publisher start the repair afresh, so a cached answer
+/// of an earlier loss of the same key is never read as the proof.
+fn compare_gen(bumps: u64) -> Gen {
+    Gen(COMPARE_GEN.0.saturating_sub(bumps))
+}
 
 /// What the compare knows of one local sealed object.
 #[derive(Clone, Copy, Debug)]
@@ -1540,28 +1575,39 @@ impl Ctx {
     }
 }
 
-/// The classification of the compare: for each local sealed object, on the
-/// bucket at its size (the LIST, else a HEAD), covered by a standing list
-/// entry, of this tenure's epoch, or not found. A LIST absence is confirmed by
-/// a HEAD before anything is asked of the publisher (a listing can lag): only
-/// a HEAD that says absent or another size makes an object `missing`; a HEAD
-/// error concludes nothing and leaves it unaccounted. Counts go to `out`.
+/// What the compare knows besides the local objects: the LIST, the standing
+/// list, the objects above the published tip and this tenure's epoch.
+struct Known<'a> {
+    inv: &'a ObjectInventory,
+    listed: &'a std::collections::BTreeSet<ObjectRef>,
+    above: &'a std::collections::BTreeSet<ObjectRef>,
+    epoch: u64,
+}
+
+/// The classification of the compare, for each local sealed object: on the
+/// bucket at the local size (the LIST, else a HEAD), awaiting first
+/// publication (of this tenure's epoch, or named only by a commit above the
+/// published tip), or not accounted for. A LIST absence is confirmed by a HEAD
+/// first (a listing can lag). Only a HEAD that says absent or another size
+/// makes an object `missing` (the publisher is asked); an object a standing
+/// list entry covers that the bucket lacks is the collector's to resolve, so
+/// it blocks the clear and is never asked of the publisher (M1 a: a claim is
+/// not proof, the entry covers nothing the bucket does not show). A HEAD error
+/// concludes nothing and leaves the object unaccounted. Counts go to `out`;
+/// `stopped` is looked at between HEADs.
 fn account(
     local: &[Local],
-    inv: &ObjectInventory,
-    listed: &std::collections::BTreeSet<ObjectRef>,
-    epoch: u64,
+    known: &Known<'_>,
     head: &dyn Fn(&Local) -> Result<Option<u64>, Error>,
+    stopped: &dyn Fn() -> bool,
     volume: &str,
     out: &mut BucketCompare,
 ) -> Vec<Local> {
     let mut absent: Vec<Local> = Vec::new();
     for o in local {
-        if o.listed_size(inv) == Some(o.size) {
+        if o.listed_size(known.inv) == Some(o.size) {
             out.on_bucket += 1;
-        } else if listed.contains(&o.obj) {
-            out.listed += 1;
-        } else if o.id.epoch() == epoch {
+        } else if o.id.epoch() == known.epoch || known.above.contains(&o.obj) {
             out.this_tenure += 1;
         } else {
             absent.push(*o);
@@ -1569,9 +1615,19 @@ fn account(
     }
     let mut missing: Vec<Local> = Vec::new();
     for o in absent {
+        if stopped() {
+            // The driver is stopping: nothing more is concluded.
+            out.unaccounted += 1;
+            continue;
+        }
         match head(&o) {
             Ok(Some(n)) if n == o.size => out.on_bucket += 1,
-            // Absent, or another size under the id: the repair decides.
+            // Absent, or another size under the id; the collector owns a
+            // listed one.
+            Ok(_) if known.listed.contains(&o.obj) => {
+                out.listed += 1;
+                out.unaccounted += 1;
+            }
             Ok(_) => missing.push(o),
             Err(e) => {
                 tracing::warn!(volume, obj = ?o.obj, error = %e, "the compare's HEAD failed: the object stays unaccounted");
@@ -1588,18 +1644,26 @@ fn marks_loss(stands: bool, missing: &[Local]) -> bool {
     !stands && !missing.is_empty()
 }
 
-/// Asks the publisher to put back each segment or map pack of `missing`; an
-/// index run waits for the FULL that names it again.
+/// Asks the publisher to put back each segment or map pack of `missing` under
+/// `gen`; an index run waits for the FULL that names it again. Every object of
+/// `missing` was found absent (or at another size) by this pass's own HEAD, so
+/// a `Done` is an answer of an earlier loss of the key (the publisher caches
+/// it per generation) and is never accounted here: it counts as still
+/// repairing and the caller asks again under a new generation, so the next
+/// pass's LIST or HEAD is the proof (M1 b). Returns whether a `Done` was
+/// contradicted that way.
 fn ask_repairs(
     missing: &[Local],
     repair: Option<&dyn lunix_gc::remote::ports::RepairSink>,
     not_before: Duration,
+    gen: Gen,
     out: &mut BucketCompare,
-) {
+) -> bool {
+    let mut contradicted = false;
     for o in missing {
         let answer = match (o.obj, repair) {
             (ObjectRef::Segment(_) | ObjectRef::Pack(_), Some(r)) => {
-                r.repair(o.obj, COMPARE_GEN, not_before)
+                r.repair(o.obj, gen, not_before)
             }
             (ObjectRef::Segment(_) | ObjectRef::Pack(_), None) => RepairAnswer::Pending,
             (ObjectRef::Run(_) | ObjectRef::Commit(_), _) => {
@@ -1608,11 +1672,65 @@ fn ask_repairs(
             }
         };
         match answer {
-            RepairAnswer::Done => out.repaired += 1,
+            RepairAnswer::Done => {
+                contradicted = true;
+                out.repairing += 1;
+            }
             RepairAnswer::Pending => out.repairing += 1,
             RepairAnswer::Lost => out.lost += 1,
         }
     }
+    contradicted
+}
+
+/// The compare's asks of the publisher that are no longer missing (the object
+/// is on the bucket, listed by the collector, or above the tip) are
+/// withdrawn: a queued repair of a key the collector now owns could otherwise
+/// end in a loss when the key is legitimately deleted on both sides (S3).
+fn withdraw_asks(
+    asked: &mut std::collections::BTreeMap<ObjectRef, Gen>,
+    missing: &[Local],
+    repair: Option<&dyn lunix_gc::remote::ports::RepairSink>,
+) {
+    let still: std::collections::BTreeSet<ObjectRef> = missing.iter().map(|o| o.obj).collect();
+    asked.retain(|obj, gen| {
+        if still.contains(obj) {
+            return true;
+        }
+        if let Some(r) = repair {
+            r.withdraw(*obj, *gen);
+        }
+        false
+    });
+}
+
+/// The objects named only by local commits above the published tip: they are
+/// awaiting first publication whatever epoch their ids carry (a backlog, a set
+/// aside orphan of an earlier life that a cut now names).
+fn above_tip(
+    c: &Ctx,
+    tip: Option<lunix_format::CommitSeq>,
+) -> Result<std::collections::BTreeSet<ObjectRef>, Error> {
+    let floor = tip.map_or(0, |t| t.0.saturating_add(1));
+    let mut out = std::collections::BTreeSet::new();
+    for info in CommitStore::list(&c.store)? {
+        if info.seq.0 < floor {
+            continue;
+        }
+        // Deleted between the list and the read: below the chain floor.
+        let bytes = match CommitStore::get(&c.store, info.seq) {
+            Ok(b) => b,
+            Err(Error::NotFound { .. }) => continue,
+            Err(e) => return Err(e),
+        };
+        if let lunix_format::commit::Commit::Full(f) = c.codec.open_commit(info.seq, &bytes)? {
+            out.extend(f.new_segments.iter().map(|&s| ObjectRef::Segment(s)));
+            out.extend(f.map_packs.iter().map(|&p| ObjectRef::Pack(p)));
+            out.extend(f.map_root.pack.map(ObjectRef::Pack));
+            out.extend(f.index_packs.iter().map(|&r| ObjectRef::Run(r)));
+        }
+    }
+    Ok(out)
 }
 
 /// The compare of the local sealed objects with the bucket (design 2.3
@@ -1645,6 +1763,9 @@ fn compare(c: &Ctx, started: Duration, clear: bool) -> Result<BucketCompare, Sto
         not_before_ms: left.map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX)),
         ..BucketCompare::default()
     };
+    // The published tip first: an object a commit above it names is awaiting
+    // publication, and the LIST read after it cannot lack one the tip names.
+    let above = above_tip(c, AuthorityState::authority_tip(&c.auth)).map_err(failed("compare"))?;
     let reader = BucketReader::new(c.data.clone());
     let inv = {
         let (r, cancel) = (reader.clone(), Arc::clone(&c.cancel));
@@ -1662,20 +1783,26 @@ fn compare(c: &Ctx, started: Duration, clear: bool) -> Result<BucketCompare, Sto
     let (counted, missing) = {
         let (r, volume, inv, local, listed) =
             (reader.clone(), c.name.clone(), inv, local.clone(), listed);
+        let cancel = Arc::clone(&c.cancel);
         sliced(c, "compare-head", move || {
             let mut counted = BucketCompare::default();
             let missing = account(
                 &local,
-                &inv,
-                &listed,
-                epoch,
+                &Known {
+                    inv: &inv,
+                    listed: &listed,
+                    above: &above,
+                    epoch,
+                },
                 &|o| o.key().and_then(|k| r.head(&k)),
+                &|| cancel.is_stopped(),
                 &volume,
                 &mut counted,
             );
             (counted, missing)
         })?
     };
+    c.check()?;
     out.on_bucket = counted.on_bucket;
     out.this_tenure = counted.this_tenure;
     out.listed = counted.listed;
@@ -1701,7 +1828,18 @@ fn compare(c: &Ctx, started: Duration, clear: bool) -> Result<BucketCompare, Sto
             serde_json::json!({"missing": u64::try_from(missing.len()).unwrap_or(u64::MAX)}),
         );
     }
-    ask_repairs(&missing, c.repair.as_deref(), not_before, &mut out);
+    {
+        let mut asked = lock(&c.compare_asked);
+        withdraw_asks(&mut asked, &missing, c.repair.as_deref());
+        let gen = compare_gen(c.compare_bumps.load(Ordering::SeqCst));
+        for o in &missing {
+            asked.insert(o.obj, gen);
+        }
+        if ask_repairs(&missing, c.repair.as_deref(), not_before, gen, &mut out) {
+            // A `Done` this pass's HEAD contradicts: the next ask starts afresh.
+            c.compare_bumps.fetch_add(1, Ordering::SeqCst);
+        }
+    }
     // 4. Clear.
     let drained = c.half.stats().repairs_pending == 0;
     let accounted = out.unaccounted == 0 && out.repairing == 0 && out.lost == 0;
@@ -1834,6 +1972,8 @@ pub(super) fn start_remote_gc(
         ),
         reapers: shared.reaper_list(),
         reaper_stop: std::sync::atomic::AtomicBool::new(false),
+        compare_bumps: AtomicU64::new(0),
+        compare_asked: Mutex::new(std::collections::BTreeMap::new()),
         warmer_stop: std::sync::atomic::AtomicBool::new(false),
         warmer: Arc::new(Mutex::new(None)),
         cancel: Arc::clone(&cancel),

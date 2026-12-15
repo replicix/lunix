@@ -28,6 +28,8 @@ struct Verify {
     objs: Arc<MemObjects>,
     bad: Mutex<HashSet<ObjRef>>,
     asked: Mutex<Vec<ObjRef>>,
+    /// An error the check cannot run with (not a verdict on the copy).
+    cannot_run: Mutex<Option<fn() -> Error>>,
 }
 
 impl Verify {
@@ -36,6 +38,7 @@ impl Verify {
             objs,
             bad: Mutex::default(),
             asked: Mutex::default(),
+            cannot_run: Mutex::default(),
         })
     }
 }
@@ -43,6 +46,9 @@ impl Verify {
 impl LocalVerify for Verify {
     fn verify(&self, obj: ObjRef) -> Result<()> {
         self.asked.lock().expect("asked").push(obj);
+        if let Some(f) = *self.cannot_run.lock().expect("cannot_run") {
+            return Err(f());
+        }
         if !self.objs.contains(obj) {
             return Err(Error::NotFound {
                 what: "local object",
@@ -723,4 +729,147 @@ fn repair_crash_sweep() {
             }
         }
     }
+}
+
+// ------------------------------------------------------------------ M17 A2c
+
+/// S4: a check that cannot run (store closed, busy, unsupported) says nothing
+/// about the copy: the repair is tried again, publication does not halt and no
+/// `gc_repair_lost` is counted. Only a copy that is gone, corrupt or fails
+/// authentication is lost. Mutation: every non-`Io` error is `Lost`.
+#[test]
+fn a_check_that_cannot_run_is_retried_not_lost() {
+    let cases: [(&str, fn() -> Error); 3] = [
+        ("closed", || Error::Closed),
+        ("busy", || Error::Busy { what: "the volume" }),
+        ("unsupported", || Error::Unsupported { what: "the check" }),
+    ];
+    for (name, make) in cases {
+        let r = ready();
+        let w = &r.w;
+        delete_on_bucket(w, r.seg);
+        *r.verify.cannot_run.lock().expect("cannot_run") = Some(make);
+        let sink = w.publisher().repair_sink();
+        let puts = ops_on(w, r.seg, OpKind::Put);
+        // Asked until the check has been run at least twice (a retry).
+        let t0 = std::time::Instant::now();
+        while r.verify.asked.lock().expect("asked").len() < 2 {
+            assert_eq!(
+                sink.repair(gc_ref(r.seg), Gen(0), Duration::ZERO),
+                RepairAnswer::Pending,
+                "{name}: never Lost"
+            );
+            assert!(
+                t0.elapsed() < Duration::from_secs(30),
+                "{name}: the check was not retried: asked {:?}, state {:?}",
+                r.verify.asked.lock().expect("asked"),
+                w.publisher().state()
+            );
+            // A retry is due later on the clock, and no worker sleeps for it:
+            // nudged in small steps (a big jump would outlive the lease).
+            w.clock.advance(Duration::from_millis(100));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            !matches!(w.publisher().state(), PublishState::Stopped(_)),
+            "{name}: publication did not halt: {:?}",
+            w.publisher().state()
+        );
+        assert_eq!(w.publisher().status().counters.repairs_lost, 0, "{name}");
+        assert_eq!(ops_on(w, r.seg, OpKind::Put), puts, "{name}: nothing put");
+        // The check runs again: the object is put back.
+        *r.verify.cannot_run.lock().expect("cannot_run") = None;
+        let t0 = std::time::Instant::now();
+        let done = loop {
+            w.clock.advance(Duration::from_millis(100));
+            let a = sink.repair(gc_ref(r.seg), Gen(0), Duration::ZERO);
+            if a != RepairAnswer::Pending {
+                break a;
+            }
+            assert!(t0.elapsed() < Duration::from_secs(30), "{name}: no answer");
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert_eq!(done, RepairAnswer::Done, "{name}");
+    }
+}
+
+/// S1: a HEAD answer is bound to the not-before time it was asked under. A HEAD
+/// that ran before a DELETE landed, still unread, is never read by a later ask
+/// with a later not-before time (a `Present` from before the DELETE could
+/// unlist a key). Mutation: read any answered HEAD whatever its due time.
+#[test]
+fn a_head_taken_before_the_not_before_time_is_not_read_after_it() {
+    let r = ready_with(true);
+    let w = &r.w;
+    let sink = w.publisher().repair_sink();
+    let heads = ops_on(w, r.seg, OpKind::Head);
+    assert_eq!(
+        sink.head_object(gc_ref(r.seg), Duration::ZERO),
+        ObjHead::Pending
+    );
+    let t0 = std::time::Instant::now();
+    while ops_on(w, r.seg, OpKind::Head) == heads {
+        assert!(t0.elapsed() < Duration::from_secs(30), "the HEAD never ran");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    // The answer (Present) is held, unread; then the DELETE lands.
+    std::thread::sleep(Duration::from_millis(100));
+    delete_on_bucket(w, r.seg);
+    let later = w.clock.monotonic() + Duration::from_secs(30);
+    assert_eq!(
+        sink.head_object(gc_ref(r.seg), later),
+        ObjHead::Pending,
+        "the answer from before the not-before time is not an answer"
+    );
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(
+        sink.head_object(gc_ref(r.seg), later),
+        ObjHead::Pending,
+        "and the new HEAD waits for its time"
+    );
+    w.clock.advance(Duration::from_secs(31));
+    let t0 = std::time::Instant::now();
+    let answer = loop {
+        match sink.head_object(gc_ref(r.seg), later) {
+            ObjHead::Pending => {
+                assert!(t0.elapsed() < Duration::from_secs(30), "no answer");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            a => break a,
+        }
+    };
+    assert_eq!(answer, ObjHead::Absent, "taken after the DELETE");
+}
+
+/// S3: a withdrawn repair never runs; an ask of another generation is left
+/// alone. Mutation: `withdraw` does nothing (the PUT happens).
+#[test]
+fn a_withdrawn_repair_never_runs_and_another_generation_is_left_alone() {
+    let r = ready_with(true);
+    let w = &r.w;
+    delete_on_bucket(w, r.seg);
+    let sink = w.publisher().repair_sink();
+    let nb = w.clock.monotonic() + Duration::from_secs(30);
+    let puts = ops_on(w, r.seg, OpKind::Put);
+    assert_eq!(
+        sink.repair(gc_ref(r.seg), Gen(5), nb),
+        RepairAnswer::Pending
+    );
+    sink.withdraw(gc_ref(r.seg), Gen(5));
+    w.clock.advance(Duration::from_secs(31));
+    std::thread::sleep(Duration::from_millis(400));
+    assert_eq!(
+        ops_on(w, r.seg, OpKind::Put),
+        puts,
+        "no PUT after a withdraw"
+    );
+    assert!(!w.bucket_keys().contains(&r.seg.key().expect("key")));
+    // Another generation's ask stands when a stale withdraw comes.
+    assert_eq!(
+        sink.repair(gc_ref(r.seg), Gen(6), Duration::ZERO),
+        RepairAnswer::Pending
+    );
+    sink.withdraw(gc_ref(r.seg), Gen(5));
+    assert_eq!(settle(w, r.seg, Gen(6), Duration::ZERO), RepairAnswer::Done);
+    assert!(w.bucket_keys().contains(&r.seg.key().expect("key")));
 }

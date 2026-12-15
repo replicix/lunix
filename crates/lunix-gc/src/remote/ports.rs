@@ -136,8 +136,10 @@ pub struct Settled {
     pub settle: Settle,
     /// When the key settled, on the volume's monotonic clock: the anchor of
     /// the not-before time of a repair (a retried attempt included). The
-    /// reaper stamps it when the result is drained, never earlier than the
-    /// settle itself, so a repair only ever waits longer.
+    /// reaper worker stamps it when the settle is recorded, on the clock the
+    /// lease and the backend run on (the one the collector's view reads), so
+    /// it is never earlier than the settle itself and a repair only ever
+    /// waits longer.
     pub settled_at: Duration,
 }
 
@@ -586,6 +588,13 @@ pub trait RepairSink: Send + Sync {
 
     /// See [`RemoteHalf::head_object`].
     fn head_object(&self, obj: ObjectRef, not_before: Duration) -> ObjHead;
+
+    /// Drops the repair asked for `obj` under `gen`, whatever its state: a
+    /// worker that still runs it has its result discarded. The caller no
+    /// longer wants the object put back (it is on the bucket, or the
+    /// collector owns it now); an ask of another generation is left alone.
+    /// No default body.
+    fn withdraw(&self, obj: ObjectRef, gen: Gen);
 }
 
 /// The answer of [`RemoteHalf::confirm_gone`].

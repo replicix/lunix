@@ -357,10 +357,10 @@ pub struct RemoteShared {
     scan_desk: Arc<ScanDesk>,
     /// Where `gc --bucket-compare` leaves its request for the driver.
     compare_desk: Arc<CompareDesk>,
-    /// The lost-list marker's path (`state/gc/lost`), set once by the attach.
+    /// The lost-list marker's path (`state/gc/lost`), given at construction.
     /// A path, not a store handle: a clone of the store would keep the
     /// volume's `LOCK` past the detach.
-    marker: std::sync::OnceLock<std::path::PathBuf>,
+    marker: std::path::PathBuf,
     /// Asks the remote driver to stop, without joining it (set when the driver
     /// starts); `QuiesceAll` calls it for every volume before any per-volume
     /// work, so a caller waiting on the driver's scan desk of a later volume
@@ -392,6 +392,7 @@ impl RemoteShared {
         cancel: Arc<dyn Fn() -> bool + Send + Sync>,
         clock: Arc<dyn Clock>,
         half: Arc<SwitchHalf>,
+        voldir: &std::path::Path,
     ) -> Self {
         Self {
             authority,
@@ -421,7 +422,7 @@ impl RemoteShared {
             status: Arc::new(StatusCell::new()),
             scan_desk: Arc::new(ScanDesk::new()),
             compare_desk: Arc::new(CompareDesk::new()),
-            marker: std::sync::OnceLock::new(),
+            marker: voldir.join(lunix_format::paths::local::state_gc_lost()),
             driver_cancel: Mutex::new(None),
             #[cfg(test)]
             test_joins: Mutex::new(Vec::new()),
@@ -460,23 +461,11 @@ impl RemoteShared {
         &self.compare_desk
     }
 
-    /// Tells the shared half where the lost-list marker is (once, at the
-    /// attach; a second call is ignored).
-    pub(super) fn set_marker_path(&self, voldir: &std::path::Path) {
-        // One attach builds one `RemoteShared`.
-        let _ = self
-            .marker
-            .set(voldir.join(lunix_format::paths::local::state_gc_lost()));
-    }
-
     /// True while the lost-list marker stands, read from the file itself (the
     /// status figure can be a second old). A marker whose state cannot be read
     /// stands: the answer fails closed.
     pub fn list_lost(&self) -> bool {
-        let Some(path) = self.marker.get() else {
-            return false;
-        };
-        match std::fs::symlink_metadata(path) {
+        match std::fs::symlink_metadata(&self.marker) {
             Ok(_) => true,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
             Err(e) => {

@@ -617,6 +617,14 @@ impl RepairSink for Fake {
         }
     }
 
+    fn withdraw(&self, obj: ObjectRef, gen: Gen) {
+        let key = key_str(obj);
+        let mut g = lock(&self.inner);
+        if g.repaired.get(&key) == Some(&gen) {
+            g.repaired.remove(&key);
+        }
+    }
+
     fn head_object(&self, obj: ObjectRef, not_before: Duration) -> ObjHead {
         let key = key_str(obj);
         let now = self.now();
@@ -667,6 +675,15 @@ impl AuthorityRead for Fake {
 
 impl Sender for Fake {
     fn submit(&self, key: &RemoteKey) -> std::result::Result<(), SubmitFail> {
+        // M17 A2c (P4): every DELETE of every kind (segment, pack, run, commit
+        // batch) reaches the reaper through here, and the tenure record is
+        // durable before the first one.
+        assert!(
+            lunix_iface::store::GcStateStore::backend_tenure(&self.store)
+                .expect("the tenure record reads"),
+            "a DELETE of {} was submitted before the tenure record",
+            key.as_str()
+        );
         let mut g = lock(&self.inner);
         if let Some(f) = g.submit_fail {
             return Err(f);

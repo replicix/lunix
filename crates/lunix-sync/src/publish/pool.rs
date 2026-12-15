@@ -258,8 +258,18 @@ fn repair_one(sh: &Shared, obj: ObjRef) -> Result<Step, Halt> {
     let check = Arc::clone(&lock(&sh.verify));
     match check.verify(obj) {
         Ok(()) => {}
-        Err(e) if e.kind() == ErrorKind::Io => return Ok(Step::Retry),
-        Err(_) => return Ok(lost(sh, key)),
+        // Only a copy that is gone or does not verify is lost (S4); a closed
+        // store, a busy one or an unsupported check says nothing about the
+        // copy: tried again, never a halt.
+        Err(e)
+            if matches!(
+                e.kind(),
+                ErrorKind::NotFound | ErrorKind::Corrupt | ErrorKind::Auth
+            ) =>
+        {
+            return Ok(lost(sh, key));
+        }
+        Err(_) => return Ok(Step::Retry),
     }
     let local = match sh.d.local.open(obj) {
         Ok(l) if l.len() == len => l,

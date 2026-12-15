@@ -4028,6 +4028,20 @@ impl Gc {
             return Err(Error::invalid("remote admit without a half"));
         }
         self.remote_record_tenure(view)?;
+        if let Some(st) = &mut self.remote {
+            if st.repairing.contains(&obj) && !st.asked.contains(&obj) {
+                // Only waiting for the not-before time, or for a HEAD: nothing was
+                // asked of the publisher, so no repair is pending and nothing
+                // could put the object back over the DELETE. The admit goes on
+                // (S1: without this a verdict that flips to Delete while the HEAD
+                // is still pending would be deferred for the rest of the tenure).
+                // A HEAD answer taken before this DELETE is never read after it:
+                // the publisher binds an answer to the not-before time it was
+                // asked under.
+                st.repairing.remove(&obj);
+                st.publish_counts();
+            }
+        }
         let Some(st) = &self.remote else {
             return Err(Error::invalid("remote admit without a half"));
         };
@@ -4417,7 +4431,7 @@ impl Gc {
             st.settled_at.entry(obj).or_insert(now);
             count_event(
                 st,
-                "gc: an object with an unsettled remote DELETE was found referenced; it stays listed",
+                "gc: an object whose remote DELETE may have landed (ambiguous, or held after a cancelled verdict) was found referenced; it stays listed",
             );
             known_sent = true;
         }

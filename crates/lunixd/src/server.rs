@@ -405,6 +405,9 @@ pub fn is_long_call(call: &lunix_iface::ctl::Request) -> bool {
         | Request::Detach(_)
         | Request::BackendAdd(_)
         | Request::VolumeImport(_) => true,
+        // A complete LIST and a HEAD per absent object behind a desk with no
+        // bound of its own: a long call like `gc --remote-scan` (S5).
+        Request::GcBucketCompare(_) => true,
         Request::Gc(g) => !g.dry_run,
         Request::Ping
         | Request::VolumeCreate(_)
@@ -414,7 +417,6 @@ pub fn is_long_call(call: &lunix_iface::ctl::Request) -> bool {
         | Request::Space(_)
         | Request::QuiesceAll
         | Request::GcStatus(_)
-        | Request::GcBucketCompare(_)
         | Request::BackendList(_)
         | Request::Mode(_) => false,
     }
@@ -444,6 +446,9 @@ pub fn reply_bound(
     let margin = cfg.call_timeout;
     let own = match call {
         Request::Gc(g) if !g.dry_run => return None,
+        // The compare runs as long as its LIST and HEADs do; the client's
+        // hang-up ends the wait (S5).
+        Request::GcBucketCompare(_) => return None,
         // The wait for a lease or a bucket, then the drain of a backlog the
         // reconcile may need (`detach_publish_timeout`, the attach's
         // `drain_bound`), then the margin.
@@ -470,7 +475,6 @@ pub fn reply_bound(
         | Request::Space(_)
         | Request::QuiesceAll
         | Request::GcStatus(_)
-        | Request::GcBucketCompare(_)
         | Request::BackendList(_)
         | Request::Mode(_) => return Some(margin),
     };
@@ -762,6 +766,7 @@ mod tests {
                 force: false,
             }),
             gc(false),
+            Request::GcBucketCompare(name()),
         ];
         for r in &long {
             assert!(is_long_call(r), "{r:?} is long");
@@ -888,6 +893,11 @@ mod tests {
         };
         assert_eq!(reply_bound(&gc(false), &c, &none), None);
         assert_eq!(reply_bound(&gc(true), &c, &none), Some(margin));
+        assert_eq!(
+            reply_bound(&Request::GcBucketCompare(name()), &c, &none),
+            None,
+            "the compare is a long call like a gc pass"
+        );
         assert_eq!(reply_bound(&Request::Ping, &c, &none), Some(margin));
         // Every call that is long has a bound, bar the gc pass.
         for r in [&attach(None), &add] {
