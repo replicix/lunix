@@ -1898,6 +1898,21 @@ impl lunix_iface::store::GcStateStore for CountingGc {
     fn store_condemned(&self, list: &lunix_format::gcfile::Condemned) -> lunix_iface::Result<()> {
         self.inner.store_condemned(list)
     }
+    fn list_lost(&self) -> lunix_iface::Result<bool> {
+        self.inner.list_lost()
+    }
+    fn mark_list_lost(&self) -> lunix_iface::Result<()> {
+        self.inner.mark_list_lost()
+    }
+    fn clear_list_lost(&self) -> lunix_iface::Result<()> {
+        self.inner.clear_list_lost()
+    }
+    fn backend_tenure(&self) -> lunix_iface::Result<bool> {
+        self.inner.backend_tenure()
+    }
+    fn mark_backend_tenure(&self) -> lunix_iface::Result<()> {
+        self.inner.mark_backend_tenure()
+    }
     fn put_evidence(&self, pass: u64, lines: &[u8]) -> lunix_iface::Result<()> {
         self.inner.put_evidence(pass, lines)
     }

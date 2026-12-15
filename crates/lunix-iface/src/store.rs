@@ -558,37 +558,29 @@ pub trait GcStateStore: Send + Sync {
     /// condemned list of an earlier life may have lost the record of a DELETE
     /// that landed. Existence is the whole state.
     ///
-    /// The default has no durable state and says `false`; every store that
-    /// keeps one (`LocalVolume`, the testkit's `MemStore`) overrides all five
-    /// marker methods, and the contract tests of those stores pin it. (The
-    /// methods are not required because test doubles in crates this change
-    /// does not own implement the trait.)
+    /// The five marker and tenure methods have **no default body**: a store
+    /// that forgot them must not compile, because a default that answers
+    /// "not lost" would fail open. A double that must never see the call
+    /// panics with a message naming it.
     ///
     /// # Errors
     /// An I/O error other than the marker being absent: the caller fails
     /// closed (reads it as lost) and never as "not lost".
-    fn list_lost(&self) -> Result<bool> {
-        Ok(false)
-    }
+    fn list_lost(&self) -> Result<bool>;
 
     /// Writes the lost-list marker durably (an empty file: tmp, fsync, rename,
-    /// dir fsync). Idempotent. See [`list_lost`](Self::list_lost) for the
-    /// default.
+    /// dir fsync). Idempotent.
     ///
     /// # Errors
     /// The write or a sync failed: the marker is not known to stand.
-    fn mark_list_lost(&self) -> Result<()> {
-        Ok(())
-    }
+    fn mark_list_lost(&self) -> Result<()>;
 
     /// Removes the lost-list marker durably (unlink, dir fsync). Only the
     /// clearing pass calls it. Idempotent.
     ///
     /// # Errors
     /// The unlink or the sync failed: the marker may still stand.
-    fn clear_list_lost(&self) -> Result<()> {
-        Ok(())
-    }
+    fn clear_list_lost(&self) -> Result<()>;
 
     /// True when the volume has had a backend tenure (`state/gc/tenure`): an
     /// absent condemned list is then a list that was lost, not one nothing was
@@ -597,18 +589,14 @@ pub trait GcStateStore: Send + Sync {
     ///
     /// # Errors
     /// As [`list_lost`](Self::list_lost).
-    fn backend_tenure(&self) -> Result<bool> {
-        Ok(false)
-    }
+    fn backend_tenure(&self) -> Result<bool>;
 
     /// Records the backend tenure durably, **before** the first remote GC
     /// pass of a tenure can admit a DELETE. Idempotent.
     ///
     /// # Errors
     /// The write or a sync failed: no remote GC pass may run.
-    fn mark_backend_tenure(&self) -> Result<()> {
-        Ok(())
-    }
+    fn mark_backend_tenure(&self) -> Result<()>;
 
     /// Writes `gc/<pass:016x>`: the pass's JSON `lines` wrapped as the frozen
     /// `{ver: 1, bytes}` body and sealed through the `MetaCodec`. Create-only
