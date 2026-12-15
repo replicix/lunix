@@ -256,8 +256,8 @@ The `lunix` exit code is the table above for a daemon error. Besides it: 0
 success; 1 also for a daemon that cannot be reached or a broken stream; 2 for a
 usage error; 10 when `detach --release` finished the detach but the lease was
 not released (`left_to_expire`, `fenced` or `held`, a CLI-side check of the
-`detached` body, no wire code); 10 also when a detach answered `not_durable` (always,
-with or without `--release`); 11 `still_running`. `lunixd ctl` exits with the
+`detached` body, no wire code); 12 when a detach that asked for the release (the default; not
+`--no-wait`) answered `not_durable`; 11 `still_running`. `lunixd ctl` exits with the
 code of the error. `fsck` and `doctor` have their own codes, see
 [cli.md](cli.md#exit-codes).
 

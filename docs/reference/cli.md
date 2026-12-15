@@ -35,7 +35,7 @@ environment, and no bucket credential is a CLI concept.
 | 9 | lease held by another host (`--wait`, or see `--steal`) |
 | 10 | `detach --release` did not release the lease: `left_to_expire`, `fenced` or `held` |
 | 11 | `still_running`: the daemon stopped waiting for a call, which goes on there (see `lunix status`) |
-| 12 | `detach` finished but the volume is not durable (`not_durable`: a referenced bucket object may be missing, or the condemned list was lost), with or without `--release`: keep the local copy |
+| 12 | `detach` finished but the volume is not durable (`not_durable`: a referenced bucket object may be missing, or the condemned list was lost), for a detach that asks for the release (not `--no-wait`): keep the local copy |
 
 Failures print `lunix: CLASS: MESSAGE` on stderr, then, for an attach, a
 `hint:` line when there is advice (`lease_held`, `bucket_unreachable`,
@@ -120,7 +120,7 @@ Prints `detached NAME` and, for a backend volume, one of: `lease released at
 commit N`; `the lease was left to expire (REASON; N not published)`; `the lease
 was fenced by another host`; `the lease is held by another host`; `not durable, the lease was not released
 (N repairs of referenced bucket objects pending, the condemned list was lost);
-keep the local copy` (exit 12 always, not only with `--release`; it is not the exit 10 of a lease left to expire: a referenced
+keep the local copy` (exit 12 for a detach that asks for the release, which is the default; a `--no-wait` detach leaves the lease to expire without this check and exits 10; exit 12 is not the exit 10 of a lease left to expire: a referenced
 object's bucket copy may be gone and this volume's local copy is the last one,
 so nothing may be destroyed or imported on the strength of this detach; retry
 the detach once `status` shows `gc repair` with nothing queued). Reasons:

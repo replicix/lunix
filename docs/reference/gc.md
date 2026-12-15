@@ -903,11 +903,16 @@ While the marker stands (`status` `gc list lost`):
 - the **dedup floor** refuses every hit into a segment of an earlier epoch,
   vouched or not, on the complete-index path and on the lazy one (a lazy index
   no longer refuses the open). The open refuses when the lease epoch is not
-  strictly above every id epoch the directory holds. Dedup is the only way a
-  new reference to an old segment is made; compaction outputs and new data go to
-  segments of the tenure's own epoch, and a map pack is never found by content
-  (a new map root can only keep pointing at a pack an older FULL names, which
-  the repair and the clearing pass cover);
+  strictly above every id epoch the directory holds. The floor stops a **new**
+  reference to an old segment by content (dedup). It does not stop every
+  reference: a pin or a retained FULL still names the old segments it always
+  named, and a new map root can keep pointing at a pack an older FULL names.
+  Those references rest on the repair rule and the clearing pass below (an
+  entry that stays listed until a HEAD, a repair, or the compare proves the
+  object on the bucket), not on the floor. Compaction outputs and new data go to
+  segments of the tenure's own epoch. Packs stay local and the compare covers
+  them; "a map pack is never found by content" is a property of the current
+  code, not of the floor;
 - no evictor starts (`status` `eviction` says the list cannot be trusted);
 - every object with a local file is distrusted, so a FULL that names one puts it
   back;
@@ -922,8 +927,16 @@ retries. It needs no index and no mark. Every local sealed object (segment, map
 pack, index run) must be accounted for: on the bucket at the local size in one
 **complete** LIST of `segments/`, `map/` and `index/`; or of this tenure's own
 epoch (the publisher uploads it); or covered by a standing list entry (the
-collector owns it); or put back by the publisher and confirmed. A LIST absence
-is confirmed by a HEAD first. A segment or pack the bucket lacks is asked of
+collector owns it **and** the LIST or a HEAD shows it on the bucket at the local
+size; an entry that covers an object the bucket lacks is a claim, not proof: it
+blocks the clear and the collector resolves it, since it HEADs every entry
+while the marker stands); or named only by a commit above the published tip
+(awaiting first publication); or put back by the publisher and confirmed. A
+LIST absence is confirmed by a HEAD first. A repair the publisher reports done
+for an object this pass's own HEAD found absent is never counted in that pass:
+it is asked again under a new generation and the next pass's LIST or HEAD is the
+proof. A compare ask for an object that is no longer missing (listed since, on
+the bucket now) is withdrawn. A segment or pack the bucket lacks is asked of
 the publisher (its whole-file check, a create-only PUT, a HEAD); one with no
 usable local copy is `lost`: publication stops with `ReferencedObjectLost` and
 the marker stays. An index run the bucket lacks waits for the FULL that names it
