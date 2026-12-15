@@ -512,7 +512,7 @@ fn unsupported_texts_are_verbatim() {
 #[test]
 fn unsupported_texts_name_what_they_refuse_and_fit_an_error() {
     use super::unsupported as u;
-    assert_eq!(u::ALL.len(), 10);
+    assert_eq!(u::ALL.len(), 9);
     for (lead, text) in u::ALL {
         assert!(!text.is_empty());
         assert!(text.starts_with(lead), "{text:?} must start with {lead:?}");
