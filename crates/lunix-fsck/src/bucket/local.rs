@@ -14,7 +14,7 @@ use lunix_sync::reap::keys::{classify, Kind};
 use super::evidence::Evidence;
 use super::listing::Listing;
 use super::orphans::Named;
-use super::{BucketOptions, LocalCopy, Out};
+use super::{BucketOptions, LocalCopy, LocalList, Out};
 use crate::code;
 use crate::report::Finding;
 
@@ -37,6 +37,9 @@ impl Attr {
 }
 
 /// The object a finding says is absent from the bucket, with its kind.
+///
+/// A pack the LIST holds is not absent whichever code names it: it failed
+/// its own checks (damage, not a deletion).
 fn absent(f: &Finding, attr: &Attr) -> Option<(Kind, ObjId)> {
     if f.code != code::BUCKET_MISSING_OBJECT && f.code != code::MAP_NODE_MISSING {
         return None;
@@ -45,9 +48,7 @@ fn absent(f: &Finding, attr: &Attr) -> Option<(Kind, ObjId)> {
     let id = ObjId::from_raw(p.raw).ok()?;
     match p.kind {
         Kind::Segment | Kind::Run if f.code == code::BUCKET_MISSING_OBJECT => Some((p.kind, id)),
-        Kind::Pack if f.code == code::MAP_NODE_MISSING && !attr.packs_listed.contains(&id) => {
-            Some((p.kind, id))
-        }
+        Kind::Pack if !attr.packs_listed.contains(&id) => Some((p.kind, id)),
         _ => None,
     }
 }
@@ -67,7 +68,12 @@ fn why(opts: &BucketOptions, attr: &Attr, id: ObjId) -> Option<&'static str> {
         Some("a gc/ evidence line says GC deleted it")
     } else if attr.evidence.condemned.contains(&id) {
         Some("GC condemned it and has not released it")
-    } else if opts.local.is_some() && opts.condemned.contains(&id) {
+    } else if opts
+        .local
+        .as_ref()
+        .is_some_and(|c| c.list == LocalList::Decoded)
+        && opts.condemned.contains(&id)
+    {
         Some("the local condemned list holds it")
     } else {
         None
@@ -184,4 +190,50 @@ pub(super) fn list_lost(copy: &LocalCopy) -> Option<Finding> {
             if copy.tenure { "stands" } else { "is absent" },
         ),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn id(n: u64) -> ObjId {
+        ObjId::new(0, n).expect("id")
+    }
+
+    fn attr(listed: &[ObjId]) -> Attr {
+        Attr {
+            evidence: Evidence::default(),
+            packs_listed: listed.iter().copied().collect(),
+        }
+    }
+
+    fn finding(code: &'static str, object: String) -> Finding {
+        Finding::new(code, object, "named by a retained root")
+    }
+
+    #[test]
+    fn an_absent_pack_is_attributable_under_either_code() {
+        for c in [code::MAP_NODE_MISSING, code::BUCKET_MISSING_OBJECT] {
+            let f = finding(c, paths::map_pack(id(7)));
+            assert_eq!(absent(&f, &attr(&[])), Some((Kind::Pack, id(7))), "{c}");
+        }
+    }
+
+    #[test]
+    fn a_listed_pack_is_never_absent_whichever_code_names_it() {
+        for c in [code::MAP_NODE_MISSING, code::BUCKET_MISSING_OBJECT] {
+            let f = finding(c, paths::map_pack(id(7)));
+            assert_eq!(absent(&f, &attr(&[id(7)])), None, "{c}");
+        }
+    }
+
+    #[test]
+    fn segments_and_runs_are_attributable_only_under_bucket_missing_object() {
+        for object in [paths::segment(id(3)), paths::index_run(id(4))] {
+            let f = finding(code::BUCKET_MISSING_OBJECT, object.clone());
+            assert!(absent(&f, &attr(&[])).is_some(), "{object}");
+            let f = finding(code::MAP_NODE_MISSING, object.clone());
+            assert_eq!(absent(&f, &attr(&[])), None, "{object}");
+        }
+    }
 }

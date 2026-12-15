@@ -93,7 +93,9 @@ use lunix_format::local::{LocalPinsFile, Pin, RollbackFloor};
 use lunix_format::paths::local as lpath;
 use lunix_format::volume::VolumeDescriptor;
 use lunix_format::{ObjId, TimeMs, VolumeUuid};
+use lunix_iface::store::CondemnedState;
 use lunix_s3::Backend;
+use lunix_store::LocalVolume;
 use lunix_sync::chain::MAX_CLAIM_ROUNDS;
 
 use crate::code;
@@ -117,28 +119,29 @@ pub enum LocalList {
 #[derive(Clone, Debug)]
 pub struct LocalCopy {
     /// The local volume directory.
-    pub dir: PathBuf,
+    pub(crate) dir: PathBuf,
     /// The condemned list.
-    pub list: LocalList,
+    pub(crate) list: LocalList,
     /// `state/gc/lost` stands.
-    pub lost_marker: bool,
+    pub(crate) lost_marker: bool,
     /// `state/gc/tenure` stands (the volume has had a backend tenure).
-    pub tenure: bool,
+    pub(crate) tenure: bool,
 }
 
 impl LocalCopy {
-    /// Whether the record of an earlier DELETE may be gone: the list does not
-    /// decode, the marker stands, or the list is absent after a tenure.
-    pub fn list_lost(&self) -> bool {
-        self.lost_marker || self.list_unreadable()
-    }
-
-    fn list_unreadable(&self) -> bool {
-        match &self.list {
-            LocalList::Undecodable(_) => true,
-            LocalList::Absent => self.tenure,
-            LocalList::Decoded => false,
-        }
+    /// Whether the record of an earlier DELETE may be gone: the one rule the
+    /// daemon applies (`LocalVolume::condemned_list_lost`), not a copy of it.
+    pub(crate) fn list_lost(&self) -> bool {
+        let shape = match &self.list {
+            LocalList::Absent => CondemnedState::Absent,
+            LocalList::Undecodable(_) => CondemnedState::Invalid,
+            // The rule looks at the shape of the file, not at its entries.
+            LocalList::Decoded => CondemnedState::List(Condemned {
+                body_ver: 1,
+                body: Vec::new(),
+            }),
+        };
+        LocalVolume::condemned_list_lost(self.lost_marker, self.tenure, &shape)
     }
 
     /// Whether the local file `rel` (a path relative to the volume
@@ -409,6 +412,10 @@ fn pass(cx: &Ctx<'_>, scan: Scan<'_>) -> Pass {
             );
         }
         attr = local::Attr::of(ev, listing);
+    } else {
+        out.uncovered.push(
+            "a lost object is not attributed to the owner's GC: this pass has no LIST".to_owned(),
+        );
     }
     Pass {
         out,

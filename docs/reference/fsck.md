@@ -145,15 +145,22 @@ With `--local-dir`:
   message says so. When the list is lost (below), the message names `gc_list_lost` instead.
 - `gc_list_lost` (warning): the condemned list does not decode, or is absent while
   `state/gc/tenure` stands, or `state/gc/lost` stands: the record of an earlier DELETE may be gone.
+  The rule is the daemon's own (`LocalVolume::condemned_list_lost` in `lunix-store`, used by the
+  store when it replaces the list and by fsck), not a second copy: a list the daemon drained is an
+  empty file it keeps, which is not lost, even after a tenure.
 - `bucket_size_differs_local` (error): a listed segment, map pack or index run a retained root
   names has another size in the bucket than the sealed local file (objects are write-once).
 
 ### Policy for harness cells
 
-A cell accepts "no errors; allowed warning codes listed", not "exit 0". The warning
-`bucket_orphan` (the leak of the deferred remote-GC absence driver) and `gc_list_lost` are the
-codes a cell may list; any error finding, or a warning outside its list, fails the cell. The exit
-codes themselves are unchanged (0 clean, 1 warnings only, 2 at least one error).
+A cell accepts "no errors; allowed warning codes listed", not "exit 0". The allowed list is per
+cell and opt-in; there is no global allowance. `bucket_orphan` (the leak of the deferred remote-GC
+absence driver) may be listed by any cell that runs GC. `gc_list_lost` may be listed only by a
+cell that injects list loss (a corrupted or removed condemned list, a standing marker).
+`bucket_live_race` and `bucket_evidence` are never listed: a cell that deliberately runs fsck
+against a live GC is a separate spec decision. Any error finding, or a warning outside the cell's
+list, fails the cell. The exit codes themselves are unchanged (0 clean, 1 warnings only, 2 at
+least one error).
 
 ### A live volume
 

@@ -46,7 +46,7 @@ pub(super) fn check(cx: &Ctx<'_>, chain: &Chain, listing: &Listing, out: &mut Ou
             code::BUCKET_MISSING_OBJECT,
             lunix_format::paths::index_run(id),
             format!(
-                "retained FULL {} names this index run; the bucket does not hold it",
+                "this index run is named by retained FULL {}; the bucket does not hold it",
                 seq.0
             ),
         ));

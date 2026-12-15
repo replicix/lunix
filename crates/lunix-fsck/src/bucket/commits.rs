@@ -399,8 +399,9 @@ pub(super) fn load(cx: &Ctx<'_>, out: &mut Out) -> Option<Chain> {
         }
         take(seq, &c);
     }
-    // The commits of the window come oldest first: the newest FULL's runs
-    // are named first below.
+    // The commits of the window come oldest first: the sort puts the runs of
+    // the newest of the older FULLs first, so a run several FULLs name is
+    // reported under the newest of them.
     older_runs.sort_by_key(|(seq, _)| std::cmp::Reverse(seq.0));
     Some(Chain {
         tip_seq: v.tip.seq,
