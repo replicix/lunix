@@ -1478,22 +1478,31 @@ impl Local {
 /// the index runs of the local index. Nothing is read from an index entry or a
 /// mark: this needs none (M4).
 fn local_objects(c: &Ctx) -> Result<Vec<Local>, Error> {
+    local_objects_of(&c.store, &*c.index)
+}
+
+/// [`local_objects`] over the two stores it reads (a test passes a plain
+/// volume).
+fn local_objects_of(
+    store: &(impl SegmentStore + PackRead),
+    index: &impl ChunkIndex,
+) -> Result<Vec<Local>, Error> {
     let mut out = Vec::new();
-    for s in SegmentStore::list_local(&c.store)? {
+    for s in SegmentStore::list_local(store)? {
         out.push(Local {
             obj: ObjectRef::Segment(s.seg),
             id: s.seg,
             size: s.size_bytes,
         });
     }
-    for p in PackRead::list_packs(&c.store)? {
+    for p in PackRead::list_packs(store)? {
         out.push(Local {
             obj: ObjectRef::Pack(p.pack),
             id: p.pack,
             size: p.size_bytes,
         });
     }
-    for r in c.index.all_runs()? {
+    for r in index.all_runs()? {
         out.push(Local {
             obj: ObjectRef::Run(r.id),
             id: r.id,
@@ -1528,6 +1537,81 @@ impl Ctx {
         }
         let _ = name;
         Ok(())
+    }
+}
+
+/// The classification of the compare: for each local sealed object, on the
+/// bucket at its size (the LIST, else a HEAD), covered by a standing list
+/// entry, of this tenure's epoch, or not found. A LIST absence is confirmed by
+/// a HEAD before anything is asked of the publisher (a listing can lag): only
+/// a HEAD that says absent or another size makes an object `missing`; a HEAD
+/// error concludes nothing and leaves it unaccounted. Counts go to `out`.
+fn account(
+    local: &[Local],
+    inv: &ObjectInventory,
+    listed: &std::collections::BTreeSet<ObjectRef>,
+    epoch: u64,
+    head: &dyn Fn(&Local) -> Result<Option<u64>, Error>,
+    volume: &str,
+    out: &mut BucketCompare,
+) -> Vec<Local> {
+    let mut absent: Vec<Local> = Vec::new();
+    for o in local {
+        if o.listed_size(inv) == Some(o.size) {
+            out.on_bucket += 1;
+        } else if listed.contains(&o.obj) {
+            out.listed += 1;
+        } else if o.id.epoch() == epoch {
+            out.this_tenure += 1;
+        } else {
+            absent.push(*o);
+        }
+    }
+    let mut missing: Vec<Local> = Vec::new();
+    for o in absent {
+        match head(&o) {
+            Ok(Some(n)) if n == o.size => out.on_bucket += 1,
+            // Absent, or another size under the id: the repair decides.
+            Ok(_) => missing.push(o),
+            Err(e) => {
+                tracing::warn!(volume, obj = ?o.obj, error = %e, "the compare's HEAD failed: the object stays unaccounted");
+                out.unaccounted += 1;
+            }
+        }
+    }
+    missing
+}
+
+/// Objects missing from the bucket, confirmed by HEAD, with no marker
+/// standing are an out-of-band loss: the compare writes the marker.
+fn marks_loss(stands: bool, missing: &[Local]) -> bool {
+    !stands && !missing.is_empty()
+}
+
+/// Asks the publisher to put back each segment or map pack of `missing`; an
+/// index run waits for the FULL that names it again.
+fn ask_repairs(
+    missing: &[Local],
+    repair: Option<&dyn lunix_gc::remote::ports::RepairSink>,
+    not_before: Duration,
+    out: &mut BucketCompare,
+) {
+    for o in missing {
+        let answer = match (o.obj, repair) {
+            (ObjectRef::Segment(_) | ObjectRef::Pack(_), Some(r)) => {
+                r.repair(o.obj, COMPARE_GEN, not_before)
+            }
+            (ObjectRef::Segment(_) | ObjectRef::Pack(_), None) => RepairAnswer::Pending,
+            (ObjectRef::Run(_) | ObjectRef::Commit(_), _) => {
+                out.unaccounted += 1;
+                continue;
+            }
+        };
+        match answer {
+            RepairAnswer::Done => out.repaired += 1,
+            RepairAnswer::Pending => out.repairing += 1,
+            RepairAnswer::Lost => out.lost += 1,
+        }
     }
 }
 
@@ -1573,45 +1657,33 @@ fn compare(c: &Ctx, started: Duration, clear: bool) -> Result<BucketCompare, Sto
     let local = local_objects(c).map_err(failed("compare"))?;
     let listed = listed_objects(c).map_err(failed("compare"))?;
     out.local = u64::try_from(local.len()).unwrap_or(u64::MAX);
-    // 1. what the LIST, the list and the epoch account for.
-    let mut absent: Vec<Local> = Vec::new();
-    for o in &local {
-        if o.listed_size(&inv) == Some(o.size) {
-            out.on_bucket += 1;
-        } else if listed.contains(&o.obj) {
-            out.listed += 1;
-        } else if o.id.epoch() == epoch {
-            out.this_tenure += 1;
-        } else {
-            absent.push(*o);
-        }
-    }
-    // 2. A LIST absence is confirmed by a HEAD (a listing can lag, and a
-    // HEAD error concludes nothing).
-    let heads = {
-        let (r, work) = (reader.clone(), absent.clone());
+    // 1-2. what the LIST, the list, the epoch and a HEAD account for. The
+    // HEADs are bucket calls: the whole step runs on a helper.
+    let (counted, missing) = {
+        let (r, volume, inv, local, listed) =
+            (reader.clone(), c.name.clone(), inv, local.clone(), listed);
         sliced(c, "compare-head", move || {
-            work.iter()
-                .map(|o| o.key().and_then(|k| r.head(&k)))
-                .collect::<Vec<_>>()
+            let mut counted = BucketCompare::default();
+            let missing = account(
+                &local,
+                &inv,
+                &listed,
+                epoch,
+                &|o| o.key().and_then(|k| r.head(&k)),
+                &volume,
+                &mut counted,
+            );
+            (counted, missing)
         })?
     };
-    let mut missing: Vec<Local> = Vec::new();
-    for (o, h) in absent.iter().zip(heads) {
-        match h {
-            Ok(Some(n)) if n == o.size => out.on_bucket += 1,
-            // Absent, or another size under the id: the repair decides.
-            Ok(_) => missing.push(*o),
-            Err(e) => {
-                tracing::warn!(volume = %c.name, obj = ?o.obj, error = %e, "the compare's HEAD failed: the object stays unaccounted");
-                out.unaccounted += 1;
-            }
-        }
-    }
+    out.on_bucket = counted.on_bucket;
+    out.this_tenure = counted.this_tenure;
+    out.listed = counted.listed;
+    out.unaccounted = counted.unaccounted;
     // 3. what the bucket lacks: an out-of-band loss with no marker is the
     // marker's own trigger.
     let mut stands = c.store.list_lost().map_err(failed("compare"))?;
-    if !stands && !missing.is_empty() {
+    if marks_loss(stands, &missing) {
         c.store.mark_list_lost().map_err(failed("compare"))?;
         c.index
             .set_dedup_floor_epoch(epoch)
@@ -1629,23 +1701,7 @@ fn compare(c: &Ctx, started: Duration, clear: bool) -> Result<BucketCompare, Sto
             serde_json::json!({"missing": u64::try_from(missing.len()).unwrap_or(u64::MAX)}),
         );
     }
-    for o in &missing {
-        let answer = match (o.obj, &c.repair) {
-            (ObjectRef::Segment(_) | ObjectRef::Pack(_), Some(r)) => {
-                r.repair(o.obj, COMPARE_GEN, not_before)
-            }
-            (ObjectRef::Segment(_) | ObjectRef::Pack(_), None) => RepairAnswer::Pending,
-            (ObjectRef::Run(_) | ObjectRef::Commit(_), _) => {
-                out.unaccounted += 1;
-                continue;
-            }
-        };
-        match answer {
-            RepairAnswer::Done => out.repaired += 1,
-            RepairAnswer::Pending => out.repairing += 1,
-            RepairAnswer::Lost => out.lost += 1,
-        }
-    }
+    ask_repairs(&missing, c.repair.as_deref(), not_before, &mut out);
     // 4. Clear.
     let drained = c.half.stats().repairs_pending == 0;
     let accounted = out.unaccounted == 0 && out.repairing == 0 && out.lost == 0;
@@ -1856,3 +1912,7 @@ pub(super) fn start_remote_gc(
 #[cfg(all(test, feature = "testsupport"))]
 #[path = "remotegc_tests.rs"]
 mod tests;
+
+#[cfg(all(test, feature = "testsupport"))]
+#[path = "clearing_tests.rs"]
+mod clearing_tests;

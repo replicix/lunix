@@ -179,6 +179,22 @@ fn distrust_restart(mode: CryptoMode, corrupt: bool) {
         bucket.image().objects().any(|(k, _)| k == key),
         "the run the FULL names is on the bucket"
     );
+    let marker = tv.voldir.join("state/gc/lost");
+    if corrupt {
+        // The damaged list set the marker at the attach (design M6); a detach
+        // before the clearing pass is NotDurable (stack_bucket_lost covers
+        // that answer), so wait for the pass and then expect a clean release.
+        let t0 = std::time::Instant::now();
+        while marker.exists() {
+            assert!(
+                t0.elapsed() < Duration::from_secs(120),
+                "the clearing pass did not remove state/gc/lost"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    } else {
+        assert!(!marker.exists(), "a decodable list sets no marker");
+    }
     let body = detach_release(b);
     assert!(matches!(body, DetachBody::Released { .. }), "{body:?}");
 }
