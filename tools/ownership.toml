@@ -1771,4 +1771,19 @@ paths = [
   "crates/lunix-cli/src/error.rs",
   "crates/lunix-cli/tests/help.rs",
   "crates/lunix-cli/tests/snapshots/**",
+  # Lead grant 5, run A2b: required GcStateStore/ChunkIndex methods in every
+  # double, the distrust stack test, the clearing-pass tests.
+  "crates/lunixd/tests/stack_bucket_distrust.rs",
+  "crates/lunix-engine/tests/common/mod.rs",
+  "crates/lunix-engine/tests/import_recover.rs",
+  "crates/lunix-engine/tests/reflag_at_open.rs",
+  "crates/lunix-gc/src/mark.rs",
+  "crates/lunix-gc/src/tests/scale.rs",
+  "crates/lunix-gc/src/tests/scenarios.rs",
+  "crates/lunix-gc/src/tests/sim.rs",
+  "crates/lunix-gc/tests/remote_common/index_double.rs",
+  "crates/lunix-iface/tests/trivial/index.rs",
+  "crates/lunix-iface/tests/trivial/store.rs",
+  "crates/lunix-sync/tests/import_warm.rs",
+  "crates/lunixd/src/stack/clearing_tests.rs",
 ]
