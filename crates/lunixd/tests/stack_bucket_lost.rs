@@ -347,6 +347,21 @@ fn invalid_list_marks_the_evictor_stays_out_until_it_clears() {
     assert!(matches!(body, DetachBody::Released { .. }), "{body:?}");
 }
 
+/// The marker alone (the list decodes, or is absent) keeps the evictor out:
+/// the list proves nothing about the DELETEs of an earlier life.
+#[test]
+fn a_marker_alone_keeps_the_evictor_out() {
+    let w = world("a2-marker-only", 0xa34);
+    std::fs::write(w.voldir().join("state/gc/lost"), b"").expect("the marker");
+    let a = w.tenure(|r| r.half_hooks.disabled = true);
+    assert_eq!(
+        backend_status(&a.stack).expect("status").eviction,
+        EvictionStatus::NoEvictorCondemnedList
+    );
+    assert!(w.marker(), "and it stands: no driver ran");
+    let _ = detach_release(a);
+}
+
 /// Absent after a backend tenure is lost (M3); a fresh volume's absent list is
 /// not.
 #[test]
@@ -567,6 +582,12 @@ fn a_list_absence_is_confirmed_by_a_head() {
         w.host.store().calls(OpKind::Put, "segments/"),
         puts_before,
         "the HEAD found it: nothing was put back"
+    );
+    let c = compare_ok(&a);
+    assert_eq!(
+        (c.repaired, c.repairing, c.lost, c.on_bucket),
+        (0, 0, 0, c.local),
+        "the HEAD accounted for it: nothing was asked of the publisher: {c:?}"
     );
     let _ = detach_release(a);
 }
