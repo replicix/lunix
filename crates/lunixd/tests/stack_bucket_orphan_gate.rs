@@ -1719,6 +1719,16 @@ fn daemon_tenure(
                 _ => false,
             }
     });
+    // M17 A2c (P4): the daemon's collector recorded the backend tenure before
+    // the reaper's first DELETE reached the op log (the order itself is
+    // pinned in `lunix-gc`'s `remote_repair`: its sender asserts the record at
+    // every submit, for every kind of object).
+    if d_deleted {
+        assert!(
+            dir.join("state/gc/tenure").exists(),
+            "{me}: the bucket saw a DELETE but no tenure record stands"
+        );
+    }
     let report = HostReport {
         host: me,
         via: Some(HalfBuilder::Daemon),

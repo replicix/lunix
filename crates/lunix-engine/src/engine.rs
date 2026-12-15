@@ -652,6 +652,16 @@ impl Engine {
                 "the condemned list is lost: it is treated as such and the next mark rebuilds it"
             );
         }
+        if lost && !on_backend && (tenure || marker) {
+            // P5: a local open (epoch 0) of a volume whose backend life left a
+            // lost list sets neither the flags nor the floor, so it could dedup
+            // into a segment whose DELETE landed. No such open exists in the
+            // daemon (a volume with a backend is always opened under a
+            // lease); refused, not guessed.
+            return Err(OpenError::Store(lunix_iface::Error::Refused {
+                why: "the condemned list of a volume with a backend life is lost: it is opened under a lease only",
+            }));
+        }
         if lost && on_backend {
             // R2 (i), read before the recovery allocates anything of this epoch.
             let mut seen: u64 = 0;
@@ -672,6 +682,9 @@ impl Engine {
         }
         if lost && (on_backend || tenure) && !marker {
             deps.gc_state.mark_list_lost()?;
+            // The engine hook is a test seam for stores that have no process
+            // crash point of their own (the testkit's); the daemon's engine
+            // has no hooks, so there the point is the store's, hit once.
             points.hit("gc.lost.after_marker")?;
         }
         let rec = recover(&cfg, &deps, &points)?;

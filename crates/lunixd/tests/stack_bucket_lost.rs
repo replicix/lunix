@@ -31,6 +31,8 @@ use lunix_format::{paths, CryptoMode, SegId};
 use lunix_iface::clock::{Clock, SystemClock};
 use lunix_iface::crypto::CommitCodec;
 use lunix_iface::ctl::{BucketCompare, DetachBody, EvictionStatus};
+use lunix_iface::gc::GcControl;
+use lunix_iface::index::ChunkIndex;
 use lunix_iface::store::{CommitStore, SegmentStore};
 use lunix_s3fault::{Calls, Fault, OpKind};
 use lunix_sync::backendadd::AddConfig;
@@ -440,7 +442,13 @@ fn the_clearing_pass_repairs_a_missing_object_with_a_local_copy_then_clears() {
         Some(usize::try_from(local).expect("size")),
         "at the local size"
     );
-    wait_for("the marker is cleared", 120, || !w.marker());
+    // The collector owns an entry the lost list's flags made: its passes
+    // unlist it once the publisher put it back, and only then does the
+    // compare clear the marker (a quiet volume runs no pass of its own).
+    wait_for("the marker is cleared", 180, || {
+        a.stack.engine.run_pass(false).expect("a pass on request");
+        !w.marker()
+    });
     w.assert_bucket_holds_every_local_segment(&a.stack);
     wait_no_repairs(&a);
     let body = detach_release(a);
@@ -602,20 +610,31 @@ fn a_kill_at_the_clearing_points_repeats_or_finds_it_clean() {
     ] {
         let w = world("a2-kill", 0xa32);
         w.lose_the_list();
+        let hits: Arc<std::sync::Mutex<Vec<&'static str>>> = Arc::default();
+        let seen = Arc::clone(&hits);
         let a = w.tenure(|r| {
-            r.half_hooks.lost_stop = Some(Arc::new(move |name| name == point));
+            r.half_hooks.lost_stop = Some(Arc::new(move |name| {
+                if name == point {
+                    seen.lock().expect("hits").push(name);
+                    return true;
+                }
+                false
+            }));
         });
         // The driver stopped at the point, as a kill would.
+        // The marker's state alone could be reached with the hook never
+        // called (no pass ran): the recorded hit proves the driver reached
+        // the point.
         wait_for("the driver reached the point", 180, || {
-            w.marker() == stands_after && {
-                // `after_clear` is reached only once the marker is gone;
-                // `before_clear` only once the pass is ready to remove it.
-                std::thread::sleep(Duration::from_millis(500));
-                true
-            }
+            !hits.lock().expect("hits").is_empty()
         });
-        std::thread::sleep(Duration::from_secs(5));
+        std::thread::sleep(Duration::from_secs(3));
         assert_eq!(w.marker(), stands_after, "{point}");
+        assert_eq!(
+            hits.lock().expect("hits").as_slice(),
+            [point],
+            "{point}: the driver stopped at the point, once"
+        );
         // The volume is closed as after a kill (no clean detach is asked of it).
         let body = detach_release(a);
         if stands_after {
@@ -683,6 +702,163 @@ fn a_lost_list_never_dedups_into_a_deleted_pre_tenure_segment() {
         assert!(w.on_bucket(*s).is_some(), "{s:?} is on the bucket");
     }
     assert!(after > before, "new local segments");
+    assert!(w.on_bucket(w.seg).is_none(), "the deleted one stays gone");
+    let _ = detach_release(a);
+}
+
+// -------------------------------------------------------------- A2c fixes
+
+/// The condemned list names the segment (the collector adopted the flag).
+fn list_names(a: &BackendAttached, seg: SegId) -> bool {
+    use lunix_gc::{CondemnedList, ObjectRef};
+    use lunix_iface::store::{CondemnedState, GcStateStore};
+    match a.stack.store.condemned_state().expect("state") {
+        CondemnedState::List(f) => CondemnedList::from_file(&f)
+            .is_some_and(|l| l.entries.contains_key(&ObjectRef::Segment(seg))),
+        _ => false,
+    }
+}
+
+/// M1 (a), the quiet-volume scenario: a lost tenure with a complete index, a
+/// segment whose DELETE landed in an earlier life, and one cut: the collector
+/// adopts every flag as an entry and stores the list, so the segment is
+/// listed. Then no further pass. Listed is a claim, not proof: after the
+/// not-before time the compare finds the bucket lacking the segment, so the
+/// marker stands, nothing is asked of the publisher (the collector owns it)
+/// and the detach is `NotDurable`. The next tenure's passes repair it, the
+/// compare clears the marker, and the detach is `Released`.
+///
+/// Mutation: count a listed object before the LIST/HEAD proof (the old
+/// `else if listed.contains` order) and the marker clears with the object
+/// missing.
+#[test]
+fn a_listed_object_the_bucket_lacks_keeps_the_marker_until_it_is_repaired() {
+    let w = world("a2c-listed", 0xa2c1);
+    w.delete(w.seg);
+    w.lose_the_list();
+    let a = w.tenure(|_| {});
+    assert!(w.marker());
+    wait_for("the remote half is adopted", 60, || {
+        a.stack
+            .remote
+            .as_ref()
+            .expect("a remote part")
+            .shared()
+            .half()
+            .is_adopted()
+    });
+    // The one pass: it adopts the flags as entries and stores the list.
+    let t0 = Instant::now();
+    while !list_names(&a, w.seg) {
+        assert!(
+            t0.elapsed() < Duration::from_secs(120),
+            "the list never named the segment"
+        );
+        a.stack.engine.run_pass(false).expect("a pass on request");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    // Past the not-before time, with no further pass.
+    let t0 = Instant::now();
+    let c = loop {
+        let c = compare_ok(&a);
+        if c.not_before_ms.is_none() {
+            break c;
+        }
+        assert!(
+            t0.elapsed() < Duration::from_secs(180),
+            "the not-before time never passed"
+        );
+        std::thread::sleep(Duration::from_millis(200));
+    };
+    assert!(c.complete, "{c:?}");
+    assert!(c.listed >= 1, "the entry covers the missing segment: {c:?}");
+    assert!(c.unaccounted >= 1, "and blocks the clear: {c:?}");
+    assert_eq!(
+        (c.cleared, c.repairing, c.repaired, c.lost),
+        (false, 0, 0, 0),
+        "{c:?}"
+    );
+    // The driver's own clearing passes ran meanwhile (every poll once due).
+    std::thread::sleep(Duration::from_secs(3));
+    assert!(
+        w.marker(),
+        "the marker stands: the object is not on the bucket"
+    );
+    assert!(
+        w.on_bucket(w.seg).is_none(),
+        "nothing was put back: the collector owns the entry"
+    );
+    match detach_release(a) {
+        DetachBody::NotDurable {
+            list_lost: true, ..
+        } => {}
+        other => panic!("the marker stands, so not clean: {other:?}"),
+    }
+    // The next tenure: the collector's passes head the entry, ask the
+    // publisher, unlist; the compare then clears.
+    let b = w.reclaim();
+    let t0 = Instant::now();
+    while !(w.on_bucket(w.seg).is_some() && !w.marker()) {
+        assert!(
+            t0.elapsed() < Duration::from_secs(300),
+            "no repair: on bucket {:?}, marker {}",
+            w.on_bucket(w.seg),
+            w.marker()
+        );
+        b.stack.engine.run_pass(false).expect("a pass on request");
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    w.assert_bucket_holds_every_local_segment(&b.stack);
+    wait_no_repairs(&b);
+    let body = detach_release(b);
+    assert!(matches!(body, DetachBody::Released { .. }), "{body:?}");
+}
+
+/// M2: the daemon's real index gets the floor at the open of a lost-list
+/// tenure (`dedup_floor_epoch == lease_epoch`), and the floor refuses what no
+/// flag does: a vouched hit in a pre-tenure segment whose DELETE landed, after
+/// the flags are cleared (an un-condemn within the tenure clears one).
+/// Mutation: the engine does not set the floor (the chunks dedup into the
+/// deleted segment and no new segment is written).
+#[test]
+fn the_real_index_gets_the_floor_and_refuses_a_vouched_pre_tenure_hit() {
+    let w = world("a2c-floor", 0xa2c2);
+    w.delete(w.seg);
+    w.lose_the_list();
+    let a = w.tenure(|r| r.half_hooks.disabled = true);
+    assert_eq!(
+        a.stack.index.dedup_floor_epoch(),
+        a.lease_epoch,
+        "the daemon's own index has the floor"
+    );
+    let all: Vec<SegId> = SegmentStore::list_local(&a.stack.store)
+        .expect("local segments")
+        .into_iter()
+        .map(|s| s.seg)
+        .collect();
+    assert!(all.contains(&w.seg), "the deleted segment is still local");
+    // Every flag is cleared and every segment vouched, as a complete mark and
+    // an un-condemn would leave it: only the floor stands in the way.
+    a.stack
+        .index
+        .unmark_condemned_all(&all)
+        .expect("the flags are cleared");
+    a.stack
+        .index
+        .vouch_for_dedup(a.stack.index.dedup_scope(), &all);
+    let mut oracle = Oracle::new(SIZE, CS, 0xa2c2);
+    write_some(&a.stack, &mut oracle, 60);
+    a.stack.engine.commit_now(true).expect("a cut");
+    let new = newest_new_segments(&a.stack);
+    wait_published(&a.stack);
+    assert!(!new.is_empty(), "the chunks were written again");
+    assert!(
+        new.iter().all(|s| s.epoch() == a.lease_epoch),
+        "into segments of this tenure: {new:?}"
+    );
+    for s in &new {
+        assert!(w.on_bucket(*s).is_some(), "{s:?} is on the bucket");
+    }
     assert!(w.on_bucket(w.seg).is_none(), "the deleted one stays gone");
     let _ = detach_release(a);
 }

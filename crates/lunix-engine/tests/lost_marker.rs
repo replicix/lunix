@@ -329,20 +329,49 @@ fn unreadable_list_fails_the_open_not_the_marker() {
     assert!(!store.list_lost().expect("marker"));
 }
 
-/// Flagging every segment does not depend on the list's cap: the set of
-/// segments is as large as the index's, whatever a list could hold.
+/// Flagging every segment does not go through the condemned list (whose body
+/// is capped at `CONDEMNED_MAX_BODY`): the open flags each distinct indexed
+/// segment itself, and writes no list. Over a volume of several segments, the
+/// real open flags them all and the list file stays what it was (unusable,
+/// nothing written). Mutation: build the flags from a `CondemnedList` (the
+/// list is then written, or the set is truncated at its cap).
 #[test]
-fn flag_all_at_condemned_max_body() {
-    let n = u64::from(lunix_gc::condemned::MAX_ENTRIES) + 1;
-    let ids: Vec<SegId> = (1..=n)
-        .map(|c| lunix_format::ObjId::new(0, c).expect("id"))
-        .collect();
-    assert_eq!(ids.len() as u64, n);
-    let set: std::collections::BTreeSet<SegId> = ids.iter().copied().collect();
-    assert_eq!(
-        set.len() as u64,
-        n,
-        "one entry per segment beyond what a list can hold"
+fn flag_all_does_not_go_through_the_list() {
+    // A segment target below a chunk: every chunk is a segment of its own.
+    let mut v = Vol::create_sized(
+        CS,
+        64,
+        2,
+        JournalMode::Mixed(13),
+        lunix_testkit::PlainCodec::new(),
+        lunix_format::IdLen::Sixteen,
+        1,
+    );
+    let mut r = v.open().map_err(|e| e.0).expect("open");
+    for i in 0..6u64 {
+        let data = pattern(i + 1, CS as usize);
+        assert!(r.write(0, i * u64::from(CS), &data, false).is_ok());
+    }
+    assert!(r.flush(0).is_ok());
+    r.engine.commit_now(true).expect("commit");
+    let mut segs = std::collections::BTreeSet::new();
+    r.index
+        .iter_entries(&mut |e| {
+            segs.insert(e.hint.seg);
+        })
+        .expect("entries");
+    let p = r.stop();
+    v.absorb(p, 2);
+    assert!(segs.len() >= 3, "several segments are indexed: {segs:?}");
+    on_backend(&mut v, 1);
+    let (res, index, store) = open(&v, File::Invalid);
+    let _engine = res.expect("the open succeeds");
+    let flagged: std::collections::BTreeSet<SegId> =
+        index.condemned().expect("condemned").into_iter().collect();
+    assert_eq!(flagged, segs, "every distinct indexed segment is flagged");
+    assert!(
+        store.load_condemned().expect("list").is_none(),
+        "no list was written by the flagging"
     );
 }
 
@@ -524,4 +553,39 @@ fn the_test_volume_holds_epoch_zero_segments() {
     let local = SegmentStore::list_local(&store).expect("list");
     assert!(!local.is_empty());
     assert!(local.iter().all(|s| s.seg.epoch() == 0));
+}
+
+/// P5: a local open (epoch 0) of a volume whose backend life left a lost list
+/// is refused: it would set neither the flags nor the floor. No marker is
+/// written by the refused open. Mutation: drop the refusal (the open succeeds
+/// with no floor and no flags).
+#[test]
+fn a_local_open_of_a_volume_with_a_lost_list_and_a_backend_life_is_refused() {
+    let (v, _seg, _) = volume_with_a_segment();
+    // A tenure record and an absent list, no lease.
+    let store = MemStore::from_image(&v.store);
+    store.mark_backend_tenure().expect("the tenure record");
+    let mut v = v;
+    v.store = store.close();
+    let (res, _index, store) = open(&v, File::Absent);
+    match res {
+        Err(OpenError::Store(Error::Refused { .. })) => {}
+        Err(e) => panic!("another error: {e}"),
+        Ok(_) => panic!("a local open of a lost list after a tenure must be refused"),
+    }
+    assert!(
+        !store.list_lost().expect("marker"),
+        "the refusal wrote nothing"
+    );
+    // The marker alone is the same.
+    let (v, _seg, _) = volume_with_a_segment();
+    let store = MemStore::from_image(&v.store);
+    store.mark_list_lost().expect("the marker");
+    let mut v = v;
+    v.store = store.close();
+    let (res, _index, _store) = open(&v, File::Real);
+    assert!(
+        matches!(res, Err(OpenError::Store(Error::Refused { .. }))),
+        "a standing marker refuses a local open"
+    );
 }
