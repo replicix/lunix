@@ -122,7 +122,7 @@ LUNIX_STACK_REQUIRE_FSCK=1 cargo test -j "$jobs" --release -p lunixd --features 
 
 step "lunixd wire (M16): the backend attach, detach, control socket and bucket stack tests in release (lead, M16 merge)"
 wire_tests=()
-for t in attach_backend backend_e backend_efix backend_i bind clock_probe startup shutdown stack_bucket_roundtrip stack_bucket_model stack_bucket_orphan_gate stack_bucket_queue stack_bucket_distrust; do
+for t in attach_backend backend_e backend_efix backend_i bind clock_probe startup shutdown stack_bucket_roundtrip stack_bucket_model stack_bucket_orphan_gate stack_bucket_queue stack_bucket_distrust stack_bucket_lost stack_bucket_repair stack_bucket_reattach; do
   [ -f "crates/lunixd/tests/$t.rs" ] && wire_tests+=(--test "$t")
 done
 LUNIX_STACK_REQUIRE_FSCK=1 cargo test -j "$jobs" --release -p lunixd --features testsupport "${wire_tests[@]}"

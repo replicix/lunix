@@ -1792,4 +1792,13 @@ paths = [
   "crates/lunix-sync/src/reconcile/**",
   "crates/lunix-sync/tests/reconcile_lost_marker.rs",
   "crates/lunixd/tests/stack_bucket_reattach.rs",
+  # Lead grant 7: the M17 stack tests in the ci.sh wire step (lead edit), and
+  # run A3, fsck --bucket referenced-but-missing (the [fsck2] files it needs).
+  "tools/ci.sh",
+  "crates/lunix-fsck/src/bucket.rs",
+  "crates/lunix-fsck/src/bucket/**",
+  "crates/lunix-fsck/src/code.rs",
+  "crates/lunix-fsck/tests/bucket_referenced.rs",
+  "crates/lunix-fsck/tests/common/**",
+  "docs/reference/fsck.md",
 ]
