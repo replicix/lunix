@@ -70,9 +70,7 @@ use lunix_sync::reap::window::PublishRoots;
 use lunix_sync::reap::{NoPoints, Reaper};
 
 use super::detach::{bounded_join, RemoteShared, StepEnd, StopStage};
-use super::status::{
-    summarise, CompareDesk, DeskGuard, EventSink, ScanDesk, StatusCell, Workers,
-};
+use super::status::{summarise, CompareDesk, DeskGuard, EventSink, ScanDesk, StatusCell, Workers};
 use super::{invalid, StackError, VolumeStack};
 use crate::lock;
 
@@ -1435,7 +1433,6 @@ fn forced_rebuild(c: &Ctx) -> bool {
     let _ = c;
     false
 }
-
 
 // ------------------------------------------------- the compare (M17 A2)
 

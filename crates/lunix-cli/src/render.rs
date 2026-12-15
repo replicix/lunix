@@ -6,9 +6,9 @@ use lunix_format::local::FreeFloor;
 use lunix_format::local::OnFull;
 use lunix_iface::ctl::{
     AttachCase, Attached, BackendAdded, BackendRole, BackendRow, BackendRowState, BackendStatus,
-    BucketCompare, DetachBody, GcPressure, ImportIndex, IndexState, ModeApplied, ModeKind, RemoteGcStatus,
-    ScanSummary, SpaceBody, SpaceFigures, ThrottleStatus, VolumeCreated, VolumeImported,
-    VolumeMode, VolumeState, VolumeStatusBody, VolumeSummary, VolumeTier,
+    BucketCompare, DetachBody, GcPressure, ImportIndex, IndexState, ModeApplied, ModeKind,
+    RemoteGcStatus, ScanSummary, SpaceBody, SpaceFigures, ThrottleStatus, VolumeCreated,
+    VolumeImported, VolumeMode, VolumeState, VolumeStatusBody, VolumeSummary, VolumeTier,
 };
 use lunix_iface::gc::{GcPassSummary, GcState, GcStatusSnapshot, RefsState};
 use lunix_iface::space::ThrottleState;

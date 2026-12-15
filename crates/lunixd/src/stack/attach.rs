@@ -1677,6 +1677,9 @@ fn finish(
         let shared = r.shared();
         let status = shared.status();
         status.set_set_aside(set_aside_bytes);
+        // The engine's open wrote the marker, if one was due: after the
+        // shared half was built.
+        status.set_list_lost(shared.list_lost());
         // The index's mode from the attach on, not from the half's arming.
         status.set_warm(
             stack.index.mode() != lunix_iface::index::IndexMode::Complete,

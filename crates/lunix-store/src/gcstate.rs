@@ -368,7 +368,8 @@ mod tests {
         // A replacement that cannot complete (its temp name is a directory):
         // the marker is already there.
         std::fs::create_dir(dir.path().join("state/gc/condemned.tmp")).expect("blocker");
-        vol.store_condemned(&list()).expect_err("the write is blocked");
+        vol.store_condemned(&list())
+            .expect_err("the write is blocked");
         assert!(
             vol.list_lost().expect("read"),
             "the marker stands before the replacement is written"
@@ -394,7 +395,10 @@ mod tests {
         assert!(!vol.list_lost().expect("read"));
         vol.mark_list_lost().expect("mark");
         vol.store_condemned(&list()).expect("third");
-        assert!(vol.list_lost().expect("read"), "only the clearing pass clears");
+        assert!(
+            vol.list_lost().expect("read"),
+            "only the clearing pass clears"
+        );
     }
 
     /// M3: an absent list is lost after a backend tenure and nothing before.
@@ -412,7 +416,10 @@ mod tests {
         let vol = create(dir.path(), CryptoMode::Plain, 16 * 1024, test_opts());
         vol.mark_backend_tenure().expect("tenure");
         assert!(vol.backend_tenure().expect("read"));
-        assert_eq!(vol.condemned_state().expect("state"), CondemnedState::Absent);
+        assert_eq!(
+            vol.condemned_state().expect("state"),
+            CondemnedState::Absent
+        );
         vol.store_condemned(&list()).expect("store");
         assert!(
             vol.list_lost().expect("read"),

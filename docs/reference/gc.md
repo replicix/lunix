@@ -878,6 +878,62 @@ Each entry:
 | `condemned_at` | 9 | 8 | u64 | ms since the epoch; informational, the grace runs on the monotonic clock |
 | `bytes` | 17 | 8 | u64 | size when condemned |
 
+## The lost-list marker and the clearing pass (M17 A2)
+
+A DELETE of an earlier life may have landed for an object that is still local
+and referenced, with the record of it gone: the condemned list that held it
+does not decode, or is absent on a volume that has had a backend tenure, or was
+replaced over an unusable one. Two empty local-only files keep that knowledge
+(on-disk-formats.md section 16):
+
+- `state/gc/tenure`: the volume has had a backend tenure. The remote collector
+  writes it, durably and after writing the list file if there was none,
+  before it hands the first object to the reaper (a failure stops the admit).
+  A fresh import or a volume that never had a backend has none: its absent list
+  is nothing.
+- `state/gc/lost`: the list of an earlier life is lost. `Engine::open` writes it
+  **first**, before the recovery, the condemned flags and the dedup floor;
+  `store_condemned` writes it before it replaces an unusable file, so no caller
+  (a pass, offline gc, a repair) can overwrite an invalid list and lose the
+  knowledge. A list or a marker that cannot be read fails the open (it is read
+  neither as lost nor as not lost).
+
+While the marker stands (`status` `gc list lost`):
+
+- the **dedup floor** refuses every hit into a segment of an earlier epoch,
+  vouched or not, on the complete-index path and on the lazy one (a lazy index
+  no longer refuses the open). The open refuses when the lease epoch is not
+  strictly above every id epoch the directory holds. Dedup is the only way a
+  new reference to an old segment is made; compaction outputs and new data go to
+  segments of the tenure's own epoch, and a map pack is never found by content
+  (a new map root can only keep pointing at a pack an older FULL names, which
+  the repair and the clearing pass cover);
+- no evictor starts (`status` `eviction` says the list cannot be trusted);
+- every object with a local file is distrusted, so a FULL that names one puts it
+  back;
+- every collector entry goes through the HEAD of the repair rule, none is
+  dropped blind;
+- a graceful detach answers `not_durable` (exit 12) and does not release the
+  lease.
+
+The remote driver runs the **clearing pass** (the same compare as `gc
+--bucket-compare`) while the marker stands, at the doubling pause of its other
+retries. It needs no index and no mark. Every local sealed object (segment, map
+pack, index run) must be accounted for: on the bucket at the local size in one
+**complete** LIST of `segments/`, `map/` and `index/`; or of this tenure's own
+epoch (the publisher uploads it); or covered by a standing list entry (the
+collector owns it); or put back by the publisher and confirmed. A LIST absence
+is confirmed by a HEAD first. A segment or pack the bucket lacks is asked of
+the publisher (its whole-file check, a create-only PUT, a HEAD); one with no
+usable local copy is `lost`: publication stops with `ReferencedObjectLost` and
+the marker stays. An index run the bucket lacks waits for the FULL that names it
+again. Nothing is repaired or cleared before the not-before time (process start
+plus the remote grace floor); an incomplete LIST (an error, a stop) clears
+nothing. With everything accounted and no repair pending the marker is removed
+(`gc.lost.before_clear`, `gc.lost.after_clear`); the evictor starts at the next
+attach. A compare that finds objects missing while no marker stands (an
+out-of-band loss) writes the marker.
+
 ## `gc/<pass:016x>`: the evidence object
 
 One sealed, create-only object per pass that condemned, un-condemned,
@@ -936,6 +992,9 @@ count in `bytes`.
 | `gc.compact.after_segment_seal` | the output is sealed, nothing relocated: above the high-water mark, the open-time sweep removes it |
 | `gc.compact.after_relocate` | relocations are in the index memtable only, the moves never reached a commit: the sweep removes the output, the old segment stays named and indexed |
 | `gc.evidence.after_put` | the pass is complete |
+| `gc.lost.after_marker` | the lost-list marker is durable, nothing reacted yet: the next open finds it standing and does the rest (the flags, the floor) |
+| `gc.lost.before_clear` | the clearing pass is ready to remove the marker and has not: the next tenure repeats the pass |
+| `gc.lost.after_clear` | the marker is gone: clean |
 
 Every state between two points is recoverable: the list is a hint, deletes
 are idempotent, a listed object that is gone is dropped from the list.

@@ -1105,7 +1105,8 @@ mod lazy_contract {
         assert_eq!(ix.dedup_floor_epoch(), 2);
         assert!(ix.get_for_dedup(&old).expect("dedup").is_none());
         assert!(ix.get_for_dedup(&new).expect("dedup").is_some());
-        ix.mark_condemned(ObjId::new(1, 5).expect("seg")).expect("flag");
+        ix.mark_condemned(ObjId::new(1, 5).expect("seg"))
+            .expect("flag");
         ix.unmark_condemned(ObjId::new(1, 5).expect("seg"))
             .expect("unflag");
         assert!(

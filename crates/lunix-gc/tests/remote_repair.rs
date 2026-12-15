@@ -480,3 +480,90 @@ fn a_cancelled_key_that_landed_keeps_its_local_copy() {
     v.step().expect("stage C");
     assert!(fake.unlinked().contains(&dead.raw()), "now it finishes");
 }
+
+// ------------------------------------------------------------------ M17 A2
+
+/// While the lost-list marker stands, **every** entry goes through the HEAD:
+/// the allow-list's fresh entry (listed by this tenure, never admitted) would
+/// be dropped without one otherwise (M-A2-5... M4).
+#[test]
+fn every_entry_is_headed_while_the_marker_stands() {
+    let (mut v, fake) = remote_vol(4);
+    let dead = dead_segment(&mut v);
+    assert!(until(&mut v, 8, |v| listed(v, dead)));
+    let key = seg_key(dead);
+    // The marker stands (an earlier life's list was lost).
+    v.store.mark_list_lost().expect("the marker");
+    assert!(until(&mut v, 8, |_| fake.queued().contains(&key)));
+    reference(&v, true);
+    pass(&mut v);
+    assert!(fake.cancels() >= 1);
+    fake.pump(Policy::Deleted); // the flag came first: `Unsent(Cancelled)`
+    for _ in 0..4 {
+        pass(&mut v);
+    }
+    assert!(
+        fake.head_asks().iter().any(|(k, _)| *k == key),
+        "a fresh entry is headed while the marker stands"
+    );
+    assert!(
+        listed(&v, dead),
+        "and it is not dropped while the bucket lacks the object"
+    );
+}
+
+/// The control: with no marker the same fresh entry is dropped with no HEAD
+/// (`a_fresh_entry_is_dropped_without_a_head`), and once the marker is cleared
+/// an entry that was seeded or rebuilt under it is still headed (the allow-list
+/// is for this tenure's own proposals only): a late reference after the clearing
+/// pass is not a free pass (M4).
+#[test]
+fn late_reference_after_the_compare_is_headed() {
+    let (mut v, fake) = remote_vol(4);
+    let dead = dead_segment(&mut v);
+    assert!(until(&mut v, 8, |v| listed(v, dead)));
+    // A lost tenure: the entry is rebuilt from the flag.
+    v.store
+        .store_condemned(&CondemnedList::default().to_file().expect("empty list"))
+        .expect("stored");
+    v.store.mark_list_lost().expect("the marker");
+    restart_collector(&mut v, &fake, Arc::new(NoHooks));
+    // The clearing pass cleared the marker; the entry is still not this
+    // tenure's proposal.
+    v.store.clear_list_lost().expect("the marker is cleared");
+    reference(&v, true);
+    for _ in 0..4 {
+        pass(&mut v);
+    }
+    assert!(
+        fake.head_asks().iter().any(|(k, _)| *k == seg_key(dead)),
+        "a late reference is headed after the marker is cleared"
+    );
+    assert!(listed(&v, dead), "and the entry is not dropped blind");
+}
+
+/// The tenure is recorded, explicitly and durably, before the first object is
+/// handed to the reaper, and the list file exists by then.
+#[test]
+fn the_tenure_is_recorded_before_the_first_admit() {
+    let (mut v, fake) = remote_vol(4);
+    assert!(
+        !v.store.backend_tenure().expect("read"),
+        "nothing is recorded before a remote admit"
+    );
+    let dead = dead_segment(&mut v);
+    let key = seg_key(dead);
+    assert!(until(&mut v, 8, |_| fake.queued().contains(&key)));
+    assert!(
+        v.store.backend_tenure().expect("read"),
+        "the first admit recorded the tenure"
+    );
+    assert!(
+        !matches!(
+            v.store.condemned_state().expect("state"),
+            lunix_iface::store::CondemnedState::Absent
+        ),
+        "a list stands by then: an absent one is lost from here on"
+    );
+    assert!(!v.store.list_lost().expect("marker"), "and no marker");
+}

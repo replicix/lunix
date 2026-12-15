@@ -505,7 +505,10 @@ fn a_lost_list_never_dedups_into_a_pre_tenure_segment() {
             assert_eq!(newest.epoch(), 1, "into a segment of this tenure");
         } else {
             assert_eq!(index.dedup_floor_epoch(), 0);
-            assert_eq!(newest, seg, "control: the chunk dedups into the old segment");
+            assert_eq!(
+                newest, seg,
+                "control: the chunk dedups into the old segment"
+            );
         }
         let _ = r.stop();
     }

@@ -2097,10 +2097,7 @@ impl Daemon {
         let detaching = || {
             err(
                 ErrorCode::Busy,
-                format!(
-                    "{} was detached or quiesced while the compare ran",
-                    p.name
-                ),
+                format!("{} was detached or quiesced while the compare ran", p.name),
             )
         };
         let Some(_borrow) = borrows.enter() else {

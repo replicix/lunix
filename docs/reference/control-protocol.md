@@ -77,7 +77,7 @@ in CONFIG, status, audit and logs. Never log a serialised request that holds a
 | `space` | `name, free_floor?, on_full?, full_timeout_ms?, cache_max?` (all absent: a query) | `space{settings, figures}` |
 | `quiesce_all` | none | `quiesced{devices}` |
 | `gc` | `name, dry_run=false, remote_scan=false` | `gc{pass, dry_run, segments_condemned, segments_deleted, packs_deleted, runs_deleted, commits_deleted, segments_compacted, bytes_freed, bytes_moved, scan?}` |
-| `gc_bucket_compare` | `name` | an error only until M17 A2: `unsupported` ("gc --bucket-compare: comes with the lost-list marker (M17 A2)"), `not_found` for an unknown volume |
+| `gc_bucket_compare` | `name` | `gc_bucket_compare{complete, local, on_bucket, this_tenure, listed, repaired, repairing, lost, unaccounted, not_before_ms?, marked, cleared, list_lost}`: every local sealed object compared with one complete LIST of the bucket (a LIST absence confirmed by a HEAD), once, on the remote driver's thread; no delete power. `invalid` for a volume without a backend or a live-added one, `busy` while the half is not adopted yet or a compare already waits, `not_found` for an unknown volume, `io` when the LIST or a request failed (no partial answer) |
 | `gc_status` | `name` | `gc_status` (the collector's snapshot: `state`, `condemned_pending`, `condemned_segments`, `condemned_segments_held`, `moved_pending`, `last_pass`, `stats`, `last_finished_ms`, `requests`, `segment_grace_ms`, `reclaim`, `refs`, `mark`; see [gc.md](gc.md)) |
 | `backend_add` | `name, url, id="main", role=authority, keep_store=false, ack_plain=false, accept_warnings=false` | `backend_added{id, tier, epoch, evicting}` |
 | `backend_list` | `name` | `backend_list{backends:[{id, url, role, state, authority}]}` |
@@ -107,7 +107,7 @@ Notes on single calls:
   volume it is one of `released{final_seq}`, `left_to_expire{reason,
   unpublished_bytes}`, `not_durable{repairs_pending, list_lost}` (the lease is
   not released: a referenced object's repair is pending or the condemned list
-  was lost; `list_lost` is false until M17 A2), `fenced`, `held`. The daemon never sends `held` today: an
+  was lost, the marker `state/gc/lost` stands), `fenced`, `held`. The daemon never sends `held` today: an
   engine detach that finds a control hold or an unconfirmed attach is answered
   `left_to_expire` with that reason. `unpublished_bytes` of `18446744073709551615`
   (`u64::MAX`) means the size is not known. `release=false` and `no_wait=true`
@@ -174,7 +174,7 @@ last_commit_ms?, dedup_ratio?, compression_ratio?, rollback_floor?, backend?}`.
 | `outage_exposure` | always absent: no source exists |
 | `set_aside_bytes` | bytes set aside by the last reconcile |
 | `publish` | `{state, fatal?}`; `state` is `idle`, `backlog`, `live`, `stopped`, `fenced` or `dead`; `fatal` names the error of a stop for good |
-| `remote_gc` | `{armed, closed, compaction_off_until_reattach, kinds_closed, heads_closed, commit_reads_closed, scan_age_ms?, ambiguous, sent, uncondemned_after_send, uncondemned_marked, runs_without_local_file?, starts_at_next_attach, kind_read_backoffs, repair:{queued, done, lost}, unproven, list_lost}` (`repair`: repairs of referenced objects whose DELETE may have landed, pending now, confirmed and given up this tenure; `unproven`: segments the evictor found absent from the bucket at the local size; `list_lost`: false until M17 A2) |
+| `remote_gc` | `{armed, closed, compaction_off_until_reattach, kinds_closed, heads_closed, commit_reads_closed, scan_age_ms?, ambiguous, sent, uncondemned_after_send, uncondemned_marked, runs_without_local_file?, starts_at_next_attach, kind_read_backoffs, repair:{queued, done, lost}, unproven, list_lost}` (`repair`: repairs of referenced objects whose DELETE may have landed, pending now, confirmed and given up this tenure; `unproven`: segments the evictor found absent from the bucket at the local size; `list_lost`: the lost-list marker `state/gc/lost` stands) |
 | `warm` | `{phase, left}`; `phase` is `runs`, `segments`, `finishing`, `done`, `paused`, `stopped`, `complete` (index whole, no warm-up) or `not started` |
 | `eviction` | `running`, `not_started`, `starts_at_next_attach`, `no_evictor_condemned_list` |
 | `attach_note` | why the volume is not attached (`attach needed: ...`), when it is not |
