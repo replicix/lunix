@@ -74,7 +74,9 @@ S3 credentials come from the environment (`LUNIX_S3_FSCK_ACCESS_KEY_ID`,
 `LUNIX_S3_FSCK_SECRET_ACCESS_KEY`, optional `LUNIX_S3_FSCK_SESSION_TOKEN`) or the AWS chain;
 `LUNIX_S3_FSCK_ENDPOINT`, `_REGION`, `_PATH_STYLE`, `_ALLOW_HTTP` fill what the URL does not
 say. `--local-dir DIR` reads a local copy's `state/pins` (the rollback floor, `max_epoch`, the
-pin, `max_keyring_seq`), `state/gc/condemned` and `integrity.key`, read only. `--retain-last`
+pin, `max_keyring_seq`), `state/gc/condemned`, the markers `state/gc/lost` and `state/gc/tenure`
+and `integrity.key`, read only. A condemned list that does not decode does not fail the run: it is
+recorded and the run reports `gc_list_lost`. `--retain-last`
 (default 2) is the volume's `retain_last`, which the bucket does not record.
 
 What is checked:
@@ -107,7 +109,9 @@ What is checked:
    `footer_corrupt`. A pack whose footer fails counts as absent.
 7. The newest FULL's index runs (its `index_packs` is the whole manifest at the cut): present,
    trailer consistent with the size, BLAKE3 `run_hash` over everything before the trailer
-   (`bucket_run`).
+   (`bucket_run`). The runs of every other retained FULL get a membership check only, in the same
+   `index/` LIST (`bucket_missing_object`, "named by retained FULL N"); snapshot, reader and hold
+   roots are not checked.
 8. `gc/` evidence objects authenticate and decode (`bucket_evidence`, a warning).
 9. Objects nothing names (`bucket_orphan`, a warning): listed segments, packs and runs that no
    retained root names or reaches and that neither the local condemned list (`--local-dir`) nor
@@ -123,6 +127,33 @@ What is checked:
     `footer_entries`); with every extent selected the region is also hashed on the way
     (`seg_hash`). `--sample N%` (only with `--deep`) opens a deterministic share of the extents (chosen by their ids; the
     region is then not hashed). `--rate B/s` paces every bulk read.
+
+### Attribution and the local copy
+
+Applied only after the live-volume rule below has settled the findings (an ordinary race with the
+owner's GC always has a `delete` line and stays the warning `bucket_live_race`). A loss that
+stands (`bucket_missing_object`, or `map_node_missing` for a pack the LIST does not hold) becomes
+`bucket_referenced_deleted` when a `gc/` evidence line says GC deleted the object, or the object
+is condemned and not released, or (`--local-dir`) the local condemned list holds it. Its message
+says `repairable: true` when `--local-dir` is given and the owner's local copy of the object
+exists, `repairable: false` when it does not, `repairable: unknown` without `--local-dir`.
+
+With `--local-dir`:
+
+- A loss with a local copy, no evidence line, no list entry and no lost-list marker is an I-R1
+  violation (a retained root names an object nothing accounts for): `bucket_missing_object`, whose
+  message says so. When the list is lost (below), the message names `gc_list_lost` instead.
+- `gc_list_lost` (warning): the condemned list does not decode, or is absent while
+  `state/gc/tenure` stands, or `state/gc/lost` stands: the record of an earlier DELETE may be gone.
+- `bucket_size_differs_local` (error): a listed segment, map pack or index run a retained root
+  names has another size in the bucket than the sealed local file (objects are write-once).
+
+### Policy for harness cells
+
+A cell accepts "no errors; allowed warning codes listed", not "exit 0". The warning
+`bucket_orphan` (the leak of the deferred remote-GC absence driver) and `gc_list_lost` are the
+codes a cell may list; any error finding, or a warning outside its list, fails the cell. The exit
+codes themselves are unchanged (0 clean, 1 warnings only, 2 at least one error).
 
 ### A live volume
 
@@ -150,8 +181,9 @@ follows the same rule: warn, retry at the new tip.
 
 ### Not covered
 
-Index entries, `heat/`, `dicts/`, snapshots, readers and holds, incomplete multipart uploads, and,
-without `--deep`, the extent bytes (the footers still verify).
+Index entries, `heat/`, `dicts/`, snapshots, readers and holds (their roots are not walked and
+the objects only they name are not checked), incomplete multipart uploads, and, without `--deep`,
+the extent bytes (the footers still verify).
 
 ## Finding codes
 
@@ -228,6 +260,9 @@ without `--deep`, the extent bytes (the footers still verify).
 | `epoch_below_pin` | error | the chain's newest epoch is below pins.max_epoch: an older chain than this host has already attached |
 | `bucket_missing_object` | error | a segment, map pack or index run a retained root names is not in the bucket (bucket_live_race, a warning, only when the owner's GC explains it: see a live volume) |
 | `bucket_size_mismatch` | error | a bucket object is shorter than the extent (offset + overhead + length) a retained root names in it |
+| `bucket_referenced_deleted` | error | a retained root names a segment, map pack or index run that is not in the bucket although the bucket's gc/ evidence says GC deleted it, or it is condemned and not released, or (--local-dir) the local condemned list holds it; the message says whether the owner's local copy exists (repairable) or not |
+| `gc_list_lost` | warning | --local-dir: the local condemned list does not decode, or is absent on a volume that had a backend tenure, or state/gc/lost stands: the record of an earlier DELETE may be gone (the daemon's clearing pass repairs the bucket from local copies) |
+| `bucket_size_differs_local` | error | --local-dir: a sealed segment, map pack or index run a retained root names has another size in the bucket than the local file (objects are write-once: one of the two is damaged) |
 | `bucket_orphan` | warning | a segment, map pack or index run in the bucket that no retained root names and GC has not condemned (classified by the epoch of its id; a report and a cost, never an error) |
 | `lease_stale` | error | the lease object authenticates but its epoch is below the chain's newest epoch (a replayed older lease) |
 | `lease_auth` | error | the lease object does not authenticate or decode |
