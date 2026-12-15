@@ -384,6 +384,10 @@ impl std::fmt::Debug for RemoteShared {
 
 impl RemoteShared {
     /// A shared remote half over the pieces the open built.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the one constructor of the shared state: each argument is a distinct handle the open built"
+    )]
     pub(super) fn new(
         authority: Authority,
         tier: TieredSegments,

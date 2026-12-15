@@ -739,7 +739,8 @@ fn repair_crash_sweep() {
 /// authentication is lost. Mutation: every non-`Io` error is `Lost`.
 #[test]
 fn a_check_that_cannot_run_is_retried_not_lost() {
-    let cases: [(&str, fn() -> Error); 3] = [
+    type Make = fn() -> Error;
+    let cases: [(&str, Make); 3] = [
         ("closed", || Error::Closed),
         ("busy", || Error::Busy { what: "the volume" }),
         ("unsupported", || Error::Unsupported { what: "the check" }),
