@@ -1786,4 +1786,10 @@ paths = [
   "crates/lunix-iface/tests/trivial/store.rs",
   "crates/lunix-sync/tests/import_warm.rs",
   "crates/lunixd/src/stack/clearing_tests.rs",
+  # Lead grant 6, run A2c (Fable fix round): the last GcStateStore double,
+  # the reconcile marker test, the attach-mode reattach tests.
+  "crates/lunixd/src/stack/attach_tests.rs",
+  "crates/lunix-sync/src/reconcile/**",
+  "crates/lunix-sync/tests/reconcile_lost_marker.rs",
+  "crates/lunixd/tests/stack_bucket_reattach.rs",
 ]
