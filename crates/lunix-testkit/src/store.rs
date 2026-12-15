@@ -72,9 +72,10 @@ use lunix_format::{
 };
 use lunix_iface::journal::WriteSeqRange;
 use lunix_iface::store::{
-    CheckpointStore, CommitInfo, CommitStore, ExtentLocation, GcStateStore, IdAllocator, Leftover,
-    PackInfo, PackRead, PackStore, PackWrite, PinRoot, PinSource, SealedPack, SealedSegment,
-    SegmentInfo, SegmentStore, SegmentWriter, SweepReport, SweepRequest, VolumeDir,
+    CheckpointStore, CommitInfo, CommitStore, CondemnedState, ExtentLocation, GcStateStore,
+    IdAllocator, Leftover, PackInfo, PackRead, PackStore, PackWrite, PinRoot, PinSource,
+    SealedPack, SealedSegment, SegmentInfo, SegmentStore, SegmentWriter, SweepReport, SweepRequest,
+    VolumeDir,
 };
 use lunix_iface::{Error, Result};
 
@@ -1189,6 +1190,13 @@ impl GcStateStore for MemStore {
 
     fn load_condemned(&self) -> Result<Option<Condemned>> {
         Ok(self.st()?.d.condemned.clone())
+    }
+
+    fn condemned_state(&self) -> Result<CondemnedState> {
+        Ok(match self.st()?.d.condemned.clone() {
+            None => CondemnedState::Absent,
+            Some(list) => CondemnedState::List(list),
+        })
     }
 
     fn store_condemned(&self, list: &Condemned) -> Result<()> {

@@ -85,6 +85,12 @@ impl ChunkIndex for TIndex {
     fn dedup_scope(&self) -> u64 {
         self.scope.load(std::sync::atomic::Ordering::SeqCst)
     }
+    fn set_dedup_floor_epoch(&self, _epoch: u64) -> Result<()> {
+        panic!("TIndex keeps no dedup floor: set_dedup_floor_epoch is not expected in this test")
+    }
+    fn dedup_floor_epoch(&self) -> u64 {
+        panic!("TIndex keeps no dedup floor: dedup_floor_epoch is not expected in this test")
+    }
     fn get_for_dedup(&self, id: &ChunkId) -> Result<Option<DedupHit>> {
         Ok(self
             .current(id)

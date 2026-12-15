@@ -59,6 +59,12 @@ impl ChunkIndex for VouchBlind {
     fn dedup_scope(&self) -> u64 {
         self.scope
     }
+    fn set_dedup_floor_epoch(&self, epoch: u64) -> Result<()> {
+        self.inner.set_dedup_floor_epoch(epoch)
+    }
+    fn dedup_floor_epoch(&self) -> u64 {
+        self.inner.dedup_floor_epoch()
+    }
     fn get_for_dedup(&self, id: &ChunkId) -> Result<Option<DedupHit>> {
         self.inner.get_for_dedup(id)
     }

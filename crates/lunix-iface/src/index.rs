@@ -198,22 +198,15 @@ pub trait ChunkIndex: Send + Sync {
     /// epoch of every id its directory ever wrote, so a segment of this
     /// tenure is never below it (`Engine::open` asserts that, else refuses).
     ///
-    /// The default does nothing: an index that keeps no dedup gate has no hit
-    /// to refuse. Every index that answers `get_for_dedup` overrides it
-    /// (`LsmIndex`, the testkit's `MemIndex`); the contract is pinned by their
-    /// tests. (Not required, because test doubles in crates this change does
-    /// not own implement the trait.)
+    /// No default body: an index that keeps no dedup gate says so by naming
+    /// it (a double that must never see the call panics).
     ///
     /// # Errors
     /// An index that cannot honour the floor refuses; the open then fails.
-    fn set_dedup_floor_epoch(&self, _epoch: u64) -> Result<()> {
-        Ok(())
-    }
+    fn set_dedup_floor_epoch(&self, epoch: u64) -> Result<()>;
 
     /// The dedup floor in force: 0 until raised.
-    fn dedup_floor_epoch(&self) -> u64 {
-        0
-    }
+    fn dedup_floor_epoch(&self) -> u64;
 
     /// The current copy of `id`, condemned or not (read fallback, GC liveness).
     fn get(&self, id: &ChunkId) -> Result<Option<IndexedChunk>>;

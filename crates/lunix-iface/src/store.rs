@@ -539,18 +539,12 @@ pub trait GcStateStore: Send + Sync {
     /// The condemned list, telling an absent file from one that is there and
     /// cannot be used (cut short, too long, undecodable). A caller on a volume
     /// with a backend must not read the second as the first: a DELETE of an
-    /// earlier life may be what the lost list recorded. The default has only
-    /// [`load_condemned`](Self::load_condemned)'s answer and so cannot tell
-    /// them apart; a store that can overrides it.
+    /// earlier life may be what the lost list recorded. No default body: an
+    /// implementation that forgot it must not compile.
     ///
     /// # Errors
     /// As [`load_condemned`](Self::load_condemned).
-    fn condemned_state(&self) -> Result<CondemnedState> {
-        Ok(match self.load_condemned()? {
-            None => CondemnedState::Absent,
-            Some(list) => CondemnedState::List(list),
-        })
-    }
+    fn condemned_state(&self) -> Result<CondemnedState>;
 
     /// Replaces the condemned list atomically (tmp, fsync, rename, dir fsync).
     ///

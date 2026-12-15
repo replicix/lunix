@@ -113,6 +113,12 @@ impl ChunkIndex for CostIndex<'_> {
     fn dedup_scope(&self) -> u64 {
         self.0.dedup_scope()
     }
+    fn set_dedup_floor_epoch(&self, epoch: u64) -> Result<()> {
+        self.0.set_dedup_floor_epoch(epoch)
+    }
+    fn dedup_floor_epoch(&self) -> u64 {
+        self.0.dedup_floor_epoch()
+    }
     fn get_for_dedup(&self, id: &ChunkId) -> Result<Option<DedupHit>> {
         self.0.get_for_dedup(id)
     }

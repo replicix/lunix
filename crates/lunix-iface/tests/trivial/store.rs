@@ -409,9 +409,30 @@ impl GcStateStore for TStore {
     fn load_condemned(&self) -> Result<Option<Condemned>> {
         Ok(lock(&self.st).condemned.clone())
     }
+    fn condemned_state(&self) -> Result<CondemnedState> {
+        Ok(match lock(&self.st).condemned.clone() {
+            None => CondemnedState::Absent,
+            Some(list) => CondemnedState::List(list),
+        })
+    }
     fn store_condemned(&self, list: &Condemned) -> Result<()> {
         lock(&self.st).condemned = Some(list.clone());
         Ok(())
+    }
+    fn list_lost(&self) -> Result<bool> {
+        panic!("TStore keeps no lost-list marker: list_lost is not expected in this test")
+    }
+    fn mark_list_lost(&self) -> Result<()> {
+        panic!("TStore keeps no lost-list marker: mark_list_lost is not expected in this test")
+    }
+    fn clear_list_lost(&self) -> Result<()> {
+        panic!("TStore keeps no lost-list marker: clear_list_lost is not expected in this test")
+    }
+    fn backend_tenure(&self) -> Result<bool> {
+        panic!("TStore keeps no tenure record: backend_tenure is not expected in this test")
+    }
+    fn mark_backend_tenure(&self) -> Result<()> {
+        panic!("TStore keeps no tenure record: mark_backend_tenure is not expected in this test")
     }
     fn put_evidence(&self, pass: u64, lines: &[u8]) -> Result<()> {
         let mut st = lock(&self.st);
