@@ -201,6 +201,12 @@ codes! {
     BUCKET_JUNK = "bucket_junk", Note, "keys under segments/, map/, index/ or gc/ that are not object names of this format (counted, never read; commits/ is not listed)";
     /// A commit kind phase 2 cannot follow.
     BUCKET_UNSUPPORTED = "bucket_unsupported", Error, "the window holds a TRANSFER or DELTA commit, or the volume uses a feature this version cannot read";
+    /// A referenced object the owner's GC deleted or condemned.
+    BUCKET_REFERENCED_DELETED = "bucket_referenced_deleted", Error, "a retained root names a segment, map pack or index run that is not in the bucket although the bucket's gc/ evidence says GC deleted it, or it is condemned and not released, or (--local-dir) the local condemned list holds it; the message says whether the owner's local copy exists (repairable) or not";
+    /// The local condemned list is lost.
+    GC_LIST_LOST = "gc_list_lost", Warning, "--local-dir: the local condemned list does not decode, or is absent on a volume that had a backend tenure, or state/gc/lost stands: the record of an earlier DELETE may be gone (the daemon's clearing pass repairs the bucket from local copies)";
+    /// The bucket and the local copy disagree on a size.
+    BUCKET_SIZE_DIFFERS_LOCAL = "bucket_size_differs_local", Error, "--local-dir: a sealed segment, map pack or index run a retained root names has another size in the bucket than the local file (objects are write-once: one of the two is damaged)";
     /// An index run is damaged.
     BUCKET_RUN = "bucket_run", Error, "an index run the newest FULL names does not decode or does not hash to its trailer";
 

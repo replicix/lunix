@@ -26,6 +26,8 @@
 //! 5. Segment and pack footers by ranged GET (R3), the newest FULL's index
 //!    runs against their trailer hash, `gc/` evidence objects, and objects
 //!    nothing names (`bucket_orphan`).
+//!    The index runs of every other retained FULL get a membership check in the
+//!    same LIST (snapshot, reader and hold roots stay unchecked).
 //! 6. `--deep`: every extent of the containers in use is opened over ranged
 //!    GETs (tag, bounded decompression, recomputed id; with every extent
 //!    selected also `seg_hash`), paced to `rate`, optionally a sample.
@@ -50,6 +52,19 @@
 //! tip moves through all rounds a 404 of the last pass is an error a further
 //! read might have cleared (a false exit 2, never a false clean).
 //!
+//! # Attribution
+//!
+//! Only after `settle` (a live owner's GC race always has a `delete` line and
+//! stays a warning): a loss that stands and that the bucket's `gc/` evidence
+//! names in a `delete` line, or that is condemned and not released, or (with
+//! `--local-dir`) that the local condemned list holds, is
+//! `bucket_referenced_deleted`; the message says whether the owner's local
+//! copy exists (repairable). With `--local-dir`, a loss with a local copy, no
+//! evidence, no list entry and no lost-list marker is an I-R1 violation
+//! (named by a retained root, missing, nothing explains it), and a listed
+//! object whose size differs from the local file is
+//! `bucket_size_differs_local`.
+//!
 //! # Not covered
 //!
 //! Incomplete multipart uploads (not objects), index entries (the walk
@@ -62,6 +77,7 @@ mod footers;
 mod io;
 mod lease;
 mod listing;
+mod local;
 mod orphans;
 mod policy;
 mod runs;
@@ -84,6 +100,53 @@ use crate::code;
 use crate::report::{Finding, Report, Sink, Stats};
 use crate::session::mode_name;
 use crate::Credentials;
+
+/// What `--local-dir` found of the local condemned list.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LocalList {
+    /// `state/gc/condemned` is absent.
+    Absent,
+    /// It decodes; its ids are in [`BucketOptions::condemned`].
+    Decoded,
+    /// It does not decode (the sentence says why): the record of an earlier
+    /// DELETE may be gone.
+    Undecodable(String),
+}
+
+/// What `--local-dir` says about the local copy (read only).
+#[derive(Clone, Debug)]
+pub struct LocalCopy {
+    /// The local volume directory.
+    pub dir: PathBuf,
+    /// The condemned list.
+    pub list: LocalList,
+    /// `state/gc/lost` stands.
+    pub lost_marker: bool,
+    /// `state/gc/tenure` stands (the volume has had a backend tenure).
+    pub tenure: bool,
+}
+
+impl LocalCopy {
+    /// Whether the record of an earlier DELETE may be gone: the list does not
+    /// decode, the marker stands, or the list is absent after a tenure.
+    pub fn list_lost(&self) -> bool {
+        self.lost_marker || self.list_unreadable()
+    }
+
+    fn list_unreadable(&self) -> bool {
+        match &self.list {
+            LocalList::Undecodable(_) => true,
+            LocalList::Absent => self.tenure,
+            LocalList::Decoded => false,
+        }
+    }
+
+    /// Whether the local file `rel` (a path relative to the volume
+    /// directory) exists.
+    fn has(&self, rel: &str) -> bool {
+        self.dir.join(rel).is_file()
+    }
+}
 
 /// What to check.
 #[derive(Debug)]
@@ -112,6 +175,8 @@ pub struct BucketOptions {
     pub condemned: HashSet<ObjId>,
     /// Where a local `integrity.key` may be (tried after the credentials).
     pub default_key: Option<PathBuf>,
+    /// The local copy `read_local` read, if any.
+    pub local: Option<LocalCopy>,
     /// The wall clock for the lease; `None` reads the system clock.
     pub now: Option<TimeMs>,
 }
@@ -130,16 +195,20 @@ impl Default for BucketOptions {
             pin: None,
             condemned: HashSet::new(),
             default_key: None,
+            local: None,
             now: None,
         }
     }
 }
 
 impl BucketOptions {
-    /// Takes the floor, `max_epoch`, pin, `max_keyring_seq`, `integrity.key`
-    /// and the condemned list of the local volume directory `dir`. Read only;
-    /// a file that is absent contributes nothing, one that does not decode is
-    /// an error (a floor that cannot be read is never "no floor").
+    /// Takes the floor, `max_epoch`, pin, `max_keyring_seq`, `integrity.key`,
+    /// the condemned list and the `state/gc/{lost,tenure}` markers of the
+    /// local volume directory `dir`. Read only; a file that is absent
+    /// contributes nothing, `state/pins` that does not decode is an error (a
+    /// floor that cannot be read is never "no floor"). A condemned list that
+    /// does not decode is not an error: it is recorded
+    /// ([`LocalList::Undecodable`]) and the check reports `gc_list_lost`.
     ///
     /// # Errors
     /// A sentence naming the file that could not be read or decoded.
@@ -156,19 +225,33 @@ impl BucketOptions {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(format!("cannot read state/pins of the local volume: {e}")),
         }
-        match std::fs::read(dir.join(lpath::state_gc_condemned())) {
-            Ok(b) => {
-                let c = Condemned::decode(&b)
-                    .map_err(|e| format!("state/gc/condemned of the local volume: {e}"))?;
-                self.condemned = crate::gc::condemned_ids(&c);
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        let list = match std::fs::read(dir.join(lpath::state_gc_condemned())) {
+            Ok(b) => match Condemned::decode(&b) {
+                Ok(c) if lunix_gc::CondemnedList::from_file(&c).is_some() => {
+                    self.condemned = crate::gc::condemned_ids(&c);
+                    LocalList::Decoded
+                }
+                Ok(_) => LocalList::Undecodable("its body does not decode".to_owned()),
+                Err(e) => LocalList::Undecodable(e.to_string()),
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => LocalList::Absent,
             Err(e) => {
                 return Err(format!(
                     "cannot read state/gc/condemned of the local volume: {e}"
                 ))
             }
-        }
+        };
+        let stands = |rel: String| {
+            dir.join(&rel)
+                .try_exists()
+                .map_err(|e| format!("cannot read {rel} of the local volume: {e}"))
+        };
+        self.local = Some(LocalCopy {
+            dir: dir.to_owned(),
+            list,
+            lost_marker: stands(lpath::state_gc_lost())?,
+            tenure: stands(lpath::state_gc_tenure())?,
+        });
         self.default_key = Some(dir.join(lpath::integrity_key()));
         Ok(())
     }
@@ -239,6 +322,8 @@ struct Pass {
     /// then does `named` say what the tip names, and only then is an object
     /// that was not lost again known to have been read.
     complete: bool,
+    /// What attribution reads (the evidence and the listing of this pass).
+    attr: local::Attr,
 }
 
 /// What every check of one run reads from.
@@ -305,14 +390,16 @@ fn pass(cx: &Ctx<'_>, scan: Scan<'_>) -> Pass {
             }
         }
     }
+    let mut attr = local::Attr::default();
     if let Some(listing) = &listing {
-        let condemned = evidence::check(cx, listing, &mut out);
+        local::sizes(cx, &named, listing, &mut out);
+        let ev = evidence::check(cx, listing, &mut out);
         if walked_all {
             orphans::report(
                 cx,
                 listing,
                 &named,
-                &condemned,
+                &ev.condemned,
                 (tip_epoch, lease.epoch),
                 &mut out,
             );
@@ -321,6 +408,7 @@ fn pass(cx: &Ctx<'_>, scan: Scan<'_>) -> Pass {
                 "objects nothing names: not judged, the map walk did not complete".to_owned(),
             );
         }
+        attr = local::Attr::of(ev, listing);
     }
     Pass {
         out,
@@ -328,6 +416,7 @@ fn pass(cx: &Ctx<'_>, scan: Scan<'_>) -> Pass {
         lease_live: lease.live,
         named,
         complete: chain.is_some() && walked_all,
+        attr,
     }
 }
 
@@ -374,14 +463,18 @@ fn verdict(read_at: Option<u64>, last: &Pass, live: bool, object: &str) -> Verdi
 /// it into `out.sink`. Every earlier finding the last pass did not reproduce
 /// is dropped (read again), a warning (the owner's GC) or its original error;
 /// none disappears unexplained.
-fn settle(last: Pass, earlier: Vec<Held>) -> Out {
+///
+/// A loss that stands is attributed here and nowhere earlier ([`local::judge`]):
+/// the findings that became `bucket_live_race` or were read again never are.
+fn settle(last: Pass, earlier: Vec<Held>, opts: &BucketOptions) -> Out {
     let live = last.lease_live;
     let mut last = last;
+    let attr = std::mem::take(&mut last.attr);
     let race = std::mem::take(&mut last.out.race);
     let reproduced: HashSet<String> = race.findings.iter().map(|f| f.object.clone()).collect();
     for f in race.findings {
         // Named at the tip this pass read: a real loss.
-        last.out.sink.push(f);
+        last.out.sink.push(local::judge(opts, &attr, f));
     }
     let mut kept: Vec<Finding> = Vec::new();
     for held in earlier {
@@ -405,7 +498,7 @@ fn settle(last: Pass, earlier: Vec<Held>) -> Out {
         }
     }
     for f in kept {
-        last.out.sink.push(f);
+        last.out.sink.push(local::judge(opts, &attr, f));
     }
     last.out
 }
@@ -461,7 +554,7 @@ fn run_rounds(opts: &BucketOptions, mut run: impl FnMut(Scan<'_>) -> Pass) -> (O
     let tip = result.tip;
     // Every earlier round's loss is judged, whether or not the last pass
     // still sees a race: a clean last pass is what reads them again.
-    let mut out = settle(result, earlier);
+    let mut out = settle(result, earlier, opts);
     for f in deep_findings {
         out.sink.push(f);
     }
@@ -506,6 +599,9 @@ pub fn check_bucket(backend: &Backend, volume: VolumeUuid, opts: &BucketOptions)
             (out, tip, opts.deep)
         }
     };
+    if let Some(f) = opts.local.as_ref().and_then(local::list_lost) {
+        final_out.sink.push(f);
+    }
     final_out.uncovered.push(
         "index entries: not read; a stale hint of a root other than the tip is not judged"
             .to_owned(),
@@ -560,6 +656,7 @@ mod tests {
             lease_live: live,
             named,
             complete: true,
+            attr: local::Attr::default(),
         }
     }
 
@@ -625,7 +722,11 @@ mod tests {
         // names segment 2 and still finds segment 3 missing.
         let named = orphans::Named::of(&[seg(2), seg(3)], 0..=9);
         let last = pass_of(6, named, true, &[missing(seg(3))]);
-        let out = settle(last, vec![held(5, vec![missing(seg(1)), missing(seg(2))])]);
+        let out = settle(
+            last,
+            vec![held(5, vec![missing(seg(1)), missing(seg(2))])],
+            &BucketOptions::default(),
+        );
         let got = codes(&out);
         assert!(
             got.contains(&(code::BUCKET_MISSING_OBJECT, s(3))),
@@ -653,7 +754,7 @@ mod tests {
                 tip: then,
                 findings: vec![missing(seg(1))],
             }];
-            let got = codes(&settle(last, held));
+            let got = codes(&settle(last, held, &BucketOptions::default()));
             assert_eq!(
                 got,
                 vec![(code::BUCKET_MISSING_OBJECT, s(1))],
@@ -703,6 +804,53 @@ mod tests {
         let last = incomplete(pass_of(5, orphans::Named::default(), true, &[]));
         let got = codes(&rounds(vec![first, last]));
         assert_eq!(got, vec![(code::BUCKET_MISSING_OBJECT, s(1))]);
+    }
+
+    fn deleted(mut p: Pass, ids: &[ObjId]) -> Pass {
+        p.attr.evidence.deleted.extend(ids.iter().copied());
+        p
+    }
+
+    #[test]
+    fn a_live_owners_race_stays_a_warning_even_with_a_delete_line() {
+        // The owner's GC always writes the `delete` line: attribution runs
+        // after `settle`, so the race it explains is never an error.
+        let first = deleted(
+            pass_of(
+                5,
+                orphans::Named::of(&[seg(1)], 0..=5),
+                true,
+                &[missing(seg(1))],
+            ),
+            &[seg(1)],
+        );
+        let last = deleted(
+            pass_of(6, orphans::Named::of(&[seg(2)], 0..=6), true, &[]),
+            &[seg(1)],
+        );
+        let got = codes(&rounds(vec![first, last]));
+        assert_eq!(got, vec![(code::BUCKET_LIVE_RACE, s(1))]);
+    }
+
+    #[test]
+    fn a_loss_that_stands_is_attributed_after_settle() {
+        // The tip stood still between the rounds: nothing excuses the loss,
+        // and the `delete` line says whose it is.
+        let first = deleted(
+            pass_of(
+                5,
+                orphans::Named::of(&[seg(1)], 0..=5),
+                true,
+                &[missing(seg(1))],
+            ),
+            &[seg(1)],
+        );
+        let last = deleted(
+            pass_of(5, orphans::Named::of(&[seg(2)], 0..=5), true, &[]),
+            &[seg(1)],
+        );
+        let got = codes(&rounds(vec![first, last]));
+        assert_eq!(got, vec![(code::BUCKET_REFERENCED_DELETED, s(1))]);
     }
 
     #[test]
