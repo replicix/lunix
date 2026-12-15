@@ -22,6 +22,22 @@ use crate::volume::LocalVolume;
 const MAX_PIN_FILE: u64 = 4096 + 128;
 
 impl LocalVolume {
+    /// The one rule for "the record of an earlier DELETE may be gone", shared
+    /// by the writer that sets the marker (`store_condemned`), the engine
+    /// open and `fsck --bucket --local-dir`: the marker stands, or the file
+    /// is unusable, or it is absent on a volume that had a backend tenure
+    /// (a drained list is an empty file the daemon keeps, never an absent
+    /// one). `list` is the shape of the file only: its entries do not matter.
+    #[must_use]
+    pub fn condemned_list_lost(marker: bool, tenure: bool, list: &CondemnedState) -> bool {
+        marker
+            || match list {
+                CondemnedState::Invalid => true,
+                CondemnedState::Absent => tenure,
+                CondemnedState::List(_) => false,
+            }
+    }
+
     /// True when the empty marker file `rel` exists. Any entry of that name
     /// counts (a marker is its existence); a read error is an error, never
     /// "absent".
@@ -186,10 +202,12 @@ impl GcStateStore for LocalVolume {
         // is written first. The file is read once per instance; after that
         // it is one this instance wrote.
         if !self.inner.list_checked.load(Ordering::SeqCst) {
-            match self.condemned_state()? {
-                CondemnedState::Invalid => self.mark_list_lost()?,
-                CondemnedState::Absent if self.backend_tenure()? => self.mark_list_lost()?,
-                CondemnedState::Absent | CondemnedState::List(_) => {}
+            let state = self.condemned_state()?;
+            // The tenure is read only for an absent file: it is the only
+            // state the answer depends on it for.
+            let tenure = matches!(state, CondemnedState::Absent) && self.backend_tenure()?;
+            if Self::condemned_list_lost(false, tenure, &state) {
+                self.mark_list_lost()?;
             }
         }
         let mut bytes = Vec::new();
@@ -425,6 +443,22 @@ mod tests {
             vol.list_lost().expect("read"),
             "the list was gone after a tenure: lost"
         );
+    }
+
+    /// M1: the shared rule, case by case. A drained list is a file (empty,
+    /// decodable), never an absent one, so it is not lost after a tenure.
+    #[test]
+    fn the_shared_lost_rule_is_a_truth_table() {
+        let lost = crate::LocalVolume::condemned_list_lost;
+        let empty = CondemnedState::List(list());
+        for tenure in [false, true] {
+            assert!(!lost(false, tenure, &empty), "a usable list is not lost");
+            assert!(lost(true, tenure, &empty), "the marker decides alone");
+            assert!(lost(false, tenure, &CondemnedState::Invalid));
+            assert!(lost(true, tenure, &CondemnedState::Absent));
+        }
+        assert!(!lost(false, false, &CondemnedState::Absent), "fresh volume");
+        assert!(lost(false, true, &CondemnedState::Absent), "after a tenure");
     }
 
     /// The tenure record is explicit: nothing but `mark_backend_tenure`
