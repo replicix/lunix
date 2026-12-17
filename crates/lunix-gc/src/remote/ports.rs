@@ -623,6 +623,8 @@ pub struct CollectorCounts {
     pub repairs_pending: u64,
     /// [`RemoteStats::repaired`].
     pub repaired: u64,
+    /// [`RemoteStats::unlisted`].
+    pub unlisted: u64,
     /// [`RemoteStats::repair_lost`].
     pub repair_lost: u64,
 }
@@ -697,6 +699,10 @@ pub struct RemoteStats {
     pub repairs_pending: u64,
     /// Repairs confirmed and unlisted, ever (this tenure).
     pub repaired: u64,
+    /// Entries a pass unlisted after the repair rule's proof (the object is on
+    /// the bucket at the local size), repaired or not, this tenure. The
+    /// clearing pass starts its pause over when this rises.
+    pub unlisted: u64,
     /// Objects the repair gave up on (`Lost`): distinct objects, this tenure.
     pub repair_lost: u64,
 }

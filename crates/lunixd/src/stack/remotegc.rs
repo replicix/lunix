@@ -1282,6 +1282,8 @@ fn run(c: &Ctx) {
     // doubling pause as the other retries.
     let mut lost_next: Option<Instant> = None;
     let mut lost_tries = 0u32;
+    // `RemoteStats::unlisted` at the last poll.
+    let mut seen_unlisted = 0u64;
     // The tenure came up through `warm`, so the index is `Complete`, and the
     // count of listed runs with no local file was taken by the tenure's scan
     // (`run_scan`) with a whole index. Nothing returns an index to lazy within
@@ -1338,7 +1340,13 @@ fn run(c: &Ctx) {
                 Err(Stop::Failed(_, e)) => c.desk.finish(Err(e.to_string())),
             }
         }
+        // The pause of the clearing pass starts over when the operator asks for
+        // a compare, and when a collector pass unlists an entry (the proof the
+        // clearing pass waits for may just have arrived). Without it the
+        // pause would have doubled to its cap while the collector worked.
+        let mut restart = false;
         if c.compare_desk.take() {
+            restart = true;
             // `gc --bucket-compare`: the same compare as the clearing pass.
             match compare(c, started, true) {
                 Ok(r) => c.compare_desk.finish(Ok(r)),
@@ -1346,23 +1354,37 @@ fn run(c: &Ctx) {
                 Err(Stop::Failed(_, e)) => c.compare_desk.finish(Err(e.to_string())),
             }
         }
+        let unlisted = c.half.stats().unlisted;
+        if unlisted > seen_unlisted {
+            restart = true;
+        }
+        seen_unlisted = unlisted;
+        if restart {
+            lost_tries = 0;
+            lost_next = None;
+        }
         if c.shared.list_lost() && lost_next.is_none_or(|at| Instant::now() >= at) {
             match compare(c, started, true) {
                 Ok(r) if r.cleared || !r.list_lost => {
                     lost_tries = 0;
                     lost_next = None;
                 }
-                // Before the not-before time nothing can be repaired or
-                // cleared: the next pass is the one just after it, and the
-                // pause does not grow while the time runs.
-                Ok(r) if r.not_before_ms.is_some() => {
-                    let wait = Duration::from_millis(r.not_before_ms.unwrap_or(0));
-                    lost_next = Instant::now().checked_add(wait.saturating_add(c.poll));
-                }
-                Ok(_) => {
-                    lost_tries = lost_tries.saturating_add(1);
-                    lost_next = Instant::now().checked_add(backoff(c.poll, lost_tries));
-                }
+                Ok(r) => match r.not_before_ms {
+                    // Before the not-before time nothing can be repaired or
+                    // cleared: the next pass is the one just after it, and
+                    // the pause does not grow while the time runs. The
+                    // compare returns `Some` only for a positive time left,
+                    // so this never polls a full LIST every `poll`.
+                    Some(ms) => {
+                        let wait = Duration::from_millis(ms);
+                        lost_next = Instant::now().checked_add(wait.saturating_add(c.poll));
+                    }
+                    // The pause doubles from `poll` up to MAX_BACKOFF.
+                    None => {
+                        lost_tries = lost_tries.saturating_add(1);
+                        lost_next = Instant::now().checked_add(backoff(c.poll, lost_tries));
+                    }
+                },
                 Err(Stop::Cancelled) => return,
                 Err(Stop::Failed(step, e)) => {
                     if lost_tries == 0 {
@@ -1724,30 +1746,66 @@ fn withdraw_asks(
     });
 }
 
-/// Every sealed object a commit names. Exhaustive: a new commit kind must say
-/// what it names (a kind that names objects and is missed here would hide an
-/// object that waits for publication, or hand one a HEAD it does not need).
-fn named_objects(commit: &lunix_format::commit::Commit) -> Vec<ObjectRef> {
+/// What a commit names, split by what the name proves.
+///
+/// `introduced`: the commit seals these objects (a FULL's new segments, map
+/// packs and index runs): above the tip they await first publication.
+/// `referenced`: the commit only points at them. `Delta.refs` is "referenced
+/// objects" in the format (on-disk-formats.md 10.4), not "introduced": no
+/// writer of a DELTA exists in v1 and nothing says a ref is a first mention,
+/// so a ref may name a segment an earlier, pruned commit introduced. It
+/// therefore feeds the published side only: the cost of a ref that does
+/// introduce something is a needless HEAD, never a missed repair.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Named {
+    introduced: Vec<ObjectRef>,
+    referenced: Vec<ObjectRef>,
+}
+
+/// Every sealed object a commit names. Exhaustive: a new commit kind or ref
+/// kind must say what it names (a kind that names objects and is missed here
+/// would hide an object that waits for publication, or hand one a HEAD it
+/// does not need). A ref this code cannot place is an error, not a skip: a
+/// name dropped on the published side makes an object look unpublished.
+fn named_objects(commit: &lunix_format::commit::Commit) -> Result<Named, Error> {
     use lunix_format::commit::{Commit, RefKind};
     match commit {
-        Commit::Full(f) => f
-            .new_segments
-            .iter()
-            .map(|&s| ObjectRef::Segment(s))
-            .chain(f.map_packs.iter().map(|&p| ObjectRef::Pack(p)))
-            .chain(f.map_root.pack.map(ObjectRef::Pack))
-            .chain(f.index_packs.iter().map(|&r| ObjectRef::Run(r)))
-            .collect(),
-        // A ref that does not parse as an id names nothing the compare can
-        // match (the commit itself is refused at its own reads).
-        Commit::Delta(d) => d
-            .refs
-            .iter()
-            .filter(|r| r.kind == RefKind::Segment)
-            .filter_map(|r| lunix_format::ObjId::from_raw(r.id).ok())
-            .map(ObjectRef::Segment)
-            .collect(),
-        Commit::Epoch(_) | Commit::Config(_) | Commit::Transfer(_) => Vec::new(),
+        Commit::Full(f) => Ok(Named {
+            introduced: f
+                .new_segments
+                .iter()
+                .map(|&s| ObjectRef::Segment(s))
+                .chain(f.map_packs.iter().map(|&p| ObjectRef::Pack(p)))
+                .chain(f.map_root.pack.map(ObjectRef::Pack))
+                .chain(f.index_packs.iter().map(|&r| ObjectRef::Run(r)))
+                .collect(),
+            referenced: Vec::new(),
+        }),
+        Commit::Delta(d) => {
+            let mut referenced = Vec::with_capacity(d.refs.len());
+            for r in &d.refs {
+                match r.kind {
+                    RefKind::Segment => {
+                        let id =
+                            lunix_format::ObjId::from_raw(r.id).map_err(|_| Error::Corrupt {
+                                what: "commit",
+                                detail: "a delta names an invalid segment id",
+                            })?;
+                        referenced.push(ObjectRef::Segment(id));
+                    }
+                    RefKind::Journal => {
+                        return Err(Error::Unsupported {
+                            what: "a journal ref in a DELTA",
+                        })
+                    }
+                }
+            }
+            Ok(Named {
+                introduced: Vec::new(),
+                referenced,
+            })
+        }
+        Commit::Epoch(_) | Commit::Config(_) | Commit::Transfer(_) => Ok(Named::default()),
     }
 }
 
@@ -1758,6 +1816,9 @@ fn named_objects(commit: &lunix_format::commit::Commit) -> Vec<ObjectRef> {
 /// keep pointing at a pack or a run an older FULL names, and those are
 /// published (the bucket must show them: LIST or HEAD is the proof, N1). A
 /// commit deleted between the list and the read is below the chain floor.
+/// Only a commit's `introduced` names can be above; a DELTA's refs count as
+/// published whatever its position (see [`Named`]). An undecodable retained
+/// commit fails the whole compare (fail-closed).
 fn above_tip_of(
     store: &impl CommitStore,
     codec: &dyn CommitCodec,
@@ -1772,11 +1833,12 @@ fn above_tip_of(
             Err(Error::NotFound { .. }) => continue,
             Err(e) => return Err(e),
         };
-        let names = named_objects(&codec.open_commit(info.seq, &bytes)?);
+        let names = named_objects(&codec.open_commit(info.seq, &bytes)?)?;
+        published.extend(names.referenced);
         if info.seq.0 < floor {
-            published.extend(names);
+            published.extend(names.introduced);
         } else {
-            above.extend(names);
+            above.extend(names.introduced);
         }
     }
     above.retain(|o| !published.contains(o));
@@ -1810,14 +1872,24 @@ fn above_tip(
 /// standing writes the marker (an out-of-band loss, S6): the dedup floor rises
 /// at once, and the evictor, the distrust and the detach answer follow the
 /// marker from the next read on.
+/// Milliseconds left before `not_before`, `None` once it passed. Rounded up: a
+/// remainder under 1 ms is still before the time and must not read as
+/// `Some(0)`, which the clearing pause treats as "wait no time" and would
+/// poll a full LIST on.
+fn not_before_left_ms(not_before: Duration, now: Duration) -> Option<u64> {
+    not_before
+        .checked_sub(now)
+        .filter(|d| !d.is_zero())
+        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX).max(1))
+}
+
 fn compare(c: &Ctx, started: Duration, clear: bool) -> Result<BucketCompare, Stop> {
     c.check()?;
     let epoch = AuthorityState::epoch(&c.auth).0;
     let not_before = started.saturating_add(c.repair_floor);
     let now = c.clock.monotonic();
-    let left = not_before.checked_sub(now).filter(|d| !d.is_zero());
     let mut out = BucketCompare {
-        not_before_ms: left.map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX)),
+        not_before_ms: not_before_left_ms(not_before, now),
         ..BucketCompare::default()
     };
     // The published tip first: an object a commit above it names is awaiting
@@ -1899,7 +1971,7 @@ fn compare(c: &Ctx, started: Duration, clear: bool) -> Result<BucketCompare, Sto
     // 4. Clear.
     let drained = c.half.stats().repairs_pending == 0;
     let accounted = out.unaccounted == 0 && out.repairing == 0 && out.lost == 0;
-    if clear && stands && accounted && drained && left.is_none() {
+    if clear && stands && accounted && drained && out.not_before_ms.is_none() {
         c.lost_point("gc.lost.before_clear")?;
         lunix_iface::crashpoint!("gc.lost.before_clear");
         c.store.clear_list_lost().map_err(failed("compare"))?;

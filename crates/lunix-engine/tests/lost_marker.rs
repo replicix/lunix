@@ -132,6 +132,19 @@ fn list_naming(seg: SegId) -> Condemned {
     l.to_file().expect("encode")
 }
 
+/// A list file whose envelope is whole and whose body the GC decoder rejects.
+fn gc_rejected_list() -> Condemned {
+    let list = Condemned {
+        body_ver: 1,
+        body: b"x".to_vec(),
+    };
+    assert!(
+        CondemnedList::from_file(&list).is_none(),
+        "the GC decoder rejects this body"
+    );
+    list
+}
+
 /// Deps over the volume's stopped image with the store doctored as asked. The
 /// index is the testkit's own (no wrapper), so the dedup floor reaches it.
 fn deps_over(
@@ -594,13 +607,16 @@ fn a_local_open_of_a_volume_with_a_lost_list_and_a_backend_life_is_refused() {
 /// shape of the condemned file, with and without the tenure record and the
 /// marker, the open raises the dedup floor exactly when the shared rule
 /// (`CondemnedState::list_lost`, which `LocalVolume::condemned_list_lost`
-/// wraps) says the list is lost. Mutation: the engine's own copy of the rule
-/// (an absent file counts as lost without a tenure).
+/// wraps) says the list is lost. The one shape the rule cannot see is a file
+/// that decodes as a list envelope but whose body the GC's own decoder rejects
+/// (shape 3): there the open is lost too, which only the GC crate can say.
+/// Mutation: the engine's own copy of the rule (an absent file counts as lost
+/// without a tenure), or dropping the GC decoder check (shape 3).
 #[test]
 fn the_open_agrees_with_the_shared_lost_rule() {
     let mut cases = 0;
     let mut lost_cases = 0;
-    for shape in 0..3 {
+    for shape in 0..4 {
         for tenure in [false, true] {
             for marker in [false, true] {
                 let (mut v, seg, _) = volume_with_a_segment();
@@ -615,10 +631,16 @@ fn the_open_agrees_with_the_shared_lost_rule() {
                 let file = match shape {
                     0 => File::Absent,
                     1 => File::Invalid,
-                    _ => {
+                    2 => {
                         store
                             .store_condemned(&list_naming(seg))
                             .expect("a usable list");
+                        File::Real
+                    }
+                    _ => {
+                        store
+                            .store_condemned(&gc_rejected_list())
+                            .expect("an envelope the GC decoder rejects");
                         File::Real
                     }
                 };
@@ -628,9 +650,16 @@ fn the_open_agrees_with_the_shared_lost_rule() {
                 let state = match shape {
                     0 => CondemnedState::Absent,
                     1 => CondemnedState::Invalid,
-                    _ => CondemnedState::List(list_naming(seg)),
+                    2 => CondemnedState::List(list_naming(seg)),
+                    _ => CondemnedState::List(gc_rejected_list()),
                 };
-                let lost = state.list_lost(marker, tenure);
+                // The shared rule, plus the GC decoder's verdict on a body.
+                let undecodable = match &state {
+                    CondemnedState::List(f) => CondemnedList::from_file(f).is_none(),
+                    CondemnedState::Absent | CondemnedState::Invalid => false,
+                };
+                assert_eq!(undecodable, shape == 3, "shape {shape}");
+                let lost = state.list_lost(marker, tenure) || undecodable;
                 assert_eq!(
                     index.dedup_floor_epoch() == 1,
                     lost,
@@ -641,6 +670,6 @@ fn the_open_agrees_with_the_shared_lost_rule() {
             }
         }
     }
-    assert_eq!(cases, 12);
+    assert_eq!(cases, 16);
     assert!(lost_cases > 0 && lost_cases < cases, "both answers occur");
 }

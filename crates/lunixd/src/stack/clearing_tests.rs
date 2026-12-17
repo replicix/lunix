@@ -361,9 +361,12 @@ fn the_above_tip_set_is_what_only_the_unpublished_full_names() {
     };
     let (old, new) = (names_of(&published), names_of(&above));
     let shared: Vec<ObjectRef> = old.intersection(&new).copied().collect();
+    // This volume's map is one pack that every FULL replaces, so the shared
+    // names are the index runs every FULL lists (a pack a new root keeps
+    // pointing at needs a larger map; the subtraction treats it the same).
     assert!(
-        !shared.is_empty(),
-        "the two FULLs share a name: {old:?} {new:?}"
+        shared.iter().any(|o| matches!(o, ObjectRef::Run(_))),
+        "the two FULLs share a run: {old:?} {new:?}"
     );
     let fresh = *above
         .new_segments
@@ -383,6 +386,104 @@ fn the_above_tip_set_is_what_only_the_unpublished_full_names() {
     // Nothing is published yet: every name is above the tip.
     let all = above_tip_of(&stack.store, &*codec, None).expect("no tip");
     assert!(shared.iter().all(|o| all.contains(o)), "no tip: all await");
+}
+
+/// A1: `Delta.refs` lists referenced objects, not introductions (nothing in
+/// the format says a ref is a first mention), so a DELTA above the tip never
+/// puts a segment into the above-tip set: a segment only such a ref names
+/// needs the HEAD proof. A journal ref is refused (fail-closed). Mutation:
+/// feed the DELTA refs to `introduced` instead of `referenced`.
+#[test]
+fn a_delta_above_the_tip_never_makes_a_segment_await_publication() {
+    use lunix_format::commit::{CommitKind, CommonHeader, Delta, DeltaRef, RecordsCodec, RefKind};
+    use lunix_format::{Epoch, TimeMs, WriteSeq};
+    const CS: u32 = 16 << 10;
+    let scratch = Scratch::new("a2e-delta-refs");
+    let tv = VolumeBuilder::new(scratch.path().join("a"))
+        .mode(CryptoMode::Plain)
+        .chunk_size(CS)
+        .size_bytes(4 << 20)
+        .small_journal(4)
+        .create()
+        .expect("the local volume");
+    let stack = tv.open_with(|_| {}).expect("open");
+    let mut d = Driver::new(&stack).expect("driver");
+    let data = payload(1, CS as usize);
+    assert!(d.write(0, 0, &data, false).is_ok(), "write");
+    assert!(d.flush(0).is_ok(), "flush");
+    stack.engine.commit_now(true).expect("a FULL");
+    let codec: std::sync::Arc<dyn CommitCodec> = stack.crypto.meta().clone();
+    let tip = CommitStore::list(&stack.store)
+        .expect("commits")
+        .into_iter()
+        .map(|i| i.seq)
+        .max()
+        .expect("a commit");
+    // No retained commit at or below the tip names this segment.
+    let orphan = ObjId::new(1, 99).expect("an id");
+    let put_delta = |seq: u64, kind: RefKind| {
+        let delta = Delta {
+            common: CommonHeader {
+                kind: CommitKind::Delta,
+                commit_seq: lunix_format::CommitSeq(seq),
+                epoch: Epoch(0),
+                parent_hash: [1; 32],
+                created_at: TimeMs(0),
+            },
+            prev_cut_seq: WriteSeq(0),
+            cut_seq: WriteSeq(1),
+            size: 1 << 20,
+            records_codec: RecordsCodec::Raw,
+            records_ulen: 0,
+            records: Vec::new(),
+            refs: vec![DeltaRef {
+                kind,
+                id: orphan.raw(),
+                hash: [3; 32],
+            }],
+        };
+        let sealed = codec.seal_commit(&Commit::Delta(delta)).expect("seal");
+        CommitStore::put(&stack.store, lunix_format::CommitSeq(seq), &sealed.bytes).expect("put");
+    };
+    put_delta(tip.0 + 1, RefKind::Segment);
+    let set = above_tip_of(&stack.store, &*codec, Some(tip)).expect("the above-tip set");
+    assert!(
+        !set.contains(&ObjectRef::Segment(orphan)),
+        "a DELTA ref does not await publication: {set:?}"
+    );
+    // The same read with no tip: nothing above either (a ref never introduces).
+    let all = above_tip_of(&stack.store, &*codec, None).expect("no tip");
+    assert!(
+        !all.contains(&ObjectRef::Segment(orphan)),
+        "no tip: {all:?}"
+    );
+    // The FULL above is still read: the set is not empty for the wrong reason.
+    assert!(!all.is_empty(), "the FULL's names await: {all:?}");
+    put_delta(tip.0 + 2, RefKind::Journal);
+    let err = above_tip_of(&stack.store, &*codec, Some(tip)).expect_err("a journal ref");
+    assert!(matches!(err, Error::Unsupported { .. }), "{err:?}");
+}
+
+/// A3: `not_before_ms` is `Some` only for a positive time left, and never
+/// `Some(0)`: a remainder under a millisecond is rounded up, because the
+/// clearing pause turns `Some(ms)` into a wait of `ms + poll` and a `Some(0)`
+/// would poll a full LIST every `poll` for ever. Mutation: drop the `max(1)`.
+#[test]
+fn the_not_before_time_left_is_never_zero_once_it_is_before() {
+    use super::not_before_left_ms;
+    let nb = Duration::from_secs(10);
+    assert_eq!(not_before_left_ms(nb, Duration::ZERO), Some(10_000));
+    assert_eq!(
+        not_before_left_ms(nb, Duration::from_millis(9_999)),
+        Some(1)
+    );
+    assert_eq!(
+        not_before_left_ms(nb, nb - Duration::from_micros(300)),
+        Some(1),
+        "a remainder under 1 ms is still before the time"
+    );
+    assert_eq!(not_before_left_ms(nb, nb), None);
+    assert_eq!(not_before_left_ms(nb, nb + Duration::from_secs(1)), None);
 }
 
 /// M1 a: an object a list entry covers that neither the LIST nor a HEAD shows

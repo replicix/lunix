@@ -1052,6 +1052,22 @@ impl RemoteShared {
                                 repairs_pending: nd.repairs_pending,
                                 list_lost: nd.list_lost,
                             },
+                            // The marker stands though no release was refused for
+                            // it (`--no-wait` releases nothing, and so checks
+                            // nothing): the answer still says the local copy may
+                            // be the last one of an object the bucket lacks.
+                            (
+                                None,
+                                DetachBody::LeftToExpire {
+                                    reason,
+                                    unpublished_bytes,
+                                },
+                            ) if self.list_lost() => DetachBody::LeftToExpire {
+                                reason: format!(
+                                    "{reason}; the condemned list was lost: keep the local copy"
+                                ),
+                                unpublished_bytes,
+                            },
                             (_, body) => body,
                         },
                         None,

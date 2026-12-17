@@ -922,8 +922,12 @@ While the marker stands (`status` `gc list lost`):
   lease.
 
 The remote driver runs the **clearing pass** (the same compare as `gc
---bucket-compare`) while the marker stands, at the doubling pause of its other
-retries. It needs no index and no mark. Every local sealed object (segment, map
+--bucket-compare`) while the marker stands. The pause between two passes
+starts at `attach_poll`, doubles per pass that clears nothing, and is **capped
+at 300 s** (the cap of every retry of the remote driver). Before the
+not-before time the next pass is the one just after it. The pause starts over
+(back to `attach_poll`) when a collector pass unlists an entry and when a
+compare is asked for (`gc --bucket-compare`). It needs no index and no mark. Every local sealed object (segment, map
 pack, index run) must be accounted for: on the bucket at the local size in one
 **complete** LIST of `segments/`, `map/` and `index/`; or of this tenure's own
 epoch (the publisher uploads it); or covered by a standing list entry (the
@@ -951,8 +955,18 @@ the marker.
 
 A listed entry the bucket lacks is the collector's to resolve: its own passes
 (the entry is on its condemned list) head and repair it, and the clearing pass
-clears after them, its pause doubling meanwhile. `lunix gc NAME` asks for a
-pass at once, and a detach that answers `not_durable` says to run it. An index
+clears after them. `lunix gc NAME` asks for a pass at once, and a detach that
+answers `not_durable` says to attach again and run it. The bound for a listed
+entry is therefore a count of collector passes (each one pass interval apart, 30 s by default, 5 s when busy:
+one to settle and condemn-check, one to HEAD after the settle time plus F, one
+to confirm the repair and unlist, F being the shared remote grace floor), then
+at most one clearing pause, which is short because an unlist restarts it, and
+never above the 300 s cap. A volume that sat blocked for a day clears within
+those passes of the repair landing plus 300 s at most, not after a pause that
+grew with the day. Every retained commit is read and decoded on each compare
+(the above-tip set): a commit that does not decode fails the compare
+(fail-closed; the marker stands). A DELTA's refs are references, not
+introductions, so they never mark an object as awaiting publication. An index
 run the bucket lacks is not helped that way: it waits for a FULL that names it,
 and no pass cuts one, so on a volume with no further cut the marker stands.
 

@@ -40,7 +40,8 @@ use lunix_sync::backendadd::AddConfig;
 use lunix_sync::publish::FsLocalObjects;
 use lunixd::bucket::{BackendFactory, BackendKind};
 use lunixd::stack::{
-    backend_status, AddRequest, BackendAttached, LeaseMode, StackLiveSet, VolumeStack,
+    backend_status, AddRequest, BackendAttached, DetachMode, LeaseMode, RemoteEngine, StackLiveSet,
+    VolumeStack,
 };
 use lunixd::testsupport::{
     close, AssumeAuthority, Driver, HostBucket, HostId, Scratch, TestBucket, TestVolume,
@@ -50,6 +51,12 @@ use wire_k::{attach_tuned, detach_release, Oracle, URL};
 
 const SIZE: u64 = 4 << 20;
 const CS: u32 = 16 << 10;
+/// The second tenure of the listed-object test repairs and clears within
+/// this. It takes about 150 s: the collector's own passes (30 s apart) settle,
+/// HEAD, repair and unlist the entry; the clearing pass follows at once because
+/// its pause starts over at the unlist (A3). Without the restart the pause has
+/// doubled by then and the run needs more than 250 s.
+const REPAIR_LIMIT_SECS: u64 = 240;
 
 /// The volume with its data on the bucket after one clean tenure.
 struct W {
@@ -418,6 +425,46 @@ fn detach_with_the_marker_standing_is_not_durable() {
     assert!(matches!(body, DetachBody::Released { .. }), "{body:?}");
 }
 
+/// A `--no-wait` detach checks nothing and exits 0, but with the marker
+/// standing its answer still says to keep the local copy. Without the marker
+/// the same detach does not say it. Mutation: drop the marker arm of the
+/// detach answer.
+#[test]
+fn a_no_wait_detach_with_the_marker_standing_says_keep_the_local_copy() {
+    let no_wait = |a: BackendAttached| {
+        let shared = a.stack.remote.as_ref().expect("a remote half").shared();
+        shared.set_mode(DetachMode::Detach {
+            publish_bound: None,
+            release: false,
+        });
+        RemoteEngine::new(Arc::clone(&a.stack.engine), Arc::clone(&shared))
+            .quiesce()
+            .expect("the engine's quiesce");
+        let body = shared.take_outcome().expect("the detach answered");
+        drop(a);
+        body
+    };
+    let w = world("a2e-nowait", 0xa2e);
+    let clean = no_wait(w.tenure(|r| r.half_hooks.disabled = true));
+    let DetachBody::LeftToExpire { reason, .. } = clean else {
+        panic!("a --no-wait detach leaves the lease to expire: {clean:?}");
+    };
+    assert!(!reason.contains("keep the local copy"), "{reason}");
+    w.lose_the_list();
+    // The half is disabled: no clearing pass removes the marker meanwhile.
+    let a = attach_tuned(&w.tv, &w.tv, &w.host, &w.clock, LeaseMode::Reclaim, |r| {
+        r.gc.grace = Duration::from_secs(15);
+        r.half_hooks.disabled = true;
+    });
+    assert!(w.marker(), "the damaged list stands as a marker");
+    let body = no_wait(a);
+    let DetachBody::LeftToExpire { reason, .. } = body else {
+        panic!("a --no-wait detach leaves the lease to expire: {body:?}");
+    };
+    assert!(reason.contains("keep the local copy"), "{reason}");
+    assert!(reason.contains("--no-wait"), "{reason}");
+}
+
 /// The clearing pass puts back an object the bucket lacks when the local copy
 /// is whole, and clears the marker once it is confirmed.
 #[test]
@@ -783,8 +830,6 @@ fn a_listed_object_the_bucket_lacks_keeps_the_marker_until_it_is_repaired() {
     assert!(c.listed >= 1, "the entry covers the missing segment: {c:?}");
     assert!(c.unaccounted >= 1, "and blocks the clear: {c:?}");
     assert_eq!((c.cleared, c.repairing, c.lost), (false, 0, 0), "{c:?}");
-    // The driver's own clearing passes ran meanwhile (every poll once due).
-    std::thread::sleep(Duration::from_secs(3));
     assert!(
         w.marker(),
         "the marker stands: the object is not on the bucket"
@@ -802,15 +847,27 @@ fn a_listed_object_the_bucket_lacks_keeps_the_marker_until_it_is_repaired() {
     // The next tenure, with no pass on request (N2): the collector's own
     // passes (the entry is on its condemned list, so it has a reason to run)
     // head the entry, ask the publisher and unlist it; the clearing pass then
-    // clears. Its pause doubles, so this takes minutes.
+    // clears. Its pause starts over when a pass unlists an entry (A3), so this
+    // takes seconds, not the doubled pause of minutes.
     let b = w.reclaim();
     let t0 = Instant::now();
-    while !(w.on_bucket(w.seg).is_some() && !w.marker()) {
+    loop {
+        // The marker first, then the bucket: a correct clear removes the
+        // marker only once the object is on the bucket, so a marker read as
+        // gone followed by a bucket read without the object is a premature
+        // clear (A4). Reading the bucket first could not show that.
+        let marker = w.marker();
+        let on_bucket = w.on_bucket(w.seg);
+        if !marker {
+            assert!(
+                on_bucket.is_some(),
+                "the marker cleared while the segment is not on the bucket"
+            );
+            break;
+        }
         assert!(
-            t0.elapsed() < Duration::from_secs(600),
-            "no repair: on bucket {:?}, marker {}",
-            w.on_bucket(w.seg),
-            w.marker()
+            t0.elapsed() < Duration::from_secs(REPAIR_LIMIT_SECS),
+            "no repair: on bucket {on_bucket:?}, marker {marker}"
         );
         std::thread::sleep(Duration::from_millis(250));
     }
@@ -820,6 +877,53 @@ fn a_listed_object_the_bucket_lacks_keeps_the_marker_until_it_is_repaired() {
     assert!(matches!(body, DetachBody::Released { .. }), "{body:?}");
 }
 
+/// Clears every flag and vouches every local segment, as a complete mark and
+/// an un-condemn would leave it, then writes again the chunks of the first
+/// tenure (the seed of `world(.., 0xa2c2)`) and cuts. The new segments and the
+/// dedup hits the writes made.
+fn rewrite_with_every_segment_vouched(w: &W, a: &BackendAttached) -> (Vec<SegId>, u64) {
+    let all: Vec<SegId> = SegmentStore::list_local(&a.stack.store)
+        .expect("local segments")
+        .into_iter()
+        .map(|s| s.seg)
+        .collect();
+    assert!(all.contains(&w.seg), "the first tenure's segment is local");
+    a.stack
+        .index
+        .unmark_condemned_all(&all)
+        .expect("the flags are cleared");
+    a.stack
+        .index
+        .vouch_for_dedup(a.stack.index.dedup_scope(), &all);
+    let mut oracle = Oracle::new(SIZE, CS, 0xa2c2);
+    let hits_before = BlockEngine::stats(&*a.stack.engine).dedup_hits;
+    write_some(&a.stack, &mut oracle, 60);
+    a.stack.engine.commit_now(true).expect("a cut");
+    let new = newest_new_segments(&a.stack);
+    wait_published(&a.stack);
+    let hits = BlockEngine::stats(&*a.stack.engine)
+        .dedup_hits
+        .saturating_sub(hits_before);
+    (new, hits)
+}
+
+/// The positive control of the floor test: the same writes on a volume with
+/// no marker (nothing deleted, nothing lost) DO dedup into the vouched
+/// segments, so the zero of the marked run is the floor's doing and not an
+/// artifact of the writes. Mutation: none (it proves the other test is not
+/// vacuous): without the marker the floor must not refuse.
+#[test]
+fn without_the_marker_the_same_rewrite_dedups() {
+    let w = world("a2e-floor-control", 0xa2c2);
+    let a = w.tenure(|r| r.half_hooks.disabled = true);
+    assert!(!w.marker(), "no marker stands");
+    let (new, hits) = rewrite_with_every_segment_vouched(&w, &a);
+    assert!(
+        hits >= 1,
+        "the rewritten chunks dedup: {hits} hits, new {new:?}"
+    );
+    let _ = detach_release(a);
+}
 /// M2: the daemon's real index gets the floor at the open of a lost-list
 /// tenure (`dedup_floor_epoch == lease_epoch`), and the floor refuses what no
 /// flag does: a vouched hit in a pre-tenure segment whose DELETE landed, after
@@ -837,33 +941,12 @@ fn the_real_index_gets_the_floor_and_refuses_a_vouched_pre_tenure_hit() {
         a.lease_epoch,
         "the daemon's own index has the floor"
     );
-    let all: Vec<SegId> = SegmentStore::list_local(&a.stack.store)
-        .expect("local segments")
-        .into_iter()
-        .map(|s| s.seg)
-        .collect();
-    assert!(all.contains(&w.seg), "the deleted segment is still local");
-    // Every flag is cleared and every segment vouched, as a complete mark and
-    // an un-condemn would leave it: only the floor stands in the way.
-    a.stack
-        .index
-        .unmark_condemned_all(&all)
-        .expect("the flags are cleared");
-    a.stack
-        .index
-        .vouch_for_dedup(a.stack.index.dedup_scope(), &all);
-    let mut oracle = Oracle::new(SIZE, CS, 0xa2c2);
-    let hits_before = BlockEngine::stats(&*a.stack.engine).dedup_hits;
-    write_some(&a.stack, &mut oracle, 60);
-    a.stack.engine.commit_now(true).expect("a cut");
-    let new = newest_new_segments(&a.stack);
-    wait_published(&a.stack);
+    let (new, hits) = rewrite_with_every_segment_vouched(&w, &a);
     assert!(!new.is_empty(), "the chunks were written again");
     // No rewritten chunk was adopted by dedup (so none resolves to the old
     // segment or to any other of an earlier epoch): every one was written.
     assert_eq!(
-        BlockEngine::stats(&*a.stack.engine).dedup_hits,
-        hits_before,
+        hits, 0,
         "a rewritten chunk was adopted from a segment of an earlier epoch"
     );
     assert!(

@@ -759,6 +759,7 @@ impl RemoteHalf for SwitchHalf {
         // The repair gauges and counts are the collector's alone.
         s.repairs_pending = c.repairs_pending;
         s.repaired = s.repaired.max(c.repaired);
+        s.unlisted = s.unlisted.max(c.unlisted);
         s.repair_lost = s.repair_lost.max(c.repair_lost);
         s.kind_read_backoffs = s.kind_read_backoffs.max(c.kind_read_backoffs);
         s

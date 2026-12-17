@@ -472,6 +472,36 @@ fn a_tenure_with_an_absent_list_is_lost_because_the_daemon_says_so() {
 }
 
 #[test]
+fn a_list_the_gc_decoder_rejects_is_lost_like_the_engine_says() {
+    // The engine's open treats an envelope the GC decoder rejects as lost
+    // (`the_open_agrees_with_the_shared_lost_rule`, shape 3); fsck must say
+    // the same, with no marker and no tenure record, or an operator reads a
+    // clean report for a list the daemon distrusts.
+    let f = dead();
+    let rejected = lunix_format::gcfile::Condemned {
+        body_ver: 1,
+        body: b"x".to_vec(),
+    };
+    assert!(
+        CondemnedList::from_file(&rejected).is_none(),
+        "the GC decoder rejects this body"
+    );
+    {
+        let vol = f.built.open_store();
+        vol.store_condemned(&rejected).expect("an envelope store");
+    }
+    assert!(!f.built.dir.join("state/gc/tenure").exists(), "no tenure");
+    let r = f.check(&with_local(&f));
+    assert_eq!(
+        r.with_code(code::GC_LIST_LOST).count(),
+        1,
+        "{}",
+        r.render_text()
+    );
+    assert_eq!(r.exit_code(), 1, "{}", r.render_text());
+}
+
+#[test]
 fn a_hand_filled_condemned_set_does_not_attribute_over_an_absent_list() {
     // N3: only a decoded local list is evidence.
     let f = dead();

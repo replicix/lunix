@@ -851,6 +851,9 @@ struct RemoteState {
     /// after the store.
     unlisted_by_repair: Vec<ObjectRef>,
     repaired: u64,
+    /// Entries a pass unlisted after the repair rule's proof (on the bucket at
+    /// the local size, with or without a repair), this tenure.
+    unlisted: u64,
     repair_lost_keys: BTreeSet<ObjectRef>,
     /// `state/gc/tenure` stands (written or found by this collector): no
     /// admit comes before it.
@@ -924,6 +927,7 @@ impl RemoteState {
             kind_read_backoffs: self.kind_read_backoffs,
             repairs_pending: u64::try_from(self.repairing.len()).unwrap_or(u64::MAX),
             repaired: self.repaired,
+            unlisted: self.unlisted,
             repair_lost: u64::try_from(self.repair_lost_keys.len()).unwrap_or(u64::MAX),
         });
     }
@@ -1148,6 +1152,7 @@ impl Gc {
             repaired_keys: BTreeSet::new(),
             unlisted_by_repair: Vec::new(),
             repaired: 0,
+            unlisted: 0,
             repair_lost_keys: BTreeSet::new(),
             tenure_recorded: false,
             commit_verdicts: BTreeMap::new(),
@@ -1199,6 +1204,7 @@ impl Gc {
         s.source_answer_faults = st.source_answer_faults;
         s.repairs_pending = u64::try_from(st.repairing.len()).unwrap_or(u64::MAX);
         s.repaired = st.repaired;
+        s.unlisted = st.unlisted;
         s.repair_lost = u64::try_from(st.repair_lost_keys.len()).unwrap_or(u64::MAX);
         Some(s)
     }
@@ -4521,6 +4527,7 @@ impl Gc {
         st.fresh.remove(&obj);
         st.repairing.remove(&obj);
         st.unlisted_by_repair.push(obj);
+        st.unlisted = st.unlisted.saturating_add(1);
         st.publish_counts();
         Ok(true)
     }
