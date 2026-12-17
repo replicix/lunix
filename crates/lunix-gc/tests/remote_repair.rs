@@ -606,6 +606,54 @@ fn a_key_waiting_for_the_not_before_time_is_admitted_when_the_reference_goes() {
     );
 }
 
+/// N3: a key that already has a settle time and is admitted again (S1) takes
+/// its next not-before time from the NEW settle, not the old one: the HEAD of
+/// the next repair is not asked before T2 + F, though T1 + F is long past.
+/// Mutation: keep the older settle time (`t` instead of `t.max(d.settled_at)`
+/// where the reaper's result is recorded).
+#[test]
+fn a_readmitted_key_waits_from_its_new_settle_time() {
+    let (mut v, fake) = remote_vol(4);
+    let dead = dead_segment(&mut v);
+    let key = seg_key(dead);
+    assert!(until(&mut v, 8, |_| fake.queued().contains(&key)));
+    fake.put_on_wire();
+    // First attempt: ambiguous, at T1 (the entry keeps that settle time).
+    fake.pump(Policy::Ambiguous);
+    v.step().expect("stage C");
+    let t1 = v.clock.monotonic();
+    // Referenced inside T1 + F: the key waits and nothing is asked.
+    reference(&v, true);
+    pass(&mut v);
+    assert!(
+        fake.head_asks().is_empty() && fake.repair_asks().is_empty(),
+        "inside the wait nothing is asked"
+    );
+    // The reference goes: admitted again although it has a settle time.
+    reference(&v, false);
+    assert!(
+        until(&mut v, 16, |_| fake.queued().contains(&key)),
+        "the key is admitted again"
+    );
+    fake.put_on_wire();
+    // A pin names it again with the DELETE on the wire: the cancel loses, the
+    // DELETE lands, and the entry stays (settled at T2).
+    reference(&v, true);
+    pass(&mut v);
+    assert!(fake.cancels() >= 1);
+    fake.pump(Policy::Deleted);
+    v.step().expect("stage C");
+    let t2 = v.clock.monotonic();
+    assert!(
+        t2 >= t1 + REPAIR_FLOOR,
+        "T1 + F is past by the second settle: {t1:?} {t2:?}"
+    );
+    assert!(listed(&v, dead));
+    // Still referenced: the wait runs from T2.
+    let waited = waits_until_due(&mut v, &fake, t2, 12);
+    assert!(waited >= 1, "the entry waited for T2 + F: {waited}");
+}
+
 /// P2: a key the reaper settled with a DELETE that landed under a cancelled
 /// verdict (S4) is held, not finished: with no `Delete` verdict for it, however
 /// many passes run, the entry, the flag and the local file stay.

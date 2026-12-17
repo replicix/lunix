@@ -874,3 +874,92 @@ fn a_withdrawn_repair_never_runs_and_another_generation_is_left_alone() {
     assert_eq!(settle(w, r.seg, Gen(6), Duration::ZERO), RepairAnswer::Done);
     assert!(w.bucket_keys().contains(&r.seg.key().expect("key")));
 }
+
+/// N3: a HEAD still in flight when the collector asks again under a later
+/// not-before time. The old HEAD ran before the DELETE that makes the later
+/// ask necessary; whatever it returns is never read for the new ask, which
+/// stays `Pending` until its own time and then answers what a HEAD taken after
+/// the DELETE says. Mutation: the worker's result takes the due time of the
+/// newest ask (`due: not_before` read from the entry that stands) or the ask
+/// reads any answered entry.
+#[test]
+fn a_head_in_flight_at_a_re_ask_is_not_read_for_the_new_ask() {
+    let r = ready_with(true);
+    let w = &r.w;
+    let sink = w.publisher().repair_sink();
+    let key = r.seg.key().expect("key");
+    let base = ops_on(w, r.seg, OpKind::Head);
+    w.host
+        .handle
+        .script(OpKind::Head, &key, Calls::First(1), Fault::Hold);
+    assert_eq!(
+        sink.head_object(gc_ref(r.seg), Duration::ZERO),
+        ObjHead::Pending
+    );
+    let t0 = std::time::Instant::now();
+    while !w
+        .rig
+        .env
+        .bucket
+        .held()
+        .iter()
+        .any(|h| h.kind == OpKind::Head && h.key.ends_with(&key))
+    {
+        assert!(
+            t0.elapsed() < Duration::from_secs(30),
+            "the HEAD was never held: {:?}",
+            w.publisher().state()
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    // The re-ask, under a later time, while the first HEAD is in flight.
+    let later = w.clock.monotonic() + Duration::from_secs(30);
+    assert_eq!(
+        sink.head_object(gc_ref(r.seg), later),
+        ObjHead::Pending,
+        "a HEAD in flight answers nothing for a later ask"
+    );
+    // The old HEAD returns (the object is there); the DELETE lands after it.
+    assert_eq!(w.rig.env.bucket.release_all(), 1, "the old HEAD proceeds");
+    let t0 = std::time::Instant::now();
+    while ops_on(w, r.seg, OpKind::Head) == base {
+        assert!(
+            t0.elapsed() < Duration::from_secs(30),
+            "the HEAD never ended"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let heads = ops_on(w, r.seg, OpKind::Head);
+    assert_eq!(heads, base + 1, "one HEAD ran");
+    std::thread::sleep(Duration::from_millis(200));
+    delete_on_bucket(w, r.seg);
+    for _ in 0..5 {
+        assert_eq!(
+            sink.head_object(gc_ref(r.seg), later),
+            ObjHead::Pending,
+            "the old answer (Present) is not the new ask's"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(
+        ops_on(w, r.seg, OpKind::Head),
+        heads,
+        "no HEAD for the new ask before its time"
+    );
+    w.clock.advance(Duration::from_secs(31));
+    let t0 = std::time::Instant::now();
+    let answer = loop {
+        match sink.head_object(gc_ref(r.seg), later) {
+            ObjHead::Pending => {
+                assert!(
+                    t0.elapsed() < Duration::from_secs(30),
+                    "no answer: {:?}",
+                    w.publisher().state()
+                );
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            a => break a,
+        }
+    };
+    assert_eq!(answer, ObjHead::Absent, "taken after the DELETE");
+}
