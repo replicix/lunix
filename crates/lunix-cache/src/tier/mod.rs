@@ -1129,6 +1129,8 @@ impl TieredSegments {
             &local,
             &mut |after| self.shared.block(r.fetch.list_segments(after))?,
             &|id| core.gens.skip_in_rebuild((Kind::Data, id.raw())),
+            // The stop closes the flights: the next page is not asked.
+            &|| core.flights.is_closed(),
         )?;
         tracing::info!(
             listed = report.listed,
