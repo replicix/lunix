@@ -100,7 +100,7 @@ pub use detach::{
 pub use evict::{EvictSettings, LeaseGuard, PersistRole};
 pub use floor::DirFloor;
 pub use gcviews::GcViews;
-pub use graveyard::{drop_when_alone, Alone, Graveyard};
+pub use graveyard::{drop_when_alone, Alone, Graveyard, UNTIL_RESTART};
 pub use ladder::{Borrow, Borrows, CompactStep};
 pub use live::StackLiveSet;
 pub use remotegc::{HalfHooks, RemoteGcSettings};

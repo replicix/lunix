@@ -28,7 +28,14 @@ use lunixd::stack::{AddRequest, LeaseMode, StackLiveSet, VolumeStack};
 use lunixd::testsupport::{
     close, AssumeAuthority, Driver, HostId, Scratch, TestBucket, VolumeBuilder,
 };
-use wire_k::{attach, detach_release, Oracle, URL};
+use wire_k::{attach, Oracle, URL};
+
+/// The detach of `wire_k`, after the driver armed the half: a detach before
+/// that leaves the lease to expire (C1).
+fn detach_release(a: lunixd::stack::BackendAttached) -> lunix_iface::ctl::DetachBody {
+    lunixd::testsupport::wait_driver_armed(&a);
+    wire_k::detach_release(a)
+}
 
 const SIZE: u64 = 4 << 20;
 const CS: u32 = 16 << 10;

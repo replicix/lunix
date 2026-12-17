@@ -264,6 +264,23 @@ pub(in crate::stack) fn attach_ok(w: &World) -> BackendAttached {
     attach_backend(request(w, LeaseMode::Reclaim)).expect("the attach")
 }
 
+/// Waits until the attach's remote driver armed the half (a detach before it
+/// releases nothing, C1). Panics after a minute.
+pub(in crate::stack) fn wait_armed(
+    a: &BackendAttached,
+) -> Arc<lunix_sync::reap::switch::SwitchHalf> {
+    let half = a.stack.remote.as_ref().expect("remote").shared().half();
+    let t0 = Instant::now();
+    while !half.is_armed() {
+        assert!(
+            t0.elapsed() < Duration::from_secs(60),
+            "the half was never armed"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    half
+}
+
 pub(in crate::stack) fn lease_puts(w: &World) -> usize {
     w.bucket
         .ops_of(KeyKind::Lease)
@@ -1894,7 +1911,7 @@ fn a_stuck_engine_is_dropped_once_alone_and_the_volume_says_why_meanwhile() {
     drop(borrows);
     let why = p
         .graveyard
-        .why(&voldir)
+        .why(&w.tv.uuid)
         .expect("the volume says why it is locked");
     assert!(why.contains("locked"), "{why}");
     assert!(
@@ -1909,7 +1926,7 @@ fn a_stuck_engine_is_dropped_once_alone_and_the_volume_says_why_meanwhile() {
     // The other holder lets go: the engine is dropped, the volume is free.
     drop(extra);
     let t0 = Instant::now();
-    while graveyard.why(&voldir).is_some() {
+    while graveyard.why(&w.tv.uuid).is_some() {
         assert!(
             t0.elapsed() < Duration::from_secs(30),
             "the stuck engine was never dropped"

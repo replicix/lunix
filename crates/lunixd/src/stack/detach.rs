@@ -182,7 +182,8 @@ const JOINS: u32 = crate::config::POST_JOINS;
 
 /// What `pre_release` may use: `stop_bound`, and in a quiesce also only what
 /// the quiesce has left once the local final commit, its best-effort publish
-/// drain and the joins of `post` took their share (review 55 S5, final S2).
+/// drain, the joins of `post` and the slack between the stages took their
+/// share (review 55 S5, final S2, bfix S1).
 #[must_use]
 pub fn pre_release_bound(mode: DetachMode, s: &DetachSettings) -> Duration {
     match mode {
@@ -192,7 +193,8 @@ pub fn pre_release_bound(mode: DetachMode, s: &DetachSettings) -> Duration {
                 s.quiesce_timeout
                     .saturating_sub(crate::config::QUIESCE_COMMIT)
                     .saturating_sub(s.quiesce_publish)
-                    .saturating_sub(joins),
+                    .saturating_sub(joins)
+                    .saturating_sub(crate::config::QUIESCE_SLACK),
             )
         }
         DetachMode::Detach { .. } => s.stop_bound,
@@ -201,15 +203,16 @@ pub fn pre_release_bound(mode: DetachMode, s: &DetachSettings) -> Duration {
 
 /// What the best-effort publish drain of a quiesce may take once `elapsed` of
 /// the quiesce is gone: `quiesce_publish`, and never more than what the
-/// watchdog has left after the joins of `post`, so a stop that ran long in
-/// `pre_release` or in the final commit cannot push the drain and the joins
-/// past `quiesce_timeout_ms`.
+/// watchdog has left after the joins of `post` and the slack, so a stop that
+/// ran long in `pre_release` or in the final commit cannot push the drain and
+/// the joins past `quiesce_timeout_ms`.
 #[must_use]
 pub fn quiesce_drain_bound(s: &DetachSettings, elapsed: Duration) -> Duration {
     s.quiesce_publish.min(
         s.quiesce_timeout
             .saturating_sub(elapsed)
-            .saturating_sub(s.stop_join.saturating_mul(JOINS)),
+            .saturating_sub(s.stop_join.saturating_mul(JOINS))
+            .saturating_sub(crate::config::QUIESCE_SLACK),
     )
 }
 
@@ -226,7 +229,9 @@ pub fn tier_stop_share(join: Duration) -> Duration {
 impl DetachSettings {
     /// The quiesce of a backend volume must fit its watchdog: the remote stop
     /// (at least one join of headroom), the final commit's reserve, the publish
-    /// drain and every join of `post` all inside `quiesce_timeout_ms`. Asked at
+    /// drain, every join of `post` and the slack between the stages
+    /// ([`QUIESCE_SLACK`](crate::config::QUIESCE_SLACK)) all inside
+    /// `quiesce_timeout_ms`, which must be above their sum. Asked at
     /// config load and again at every backend attach: a backend volume needs
     /// no `backend.<id>` key in the daemon's configuration, so the load-time
     /// check alone does not cover it.
@@ -234,7 +239,7 @@ impl DetachSettings {
     /// # Errors
     /// The sum does not leave room, or does not fit a `Duration`.
     pub fn check_quiesce_budget(&self) -> std::result::Result<(), String> {
-        let sum = |parts: [Duration; 4]| {
+        let sum = |parts: [Duration; 5]| {
             parts
                 .into_iter()
                 .try_fold(Duration::ZERO, Duration::checked_add)
@@ -249,12 +254,14 @@ impl DetachSettings {
             crate::config::QUIESCE_COMMIT,
             joins,
             self.stop_join,
+            crate::config::QUIESCE_SLACK,
         ])?;
         if need >= self.quiesce_timeout {
             return Err(format!(
-                "quiesce_timeout_ms ({} ms) is not above quiesce_publish_ms + {JOINS} * remote_stop_join_ms + {} ms for the final commit + one remote_stop_join_ms of headroom for the remote stop ({} ms)",
+                "quiesce_timeout_ms ({} ms) is not above quiesce_publish_ms + {JOINS} * remote_stop_join_ms + {} ms for the final commit + one remote_stop_join_ms of headroom for the remote stop + {} ms of slack ({} ms)",
                 self.quiesce_timeout.as_millis(),
                 crate::config::QUIESCE_COMMIT.as_millis(),
+                crate::config::QUIESCE_SLACK.as_millis(),
                 need.as_millis()
             ));
         }
@@ -472,12 +479,17 @@ pub struct RemoteShared {
     /// Makes the detach helper panic before its final cut, so it never delivers.
     #[cfg(test)]
     test_panic: AtomicBool,
+    /// What the tier's stop was given to wait for its collector.
+    #[cfg(test)]
+    test_tier_bound: Arc<Mutex<Option<Duration>>>,
     /// The stop points a test made panic (each hit once).
     #[cfg(feature = "testsupport")]
     stop_panics: Mutex<Vec<StopPoint>>,
-    /// The index warmer was started and has not finished (C1): the half is
-    /// not armed before it ends, and nothing it would have checked was read.
-    warming: AtomicBool,
+    /// The remote driver was started and has not armed the half yet (C1): set
+    /// before its thread starts, cleared at the arm. Until then the collector
+    /// has not read what a clean answer would stand on (the index warm-up, the
+    /// scan), so a detach releases nothing.
+    unarmed: AtomicBool,
 }
 
 impl std::fmt::Debug for RemoteShared {
@@ -538,9 +550,11 @@ impl RemoteShared {
             test_joins: Mutex::new(Vec::new()),
             #[cfg(test)]
             test_panic: AtomicBool::new(false),
+            #[cfg(test)]
+            test_tier_bound: Arc::new(Mutex::new(None)),
             #[cfg(feature = "testsupport")]
             stop_panics: Mutex::new(Vec::new()),
-            warming: AtomicBool::new(false),
+            unarmed: AtomicBool::new(false),
         }
     }
 
@@ -627,10 +641,23 @@ impl RemoteShared {
         self.owns_lease.store(true, Ordering::Release);
     }
 
-    /// The index warmer started (`true`) or finished with the index whole
-    /// (`false`): while it runs a release is refused (C1).
-    pub(super) fn note_warming(&self, on: bool) {
-        self.warming.store(on, Ordering::SeqCst);
+    /// The remote driver is about to start: until [`Self::note_armed`] a
+    /// release is refused (C1). Called before its thread exists, so no detach
+    /// can find the half unarmed and the driver not yet noted.
+    pub(super) fn note_driver_started(&self) {
+        self.unarmed.store(true, Ordering::SeqCst);
+    }
+
+    /// The driver armed the half (or never started): a release may go on.
+    pub(super) fn note_armed(&self) {
+        self.unarmed.store(false, Ordering::SeqCst);
+    }
+
+    /// The driver was started and has not armed the half: what C1 refuses a
+    /// release on (tests wait for it to end before they detach).
+    #[cfg(feature = "testsupport")]
+    pub fn driver_unarmed(&self) -> bool {
+        self.unarmed.load(Ordering::SeqCst)
     }
 
     /// Makes `point` panic once, the next time the stop reaches it (tests).
@@ -666,8 +693,21 @@ impl RemoteShared {
     }
 
     /// The publisher's repair port for the collector's half.
-    pub fn repair_sink(&self) -> Arc<dyn lunix_gc::remote::ports::RepairSink> {
+    pub(super) fn repair_sink(&self) -> Arc<dyn lunix_gc::remote::ports::RepairSink> {
         Arc::clone(&self.repair)
+    }
+
+    /// The publisher's repair port, for a test that asks for repairs itself.
+    #[cfg(feature = "testsupport")]
+    pub fn repair_port(&self) -> Arc<dyn lunix_gc::remote::ports::RepairSink> {
+        self.repair_sink()
+    }
+
+    /// The clock the remote half runs on (tests: the base of a repair's due
+    /// time).
+    #[cfg(feature = "testsupport")]
+    pub fn half_clock(&self) -> Arc<dyn Clock> {
+        Arc::clone(&self.clock)
     }
 
     /// Tells the publisher where its repairs are audited. False when the
@@ -937,10 +977,20 @@ impl RemoteShared {
         }
         let tier = lock(&self.tier).take();
         let panic_tier = self.injected(StopPoint::Tier);
+        #[cfg(test)]
+        let seen = Arc::clone(&self.test_tier_bound);
         bounded_join("tier", bound, move || {
             assert!(!panic_tier, "test: the tier's stop panics");
             if let Some(tier) = tier {
-                if let Err(e) = tier.shutdown_within(tier_stop_share(bound)) {
+                // The collector gets a share of the join; the checkpoint after
+                // it needs the rest (a stop that ends at the bound would leave
+                // it none).
+                let within = tier_stop_share(bound);
+                #[cfg(test)]
+                {
+                    *lock(&seen) = Some(within);
+                }
+                if let Err(e) = tier.shutdown_within(within) {
                     tracing::warn!(error = %e, "the tier did not checkpoint at stop");
                 }
             }
@@ -1256,15 +1306,6 @@ impl DetachLink for PubLink<'_> {
                 "the remote half did not stop idle (reaper, evictor or driver): not released",
             ));
         }
-        // The warmer had not ended (C1): the half is armed only after it, so
-        // the collector never read what a clean answer would stand on (the
-        // runs this volume's own index lacks). No release; the lease is left
-        // to expire.
-        if self.sh.warming.load(Ordering::SeqCst) {
-            return Err(self.sh.refuse(
-                "the index warm-up had not ended, so the remote half was not armed: not released",
-            ));
-        }
         // Not durable (M6): a referenced object whose bucket copy may be gone
         // has its repair pending, or the condemned list of an earlier life
         // was lost. The lease is left to expire: a clean answer here would
@@ -1277,6 +1318,15 @@ impl DetachLink for PubLink<'_> {
                 repairs_pending: stats.repairs_pending,
                 list_lost,
             }));
+        }
+        // The driver had not armed the half (C1): the collector never read
+        // what a clean answer would stand on (the index warm-up, the scan).
+        // After the M6 check, so a standing marker or a pending repair still
+        // answers `NotDurable`. No release; the lease is left to expire.
+        if self.sh.unarmed.load(Ordering::SeqCst) {
+            return Err(self.sh.refuse(
+                "the remote half was not armed yet (the index warm-up had not ended): not released",
+            ));
         }
         // The last check, and the one that counts: from here a watchdog finds
         // the release in flight and waits for it.

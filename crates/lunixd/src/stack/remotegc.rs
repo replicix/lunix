@@ -504,7 +504,6 @@ fn start_warmer(c: &Ctx) -> Result<(), Stop> {
         points: Arc::new(NoWarmPoints),
     })
     .map_err(failed("warm"))?;
-    c.shared.note_warming(true);
     let old = lock(&c.warmer).replace(w);
     drop(old);
     if c.warmer_stop.load(Ordering::SeqCst) {
@@ -547,7 +546,6 @@ fn warm(c: &Ctx, _: &PassFloor) -> Result<WarmDone, Stop> {
     c.check()?;
     start_warmer(c)?;
     if c.index.mode() == IndexMode::Complete {
-        c.shared.note_warming(false);
         c.trace("warm");
         return Ok(WarmDone(()));
     }
@@ -581,7 +579,6 @@ fn warm(c: &Ctx, _: &PassFloor) -> Result<WarmDone, Stop> {
             },
         ));
     }
-    c.shared.note_warming(false);
     c.trace("warm");
     Ok(WarmDone(()))
 }
@@ -1011,6 +1008,7 @@ fn tenure(c: &Ctx, p: &mut Progress) -> Result<Live, Stop> {
     c.half
         .arm(set)
         .map_err(|e| Stop::Failed("arm", Error::Io(std::io::Error::other(e.to_string()))))?;
+    c.shared.note_armed();
     tracing::info!(volume = %c.name, "the remote half is armed");
     c.events.event(
         "remote_half_armed",
@@ -2113,10 +2111,16 @@ pub(super) fn start_remote_gc(
         strays: Arc::clone(&strays),
     });
     let thread_ctx = Arc::clone(&ctx);
+    // Before the thread exists: a detach that comes first must find the half
+    // unarmed and say so (C1).
+    shared.note_driver_started();
     let handle: JoinHandle<()> = std::thread::Builder::new()
         .name(format!("lunixd-remote-{name}"))
         .spawn(move || run(&thread_ctx))
-        .map_err(|e| invalid(format!("the remote driver did not start: {e}")))?;
+        .map_err(|e| {
+            shared.note_armed();
+            invalid(format!("the remote driver did not start: {e}"))
+        })?;
     // Registered in the call that started it. The driver goes first at the
     // stop, so nothing new is armed behind the other stops.
     let handle = Arc::new(Mutex::new(Some(handle)));

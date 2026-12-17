@@ -12,7 +12,7 @@ use lunix_iface::ctl::DetachBody;
 use lunix_iface::gc::RemoteKey;
 use lunix_s3fault::{Calls, Fault, OpKind};
 
-use super::super::attach::tests::{request, world, World};
+use super::super::attach::tests::{request, wait_armed, world, World};
 use super::super::status::NoEvents;
 use super::super::*;
 use super::*;
@@ -37,19 +37,6 @@ fn traced(w: &World) -> (BackendAttach, Trace) {
         t.lock().expect("trace").push((step, armed));
     }));
     (req, trace)
-}
-
-fn wait_armed(a: &BackendAttached) -> Arc<lunix_sync::reap::switch::SwitchHalf> {
-    let half = a.stack.remote.as_ref().expect("remote").shared().half();
-    let t0 = Instant::now();
-    while !half.is_armed() {
-        assert!(
-            t0.elapsed() < Duration::from_secs(60),
-            "the half was never armed"
-        );
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    half
 }
 
 /// The collector's first call adopts a stored half (the test volume has no
@@ -1030,15 +1017,13 @@ fn a_detach_during_a_held_inventory_list_is_bounded_and_the_reattach_waits() {
         "the detach waited for the held LIST: {:?}",
         t1.elapsed()
     );
-    // The driver left the call at its first slice, so the stop was idle and
-    // the lease went (what holds the volume is the abandoned helper alone).
+    // The driver left the call at its first slice, so the stop was idle (what
+    // holds the volume is the abandoned helper alone); the half was never
+    // armed, so the lease is left to expire.
     let sh = a.stack.remote.as_ref().expect("remote").shared();
     let body = sh.take_outcome().expect("the detach answered");
-    assert!(
-        !matches!(body, DetachBody::LeftToExpire { .. }),
-        "the stop waited out the held LIST: {body:?}"
-    );
-    assert!(lease_released(&a.stack), "the lease was released");
+    assert_stopped_idle_but_unarmed(&sh, &body, "held LIST");
+    assert!(!lease_released(&a.stack), "an unarmed half released");
     drop(a);
     // The abandoned call still holds a tier clone, so the volume's LOCK is
     // still held: a new attach is refused with the typed `Busy`.
@@ -1167,10 +1152,22 @@ fn the_open_floor_is_the_allocators_and_a_cut_does_not_move_it() {
     );
 }
 
+/// The answer of a detach that came while the driver was still inside a held
+/// bucket call, before it armed the half (C1): the stop itself was idle (it
+/// did not wait the call out, which would read "did not stop idle"), and the
+/// lease is left to expire because the half was never armed.
+fn assert_stopped_idle_but_unarmed(sh: &RemoteShared, body: &DetachBody, what: &str) {
+    assert!(sh.pre_release_idle(), "the stop waited out the {what}");
+    assert!(
+        matches!(body, DetachBody::LeftToExpire { reason, .. } if reason.contains("not armed")),
+        "an unarmed half must not release: {body:?}"
+    );
+}
+
 /// Review m16h S7: a stop of the driver is seen inside a bucket call. The
 /// pass-floor seed is held at the bucket; the detach stops the driver within
-/// its bound and releases (a driver that waits out the call answers "did not
-/// stop idle" and leaves the lease to expire).
+/// its bound (a driver that waits out the call answers "did not stop idle").
+/// The half was never armed, so the lease is left to expire (C1) and says so.
 #[test]
 fn a_detach_during_a_held_bucket_call_still_releases() {
     let w = world("h-cancel", 0);
@@ -1204,11 +1201,8 @@ fn a_detach_during_a_held_bucket_call_still_releases() {
     quiesce_release(&a.stack);
     let sh = a.stack.remote.as_ref().expect("remote").shared();
     let body = sh.take_outcome().expect("the detach answered");
-    assert!(
-        !matches!(body, DetachBody::LeftToExpire { .. }),
-        "the stop waited out the held call: {body:?}"
-    );
-    assert!(lease_released(&a.stack), "the lease was released");
+    assert_stopped_idle_but_unarmed(&sh, &body, "held call");
+    assert!(!lease_released(&a.stack), "an unarmed half released");
     w.host.store().release_all();
 }
 
@@ -2442,10 +2436,7 @@ fn a_detach_joins_the_step_helper_so_the_lock_is_free_at_once() {
     );
     let sh = a.stack.remote.as_ref().expect("remote").shared();
     let body = sh.take_outcome().expect("the detach answered");
-    assert!(
-        matches!(body, DetachBody::Released { .. }),
-        "the stop was idle once the helper ended: {body:?}"
-    );
+    assert_stopped_idle_but_unarmed(&sh, &body, "step helper");
     drop(a);
     probe_volume(&w.tv.voldir, &w.tv.credential())
         .unwrap_or_else(|e| panic!("LOCK is held after the detach answered: {e}"));

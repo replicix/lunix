@@ -768,17 +768,21 @@ pub struct BackendAttach {
     /// Publisher hook (`NoPoints` outside tests).
     pub publish_points: Arc<dyn PublishPoints>,
     /// The volumes an earlier attach left locked by a stuck engine, and why:
-    /// the daemon's, shared by every attach.
+    /// the daemon's, shared by every attach. It decides when a stuck engine
+    /// is given up (its own exit flag), never this attach's `cancel`.
     pub graveyard: Arc<Graveyard>,
 }
 
 impl BackendAttach {
-    /// An attach with no test hooks and no wait.
-    pub fn new(
+    /// An attach with no test hooks and no wait, over the daemon's graveyard
+    /// (required: a private one would forget the stuck engines of every other
+    /// attach).
+    pub fn with_graveyard(
         open: OpenParams,
         probe: VolumeProbe,
         factory: Arc<dyn BackendFactory>,
         lease: LeaseSetup,
+        graveyard: Arc<Graveyard>,
     ) -> Self {
         Self {
             open,
@@ -799,8 +803,26 @@ impl BackendAttach {
             points: Arc::new(NoReconcilePoints),
             claim_points: Arc::new(NoClaimPoints),
             publish_points: Arc::new(NoPublishPoints),
-            graveyard: Graveyard::new(),
+            graveyard,
         }
+    }
+
+    /// As [`with_graveyard`](Self::with_graveyard) over a graveyard of its own
+    /// that never ends (tests that attach one volume and look at no other).
+    #[cfg(feature = "testsupport")]
+    pub fn new(
+        open: OpenParams,
+        probe: VolumeProbe,
+        factory: Arc<dyn BackendFactory>,
+        lease: LeaseSetup,
+    ) -> Self {
+        Self::with_graveyard(
+            open,
+            probe,
+            factory,
+            lease,
+            Graveyard::new(Arc::new(|| false)),
+        )
     }
 }
 
@@ -915,7 +937,8 @@ impl AttachBackendError {
                 (ErrorCode::BucketUnreachable, self.to_string())
             }
             Self::Cancelled => (ErrorCode::Busy, "shutting down".to_owned()),
-            Self::Locked { why } => (ErrorCode::Busy, why.clone()),
+            // The typed reason a client acts on (built below, not as text).
+            Self::Locked { why } => return CtlError::stuck_engine(why.clone()),
             Self::Config(why) => (ErrorCode::Invalid, why.clone()),
             Self::Reconcile(e) => match e {
                 ReconcileError::Lease(a) => match a {
@@ -1167,26 +1190,25 @@ impl BackendHost<'_> {
                     "the engine of an abandoned attach round is still shared at the end of the attach; its hold is kept and the volume stays locked until nothing else holds the engine"
                 );
                 let Stuck { engine, hold, .. } = s;
-                let (ending, cap) = (Arc::clone(&self.p.cancel), self.p.poll);
-                let run: Box<dyn FnOnce() -> Alone + Send> = {
-                    let ending = Arc::clone(&ending);
-                    Box::new(move || {
-                        drop_when_alone(
-                            engine,
-                            hold,
-                            |e, h| {
-                                if let Err(err) = Engine::abandon(e, h) {
-                                    tracing::warn!(error = %err, "abandoning the stuck engine");
-                                }
-                                tracing::info!("the stuck engine was alone and is dropped: the volume is unlocked");
-                            },
-                            &*ending,
-                            cap,
-                        )
-                    })
-                };
+                let (ending, cap) = (self.p.graveyard.ending(), self.p.poll);
+                let run: Box<dyn FnOnce() -> Alone + Send> = Box::new(move || {
+                    drop_when_alone(
+                        engine,
+                        hold,
+                        |e, h| {
+                            if let Err(err) = Engine::abandon(e, h) {
+                                tracing::warn!(error = %err, "abandoning the stuck engine");
+                            }
+                            tracing::info!(
+                                "the stuck engine was alone and is dropped: the volume is unlocked"
+                            );
+                        },
+                        &*ending,
+                        cap,
+                    )
+                });
                 if let Err(e) = self.p.graveyard.entomb(
-                    self.p.open.voldir.clone(),
+                    self.uuid,
                     "an engine of an earlier, abandoned attach round is still in use: the volume stays locked until it is released (ask again shortly)".to_owned(),
                     run,
                 ) {
@@ -1477,7 +1499,7 @@ enum ClockOutcome {
 pub fn attach_backend(mut p: BackendAttach) -> Result<BackendAttached, AttachBackendError> {
     p.progress.set_step(AttachStep::Probe);
     // A volume an abandoned round left locked says why, before any I/O.
-    if let Some(why) = p.graveyard.why(&p.open.voldir) {
+    if let Some(why) = p.graveyard.why(&p.probe.desc.volume_uuid) {
         return Err(AttachBackendError::Locked { why });
     }
     let backend = p

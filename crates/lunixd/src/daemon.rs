@@ -126,6 +126,12 @@ pub struct Daemon {
     exiting: Arc<AtomicBool>,
     /// The volumes a stuck engine of an abandoned attach round keeps locked.
     graveyard: Arc<crate::stack::Graveyard>,
+    /// The unit's stop timeout against the volume count, asked again as the
+    /// count grows (set once at start by [`Daemon::watch_unit_stop`]).
+    stop_watch: std::sync::OnceLock<crate::unit::StopWatch>,
+    /// Warnings the stop watch gave (tests).
+    #[cfg(feature = "testsupport")]
+    stop_warnings: std::sync::atomic::AtomicUsize,
     /// Where an exit request goes (the server's main loop). The exit never
     /// depends on a reply being written (M12a review M2).
     exit_tx: Mutex<Option<tokio::sync::mpsc::UnboundedSender<i32>>>,
@@ -471,6 +477,14 @@ impl Daemon {
             .map(|e| (e.name.clone(), Arc::new(Mutex::new(Slot::Detached))))
             .collect();
         let bucket_runtime = Arc::new(BucketRuntime::new(cfg.remote.s3_threads));
+        let exiting = Arc::new(AtomicBool::new(false));
+        // The graveyard gives up a stuck engine only when the whole daemon
+        // ends: never a quiesce that may be called off, never an attach's own
+        // cancel (a cancelled attach is a likely route to a stuck engine).
+        let graveyard = {
+            let exiting = Arc::clone(&exiting);
+            crate::stack::Graveyard::new(Arc::new(move || exiting.load(Ordering::Acquire)))
+        };
         let backends: Arc<dyn BackendFactory> =
             Arc::new(ConfigBackends::new(&cfg, Arc::clone(&bucket_runtime)));
         Ok(Self {
@@ -485,8 +499,11 @@ impl Daemon {
             #[cfg(feature = "testsupport")]
             watchdogs_started: std::sync::atomic::AtomicU64::new(0),
             quiescing: Arc::new(AtomicBool::new(false)),
-            exiting: Arc::new(AtomicBool::new(false)),
-            graveyard: crate::stack::Graveyard::new(),
+            exiting,
+            graveyard,
+            stop_watch: std::sync::OnceLock::new(),
+            #[cfg(feature = "testsupport")]
+            stop_warnings: std::sync::atomic::AtomicUsize::new(0),
             exit_tx: Mutex::new(None),
             backends,
             bucket_runtime,
@@ -547,6 +564,41 @@ impl Daemon {
     /// How many volumes are registered (the most devices a stop may quiesce).
     pub fn volume_count(&self) -> usize {
         lock(&self.registry).entries().len()
+    }
+
+    /// Starts watching the unit's stop timeout (`limit` as
+    /// [`crate::unit::unit_timeout_stop`] read it, once, at start) against the
+    /// volume count: asked now, and again whenever a call that changes
+    /// something found the count grown. Only the first call takes effect.
+    pub fn watch_unit_stop(&self, limit: Option<Option<Duration>>) {
+        let watch = crate::unit::StopWatch::new(limit, self.cfg.quiesce_timeout);
+        if self.stop_watch.set(watch).is_ok() {
+            self.recheck_unit_stop();
+        }
+    }
+
+    fn recheck_unit_stop(&self) {
+        let Some(watch) = self.stop_watch.get() else {
+            return;
+        };
+        if let Some(w) = watch.on_count(self.volume_count()) {
+            tracing::warn!("{w}");
+            #[cfg(feature = "testsupport")]
+            self.stop_warnings
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    /// How many TimeoutStopSec warnings the stop watch gave (tests).
+    #[cfg(feature = "testsupport")]
+    pub fn unit_stop_warnings(&self) -> usize {
+        self.stop_warnings.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// The daemon's graveyard of stuck engines (tests).
+    #[cfg(feature = "testsupport")]
+    pub fn graveyard(&self) -> &Arc<crate::stack::Graveyard> {
+        &self.graveyard
     }
 
     fn slot(&self, name: &str) -> Arc<Mutex<Slot>> {
@@ -632,6 +684,11 @@ impl Daemon {
         } else {
             self.dispatch(req)
         };
+        // A volume added by this call may take the count past what the unit's
+        // stop timeout covers.
+        if mutating && res.is_ok() {
+            self.recheck_unit_stop();
+        }
         if let Some(r) = audit_req {
             self.audit.record(
                 peer,
@@ -1132,7 +1189,13 @@ impl Daemon {
             audit: Arc::new(LeaseAudit(Arc::clone(&self.audit))),
         };
         tracing::debug!(volume = name, "attach with a bucket");
-        let mut a = BackendAttach::new(open, probe, Arc::clone(&self.backends), lease);
+        let mut a = BackendAttach::with_graveyard(
+            open,
+            probe,
+            Arc::clone(&self.backends),
+            lease,
+            Arc::clone(&self.graveyard),
+        );
         a.mode = mode;
         a.wait = wait;
         a.poll = self.cfg.remote.attach_poll;
@@ -1141,7 +1204,6 @@ impl Daemon {
         a.evict = crate::stack::EvictSettings::from_config(&self.cfg);
         a.drain_bound = self.cfg.remote.detach_publish_timeout;
         a.progress = Arc::clone(progress);
-        a.graveyard = Arc::clone(&self.graveyard);
         a.events = Arc::new(DriverEvents(Arc::clone(&self.audit)));
         // A quiesce or an exit ends every attach at its next slice, whether
         // or not its cell is registered (`cancel_attaches` reaches only the

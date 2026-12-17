@@ -331,8 +331,24 @@ stop's last phase (the retired half, the publisher, the renewer, the tier).
 
 With a backend configured, `quiesce_timeout_ms` (default 45000) must exceed
 `quiesce_publish_ms + 4 x remote_stop_join_ms` plus 5 s reserved for the
-engine's local final commit (30 s with the defaults), or the load is refused;
-the rest is the budget of the remote stop.
+engine's local final commit, one more `remote_stop_join_ms` of headroom for the
+remote stop and a 2 s slack for the time between the stages (37 s with the
+defaults), or the load is refused (and a backend attach refuses the same
+sum); the rest is the budget of the remote stop.
+
+### Unit file stop timeout
+
+A stop (SIGTERM) quiesces the volumes one after the other, each up to
+`quiesce_timeout_ms` (45 s by default). Set `TimeoutStopSec=` in the `lunixd`
+unit file above `quiesce_timeout_ms` times the number of volumes the daemon
+serves: `TimeoutStopSec=90` for two volumes with the default timeout, and
+more as volumes are added (it must be strictly above the product, not equal
+to it). A shorter value has the service manager kill the daemon in the middle
+of a quiesce: the volumes are then recovered as after a crash and nothing was
+released. The daemon never changes its unit. At start, and again whenever a
+call has grown the volume count, it reads the unit's value and logs a warning
+when it does not cover the count; when the value cannot be read (not started by
+systemd, a control-group layout it does not read) it says so at debug level.
 
 ### Unit file environment
 

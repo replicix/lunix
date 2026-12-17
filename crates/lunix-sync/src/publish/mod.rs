@@ -398,6 +398,8 @@ pub struct PublishStatus {
     pub edges: usize,
     /// The most object bytes the upload workers held in memory at once.
     pub reading_max: u64,
+    /// Repairs asked for and not finished (queued, not due, or running).
+    pub repairs_queued: usize,
     /// The counters.
     pub counters: CounterSnapshot,
 }
@@ -1590,6 +1592,18 @@ impl Publisher {
         let sh = &self.sh;
         let h = Handle(sh.clone());
         let tip = sh.tip_plus1.load(Ordering::SeqCst);
+        // One look at the core, its guard gone before the literal below takes
+        // other locks (a guard in a field expression lives to the end of the
+        // statement).
+        let (edges, repairs_queued) = {
+            let core = lock(&sh.core);
+            let queued = core
+                .repairs
+                .values()
+                .filter(|e| matches!(e.state, RepairState::Queued | RepairState::Running))
+                .count();
+            (core.edges.len(), queued)
+        };
         PublishStatus {
             state: sh.public_state(),
             authority_tip: tip.checked_sub(1).map(CommitSeq),
@@ -1597,8 +1611,9 @@ impl Publisher {
             unsynced_max: h.unsynced_max(),
             drain_rate: h.drain_rate(),
             pinned: lock(&sh.pins).len(),
-            edges: lock(&sh.core).edges.len(),
+            edges,
             reading_max: sh.c.reading_max.load(Ordering::SeqCst),
+            repairs_queued,
             counters: sh.snapshot(),
         }
     }

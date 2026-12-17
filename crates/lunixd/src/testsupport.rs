@@ -114,6 +114,33 @@ use crate::stack::{
     OpenParams, StackError, VolumeStack,
 };
 
+/// Waits until the remote driver of `a` armed the half (a detach before that
+/// leaves the lease to expire, C1), or until the list-lost marker stands (the
+/// driver then stays unarmed until the clearing pass, and the detach answers
+/// not durable at once). A stack with no driver (disabled hooks, no remote
+/// half) has nothing to wait for.
+///
+/// # Panics
+/// The driver neither armed nor found the marker within 60 s.
+pub fn wait_driver_armed(a: &crate::stack::BackendAttached) {
+    let Some(remote) = a.stack.remote.as_ref() else {
+        return;
+    };
+    let shared = remote.shared();
+    let t0 = Instant::now();
+    while shared.driver_unarmed() {
+        if crate::stack::backend_status(&a.stack).is_some_and(|s| s.remote_gc.list_lost) {
+            return;
+        }
+        assert!(
+            t0.elapsed() < Duration::from_secs(60),
+            "the remote half never armed: {:?}",
+            crate::stack::backend_status(&a.stack)
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 /// A change to the `volume.json` defaults.
 pub type JsonTweak = Box<dyn Fn(&mut VolumeJson) + Send + Sync>;
 

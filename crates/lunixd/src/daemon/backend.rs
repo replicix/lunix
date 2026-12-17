@@ -380,6 +380,10 @@ impl Daemon {
         normal: &str,
         progress: &Arc<AttachProgress>,
     ) -> Result<Response, CtlError> {
+        // An add starts no remote half on a live volume (no `RemoteShared`, no
+        // driver, no evictor: `evicting` is false in the answer), so there is
+        // no quiesce of a remote half to budget here. The half starts at the
+        // next attach, which asks `check_quiesce_budget` before any request.
         if stack.remote.is_some() || stack.add.is_finished() {
             return Err(err(
                 ErrorCode::Invalid,

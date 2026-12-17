@@ -79,9 +79,12 @@
 //! stop's last phase) plus the 10 s release cap and a 30 s margin (250 s with
 //! the defaults). With a backend configured, `quiesce_timeout_ms` must exceed
 //! `quiesce_publish_ms + 4 * remote_stop_join_ms` plus a 5 s reserve for the
-//! local final commit and one more `remote_stop_join_ms` of headroom for the
-//! remote stop (35 s with the defaults); what is left is the budget of the
-//! remote stop. The same check runs again at every backend attach. The credentials themselves are never keys of
+//! local final commit, one more `remote_stop_join_ms` of headroom for the
+//! remote stop and a 2 s slack for the time between the stages (37 s with the
+//! defaults); what is left is the budget of the remote stop. The same check
+//! runs again at every backend attach. A unit's `TimeoutStopSec` must exceed
+//! `quiesce_timeout_ms` times the number of volumes (the daemon warns at start
+//! and as volumes are added). The credentials themselves are never keys of
 //! this file.
 //!
 //! The band's middle rate `r_mid` is `max(gc_rate, 16 MiB/s)` of each volume
@@ -109,6 +112,11 @@ pub const POST_JOINS: u32 = 4;
 /// What a quiesce reserves for the engine's local final commit, which has no
 /// bound of its own (disk work; the engine watchdog is the backstop).
 pub const QUIESCE_COMMIT: Duration = Duration::from_secs(5);
+/// What a quiesce keeps back from `quiesce_timeout_ms` for the time between
+/// its stages (thread starts, lock waits, logging): the stages' bounds sum to
+/// at most the timeout less this, so a stop that kept every bound still ends
+/// before the watchdog.
+pub const QUIESCE_SLACK: Duration = Duration::from_secs(2);
 /// Slack added to the detach bound for the engine-quiesce watchdog.
 pub const DETACH_MARGIN: Duration = Duration::from_secs(30);
 
@@ -1526,13 +1534,13 @@ volume_roots = "/a, /b"
     fn quiesce_budget_adds_up_at_load() {
         let b = "backend.main.path_style = true\n";
         let c = DaemonConfig::parse(b).expect("the defaults fit");
-        // 5 s drain + 5 s final commit + 4 * 5 s joins + 5 s headroom.
+        // 5 s drain + 5 s final commit + 4 * 5 s joins + 5 s headroom + 2 s slack.
         assert!(crate::stack::DetachSettings::from_config(&c)
             .check_quiesce_budget()
             .is_ok());
-        let e = err_of(&format!("{b}quiesce_timeout_ms = 35000"));
+        let e = err_of(&format!("{b}quiesce_timeout_ms = 37000"));
         assert!(e.contains("quiesce_timeout_ms"), "{e}");
-        assert!(DaemonConfig::parse(&format!("{b}quiesce_timeout_ms = 35001")).is_ok());
+        assert!(DaemonConfig::parse(&format!("{b}quiesce_timeout_ms = 37001")).is_ok());
         let e = err_of(&format!("{b}remote_stop_join_ms = 9000"));
         assert!(e.contains("quiesce_timeout_ms"), "{e}");
         // No backend: a local-only daemon keeps its short quiesce timeouts.
