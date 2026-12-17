@@ -28,7 +28,7 @@ use lunixd::audit::Peer;
 use lunixd::config::{DaemonConfig, DeviceKind, RemoteConfig};
 use lunixd::daemon::Daemon;
 use lunixd::registry::Registry;
-use lunixd::stack::{drop_when_alone, Alone, AddRequest, StackLiveSet};
+use lunixd::stack::{drop_when_alone, AddRequest, Alone, StackLiveSet};
 use lunixd::testsupport::{AssumeAuthority, HostId, Scratch, TestBucket, VolumeBuilder};
 
 const NAME: &str = "bv";
@@ -139,7 +139,11 @@ fn a_stuck_engine_in_the_daemons_graveyard_refuses_the_next_attach_typed() {
     let thread = fx
         .daemon
         .graveyard()
-        .entomb(fx.uuid, "an engine is in use: ask again shortly".to_owned(), run)
+        .entomb(
+            fx.uuid,
+            "an engine is in use: ask again shortly".to_owned(),
+            run,
+        )
         .expect("the thread");
     let ops = fx.bucket.ops().len();
     assert!(ops > 0, "state exists: the add used the bucket");
