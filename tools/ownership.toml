@@ -1829,4 +1829,7 @@ paths = [
   "crates/lunix-cli/tests/doctor_exit.rs",
   # grant 10: run a2e, backend_i quiesce_timeout to meet the attach budget check
   "crates/lunixd/tests/backend_i.rs",
+  # grant 11: run bfix, typed Busy in the ctl test, unit-file doc
+  "crates/lunix-iface/tests/ctl.rs",
+  "docs/how-to-guides/**",
 ]
