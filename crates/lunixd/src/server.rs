@@ -148,11 +148,19 @@ pub fn bind(path: &Path, group: Option<u32>) -> io::Result<Bound> {
             }
         },
     )?;
-    match StdStream::connect(path) {
-        Ok(_) => {
+    match probe(path) {
+        Ok(()) => {
             return Err(io::Error::new(
                 io::ErrorKind::AddrInUse,
                 "another daemon answers on the control socket",
+            ))
+        }
+        // A listener whose backlog is full: somebody holds the socket and does
+        // not accept. Never stale, and never waited for.
+        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+            return Err(io::Error::new(
+                io::ErrorKind::AddrInUse,
+                "another daemon holds the control socket and does not accept (its backlog is full)",
             ))
         }
         Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => {
@@ -202,6 +210,26 @@ pub fn bind(path: &Path, group: Option<u32>) -> io::Result<Bound> {
         listener: made?,
         lock,
     })
+}
+
+/// One non-blocking `connect` to the socket at `path`: it answers at once
+/// whatever the listener does (a stream `connect` to a listener that never
+/// accepts blocks once its backlog is full, and a start must not wait for
+/// that). `Ok` means a listener took the connection; `WouldBlock` that one
+/// exists and its backlog is full; `ConnectionRefused` that nobody listens.
+fn probe(path: &Path) -> io::Result<()> {
+    use rustix::net::{
+        connect, socket_with, AddressFamily, SocketAddrUnix, SocketFlags, SocketType,
+    };
+    let addr = SocketAddrUnix::new(path)?;
+    let sock = socket_with(
+        AddressFamily::UNIX,
+        SocketType::STREAM,
+        SocketFlags::NONBLOCK | SocketFlags::CLOEXEC,
+        None,
+    )?;
+    connect(&sock, &addr)?;
+    Ok(())
 }
 
 /// `<prefix><name><suffix>` built from the raw name (a lossy conversion would

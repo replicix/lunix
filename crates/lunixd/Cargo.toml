@@ -70,7 +70,8 @@ serde.workspace = true
 serde_json.workspace = true
 inventory.workspace = true
 libc.workspace = true
-rustix.workspace = true
+# `net`: the non-blocking connect of the control socket's stale probe.
+rustix = { workspace = true, features = ["net"] }
 
 [dev-dependencies]
 tempfile.workspace = true
