@@ -8,3 +8,4 @@ lost             0
 unaccounted      1
 not before       1.5 s (nothing is repaired or cleared yet)
 marker           stands
+next step        wait until the not-before time, then run the compare again

@@ -213,8 +213,9 @@ pub fn detached(out: &mut dyn Write, name: &str, o: Option<&DetachBody>) -> io::
             list_lost,
         }) => writeln!(
             out,
-            "detached {name}; not durable, the lease was not released ({}); keep the local copy; run `lunix gc {name}` and detach again",
-            not_durable_why(*repairs_pending, *list_lost)
+            "detached {name}; not durable, the lease was not released ({}); keep the local copy; {}",
+            not_durable_why(*repairs_pending, *list_lost),
+            not_durable_steps(&name, *repairs_pending, *list_lost)
         ),
         Some(DetachBody::Fenced) => {
             writeln!(out, "detached {name}; the lease was fenced by another host")
@@ -240,6 +241,53 @@ fn not_durable_why(repairs_pending: u64, list_lost: bool) -> String {
         why.push("not proven durable".to_owned());
     }
     why.join(", ")
+}
+
+/// What the operator does next after a not-durable detach. The detach is over
+/// and the volume is detached, so the first step is an attach; one pass is not
+/// enough (the entry needs its HEAD after the settle time, an asynchronous
+/// repair, an unlist and then a clearing pass), so the step names what to
+/// look at before the next detach.
+fn not_durable_steps(name: &str, repairs_pending: u64, list_lost: bool) -> String {
+    let head = format!(
+        "attach again; the collector repairs on its own passes (`lunix gc {name}` starts one); "
+    );
+    let tail = match (repairs_pending > 0, list_lost) {
+        (true, false) => format!("detach once `lunix status {name}` shows nothing queued under gc repair"),
+        (true, true) => format!(
+            "detach once `lunix gc {name} --bucket-compare` shows the marker cleared and `lunix status {name}` shows nothing queued under gc repair"
+        ),
+        (false, true) => format!(
+            "detach once `lunix gc {name} --bucket-compare` shows the marker cleared (its next-step line says why it stands)"
+        ),
+        (false, false) => format!(
+            "detach again; if it repeats, `lunix gc {name} --bucket-compare` shows what the bucket lacks"
+        ),
+    };
+    head + &tail
+}
+
+/// What a standing marker waits for, from the compare's own figures; the
+/// first cause that holds. `None` when no marker stands.
+fn compare_next_step(r: &BucketCompare, name: &str) -> Option<String> {
+    if !r.list_lost || r.cleared {
+        return None;
+    }
+    Some(if !r.complete {
+        "the LIST did not finish: run the compare again".to_owned()
+    } else if r.lost > 0 {
+        "lost objects have no local copy that verifies (or the bucket holds another size under the same id) and publication has stopped: keep the local copy; waiting does not clear this".to_owned()
+    } else if r.not_before_ms.is_some() {
+        "wait until the not-before time, then run the compare again".to_owned()
+    } else if r.repairing > 0 {
+        "repairs are queued: the publisher puts the objects back; run the compare again once they are confirmed".to_owned()
+    } else if r.listed > 0 {
+        format!("the collector owns the listed objects: attach and `lunix gc {name}` to run a pass, then compare again")
+    } else if r.unaccounted > 0 {
+        "an index run the bucket lacks waits for the next FULL commit that names it: keep the volume attached until one is published, then compare again".to_owned()
+    } else {
+        "every object is accounted for: run the compare once more to clear the marker".to_owned()
+    })
 }
 
 /// True when the detach released the lease, or had none to release.
@@ -941,6 +989,9 @@ pub fn bucket_compare(out: &mut dyn Write, name: &str, r: &BucketCompare) -> io:
         kv(out, "marker", "stands")?;
     } else {
         kv(out, "marker", "none")?;
+    }
+    if let Some(step) = compare_next_step(r, &sanitize(name)) {
+        kv(out, "next step", &step)?;
     }
     Ok(())
 }

@@ -355,6 +355,155 @@ fn a_not_durable_detach_exits_12_with_or_without_release() {
     );
 }
 
+/// Every not-durable line is pinned whole: the operator follows these steps.
+#[test]
+fn the_not_durable_line_gives_followable_steps_for_each_cause() {
+    let head =
+        "attach again; the collector repairs on its own passes (`lunix gc vol1` starts one); ";
+    let cases = [
+        (
+            2,
+            false,
+            "2 repairs of referenced bucket objects pending",
+            "detach once `lunix status vol1` shows nothing queued under gc repair",
+        ),
+        (
+            0,
+            true,
+            "the condemned list was lost",
+            "detach once `lunix gc vol1 --bucket-compare` shows the marker cleared (its next-step line says why it stands)",
+        ),
+        (
+            3,
+            true,
+            "3 repairs of referenced bucket objects pending, the condemned list was lost",
+            "detach once `lunix gc vol1 --bucket-compare` shows the marker cleared and `lunix status vol1` shows nothing queued under gc repair",
+        ),
+        (
+            0,
+            false,
+            "not proven durable",
+            "detach again; if it repeats, `lunix gc vol1 --bucket-compare` shows what the bucket lacks",
+        ),
+    ];
+    for (repairs_pending, list_lost, why, tail) in cases {
+        let env = Env::new();
+        detach_reply(
+            &env,
+            Some(DetachBody::NotDurable {
+                repairs_pending,
+                list_lost,
+            }),
+        );
+        let o = env.run(&["detach", "vol1"]);
+        let tail = format!("{head}{tail}");
+        assert_eq!(
+            o.stdout,
+            format!(
+                "detached vol1; not durable, the lease was not released ({why}); keep the local copy; {tail}\n"
+            ),
+            "{repairs_pending} {list_lost}"
+        );
+        assert_eq!(o.code, 12, "{}", o.stderr);
+    }
+}
+
+/// The compare names what a standing marker waits for, one cause at a time
+/// (the first that holds): lost (and a deterministic repair error, which
+/// stops publication the same way), the not-before time, a queued repair, a
+/// listed object, an index run, an unfinished LIST.
+#[test]
+fn the_bucket_compare_says_what_the_marker_waits_for() {
+    use lunix_iface::ctl::BucketCompare;
+    let base = BucketCompare {
+        complete: true,
+        local: 10,
+        list_lost: true,
+        ..BucketCompare::default()
+    };
+    let step = |c: BucketCompare| -> Option<String> {
+        let env = Env::new();
+        env.ok("GcBucketCompare", Response::GcBucketCompare(c));
+        let o = env.run(&["gc", "vol1", "--bucket-compare"]);
+        assert_eq!(o.code, 0, "{}", o.stderr);
+        o.stdout
+            .lines()
+            .find_map(|l| l.strip_prefix("next step        "))
+            .map(str::to_owned)
+    };
+    let incomplete = BucketCompare {
+        complete: false,
+        lost: 1,
+        ..base.clone()
+    };
+    assert_eq!(
+        step(incomplete).as_deref(),
+        Some("the LIST did not finish: run the compare again")
+    );
+    let lost = BucketCompare {
+        lost: 1,
+        repairing: 1,
+        not_before_ms: Some(5),
+        ..base.clone()
+    };
+    assert_eq!(
+        step(lost).as_deref(),
+        Some("lost objects have no local copy that verifies (or the bucket holds another size under the same id) and publication has stopped: keep the local copy; waiting does not clear this")
+    );
+    let early = BucketCompare {
+        repairing: 1,
+        not_before_ms: Some(5),
+        ..base.clone()
+    };
+    assert_eq!(
+        step(early).as_deref(),
+        Some("wait until the not-before time, then run the compare again")
+    );
+    let repairing = BucketCompare {
+        repairing: 2,
+        listed: 1,
+        unaccounted: 3,
+        ..base.clone()
+    };
+    assert_eq!(
+        step(repairing).as_deref(),
+        Some("repairs are queued: the publisher puts the objects back; run the compare again once they are confirmed")
+    );
+    let listed = BucketCompare {
+        listed: 1,
+        unaccounted: 1,
+        ..base.clone()
+    };
+    assert_eq!(
+        step(listed).as_deref(),
+        Some("the collector owns the listed objects: attach and `lunix gc vol1` to run a pass, then compare again")
+    );
+    let run = BucketCompare {
+        unaccounted: 1,
+        ..base.clone()
+    };
+    assert_eq!(
+        step(run).as_deref(),
+        Some("an index run the bucket lacks waits for the next FULL commit that names it: keep the volume attached until one is published, then compare again")
+    );
+    assert_eq!(
+        step(base.clone()).as_deref(),
+        Some("every object is accounted for: run the compare once more to clear the marker")
+    );
+    // No marker, or a marker this compare cleared: no step.
+    let none = BucketCompare {
+        list_lost: false,
+        lost: 1,
+        ..base.clone()
+    };
+    assert_eq!(step(none), None);
+    let cleared = BucketCompare {
+        cleared: true,
+        ..base
+    };
+    assert_eq!(step(cleared), None);
+}
+
 #[test]
 fn status_shows_the_repair_queue_the_unproven_count_and_the_lost_list() {
     let mut b = backend_status_full();

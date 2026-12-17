@@ -120,10 +120,23 @@ Prints `detached NAME` and, for a backend volume, one of: `lease released at
 commit N`; `the lease was left to expire (REASON; N not published)`; `the lease
 was fenced by another host`; `the lease is held by another host`; `not durable, the lease was not released
 (N repairs of referenced bucket objects pending, the condemned list was lost);
-keep the local copy; run `lunix gc NAME` and detach again` (exit 12 for a detach that asks for the release, which is the default; a `--no-wait` detach leaves the lease to expire without this check and exits 0; exit 12 is not the exit 10 of `--release` finding the lease left to expire: a referenced
-object's bucket copy may be gone and this volume's local copy is the last one,
-so nothing may be destroyed or imported on the strength of this detach; retry
-the detach once `status` shows `gc repair` with nothing queued). Reasons:
+keep the local copy; attach again; the collector repairs on its own passes
+(`lunix gc NAME` starts one); STEP` (exit 12 for a detach that asks for the
+release, which is the default; exit 12 is not the exit 10 of `--release`
+finding the lease left to expire). STEP depends on the cause: with repairs
+pending, "detach once `lunix status NAME` shows nothing queued under gc
+repair"; with only the lost-list marker, "detach once `lunix gc NAME
+--bucket-compare` shows the marker cleared"; with both, both conditions; with
+neither, "detach again; if it repeats, `lunix gc NAME --bucket-compare` shows
+what the bucket lacks". The volume is detached when this prints, so the first
+step is an attach, and one pass is not enough: an entry needs its HEAD after
+the settle time, an asynchronous repair, an unlist and a clearing pass, so the
+detach may need several attempts (the bound is in `gc.md`). A referenced
+object's bucket copy may be gone and this volume's local copy the last one, so
+nothing may be destroyed or imported on the strength of this detach. A
+`--no-wait` detach leaves the lease to expire without this check and exits 0;
+with the lost-list marker standing its reason gains `; the condemned list was
+lost: keep the local copy`. Reasons:
 `--no-wait`, the final commit did not reach the bucket within the publish bound,
 publication stopped, the lease release was not confirmed (or the stop of the
 remote half was not idle), the final cut did not cover the journal, the chain
@@ -201,7 +214,12 @@ Unsourced figures print `n/a`, never zero. `--json` prints the wire body
   floor: nothing is repaired or cleared before it), and what happened to the
   lost-list marker: it stands, it was written (objects the bucket lacks were
   found while none stood), or it was cleared (every object accounted for, the
-  list complete, no repair pending).
+  list complete, no repair pending). While the marker stands after the compare
+  a `next step` line names the first cause that holds: the LIST did not finish;
+  lost objects (no local copy that verifies, another size under the same id, or
+  a repair that failed for good: publication has stopped and the local copy
+  must be kept); the not-before time; queued repairs; listed objects the
+  collector owns; an index run waiting for the next FULL.
 - `gc NAME [--dry-run] [--status] [--remote-scan] [--json]`: a pass on request, a
   dry run (changes nothing), or the collector's state. `--remote-scan` (a volume
   with a backend, with the half adopted) lists the bucket first and prints what
