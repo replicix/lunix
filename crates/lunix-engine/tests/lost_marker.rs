@@ -589,3 +589,58 @@ fn a_local_open_of_a_volume_with_a_lost_list_and_a_backend_life_is_refused() {
         "a standing marker refuses a local open"
     );
 }
+
+/// A3b carry: the engine open and the store/fsck agree on "lost". For every
+/// shape of the condemned file, with and without the tenure record and the
+/// marker, the open raises the dedup floor exactly when the shared rule
+/// (`CondemnedState::list_lost`, which `LocalVolume::condemned_list_lost`
+/// wraps) says the list is lost. Mutation: the engine's own copy of the rule
+/// (an absent file counts as lost without a tenure).
+#[test]
+fn the_open_agrees_with_the_shared_lost_rule() {
+    let mut cases = 0;
+    let mut lost_cases = 0;
+    for shape in 0..3 {
+        for tenure in [false, true] {
+            for marker in [false, true] {
+                let (mut v, seg, _) = volume_with_a_segment();
+                on_backend(&mut v, 1);
+                let store = MemStore::from_image(&v.store);
+                if tenure {
+                    store.mark_backend_tenure().expect("the tenure record");
+                }
+                if marker {
+                    store.mark_list_lost().expect("the marker");
+                }
+                let file = match shape {
+                    0 => File::Absent,
+                    1 => File::Invalid,
+                    _ => {
+                        store
+                            .store_condemned(&list_naming(seg))
+                            .expect("a usable list");
+                        File::Real
+                    }
+                };
+                v.store = store.close();
+                let (res, index, _store) = open(&v, file);
+                let _engine = res.expect("open");
+                let state = match shape {
+                    0 => CondemnedState::Absent,
+                    1 => CondemnedState::Invalid,
+                    _ => CondemnedState::List(list_naming(seg)),
+                };
+                let lost = state.list_lost(marker, tenure);
+                assert_eq!(
+                    index.dedup_floor_epoch() == 1,
+                    lost,
+                    "shape {shape} tenure {tenure} marker {marker}"
+                );
+                cases += 1;
+                lost_cases += usize::from(lost);
+            }
+        }
+    }
+    assert_eq!(cases, 12);
+    assert!(lost_cases > 0 && lost_cases < cases, "both answers occur");
+}

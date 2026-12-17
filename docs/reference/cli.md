@@ -120,7 +120,7 @@ Prints `detached NAME` and, for a backend volume, one of: `lease released at
 commit N`; `the lease was left to expire (REASON; N not published)`; `the lease
 was fenced by another host`; `the lease is held by another host`; `not durable, the lease was not released
 (N repairs of referenced bucket objects pending, the condemned list was lost);
-keep the local copy` (exit 12 for a detach that asks for the release, which is the default; a `--no-wait` detach leaves the lease to expire without this check and exits 10; exit 12 is not the exit 10 of a lease left to expire: a referenced
+keep the local copy; run `lunix gc NAME` and detach again` (exit 12 for a detach that asks for the release, which is the default; a `--no-wait` detach leaves the lease to expire without this check and exits 0; exit 12 is not the exit 10 of `--release` finding the lease left to expire: a referenced
 object's bucket copy may be gone and this volume's local copy is the last one,
 so nothing may be destroyed or imported on the strength of this detach; retry
 the detach once `status` shows `gc repair` with nothing queued). Reasons:
@@ -196,7 +196,7 @@ Unsourced figures print `n/a`, never zero. `--json` prints the wire body
   HEAD; a segment or map pack the bucket lacks is asked of the publisher (put
   back from the local copy, then confirmed), an index run it lacks waits for the
   next FULL that names it. Prints how many objects are on the bucket, of this
-  tenure, on the condemned list, repaired, repairing, lost and unaccounted, the
+  tenure, on the condemned list, repairing, lost and unaccounted, the
   time left before the not-before time (process start plus the remote grace
   floor: nothing is repaired or cleared before it), and what happened to the
   lost-list marker: it stands, it was written (objects the bucket lacks were

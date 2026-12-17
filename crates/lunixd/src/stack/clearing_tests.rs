@@ -3,7 +3,7 @@
 //! decisions `compare` takes between the LIST and the repair queue.
 
 use std::cell::Cell;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -18,7 +18,8 @@ use lunix_iface::Error;
 use lunix_sync::reap::scan::ObjectInventory;
 
 use super::{
-    account, ask_repairs, compare_gen, local_objects_of, marks_loss, withdraw_asks, Known, Local,
+    above_tip_of, account, ask_repairs, compare_gen, local_objects_of, marks_loss, withdraw_asks,
+    Ask, Known, Local,
 };
 use crate::testsupport::{payload, Driver, Scratch, VolumeBuilder};
 
@@ -118,7 +119,7 @@ fn run_with(
         &missing,
         Some(&sink),
         Duration::ZERO,
-        compare_gen(0),
+        &mut BTreeMap::new(),
         &mut out,
     );
     (out, heads.get(), sink.objects(), marked)
@@ -132,7 +133,7 @@ fn a_list_absence_with_a_head_200_of_the_same_size_is_accounted() {
     let (out, heads, asked, marked) = run(&[o], |_| Ok(Some(SIZE)));
     assert!(!marked, "no marker: the HEAD found it");
     assert_eq!(heads, 1, "the LIST absence is confirmed by a HEAD");
-    assert_eq!((out.on_bucket, out.repairing, out.repaired), (1, 0, 0));
+    assert_eq!((out.on_bucket, out.repairing), (1, 0));
     assert_eq!((out.lost, out.unaccounted), (0, 0));
     assert!(asked.is_empty(), "nothing is put back: {asked:?}");
 }
@@ -156,7 +157,7 @@ fn a_list_absence_with_a_head_404_or_another_size_is_repaired() {
 #[test]
 fn a_head_error_leaves_the_object_unaccounted_and_unrepaired() {
     let (out, _, asked, marked) = run(&[seg(3)], |_| Err(Error::Io(std::io::Error::other("503"))));
-    assert_eq!((out.unaccounted, out.on_bucket, out.repaired), (1, 0, 0));
+    assert_eq!((out.unaccounted, out.on_bucket), (1, 0));
     assert!(!marked && asked.is_empty(), "{asked:?}");
 }
 
@@ -287,13 +288,101 @@ fn an_object_named_only_by_an_older_full_is_still_compared() {
             &missing,
             Some(&sink),
             Duration::ZERO,
-            compare_gen(0),
+            &mut BTreeMap::new(),
             &mut out,
         );
         (out, (), sink.objects())
     };
     assert!(asked.contains(&ObjectRef::Segment(old)), "asked: {asked:?}");
     assert_eq!(out.repairing, u64::try_from(segs.len()).expect("count"));
+}
+
+/// N1: the above-tip set is what ONLY the unpublished FULL names. An object
+/// the published FULL names too (a run every FULL lists, a pack a new root
+/// keeps pointing at) is not awaiting publication: it needs LIST or HEAD
+/// proof. Mutation: drop the subtraction of what the commits at or below the
+/// tip name.
+#[test]
+fn the_above_tip_set_is_what_only_the_unpublished_full_names() {
+    const CS: u32 = 16 << 10;
+    let scratch = Scratch::new("a2d-above-tip");
+    let tv = VolumeBuilder::new(scratch.path().join("a"))
+        .mode(CryptoMode::Plain)
+        .chunk_size(CS)
+        .size_bytes(4 << 20)
+        .small_journal(4)
+        .create()
+        .expect("the local volume");
+    let stack = tv.open_with(|_| {}).expect("open");
+    let write_chunks = |round: u64| {
+        let mut d = Driver::new(&stack).expect("driver");
+        for chunk in 0..8u64 {
+            let data = payload(round * 100 + chunk, CS as usize);
+            let st = d.write(0, chunk * u64::from(CS), &data, false);
+            assert!(st.is_ok(), "write: {st:?}");
+        }
+        let st = d.flush(0);
+        assert!(st.is_ok(), "flush: {st:?}");
+    };
+    let codec: std::sync::Arc<dyn CommitCodec> = stack.crypto.meta().clone();
+    let newest_full = || {
+        let mut best = None;
+        for info in CommitStore::list(&stack.store).expect("commits") {
+            let bytes = CommitStore::get(&stack.store, info.seq).expect("commit");
+            if let Commit::Full(f) = codec.open_commit(info.seq, &bytes).expect("opens") {
+                best = Some(f);
+            }
+        }
+        best.expect("a FULL")
+    };
+    write_chunks(1);
+    stack.engine.commit_now(true).expect("the first FULL");
+    let first = newest_full();
+    assert!(
+        !first.new_segments.is_empty(),
+        "the FULL introduced a segment"
+    );
+    write_chunks(2);
+    stack.engine.commit_now(true).expect("the published FULL");
+    let published = newest_full();
+    write_chunks(3);
+    stack.engine.commit_now(true).expect("the unpublished FULL");
+    let above = newest_full();
+    assert!(above.common.commit_seq > published.common.commit_seq);
+
+    let names_of = |f: &lunix_format::commit::Full| -> BTreeSet<ObjectRef> {
+        f.new_segments
+            .iter()
+            .map(|&s| ObjectRef::Segment(s))
+            .chain(f.map_packs.iter().map(|&p| ObjectRef::Pack(p)))
+            .chain(f.map_root.pack.map(ObjectRef::Pack))
+            .chain(f.index_packs.iter().map(|&r| ObjectRef::Run(r)))
+            .collect()
+    };
+    let (old, new) = (names_of(&published), names_of(&above));
+    let shared: Vec<ObjectRef> = old.intersection(&new).copied().collect();
+    assert!(
+        !shared.is_empty(),
+        "the two FULLs share a name: {old:?} {new:?}"
+    );
+    let fresh = *above
+        .new_segments
+        .iter()
+        .find(|s| !published.new_segments.contains(s))
+        .expect("the unpublished FULL introduced a segment");
+
+    let set = above_tip_of(&stack.store, &*codec, Some(published.common.commit_seq))
+        .expect("the above-tip set");
+    assert!(
+        set.contains(&ObjectRef::Segment(fresh)),
+        "a new segment awaits publication: {set:?}"
+    );
+    for o in &shared {
+        assert!(!set.contains(o), "{o:?} is named by the published FULL");
+    }
+    // Nothing is published yet: every name is above the tip.
+    let all = above_tip_of(&stack.store, &*codec, None).expect("no tip");
+    assert!(shared.iter().all(|o| all.contains(o)), "no tip: all await");
 }
 
 /// M1 a: an object a list entry covers that neither the LIST nor a HEAD shows
@@ -347,26 +436,39 @@ fn a_listed_object_the_bucket_lacks_blocks_the_clear_and_is_not_asked() {
 
 /// M1 b: a `Done` for an object this pass's own HEAD found absent is the
 /// publisher's cached answer of an earlier loss. It is not accounted
-/// (`repairing`, not `repaired`), the caller is told to bump the generation,
-/// and the next ask goes out under another generation. Mutation: count `Done`
-/// as repaired.
+/// (`repairing`, not on the bucket) and that object's next ask goes out under
+/// another generation; another object's generation is not moved by it (the
+/// bump is per object). Mutation: count `Done` as accounted; or bump one
+/// counter for every object.
 #[test]
 fn a_done_the_pass_head_contradicts_is_not_accounted_and_the_next_ask_is_afresh() {
-    let o = seg(8);
+    let (o, p) = (seg(8), seg(16));
     let sink = Asked::default();
+    let mut asked = BTreeMap::new();
     let mut out = BucketCompare::default();
-    let contradicted = ask_repairs(&[o], Some(&sink), Duration::ZERO, compare_gen(0), &mut out);
-    assert!(
-        contradicted,
+    ask_repairs(&[o], Some(&sink), Duration::ZERO, &mut asked, &mut out);
+    assert_eq!(
+        (out.repairing, out.lost, out.on_bucket),
+        (1, 0, 0),
         "the Done is contradicted by the HEAD that sent it here"
     );
-    assert_eq!((out.repaired, out.repairing, out.lost), (0, 1, 0));
-    // The caller bumps; the next ask is another generation.
+    // The next ask of the same object is another generation; `p` joins now
+    // and starts at the base one, though `o` was contradicted before.
     let mut out = BucketCompare::default();
-    ask_repairs(&[o], Some(&sink), Duration::ZERO, compare_gen(1), &mut out);
+    ask_repairs(&[o, p], Some(&sink), Duration::ZERO, &mut asked, &mut out);
+    let mut out = BucketCompare::default();
+    ask_repairs(&[o, p], Some(&sink), Duration::ZERO, &mut asked, &mut out);
     let asks = sink.asks.lock().expect("asks");
-    assert_eq!(asks.len(), 2);
-    assert_ne!(asks[0].1, asks[1].1, "a new compare generation");
+    assert_eq!(asks.len(), 5);
+    assert_eq!(asks[0], (o.obj, compare_gen(0)));
+    assert_eq!(asks[1], (o.obj, compare_gen(1)));
+    assert_eq!(
+        asks[2],
+        (p.obj, compare_gen(0)),
+        "one object's contradicted Done does not restart another's repair"
+    );
+    assert_eq!(asks[3], (o.obj, compare_gen(2)));
+    assert_eq!(asks[4], (p.obj, compare_gen(1)));
 }
 
 /// S3: an object only a commit above the published tip names is awaiting
@@ -389,8 +491,22 @@ fn an_earlier_epoch_object_above_the_tip_awaits_publication() {
 #[test]
 fn an_ask_that_is_no_longer_missing_is_withdrawn() {
     let (a, b) = (seg(11), seg(12));
-    let mut asked =
-        std::collections::BTreeMap::from([(a.obj, compare_gen(0)), (b.obj, compare_gen(2))]);
+    let mut asked = BTreeMap::from([
+        (
+            a.obj,
+            Ask {
+                gen: Some(compare_gen(0)),
+                bumps: 0,
+            },
+        ),
+        (
+            b.obj,
+            Ask {
+                gen: Some(compare_gen(2)),
+                bumps: 2,
+            },
+        ),
+    ]);
     let sink = Asked::default();
     withdraw_asks(&mut asked, &[a], Some(&sink));
     assert_eq!(asked.keys().copied().collect::<Vec<_>>(), vec![a.obj]);

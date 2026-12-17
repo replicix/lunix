@@ -119,7 +119,6 @@ fn responses() -> Vec<Response> {
             on_bucket: 5,
             this_tenure: 1,
             listed: 1,
-            repaired: 1,
             repairing: 0,
             lost: 0,
             unaccounted: 1,

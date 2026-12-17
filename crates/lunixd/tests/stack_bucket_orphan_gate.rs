@@ -1825,6 +1825,13 @@ fn stack_bucket_orphan_gate_daemon() {
             r.control()
                 .unwrap_or_else(|e| panic!("{mode:?} {cs}: the positive control failed: {e}"));
         }
+        // R1: the tenure-record check in `daemon_tenure` runs only when the
+        // bucket saw the known-dead object's DELETE; at least one host did,
+        // or that check is vacuous.
+        assert!(
+            reports.iter().any(|r| r.d_deleted),
+            "{mode:?} {cs}: no host deleted the dead object: the tenure-record check never ran"
+        );
     }
 }
 

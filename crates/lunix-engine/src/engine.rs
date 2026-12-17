@@ -635,11 +635,15 @@ impl Engine {
         // as "lost" would write a marker on an I/O error.
         let tenure = deps.gc_state.backend_tenure()?;
         let marker = deps.gc_state.list_lost()?;
-        let (stored, file_lost) = match deps.gc_state.condemned_state()? {
-            lunix_iface::store::CondemnedState::Absent => (None, tenure),
-            lunix_iface::store::CondemnedState::Invalid => (None, true),
-            lunix_iface::store::CondemnedState::List(f) => (Some(f), false),
+        let state = deps.gc_state.condemned_state()?;
+        let file_lost = state.list_lost(false, tenure);
+        let stored = match state {
+            lunix_iface::store::CondemnedState::List(f) => Some(f),
+            lunix_iface::store::CondemnedState::Absent
+            | lunix_iface::store::CondemnedState::Invalid => None,
         };
+        // A file that decodes as a list shape but not as a list (the GC's own
+        // decoder) is lost too; only the GC crate can say so.
         let undecodable = stored
             .as_ref()
             .is_some_and(|f| lunix_gc::CondemnedList::from_file(f).is_none());
@@ -680,7 +684,9 @@ impl Engine {
                 }));
             }
         }
-        if lost && (on_backend || tenure) && !marker {
+        // `on_backend` only: a local open that is lost and has a tenure record
+        // or a marker was refused above.
+        if lost && on_backend && !marker {
             deps.gc_state.mark_list_lost()?;
             // The engine hook is a test seam for stores that have no process
             // crash point of their own (the testkit's); the daemon's engine

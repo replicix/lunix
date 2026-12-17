@@ -415,9 +415,6 @@ pub struct BucketCompare {
     /// them and the clear waits (also counted in `unaccounted`). A covered
     /// object the bucket does show is counted in `on_bucket`.
     pub listed: u64,
-    /// Objects the publisher put back and confirmed (HEAD 200, local size).
-    /// A `Done` the pass's own HEAD contradicts is never counted here.
-    pub repaired: u64,
     /// Objects missing from the bucket whose repair is still asked (a `Done`
     /// that this pass's HEAD contradicts included: it is asked again).
     pub repairing: u64,

@@ -213,7 +213,7 @@ pub fn detached(out: &mut dyn Write, name: &str, o: Option<&DetachBody>) -> io::
             list_lost,
         }) => writeln!(
             out,
-            "detached {name}; not durable, the lease was not released ({}); keep the local copy",
+            "detached {name}; not durable, the lease was not released ({}); keep the local copy; run `lunix gc {name}` and detach again",
             not_durable_why(*repairs_pending, *list_lost)
         ),
         Some(DetachBody::Fenced) => {
@@ -915,7 +915,6 @@ pub fn bucket_compare(out: &mut dyn Write, name: &str, r: &BucketCompare) -> io:
     kv(out, "on the bucket", &r.on_bucket.to_string())?;
     kv(out, "this tenure's", &r.this_tenure.to_string())?;
     kv(out, "on the list", &r.listed.to_string())?;
-    kv(out, "repaired", &r.repaired.to_string())?;
     kv(out, "repairing", &r.repairing.to_string())?;
     kv(out, "lost", &r.lost.to_string())?;
     kv(out, "unaccounted", &r.unaccounted.to_string())?;

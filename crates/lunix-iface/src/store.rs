@@ -530,6 +530,24 @@ pub enum CondemnedState {
     List(Condemned),
 }
 
+impl CondemnedState {
+    /// The one rule for "the record of an earlier DELETE may be gone": the
+    /// marker stands, or the file is unusable, or it is absent on a volume that
+    /// had a backend tenure (a drained list is an empty file the daemon keeps,
+    /// never an absent one). The writer that sets the marker, the engine open
+    /// and `fsck --bucket --local-dir` all ask this. Only the shape of the file
+    /// counts: a listed entry does not.
+    #[must_use]
+    pub fn list_lost(&self, marker: bool, tenure: bool) -> bool {
+        marker
+            || match self {
+                Self::Invalid => true,
+                Self::Absent => tenure,
+                Self::List(_) => false,
+            }
+    }
+}
+
 /// Local GC state (`state/gc/`, `gc/`).
 pub trait GcStateStore: Send + Sync {
     /// The condemned list; `Ok(None)` when absent or undecodable (it is a hint:

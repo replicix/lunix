@@ -28,6 +28,7 @@ use std::time::{Duration, Instant};
 
 use lunix_format::commit::Commit;
 use lunix_format::{paths, CryptoMode, SegId};
+use lunix_iface::block::BlockEngine;
 use lunix_iface::clock::{Clock, SystemClock};
 use lunix_iface::crypto::CommitCodec;
 use lunix_iface::ctl::{BucketCompare, DetachBody, EvictionStatus};
@@ -593,8 +594,8 @@ fn a_list_absence_is_confirmed_by_a_head() {
     );
     let c = compare_ok(&a);
     assert_eq!(
-        (c.repaired, c.repairing, c.lost, c.on_bucket),
-        (0, 0, 0, c.local),
+        (c.repairing, c.lost, c.on_bucket),
+        (0, 0, c.local),
         "the HEAD accounted for it: nothing was asked of the publisher: {c:?}"
     );
     let _ = detach_release(a);
@@ -736,7 +737,15 @@ fn a_listed_object_the_bucket_lacks_keeps_the_marker_until_it_is_repaired() {
     let w = world("a2c-listed", 0xa2c1);
     w.delete(w.seg);
     w.lose_the_list();
-    let a = w.tenure(|_| {});
+    // A long remote grace floor F (N-fix): no pass of this test can land after
+    // the not-before time and start a repair, whatever the load.
+    let long = w.bucket.host(HostId(0)).with_config(|c| {
+        c.call_cap = Duration::from_secs(6);
+        c.min_rate = 1 << 40;
+    });
+    let a = attach_tuned(&w.tv, &w.tv, &long, &w.clock, LeaseMode::Normal, |r| {
+        r.gc.grace = Duration::from_secs(30);
+    });
     assert!(w.marker());
     wait_for("the remote half is adopted", 60, || {
         a.stack
@@ -773,11 +782,7 @@ fn a_listed_object_the_bucket_lacks_keeps_the_marker_until_it_is_repaired() {
     assert!(c.complete, "{c:?}");
     assert!(c.listed >= 1, "the entry covers the missing segment: {c:?}");
     assert!(c.unaccounted >= 1, "and blocks the clear: {c:?}");
-    assert_eq!(
-        (c.cleared, c.repairing, c.repaired, c.lost),
-        (false, 0, 0, 0),
-        "{c:?}"
-    );
+    assert_eq!((c.cleared, c.repairing, c.lost), (false, 0, 0), "{c:?}");
     // The driver's own clearing passes ran meanwhile (every poll once due).
     std::thread::sleep(Duration::from_secs(3));
     assert!(
@@ -794,18 +799,19 @@ fn a_listed_object_the_bucket_lacks_keeps_the_marker_until_it_is_repaired() {
         } => {}
         other => panic!("the marker stands, so not clean: {other:?}"),
     }
-    // The next tenure: the collector's passes head the entry, ask the
-    // publisher, unlist; the compare then clears.
+    // The next tenure, with no pass on request (N2): the collector's own
+    // passes (the entry is on its condemned list, so it has a reason to run)
+    // head the entry, ask the publisher and unlist it; the clearing pass then
+    // clears. Its pause doubles, so this takes minutes.
     let b = w.reclaim();
     let t0 = Instant::now();
     while !(w.on_bucket(w.seg).is_some() && !w.marker()) {
         assert!(
-            t0.elapsed() < Duration::from_secs(300),
+            t0.elapsed() < Duration::from_secs(600),
             "no repair: on bucket {:?}, marker {}",
             w.on_bucket(w.seg),
             w.marker()
         );
-        b.stack.engine.run_pass(false).expect("a pass on request");
         std::thread::sleep(Duration::from_millis(250));
     }
     w.assert_bucket_holds_every_local_segment(&b.stack);
@@ -847,11 +853,19 @@ fn the_real_index_gets_the_floor_and_refuses_a_vouched_pre_tenure_hit() {
         .index
         .vouch_for_dedup(a.stack.index.dedup_scope(), &all);
     let mut oracle = Oracle::new(SIZE, CS, 0xa2c2);
+    let hits_before = BlockEngine::stats(&*a.stack.engine).dedup_hits;
     write_some(&a.stack, &mut oracle, 60);
     a.stack.engine.commit_now(true).expect("a cut");
     let new = newest_new_segments(&a.stack);
     wait_published(&a.stack);
     assert!(!new.is_empty(), "the chunks were written again");
+    // No rewritten chunk was adopted by dedup (so none resolves to the old
+    // segment or to any other of an earlier epoch): every one was written.
+    assert_eq!(
+        BlockEngine::stats(&*a.stack.engine).dedup_hits,
+        hits_before,
+        "a rewritten chunk was adopted from a segment of an earlier epoch"
+    );
     assert!(
         new.iter().all(|s| s.epoch() == a.lease_epoch),
         "into segments of this tenure: {new:?}"

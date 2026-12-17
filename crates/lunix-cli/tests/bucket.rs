@@ -394,7 +394,6 @@ fn gc_bucket_compare_sends_its_own_request_and_prints_the_typed_answer() {
         on_bucket: 7,
         this_tenure: 1,
         listed: 1,
-        repaired: 2,
         repairing: 0,
         lost: 0,
         unaccounted: 1,

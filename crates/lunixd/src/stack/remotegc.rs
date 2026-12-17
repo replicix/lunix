@@ -28,7 +28,7 @@
 //! warmer (`Warmer`) and the reaper (`Reaper`). After the reaper's stop ran
 //! idle nothing in the process can send a bucket DELETE.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -303,13 +303,11 @@ struct Ctx {
     /// The reaper's stop is registered (once per tenure, before the first
     /// reaper starts).
     reaper_stop: std::sync::atomic::AtomicBool,
-    /// How often a `Done` of the compare's repair was contradicted by the
-    /// pass's own HEAD: the compare's generation counts down from
-    /// `COMPARE_GEN` by this.
-    compare_bumps: AtomicU64,
-    /// What the compare asked of the publisher, by object, and under which
-    /// generation (to withdraw an ask that is no longer missing).
-    compare_asked: Mutex<std::collections::BTreeMap<ObjectRef, Gen>>,
+    /// What the compare asked of the publisher, by object: the generation of
+    /// the last ask (to withdraw an ask that is no longer missing) and how
+    /// often a `Done` of that object was contradicted by the pass's own HEAD
+    /// (the object's next generation counts down from `COMPARE_GEN` by it).
+    compare_asked: Mutex<std::collections::BTreeMap<ObjectRef, Ask>>,
     /// The warmer's stop is registered (once per tenure).
     warmer_stop: std::sync::atomic::AtomicBool,
     warmer: Arc<Mutex<Option<Warmer>>>,
@@ -1351,6 +1349,13 @@ fn run(c: &Ctx) {
                     lost_tries = 0;
                     lost_next = None;
                 }
+                // Before the not-before time nothing can be repaired or
+                // cleared: the next pass is the one just after it, and the
+                // pause does not grow while the time runs.
+                Ok(r) if r.not_before_ms.is_some() => {
+                    let wait = Duration::from_millis(r.not_before_ms.unwrap_or(0));
+                    lost_next = Instant::now().checked_add(wait.saturating_add(c.poll));
+                }
                 Ok(_) => {
                     lost_tries = lost_tries.saturating_add(1);
                     lost_next = Instant::now().checked_add(backoff(c.poll, lost_tries));
@@ -1468,12 +1473,22 @@ fn forced_rebuild(c: &Ctx) -> bool {
 /// for one object.
 const COMPARE_GEN: Gen = Gen(u64::MAX);
 
-/// The generation the compare asks under now: `COMPARE_GEN` less the number of
-/// times a `Done` was contradicted by the pass's own HEAD (M1 b). A new
-/// generation makes the publisher start the repair afresh, so a cached answer
-/// of an earlier loss of the same key is never read as the proof.
+/// The generation the compare asks under for an object whose `Done` was
+/// contradicted by the pass's own HEAD `bumps` times (M1 b). A new generation
+/// makes the publisher start the repair afresh, so a cached answer of an
+/// earlier loss of the same key is never read as the proof. Per object: one
+/// contradicted `Done` restarts that object's repair only.
 fn compare_gen(bumps: u64) -> Gen {
     Gen(COMPARE_GEN.0.saturating_sub(bumps))
+}
+
+/// What the compare keeps of one object it asked the publisher for.
+#[derive(Clone, Copy, Debug, Default)]
+struct Ask {
+    /// The generation of the last ask.
+    gen: Option<Gen>,
+    /// How often a `Done` for it was contradicted by a pass's own HEAD.
+    bumps: u64,
 }
 
 /// What the compare knows of one local sealed object.
@@ -1645,24 +1660,25 @@ fn marks_loss(stands: bool, missing: &[Local]) -> bool {
 }
 
 /// Asks the publisher to put back each segment or map pack of `missing` under
-/// `gen`; an index run waits for the FULL that names it again. Every object of
-/// `missing` was found absent (or at another size) by this pass's own HEAD, so
-/// a `Done` is an answer of an earlier loss of the key (the publisher caches
-/// it per generation) and is never accounted here: it counts as still
-/// repairing and the caller asks again under a new generation, so the next
-/// pass's LIST or HEAD is the proof (M1 b). Returns whether a `Done` was
-/// contradicted that way.
+/// the object's own generation (`asked`); an index run waits for the FULL that
+/// names it again. Every object of `missing` was found absent (or at another
+/// size) by this pass's own HEAD, so a `Done` is an answer of an earlier loss
+/// of the key (the publisher caches it per generation) and is never accounted
+/// here: it counts as still repairing and that object's next ask goes out under
+/// a new generation, so the next pass's LIST or HEAD is the proof (M1 b).
 fn ask_repairs(
     missing: &[Local],
     repair: Option<&dyn lunix_gc::remote::ports::RepairSink>,
     not_before: Duration,
-    gen: Gen,
+    asked: &mut std::collections::BTreeMap<ObjectRef, Ask>,
     out: &mut BucketCompare,
-) -> bool {
-    let mut contradicted = false;
+) {
     for o in missing {
         let answer = match (o.obj, repair) {
             (ObjectRef::Segment(_) | ObjectRef::Pack(_), Some(r)) => {
+                let ask = asked.entry(o.obj).or_default();
+                let gen = compare_gen(ask.bumps);
+                ask.gen = Some(gen);
                 r.repair(o.obj, gen, not_before)
             }
             (ObjectRef::Segment(_) | ObjectRef::Pack(_), None) => RepairAnswer::Pending,
@@ -1673,14 +1689,15 @@ fn ask_repairs(
         };
         match answer {
             RepairAnswer::Done => {
-                contradicted = true;
+                if let Some(ask) = asked.get_mut(&o.obj) {
+                    ask.bumps = ask.bumps.saturating_add(1);
+                }
                 out.repairing += 1;
             }
             RepairAnswer::Pending => out.repairing += 1,
             RepairAnswer::Lost => out.lost += 1,
         }
     }
-    contradicted
 }
 
 /// The compare's asks of the publisher that are no longer missing (the object
@@ -1688,49 +1705,86 @@ fn ask_repairs(
 /// withdrawn: a queued repair of a key the collector now owns could otherwise
 /// end in a loss when the key is legitimately deleted on both sides (S3).
 fn withdraw_asks(
-    asked: &mut std::collections::BTreeMap<ObjectRef, Gen>,
+    asked: &mut std::collections::BTreeMap<ObjectRef, Ask>,
     missing: &[Local],
     repair: Option<&dyn lunix_gc::remote::ports::RepairSink>,
 ) {
     let still: std::collections::BTreeSet<ObjectRef> = missing.iter().map(|o| o.obj).collect();
-    asked.retain(|obj, gen| {
+    asked.retain(|obj, ask| {
         if still.contains(obj) {
             return true;
         }
-        if let Some(r) = repair {
-            r.withdraw(*obj, *gen);
+        if let (Some(r), Some(gen)) = (repair, ask.gen) {
+            r.withdraw(*obj, gen);
         }
         false
     });
 }
 
-/// The objects named only by local commits above the published tip: they are
+/// Every sealed object a commit names. Exhaustive: a new commit kind must say
+/// what it names (a kind that names objects and is missed here would hide an
+/// object that waits for publication, or hand one a HEAD it does not need).
+fn named_objects(commit: &lunix_format::commit::Commit) -> Vec<ObjectRef> {
+    use lunix_format::commit::{Commit, RefKind};
+    match commit {
+        Commit::Full(f) => f
+            .new_segments
+            .iter()
+            .map(|&s| ObjectRef::Segment(s))
+            .chain(f.map_packs.iter().map(|&p| ObjectRef::Pack(p)))
+            .chain(f.map_root.pack.map(ObjectRef::Pack))
+            .chain(f.index_packs.iter().map(|&r| ObjectRef::Run(r)))
+            .collect(),
+        // A ref that does not parse as an id names nothing the compare can
+        // match (the commit itself is refused at its own reads).
+        Commit::Delta(d) => d
+            .refs
+            .iter()
+            .filter(|r| r.kind == RefKind::Segment)
+            .filter_map(|r| lunix_format::ObjId::from_raw(r.id).ok())
+            .map(ObjectRef::Segment)
+            .collect(),
+        Commit::Epoch(_) | Commit::Config(_) | Commit::Transfer(_) => Vec::new(),
+    }
+}
+
+/// The objects named ONLY by local commits above the published tip: they are
 /// awaiting first publication whatever epoch their ids carry (a backlog, a set
-/// aside orphan of an earlier life that a cut now names).
-fn above_tip(
-    c: &Ctx,
+/// aside orphan of an earlier life that a cut now names). An object a retained
+/// commit at or below the tip also names is not among them: a new root can
+/// keep pointing at a pack or a run an older FULL names, and those are
+/// published (the bucket must show them: LIST or HEAD is the proof, N1). A
+/// commit deleted between the list and the read is below the chain floor.
+fn above_tip_of(
+    store: &impl CommitStore,
+    codec: &dyn CommitCodec,
     tip: Option<lunix_format::CommitSeq>,
 ) -> Result<std::collections::BTreeSet<ObjectRef>, Error> {
     let floor = tip.map_or(0, |t| t.0.saturating_add(1));
-    let mut out = std::collections::BTreeSet::new();
-    for info in CommitStore::list(&c.store)? {
-        if info.seq.0 < floor {
-            continue;
-        }
-        // Deleted between the list and the read: below the chain floor.
-        let bytes = match CommitStore::get(&c.store, info.seq) {
+    let mut above = std::collections::BTreeSet::new();
+    let mut published = std::collections::BTreeSet::new();
+    for info in CommitStore::list(store)? {
+        let bytes = match CommitStore::get(store, info.seq) {
             Ok(b) => b,
             Err(Error::NotFound { .. }) => continue,
             Err(e) => return Err(e),
         };
-        if let lunix_format::commit::Commit::Full(f) = c.codec.open_commit(info.seq, &bytes)? {
-            out.extend(f.new_segments.iter().map(|&s| ObjectRef::Segment(s)));
-            out.extend(f.map_packs.iter().map(|&p| ObjectRef::Pack(p)));
-            out.extend(f.map_root.pack.map(ObjectRef::Pack));
-            out.extend(f.index_packs.iter().map(|&r| ObjectRef::Run(r)));
+        let names = named_objects(&codec.open_commit(info.seq, &bytes)?);
+        if info.seq.0 < floor {
+            published.extend(names);
+        } else {
+            above.extend(names);
         }
     }
-    Ok(out)
+    above.retain(|o| !published.contains(o));
+    Ok(above)
+}
+
+fn above_tip(
+    c: &Ctx,
+    tip: Option<lunix_format::CommitSeq>,
+) -> Result<std::collections::BTreeSet<ObjectRef>, Error> {
+    above_tip_of(&c.store, &*c.codec, tip)
 }
 
 /// The compare of the local sealed objects with the bucket (design 2.3
@@ -1831,14 +1885,13 @@ fn compare(c: &Ctx, started: Duration, clear: bool) -> Result<BucketCompare, Sto
     {
         let mut asked = lock(&c.compare_asked);
         withdraw_asks(&mut asked, &missing, c.repair.as_deref());
-        let gen = compare_gen(c.compare_bumps.load(Ordering::SeqCst));
-        for o in &missing {
-            asked.insert(o.obj, gen);
-        }
-        if ask_repairs(&missing, c.repair.as_deref(), not_before, gen, &mut out) {
-            // A `Done` this pass's HEAD contradicts: the next ask starts afresh.
-            c.compare_bumps.fetch_add(1, Ordering::SeqCst);
-        }
+        ask_repairs(
+            &missing,
+            c.repair.as_deref(),
+            not_before,
+            &mut asked,
+            &mut out,
+        );
     }
     // 4. Clear.
     let drained = c.half.stats().repairs_pending == 0;
@@ -1854,7 +1907,7 @@ fn compare(c: &Ctx, started: Duration, clear: bool) -> Result<BucketCompare, Sto
         tracing::info!(volume = %c.name, local = out.local, "the lost-list marker is cleared: every local sealed object is accounted for");
         c.events.event(
             "gc_lost_cleared",
-            serde_json::json!({"local": out.local, "on_bucket": out.on_bucket, "repaired": out.repaired}),
+            serde_json::json!({"local": out.local, "on_bucket": out.on_bucket}),
         );
         c.lost_point("gc.lost.after_clear")?;
     }
@@ -1972,7 +2025,6 @@ pub(super) fn start_remote_gc(
         ),
         reapers: shared.reaper_list(),
         reaper_stop: std::sync::atomic::AtomicBool::new(false),
-        compare_bumps: AtomicU64::new(0),
         compare_asked: Mutex::new(std::collections::BTreeMap::new()),
         warmer_stop: std::sync::atomic::AtomicBool::new(false),
         warmer: Arc::new(Mutex::new(None)),

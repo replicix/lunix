@@ -943,9 +943,18 @@ the marker stays. An index run the bucket lacks waits for the FULL that names it
 again. Nothing is repaired or cleared before the not-before time (process start
 plus the remote grace floor); an incomplete LIST (an error, a stop) clears
 nothing. With everything accounted and no repair pending the marker is removed
-(`gc.lost.before_clear`, `gc.lost.after_clear`); the evictor starts at the next
-attach. A compare that finds objects missing while no marker stands (an
-out-of-band loss) writes the marker.
+(`gc.lost.before_clear`, `gc.lost.after_clear`); the evictor does not start at
+the clear but at the next attach: a reattach after the clear restores eviction
+(until then the local store only grows: availability, not safety). A compare
+that finds objects missing while no marker stands (an out-of-band loss) writes
+the marker.
+
+A listed entry the bucket lacks is the collector's to resolve: its own passes
+(the entry is on its condemned list) head and repair it, and the clearing pass
+clears after them, its pause doubling meanwhile. `lunix gc NAME` asks for a
+pass at once, and a detach that answers `not_durable` says to run it. An index
+run the bucket lacks is not helped that way: it waits for a FULL that names it,
+and no pass cuts one, so on a volume with no further cut the marker stands.
 
 ## `gc/<pass:016x>`: the evidence object
 

@@ -2450,3 +2450,128 @@ fn a_detach_joins_the_step_helper_so_the_lock_is_free_at_once() {
     probe_volume(&w.tv.voldir, &w.tv.credential())
         .unwrap_or_else(|e| panic!("LOCK is held after the detach answered: {e}"));
 }
+
+/// The file system of a volume, with a look at the bucket's op log at the one
+/// moment `mark_backend_tenure` makes the record durable (the rename onto
+/// `state/gc/tenure`): the count of DELETE requests the bucket had seen then.
+#[derive(Debug)]
+struct TenureFs {
+    bucket: Arc<lunix_s3fault::Bucket>,
+    /// The DELETE requests in the log at each rename onto the record.
+    at_record: Mutex<Vec<usize>>,
+}
+
+impl TenureFs {
+    fn deletes(&self) -> usize {
+        self.bucket
+            .ops()
+            .iter()
+            .filter(|r| matches!(r.kind, OpKind::Delete | OpKind::DeleteBatch))
+            .count()
+    }
+}
+
+impl lunix_store::FsOps for TenureFs {
+    fn fdatasync(&self, file: &std::fs::File) -> std::io::Result<()> {
+        lunix_store::RealFs.fdatasync(file)
+    }
+
+    fn rename(
+        &self,
+        from: &std::path::Path,
+        to: &std::path::Path,
+        noreplace: bool,
+    ) -> std::io::Result<()> {
+        if to.ends_with("state/gc/tenure") {
+            let n = self.deletes();
+            self.at_record.lock().expect("at_record").push(n);
+        }
+        lunix_store::RealFs.rename(from, to, noreplace)
+    }
+
+    fn fsync_dir(&self, dir: &std::path::Path) -> std::io::Result<()> {
+        lunix_store::RealFs.fsync_dir(dir)
+    }
+
+    fn unlink(&self, path: &std::path::Path) -> std::io::Result<()> {
+        lunix_store::RealFs.unlink(path)
+    }
+}
+
+/// R1: the backend tenure is recorded before the bucket sees the first DELETE
+/// of the tenure. The store's file system samples the bucket's op log at the
+/// moment the record becomes durable (inside `mark_backend_tenure`); the count
+/// of DELETEs then is the count before the attach, and the passes that follow
+/// do delete. Mutation: `remote_record_tenure` does nothing (no record: the
+/// sample is never taken).
+#[test]
+fn the_tenure_is_recorded_before_the_first_bucket_delete() {
+    use lunix_iface::gc::GcControl;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use crate::testsupport::KeyKind;
+
+    const CHUNK: u64 = 16 << 10;
+    let clock = Arc::new(lunix_iface::clock::ManualClock::new(lunix_format::TimeMs(
+        1_000_000,
+    )));
+    let stop = AtomicBool::new(false);
+    let mut seen: Option<(usize, usize, usize)> = None;
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            while !stop.load(Ordering::SeqCst) {
+                clock.advance(Duration::from_millis(500));
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        });
+        // Released on a panic too, so the scope can end.
+        struct Stop<'a>(&'a AtomicBool);
+        impl Drop for Stop<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        let _guard = Stop(&stop);
+        let w = super::super::attach::tests::world_data_on("r1-tenure", Some(clock.clone()));
+        let fs = Arc::new(TenureFs {
+            bucket: Arc::clone(w.bucket.bucket()),
+            at_record: Mutex::new(Vec::new()),
+        });
+        let before = fs.deletes();
+        let mut req = request(&w, LeaseMode::Reclaim);
+        req.open.store_fs = Some(fs.clone());
+        let a = attach_backend(req).expect("the attach");
+        let _half = wait_armed(&a);
+        let t0 = Instant::now();
+        let mut round = 0u64;
+        while applied_deletes(&w, KeyKind::Segments) == 0 {
+            assert!(
+                t0.elapsed() < Duration::from_secs(120),
+                "no segment DELETE in the tenure"
+            );
+            let mut d = crate::testsupport::Driver::new(&a.stack).expect("driver");
+            for c in 0..7u64 {
+                let st = d.write(
+                    0,
+                    c * CHUNK,
+                    &crate::testsupport::payload(200 + round * 10 + c, CHUNK as usize),
+                    true,
+                );
+                assert!(st.is_ok(), "write {c}: {st:?}");
+            }
+            drop(d);
+            round += 1;
+            a.stack.engine.commit_now(true).expect("cut");
+            GcControl::run_pass(&*a.stack.engine, false).expect("a pass");
+        }
+        let samples = fs.at_record.lock().expect("at_record").clone();
+        assert_eq!(samples.len(), 1, "the record was made once: {samples:?}");
+        seen = Some((before, samples[0], fs.deletes()));
+    });
+    let (before, at_record, after) = seen.expect("the tenure ran");
+    assert_eq!(
+        at_record, before,
+        "no DELETE reached the bucket before the tenure record"
+    );
+    assert!(after > at_record, "DELETEs followed the record");
+}
