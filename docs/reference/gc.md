@@ -1080,9 +1080,13 @@ more kinds of object become candidates:
   when its epoch is below the current lease epoch **and** its id is below the
   first id this engine instance could allocate since it opened. An object of
   the current epoch above the mark is never condemned.
-- **Objects only the bucket holds.** Packs, runs, commits and segments that
-  are not on the local disk are listed (see below) and judged by the same
-  rules.
+- **Objects only the bucket holds.** Packs, commits and segments that are not
+  on the local disk are listed (see below) and judged by the same rules.
+  **Index runs are the exception, and a known leak:** a run that only the
+  bucket holds (a predecessor's, never installed in this host's index) is not
+  listed, so no pass of this host condemns or deletes it, whatever its age.
+  It costs bucket space only. `runs_without_local_file` in the remote gc status
+  counts them after each scan.
 
 An object waits `max(gc_grace, gc_remote_grace)` between condemn and delete
 (default `gc_remote_grace` 240 s). The pressure grace of ADR-32 does not apply
@@ -1217,8 +1221,8 @@ the record.
 
 The collector's listings add the bucket-only ids: segments through the tier's
 inventory (its one paged LIST), packs and commits through a wrapper over the
-scanned `map/` and `commits/` pages, and runs through a sweep with the same
-judge. The scan lists `map/`, `index/`, `commits/` and `gc/` by pages. A key
+scanned `map/` and `commits/` pages; index runs are not listed from the bucket (the
+leak above). The scan lists `map/`, `index/`, `commits/` and `gc/` by pages. A key
 the strict parser does not know for its directory is counted and never
 becomes a candidate. A scan is due when its stamp
 (`state/gc/remote-scan`, a hint) is older than `gc_remote_scan`; the driver
