@@ -806,24 +806,6 @@ impl BackendAttach {
             graveyard,
         }
     }
-
-    /// As [`with_graveyard`](Self::with_graveyard) over a graveyard of its own
-    /// that never ends (tests that attach one volume and look at no other).
-    #[cfg(feature = "testsupport")]
-    pub fn new(
-        open: OpenParams,
-        probe: VolumeProbe,
-        factory: Arc<dyn BackendFactory>,
-        lease: LeaseSetup,
-    ) -> Self {
-        Self::with_graveyard(
-            open,
-            probe,
-            factory,
-            lease,
-            Graveyard::new(Arc::new(|| false)),
-        )
-    }
 }
 
 /// A finished attach: the volume is open and `Live`, no device yet.

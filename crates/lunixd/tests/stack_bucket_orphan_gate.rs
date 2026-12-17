@@ -65,8 +65,8 @@ use lunix_sync::reap::window::PublishRoots;
 use lunix_sync::reap::{NoPoints, Reaper};
 use lunixd::bucket::{BackendFactory, BackendKind};
 use lunixd::stack::{
-    attach_backend, probe_volume, AttachCredential, BackendAttach, BackendAttached, HalfHooks,
-    LeaseMode, LeaseSetup, VolumeStack,
+    attach_backend, probe_volume, AttachCredential, BackendAttach, BackendAttached, Graveyard,
+    HalfHooks, LeaseMode, LeaseSetup, VolumeStack,
 };
 use lunixd::testsupport::{
     payload, BackendOpts, BackendVolume, Driver, HostBucket, MapRegistrar, Takeover, TestVolume,
@@ -756,7 +756,13 @@ fn attach(
         own: host.own().clone(),
         audit: Arc::new(NullAudit),
     };
-    let mut a = BackendAttach::new(op, probe, Arc::new(host.clone()), lease);
+    let mut a = BackendAttach::with_graveyard(
+        op,
+        probe,
+        Arc::new(host.clone()),
+        lease,
+        Graveyard::new(Arc::new(|| false)),
+    );
     a.mode = mode;
     a.poll = Duration::from_millis(100);
     a.half_hooks = hooks;

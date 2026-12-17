@@ -697,6 +697,49 @@ fn the_tier_is_stopped_with_a_share_of_the_join() {
     assert!(seen < Duration::from_secs(2), "the whole join: {seen:?}");
 }
 
+/// D3: a tier whose stop did not end its collector (and the closures it
+/// started) within its share leaves a handle that holds the local store, so
+/// `LOCK` stays held until that handle ends and a reopen meanwhile answers
+/// `Busy`; the detach never frees `LOCK` by other means. A clone of the tier
+/// stands for the running collector (the one handle the stop cannot end).
+#[test]
+fn a_tier_that_outlives_its_stop_keeps_lock_until_it_ends() {
+    let w = world("d-tier-lock", 0);
+    let a = attach_with(&w, |a| {
+        a.detach.stop_join = Duration::from_secs(2);
+    });
+    let sh = shared(&a.stack);
+    let straggler = a
+        .stack
+        .remote
+        .as_ref()
+        .expect("a remote half")
+        .tier()
+        .expect("the tier");
+    sh.post();
+    assert!(
+        lock(&sh.test_tier_bound).is_some(),
+        "state exists: the tier's stop ran"
+    );
+    drop(sh);
+    drop(a);
+    let busy = match probe_volume(&w.tv.voldir, &w.tv.credential()) {
+        Ok(_) => panic!("a reopen while the tier still runs succeeded"),
+        Err(e) => e,
+    };
+    assert!(
+        matches!(&busy, StackError::Store(e) if format!("{e:?}").contains("Busy")),
+        "{busy:?}"
+    );
+    drop(straggler);
+    let freed = crate::testsupport::wait_unlocked(&w.tv.voldir);
+    assert!(
+        freed < Duration::from_secs(10),
+        "LOCK freed after {freed:?}"
+    );
+    drop(attach_ok(&w));
+}
+
 /// Review m16h S10 (the asserts the budget split dropped): a stop that uses
 /// the whole budget it is given ends the quiesce within it, the half is not
 /// idle for it, and nothing releases the lease.

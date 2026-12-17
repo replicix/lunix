@@ -15,7 +15,7 @@ use lunix_iface::ctl::DetachBody;
 use lunix_sync::lease::{AuditEvent, AuditSink, LeaseConfig};
 use lunixd::stack::{
     attach_backend, probe_volume, AttachCredential, BackendAttach, BackendAttached, DetachMode,
-    LeaseMode, LeaseSetup, RemoteEngine,
+    Graveyard, LeaseMode, LeaseSetup, RemoteEngine,
 };
 use lunixd::testsupport::{
     payload, Driver, HostBucket, MapRegistrar, TestRng, TestVolume, VolumeBuilder,
@@ -95,7 +95,13 @@ pub fn attach_request(
         own: host.own().clone(),
         audit: Arc::new(NullAudit),
     };
-    let mut a = BackendAttach::new(op, probe, Arc::new(host.clone()), lease);
+    let mut a = BackendAttach::with_graveyard(
+        op,
+        probe,
+        Arc::new(host.clone()),
+        lease,
+        Graveyard::new(Arc::new(|| false)),
+    );
     a.mode = mode;
     a.poll = Duration::from_millis(100);
     a
@@ -145,6 +151,8 @@ pub fn detach(a: BackendAttached, publish_bound: Duration, release: bool) -> Det
 /// decorator) without dropping the stack, so that its status can be asked
 /// meanwhile. The answer of the detach.
 pub fn detach_ref(a: &BackendAttached, publish_bound: Duration, release: bool) -> DetachBody {
+    // A detach before the driver armed leaves the lease to expire (C1).
+    lunixd::testsupport::wait_driver_armed(a);
     let shared = a.stack.remote.as_ref().expect("a remote half").shared();
     shared.set_mode(DetachMode::Detach {
         publish_bound: Some(publish_bound),

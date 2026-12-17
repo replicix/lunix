@@ -254,7 +254,13 @@ pub(in crate::stack) fn request(w: &World, mode: LeaseMode) -> BackendAttach {
         own: w.host.own().clone(),
         audit: Arc::new(NullAudit),
     };
-    let mut a = BackendAttach::new(op, probe, Arc::new(w.host.clone()), lease);
+    let mut a = BackendAttach::with_graveyard(
+        op,
+        probe,
+        Arc::new(w.host.clone()),
+        lease,
+        Graveyard::new(Arc::new(|| false)),
+    );
     a.mode = mode;
     a.poll = Duration::from_millis(100);
     a

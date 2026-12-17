@@ -562,6 +562,20 @@ fn state_of(fx: &Fx) -> VolumeState {
     s.state
 }
 
+/// Waits (bounded) until the remote driver armed the half: a detach before
+/// that leaves the lease to expire (C1).
+fn wait_half_armed(fx: &Fx) {
+    let sh = fx.daemon.remote_of(NAME).expect("the remote half");
+    let t0 = Instant::now();
+    while !sh.half().is_armed() {
+        assert!(
+            t0.elapsed() < Duration::from_secs(60),
+            "the driver never armed the half"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
 /// Carry 52: the volume's `LOCK` is free the moment `Detached` is answered
 /// (no wait loop), because no handle of the tier, the publisher or the remote
 /// half outlives the release; the lease is released, so a plain attach works.
@@ -570,6 +584,7 @@ fn detach_frees_the_volume_lock_at_once() {
     let fx = fixture("d-lock");
     let r = call(&fx.daemon, attach_req(|a| a.reclaim = true)).expect("attach");
     assert!(matches!(r, Response::Attached(_)), "{r:?}");
+    wait_half_armed(&fx);
     let r = call(&fx.daemon, detach_req(true, false)).expect("detach");
     let Response::Detached { outcome } = r else {
         panic!("{r:?}")
@@ -895,6 +910,7 @@ fn mode_behind_a_long_call_answers_busy() {
 fn status_list_and_attached_answer_during_a_detach() {
     let fx = fixture("e-detach-cells");
     call(&fx.daemon, attach_req(|a| a.reclaim = true)).expect("attach");
+    wait_half_armed(&fx);
     let sh = fx.daemon.remote_of(NAME).expect("the remote half");
     let (hold_tx, hold_rx) = std::sync::mpsc::channel::<()>();
     let (in_tx, in_rx) = std::sync::mpsc::channel::<()>();
