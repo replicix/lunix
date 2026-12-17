@@ -24,18 +24,12 @@ const MAX_PIN_FILE: u64 = 4096 + 128;
 impl LocalVolume {
     /// The one rule for "the record of an earlier DELETE may be gone", shared
     /// by the writer that sets the marker (`store_condemned`), the engine
-    /// open and `fsck --bucket --local-dir`: the marker stands, or the file
-    /// is unusable, or it is absent on a volume that had a backend tenure
-    /// (a drained list is an empty file the daemon keeps, never an absent
-    /// one). `list` is the shape of the file only: its entries do not matter.
+    /// open and `fsck --bucket --local-dir`. It lives in
+    /// [`CondemnedState::list_lost`] (the engine has no store dependency);
+    /// this is the same rule for callers that hold a `LocalVolume`.
     #[must_use]
     pub fn condemned_list_lost(marker: bool, tenure: bool, list: &CondemnedState) -> bool {
-        marker
-            || match list {
-                CondemnedState::Invalid => true,
-                CondemnedState::Absent => tenure,
-                CondemnedState::List(_) => false,
-            }
+        list.list_lost(marker, tenure)
     }
 
     /// True when the empty marker file `rel` exists. Any entry of that name
