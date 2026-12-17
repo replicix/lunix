@@ -1827,4 +1827,6 @@ paths = [
   "crates/lunix-sync/tests/reap_kinds.rs",
   "crates/lunix-sync/tests/*common*.rs",
   "crates/lunix-cli/tests/doctor_exit.rs",
+  # grant 10: run a2e, backend_i quiesce_timeout to meet the attach budget check
+  "crates/lunixd/tests/backend_i.rs",
 ]
