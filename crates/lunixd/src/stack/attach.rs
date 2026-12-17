@@ -73,6 +73,7 @@ use lunix_sync::reconcile::{
 
 use super::detach::{DetachSettings, RemoteShared};
 use super::evict::{start_evictor, start_readahead, EvictSettings};
+use super::graveyard::{drop_when_alone, Alone, Graveyard};
 use super::remotegc::{start_remote_gc, HalfHooks, RemoteGcSettings, Start};
 use super::rpo::{RpoObserver, RpoTrack};
 use super::status::{EventSink, NoEvents};
@@ -766,6 +767,9 @@ pub struct BackendAttach {
     pub claim_points: Arc<dyn ClaimPoints + Send + Sync>,
     /// Publisher hook (`NoPoints` outside tests).
     pub publish_points: Arc<dyn PublishPoints>,
+    /// The volumes an earlier attach left locked by a stuck engine, and why:
+    /// the daemon's, shared by every attach.
+    pub graveyard: Arc<Graveyard>,
 }
 
 impl BackendAttach {
@@ -795,6 +799,7 @@ impl BackendAttach {
             points: Arc::new(NoReconcilePoints),
             claim_points: Arc::new(NoClaimPoints),
             publish_points: Arc::new(NoPublishPoints),
+            graveyard: Graveyard::new(),
         }
     }
 }
@@ -843,6 +848,13 @@ pub enum AttachBackendError {
     /// The backend is not configured, or its client could not be built.
     #[error(transparent)]
     Factory(#[from] FactoryError),
+    /// An earlier attach round left its engine stuck: the volume stays locked
+    /// until nothing else holds that engine.
+    #[error("{why}")]
+    Locked {
+        /// What holds the volume.
+        why: String,
+    },
     /// The bucket's clock and this host's differ by more than the allowance.
     #[error("clock skew: the bucket's clock is {skew_ms} ms from this host's, more than the allowed {allowance_ms} ms; fix the clock (NTP) and attach again")]
     ClockSkew {
@@ -903,6 +915,7 @@ impl AttachBackendError {
                 (ErrorCode::BucketUnreachable, self.to_string())
             }
             Self::Cancelled => (ErrorCode::Busy, "shutting down".to_owned()),
+            Self::Locked { why } => (ErrorCode::Busy, why.clone()),
             Self::Config(why) => (ErrorCode::Invalid, why.clone()),
             Self::Reconcile(e) => match e {
                 ReconcileError::Lease(a) => match a {
@@ -1145,16 +1158,40 @@ impl BackendHost<'_> {
             } = s;
             if let Err(s) = give_up_engine(engine, hold, &borrows, self.release_wait) {
                 // Dropping the hold would let the still-running engine cut on a
-                // state the reconcile set aside. Leaking both keeps the hold in
-                // force and `LOCK` taken until the process ends: the volume
-                // stays locked until a restart, which is the safe side. (A
-                // graveyard static would add a global for the same effect.)
+                // state the reconcile set aside, so both are kept: `LOCK` stays
+                // taken and the volume says why. The graveyard's thread drops
+                // them as a round would have the moment nothing else holds the
+                // engine (`drop_when_alone`), or forgets them when the process
+                // ends.
                 tracing::error!(
-                    "the engine of an abandoned attach round is still shared at the end of the attach; its hold is kept and the volume stays locked until restart"
+                    "the engine of an abandoned attach round is still shared at the end of the attach; its hold is kept and the volume stays locked until nothing else holds the engine"
                 );
                 let Stuck { engine, hold, .. } = s;
-                std::mem::forget(hold);
-                std::mem::forget(engine);
+                let (ending, cap) = (Arc::clone(&self.p.cancel), self.p.poll);
+                let run: Box<dyn FnOnce() -> Alone + Send> = {
+                    let ending = Arc::clone(&ending);
+                    Box::new(move || {
+                        drop_when_alone(
+                            engine,
+                            hold,
+                            |e, h| {
+                                if let Err(err) = Engine::abandon(e, h) {
+                                    tracing::warn!(error = %err, "abandoning the stuck engine");
+                                }
+                                tracing::info!("the stuck engine was alone and is dropped: the volume is unlocked");
+                            },
+                            &*ending,
+                            cap,
+                        )
+                    })
+                };
+                if let Err(e) = self.p.graveyard.entomb(
+                    self.p.open.voldir.clone(),
+                    "an engine of an earlier, abandoned attach round is still in use: the volume stays locked until it is released (ask again shortly)".to_owned(),
+                    run,
+                ) {
+                    tracing::error!(error = %e, "no thread for the stuck engine: the volume stays locked until restart");
+                }
             }
         }
     }
@@ -1439,6 +1476,10 @@ enum ClockOutcome {
 /// the lease handle without releasing it.
 pub fn attach_backend(mut p: BackendAttach) -> Result<BackendAttached, AttachBackendError> {
     p.progress.set_step(AttachStep::Probe);
+    // A volume an abandoned round left locked says why, before any I/O.
+    if let Some(why) = p.graveyard.why(&p.open.voldir) {
+        return Err(AttachBackendError::Locked { why });
+    }
     let backend = p
         .probe
         .backend
@@ -1453,6 +1494,12 @@ pub fn attach_backend(mut p: BackendAttach) -> Result<BackendAttached, AttachBac
             invalid("commit.unsynced_max is zero: the engine would refuse its own EPOCH").into(),
         );
     }
+    // The config load checks the same sum only when a `backend.<id>` key
+    // exists, and a backend volume needs none: a quiesce that cannot fit its
+    // watchdog refuses here, before any request.
+    p.detach
+        .check_quiesce_budget()
+        .map_err(AttachBackendError::Config)?;
     // The probe unlocked the volume: the passphrase or key is not kept for the
     // whole wait.
     p.open.credential = AttachCredential::default();

@@ -79,8 +79,9 @@
 //! stop's last phase) plus the 10 s release cap and a 30 s margin (250 s with
 //! the defaults). With a backend configured, `quiesce_timeout_ms` must exceed
 //! `quiesce_publish_ms + 4 * remote_stop_join_ms` plus a 5 s reserve for the
-//! local final commit (30 s with the defaults); what is left is the budget of
-//! the remote stop. The credentials themselves are never keys of
+//! local final commit and one more `remote_stop_join_ms` of headroom for the
+//! remote stop (35 s with the defaults); what is left is the budget of the
+//! remote stop. The same check runs again at every backend attach. The credentials themselves are never keys of
 //! this file.
 //!
 //! The band's middle rate `r_mid` is `max(gc_rate, 16 MiB/s)` of each volume
@@ -307,22 +308,6 @@ impl RemoteConfig {
         .into_iter()
         .try_fold(Duration::ZERO, Duration::checked_add)
         .ok_or_else(|| "the detach bounds do not add up to a duration".to_owned())
-    }
-
-    /// What a quiesce spends outside the remote stop: the publish drain, the
-    /// local final commit and every join of `post`.
-    ///
-    /// # Errors
-    /// The sum does not fit a `Duration`.
-    pub fn quiesce_fixed(&self) -> Result<Duration, String> {
-        let joins = self
-            .remote_stop_join
-            .checked_mul(POST_JOINS)
-            .ok_or_else(|| "the quiesce bounds do not add up to a duration".to_owned())?;
-        [self.quiesce_publish, QUIESCE_COMMIT, joins]
-            .into_iter()
-            .try_fold(Duration::ZERO, Duration::checked_add)
-            .ok_or_else(|| "the quiesce bounds do not add up to a duration".to_owned())
     }
 
     /// The engine-quiesce watchdog of a volume: the explicit value, else the
@@ -602,17 +587,11 @@ impl DaemonConfig {
         // A quiesce of a backend volume runs the remote stop, the local final
         // commit, the publish drain and every join of `post` inside
         // `quiesce_timeout_ms`; a sum that does not leave room refuses here
-        // instead of saturating the stop's budget to nothing at SIGTERM.
+        // instead of saturating the stop's budget to nothing at SIGTERM. The
+        // attach asks the same function again (a backend volume needs no key
+        // here).
         if !self.backends.is_empty() {
-            let fixed = self.remote.quiesce_fixed()?;
-            if fixed >= self.quiesce_timeout {
-                return Err(format!(
-                    "quiesce_timeout_ms ({} ms) is not above quiesce_publish_ms + {POST_JOINS} * remote_stop_join_ms + {} ms for the final commit ({} ms)",
-                    self.quiesce_timeout.as_millis(),
-                    QUIESCE_COMMIT.as_millis(),
-                    fixed.as_millis()
-                ));
-            }
+            crate::stack::DetachSettings::from_config(self).check_quiesce_budget()?;
         }
         let bound = self.remote.detach_bound()?;
         if self.remote.engine_timeout.is_some_and(|t| t < bound) {
@@ -1540,19 +1519,20 @@ volume_roots = "/a, /b"
     }
 
     /// Final review S2: with a backend configured the quiesce's fixed parts
-    /// (publish drain, local final commit, every join of `post`) must leave
-    /// room inside `quiesce_timeout_ms`; the defaults do.
+    /// (publish drain, local final commit, every join of `post`) and one join
+    /// of headroom for the remote stop must leave room inside
+    /// `quiesce_timeout_ms`; the defaults do.
     #[test]
     fn quiesce_budget_adds_up_at_load() {
-        let d = RemoteConfig::default();
-        // 5 s drain + 5 s final commit + 4 * 5 s joins.
-        assert_eq!(d.quiesce_fixed(), Ok(Duration::from_secs(30)));
         let b = "backend.main.path_style = true\n";
         let c = DaemonConfig::parse(b).expect("the defaults fit");
-        assert!(c.remote.quiesce_fixed().expect("sum") < c.quiesce_timeout);
-        let e = err_of(&format!("{b}quiesce_timeout_ms = 30000"));
+        // 5 s drain + 5 s final commit + 4 * 5 s joins + 5 s headroom.
+        assert!(crate::stack::DetachSettings::from_config(&c)
+            .check_quiesce_budget()
+            .is_ok());
+        let e = err_of(&format!("{b}quiesce_timeout_ms = 35000"));
         assert!(e.contains("quiesce_timeout_ms"), "{e}");
-        assert!(DaemonConfig::parse(&format!("{b}quiesce_timeout_ms = 30001")).is_ok());
+        assert!(DaemonConfig::parse(&format!("{b}quiesce_timeout_ms = 35001")).is_ok());
         let e = err_of(&format!("{b}remote_stop_join_ms = 9000"));
         assert!(e.contains("quiesce_timeout_ms"), "{e}");
         // No backend: a local-only daemon keeps its short quiesce timeouts.

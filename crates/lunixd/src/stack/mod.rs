@@ -31,6 +31,7 @@ mod detach;
 mod evict;
 mod floor;
 mod gcviews;
+mod graveyard;
 mod ladder;
 mod live;
 mod remotegc;
@@ -92,12 +93,14 @@ pub use backendadd::{
 };
 pub use destage::{map_error, map_outcome, retry_of, PipelineDestager, PressureThresholds};
 pub use detach::{
-    Abandon, DetachMode, DetachSettings, PreReleaseStep, RegistryClosed, RemoteEngine,
-    RemoteShared, StallWatchdog, StepEnd, StopStage,
+    pre_release_bound, quiesce_drain_bound, tier_stop_share, Abandon, DetachMode, DetachSettings,
+    PreReleaseStep, RegistryClosed, RemoteEngine, RemoteShared, StallWatchdog, StepEnd, StopPoint,
+    StopStage,
 };
 pub use evict::{EvictSettings, LeaseGuard, PersistRole};
 pub use floor::DirFloor;
 pub use gcviews::GcViews;
+pub use graveyard::{drop_when_alone, Alone, Graveyard};
 pub use ladder::{Borrow, Borrows, CompactStep};
 pub use live::StackLiveSet;
 pub use remotegc::{HalfHooks, RemoteGcSettings};

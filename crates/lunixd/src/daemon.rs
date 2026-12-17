@@ -124,6 +124,8 @@ pub struct Daemon {
     // `Arc`: an attach's cancel check (`BackendAttach::cancel`) reads both.
     quiescing: Arc<AtomicBool>,
     exiting: Arc<AtomicBool>,
+    /// The volumes a stuck engine of an abandoned attach round keeps locked.
+    graveyard: Arc<crate::stack::Graveyard>,
     /// Where an exit request goes (the server's main loop). The exit never
     /// depends on a reply being written (M12a review M2).
     exit_tx: Mutex<Option<tokio::sync::mpsc::UnboundedSender<i32>>>,
@@ -484,6 +486,7 @@ impl Daemon {
             watchdogs_started: std::sync::atomic::AtomicU64::new(0),
             quiescing: Arc::new(AtomicBool::new(false)),
             exiting: Arc::new(AtomicBool::new(false)),
+            graveyard: crate::stack::Graveyard::new(),
             exit_tx: Mutex::new(None),
             backends,
             bucket_runtime,
@@ -539,6 +542,11 @@ impl Daemon {
     /// The configuration.
     pub fn config(&self) -> &DaemonConfig {
         &self.cfg
+    }
+
+    /// How many volumes are registered (the most devices a stop may quiesce).
+    pub fn volume_count(&self) -> usize {
+        lock(&self.registry).entries().len()
     }
 
     fn slot(&self, name: &str) -> Arc<Mutex<Slot>> {
@@ -1133,6 +1141,7 @@ impl Daemon {
         a.evict = crate::stack::EvictSettings::from_config(&self.cfg);
         a.drain_bound = self.cfg.remote.detach_publish_timeout;
         a.progress = Arc::clone(progress);
+        a.graveyard = Arc::clone(&self.graveyard);
         a.events = Arc::new(DriverEvents(Arc::clone(&self.audit)));
         // A quiesce or an exit ends every attach at its next slice, whether
         // or not its cell is registered (`cancel_attaches` reaches only the

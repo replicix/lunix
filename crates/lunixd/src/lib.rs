@@ -35,6 +35,7 @@ pub mod registry;
 pub mod server;
 pub mod stack;
 pub mod trim;
+pub mod unit;
 
 #[cfg(feature = "testsupport")]
 pub mod testsupport;

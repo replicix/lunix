@@ -1842,6 +1842,87 @@ fn a_stuck_engine_refuses_quiesce_and_keeps_its_hold_past_teardown() {
     );
 }
 
+/// M17 B: the end of the attach no longer leaks the stuck engine until a
+/// restart. Its hold stays in force while another holder has the engine and
+/// the volume answers why it is locked (`Locked`, `Busy`); once the holder lets
+/// go the graveyard drops the engine, the hold goes with it, and the volume is
+/// free and answers again.
+#[test]
+fn a_stuck_engine_is_dropped_once_alone_and_the_volume_says_why_meanwhile() {
+    let w = world("c-stuck-graveyard", 0);
+    let p = request(&w, LeaseMode::Reclaim);
+    let voldir = p.open.voldir.clone();
+    // The rest of the stack goes at the end of the block: the engine alone
+    // keeps `LOCK` from there on.
+    let (engine, borrows) = {
+        let a = attach_ok(&w);
+        let VolumeStack {
+            engine, borrows, ..
+        } = a.stack;
+        (engine, borrows)
+    };
+    let hold = engine.hold().expect("a hold (the attach's was dropped)");
+    let extra = Arc::clone(&engine);
+    let stuck = give_up_engine(engine, hold, &borrows, Duration::from_millis(50))
+        .expect_err("another holder still has the engine");
+    let clock = Arc::clone(&w.clock);
+    let open = |kind| {
+        p.factory
+            .open("main", "s3://test-bucket/vol", kind, Arc::clone(&clock))
+            .expect("a client")
+            .for_volume(&w.tv.uuid)
+    };
+    let (data, lease) = (open(BackendKind::Data), open(BackendKind::Lease));
+    let runtime = p.factory.runtime().expect("a runtime");
+    let host = BackendHost {
+        p: &p,
+        clock: Arc::clone(&clock),
+        uuid: w.tv.uuid,
+        unsynced_max: 1 << 20,
+        data,
+        lease,
+        runtime,
+        started: clock.monotonic(),
+        auth: None,
+        stack: None,
+        open_error: None,
+        cancelled: false,
+        stuck: Some(stuck),
+        release_wait: Duration::from_millis(50),
+    };
+    drop(host);
+    drop(borrows);
+    let why = p
+        .graveyard
+        .why(&voldir)
+        .expect("the volume says why it is locked");
+    assert!(why.contains("locked"), "{why}");
+    assert!(
+        matches!(extra.hold(), Err(Error::Busy { .. })),
+        "the hold is in force while the engine is shared"
+    );
+    // A later attach answers the reason, typed `Busy`, before any I/O.
+    let graveyard = Arc::clone(&p.graveyard);
+    let e = expect_err(attach_backend(p), "an attach of a locked volume");
+    assert_eq!(code_of(&e), ErrorCode::Busy, "{e}");
+    assert!(e.to_string().contains("locked"), "{e}");
+    // The other holder lets go: the engine is dropped, the volume is free.
+    drop(extra);
+    let t0 = Instant::now();
+    while graveyard.why(&voldir).is_some() {
+        assert!(
+            t0.elapsed() < Duration::from_secs(30),
+            "the stuck engine was never dropped"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let freed = crate::testsupport::wait_unlocked(&voldir);
+    assert!(
+        freed < Duration::from_secs(10),
+        "LOCK freed after {freed:?}"
+    );
+}
+
 /// Final review S4: the probe fails closed on a local commit newer than the
 /// newest CONFIG that cannot be read (a damaged CONFIG would hide a backend),
 /// and names the commit, so the operator can act on it.

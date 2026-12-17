@@ -588,7 +588,7 @@ fn a_slow_stop_at_a_quiesce_is_not_idle_and_releases_nothing() {
     let w = world("d-quiesce-slow", 0);
     let a = attach_with(&w, |a| {
         a.detach.stop_bound = Duration::from_secs(30);
-        a.detach.quiesce_timeout = Duration::from_secs(3);
+        a.detach.quiesce_timeout = Duration::from_secs(8);
         a.detach.quiesce_publish = Duration::ZERO;
         a.detach.stop_join = Duration::from_millis(100);
     });
@@ -605,8 +605,8 @@ fn a_slow_stop_at_a_quiesce_is_not_idle_and_releases_nothing() {
     RemoteEngine::new(Arc::clone(&a.stack.engine), Arc::clone(&sh))
         .quiesce()
         .expect("quiesce");
-    // The budget is 3 s and the step sleeps what it is left: the quiesce ends
-    // with it, not much after.
+    // The step has 8 s - 5 s (final commit) - 4 * 100 ms of joins = 2.6 s and
+    // sleeps what it is left: the quiesce ends with it, not much after.
     assert!(
         t0.elapsed() < Duration::from_secs(5),
         "the stop used more than the quiesce budget: {:?}",
@@ -1129,8 +1129,10 @@ fn a_panicking_detach_helper_still_delivers_left_to_expire() {
     assert!(!lease_of(&a.stack).released, "nothing released");
 }
 
-/// Review S6: a panic in a pre-release step (before the cut) still delivers
-/// left-to-expire in Detach mode, and nothing releases.
+/// Review S6, M17 run B: a panic in a pre-release step (before the cut) is
+/// caught where it happens: the step counts as not idle, the stops behind it
+/// and the cut still run, the answer is delivered (left to expire, not
+/// released) and the call returns.
 #[test]
 fn a_panic_in_a_stop_step_still_delivers_left_to_expire() {
     let w = world("d-step-panic", 0);
@@ -1142,23 +1144,61 @@ fn a_panic_in_a_stop_step_still_delivers_left_to_expire() {
         Box::new(|_| panic!("test: a stop step panics")),
     )
     .expect("the step is registered");
+    let behind = Arc::new(AtomicBool::new(false));
+    let seen = Arc::clone(&behind);
+    sh.add_pre_release_step(
+        StopStage::Evictor,
+        Box::new(move |_| {
+            seen.store(true, Ordering::SeqCst);
+            StepEnd::Idle
+        }),
+    )
+    .expect("the step is registered");
     let st = Arc::clone(&a.stack.engine);
     let sh2 = Arc::clone(&sh);
     sh.set_mode(detach_mode(Duration::from_secs(30), true));
     let r = std::thread::spawn(move || RemoteEngine::new(st, sh2).quiesce()).join();
-    assert!(r.is_err(), "the step panicked");
-    let body = sh
-        .take_outcome()
-        .expect("an answer was delivered on unwind");
+    assert!(r.is_ok_and(|r| r.is_ok()), "the panic was caught");
     assert!(
-        matches!(
-            &body,
-            DetachBody::LeftToExpire {
-                unpublished_bytes: u64::MAX,
-                ..
-            }
-        ),
+        behind.load(Ordering::SeqCst),
+        "the stop behind the panic ran"
+    );
+    assert!(!sh.pre_release_idle(), "a panicking stop is not idle");
+    let body = sh.take_outcome().expect("an answer was delivered");
+    assert!(
+        matches!(&body, DetachBody::LeftToExpire { reason, .. } if reason.contains("did not stop idle")),
         "{body:?}"
     );
     assert!(!lease_of(&a.stack).released, "nothing released");
+}
+
+/// M17 B (C1): a detach that comes before the index warm-up ended releases
+/// nothing (the half was never armed: the collector did not read what a clean
+/// answer would stand on); the answer is left to expire with the reason. The
+/// same detach after the warm-up releases.
+#[test]
+fn a_detach_before_the_warmer_ended_is_left_to_expire() {
+    for (warming, released) in [(true, false), (false, true)] {
+        let w = world("d-c1-warming", 0);
+        let a = attach_ok(&w);
+        write_chunks(&a.stack, 1);
+        let sh = shared(&a.stack);
+        sh.note_warming(warming);
+        let st = Arc::clone(&a.stack.engine);
+        let sh2 = Arc::clone(&sh);
+        sh.set_mode(detach_mode(Duration::from_secs(30), true));
+        let r = std::thread::spawn(move || RemoteEngine::new(st, sh2).quiesce()).join();
+        assert!(r.is_ok_and(|r| r.is_ok()), "the detach came back");
+        let body = sh.take_outcome().expect("an answer was delivered");
+        if released {
+            assert!(matches!(body, DetachBody::Released { .. }), "{body:?}");
+            assert!(lease_of(&a.stack).released, "the control releases");
+        } else {
+            assert!(
+                matches!(&body, DetachBody::LeftToExpire { reason, .. } if reason.contains("warm-up")),
+                "{body:?}"
+            );
+            assert!(!lease_of(&a.stack).released, "nothing released");
+        }
+    }
 }

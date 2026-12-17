@@ -259,7 +259,7 @@ const SLICE: Duration = Duration::from_millis(50);
 
 /// The pause after `failures` failures in a row: `base` doubled each time,
 /// never above [`MAX_BACKOFF`].
-fn backoff(base: Duration, failures: u32) -> Duration {
+pub(super) fn backoff(base: Duration, failures: u32) -> Duration {
     let doubled = base.saturating_mul(1u32.checked_shl(failures.min(16)).unwrap_or(u32::MAX));
     doubled.min(MAX_BACKOFF)
 }
@@ -504,6 +504,7 @@ fn start_warmer(c: &Ctx) -> Result<(), Stop> {
         points: Arc::new(NoWarmPoints),
     })
     .map_err(failed("warm"))?;
+    c.shared.note_warming(true);
     let old = lock(&c.warmer).replace(w);
     drop(old);
     if c.warmer_stop.load(Ordering::SeqCst) {
@@ -546,6 +547,7 @@ fn warm(c: &Ctx, _: &PassFloor) -> Result<WarmDone, Stop> {
     c.check()?;
     start_warmer(c)?;
     if c.index.mode() == IndexMode::Complete {
+        c.shared.note_warming(false);
         c.trace("warm");
         return Ok(WarmDone(()));
     }
@@ -579,6 +581,7 @@ fn warm(c: &Ctx, _: &PassFloor) -> Result<WarmDone, Stop> {
             },
         ));
     }
+    c.shared.note_warming(false);
     c.trace("warm");
     Ok(WarmDone(()))
 }

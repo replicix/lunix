@@ -24,6 +24,7 @@
 //! proved the half idle, the release was asked for, and no watchdog gave the
 //! detach up. A quiesce timeout never releases.
 
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
@@ -198,6 +199,84 @@ pub fn pre_release_bound(mode: DetachMode, s: &DetachSettings) -> Duration {
     }
 }
 
+/// What the best-effort publish drain of a quiesce may take once `elapsed` of
+/// the quiesce is gone: `quiesce_publish`, and never more than what the
+/// watchdog has left after the joins of `post`, so a stop that ran long in
+/// `pre_release` or in the final commit cannot push the drain and the joins
+/// past `quiesce_timeout_ms`.
+#[must_use]
+pub fn quiesce_drain_bound(s: &DetachSettings, elapsed: Duration) -> Duration {
+    s.quiesce_publish.min(
+        s.quiesce_timeout
+            .saturating_sub(elapsed)
+            .saturating_sub(s.stop_join.saturating_mul(JOINS)),
+    )
+}
+
+/// How long the tier's stop waits for its collector and the closures it
+/// started, inside the tier's join of `join`: half. The slab checkpoint that
+/// follows needs the other half; with the whole join given to the wait, a
+/// collector that ends at the bound leaves the checkpoint no time and the
+/// join is skipped with `LOCK` still held.
+#[must_use]
+pub fn tier_stop_share(join: Duration) -> Duration {
+    join / 2
+}
+
+impl DetachSettings {
+    /// The quiesce of a backend volume must fit its watchdog: the remote stop
+    /// (at least one join of headroom), the final commit's reserve, the publish
+    /// drain and every join of `post` all inside `quiesce_timeout_ms`. Asked at
+    /// config load and again at every backend attach: a backend volume needs
+    /// no `backend.<id>` key in the daemon's configuration, so the load-time
+    /// check alone does not cover it.
+    ///
+    /// # Errors
+    /// The sum does not leave room, or does not fit a `Duration`.
+    pub fn check_quiesce_budget(&self) -> std::result::Result<(), String> {
+        let sum = |parts: [Duration; 4]| {
+            parts
+                .into_iter()
+                .try_fold(Duration::ZERO, Duration::checked_add)
+                .ok_or_else(|| "the quiesce bounds do not add up to a duration".to_owned())
+        };
+        let joins = self
+            .stop_join
+            .checked_mul(JOINS)
+            .ok_or_else(|| "the quiesce bounds do not add up to a duration".to_owned())?;
+        let need = sum([
+            self.quiesce_publish,
+            crate::config::QUIESCE_COMMIT,
+            joins,
+            self.stop_join,
+        ])?;
+        if need >= self.quiesce_timeout {
+            return Err(format!(
+                "quiesce_timeout_ms ({} ms) is not above quiesce_publish_ms + {JOINS} * remote_stop_join_ms + {} ms for the final commit + one remote_stop_join_ms of headroom for the remote stop ({} ms)",
+                self.quiesce_timeout.as_millis(),
+                crate::config::QUIESCE_COMMIT.as_millis(),
+                need.as_millis()
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// A step of the stop a test can make panic (the daemon-tested panic path:
+/// whatever panics, the volume ends `Detached` or locked with a reason, and
+/// the answer is delivered).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StopPoint {
+    /// The engine's final cut (`detach_async`, or `quiesce` in a quiesce).
+    Engine,
+    /// One stop of `pre_release`.
+    Stage(StopStage),
+    /// The publisher's drop.
+    Publisher,
+    /// The tier's shutdown.
+    Tier,
+}
+
 /// Delivers a "left to expire" answer when the detach helper unwinds before it
 /// delivered its own: the slot would otherwise stay `Detaching` until a
 /// restart (every retry answers `Busy`). The release state is untouched, so
@@ -213,6 +292,17 @@ impl Drop for AnswerOnUnwind<'_> {
                 unpublished_bytes: u64::MAX,
             });
         }
+    }
+}
+
+/// Runs `f` and logs a panic instead of unwinding: a part of the stop that
+/// panics must not take the parts behind it, nor the answer, with it.
+fn guarded(what: &'static str, f: impl FnOnce()) {
+    if catch_unwind(AssertUnwindSafe(f)).is_err() {
+        tracing::error!(
+            what,
+            "a part of the stop panicked; the rest of the stop goes on"
+        );
     }
 }
 
@@ -247,23 +337,33 @@ pub(super) fn bounded_join(
             tracing::warn!(what, error = %e, "no thread for a join: it runs on this thread");
             let taken = lock(&slot).take();
             if let Some(join) = taken {
-                join();
+                guarded(what, join);
             }
             return true;
         }
     };
-    if rx.recv_timeout(bound).is_ok() {
-        if helper.join().is_err() {
-            tracing::error!(what, "a join helper panicked");
+    match rx.recv_timeout(bound) {
+        Ok(()) => {
+            if helper.join().is_err() {
+                tracing::error!(what, "a join helper panicked");
+            }
+            true
         }
-        true
-    } else {
-        tracing::warn!(
-            what,
-            bound_ms = u64::try_from(bound.as_millis()).unwrap_or(u64::MAX),
-            "a join passed its bound: skipped"
-        );
-        false
+        // The helper unwound before it answered: what it held was dropped
+        // there, so the join is over, but it did not end well.
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            tracing::error!(what, "a join helper panicked: the join is skipped");
+            let _ = helper.join();
+            false
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            tracing::warn!(
+                what,
+                bound_ms = u64::try_from(bound.as_millis()).unwrap_or(u64::MAX),
+                "a join passed its bound: skipped"
+            );
+            false
+        }
     }
 }
 
@@ -372,6 +472,12 @@ pub struct RemoteShared {
     /// Makes the detach helper panic before its final cut, so it never delivers.
     #[cfg(test)]
     test_panic: AtomicBool,
+    /// The stop points a test made panic (each hit once).
+    #[cfg(feature = "testsupport")]
+    stop_panics: Mutex<Vec<StopPoint>>,
+    /// The index warmer was started and has not finished (C1): the half is
+    /// not armed before it ends, and nothing it would have checked was read.
+    warming: AtomicBool,
 }
 
 impl std::fmt::Debug for RemoteShared {
@@ -432,6 +538,9 @@ impl RemoteShared {
             test_joins: Mutex::new(Vec::new()),
             #[cfg(test)]
             test_panic: AtomicBool::new(false),
+            #[cfg(feature = "testsupport")]
+            stop_panics: Mutex::new(Vec::new()),
+            warming: AtomicBool::new(false),
         }
     }
 
@@ -518,6 +627,38 @@ impl RemoteShared {
         self.owns_lease.store(true, Ordering::Release);
     }
 
+    /// The index warmer started (`true`) or finished with the index whole
+    /// (`false`): while it runs a release is refused (C1).
+    pub(super) fn note_warming(&self, on: bool) {
+        self.warming.store(on, Ordering::SeqCst);
+    }
+
+    /// Makes `point` panic once, the next time the stop reaches it (tests).
+    #[cfg(feature = "testsupport")]
+    pub fn inject_stop_panic(&self, point: StopPoint) {
+        lock(&self.stop_panics).push(point);
+    }
+
+    /// How many injected panics did not fire yet (tests).
+    #[cfg(feature = "testsupport")]
+    pub fn stop_panics_left(&self) -> usize {
+        lock(&self.stop_panics).len()
+    }
+
+    /// True once when a test asked `point` to panic.
+    fn injected(&self, point: StopPoint) -> bool {
+        #[cfg(feature = "testsupport")]
+        {
+            let mut g = lock(&self.stop_panics);
+            if let Some(i) = g.iter().position(|p| *p == point) {
+                g.remove(i);
+                return true;
+            }
+        }
+        let _ = point;
+        false
+    }
+
     /// The publisher's status, `None` while the driver holds it or after the
     /// stop.
     pub fn publish_status(&self) -> Option<PublishStatus> {
@@ -525,7 +666,7 @@ impl RemoteShared {
     }
 
     /// The publisher's repair port for the collector's half.
-    pub(super) fn repair_sink(&self) -> Arc<dyn lunix_gc::remote::ports::RepairSink> {
+    pub fn repair_sink(&self) -> Arc<dyn lunix_gc::remote::ports::RepairSink> {
         Arc::clone(&self.repair)
     }
 
@@ -653,9 +794,27 @@ impl RemoteShared {
         for (stage, step) in steps {
             let name = stage.name();
             let left = bound.saturating_sub(self.clock.monotonic().saturating_sub(started));
-            if step(left) == StepEnd::NotIdle {
-                tracing::warn!(step = name, "the remote half did not stop idle: no release");
-                idle = false;
+            // A panicking stop must not skip the stops behind it nor the
+            // answer: it proves nothing idle, so it is `NotIdle` (no release),
+            // and the others still run.
+            let inject = self.injected(StopPoint::Stage(stage));
+            let end = catch_unwind(AssertUnwindSafe(|| {
+                assert!(!inject, "test: the {name} stop panics");
+                step(left)
+            }));
+            match end {
+                Ok(StepEnd::Idle) => {}
+                Ok(StepEnd::NotIdle) => {
+                    tracing::warn!(step = name, "the remote half did not stop idle: no release");
+                    idle = false;
+                }
+                Err(_) => {
+                    tracing::error!(
+                        step = name,
+                        "a stop panicked: the remote half is not idle, no release"
+                    );
+                    idle = false;
+                }
             }
         }
         if self.clock.monotonic().saturating_sub(started) > bound {
@@ -750,29 +909,38 @@ impl RemoteShared {
         if let Some(steps) = unrun {
             self.run_steps(steps, self.settings.stop_bound);
         }
-        // The stops ran: neither holds a tier clone any more.
-        drop(lock(&self.evictor).take());
-        drop(lock(&self.readahead).take());
+        // The stops ran: neither holds a tier clone any more. A drop that
+        // panics is logged and skipped: the parts behind it still stop.
+        guarded("evictor drop", || drop(lock(&self.evictor).take()));
+        guarded("readahead drop", || drop(lock(&self.readahead).take()));
         // A swap the collector was making at the stop leaves its old half in
         // the retired list after the stop took the rest: nobody else takes it.
         let late = self.half.take_retired();
         bounded_join("late-half", self.settings.stop_join, move || drop(late));
         // Each join is bounded and a join that passes its bound is skipped
         // (logged once): the process or the slot ends anyway. They run one
-        // after the other, so `post` takes at most `JOINS * stop_join`.
+        // after the other, so `post` takes at most `JOINS * stop_join`. A join
+        // whose helper panicked is over at once (its handles dropped while it
+        // unwound) and also logged.
         let bound = self.settings.stop_join;
         // Taken into a local first: the last handle's drop joins the
         // publisher's threads, which must not happen under the mutex.
         let publisher = lock(&self.publisher).take();
-        bounded_join("publisher", bound, move || drop(publisher));
+        let panic_publisher = self.injected(StopPoint::Publisher);
+        bounded_join("publisher", bound, move || {
+            assert!(!panic_publisher, "test: the publisher's stop panics");
+            drop(publisher);
+        });
         if self.owns_lease.load(Ordering::Acquire) {
             let authority = self.authority.clone();
             bounded_join("renewer", bound, move || authority.stop_renewer());
         }
         let tier = lock(&self.tier).take();
+        let panic_tier = self.injected(StopPoint::Tier);
         bounded_join("tier", bound, move || {
+            assert!(!panic_tier, "test: the tier's stop panics");
             if let Some(tier) = tier {
-                if let Err(e) = tier.shutdown_within(bound) {
+                if let Err(e) = tier.shutdown_within(tier_stop_share(bound)) {
                     tracing::warn!(error = %e, "the tier did not checkpoint at stop");
                 }
             }
@@ -833,6 +1001,7 @@ impl RemoteShared {
             return Ok(());
         }
         let mode = self.mode();
+        let began = self.clock.monotonic();
         // In Detach mode the guard stands before the stops run: a panic in a
         // stop must still answer, or the slot stays `Detaching`. It acts only
         // while no answer was delivered, so every return path that delivered
@@ -841,12 +1010,12 @@ impl RemoteShared {
         self.pre_release(pre_release_bound(mode, &self.settings));
         match mode {
             DetachMode::Quiesce => {
-                // A failed final commit still stops the renewer, the publisher
-                // and the tier: nothing keeps running after the half was
-                // stopped.
-                let result = engine.quiesce();
+                // A failed (or panicking) final commit still stops the
+                // renewer, the publisher and the tier: nothing keeps running
+                // after the half was stopped.
+                let result = self.guarded_engine(|| engine.quiesce());
                 if result.is_ok() {
-                    self.quiesce_drain(engine);
+                    self.quiesce_drain(engine, self.clock.monotonic().saturating_sub(began));
                 }
                 self.post();
                 result
@@ -864,7 +1033,8 @@ impl RemoteShared {
                     sh: self,
                     release: release && publish_bound.is_some(),
                 };
-                let result = engine.detach_async(&link, DetachOptions { publish_bound });
+                let result = self
+                    .guarded_engine(|| engine.detach_async(&link, DetachOptions { publish_bound }));
                 // Copied out: the guard is a leaf and must not be held across
                 // the engine's status (a call into other locks).
                 let refusal = *lock(&self.refusal);
@@ -904,10 +1074,29 @@ impl RemoteShared {
         }
     }
 
+    /// The engine's final cut, with a panic in it turned into an error: the
+    /// stops behind it (publisher, renewer, tier) and the answer must still
+    /// run.
+    fn guarded_engine<T>(&self, f: impl FnOnce() -> Result<T>) -> Result<T> {
+        let inject = self.injected(StopPoint::Engine);
+        match catch_unwind(AssertUnwindSafe(|| {
+            assert!(!inject, "test: the engine's final cut panics");
+            f()
+        })) {
+            Ok(r) => r,
+            Err(_) => {
+                tracing::error!("the engine's final cut panicked; the lease is left to expire");
+                Err(Error::Refused {
+                    why: "the engine's final cut panicked",
+                })
+            }
+        }
+    }
+
     /// The best-effort publish drain of a quiesce: what is cut locally is
     /// safe either way, so a failure only logs.
-    fn quiesce_drain(&self, engine: &Engine) {
-        let bound = self.settings.quiesce_publish;
+    fn quiesce_drain(&self, engine: &Engine, elapsed: Duration) {
+        let bound = quiesce_drain_bound(&self.settings, elapsed);
         if bound.is_zero() {
             return;
         }
@@ -1049,6 +1238,15 @@ impl DetachLink for PubLink<'_> {
         if !self.sh.pre_release_idle() {
             return Err(self.sh.refuse(
                 "the remote half did not stop idle (reaper, evictor or driver): not released",
+            ));
+        }
+        // The warmer had not ended (C1): the half is armed only after it, so
+        // the collector never read what a clean answer would stand on (the
+        // runs this volume's own index lacks). No release; the lease is left
+        // to expire.
+        if self.sh.warming.load(Ordering::SeqCst) {
+            return Err(self.sh.refuse(
+                "the index warm-up had not ended, so the remote half was not armed: not released",
             ));
         }
         // Not durable (M6): a referenced object whose bucket copy may be gone
