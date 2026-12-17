@@ -242,10 +242,48 @@ fn with_clock<R: Send>(
     })
 }
 
+/// The step and the total of virtual time a stop may be given: the stop of a
+/// stack ends within a few lease polls, so a stop that needs the whole budget
+/// is a stop that hangs, and it fails instead of running the origin's lease
+/// out while its stack is still stopping (review m16g, NIT).
+const STOP_STEP: Duration = Duration::from_secs(2);
+const STOP_BUDGET: Duration = Duration::from_secs(1200);
+
+/// Moves `clock` by [`STOP_STEP`] for the threads asleep on it, only while
+/// `done` is unset and only after they have slept a stretch of real time
+/// (everyone else is idle), at most [`STOP_BUDGET`] in all and 60 s of real
+/// time. True when `done` was set, false when a bound ran out.
+fn bounded_advance(clock: &ManualClock, done: &AtomicBool) -> bool {
+    let t0 = Instant::now();
+    let mut spent = Duration::ZERO;
+    let mut asleep_since: Option<Instant> = None;
+    while !done.load(Ordering::SeqCst) {
+        if clock.sleepers() > 0 {
+            let since = *asleep_since.get_or_insert_with(Instant::now);
+            if since.elapsed() >= Duration::from_millis(5) {
+                if spent >= STOP_BUDGET {
+                    return false;
+                }
+                clock.advance(STOP_STEP);
+                spent += STOP_STEP;
+                asleep_since = None;
+            }
+        } else {
+            asleep_since = None;
+        }
+        if t0.elapsed() >= Duration::from_secs(60) {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    true
+}
+
 /// Drops `v` (a stack stops its renewer and publisher, which sleep on the
-/// manual clock) while the clock moves. Bounded: a drop that does not end is a
-/// failure, except while a panic unwinds, where the drop thread is left behind
-/// (a second panic would abort the test binary and hide the first).
+/// manual clock) while the clock moves by [`bounded_advance`]. A drop that
+/// does not end is a failure, except while a panic unwinds, where the drop
+/// thread is left behind (a second panic would abort the test binary and hide
+/// the first).
 fn drop_with_clock<T: Send + 'static>(v: T, clock: &ManualClock) {
     let done = Arc::new(AtomicBool::new(false));
     let flag = done.clone();
@@ -253,17 +291,12 @@ fn drop_with_clock<T: Send + 'static>(v: T, clock: &ManualClock) {
         drop(v);
         flag.store(true, Ordering::SeqCst);
     });
-    let t0 = Instant::now();
-    while !done.load(Ordering::SeqCst) {
-        clock.advance(Duration::from_secs(3600));
-        std::thread::sleep(Duration::from_millis(2));
-        if t0.elapsed() >= Duration::from_secs(60) {
-            assert!(
-                std::thread::panicking(),
-                "a drop on the manual clock did not finish"
-            );
-            return;
-        }
+    if !bounded_advance(clock, &done) {
+        assert!(
+            std::thread::panicking(),
+            "a drop on the manual clock did not finish within its time budget"
+        );
+        return;
     }
     th.join().expect("the drop thread");
 }
@@ -299,9 +332,10 @@ impl<T: Send + 'static> Drop for OnClock<T> {
     }
 }
 
-/// Moves the manual clock (detached, bounded) once a panic reaches this
-/// frame, so a stack that a frame further out drops while unwinding can end.
-/// It guards the closure the builder runs inside `with_backend`.
+/// Moves the manual clock (detached, bounded by [`bounded_advance`]) once a
+/// panic reaches this frame, so a stack that a frame further out drops while
+/// unwinding can end. It guards the closure the builder runs inside
+/// `with_backend`.
 struct PumpOnPanic(Arc<ManualClock>);
 
 impl Drop for PumpOnPanic {
@@ -309,11 +343,8 @@ impl Drop for PumpOnPanic {
         if std::thread::panicking() {
             let clock = self.0.clone();
             std::thread::spawn(move || {
-                let t0 = Instant::now();
-                while t0.elapsed() < Duration::from_secs(30) {
-                    clock.advance(Duration::from_secs(3600));
-                    std::thread::sleep(Duration::from_millis(2));
-                }
+                // Never set: the advance ends at its own bounds.
+                bounded_advance(&clock, &AtomicBool::new(false));
             });
         }
     }
