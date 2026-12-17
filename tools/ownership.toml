@@ -1832,4 +1832,7 @@ paths = [
   # grant 11: run bfix, typed Busy in the ctl test, unit-file doc
   "crates/lunix-iface/tests/ctl.rs",
   "docs/how-to-guides/**",
+  # grant 12: run bfix2, wait for the arm before detach in older daemon tests
+  "crates/lunixd/tests/wire_k/**",
+  "crates/lunixd/tests/attach_backend.rs",
 ]
