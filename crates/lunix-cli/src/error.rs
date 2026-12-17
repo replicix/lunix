@@ -2,7 +2,7 @@
 
 use std::io;
 
-use lunix_iface::ctl::{CtlError, ErrorCode};
+use lunix_iface::ctl::{BusyWhy, CtlError, ErrorCode};
 
 /// Exit code: success.
 pub const EXIT_OK: u8 = 0;
@@ -116,6 +116,19 @@ pub fn sanitize(s: &str) -> String {
         .collect()
 }
 
+/// The advice a typed `Busy` reason carries, matched on the variant (never on
+/// the message text).
+pub fn busy_hint(e: &CtlError) -> Option<String> {
+    match (&e.code, &e.busy) {
+        (ErrorCode::Busy, Some(BusyWhy::StuckEngine { .. })) => Some(
+            "an engine of an earlier attach attempt is still in use, so the volume stays locked: \
+             attach again shortly; if it stays locked, restart the daemon"
+                .to_owned(),
+        ),
+        _ => None,
+    }
+}
+
 /// A second line of advice for an attach failure, when there is one.
 pub fn attach_hint(code: ErrorCode, name: &str) -> Option<String> {
     match code {
@@ -181,6 +194,18 @@ mod tests {
         assert_eq!(e.exit_code(), 12);
         assert_ne!(e.exit_code(), CliError::NotReleased("x".into()).exit_code());
         assert_eq!(e.class(), "not_durable");
+    }
+
+    #[test]
+    fn a_stuck_engine_answer_gets_its_hint_from_the_typed_reason() {
+        let typed = CtlError::stuck_engine("whatever the daemon words it as");
+        let hint = busy_hint(&typed).expect("a hint for the typed reason");
+        assert!(hint.contains("attach again"), "{hint}");
+        // The same text without the typed reason says nothing: the CLI does
+        // not read the message.
+        let text_only = CtlError::new(ErrorCode::Busy, typed.message.clone());
+        assert_eq!(busy_hint(&text_only), None);
+        assert_eq!(busy_hint(&CtlError::new(ErrorCode::Io, "x")), None);
     }
 
     #[test]

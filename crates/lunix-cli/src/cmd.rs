@@ -19,7 +19,7 @@ use crate::cli::{
 };
 use crate::client::Client;
 use crate::doctor::run_doctor_to;
-use crate::error::{attach_hint, CliError, EXIT_GENERIC};
+use crate::error::{attach_hint, busy_hint, CliError, EXIT_GENERIC};
 use crate::fsck::run_fsck;
 use crate::key::run_key;
 use crate::render;
@@ -440,7 +440,7 @@ fn attach(
         }
         Ok(_) => Err(unexpected("attach").into()),
         Err(CliError::Daemon(e)) => {
-            let hint = attach_hint(e.code, &name);
+            let hint = busy_hint(&e).or_else(|| attach_hint(e.code, &name));
             Err(Failure {
                 error: CliError::Daemon(e),
                 hint,

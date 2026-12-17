@@ -28,6 +28,11 @@ beyond that number.
 - `Request::validate` runs before any call: failures are answered `invalid`, and a
   refused mutating request is audited ([audit.log](#auditlog)).
 - `message` is at most 512 characters, for people, and never holds a secret.
+- `busy` (optional, only on a `busy` error, absent otherwise) is the typed
+  reason: `{"kind":"stuck_engine","why":"..."}` says an engine of an earlier,
+  abandoned attach round still holds the volume (a retry shortly finds it free,
+  or the daemon must restart when it could not drop it). A client acts on
+  `kind`, never on `message`; an unknown `kind` decodes as `unknown`.
   Clients replace control characters before printing it.
 
 Bounds checked by `validate`:
@@ -216,7 +221,7 @@ is shutting down").
 
 | code | exit | when |
 |---|---|---|
-| `busy` | 3 | the slot is taken, an add or detach is running, a quiesce or exit is running, the volume `LOCK` is busy, a wait ended by shutdown |
+| `busy` | 3 | the slot is taken, an add or detach is running, a quiesce or exit is running, the volume `LOCK` is busy, a stuck engine of an abandoned attach round still holds the volume (typed `busy.kind` `stuck_engine`), a wait ended by shutdown |
 | `not_found` | 4 | no such volume |
 | `no_space` | 5 | no space |
 | `downgrade`, `wrong_kmk` | 6 | the credential or pin does not match the volume's mode or key |

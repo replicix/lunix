@@ -578,6 +578,24 @@ impl ErrorCode {
     }
 }
 
+/// Why a `Busy` answer was given, when the daemon knows a reason a client can
+/// act on without reading the message.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum BusyWhy {
+    /// An engine of an earlier, abandoned attach round is still in use: the
+    /// volume stays locked until nothing else holds it (a retry shortly
+    /// finds it free), or until the daemon restarts when the daemon could not
+    /// drop it.
+    StuckEngine {
+        /// The reason, as the daemon states it.
+        why: String,
+    },
+    /// A reason a newer daemon sent that this client does not know.
+    #[serde(other)]
+    Unknown,
+}
+
 /// An error response body. `message` is for people, never contains a secret,
 /// and is cut to [`CtlError::MAX_MESSAGE`] characters.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -586,6 +604,10 @@ pub struct CtlError {
     pub code: ErrorCode,
     /// A human-readable explanation.
     pub message: String,
+    /// The typed reason of a `Busy` answer, when there is one (absent
+    /// otherwise, and then not sent).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub busy: Option<BusyWhy>,
 }
 
 impl CtlError {
@@ -595,7 +617,20 @@ impl CtlError {
     /// Builds an error, truncating the message.
     pub fn new(code: ErrorCode, message: impl Into<String>) -> Self {
         let message: String = message.into().chars().take(Self::MAX_MESSAGE).collect();
-        Self { code, message }
+        Self {
+            code,
+            message,
+            busy: None,
+        }
+    }
+
+    /// A `Busy` answer for a volume an abandoned attach round left locked: the
+    /// reason is the typed variant, and the message states it.
+    pub fn stuck_engine(why: impl Into<String>) -> Self {
+        let why: String = why.into();
+        let mut e = Self::new(ErrorCode::Busy, why.clone());
+        e.busy = Some(BusyWhy::StuckEngine { why });
+        e
     }
 }
 
