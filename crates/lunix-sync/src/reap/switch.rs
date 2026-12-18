@@ -81,6 +81,10 @@ impl std::fmt::Debug for GcPorts {
 }
 
 /// Whether the tier's delete mark of an object stands (read only).
+///
+/// Deferred on purpose (M17, decision Q8): this probe stays until E3, which
+/// would give the collector's own counters a path of their own. They already
+/// reach the status through `collector_counts`, so M17 changes nothing here.
 pub trait MarkProbe: Send + Sync {
     /// True while the mark of `obj` stands.
     fn stands(&self, obj: ObjectRef) -> bool;
