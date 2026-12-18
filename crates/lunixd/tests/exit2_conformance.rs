@@ -178,9 +178,7 @@ fn replay(
             .map(|()| hook(i, &sut))
             .and_then(|()| sut.compare(&step.bucket));
         if let Err(what) = r {
-            if trace_on() {
-                eprintln!("[{tag}] step {i} {a:?} disagrees: {what}");
-            }
+            eprintln!("[{tag}] step {i} {a:?} disagrees: {what}");
             sut.teardown();
             return Err(Disagree {
                 step: i,

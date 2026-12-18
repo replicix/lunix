@@ -702,10 +702,16 @@ impl Sut {
     /// Ends every owner's life and lets every parked request go (the replay
     /// stopped early, or finished).
     pub fn teardown(&mut self) {
+        // What is parked goes first: a stack does not stop while its publisher
+        // waits for a held PUT.
         for o in 0u8..3 {
-            let _ = self.crash(o);
+            self.w.host(self.host(o)).store().clear();
         }
         self.w.two.bucket().bucket().release_all();
+        for o in 0u8..3 {
+            let _ = self.crash(o);
+            self.w.two.bucket().bucket().release_all();
+        }
     }
 
     fn real_view(&self) -> Result<RealView, String> {
