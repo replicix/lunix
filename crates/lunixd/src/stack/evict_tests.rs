@@ -1936,6 +1936,35 @@ fn cold_sequential_read_uses_prefetch() {
     );
 }
 
+/// M17 c: the readahead's resolver follows the engine's tip. A chunk written
+/// and cut after the attach resolves to its new hint, not to the hole the
+/// attach-time map has for it (it would never be prefetched once evicted).
+#[test]
+fn the_readahead_resolver_follows_the_tip_after_a_cut() {
+    let w = cache_world("c-ra-tip");
+    let a = attach_ok(&w);
+    let r = tip_resolver(&a.stack).expect("the resolver opens");
+    let before = r.resolve(0).expect("lookup").expect("chunk 0 is mapped");
+    let tip_before = a.stack.engine.tip().0;
+    {
+        let mut d = Driver::new(&a.stack).expect("driver");
+        let st = d.write(0, 0, &payload(900, CHUNK as usize), true);
+        assert!(st.is_ok(), "the write: {st:?}");
+    }
+    a.stack.engine.commit_now(true).expect("the FULL cut");
+    assert!(
+        a.stack.engine.tip().0 > tip_before,
+        "state exists: the tip moved"
+    );
+    let after = r.resolve(0).expect("lookup").expect("chunk 0 is mapped");
+    assert_ne!(
+        before, after,
+        "the resolver still answers from the attach-time map"
+    );
+    // A second lookup at the same tip does not reopen (same answer).
+    assert_eq!(r.resolve(0).expect("lookup"), Some(after));
+}
+
 /// A second start on a volume whose evictor runs is refused (two evictors
 /// would each believe they own the tier's events).
 #[test]

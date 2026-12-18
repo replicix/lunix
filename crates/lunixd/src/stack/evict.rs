@@ -530,9 +530,7 @@ impl lunix_sync::backendadd::EvictionSwitch for PersistRole {
 // ---------------------------------------------------------------- readahead
 
 /// A map view that never fetches: nodes come from the local packs only, so a
-/// chunk whose leaf is cold is skipped (review p2-readahead N5). It is the
-/// tip's map as of the attach; a chunk written since reads as a hole (it is
-/// local), and a stale hint costs one failed prefetch.
+/// chunk whose leaf is cold is skipped (review p2-readahead N5).
 struct LocalNodes(lunix_store::LocalVolume);
 
 impl lunix_iface::map::NodeSource for LocalNodes {
@@ -543,35 +541,162 @@ impl lunix_iface::map::NodeSource for LocalNodes {
     }
 }
 
-fn tip_resolver(stack: &VolumeStack) -> Result<Arc<dyn Resolver>> {
-    use lunix_format::commit::Commit;
-    use lunix_iface::store::CommitStore;
-    let codec: Arc<dyn CommitCodec> = stack.crypto.meta().clone();
-    let mut tip: Option<lunix_format::commit::Full> = None;
-    for info in CommitStore::list(&stack.store)? {
-        let bytes = CommitStore::get(&stack.store, info.seq)?;
-        if let Commit::Full(f) = codec.open_commit(info.seq, &bytes)? {
-            if tip
-                .as_ref()
-                .is_none_or(|t| f.common.commit_seq > t.common.commit_seq)
-            {
-                tip = Some(f);
+/// The readahead's resolver: the map of the newest FULL commit, reopened when
+/// the engine's tip moves (M17 c, the refresh at the FULL cut). Without it the
+/// map is the one of the attach, and a chunk written since reads as a hole:
+/// once the evictor has dropped its local copy the chunk would never be
+/// prefetched. Level-triggered: each lookup compares the engine's published
+/// tip with the one the map was opened for, so a missed notification cannot
+/// leave it stale. A lookup runs on a blocking thread (the [`Resolver`]
+/// contract), so reopening there blocks no queue thread. A reopen that fails
+/// keeps the old map (a stale hint costs one failed prefetch) and is tried
+/// again at the next tip.
+struct TipResolver {
+    /// Weak: the readahead outlives nothing it needs to keep alive, and the
+    /// engine must still be droppable by its owner.
+    engine: std::sync::Weak<lunix_engine::Engine>,
+    store: lunix_store::LocalVolume,
+    extents: Arc<dyn lunix_iface::crypto::ExtentCodec>,
+    codec: Arc<dyn CommitCodec>,
+    chunk_size: u32,
+    map_cfg: lunix_map::MapConfig,
+    /// The engine tip the map was opened for, and the map.
+    current: std::sync::RwLock<(lunix_format::CommitSeq, Arc<MapResolver>)>,
+}
+
+impl TipResolver {
+    fn new(stack: &VolumeStack) -> Result<Self> {
+        let store = stack.store.clone();
+        let codec: Arc<dyn CommitCodec> = stack.crypto.meta().clone();
+        let extents = Arc::clone(stack.crypto.extents());
+        let map_cfg = lunix_map::MapConfig::new(stack.desc.map_fanout, stack.desc.id_len);
+        let chunk_size = stack.desc.chunk_size;
+        let seen = stack.engine.tip().0;
+        let map = Self::open_map(&store, &codec, &extents, chunk_size, map_cfg, seen)?;
+        Ok(Self {
+            engine: Arc::downgrade(&stack.engine),
+            store,
+            extents,
+            codec,
+            chunk_size,
+            map_cfg,
+            current: std::sync::RwLock::new((seen, map)),
+        })
+    }
+
+    /// The newest FULL commit at or below `tip`: the tip itself when it is
+    /// one, else (an EPOCH or CONFIG commit sits above it) the newest by
+    /// listing.
+    fn newest_full(
+        store: &lunix_store::LocalVolume,
+        codec: &Arc<dyn CommitCodec>,
+        tip: lunix_format::CommitSeq,
+    ) -> Result<lunix_format::commit::Full> {
+        use lunix_format::commit::Commit;
+        use lunix_iface::store::CommitStore;
+        if let Ok(bytes) = CommitStore::get(store, tip) {
+            if let Ok(Commit::Full(f)) = codec.open_commit(tip, &bytes) {
+                return Ok(f);
             }
         }
+        let mut newest: Option<lunix_format::commit::Full> = None;
+        for info in CommitStore::list(store)? {
+            if info.seq > tip {
+                continue;
+            }
+            let bytes = CommitStore::get(store, info.seq)?;
+            if let Commit::Full(f) = codec.open_commit(info.seq, &bytes)? {
+                if newest
+                    .as_ref()
+                    .is_none_or(|t| f.common.commit_seq > t.common.commit_seq)
+                {
+                    newest = Some(f);
+                }
+            }
+        }
+        newest.ok_or(Error::Corrupt {
+            what: "readahead",
+            detail: "no FULL commit",
+        })
     }
-    let tip = tip.ok_or(Error::Corrupt {
-        what: "readahead",
-        detail: "no FULL commit",
-    })?;
-    let chunks = tip.size / u64::from(stack.desc.chunk_size);
-    let map = lunix_map::RadixMap::open(
-        Arc::clone(stack.crypto.extents()),
-        Arc::new(LocalNodes(stack.store.clone())),
-        &tip.map_root,
-        chunks,
-        lunix_map::MapConfig::new(stack.desc.map_fanout, stack.desc.id_len),
-    )?;
-    Ok(Arc::new(MapResolver::new(Arc::new(map))))
+
+    fn open_map(
+        store: &lunix_store::LocalVolume,
+        codec: &Arc<dyn CommitCodec>,
+        extents: &Arc<dyn lunix_iface::crypto::ExtentCodec>,
+        chunk_size: u32,
+        map_cfg: lunix_map::MapConfig,
+        tip: lunix_format::CommitSeq,
+    ) -> Result<Arc<MapResolver>> {
+        let full = Self::newest_full(store, codec, tip)?;
+        let chunks = full.size / u64::from(chunk_size);
+        let map = lunix_map::RadixMap::open(
+            Arc::clone(extents),
+            Arc::new(LocalNodes(store.clone())),
+            &full.map_root,
+            chunks,
+            map_cfg,
+        )?;
+        Ok(Arc::new(MapResolver::new(Arc::new(map))))
+    }
+
+    /// The map for the engine's current tip, reopened when the tip moved.
+    fn current(&self) -> Arc<MapResolver> {
+        let Some(engine) = self.engine.upgrade() else {
+            return self.held();
+        };
+        let tip = engine.tip().0;
+        let (seen, map) = self.held_with_tip();
+        if seen == tip {
+            return map;
+        }
+        let reopened = Self::open_map(
+            &self.store,
+            &self.codec,
+            &self.extents,
+            self.chunk_size,
+            self.map_cfg,
+            tip,
+        );
+        let mut cur = self
+            .current
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Another lookup may have reopened for a newer tip meanwhile; the
+        // tip only grows, so never move back.
+        if cur.0 < tip {
+            match reopened {
+                Ok(m) => *cur = (tip, m),
+                Err(e) => {
+                    tracing::warn!(error = %e, tip = tip.0, "readahead keeps its map: the tip's map did not open");
+                    cur.0 = tip;
+                }
+            }
+        }
+        Arc::clone(&cur.1)
+    }
+
+    fn held_with_tip(&self) -> (lunix_format::CommitSeq, Arc<MapResolver>) {
+        let cur = self
+            .current
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        (cur.0, Arc::clone(&cur.1))
+    }
+
+    fn held(&self) -> Arc<MapResolver> {
+        self.held_with_tip().1
+    }
+}
+
+impl Resolver for TipResolver {
+    fn resolve(&self, chunk: u64) -> Result<Option<lunix_format::Hint>> {
+        self.current().resolve(chunk)
+    }
+}
+
+fn tip_resolver(stack: &VolumeStack) -> Result<Arc<TipResolver>> {
+    TipResolver::new(stack).map(Arc::new)
 }
 
 /// The readahead of a backend volume and the chunk size its observations use.
