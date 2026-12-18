@@ -1339,6 +1339,10 @@ pub fn open_volume(mut p: OpenParams) -> Result<VolumeStack, StackError> {
         }),
     );
     record_pins(&store, &desc, unlocked.record_pin, unlocked.keyring_seq)?;
+    // The scan marker, under `LOCK` (the probe before this open reads only).
+    // Only a hint: it records what the scan proved, nothing it decides.
+    let scan_codec: Arc<dyn CommitCodec> = crypto.meta().clone();
+    newest_local_config(&store, &*scan_codec)?;
     Ok(VolumeStack {
         engine,
         store,

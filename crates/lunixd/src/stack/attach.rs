@@ -705,7 +705,10 @@ pub fn scan_config(
 
 /// The newest CONFIG of the local commit store, `None` when it holds none. A
 /// scan that proved the whole history free of one records it in
-/// `state/config-scan`, so the next attach reads only the commits above.
+/// `state/config-scan`, so the next attach reads only the commits above. The
+/// store handle is the holder of `LOCK`, so the marker is only ever written
+/// under it; a caller that has not opened the volume uses [`scan_config`],
+/// which writes nothing.
 pub fn newest_local_config(
     store: &LocalVolume,
     codec: &dyn CommitCodec,
@@ -738,7 +741,10 @@ pub fn probe_volume(voldir: &Path, cred: &AttachCredential) -> Result<VolumeProb
     let json = store.volume_json()?;
     let codec: Arc<dyn CommitCodec> = unlocked.crypto.meta().clone();
     let volume_hash = codec.object_hash(&store.volume_bytes()?);
-    let config = newest_local_config(&store, &*codec)?;
+    // Read-only: the probe never writes `state/`; the marker is recorded by
+    // the open that follows (`open_volume`), which holds `LOCK` for the life
+    // of the volume.
+    let config = scan_config(&store, &*codec, ConfigScanDamage::Refuse)?.config;
     let backend = match &config {
         Some(c) if !c.detached && !c.backends.is_empty() => {
             let b = c

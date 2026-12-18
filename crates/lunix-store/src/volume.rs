@@ -455,6 +455,9 @@ impl LocalVolume {
         for sub in SUBDIRS {
             this.inner.fs.fsync_dir(&dir.join(sub)).map_err(io_err)?;
         }
+        // A `state/` left over from another volume must not vouch for this
+        // one's commits (on-disk-formats §20.2).
+        this.invalidate_config_scan()?;
         publish(
             &this.inner,
             dir,

@@ -256,6 +256,13 @@ proved the history CONFIG-free, so a volume that never had a CONFIG is not
 read from the tip to genesis at every attach. It is trusted only while its
 commit is still present with the recorded hash; any other state scans
 everything. `paths::local::state_config_scan` is the only code in this crate;
-no other byte changes. Deleting the file only costs a full scan. Format change
+no other byte changes. Deleting the file only costs a full scan. What it
+proves about commits **below** the recorded one: the commit hash binds the
+`parent_hash` chain down to the FULL's `chain_floor` and every engine open
+verifies that chain, but nothing below `chain_floor`, and the scan runs before
+the open; so the store removes the marker (unlink and directory `fsync`)
+before every commit delete, set-aside, put at or below it and every `create`
+over a leftover `state/`. The marker is written only by the open (under
+`LOCK`); the probe reads only. Format change
 without compatibility shim, as the user allowed on 2026-12-14 (Lunix is in
 progress until v1; lead ruling for run c).

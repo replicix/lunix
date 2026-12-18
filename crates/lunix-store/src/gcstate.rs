@@ -83,17 +83,47 @@ impl LocalVolume {
     pub fn config_scan_mark(&self) -> Result<Option<(u64, [u8; 32])>> {
         let path = self.inner.path(&lpath::state_config_scan());
         match read_capped(&path, CONFIG_SCAN_LEN as u64, "config scan marker") {
-            Ok(b) => Ok(decode_config_scan(&b)),
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    lunix_iface::ErrorKind::NotFound | lunix_iface::ErrorKind::Corrupt
-                ) =>
-            {
+            Ok(b) => {
+                let mark = decode_config_scan(&b);
+                if mark.is_none() {
+                    self.inner.warn(
+                        "state/config-scan has the wrong length; the next scan reads every commit",
+                    );
+                }
+                Ok(mark)
+            }
+            Err(e) if e.kind() == lunix_iface::ErrorKind::NotFound => Ok(None),
+            Err(e) if e.kind() == lunix_iface::ErrorKind::Corrupt => {
+                self.inner
+                    .warn("state/config-scan is damaged; the next scan reads every commit");
                 Ok(None)
             }
             Err(e) => Err(e),
         }
+    }
+
+    /// Removes the CONFIG-scan marker durably (unlink, then directory
+    /// `fsync`, also when it was already absent: an earlier call may have
+    /// stopped between the two). Called **before** every commit-store change
+    /// that is not an append above the newest commit (a delete, a set-aside,
+    /// a put at or below the marker, a volume created over a leftover
+    /// `state/`): the marker vouches for one commit only, so it must not
+    /// outlive a change to the commits below it (on-disk-formats §20.2).
+    ///
+    /// # Errors
+    /// The unlink or the sync failed; the caller must not go on to change
+    /// the commit store.
+    pub(crate) fn invalidate_config_scan(&self) -> Result<()> {
+        let path = self.inner.path(&lpath::state_config_scan());
+        match self.inner.fs.unlink(&path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(io_err(e)),
+        }
+        self.inner
+            .fs
+            .fsync_dir(&self.inner.path("state"))
+            .map_err(io_err)
     }
 
     /// Replaces the CONFIG-scan marker durably (temp file, `fdatasync`,
@@ -564,5 +594,82 @@ mod tests {
         std::fs::remove_file(&file).expect("remove");
         std::fs::write(dir.path().join("state/config-scan.tmp"), [0u8; 40]).expect("tmp");
         assert_eq!(vol.config_scan_mark().expect("read"), None);
+    }
+
+    /// M17 c3 M1: a damaged marker is visible (a warning), not silent.
+    #[test]
+    fn a_damaged_marker_is_reported_in_the_warnings() {
+        let dir = tempdir();
+        let vol = create(dir.path(), CryptoMode::Plain, 16 * 1024, test_opts());
+        vol.take_warnings();
+        assert_eq!(vol.config_scan_mark().expect("read"), None, "absent");
+        assert!(vol.take_warnings().is_empty(), "an absent marker is normal");
+        std::fs::write(dir.path().join("state/config-scan"), [0u8; 39]).expect("damage");
+        assert_eq!(vol.config_scan_mark().expect("read"), None);
+        let w = vol.take_warnings();
+        assert_eq!(w.len(), 1, "one warning: {w:?}");
+        assert!(w[0].contains("config-scan"), "{w:?}");
+    }
+
+    /// M17 c3 M1: every commit-store change that is not an append above the
+    /// marker removes the marker first.
+    #[test]
+    fn a_commit_change_at_or_below_the_marker_removes_the_marker() {
+        use lunix_format::CommitSeq;
+        use lunix_iface::store::CommitStore;
+        let marker = |dir: &std::path::Path| dir.join("state/config-scan");
+        let fresh = |dir: &std::path::Path| {
+            let vol = create(dir, CryptoMode::Plain, 16 * 1024, test_opts());
+            for n in 0..4u64 {
+                vol.put(CommitSeq(n), &[u8::try_from(n).expect("small") + 1; 8])
+                    .expect("put");
+            }
+            vol.store_config_scan_mark(3, [7u8; 32]).expect("mark");
+            assert!(marker(dir).exists(), "state exists: the marker");
+            vol
+        };
+        // An append above the marker leaves it.
+        let dir = tempdir();
+        let vol = fresh(dir.path());
+        vol.put(CommitSeq(4), &[9u8; 8]).expect("append");
+        assert!(marker(dir.path()).exists(), "an append keeps the marker");
+        // A delete below the floor.
+        let dir = tempdir();
+        let vol = fresh(dir.path());
+        vol.delete(CommitSeq(0), CommitSeq(2)).expect("delete");
+        assert!(!marker(dir.path()).exists(), "delete");
+        // A refused delete changes nothing, so the marker stays.
+        let dir = tempdir();
+        let vol = fresh(dir.path());
+        vol.delete(CommitSeq(2), CommitSeq(2)).expect_err("refused");
+        assert!(marker(dir.path()).exists(), "a refused delete");
+        // The tip set aside.
+        let dir = tempdir();
+        let vol = fresh(dir.path());
+        vol.set_aside(CommitSeq(3)).expect("set aside");
+        assert!(!marker(dir.path()).exists(), "set_aside");
+        // A put into a gap below the marker (a commit file lost, then refilled
+        // with another one).
+        let dir = tempdir();
+        let vol = fresh(dir.path());
+        std::fs::remove_file(
+            dir.path()
+                .join(lunix_format::paths::local::commit(CommitSeq(1))),
+        )
+        .expect("lose a commit file");
+        vol.put(CommitSeq(1), &[0x55u8; 8]).expect("refill");
+        assert!(!marker(dir.path()).exists(), "a put below the marker");
+    }
+
+    /// M17 c3 M1: a volume created over a leftover `state/` does not inherit
+    /// its marker.
+    #[test]
+    fn create_drops_a_marker_left_in_the_directory() {
+        let dir = tempdir();
+        std::fs::create_dir_all(dir.path().join("state")).expect("state");
+        std::fs::write(dir.path().join("state/config-scan"), [1u8; 40]).expect("leftover");
+        let vol = create(dir.path(), CryptoMode::Plain, 16 * 1024, test_opts());
+        assert_eq!(vol.config_scan_mark().expect("read"), None);
+        assert!(!dir.path().join("state/config-scan").exists());
     }
 }

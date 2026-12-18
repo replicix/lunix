@@ -1611,10 +1611,28 @@ It is only ever a hint that shortens a scan: it is trusted when the commit
 `commit_hash` (a commit replaced under its number, or truncated away, voids
 it). An absent file, any other length or an untrusted marker means: scan
 every commit. It is written only by a scan that read every commit above the
-previous marker and found no CONFIG (never after skipping a commit that did
-not open, and never by `lunixd check`); a CONFIG commit is written above it
-and is therefore always scanned. Deleting it by hand only costs the next
-attach a full scan.
+previous marker and found no CONFIG, and only by a process that holds `LOCK`
+(the open of the volume; the probe before it reads only; never after skipping
+a commit that did not open, and never by `lunixd check`). A CONFIG commit is
+written above it and is therefore always scanned. Deleting it by hand only
+costs the next attach a full scan.
+
+What the marker proves about the commits **below** `commit_seq`. The object
+hash of a commit binds its `parent_hash` (§10.7), so the hash of commit M
+transitively binds every commit from M down to the `chain_floor` of M's
+FULL, and every engine open verifies that chain (`verify_chain`, tip down to
+`chain_floor`). It binds nothing below `chain_floor` (those commits are
+retained only until the collector deletes them), and the attach's scan runs
+before that verification. So the marker alone is not a proof for the commits
+below M. Instead every commit-store change that is not an append above the
+newest commit removes the marker first (unlink, then directory `fsync`,
+before the change): `CommitStore::delete`, `CommitStore::set_aside` (fsck's
+`--truncate-tip` and every rollback), a `put` at or below the marker (a gap
+refilled or a number reused), and `LocalVolume::create` over a directory that
+already holds a `state/`. The import builds a new directory through
+`create`, and fsck's repairs go through `set_aside`. A tool that rewrites a
+commit file under `state/commits/` by any other route must remove the marker
+itself.
 
 ## 21. `volume.json` and `volumes.json` (freeze item 14)
 

@@ -5,6 +5,7 @@
 //!
 //! `cargo test -p lunixd --features testsupport --lib stack::attach::config_scan`
 
+use lunix_format::commit::Commit;
 use lunix_format::paths::local as lpath;
 use lunix_format::{CommitSeq, CryptoMode};
 use lunix_iface::crypto::CommitCodec;
@@ -80,7 +81,7 @@ fn a_scan_that_finds_no_config_records_the_newest_commit_and_its_hash() {
     let (store, codec) = open_store(&tv);
     let all = seqs(&store);
     assert!(all.len() >= 3, "state exists: several commits {all:?}");
-    // The probe above recorded it already; a fresh scan starts without one.
+    // A fresh scan starts without a marker.
     std::fs::remove_file(tv.voldir.join(lpath::state_config_scan())).ok();
     assert_eq!(store.config_scan_mark().expect("read"), None);
     let scan = scan_config(&store, &*codec, ConfigScanDamage::Refuse).expect("scan");
@@ -183,5 +184,86 @@ fn commits_above_the_marker_are_scanned_and_the_marker_moves_up() {
         store.config_scan_mark().expect("read"),
         Some((tip.0, hash_of(&store, &*codec, tip))),
         "the marker follows the newest commit"
+    );
+}
+
+#[test]
+fn the_probe_writes_nothing_and_the_open_records_the_marker() {
+    let scratch = Scratch::new("c-scan-probe-readonly");
+    let tv = volume(&scratch);
+    let marker = tv.voldir.join(lpath::state_config_scan());
+    std::fs::remove_file(&marker).ok();
+    probe_volume(&tv.voldir, &tv.credential()).expect("probe");
+    assert!(!marker.exists(), "the probe scans read-only");
+    // A volume another process holds: the probe is refused (`LOCK`) and the
+    // marker the holder wrote is unchanged.
+    let stack = tv.open_with(|_| {}).expect("open");
+    let held = std::fs::read(&marker).expect("the open recorded the marker under LOCK");
+    assert_eq!(held.len(), 40);
+    match probe_volume(&tv.voldir, &tv.credential()) {
+        Err(StackError::Store(e)) => assert_eq!(e.kind(), lunix_iface::ErrorKind::Busy),
+        other => panic!("wanted Busy from a held volume, got {other:?}"),
+    }
+    assert_eq!(std::fs::read(&marker).expect("marker"), held);
+    crate::testsupport::close(stack).expect("close");
+}
+
+/// M17 c3 M1, with the real mutation API: a commit below the marker is
+/// deleted and refilled; the marker is gone and the scan reads the new file.
+/// (The refill is another commit's bytes, which does not open at that number,
+/// so the scan refuses it; a CONFIG there would be found the same way.)
+#[test]
+fn a_commit_replaced_below_the_marker_is_scanned() {
+    let scratch = Scratch::new("c-scan-replaced");
+    let tv = volume(&scratch);
+    let (store, codec) = open_store(&tv);
+    assert!(newest_local_config(&store, &*codec)
+        .expect("scan")
+        .is_none());
+    assert!(store.config_scan_mark().expect("read").is_some());
+    let all = seqs(&store);
+    let first = *all.first().expect("an old commit");
+    let tip = *all.last().expect("a tip");
+    let other = CommitStore::get(&store, tip).expect("another commit's bytes");
+    CommitStore::delete(&store, first, tip).expect("delete below the floor");
+    assert_eq!(store.config_scan_mark().expect("read"), None);
+    CommitStore::put(&store, first, &other).expect("refill");
+    match scan_config(&store, &*codec, ConfigScanDamage::Refuse) {
+        Err(StackError::LocalCommit { seq, .. }) => assert_eq!(seq, first),
+        other => panic!("wanted the replaced commit read and refused, got {other:?}"),
+    }
+}
+
+/// M17 c3 S1: damage below the marker is not read by the scan, but the open
+/// that follows verifies the retained chain, so the attach still refuses.
+#[test]
+fn damage_below_the_marker_still_fails_the_attach() {
+    let scratch = Scratch::new("c-scan-attach-damage");
+    let tv = volume(&scratch);
+    let (store, codec) = open_store(&tv);
+    assert!(newest_local_config(&store, &*codec)
+        .expect("scan")
+        .is_none());
+    let all = seqs(&store);
+    let tip = *all.last().expect("a tip");
+    let tip_bytes = CommitStore::get(&store, tip).expect("tip");
+    let floor = match codec.open_commit(tip, &tip_bytes).expect("open the tip") {
+        Commit::Full(f) => f.chain_floor,
+        other => panic!("a FULL tip, got {:?}", other.kind()),
+    };
+    let victim = CommitSeq(tip.0 - 1);
+    assert!(
+        victim >= floor,
+        "state exists: a retained commit below the tip"
+    );
+    drop(store);
+    damage(&tv, victim);
+    let (store, codec) = open_store(&tv);
+    scan_config(&store, &*codec, ConfigScanDamage::Refuse)
+        .expect("the scan trusts the marker and reads only the tip");
+    drop(store);
+    assert!(
+        tv.open_with(|_| {}).is_err(),
+        "the open verifies the retained chain and refuses the damaged commit"
     );
 }
