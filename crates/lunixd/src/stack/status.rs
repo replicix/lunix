@@ -383,13 +383,11 @@ pub fn backend_status(stack: &VolumeStack) -> Option<BackendStatus> {
             authority_tip: authority_tip.map_or(0, |s| s.0),
             published_cut_seq: AuthorityState::published_cut_seq(auth).map_or(0, |w| w.0),
             // From the oldest unpublished commit; absent when the track cannot
-            // tell. `outage_exposure` has no source: absent, never a zero that
-            // reads healthy.
+            // tell (absent, never a zero that reads healthy).
             rpo_age_ms: shared
                 .status()
                 .rpo()
                 .and_then(|t| t.age_ms(stack.engine.tip().0, authority_tip)),
-            outage_exposure: None,
             // Published at the attach and at every tick; until then the index
             // is not known to be whole.
             index_state: warm

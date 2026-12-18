@@ -160,7 +160,6 @@ fn backend_status() -> BackendStatus {
         remote_read_timeouts: 10,
         cold_rmw: 11,
         remote_trusted: true,
-        outage_exposure: Some(12),
         set_aside_bytes: 13,
         publish: PublishStatus {
             state: "idle".into(),
@@ -298,11 +297,15 @@ fn unsourced_status_figures_are_absent_not_zero() {
     }))
     .expect("an answer without the unsourced figures parses");
     assert_eq!(bare.rpo_age_ms, None);
-    assert_eq!(bare.outage_exposure, None);
     assert_eq!(bare.requests.errors, None);
     assert_eq!(bare.remote_gc.runs_without_local_file, None);
     assert_eq!(bare.index_state, IndexState::Lazy { runs_left: None });
     let v = serde_json::to_value(&bare).expect("serialise");
+    // M17 c: the figure with no source was removed, not left absent.
+    assert!(
+        v.get("outage_exposure").is_none(),
+        "the status carries no outage figure: {v}"
+    );
     let back: BackendStatus = serde_json::from_value(v).expect("parse");
     assert_eq!(back, bare);
 }

@@ -1285,7 +1285,6 @@ fn backend_status_full() -> BackendStatus {
         remote_read_timeouts: 10,
         cold_rmw: 11,
         remote_trusted: true,
-        outage_exposure: Some(2 << 20),
         set_aside_bytes: 4096,
         publish: PublishStatus {
             state: "publishing".into(),
@@ -1351,7 +1350,6 @@ fn status_prints_every_backend_field() {
         "11 cold read-modify-writes",
         "bucket eviction  running",
         "trusted for deletes",
-        "outage exposure 2 MiB",
         "4 KiB (4096 bytes) of unpublished commits",
         "last scan 90 s ago",
         "31 deletes sent, 2 ambiguous",
@@ -1394,7 +1392,6 @@ fn status_says_why_a_backend_volume_is_not_attached_or_not_collecting() {
     // (review m16i M2), not as a zero that reads healthy.
     b.index_state = IndexState::Lazy { runs_left: None };
     b.rpo_age_ms = None;
-    b.outage_exposure = None;
     b.requests.errors = None;
     b.set_aside_bytes = 0;
     b.remote_trusted = false;
@@ -1415,12 +1412,16 @@ fn status_says_why_a_backend_volume_is_not_attached_or_not_collecting() {
         "no scan yet",
         "oldest n/a",
         "n/a failed",
-        "outage exposure n/a",
         "lazy, runs left not counted yet",
     ] {
         assert!(o.stdout.contains(want), "missing {want:?} in\n{}", o.stdout);
     }
     assert!(!o.stdout.contains("set aside"), "{}", o.stdout);
+    assert!(
+        !o.stdout.contains("outage"),
+        "the status has no outage figure: {}",
+        o.stdout
+    );
     // The other eviction words and the closed state without the restart note.
     for (e, text) in [
         (EvictionStatus::NotStarted, "not started"),

@@ -2560,11 +2560,7 @@ mod warmer_start {
             s.index_state
         );
         assert!(!s.remote_gc.armed, "state exists: parked before arming");
-        assert_eq!(
-            (s.outage_exposure, s.requests.errors),
-            (None, None),
-            "figures with no source are absent"
-        );
+        assert_eq!(s.requests.errors, None, "figures with no source are absent");
         assert!(
             s.rpo_age_ms.is_some(),
             "the RPO age is sourced: 0 or the age of an unpublished commit"

@@ -176,7 +176,6 @@ last_commit_ms?, dedup_ratio?, compression_ratio?, rollback_floor?, backend?}`.
 | `cache_hit_ratio` | absent before the first read |
 | `slab_bytes`, `evicted_segments`, `remote_read_timeouts`, `cold_rmw` | tier and engine counters |
 | `remote_trusted` | the remote state is trusted for deletes |
-| `outage_exposure` | always absent: no source exists |
 | `set_aside_bytes` | bytes set aside by the last reconcile |
 | `publish` | `{state, fatal?}`; `state` is `idle`, `backlog`, `live`, `stopped`, `fenced` or `dead`; `fatal` names the error of a stop for good |
 | `remote_gc` | `{armed, closed, compaction_off_until_reattach, kinds_closed, heads_closed, commit_reads_closed, scan_age_ms?, ambiguous, sent, uncondemned_after_send, uncondemned_marked, runs_without_local_file?, starts_at_next_attach, kind_read_backoffs, repair:{queued, done, lost}, unproven, list_lost}` (`repair`: repairs of referenced objects whose DELETE may have landed, pending now, confirmed and given up this tenure; `unproven`: segments the evictor found absent from the bucket at the local size; `list_lost`: the lost-list marker `state/gc/lost` stands) |
@@ -185,7 +184,7 @@ last_commit_ms?, dedup_ratio?, compression_ratio?, rollback_floor?, backend?}`.
 | `attach_note` | why the volume is not attached (`attach needed: ...`), when it is not |
 
 Figures with no source are absent on the wire and print as `n/a` in `lunix
-status`: `rpo_age_ms`, `outage_exposure`, `requests.errors`,
+status`: `rpo_age_ms`, `requests.errors`,
 `runs_without_local_file` (also absent while the index is lazy) and the lazy
 `runs_left`. An absent figure is never a zero.
 

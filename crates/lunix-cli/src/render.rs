@@ -649,14 +649,12 @@ fn backend_status(out: &mut dyn Write, b: &BackendStatus) -> io::Result<()> {
         out,
         "bucket trust",
         &format!(
-            "remote state {}, outage exposure {}",
+            "remote state {}",
             if b.remote_trusted {
                 "trusted for deletes"
             } else {
                 "not trusted for deletes"
-            },
-            b.outage_exposure
-                .map_or_else(|| "n/a".to_owned(), format_bytes)
+            }
         ),
     )?;
     if b.set_aside_bytes > 0 {

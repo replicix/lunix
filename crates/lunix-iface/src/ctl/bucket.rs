@@ -526,10 +526,6 @@ pub struct BackendStatus {
     pub cold_rmw: u64,
     /// The remote state is trusted for deletes.
     pub remote_trusted: bool,
-    /// Bytes at risk of loss in an outage; absent: the daemon has no source for
-    /// it (it is not zero).
-    #[serde(default)]
-    pub outage_exposure: Option<u64>,
     /// Bytes set aside by the last reconcile.
     pub set_aside_bytes: u64,
     /// The publisher.

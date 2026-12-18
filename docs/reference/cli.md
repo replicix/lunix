@@ -188,7 +188,7 @@ volume with a backend adds lines starting `bucket`:
 | `bucket requests` | get, put, list, head, delete, failed (`n/a`: not counted), hedged |
 | `bucket cache` | hit ratio (`n/a` before a read), slab, evicted segments, remote read timeouts, cold read-modify-writes |
 | `bucket eviction` | `running`, `not started`, `eviction starts at next attach`, `no evictor: condemned list` |
-| `bucket trust` | remote state trusted or not for deletes; outage exposure (always `n/a`) |
+| `bucket trust` | remote state trusted or not for deletes |
 | `bucket set aside` | bytes of unpublished commits set aside, when above zero |
 | `remote gc` | `armed`, `not armed`, `closed` or `remote gc starts at next attach`; last scan age or `no scan yet`; deletes sent; ambiguous |
 | `gc compaction` | `off until the next attach (the remote half closed)`, when it is |
