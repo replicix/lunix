@@ -762,7 +762,7 @@ mod tests {
                 .iter()
                 .map(|&t| held(t, vec![missing(seg(1))]))
                 .collect();
-            let got = codes(&settle(last(), held_rounds));
+            let got = codes(&settle(last(), held_rounds, &BucketOptions::default()));
             assert_eq!(
                 got,
                 vec![(code::BUCKET_MISSING_OBJECT, s(1))],
@@ -770,7 +770,11 @@ mod tests {
             );
         }
         // Control: with only the tip-5 round it is the warning.
-        let got = codes(&settle(last(), vec![held(5, vec![missing(seg(1))])]));
+        let got = codes(&settle(
+            last(),
+            vec![held(5, vec![missing(seg(1))])],
+            &BucketOptions::default(),
+        ));
         assert_eq!(got, vec![(code::BUCKET_LIVE_RACE, s(1))]);
     }
 
