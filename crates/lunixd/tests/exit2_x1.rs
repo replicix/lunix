@@ -1,0 +1,2459 @@
+//! M17 X1-A in process: "destroy local, import at the latest commit, fsck
+//! clean", through the daemon's own functions, with a daemon that is killed
+//! at a crash point.
+//!
+//! An iteration (a seed, a chunk size, a crypto mode) runs as child processes
+//! of this test binary over a bucket that survives them (a `LocalFileSystem`
+//! under the fault store, `exit2/x1/dirbucket.rs`): a **work** child makes the
+//! volume's backend (before the load starts or under it), writes; **attach**
+//! children (one to three) take the volume to the bucket through
+//! `attach_backend` and write again. One of them is armed with
+//! `LUNIX_CRASH_AT=<point>:<hit>` (a point drawn from `lunixd
+//! --list-crashpoints`, at a hit the calibration saw it reach) or killed by
+//! itself at a random op, in half the iterations after a partition window that
+//! leaves an unpublished backlog. Then the parent destroys the local volume,
+//! imports (an **import** child when the armed point is an `import.*` one),
+//! attaches (a **check** child when the armed point is one of the imported
+//! volume's attach) and checks:
+//!
+//! 1. the import succeeds and `fsck --bucket --deep` has no error (the allowed
+//!    warning list is `inv::ALLOWED_WARNINGS`, RC6 orphans);
+//! 2. prefix-consistency: the device equals the oracle after exactly the ops
+//!    whose `write_seq` is at most the imported tip's `cut_seq`;
+//! 3. nothing published is lost: the bucket's tip is at or above the newest
+//!    published tip the killed child logged;
+//! 4. contiguity: the prefix-writer's records are `0..m`, valid and in order,
+//!    with nothing after (the device cells' counter-file check, in process);
+//! 5. the volume detaches with release, a second import of the same bucket
+//!    attaches and reads the identical device.
+//!
+//! A restart of a killed child first reads the device and finds the prefix of
+//! the plan it holds (at least the flushed one), so the oracle follows the
+//! crash.
+//!
+//! ```text
+//! cargo build --release -p lunix-fsck
+//! cargo test --release -p lunixd --features testsupport,crashpoints --test exit2_x1 -- --nocapture
+//! LUNIX_EXIT2_FULL=1 cargo test --release -p lunixd --features testsupport,crashpoints --test exit2_x1 x1_a_cell -- --nocapture
+//! ```
+//!
+//! Smoke counts by default; `LUNIX_EXIT2_FULL=1` is the gate's count (600
+//! iterations: 100 seeds x chunk {16 KiB, 64 KiB} x mode {integrity, plain,
+//! encrypted}, then the top-up). `LUNIX_EXIT2_SEED_BASE=n` moves the first
+//! seed, `LUNIX_EXIT2_JOBS=n` the iterations in flight. A failing iteration
+//! prints its seed and the command to replay it; nothing is retried.
+//!
+//! # Scripted provocations (S8)
+//!
+//! One iteration in twenty (the fixed share) runs "landed DELETE plus a later
+//! reference" (a tenure lists a segment, it is published, its DELETE is made
+//! by hand, the next tenure repairs it) or "corrupted condemned list" (the
+//! list is overwritten before an attach: the lost-list marker, the clearing
+//! pass), and arms one of the eight points of run A in them. Those points are
+//! counted in provoked iterations only.
+//!
+//! # No silent heal (M5)
+//!
+//! Every attach of an unprovoked iteration asserts `uncondemn_after_send`,
+//! `remote_gc.repair.{queued,done,lost}`, `state/gc/lost` and
+//! `ReferencedObjectLost` are all zero or absent before it detaches.
+//!
+//! # Negative controls
+//!
+//! `control_*` below: a deliberately lost commit, a segment removed with no
+//! DELETE of the system's own (an unlogged removal of a referenced object),
+//! and the repair disabled (a hook that fails `sync.repair.before_put`) in a
+//! scripted-event iteration each turn the cell red. The early-steal control is
+//! not here: this cell runs on the real clock (the lease takeover after a kill
+//! is `--steal`, counted), so an early steal is X2's F3 control
+//! (`exit2_x2::control_an_early_steal_turns_f3_red`, virtual clock).
+
+#![cfg(all(feature = "testsupport", feature = "crashpoints"))]
+
+mod wire_k;
+#[path = "exit2/x1/mod.rs"]
+mod x1;
+#[allow(dead_code, reason = "the X1 cell uses a part of the X2 helpers")]
+#[path = "exit2/x2/mod.rs"]
+mod x2;
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::Write as _;
+use std::os::unix::process::ExitStatusExt;
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use lunix_crypto::keyring::Unlock;
+use lunix_format::commit::Commit;
+use lunix_format::{CommitSeq, CryptoMode, VolumeUuid};
+use lunix_fsck::Credentials;
+use lunix_gc::{CondemnedEntry, CondemnedList, ObjectRef};
+use lunix_iface::clock::{Clock, SystemClock};
+use lunix_iface::crypto::CommitCodec;
+use lunix_iface::ctl::{DetachBody, Secret};
+use lunix_iface::gc::GcControl as _;
+use lunix_iface::store::{CommitStore, CondemnedState, GcStateStore, SegmentStore};
+use lunix_s3fault::PartitionMode;
+use lunix_sync::backendadd::AddConfig;
+use lunix_sync::import::{
+    import, ImportCredential, ImportError, ImportPorts, ImportRequest, NoImportPoints,
+};
+use lunix_sync::lease::FsLeaseOwn;
+use lunix_sync::publish::{FsLocalObjects, PublishPoints};
+use lunixd::bucket::{BackendFactory as _, BackendKind};
+use lunixd::stack::{
+    attach_backend, backend_status, probe_volume, AddOpen, AddRequest, AttachCredential,
+    BackendAttach, BackendAttached, Graveyard, LeaseMode, LeaseSetup, StackLiveSet, VolumeStack,
+};
+use lunixd::testsupport::{
+    close, AssumeAuthority, Driver, MapRegistrar, Scratch, TestRng, TestVolume, VolumeBuilder,
+};
+use x1::dirbucket::{DirBucket, DirHost};
+use x1::plan::{self, Op};
+use x2::inv::{self, Snap};
+
+const URL: &str = "s3://test-bucket/vol";
+const CHILD_ENV: &str = "LUNIX_X1_SPEC";
+
+// ------------------------------------------------------- the point lists
+
+/// The five points of the repair queue and the three of the lost-list marker
+/// (run A): reachable only by the scripted events, counted in provoked
+/// iterations only.
+const PROVOKED_REPAIR: [&str; 5] = [
+    "sync.repair.before_put",
+    "sync.repair.after_put",
+    "sync.repair.after_head",
+    "gc.remote.repair.before_unlist",
+    "gc.remote.repair.after_unlist",
+];
+const PROVOKED_LOST: [&str; 3] = [
+    "gc.lost.after_marker",
+    "gc.lost.before_clear",
+    "gc.lost.after_clear",
+];
+
+/// Points that no unprovoked iteration of this cell reaches, with the reason
+/// for each. An exemption is explicit: the cell asserts every name is a
+/// registered point (`x1_exempt_list_is_registered`), and a registered point
+/// that is neither here, nor among the eight provoked ones, nor hit three
+/// times fails the cell, so a new point is red until it is listed or reached.
+const EXEMPT: &[(&str, &str)] = &[
+    // The device layer: no block device in process.
+    (
+        "ublk.after_fetch",
+        "the ublk queue runs only under a real device (X1-C, root)",
+    ),
+    (
+        "ublk.after_update_size",
+        "the ublk queue runs only under a real device (X1-C, root)",
+    ),
+    (
+        "ublk.before_commit",
+        "the ublk queue runs only under a real device (X1-C, root)",
+    ),
+    // Local GC deletes: a segment goes only after the grace, whose floor is
+    // 10 s plus twice the read timeout (30 s); an iteration lasts seconds.
+    // The phase 1 kill loops (`stack_gc_kill`) cover them.
+    (
+        "gc.commit_delete.before_unlink",
+        "local GC delete: needs a condemned commit past the 30 s grace floor",
+    ),
+    (
+        "gc.delete.before_unlink",
+        "local GC delete: needs a condemned segment past the 30 s grace floor",
+    ),
+    (
+        "gc.delete.after_unlink",
+        "local GC delete: needs a condemned segment past the 30 s grace floor",
+    ),
+    (
+        "gc.delete.after_dirsync",
+        "local GC delete: needs a condemned segment past the 30 s grace floor",
+    ),
+    (
+        "gc.recheck.before_delete",
+        "local GC recheck: needs a condemned segment past the 30 s grace floor",
+    ),
+    (
+        "gc.urgent.after_mark",
+        "the urgent pass runs only under space pressure (a full local store)",
+    ),
+    (
+        "store.delete.before_unlink",
+        "the store's delete of a condemned segment: after the GC grace, as gc.delete.*",
+    ),
+    (
+        "store.delete.after_unlink",
+        "the store's delete of a condemned segment: after the GC grace, as gc.delete.*",
+    ),
+    (
+        "store.delete.after_dirsync",
+        "the store's delete of a condemned segment: after the GC grace, as gc.delete.*",
+    ),
+    (
+        "store.segment_delete.before_unlink",
+        "the store's delete of a dead segment: after the GC grace, as gc.delete.*",
+    ),
+    (
+        "store.segment_delete.after_unlink",
+        "the store's delete of a dead segment: after the GC grace, as gc.delete.*",
+    ),
+    (
+        "store.segment_delete.after_dirsync",
+        "the store's delete of a dead segment: after the GC grace, as gc.delete.*",
+    ),
+    (
+        "index.retire.before_swap",
+        "run retirement follows a GC delete of the segments the run names",
+    ),
+    (
+        "index.retire.after_swap",
+        "run retirement follows a GC delete of the segments the run names",
+    ),
+    (
+        "index.adopt_local.after_swap",
+        "adopting a local run follows a retired or compacted run",
+    ),
+    (
+        "compact.fetch.after_get",
+        "compaction of a remote segment: needs dead data past the 72 s remote grace floor",
+    ),
+    // Remote deletes: the reaper sends only past the remote grace (floor 72 s).
+    (
+        "gc.remote.before_delete_batch",
+        "remote reaper: needs a condemned object past the 72 s remote grace floor",
+    ),
+    (
+        "gc.remote.after_delete_batch",
+        "remote reaper: needs a condemned object past the 72 s remote grace floor",
+    ),
+    (
+        "gc.remote.commit_delete.after",
+        "remote reaper: needs a condemned commit past the 72 s remote grace floor",
+    ),
+    (
+        "gc.remote.after_forget",
+        "remote reaper: runs after a sent DELETE",
+    ),
+    (
+        "reap.before_send",
+        "remote reaper: needs a condemned object past the 72 s remote grace floor",
+    ),
+    (
+        "reap.after_send",
+        "remote reaper: needs a condemned object past the 72 s remote grace floor",
+    ),
+    // The cache tier's eviction: only past the cache's high watermark.
+    (
+        "evict.before_sidecar",
+        "the evictor runs past the cache high watermark; these volumes are 8 MiB (X4 covers it)",
+    ),
+    (
+        "evict.before_unlink",
+        "the evictor runs past the cache high watermark; these volumes are 8 MiB (X4 covers it)",
+    ),
+    (
+        "evict.after_unlink",
+        "the evictor runs past the cache high watermark; these volumes are 8 MiB (X4 covers it)",
+    ),
+    (
+        "slab.rewrite.after_copy",
+        "the slab rewrite follows an eviction",
+    ),
+    (
+        "slab.rewrite.after_swap",
+        "the slab rewrite follows an eviction",
+    ),
+    // Set-aside reconcile: a restart whose local state diverges from a chain
+    // another host extended; one host never diverges from itself.
+    (
+        "reconcile.after_adopt",
+        "reconcile case (c)/(d): adopting a chain another host wrote (X2 F4, F6)",
+    ),
+    (
+        "reconcile.after_journal",
+        "reconcile set-aside of local state against another host's chain (X2 F4)",
+    ),
+    (
+        "reconcile.after_cache_wipe",
+        "reconcile set-aside of local state against another host's chain (X2 F4)",
+    ),
+    (
+        "reconcile.after_index",
+        "reconcile set-aside of local state against another host's chain (X2 F4)",
+    ),
+    (
+        "reconcile.after_segments",
+        "reconcile set-aside of local state against another host's chain (X2 F4)",
+    ),
+    (
+        "reconcile.after_aside",
+        "reconcile set-aside of local state against another host's chain (X2 F4)",
+    ),
+    (
+        "reconcile.after_window",
+        "reconcile set-aside of local state against another host's chain (X2 F4)",
+    ),
+    (
+        "store.set_aside.before_rename",
+        "set-aside of unpublished local state, only in the reconcile above",
+    ),
+    (
+        "store.set_aside.after_rename",
+        "set-aside of unpublished local state, only in the reconcile above",
+    ),
+    (
+        "store.set_aside.after_dirsync",
+        "set-aside of unpublished local state, only in the reconcile above",
+    ),
+];
+
+fn provoked(point: &str) -> bool {
+    PROVOKED_REPAIR.contains(&point) || PROVOKED_LOST.contains(&point)
+}
+
+fn exempt(point: &str) -> bool {
+    EXEMPT.iter().any(|(p, _)| *p == point)
+}
+
+/// The points of this build, as `lunixd --list-crashpoints` prints them.
+fn list_crashpoints() -> Vec<String> {
+    let out = Command::new(env!("CARGO_BIN_EXE_lunixd"))
+        .arg("--list-crashpoints")
+        .output()
+        .expect("run lunixd --list-crashpoints");
+    assert!(
+        out.status.success(),
+        "lunixd --list-crashpoints: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = String::from_utf8(out.stdout).expect("utf8");
+    let v: Vec<String> = text.lines().map(str::to_owned).collect();
+    assert!(!v.is_empty(), "no crash point listed");
+    v
+}
+
+// ------------------------------------------------------------- the spec
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Kind {
+    Work,
+    Attach,
+    Import,
+    Check,
+}
+
+impl Kind {
+    fn name(self) -> &'static str {
+        match self {
+            Kind::Work => "work",
+            Kind::Attach => "attach",
+            Kind::Import => "import",
+            Kind::Check => "check",
+        }
+    }
+
+    fn parse(s: &str) -> Self {
+        match s {
+            "work" => Kind::Work,
+            "attach" => Kind::Attach,
+            "import" => Kind::Import,
+            "check" => Kind::Check,
+            other => panic!("unknown kind {other}"),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Prov {
+    None,
+    Repair,
+    Lost,
+}
+
+/// What a provoked iteration's attach does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Role {
+    Plain,
+    /// Repair: list a segment, publish, detach, DELETE it by hand.
+    Seed,
+    /// Repair or lost: the tenure that repairs or clears.
+    Run,
+}
+
+#[derive(Clone, Debug)]
+struct Spec {
+    kind: Kind,
+    role: Role,
+    prov: Prov,
+    voldir: PathBuf,
+    bucket: PathBuf,
+    progress: PathBuf,
+    counts: PathBuf,
+    mode: CryptoMode,
+    cs: u32,
+    seed: u64,
+    passphrase: bool,
+    key_file: Option<PathBuf>,
+    integ_key: PathBuf,
+    /// Ops of the plan run when the phase ends (absolute index).
+    ops_to: usize,
+    kill_end: bool,
+    under_load: bool,
+    /// Partition the bucket from this op on (and heal before a graceful end).
+    partition_at: Option<usize>,
+    /// The volume to import (hex) and where.
+    uuid: [u8; 16],
+    imp_dir: PathBuf,
+    /// The add did not finish in an earlier phase: this one runs it again
+    /// before the attach.
+    redo_add: bool,
+    /// The repair is disabled by a hook that fails `sync.repair.before_put`.
+    no_repair: bool,
+    /// Seconds a repair or a clearing pass may take.
+    wait_s: u64,
+}
+
+fn mode_name(m: CryptoMode) -> &'static str {
+    match m {
+        CryptoMode::Plain => "plain",
+        CryptoMode::Integrity => "integrity",
+        CryptoMode::Encrypted => "encrypted",
+    }
+}
+
+fn hex16(b: &[u8; 16]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+impl Spec {
+    fn write(&self, path: &Path) {
+        let kf = self
+            .key_file
+            .as_ref()
+            .map_or(String::new(), |p| p.display().to_string());
+        let text = format!(
+            "kind={}\nrole={}\nprov={}\nvoldir={}\nbucket={}\nprogress={}\ncounts={}\nmode={}\ncs={}\nseed={}\npassphrase={}\nkey_file={kf}\ninteg_key={}\nops_to={}\nkill_end={}\nunder_load={}\npartition_at={}\nuuid={}\nimp_dir={}\nredo_add={}\nno_repair={}\nwait_s={}\n",
+            self.kind.name(),
+            match self.role {
+                Role::Plain => "plain",
+                Role::Seed => "seed",
+                Role::Run => "run",
+            },
+            match self.prov {
+                Prov::None => "none",
+                Prov::Repair => "repair",
+                Prov::Lost => "lost",
+            },
+            self.voldir.display(),
+            self.bucket.display(),
+            self.progress.display(),
+            self.counts.display(),
+            mode_name(self.mode),
+            self.cs,
+            self.seed,
+            u8::from(self.passphrase),
+            self.integ_key.display(),
+            self.ops_to,
+            u8::from(self.kill_end),
+            u8::from(self.under_load),
+            self.partition_at.map_or(-1, |p| i64::try_from(p).expect("op")),
+            hex16(&self.uuid),
+            self.imp_dir.display(),
+            u8::from(self.redo_add),
+            u8::from(self.no_repair),
+            self.wait_s,
+        );
+        std::fs::write(path, text).expect("write the spec");
+    }
+
+    fn read(path: &Path) -> Self {
+        let text = std::fs::read_to_string(path).expect("read the spec");
+        let m: BTreeMap<&str, &str> = text.lines().filter_map(|l| l.split_once('=')).collect();
+        let g = |k: &str| *m.get(k).unwrap_or_else(|| panic!("spec key {k}"));
+        let mut uuid = [0u8; 16];
+        let h = g("uuid");
+        for (i, b) in uuid.iter_mut().enumerate() {
+            *b = u8::from_str_radix(&h[2 * i..2 * i + 2], 16).expect("uuid hex");
+        }
+        let part: i64 = g("partition_at").parse().expect("partition_at");
+        Self {
+            kind: Kind::parse(g("kind")),
+            role: match g("role") {
+                "seed" => Role::Seed,
+                "run" => Role::Run,
+                _ => Role::Plain,
+            },
+            prov: match g("prov") {
+                "repair" => Prov::Repair,
+                "lost" => Prov::Lost,
+                _ => Prov::None,
+            },
+            voldir: g("voldir").into(),
+            bucket: g("bucket").into(),
+            progress: g("progress").into(),
+            counts: g("counts").into(),
+            mode: match g("mode") {
+                "plain" => CryptoMode::Plain,
+                "integrity" => CryptoMode::Integrity,
+                _ => CryptoMode::Encrypted,
+            },
+            cs: g("cs").parse().expect("cs"),
+            seed: g("seed").parse().expect("seed"),
+            passphrase: g("passphrase") == "1",
+            key_file: (!g("key_file").is_empty()).then(|| g("key_file").into()),
+            integ_key: g("integ_key").into(),
+            ops_to: g("ops_to").parse().expect("ops_to"),
+            kill_end: g("kill_end") == "1",
+            under_load: g("under_load") == "1",
+            partition_at: usize::try_from(part).ok(),
+            uuid,
+            imp_dir: g("imp_dir").into(),
+            redo_add: g("redo_add") == "1",
+            no_repair: g("no_repair") == "1",
+            wait_s: g("wait_s").parse().expect("wait_s"),
+        }
+    }
+
+    fn builder(&self, parent: &Path) -> VolumeBuilder {
+        let b = VolumeBuilder::new(parent)
+            .mode(self.mode)
+            .chunk_size(self.cs)
+            .size_bytes(plan::SIZE)
+            .small_journal(4);
+        if self.passphrase {
+            b.passphrase(PASSPHRASE)
+        } else {
+            b
+        }
+    }
+
+    /// The credential an attach of this iteration's volume needs.
+    fn credential(&self) -> AttachCredential {
+        let pass = self
+            .passphrase
+            .then(|| Secret::new(PASSPHRASE.as_bytes().to_vec()));
+        match self.mode {
+            CryptoMode::Plain => AttachCredential::default(),
+            CryptoMode::Integrity if pass.is_some() => AttachCredential {
+                mode: Some(CryptoMode::Integrity),
+                passphrase: pass,
+                ..AttachCredential::default()
+            },
+            CryptoMode::Integrity => AttachCredential {
+                mode: Some(CryptoMode::Integrity),
+                key_file: Some(self.integ_key.clone()),
+                ..AttachCredential::default()
+            },
+            CryptoMode::Encrypted => AttachCredential {
+                passphrase: pass,
+                key_file: self.key_file.clone(),
+                ..AttachCredential::default()
+            },
+        }
+    }
+
+    fn fsck_credentials(&self) -> Credentials {
+        match self.mode {
+            CryptoMode::Plain => Credentials::default(),
+            CryptoMode::Integrity | CryptoMode::Encrypted if self.passphrase => Credentials {
+                key_file: None,
+                passphrase: Some(Secret::new(PASSPHRASE.as_bytes().to_vec())),
+            },
+            CryptoMode::Integrity => Credentials {
+                key_file: Some(self.integ_key.clone()),
+                passphrase: None,
+            },
+            CryptoMode::Encrypted => Credentials {
+                key_file: self.key_file.clone(),
+                passphrase: None,
+            },
+        }
+    }
+}
+
+const PASSPHRASE: &str = "x1-test-passphrase";
+
+// ------------------------------------------------------------ progress log
+
+/// What a phase did, as the progress file says (a killed process leaves it).
+#[derive(Default, Debug, Clone)]
+struct Prog {
+    /// Ops begun in the current lineage.
+    begun: usize,
+    /// `write_seq` after each completed op of the current lineage.
+    seq_of: Vec<u64>,
+    /// Ops covered by a completed flush.
+    flushed: usize,
+    /// The newest published tip a process saw.
+    published: u64,
+    /// The last phase killed itself (not a crash point).
+    selfkill: bool,
+    /// The backend add returned.
+    added: bool,
+}
+
+impl Prog {
+    fn read(path: &Path) -> Self {
+        let text = std::fs::read_to_string(path).unwrap_or_default();
+        let mut p = Prog::default();
+        for line in text.lines() {
+            let f: Vec<&str> = line.split(' ').collect();
+            let num = |i: usize| -> u64 { f.get(i).and_then(|s| s.parse().ok()).expect(line) };
+            match f[0] {
+                "phase" => p.selfkill = false,
+                "base" => {
+                    let k = usize::try_from(num(1)).expect("base");
+                    p.begun = k;
+                    // An op in flight at the kill that the device holds took
+                    // the next `write_seq` (the plan runs one op at a time).
+                    while p.seq_of.len() < k {
+                        let next = p.seq_of.last().map_or(1, |l| l + 1);
+                        p.seq_of.push(next);
+                    }
+                    p.seq_of.truncate(k);
+                    p.flushed = p.flushed.min(k);
+                }
+                "b" => p.begun = usize::try_from(num(1)).expect("op") + 1,
+                "d" => {
+                    let i = usize::try_from(num(1)).expect("op");
+                    assert_eq!(i, p.seq_of.len(), "progress gap at op {i}");
+                    p.seq_of.push(num(2));
+                }
+                "f" => p.flushed = usize::try_from(num(1)).expect("op") + 1,
+                "p" => p.published = p.published.max(num(1)),
+                "selfkill" => p.selfkill = true,
+                "added" => p.added = true,
+                _ => {}
+            }
+        }
+        p
+    }
+
+    fn done(&self) -> usize {
+        self.seq_of.len()
+    }
+
+    fn in_flight(&self) -> bool {
+        self.begun > self.seq_of.len()
+    }
+}
+
+struct Log(std::fs::File);
+
+impl Log {
+    fn open(path: &Path) -> Self {
+        Self(
+            std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+                .expect("progress file"),
+        )
+    }
+
+    fn clone_handle(&self) -> Self {
+        Self(self.0.try_clone().expect("progress handle"))
+    }
+
+    fn line(&mut self, s: &str) {
+        self.0
+            .write_all(format!("{s}\n").as_bytes())
+            .expect("progress write");
+    }
+}
+
+fn self_kill(log: &mut Log) -> ! {
+    log.line("selfkill");
+    // The hit counts so far reach the parent: it learns what a phase reaches.
+    lunix_iface::crashpoint::dump_counts().expect("dump counts");
+    // SIGKILL to this process: the same end a crash point gives.
+    rustix::process::kill_process(rustix::process::getpid(), rustix::process::Signal::KILL)
+        .expect("kill self");
+    loop {
+        std::thread::park();
+    }
+}
+
+// ---------------------------------------------------------- the children
+
+/// The child entry: does nothing unless this process was started by the cell.
+#[test]
+fn x1_child() {
+    let Some(path) = std::env::var_os(CHILD_ENV) else {
+        return;
+    };
+    let spec = Spec::read(Path::new(&path));
+    match spec.kind {
+        Kind::Work => child_work(&spec),
+        Kind::Attach => child_attach(&spec),
+        Kind::Import => child_import(&spec),
+        Kind::Check => child_check(&spec),
+    }
+    lunix_iface::crashpoint::dump_counts().expect("dump counts");
+}
+
+fn volume_at(spec: &Spec) -> TestVolume {
+    let parent = spec.voldir.parent().expect("parent");
+    TestVolume::at(&spec.voldir, spec.builder(parent), spec.key_file.clone()).expect("the volume")
+}
+
+fn host_of(spec: &Spec, name: &str) -> (DirBucket, DirHost) {
+    let b = DirBucket::open(&spec.bucket);
+    let h = b.host(name);
+    (b, h)
+}
+
+/// Runs ops `from..to` of the plan, logging each; `before` is called with the
+/// index before each op (the partition window).
+#[allow(
+    clippy::too_many_arguments,
+    reason = "one helper of the phases; a struct would only rename the arguments"
+)]
+fn run_ops(
+    stack: &VolumeStack,
+    d: &mut Driver,
+    ops: &[Op],
+    from: usize,
+    to: usize,
+    log: &mut Log,
+    before: &mut dyn FnMut(usize),
+    published: &mut u64,
+) {
+    for (i, op) in ops.iter().enumerate().take(to).skip(from) {
+        before(i);
+        log.line(&format!("b {i}"));
+        let st = match op {
+            Op::Write { off, .. } => d.write(0, *off, &plan::data(op), false),
+            Op::Append { k, .. } => {
+                d.write(0, plan::LOG_START + k * plan::BLOCK, &plan::data(op), false)
+            }
+            Op::Discard { off, len } => d.discard(0, *off, u32::try_from(*len).expect("len")),
+            Op::Zero { off, len } => d.write_zeroes(0, *off, u32::try_from(*len).expect("len")),
+            Op::Flush => d.flush(0),
+        };
+        assert!(st.is_ok(), "op {i} {op:?}: {st:?}");
+        log.line(&format!("d {i} {}", d.issued().0));
+        if matches!(op, Op::Flush) {
+            log.line(&format!("f {i}"));
+        }
+        if i % 16 == 15 {
+            stack.engine.commit_now(true).expect("a cut");
+        }
+        if let Some(t) = stack.engine.async_status().authority_tip {
+            if t.0 > *published {
+                *published = t.0;
+                log.line(&format!("p {}", t.0));
+            }
+        }
+    }
+}
+
+/// A completed flush of everything done so far.
+fn flush_all(d: &mut Driver, log: &mut Log, done: usize) {
+    let st = d.flush(0);
+    assert!(st.is_ok(), "final flush: {st:?}");
+    if done > 0 {
+        log.line(&format!("f {}", done - 1));
+    }
+}
+
+fn arm_partition<'a>(host: &'a DirHost, spec: &'a Spec) -> impl FnMut(usize) + 'a {
+    let at = spec.partition_at;
+    move |i: usize| {
+        if Some(i) == at {
+            let now = host.store.now();
+            host.store
+                .partition(now, now + Duration::from_secs(60), PartitionMode::Before);
+        }
+    }
+}
+
+fn child_work(spec: &Spec) {
+    let mut log = Log::open(&spec.progress);
+    log.line("phase work");
+    let vol = volume_at(spec);
+    let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+    let stack = vol
+        .open_with(|p| p.clock = Some(Arc::clone(&clock)))
+        .expect("open");
+    let (_bucket, host) = host_of(spec, "host0");
+    let ops = plan::plan(spec.seed, spec.cs);
+    let mut published = 0u64;
+    let prefill = (spec.ops_to / 3).max(4);
+    {
+        let mut d = Driver::new(&stack).expect("driver");
+        run_ops(
+            &stack,
+            &mut d,
+            &ops,
+            0,
+            prefill,
+            &mut log,
+            &mut |_| {},
+            &mut published,
+        );
+        flush_all(&mut d, &mut log, prefill);
+    }
+    stack.engine.commit_now(true).expect("a cut before the add");
+    let lease = host
+        .lease_deps(
+            "main",
+            URL,
+            &vol.uuid,
+            stack.crypto.meta().clone(),
+            Arc::clone(&clock),
+            Arc::new(FsLeaseOwn::new(&vol.voldir)),
+        )
+        .expect("lease deps");
+    let mut cfg = AddConfig::new("main", URL, 1 << 20);
+    cfg.ack_plain = spec.mode == CryptoMode::Plain;
+    let req = AddRequest::new(
+        cfg,
+        lease,
+        Arc::new(AssumeAuthority),
+        Arc::new(StackLiveSet::new(&stack)),
+        Arc::new(FsLocalObjects::new(&stack.voldir)),
+    );
+    let mut next = prefill;
+    if spec.under_load {
+        // The load runs before the add starts and until it returns.
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let started = AtomicUsize::new(0);
+        let reached = std::thread::scope(|sc| {
+            let (stop, started, st, ops) = (&stop, &started, &stack, &ops);
+            let mut lg = log.clone_handle();
+            let load = sc.spawn(move || {
+                let mut d = Driver::new(st).expect("driver");
+                let mut i = prefill;
+                let mut published = 0u64;
+                while !stop.load(Ordering::SeqCst) && i < ops.len() {
+                    run_ops(
+                        st,
+                        &mut d,
+                        ops,
+                        i,
+                        i + 1,
+                        &mut lg,
+                        &mut |_| {},
+                        &mut published,
+                    );
+                    i += 1;
+                    started.store(i, Ordering::SeqCst);
+                }
+                i
+            });
+            while started.load(Ordering::SeqCst) < prefill + 3 && !load.is_finished() {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let r = stack.run_add(req);
+            stop.store(true, Ordering::SeqCst);
+            let reached = load.join().expect("the load thread");
+            r.expect("the add under load");
+            reached
+        });
+        next = reached;
+    } else {
+        stack.run_add(req).expect("the add");
+    }
+    log.line("added");
+    let to = spec.ops_to.max(next + 4);
+    let mut part = arm_partition(&host, spec);
+    {
+        let mut d = Driver::new(&stack).expect("driver");
+        run_ops(
+            &stack,
+            &mut d,
+            &ops,
+            next,
+            to,
+            &mut log,
+            &mut part,
+            &mut published,
+        );
+        if spec.kill_end {
+            self_kill(&mut log);
+        }
+        flush_all(&mut d, &mut log, to);
+    }
+    host.store.heal();
+    close(stack).expect("the local detach");
+    log.line("end");
+}
+
+/// The add of an earlier phase did not finish (the work child was killed
+/// before it returned): the operator runs `backend add` again, with no load.
+fn redo_add(spec: &Spec, host: &DirHost, log: &mut Log) {
+    let vol = volume_at(spec);
+    let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+    let mut cfg = AddConfig::new("main", URL, 1 << 20);
+    cfg.ack_plain = spec.mode == CryptoMode::Plain;
+    let own: Arc<dyn lunix_sync::lease::LeaseOwn> = Arc::new(FsLeaseOwn::new(&vol.voldir));
+    let stack = match vol.open_with(|p| p.clock = Some(Arc::clone(&clock))) {
+        Ok(s) => s,
+        // The CONFIG names the backend already: only an attach (a lease)
+        // opens the volume, as the daemon's restart does; the attach finishes
+        // the add (class C).
+        Err(e) if format!("{e:?}").contains("BackendWithoutAuthority") => {
+            log.line("added");
+            return;
+        }
+        // The add is past its flip with no CONFIG naming the backend (class
+        // B): the open needs the lease, and the add resumes on it, as the
+        // daemon's restart does.
+        Err(e) if format!("{e:?}").contains("past its flip") => {
+            let probe = probe_volume(&spec.voldir, &spec.credential()).expect("probe");
+            let lease = host
+                .lease_deps(
+                    "main",
+                    URL,
+                    &vol.uuid,
+                    probe.unlocked.crypto().meta().clone(),
+                    Arc::clone(&clock),
+                    Arc::clone(&own),
+                )
+                .expect("lease deps");
+            vol.open_with(|p| {
+                p.clock = Some(Arc::clone(&clock));
+                p.add = Some(AddOpen {
+                    cfg: cfg.clone(),
+                    lease,
+                });
+            })
+            .expect("open the class B volume with its lease")
+        }
+        Err(e) => panic!("open for the add again: {e:?}"),
+    };
+    let lease = host
+        .lease_deps(
+            "main",
+            URL,
+            &vol.uuid,
+            stack.crypto.meta().clone(),
+            Arc::clone(&clock),
+            own,
+        )
+        .expect("lease deps");
+    let req = AddRequest::new(
+        cfg,
+        lease,
+        Arc::new(AssumeAuthority),
+        Arc::new(StackLiveSet::new(&stack)),
+        Arc::new(FsLocalObjects::new(&stack.voldir)),
+    );
+    stack.run_add(req).expect("the add again");
+    close(stack).expect("the local detach after the add");
+    log.line("added");
+}
+
+fn attach_request(spec: &Spec, voldir: &Path, host: &DirHost, mode: LeaseMode) -> BackendAttach {
+    let parent = voldir.parent().expect("parent");
+    let tv = TestVolume::at(voldir, spec.builder(parent), spec.key_file.clone()).expect("volume");
+    let cred = spec.credential();
+    let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+    let mut op = tv.params();
+    op.credential = cred.clone();
+    op.clock = Some(Arc::clone(&clock));
+    let probe = probe_volume(voldir, &cred).expect("probe");
+    let lease = LeaseSetup {
+        owner: host.owner(),
+        config: wire_k::lease_config(),
+        own: Arc::new(FsLeaseOwn::new(voldir)),
+        audit: Arc::new(wire_k::NullAudit),
+    };
+    let mut a = BackendAttach::with_graveyard(
+        op,
+        probe,
+        Arc::new(host.clone()),
+        lease,
+        Graveyard::new(Arc::new(|| false)),
+    );
+    a.mode = mode;
+    a.poll = Duration::from_millis(100);
+    a
+}
+
+/// The attach of a volume of this iteration: `Reclaim` (this host's own lease,
+/// proven by `state/lease-own`), else `Steal` (the killed holder is gone; a
+/// steal is counted by the cell).
+fn attach_tenure(
+    spec: &Spec,
+    voldir: &Path,
+    host: &DirHost,
+    first: LeaseMode,
+    tune: &dyn Fn(&mut BackendAttach),
+) -> (BackendAttached, bool) {
+    let mut req = attach_request(spec, voldir, host, first);
+    tune(&mut req);
+    match attach_backend(req) {
+        Ok(a) => (a, false),
+        Err(e) => {
+            let text = e.to_string();
+            let held =
+                text.to_lowercase().contains("held") || text.to_lowercase().contains("lease");
+            assert!(
+                held,
+                "the attach failed for a reason other than the lease: {text}"
+            );
+            let mut req = attach_request(spec, voldir, host, LeaseMode::Steal);
+            tune(&mut req);
+            (
+                attach_backend(req)
+                    .unwrap_or_else(|e2| panic!("the steal attach failed: {e2} (first: {text})")),
+                true,
+            )
+        }
+    }
+}
+
+/// The prefix of the plan the device holds after a restart: at least the
+/// flushed one, at most the ops begun.
+fn find_prefix(ops: &[Op], from: usize, to: usize, device: &[u8]) -> Option<usize> {
+    let mut state = plan::state_after(ops, from);
+    let mut k = from;
+    loop {
+        if state == device {
+            return Some(k);
+        }
+        let op = ops.get(k).filter(|_| k < to)?;
+        apply(&mut state, op);
+        k += 1;
+    }
+}
+
+fn apply(state: &mut [u8], op: &Op) {
+    let r = |off: u64, len: u64| {
+        let a = usize::try_from(off).expect("off");
+        a..a + usize::try_from(len).expect("len")
+    };
+    match op {
+        Op::Write { off, len, .. } => state[r(*off, *len)].copy_from_slice(&plan::data(op)),
+        Op::Append { k, .. } => {
+            state[r(plan::LOG_START + k * plan::BLOCK, plan::BLOCK)]
+                .copy_from_slice(&plan::data(op));
+        }
+        Op::Discard { off, len } | Op::Zero { off, len } => state[r(*off, *len)].fill(0),
+        Op::Flush => {}
+    }
+}
+
+/// The segments the newest FULL that introduced any names (none: a cut with
+/// no new data follows the last one that did).
+fn newest_new_segments(stack: &VolumeStack) -> Vec<lunix_format::SegId> {
+    let codec: Arc<dyn CommitCodec> = stack.crypto.meta().clone();
+    let mut fulls = Vec::new();
+    for info in CommitStore::list(&stack.store).expect("commits") {
+        let bytes = CommitStore::get(&stack.store, info.seq).expect("commit");
+        if let Commit::Full(f) = codec.open_commit(info.seq, &bytes).expect("opens") {
+            fulls.push(f);
+        }
+    }
+    fulls.sort_by_key(|f| f.common.commit_seq);
+    fulls
+        .into_iter()
+        .rev()
+        .map(|f| f.new_segments)
+        .find(|n| !n.is_empty())
+        .unwrap_or_default()
+}
+
+fn wait_for(what: &str, secs: u64, mut done: impl FnMut() -> bool) {
+    let t0 = Instant::now();
+    while !done() {
+        assert!(
+            t0.elapsed() < Duration::from_secs(secs),
+            "timed out after {secs} s: {what}"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+fn marker(voldir: &Path) -> bool {
+    voldir.join("state/gc/lost").exists()
+}
+
+/// The condemned list of the volume names `rel` (a `segments/<id>` path).
+fn list_names(stack: &VolumeStack, rel: &str) -> bool {
+    match stack.store.condemned_state().expect("state") {
+        CondemnedState::List(f) => CondemnedList::from_file(&f).is_some_and(|l| {
+            l.entries.keys().any(|k| match k {
+                ObjectRef::Segment(s) => lunix_format::paths::segment(*s) == rel,
+                _ => false,
+            })
+        }),
+        _ => false,
+    }
+}
+
+struct DenyRepair;
+
+impl PublishPoints for DenyRepair {
+    fn hit(&self, name: &'static str) -> lunix_iface::Result<()> {
+        if name == "sync.repair.before_put" {
+            return Err(lunix_iface::Error::Io(std::io::Error::other(
+                "the repair is disabled (negative control)",
+            )));
+        }
+        Ok(())
+    }
+}
+
+fn child_attach(spec: &Spec) {
+    let mut log = Log::open(&spec.progress);
+    log.line("phase attach");
+    let (_bucket, host) = host_of(spec, "host0");
+    let voldir = spec.voldir.clone();
+    let ops = plan::plan(spec.seed, spec.cs);
+    let prog = Prog::read(&spec.progress);
+    if spec.redo_add {
+        redo_add(spec, &host, &mut log);
+    }
+    let damaged = spec.progress.with_extension("damaged");
+    if spec.prov == Prov::Lost && spec.role == Role::Run && !damaged.exists() {
+        std::fs::write(voldir.join("state/gc/condemned"), b"not a list").expect("damage the list");
+        std::fs::write(&damaged, b"").expect("note the damage");
+    }
+    let no_repair = spec.no_repair;
+    let tune = move |r: &mut BackendAttach| {
+        if spec.prov != Prov::None {
+            // A short remote grace: the passes reach the entry in seconds.
+            r.gc.grace = Duration::from_secs(15);
+        }
+        if no_repair {
+            r.publish_points = Arc::new(DenyRepair);
+        }
+    };
+    let (a, _stolen) = attach_tenure(spec, &voldir, &host, LeaseMode::Reclaim, &tune);
+    let mut published = prog.published;
+    // The restart reads the device: it holds a prefix of the plan, at least
+    // the flushed one.
+    let mut d = Driver::new(&a.stack).expect("driver");
+    let device = d.read_all(plan::SIZE).expect("the device reads");
+    let k = find_prefix(&ops, prog.flushed, prog.begun.max(prog.done()), &device).unwrap_or_else(|| {
+        panic!(
+            "the device after a restart is no prefix of the plan between the flushed {} and the begun {} ops",
+            prog.flushed, prog.begun
+        )
+    });
+    log.line(&format!("base {k}"));
+    let to = spec.ops_to.max(k + 2);
+    let mut part = arm_partition(&host, spec);
+    match (spec.prov, spec.role) {
+        (Prov::Repair, Role::Seed) => {
+            run_ops(
+                &a.stack,
+                &mut d,
+                &ops,
+                k,
+                to,
+                &mut log,
+                &mut |_| {},
+                &mut published,
+            );
+            flush_all(&mut d, &mut log, to);
+            a.stack.engine.commit_now(true).expect("a cut");
+            // A cut with no new data introduces no segment: more ops, until
+            // one does.
+            let mut to = to;
+            while newest_new_segments(&a.stack).is_empty() {
+                assert!(to + 8 <= ops.len(), "the plan ran out before a segment");
+                run_ops(
+                    &a.stack,
+                    &mut d,
+                    &ops,
+                    to,
+                    to + 8,
+                    &mut log,
+                    &mut |_| {},
+                    &mut published,
+                );
+                to += 8;
+                flush_all(&mut d, &mut log, to);
+                a.stack.engine.commit_now(true).expect("a cut");
+            }
+            let seg = *newest_new_segments(&a.stack)
+                .first()
+                .expect("a FULL introduced a segment");
+            let size = SegmentStore::size(&a.stack.store, seg)
+                .expect("size")
+                .expect("local");
+            let mut list = CondemnedList::default();
+            list.entries.insert(
+                ObjectRef::Segment(seg),
+                CondemnedEntry {
+                    condemned_at: lunix_format::TimeMs(1),
+                    bytes: size,
+                },
+            );
+            a.stack
+                .store
+                .store_condemned(&list.to_file().expect("encode"))
+                .expect("the list is stored");
+            let rel = lunix_format::paths::segment(seg);
+            std::fs::write(spec.progress.with_extension("seg"), &rel).expect("seg note");
+            let tip = a.stack.engine.tip().0;
+            wait_for("the cut is published", 60, || {
+                a.stack.engine.async_status().authority_tip == Some(tip)
+            });
+            drop(d);
+            let tip_now = a.stack.engine.tip().0;
+            let body = wire_k::detach_release(a);
+            assert!(matches!(body, DetachBody::Released { .. }), "{body:?}");
+            log.line(&format!("p {}", tip_now.0));
+            // The DELETE lands (by hand: the daemon's reaper sends only what
+            // the collector admits).
+            let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+            let uuid = volume_at(spec).uuid;
+            let be = host
+                .open("main", URL, BackendKind::Data, clock)
+                .expect("a client")
+                .for_volume(&uuid);
+            let fence = lunix_iface::gc::DeleteFence {
+                epoch: lunix_format::Epoch(0),
+                valid_until: Duration::from_secs(1 << 40),
+            };
+            be.delete(&be.volume_key(&rel).expect("key"), &fence)
+                .expect("the DELETE");
+            log.line("end");
+            return;
+        }
+        (Prov::Repair, Role::Run) => {
+            let rel =
+                std::fs::read_to_string(spec.progress.with_extension("seg")).expect("seg note");
+            let uuid = volume_at(spec).uuid;
+            let bucket = DirBucket::open(&spec.bucket);
+            let on_bucket = |bucket: &DirBucket| {
+                bucket
+                    .image()
+                    .objects()
+                    .any(|(k, _)| k.contains(&uuid.to_string()) && k.ends_with(&rel))
+            };
+            wait_for(
+                "the repair: the object is back and unlisted",
+                spec.wait_s,
+                || {
+                    // No new writes: the segment must stay referenced while the
+                    // passes run. A pass on request runs the collector, the
+                    // remote half included.
+                    a.stack.engine.run_pass(false).expect("a pass on request");
+                    on_bucket(&bucket) && !list_names(&a.stack, &rel)
+                },
+            );
+        }
+        (Prov::Lost, Role::Run) => {
+            wait_for("the clearing pass removes the marker", spec.wait_s, || {
+                !marker(&voldir)
+            });
+            wait_for("no repair is pending", spec.wait_s, || {
+                backend_status(&a.stack).is_some_and(|s| s.remote_gc.repair.queued == 0)
+            });
+        }
+        _ => {
+            run_ops(
+                &a.stack,
+                &mut d,
+                &ops,
+                k,
+                to,
+                &mut log,
+                &mut part,
+                &mut published,
+            );
+            if spec.kill_end {
+                self_kill(&mut log);
+            }
+            flush_all(&mut d, &mut log, to);
+        }
+    }
+    if spec.prov == Prov::None {
+        let bad = inv::no_silent_heal(&a, "an unprovoked tenure");
+        assert!(bad.is_empty(), "silent heal: {bad:?}");
+    }
+    host.store.heal();
+    drop(d);
+    let tip = a.stack.engine.tip().0;
+    let body = wire_k::detach_release(a);
+    assert!(
+        matches!(body, DetachBody::Released { .. }),
+        "the detach did not release: {body:?}"
+    );
+    // A released detach published everything up to the tip it had.
+    log.line(&format!("p {}", tip.0));
+    log.line("end");
+}
+
+/// The import of the volume into `dir`; `force` for a volume whose holder was
+/// killed.
+fn do_import(
+    spec: &Spec,
+    host: &DirHost,
+    dir: &Path,
+    force: bool,
+) -> Result<lunix_sync::import::Imported, ImportError> {
+    std::fs::create_dir_all(dir).expect("import dir");
+    let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+    let backend = host
+        .open("main", URL, BackendKind::Data, clock)
+        .map_err(|e| ImportError::Store {
+            op: "open the backend",
+            source: lunix_iface::Error::Io(std::io::Error::other(e.to_string())),
+        })?;
+    let registry = MapRegistrar::default();
+    let pass = PASSPHRASE.as_bytes();
+    let credential = match spec.mode {
+        CryptoMode::Plain => None,
+        CryptoMode::Integrity if spec.passphrase => {
+            Some(ImportCredential::Integrity(Unlock::Passphrase(pass)))
+        }
+        CryptoMode::Integrity => Some(ImportCredential::Integrity(Unlock::KeyFilePath(
+            &spec.integ_key,
+        ))),
+        CryptoMode::Encrypted if spec.passphrase => {
+            Some(ImportCredential::Key(Unlock::Passphrase(pass)))
+        }
+        CryptoMode::Encrypted => Some(ImportCredential::Key(Unlock::KeyFilePath(
+            spec.key_file.as_deref().expect("a key file"),
+        ))),
+    };
+    let journal_max = VolumeBuilder::new(dir).default_journal_max();
+    let tweak = move |j: &mut lunix_format::local::VolumeJson| j.journal_max = journal_max;
+    let req = ImportRequest {
+        name: "imported",
+        dir,
+        backend_url: URL,
+        volume: VolumeUuid(spec.uuid),
+        credential,
+        fingerprint: None,
+        pin: None,
+        keyring_seq_seen: 0,
+        force,
+        at_commit: None,
+        json: Some(&tweak),
+    };
+    let ports = ImportPorts {
+        backend: &backend,
+        points: &NoImportPoints,
+        registrar: &registry,
+        store: lunix_store::StoreOptions::default(),
+    };
+    import(&req, &ports)
+}
+
+fn child_import(spec: &Spec) {
+    let mut log = Log::open(&spec.progress);
+    log.line("phase import");
+    let (_bucket, host) = host_of(spec, "importer");
+    do_import(spec, &host, &spec.imp_dir, true).expect("the import");
+}
+
+fn child_check(spec: &Spec) {
+    let mut log = Log::open(&spec.progress);
+    log.line("phase check");
+    let (_bucket, host) = host_of(spec, "importer");
+    let tune = |_: &mut BackendAttach| {};
+    let (a, _) = attach_tenure(spec, &spec.voldir, &host, LeaseMode::Steal, &tune);
+    let mut d = Driver::new(&a.stack).expect("driver");
+    let _ = d.read_all(plan::SIZE).expect("the device reads");
+    drop(d);
+    let body = wire_k::detach_release(a);
+    assert!(matches!(body, DetachBody::Released { .. }), "{body:?}");
+}
+
+// ------------------------------------------------------------ the parent
+
+enum ChildEnd {
+    /// Killed by a crash point (not by itself).
+    Fired,
+    /// Killed by its own `self_kill`; the hit counts it dumped first.
+    SelfKilled(BTreeMap<String, u64>),
+    /// Ended; the hit counts it dumped.
+    Exited(BTreeMap<String, u64>),
+}
+
+fn spawn_child(
+    spec: &Spec,
+    dir: &Path,
+    tag: &str,
+    crash_at: Option<&str>,
+) -> Result<ChildEnd, String> {
+    let spec_path = dir.join(format!("spec-{tag}"));
+    spec.write(&spec_path);
+    let _ = std::fs::remove_file(&spec.counts);
+    let mut cmd = Command::new(std::env::current_exe().expect("current exe"));
+    cmd.args(["--exact", "x1_child", "--nocapture", "--test-threads=1"])
+        .env(CHILD_ENV, &spec_path)
+        .env("LUNIX_CRASH_COUNT", &spec.counts)
+        .env_remove("LUNIX_CRASH_AT");
+    if let Some(p) = crash_at {
+        cmd.env("LUNIX_CRASH_AT", p);
+    }
+    let log = dir.join(format!("child-{tag}.log"));
+    let out = std::fs::File::create(&log).expect("child log");
+    let err = out.try_clone().expect("child log");
+    let mut child = cmd
+        .stdout(out)
+        .stderr(err)
+        .spawn()
+        .map_err(|e| format!("spawn: {e}"))?;
+    let start = Instant::now();
+    let status = loop {
+        if let Some(st) = child.try_wait().expect("wait") {
+            break st;
+        }
+        if start.elapsed() > Duration::from_secs(spec.wait_s + 240) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!(
+                "the {tag} child ({crash_at:?}) hung:\n{}",
+                tail(&log)
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let read_counts = || -> BTreeMap<String, u64> {
+        std::fs::read_to_string(&spec.counts)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|l| {
+                let (k, v) = l.split_once(' ')?;
+                Some((k.to_owned(), v.parse().ok()?))
+            })
+            .collect()
+    };
+    if status.signal() == Some(libc::SIGKILL) {
+        return Ok(if Prog::read(&spec.progress).selfkill {
+            ChildEnd::SelfKilled(read_counts())
+        } else {
+            ChildEnd::Fired
+        });
+    }
+    if !status.success() {
+        return Err(format!(
+            "the {tag} child ({crash_at:?}, redo_add {}) failed ({status}):\n{}\nprogress of the iteration (tail):\n{}",
+            spec.redo_add,
+            tail(&log),
+            tail(&spec.progress)
+        ));
+    }
+    Ok(ChildEnd::Exited(read_counts()))
+}
+
+fn tail(path: &Path) -> String {
+    let t = std::fs::read_to_string(path).unwrap_or_default();
+    let lines: Vec<&str> = t.lines().collect();
+    lines[lines.len().saturating_sub(40)..].join("\n")
+}
+
+/// What the cell learned and counted, across iterations.
+#[derive(Default)]
+struct Tally {
+    /// Per point: iterations killed there (provoked and unprovoked apart).
+    fired: BTreeMap<String, u64>,
+    fired_provoked: BTreeMap<String, u64>,
+    /// Per point and phase kind: the most hits a phase that ended saw.
+    learned: BTreeMap<(String, Kind), u64>,
+    iterations: u64,
+    provoked_iterations: u64,
+    steals: u64,
+    forced_imports: u64,
+    kills_self: u64,
+    kills_point: u64,
+    failures: Vec<String>,
+}
+
+struct Arm {
+    point: String,
+    hit: u64,
+    kind: Kind,
+    /// Which attach phase (0-based) when `kind` is `Attach`.
+    nth: usize,
+}
+
+struct Plan {
+    n: u64,
+    seed: u64,
+    mode: CryptoMode,
+    cs: u32,
+    passphrase: bool,
+    restarts: usize,
+    n_ops: usize,
+    under_load: bool,
+    partition: bool,
+    prov: Prov,
+    /// Every child runs, and the counts of the ones that end are learned.
+    calibrate: bool,
+    /// No phase is killed by itself: every one ends with its detach.
+    graceful: bool,
+    arm: Option<Arm>,
+    no_repair: bool,
+    wait_s: u64,
+}
+
+const CONFIGS: [(CryptoMode, u32); 6] = [
+    (CryptoMode::Integrity, 16 << 10),
+    (CryptoMode::Plain, 16 << 10),
+    (CryptoMode::Encrypted, 16 << 10),
+    (CryptoMode::Integrity, 64 << 10),
+    (CryptoMode::Plain, 64 << 10),
+    (CryptoMode::Encrypted, 64 << 10),
+];
+
+fn full() -> bool {
+    std::env::var("LUNIX_EXIT2_FULL").is_ok_and(|v| v == "1")
+}
+
+fn env_u64(name: &str, default: u64) -> u64 {
+    std::env::var(name)
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(default)
+}
+
+struct Cell {
+    root: PathBuf,
+    tally: Mutex<Tally>,
+    points: Vec<String>,
+    base_seed: u64,
+}
+
+/// The crash phases of an iteration, done: what the checks start from.
+struct Phased {
+    vol: TestVolume,
+    specs: Vec<Spec>,
+    prog: Prog,
+}
+
+/// The violations the checks found after the crash phases (the cell asserts
+/// none; a negative control demands some).
+struct Outcome {
+    violations: Vec<String>,
+}
+
+impl Cell {
+    fn plan_for(&self, n: u64, calibrate: bool, prov: Prov, arm: Option<Arm>) -> Plan {
+        let (mode, cs) = CONFIGS[usize::try_from(n % 6).expect("config")];
+        let seed = self.base_seed + n / 6;
+        let mut rng = TestRng::new(seed.wrapping_mul(0x9e37_79b9).wrapping_add(n));
+        let n_ops = 40 + usize::try_from(rng.below(80)).expect("ops");
+        Plan {
+            n,
+            seed,
+            mode,
+            cs,
+            passphrase: mode != CryptoMode::Plain && (n / 6) % 2 == 1,
+            restarts: usize::try_from(rng.below(3)).expect("restarts"),
+            n_ops,
+            under_load: rng.below(2) == 1,
+            partition: rng.below(2) == 1,
+            prov,
+            calibrate,
+            graceful: false,
+            arm,
+            no_repair: false,
+            wait_s: 300,
+        }
+    }
+
+    /// Runs one iteration; the violations it found, or the reason it broke.
+    fn iterate(&self, p: &Plan) -> Result<Outcome, String> {
+        let dir = self.root.join(format!("it{}", p.n));
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let r = catch_unwind(AssertUnwindSafe(|| self.iterate_inner(p, &dir)));
+        let out = match r {
+            Ok(r) => r,
+            Err(e) => Err(e
+                .downcast_ref::<String>()
+                .cloned()
+                .or_else(|| e.downcast_ref::<&str>().map(|s| (*s).to_owned()))
+                .unwrap_or_else(|| "a panic".to_owned())),
+        };
+        if out.is_ok() || std::env::var("LUNIX_EXIT2_KEEP").is_err() {
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+        out
+    }
+
+    fn spec(&self, p: &Plan, dir: &Path, vol: &TestVolume, kind: Kind) -> Spec {
+        let integ = dir.join("keep-integrity.key");
+        Spec {
+            kind,
+            role: Role::Plain,
+            prov: p.prov,
+            voldir: vol.voldir.clone(),
+            bucket: dir.join("bucket"),
+            progress: dir.join("progress"),
+            counts: dir.join(format!("counts-{}", kind.name())),
+            mode: p.mode,
+            cs: p.cs,
+            seed: p.seed,
+            passphrase: p.passphrase,
+            key_file: vol.key_file.clone(),
+            integ_key: integ,
+            ops_to: p.n_ops,
+            kill_end: false,
+            under_load: p.under_load,
+            partition_at: None,
+            uuid: vol.uuid.0,
+            imp_dir: dir.join("imp1"),
+            redo_add: false,
+            no_repair: p.no_repair,
+            wait_s: p.wait_s,
+        }
+    }
+
+    fn learn(&self, kind: Kind, counts: &BTreeMap<String, u64>) {
+        let mut t = self.tally.lock().expect("tally");
+        for (k, v) in counts {
+            if *v > 0 {
+                let e = t.learned.entry((k.clone(), kind)).or_default();
+                *e = (*e).max(*v);
+            }
+        }
+    }
+
+    fn phases(&self, p: &Plan, dir: &Path) -> Result<Phased, String> {
+        let parent = dir.join("vol");
+        let builder = {
+            let b = VolumeBuilder::new(&parent)
+                .mode(p.mode)
+                .chunk_size(p.cs)
+                .size_bytes(plan::SIZE)
+                .small_journal(4);
+            if p.passphrase {
+                b.passphrase(PASSPHRASE)
+            } else {
+                b
+            }
+        };
+        let vol = builder.create().map_err(|e| format!("create: {e}"))?;
+        if p.mode == CryptoMode::Integrity && !p.passphrase {
+            std::fs::copy(
+                vol.voldir.join("integrity.key"),
+                dir.join("keep-integrity.key"),
+            )
+            .map_err(|e| format!("keep the integrity key: {e}"))?;
+        }
+        let mut rng = TestRng::new(p.seed ^ (p.n << 32) ^ 0x7e57);
+        let n_attach = match p.prov {
+            Prov::None => 1 + p.restarts,
+            // A plain tenure, the seeding one, the armed one that repairs and
+            // a second that finishes what a kill left.
+            Prov::Repair => 4,
+            // A plain tenure, the armed one that clears the marker and a
+            // second that finishes.
+            Prov::Lost => 3,
+        };
+        let mut specs: Vec<Spec> = Vec::new();
+        let mut w = self.spec(p, dir, &vol, Kind::Work);
+        w.ops_to = (p.n_ops / 3).max(8);
+        specs.push(w);
+        for j in 0..n_attach {
+            let mut a = self.spec(p, dir, &vol, Kind::Attach);
+            a.ops_to = p.n_ops * (j + 2) / 3 + 10 * j;
+            specs.push(a);
+        }
+        let last = specs.len() - 1;
+        // The ends: a kill at the end of a phase, in half of the phases of an
+        // unprovoked, non-calibration iteration.
+        if p.prov == Prov::None && !p.graceful {
+            for (j, s) in specs.iter_mut().enumerate() {
+                s.kill_end = rng.below(2) == 1 || j == last && rng.below(2) == 1;
+            }
+            if p.partition {
+                // The window opens near the end of a phase that is killed.
+                if let Some(s) = specs
+                    .iter_mut()
+                    .rev()
+                    .find(|s| s.kill_end && s.kind == Kind::Attach)
+                {
+                    s.partition_at = Some(s.ops_to.saturating_sub(6));
+                }
+            }
+        }
+        match p.prov {
+            Prov::None => {}
+            Prov::Repair => {
+                specs[1].role = Role::Plain;
+                specs[2].role = Role::Seed;
+                for s in &mut specs[3..] {
+                    s.role = Role::Run;
+                }
+            }
+            Prov::Lost => {
+                for s in &mut specs[2..] {
+                    s.role = Role::Run;
+                }
+            }
+        }
+        // The armed phase.
+        let mut armed: Option<usize> = None;
+        if let Some(arm) = &p.arm {
+            armed = match arm.kind {
+                Kind::Work => Some(0),
+                Kind::Attach => {
+                    if p.prov == Prov::None {
+                        Some(1 + arm.nth % n_attach)
+                    } else {
+                        // The tenure that repairs or clears.
+                        Some(match p.prov {
+                            Prov::Repair => 3.min(last),
+                            _ => 2.min(last),
+                        })
+                    }
+                }
+                _ => None,
+            };
+        }
+        let mut fired: Option<String> = None;
+        let mut killed_any = false;
+        for (j, s) in specs.iter().enumerate() {
+            let mut s = s.clone();
+            if s.kind == Kind::Attach {
+                s.redo_add = !Prog::read(&s.progress).added;
+            }
+            let s = &s;
+            let is_armed = armed == Some(j);
+            let crash = is_armed.then(|| {
+                let a = p.arm.as_ref().expect("arm");
+                format!("{}:{}", a.point, a.hit)
+            });
+            let tag = format!("p{j}-{}", s.kind.name());
+            match spawn_child(s, dir, &tag, crash.as_deref())? {
+                ChildEnd::Fired => {
+                    killed_any = true;
+                    if is_armed {
+                        fired = Some(p.arm.as_ref().expect("arm").point.clone());
+                    } else {
+                        return Err(format!("{tag} was killed with no crash point armed"));
+                    }
+                }
+                ChildEnd::SelfKilled(counts) => {
+                    killed_any = true;
+                    self.tally.lock().expect("tally").kills_self += 1;
+                    if p.calibrate {
+                        self.learn(s.kind, &counts);
+                    }
+                }
+                ChildEnd::Exited(counts) => {
+                    if p.calibrate {
+                        self.learn(s.kind, &counts);
+                    }
+                }
+            }
+            // A killed child that was meant to finish its tenure (a provoked
+            // phase) is followed by the next phase's restart; the provoked
+            // plan has a spare Run tenure for it.
+        }
+        let _ = killed_any;
+        if let Some(point) = &fired {
+            let mut t = self.tally.lock().expect("tally");
+            t.kills_point += 1;
+            if p.prov == Prov::None {
+                *t.fired.entry(point.clone()).or_default() += 1;
+            } else {
+                *t.fired_provoked.entry(point.clone()).or_default() += 1;
+            }
+        }
+        let prog = Prog::read(&specs[0].progress);
+        Ok(Phased { vol, specs, prog })
+    }
+
+    fn iterate_inner(&self, p: &Plan, dir: &Path) -> Result<Outcome, String> {
+        let ph = self.phases(p, dir)?;
+        self.post_checks(p, dir, &ph.vol, &ph.specs, &ph.prog, true)
+    }
+
+    /// Destroy local, import, attach, compare, detach, import again.
+    /// The checks after the crash phases. A step that cannot go on (an import
+    /// the bucket refuses, a device that does not read) is a violation too: it
+    /// ends the checks with what was found so far and the reason.
+    fn post_checks(
+        &self,
+        p: &Plan,
+        dir: &Path,
+        vol: &TestVolume,
+        specs: &[Spec],
+        prog: &Prog,
+        armed: bool,
+    ) -> Result<Outcome, String> {
+        let mut bad: Vec<String> = Vec::new();
+        match self.post_inner(p, dir, vol, specs, prog, armed, &mut bad) {
+            Ok(()) => Ok(Outcome { violations: bad }),
+            Err(e) => {
+                bad.push(format!("the checks stopped: {e}"));
+                Ok(Outcome { violations: bad })
+            }
+        }
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "one step of the cell, one call site"
+    )]
+    fn post_inner(
+        &self,
+        p: &Plan,
+        dir: &Path,
+        vol: &TestVolume,
+        specs: &[Spec],
+        prog: &Prog,
+        _armed: bool,
+        bad: &mut Vec<String>,
+    ) -> Result<(), String> {
+        let spec = specs[0].clone();
+        let bucket = DirBucket::open(&spec.bucket);
+        let observer = bucket.host("observer");
+        let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+        let backend = observer
+            .open("main", URL, BackendKind::Data, Arc::clone(&clock))
+            .map_err(|e| format!("observer client: {e}"))?;
+        // The bucket after the crashes: fsck deep clean, tip at or above the
+        // newest published tip.
+        bad.extend(inv::fsck_backend(
+            &backend,
+            vol.uuid,
+            spec.fsck_credentials(),
+            clock.now(),
+            &[],
+        ));
+        let snap0 = Snap {
+            objects: bucket
+                .image()
+                .objects()
+                .map(|(k, v)| (k.to_owned(), v.to_vec()))
+                .collect(),
+            ops: Vec::new(),
+        };
+        bad.extend(inv::tip_not_lost(&snap0, prog.published));
+        if prog.published > 0 && !snap0.commits().contains_key(&prog.published) {
+            bad.push(format!(
+                "the published commit {} is not in the bucket (below the published tip)",
+                prog.published
+            ));
+        }
+        let tip0 = snap0.commits().keys().next_back().copied().unwrap_or(0);
+        // Destroy local: the volume directory (journal, state, cache), with
+        // the credential kept outside it.
+        std::fs::remove_dir_all(&vol.voldir).map_err(|e| format!("destroy local: {e}"))?;
+        // Import, in a child when a point of the import is armed.
+        let imp1 = dir.join("imp1");
+        let mut imp_spec = spec.clone();
+        imp_spec.kind = Kind::Import;
+        imp_spec.imp_dir = imp1.clone();
+        imp_spec.counts = dir.join("counts-import");
+        let host = bucket.host("importer");
+        let arm_here = |k: Kind| p.arm.as_ref().filter(|a| a.kind == k);
+        if p.calibrate || arm_here(Kind::Import).is_some() {
+            let crash = arm_here(Kind::Import).map(|a| format!("{}:{}", a.point, a.hit));
+            match spawn_child(&imp_spec, dir, "import", crash.as_deref())? {
+                ChildEnd::Fired => {
+                    let a = arm_here(Kind::Import).expect("armed");
+                    let mut t = self.tally.lock().expect("tally");
+                    *t.fired.entry(a.point.clone()).or_default() += 1;
+                    t.kills_point += 1;
+                    drop(t);
+                    // The leftover scratch is the import's to clean up.
+                }
+                ChildEnd::SelfKilled(_) => return Err("an import child killed itself".into()),
+                ChildEnd::Exited(c) => {
+                    self.learn(Kind::Import, &c);
+                    let _ = std::fs::remove_dir_all(&imp1);
+                }
+            }
+        }
+        let mut forced = false;
+        let imported = match do_import(&spec, &host, &imp1, false) {
+            Ok(i) => i,
+            Err(e) => {
+                let first = e.to_string();
+                forced = true;
+                do_import(&spec, &host, &imp1, true)
+                    .map_err(|e2| format!("the import failed: {e2} (without force: {first})"))?
+            }
+        };
+        if forced {
+            self.tally.lock().expect("tally").forced_imports += 1;
+        }
+        let ivol_parent = imp1.clone();
+        let ivol_builder = || {
+            let b = VolumeBuilder::new(&ivol_parent)
+                .mode(spec.mode)
+                .chunk_size(spec.cs)
+                .size_bytes(plan::SIZE)
+                .small_journal(4);
+            if spec.passphrase {
+                b.passphrase(PASSPHRASE)
+            } else {
+                b
+            }
+        };
+        let _ = ivol_builder;
+        // A check child (the attach of an imported volume) when armed there.
+        if p.calibrate || arm_here(Kind::Check).is_some() {
+            let mut cs = spec.clone();
+            cs.kind = Kind::Check;
+            cs.voldir = imported.dir.clone();
+            cs.counts = dir.join("counts-check");
+            let crash = arm_here(Kind::Check).map(|a| format!("{}:{}", a.point, a.hit));
+            match spawn_child(&cs, dir, "check", crash.as_deref())? {
+                ChildEnd::Fired => {
+                    let a = arm_here(Kind::Check).expect("armed");
+                    let mut t = self.tally.lock().expect("tally");
+                    *t.fired.entry(a.point.clone()).or_default() += 1;
+                    t.kills_point += 1;
+                }
+                ChildEnd::SelfKilled(_) => return Err("a check child killed itself".into()),
+                ChildEnd::Exited(c) => self.learn(Kind::Check, &c),
+            }
+        }
+        // The attach and the device compare, in process.
+        let mut ispec = spec.clone();
+        ispec.voldir = imported.dir.clone();
+        let (a, stolen) = attach_tenure(&ispec, &imported.dir, &host, LeaseMode::Normal, &|_| {});
+        if stolen {
+            self.tally.lock().expect("tally").steals += 1;
+        }
+        let ops = plan::plan(spec.seed, spec.cs);
+        let mut d = Driver::new(&a.stack).expect("driver");
+        let device = d
+            .read_all(plan::SIZE)
+            .map_err(|e| format!("read the device: {e:?}"))?;
+        // The tip's cut_seq: the newest FULL or DELTA at or below the tip the
+        // import read.
+        let meta = a.stack.crypto.meta().clone();
+        let mut cut = None;
+        for (seq, bytes) in snap0.commits().into_iter().filter(|(s, _)| *s <= tip0) {
+            match meta.open_commit(CommitSeq(seq), bytes) {
+                Ok(Commit::Full(f)) => {
+                    cut = Some(cut.map_or(f.cut_seq.0, |c: u64| c.max(f.cut_seq.0)))
+                }
+                Ok(Commit::Delta(dl)) => {
+                    cut = Some(cut.map_or(dl.cut_seq.0, |c: u64| c.max(dl.cut_seq.0)))
+                }
+                Ok(_) => {}
+                Err(e) => bad.push(format!("commit {seq} does not open: {e}")),
+            }
+        }
+        let cut = cut.unwrap_or(0);
+        // Prefix-consistency at the cut: the ops with write_seq <= cut, and
+        // the one in flight at the kill when it could be among them.
+        let k0 = prog.seq_of.iter().take_while(|s| **s <= cut).count();
+        let mut allowed = vec![k0];
+        if prog.in_flight() && prog.seq_of.last().is_none_or(|l| cut > *l) {
+            allowed.push(k0 + 1);
+        }
+        let mut matched = None;
+        for k in &allowed {
+            if plan::state_after(&ops, (*k).min(ops.len())) == device {
+                matched = Some(*k);
+                break;
+            }
+        }
+        if matched.is_none() {
+            let first =
+                (0..=prog.begun.min(ops.len())).find(|k| plan::state_after(&ops, *k) == device);
+            bad.push(format!(
+                "prefix-consistency: the device is not the oracle after {allowed:?} ops (cut_seq {cut}, {} ops done, {} begun, first matching prefix {first:?})",
+                prog.done(),
+                prog.begun,
+            ));
+        }
+        // Contiguity of the prefix-writer's records.
+        let (m, log_bad) = plan::log_prefix(&device, spec.seed);
+        bad.extend(log_bad);
+        if let Some(k) = matched {
+            let want = plan::appended_after(&ops, k.min(ops.len()));
+            if m != want {
+                bad.push(format!(
+                    "contiguity: {m} records on the device, {want} appended by the matched prefix"
+                ));
+            }
+        }
+        if p.prov == Prov::None {
+            bad.extend(inv::no_silent_heal(&a, "the imported tenure"));
+        }
+        drop(d);
+        let body = wire_k::detach_release(a);
+        if !matches!(body, DetachBody::Released { .. }) {
+            bad.push(format!(
+                "the detach of the imported volume did not release: {body:?}"
+            ));
+        }
+        // A second import of the same bucket reads identically.
+        let imp2 = dir.join("imp2");
+        let imported2 = do_import(&spec, &host, &imp2, false)
+            .map_err(|e| format!("the second import failed: {e}"))?;
+        let mut spec2 = spec.clone();
+        spec2.voldir = imported2.dir.clone();
+        let (a2, _) = attach_tenure(&spec2, &imported2.dir, &host, LeaseMode::Normal, &|_| {});
+        let mut d2 = Driver::new(&a2.stack).expect("driver");
+        let device2 = d2
+            .read_all(plan::SIZE)
+            .map_err(|e| format!("read the second device: {e:?}"))?;
+        if device2 != device {
+            bad.push("a second import reads a different device".to_owned());
+        }
+        drop(d2);
+        let body2 = wire_k::detach_release(a2);
+        if !matches!(body2, DetachBody::Released { .. }) {
+            bad.push(format!("the second import did not release: {body2:?}"));
+        }
+        // The bucket at the end: fsck deep, the chain.
+        bad.extend(inv::fsck_backend(
+            &backend,
+            vol.uuid,
+            spec.fsck_credentials(),
+            clock.now(),
+            &[],
+        ));
+        let end = Snap {
+            objects: bucket
+                .image()
+                .objects()
+                .map(|(k, v)| (k.to_owned(), v.to_vec()))
+                .collect(),
+            ops: Vec::new(),
+        };
+        bad.extend(inv::chain_with(&end, &meta, false));
+        Ok(())
+    }
+}
+
+fn scratch_root(tag: &str) -> (Scratch, PathBuf) {
+    let s = Scratch::new(tag);
+    let p = s.path().to_path_buf();
+    (s, p)
+}
+
+#[test]
+fn x1_exempt_list_is_registered() {
+    let points = list_crashpoints();
+    let set: BTreeSet<&str> = points.iter().map(String::as_str).collect();
+    for (p, why) in EXEMPT {
+        assert!(set.contains(p), "exempt point {p} is not registered");
+        assert!(!why.is_empty(), "exempt point {p} has no reason");
+        assert!(!provoked(p), "{p} is a provoked point");
+    }
+    for p in PROVOKED_REPAIR.iter().chain(PROVOKED_LOST.iter()) {
+        assert!(set.contains(p), "the run-A point {p} is not registered");
+    }
+}
+
+// ------------------------------------------------------ the cell driver
+
+impl Cell {
+    fn new(root: PathBuf, points: Vec<String>) -> Self {
+        Self {
+            root,
+            tally: Mutex::new(Tally::default()),
+            points,
+            base_seed: env_u64("LUNIX_EXIT2_SEED_BASE", 0),
+        }
+    }
+
+    /// The points an unprovoked iteration may be armed at: registered, not
+    /// exempt, not one of the eight.
+    fn drawable(&self) -> Vec<&str> {
+        self.points
+            .iter()
+            .map(String::as_str)
+            .filter(|p| !provoked(p) && !exempt(p))
+            .collect()
+    }
+
+    /// An arm at `point`: a phase kind that reached it in the calibration (any
+    /// of work and attach when none did) and a hit up to the most seen.
+    fn arm_at(&self, rng: &mut TestRng, point: &str) -> Arm {
+        let t = self.tally.lock().expect("tally");
+        let seen: Vec<(Kind, u64)> = [Kind::Work, Kind::Attach, Kind::Import, Kind::Check]
+            .into_iter()
+            .filter_map(|k| t.learned.get(&(point.to_owned(), k)).map(|n| (k, *n)))
+            .collect();
+        let (kind, max) = if seen.is_empty() {
+            let k = if rng.below(2) == 0 {
+                Kind::Work
+            } else {
+                Kind::Attach
+            };
+            (k, 1)
+        } else {
+            seen[usize::try_from(rng.below(seen.len() as u64)).expect("pick")]
+        };
+        Arm {
+            point: point.to_owned(),
+            hit: 1 + rng.below(max.min(6)),
+            kind,
+            nth: usize::try_from(rng.below(3)).expect("nth"),
+        }
+    }
+
+    fn arm_for_provoked(&self, q: u64, want: Option<&str>) -> (Prov, Arm) {
+        let (prov, list): (Prov, &[&str]) = if q.is_multiple_of(2) {
+            (Prov::Repair, &PROVOKED_REPAIR)
+        } else {
+            (Prov::Lost, &PROVOKED_LOST)
+        };
+        let point = want.map_or_else(
+            || list[usize::try_from(q / 2).expect("q") % list.len()],
+            |w| {
+                list.iter()
+                    .copied()
+                    .find(|p| *p == w)
+                    .expect("a provoked point")
+            },
+        );
+        (
+            prov,
+            Arm {
+                point: point.to_owned(),
+                hit: 1,
+                kind: Kind::Attach,
+                nth: 0,
+            },
+        )
+    }
+
+    /// Runs `plans` on `jobs` threads; failures go to the tally.
+    fn run_stage(&self, plans: Vec<Plan>, jobs: usize) {
+        let next = AtomicUsize::new(0);
+        let plans = &plans;
+        std::thread::scope(|sc| {
+            for _ in 0..jobs.max(1) {
+                sc.spawn(|| loop {
+                    let i = next.fetch_add(1, Ordering::SeqCst);
+                    let Some(p) = plans.get(i) else { break };
+                    let t0 = Instant::now();
+                    let r = self.iterate(p);
+                    let mut t = self.tally.lock().expect("tally");
+                    t.iterations += 1;
+                    if p.prov != Prov::None {
+                        t.provoked_iterations += 1;
+                    }
+                    let what = describe(p);
+                    match r {
+                        Ok(o) if o.violations.is_empty() => {
+                            println!("x1-a ok   {what} ({:.1} s)", t0.elapsed().as_secs_f64());
+                        }
+                        Ok(o) => {
+                            let m = format!("{what}: {}", o.violations.join("; "));
+                            println!("x1-a RED  {m}");
+                            t.failures.push(m);
+                        }
+                        Err(e) => {
+                            let m = format!("{what}: {e}");
+                            println!("x1-a RED  {m}");
+                            t.failures.push(m);
+                        }
+                    }
+                });
+            }
+        });
+    }
+
+    fn deficient(&self) -> Vec<String> {
+        let t = self.tally.lock().expect("tally");
+        let mut v = Vec::new();
+        for p in &self.points {
+            if exempt(p) {
+                continue;
+            }
+            let n = if provoked(p) {
+                t.fired_provoked.get(p).copied().unwrap_or(0)
+            } else {
+                t.fired.get(p).copied().unwrap_or(0)
+            };
+            if n < 3 {
+                v.push(p.clone());
+            }
+        }
+        v
+    }
+}
+
+fn describe(p: &Plan) -> String {
+    let arm = p.arm.as_ref().map_or_else(
+        || "unarmed".to_owned(),
+        |a| format!("arm {}:{} {} #{}", a.point, a.hit, a.kind.name(), a.nth),
+    );
+    format!(
+        "iteration {} seed {} {} cs {} prov {:?} {} ops {} restarts {} load {} partition {}",
+        p.n,
+        p.seed,
+        mode_name(p.mode),
+        p.cs,
+        p.prov,
+        arm,
+        p.n_ops,
+        p.restarts,
+        p.under_load,
+        p.partition,
+    )
+}
+
+/// The cell: calibration, the base iterations, the top-up, the table.
+#[test]
+fn x1_a_cell() {
+    let t0 = Instant::now();
+    let points = list_crashpoints();
+    let (_scratch, root) = scratch_root("x1a");
+    let cell = Cell::new(root, points.clone());
+    let jobs =
+        usize::try_from(env_u64("LUNIX_EXIT2_JOBS", if full() { 4 } else { 2 })).expect("jobs");
+    let base: u64 = env_u64("LUNIX_EXIT2_ITERS", if full() { 600 } else { 12 });
+    let calib: u64 = env_u64("LUNIX_EXIT2_CALIB", if full() { 12 } else { 6 });
+    let prov_every: u64 = 20;
+    let smoke_prov: u64 = env_u64("LUNIX_EXIT2_PROV", if full() { 0 } else { 1 });
+    // Stage 1: calibration, unarmed, every child run: it learns
+    // which phase reaches which point and how often.
+    let calibration: Vec<Plan> = (0..calib)
+        .map(|n| cell.plan_for(n, true, Prov::None, None))
+        .collect();
+    cell.run_stage(calibration, jobs);
+    // Stage 2: the base iterations.
+    let mut rng = TestRng::new(0x5eed_0001 ^ cell.base_seed);
+    let drawable: Vec<String> = cell.drawable().into_iter().map(str::to_owned).collect();
+    assert!(!drawable.is_empty(), "no point to draw");
+    let mut plans = Vec::new();
+    let mut q = 0u64;
+    for n in calib..base {
+        if full() && n % prov_every == 7 {
+            let (prov, arm) = cell.arm_for_provoked(q, None);
+            q += 1;
+            plans.push(cell.plan_for(n, false, prov, Some(arm)));
+        } else {
+            let point = &drawable[usize::try_from(rng.below(drawable.len() as u64)).expect("draw")];
+            let arm = cell.arm_at(&mut rng, point);
+            plans.push(cell.plan_for(n, false, Prov::None, Some(arm)));
+        }
+    }
+    // The smoke's provoked iterations.
+    for k in 0..smoke_prov {
+        // Odd indexes: the lost-list kind first (the repair's takes minutes).
+        let (prov, arm) = cell.arm_for_provoked(1 + 2 * k, None);
+        plans.push(cell.plan_for(base + k, false, prov, Some(arm)));
+    }
+    cell.run_stage(plans, jobs);
+    // Stage 3: the top-up, in the gate only.
+    let mut next_n = base + smoke_prov;
+    let mut rounds = 0;
+    if full() {
+        loop {
+            let need = cell.deficient();
+            if need.is_empty() || rounds >= 12 {
+                break;
+            }
+            rounds += 1;
+            let mut plans = Vec::new();
+            for point in &need {
+                let plan = if provoked(point) {
+                    let (prov, arm) = cell.arm_for_provoked(
+                        if PROVOKED_REPAIR.contains(&point.as_str()) {
+                            0
+                        } else {
+                            1
+                        },
+                        Some(point),
+                    );
+                    cell.plan_for(next_n, false, prov, Some(arm))
+                } else {
+                    let arm = cell.arm_at(&mut rng, point);
+                    cell.plan_for(next_n, false, Prov::None, Some(arm))
+                };
+                next_n += 1;
+                plans.push(plan);
+            }
+            cell.run_stage(plans, jobs);
+        }
+    }
+    let t = cell.tally.lock().expect("tally");
+    println!("x1-a iterations: {} (base {base}, provoked {}, calibration {calib}, top-up rounds {rounds})", t.iterations, t.provoked_iterations);
+    println!(
+        "x1-a kills: {} at a crash point, {} by the child itself; steals {}, forced imports {}",
+        t.kills_point, t.kills_self, t.steals, t.forced_imports
+    );
+    println!("x1-a points ({}):", points.len());
+    for p in &points {
+        let reason = EXEMPT.iter().find(|(e, _)| e == p).map(|(_, r)| *r);
+        println!(
+            "  {p:<44} killed {:>3}  provoked {:>3}{}",
+            t.fired.get(p).copied().unwrap_or(0),
+            t.fired_provoked.get(p).copied().unwrap_or(0),
+            reason.map_or(String::new(), |r| format!("  exempt: {r}")),
+        );
+    }
+    println!("x1-a learned (point, phase kind, most hits a phase saw):");
+    for ((point, kind), n) in &t.learned {
+        println!("  learned {point} {} {n}", kind.name());
+    }
+    println!("x1-a wall time {:.0} s", t0.elapsed().as_secs_f64());
+    let failures = t.failures.clone();
+    let iterations = t.iterations;
+    drop(t);
+    assert!(
+        failures.is_empty(),
+        "{} red iteration(s):\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+    // Every planned iteration ran: the base, the provoked ones and the top-up
+    // (`next_n` counts them all).
+    assert_eq!(iterations, next_n, "the iteration count");
+    if full() {
+        let need = cell.deficient();
+        assert!(
+            need.is_empty(),
+            "points below three hits after the top-up (reach them or list them as exempt with a reason): {need:?}"
+        );
+    }
+}
+
+// ------------------------------------------------- negative controls (4.1)
+
+fn red(r: &Result<Outcome, String>) -> bool {
+    match r {
+        Ok(o) => !o.violations.is_empty(),
+        Err(_) => true,
+    }
+}
+
+fn text(r: &Result<Outcome, String>) -> String {
+    match r {
+        Ok(o) => o.violations.join("; "),
+        Err(e) => e.clone(),
+    }
+}
+
+/// The crash phases of a calm iteration (graceful ends), for a control to
+/// damage before the checks.
+fn calm(tag: &str) -> (Scratch, Cell, Plan, PathBuf, Phased) {
+    let (scratch, root) = scratch_root(tag);
+    let cell = Cell::new(root.clone(), Vec::new());
+    let mut p = cell.plan_for(1, true, Prov::None, None);
+    p.graceful = true;
+    let dir = root.join("it");
+    std::fs::create_dir_all(&dir).expect("dir");
+    let ph = cell.phases(&p, &dir).expect("the phases");
+    (scratch, cell, p, dir, ph)
+}
+
+fn keys_of(bucket: &DirBucket) -> Vec<String> {
+    bucket
+        .image()
+        .objects()
+        .map(|(k, _)| k.to_owned())
+        .collect()
+}
+
+/// The positive control: the same calm iteration, undamaged, is green.
+#[test]
+fn control_a_calm_iteration_is_green() {
+    let (_s, cell, p, dir, ph) = calm("x1-n0");
+    let r = cell.post_checks(&p, &dir, &ph.vol, &ph.specs, &ph.prog, false);
+    assert!(!red(&r), "{}", text(&r));
+    assert!(
+        ph.prog.published > 0,
+        "the calm phases published nothing: {:?}",
+        ph.prog
+    );
+}
+
+/// A deliberately lost commit (the published tip removed behind the bucket's
+/// back) turns the cell red.
+#[test]
+fn control_a_lost_commit_turns_the_cell_red() {
+    let (_s, cell, p, dir, ph) = calm("x1-n1");
+    let bucket = DirBucket::open(&ph.specs[0].bucket);
+    let tip = keys_of(&bucket)
+        .into_iter()
+        .find(|k| k.ends_with(&lunix_format::paths::commit(CommitSeq(ph.prog.published))))
+        .expect("the published commit");
+    let before = keys_of(&bucket).len();
+    bucket.tamper_delete(&tip);
+    let after = keys_of(&DirBucket::open(&ph.specs[0].bucket)).len();
+    assert_eq!(after + 1, before, "the tamper removed {tip}");
+    let r = cell.post_checks(&p, &dir, &ph.vol, &ph.specs, &ph.prog, false);
+    assert!(red(&r), "the cell stayed green with the tip commit lost");
+    assert!(text(&r).contains("published commit"), "{}", text(&r));
+}
+
+/// An object the chain names removed with no DELETE of the system's own (an
+/// unlogged removal) turns the cell red: `fsck --bucket --deep` names it.
+#[test]
+fn control_an_unlogged_removal_turns_the_cell_red() {
+    let (_s, cell, p, dir, ph) = calm("x1-n2");
+    let bucket = DirBucket::open(&ph.specs[0].bucket);
+    // Every segment: the ones the chain names are among them.
+    let segs: Vec<String> = keys_of(&bucket)
+        .into_iter()
+        .filter(|k| lunixd::testsupport::KeyKind::of(k) == lunixd::testsupport::KeyKind::Segments)
+        .collect();
+    assert!(!segs.is_empty(), "the calm phases published no segment");
+    for seg in &segs {
+        bucket.tamper_delete(seg);
+    }
+    let r = cell.post_checks(&p, &dir, &ph.vol, &ph.specs, &ph.prog, false);
+    assert!(
+        red(&r),
+        "the cell stayed green with a referenced segment removed"
+    );
+    assert!(text(&r).contains("fsck"), "{}", text(&r));
+}
+
+/// With the repair disabled (a hook that fails `sync.repair.before_put`) a
+/// scripted "landed DELETE plus a later reference" iteration is red: the
+/// object never comes back.
+#[test]
+fn control_the_repair_disabled_turns_a_scripted_iteration_red() {
+    let (_scratch, root) = scratch_root("x1-n3");
+    let cell = Cell::new(root, Vec::new());
+    let mut p = cell.plan_for(2, false, Prov::Repair, None);
+    p.no_repair = true;
+    p.wait_s = 45;
+    let r = cell.iterate(&p);
+    assert!(red(&r), "the cell stayed green with the repair disabled");
+    assert!(text(&r).contains("timed out"), "{}", text(&r));
+}
+
+/// An oracle that is a few ops short (the ops the cut covers, forgotten) is
+/// not the device the import reads: prefix-consistency turns the cell red.
+#[test]
+fn control_a_wrong_prefix_turns_the_cell_red() {
+    let (_s, cell, p, dir, ph) = calm("x1-n4");
+    let mut prog = ph.prog.clone();
+    let n = prog.seq_of.len();
+    assert!(n > 20, "the calm phases ran {n} ops");
+    prog.seq_of.truncate(n - 8);
+    let r = cell.post_checks(&p, &dir, &ph.vol, &ph.specs, &prog, false);
+    assert!(red(&r), "the cell stayed green with a wrong oracle prefix");
+    assert!(text(&r).contains("prefix-consistency"), "{}", text(&r));
+}
+
+/// A hole in the prefix-writer's records (record 3 missing, 4 present) and a
+/// record past the end are both seen; an intact log is not.
+#[test]
+fn control_a_hole_in_the_log_is_seen() {
+    let seed = 9;
+    let mut dev = vec![0u8; usize::try_from(plan::SIZE).expect("size")];
+    let at = |k: u64| usize::try_from(plan::LOG_START + k * plan::BLOCK).expect("at");
+    for k in 0..5u64 {
+        dev[at(k)..at(k) + 4096].copy_from_slice(&plan::record(k, seed));
+    }
+    let (m, bad) = plan::log_prefix(&dev, seed);
+    assert_eq!((m, bad.len()), (5, 0), "an intact log: {bad:?}");
+    dev[at(3)..at(3) + 4096].fill(0);
+    let (m, bad) = plan::log_prefix(&dev, seed);
+    assert_eq!(m, 3, "the records end at the hole");
+    assert!(!bad.is_empty(), "record 4 stands past the hole: {bad:?}");
+    // A flipped byte inside a record ends the prefix there too.
+    let mut dev2 = dev.clone();
+    dev2[at(3)..at(3) + 4096].copy_from_slice(&plan::record(3, seed));
+    dev2[at(1) + 100] ^= 1;
+    let (m, bad) = plan::log_prefix(&dev2, seed);
+    assert_eq!(m, 1);
+    assert!(!bad.is_empty(), "{bad:?}");
+}

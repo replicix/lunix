@@ -130,6 +130,12 @@ LUNIX_STACK_REQUIRE_FSCK=1 cargo test -j "$jobs" --release -p lunixd --features 
 step "lunixd with crashpoints: a write after a kill between C6 and C9 and the recovery does not stall (milestone jcut)"
 cargo test -j "$jobs" --release -p lunixd --features testsupport,crashpoints --test stack_ring_recover
 
+step "lunixd exit2 X1-A (M17): the kill-and-import cell in process at smoke settings, with its negative controls (the gate's counts are LUNIX_EXIT2_FULL=1, run once, never in CI)"
+# Child processes of the test binary are killed at crash points over a bucket
+# that lives in a directory; the cell needs the crashpoints build of lunixd
+# (`--list-crashpoints`) next to it.
+cargo test -j "$jobs" --release -p lunixd --features testsupport,crashpoints --test exit2_x1
+
 step "lunixd stack_pgrace: one short cell of the reader-racing-delete stress (milestone pgrace; revalidation under the short grace on the real store, review S3)"
 # A segment goes about 6 s after a read took its hint at the earliest, so the
 # cell needs 40 s of load to see read_revalidated > 0 (the test asserts it).

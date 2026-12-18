@@ -116,6 +116,12 @@ pub fn commit_writers(ops: &[OpRecord]) -> BTreeMap<u64, Vec<(String, u64)>> {
 /// decrease, each slot has exactly one writer in the log, and each epoch has
 /// one EPOCH commit at most.
 pub fn chain(snap: &Snap, meta: &MetaSuite) -> Vec<String> {
+    chain_with(snap, meta, true)
+}
+
+/// As [`chain`]; `check_writers` false skips the one-writer-per-slot check, for
+/// a bucket whose op log did not survive (the X1-A cell's killed processes).
+pub fn chain_with(snap: &Snap, meta: &MetaSuite, check_writers: bool) -> Vec<String> {
     CHECKS.fetch_add(1, Ordering::SeqCst);
     let mut bad = Vec::new();
     let commits = snap.commits();
@@ -159,6 +165,9 @@ pub fn chain(snap: &Snap, meta: &MetaSuite) -> Vec<String> {
             Err(e) => bad.push(format!("slot {seq} does not authenticate: {e}")),
         }
         prev = Some(bytes);
+        if !check_writers {
+            continue;
+        }
         match writers.get(&seq).map_or(0, Vec::len) {
             1 => {}
             0 => bad.push(format!(
@@ -236,7 +245,6 @@ pub fn fsck(w: &World, bucket: &TestBucket) -> Vec<String> {
 /// `expected` must all be reported (the check sees the damage) and are the only
 /// errors allowed.
 pub fn fsck_expect(w: &World, bucket: &TestBucket, expected: &[&str]) -> Vec<String> {
-    CHECKS.fetch_add(1, Ordering::SeqCst);
     let host = bucket.host(super::world::OBSERVER);
     let clock = w.two.clock();
     let backend = host
@@ -253,13 +261,26 @@ pub fn fsck_expect(w: &World, bucket: &TestBucket, expected: &[&str]) -> Vec<Str
             passphrase: None,
         },
     };
+    fsck_backend(&backend, w.tv.uuid, creds, clock.now(), expected)
+}
+
+/// `fsck --bucket --deep` through `backend` (a client of the bucket), as
+/// [`fsck_expect`]: the part that needs no [`World`].
+pub fn fsck_backend(
+    backend: &lunix_s3::Backend,
+    volume: lunix_format::VolumeUuid,
+    creds: Credentials,
+    now: lunix_format::TimeMs,
+    expected: &[&str],
+) -> Vec<String> {
+    CHECKS.fetch_add(1, Ordering::SeqCst);
     let opts = BucketOptions {
         deep: true,
         credentials: creds,
-        now: Some(clock.now()),
+        now: Some(now),
         ..BucketOptions::default()
     };
-    let report = lunix_fsck::check_bucket(&backend, w.tv.uuid, &opts);
+    let report = lunix_fsck::check_bucket(backend, volume, &opts);
     let mut bad: Vec<String> = report
         .findings
         .iter()
