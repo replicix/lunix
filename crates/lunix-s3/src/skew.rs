@@ -97,11 +97,11 @@ impl TimeProbe {
 /// every other failure is the bucket not answering as asked.
 fn time_error(e: RawError) -> ServerTimeError {
     match e {
-        RawError::Config => ServerTimeError::Config,
+        // The signer or the request could not even be built: this process's
+        // own fault, which retrying will not mend.
+        RawError::Config | RawError::SigningKey | RawError::BadMethod => ServerTimeError::Config,
         RawError::NoDate | RawError::DateRange => ServerTimeError::NoDate,
-        RawError::SigningKey
-        | RawError::BadMethod
-        | RawError::Request(_)
+        RawError::Request(_)
         | RawError::Unreadable(_)
         | RawError::Status { .. }
         | RawError::TooManyUploads => ServerTimeError::Unreachable,
@@ -115,6 +115,9 @@ mod tests {
     #[test]
     fn each_raw_error_maps_by_variant() {
         assert_eq!(time_error(RawError::Config), ServerTimeError::Config);
+        // Local faults, not the bucket's silence: they must not retry for ever.
+        assert_eq!(time_error(RawError::SigningKey), ServerTimeError::Config);
+        assert_eq!(time_error(RawError::BadMethod), ServerTimeError::Config);
         assert_eq!(time_error(RawError::NoDate), ServerTimeError::NoDate);
         assert_eq!(time_error(RawError::DateRange), ServerTimeError::NoDate);
         // A text that merely mentions the header is not a missing date.

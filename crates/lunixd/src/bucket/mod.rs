@@ -352,22 +352,25 @@ impl BackendFactory for ConfigBackends {
         if tokio::runtime::Handle::try_current().is_ok() {
             return Err(RuntimeError::OnRuntimeThread.into());
         }
-        backend.server_time_ms().map_err(|e| match e {
-            ServerTimeError::Unreachable => FactoryError::Probe { id: id.to_owned() },
-            ServerTimeError::NoDate => FactoryError::ClockUnreadable {
-                id: id.to_owned(),
-                why: "the answer has no readable Date header",
-            },
-            ServerTimeError::Credentials => FactoryError::ClockUnreadable {
-                id: id.to_owned(),
-                why: "no credentials to sign the probe with",
-            },
-            // A client without a probe, or any later cause: the clock is not
-            // known, so the attach refuses (the safe side).
-            _ => FactoryError::ClockUnreadable {
-                id: id.to_owned(),
-                why: "the client cannot probe the clock",
-            },
-        })
+        backend.server_time_ms().map_err(|e| probe_error(id, e))
+    }
+}
+
+/// What a failed clock probe is to the attach. Only an unanswered request may
+/// come back; every other cause (no date, nothing to sign with, a client this
+/// process could not set up, a client without a probe) is a hard refusal that
+/// no retry mends, and a cause added later is one too.
+fn probe_error(id: &str, e: ServerTimeError) -> FactoryError {
+    let hard = |why| FactoryError::ClockUnreadable {
+        id: id.to_owned(),
+        why,
+    };
+    match e {
+        ServerTimeError::Unreachable => FactoryError::Probe { id: id.to_owned() },
+        ServerTimeError::NoDate => hard("the answer has no readable Date header"),
+        ServerTimeError::Credentials => hard("no credentials to sign the probe with"),
+        ServerTimeError::Config => hard("the probe's client could not be set up"),
+        // No probe, a runtime thread, or a cause added later.
+        _ => hard("the client cannot probe the clock"),
     }
 }

@@ -544,3 +544,28 @@ fn a_factory_without_a_doctor_refuses_the_add() {
     assert!(matches!(e, FactoryError::NoDoctor { .. }), "{e:?}");
     assert_eq!(e.ctl().code, ErrorCode::Internal);
 }
+
+/// M17 c3 S4: a probe that cannot be set up (the client build, the signer, the
+/// method) is a hard refusal with the clock code, never `Probe` (which the
+/// attach retries inside `--wait`); only an unanswered request is `Probe`.
+#[test]
+fn only_an_unanswered_probe_may_be_retried() {
+    use lunix_s3::ServerTimeError as E;
+    for (cause, retry) in [
+        (E::Unreachable, true),
+        (E::Config, false),
+        (E::NoDate, false),
+        (E::Credentials, false),
+        (E::NoProbe, false),
+        (E::OnRuntimeThread, false),
+    ] {
+        let e = super::probe_error("main", cause);
+        assert_eq!(matches!(e, FactoryError::Probe { .. }), retry, "{cause:?}");
+        let want = if retry {
+            ErrorCode::BucketUnreachable
+        } else {
+            ErrorCode::ClockSkew
+        };
+        assert_eq!(e.ctl().code, want, "{cause:?}");
+    }
+}

@@ -558,6 +558,27 @@ fn an_unreadable_bucket_clock_refuses_the_attach() {
     assert_eq!(w.bucket.ops().len(), before, "no request left");
 }
 
+/// M17 c3 S4: an unreadable clock is a hard refusal even when the attach may
+/// wait: it is not retried inside `--wait` (only an unanswered probe is).
+#[test]
+fn an_unreadable_bucket_clock_is_not_retried_within_the_wait() {
+    let w = world("c-noclock-wait", 0);
+    let mut a = request(&w, LeaseMode::Reclaim);
+    a.factory = Arc::new(NoClock(w.host.clone()));
+    a.wait = Some(Duration::from_secs(600));
+    let t0 = Instant::now();
+    let e = expect_err(attach_backend(a), "unreadable clock");
+    assert!(
+        matches!(e, AttachBackendError::ClockUnreadable { .. }),
+        "{e:?}"
+    );
+    assert!(
+        t0.elapsed() < Duration::from_secs(30),
+        "the refusal came at once, not after the wait: {:?}",
+        t0.elapsed()
+    );
+}
+
 // ------------------------------------------------- lease and bucket waits
 
 #[test]
