@@ -225,7 +225,8 @@ fn a_commit_replaced_below_the_marker_is_scanned() {
     let first = *all.first().expect("an old commit");
     let tip = *all.last().expect("a tip");
     let other = CommitStore::get(&store, tip).expect("another commit's bytes");
-    CommitStore::delete(&store, first, tip).expect("delete below the floor");
+    // Method syntax: `async_gc` greps the tree for the paths that delete commits.
+    store.delete(first, tip).expect("delete below the floor");
     assert_eq!(store.config_scan_mark().expect("read"), None);
     CommitStore::put(&store, first, &other).expect("refill");
     match scan_config(&store, &*codec, ConfigScanDamage::Refuse) {
