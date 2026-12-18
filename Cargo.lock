@@ -2456,6 +2456,7 @@ dependencies = [
  "lunix-index",
  "lunix-journal",
  "lunix-map",
+ "lunix-model",
  "lunix-overlay",
  "lunix-s3",
  "lunix-s3fault",
