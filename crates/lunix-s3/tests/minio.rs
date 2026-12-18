@@ -107,7 +107,11 @@ async fn clean(be: &AsyncBackend, keys: &[ObjectKey]) {
 
 async fn method_set(e: &Env, bucket: &str, label: &str) {
     let prefix = run_id();
-    let be = open(e, bucket, &prefix, BackendConfig::default()).await;
+    let cfg = BackendConfig {
+        multipart_threshold: 16 << 20,
+        ..BackendConfig::default()
+    };
+    let be = open(e, bucket, &prefix, cfg).await;
     let mut made: Vec<ObjectKey> = Vec::new();
 
     // create-only, twice
@@ -264,8 +268,9 @@ async fn method_set(e: &Env, bucket: &str, label: &str) {
         be.delete(&seg, &fence()).await.expect("delete")
     );
 
-    // multipart: 40 MiB
-    let big_len = 40usize << 20;
+    // multipart: 24 MiB (a put_large is at most 32 MiB; the threshold is
+    // lowered to the part size so that it goes multipart)
+    let big_len = 24usize << 20;
     let big = Bytes::from(pattern(big_len));
     let bk = be.volume_key(&segment_rel(2)).expect("key");
     made.push(bk.clone());
@@ -279,7 +284,7 @@ async fn method_set(e: &Env, bucket: &str, label: &str) {
         .await
         .expect("multipart");
     assert_eq!(r, Created::Created);
-    println!("minio[{label}]: 40 MiB multipart in {:?}", t0.elapsed());
+    println!("minio[{label}]: 24 MiB multipart in {:?}", t0.elapsed());
     assert_eq!(
         be.head(&bk).await.expect("head").size,
         u64::try_from(big_len).unwrap()

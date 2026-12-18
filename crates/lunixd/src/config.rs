@@ -246,9 +246,10 @@ const fn segment_worst_bytes(target: u64) -> u64 {
 }
 
 /// The largest object this host PUTs, the figure the grace floor is built on:
-/// twice the segment target, which [`SEGMENT_WORST_BYTES`] must stay under
-/// (checked at compile time); packs, runs and commits are smaller.
-pub const MAX_PUT_BYTES: u64 = 2 * lunix_store::SEGMENT_TARGET;
+/// the client's own upload bound (one constant, so the floor and the bound
+/// cannot drift), which [`SEGMENT_WORST_BYTES`] must stay under (checked at
+/// compile time); packs, runs and commits are smaller.
+pub use lunix_s3::MAX_PUT_BYTES;
 
 const _: () = assert!(
     SEGMENT_WORST_BYTES <= MAX_PUT_BYTES,
