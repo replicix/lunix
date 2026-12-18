@@ -1835,4 +1835,11 @@ paths = [
   # grant 12: run bfix2, wait for the arm before detach in older daemon tests
   "crates/lunixd/tests/wire_k/**",
   "crates/lunixd/tests/attach_backend.rs",
+  # grant 13: run c2, typed doctor errors, explicit credential chain, typed lazy-index refusal
+  "crates/lunix-s3/src/doctor/raw.rs",
+  "crates/lunix-s3/tests/doctor_*.rs",
+  "crates/lunixd/tests/clock_probe.rs",
+  "crates/lunix-engine/src/gc.rs",
+  "crates/lunix-engine/tests/gc_*.rs",
+  "crates/lunix-iface/src/error.rs",
 ]
