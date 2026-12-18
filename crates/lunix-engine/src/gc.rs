@@ -86,9 +86,7 @@ impl Inner {
     fn index_whole(&self) -> Result<()> {
         match self.index.mode() {
             IndexMode::Complete => Ok(()),
-            IndexMode::Lazy => Err(Error::Refused {
-                why: "the index is lazy: gc waits until it is whole",
-            }),
+            IndexMode::Lazy => Err(Error::IndexLazy),
         }
     }
 

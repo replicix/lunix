@@ -910,7 +910,7 @@ fn gc_refuses_while_lazy() {
     .expect("open");
     for dry in [false, true] {
         let e = GcControl::run_pass(&o.engine, dry).expect_err("refused while lazy");
-        assert_eq!(e.kind(), ErrorKind::Refused, "dry_run={dry}: {e}");
+        assert_eq!(e.kind(), ErrorKind::IndexLazy, "dry_run={dry}: {e}");
     }
     assert!(GcControl::run_urgent(&o.engine, 1 << 20).is_err());
     assert_eq!(

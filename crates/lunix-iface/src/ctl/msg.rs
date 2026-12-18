@@ -519,6 +519,9 @@ pub enum ErrorCode {
     Invalid,
     /// A host I/O error (exit 1).
     Io,
+    /// A `gc` on a volume whose index is still loading (an import's warm-up):
+    /// ask again later (exit 3, as for `busy`).
+    IndexLazy,
     /// The request is well formed but this release does not do it; the
     /// message says what to do instead (exit 2).
     Unsupported,
@@ -558,7 +561,7 @@ impl ErrorCode {
     /// `bucket_unreachable` 8, `lease_held` 9, `still_running` 11.
     pub fn exit_code(self) -> u8 {
         match self {
-            Self::Busy => 3,
+            Self::Busy | Self::IndexLazy => 3,
             Self::NotFound => 4,
             Self::NoSpace => 5,
             Self::Downgrade

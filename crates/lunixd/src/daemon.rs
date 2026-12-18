@@ -196,17 +196,15 @@ pub(crate) fn attach_error_code(a: &AttachError) -> ErrorCode {
     }
 }
 
-/// The engine's refusal of a pass while the index is lazy (its `why`). Only
-/// this refusal is a retry-later case: the other refusals of the collector
-/// (an abandoned pass, a safety rule) are not, and stay `io`.
-const GC_INDEX_LAZY: &str = "the index is lazy";
-
-/// The control error of a failed pass on request.
+/// The control error of a failed pass on request. Only the engine's typed
+/// lazy-index refusal is a retry-later case (`index_lazy`): the other refusals
+/// of the collector (an abandoned pass, a safety rule) are not, and stay `io`.
 fn gc_error(e: &lunix_iface::Error) -> CtlError {
     match e {
-        lunix_iface::Error::Refused { why } if why.starts_with(GC_INDEX_LAZY) => {
-            err(ErrorCode::Busy, "gc: the index is still loading, ask again")
-        }
+        lunix_iface::Error::IndexLazy => err(
+            ErrorCode::IndexLazy,
+            "gc: the index is still loading, ask again",
+        ),
         _ => err(store_code(e.kind()), format!("gc: {e}")),
     }
 }
@@ -2909,12 +2907,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn gc_on_a_lazy_index_answers_busy_other_refusals_stay_io() {
-        let lazy = lunix_iface::Error::Refused {
-            why: "the index is lazy: gc waits until it is whole",
-        };
-        let e = gc_error(&lazy);
-        assert_eq!(e.code, ErrorCode::Busy, "{e:?}");
+    fn gc_on_a_lazy_index_answers_index_lazy_other_refusals_stay_io() {
+        let e = gc_error(&lunix_iface::Error::IndexLazy);
+        assert_eq!(e.code, ErrorCode::IndexLazy, "{e:?}");
         assert!(
             e.message.contains("index is still loading, ask again"),
             "{e:?}"
@@ -2923,6 +2918,11 @@ mod tests {
             why: "the requested gc pass was abandoned (see the log)",
         };
         assert_eq!(gc_error(&other).code, ErrorCode::Io);
+        // The old text on a plain refusal is not the typed case.
+        let text_only = lunix_iface::Error::Refused {
+            why: "the index is lazy: gc waits until it is whole",
+        };
+        assert_eq!(gc_error(&text_only).code, ErrorCode::Io);
     }
 
     #[test]

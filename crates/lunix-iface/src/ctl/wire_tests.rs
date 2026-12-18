@@ -3,7 +3,7 @@
 use super::*;
 use crate::stats::EngineStats;
 
-const NEW_CODES: [(ErrorCode, &str, u8); 7] = [
+const NEW_CODES: [(ErrorCode, &str, u8); 8] = [
     (ErrorCode::Unsupported, "unsupported", 2),
     (ErrorCode::BucketUnreachable, "bucket_unreachable", 8),
     (ErrorCode::LeaseHeld, "lease_held", 9),
@@ -11,6 +11,7 @@ const NEW_CODES: [(ErrorCode, &str, u8); 7] = [
     (ErrorCode::EpochBelowPin, "epoch_below_pin", 6),
     (ErrorCode::BackendNotConfigured, "backend_not_configured", 2),
     (ErrorCode::ClockSkew, "clock_skew", 2),
+    (ErrorCode::IndexLazy, "index_lazy", 3),
 ];
 
 #[test]

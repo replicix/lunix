@@ -136,8 +136,8 @@ Notes on single calls:
   `invalid` on a volume with no backend or with a live-added backend that has
   no half yet, and `busy` while the half is not adopted yet or a scan on request
   is already waiting. A `gc` on a volume whose index is still lazy is refused by
-  the collector ("the index is lazy: gc waits until it is whole"); the answer
-  code is `io`.
+  the engine with its own typed error ("the index is lazy: gc waits until it is
+  whole"); the answer code is `index_lazy`.
 - `gc` with `dry_run` on a volume with a backend is `unsupported`.
 - `gc` on a volume that is not attached is `invalid`; a second pass on request
   on one volume while one runs is `busy`.
@@ -221,6 +221,7 @@ is shutting down").
 | code | exit | when |
 |---|---|---|
 | `busy` | 3 | the slot is taken, an add or detach is running, a quiesce or exit is running, the volume `LOCK` is busy, a stuck engine of an abandoned attach round still holds the volume (typed `busy.kind` `stuck_engine`), a wait ended by shutdown |
+| `index_lazy` | 3 | a `gc` on a volume whose index is still loading (an import's warm-up): ask again later |
 | `not_found` | 4 | no such volume |
 | `no_space` | 5 | no space |
 | `downgrade`, `wrong_kmk` | 6 | the credential or pin does not match the volume's mode or key |
