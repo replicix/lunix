@@ -1842,4 +1842,15 @@ paths = [
   "crates/lunix-engine/src/gc.rs",
   "crates/lunix-engine/tests/gc_*.rs",
   "crates/lunix-iface/src/error.rs",
+  # grant 14: run c3, Opus m17c fixes (config-scan invalidation, multipart bound, shared constant)
+  "crates/lunix-store/src/**",
+  "crates/lunix-store/tests/**",
+  "crates/lunix-fsck/src/**",
+  "crates/lunix-fsck/tests/**",
+  "crates/lunix-sync/src/import/**",
+  "crates/lunix-sync/tests/import_*.rs",
+  "crates/lunix-s3/src/**",
+  "crates/lunix-s3/tests/**",
+  "crates/lunix-engine/src/**",
+  "crates/lunix-engine/tests/**",
 ]
