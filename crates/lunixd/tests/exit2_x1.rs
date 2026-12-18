@@ -49,14 +49,23 @@
 //! reference" (a tenure lists a segment, it is published, its DELETE is made
 //! by hand, the next tenure repairs it) or "corrupted condemned list" (the
 //! list is overwritten before an attach: the lost-list marker, the clearing
-//! pass), and arms one of the eight points of run A in them. Those points are
-//! counted in provoked iterations only.
+//! pass), and arms one of the eight points of run A in them. A second share
+//! (one in twenty, offset) runs "collector proposals" (`Prov::Gc`: a volume
+//! with the overwrite-heavy plan, in its work phase, so the
+//! engine's table finds dead segments and offers them: `gc.propose.*`) or "a stray temp file
+//! in the volume" (`Prov::Stray`: planted before each attach, the recovery's
+//! sweep must remove it: `store.leftover.*`). Those points are counted in
+//! provoked iterations only. A tenure of a scripted iteration waits on the
+//! engine's own schedule: no pass is forced (the harness runs no collector
+//! pass of its own), and what the scripted event repaired is checked against
+//! the event's own set.
 //!
 //! # No silent heal (M5)
 //!
-//! Every attach of an unprovoked iteration asserts `uncondemn_after_send`,
-//! `remote_gc.repair.{queued,done,lost}`, `state/gc/lost` and
-//! `ReferencedObjectLost` are all zero or absent before it detaches.
+//! Every attach of an unprovoked iteration (and of a `Gc` or `Stray` one)
+//! asserts `uncondemn_after_send`, `remote_gc.repair.{queued,done,lost}`,
+//! `state/gc/lost` and `ReferencedObjectLost` are all zero or absent before
+//! it detaches.
 //!
 //! # Negative controls
 //!
@@ -96,6 +105,7 @@ use lunix_iface::clock::{Clock, SystemClock};
 use lunix_iface::crypto::CommitCodec;
 use lunix_iface::ctl::{DetachBody, Secret};
 use lunix_iface::gc::GcControl as _;
+use lunix_iface::index::ChunkIndex as _;
 use lunix_iface::store::{CommitStore, CondemnedState, GcStateStore, SegmentStore};
 use lunix_s3fault::PartitionMode;
 use lunix_sync::backendadd::AddConfig;
@@ -123,7 +133,7 @@ const CHILD_ENV: &str = "LUNIX_X1_SPEC";
 
 /// The five points of the repair queue and the three of the lost-list marker
 /// (run A): reachable only by the scripted events, counted in provoked
-/// iterations only.
+/// iterations only. The other provoked kinds follow.
 const PROVOKED_REPAIR: [&str; 5] = [
     "sync.repair.before_put",
     "sync.repair.after_put",
@@ -136,12 +146,60 @@ const PROVOKED_LOST: [&str; 3] = [
     "gc.lost.before_clear",
     "gc.lost.after_clear",
 ];
+/// The collector's proposals and deletes, counted in `Prov::Gc` iterations
+/// only. The work phase of such an iteration is an overwrite-heavy local
+/// volume with the collector at its floor settings (a pass every few seconds,
+/// the smallest grace, recheck-only passes on): the engine's table finds dead
+/// segments and offers them (`gc.propose.*`; two cuts age a dead segment at
+/// the default `retain_last`, and 1 would make the bucket fsck, which assumes
+/// 2, warn on `chain_floor`), and the local deletes follow after the grace.
+/// It is the work phase because a volume with a backend never takes an offer:
+/// the publisher's window is a pin. These points are armed in the work phase.
+const PROVOKED_GC_WORK: [&str; 16] = [
+    "gc.propose.before_list_write",
+    "gc.propose.after_list_write",
+    "gc.propose.after_flags",
+    "gc.delete.before_unlink",
+    "gc.delete.after_unlink",
+    "gc.delete.after_dirsync",
+    "gc.commit_delete.before_unlink",
+    "gc.recheck.before_delete",
+    "store.delete.before_unlink",
+    "store.delete.after_unlink",
+    "store.delete.after_dirsync",
+    "store.segment_delete.before_unlink",
+    "store.segment_delete.after_unlink",
+    "store.segment_delete.after_dirsync",
+    "index.retire.before_swap",
+    "index.retire.after_swap",
+];
+/// The rest of the collector's: the remote half's deletes, reached by the
+/// attach tenures of a `Gc` iteration (remote grace 15 s, the same settings)
+/// once the overwrites have made dead objects, armed in the first attach.
+const PROVOKED_GC_ATTACH: [&str; 6] = [
+    "gc.remote.before_delete_batch",
+    "gc.remote.after_delete_batch",
+    "gc.remote.commit_delete.after",
+    "gc.remote.after_forget",
+    "reap.before_send",
+    "reap.after_send",
+];
+/// The recovery's sweep of a stray temp file: reached when one stands in the
+/// volume (what an earlier kill leaves), counted in `Prov::Stray` iterations
+/// only (the cell plants it and asserts the sweep removed it).
+const PROVOKED_STRAY: [&str; 3] = [
+    "store.leftover.before_unlink",
+    "store.leftover.after_unlink",
+    "store.leftover.after_dirsync",
+];
+/// The stray the `Stray` iterations plant under the volume directory.
+const STRAY: &str = "state/x1-stray.tmp";
 
-/// Points that no unprovoked iteration of this cell reaches, with the reason
-/// for each. An exemption is explicit: the cell asserts every name is a
-/// registered point (`x1_exempt_list_is_registered`), and a registered point
-/// that is neither here, nor among the eight provoked ones, nor hit three
-/// times fails the cell, so a new point is red until it is listed or reached.
+/// Points that no iteration of this cell reaches, with the reason for each. An
+/// exemption is explicit: the cell asserts every name is a registered point
+/// (`x1_exempt_list_is_registered`), and a registered point that is neither
+/// here, nor a provoked one, nor hit three times fails the cell, so a new
+/// point is red until it is listed or reached.
 const EXEMPT: &[(&str, &str)] = &[
     // The device layer: no block device in process.
     (
@@ -156,105 +214,21 @@ const EXEMPT: &[(&str, &str)] = &[
         "ublk.before_commit",
         "the ublk queue runs only under a real device (X1-C, root)",
     ),
-    // Local GC deletes: a segment goes only after the grace, whose floor is
-    // 10 s plus twice the read timeout (30 s); an iteration lasts seconds.
-    // The phase 1 kill loops (`stack_gc_kill`) cover them.
-    (
-        "gc.commit_delete.before_unlink",
-        "local GC delete: needs a condemned commit past the 30 s grace floor",
-    ),
-    (
-        "gc.delete.before_unlink",
-        "local GC delete: needs a condemned segment past the 30 s grace floor",
-    ),
-    (
-        "gc.delete.after_unlink",
-        "local GC delete: needs a condemned segment past the 30 s grace floor",
-    ),
-    (
-        "gc.delete.after_dirsync",
-        "local GC delete: needs a condemned segment past the 30 s grace floor",
-    ),
-    (
-        "gc.recheck.before_delete",
-        "local GC recheck: needs a condemned segment past the 30 s grace floor",
-    ),
+    // The collector's deletes, local and remote, are provoked (`Prov::Gc`);
+    // what its settings did not reach in the work and attach tenures of such an
+    // iteration is here. The phase 1 kill loops (`stack_gc_kill`) cover them.
     (
         "gc.urgent.after_mark",
         "the urgent pass runs only under space pressure (a full local store)",
     ),
     (
-        "store.delete.before_unlink",
-        "the store's delete of a condemned segment: after the GC grace, as gc.delete.*",
-    ),
-    (
-        "store.delete.after_unlink",
-        "the store's delete of a condemned segment: after the GC grace, as gc.delete.*",
-    ),
-    (
-        "store.delete.after_dirsync",
-        "the store's delete of a condemned segment: after the GC grace, as gc.delete.*",
-    ),
-    (
-        "store.segment_delete.before_unlink",
-        "the store's delete of a dead segment: after the GC grace, as gc.delete.*",
-    ),
-    (
-        "store.segment_delete.after_unlink",
-        "the store's delete of a dead segment: after the GC grace, as gc.delete.*",
-    ),
-    (
-        "store.segment_delete.after_dirsync",
-        "the store's delete of a dead segment: after the GC grace, as gc.delete.*",
-    ),
-    (
-        "index.retire.before_swap",
-        "run retirement follows a GC delete of the segments the run names",
-    ),
-    (
-        "index.retire.after_swap",
-        "run retirement follows a GC delete of the segments the run names",
-    ),
-    (
         "index.adopt_local.after_swap",
-        "adopting a local run follows a retired or compacted run",
+        "adopting a local run follows a compacted run the collector's provocation did not make (not reached in the calibration of the collector iteration)",
     ),
     (
         "compact.fetch.after_get",
-        "compaction of a remote segment: needs dead data past the 72 s remote grace floor",
+        "compaction of a remote segment needs a sparse remote segment past the remote grace; not reached in the collector iteration (X4 and the collector's own tests cover it)",
     ),
-    // Remote deletes: the reaper sends only past the remote grace (floor 72 s).
-    (
-        "gc.remote.before_delete_batch",
-        "remote reaper: needs a condemned object past the 72 s remote grace floor",
-    ),
-    (
-        "gc.remote.after_delete_batch",
-        "remote reaper: needs a condemned object past the 72 s remote grace floor",
-    ),
-    (
-        "gc.remote.commit_delete.after",
-        "remote reaper: needs a condemned commit past the 72 s remote grace floor",
-    ),
-    (
-        "gc.remote.after_forget",
-        "remote reaper: runs after a sent DELETE",
-    ),
-    (
-        "reap.before_send",
-        "remote reaper: needs a condemned object past the 72 s remote grace floor",
-    ),
-    (
-        "reap.after_send",
-        "remote reaper: needs a condemned object past the 72 s remote grace floor",
-    ),
-    // The collector's proposals: the engine offers a segment its table finds
-    // dead only 2 x (retain_last - 1) cuts after its last entry went, at an
-    // idle step; a tenure of a hundred ops on 8 MiB does not get there. The
-    // collector's own crash tests (lunix-gc, tests/crash.rs) kill at them.
-    ("gc.propose.before_list_write", "needs a segment dead for 2 x (retain_last - 1) cuts: beyond the tenures of the cell (lunix-gc crash tests cover it)"),
-    ("gc.propose.after_list_write", "needs a segment dead for 2 x (retain_last - 1) cuts: beyond the tenures of the cell (lunix-gc crash tests cover it)"),
-    ("gc.propose.after_flags", "needs a segment dead for 2 x (retain_last - 1) cuts: beyond the tenures of the cell (lunix-gc crash tests cover it)"),
     // The cache tier's eviction: only past the cache's high watermark.
     (
         "evict.before_sidecar",
@@ -320,8 +294,38 @@ const EXEMPT: &[(&str, &str)] = &[
     ),
 ];
 
+/// The provocation that reaches `point` (`None`: an unprovoked point).
+fn provoked_by(point: &str) -> Option<Prov> {
+    if PROVOKED_REPAIR.contains(&point) {
+        Some(Prov::Repair)
+    } else if PROVOKED_LOST.contains(&point) {
+        Some(Prov::Lost)
+    } else if PROVOKED_GC_WORK.contains(&point) || PROVOKED_GC_ATTACH.contains(&point) {
+        Some(Prov::Gc)
+    } else if PROVOKED_STRAY.contains(&point) {
+        Some(Prov::Stray)
+    } else {
+        None
+    }
+}
+
 fn provoked(point: &str) -> bool {
-    PROVOKED_REPAIR.contains(&point) || PROVOKED_LOST.contains(&point)
+    provoked_by(point).is_some()
+}
+
+/// The points a provocation arms.
+fn provoked_points(prov: Prov) -> Vec<&'static str> {
+    match prov {
+        Prov::Repair => PROVOKED_REPAIR.to_vec(),
+        Prov::Lost => PROVOKED_LOST.to_vec(),
+        Prov::Gc => PROVOKED_GC_WORK
+            .iter()
+            .chain(PROVOKED_GC_ATTACH.iter())
+            .copied()
+            .collect(),
+        Prov::Stray => PROVOKED_STRAY.to_vec(),
+        Prov::None => Vec::new(),
+    }
 }
 
 fn exempt(point: &str) -> bool {
@@ -381,6 +385,50 @@ enum Prov {
     None,
     Repair,
     Lost,
+    /// Collector proposals and local deletes: the overwrite-heavy plan, provoked in the work phase (a volume with no
+    /// backend yet: with one, the publisher's window is a pin and the engine
+    /// offers nothing).
+    Gc,
+    /// A stray temp file planted before each attach.
+    Stray,
+}
+
+impl Prov {
+    fn name(self) -> &'static str {
+        match self {
+            Prov::None => "none",
+            Prov::Repair => "repair",
+            Prov::Lost => "lost",
+            Prov::Gc => "gc",
+            Prov::Stray => "stray",
+        }
+    }
+
+    fn parse(s: &str) -> Self {
+        match s {
+            "repair" => Prov::Repair,
+            "lost" => Prov::Lost,
+            "gc" => Prov::Gc,
+            "stray" => Prov::Stray,
+            _ => Prov::None,
+        }
+    }
+
+    /// An iteration of the unscripted shape: kills at the ends of phases and
+    /// the no-silent-heal counters at zero in every tenure.
+    fn unscripted(self) -> bool {
+        matches!(self, Prov::None | Prov::Stray | Prov::Gc)
+    }
+}
+
+/// The plan of an iteration: the mixed one, or the overwrite-heavy one of a
+/// `Gc` iteration.
+fn ops_of(seed: u64, cs: u32, prov: Prov) -> Vec<Op> {
+    match prov {
+        Prov::Gc => plan::churn_plan(seed, cs),
+        Prov::Lost => plan::lost_plan(seed, cs),
+        Prov::None | Prov::Repair | Prov::Stray => plan::plan(seed, cs),
+    }
 }
 
 /// What a provoked iteration's attach does.
@@ -452,11 +500,7 @@ impl Spec {
                 Role::Seed => "seed",
                 Role::Run => "run",
             },
-            match self.prov {
-                Prov::None => "none",
-                Prov::Repair => "repair",
-                Prov::Lost => "lost",
-            },
+            self.prov.name(),
             self.voldir.display(),
             self.bucket.display(),
             self.progress.display(),
@@ -496,11 +540,7 @@ impl Spec {
                 "run" => Role::Run,
                 _ => Role::Plain,
             },
-            prov: match g("prov") {
-                "repair" => Prov::Repair,
-                "lost" => Prov::Lost,
-                _ => Prov::None,
-            },
+            prov: Prov::parse(g("prov")),
             voldir: g("voldir").into(),
             bucket: g("bucket").into(),
             progress: g("progress").into(),
@@ -787,10 +827,15 @@ fn child_work(spec: &Spec) {
     let vol = volume_at(spec);
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     let stack = vol
-        .open_with(|p| p.clock = Some(Arc::clone(&clock)))
+        .open_with(|p| {
+            p.clock = Some(Arc::clone(&clock));
+            if spec.prov == Prov::Gc {
+                fast_local_gc(p);
+            }
+        })
         .expect("open");
     let (_bucket, host) = host_of(spec, "host0");
-    let ops = plan::plan(spec.seed, spec.cs);
+    let ops = ops_of(spec.seed, spec.cs, spec.prov);
     let mut published = 0u64;
     let prefill = (spec.ops_to / 3).max(4);
     {
@@ -828,6 +873,9 @@ fn child_work(spec: &Spec) {
         Arc::new(FsLocalObjects::new(&stack.voldir)),
     );
     let mut next = prefill;
+    if spec.prov == Prov::Gc {
+        next = provoke_collector(&stack, &ops, next, &mut log, &mut published, spec.wait_s);
+    }
     if spec.under_load {
         // The load runs before the add starts and until it returns.
         let stop = std::sync::atomic::AtomicBool::new(false);
@@ -837,7 +885,7 @@ fn child_work(spec: &Spec) {
             let mut lg = log.clone_handle();
             let load = sc.spawn(move || {
                 let mut d = Driver::new(st).expect("driver");
-                let mut i = prefill;
+                let mut i = next;
                 let mut published = 0u64;
                 while !stop.load(Ordering::SeqCst) && i < ops.len() {
                     run_ops(
@@ -855,7 +903,7 @@ fn child_work(spec: &Spec) {
                 }
                 i
             });
-            while started.load(Ordering::SeqCst) < prefill + 3 && !load.is_finished() {
+            while started.load(Ordering::SeqCst) < next + 3 && !load.is_finished() {
                 std::thread::sleep(Duration::from_millis(1));
             }
             let r = stack.run_add(req);
@@ -891,6 +939,97 @@ fn child_work(spec: &Spec) {
     host.store.heal();
     close(stack).expect("the local detach");
     log.line("end");
+}
+
+/// The collector's settings of a `Gc` iteration's work phase: the smallest
+/// local grace it takes, a pass a second, the engine's offers on.
+fn fast_local_gc(p: &mut lunixd::stack::OpenParams) {
+    p.gc = Some(lunix_gc::GcConfig {
+        pass_interval: Duration::from_secs(10),
+        busy_interval: Duration::from_secs(5),
+        fast_recheck: Some(Duration::from_secs(1)),
+        fast_recheck_always: true,
+        ..lunix_gc::GcConfig::daemon()
+    });
+    p.gc_condemn_on_cut = lunix_engine::CondemnOnCut::On;
+    p.gc_fast_recheck = lunixd::stack::FastRecheck::On(Duration::from_secs(1));
+    p.tweak = Some(Arc::new(|c: &mut lunix_engine::EngineConfig| {
+        if let Some(g) = &mut c.gc_params {
+            g.read_timeout = Duration::ZERO;
+            g.grace = Duration::from_secs(10);
+        }
+    }));
+}
+
+/// The provocation of a `Gc` iteration (S8 style), on the local volume of the
+/// work phase (the overwrite-heavy plan): rounds of four
+/// writes, a flush and a cut, one a second, until the engine's table finds the
+/// older segments dead and offers them (`gc.propose.*`), the collector
+/// condemns them and, after the grace, deletes one (`gc.delete.*`,
+/// `store.delete.*`); then no more writes. Nothing is forced. Fails when no
+/// segment was proposed in `wait_s`. Returns the next op of the plan.
+fn provoke_collector(
+    stack: &VolumeStack,
+    ops: &[Op],
+    from: usize,
+    log: &mut Log,
+    published: &mut u64,
+    wait_s: u64,
+) -> usize {
+    let mut d = Driver::new(stack).expect("driver");
+    let g0 = stack.engine.gc_status_handle().get().reclaim;
+    let t0 = Instant::now();
+    let mut next = from;
+    let mut rounds = 0u32;
+    loop {
+        let r = stack.engine.gc_status_handle().get().reclaim;
+        let condemned = r.proposal_condemned > g0.proposal_condemned;
+        if condemned && r.proposal_deleted > g0.proposal_deleted {
+            break;
+        }
+        if t0.elapsed() >= Duration::from_secs(wait_s) {
+            assert!(
+                condemned,
+                "no segment was proposed in {wait_s} s of overwrites ({rounds} rounds): {r:?}"
+            );
+            break;
+        }
+        if rounds < 12 {
+            assert!(next + 4 <= ops.len(), "the plan ran out before a proposal");
+            run_ops(
+                stack,
+                &mut d,
+                ops,
+                next,
+                next + 4,
+                log,
+                &mut |_| {},
+                published,
+            );
+            next += 4;
+            rounds += 1;
+            flush_all(&mut d, log, next);
+            stack.engine.commit_now(true).expect("a cut");
+        }
+        std::thread::sleep(Duration::from_secs(1));
+    }
+    // One more grace: the commits below the floor are condemned too, and go.
+    let commits = || CommitStore::list(&stack.store).expect("commits").len();
+    let peak = commits();
+    let t1 = Instant::now();
+    while t1.elapsed() < Duration::from_secs(20) && commits() >= peak {
+        std::thread::sleep(Duration::from_secs(1));
+    }
+    let r = stack.engine.gc_status_handle().get().reclaim;
+    println!(
+        "x1-a gc: {} offered, {} rejected for pins, {} condemned, {} deleted after a proposal in {:.1} s ({rounds} rounds)",
+        r.proposals_offered - g0.proposals_offered,
+        r.proposal_rejected_pins - g0.proposal_rejected_pins,
+        r.proposal_condemned - g0.proposal_condemned,
+        r.proposal_deleted - g0.proposal_deleted,
+        t0.elapsed().as_secs_f64()
+    );
+    next
 }
 
 /// The add of an earlier phase did not finish (the work child was killed
@@ -1000,6 +1139,10 @@ fn attach_tenure(
     match attach_backend(req) {
         Ok(a) => (a, false),
         Err(e) => {
+            // Nothing of the failed attach may be left (checked at once, no
+            // sleep): a stack that is still alive is a zombie that could put
+            // commits or renew with the lease it lost.
+            let ops_at_error = host.ops().len();
             let text = e.to_string();
             let held =
                 text.to_lowercase().contains("held") || text.to_lowercase().contains("lease");
@@ -1007,6 +1150,8 @@ fn attach_tenure(
                 held,
                 "the attach failed for a reason other than the lease: {text}"
             );
+            nothing_left_of(voldir, host, ops_at_error, &text);
+            println!("x1-a busy: a failed first attach left no LOCK, no engine thread and no call ({text})");
             let mut req = attach_request(spec, voldir, host, LeaseMode::Steal);
             tune(&mut req);
             (
@@ -1022,6 +1167,86 @@ fn attach_tenure(
             )
         }
     }
+}
+
+/// Set by a replay: the process holds one iteration, so the whole-process
+/// checks (thread names) are exact.
+static SOLO: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// A child process holds one iteration; so does a replay.
+fn solo() -> bool {
+    std::env::var_os(CHILD_ENV).is_some() || SOLO.load(Ordering::SeqCst)
+}
+
+/// The threads of this process whose name an engine, publisher, lease or
+/// collector gives them (`lunix...`).
+fn engine_threads() -> Vec<String> {
+    let Ok(tasks) = std::fs::read_dir("/proc/self/task") else {
+        return Vec::new();
+    };
+    tasks
+        .flatten()
+        .filter_map(|t| std::fs::read_to_string(t.path().join("comm")).ok())
+        .map(|c| c.trim().to_owned())
+        .filter(|c| c.starts_with("lunix"))
+        .collect()
+}
+
+/// After an attach returned `Err`: `LOCK` is free, no engine-named thread is
+/// left, and the handle's op log has no entry past the error. The steal that
+/// follows must not meet `Busy` from a late engine.
+fn nothing_left_of(voldir: &Path, host: &DirHost, ops_at_error: usize, why: &str) {
+    // A forked child another iteration is starting holds a copy of every
+    // descriptor until its exec: a process that runs several iterations looks
+    // for a moment longer, a solo one not at all.
+    let patience = if solo() {
+        Duration::ZERO
+    } else {
+        Duration::from_secs(1)
+    };
+    let t0 = Instant::now();
+    loop {
+        let free = match std::fs::File::open(voldir.join("LOCK")) {
+            Ok(f) => {
+                let ok =
+                    rustix::fs::flock(&f, rustix::fs::FlockOperation::NonBlockingLockExclusive)
+                        .is_ok();
+                if ok {
+                    let _ = rustix::fs::flock(&f, rustix::fs::FlockOperation::Unlock);
+                }
+                ok
+            }
+            Err(_) => true,
+        };
+        if free {
+            break;
+        }
+        assert!(
+            t0.elapsed() < patience,
+            "the failed attach ({why}) left LOCK held; this process is {}, holders: {}",
+            std::process::id(),
+            open_holders(voldir)
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    if solo() {
+        let left = engine_threads();
+        assert!(
+            left.is_empty(),
+            "the failed attach ({why}) left engine threads running: {left:?}"
+        );
+    }
+    let after = host.ops();
+    assert_eq!(
+        after.len(),
+        ops_at_error,
+        "the failed attach ({why}) left a stack that went on calling the bucket: {:?}",
+        after
+            .iter()
+            .skip(ops_at_error)
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+    );
 }
 
 /// The processes that hold a file of `dir` open (the evidence of a busy
@@ -1116,19 +1341,121 @@ fn wait_for(what: &str, secs: u64, mut done: impl FnMut() -> bool) {
     }
 }
 
-/// The detach of a provoked tenure: a pass after the marker went may queue
-/// repairs, and the detach answers `NotDurable` while any is pending (the
-/// stack goes on serving; the operator asks again). Asked again after a pass
-/// on request until it releases or `secs` pass.
-fn detach_when_durable(a: BackendAttached, secs: u64) -> DetachBody {
+/// What the repair path did in a scripted tenure, against the keys the
+/// scripted event owns. The engine's repair queue shows counts only, so the
+/// keys come from the tenure's own op log: an object PUT again after a DELETE
+/// of it in this tenure is a repair of it (the scripted DELETE of the repair
+/// event was made by another process, so its key is the event's set).
+struct RepairWatch {
+    /// The `segments/<id>` paths of the scripted event (empty: none).
+    scripted: Vec<String>,
+    /// `repair.queued` has reached zero since the event resolved.
+    zero: bool,
+    /// Keys PUT after a DELETE in this tenure, when the event resolved.
+    at_clear: BTreeSet<String>,
+}
+
+impl RepairWatch {
+    fn new(scripted: Vec<String>) -> Self {
+        Self {
+            scripted,
+            zero: false,
+            at_clear: BTreeSet::new(),
+        }
+    }
+
+    /// The scripted event resolved: remember the keys repaired so far.
+    fn resolved(&mut self, host: &DirHost) {
+        self.at_clear = repaired_after_delete(host);
+    }
+
+    /// Red when a repair outside the scripted set shows, or the queue rises
+    /// again after it reached zero.
+    fn sample(&mut self, a: &BackendAttached, host: &DirHost, what: &str) {
+        let st = backend_status(&a.stack).expect("a backend volume");
+        let r = st.remote_gc.repair;
+        let keys = repaired_after_delete(host);
+        let stray = unscripted(&keys, &self.scripted);
+        assert!(
+            stray.is_empty(),
+            "{what}: an object outside the scripted event was repaired (PUT after a DELETE of it in this tenure): {stray:?}; scripted {:?}; repair {r:?}; at marker clear {:?}",
+            self.scripted,
+            self.at_clear
+        );
+        assert!(
+            r.lost == 0 && r.done <= u64::try_from(self.scripted.len()).expect("count"),
+            "{what}: repair counters beyond the scripted event: {r:?}, scripted {:?}",
+            self.scripted
+        );
+        assert!(
+            !(self.zero && r.queued > 0),
+            "{what}: repair.queued rose to {} after it reached 0 (repair {r:?}, keys put again after a delete {keys:?}, at marker clear {:?})",
+            r.queued,
+            self.at_clear
+        );
+        if self.zero {
+            assert!(
+                keys.is_superset(&self.at_clear),
+                "{what}: a key repaired at the marker clear vanished from the log"
+            );
+        }
+        if r.queued == 0 {
+            self.zero = true;
+        }
+    }
+}
+
+/// The keys outside the scripted event's `segments/<id>` paths.
+fn unscripted<'a>(keys: &'a BTreeSet<String>, scripted: &[String]) -> Vec<&'a String> {
+    keys.iter()
+        .filter(|k| !scripted.iter().any(|s| k.ends_with(s.as_str())))
+        .collect()
+}
+
+/// The keys of this host handle's op log that were PUT (applied) after an
+/// applied DELETE of the same key (single or batch).
+fn repaired_after_delete(host: &DirHost) -> BTreeSet<String> {
+    puts_after_delete(host.ops())
+}
+
+/// [`repaired_after_delete`] over an op log.
+fn puts_after_delete(ops: Vec<lunix_s3fault::OpRecord>) -> BTreeSet<String> {
+    let mut deleted: BTreeSet<String> = BTreeSet::new();
+    let mut out = BTreeSet::new();
+    for r in ops.into_iter().filter(|r| r.applied) {
+        match r.kind {
+            lunix_s3fault::OpKind::Delete => {
+                deleted.insert(r.key);
+            }
+            lunix_s3fault::OpKind::DeleteBatch => deleted.extend(r.applied_keys),
+            lunix_s3fault::OpKind::Put if deleted.remove(&r.key) => {
+                out.insert(r.key);
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// The detach of a scripted tenure: it answers `NotDurable` while a repair is
+/// pending or the marker stands (the stack goes on serving; the operator asks
+/// again). Asked again on the engine's own schedule (no pass is forced) until
+/// it releases or `secs` pass; every answer is checked against the scripted
+/// event.
+fn detach_when_durable(
+    a: BackendAttached,
+    secs: u64,
+    host: &DirHost,
+    watch: &mut RepairWatch,
+) -> DetachBody {
     let t0 = Instant::now();
     loop {
         let body = wire_k::detach_ref(&a, Duration::from_secs(60), true);
+        watch.sample(&a, host, "at detach");
         if matches!(body, DetachBody::Released { .. }) || t0.elapsed() > Duration::from_secs(secs) {
             drop(a);
             return body;
         }
-        a.stack.engine.run_pass(false).expect("a pass on request");
         std::thread::sleep(Duration::from_secs(2));
     }
 }
@@ -1168,7 +1495,7 @@ fn child_attach(spec: &Spec) {
     log.line("phase attach");
     let (_bucket, host) = host_of(spec, "host0");
     let voldir = spec.voldir.clone();
-    let ops = plan::plan(spec.seed, spec.cs);
+    let ops = ops_of(spec.seed, spec.cs, spec.prov);
     let prog = Prog::read(&spec.progress);
     if spec.redo_add {
         redo_add(spec, &host, &mut log);
@@ -1178,22 +1505,33 @@ fn child_attach(spec: &Spec) {
         std::fs::write(voldir.join("state/gc/condemned"), b"not a list").expect("damage the list");
         std::fs::write(&damaged, b"").expect("note the damage");
     }
-    if spec.prov == Prov::None {
+    if spec.prov == Prov::Stray {
         // What an earlier kill leaves behind (a temp file of a rename that
         // never came): the recovery's sweep removes it (`store.leftover.*`).
-        std::fs::write(voldir.join("state/x1-stray.tmp"), b"a stray").expect("a stray temp file");
+        std::fs::write(voldir.join(STRAY), b"a stray").expect("a stray temp file");
     }
     let no_repair = spec.no_repair;
     let tune = move |r: &mut BackendAttach| {
-        if spec.prov != Prov::None {
+        if matches!(spec.prov, Prov::Repair | Prov::Lost) {
             // A short remote grace: the passes reach the entry in seconds.
             r.gc.grace = Duration::from_secs(15);
+        }
+        if spec.prov == Prov::Gc {
+            // The same, and the collector's fast settings of the work phase.
+            r.gc.grace = Duration::from_secs(15);
+            fast_local_gc(&mut r.open);
         }
         if no_repair {
             r.publish_points = Arc::new(DenyRepair);
         }
     };
     let (a, _stolen) = attach_tenure(spec, &voldir, &host, LeaseMode::Reclaim, &tune);
+    if spec.prov == Prov::Stray {
+        assert!(
+            !voldir.join(STRAY).exists(),
+            "the recovery's sweep left the stray temp file"
+        );
+    }
     let mut published = prog.published;
     // The restart reads the device: it holds a prefix of the plan, at least
     // the flushed one.
@@ -1208,6 +1546,9 @@ fn child_attach(spec: &Spec) {
     log.line(&format!("base {k}"));
     let to = spec.ops_to.max(k + 2);
     let mut part = arm_partition(&host, spec);
+    // What the scripted event of this tenure owns, and whether it resolved.
+    let mut scripted: Vec<String> = Vec::new();
+    let mut resolved = false;
     match (spec.prov, spec.role) {
         (Prov::Repair, Role::Seed) => {
             run_ops(
@@ -1290,6 +1631,7 @@ fn child_attach(spec: &Spec) {
         (Prov::Repair, Role::Run) => {
             let rel =
                 std::fs::read_to_string(spec.progress.with_extension("seg")).expect("seg note");
+            scripted = vec![rel.clone()];
             let uuid = volume_at(spec).uuid;
             let bucket = DirBucket::open(&spec.bucket);
             let on_bucket = |bucket: &DirBucket| {
@@ -1304,19 +1646,29 @@ fn child_attach(spec: &Spec) {
                 || {
                     // No new writes: the segment must stay referenced while the
                     // passes run. A pass on request runs the collector, the
-                    // remote half included.
+                    // remote half included (the event's own wait; the lost-list
+                    // and detach waits below force none).
                     a.stack.engine.run_pass(false).expect("a pass on request");
                     on_bucket(&bucket) && !list_names(&a.stack, &rel)
                 },
             );
+            resolved = true;
         }
         (Prov::Lost, Role::Run) => {
             // The clearing pass needs a reason to run (a new tip, a listed
             // object), and an index run the bucket lacks waits for the next
-            // FULL that names it (`BucketCompare::unaccounted`): a few ops and
-            // a cut every few seconds give both, and a pass on request runs
-            // the collector (the stack_bucket_distrust test cuts a new tip for
-            // the same).
+            // FULL that names it (`BucketCompare::unaccounted`): the tail of
+            // the plan is prefix-writer records only (`lost_plan`), so the ops
+            // and the cut every few seconds that give both never overwrite an
+            // extent an earlier object holds. No pass is forced: the marker
+            // must clear on the engine's own schedule.
+            let bucket = DirBucket::open(&spec.bucket);
+            let runs0 = local_runs_off_bucket(&a, &bucket);
+            println!(
+                "x1-a lost: marker {}, {} local index run(s) the bucket lacks: {runs0:?}",
+                marker(&voldir),
+                runs0.len()
+            );
             let t0 = Instant::now();
             let mut next = k;
             let mut last_cut = Instant::now();
@@ -1346,14 +1698,44 @@ fn child_attach(spec: &Spec) {
                         .as_ref()
                         .map(|r| format!("{:?}", r.shared().compare_desk().ask()));
                     panic!(
-                        "timed out after {} s: the clearing pass removes the marker; compare on request: {compare:?}; status: {:?}",
+                        "timed out after {} s: the marker clears on the engine's own schedule (no pass forced); runs the bucket lacked at the start {runs0:?}, now {:?}; compare on request: {compare:?}; status: {:?}",
                         spec.wait_s,
+                        local_runs_off_bucket(&a, &bucket),
                         backend_status(&a.stack)
                     );
                 }
-                a.stack.engine.run_pass(false).expect("a pass on request");
                 std::thread::sleep(Duration::from_millis(100));
             }
+            println!(
+                "x1-a lost: the marker cleared after {:.1} s",
+                t0.elapsed().as_secs_f64()
+            );
+            // What became of each index run the bucket lacked: it is on the
+            // bucket now (a FULL named it and the publisher put it), still
+            // local (named only above the published tip, the publisher's to
+            // upload), or the index merged it into a newer run on its own
+            // (a run no FULL ever named; nothing references it). Nothing
+            // else removes a local run in this tenure, no repair is pending
+            // or was done (the watch below), and the end of the iteration is
+            // `fsck --bucket --deep` clean.
+            let on: BTreeSet<String> =
+                bucket.image().objects().map(|(k, _)| k.to_owned()).collect();
+            let local = local_runs(&a);
+            let (mut published, mut pending, mut merged) = (0, 0, 0);
+            for r in &runs0 {
+                if on.iter().any(|k| k.ends_with(r.as_str())) {
+                    published += 1;
+                } else if local.contains(r) {
+                    pending += 1;
+                } else {
+                    merged += 1;
+                }
+            }
+            println!(
+                "x1-a lost: {} run(s) the bucket lacked: {published} published by a FULL, {pending} still local above the tip, {merged} merged away by the index",
+                runs0.len()
+            );
+            resolved = true;
             wait_for("no repair is pending", spec.wait_s, || {
                 backend_status(&a.stack).is_some_and(|s| s.remote_gc.repair.queued == 0)
             });
@@ -1369,23 +1751,31 @@ fn child_attach(spec: &Spec) {
                 &mut part,
                 &mut published,
             );
+            if spec.prov == Prov::Gc {
+                await_remote_delete(&a, 60);
+            }
             if spec.kill_end {
                 self_kill(&mut log);
             }
             flush_all(&mut d, &mut log, to);
         }
     }
-    if spec.prov == Prov::None {
+    let mut watch = RepairWatch::new(scripted);
+    if resolved {
+        watch.resolved(&host);
+        watch.sample(&a, &host, "when the scripted event resolved");
+    }
+    if spec.prov.unscripted() {
         let bad = inv::no_silent_heal(&a, "an unprovoked tenure");
         assert!(bad.is_empty(), "silent heal: {bad:?}");
     }
     host.store.heal();
     drop(d);
     let tip = a.stack.engine.tip().0;
-    let body = if spec.prov == Prov::None {
+    let body = if spec.prov.unscripted() {
         wire_k::detach_release(a)
     } else {
-        detach_when_durable(a, spec.wait_s)
+        detach_when_durable(a, spec.wait_s, &host, &mut watch)
     };
     assert!(
         matches!(body, DetachBody::Released { .. }),
@@ -1394,6 +1784,50 @@ fn child_attach(spec: &Spec) {
     // A released detach published everything up to the tip it had.
     log.line(&format!("p {}", tip.0));
     log.line("end");
+}
+
+/// A `Gc` iteration's tenure after its overwrites: waits (on the engine's own
+/// schedule, nothing forced) for the remote half to send a DELETE of a dead
+/// object, up to `secs`; the hit table says whether it got there.
+fn await_remote_delete(a: &BackendAttached, secs: u64) {
+    let t0 = Instant::now();
+    loop {
+        let st = backend_status(&a.stack).expect("a backend volume");
+        if st.remote_gc.sent > 0 || t0.elapsed() >= Duration::from_secs(secs) {
+            println!(
+                "x1-a gc: remote half sent {} DELETE(s) after {:.1} s",
+                st.remote_gc.sent,
+                t0.elapsed().as_secs_f64()
+            );
+            return;
+        }
+        std::thread::sleep(Duration::from_secs(1));
+    }
+}
+
+/// The index runs of the volume's local index, as `index/<run>` paths.
+fn local_runs(a: &BackendAttached) -> BTreeSet<String> {
+    a.stack
+        .index
+        .all_runs()
+        .expect("the local runs")
+        .iter()
+        .map(|r| lunix_format::paths::index_run(r.id))
+        .collect()
+}
+
+/// The local index runs the bucket does not hold (a run waits there for the
+/// next FULL that names it).
+fn local_runs_off_bucket(a: &BackendAttached, bucket: &DirBucket) -> BTreeSet<String> {
+    let on: Vec<String> = bucket
+        .image()
+        .objects()
+        .map(|(k, _)| k.to_owned())
+        .collect();
+    local_runs(a)
+        .into_iter()
+        .filter(|r| !on.iter().any(|k| k.ends_with(r.as_str())))
+        .collect()
 }
 
 /// The import of the volume into `dir`; `force` for a volume whose holder was
@@ -1524,6 +1958,14 @@ fn spawn_child(
         }
         std::thread::sleep(Duration::from_millis(20));
     };
+    if solo() {
+        // A replay shows what the child said about itself.
+        for l in std::fs::read_to_string(&log).unwrap_or_default().lines() {
+            if let Some(i) = l.find("x1-a ") {
+                println!("  [{tag}] {}", &l[i..]);
+            }
+        }
+    }
     let read_counts = || -> BTreeMap<String, u64> {
         std::fs::read_to_string(&spec.counts)
             .unwrap_or_default()
@@ -1641,6 +2083,9 @@ struct Phased {
 /// none; a negative control demands some).
 struct Outcome {
     violations: Vec<String>,
+    /// The bucket at the end of the checks and the codec that opens its
+    /// commits (the controls of the chain check start from them).
+    end: Option<(Snap, Arc<lunix_crypto::meta::MetaSuite>)>,
 }
 
 impl Cell {
@@ -1657,14 +2102,16 @@ impl Cell {
             passphrase: mode != CryptoMode::Plain && (n / 6) % 2 == 1,
             restarts: usize::try_from(rng.below(3)).expect("restarts"),
             n_ops,
-            under_load: rng.below(2) == 1,
+            // A collector iteration's work phase is the provocation: no load.
+            under_load: rng.below(2) == 1 && prov != Prov::Gc,
             partition: rng.below(2) == 1,
             prov,
             calibrate,
             graceful: false,
             arm,
             no_repair: false,
-            wait_s: 300,
+            // A collector iteration also waits for a proposal's delete.
+            wait_s: if prov == Prov::Gc { 100 } else { 300 },
         }
     }
 
@@ -1749,7 +2196,7 @@ impl Cell {
         }
         let mut rng = TestRng::new(p.seed ^ (p.n << 32) ^ 0x7e57);
         let n_attach = match p.prov {
-            Prov::None => 1 + p.restarts,
+            Prov::None | Prov::Stray | Prov::Gc => 1 + p.restarts,
             // A plain tenure, the seeding one, the armed one that repairs and
             // a second that finishes what a kill left.
             Prov::Repair => 4,
@@ -1769,7 +2216,7 @@ impl Cell {
         let last = specs.len() - 1;
         // The ends: a kill at the end of a phase, in half of the phases of an
         // unprovoked, non-calibration iteration.
-        if p.prov == Prov::None && !p.graceful {
+        if p.prov.unscripted() && !p.graceful {
             for (j, s) in specs.iter_mut().enumerate() {
                 s.kill_end = rng.below(2) == 1 || j == last && rng.below(2) == 1;
             }
@@ -1785,7 +2232,7 @@ impl Cell {
             }
         }
         match p.prov {
-            Prov::None => {}
+            Prov::None | Prov::Stray | Prov::Gc => {}
             Prov::Repair => {
                 specs[1].role = Role::Plain;
                 specs[2].role = Role::Seed;
@@ -1805,7 +2252,7 @@ impl Cell {
             armed = match arm.kind {
                 Kind::Work => Some(0),
                 Kind::Attach => {
-                    if p.prov == Prov::None {
+                    if p.prov.unscripted() {
                         Some(1 + arm.nth % n_attach)
                     } else {
                         // The tenure that repairs or clears.
@@ -1862,10 +2309,10 @@ impl Cell {
         if let Some(point) = &fired {
             let mut t = self.tally.lock().expect("tally");
             t.kills_point += 1;
-            if p.prov == Prov::None {
-                *t.fired.entry(point.clone()).or_default() += 1;
-            } else {
+            if provoked(point) {
                 *t.fired_provoked.entry(point.clone()).or_default() += 1;
+            } else {
+                *t.fired.entry(point.clone()).or_default() += 1;
             }
         }
         let prog = Prog::read(&specs[0].progress);
@@ -1891,11 +2338,18 @@ impl Cell {
         armed: bool,
     ) -> Result<Outcome, String> {
         let mut bad: Vec<String> = Vec::new();
-        match self.post_inner(p, dir, vol, specs, prog, armed, &mut bad) {
-            Ok(()) => Ok(Outcome { violations: bad }),
+        let mut end = None;
+        match self.post_inner(p, dir, vol, specs, prog, armed, &mut bad, &mut end) {
+            Ok(()) => Ok(Outcome {
+                violations: bad,
+                end,
+            }),
             Err(e) => {
                 bad.push(format!("the checks stopped: {e}"));
-                Ok(Outcome { violations: bad })
+                Ok(Outcome {
+                    violations: bad,
+                    end,
+                })
             }
         }
     }
@@ -1913,6 +2367,7 @@ impl Cell {
         prog: &Prog,
         _armed: bool,
         bad: &mut Vec<String>,
+        end_out: &mut Option<(Snap, Arc<lunix_crypto::meta::MetaSuite>)>,
     ) -> Result<(), String> {
         let spec = specs[0].clone();
         let bucket = DirBucket::open(&spec.bucket);
@@ -2027,7 +2482,7 @@ impl Cell {
         if stolen {
             self.tally.lock().expect("tally").steals += 1;
         }
-        let ops = plan::plan(spec.seed, spec.cs);
+        let ops = ops_of(spec.seed, spec.cs, spec.prov);
         let mut d = Driver::new(&a.stack).expect("driver");
         let device = d
             .read_all(plan::SIZE)
@@ -2083,7 +2538,7 @@ impl Cell {
                 ));
             }
         }
-        if p.prov == Prov::None {
+        if p.prov.unscripted() {
             bad.extend(inv::no_silent_heal(&a, "the imported tenure"));
         }
         drop(d);
@@ -2128,7 +2583,17 @@ impl Cell {
                 .collect(),
             ops: Vec::new(),
         };
+        // The chain: every slot from GC's retained floor to the tip, the
+        // retained FULLs below the newest FULL's floor included. What is
+        // missing must lie below it (a replay prints the floors).
+        if let Some((f, missing)) = inv::gc_gaps(&end, &meta) {
+            println!(
+                "x1-a gc floors: chain_floor {} retained floor {} missing slots {missing:?}",
+                f.floor, f.keep
+            );
+        }
         bad.extend(inv::chain_with(&end, &meta, inv::ChainMode::AfterGc));
+        *end_out = Some((end, meta));
         Ok(())
     }
 }
@@ -2140,22 +2605,26 @@ fn scratch_root(tag: &str) -> (Scratch, PathBuf) {
 }
 
 /// Runs one iteration again, as a red one's line names it:
-/// `LUNIX_EXIT2_REPLAY=<n>:<none|repair|lost>:<point>:<hit>:<kind>:<nth>` (or
-/// `...:unarmed`), with `LUNIX_EXIT2_KEEP=1` to keep the directory. Does
+/// `LUNIX_EXIT2_REPLAY=<n>:<none|repair|lost|gc|stray>:<point>:<hit>:<kind>:<nth>`
+/// (or `...:unarmed`), with `LUNIX_EXIT2_KEEP=1` to keep the directory. Does
 /// nothing without the variable. A calibration is not repeated: the line
 /// carries the hit number it drew.
+///
+/// A tool, not a cell: it runs through `Cell::iterate`, never `run_stage`, so
+/// it adds to no iteration total, no hit table and no gate; without the
+/// variable it passes having run nothing, and says so.
 #[test]
 fn x1_replay_one_iteration() {
     let Ok(v) = std::env::var("LUNIX_EXIT2_REPLAY") else {
+        println!("x1-a replay: LUNIX_EXIT2_REPLAY is not set, nothing ran (a tool, not counted)");
         return;
     };
+    // The process holds this one iteration: the whole-process checks of a
+    // failed attach (thread names) are exact.
+    SOLO.store(true, Ordering::SeqCst);
     let f: Vec<&str> = v.split(':').collect();
     let n: u64 = f.first().and_then(|x| x.parse().ok()).expect("n");
-    let prov = match f.get(1).copied() {
-        Some("repair") => Prov::Repair,
-        Some("lost") => Prov::Lost,
-        _ => Prov::None,
-    };
+    let prov = Prov::parse(f.get(1).copied().unwrap_or("none"));
     let arm = (f.get(2).copied() != Some("unarmed")).then(|| Arm {
         point: f.get(2).expect("point").to_string(),
         hit: f.get(3).and_then(|x| x.parse().ok()).expect("hit"),
@@ -2167,6 +2636,13 @@ fn x1_replay_one_iteration() {
     let p = cell.plan_for(n, false, prov, arm);
     println!("x1-a replay {}", describe(&p));
     let r = cell.iterate(&p);
+    {
+        let t = cell.tally.lock().expect("tally");
+        println!(
+            "x1-a replay: killed at a crash point {:?}, in a provoked iteration {:?}, by itself {}, steals {}",
+            t.fired, t.fired_provoked, t.kills_self, t.steals
+        );
+    }
     match r {
         Ok(o) => assert!(o.violations.is_empty(), "red: {:?}", o.violations),
         Err(e) => panic!("red: {e}"),
@@ -2235,12 +2711,14 @@ impl Cell {
         }
     }
 
-    fn arm_for_provoked(&self, q: u64, want: Option<&str>) -> (Prov, Arm) {
-        let (prov, list): (Prov, &[&str]) = if q.is_multiple_of(2) {
-            (Prov::Repair, &PROVOKED_REPAIR)
-        } else {
-            (Prov::Lost, &PROVOKED_LOST)
-        };
+    /// The provoked iteration number `q` of the pair `kinds` (they alternate),
+    /// or the one that reaches `want`. Every provoked iteration arms its
+    /// point's first hit in the first attach tenure that can reach it.
+    fn arm_for_provoked(&self, kinds: [Prov; 2], q: u64, want: Option<&str>) -> (Prov, Arm) {
+        let prov = want.map_or(kinds[usize::from(!q.is_multiple_of(2))], |w| {
+            provoked_by(w).expect("a provoked point")
+        });
+        let list = provoked_points(prov);
         let point = want.map_or_else(
             || list[usize::try_from(q / 2).expect("q") % list.len()],
             |w| {
@@ -2255,7 +2733,13 @@ impl Cell {
             Arm {
                 point: point.to_owned(),
                 hit: 1,
-                kind: Kind::Attach,
+                // The collector's provocation is in the work phase, the
+                // others in the first attach tenure that can reach the point.
+                kind: if PROVOKED_GC_WORK.contains(&point) {
+                    Kind::Work
+                } else {
+                    Kind::Attach
+                },
                 nth: 0,
             },
         )
@@ -2326,11 +2810,7 @@ fn describe(p: &Plan) -> String {
     let replay = format!(
         "LUNIX_EXIT2_REPLAY={}:{}:{}",
         p.n,
-        match p.prov {
-            Prov::None => "none",
-            Prov::Repair => "repair",
-            Prov::Lost => "lost",
-        },
+        p.prov.name(),
         p.arm.as_ref().map_or_else(
             || "unarmed".to_owned(),
             |a| format!("{}:{}:{}:{}", a.point, a.hit, a.kind.name(), a.nth)
@@ -2364,10 +2844,20 @@ fn x1_a_cell() {
     let calib: u64 = env_u64("LUNIX_EXIT2_CALIB", if full() { 12 } else { 6 });
     let prov_every: u64 = 20;
     let smoke_prov: u64 = env_u64("LUNIX_EXIT2_PROV", if full() { 0 } else { 1 });
+    let smoke_gc: u64 = env_u64("LUNIX_EXIT2_GC", if full() { 0 } else { 1 });
+    let smoke_stray: u64 = env_u64("LUNIX_EXIT2_STRAY", if full() { 0 } else { 1 });
     // Stage 1: calibration, unarmed, every child run: it learns
-    // which phase reaches which point and how often.
+    // which phase reaches which point and how often. The last one is a
+    // collector iteration, so that its hits are learned too.
     let calibration: Vec<Plan> = (0..calib)
-        .map(|n| cell.plan_for(n, true, Prov::None, None))
+        .map(|n| {
+            let prov = if n + 1 == calib && calib > 1 {
+                Prov::Gc
+            } else {
+                Prov::None
+            };
+            cell.plan_for(n, true, prov, None)
+        })
         .collect();
     cell.run_stage(calibration, jobs);
     // Stage 2: the base iterations.
@@ -2375,11 +2865,15 @@ fn x1_a_cell() {
     let drawable: Vec<String> = cell.drawable().into_iter().map(str::to_owned).collect();
     assert!(!drawable.is_empty(), "no point to draw");
     let mut plans = Vec::new();
-    let mut q = 0u64;
+    let (mut q, mut q2) = (0u64, 0u64);
     for n in calib..base {
         if full() && n % prov_every == 7 {
-            let (prov, arm) = cell.arm_for_provoked(q, None);
+            let (prov, arm) = cell.arm_for_provoked([Prov::Repair, Prov::Lost], q, None);
             q += 1;
+            plans.push(cell.plan_for(n, false, prov, Some(arm)));
+        } else if full() && n % prov_every == 17 {
+            let (prov, arm) = cell.arm_for_provoked([Prov::Gc, Prov::Stray], q2, None);
+            q2 += 1;
             plans.push(cell.plan_for(n, false, prov, Some(arm)));
         } else {
             let point = &drawable[usize::try_from(rng.below(drawable.len() as u64)).expect("draw")];
@@ -2388,14 +2882,26 @@ fn x1_a_cell() {
         }
     }
     // The smoke's provoked iterations.
+    let mut smoke_n = base;
     for k in 0..smoke_prov {
         // Odd indexes: the lost-list kind first (the repair's takes minutes).
-        let (prov, arm) = cell.arm_for_provoked(1 + 2 * k, None);
-        plans.push(cell.plan_for(base + k, false, prov, Some(arm)));
+        let (prov, arm) = cell.arm_for_provoked([Prov::Repair, Prov::Lost], 1 + 2 * k, None);
+        plans.push(cell.plan_for(smoke_n, false, prov, Some(arm)));
+        smoke_n += 1;
+    }
+    for k in 0..smoke_gc {
+        let (prov, arm) = cell.arm_for_provoked([Prov::Gc, Prov::Stray], 2 * k, None);
+        plans.push(cell.plan_for(smoke_n, false, prov, Some(arm)));
+        smoke_n += 1;
+    }
+    for k in 0..smoke_stray {
+        let (prov, arm) = cell.arm_for_provoked([Prov::Gc, Prov::Stray], 1 + 2 * k, None);
+        plans.push(cell.plan_for(smoke_n, false, prov, Some(arm)));
+        smoke_n += 1;
     }
     cell.run_stage(plans, jobs);
     // Stage 3: the top-up, in the gate only.
-    let mut next_n = base + smoke_prov;
+    let mut next_n = smoke_n;
     let mut rounds = 0;
     if full() {
         loop {
@@ -2407,14 +2913,8 @@ fn x1_a_cell() {
             let mut plans = Vec::new();
             for point in &need {
                 let plan = if provoked(point) {
-                    let (prov, arm) = cell.arm_for_provoked(
-                        if PROVOKED_REPAIR.contains(&point.as_str()) {
-                            0
-                        } else {
-                            1
-                        },
-                        Some(point),
-                    );
+                    let (prov, arm) =
+                        cell.arm_for_provoked([Prov::Repair, Prov::Lost], 0, Some(point));
                     cell.plan_for(next_n, false, prov, Some(arm))
                 } else {
                     let arm = cell.arm_at(&mut rng, point);
@@ -2487,9 +2987,17 @@ fn text(r: &Result<Outcome, String>) -> String {
 /// The crash phases of a calm iteration (graceful ends), for a control to
 /// damage before the checks.
 fn calm(tag: &str) -> (Scratch, Cell, Plan, PathBuf, Phased) {
+    calm_ops(tag, None)
+}
+
+/// [`calm`] with `n_ops` ops in the plan (more cuts, more FULLs).
+fn calm_ops(tag: &str, n_ops: Option<usize>) -> (Scratch, Cell, Plan, PathBuf, Phased) {
     let (scratch, root) = scratch_root(tag);
     let cell = Cell::new(root.clone(), Vec::new());
     let mut p = cell.plan_for(1, true, Prov::None, None);
+    if let Some(n) = n_ops {
+        p.n_ops = n;
+    }
     p.graceful = true;
     let dir = root.join("it");
     std::fs::create_dir_all(&dir).expect("dir");
@@ -2612,4 +3120,191 @@ fn control_a_hole_in_the_log_is_seen() {
     let (m, bad) = plan::log_prefix(&dev2, seed);
     assert_eq!(m, 1);
     assert!(!bad.is_empty(), "{bad:?}");
+}
+
+/// The chain check after GC wants every slot from GC's retained floor to the
+/// tip, the retained FULLs below the newest FULL's `chain_floor` included. A
+/// commit lost at the floor, above it, or a retained one below it turns the
+/// check red; one GC may delete (below the retained floor) does not.
+#[test]
+fn control_the_chain_check_after_gc_wants_the_retained_commits() {
+    let (_s, cell, p, dir, ph) = calm_ops("x1-n5", Some(120));
+    let r = cell.post_checks(&p, &dir, &ph.vol, &ph.specs, &ph.prog, false);
+    assert!(!red(&r), "{}", text(&r));
+    let (end, meta) = r
+        .expect("the checks ran")
+        .end
+        .expect("the checks reached the end of the bucket");
+    let commits = end.commits();
+    let f = inv::gc_floors(&commits, &meta).expect("a FULL in the bucket");
+    let (lo, tip) = (
+        *commits.keys().next().expect("a commit"),
+        *commits.keys().next_back().expect("a commit"),
+    );
+    assert!(
+        f.keep < f.floor && f.floor < tip,
+        "the calm run keeps retained commits below the floor: {f:?}, slots {lo}..={tip}"
+    );
+    assert!(
+        inv::chain_with(&end, &meta, inv::ChainMode::AfterGc).is_empty(),
+        "the untouched bucket is green"
+    );
+    let without = |slot: u64| Snap {
+        objects: end
+            .objects
+            .iter()
+            .filter(|(k, _)| {
+                !(lunixd::testsupport::KeyKind::of(k) == lunixd::testsupport::KeyKind::Commits
+                    && k.rsplit('/')
+                        .next()
+                        .and_then(|h| u64::from_str_radix(h, 16).ok())
+                        == Some(slot))
+            })
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect(),
+        ops: Vec::new(),
+    };
+    // Slots GC may delete: below the retained floor.
+    if lo < f.keep {
+        let bad = inv::chain_with(&without(lo), &meta, inv::ChainMode::AfterGc);
+        assert!(
+            bad.is_empty(),
+            "slot {lo} is below the retained floor: {bad:?}"
+        );
+    }
+    // A lost commit at the floor, strictly above it, and a retained one
+    // below it (a FULL the retained set keeps) are red.
+    let mid = f.floor + (tip - f.floor) / 2;
+    for (what, slot) in [
+        ("at the chain_floor", f.floor),
+        ("above the chain_floor", mid),
+        ("retained below the chain_floor", f.keep),
+    ] {
+        assert!(commits.contains_key(&slot), "slot {slot} ({what}) exists");
+        let bad = inv::chain_with(&without(slot), &meta, inv::ChainMode::AfterGc);
+        assert!(
+            bad.iter()
+                .any(|b| b.contains(&format!("slot {slot} is missing"))),
+            "a commit lost {what} (slot {slot}, floors {f:?}) left the chain check green: {bad:?}"
+        );
+    }
+}
+
+/// A repair of an object the scripted event does not own is seen: an object
+/// DELETEd and PUT again in the tenure (single or batch DELETE) is repaired,
+/// one the event owns is allowed, one PUT with no DELETE before it is not a
+/// repair.
+#[test]
+fn control_a_repair_outside_the_scripted_set_is_seen() {
+    use lunix_s3fault::{OpKind, OpRecord, Outcome};
+    let rec = |n: u64, kind: OpKind, key: &str, keys: &[&str]| OpRecord {
+        n,
+        handle: "host0".into(),
+        kind,
+        key: key.to_owned(),
+        range: None,
+        outcome: Outcome::Ok,
+        applied: true,
+        applied_seq: Some(n),
+        t_applied: None,
+        applied_keys: keys.iter().map(|k| (*k).to_owned()).collect(),
+        t_start: Duration::ZERO,
+        t_end: Duration::ZERO,
+        bytes: 0,
+    };
+    let ops = vec![
+        rec(1, OpKind::Put, "vol/segments/0000000000000001", &[]),
+        rec(2, OpKind::Delete, "vol/segments/0000000000000002", &[]),
+        rec(
+            3,
+            OpKind::DeleteBatch,
+            "",
+            &["vol/segments/0000000000000003", "vol/segments/0000000000000004"],
+        ),
+        rec(4, OpKind::Put, "vol/segments/0000000000000002", &[]),
+        rec(5, OpKind::Put, "vol/segments/0000000000000004", &[]),
+        rec(6, OpKind::Put, "vol/segments/0000000000000009", &[]),
+    ];
+    let keys = puts_after_delete(ops);
+    assert_eq!(
+        keys.iter().map(String::as_str).collect::<Vec<_>>(),
+        ["vol/segments/0000000000000002", "vol/segments/0000000000000004"],
+        "an object PUT again after a DELETE of it is a repair, one never deleted is not"
+    );
+    let owned = vec!["segments/0000000000000002".to_owned()];
+    assert_eq!(
+        unscripted(&keys, &owned),
+        [&"vol/segments/0000000000000004".to_owned()],
+        "the event owns the first, not the second"
+    );
+    assert!(
+        unscripted(&keys, &[]).len() == 2,
+        "with no scripted event every repair is unscripted"
+    );
+}
+
+/// What a failed attach must leave behind is checked: a held `LOCK`, an
+/// engine-named thread and a call on the bucket after the error are each seen.
+#[test]
+fn control_a_failed_attach_that_left_something_is_seen() {
+    let (_s, root) = scratch_root("x1-busy");
+    let bucket = DirBucket::open(&root.join("bucket"));
+    let host = bucket.host("host0");
+    let voldir = root.join("vol");
+    std::fs::create_dir_all(&voldir).expect("voldir");
+    SOLO.store(true, Ordering::SeqCst);
+    // Nothing left: green.
+    nothing_left_of(&voldir, &host, host.ops().len(), "a control");
+    // A held LOCK.
+    let lock = std::fs::File::create(voldir.join("LOCK")).expect("LOCK");
+    rustix::fs::flock(&lock, rustix::fs::FlockOperation::NonBlockingLockExclusive)
+        .expect("take LOCK");
+    let held = catch_unwind(AssertUnwindSafe(|| {
+        nothing_left_of(&voldir, &host, host.ops().len(), "a control");
+    }));
+    assert!(held.is_err(), "a held LOCK went unseen");
+    drop(lock);
+    // An engine-named thread.
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let t = {
+        let stop = Arc::clone(&stop);
+        std::thread::Builder::new()
+            .name("lunix-zombie".into())
+            .spawn(move || {
+                while !stop.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            })
+            .expect("a thread")
+    };
+    // The thread's comm may take a moment to show.
+    let t0 = Instant::now();
+    while engine_threads().is_empty() && t0.elapsed() < Duration::from_secs(2) {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let seen = catch_unwind(AssertUnwindSafe(|| {
+        nothing_left_of(&voldir, &host, host.ops().len(), "a control");
+    }));
+    stop.store(true, Ordering::SeqCst);
+    t.join().expect("the thread ends");
+    assert!(seen.is_err(), "an engine-named thread went unseen");
+    // A call on the bucket after the error: the log is longer than it was.
+    let object = host.store.clone();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    rt.block_on(async {
+        use object_store::ObjectStoreExt as _;
+        object
+            .head(&object_store::path::Path::from("vol/none"))
+            .await
+            .ok();
+    });
+    assert!(!host.ops().is_empty(), "the handle logged the call");
+    let late = catch_unwind(AssertUnwindSafe(|| {
+        nothing_left_of(&voldir, &host, 0, "a control");
+    }));
+    assert!(late.is_err(), "a call after the error went unseen");
+    SOLO.store(false, Ordering::SeqCst);
 }

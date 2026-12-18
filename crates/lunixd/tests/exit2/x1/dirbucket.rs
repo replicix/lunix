@@ -13,7 +13,7 @@ use lunix_crypto::MetaSuite;
 use lunix_format::VolumeUuid;
 use lunix_iface::clock::Clock;
 use lunix_s3::{Backend, BackendConfig};
-use lunix_s3fault::{Bucket, BucketImage, FaultyStore};
+use lunix_s3fault::{Bucket, BucketImage, FaultyStore, OpRecord};
 use lunix_sync::backendadd::LeaseDeps;
 use lunix_sync::lease::{LeaseConfig, LeaseOwn, Owner};
 use lunixd::bucket::{backend_config, BackendFactory, BackendKind, FactoryError};
@@ -50,6 +50,7 @@ impl DirBucket {
         DirHost {
             name: name.to_owned(),
             store: self.bucket.handle(name),
+            bucket: Arc::clone(&self.bucket),
             rt: Arc::clone(&self.rt),
         }
     }
@@ -77,6 +78,7 @@ pub struct DirHost {
     name: String,
     /// The handle: faults, partitions, crashes of the bucket side.
     pub store: Arc<FaultyStore>,
+    bucket: Arc<Bucket>,
     rt: Arc<tokio::runtime::Runtime>,
 }
 
@@ -87,6 +89,16 @@ impl std::fmt::Debug for DirHost {
 }
 
 impl DirHost {
+    /// The finished ops of this host's handles in this process, in the order
+    /// they started (the log dies with the process, as the daemon's would).
+    pub fn ops(&self) -> Vec<OpRecord> {
+        self.bucket
+            .ops()
+            .into_iter()
+            .filter(|r| *r.handle == *self.name)
+            .collect()
+    }
+
     /// The host as a lease owner.
     pub fn owner(&self) -> Owner {
         Owner {

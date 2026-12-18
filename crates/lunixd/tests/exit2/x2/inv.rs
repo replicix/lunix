@@ -130,10 +130,68 @@ pub enum ChainMode {
     /// writer in the op log (the X2 cells: no GC, a log of every request).
     Strict,
     /// The op log did not survive (killed processes) and the remote GC may
-    /// have run: the slots from the newest FULL's `chain_floor` to the tip are
-    /// present, the ones below it may be gone but for the FULLs GC retains
-    /// (N24), and no writer is checked.
+    /// have run: every slot from GC's retained floor ([`GcFloors::keep`]) to
+    /// the tip is present (GC deletes commits only below it, N24); the ones
+    /// below may be gone; no writer is checked.
     AfterGc,
+}
+
+/// The two floors a bucket's newest FULL gives (N24), read from the bucket.
+#[allow(
+    dead_code,
+    reason = "the X1-A cell's; the X2 test includes this file without it"
+)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct GcFloors {
+    /// The newest authenticating FULL's `chain_floor`: the chain the volume
+    /// itself verifies.
+    pub floor: u64,
+    /// GC's retained floor: the lowest `chain_floor` any FULL from `floor`
+    /// up to the tip records (`lunix_gc::mark::keep_floor`). The collector
+    /// deletes a commit only below it, so every slot from here to the tip
+    /// stays, the retained FULLs below `floor` included.
+    pub keep: u64,
+}
+
+/// [`GcFloors`] of `commits` (`None`: no FULL authenticates).
+#[allow(
+    dead_code,
+    reason = "the X1-A cell's; the X2 test includes this file without it"
+)]
+pub fn gc_floors(commits: &BTreeMap<u64, &[u8]>, meta: &MetaSuite) -> Option<GcFloors> {
+    let fulls: Vec<(u64, u64)> = commits
+        .iter()
+        .filter_map(
+            |(seq, bytes)| match meta.open_commit(CommitSeq(*seq), bytes) {
+                Ok(Commit::Full(f)) => Some((*seq, f.chain_floor.0)),
+                _ => None,
+            },
+        )
+        .collect();
+    let floor = fulls.last()?.1;
+    let keep = fulls
+        .iter()
+        .filter(|(seq, _)| *seq >= floor)
+        .map(|(_, cf)| *cf)
+        .min()
+        .unwrap_or(floor)
+        .min(floor);
+    Some(GcFloors { floor, keep })
+}
+
+/// The slots missing between the lowest stored one and the tip, with the
+/// floors: what a replay prints (every missing slot must be below `keep`).
+#[allow(
+    dead_code,
+    reason = "the X1-A cell's; the X2 test includes this file without it"
+)]
+pub fn gc_gaps(snap: &Snap, meta: &MetaSuite) -> Option<(GcFloors, Vec<u64>)> {
+    let commits = snap.commits();
+    let lo = *commits.first_key_value()?.0;
+    let tip = *commits.last_key_value()?.0;
+    let floors = gc_floors(&commits, meta)?;
+    let missing = (lo..=tip).filter(|s| !commits.contains_key(s)).collect();
+    Some((floors, missing))
 }
 
 /// As [`chain`], for the bucket `mode` describes (the X1-A cell's is
@@ -151,29 +209,21 @@ pub fn chain_with(snap: &Snap, meta: &MetaSuite, mode: ChainMode) -> Vec<String>
     let mut last_epoch = 0u64;
     let mut epoch_commits: BTreeMap<u64, u32> = BTreeMap::new();
     let mut prev: Option<&[u8]> = None;
-    // The slots below the newest FULL's chain floor are GC's to delete.
-    let floor = match mode {
+    // The slots below GC's retained floor are GC's to delete; from there to
+    // the tip nothing is (the retained FULLs below the newest FULL's floor
+    // included).
+    let keep = match mode {
         ChainMode::Strict => lo,
-        ChainMode::AfterGc => commits
-            .iter()
-            .rev()
-            .find_map(
-                |(seq, bytes)| match meta.open_commit(CommitSeq(*seq), bytes) {
-                    Ok(Commit::Full(f)) => Some(f.chain_floor.0),
-                    _ => None,
-                },
-            )
-            .unwrap_or(lo)
-            .max(lo),
+        ChainMode::AfterGc => gc_floors(&commits, meta).map_or(lo, |f| f.keep.max(lo)),
     };
     for seq in lo..=tip {
         let Some(bytes) = commits.get(&seq) else {
-            if seq < floor {
+            if seq < keep {
                 prev = None;
                 continue;
             }
             bad.push(format!(
-                "slot {seq} is missing between {lo} and the tip {tip}"
+                "slot {seq} is missing between {lo} and the tip {tip} (GC's retained floor is {keep})"
             ));
             prev = None;
             continue;

@@ -85,6 +85,59 @@ pub fn plan(seed: u64, cs: u32) -> Vec<Op> {
     out
 }
 
+/// The first op of the record-only tail of [`lost_plan`]: past what the first
+/// tenures of an iteration run (their plain phases end below it).
+pub const LOST_TAIL: usize = 96;
+
+/// The plan of a lost-list iteration: the mixed plan up to [`LOST_TAIL`], then
+/// only prefix-writer records (and flushes once they are all written). The
+/// tenure that waits for the marker to clear runs these: each lands on a block
+/// no earlier write touched, so no wait-loop op overwrites an extent an
+/// object the compare is looking at holds (a loss could not become moot by
+/// being overwritten).
+pub fn lost_plan(seed: u64, cs: u32) -> Vec<Op> {
+    let mut out = plan(seed, cs);
+    let mut appended = appended_after(&out, LOST_TAIL.min(out.len()));
+    for op in out.iter_mut().skip(LOST_TAIL) {
+        *op = if appended < LOG_RECORDS {
+            appended += 1;
+            Op::Append {
+                k: appended - 1,
+                seed,
+            }
+        } else {
+            Op::Flush
+        };
+    }
+    out
+}
+
+/// The overwrite-heavy plan of a collector-provoking iteration (S8 style):
+/// chunk-sized writes cycling over four chunks, a flush every sixteenth op,
+/// no prefix-writer records. A cut every sixteen ops (and the tenure's own
+/// cuts) rewrites all four chunks, so the segments of earlier cuts hold
+/// nothing the map still names and the engine's table finds them dead.
+pub fn churn_plan(seed: u64, cs: u32) -> Vec<Op> {
+    let cs = u64::from(cs);
+    (0..PLAN_OPS)
+        .map(|i| {
+            let i64_ = u64::try_from(i).expect("index");
+            if i % 16 == 15 {
+                Op::Flush
+            } else {
+                Op::Write {
+                    off: (i64_ % 4) * cs,
+                    len: cs,
+                    n: seed
+                        .wrapping_mul(1_000_003)
+                        .wrapping_add(i64_ + 1)
+                        .wrapping_add(0xc4_0a),
+                }
+            }
+        })
+        .collect()
+}
+
 fn pick(rng: &mut TestRng, n: u64) -> usize {
     usize::try_from(rng.below(n)).expect("index")
 }

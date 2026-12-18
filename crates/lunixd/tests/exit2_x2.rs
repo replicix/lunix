@@ -1224,6 +1224,13 @@ fn ambiguous(w: &World, host: HostId, part: &str) -> usize {
         .count()
 }
 
+/// Iterations of F9 with the renewal and the release both ambiguous, by the
+/// release case: `[plain renewal first, none between (stale version)]`.
+static F9_RELEASE_CASES: [std::sync::atomic::AtomicU64; 2] = [
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+];
+
 /// F9: an ambiguous CAS (`AppliedThenTimeout`) on the lease acquire, on a
 /// renewal, on the release and on the EPOCH PUT: the read-back of our own bytes
 /// resolves each as a success; no duplicate EPOCH, no lost lease. Which of the
@@ -1309,21 +1316,45 @@ fn f9(cfg: Cfg, seed: u64) {
     World::assert_device(&b, w.oracle.bytes(), "B's data");
     heal(&b, "F9 B");
     let published = w.bucket_tip();
+    // How many lease PUTs of B stand in the log before the release starts.
+    let lease_puts = |w: &World| -> Vec<lunix_s3fault::OpRecord> {
+        w.two
+            .bucket()
+            .ops()
+            .into_iter()
+            .filter(|r| *r.handle == *B.name() && r.kind == OpKind::Put && r.key.contains("lease"))
+            .collect()
+    };
+    // With the renewal ambiguous (0100) and the release too (1000) there are
+    // two sub-cases. The renewer holds a stale version after an unresolved
+    // ambiguous renewal, so its first release CAS is refused and only
+    // re-reads; the fault belongs on the first PUT whose If-Match is current.
+    // (a) no plain renewal since the ambiguous one (its PUT is the last of
+    // B's lease PUTs): the first release PUT is the refusal, the second is
+    // the current one, so the fault is on the second. (b) a plain renewal has
+    // run since (the clock moves while B writes and publishes, or it is run
+    // here by seed): B holds the current version, the fault is on the first.
+    let last_is_ambiguous =
+        |w: &World| lease_puts(w).last().is_some_and(|r| r.outcome == lunix_s3fault::Outcome::Timeout);
+    let mut stale_release = false;
     if mask & 0b1000 != 0 {
         if mask & 0b0100 != 0 {
-            // One plain renewal first: the renewer has then resolved the
-            // ambiguous one and holds the current version, so the release's
-            // CAS is the request that is answered with a timeout (after an
-            // unresolved renewal the first release CAS is a stale-version
-            // refusal that only re-reads).
-            let d1 = w.lease_object().expect("B's lease").deadline.0;
-            pass_until(&w.clock, w.cfg.ttl * 2, "a plain renewal", || {
-                w.lease_object().is_some_and(|l| l.deadline.0 > d1)
-            });
+            if last_is_ambiguous(&w) && (seed >> 2) & 1 == 1 {
+                let d1 = w.lease_object().expect("B's lease").deadline.0;
+                pass_until(&w.clock, w.cfg.ttl * 2, "a plain renewal", || {
+                    w.lease_object().is_some_and(|l| l.deadline.0 > d1)
+                });
+            }
+            stale_release = last_is_ambiguous(&w);
         }
         sb.clear();
-        lease_put(1);
+        lease_put(if stale_release { 2 } else { 1 });
+        if mask & 0b0100 != 0 {
+            F9_RELEASE_CASES[usize::from(stale_release)]
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
     }
+    let before_release = lease_puts(&w).len();
     let body = w.detach_release(b);
     assert!(
         matches!(body, DetachBody::Released { .. }),
@@ -1338,6 +1369,20 @@ fn f9(cfg: Cfg, seed: u64) {
             + usize::from(mask & 0b1000 != 0),
         "{mask:04b}: the release was ambiguous when scripted"
     );
+    if stale_release {
+        // The path the sub-case is for: the first release PUT was the stale
+        // refusal (not applied), the next one applied and was answered with a
+        // timeout, and the lease ended released at the epoch.
+        let release: Vec<_> = lease_puts(&w).into_iter().skip(before_release).collect();
+        assert!(
+            release.len() >= 2
+                && !release[0].applied
+                && release[1].applied
+                && release[1].outcome == lunix_s3fault::Outcome::Timeout,
+            "{mask:04b}: the release was not a refusal then an ambiguous retry: {:?}",
+            release.iter().map(ToString::to_string).collect::<Vec<_>>()
+        );
+    }
     finish(&w, "F9", &before, published);
 }
 
@@ -1347,6 +1392,15 @@ fn f9_ambiguous_cas() {
     let seeds = seeds();
     for (cfg, seed) in &seeds {
         cell.iter(&tag(*cfg, *seed), || f9(*cfg, *seed));
+    }
+    let plain = F9_RELEASE_CASES[0].load(std::sync::atomic::Ordering::SeqCst);
+    let stale = F9_RELEASE_CASES[1].load(std::sync::atomic::Ordering::SeqCst);
+    println!("x2 F9 renewal and release both ambiguous: {plain} with a plain renewal first, {stale} with none between");
+    if full() {
+        assert!(
+            plain > 0 && stale > 0,
+            "both sub-cases of the ambiguous release run in the gate: {plain} / {stale}"
+        );
     }
     cell.finish(seeds.len() as u64);
 }
