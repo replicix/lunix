@@ -136,6 +136,11 @@ step "lunixd exit2 X1-A (M17): the kill-and-import cell in process at smoke sett
 # (`--list-crashpoints`) next to it.
 cargo test -j "$jobs" --release -p lunixd --features testsupport,crashpoints --test exit2_x1
 
+step "lunixd exit2 conformance and X4 (M17): the model replay and the cache-bound cold-read cell in process at smoke settings, with their negative controls (the gate's counts are LUNIX_EXIT2_FULL=1, run once, never in CI)"
+# The replay drives the real lease, chain and publish with lunix-model traces;
+# X4 writes a working set larger than the cache over the fault store.
+cargo test -j "$jobs" --release -p lunixd --features testsupport --test exit2_conformance --test exit2_x4
+
 step "lunixd stack_pgrace: one short cell of the reader-racing-delete stress (milestone pgrace; revalidation under the short grace on the real store, review S3)"
 # A segment goes about 6 s after a read took its hint at the earliest, so the
 # cell needs 40 s of load to see read_revalidated > 0 (the test asserts it).
