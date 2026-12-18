@@ -248,6 +248,13 @@ const EXEMPT: &[(&str, &str)] = &[
         "reap.after_send",
         "remote reaper: needs a condemned object past the 72 s remote grace floor",
     ),
+    // The collector's proposals: the engine offers a segment its table finds
+    // dead only 2 x (retain_last - 1) cuts after its last entry went, at an
+    // idle step; a tenure of a hundred ops on 8 MiB does not get there. The
+    // collector's own crash tests (lunix-gc, tests/crash.rs) kill at them.
+    ("gc.propose.before_list_write", "needs a segment dead for 2 x (retain_last - 1) cuts: beyond the tenures of the cell (lunix-gc crash tests cover it)"),
+    ("gc.propose.after_list_write", "needs a segment dead for 2 x (retain_last - 1) cuts: beyond the tenures of the cell (lunix-gc crash tests cover it)"),
+    ("gc.propose.after_flags", "needs a segment dead for 2 x (retain_last - 1) cuts: beyond the tenures of the cell (lunix-gc crash tests cover it)"),
     // The cache tier's eviction: only past the cache's high watermark.
     (
         "evict.before_sidecar",
@@ -1003,12 +1010,48 @@ fn attach_tenure(
             let mut req = attach_request(spec, voldir, host, LeaseMode::Steal);
             tune(&mut req);
             (
-                attach_backend(req)
-                    .unwrap_or_else(|e2| panic!("the steal attach failed: {e2} (first: {text})")),
+                attach_backend(req).unwrap_or_else(|e2| {
+                    panic!(
+                        "the steal attach failed: {e2} (first: {text}); this process is {}, \
+                         the holders of the volume's files: {}",
+                        std::process::id(),
+                        open_holders(voldir)
+                    )
+                }),
                 true,
             )
         }
     }
+}
+
+/// The processes that hold a file of `dir` open (the evidence of a busy
+/// volume): `pid:exe` of each, from `/proc`.
+fn open_holders(dir: &Path) -> String {
+    let mut out = Vec::new();
+    let Ok(procs) = std::fs::read_dir("/proc") else {
+        return "unknown".into();
+    };
+    for p in procs.flatten() {
+        let Some(pid) = p.file_name().to_str().and_then(|n| n.parse::<u32>().ok()) else {
+            continue;
+        };
+        let Ok(fds) = std::fs::read_dir(p.path().join("fd")) else {
+            continue;
+        };
+        let n = fds
+            .flatten()
+            .filter_map(|f| std::fs::read_link(f.path()).ok())
+            .filter(|l| l.starts_with(dir))
+            .count();
+        if n > 0 {
+            let state = std::fs::read_to_string(p.path().join("stat"))
+                .ok()
+                .and_then(|t| t.split(' ').nth(2).map(str::to_owned))
+                .unwrap_or_default();
+            out.push(format!("{pid}({state}, {n} files)"));
+        }
+    }
+    out.join(" ")
 }
 
 /// The prefix of the plan the device holds after a restart: at least the
@@ -1073,6 +1116,23 @@ fn wait_for(what: &str, secs: u64, mut done: impl FnMut() -> bool) {
     }
 }
 
+/// The detach of a provoked tenure: a pass after the marker went may queue
+/// repairs, and the detach answers `NotDurable` while any is pending (the
+/// stack goes on serving; the operator asks again). Asked again after a pass
+/// on request until it releases or `secs` pass.
+fn detach_when_durable(a: BackendAttached, secs: u64) -> DetachBody {
+    let t0 = Instant::now();
+    loop {
+        let body = wire_k::detach_ref(&a, Duration::from_secs(60), true);
+        if matches!(body, DetachBody::Released { .. }) || t0.elapsed() > Duration::from_secs(secs) {
+            drop(a);
+            return body;
+        }
+        a.stack.engine.run_pass(false).expect("a pass on request");
+        std::thread::sleep(Duration::from_secs(2));
+    }
+}
+
 fn marker(voldir: &Path) -> bool {
     voldir.join("state/gc/lost").exists()
 }
@@ -1117,6 +1177,11 @@ fn child_attach(spec: &Spec) {
     if spec.prov == Prov::Lost && spec.role == Role::Run && !damaged.exists() {
         std::fs::write(voldir.join("state/gc/condemned"), b"not a list").expect("damage the list");
         std::fs::write(&damaged, b"").expect("note the damage");
+    }
+    if spec.prov == Prov::None {
+        // What an earlier kill leaves behind (a temp file of a rename that
+        // never came): the recovery's sweep removes it (`store.leftover.*`).
+        std::fs::write(voldir.join("state/x1-stray.tmp"), b"a stray").expect("a stray temp file");
     }
     let no_repair = spec.no_repair;
     let tune = move |r: &mut BackendAttach| {
@@ -1246,9 +1311,49 @@ fn child_attach(spec: &Spec) {
             );
         }
         (Prov::Lost, Role::Run) => {
-            wait_for("the clearing pass removes the marker", spec.wait_s, || {
-                !marker(&voldir)
-            });
+            // The clearing pass needs a reason to run (a new tip, a listed
+            // object), and an index run the bucket lacks waits for the next
+            // FULL that names it (`BucketCompare::unaccounted`): a few ops and
+            // a cut every few seconds give both, and a pass on request runs
+            // the collector (the stack_bucket_distrust test cuts a new tip for
+            // the same).
+            let t0 = Instant::now();
+            let mut next = k;
+            let mut last_cut = Instant::now();
+            while marker(&voldir) {
+                if last_cut.elapsed() >= Duration::from_secs(5) && next + 2 <= ops.len() {
+                    run_ops(
+                        &a.stack,
+                        &mut d,
+                        &ops,
+                        next,
+                        next + 2,
+                        &mut log,
+                        &mut |_| {},
+                        &mut published,
+                    );
+                    next += 2;
+                    flush_all(&mut d, &mut log, next);
+                    a.stack.engine.commit_now(true).expect("a cut");
+                    last_cut = Instant::now();
+                }
+                if t0.elapsed() >= Duration::from_secs(spec.wait_s) {
+                    // The evidence of a standing marker: what a compare on
+                    // request finds (what `gc --bucket-compare` answers).
+                    let compare = a
+                        .stack
+                        .remote
+                        .as_ref()
+                        .map(|r| format!("{:?}", r.shared().compare_desk().ask()));
+                    panic!(
+                        "timed out after {} s: the clearing pass removes the marker; compare on request: {compare:?}; status: {:?}",
+                        spec.wait_s,
+                        backend_status(&a.stack)
+                    );
+                }
+                a.stack.engine.run_pass(false).expect("a pass on request");
+                std::thread::sleep(Duration::from_millis(100));
+            }
             wait_for("no repair is pending", spec.wait_s, || {
                 backend_status(&a.stack).is_some_and(|s| s.remote_gc.repair.queued == 0)
             });
@@ -1277,7 +1382,11 @@ fn child_attach(spec: &Spec) {
     host.store.heal();
     drop(d);
     let tip = a.stack.engine.tip().0;
-    let body = wire_k::detach_release(a);
+    let body = if spec.prov == Prov::None {
+        wire_k::detach_release(a)
+    } else {
+        detach_when_durable(a, spec.wait_s)
+    };
     assert!(
         matches!(body, DetachBody::Released { .. }),
         "the detach did not release: {body:?}"
@@ -2019,7 +2128,7 @@ impl Cell {
                 .collect(),
             ops: Vec::new(),
         };
-        bad.extend(inv::chain_with(&end, &meta, false));
+        bad.extend(inv::chain_with(&end, &meta, inv::ChainMode::AfterGc));
         Ok(())
     }
 }
@@ -2028,6 +2137,40 @@ fn scratch_root(tag: &str) -> (Scratch, PathBuf) {
     let s = Scratch::new(tag);
     let p = s.path().to_path_buf();
     (s, p)
+}
+
+/// Runs one iteration again, as a red one's line names it:
+/// `LUNIX_EXIT2_REPLAY=<n>:<none|repair|lost>:<point>:<hit>:<kind>:<nth>` (or
+/// `...:unarmed`), with `LUNIX_EXIT2_KEEP=1` to keep the directory. Does
+/// nothing without the variable. A calibration is not repeated: the line
+/// carries the hit number it drew.
+#[test]
+fn x1_replay_one_iteration() {
+    let Ok(v) = std::env::var("LUNIX_EXIT2_REPLAY") else {
+        return;
+    };
+    let f: Vec<&str> = v.split(':').collect();
+    let n: u64 = f.first().and_then(|x| x.parse().ok()).expect("n");
+    let prov = match f.get(1).copied() {
+        Some("repair") => Prov::Repair,
+        Some("lost") => Prov::Lost,
+        _ => Prov::None,
+    };
+    let arm = (f.get(2).copied() != Some("unarmed")).then(|| Arm {
+        point: f.get(2).expect("point").to_string(),
+        hit: f.get(3).and_then(|x| x.parse().ok()).expect("hit"),
+        kind: Kind::parse(f.get(4).expect("kind")),
+        nth: f.get(5).and_then(|x| x.parse().ok()).expect("nth"),
+    });
+    let (_s, root) = scratch_root("x1-replay");
+    let cell = Cell::new(root, list_crashpoints());
+    let p = cell.plan_for(n, false, prov, arm);
+    println!("x1-a replay {}", describe(&p));
+    let r = cell.iterate(&p);
+    match r {
+        Ok(o) => assert!(o.violations.is_empty(), "red: {:?}", o.violations),
+        Err(e) => panic!("red: {e}"),
+    }
 }
 
 #[test]
@@ -2180,8 +2323,21 @@ fn describe(p: &Plan) -> String {
         || "unarmed".to_owned(),
         |a| format!("arm {}:{} {} #{}", a.point, a.hit, a.kind.name(), a.nth),
     );
+    let replay = format!(
+        "LUNIX_EXIT2_REPLAY={}:{}:{}",
+        p.n,
+        match p.prov {
+            Prov::None => "none",
+            Prov::Repair => "repair",
+            Prov::Lost => "lost",
+        },
+        p.arm.as_ref().map_or_else(
+            || "unarmed".to_owned(),
+            |a| format!("{}:{}:{}:{}", a.point, a.hit, a.kind.name(), a.nth)
+        ),
+    );
     format!(
-        "iteration {} seed {} {} cs {} prov {:?} {} ops {} restarts {} load {} partition {}",
+        "iteration {} seed {} {} cs {} prov {:?} {} ops {} restarts {} load {} partition {} [{replay}]",
         p.n,
         p.seed,
         mode_name(p.mode),

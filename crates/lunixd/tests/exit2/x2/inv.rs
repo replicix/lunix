@@ -116,12 +116,30 @@ pub fn commit_writers(ops: &[OpRecord]) -> BTreeMap<u64, Vec<(String, u64)>> {
 /// decrease, each slot has exactly one writer in the log, and each epoch has
 /// one EPOCH commit at most.
 pub fn chain(snap: &Snap, meta: &MetaSuite) -> Vec<String> {
-    chain_with(snap, meta, true)
+    chain_with(snap, meta, ChainMode::Strict)
 }
 
-/// As [`chain`]; `check_writers` false skips the one-writer-per-slot check, for
-/// a bucket whose op log did not survive (the X1-A cell's killed processes).
-pub fn chain_with(snap: &Snap, meta: &MetaSuite, check_writers: bool) -> Vec<String> {
+/// What [`chain_with`] may assume of the bucket.
+#[allow(
+    dead_code,
+    reason = "AfterGc is the X1-A cell's; the X2 test includes this file without it"
+)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ChainMode {
+    /// Every slot from the lowest to the tip is present, with exactly one
+    /// writer in the op log (the X2 cells: no GC, a log of every request).
+    Strict,
+    /// The op log did not survive (killed processes) and the remote GC may
+    /// have run: the slots from the newest FULL's `chain_floor` to the tip are
+    /// present, the ones below it may be gone but for the FULLs GC retains
+    /// (N24), and no writer is checked.
+    AfterGc,
+}
+
+/// As [`chain`], for the bucket `mode` describes (the X1-A cell's is
+/// [`ChainMode::AfterGc`]).
+pub fn chain_with(snap: &Snap, meta: &MetaSuite, mode: ChainMode) -> Vec<String> {
+    let check_writers = mode == ChainMode::Strict;
     CHECKS.fetch_add(1, Ordering::SeqCst);
     let mut bad = Vec::new();
     let commits = snap.commits();
@@ -133,8 +151,27 @@ pub fn chain_with(snap: &Snap, meta: &MetaSuite, check_writers: bool) -> Vec<Str
     let mut last_epoch = 0u64;
     let mut epoch_commits: BTreeMap<u64, u32> = BTreeMap::new();
     let mut prev: Option<&[u8]> = None;
+    // The slots below the newest FULL's chain floor are GC's to delete.
+    let floor = match mode {
+        ChainMode::Strict => lo,
+        ChainMode::AfterGc => commits
+            .iter()
+            .rev()
+            .find_map(
+                |(seq, bytes)| match meta.open_commit(CommitSeq(*seq), bytes) {
+                    Ok(Commit::Full(f)) => Some(f.chain_floor.0),
+                    _ => None,
+                },
+            )
+            .unwrap_or(lo)
+            .max(lo),
+    };
     for seq in lo..=tip {
         let Some(bytes) = commits.get(&seq) else {
+            if seq < floor {
+                prev = None;
+                continue;
+            }
             bad.push(format!(
                 "slot {seq} is missing between {lo} and the tip {tip}"
             ));
