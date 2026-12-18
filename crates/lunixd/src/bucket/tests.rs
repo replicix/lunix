@@ -179,10 +179,11 @@ fn a_configured_prefix_replaces_the_default_and_never_mixes() {
         (c.access_key_id.as_str(), c.secret_access_key.as_str()),
         ("k", "s")
     );
-    // Another prefix, nothing set: the chain, not the default prefix's keys.
+    // Another prefix, nothing set: no keys (not the default prefix's), and
+    // the chain was not asked for.
     assert!(matches!(
         resolve("main", &conf(Some("OTHER"), None), &env, &no_file),
-        Ok(Credentials::Chain)
+        Err(CredentialError::NoSource { .. })
     ));
 }
 
@@ -196,12 +197,64 @@ fn one_key_without_the_other_is_refused() {
 }
 
 #[test]
-fn no_variables_and_no_profile_leave_it_to_the_chain() {
+fn no_variables_and_no_profile_are_refused_unless_the_chain_is_asked_for() {
     let env = kv(&[]);
+    match resolve("main", &conf(None, None), &env, &no_file) {
+        Err(CredentialError::NoSource { id, prefix }) => {
+            assert_eq!((id.as_str(), prefix.as_str()), ("main", "LUNIX_S3_MAIN"));
+        }
+        other => panic!("the default is no chain: {other:?}"),
+    }
+    let chain = BackendConf {
+        chain: true,
+        ..conf(None, None)
+    };
     assert!(matches!(
-        resolve("main", &conf(None, None), &env, &no_file),
+        resolve("main", &chain, &env, &no_file),
         Ok(Credentials::Chain)
     ));
+}
+
+#[test]
+fn the_chain_key_is_off_by_default_and_parses() {
+    assert!(!BackendConf::default().chain);
+    let c = cfg("backend.a.region = \"x\"\nbackend.b.chain = true\n");
+    assert!(!c.backends["a"].chain);
+    assert!(c.backends["b"].chain);
+    assert!(DaemonConfig::parse("backend.a.chain = 1").is_err());
+}
+
+#[test]
+fn a_chain_key_never_overrides_keys_that_were_given() {
+    let env = kv(&[
+        ("LUNIX_S3_MAIN_ACCESS_KEY_ID", "k"),
+        ("LUNIX_S3_MAIN_SECRET_ACCESS_KEY", "s"),
+    ]);
+    let chain = BackendConf {
+        chain: true,
+        ..conf(None, None)
+    };
+    let c = static_of(resolve("main", &chain, &env, &no_file).expect("resolves"));
+    assert_eq!(c.access_key_id, "k");
+}
+
+#[test]
+fn a_backend_without_keys_and_without_the_chain_does_not_open() {
+    let f = factory("backend.main.region = \"us-east-1\"\n", vec![], None);
+    let e = f
+        .open("main", "s3://test-bucket/vol", BackendKind::Lease, clock())
+        .expect_err("no keys, no chain");
+    assert!(
+        matches!(
+            e,
+            FactoryError::Credentials {
+                source: CredentialError::NoSource { .. },
+                ..
+            }
+        ),
+        "{e:?}"
+    );
+    assert_eq!(e.ctl().code, ErrorCode::Invalid);
 }
 
 #[test]

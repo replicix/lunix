@@ -26,7 +26,7 @@ environment, and no bucket credential is a CLI concept.
 | 0 | success |
 | 1 | generic error, including a daemon that cannot be reached |
 | 2 | usage error; also `unsupported`, `invalid`, `backend_not_configured`, `clock_skew` |
-| 3 | busy (the volume or device is in use) |
+| 3 | busy (the volume or device is in use); `index_lazy` (a `gc` while the index of an imported volume is still loading) |
 | 4 | not found |
 | 5 | no space |
 | 6 | downgrade, wrong key, rollback, fork, `lease_stale`, `epoch_below_pin` |
@@ -277,7 +277,9 @@ A backend's keys come from the **daemon's own environment**, never from
    credentials file (`AWS_SHARED_CREDENTIALS_FILE`, else `$HOME/.aws/credentials`);
    a missing profile is an error, never a fall-through. SSO and role profiles are
    not supported.
-3. Neither set: the AWS credential chain decides when the client opens.
+3. Neither set: with `backend.<id>.chain = true` the AWS credential chain
+   decides when the client opens. Without it (the default) the backend is
+   refused with `invalid`; the chain is never a silent fall-through.
 
 Error texts name variables and profiles, never values. Two backends may not
 share a prefix.
@@ -297,6 +299,7 @@ value is an error. The phase 1 keys are tabled in the module doc of
 | `backend.<id>.allow_http` | `false` | allow a plain `http://` endpoint (loopback MinIO) |
 | `backend.<id>.env_prefix` | `LUNIX_S3_<ID>` | environment prefix of the credentials |
 | `backend.<id>.profile` | none | credentials-file profile |
+| `backend.<id>.chain` | `false` | `true` lets the AWS credential chain sign when the environment and the profile give no keys |
 | `s3_threads` | 4 | worker threads of the bucket runtime, built at the first backend use; 1 to 64 |
 | `gc_remote_grace_ms` | 240000 | the one grace of the tier's delete marks and of the remote half of GC; above 0; has a floor, below |
 | `gc_remote_scan_ms` | 604800000 (7 days) | longest age of the last full bucket scan before the driver scans again |

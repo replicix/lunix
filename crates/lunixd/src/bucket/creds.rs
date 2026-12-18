@@ -11,7 +11,9 @@
 //!    credentials file (`AWS_SHARED_CREDENTIALS_FILE`, else
 //!    `$HOME/.aws/credentials`); a missing profile is an error, never a
 //!    fall-through to the chain;
-//! 3. neither configured: the AWS chain decides at open ([`Credentials::Chain`]).
+//! 3. neither configured: with `backend.<id>.chain = true` the AWS chain
+//!    decides at open ([`Credentials::Chain`]); otherwise an error
+//!    ([`CredentialError::NoSource`]), never a silent fall-through.
 //!
 //! Values live only in [`S3Credentials`] (redacting `Debug`). Error texts name
 //! variables and profiles, never a value.
@@ -56,6 +58,17 @@ pub enum CredentialError {
     ProfileMissing {
         /// The profile name.
         profile: String,
+    },
+    /// No keys in the environment, no profile, and the chain was not asked for
+    /// (`backend.<id>.chain = true`).
+    #[error(
+        "no credentials: set the environment variables of prefix {prefix}, a profile, or backend.{id}.chain = true"
+    )]
+    NoSource {
+        /// The backend id.
+        id: String,
+        /// The environment prefix that was read.
+        prefix: String,
     },
     /// The profile has no static key pair (SSO and role profiles are not
     /// supported here; use the environment or the AWS chain).
@@ -102,11 +115,16 @@ pub fn resolve(
         Err(e) => return Err(CredentialError::Env(e.to_string())),
     }
     let Some(profile) = &conf.profile else {
-        // Documented step 3, but easy to reach by a misspelt variable: say so.
+        if !conf.chain {
+            return Err(CredentialError::NoSource {
+                id: id.to_owned(),
+                prefix,
+            });
+        }
         tracing::info!(
             backend = id,
             env_prefix = %prefix,
-            "no credentials in the environment and no profile: the AWS credential chain decides"
+            "no credentials in the environment and no profile: the AWS credential chain decides (chain = true)"
         );
         return Ok(Credentials::Chain);
     };

@@ -73,6 +73,7 @@
 //! | `backend.<id>.allow_http` | `false` | allow a plain `http://` endpoint (loopback MinIO) |
 //! | `backend.<id>.env_prefix` | `LUNIX_S3_<ID>` | the environment-variable prefix of the backend's credentials: `<prefix>_ACCESS_KEY_ID`, `_SECRET_ACCESS_KEY`, `_SESSION_TOKEN`. `<ID>` is the id upper-cased, every other character `_`. Two backends may not share a prefix |
 //! | `backend.<id>.profile` | none | the name of a profile of the shared credentials file whose static keys are used when the environment has none |
+//! | `backend.<id>.chain` | `false` | `true` lets the AWS credential chain (its environment, files and instance role) sign when neither the environment nor a profile gives keys. Unset or `false`, a backend with no keys is refused at open, never silently left to the chain; a profile that cannot give keys is always an error |
 //!
 //! The detach bound is `remote_stop_bound_ms + detach_cut_bound_ms +
 //! detach_publish_timeout_ms + 4 * remote_stop_join_ms` (the four joins of the
@@ -152,6 +153,9 @@ pub struct BackendConf {
     pub env_prefix: Option<String>,
     /// `backend.<id>.profile`.
     pub profile: Option<String>,
+    /// `backend.<id>.chain`: the AWS credential chain may sign when the
+    /// environment and the profile give no keys.
+    pub chain: bool,
 }
 
 impl BackendConf {
@@ -975,6 +979,7 @@ impl DaemonConfig {
                 conf.env_prefix = Some(p);
             }
             "profile" => conf.profile = Some(s(v)?),
+            "chain" => conf.chain = b(v)?,
             other => return Err(format!("unknown backend key {other:?}")),
         }
         Ok(())
