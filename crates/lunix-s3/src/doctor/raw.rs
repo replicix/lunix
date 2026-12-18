@@ -16,10 +16,45 @@ use sha2::{Digest, Sha256};
 
 use crate::spec::{BackendSpec, S3Credentials};
 
-/// A hand-signed request failed, or its answer could not be read.
-#[derive(Debug, thiserror::Error)]
-#[error("{0}")]
-pub struct RawError(pub String);
+/// Why a hand-signed request failed, or its answer could not be read. Callers
+/// match the variant, never the text.
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum RawError {
+    /// [`RawS3::new`] could not build its HTTP client: a fault of this
+    /// process's configuration, not of the bucket.
+    #[error("signed client setup failed")]
+    Config,
+    /// The signing key was refused by the MAC.
+    #[error("signing key")]
+    SigningKey,
+    /// The request method is not an HTTP method.
+    #[error("bad method")]
+    BadMethod,
+    /// The request got no answer.
+    #[error("signed request failed: {0}")]
+    Request(String),
+    /// The answer's body could not be read.
+    #[error("signed reply unreadable: {0}")]
+    Unreadable(String),
+    /// The bucket answered a step with a status that is not the expected one.
+    #[error("{step} answered {status}")]
+    Status {
+        /// The step that was answered.
+        step: &'static str,
+        /// The HTTP status.
+        status: u16,
+    },
+    /// The answer has no `Date` header, or one that cannot be read.
+    #[error("the reply has no readable Date header")]
+    NoDate,
+    /// The `Date` header is too large to turn into milliseconds.
+    #[error("Date header out of range")]
+    DateRange,
+    /// The listing of open uploads has a further page.
+    #[error("more open uploads than one page")]
+    TooManyUploads,
+}
 
 /// How the bucket answered the two conditional completes of
 /// [`RawProbe::conditional_complete`].
@@ -127,7 +162,7 @@ fn sha_hex(b: &[u8]) -> String {
 }
 
 fn hmac(key: &[u8], data: &[u8]) -> Result<Vec<u8>, RawError> {
-    let mut m = HmacSha256::new_from_slice(key).map_err(|_| RawError("signing key".into()))?;
+    let mut m = HmacSha256::new_from_slice(key).map_err(|_| RawError::SigningKey)?;
     m.update(data);
     Ok(m.finalize().into_bytes().as_slice().to_vec())
 }
@@ -240,7 +275,7 @@ impl RawS3 {
             .connect_timeout(Duration::from_secs(10))
             .redirect(reqwest::redirect::Policy::none())
             .build()
-            .map_err(|_| RawError("signed client setup failed".into()))?;
+            .map_err(|_| RawError::Config)?;
         Ok(Self {
             http,
             base,
@@ -321,8 +356,7 @@ impl RawS3 {
             "AWS4-HMAC-SHA256 Credential={}/{scope}, SignedHeaders={signed}, Signature={sig}",
             self.creds.access_key_id
         );
-        let m = reqwest::Method::from_bytes(method.as_bytes())
-            .map_err(|_| RawError("bad method".into()))?;
+        let m = reqwest::Method::from_bytes(method.as_bytes()).map_err(|_| RawError::BadMethod)?;
         let mut rb = self.http.request(m, &url).header("authorization", auth);
         for (k, v) in &hs {
             if k != "host" {
@@ -333,7 +367,7 @@ impl RawS3 {
             .body(body)
             .send()
             .await
-            .map_err(|e| RawError(format!("signed request failed: {}", e.without_url())))?;
+            .map_err(|e| RawError::Request(e.without_url().to_string()))?;
         let status = r.status().as_u16();
         let header = |name: &str| {
             r.headers()
@@ -346,7 +380,7 @@ impl RawS3 {
         let body = r
             .text()
             .await
-            .map_err(|e| RawError(format!("signed reply unreadable: {}", e.without_url())))?;
+            .map_err(|e| RawError::Unreadable(e.without_url().to_string()))?;
         Ok(Resp {
             status,
             etag,
@@ -364,7 +398,10 @@ impl RawS3 {
         let id = match (created.status, tag(&created.body, "UploadId")) {
             (200, Some(id)) => id,
             (status, _) => {
-                return Err(RawError(format!("multipart create answered {status}")));
+                return Err(RawError::Status {
+                    step: "multipart create",
+                    status,
+                });
             }
         };
         let mut requests: u64 = 1;
@@ -381,7 +418,12 @@ impl RawS3 {
             requests += 1;
             let etag = match (part.status, part.etag) {
                 (200, Some(e)) => e,
-                (status, _) => return Err(RawError(format!("part upload answered {status}"))),
+                (status, _) => {
+                    return Err(RawError::Status {
+                        step: "part upload",
+                        status,
+                    })
+                }
             };
             let xml = format!(
                 "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>{}</ETag></Part></CompleteMultipartUpload>",
@@ -420,11 +462,11 @@ impl RawProbe for RawS3 {
             .date
             .as_deref()
             .and_then(parse_http_date)
-            .ok_or_else(|| RawError("the reply has no readable Date header".into()))?;
+            .ok_or(RawError::NoDate)?;
         // The header is truncated to the second: take the middle of it.
         secs.checked_mul(1000)
             .and_then(|ms| ms.checked_add(500))
-            .ok_or_else(|| RawError("Date header out of range".into()))
+            .ok_or(RawError::DateRange)
     }
 
     async fn conditional_complete(&self, key: &str) -> Result<CondComplete, RawError> {
@@ -448,13 +490,13 @@ impl RawProbe for RawS3 {
             )
             .await?;
         if r.status != 200 {
-            return Err(RawError(format!(
-                "listing open uploads answered {}",
-                r.status
-            )));
+            return Err(RawError::Status {
+                step: "listing open uploads",
+                status: r.status,
+            });
         }
         if r.body.contains("<IsTruncated>true</IsTruncated>") {
-            return Err(RawError("more open uploads than one page".into()));
+            return Err(RawError::TooManyUploads);
         }
         let mut out = Vec::new();
         let mut rest = r.body.as_str();
@@ -476,7 +518,10 @@ impl RawProbe for RawS3 {
             .await?;
         match r.status {
             200..=299 | 404 => Ok(()),
-            status => Err(RawError(format!("abort answered {status}"))),
+            status => Err(RawError::Status {
+                step: "abort",
+                status,
+            }),
         }
     }
 }
