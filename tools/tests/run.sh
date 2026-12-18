@@ -314,4 +314,34 @@ expect 0 "lunixd: the attach calls check_remote_grace" \
 expect 1 "lunixd: the attach has no grace comparison of its own" \
   grep -q "p.gc.grace < " "$tools/../crates/lunixd/src/stack/attach.rs"
 
+# M17 c3 N2: no comparison of a `.grace` value outside config.rs, whatever the
+# operator or the side (the old check saw only `p.gc.grace < `).
+grace_cmp='\.grace +(<=|>=|<|>|==|!=) |(<=|>=|<|>|==|!=) +[A-Za-z_.]*\.grace\b'
+lunixd_src="$tools/../crates/lunixd/src"
+grace_cmp_hits() {
+  grep -rEn --include='*.rs' "$grace_cmp" "$lunixd_src" | grep -v "/config.rs:" || true
+}
+expect 0 "lunixd: no grace comparison outside config.rs" \
+  test -z "$(grace_cmp_hits)"
+printf 'fn f() { if p.gc.grace <= floor {} }\n' > "$tmp/g1.rs"
+printf 'fn f() { if floor > p.gc.grace {} }\n' > "$tmp/g2.rs"
+printf 'fn f() { if grace == 3 {} }\n' > "$tmp/g3.rs"
+expect 0 "lunixd: the grace pattern catches <=" grep -Eq "$grace_cmp" "$tmp/g1.rs"
+expect 0 "lunixd: the grace pattern catches a reversed comparison" grep -Eq "$grace_cmp" "$tmp/g2.rs"
+expect 1 "lunixd: the grace pattern leaves an unrelated name alone" grep -Eq "$grace_cmp" "$tmp/g3.rs"
+
+# M17 c3 S5: `Credentials::Chain` is built in creds::resolve only, behind the
+# explicit `chain = true` key; nothing else in the daemon (doctor, CLI paths)
+# may select the AWS chain by itself.
+chain_users() {
+  grep -rlE --include='*.rs' "Credentials::Chain" "$lunixd_src" \
+    | grep -v "/bucket/creds.rs$" | grep -v "/bucket/tests.rs$" || true
+}
+expect 0 "lunixd: Credentials::Chain is named only in creds.rs (and its tests)" \
+  test -z "$(chain_users)"
+expect 0 "lunixd: creds.rs builds Credentials::Chain once" \
+  test "$(grep -c 'return Ok(Credentials::Chain)' "$lunixd_src/bucket/creds.rs")" = 1
+expect 0 "lunixd: that construction sits behind conf.chain" \
+  bash -c "grep -B16 'return Ok(Credentials::Chain)' '$lunixd_src/bucket/creds.rs' | grep -q 'conf.chain'"
+
 exit $fail

@@ -12,9 +12,19 @@ fn declaration(src: &str, name: &str) -> String {
         .find("pub trait AttachHost")
         .expect("the trait is in the file");
     let body = &src[start..];
-    let at = body
-        .find(&format!("fn {name}("))
-        .unwrap_or_else(|| panic!("the trait declares {name}"));
+    // Anchored on a line that begins with the signature, so a comment or a
+    // doc line that quotes it is not taken for the declaration.
+    let head = format!("fn {name}(");
+    let mut offset = 0;
+    let mut at = None;
+    for line in body.split_inclusive('\n') {
+        if line.trim_start().starts_with(&head) {
+            at = Some(offset + (line.len() - line.trim_start().len()));
+            break;
+        }
+        offset += line.len();
+    }
+    let at = at.unwrap_or_else(|| panic!("the trait declares {name}"));
     let rest = &body[at..];
     let end = rest
         .find(['{', ';'])
@@ -34,4 +44,14 @@ fn offline_failed_has_no_default_body() {
     // The check sees a default when there is one: the optional hooks next to
     // it still have bodies.
     assert!(declaration(&src, "offline_done").ends_with('{'));
+}
+
+/// A doc line that quotes the signature is not the declaration.
+#[test]
+fn a_quoted_signature_is_not_the_declaration() {
+    let src = "pub trait AttachHost {\n    /// Calls fn offline_failed(x) { later }\n    fn offline_failed(&mut self);\n}\n";
+    assert_eq!(
+        declaration(src, "offline_failed"),
+        "fn offline_failed(&mut self);"
+    );
 }
