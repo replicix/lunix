@@ -604,11 +604,14 @@ mod tests {
         vol.take_warnings();
         assert_eq!(vol.config_scan_mark().expect("read"), None, "absent");
         assert!(vol.take_warnings().is_empty(), "an absent marker is normal");
-        std::fs::write(dir.path().join("state/config-scan"), [0u8; 39]).expect("damage");
-        assert_eq!(vol.config_scan_mark().expect("read"), None);
-        let w = vol.take_warnings();
-        assert_eq!(w.len(), 1, "one warning: {w:?}");
-        assert!(w[0].contains("config-scan"), "{w:?}");
+        // Too short, and too long (which the capped read calls corrupt).
+        for len in [39usize, 41] {
+            std::fs::write(dir.path().join("state/config-scan"), vec![0u8; len]).expect("damage");
+            assert_eq!(vol.config_scan_mark().expect("read"), None, "{len} bytes");
+            let w = vol.take_warnings();
+            assert_eq!(w.len(), 1, "{len} bytes: one warning: {w:?}");
+            assert!(w[0].contains("config-scan"), "{w:?}");
+        }
     }
 
     /// M17 c3 M1: every commit-store change that is not an append above the

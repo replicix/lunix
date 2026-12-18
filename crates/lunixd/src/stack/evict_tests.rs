@@ -2026,7 +2026,18 @@ fn the_readahead_resolver_finds_the_newest_full_under_an_epoch_tip() {
         !below.is_empty(),
         "state exists: commits below the newest FULL"
     );
-    for seq in below {
+    // And the non-FULL commits between the newest FULL and the tip: the walk
+    // reads those and skips them.
+    let between: Vec<_> = kinds
+        .iter()
+        .map(|(s, _)| *s)
+        .filter(|s| *s > newest_full && *s < tip)
+        .collect();
+    assert!(
+        !between.is_empty(),
+        "state exists: commits between the newest FULL and the tip: {kinds:?}"
+    );
+    for seq in below.into_iter().chain(between) {
         let path = w.tv.voldir.join(lpath::commit(seq));
         let mut b = std::fs::read(&path).expect("read");
         let mid = b.len() / 2;
