@@ -85,8 +85,9 @@ use lunix_sync::publish::PublishPoints;
 pub(crate) use attach::lease_stale_text;
 pub use attach::{
     attach_backend, chain_ctl, default_attach_wait, lease_config, newest_local_config,
-    probe_volume, AttachBackendError, AttachProgress, AttachStep, BackendAttach, BackendAttached,
-    LeaseMode, LeaseSetup, LocalBackend, ProgressKind, Remote, VolumeProbe,
+    probe_volume, scan_config, AttachBackendError, AttachProgress, AttachStep, BackendAttach,
+    BackendAttached, ConfigScan, ConfigScanDamage, LeaseMode, LeaseSetup, LocalBackend,
+    ProgressKind, Remote, VolumeProbe,
 };
 pub use backendadd::{
     AddCtl, AddOpen, AddRequest, AddRunError, AddState, AddStep, EngineAdd, Switches,

@@ -609,22 +609,118 @@ impl std::fmt::Debug for VolumeProbe {
     }
 }
 
-/// The newest CONFIG of the local commit store, `None` when it holds none.
+/// What a scan for the newest CONFIG does with a commit that cannot be read or
+/// does not open. The attach refuses (a CONFIG that cannot be read must not
+/// read as "no CONFIG"); `lunixd check` skips it and reports it in its own
+/// walk.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConfigScanDamage {
+    /// The scan fails with the commit's error.
+    Refuse,
+    /// The scan goes on; it can then prove nothing about the commits below.
+    Skip,
+}
+
+/// What [`scan_config`] found.
+#[derive(Clone, Debug)]
+pub struct ConfigScan {
+    /// The newest CONFIG, `None` when the scan found none.
+    pub config: Option<ConfigCommit>,
+    /// Set only when every commit up to the newest was read and none is a
+    /// CONFIG: the newest `commit_seq` and the hash of that commit, what
+    /// `state/config-scan` records.
+    pub proven_none: Option<(u64, [u8; 32])>,
+}
+
+/// The one rule for finding the newest CONFIG of the local commit store (the
+/// attach, a live add and `lunixd check` all use it): newest first, stopping
+/// at the commit `state/config-scan` vouches for. The marker is trusted only
+/// while its commit is still on disk with the hash it recorded; anything else
+/// (absent, damaged, a commit replaced or truncated away) scans everything.
+///
+/// # Errors
+/// [`StackError`]: the store cannot be listed or the marker not read, or, with
+/// [`ConfigScanDamage::Refuse`], a commit does not read or open.
+pub fn scan_config(
+    store: &LocalVolume,
+    codec: &dyn CommitCodec,
+    damage: ConfigScanDamage,
+) -> Result<ConfigScan, StackError> {
+    let mut infos = CommitStore::list(store)?;
+    infos.sort_by_key(|i| std::cmp::Reverse(i.seq));
+    let vouched = match store.config_scan_mark()? {
+        // A commit that cannot be read back is no proof: scan everything.
+        Some((seq, hash)) => infos
+            .iter()
+            .find(|i| i.seq.0 == seq)
+            .and_then(|i| CommitStore::get(store, i.seq).ok())
+            .filter(|bytes| codec.object_hash(bytes) == hash)
+            .map(|_| (seq, hash)),
+        None => None,
+    };
+    let mut skipped = false;
+    let mut newest_hash = None;
+    for (n, info) in infos.iter().enumerate() {
+        if vouched.is_some_and(|(seq, _)| info.seq.0 <= seq) {
+            break;
+        }
+        let seq = info.seq;
+        let at = |source| StackError::LocalCommit { seq, source };
+        let bytes = match CommitStore::get(store, seq) {
+            Ok(b) => b,
+            Err(e) => match damage {
+                ConfigScanDamage::Refuse => return Err(at(e)),
+                ConfigScanDamage::Skip => {
+                    skipped = true;
+                    continue;
+                }
+            },
+        };
+        if n == 0 {
+            newest_hash = Some(codec.object_hash(&bytes));
+        }
+        match codec.open_commit(seq, &bytes) {
+            Ok(Commit::Config(c)) => {
+                return Ok(ConfigScan {
+                    config: Some(c),
+                    proven_none: None,
+                })
+            }
+            Ok(_) => {}
+            Err(e) => match damage {
+                ConfigScanDamage::Refuse => return Err(at(e)),
+                ConfigScanDamage::Skip => skipped = true,
+            },
+        }
+    }
+    let proven_none = match (skipped, infos.first()) {
+        (false, Some(first)) => newest_hash.map(|h| (first.seq.0, h)).or(vouched),
+        _ => None,
+    };
+    Ok(ConfigScan {
+        config: None,
+        proven_none,
+    })
+}
+
+/// The newest CONFIG of the local commit store, `None` when it holds none. A
+/// scan that proved the whole history free of one records it in
+/// `state/config-scan`, so the next attach reads only the commits above.
 pub fn newest_local_config(
     store: &LocalVolume,
     codec: &dyn CommitCodec,
 ) -> Result<Option<ConfigCommit>, StackError> {
-    let mut infos = CommitStore::list(store)?;
-    infos.sort_by_key(|i| std::cmp::Reverse(i.seq));
-    for info in infos {
-        let seq = info.seq;
-        let at = |source| StackError::LocalCommit { seq, source };
-        let bytes = CommitStore::get(store, seq).map_err(at)?;
-        if let Commit::Config(c) = codec.open_commit(seq, &bytes).map_err(at)? {
-            return Ok(Some(c));
+    let scan = scan_config(store, codec, ConfigScanDamage::Refuse)?;
+    if let Some((seq, hash)) = scan.proven_none {
+        if store.config_scan_mark()? != Some((seq, hash)) {
+            // The marker only shortens a scan: a failed write costs the next
+            // attach a longer scan, never a wrong answer.
+            if let Err(error) = store.store_config_scan_mark(seq, hash) {
+                tracing::warn!(%error, seq, "the CONFIG-scan marker was not written");
+            }
         }
     }
-    Ok(None)
+    Ok(scan.config)
 }
 
 /// Runs the attach check and reads the backend the volume names, before any
@@ -1869,3 +1965,7 @@ impl ReconcileEngine for EngineAdd {
 #[cfg(all(test, feature = "testsupport"))]
 #[path = "attach_tests.rs"]
 pub(in crate::stack) mod tests;
+
+#[cfg(all(test, feature = "testsupport"))]
+#[path = "config_scan_tests.rs"]
+mod config_scan_tests;

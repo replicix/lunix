@@ -22,7 +22,7 @@ use lunix_iface::Error;
 use lunix_map::{MapConfig, RadixMap};
 use lunix_store::{read_volume_file, LocalVolume, StoreOptions};
 
-use crate::stack::{unlock, AttachCredential, StackError};
+use crate::stack::{scan_config, unlock, AttachCredential, ConfigScanDamage, StackError};
 
 /// What the check found.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -63,26 +63,6 @@ impl NodeSource for Packs {
     }
 }
 
-/// The newest CONFIG that opens. A commit that does not open is skipped here
-/// and reported by the walk below, where the damaged-tip report belongs: the
-/// refusal must not turn it into an error.
-fn newest_readable_config(
-    store: &LocalVolume,
-    codec: &dyn CommitCodec,
-) -> Result<Option<lunix_format::commit::ConfigCommit>, StackError> {
-    let mut infos = CommitStore::list(store)?;
-    infos.sort_by_key(|i| std::cmp::Reverse(i.seq));
-    for info in infos {
-        let Ok(bytes) = CommitStore::get(store, info.seq) else {
-            continue;
-        };
-        if let Ok(Commit::Config(c)) = codec.open_commit(info.seq, &bytes) {
-            return Ok(Some(c));
-        }
-    }
-    Ok(None)
-}
-
 /// Checks the detached volume in `voldir`.
 ///
 /// # Errors
@@ -95,8 +75,11 @@ pub fn check_volume(voldir: &Path, cred: &AttachCredential) -> Result<CheckRepor
     let meta_codec: Arc<dyn MetaCodec> = meta.clone();
     let store = LocalVolume::open(voldir, meta_codec, StoreOptions::default())?;
     // A volume with a bucket has objects this check cannot see (the tier is
-    // not built here): refuse, typed, and name the tool that can.
-    if let Some(c) = newest_readable_config(&store, &*meta)? {
+    // not built here): refuse, typed, and name the tool that can. The
+    // attach's own scan rule, skipping a commit that does not open (the walk
+    // below reports it, and the refusal must not hide a damaged-tip report);
+    // the check never writes the scan marker.
+    if let Some(c) = scan_config(&store, &*meta, ConfigScanDamage::Skip)?.config {
         if !c.detached && !c.backends.is_empty() {
             return Err(StackError::Invalid(
                 "the volume has a backend: lunixd check reads the local store only; use fsck (fsck --bucket)".to_owned(),

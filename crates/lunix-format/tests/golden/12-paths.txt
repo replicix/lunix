@@ -31,6 +31,7 @@ local-only     cache/
 local-only     state/checkpoint
 local-only     state/device
 local-only     state/pins
+local-only     state/config-scan
 local-only     state/gc/condemned
 local-only     state/gc/lost
 local-only     state/gc/tenure

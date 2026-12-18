@@ -21,6 +21,15 @@ use crate::volume::LocalVolume;
 /// Pin objects are at most 4 KiB of body; the file is that plus the envelope.
 const MAX_PIN_FILE: u64 = 4096 + 128;
 
+/// `state/config-scan`: a `commit_seq` (8 bytes) and an object hash (32).
+const CONFIG_SCAN_LEN: usize = 8 + 32;
+
+/// The marker's body, `None` for any other length.
+fn decode_config_scan(b: &[u8]) -> Option<(u64, [u8; 32])> {
+    let (seq, hash) = b.split_first_chunk::<8>()?;
+    Some((u64::from_be_bytes(*seq), <[u8; 32]>::try_from(hash).ok()?))
+}
+
 impl LocalVolume {
     /// The one rule for "the record of an earlier DELETE may be gone", shared
     /// by the writer that sets the marker (`store_condemned`), the engine
@@ -57,6 +66,51 @@ impl LocalVolume {
             &dir,
             name,
             &[],
+            Publish::Replace,
+            &STATE_POINTS,
+        )
+    }
+
+    /// The CONFIG-scan marker (`state/config-scan`): the newest `commit_seq`
+    /// the attach's scan proved free of a CONFIG commit and the object hash of
+    /// that commit. `None` for an absent file **and** for one that is not
+    /// exactly 40 bytes: the marker only ever shortens a scan, so anything
+    /// unreadable means "scan everything" (a read error that is not
+    /// missing-or-damaged is an error).
+    ///
+    /// # Errors
+    /// The file cannot be read.
+    pub fn config_scan_mark(&self) -> Result<Option<(u64, [u8; 32])>> {
+        let path = self.inner.path(&lpath::state_config_scan());
+        match read_capped(&path, CONFIG_SCAN_LEN as u64, "config scan marker") {
+            Ok(b) => Ok(decode_config_scan(&b)),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    lunix_iface::ErrorKind::NotFound | lunix_iface::ErrorKind::Corrupt
+                ) =>
+            {
+                Ok(None)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Replaces the CONFIG-scan marker durably (temp file, `fdatasync`,
+    /// rename, directory `fsync`). Called only by a scan that read every
+    /// commit up to `seq` and found no CONFIG.
+    ///
+    /// # Errors
+    /// The write failed; the old marker (or none) stands.
+    pub fn store_config_scan_mark(&self, seq: u64, hash: [u8; 32]) -> Result<()> {
+        let mut bytes = Vec::with_capacity(CONFIG_SCAN_LEN);
+        bytes.extend_from_slice(&seq.to_be_bytes());
+        bytes.extend_from_slice(&hash);
+        publish(
+            &self.inner,
+            &self.inner.path("state"),
+            "config-scan",
+            &bytes,
             Publish::Replace,
             &STATE_POINTS,
         )
@@ -477,5 +531,38 @@ mod tests {
         );
         vol.mark_backend_tenure().expect("twice is fine");
         assert!(vol.backend_tenure().expect("read"));
+    }
+
+    /// M17 c: the CONFIG-scan marker is 40 bytes, replaced whole, and anything
+    /// that is not exactly that reads as "no marker" (scan everything).
+    #[test]
+    fn the_config_scan_marker_roundtrips_and_a_bad_length_reads_as_none() {
+        let dir = tempdir();
+        let vol = create(dir.path(), CryptoMode::Plain, 16 * 1024, test_opts());
+        assert_eq!(
+            vol.config_scan_mark().expect("read"),
+            None,
+            "a fresh volume"
+        );
+        let hash = [0xA5u8; 32];
+        vol.store_config_scan_mark(7, hash).expect("store");
+        assert_eq!(vol.config_scan_mark().expect("read"), Some((7, hash)));
+        let file = dir.path().join("state/config-scan");
+        assert_eq!(std::fs::metadata(&file).expect("stat").len(), 40);
+        vol.store_config_scan_mark(9, [1u8; 32]).expect("replace");
+        assert_eq!(vol.config_scan_mark().expect("read"), Some((9, [1u8; 32])));
+        for bad in [&[0u8; 39][..], &[0u8; 41][..], &[][..]] {
+            std::fs::write(&file, bad).expect("damage");
+            assert_eq!(
+                vol.config_scan_mark().expect("read"),
+                None,
+                "{} bytes",
+                bad.len()
+            );
+        }
+        // A torn temp file of a crashed writer is no marker.
+        std::fs::remove_file(&file).expect("remove");
+        std::fs::write(dir.path().join("state/config-scan.tmp"), [0u8; 40]).expect("tmp");
+        assert_eq!(vol.config_scan_mark().expect("read"), None);
     }
 }

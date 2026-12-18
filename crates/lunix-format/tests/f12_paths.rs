@@ -132,6 +132,7 @@ fn every_path_for_fixed_ids() {
         local::state_checkpoint(),
         local::state_device(),
         local::state_pins(),
+        local::state_config_scan(),
         local::state_gc_condemned(),
         local::state_gc_lost(),
         local::state_gc_tenure(),

@@ -247,3 +247,15 @@ hand only reverts to the behaviour of M16. User approval 2026-12-14 for the
 first (the lead's Q1 ruling) and for "other format changes that make A2
 simpler or safer" in the M17 run brief (Lunix is in progress, no
 compatibility).
+
+**Local-only `state/config-scan` (M17 c, 2026-12-18; FZ4 exception).** One new
+local-only file of exactly 40 bytes in `state/` (a big-endian `commit_seq` and
+the object hash of that commit), never uploaded (on-disk-formats.md §20.2,
+§22). It records how far the attach's scan for the newest CONFIG commit has
+proved the history CONFIG-free, so a volume that never had a CONFIG is not
+read from the tip to genesis at every attach. It is trusted only while its
+commit is still present with the recorded hash; any other state scans
+everything. `paths::local::state_config_scan` is the only code in this crate;
+no other byte changes. Deleting the file only costs a full scan. Format change
+without compatibility shim, as the user allowed on 2026-12-14 (Lunix is in
+progress until v1; lead ruling for run c).

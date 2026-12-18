@@ -1591,6 +1591,31 @@ per reset, ASCII, `\n`-terminated, fields separated by one space:
 | `old=` | the floor recorded before: `<max_commit_seq>:<tip_hash>` (decimal seq, 64 lowercase hex digits), or `none` (no floor, or a rejected `state/pins` for `repair_pins`) |
 | `new=` | the floor written, in the same form |
 
+### 20.2 `state/config-scan`: where the attach's CONFIG scan may stop
+
+Added in M17 c (user-approved 2026-12-14: breaking and format changes are
+allowed until v1). The attach finds the volume's backend by reading the
+newest local CONFIG commit, newest commit first; on a volume that never had
+one that is every commit. `state/config-scan` records how far a scan has
+already proved the history free of a CONFIG, so the next scan reads only the
+commits above. A local-only file (never uploaded), replaced atomically (tmp,
+`fdatasync`, rename, directory `fsync`), exactly 40 bytes:
+
+| field | offset | size | type | value |
+|---|---|---|---|---|
+| `commit_seq` | 0 | 8 | u64 BE | the newest commit the scan read, none of them a CONFIG |
+| `commit_hash` | 8 | 32 | bytes | the object hash of that commit file |
+
+It is only ever a hint that shortens a scan: it is trusted when the commit
+`commit_seq` is still in the commit store **and** its object hash equals
+`commit_hash` (a commit replaced under its number, or truncated away, voids
+it). An absent file, any other length or an untrusted marker means: scan
+every commit. It is written only by a scan that read every commit above the
+previous marker and found no CONFIG (never after skipping a commit that did
+not open, and never by `lunixd check`); a CONFIG commit is written above it
+and is therefore always scanned. Deleting it by hand only costs the next
+attach a full scan.
+
 ## 21. `volume.json` and `volumes.json` (freeze item 14)
 
 These are JSON, not byte layouts. Both carry `"version": 1`; unknown keys
@@ -1665,7 +1690,7 @@ of `[A-Za-z0-9._-]`, not starting with `.`; `<host>` is 1 ..= 64 of
 | `dicts/<id:08x>` | `dicts/<id:08x>` | 11 | |
 | `sync/<backend-id>/progress` | — | — | advisory |
 | `families/<family-id>/keyring` (relative to `<prefix>/lunix/v1/`) | `<dir>/families/<family-id>/keyring` | 13 (MAC only) | |
-| — | `volume.json`, `LOCK`, `journal/q<lane:02x>-<ordinal:08x>.j`, `cache/`, `state/checkpoint`, `state/device`, `state/pins`, `state/floor-resets.log` ([§20.1](#201-statefloor-resetslog-the-audit-of-floor-lowerings)), `state/gc/condemned`, `state/gc/lost`, `state/gc/tenure` ([§16](#16-gc-files-gcpass-and-stategccondemned-freeze-item-15)) | — | local only |
+| — | `volume.json`, `LOCK`, `journal/q<lane:02x>-<ordinal:08x>.j`, `cache/`, `state/checkpoint`, `state/device`, `state/pins`, `state/floor-resets.log` ([§20.1](#201-statefloor-resetslog-the-audit-of-floor-lowerings)), `state/config-scan` ([§20.2](#202-stateconfig-scan-where-the-attachs-config-scan-may-stop)), `state/gc/condemned`, `state/gc/lost`, `state/gc/tenure` ([§16](#16-gc-files-gcpass-and-stategccondemned-freeze-item-15)) | — | local only |
 | — | `integrity.key` (that is `<dir>/<volume-uuid>/integrity.key`) | — | local only, never uploaded: the 32 raw bytes of the auto-created key-file slot (slot kind 2) of an `integrity` volume made by `volume create` without a passphrase; file mode 0600 |
 
 Temporary files end in `.tmp` and are deleted at open. The paths module maps
