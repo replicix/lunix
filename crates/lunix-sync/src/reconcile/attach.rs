@@ -137,8 +137,8 @@ pub trait AttachHost {
     /// when it failed before the first destructive act), called before the
     /// error leaves the driver, so a host can write the durable line with the
     /// outcome `failed`: the next attach decides again from what is left and
-    /// would not know. The default ignores it.
-    fn offline_failed(&mut self, _discarded: &Audit) {}
+    /// would not know. Required: a host that ignores it loses the line.
+    fn offline_failed(&mut self, discarded: &Audit);
     /// Gives an attempt up: shuts the publisher down, abandons the engine
     /// (`Engine::abandon(hold)`, which writes nothing) and drops everything
     /// that holds the volume `LOCK`.
