@@ -1718,8 +1718,11 @@ fn child_attach(spec: &Spec) {
             // else removes a local run in this tenure, no repair is pending
             // or was done (the watch below), and the end of the iteration is
             // `fsck --bucket --deep` clean.
-            let on: BTreeSet<String> =
-                bucket.image().objects().map(|(k, _)| k.to_owned()).collect();
+            let on: BTreeSet<String> = bucket
+                .image()
+                .objects()
+                .map(|(k, _)| k.to_owned())
+                .collect();
             let local = local_runs(&a);
             let (mut published, mut pending, mut merged) = (0, 0, 0);
             for r in &runs0 {
@@ -3219,7 +3222,10 @@ fn control_a_repair_outside_the_scripted_set_is_seen() {
             3,
             OpKind::DeleteBatch,
             "",
-            &["vol/segments/0000000000000003", "vol/segments/0000000000000004"],
+            &[
+                "vol/segments/0000000000000003",
+                "vol/segments/0000000000000004",
+            ],
         ),
         rec(4, OpKind::Put, "vol/segments/0000000000000002", &[]),
         rec(5, OpKind::Put, "vol/segments/0000000000000004", &[]),
@@ -3228,7 +3234,10 @@ fn control_a_repair_outside_the_scripted_set_is_seen() {
     let keys = puts_after_delete(ops);
     assert_eq!(
         keys.iter().map(String::as_str).collect::<Vec<_>>(),
-        ["vol/segments/0000000000000002", "vol/segments/0000000000000004"],
+        [
+            "vol/segments/0000000000000002",
+            "vol/segments/0000000000000004"
+        ],
         "an object PUT again after a DELETE of it is a repair, one never deleted is not"
     );
     let owned = vec!["segments/0000000000000002".to_owned()];

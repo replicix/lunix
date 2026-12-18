@@ -1334,8 +1334,11 @@ fn f9(cfg: Cfg, seed: u64) {
     // the current one, so the fault is on the second. (b) a plain renewal has
     // run since (the clock moves while B writes and publishes, or it is run
     // here by seed): B holds the current version, the fault is on the first.
-    let last_is_ambiguous =
-        |w: &World| lease_puts(w).last().is_some_and(|r| r.outcome == lunix_s3fault::Outcome::Timeout);
+    let last_is_ambiguous = |w: &World| {
+        lease_puts(w)
+            .last()
+            .is_some_and(|r| r.outcome == lunix_s3fault::Outcome::Timeout)
+    };
     let mut stale_release = false;
     if mask & 0b1000 != 0 {
         if mask & 0b0100 != 0 {
