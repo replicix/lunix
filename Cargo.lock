@@ -2469,6 +2469,7 @@ dependencies = [
  "rustix 1.1.4",
  "serde",
  "serde_json",
+ "stateright",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
