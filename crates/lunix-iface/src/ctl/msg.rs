@@ -519,9 +519,6 @@ pub enum ErrorCode {
     Invalid,
     /// A host I/O error (exit 1).
     Io,
-    /// A `gc` on a volume whose index is still loading (an import's warm-up):
-    /// ask again later (exit 3, as for `busy`).
-    IndexLazy,
     /// The request is well formed but this release does not do it; the
     /// message says what to do instead (exit 2).
     Unsupported,
@@ -548,6 +545,9 @@ pub enum ErrorCode {
     /// bounds (`volume_status` shows it); its result, a detach's lease
     /// hand-off included, is not known to the caller (exit 11).
     StillRunning,
+    /// A `gc` on a volume whose index is still loading (an import's warm-up):
+    /// ask again later (exit 3, as for `busy`).
+    IndexLazy,
     /// A code a newer daemon sent that this client does not know (exit 1).
     #[serde(other)]
     Unknown,

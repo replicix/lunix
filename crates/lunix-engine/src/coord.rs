@@ -1800,7 +1800,14 @@ impl Inner {
             }
             // No collector, or the map ahead of the tip (the hook's
             // precondition, M17): nothing to step now.
-            Err(e) if matches!(e.kind(), ErrorKind::Unsupported | ErrorKind::Busy) => {
+            // A lazy index (an imported volume still loading): the pass
+            // waits until it is whole; not an error to remember.
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    ErrorKind::Unsupported | ErrorKind::Busy | ErrorKind::IndexLazy
+                ) =>
+            {
                 self.gc_busy.store(false, Ordering::Release);
             }
             // Moves sealed before the failure were taken by `with_collector`

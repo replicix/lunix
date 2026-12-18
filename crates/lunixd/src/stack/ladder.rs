@@ -49,6 +49,15 @@ impl CompactStep {
             }
             // The volume is closing: nothing to free here.
             Err(Error::Closed) => Ok(Freed(0)),
+            // An imported volume whose index is still loading: nothing ran;
+            // the gate goes on to its next step and then answers as before.
+            Err(Error::IndexLazy) => {
+                tracing::debug!(
+                    want_bytes,
+                    "space ladder: gc waits until the index is whole"
+                );
+                Err(Error::IndexLazy)
+            }
             Err(e) => {
                 tracing::warn!(want_bytes, error = %e, "space ladder: gc urgent pass failed");
                 Err(e)
