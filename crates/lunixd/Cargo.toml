@@ -76,3 +76,5 @@ rustix = { workspace = true, features = ["net"] }
 [dev-dependencies]
 tempfile.workspace = true
 lunix-testkit.workspace = true
+# `lunix-fsck --bucket --deep` over the in-process bucket (the exit2 X2 cell).
+lunix-fsck.workspace = true
