@@ -585,8 +585,15 @@ impl TipResolver {
     }
 
     /// The newest FULL commit at or below `tip`: the tip itself when it is
-    /// one, else (an EPOCH or CONFIG commit sits above it) the newest by
-    /// listing.
+    /// one, else (an EPOCH or CONFIG commit sits above it) the newest below,
+    /// found newest first, stopping at the first FULL. A commit that does not
+    /// read or open is skipped (one warning): an old damaged commit must not
+    /// keep the readahead on a stale map for ever.
+    ///
+    /// # Errors
+    /// The tip's own file does not read (`NotFound` while it is being
+    /// written: the caller tries again at the next lookup), or no FULL is
+    /// readable.
     fn newest_full(
         store: &lunix_store::LocalVolume,
         codec: &Arc<dyn CommitCodec>,
@@ -594,27 +601,29 @@ impl TipResolver {
     ) -> Result<lunix_format::commit::Full> {
         use lunix_format::commit::Commit;
         use lunix_iface::store::CommitStore;
-        if let Ok(bytes) = CommitStore::get(store, tip) {
-            if let Ok(Commit::Full(f)) = codec.open_commit(tip, &bytes) {
-                return Ok(f);
-            }
+        // The tip is published before its file may exist: never answer for it
+        // with an older FULL then.
+        let bytes = CommitStore::get(store, tip)?;
+        if let Ok(Commit::Full(f)) = codec.open_commit(tip, &bytes) {
+            return Ok(f);
         }
-        let mut newest: Option<lunix_format::commit::Full> = None;
-        for info in CommitStore::list(store)? {
-            if info.seq > tip {
-                continue;
-            }
-            let bytes = CommitStore::get(store, info.seq)?;
-            if let Commit::Full(f) = codec.open_commit(info.seq, &bytes)? {
-                if newest
-                    .as_ref()
-                    .is_none_or(|t| f.common.commit_seq > t.common.commit_seq)
-                {
-                    newest = Some(f);
+        let mut below: Vec<_> = CommitStore::list(store)?
+            .into_iter()
+            .map(|i| i.seq)
+            .filter(|seq| *seq < tip)
+            .collect();
+        below.sort_by_key(|seq| std::cmp::Reverse(*seq));
+        for seq in below {
+            let opened = CommitStore::get(store, seq).and_then(|b| codec.open_commit(seq, &b));
+            match opened {
+                Ok(Commit::Full(f)) => return Ok(f),
+                Ok(_) => {}
+                Err(error) => {
+                    tracing::warn!(%error, seq = seq.0, "readahead skips a commit that does not open");
                 }
             }
         }
-        newest.ok_or(Error::Corrupt {
+        Err(Error::Corrupt {
             what: "readahead",
             detail: "no FULL commit",
         })
@@ -667,6 +676,9 @@ impl TipResolver {
         if cur.0 < tip {
             match reopened {
                 Ok(m) => *cur = (tip, m),
+                // The tip's file is not there yet: keep the old tip number
+                // too, so the next lookup tries again.
+                Err(e) if e.kind() == lunix_iface::ErrorKind::NotFound => {}
                 Err(e) => {
                     tracing::warn!(error = %e, tip = tip.0, "readahead keeps its map: the tip's map did not open");
                     cur.0 = tip;
