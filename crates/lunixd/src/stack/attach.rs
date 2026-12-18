@@ -1534,13 +1534,7 @@ pub fn attach_backend(mut p: BackendAttach) -> Result<BackendAttached, AttachBac
     // volume goes through this check at its next attach.
     let floor =
         crate::config::gc_remote_grace_floor(data.asynch().config(), p.lease.config.skew_allowance);
-    if p.gc.grace < floor {
-        return Err(AttachBackendError::Config(format!(
-            "gc_remote_grace_ms ({} ms) is below {} ms, the data client's longest PUT plus this volume's clock-skew allowance",
-            p.gc.grace.as_millis(),
-            floor.as_millis()
-        )));
-    }
+    crate::config::check_remote_grace(p.gc.grace, floor).map_err(AttachBackendError::Config)?;
     let lease = p
         .factory
         .open(

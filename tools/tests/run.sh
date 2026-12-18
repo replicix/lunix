@@ -300,4 +300,18 @@ for pair in p1/m1-a:m1a p1/m1-a0:m1a0 p1/m1-b1:m1b1 p1/m1-b2a:m1b2a p1/m1-b2b:m1
   guess "${pair%%:*}" "${pair##*:}"
 done
 
+# --- lunixd: one remote-grace rule (M17 c). The text of the refusal lives in
+# check_remote_grace only; the config load and the attach both call it.
+grace_text() { grep -rl "is below .* ms, the data client's longest PUT" "$tools/../crates/lunixd/src" | sort; }
+expect 0 "lunixd: the grace refusal text is written in one file" \
+  test "$(grace_text | wc -l)" = 1
+expect 0 "lunixd: that file is config.rs" \
+  test "$(grace_text | xargs -n1 basename)" = "config.rs"
+expect 0 "lunixd: the config load calls check_remote_grace" \
+  grep -q "check_remote_grace(self.remote.gc.grace" "$tools/../crates/lunixd/src/config.rs"
+expect 0 "lunixd: the attach calls check_remote_grace" \
+  grep -q "check_remote_grace(p.gc.grace" "$tools/../crates/lunixd/src/stack/attach.rs"
+expect 1 "lunixd: the attach has no grace comparison of its own" \
+  grep -q "p.gc.grace < " "$tools/../crates/lunixd/src/stack/attach.rs"
+
 exit $fail

@@ -270,6 +270,24 @@ pub fn gc_remote_grace_floor(cfg: &lunix_s3::BackendConfig, skew_allowance: Dura
     lunix_s3::call_span(cfg, MAX_PUT_BYTES).saturating_add(skew_allowance)
 }
 
+/// The one rule of the remote grace: `grace` must reach `floor`. The config
+/// load asks it with [`GC_REMOTE_GRACE_FLOOR`] (the defaults), the attach with
+/// [`gc_remote_grace_floor`] of the client it built and the volume's lease
+/// allowance; both texts come from here (M17 c, so the two cannot drift).
+///
+/// # Errors
+/// The refusal's text, naming `gc_remote_grace_ms`.
+pub(crate) fn check_remote_grace(grace: Duration, floor: Duration) -> Result<(), String> {
+    if grace < floor {
+        return Err(format!(
+            "gc_remote_grace_ms ({} ms) is below {} ms, the data client's longest PUT plus the clock-skew allowance",
+            grace.as_millis(),
+            floor.as_millis()
+        ));
+    }
+    Ok(())
+}
+
 impl Default for RemoteConfig {
     fn default() -> Self {
         Self {
@@ -582,12 +600,7 @@ impl DaemonConfig {
         }
         // At load, not at the first attach: a value the half would refuse (a
         // zero) or one below the floor fails here with its key's name.
-        if self.remote.gc.grace < GC_REMOTE_GRACE_FLOOR {
-            return Err(format!(
-                "gc_remote_grace_ms is below {} ms (the longest PUT of the data client plus the clock-skew allowance)",
-                GC_REMOTE_GRACE_FLOOR.as_millis()
-            ));
-        }
+        check_remote_grace(self.remote.gc.grace, GC_REMOTE_GRACE_FLOOR)?;
         self.remote
             .gc
             .config()
@@ -1442,6 +1455,23 @@ volume_roots = "/a, /b"
         // Both halves of the daemon read this one value: the settings are
         // what a config carries into every attach.
         assert!(c.remote.gc.config().is_ok());
+    }
+
+    /// M17 c: the one grace rule. The config load and the attach both ask it
+    /// (a grep test in `tools/tests` pins that neither has a copy), so the
+    /// edge and the text are checked once here.
+    #[test]
+    fn the_remote_grace_rule_refuses_below_the_floor_and_names_the_key() {
+        let floor = Duration::from_secs(72);
+        check_remote_grace(floor, floor).expect("the floor itself");
+        check_remote_grace(floor + Duration::from_millis(1), floor).expect("above the floor");
+        let e = check_remote_grace(floor - Duration::from_millis(1), floor)
+            .expect_err("one millisecond under");
+        assert!(e.contains("gc_remote_grace_ms"), "{e}");
+        assert!(e.contains("71999 ms") && e.contains("72000 ms"), "{e}");
+        // The load goes through it.
+        let e = DaemonConfig::parse("gc_remote_grace_ms = 71999").expect_err("below the floor");
+        assert!(e.why.contains("72000 ms"), "{e:?}");
     }
 
     /// Carry 53: the evictor's batch is a few MiB at least and the trickle
