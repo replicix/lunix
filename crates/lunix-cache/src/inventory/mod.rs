@@ -461,7 +461,7 @@ impl Inventory {
         local: &BTreeSet<ObjId>,
         list: &mut dyn FnMut(Option<&str>) -> Result<ListPage>,
     ) -> Result<Rebuilt> {
-        self.rebuild_skipping(local, list, &|_| false)
+        self.rebuild_skipping(local, list, &|_| false, &|| false)
     }
 
     /// [`rebuild`](Self::rebuild) that leaves out every listed segment `skip`
@@ -470,13 +470,18 @@ impl Inventory {
     /// a segment whose delete began (or finished) while the pages were read is
     /// not recorded from a page that may predate the DELETE (M14).
     ///
+    /// `cancelled` is asked before every page: once it says yes the rebuild
+    /// ends with `Closed` and changes nothing, so a stopped caller overhangs
+    /// at most the one page request that was already on the wire.
+    ///
     /// # Errors
-    /// As `rebuild`.
+    /// As `rebuild`, and `Closed` when `cancelled` answered yes.
     pub fn rebuild_skipping(
         &self,
         local: &BTreeSet<ObjId>,
         list: &mut dyn FnMut(Option<&str>) -> Result<ListPage>,
         skip: &dyn Fn(ObjId) -> bool,
+        cancelled: &dyn Fn() -> bool,
     ) -> Result<Rebuilt> {
         let w = lock(&self.write);
         let old = lock(&self.state).clone();
@@ -484,6 +489,9 @@ impl Inventory {
         let mut entries: BTreeMap<ObjId, Entry> = BTreeMap::new();
         let mut after: Option<String> = None;
         loop {
+            if cancelled() {
+                return Err(Error::Closed);
+            }
             let page = list(after.as_deref())?;
             for obj in page.entries {
                 report.listed = report.listed.saturating_add(1);

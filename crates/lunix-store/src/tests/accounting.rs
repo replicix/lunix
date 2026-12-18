@@ -139,6 +139,9 @@ fn every_create_syncs_data_then_renames_then_syncs_the_directory() {
         assert_eq!(
             fs.take(),
             vec![
+                // The CONFIG-scan marker goes first, durably (M17 c3 M1).
+                Ev::Unlink("config-scan".into()),
+                Ev::FsyncDir("state".into()),
                 Ev::Unlink("0000000000000000".into()),
                 Ev::FsyncDir("commits".into())
             ]

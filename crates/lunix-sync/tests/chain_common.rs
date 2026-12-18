@@ -620,3 +620,59 @@ impl lunix_iface::sync::AuthorityState for FakeAuth {
         None
     }
 }
+
+/// Moves a manual clock by `step` per real millisecond while it lives, by at
+/// most `budget` of virtual time in all. A wait that needs more is a wait that
+/// hangs: the pump stops and its `Drop` fails the test (unless a panic is
+/// already unwinding). Replaces the hand-rolled loops that advanced a fixed
+/// step per millisecond with no bound at all. For waits that read a deadline
+/// off the clock without sleeping on it (`ManualClock::sleepers` stays 0); a
+/// wait that sleeps on the clock is pumped only while it sleeps, as
+/// `lunix-engine/tests/async_common/stack.rs::with_clock_kick` does.
+pub struct ClockPump {
+    stop: Arc<AtomicBool>,
+    spent_out: Arc<AtomicBool>,
+    t: Option<std::thread::JoinHandle<()>>,
+}
+
+impl ClockPump {
+    pub fn ticking(
+        clock: Arc<lunix_iface::clock::ManualClock>,
+        step: Duration,
+        budget: Duration,
+    ) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let spent_out = Arc::new(AtomicBool::new(false));
+        let (s, out) = (stop.clone(), spent_out.clone());
+        let t = std::thread::spawn(move || {
+            let mut spent = Duration::ZERO;
+            while !s.load(Ordering::SeqCst) {
+                if spent >= budget {
+                    out.store(true, Ordering::SeqCst);
+                    return;
+                }
+                clock.advance(step);
+                spent += step;
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        });
+        Self {
+            stop,
+            spent_out,
+            t: Some(t),
+        }
+    }
+}
+
+impl Drop for ClockPump {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(t) = self.t.take() {
+            t.join().expect("the clock pump thread ends");
+        }
+        assert!(
+            !self.spent_out.load(Ordering::SeqCst) || std::thread::panicking(),
+            "the clock pump used its whole time budget: a wait on the clock never ended"
+        );
+    }
+}

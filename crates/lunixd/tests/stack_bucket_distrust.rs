@@ -28,7 +28,14 @@ use lunixd::stack::{AddRequest, LeaseMode, StackLiveSet, VolumeStack};
 use lunixd::testsupport::{
     close, AssumeAuthority, Driver, HostId, Scratch, TestBucket, VolumeBuilder,
 };
-use wire_k::{attach, detach_release, Oracle, URL};
+use wire_k::{attach, Oracle, URL};
+
+/// The detach of `wire_k`, after the driver armed the half: a detach before
+/// that leaves the lease to expire (C1).
+fn detach_release(a: lunixd::stack::BackendAttached) -> lunix_iface::ctl::DetachBody {
+    lunixd::testsupport::wait_driver_armed(&a);
+    wire_k::detach_release(a)
+}
 
 const SIZE: u64 = 4 << 20;
 const CS: u32 = 16 << 10;
@@ -179,6 +186,22 @@ fn distrust_restart(mode: CryptoMode, corrupt: bool) {
         bucket.image().objects().any(|(k, _)| k == key),
         "the run the FULL names is on the bucket"
     );
+    let marker = tv.voldir.join("state/gc/lost");
+    if corrupt {
+        // The damaged list set the marker at the attach (design M6); a detach
+        // before the clearing pass is NotDurable (stack_bucket_lost covers
+        // that answer), so wait for the pass and then expect a clean release.
+        let t0 = std::time::Instant::now();
+        while marker.exists() {
+            assert!(
+                t0.elapsed() < Duration::from_secs(120),
+                "the clearing pass did not remove state/gc/lost"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    } else {
+        assert!(!marker.exists(), "a decodable list sets no marker");
+    }
     let body = detach_release(b);
     assert!(matches!(body, DetachBody::Released { .. }), "{body:?}");
 }

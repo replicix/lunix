@@ -307,3 +307,46 @@ fn gc_on_request_frees_space_dry_run_deletes_nothing_status_reports() {
     close(stack).expect("close");
     d.kill();
 }
+
+/// Review m16fin S8 (the server side of `gc --remote-scan` and of every gc
+/// pass on request): the reply is bound by the pass, not by `call_timeout_ms`.
+/// With the timeout at 2 s the call still ends with its answer once the pass,
+/// which waits out a 12 s grace, is done. (A volume with a backend is out of
+/// reach of this file; `reply_bound` takes the same arm for `remote_scan` and
+/// for a plain pass, which is what the unit test in `server.rs` pins.)
+#[test]
+fn a_gc_pass_on_request_outlives_the_call_timeout() {
+    const CALL_TIMEOUT: Duration = Duration::from_secs(2);
+    let Some(t) = scratch("gcbound") else { return };
+    let vols = t.path().join("vols");
+    let mut d = Daemon::start(t.path(), "call_timeout_ms = 2000\n");
+    ok(d.call(Request::VolumeCreate(VolumeCreate {
+        name: "g".into(),
+        dir: vols.to_string_lossy().into_owned(),
+        size_bytes: SIZE,
+        chunk_size: CS,
+        mode: VolumeMode::Plain,
+        compress: Compress::Auto,
+        id_len: 16,
+        map_fanout: None,
+        key_file: None,
+        passphrase: None,
+        store_max_percent: None,
+    })));
+    let voldir = voldir_of(&mut d);
+    let parent = voldir.parent().expect("parent").to_path_buf();
+    let vol = TestVolume::at(&voldir, builder(&parent), None).expect("volume");
+    churn(&vol);
+    short_grace(&voldir);
+    ok(d.call(attach()));
+    let started = Instant::now();
+    let pass = gc(&mut d, false);
+    let took = started.elapsed();
+    assert!(!pass.dry_run, "{pass:?}");
+    assert!(
+        took > CALL_TIMEOUT,
+        "state exists: the pass outlasted the call timeout ({took:?}), or the test proves nothing"
+    );
+    ok(d.call(Request::Detach(NameParam { name: "g".into() }.into())));
+    d.kill();
+}

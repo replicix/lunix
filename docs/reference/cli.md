@@ -26,7 +26,7 @@ environment, and no bucket credential is a CLI concept.
 | 0 | success |
 | 1 | generic error, including a daemon that cannot be reached |
 | 2 | usage error; also `unsupported`, `invalid`, `backend_not_configured`, `clock_skew` |
-| 3 | busy (the volume or device is in use) |
+| 3 | busy (the volume or device is in use); `index_lazy` (a `gc` while the index of an imported volume is still loading) |
 | 4 | not found |
 | 5 | no space |
 | 6 | downgrade, wrong key, rollback, fork, `lease_stale`, `epoch_below_pin` |
@@ -35,6 +35,7 @@ environment, and no bucket credential is a CLI concept.
 | 9 | lease held by another host (`--wait`, or see `--steal`) |
 | 10 | `detach --release` did not release the lease: `left_to_expire`, `fenced` or `held` |
 | 11 | `still_running`: the daemon stopped waiting for a call, which goes on there (see `lunix status`) |
+| 12 | `detach` finished but the volume is not durable (`not_durable`: a referenced bucket object may be missing, or the condemned list was lost), for a detach that asks for the release (not `--no-wait`): keep the local copy |
 
 Failures print `lunix: CLASS: MESSAGE` on stderr, then, for an attach, a
 `hint:` line when there is advice (`lease_held`, `bucket_unreachable`,
@@ -117,7 +118,25 @@ attach that fails after the EPOCH was written has consumed an epoch.
 
 Prints `detached NAME` and, for a backend volume, one of: `lease released at
 commit N`; `the lease was left to expire (REASON; N not published)`; `the lease
-was fenced by another host`; `the lease is held by another host`. Reasons:
+was fenced by another host`; `the lease is held by another host`; `not durable, the lease was not released
+(N repairs of referenced bucket objects pending, the condemned list was lost);
+keep the local copy; attach again; the collector repairs on its own passes
+(`lunix gc NAME` starts one); STEP` (exit 12 for a detach that asks for the
+release, which is the default; exit 12 is not the exit 10 of `--release`
+finding the lease left to expire). STEP depends on the cause: with repairs
+pending, "detach once `lunix status NAME` shows nothing queued under gc
+repair"; with only the lost-list marker, "detach once `lunix gc NAME
+--bucket-compare` shows the marker cleared"; with both, both conditions; with
+neither, "detach again; if it repeats, `lunix gc NAME --bucket-compare` shows
+what the bucket lacks". The volume is detached when this prints, so the first
+step is an attach, and one pass is not enough: an entry needs its HEAD after
+the settle time, an asynchronous repair, an unlist and a clearing pass, so the
+detach may need several attempts (the bound is in `gc.md`). A referenced
+object's bucket copy may be gone and this volume's local copy the last one, so
+nothing may be destroyed or imported on the strength of this detach. A
+`--no-wait` detach leaves the lease to expire without this check and exits 0;
+with the lost-list marker standing its reason gains `; the condemned list was
+lost: keep the local copy`. Reasons:
 `--no-wait`, the final commit did not reach the bucket within the publish bound,
 publication stopped, the lease release was not confirmed (or the stop of the
 remote half was not idle), the final cut did not cover the journal, the chain
@@ -169,7 +188,7 @@ volume with a backend adds lines starting `bucket`:
 | `bucket requests` | get, put, list, head, delete, failed (`n/a`: not counted), hedged |
 | `bucket cache` | hit ratio (`n/a` before a read), slab, evicted segments, remote read timeouts, cold read-modify-writes |
 | `bucket eviction` | `running`, `not started`, `eviction starts at next attach`, `no evictor: condemned list` |
-| `bucket trust` | remote state trusted or not for deletes; outage exposure (always `n/a`) |
+| `bucket trust` | remote state trusted or not for deletes |
 | `bucket set aside` | bytes of unpublished commits set aside, when above zero |
 | `remote gc` | `armed`, `not armed`, `closed` or `remote gc starts at next attach`; last scan age or `no scan yet`; deletes sent; ambiguous |
 | `gc compaction` | `off until the next attach (the remote half closed)`, when it is |
@@ -183,6 +202,24 @@ Unsourced figures print `n/a`, never zero. `--json` prints the wire body
 
 - `resize NAME SIZE`: grow only.
 - `space NAME [--floor X] [--on-full wait|error] [--full-timeout T] [--cache-max SIZE] [--json]`: no option is a query.
+- `gc NAME --bucket-compare [--json]`: compares every local sealed object
+  (segment, map pack, index run) with one complete LIST of the bucket, once, and
+  deletes nothing (a volume with a backend, its remote half adopted; it excludes
+  `--dry-run`, `--status`, `--remote-scan`). A LIST absence is confirmed by a
+  HEAD; a segment or map pack the bucket lacks is asked of the publisher (put
+  back from the local copy, then confirmed), an index run it lacks waits for the
+  next FULL that names it. Prints how many objects are on the bucket, of this
+  tenure, on the condemned list, repairing, lost and unaccounted, the
+  time left before the not-before time (process start plus the remote grace
+  floor: nothing is repaired or cleared before it), and what happened to the
+  lost-list marker: it stands, it was written (objects the bucket lacks were
+  found while none stood), or it was cleared (every object accounted for, the
+  list complete, no repair pending). While the marker stands after the compare
+  a `next step` line names the first cause that holds: the LIST did not finish;
+  lost objects (no local copy that verifies, another size under the same id, or
+  a repair that failed for good: publication has stopped and the local copy
+  must be kept); the not-before time; queued repairs; listed objects the
+  collector owns; an index run waiting for the next FULL.
 - `gc NAME [--dry-run] [--status] [--remote-scan] [--json]`: a pass on request, a
   dry run (changes nothing), or the collector's state. `--remote-scan` (a volume
   with a backend, with the half adopted) lists the bucket first and prints what
@@ -240,7 +277,9 @@ A backend's keys come from the **daemon's own environment**, never from
    credentials file (`AWS_SHARED_CREDENTIALS_FILE`, else `$HOME/.aws/credentials`);
    a missing profile is an error, never a fall-through. SSO and role profiles are
    not supported.
-3. Neither set: the AWS credential chain decides when the client opens.
+3. Neither set: with `backend.<id>.chain = true` the AWS credential chain
+   decides when the client opens. Without it (the default) the backend is
+   refused with `invalid`; the chain is never a silent fall-through.
 
 Error texts name variables and profiles, never values. Two backends may not
 share a prefix.
@@ -260,6 +299,7 @@ value is an error. The phase 1 keys are tabled in the module doc of
 | `backend.<id>.allow_http` | `false` | allow a plain `http://` endpoint (loopback MinIO) |
 | `backend.<id>.env_prefix` | `LUNIX_S3_<ID>` | environment prefix of the credentials |
 | `backend.<id>.profile` | none | credentials-file profile |
+| `backend.<id>.chain` | `false` | `true` lets the AWS credential chain sign when the environment and the profile give no keys |
 | `s3_threads` | 4 | worker threads of the bucket runtime, built at the first backend use; 1 to 64 |
 | `gc_remote_grace_ms` | 240000 | the one grace of the tier's delete marks and of the remote half of GC; above 0; has a floor, below |
 | `gc_remote_scan_ms` | 604800000 (7 days) | longest age of the last full bucket scan before the driver scans again |
@@ -294,8 +334,24 @@ stop's last phase (the retired half, the publisher, the renewer, the tier).
 
 With a backend configured, `quiesce_timeout_ms` (default 45000) must exceed
 `quiesce_publish_ms + 4 x remote_stop_join_ms` plus 5 s reserved for the
-engine's local final commit (30 s with the defaults), or the load is refused;
-the rest is the budget of the remote stop.
+engine's local final commit, one more `remote_stop_join_ms` of headroom for the
+remote stop and a 2 s slack for the time between the stages (37 s with the
+defaults), or the load is refused (and a backend attach refuses the same
+sum); the rest is the budget of the remote stop.
+
+### Unit file stop timeout
+
+A stop (SIGTERM) quiesces the volumes one after the other, each up to
+`quiesce_timeout_ms` (45 s by default). Set `TimeoutStopSec=` in the `lunixd`
+unit file above `quiesce_timeout_ms` times the number of volumes the daemon
+serves: `TimeoutStopSec=90` for two volumes with the default timeout, and
+more as volumes are added (it must be strictly above the product, not equal
+to it). A shorter value has the service manager kill the daemon in the middle
+of a quiesce: the volumes are then recovered as after a crash and nothing was
+released. The daemon never changes its unit. At start, and again whenever a
+call has grown the volume count, it reads the unit's value and logs a warning
+when it does not cover the count; when the value cannot be read (not started by
+systemd, a control-group layout it does not read) it says so at debug level.
 
 ### Unit file environment
 

@@ -254,7 +254,13 @@ pub(in crate::stack) fn request(w: &World, mode: LeaseMode) -> BackendAttach {
         own: w.host.own().clone(),
         audit: Arc::new(NullAudit),
     };
-    let mut a = BackendAttach::new(op, probe, Arc::new(w.host.clone()), lease);
+    let mut a = BackendAttach::with_graveyard(
+        op,
+        probe,
+        Arc::new(w.host.clone()),
+        lease,
+        Graveyard::new(Arc::new(|| false)),
+    );
     a.mode = mode;
     a.poll = Duration::from_millis(100);
     a
@@ -262,6 +268,23 @@ pub(in crate::stack) fn request(w: &World, mode: LeaseMode) -> BackendAttach {
 
 pub(in crate::stack) fn attach_ok(w: &World) -> BackendAttached {
     attach_backend(request(w, LeaseMode::Reclaim)).expect("the attach")
+}
+
+/// Waits until the attach's remote driver armed the half (a detach before it
+/// releases nothing, C1). Panics after a minute.
+pub(in crate::stack) fn wait_armed(
+    a: &BackendAttached,
+) -> Arc<lunix_sync::reap::switch::SwitchHalf> {
+    let half = a.stack.remote.as_ref().expect("remote").shared().half();
+    let t0 = Instant::now();
+    while !half.is_armed() {
+        assert!(
+            t0.elapsed() < Duration::from_secs(60),
+            "the half was never armed"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    half
 }
 
 pub(in crate::stack) fn lease_puts(w: &World) -> usize {
@@ -533,6 +556,27 @@ fn an_unreadable_bucket_clock_refuses_the_attach() {
         "{e:?}"
     );
     assert_eq!(w.bucket.ops().len(), before, "no request left");
+}
+
+/// M17 c3 S4: an unreadable clock is a hard refusal even when the attach may
+/// wait: it is not retried inside `--wait` (only an unanswered probe is).
+#[test]
+fn an_unreadable_bucket_clock_is_not_retried_within_the_wait() {
+    let w = world("c-noclock-wait", 0);
+    let mut a = request(&w, LeaseMode::Reclaim);
+    a.factory = Arc::new(NoClock(w.host.clone()));
+    a.wait = Some(Duration::from_secs(600));
+    let t0 = Instant::now();
+    let e = expect_err(attach_backend(a), "unreadable clock");
+    assert!(
+        matches!(e, AttachBackendError::ClockUnreadable { .. }),
+        "{e:?}"
+    );
+    assert!(
+        t0.elapsed() < Duration::from_secs(30),
+        "the refusal came at once, not after the wait: {:?}",
+        t0.elapsed()
+    );
 }
 
 // ------------------------------------------------- lease and bucket waits
@@ -1842,6 +1886,87 @@ fn a_stuck_engine_refuses_quiesce_and_keeps_its_hold_past_teardown() {
     );
 }
 
+/// M17 B: the end of the attach no longer leaks the stuck engine until a
+/// restart. Its hold stays in force while another holder has the engine and
+/// the volume answers why it is locked (`Locked`, `Busy`); once the holder lets
+/// go the graveyard drops the engine, the hold goes with it, and the volume is
+/// free and answers again.
+#[test]
+fn a_stuck_engine_is_dropped_once_alone_and_the_volume_says_why_meanwhile() {
+    let w = world("c-stuck-graveyard", 0);
+    let p = request(&w, LeaseMode::Reclaim);
+    let voldir = p.open.voldir.clone();
+    // The rest of the stack goes at the end of the block: the engine alone
+    // keeps `LOCK` from there on.
+    let (engine, borrows) = {
+        let a = attach_ok(&w);
+        let VolumeStack {
+            engine, borrows, ..
+        } = a.stack;
+        (engine, borrows)
+    };
+    let hold = engine.hold().expect("a hold (the attach's was dropped)");
+    let extra = Arc::clone(&engine);
+    let stuck = give_up_engine(engine, hold, &borrows, Duration::from_millis(50))
+        .expect_err("another holder still has the engine");
+    let clock = Arc::clone(&w.clock);
+    let open = |kind| {
+        p.factory
+            .open("main", "s3://test-bucket/vol", kind, Arc::clone(&clock))
+            .expect("a client")
+            .for_volume(&w.tv.uuid)
+    };
+    let (data, lease) = (open(BackendKind::Data), open(BackendKind::Lease));
+    let runtime = p.factory.runtime().expect("a runtime");
+    let host = BackendHost {
+        p: &p,
+        clock: Arc::clone(&clock),
+        uuid: w.tv.uuid,
+        unsynced_max: 1 << 20,
+        data,
+        lease,
+        runtime,
+        started: clock.monotonic(),
+        auth: None,
+        stack: None,
+        open_error: None,
+        cancelled: false,
+        stuck: Some(stuck),
+        release_wait: Duration::from_millis(50),
+    };
+    drop(host);
+    drop(borrows);
+    let why = p
+        .graveyard
+        .why(&w.tv.uuid)
+        .expect("the volume says why it is locked");
+    assert!(why.contains("locked"), "{why}");
+    assert!(
+        matches!(extra.hold(), Err(Error::Busy { .. })),
+        "the hold is in force while the engine is shared"
+    );
+    // A later attach answers the reason, typed `Busy`, before any I/O.
+    let graveyard = Arc::clone(&p.graveyard);
+    let e = expect_err(attach_backend(p), "an attach of a locked volume");
+    assert_eq!(code_of(&e), ErrorCode::Busy, "{e}");
+    assert!(e.to_string().contains("locked"), "{e}");
+    // The other holder lets go: the engine is dropped, the volume is free.
+    drop(extra);
+    let t0 = Instant::now();
+    while graveyard.why(&w.tv.uuid).is_some() {
+        assert!(
+            t0.elapsed() < Duration::from_secs(30),
+            "the stuck engine was never dropped"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let freed = crate::testsupport::wait_unlocked(&voldir);
+    assert!(
+        freed < Duration::from_secs(10),
+        "LOCK freed after {freed:?}"
+    );
+}
+
 /// Final review S4: the probe fails closed on a local commit newer than the
 /// newest CONFIG that cannot be read (a damaged CONFIG would hide a backend),
 /// and names the commit, so the operator can act on it.
@@ -1897,6 +2022,21 @@ impl lunix_iface::store::GcStateStore for CountingGc {
     }
     fn store_condemned(&self, list: &lunix_format::gcfile::Condemned) -> lunix_iface::Result<()> {
         self.inner.store_condemned(list)
+    }
+    fn list_lost(&self) -> lunix_iface::Result<bool> {
+        self.inner.list_lost()
+    }
+    fn mark_list_lost(&self) -> lunix_iface::Result<()> {
+        self.inner.mark_list_lost()
+    }
+    fn clear_list_lost(&self) -> lunix_iface::Result<()> {
+        self.inner.clear_list_lost()
+    }
+    fn backend_tenure(&self) -> lunix_iface::Result<bool> {
+        self.inner.backend_tenure()
+    }
+    fn mark_backend_tenure(&self) -> lunix_iface::Result<()> {
+        self.inner.mark_backend_tenure()
     }
     fn put_evidence(&self, pass: u64, lines: &[u8]) -> lunix_iface::Result<()> {
         self.inner.put_evidence(pass, lines)

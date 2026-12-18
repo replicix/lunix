@@ -39,6 +39,11 @@ impl CommitStore for LocalVolume {
         if object.is_empty() || object.len() as u64 > MAX_COMMIT_FILE {
             return Err(Error::invalid("commit object length"));
         }
+        // A put at or below the marker is not an append: it fills or replaces
+        // a commit the marker vouches for (§20.2).
+        if self.config_scan_mark()?.is_some_and(|(m, _)| seq.0 <= m) {
+            self.invalidate_config_scan()?;
+        }
         let name = format!("{seq}");
         publish(
             &self.inner,
@@ -83,6 +88,7 @@ impl CommitStore for LocalVolume {
                 why: "commit is the tip",
             });
         }
+        self.invalidate_config_scan()?;
         let path = self.inner.path(&lpath::commit(seq));
         let size = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
         let removed = unlink_durable(&self.inner, &path)?;
@@ -99,6 +105,7 @@ impl CommitStore for LocalVolume {
                 why: "only the tip can be set aside",
             });
         }
+        self.invalidate_config_scan()?;
         let from = self.inner.path(&lpath::commit(seq));
         // A set-aside file is never deleted: pick a name that is free.
         let mut to = self.inner.path(&format!("{}.aside", lpath::commit(seq)));

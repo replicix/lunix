@@ -126,6 +126,8 @@ pub struct MemIndex {
     batches: BatchCalls,
     /// The dedup scope (`ChunkIndex::set_dedup_scope`); a reopen loses it.
     scope: AtomicU64,
+    /// The dedup floor (`ChunkIndex::set_dedup_floor_epoch`); a reopen loses it.
+    floor: AtomicU64,
     /// The segments vouched for dedup; a reopen loses them.
     vouched: Mutex<BTreeSet<SegId>>,
 }
@@ -270,6 +272,7 @@ impl MemIndex {
             faults: Faults::default(),
             batches: BatchCalls::default(),
             scope: AtomicU64::new(0),
+            floor: AtomicU64::new(0),
             vouched: Mutex::new(BTreeSet::new()),
         }
     }
@@ -357,6 +360,16 @@ impl ChunkIndex for MemIndex {
 
     fn dedup_scope(&self) -> u64 {
         self.scope.load(Ordering::SeqCst)
+    }
+
+    fn set_dedup_floor_epoch(&self, epoch: u64) -> Result<()> {
+        let _vouched = lock(&self.vouched);
+        self.floor.fetch_max(epoch, Ordering::SeqCst);
+        Ok(())
+    }
+
+    fn dedup_floor_epoch(&self) -> u64 {
+        self.floor.load(Ordering::SeqCst)
     }
 
     fn mode(&self) -> IndexMode {
@@ -635,7 +648,9 @@ impl ChunkIndex for MemIndex {
         // The gate of `LsmIndex::get_for_dedup`, on the copy answered.
         Ok(hit.filter(|h| {
             let vouched = lock(&self.vouched);
-            h.hint.seg.epoch() >= self.scope.load(Ordering::SeqCst) || vouched.contains(&h.hint.seg)
+            let seg = h.hint.seg;
+            seg.epoch() >= self.floor.load(Ordering::SeqCst)
+                && (seg.epoch() >= self.scope.load(Ordering::SeqCst) || vouched.contains(&seg))
         }))
     }
 
@@ -1068,6 +1083,37 @@ mod lazy_contract {
     }
 
     lunix_iface::contract_index_dedup_suite!(contract_dedup, Fix::new);
+
+    /// The floor refuses an earlier epoch even when it is vouched, only
+    /// rises, and an un-condemn does not lift it (as `LsmIndex`).
+    #[test]
+    fn the_floor_refuses_an_earlier_epoch_vouched_or_not() {
+        use lunix_format::{ChunkId, Hint, ObjId};
+        let ix = MemIndex::new_scoped(Arc::new(MemIds::new()), 2);
+        let hint = |e, s| Hint {
+            seg: ObjId::new(e, s).expect("seg"),
+            off: 0,
+            clen: 100,
+        };
+        let (old, new) = (ChunkId([1; 32]), ChunkId([2; 32]));
+        ix.insert(old, hint(1, 5)).expect("insert");
+        ix.insert(new, hint(2, 6)).expect("insert");
+        ix.vouch_for_dedup(2, &[ObjId::new(1, 5).expect("seg")]);
+        assert!(ix.get_for_dedup(&old).expect("dedup").is_some(), "control");
+        ix.set_dedup_floor_epoch(2).expect("floor");
+        ix.set_dedup_floor_epoch(1).expect("lower");
+        assert_eq!(ix.dedup_floor_epoch(), 2);
+        assert!(ix.get_for_dedup(&old).expect("dedup").is_none());
+        assert!(ix.get_for_dedup(&new).expect("dedup").is_some());
+        ix.mark_condemned(ObjId::new(1, 5).expect("seg"))
+            .expect("flag");
+        ix.unmark_condemned(ObjId::new(1, 5).expect("seg"))
+            .expect("unflag");
+        assert!(
+            ix.get_for_dedup(&old).expect("dedup").is_none(),
+            "an un-condemn does not lift the floor"
+        );
+    }
 
     #[test]
     fn new_scoped_starts_at_the_epoch() {

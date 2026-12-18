@@ -10,8 +10,8 @@ use lunix_iface::ctl::{
     Attach, AttachCase, BackendAdd, BackendAdded, BackendRole, BackendRow, BackendRowState,
     BackendStatus, Credential, Detach, DetachBody, ErrorCode, EvictionStatus, GcRequest,
     ImportIndex, IndexState, LeaseStatus, ModeApplied, ModeKind, ModeRequest, NameParam,
-    PublishStatus, RemoteGcStatus, Request, RequestCounts, Response, ScanSummary, VolumeImport,
-    VolumeImported, VolumeMode, VolumeTier, WarmStatus,
+    PublishStatus, RemoteGcStatus, RepairStatus, Request, RequestCounts, Response, ScanSummary,
+    VolumeImport, VolumeImported, VolumeMode, VolumeTier, WarmStatus,
 };
 use lunix_iface::gc::GcPassSummary;
 
@@ -311,6 +311,280 @@ fn detach_release_exits_10_unless_the_lease_was_released() {
     let env = Env::new();
     detach_reply(&env, None);
     assert_eq!(env.run(&["detach", "vol1", "--release"]).code, 0);
+}
+
+#[test]
+fn a_not_durable_detach_exits_12_with_or_without_release() {
+    let body = DetachBody::NotDurable {
+        repairs_pending: 2,
+        list_lost: false,
+    };
+    for args in [vec!["detach", "vol1"], vec!["detach", "vol1", "--release"]] {
+        let env = Env::new();
+        detach_reply(&env, Some(body.clone()));
+        let o = env.run(&args);
+        assert_eq!(o.code, 12, "{args:?}: {}", o.stderr);
+        assert!(
+            o.stdout.starts_with("detached vol1; not durable"),
+            "{}",
+            o.stdout
+        );
+        assert!(
+            o.stdout
+                .contains("2 repairs of referenced bucket objects pending"),
+            "{}",
+            o.stdout
+        );
+        assert!(o.stdout.contains("keep the local copy"), "{}", o.stdout);
+        assert!(o.stderr.contains("not durable"), "{}", o.stderr);
+    }
+    let env = Env::new();
+    detach_reply(
+        &env,
+        Some(DetachBody::NotDurable {
+            repairs_pending: 0,
+            list_lost: true,
+        }),
+    );
+    let o = env.run(&["detach", "vol1"]);
+    assert_eq!(o.code, 12, "{}", o.stderr);
+    assert!(
+        o.stdout.contains("the condemned list was lost"),
+        "{}",
+        o.stdout
+    );
+}
+
+/// Every not-durable line is pinned whole: the operator follows these steps.
+#[test]
+fn the_not_durable_line_gives_followable_steps_for_each_cause() {
+    let head =
+        "attach again; the collector repairs on its own passes (`lunix gc vol1` starts one); ";
+    let cases = [
+        (
+            2,
+            false,
+            "2 repairs of referenced bucket objects pending",
+            "detach once `lunix status vol1` shows nothing queued under gc repair",
+        ),
+        (
+            0,
+            true,
+            "the condemned list was lost",
+            "detach once `lunix gc vol1 --bucket-compare` shows the marker cleared (its next-step line says why it stands)",
+        ),
+        (
+            3,
+            true,
+            "3 repairs of referenced bucket objects pending, the condemned list was lost",
+            "detach once `lunix gc vol1 --bucket-compare` shows the marker cleared and `lunix status vol1` shows nothing queued under gc repair",
+        ),
+        (
+            0,
+            false,
+            "not proven durable",
+            "detach again; if it repeats, `lunix gc vol1 --bucket-compare` shows what the bucket lacks",
+        ),
+    ];
+    for (repairs_pending, list_lost, why, tail) in cases {
+        let env = Env::new();
+        detach_reply(
+            &env,
+            Some(DetachBody::NotDurable {
+                repairs_pending,
+                list_lost,
+            }),
+        );
+        let o = env.run(&["detach", "vol1"]);
+        let tail = format!("{head}{tail}");
+        assert_eq!(
+            o.stdout,
+            format!(
+                "detached vol1; not durable, the lease was not released ({why}); keep the local copy; {tail}\n"
+            ),
+            "{repairs_pending} {list_lost}"
+        );
+        assert_eq!(o.code, 12, "{}", o.stderr);
+    }
+}
+
+/// The compare names what a standing marker waits for, one cause at a time
+/// (the first that holds): lost (and a deterministic repair error, which
+/// stops publication the same way), the not-before time, a queued repair, a
+/// listed object, an index run, an unfinished LIST.
+#[test]
+fn the_bucket_compare_says_what_the_marker_waits_for() {
+    use lunix_iface::ctl::BucketCompare;
+    let base = BucketCompare {
+        complete: true,
+        local: 10,
+        list_lost: true,
+        ..BucketCompare::default()
+    };
+    let step = |c: BucketCompare| -> Option<String> {
+        let env = Env::new();
+        env.ok("GcBucketCompare", Response::GcBucketCompare(c));
+        let o = env.run(&["gc", "vol1", "--bucket-compare"]);
+        assert_eq!(o.code, 0, "{}", o.stderr);
+        o.stdout
+            .lines()
+            .find_map(|l| l.strip_prefix("next step        "))
+            .map(str::to_owned)
+    };
+    let incomplete = BucketCompare {
+        complete: false,
+        lost: 1,
+        ..base.clone()
+    };
+    assert_eq!(
+        step(incomplete).as_deref(),
+        Some("the LIST did not finish: run the compare again")
+    );
+    let lost = BucketCompare {
+        lost: 1,
+        repairing: 1,
+        not_before_ms: Some(5),
+        ..base.clone()
+    };
+    assert_eq!(
+        step(lost).as_deref(),
+        Some("lost objects have no local copy that verifies (or the bucket holds another size under the same id) and publication has stopped: keep the local copy; waiting does not clear this")
+    );
+    let early = BucketCompare {
+        repairing: 1,
+        not_before_ms: Some(5),
+        ..base.clone()
+    };
+    assert_eq!(
+        step(early).as_deref(),
+        Some("wait until the not-before time, then run the compare again")
+    );
+    let repairing = BucketCompare {
+        repairing: 2,
+        listed: 1,
+        unaccounted: 3,
+        ..base.clone()
+    };
+    assert_eq!(
+        step(repairing).as_deref(),
+        Some("repairs are queued: the publisher puts the objects back; run the compare again once they are confirmed")
+    );
+    let listed = BucketCompare {
+        listed: 1,
+        unaccounted: 1,
+        ..base.clone()
+    };
+    assert_eq!(
+        step(listed).as_deref(),
+        Some("the collector owns the listed objects: attach and `lunix gc vol1` to run a pass, then compare again")
+    );
+    let run = BucketCompare {
+        unaccounted: 1,
+        ..base.clone()
+    };
+    assert_eq!(
+        step(run).as_deref(),
+        Some("an index run the bucket lacks waits for the next FULL commit that names it: keep the volume attached until one is published, then compare again")
+    );
+    assert_eq!(
+        step(base.clone()).as_deref(),
+        Some("every object is accounted for: run the compare once more to clear the marker")
+    );
+    // No marker, or a marker this compare cleared: no step.
+    let none = BucketCompare {
+        list_lost: false,
+        lost: 1,
+        ..base.clone()
+    };
+    assert_eq!(step(none), None);
+    let cleared = BucketCompare {
+        cleared: true,
+        ..base
+    };
+    assert_eq!(step(cleared), None);
+}
+
+#[test]
+fn status_shows_the_repair_queue_the_unproven_count_and_the_lost_list() {
+    let mut b = backend_status_full();
+    b.remote_gc.repair = RepairStatus {
+        queued: 3,
+        done: 4,
+        lost: 1,
+    };
+    b.remote_gc.unproven = 7;
+    b.remote_gc.list_lost = true;
+    let env = Env::new();
+    env.ok("VolumeStatus", status_with(b));
+    let o = env.run(&["status", "vol1"]);
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    for want in [
+        "3 queued, 4 done, 1 lost",
+        "7 segments absent from the bucket",
+        "the condemned list was lost",
+    ] {
+        assert!(o.stdout.contains(want), "{want}: {}", o.stdout);
+    }
+    // Nothing to say prints nothing.
+    let env = Env::new();
+    env.ok("VolumeStatus", status_with(backend_status_full()));
+    let o = env.run(&["status", "vol1"]);
+    for absent in ["gc repair", "evict unproven", "gc list lost"] {
+        assert!(!o.stdout.contains(absent), "{absent}: {}", o.stdout);
+    }
+}
+
+#[test]
+fn gc_bucket_compare_sends_its_own_request_and_prints_the_typed_answer() {
+    use lunix_iface::ctl::BucketCompare;
+    let answer = BucketCompare {
+        complete: true,
+        local: 12,
+        on_bucket: 7,
+        this_tenure: 1,
+        listed: 1,
+        repairing: 0,
+        lost: 0,
+        unaccounted: 1,
+        not_before_ms: Some(1500),
+        marked: false,
+        cleared: false,
+        list_lost: true,
+    };
+    let env = Env::new();
+    env.ok("GcBucketCompare", Response::GcBucketCompare(answer.clone()));
+    let o = env.run(&["gc", "vol1", "--bucket-compare"]);
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    common::assert_snapshot("gc-bucket-compare.txt", &o.stdout);
+    assert_eq!(
+        env.server.requests(),
+        vec![Request::GcBucketCompare(NameParam {
+            name: "vol1".into()
+        })]
+    );
+    // JSON is the wire body.
+    let env = Env::new();
+    env.ok("GcBucketCompare", Response::GcBucketCompare(answer.clone()));
+    let o = env.run(&["gc", "vol1", "--bucket-compare", "--json"]);
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    let back: BucketCompare = serde_json::from_str(&o.stdout).expect("the wire body");
+    assert_eq!(back, answer);
+    // A refusal of the daemon shows as its own error.
+    let env = Env::new();
+    env.err("GcBucketCompare", ErrorCode::Invalid, "needs a backend");
+    let o = env.run(&["gc", "vol1", "--bucket-compare"]);
+    assert_eq!(o.code, 2, "{}", o.stderr);
+    assert!(o.stderr.contains("needs a backend"), "{}", o.stderr);
+    // It stands alone: no pass, no dry run, no scan, no status with it.
+    for other in ["--dry-run", "--remote-scan", "--status"] {
+        let env = Env::new();
+        assert_eq!(
+            env.run(&["gc", "vol1", "--bucket-compare", other]).code,
+            2,
+            "{other}"
+        );
+        assert!(env.server.requests().is_empty(), "{other}");
+    }
 }
 
 // ---- backend ------------------------------------------------------------
@@ -1011,7 +1285,6 @@ fn backend_status_full() -> BackendStatus {
         remote_read_timeouts: 10,
         cold_rmw: 11,
         remote_trusted: true,
-        outage_exposure: Some(2 << 20),
         set_aside_bytes: 4096,
         publish: PublishStatus {
             state: "publishing".into(),
@@ -1032,6 +1305,9 @@ fn backend_status_full() -> BackendStatus {
             runs_without_local_file: Some(5),
             starts_at_next_attach: false,
             kind_read_backoffs: 6,
+            repair: RepairStatus::default(),
+            unproven: 0,
+            list_lost: false,
         },
         warm: WarmStatus {
             phase: "runs".into(),
@@ -1074,7 +1350,6 @@ fn status_prints_every_backend_field() {
         "11 cold read-modify-writes",
         "bucket eviction  running",
         "trusted for deletes",
-        "outage exposure 2 MiB",
         "4 KiB (4096 bytes) of unpublished commits",
         "last scan 90 s ago",
         "31 deletes sent, 2 ambiguous",
@@ -1117,7 +1392,6 @@ fn status_says_why_a_backend_volume_is_not_attached_or_not_collecting() {
     // (review m16i M2), not as a zero that reads healthy.
     b.index_state = IndexState::Lazy { runs_left: None };
     b.rpo_age_ms = None;
-    b.outage_exposure = None;
     b.requests.errors = None;
     b.set_aside_bytes = 0;
     b.remote_trusted = false;
@@ -1138,12 +1412,16 @@ fn status_says_why_a_backend_volume_is_not_attached_or_not_collecting() {
         "no scan yet",
         "oldest n/a",
         "n/a failed",
-        "outage exposure n/a",
         "lazy, runs left not counted yet",
     ] {
         assert!(o.stdout.contains(want), "missing {want:?} in\n{}", o.stdout);
     }
     assert!(!o.stdout.contains("set aside"), "{}", o.stdout);
+    assert!(
+        !o.stdout.contains("outage"),
+        "the status has no outage figure: {}",
+        o.stdout
+    );
     // The other eviction words and the closed state without the restart note.
     for (e, text) in [
         (EvictionStatus::NotStarted, "not started"),

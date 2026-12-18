@@ -265,6 +265,17 @@ pub enum DetachBody {
         /// Bytes not yet published.
         unpublished_bytes: u64,
     },
+    /// The detach finished but the volume is not durable: a referenced
+    /// object's bucket copy may be gone and its repair is still pending, or
+    /// the condemned list of an earlier life was lost (M17). The lease is not
+    /// released and the local copy is the last one of those objects: nothing
+    /// may be destroyed on the strength of this detach.
+    NotDurable {
+        /// Objects whose repair is pending.
+        repairs_pending: u64,
+        /// The condemned list was lost: the marker `state/gc/lost` stands.
+        list_lost: bool,
+    },
     /// The lease was fenced by another host.
     Fenced,
     /// The lease is held by another host.
@@ -369,6 +380,73 @@ pub struct RemoteGcStatus {
     /// again (the pause doubles up to five minutes).
     #[serde(default)]
     pub kind_read_backoffs: u64,
+    /// The repair of referenced objects whose DELETE may have landed.
+    #[serde(default)]
+    pub repair: RepairStatus,
+    /// Segments the evictor found absent from the bucket at the local size
+    /// (it keeps their local copy); this tenure.
+    #[serde(default)]
+    pub unproven: u64,
+    /// The condemned list of an earlier life was lost and the marker stands
+    /// (`state/gc/lost`, M17 A2).
+    #[serde(default)]
+    pub list_lost: bool,
+}
+
+/// The answer of `gc --bucket-compare` (M17 A2): every local sealed object
+/// (segment, map pack, index run) compared with one complete LIST of the
+/// bucket, a LIST absence confirmed by a HEAD. It has no delete power: it asks
+/// the publisher to put back what the bucket lacks, and it removes the
+/// lost-list marker only when every object is accounted for.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct BucketCompare {
+    /// The LIST read every directory to its end. A compare that is not
+    /// complete accounts for nothing and clears nothing.
+    pub complete: bool,
+    /// Local sealed objects looked at.
+    pub local: u64,
+    /// Objects on the bucket at the local size.
+    pub on_bucket: u64,
+    /// Objects of this tenure's own epoch, or named only by a commit above
+    /// the published tip (the publisher uploads them).
+    pub this_tenure: u64,
+    /// Objects a standing condemned-list entry covers that neither the LIST
+    /// nor a HEAD shows on the bucket at the local size: the collector owns
+    /// them and the clear waits (also counted in `unaccounted`). A covered
+    /// object the bucket does show is counted in `on_bucket`.
+    pub listed: u64,
+    /// Objects missing from the bucket whose repair is still asked (a `Done`
+    /// that this pass's HEAD contradicts included: it is asked again).
+    pub repairing: u64,
+    /// Objects that cannot be repaired (no local copy that verifies, or
+    /// another size under the same id): publication has stopped loudly.
+    pub lost: u64,
+    /// Objects not accounted for that no repair can fix now (an index run the
+    /// bucket lacks waits for the next FULL that names it).
+    pub unaccounted: u64,
+    /// Milliseconds left before the not-before time (process start plus the
+    /// remote grace floor); `None` once it passed. Nothing is repaired or
+    /// cleared before it.
+    #[serde(default)]
+    pub not_before_ms: Option<u64>,
+    /// This compare wrote the lost-list marker (it found objects missing with
+    /// no marker standing).
+    pub marked: bool,
+    /// This compare removed the marker.
+    pub cleared: bool,
+    /// The marker stands after the compare.
+    pub list_lost: bool,
+}
+
+/// The collector-to-publisher repair queue (M17).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct RepairStatus {
+    /// Repairs pending now (a gauge).
+    pub queued: u64,
+    /// Repairs confirmed and unlisted, this tenure.
+    pub done: u64,
+    /// Objects the repair gave up on, this tenure.
+    pub lost: u64,
 }
 
 /// Whether the evictor of a volume with a backend runs.
@@ -448,10 +526,6 @@ pub struct BackendStatus {
     pub cold_rmw: u64,
     /// The remote state is trusted for deletes.
     pub remote_trusted: bool,
-    /// Bytes at risk of loss in an outage; absent: the daemon has no source for
-    /// it (it is not zero).
-    #[serde(default)]
-    pub outage_exposure: Option<u64>,
     /// Bytes set aside by the last reconcile.
     pub set_aside_bytes: u64,
     /// The publisher.

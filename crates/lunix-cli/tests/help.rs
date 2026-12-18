@@ -65,6 +65,7 @@ fn help_lists_the_exit_codes() {
         "8  bucket unreachable",
         "9  lease held",
         "10  detach --release",
+        "12  detach finished but the volume is not durable",
     ] {
         assert!(o.stdout.contains(code), "{code}");
     }

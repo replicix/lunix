@@ -43,6 +43,9 @@ pub(super) struct Chain {
     /// manifest at the cut), and every run any retained FULL names.
     pub(super) newest_runs: Vec<ObjId>,
     pub(super) all_runs: HashSet<ObjId>,
+    /// `(seq of a retained FULL other than the newest, a run it names)`,
+    /// newest FULL first: membership is checked for these, nothing else.
+    pub(super) older_runs: Vec<(CommitSeq, ObjId)>,
     /// Every retained root down to `gc_floor` was read: false when the walk
     /// below `chain_floor` stopped at a commit, so older retained FULLs were
     /// never walked and what only they name is unknown.
@@ -314,9 +317,14 @@ pub(super) fn load(cx: &Ctx<'_>, out: &mut Out) -> Option<Chain> {
     let mut segments = HashSet::new();
     let mut packs = HashSet::new();
     let mut all_runs = HashSet::new();
+    let mut older_runs = Vec::new();
     let mut gc_floor = v.chain_floor;
-    let mut take = |c: &Commit| {
+    let newest_full = v.newest_full;
+    let mut take = |seq: CommitSeq, c: &Commit| {
         if let Commit::Full(f) = c {
+            if seq != newest_full {
+                older_runs.extend(f.index_packs.iter().map(|&r| (seq, r)));
+            }
             segments.extend(f.new_segments.iter().copied());
             packs.extend(f.map_packs.iter().copied());
             packs.extend(f.map_root.pack);
@@ -333,7 +341,7 @@ pub(super) fn load(cx: &Ctx<'_>, out: &mut Out) -> Option<Chain> {
                 });
             }
         }
-        take(c);
+        take(*seq, c);
     }
 
     // GC keeps the FULLs below chain_floor down to the lowest chain_floor a
@@ -401,8 +409,12 @@ pub(super) fn load(cx: &Ctx<'_>, out: &mut Out) -> Option<Chain> {
                 size: f.size,
             });
         }
-        take(&c);
+        take(seq, &c);
     }
+    // The commits of the window come oldest first: the sort puts the runs of
+    // the newest of the older FULLs first, so a run several FULLs name is
+    // reported under the newest of them.
+    older_runs.sort_by_key(|(seq, _)| std::cmp::Reverse(seq.0));
     Some(Chain {
         tip_seq: v.tip.seq,
         tip_epoch: v.tip_epoch(),
@@ -412,6 +424,7 @@ pub(super) fn load(cx: &Ctx<'_>, out: &mut Out) -> Option<Chain> {
         packs,
         newest_runs: tip_full.index_packs.clone(),
         all_runs,
+        older_runs,
         roots_complete,
     })
 }

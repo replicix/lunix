@@ -163,8 +163,26 @@ impl GcStateStore for Unreadable {
     fn load_condemned(&self) -> Result<Option<Condemned>> {
         Err(Error::invalid("condemned list unreadable"))
     }
+    fn condemned_state(&self) -> Result<CondemnedState> {
+        Err(Error::invalid("condemned list unreadable"))
+    }
     fn store_condemned(&self, list: &Condemned) -> Result<()> {
         self.0.store_condemned(list)
+    }
+    fn list_lost(&self) -> Result<bool> {
+        self.0.list_lost()
+    }
+    fn mark_list_lost(&self) -> Result<()> {
+        self.0.mark_list_lost()
+    }
+    fn clear_list_lost(&self) -> Result<()> {
+        self.0.clear_list_lost()
+    }
+    fn backend_tenure(&self) -> Result<bool> {
+        self.0.backend_tenure()
+    }
+    fn mark_backend_tenure(&self) -> Result<()> {
+        self.0.mark_backend_tenure()
     }
     fn put_evidence(&self, pass: u64, lines: &[u8]) -> Result<()> {
         self.0.put_evidence(pass, lines)
@@ -266,6 +284,21 @@ impl GcStateStore for CorruptFile {
     }
     fn store_condemned(&self, list: &Condemned) -> Result<()> {
         self.0.store_condemned(list)
+    }
+    fn list_lost(&self) -> Result<bool> {
+        self.0.list_lost()
+    }
+    fn mark_list_lost(&self) -> Result<()> {
+        self.0.mark_list_lost()
+    }
+    fn clear_list_lost(&self) -> Result<()> {
+        self.0.clear_list_lost()
+    }
+    fn backend_tenure(&self) -> Result<bool> {
+        self.0.backend_tenure()
+    }
+    fn mark_backend_tenure(&self) -> Result<()> {
+        self.0.mark_backend_tenure()
     }
     fn put_evidence(&self, pass: u64, lines: &[u8]) -> Result<()> {
         self.0.put_evidence(pass, lines)

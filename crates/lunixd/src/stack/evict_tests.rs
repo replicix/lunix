@@ -876,6 +876,24 @@ impl lunix_gc::remote::ports::RemoteHalf for CountHalf {
     fn forget_scanned(&self, o: lunix_gc::ObjectRef) {
         self.inner.forget_scanned(o);
     }
+    fn repair(
+        &self,
+        obj: lunix_gc::ObjectRef,
+        gen: lunix_gc::remote::ports::Gen,
+        not_before: std::time::Duration,
+    ) -> lunix_gc::remote::ports::RepairAnswer {
+        self.inner.repair(obj, gen, not_before)
+    }
+    fn head_object(
+        &self,
+        obj: lunix_gc::ObjectRef,
+        not_before: std::time::Duration,
+    ) -> lunix_gc::remote::ports::ObjHead {
+        self.inner.head_object(obj, not_before)
+    }
+    fn repair_floor(&self) -> std::time::Duration {
+        self.inner.repair_floor()
+    }
     fn stats(&self) -> lunix_gc::remote::ports::RemoteStats {
         self.inner.stats()
     }
@@ -1918,6 +1936,35 @@ fn cold_sequential_read_uses_prefetch() {
     );
 }
 
+/// M17 c: the readahead's resolver follows the engine's tip. A chunk written
+/// and cut after the attach resolves to its new hint, not to the hole the
+/// attach-time map has for it (it would never be prefetched once evicted).
+#[test]
+fn the_readahead_resolver_follows_the_tip_after_a_cut() {
+    let w = cache_world("c-ra-tip");
+    let a = attach_ok(&w);
+    let r = tip_resolver(&a.stack).expect("the resolver opens");
+    let before = r.resolve(0).expect("lookup").expect("chunk 0 is mapped");
+    let tip_before = a.stack.engine.tip().0;
+    {
+        let mut d = Driver::new(&a.stack).expect("driver");
+        let st = d.write(0, 0, &payload(900, CHUNK as usize), true);
+        assert!(st.is_ok(), "the write: {st:?}");
+    }
+    a.stack.engine.commit_now(true).expect("the FULL cut");
+    assert!(
+        a.stack.engine.tip().0 > tip_before,
+        "state exists: the tip moved"
+    );
+    let after = r.resolve(0).expect("lookup").expect("chunk 0 is mapped");
+    assert_ne!(
+        before, after,
+        "the resolver still answers from the attach-time map"
+    );
+    // A second lookup at the same tip does not reopen (same answer).
+    assert_eq!(r.resolve(0).expect("lookup"), Some(after));
+}
+
 /// A second start on a volume whose evictor runs is refused (two evictors
 /// would each believe they own the tier's events).
 #[test]
@@ -1926,4 +1973,111 @@ fn a_second_evictor_start_is_refused() {
     let a = attach_ok(&w);
     let err = start_evictor(&a.stack, &EvictSettings::default()).expect_err("a second start");
     assert!(format!("{err}").contains("already started"), "{err}");
+}
+
+// -------------------------------------------------------- the readahead map
+
+fn commit_kinds(
+    stack: &VolumeStack,
+    codec: &Arc<dyn CommitCodec>,
+) -> Vec<(lunix_format::CommitSeq, bool)> {
+    use lunix_format::commit::Commit;
+    use lunix_iface::store::CommitStore;
+    CommitStore::list(&stack.store)
+        .expect("list")
+        .into_iter()
+        .map(|i| {
+            let bytes = CommitStore::get(&stack.store, i.seq).expect("a commit");
+            let full = matches!(codec.open_commit(i.seq, &bytes), Ok(Commit::Full(_)));
+            (i.seq, full)
+        })
+        .collect()
+}
+
+/// M17 c3 S6: under a tip that is not a FULL (the attach's EPOCH sits above
+/// the newest FULL) the readahead finds the newest FULL by looking newest
+/// first and stopping there, so a damaged commit below it does not matter.
+#[test]
+fn the_readahead_resolver_finds_the_newest_full_under_an_epoch_tip() {
+    use lunix_format::paths::local as lpath;
+
+    let w = cache_world("c3-tip-epoch");
+    let a = attach_ok(&w);
+    let codec: Arc<dyn CommitCodec> = a.stack.crypto.meta().clone();
+    let kinds = commit_kinds(&a.stack, &codec);
+    // The chain tip (the engine's own `tip()` names the newest FULL).
+    let tip = kinds.iter().map(|(s, _)| *s).max().expect("commits");
+    assert!(
+        kinds.iter().any(|(s, full)| *s == tip && !*full),
+        "state exists: the chain tip is not a FULL: {kinds:?}"
+    );
+    let newest_full = kinds
+        .iter()
+        .filter(|(_, full)| *full)
+        .map(|(s, _)| *s)
+        .max()
+        .expect("a FULL commit");
+    let below: Vec<_> = kinds
+        .iter()
+        .map(|(s, _)| *s)
+        .filter(|s| *s < newest_full)
+        .collect();
+    assert!(
+        !below.is_empty(),
+        "state exists: commits below the newest FULL"
+    );
+    // And the non-FULL commits between the newest FULL and the tip: the walk
+    // reads those and skips them.
+    let between: Vec<_> = kinds
+        .iter()
+        .map(|(s, _)| *s)
+        .filter(|s| *s > newest_full && *s < tip)
+        .collect();
+    assert!(
+        !between.is_empty(),
+        "state exists: commits between the newest FULL and the tip: {kinds:?}"
+    );
+    for seq in below.into_iter().chain(between) {
+        let path = w.tv.voldir.join(lpath::commit(seq));
+        let mut b = std::fs::read(&path).expect("read");
+        let mid = b.len() / 2;
+        b[mid] ^= 0xFF;
+        std::fs::write(&path, b).expect("damage it");
+    }
+    let found = TipResolver::newest_full(&a.stack.store, &codec, tip)
+        .expect("the newest FULL is found without reading the damaged ones");
+    assert_eq!(found.common.commit_seq, newest_full);
+}
+
+/// M17 c3 S6: a tip published before its file exists is not cached under
+/// that number: the next lookup reopens.
+#[test]
+fn the_readahead_resolver_retries_a_tip_whose_file_is_not_there_yet() {
+    use lunix_format::paths::local as lpath;
+
+    let w = cache_world("c3-tip-missing");
+    let a = attach_ok(&w);
+    let resolver = TipResolver::new(&a.stack).expect("the resolver");
+    let (seen0, _) = resolver.held_with_tip();
+    {
+        let mut d = Driver::new(&a.stack).expect("driver");
+        let st = d.write(0, 0, &payload(400, CHUNK as usize), true);
+        assert!(st.is_ok(), "write: {st:?}");
+    }
+    a.stack.engine.commit_now(true).expect("a FULL cut");
+    let newest = a.stack.engine.tip().0;
+    assert!(newest > seen0, "state exists: the tip moved");
+    let file = w.tv.voldir.join(lpath::commit(newest));
+    let stash = w.tv.voldir.join("c3-stash");
+    std::fs::rename(&file, &stash).expect("the tip's file is not there yet");
+    resolver.current();
+    let held = resolver.held_with_tip().0;
+    std::fs::rename(&stash, &file).expect("it appears");
+    assert_eq!(held, seen0, "cached under a tip whose file is missing");
+    resolver.current();
+    assert_eq!(
+        resolver.held_with_tip().0,
+        newest,
+        "the next lookup reopens"
+    );
 }

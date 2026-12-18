@@ -48,16 +48,16 @@ impl FakeRaw {
             .store
             .begin_multipart(&Path::from(key), CompleteMode::IfNoneMatch)
             .await
-            .map_err(|e| RawError(format!("create: {e}")))?;
+            .map_err(|e| RawError::Request(format!("create: {e}")))?;
         up.put_part(PutPayload::from(Bytes::from(vec![1u8; 1024])))
             .await
-            .map_err(|e| RawError(format!("part: {e}")))?;
+            .map_err(|e| RawError::Request(format!("part: {e}")))?;
         match up.complete().await {
             Ok(_) => Ok(200),
             Err(e) => {
                 up.abort()
                     .await
-                    .map_err(|e| RawError(format!("abort: {e}")))?;
+                    .map_err(|e| RawError::Request(format!("abort: {e}")))?;
                 Ok(status_of(&e))
             }
         }
@@ -67,7 +67,7 @@ impl FakeRaw {
 #[async_trait]
 impl RawProbe for FakeRaw {
     async fn server_time_ms(&self) -> Result<i64, RawError> {
-        i64::try_from(self.server.now().0).map_err(|_| RawError("clock".into()))
+        i64::try_from(self.server.now().0).map_err(|_| RawError::DateRange)
     }
 
     async fn conditional_complete(&self, key: &str) -> Result<CondComplete, RawError> {
@@ -94,7 +94,7 @@ impl RawProbe for FakeRaw {
     }
 
     async fn abort_upload(&self, _key: &str, _id: &str) -> Result<(), RawError> {
-        Err(RawError(
+        Err(RawError::Request(
             "the fake cannot abort an upload it does not hold".into(),
         ))
     }

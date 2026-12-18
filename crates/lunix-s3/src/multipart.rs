@@ -19,7 +19,7 @@ use tokio::io::AsyncReadExt;
 use tokio::runtime::Handle;
 use tokio::time::Instant;
 
-use crate::backend::AsyncBackend;
+use crate::backend::{AsyncBackend, MAX_PUT_BYTES};
 use crate::error::{is_transient, map_store_error, timed_out, transient};
 use crate::exec::Pool;
 use crate::types::{Created, Lane, LargeBody, ObjectKey};
@@ -148,6 +148,14 @@ impl AsyncBackend {
         len: u64,
     ) -> Result<Created> {
         let cfg = &self.core.cfg;
+        // Both branches: the grace floor assumes no upload outlives
+        // `call_span(cfg, MAX_PUT_BYTES)`, and the whole-upload deadline below
+        // is `call_span(cfg, len)`.
+        if len > MAX_PUT_BYTES {
+            return Err(Error::Invalid {
+                why: "body above the largest upload of this client",
+            });
+        }
         if len <= cfg.multipart_threshold {
             let mut src = Source::open(&body, len).await?;
             let bytes = src.take(0, len).await?;
@@ -184,6 +192,8 @@ impl AsyncBackend {
         if let (true, Some(hook)) = (cfg.conditional_complete, &cfg.multipart_hook) {
             hook(&mut opts);
         }
+        // The body is checked against `len` before any request is built.
+        let mut src = Source::open(body, len).await?;
         let path = key.path();
         let store = core.store(Pool::Bulk);
         let upload = tokio::time::timeout_at(
@@ -199,7 +209,6 @@ impl AsyncBackend {
             key: key.full().to_string(),
             abort_limit: cfg.backoff_max,
         };
-        let mut src = Source::open(body, len).await?;
         let outcome = self
             .send_parts(&mut guard, &mut src, key, len, deadline)
             .await;

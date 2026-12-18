@@ -45,7 +45,8 @@
 //! `pack.seal.{before,after}`, `pack.delete.{before,after}`,
 //! `commit.put.{before,after}`, `commit.delete.{before,after}`,
 //! `commit.set_aside.{before,after}`, `checkpoint.store.{before,after}`,
-//! `condemned.store.{before,after}`, `evidence.put.{before,after}`,
+//! `condemned.store.{before,after}`, `lost.{mark,clear}.{before,after}`,
+//! `tenure.mark.{before,after}`, `evidence.put.{before,after}`,
 //! `volume_json.store.{before,after}`, `sweep.before`. See [`Faults`].
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -71,9 +72,10 @@ use lunix_format::{
 };
 use lunix_iface::journal::WriteSeqRange;
 use lunix_iface::store::{
-    CheckpointStore, CommitInfo, CommitStore, ExtentLocation, GcStateStore, IdAllocator, Leftover,
-    PackInfo, PackRead, PackStore, PackWrite, PinRoot, PinSource, SealedPack, SealedSegment,
-    SegmentInfo, SegmentStore, SegmentWriter, SweepReport, SweepRequest, VolumeDir,
+    CheckpointStore, CommitInfo, CommitStore, CondemnedState, ExtentLocation, GcStateStore,
+    IdAllocator, Leftover, PackInfo, PackRead, PackStore, PackWrite, PinRoot, PinSource,
+    SealedPack, SealedSegment, SegmentInfo, SegmentStore, SegmentWriter, SweepReport, SweepRequest,
+    VolumeDir,
 };
 use lunix_iface::{Error, Result};
 
@@ -207,6 +209,10 @@ struct Durable {
     damaged: BTreeMap<u64, Vec<u8>>,
     checkpoint: [Option<CheckpointSlot>; 2],
     condemned: Option<Condemned>,
+    /// `state/gc/lost` stands.
+    list_lost: bool,
+    /// `state/gc/tenure` stands.
+    tenure: bool,
     evidence: BTreeMap<u64, Vec<u8>>,
     volume_json: VolumeJson,
     device: Option<DeviceRecord>,
@@ -237,6 +243,8 @@ impl StoreImage {
                 damaged: BTreeMap::new(),
                 checkpoint: [None, None],
                 condemned: None,
+                list_lost: false,
+                tenure: false,
                 evidence: BTreeMap::new(),
                 volume_json: VolumeJson::new("memvol", "/mem"),
                 device: None,
@@ -1184,10 +1192,43 @@ impl GcStateStore for MemStore {
         Ok(self.st()?.d.condemned.clone())
     }
 
+    fn condemned_state(&self) -> Result<CondemnedState> {
+        Ok(match self.st()?.d.condemned.clone() {
+            None => CondemnedState::Absent,
+            Some(list) => CondemnedState::List(list),
+        })
+    }
+
     fn store_condemned(&self, list: &Condemned) -> Result<()> {
         self.0.faults.point("condemned.store.before")?;
         lock(&self.0.state).d.condemned = Some(list.clone());
         self.0.faults.point("condemned.store.after")
+    }
+
+    fn list_lost(&self) -> Result<bool> {
+        Ok(self.st()?.d.list_lost)
+    }
+
+    fn mark_list_lost(&self) -> Result<()> {
+        self.0.faults.point("lost.mark.before")?;
+        lock(&self.0.state).d.list_lost = true;
+        self.0.faults.point("lost.mark.after")
+    }
+
+    fn clear_list_lost(&self) -> Result<()> {
+        self.0.faults.point("lost.clear.before")?;
+        lock(&self.0.state).d.list_lost = false;
+        self.0.faults.point("lost.clear.after")
+    }
+
+    fn backend_tenure(&self) -> Result<bool> {
+        Ok(self.st()?.d.tenure)
+    }
+
+    fn mark_backend_tenure(&self) -> Result<()> {
+        self.0.faults.point("tenure.mark.before")?;
+        lock(&self.0.state).d.tenure = true;
+        self.0.faults.point("tenure.mark.after")
     }
 
     fn put_evidence(&self, pass: u64, lines: &[u8]) -> Result<()> {

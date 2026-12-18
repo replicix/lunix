@@ -1308,6 +1308,30 @@ fixed here so that a version mismatch is detected:
 A reader that finds an unknown version or a bad CRC treats the list as
 lost and re-marks. `gc/space/<commit_seq:016x>` stays reserved.
 
+**`state/gc/lost` and `state/gc/tenure`** (M17 A2, user-approved 2026-12-14;
+the FZ4 exception for local-only markers): two **empty** local-only files,
+never uploaded, whose existence is the whole state. Each is created by
+writing `<name>.tmp`, `fsync`, rename, directory `fsync`; a `.tmp` left by a
+crash is ignored and removed at the next write.
+
+- `state/gc/tenure`: this volume has had a backend tenure. It is written
+  once, before the first remote GC pass of a tenure can admit a DELETE, and
+  never removed by Lunix. With it, an **absent** `state/gc/condemned` is a
+  list that was lost (removed by hand, by a repair or by a tool), not a list
+  nothing was ever written to; without it (a fresh import, a volume that
+  never had a backend) an absent list is nothing.
+- `state/gc/lost`: the condemned list of an earlier life may have lost the
+  record of a DELETE that landed. It is written, durably, **before** anything
+  else reacts, whenever a list is found undecodable (`Invalid`) or absent
+  after a tenure, and before `store_condemned` replaces an undecodable list.
+  While it stands: the dedup floor refuses every segment of an earlier epoch,
+  no evictor runs, every object with a local file is distrusted, every list
+  entry is HEADed before it is dropped, and a graceful detach answers
+  `NotDurable`. Only the clearing pass removes it, after a complete LIST of
+  the bucket accounts for every local sealed object (`docs/reference/gc.md`).
+  Deleting either file by hand only reverts to the behaviour of M16 (no
+  knowledge of a lost list).
+
 ## 17. Index run (freeze item 13)
 
 `index/<pack:016x>` (locally `index/<pack:016x>`): an immutable sorted run
@@ -1567,6 +1591,49 @@ per reset, ASCII, `\n`-terminated, fields separated by one space:
 | `old=` | the floor recorded before: `<max_commit_seq>:<tip_hash>` (decimal seq, 64 lowercase hex digits), or `none` (no floor, or a rejected `state/pins` for `repair_pins`) |
 | `new=` | the floor written, in the same form |
 
+### 20.2 `state/config-scan`: where the attach's CONFIG scan may stop
+
+Added in M17 c (user-approved 2026-12-14: breaking and format changes are
+allowed until v1). The attach finds the volume's backend by reading the
+newest local CONFIG commit, newest commit first; on a volume that never had
+one that is every commit. `state/config-scan` records how far a scan has
+already proved the history free of a CONFIG, so the next scan reads only the
+commits above. A local-only file (never uploaded), replaced atomically (tmp,
+`fdatasync`, rename, directory `fsync`), exactly 40 bytes:
+
+| field | offset | size | type | value |
+|---|---|---|---|---|
+| `commit_seq` | 0 | 8 | u64 BE | the newest commit the scan read, none of them a CONFIG |
+| `commit_hash` | 8 | 32 | bytes | the object hash of that commit file |
+
+It is only ever a hint that shortens a scan: it is trusted when the commit
+`commit_seq` is still in the commit store **and** its object hash equals
+`commit_hash` (a commit replaced under its number, or truncated away, voids
+it). An absent file, any other length or an untrusted marker means: scan
+every commit. It is written only by a scan that read every commit above the
+previous marker and found no CONFIG, and only by a process that holds `LOCK`
+(the open of the volume; the probe before it reads only; never after skipping
+a commit that did not open, and never by `lunixd check`). A CONFIG commit is
+written above it and is therefore always scanned. Deleting it by hand only
+costs the next attach a full scan.
+
+What the marker proves about the commits **below** `commit_seq`. The object
+hash of a commit binds its `parent_hash` (§10.7), so the hash of commit M
+transitively binds every commit from M down to the `chain_floor` of M's
+FULL, and every engine open verifies that chain (`verify_chain`, tip down to
+`chain_floor`). It binds nothing below `chain_floor` (those commits are
+retained only until the collector deletes them), and the attach's scan runs
+before that verification. So the marker alone is not a proof for the commits
+below M. Instead every commit-store change that is not an append above the
+newest commit removes the marker first (unlink, then directory `fsync`,
+before the change): `CommitStore::delete`, `CommitStore::set_aside` (fsck's
+`--truncate-tip` and every rollback), a `put` at or below the marker (a gap
+refilled or a number reused), and `LocalVolume::create` over a directory that
+already holds a `state/`. The import builds a new directory through
+`create`, and fsck's repairs go through `set_aside`. A tool that rewrites a
+commit file under `state/commits/` by any other route must remove the marker
+itself.
+
 ## 21. `volume.json` and `volumes.json` (freeze item 14)
 
 These are JSON, not byte layouts. Both carry `"version": 1`; unknown keys
@@ -1641,7 +1708,7 @@ of `[A-Za-z0-9._-]`, not starting with `.`; `<host>` is 1 ..= 64 of
 | `dicts/<id:08x>` | `dicts/<id:08x>` | 11 | |
 | `sync/<backend-id>/progress` | — | — | advisory |
 | `families/<family-id>/keyring` (relative to `<prefix>/lunix/v1/`) | `<dir>/families/<family-id>/keyring` | 13 (MAC only) | |
-| — | `volume.json`, `LOCK`, `journal/q<lane:02x>-<ordinal:08x>.j`, `cache/`, `state/checkpoint`, `state/device`, `state/pins`, `state/floor-resets.log` ([§20.1](#201-statefloor-resetslog-the-audit-of-floor-lowerings)), `state/gc/condemned` | — | local only |
+| — | `volume.json`, `LOCK`, `journal/q<lane:02x>-<ordinal:08x>.j`, `cache/`, `state/checkpoint`, `state/device`, `state/pins`, `state/floor-resets.log` ([§20.1](#201-statefloor-resetslog-the-audit-of-floor-lowerings)), `state/config-scan` ([§20.2](#202-stateconfig-scan-where-the-attachs-config-scan-may-stop)), `state/gc/condemned`, `state/gc/lost`, `state/gc/tenure` ([§16](#16-gc-files-gcpass-and-stategccondemned-freeze-item-15)) | — | local only |
 | — | `integrity.key` (that is `<dir>/<volume-uuid>/integrity.key`) | — | local only, never uploaded: the 32 raw bytes of the auto-created key-file slot (slot kind 2) of an `integrity` volume made by `volume create` without a passphrase; file mode 0600 |
 
 Temporary files end in `.tmp` and are deleted at open. The paths module maps

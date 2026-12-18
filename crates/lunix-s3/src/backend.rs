@@ -34,6 +34,16 @@ use crate::types::{
 /// answers (a delete in between) are retried this often.
 const CREATE_RACE_TRIES: u32 = 3;
 
+/// The largest object this client uploads: one PUT on either lane, or one
+/// `put_large` (single request or multipart), whatever `multipart_threshold` a
+/// config sets. The daemon's remote grace floor is built on the deadline span
+/// of an upload of this size (`lunix_s3::call_span(cfg, MAX_PUT_BYTES)`; the
+/// daemon uses this very constant): a body above it could still be landing
+/// after the grace that protects a DELETE has ended. A multipart upload has one
+/// deadline for the whole upload, `call_span(cfg, len)`, which for `len` up to
+/// this bound is at most that span. Checked before any request is built.
+pub const MAX_PUT_BYTES: u64 = 32 << 20;
+
 /// Largest whole-object GET that may be hedged.
 const HEDGE_GET_MAX: u64 = 1 << 20;
 
@@ -408,6 +418,11 @@ impl AsyncBackend {
     }
 
     fn check_single_put(&self, body: &Bytes) -> Result<()> {
+        if len_u64(body) > MAX_PUT_BYTES {
+            return Err(Error::Invalid {
+                why: "body above the largest single PUT of this client",
+            });
+        }
         if len_u64(body) > self.core.cfg.multipart_threshold {
             return Err(Error::Invalid {
                 why: "body above multipart_threshold: use put_large",
@@ -740,7 +755,8 @@ impl AsyncBackend {
         }
     }
 
-    /// Uploads `len` bytes: one PUT up to `multipart_threshold`, multipart
+    /// Uploads `len` bytes (at most [`MAX_PUT_BYTES`]; more is `Invalid`
+    /// before any request): one PUT up to `multipart_threshold`, multipart
     /// above. See `multipart.rs`.
     pub async fn put_large(&self, key: &ObjectKey, body: LargeBody, len: u64) -> Result<Created> {
         self.put_large_impl(key, body, len).await

@@ -157,6 +157,11 @@ fn serve(cli: &Cli) -> anyhow::Result<i32> {
     std::fs::create_dir_all(&cfg.state_dir)
         .with_context(|| format!("state dir {}", cfg.state_dir.display()))?;
     let daemon = Arc::new(Daemon::new(cfg)?);
+    // The service manager's stop timeout against the quiesces a stop runs one
+    // after the other: advice at start and as volumes are added, never a gate.
+    daemon.watch_unit_stop(lunixd::unit::unit_timeout_stop(
+        std::time::Duration::from_secs(2),
+    ));
     // Bind first (nothing is accepted yet), then the signal handlers, then
     // recovery (M12a review m2): a failed bind recovers nothing, and a
     // SIGTERM during recovery is a quiesce.

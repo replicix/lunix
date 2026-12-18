@@ -2,6 +2,12 @@
 //! at the cut): each in the bucket, its trailer consistent with its size and
 //! its BLAKE3 `run_hash` equal to the hash of everything before the trailer.
 //! Runs are checksummed, not authenticated (on-disk-formats section 17).
+//!
+//! The runs of every other retained FULL get a membership check only, in the
+//! same `index/` LIST (no extra request). Snapshot, reader and hold roots are
+//! not checked.
+
+use std::collections::HashSet;
 
 use lunix_format::index_run::{BLOCK_LEN, MAGIC, MAX_BLOCKS, MAX_COVERED, TRAILER_LEN};
 use lunix_format::ObjId;
@@ -30,6 +36,20 @@ pub(super) fn check(cx: &Ctx<'_>, chain: &Chain, listing: &Listing, out: &mut Ou
             continue;
         };
         check_one(cx, id, &obj, size, max, out);
+    }
+    let mut seen: HashSet<ObjId> = chain.newest_runs.iter().copied().collect();
+    for &(seq, id) in &chain.older_runs {
+        if !seen.insert(id) || listing.runs.contains_key(&id) {
+            continue;
+        }
+        out.push(Finding::new(
+            code::BUCKET_MISSING_OBJECT,
+            lunix_format::paths::index_run(id),
+            format!(
+                "this index run is named by retained FULL {}; the bucket does not hold it",
+                seq.0
+            ),
+        ));
     }
 }
 

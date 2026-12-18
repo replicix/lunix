@@ -86,8 +86,8 @@ use crate::lease::Authority;
 pub use aux::bucket_gc_high;
 pub use commit::{decide_occupant, Occupant};
 pub use deps::{
-    AdmittedBytes, Distrusted, Local, LocalObjects, NoPoints, ObjRef, PublishPoints, SyncHint,
-    TrustAll,
+    AdmittedBytes, Distrusted, Local, LocalObjects, LocalVerify, NoPoints, NoRepairEvents,
+    NoVerify, ObjRef, PublishPoints, RepairEvents, SyncHint, TrustAll,
 };
 pub use hint::{FsSyncHint, MemSyncHint, SyncHintStore};
 pub use local::FsLocalObjects;
@@ -118,7 +118,8 @@ pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 /// Why publication stopped. Every reason except [`Self::LocalObjectMissing`],
-/// [`Self::FloorFork`] and [`Self::FloorAbovePublished`] is
+/// [`Self::ReferencedObjectLost`], [`Self::FloorFork`] and
+/// [`Self::FloorAbovePublished`] is
 /// operator-repairable and leaves the local chain publishable; the volume then
 /// stalls at `B_max` (no ENOSPC) and the status names the reason.
 #[derive(Clone, PartialEq, Eq, Debug, thiserror::Error)]
@@ -179,6 +180,14 @@ pub enum StopReason {
         /// The floor's `max_commit_seq`.
         floor: u64,
     },
+    /// The collector found an object referenced whose bucket copy is gone, and
+    /// there is no local copy that verifies to put back. Nothing more is sent:
+    /// a loud halt, never a silent skip (M17 A1).
+    #[error("{key} is referenced, gone from the bucket and has no local copy that verifies")]
+    ReferencedObjectLost {
+        /// The bucket key.
+        key: String,
+    },
     /// A local read failed in a way that is not "gone".
     #[error("local store: {0}")]
     Local(String),
@@ -190,6 +199,7 @@ impl StopReason {
         matches!(
             self,
             Self::LocalObjectMissing { .. }
+                | Self::ReferencedObjectLost { .. }
                 | Self::FloorFork { .. }
                 | Self::FloorAbovePublished { .. }
         )
@@ -324,6 +334,9 @@ pub(crate) struct Counters {
     pub(crate) hint_io: AtomicU64,
     pub(crate) permits: AtomicU64,
     pub(crate) reading_max: AtomicU64,
+    pub(crate) repair_puts: AtomicU64,
+    pub(crate) repairs_done: AtomicU64,
+    pub(crate) repairs_lost: AtomicU64,
 }
 
 /// A copy of the counters.
@@ -358,6 +371,12 @@ pub struct CounterSnapshot {
     /// Permits the gate minted: calls the publisher started. Constant after a
     /// latch (the fence tests assert that).
     pub permits: u64,
+    /// Repair PUTs that created an object the collector found referenced.
+    pub repair_puts: u64,
+    /// Repairs confirmed (HEAD 200 with the local size).
+    pub repairs_done: u64,
+    /// Repairs given up: no local copy that verifies, or another size.
+    pub repairs_lost: u64,
 }
 
 /// A snapshot for the status.
@@ -379,6 +398,8 @@ pub struct PublishStatus {
     pub edges: usize,
     /// The most object bytes the upload workers held in memory at once.
     pub reading_max: u64,
+    /// Repairs asked for and not finished (queued, not due, or running).
+    pub repairs_queued: usize,
     /// The counters.
     pub counters: CounterSnapshot,
 }
@@ -471,12 +492,71 @@ pub(crate) struct Core {
     /// Bytes of the objects the workers hold in memory now: taken at pop time,
     /// so resident bytes are at most the budget plus one object.
     pub(crate) reading: u64,
+    /// The repairs the collector asked for, by object (M17 A1). Scoped by the
+    /// collector's generation and `gen`: a reset discards them all.
+    pub(crate) repairs: BTreeMap<ObjRef, RepairEntry>,
+    /// Repairs a worker runs now (at most [`REPAIR_CONCURRENCY`]).
+    pub(crate) repair_running: usize,
+    /// The collector's HEAD asks, by object.
+    pub(crate) head_asks: BTreeMap<ObjRef, HeadEntry>,
+}
+
+/// The most repair-class requests (repairs and the collector's HEADs) the
+/// upload workers run at once: a queue of thousands cannot take the workers
+/// from publication (S1).
+pub(crate) const REPAIR_CONCURRENCY: usize = 2;
+
+/// Where a repair stands.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum RepairState {
+    /// Waiting for its due time or a worker.
+    Queued,
+    /// A worker runs it.
+    Running,
+    /// Confirmed on the bucket with the local size.
+    Done,
+    /// Cannot be repaired (publication stopped loudly).
+    Lost,
+}
+
+/// One repair task: what the collector asked, and when it may start.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct RepairEntry {
+    /// The collector's generation of the ask.
+    pub(crate) gen: lunix_gc::remote::ports::Gen,
+    /// The publisher's own generation when it was asked (`Core::gen`).
+    pub(crate) core_gen: u64,
+    /// Not before this time on the clock; later after a retried request.
+    pub(crate) due: Duration,
+    /// Attempts that failed (for the backoff, never slept).
+    pub(crate) attempt: u32,
+    pub(crate) state: RepairState,
+}
+
+/// One HEAD ask of the collector.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct HeadEntry {
+    pub(crate) core_gen: u64,
+    pub(crate) due: Duration,
+    pub(crate) state: HeadState,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum HeadState {
+    Queued,
+    Running,
+    /// Answered; taken by the next ask.
+    Answered(lunix_gc::remote::ports::ObjHead),
 }
 
 pub(crate) struct Shared {
     pub(crate) d: PublishDeps,
     /// The probe of [`Publisher::set_distrusted`]; swapped only while `Idle`.
     distrusted: Mutex<Arc<dyn Distrusted>>,
+    /// The whole-file check before a repair PUT ([`Publisher::set_repair_verify`]).
+    pub(crate) verify: Mutex<Arc<dyn LocalVerify>>,
+    /// Where a repair's put and loss are told ([`Publisher::set_repair_events`]).
+    pub(crate) repair_events: Mutex<Arc<dyn RepairEvents>>,
     pub(crate) cfg: PublishConfig,
     pub(crate) net: Net,
     pub(crate) pins: Mutex<BTreeSet<u64>>,
@@ -674,15 +754,18 @@ impl Shared {
         self.d.clock.sleep(ttl_tenth.min(WAIT_SLICE));
     }
 
-    /// Backoff `attempt` (0-based) on the clock, in slices.
-    pub(crate) fn backoff(&self, attempt: u32) {
+    /// The length of backoff `attempt` (0-based).
+    pub(crate) fn backoff_len(&self, attempt: u32) -> Duration {
         let c = self.d.backend.asynch().config();
         let shift = attempt.min(16);
-        let d = c
-            .backoff_base
+        c.backoff_base
             .saturating_mul(1u32 << shift)
-            .min(c.backoff_max);
-        let mut left = d;
+            .min(c.backoff_max)
+    }
+
+    /// Backoff `attempt` (0-based) on the clock, in slices.
+    pub(crate) fn backoff(&self, attempt: u32) {
+        let mut left = self.backoff_len(attempt);
         while !left.is_zero() && self.halted().is_none() {
             let s = left.min(WAIT_SLICE);
             self.d.clock.sleep(s);
@@ -700,6 +783,10 @@ impl Shared {
             core.inflight_bytes = 0;
             core.present.clear();
             core.cmd = None;
+            // Results scoped by the generation are discarded; the collector
+            // asks again (level-triggered).
+            core.repairs.clear();
+            core.head_asks.clear();
         }
         self.transition(&[S_BACKLOG, S_LIVE], S_IDLE);
     }
@@ -773,6 +860,170 @@ impl PinSource for Handle {
                 deadline: None,
             })
             .collect())
+    }
+}
+
+/// The repair objects the collector can ask for: segments and map packs.
+/// Index runs are re-PUT by the FULL that names them; commits are not
+/// referenced by marks.
+fn repair_obj(obj: lunix_gc::ObjectRef) -> Option<ObjRef> {
+    match obj {
+        lunix_gc::ObjectRef::Segment(s) => Some(ObjRef::Segment(s)),
+        lunix_gc::ObjectRef::Pack(p) => Some(ObjRef::MapPack(p)),
+        lunix_gc::ObjectRef::Run(_) | lunix_gc::ObjectRef::Commit(_) => None,
+    }
+}
+
+impl Handle {
+    /// True while the publisher can run a request: `Backlog` or `Live`, not
+    /// stopped, fenced, dead or shut down.
+    fn can_run(&self) -> bool {
+        let sh = &self.0;
+        sh.halted().is_none() && matches!(sh.state_u8(), S_BACKLOG | S_LIVE)
+    }
+}
+
+/// The repair port the half holds: the publisher's state by `Weak`.
+struct WeakSink(std::sync::Weak<Shared>);
+
+impl lunix_gc::remote::ports::RepairSink for WeakSink {
+    fn repair(
+        &self,
+        obj: lunix_gc::ObjectRef,
+        gen: lunix_gc::remote::ports::Gen,
+        not_before: Duration,
+    ) -> lunix_gc::remote::ports::RepairAnswer {
+        match self.0.upgrade() {
+            Some(sh) => Handle(sh).repair(obj, gen, not_before),
+            None => lunix_gc::remote::ports::RepairAnswer::Pending,
+        }
+    }
+
+    fn head_object(
+        &self,
+        obj: lunix_gc::ObjectRef,
+        not_before: Duration,
+    ) -> lunix_gc::remote::ports::ObjHead {
+        match self.0.upgrade() {
+            Some(sh) => Handle(sh).head_object(obj, not_before),
+            None => lunix_gc::remote::ports::ObjHead::Pending,
+        }
+    }
+
+    fn withdraw(&self, obj: lunix_gc::ObjectRef, gen: lunix_gc::remote::ports::Gen) {
+        if let Some(sh) = self.0.upgrade() {
+            Handle(sh).withdraw(obj, gen);
+        }
+    }
+}
+
+impl lunix_gc::remote::ports::RepairSink for Handle {
+    /// Level-triggered and non-blocking (the collector holds its mutex): the
+    /// first ask of a generation queues the repair, later asks read its
+    /// state. A result of another generation, or of a reset publisher, is
+    /// discarded and the repair starts again. Never trusts `core.present`
+    /// (M2): a worker HEADs.
+    fn repair(
+        &self,
+        obj: lunix_gc::ObjectRef,
+        gen: lunix_gc::remote::ports::Gen,
+        not_before: Duration,
+    ) -> lunix_gc::remote::ports::RepairAnswer {
+        use lunix_gc::remote::ports::RepairAnswer;
+        let Some(obj) = repair_obj(obj) else {
+            return RepairAnswer::Pending;
+        };
+        let sh = &self.0;
+        let mut core = lock(&sh.core);
+        let core_gen = core.gen;
+        if let Some(e) = core.repairs.get(&obj) {
+            if e.gen == gen && e.core_gen == core_gen {
+                return match e.state {
+                    RepairState::Done => RepairAnswer::Done,
+                    RepairState::Lost => RepairAnswer::Lost,
+                    RepairState::Queued | RepairState::Running => RepairAnswer::Pending,
+                };
+            }
+            if e.state == RepairState::Running && e.core_gen == core_gen {
+                // A worker still runs the old ask: its result is discarded
+                // when it lands (it finds another generation); the new ask
+                // waits for the slot.
+                return RepairAnswer::Pending;
+            }
+        }
+        if !self.can_run() {
+            return RepairAnswer::Pending;
+        }
+        // The bucket copy of an object asked for again is not trusted.
+        core.present.remove(&obj);
+        core.repairs.insert(
+            obj,
+            RepairEntry {
+                gen,
+                core_gen,
+                due: not_before,
+                attempt: 0,
+                state: RepairState::Queued,
+            },
+        );
+        drop(core);
+        sh.bell.notify_all();
+        RepairAnswer::Pending
+    }
+
+    /// Removes the ask of `gen`: a worker that runs it finds no entry when it
+    /// lands and its result is discarded (`run_repair`).
+    fn withdraw(&self, obj: lunix_gc::ObjectRef, gen: lunix_gc::remote::ports::Gen) {
+        let Some(obj) = repair_obj(obj) else {
+            return;
+        };
+        let mut core = lock(&self.0.core);
+        if core.repairs.get(&obj).is_some_and(|e| e.gen == gen) {
+            core.repairs.remove(&obj);
+        }
+    }
+
+    fn head_object(
+        &self,
+        obj: lunix_gc::ObjectRef,
+        not_before: Duration,
+    ) -> lunix_gc::remote::ports::ObjHead {
+        use lunix_gc::remote::ports::ObjHead;
+        let Some(obj) = repair_obj(obj) else {
+            return ObjHead::Pending;
+        };
+        let sh = &self.0;
+        let mut core = lock(&sh.core);
+        let core_gen = core.gen;
+        // An ask is bound to the not-before time it was made under: a HEAD that
+        // ran before `not_before` (a DELETE may have landed since) answers
+        // nothing for this ask and is asked again.
+        match core.head_asks.get(&obj).copied() {
+            Some(HeadEntry {
+                core_gen: g,
+                due,
+                state: HeadState::Answered(a),
+            }) if g == core_gen && due >= not_before => {
+                core.head_asks.remove(&obj);
+                return a;
+            }
+            Some(e) if e.core_gen == core_gen && e.due >= not_before => return ObjHead::Pending,
+            _ => {}
+        }
+        if !self.can_run() {
+            return ObjHead::Pending;
+        }
+        core.head_asks.insert(
+            obj,
+            HeadEntry {
+                core_gen,
+                due: not_before,
+                state: HeadState::Queued,
+            },
+        );
+        drop(core);
+        sh.bell.notify_all();
+        ObjHead::Pending
     }
 }
 
@@ -866,6 +1117,8 @@ impl Publisher {
         let sh = Arc::new(Shared {
             d,
             distrusted: Mutex::new(Arc::new(TrustAll)),
+            verify: Mutex::new(Arc::new(NoVerify)),
+            repair_events: Mutex::new(Arc::new(NoRepairEvents)),
             cfg,
             net,
             pins: Mutex::new(pins),
@@ -967,6 +1220,49 @@ impl Publisher {
         }
         *lock(&self.sh.distrusted) = probe;
         Ok(())
+    }
+
+    /// Installs the whole-file check of local objects that runs before a
+    /// repair PUT (see [`LocalVerify`]); the default refuses every object, so
+    /// nothing unverified is ever put. Only while the publisher is `Idle`.
+    ///
+    /// # Errors
+    /// [`PublishError::NotIdle`].
+    pub fn set_repair_verify(
+        &self,
+        check: Arc<dyn LocalVerify>,
+    ) -> std::result::Result<(), PublishError> {
+        let _g = lock(&self.sh.state_lock);
+        if self.sh.state_u8() != S_IDLE {
+            return Err(PublishError::NotIdle);
+        }
+        *lock(&self.sh.verify) = check;
+        Ok(())
+    }
+
+    /// Installs the listener for a repair's put and loss (the audit log of
+    /// the daemon). A plain swap of a handle: allowed in any state.
+    pub fn set_repair_events(&self, events: Arc<dyn RepairEvents>) {
+        *lock(&self.sh.repair_events) = events;
+    }
+
+    /// The repair port to hand to the collector's half
+    /// (`HalfWiring::repair`).
+    ///
+    /// The port holds the publisher's state weakly: the collector's half keeps
+    /// it for the life of the engine, and the state holds clones of the local
+    /// volume, whose `LOCK` must be free as soon as the publisher is gone. A
+    /// port whose publisher is gone answers `Pending` (fail closed).
+    pub fn repair_sink(&self) -> Arc<dyn lunix_gc::remote::ports::RepairSink> {
+        Arc::new(WeakSink(Arc::downgrade(&self.sh)))
+    }
+
+    /// Whether `obj` is in the set of objects this tenure knows to be on the
+    /// bucket (the set a later FULL's dispatch trusts). Tests only: a repair
+    /// that was confirmed must have put the object there (once per tenure).
+    #[cfg(feature = "testsupport")]
+    pub fn knows_present(&self, obj: ObjRef) -> bool {
+        lock(&self.sh.core).present.contains(&obj)
     }
 
     /// The observer to hand to the coordinator.
@@ -1093,6 +1389,8 @@ impl Publisher {
             core.inflight.clear();
             core.inflight_bytes = 0;
             core.present = present;
+            core.repairs.clear();
+            core.head_asks.clear();
             let gen = core.gen;
             core.cmd = Some(BeginCmd {
                 gen,
@@ -1294,6 +1592,18 @@ impl Publisher {
         let sh = &self.sh;
         let h = Handle(sh.clone());
         let tip = sh.tip_plus1.load(Ordering::SeqCst);
+        // One look at the core, its guard gone before the literal below takes
+        // other locks (a guard in a field expression lives to the end of the
+        // statement).
+        let (edges, repairs_queued) = {
+            let core = lock(&sh.core);
+            let queued = core
+                .repairs
+                .values()
+                .filter(|e| matches!(e.state, RepairState::Queued | RepairState::Running))
+                .count();
+            (core.edges.len(), queued)
+        };
         PublishStatus {
             state: sh.public_state(),
             authority_tip: tip.checked_sub(1).map(CommitSeq),
@@ -1301,8 +1611,9 @@ impl Publisher {
             unsynced_max: h.unsynced_max(),
             drain_rate: h.drain_rate(),
             pinned: lock(&sh.pins).len(),
-            edges: lock(&sh.core).edges.len(),
+            edges,
             reading_max: sh.c.reading_max.load(Ordering::SeqCst),
+            repairs_queued,
             counters: sh.snapshot(),
         }
     }
@@ -1371,6 +1682,9 @@ impl Shared {
             floor_io: g(&c.floor_io),
             hint_io: g(&c.hint_io),
             permits: g(&c.permits),
+            repair_puts: g(&c.repair_puts),
+            repairs_done: g(&c.repairs_done),
+            repairs_lost: g(&c.repairs_lost),
         }
     }
 }

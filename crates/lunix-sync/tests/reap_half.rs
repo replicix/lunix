@@ -169,6 +169,43 @@ fn prep_maps_each_kind_and_never_clears() {
     assert!(!prep.sending(&rk("lease")));
 }
 
+/// M17 A1b: a repair's not-before time is anchored on the time the worker
+/// settled the key, on the clock the reaper runs on, not on the time the
+/// result is taken. The drain is held while the clock moves a long way; the
+/// stamp must still be the settle time.
+#[test]
+fn the_settle_stamp_is_the_workers_not_the_drains() {
+    let rig = ReapRig::new(CryptoMode::Plain);
+    let tier = RecTier::new();
+    let reaper = Arc::new(
+        rig.builder()
+            .prep(Arc::new(TierPrep::new(tier.clone(), Arc::new(NoPoints))))
+            .build()
+            .expect("reaper"),
+    );
+    let sender = ReaperSender::new(reaper.clone());
+    rig.put(&seg(1));
+    let before = rig.clock.monotonic();
+    sender.submit(&rk(&seg(1))).expect("submit");
+    assert!(reaper.wait_idle(WAIT), "the worker settled the key");
+    let after_settle = rig.clock.monotonic();
+    // Nothing takes the result while the volume clock runs on.
+    let held = Duration::from_secs(10_000);
+    rig.manual.advance(held);
+    let got = sender.drain();
+    assert_eq!(got.len(), 1, "one settled key");
+    assert_eq!(got[0].settle, Settle::Deleted);
+    let at = got[0].settled_at;
+    assert!(
+        before <= at && at <= after_settle,
+        "stamped at the settle ({before:?}..{after_settle:?}), not at the drain: {at:?}"
+    );
+    assert!(
+        rig.clock.monotonic().saturating_sub(at) >= held,
+        "the drain happened long after the stamp"
+    );
+}
+
 /// O1, RC1: through the real reaper the order is retire, then the send, and a
 /// `false` from `sending` sends no request.
 #[test]
@@ -829,6 +866,8 @@ fn wiring(rig: &ReapRig) -> (HalfWiring, Arc<RecTier>, Arc<Reaper>) {
         heads: Arc::new(HeadWorker::start(Arc::new(NoObjs), tier.clone()).expect("heads")),
         kinds: Arc::new(KindWorker::start(Arc::new(NoKinds)).expect("kinds")),
         source: Arc::new(SourceWorker::start(tier.clone()).expect("source")),
+        repair: None,
+        repair_floor: Duration::ZERO,
     };
     (w, tier, reaper)
 }

@@ -32,7 +32,7 @@ mod stats;
 mod types;
 mod window;
 
-pub use backend::{AsyncBackend, Backend};
+pub use backend::{AsyncBackend, Backend, MAX_PUT_BYTES};
 pub use config::{BackendConfig, MultipartHook};
 pub use error::{failure, is_transient, S3Failure};
 pub use exec::{call_span, LaneStores};

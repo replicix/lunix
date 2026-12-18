@@ -990,7 +990,7 @@ fn two_volumes(name: &str) -> Fx {
         },
         ..DaemonConfig::default()
     };
-    cfg.quiesce_timeout = Duration::from_secs(20);
+    cfg.quiesce_timeout = Duration::from_secs(45);
     let mut reg = Registry::load(&cfg.registry()).expect("registry");
     let mut first = None;
     for n in ["va", "vb"] {

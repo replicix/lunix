@@ -31,6 +31,7 @@ Exit codes:
   9  lease held by another host (wait with --wait, or see --steal)
  10  detach --release did not release the lease (left to expire, or fenced)
  11  the daemon stopped waiting for a call, which goes on there (see `lunix status`)
+ 12  detach finished but the volume is not durable: keep the local copy (see `lunix status`)
 
 Sizes are digits with an optional K, M, G or T suffix (powers of 1024).
 Secrets are read from a terminal prompt, --passphrase-fd or a key file, never from
@@ -339,7 +340,7 @@ pub struct DetachArgs {
     /// The volume name.
     pub name: String,
 
-    /// exit non-zero unless the lease was released (exit 10 when it was left to expire or fenced)
+    /// exit non-zero unless the lease was released (exit 10 when it was left to expire or fenced, 12 when the volume is not durable)
     #[arg(long, conflicts_with = "no_wait")]
     pub release: bool,
 
@@ -589,6 +590,10 @@ pub struct GcArgs {
     /// Volume with a backend: also list the bucket and report what it holds by kind
     #[arg(long, conflicts_with = "status")]
     pub remote_scan: bool,
+
+    /// Volume with a backend: compare the local sealed objects with the bucket once (no deletes)
+    #[arg(long, conflicts_with_all = ["status", "dry_run", "remote_scan"])]
+    pub bucket_compare: bool,
 
     /// Print JSON instead of text.
     #[arg(long)]

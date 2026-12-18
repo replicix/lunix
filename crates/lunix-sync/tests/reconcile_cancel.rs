@@ -5,7 +5,7 @@ mod chain_common;
 mod lease_common;
 mod publish_common;
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -18,37 +18,18 @@ use lunix_sync::reconcile::{
     ReconcileError, ReconcilePoints, SlicedDrain,
 };
 
-use chain_common::VOLUME_HASH;
+use chain_common::{ClockPump, VOLUME_HASH};
 use publish_common::*;
 
-/// Moves the world's manual clock one second per real millisecond while it
-/// lives, so a drain slice (a wait on that clock) ends.
-struct Ticker {
-    stop: Arc<AtomicBool>,
-    t: Option<std::thread::JoinHandle<()>>,
-}
-
-impl Ticker {
-    fn start(w: &World) -> Self {
-        let stop = Arc::new(AtomicBool::new(false));
-        let (s, clock) = (stop.clone(), w.clock.clone());
-        let t = std::thread::spawn(move || {
-            while !s.load(Ordering::SeqCst) {
-                clock.advance(Duration::from_secs(1));
-                std::thread::sleep(Duration::from_millis(1));
-            }
-        });
-        Self { stop, t: Some(t) }
-    }
-}
-
-impl Drop for Ticker {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::SeqCst);
-        if let Some(t) = self.t.take() {
-            t.join().expect("the ticker thread ends");
-        }
-    }
+/// Moves the world's manual clock one second per real millisecond, within a
+/// budget, so a drain slice (a deadline read off that clock) ends: see
+/// [`chain_common::ClockPump`].
+fn ticker(w: &World) -> ClockPump {
+    ClockPump::ticking(
+        w.clock.clone(),
+        Duration::from_secs(1),
+        Duration::from_secs(600),
+    )
 }
 
 /// A world whose publisher is begun at the common tip with nothing local
@@ -64,7 +45,7 @@ fn stuck_world() -> World {
 #[test]
 fn drain_slices_check_cancel_between_slices() {
     let w = stuck_world();
-    let _tick = Ticker::start(&w);
+    let _tick = ticker(&w);
     let calls = AtomicU64::new(0);
     let cancel = || calls.fetch_add(1, Ordering::SeqCst) + 1 >= 3;
     let ctl = DrainCtl {
@@ -89,7 +70,7 @@ fn drain_slices_check_cancel_between_slices() {
 #[test]
 fn drain_slices_use_up_the_bound_and_report_the_tip() {
     let w = stuck_world();
-    let _tick = Ticker::start(&w);
+    let _tick = ticker(&w);
     let calls = AtomicU64::new(0);
     let cancel = || {
         calls.fetch_add(1, Ordering::SeqCst);
@@ -112,7 +93,7 @@ fn drain_slices_use_up_the_bound_and_report_the_tip() {
 #[test]
 fn drain_without_slices_is_one_plain_drain() {
     let w = stuck_world();
-    let _tick = Ticker::start(&w);
+    let _tick = ticker(&w);
     let calls = AtomicU64::new(0);
     let cancel = || {
         calls.fetch_add(1, Ordering::SeqCst);

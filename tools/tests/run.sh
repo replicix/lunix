@@ -300,4 +300,48 @@ for pair in p1/m1-a:m1a p1/m1-a0:m1a0 p1/m1-b1:m1b1 p1/m1-b2a:m1b2a p1/m1-b2b:m1
   guess "${pair%%:*}" "${pair##*:}"
 done
 
+# --- lunixd: one remote-grace rule (M17 c). The text of the refusal lives in
+# check_remote_grace only; the config load and the attach both call it.
+grace_text() { grep -rl "is below .* ms, the data client's longest PUT" "$tools/../crates/lunixd/src" | sort; }
+expect 0 "lunixd: the grace refusal text is written in one file" \
+  test "$(grace_text | wc -l)" = 1
+expect 0 "lunixd: that file is config.rs" \
+  test "$(grace_text | xargs -n1 basename)" = "config.rs"
+expect 0 "lunixd: the config load calls check_remote_grace" \
+  grep -q "check_remote_grace(self.remote.gc.grace" "$tools/../crates/lunixd/src/config.rs"
+expect 0 "lunixd: the attach calls check_remote_grace" \
+  grep -q "check_remote_grace(p.gc.grace" "$tools/../crates/lunixd/src/stack/attach.rs"
+expect 1 "lunixd: the attach has no grace comparison of its own" \
+  grep -q "p.gc.grace < " "$tools/../crates/lunixd/src/stack/attach.rs"
+
+# M17 c3 N2: no comparison of a `.grace` value outside config.rs, whatever the
+# operator or the side (the old check saw only `p.gc.grace < `).
+grace_cmp='\.grace +(<=|>=|<|>|==|!=) |(<=|>=|<|>|==|!=) +[A-Za-z_.]*\.grace\b'
+lunixd_src="$tools/../crates/lunixd/src"
+grace_cmp_hits() {
+  grep -rEn --include='*.rs' "$grace_cmp" "$lunixd_src" | grep -v "/config.rs:" || true
+}
+expect 0 "lunixd: no grace comparison outside config.rs" \
+  test -z "$(grace_cmp_hits)"
+printf 'fn f() { if p.gc.grace <= floor {} }\n' > "$tmp/g1.rs"
+printf 'fn f() { if floor > p.gc.grace {} }\n' > "$tmp/g2.rs"
+printf 'fn f() { if grace == 3 {} }\n' > "$tmp/g3.rs"
+expect 0 "lunixd: the grace pattern catches <=" grep -Eq "$grace_cmp" "$tmp/g1.rs"
+expect 0 "lunixd: the grace pattern catches a reversed comparison" grep -Eq "$grace_cmp" "$tmp/g2.rs"
+expect 1 "lunixd: the grace pattern leaves an unrelated name alone" grep -Eq "$grace_cmp" "$tmp/g3.rs"
+
+# M17 c3 S5: `Credentials::Chain` is built in creds::resolve only, behind the
+# explicit `chain = true` key; nothing else in the daemon (doctor, CLI paths)
+# may select the AWS chain by itself.
+chain_users() {
+  grep -rlE --include='*.rs' "Credentials::Chain" "$lunixd_src" \
+    | grep -v "/bucket/creds.rs$" | grep -v "/bucket/tests.rs$" || true
+}
+expect 0 "lunixd: Credentials::Chain is named only in creds.rs (and its tests)" \
+  test -z "$(chain_users)"
+expect 0 "lunixd: creds.rs builds Credentials::Chain once" \
+  test "$(grep -c 'return Ok(Credentials::Chain)' "$lunixd_src/bucket/creds.rs")" = 1
+expect 0 "lunixd: that construction sits behind conf.chain" \
+  bash -c "grep -B16 'return Ok(Credentials::Chain)' '$lunixd_src/bucket/creds.rs' | grep -q 'conf.chain'"
+
 exit $fail

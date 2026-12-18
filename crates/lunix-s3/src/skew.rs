@@ -41,6 +41,9 @@ pub enum ServerTimeError {
     /// Called from a runtime thread by the blocking facade.
     #[error("blocking call on a runtime thread")]
     OnRuntimeThread,
+    /// The signed client could not be set up (this process's configuration).
+    #[error("the clock probe's client could not be set up")]
+    Config,
     /// The credential provider gave nothing to sign with.
     #[error("no credentials to sign the clock probe with")]
     Credentials,
@@ -83,13 +86,51 @@ impl TimeProbe {
             secret_access_key: cred.secret_key.clone(),
             session_token: cred.token.clone(),
         };
-        let raw = RawS3::new(&self.spec, creds, clock).map_err(|_| ServerTimeError::Unreachable)?;
-        match RawProbe::server_time_ms(&raw).await {
-            Ok(ms) => Ok(ms),
-            // The doctor's one text for a reply that has a status but no usable
-            // date (pinned by `a_reply_without_a_date_is_not_unreachable`).
-            Err(e) if e.0.contains("Date header") => Err(ServerTimeError::NoDate),
-            Err(_) => Err(ServerTimeError::Unreachable),
-        }
+        let raw = RawS3::new(&self.spec, creds, clock).map_err(time_error)?;
+        RawProbe::server_time_ms(&raw).await.map_err(time_error)
+    }
+}
+
+/// What a failed raw request means for the clock probe. A reply that has a
+/// status but no usable date (pinned by
+/// `a_reply_without_a_date_is_not_unreachable`) will not come back on retry;
+/// every other failure is the bucket not answering as asked.
+fn time_error(e: RawError) -> ServerTimeError {
+    match e {
+        // The signer or the request could not even be built: this process's
+        // own fault, which retrying will not mend.
+        RawError::Config | RawError::SigningKey | RawError::BadMethod => ServerTimeError::Config,
+        RawError::NoDate | RawError::DateRange => ServerTimeError::NoDate,
+        RawError::Request(_)
+        | RawError::Unreadable(_)
+        | RawError::Status { .. }
+        | RawError::TooManyUploads => ServerTimeError::Unreachable,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_raw_error_maps_by_variant() {
+        assert_eq!(time_error(RawError::Config), ServerTimeError::Config);
+        // Local faults, not the bucket's silence: they must not retry for ever.
+        assert_eq!(time_error(RawError::SigningKey), ServerTimeError::Config);
+        assert_eq!(time_error(RawError::BadMethod), ServerTimeError::Config);
+        assert_eq!(time_error(RawError::NoDate), ServerTimeError::NoDate);
+        assert_eq!(time_error(RawError::DateRange), ServerTimeError::NoDate);
+        // A text that merely mentions the header is not a missing date.
+        assert_eq!(
+            time_error(RawError::Request("the Date header".into())),
+            ServerTimeError::Unreachable
+        );
+        assert_eq!(
+            time_error(RawError::Status {
+                step: "Date header",
+                status: 403
+            }),
+            ServerTimeError::Unreachable
+        );
     }
 }

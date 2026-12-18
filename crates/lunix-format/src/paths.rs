@@ -258,9 +258,29 @@ pub mod local {
     pub fn state_pins() -> String {
         "state/pins".into()
     }
+    /// `state/config-scan`: where the attach's scan for the newest CONFIG
+    /// commit may stop (M17 c). 40 bytes: the newest `commit_seq` the scan had
+    /// proved free of a CONFIG (`u64` big-endian) and the object hash of that
+    /// commit, so a commit file replaced under the same number cannot hide a
+    /// later CONFIG. Local only; absent or unreadable means scan everything.
+    pub fn state_config_scan() -> String {
+        "state/config-scan".into()
+    }
     /// `state/gc/condemned`.
     pub fn state_gc_condemned() -> String {
         "state/gc/condemned".into()
+    }
+    /// `state/gc/lost`: the empty marker that says the condemned list of an
+    /// earlier life may have lost the record of a DELETE (M17 A2). Its
+    /// existence is the whole state.
+    pub fn state_gc_lost() -> String {
+        "state/gc/lost".into()
+    }
+    /// `state/gc/tenure`: the empty record that this volume has had a backend
+    /// tenure, so a condemned list that is absent is lost, not new (M17 A2).
+    /// Its existence is the whole state.
+    pub fn state_gc_tenure() -> String {
+        "state/gc/tenure".into()
     }
     /// `integrity.key`, the auto-created key file (0600, never uploaded).
     pub fn integrity_key() -> String {
@@ -288,8 +308,9 @@ fn bad(field: &'static str) -> FormatError {
 ///
 /// Returns `Ok(None)` for local-only paths (`volume.json`, `LOCK`, journal
 /// files, `cache/`, `state/checkpoint`, `state/device`, `state/pins`,
-/// `state/gc/condemned`, `integrity.key`, `index/manifest`, `.open` and
-/// `.tmp` files) and an error for a path in a mapped directory whose name is
+/// `state/config-scan`, `state/gc/condemned`, `state/gc/lost`,
+/// `state/gc/tenure`, `integrity.key`, `index/manifest`, `.open` and `.tmp`
+/// files) and an error for a path in a mapped directory whose name is
 /// malformed.
 pub fn local_to_bucket(rel: &str) -> Result<Option<String>> {
     if rel.ends_with(".tmp") {
@@ -301,8 +322,8 @@ pub fn local_to_bucket(rel: &str) -> Result<Option<String>> {
         ["volume"] => Ok(Some("volume".into())),
         ["volume.json" | "LOCK" | "integrity.key"] => Ok(None),
         ["state", "commits", n] => Ok(Some(format!("commits/{:016x}", id16(n, "commit name")?))),
-        ["state", "checkpoint" | "device" | "pins"] => Ok(None),
-        ["state", "gc", "condemned"] => Ok(None),
+        ["state", "checkpoint" | "device" | "pins" | "config-scan"] => Ok(None),
+        ["state", "gc", "condemned" | "lost" | "tenure"] => Ok(None),
         ["segments", n] => match n.strip_suffix(".seg") {
             Some(h) => Ok(Some(format!("segments/{:016x}", id16(h, "segment name")?))),
             None => match n.strip_suffix(".open") {

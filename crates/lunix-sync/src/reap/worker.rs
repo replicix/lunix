@@ -18,6 +18,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::Duration;
 
+use lunix_iface::clock::Clock;
 use lunix_iface::gc::RemoteKey;
 
 use super::deleter::{Deleter, Item};
@@ -38,7 +39,8 @@ struct State {
     /// The keys of `unsettled` that a synchronous batch holds (not the
     /// worker's): a dying worker leaves them to their own call.
     batch_held: HashSet<RemoteKey>,
-    results: Vec<Settled>,
+    /// Each result with the time it settled (the queue's clock).
+    results: Vec<(Settled, Duration)>,
     closed: bool,
 }
 
@@ -68,6 +70,8 @@ pub(crate) struct Queue {
     work: Condvar,
     settled: Condvar,
     cap: usize,
+    /// The clock the lease and the backend run on: stamps each settle.
+    clock: Arc<dyn Clock>,
     /// Read by the worker between keys so a close stops a long batch.
     closing: AtomicBool,
 }
@@ -77,7 +81,7 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Queue {
-    pub(crate) fn new(cap: usize) -> Self {
+    pub(crate) fn new(cap: usize, clock: Arc<dyn Clock>) -> Self {
         Self {
             state: Mutex::new(State {
                 queue: VecDeque::new(),
@@ -90,6 +94,7 @@ impl Queue {
             work: Condvar::new(),
             settled: Condvar::new(),
             cap,
+            clock,
             closing: AtomicBool::new(false),
         }
     }
@@ -202,7 +207,7 @@ impl Queue {
         self.closing.load(Ordering::SeqCst)
     }
 
-    pub(crate) fn drain(&self) -> Vec<Settled> {
+    pub(crate) fn drain(&self) -> Vec<(Settled, Duration)> {
         std::mem::take(&mut lock(&self.state).results)
     }
 
@@ -211,9 +216,12 @@ impl Queue {
     }
 
     fn settle(&self, key: RemoteKey, outcome: Outcome) {
+        // The real settle, read here and never at the drain (a held drain must
+        // not move it). Read before the lock: the lock is a leaf.
+        let at = self.clock.monotonic();
         let mut st = lock(&self.state);
         st.unregister(&key);
-        st.results.push(Settled { key, outcome });
+        st.results.push((Settled { key, outcome }, at));
         drop(st);
         self.settled.notify_all();
     }
@@ -222,15 +230,19 @@ impl Queue {
     /// batch stops at its next key.
     pub(crate) fn close(&self) {
         self.closing.store(true, Ordering::SeqCst);
+        let at = self.clock.monotonic();
         let mut st = lock(&self.state);
         st.closed = true;
         let drained: Vec<Job> = st.queue.drain(..).collect();
         for job in drained {
             st.unregister(&job.key);
-            st.results.push(Settled {
-                key: job.key,
-                outcome: Outcome::Unsent(Unsent::Closed),
-            });
+            st.results.push((
+                Settled {
+                    key: job.key,
+                    outcome: Outcome::Unsent(Unsent::Closed),
+                },
+                at,
+            ));
         }
         drop(st);
         self.work.notify_all();
@@ -303,6 +315,10 @@ pub(crate) fn run(queue: &Arc<Queue>, deleter: &Arc<Deleter>) {
 mod tests {
     use super::*;
 
+    fn clock() -> Arc<dyn Clock> {
+        Arc::new(lunix_iface::clock::SystemClock)
+    }
+
     fn key(n: u64) -> RemoteKey {
         let raw = lunix_format::ObjId::new(1, n).expect("id").raw();
         RemoteKey::new(format!("segments/{raw:016x}")).expect("key")
@@ -316,7 +332,7 @@ mod tests {
     /// and keeps nothing, a closed queue settles what it holds as unsent.
     #[test]
     fn queue_bound_duplicates_and_close() {
-        let q = Queue::new(2);
+        let q = Queue::new(2, clock());
         let first = q.submit(key(1)).expect("room");
         q.submit(key(2)).expect("room");
         assert_eq!(q.pending(), 2, "existence: both are unsettled");
@@ -327,7 +343,7 @@ mod tests {
         assert!(!q.cancel(&key(9)), "an unknown key has no flag");
         q.close();
         assert_eq!(q.submit(key(4)).unwrap_err(), SubmitError::Closed);
-        let mut done = q.drain();
+        let mut done: Vec<Settled> = q.drain().into_iter().map(|(s, _)| s).collect();
         done.sort_by(|a, b| a.key.cmp(&b.key));
         assert_eq!(
             done,
@@ -349,7 +365,7 @@ mod tests {
     /// A wait that nobody satisfies ends at its bound and says so.
     #[test]
     fn waits_are_bounded() {
-        let q = Queue::new(2);
+        let q = Queue::new(2, clock());
         q.submit(key(1)).expect("room");
         assert!(!q.wait_idle(Duration::from_millis(20)));
         assert!(!q.cancel_and_wait(&key(1), Duration::from_millis(20)));
@@ -362,7 +378,7 @@ mod tests {
     /// N5: results nobody took count against the bound.
     #[test]
     fn undrained_results_are_bounded() {
-        let q = Queue::new(2);
+        let q = Queue::new(2, clock());
         q.submit(key(1)).expect("room");
         q.submit(key(2)).expect("room");
         assert_eq!(q.submit(key(3)).unwrap_err(), SubmitError::QueueFull);
@@ -384,7 +400,7 @@ mod tests {
     /// A dying worker settles its own keys only, never a batch's.
     #[test]
     fn the_worker_owns_only_its_keys() {
-        let q = Queue::new(8);
+        let q = Queue::new(8, clock());
         q.submit(key(1)).expect("queued");
         let held = q.hold(&[key(2)]);
         assert!(held[0].is_some(), "existence: the batch holds its key");
@@ -394,7 +410,7 @@ mod tests {
     /// S2: one commit key unsettled in all, across `submit` and `hold`.
     #[test]
     fn one_commit_key_in_flight_in_all() {
-        let q = Queue::new(8);
+        let q = Queue::new(8, clock());
         q.submit(ckey(1)).expect("the first commit");
         assert_eq!(q.submit(ckey(2)).unwrap_err(), SubmitError::CommitInFlight);
         let held = q.hold(&[ckey(2), ckey(1)]);

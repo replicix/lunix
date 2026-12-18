@@ -28,7 +28,7 @@ bucket warm      runs, 13 left
 bucket requests  101 get, 102 put, 103 list, 104 head, 105 delete, n/a failed, 8 hedged
 bucket cache     hit ratio n/a, slab 5 GiB, 9 segments evicted, 10 remote read timeouts, 11 cold read-modify-writes
 bucket eviction  no evictor: condemned list
-bucket trust     remote state not trusted for deletes, outage exposure n/a
+bucket trust     remote state not trusted for deletes
 remote gc        remote gc starts at next attach, no scan yet, 0 deletes sent, 0 ambiguous
 gc compaction    off until the next attach (the remote half closed)
 gc closed        kind evidence, head evidence, commit reads

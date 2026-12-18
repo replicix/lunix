@@ -7,8 +7,8 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use lunix_iface::ctl::{
-    Attach, BackendAdd, Credential, Detach, GcRequest, ModeRequest, NameParam, Request, Resize,
-    Response, SpaceRequest, VolumeCreate, VolumeImport, VolumeStatusBody,
+    Attach, BackendAdd, Credential, Detach, DetachBody, GcRequest, ModeRequest, NameParam, Request,
+    Resize, Response, SpaceRequest, VolumeCreate, VolumeImport, VolumeStatusBody,
 };
 use serde::Serialize;
 
@@ -19,7 +19,7 @@ use crate::cli::{
 };
 use crate::client::Client;
 use crate::doctor::run_doctor_to;
-use crate::error::{attach_hint, CliError, EXIT_GENERIC};
+use crate::error::{attach_hint, busy_hint, CliError, EXIT_GENERIC};
 use crate::fsck::run_fsck;
 use crate::key::run_key;
 use crate::render;
@@ -125,6 +125,16 @@ fn detach(c: &mut Client, a: &DetachArgs, out: &mut dyn Write) -> Result<(), Fai
         _ => return Err(unexpected("detach").into()),
     };
     render::detached(out, &a.name, outcome.as_ref())?;
+    // Not durable is never a success, with or without `--release` (exit 12,
+    // its own code, not the not-released one): the local copy may be the last
+    // one of an object the bucket lacks.
+    if matches!(outcome, Some(DetachBody::NotDurable { .. })) {
+        return Err(CliError::NotDurable(
+            "the volume is not durable and the lease was not released: keep the local copy (see above)"
+                .to_owned(),
+        )
+        .into());
+    }
     if a.release && !render::released(outcome.as_ref()) {
         return Err(CliError::NotReleased(
             "--release was given and the lease was not released (see above)".to_owned(),
@@ -430,7 +440,7 @@ fn attach(
         }
         Ok(_) => Err(unexpected("attach").into()),
         Err(CliError::Daemon(e)) => {
-            let hint = attach_hint(e.code, &name);
+            let hint = busy_hint(&e).or_else(|| attach_hint(e.code, &name));
             Err(Failure {
                 error: CliError::Daemon(e),
                 hint,
@@ -535,6 +545,21 @@ fn gc(c: &mut Client, a: &GcArgs, out: &mut dyn Write) -> Result<(), Failure> {
                 }
             }
             _ => Err(unexpected("gc status").into()),
+        };
+    }
+    if a.bucket_compare {
+        return match c.call(Request::GcBucketCompare(NameParam {
+            name: a.name.clone(),
+        }))? {
+            Response::GcBucketCompare(r) => {
+                if a.json {
+                    json_out(out, &r)
+                } else {
+                    render::bucket_compare(out, &a.name, &r)?;
+                    Ok(())
+                }
+            }
+            _ => Err(unexpected("gc --bucket-compare").into()),
         };
     }
     match c.call(Request::Gc(GcRequest {

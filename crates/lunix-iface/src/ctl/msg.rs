@@ -4,8 +4,8 @@ use lunix_format::local::{FreeFloor, OnFull, SpaceSettings};
 use serde::{Deserialize, Serialize};
 
 use super::bucket::{
-    AttachCase, BackendAdd, BackendAdded, BackendRow, BackendStatus, Detach, DetachBody,
-    ModeApplied, ModeKind, ModeRequest, VolumeImport, VolumeImported,
+    AttachCase, BackendAdd, BackendAdded, BackendRow, BackendStatus, BucketCompare, Detach,
+    DetachBody, ModeApplied, ModeKind, ModeRequest, VolumeImport, VolumeImported,
 };
 use super::secret::Secret;
 use super::PROTOCOL_VERSION;
@@ -76,6 +76,9 @@ pub enum Request {
     Gc(GcRequest),
     /// GC state.
     GcStatus(NameParam),
+    /// Compare the volume's local sealed objects with the bucket once, on
+    /// demand (M17 A2's compare; it has no delete power).
+    GcBucketCompare(NameParam),
     /// Add a bucket to a local volume.
     BackendAdd(BackendAdd),
     /// The backends of a volume's newest CONFIG.
@@ -355,7 +358,10 @@ impl Request {
     pub fn validate(&self) -> Result<(), RequestInvalid> {
         match self {
             Self::Ping | Self::VolumeList | Self::QuiesceAll => Ok(()),
-            Self::VolumeStatus(p) | Self::GcStatus(p) | Self::BackendList(p) => name_ok(&p.name),
+            Self::VolumeStatus(p)
+            | Self::GcStatus(p)
+            | Self::GcBucketCompare(p)
+            | Self::BackendList(p) => name_ok(&p.name),
             Self::Detach(d) => {
                 name_ok(&d.name)?;
                 // A release is a publish-then-release; `no_wait` skips the
@@ -539,6 +545,9 @@ pub enum ErrorCode {
     /// bounds (`volume_status` shows it); its result, a detach's lease
     /// hand-off included, is not known to the caller (exit 11).
     StillRunning,
+    /// A `gc` on a volume whose index is still loading (an import's warm-up):
+    /// ask again later (exit 3, as for `busy`).
+    IndexLazy,
     /// A code a newer daemon sent that this client does not know (exit 1).
     #[serde(other)]
     Unknown,
@@ -552,7 +561,7 @@ impl ErrorCode {
     /// `bucket_unreachable` 8, `lease_held` 9, `still_running` 11.
     pub fn exit_code(self) -> u8 {
         match self {
-            Self::Busy => 3,
+            Self::Busy | Self::IndexLazy => 3,
             Self::NotFound => 4,
             Self::NoSpace => 5,
             Self::Downgrade
@@ -572,6 +581,24 @@ impl ErrorCode {
     }
 }
 
+/// Why a `Busy` answer was given, when the daemon knows a reason a client can
+/// act on without reading the message.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum BusyWhy {
+    /// An engine of an earlier, abandoned attach round is still in use: the
+    /// volume stays locked until nothing else holds it (a retry shortly
+    /// finds it free), or until the daemon restarts when the daemon could not
+    /// drop it.
+    StuckEngine {
+        /// The reason, as the daemon states it.
+        why: String,
+    },
+    /// A reason a newer daemon sent that this client does not know.
+    #[serde(other)]
+    Unknown,
+}
+
 /// An error response body. `message` is for people, never contains a secret,
 /// and is cut to [`CtlError::MAX_MESSAGE`] characters.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -580,6 +607,10 @@ pub struct CtlError {
     pub code: ErrorCode,
     /// A human-readable explanation.
     pub message: String,
+    /// The typed reason of a `Busy` answer, when there is one (absent
+    /// otherwise, and then not sent).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub busy: Option<BusyWhy>,
 }
 
 impl CtlError {
@@ -589,7 +620,20 @@ impl CtlError {
     /// Builds an error, truncating the message.
     pub fn new(code: ErrorCode, message: impl Into<String>) -> Self {
         let message: String = message.into().chars().take(Self::MAX_MESSAGE).collect();
-        Self { code, message }
+        Self {
+            code,
+            message,
+            busy: None,
+        }
+    }
+
+    /// A `Busy` answer for a volume an abandoned attach round left locked: the
+    /// reason is the typed variant, and the message states it.
+    pub fn stuck_engine(why: impl Into<String>) -> Self {
+        let why: String = why.into();
+        let mut e = Self::new(ErrorCode::Busy, why.clone());
+        e.busy = Some(BusyWhy::StuckEngine { why });
+        e
     }
 }
 
@@ -679,6 +723,8 @@ pub enum Response {
     Gc(GcPassSummary),
     /// Answer to `gc_status`.
     GcStatus(Box<GcStatusSnapshot>),
+    /// Answer to `gc_bucket_compare`.
+    GcBucketCompare(BucketCompare),
     /// Answer to `backend_add`.
     BackendAdded(BackendAdded),
     /// Answer to `backend_list`.

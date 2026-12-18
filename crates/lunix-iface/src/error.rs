@@ -72,6 +72,12 @@ pub enum Error {
         /// The rule.
         why: &'static str,
     },
+    /// The index of an imported volume is not whole yet (its runs and segment
+    /// footers are still loading): a miss proves nothing, so gc waits. The
+    /// caller asks again later; the refusal is typed so that no caller reads
+    /// its text.
+    #[error("the index is lazy: gc waits until it is whole")]
+    IndexLazy,
     /// Another holder has the resource (volume lock, open update).
     #[error("busy: {what}")]
     Busy {
@@ -113,6 +119,8 @@ pub enum ErrorKind {
     Unsupported,
     /// [`Error::Refused`].
     Refused,
+    /// [`Error::IndexLazy`].
+    IndexLazy,
     /// [`Error::Busy`].
     Busy,
     /// [`Error::Invalid`].
@@ -135,6 +143,7 @@ impl Error {
             Self::MapFull => ErrorKind::MapFull,
             Self::Unsupported { .. } => ErrorKind::Unsupported,
             Self::Refused { .. } => ErrorKind::Refused,
+            Self::IndexLazy => ErrorKind::IndexLazy,
             Self::Busy { .. } => ErrorKind::Busy,
             Self::Invalid { .. } => ErrorKind::Invalid,
             Self::Closed => ErrorKind::Closed,

@@ -47,8 +47,8 @@ use lunix_gc::remote::config::RemoteConfig;
 use lunix_gc::remote::epoch::{HighWaterMark, OrphanRule};
 use lunix_gc::remote::gate::{Authority, Inputs};
 use lunix_gc::remote::ports::{
-    Admit, Asked, CollectorCounts, Drained, Gone, KindAnswer, RemoteHalf, RemoteStats,
-    SourceAnswer, SourceReads, WindowFacts,
+    Admit, Asked, CollectorCounts, Drained, Gen, Gone, KindAnswer, ObjHead, RemoteHalf,
+    RemoteStats, RepairAnswer, SourceAnswer, SourceReads, WindowFacts,
 };
 use lunix_gc::remote::vouch::MarkStart;
 use lunix_iface::clock::Clock;
@@ -81,6 +81,10 @@ impl std::fmt::Debug for GcPorts {
 }
 
 /// Whether the tier's delete mark of an object stands (read only).
+///
+/// Deferred on purpose (M17, decision Q8): this probe stays until E3, which
+/// would give the collector's own counters a path of their own. They already
+/// reach the status through `collector_counts`, so M17 changes nothing here.
 pub trait MarkProbe: Send + Sync {
     /// True while the mark of `obj` stands.
     fn stands(&self, obj: ObjectRef) -> bool;
@@ -723,6 +727,29 @@ impl RemoteHalf for SwitchHalf {
         }
     }
 
+    /// Unarmed: `Pending` (fail closed, the entry stays listed).
+    fn repair(&self, obj: ObjectRef, gen: Gen, not_before: Duration) -> RepairAnswer {
+        match self.current() {
+            Some(a) => a.set.half.repair(obj, gen, not_before),
+            None => RepairAnswer::Pending,
+        }
+    }
+
+    fn head_object(&self, obj: ObjectRef, not_before: Duration) -> ObjHead {
+        match self.current() {
+            Some(a) => a.set.half.head_object(obj, not_before),
+            None => ObjHead::Pending,
+        }
+    }
+
+    /// Unarmed: no floor is known, nothing is ever due.
+    fn repair_floor(&self) -> Duration {
+        match self.current() {
+            Some(a) => a.set.half.repair_floor(),
+            None => Duration::MAX,
+        }
+    }
+
     fn stats(&self) -> RemoteStats {
         let mut s = match self.current() {
             Some(a) => a.set.half.stats(),
@@ -733,6 +760,11 @@ impl RemoteHalf for SwitchHalf {
         let c = *lock(&self.counts);
         s.uncondemn_after_send = s.uncondemn_after_send.max(c.uncondemn_after_send);
         s.uncondemned_marked = s.uncondemned_marked.max(c.uncondemned_marked);
+        // The repair gauges and counts are the collector's alone.
+        s.repairs_pending = c.repairs_pending;
+        s.repaired = s.repaired.max(c.repaired);
+        s.unlisted = s.unlisted.max(c.unlisted);
+        s.repair_lost = s.repair_lost.max(c.repair_lost);
         s.kind_read_backoffs = s.kind_read_backoffs.max(c.kind_read_backoffs);
         s
     }

@@ -773,6 +773,24 @@ impl lunix_gc::remote::ports::RemoteHalf for OpenHalf {
         lunix_gc::remote::ports::Gone::Absent
     }
     fn forget_scanned(&self, _o: lunix_gc::condemned::ObjectRef) {}
+    fn repair(
+        &self,
+        _obj: lunix_gc::ObjectRef,
+        _gen: lunix_gc::remote::ports::Gen,
+        _not_before: std::time::Duration,
+    ) -> lunix_gc::remote::ports::RepairAnswer {
+        lunix_gc::remote::ports::RepairAnswer::Pending
+    }
+    fn head_object(
+        &self,
+        _obj: lunix_gc::ObjectRef,
+        _not_before: std::time::Duration,
+    ) -> lunix_gc::remote::ports::ObjHead {
+        lunix_gc::remote::ports::ObjHead::Pending
+    }
+    fn repair_floor(&self) -> std::time::Duration {
+        std::time::Duration::ZERO
+    }
     fn stats(&self) -> lunix_gc::remote::ports::RemoteStats {
         lunix_gc::remote::ports::RemoteStats::default()
     }

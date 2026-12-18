@@ -1684,3 +1684,173 @@ paths = [
   "docs/reference/fsck.md",
   "docs/plans/v1/reports/p2-fsck2.md",
 ]
+
+[exit2c]
+paths = [
+  # M17 carry fixes (runs A-D, design m17 rev 2). Lead grants, run A1:
+  # the collector-to-publisher repair queue and the NotDurable detach answer.
+  "crates/lunix-gc/src/collector.rs",
+  "crates/lunix-gc/src/remote/ports.rs",
+  "crates/lunix-gc/src/remote/half.rs",
+  "crates/lunix-gc/src/points.rs",
+  "crates/lunix-gc/tests/remote_repair.rs",
+  "crates/lunix-sync/src/reap/half.rs",
+  "crates/lunix-sync/src/reap/switch.rs",
+  "crates/lunix-sync/src/reap/mod.rs",
+  "crates/lunix-sync/src/publish/mod.rs",
+  "crates/lunix-sync/src/publish/core.rs",
+  "crates/lunix-sync/src/publish/deps.rs",
+  "crates/lunix-sync/src/publish/pool.rs",
+  "crates/lunix-sync/src/publish/points.rs",
+  "crates/lunix-sync/src/publish/account.rs",
+  "crates/lunix-sync/tests/publish_repair.rs",
+  "crates/lunix-sync/tests/reap_switch.rs",
+  "crates/lunix-sync/tests/reap_half.rs",
+  "crates/lunix-model/tests/repair_one_object.rs",
+  "crates/lunixd/src/stack/attach.rs",
+  "crates/lunixd/src/stack/status.rs",
+  "crates/lunixd/src/control.rs",
+  "crates/lunixd/src/server.rs",
+  "crates/lunixd/tests/stack_bucket_repair.rs",
+  "crates/lunix-iface/src/ctl/**",
+  # Lead grant 2 (run A1 stop report): the required `repair` method in every
+  # RemoteHalf test double, the settle time in the gc test fixture, the
+  # NotDurable detach answer and the bucket-compare verb in the daemon, the
+  # evictor's unproven count, the half wiring and the remote module list.
+  "crates/lunix-gc/src/remote/mod.rs",
+  "crates/lunix-gc/tests/remote_delete.rs",
+  "crates/lunix-gc/tests/remote_common/mod.rs",
+  "crates/lunixd/src/daemon.rs",
+  "crates/lunixd/src/daemon/backend.rs",
+  "crates/lunixd/src/stack/detach.rs",
+  "crates/lunixd/src/stack/evict.rs",
+  "crates/lunixd/src/stack/remotegc.rs",
+  "crates/lunixd/src/stack/evict_tests.rs",
+  "crates/lunixd/src/stack/gcviews_tests.rs",
+  "crates/lunixd/src/stack/remotegc_tests.rs",
+  "crates/lunixd/tests/stack_bucket_orphan_gate.rs",
+  # Lead grant 3, run A1b (A1 leftovers): the typed NotDurable answer, the
+  # repair/unproven/list_lost status fields and the bucket-compare flag in
+  # the CLI, the settle stamp in the reaper worker, the repair crash points
+  # in the existing crash lists, the audit events, the collector-driven
+  # distrust test.
+  "crates/lunix-cli/src/render.rs",
+  "crates/lunix-cli/src/cli.rs",
+  "crates/lunix-cli/src/cmd.rs",
+  "crates/lunix-cli/src/client.rs",
+  "crates/lunix-cli/tests/bucket.rs",
+  "crates/lunix-sync/src/reap/worker.rs",
+  "crates/lunix-sync/tests/publish_crash.rs",
+  "crates/lunix-sync/tests/publish_present_distrust.rs",
+  "crates/lunix-gc/tests/remote_crash.rs",
+  "crates/lunixd/src/audit.rs",
+  "docs/reference/cli.md",
+  "docs/reference/control-protocol.md",
+  "docs/reference/gc.md",
+  # Lead grant 3, run A2: the lost-list marker, the explicit backend-tenure
+  # record, the dedup floor and the clearing pass (format changes allowed
+  # until v1, user 2026-12-14).
+  "crates/lunix-format/src/**",
+  "crates/lunix-format/tests/**",
+  "crates/lunix-format/FREEZE.md",
+  "docs/reference/on-disk-formats.md",
+  "crates/lunix-iface/src/store.rs",
+  "crates/lunix-iface/src/index.rs",
+  "crates/lunix-store/src/gcstate.rs",
+  "crates/lunix-store/src/volume.rs",
+  "crates/lunix-index/src/lib.rs",
+  "crates/lunix-engine/src/engine.rs",
+  "crates/lunix-engine/src/config.rs",
+  "crates/lunix-engine/src/deps.rs",
+  "crates/lunix-engine/tests/lost_marker.rs",
+  "crates/lunix-testkit/src/**",
+  "crates/lunix-sync/src/reap/scan.rs",
+  "crates/lunixd/tests/stack_bucket_lost.rs",
+  # Lead grant 4, run A2: a distinct not-durable exit code and the unhidden
+  # gc --bucket-compare in the help text and its snapshots.
+  "crates/lunix-cli/src/error.rs",
+  "crates/lunix-cli/tests/help.rs",
+  "crates/lunix-cli/tests/snapshots/**",
+  # Lead grant 5, run A2b: required GcStateStore/ChunkIndex methods in every
+  # double, the distrust stack test, the clearing-pass tests.
+  "crates/lunixd/tests/stack_bucket_distrust.rs",
+  "crates/lunix-engine/tests/common/mod.rs",
+  "crates/lunix-engine/tests/import_recover.rs",
+  "crates/lunix-engine/tests/reflag_at_open.rs",
+  "crates/lunix-gc/src/mark.rs",
+  "crates/lunix-gc/src/tests/scale.rs",
+  "crates/lunix-gc/src/tests/scenarios.rs",
+  "crates/lunix-gc/src/tests/sim.rs",
+  "crates/lunix-gc/tests/remote_common/index_double.rs",
+  "crates/lunix-iface/tests/trivial/index.rs",
+  "crates/lunix-iface/tests/trivial/store.rs",
+  "crates/lunix-sync/tests/import_warm.rs",
+  "crates/lunixd/src/stack/clearing_tests.rs",
+  # Lead grant 6, run A2c (Fable fix round): the last GcStateStore double,
+  # the reconcile marker test, the attach-mode reattach tests.
+  "crates/lunixd/src/stack/attach_tests.rs",
+  "crates/lunix-sync/src/reconcile/**",
+  "crates/lunix-sync/tests/reconcile_lost_marker.rs",
+  "crates/lunixd/tests/stack_bucket_reattach.rs",
+  # Lead grant 7: the M17 stack tests in the ci.sh wire step (lead edit), and
+  # run A3, fsck --bucket referenced-but-missing (the fsck2 files it needs).
+  "tools/ci.sh",
+  "crates/lunix-fsck/src/bucket.rs",
+  "crates/lunix-fsck/src/bucket/**",
+  "crates/lunix-fsck/src/code.rs",
+  "crates/lunix-fsck/tests/bucket_referenced.rs",
+  "crates/lunix-fsck/tests/common/**",
+  "docs/reference/fsck.md",
+  # Lead grant 8, runs b, c and d (design sections 3.1-3.3). b and c run one
+  # after the other on the daemon; d is tests only.
+  "crates/lunixd/src/**",
+  "crates/lunixd/Cargo.toml",
+  "Cargo.lock",
+  "crates/lunixd/tests/stop_panics.rs",
+  "crates/lunixd/tests/stop_budgets.rs",
+  "crates/lunixd/tests/socket_stale_probe.rs",
+  "crates/lunixd/tests/inventory_cancel.rs",
+  "crates/lunix-cache/src/inventory/**",
+  "crates/lunix-cache/src/tier/**",
+  "crates/lunix-cache/src/readahead/**",
+  "crates/lunix-cache/tests/inventory_*.rs",
+  "crates/lunix-s3/src/backend.rs",
+  "crates/lunix-s3/src/exec.rs",
+  "crates/lunix-s3/src/skew.rs",
+  "crates/lunix-s3/tests/body_bound*.rs",
+  "crates/lunix-sync/tests/import_common/**",
+  "crates/lunix-sync/tests/reconcile_*.rs",
+  "crates/lunix-engine/src/error.rs",
+  "tools/tests/**",
+  "crates/lunixd/tests/control_gc.rs",
+  "crates/lunixd/tests/exit2_*.rs",
+  "crates/lunix-sync/tests/reap_kinds.rs",
+  "crates/lunix-sync/tests/*common*.rs",
+  "crates/lunix-cli/tests/doctor_exit.rs",
+  # grant 10: run a2e, backend_i quiesce_timeout to meet the attach budget check
+  "crates/lunixd/tests/backend_i.rs",
+  # grant 11: run bfix, typed Busy in the ctl test, unit-file doc
+  "crates/lunix-iface/tests/ctl.rs",
+  "docs/how-to-guides/**",
+  # grant 12: run bfix2, wait for the arm before detach in older daemon tests
+  "crates/lunixd/tests/wire_k/**",
+  "crates/lunixd/tests/attach_backend.rs",
+  # grant 13: run c2, typed doctor errors, explicit credential chain, typed lazy-index refusal
+  "crates/lunix-s3/src/doctor/raw.rs",
+  "crates/lunix-s3/tests/doctor_*.rs",
+  "crates/lunixd/tests/clock_probe.rs",
+  "crates/lunix-engine/src/gc.rs",
+  "crates/lunix-engine/tests/gc_*.rs",
+  "crates/lunix-iface/src/error.rs",
+  # grant 14: run c3, Opus m17c fixes (config-scan invalidation, multipart bound, shared constant)
+  "crates/lunix-store/src/**",
+  "crates/lunix-store/tests/**",
+  "crates/lunix-fsck/src/**",
+  "crates/lunix-fsck/tests/**",
+  "crates/lunix-sync/src/import/**",
+  "crates/lunix-sync/tests/import_*.rs",
+  "crates/lunix-s3/src/**",
+  "crates/lunix-s3/tests/**",
+  "crates/lunix-engine/src/**",
+  "crates/lunix-engine/tests/**",
+]

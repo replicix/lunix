@@ -3,7 +3,7 @@
 use super::*;
 use crate::stats::EngineStats;
 
-const NEW_CODES: [(ErrorCode, &str, u8); 7] = [
+const NEW_CODES: [(ErrorCode, &str, u8); 8] = [
     (ErrorCode::Unsupported, "unsupported", 2),
     (ErrorCode::BucketUnreachable, "bucket_unreachable", 8),
     (ErrorCode::LeaseHeld, "lease_held", 9),
@@ -11,6 +11,7 @@ const NEW_CODES: [(ErrorCode, &str, u8); 7] = [
     (ErrorCode::EpochBelowPin, "epoch_below_pin", 6),
     (ErrorCode::BackendNotConfigured, "backend_not_configured", 2),
     (ErrorCode::ClockSkew, "clock_skew", 2),
+    (ErrorCode::IndexLazy, "index_lazy", 3),
 ];
 
 #[test]
@@ -62,6 +63,7 @@ fn requests() -> Vec<Request> {
             accept_warnings: true,
         }),
         Request::BackendList(NameParam { name: "v".into() }),
+        Request::GcBucketCompare(NameParam { name: "v".into() }),
         Request::VolumeImport(VolumeImport {
             name: "v".into(),
             url: "s3://bucket/prefix".into(),
@@ -112,6 +114,20 @@ fn responses() -> Vec<Response> {
             mode: ModeKind::WriteThrough,
             applied: ModeApplied::NextAttach,
         },
+        Response::GcBucketCompare(BucketCompare {
+            complete: true,
+            local: 9,
+            on_bucket: 5,
+            this_tenure: 1,
+            listed: 1,
+            repairing: 0,
+            lost: 0,
+            unaccounted: 1,
+            not_before_ms: Some(1500),
+            marked: false,
+            cleared: false,
+            list_lost: true,
+        }),
     ]
 }
 
@@ -145,7 +161,6 @@ fn backend_status() -> BackendStatus {
         remote_read_timeouts: 10,
         cold_rmw: 11,
         remote_trusted: true,
-        outage_exposure: Some(12),
         set_aside_bytes: 13,
         publish: PublishStatus {
             state: "idle".into(),
@@ -166,6 +181,13 @@ fn backend_status() -> BackendStatus {
             runs_without_local_file: Some(20),
             starts_at_next_attach: true,
             kind_read_backoffs: 21,
+            repair: RepairStatus {
+                queued: 22,
+                done: 23,
+                lost: 24,
+            },
+            unproven: 25,
+            list_lost: true,
         },
         warm: WarmStatus {
             phase: "runs".into(),
@@ -229,6 +251,10 @@ fn status_sub_structures_and_new_states_round_trip() {
             reason: "bound".into(),
             unpublished_bytes: 9,
         },
+        DetachBody::NotDurable {
+            repairs_pending: 3,
+            list_lost: true,
+        },
         DetachBody::Fenced,
         DetachBody::Held,
     ] {
@@ -272,11 +298,15 @@ fn unsourced_status_figures_are_absent_not_zero() {
     }))
     .expect("an answer without the unsourced figures parses");
     assert_eq!(bare.rpo_age_ms, None);
-    assert_eq!(bare.outage_exposure, None);
     assert_eq!(bare.requests.errors, None);
     assert_eq!(bare.remote_gc.runs_without_local_file, None);
     assert_eq!(bare.index_state, IndexState::Lazy { runs_left: None });
     let v = serde_json::to_value(&bare).expect("serialise");
+    // M17 c: the figure with no source was removed, not left absent.
+    assert!(
+        v.get("outage_exposure").is_none(),
+        "the status carries no outage figure: {v}"
+    );
     let back: BackendStatus = serde_json::from_value(v).expect("parse");
     assert_eq!(back, bare);
 }

@@ -69,6 +69,12 @@ impl ChunkIndex for Fwd {
     fn dedup_scope(&self) -> u64 {
         self.inner.dedup_scope()
     }
+    fn set_dedup_floor_epoch(&self, epoch: u64) -> Result<()> {
+        self.inner.set_dedup_floor_epoch(epoch)
+    }
+    fn dedup_floor_epoch(&self) -> u64 {
+        self.inner.dedup_floor_epoch()
+    }
     fn get_for_dedup(&self, id: &ChunkId) -> Result<Option<DedupHit>> {
         self.inner.get_for_dedup(id)
     }
@@ -904,7 +910,7 @@ fn gc_refuses_while_lazy() {
     .expect("open");
     for dry in [false, true] {
         let e = GcControl::run_pass(&o.engine, dry).expect_err("refused while lazy");
-        assert_eq!(e.kind(), ErrorKind::Refused, "dry_run={dry}: {e}");
+        assert_eq!(e.kind(), ErrorKind::IndexLazy, "dry_run={dry}: {e}");
     }
     assert!(GcControl::run_urgent(&o.engine, 1 << 20).is_err());
     assert_eq!(
@@ -915,6 +921,45 @@ fn gc_refuses_while_lazy() {
         0,
         "the collector was never called"
     );
+}
+
+/// M17 c3 S3: an urgent pass on a lazy index is typed `IndexLazy` every time
+/// (it does not count as a pass, so no pause answers `Ok(0)` in its place),
+/// never reaches the collector, and poisons nothing: the engine still takes a
+/// write and a commit, and the next urgent pass is typed the same way.
+#[test]
+fn an_urgent_pass_on_a_lazy_index_is_not_throttled_and_poisons_nothing() {
+    let v = written(2);
+    let store = store_of(&v);
+    let segs = named(&v, &store);
+    let index = index_of(&v, &store);
+    index.replace_pending(&[], &segs).expect("lazy");
+    let asked = Arc::new(Asked::default());
+    let mut o = open_over(
+        &v,
+        store,
+        &Setup {
+            index: Arc::clone(&index),
+            remote: true,
+            collector: Some(Arc::clone(&asked)),
+            no_footer: Vec::new(),
+        },
+    )
+    .map_err(|e| e.to_string())
+    .expect("open");
+    assert_eq!(index.mode(), IndexMode::Lazy, "state exists: a lazy index");
+    for round in 0..3 {
+        let e = GcControl::run_urgent(&o.engine, 1 << 20).expect_err("lazy index");
+        assert_eq!(e.kind(), ErrorKind::IndexLazy, "round {round}: {e}");
+    }
+    o.commit_with_data(5);
+    assert_eq!(
+        asked.urgents.load(Ordering::SeqCst) + asked.steps.load(Ordering::SeqCst),
+        0,
+        "the collector was never called"
+    );
+    let e = GcControl::run_urgent(&o.engine, 1 << 20).expect_err("still lazy after a commit");
+    assert_eq!(e.kind(), ErrorKind::IndexLazy, "{e}");
 }
 
 #[test]

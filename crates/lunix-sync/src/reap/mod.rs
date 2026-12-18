@@ -352,7 +352,7 @@ impl ReaperBuilder {
             auth: self.auth,
             claimed: self.claimed,
             dir: self.dir,
-            clock,
+            clock: Arc::clone(&clock),
             prep: self.prep,
             points: self.points,
             stats: Arc::clone(&stats),
@@ -361,7 +361,9 @@ impl ReaperBuilder {
         // the list is. A failed conversion would make the queue empty-capped,
         // which only refuses (fail closed).
         let cap = usize::try_from(MAX_ENTRIES).unwrap_or(0);
-        let queue = Arc::new(Queue::new(cap));
+        // The queue stamps each settle on the clock the lease and the backend
+        // run on (N3), the clock the collector's view reads too.
+        let queue = Arc::new(Queue::new(cap, clock));
         let handle = {
             let (q, d) = (Arc::clone(&queue), Arc::clone(&deleter));
             std::thread::Builder::new()
@@ -481,6 +483,14 @@ impl Reaper {
 
     /// Takes every result so far (stage C).
     pub fn drain(&self) -> Vec<Settled> {
+        self.queue.drain().into_iter().map(|(s, _)| s).collect()
+    }
+
+    /// Takes every result so far with the time each one settled, on the
+    /// monotonic clock the lease and the backend run on: the worker stamped
+    /// it when the key settled, not when it is taken (the anchor of a
+    /// repair's not-before time).
+    pub fn drain_stamped(&self) -> Vec<(Settled, Duration)> {
         self.queue.drain()
     }
 

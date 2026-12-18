@@ -1143,3 +1143,51 @@ fn the_new_options_have_their_documented_names() {
         json!({"type": "detached", "outcome": {"released": {"final_seq": 9}}})
     );
 }
+
+/// D1: a `Busy` answer with a typed reason round-trips as the variant (not
+/// only as text), is absent from the wire when there is none, and an answer
+/// that carries a reason a newer daemon invented decodes as `Unknown`.
+#[test]
+fn a_busy_answer_carries_its_reason_as_a_typed_variant() {
+    let e = CtlError::stuck_engine("an engine is in use");
+    assert_eq!(e.code, ErrorCode::Busy);
+    assert_eq!(
+        e.busy,
+        Some(BusyWhy::StuckEngine {
+            why: "an engine is in use".into()
+        })
+    );
+    assert_eq!(e.message, "an engine is in use");
+    let frame = ResponseFrame::err(5, e.clone());
+    let bytes = to_payload(&frame).expect("encode");
+    let v: Value = serde_json::from_slice(&bytes).expect("json");
+    assert_eq!(
+        v,
+        json!({"v": 1, "id": 5, "err": {
+            "code": "busy", "message": "an engine is in use",
+            "busy": {"kind": "stuck_engine", "why": "an engine is in use"}}})
+    );
+    let again: ResponseFrame = from_payload(&bytes).expect("decode");
+    assert_eq!(again, frame);
+    // No typed reason: nothing on the wire, and it decodes as none.
+    let plain = CtlError::new(ErrorCode::Busy, "in use");
+    assert_eq!(plain.busy, None);
+    let back: ResponseFrame =
+        from_payload(&to_payload(&ResponseFrame::err(6, plain)).expect("encode")).expect("decode");
+    assert!(matches!(
+        back.result,
+        Outcome::Err(CtlError { busy: None, .. })
+    ));
+    // A reason this client does not know.
+    let f: ResponseFrame = from_payload(
+        br#"{"v":1,"id":7,"err":{"code":"busy","message":"x","busy":{"kind":"from_the_future"}}}"#,
+    )
+    .expect("decode");
+    assert!(matches!(
+        f.result,
+        Outcome::Err(CtlError {
+            busy: Some(BusyWhy::Unknown),
+            ..
+        })
+    ));
+}

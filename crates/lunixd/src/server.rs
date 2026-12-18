@@ -148,11 +148,19 @@ pub fn bind(path: &Path, group: Option<u32>) -> io::Result<Bound> {
             }
         },
     )?;
-    match StdStream::connect(path) {
-        Ok(_) => {
+    match probe(path) {
+        Ok(()) => {
             return Err(io::Error::new(
                 io::ErrorKind::AddrInUse,
                 "another daemon answers on the control socket",
+            ))
+        }
+        // A listener whose backlog is full: somebody holds the socket and does
+        // not accept. Never stale, and never waited for.
+        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+            return Err(io::Error::new(
+                io::ErrorKind::AddrInUse,
+                "another daemon holds the control socket and does not accept (its backlog is full)",
             ))
         }
         Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => {
@@ -202,6 +210,26 @@ pub fn bind(path: &Path, group: Option<u32>) -> io::Result<Bound> {
         listener: made?,
         lock,
     })
+}
+
+/// One non-blocking `connect` to the socket at `path`: it answers at once
+/// whatever the listener does (a stream `connect` to a listener that never
+/// accepts blocks once its backlog is full, and a start must not wait for
+/// that). `Ok` means a listener took the connection; `WouldBlock` that one
+/// exists and its backlog is full; `ConnectionRefused` that nobody listens.
+fn probe(path: &Path) -> io::Result<()> {
+    use rustix::net::{
+        connect, socket_with, AddressFamily, SocketAddrUnix, SocketFlags, SocketType,
+    };
+    let addr = SocketAddrUnix::new(path)?;
+    let sock = socket_with(
+        AddressFamily::UNIX,
+        SocketType::STREAM,
+        SocketFlags::NONBLOCK | SocketFlags::CLOEXEC,
+        None,
+    )?;
+    connect(&sock, &addr)?;
+    Ok(())
 }
 
 /// `<prefix><name><suffix>` built from the raw name (a lossy conversion would
@@ -405,6 +433,9 @@ pub fn is_long_call(call: &lunix_iface::ctl::Request) -> bool {
         | Request::Detach(_)
         | Request::BackendAdd(_)
         | Request::VolumeImport(_) => true,
+        // A complete LIST and a HEAD per absent object behind a desk with no
+        // bound of its own: a long call like `gc --remote-scan` (S5).
+        Request::GcBucketCompare(_) => true,
         Request::Gc(g) => !g.dry_run,
         Request::Ping
         | Request::VolumeCreate(_)
@@ -443,6 +474,9 @@ pub fn reply_bound(
     let margin = cfg.call_timeout;
     let own = match call {
         Request::Gc(g) if !g.dry_run => return None,
+        // The compare runs as long as its LIST and HEADs do; the client's
+        // hang-up ends the wait (S5).
+        Request::GcBucketCompare(_) => return None,
         // The wait for a lease or a bucket, then the drain of a backlog the
         // reconcile may need (`detach_publish_timeout`, the attach's
         // `drain_bound`), then the margin.
@@ -760,6 +794,7 @@ mod tests {
                 force: false,
             }),
             gc(false),
+            Request::GcBucketCompare(name()),
         ];
         for r in &long {
             assert!(is_long_call(r), "{r:?} is long");
@@ -886,6 +921,11 @@ mod tests {
         };
         assert_eq!(reply_bound(&gc(false), &c, &none), None);
         assert_eq!(reply_bound(&gc(true), &c, &none), Some(margin));
+        assert_eq!(
+            reply_bound(&Request::GcBucketCompare(name()), &c, &none),
+            None,
+            "the compare is a long call like a gc pass"
+        );
         assert_eq!(reply_bound(&Request::Ping, &c, &none), Some(margin));
         // Every call that is long has a bound, bar the gc pass.
         for r in [&attach(None), &add] {

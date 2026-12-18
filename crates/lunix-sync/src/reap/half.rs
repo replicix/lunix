@@ -302,9 +302,10 @@ impl Sender for ReaperSender {
 
     fn drain(&self) -> Vec<Settled> {
         self.reaper
-            .drain()
+            .drain_stamped()
             .into_iter()
-            .map(|s| Settled {
+            .map(|(s, settled_at)| Settled {
+                settled_at,
                 key: s.key,
                 settle: match s.outcome {
                     Outcome::Deleted => Settle::Deleted,
@@ -567,6 +568,12 @@ pub struct HalfWiring {
     pub kinds: Arc<KindWorker>,
     /// The ranged reads of compaction ([`SourceWorker`]).
     pub source: Arc<SourceWorker>,
+    /// The publisher's repair port (`Publisher::repair_sink`); `None` makes
+    /// every repair `Pending`: the entries stay listed.
+    pub repair: Option<Arc<dyn lunix_gc::remote::ports::RepairSink>>,
+    /// The remote grace floor, from the one shared function of the daemon
+    /// (`gc_remote_grace_floor`): the least wait before a repair sends.
+    pub repair_floor: Duration,
 }
 
 /// Builds the remote half. It **checks** that the index dedups at exactly
@@ -598,6 +605,8 @@ pub fn build_half(
         heads: w.heads,
         kinds: w.kinds,
         source: w.source,
+        repair: w.repair,
+        repair_floor: w.repair_floor,
     }))
 }
 

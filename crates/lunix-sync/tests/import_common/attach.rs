@@ -401,6 +401,8 @@ impl AttachHost for DiskHost<'_> {
         })
     }
 
+    // Not noted: the event lists of the tests that use this host do not name it.
+    fn offline_failed(&mut self, _discarded: &lunix_sync::reconcile::Audit) {}
     fn abandon(&mut self, opened: Opened) {
         self.note("abandon");
         opened.publisher.shutdown();

@@ -878,6 +878,98 @@ Each entry:
 | `condemned_at` | 9 | 8 | u64 | ms since the epoch; informational, the grace runs on the monotonic clock |
 | `bytes` | 17 | 8 | u64 | size when condemned |
 
+## The lost-list marker and the clearing pass (M17 A2)
+
+A DELETE of an earlier life may have landed for an object that is still local
+and referenced, with the record of it gone: the condemned list that held it
+does not decode, or is absent on a volume that has had a backend tenure, or was
+replaced over an unusable one. Two empty local-only files keep that knowledge
+(on-disk-formats.md section 16):
+
+- `state/gc/tenure`: the volume has had a backend tenure. The remote collector
+  writes it, durably and after writing the list file if there was none,
+  before it hands the first object to the reaper (a failure stops the admit).
+  A fresh import or a volume that never had a backend has none: its absent list
+  is nothing.
+- `state/gc/lost`: the list of an earlier life is lost. `Engine::open` writes it
+  **first**, before the recovery, the condemned flags and the dedup floor;
+  `store_condemned` writes it before it replaces an unusable file, so no caller
+  (a pass, offline gc, a repair) can overwrite an invalid list and lose the
+  knowledge. A list or a marker that cannot be read fails the open (it is read
+  neither as lost nor as not lost).
+
+While the marker stands (`status` `gc list lost`):
+
+- the **dedup floor** refuses every hit into a segment of an earlier epoch,
+  vouched or not, on the complete-index path and on the lazy one (a lazy index
+  no longer refuses the open). The open refuses when the lease epoch is not
+  strictly above every id epoch the directory holds. The floor stops a **new**
+  reference to an old segment by content (dedup). It does not stop every
+  reference: a pin or a retained FULL still names the old segments it always
+  named, and a new map root can keep pointing at a pack an older FULL names.
+  Those references rest on the repair rule and the clearing pass below (an
+  entry that stays listed until a HEAD, a repair, or the compare proves the
+  object on the bucket), not on the floor. Compaction outputs and new data go to
+  segments of the tenure's own epoch. Packs stay local and the compare covers
+  them; "a map pack is never found by content" is a property of the current
+  code, not of the floor;
+- no evictor starts (`status` `eviction` says the list cannot be trusted);
+- every object with a local file is distrusted, so a FULL that names one puts it
+  back;
+- every collector entry goes through the HEAD of the repair rule, none is
+  dropped blind;
+- a graceful detach answers `not_durable` (exit 12) and does not release the
+  lease.
+
+The remote driver runs the **clearing pass** (the same compare as `gc
+--bucket-compare`) while the marker stands. The pause between two passes
+starts at `attach_poll`, doubles per pass that clears nothing, and is **capped
+at 300 s** (the cap of every retry of the remote driver). Before the
+not-before time the next pass is the one just after it. The pause starts over
+(back to `attach_poll`) when a collector pass unlists an entry and when a
+compare is asked for (`gc --bucket-compare`). It needs no index and no mark. Every local sealed object (segment, map
+pack, index run) must be accounted for: on the bucket at the local size in one
+**complete** LIST of `segments/`, `map/` and `index/`; or of this tenure's own
+epoch (the publisher uploads it); or covered by a standing list entry (the
+collector owns it **and** the LIST or a HEAD shows it on the bucket at the local
+size; an entry that covers an object the bucket lacks is a claim, not proof: it
+blocks the clear and the collector resolves it, since it HEADs every entry
+while the marker stands); or named only by a commit above the published tip
+(awaiting first publication); or put back by the publisher and confirmed. A
+LIST absence is confirmed by a HEAD first. A repair the publisher reports done
+for an object this pass's own HEAD found absent is never counted in that pass:
+it is asked again under a new generation and the next pass's LIST or HEAD is the
+proof. A compare ask for an object that is no longer missing (listed since, on
+the bucket now) is withdrawn. A segment or pack the bucket lacks is asked of
+the publisher (its whole-file check, a create-only PUT, a HEAD); one with no
+usable local copy is `lost`: publication stops with `ReferencedObjectLost` and
+the marker stays. An index run the bucket lacks waits for the FULL that names it
+again. Nothing is repaired or cleared before the not-before time (process start
+plus the remote grace floor); an incomplete LIST (an error, a stop) clears
+nothing. With everything accounted and no repair pending the marker is removed
+(`gc.lost.before_clear`, `gc.lost.after_clear`); the evictor does not start at
+the clear but at the next attach: a reattach after the clear restores eviction
+(until then the local store only grows: availability, not safety). A compare
+that finds objects missing while no marker stands (an out-of-band loss) writes
+the marker.
+
+A listed entry the bucket lacks is the collector's to resolve: its own passes
+(the entry is on its condemned list) head and repair it, and the clearing pass
+clears after them. `lunix gc NAME` asks for a pass at once, and a detach that
+answers `not_durable` says to attach again and run it. The bound for a listed
+entry is therefore a count of collector passes (each one pass interval apart, 30 s by default, 5 s when busy:
+one to settle and condemn-check, one to HEAD after the settle time plus F, one
+to confirm the repair and unlist, F being the shared remote grace floor), then
+at most one clearing pause, which is short because an unlist restarts it, and
+never above the 300 s cap. A volume that sat blocked for a day clears within
+those passes of the repair landing plus 300 s at most, not after a pause that
+grew with the day. Every retained commit is read and decoded on each compare
+(the above-tip set): a commit that does not decode fails the compare
+(fail-closed; the marker stands). A DELTA's refs are references, not
+introductions, so they never mark an object as awaiting publication. An index
+run the bucket lacks is not helped that way: it waits for a FULL that names it,
+and no pass cuts one, so on a volume with no further cut the marker stands.
+
 ## `gc/<pass:016x>`: the evidence object
 
 One sealed, create-only object per pass that condemned, un-condemned,
@@ -936,6 +1028,9 @@ count in `bytes`.
 | `gc.compact.after_segment_seal` | the output is sealed, nothing relocated: above the high-water mark, the open-time sweep removes it |
 | `gc.compact.after_relocate` | relocations are in the index memtable only, the moves never reached a commit: the sweep removes the output, the old segment stays named and indexed |
 | `gc.evidence.after_put` | the pass is complete |
+| `gc.lost.after_marker` | the lost-list marker is durable, nothing reacted yet: the next open finds it standing and does the rest (the flags, the floor) |
+| `gc.lost.before_clear` | the clearing pass is ready to remove the marker and has not: the next tenure repeats the pass |
+| `gc.lost.after_clear` | the marker is gone: clean |
 
 Every state between two points is recoverable: the list is a hint, deletes
 are idempotent, a listed object that is gone is dropped from the list.
@@ -999,9 +1094,13 @@ more kinds of object become candidates:
   when its epoch is below the current lease epoch **and** its id is below the
   first id this engine instance could allocate since it opened. An object of
   the current epoch above the mark is never condemned.
-- **Objects only the bucket holds.** Packs, runs, commits and segments that
-  are not on the local disk are listed (see below) and judged by the same
-  rules.
+- **Objects only the bucket holds.** Packs, commits and segments that are not
+  on the local disk are listed (see below) and judged by the same rules.
+  **Index runs are the exception, and a known leak:** a run that only the
+  bucket holds (a predecessor's, never installed in this host's index) is not
+  listed, so no pass of this host condemns or deletes it, whatever its age.
+  It costs bucket space only. `runs_without_local_file` in the remote gc status
+  counts them after each scan.
 
 An object waits `max(gc_grace, gc_remote_grace)` between condemn and delete
 (default `gc_remote_grace` 240 s). The pressure grace of ADR-32 does not apply
@@ -1136,8 +1235,8 @@ the record.
 
 The collector's listings add the bucket-only ids: segments through the tier's
 inventory (its one paged LIST), packs and commits through a wrapper over the
-scanned `map/` and `commits/` pages, and runs through a sweep with the same
-judge. The scan lists `map/`, `index/`, `commits/` and `gc/` by pages. A key
+scanned `map/` and `commits/` pages; index runs are not listed from the bucket (the
+leak above). The scan lists `map/`, `index/`, `commits/` and `gc/` by pages. A key
 the strict parser does not know for its directory is counted and never
 becomes a candidate. A scan is due when its stamp
 (`state/gc/remote-scan`, a hint) is older than `gc_remote_scan`; the driver
@@ -1207,6 +1306,11 @@ in the ledger are local bytes: an object that is not on the local disk weighs
 | `gc.remote.after_delete_batch` | the DELETE returned, no local step: the next pass sends again (200 for a missing key is `Deleted`) and the local half follows; an evicted segment is closed by a 404 from the HEAD |
 | `gc.remote.commit_delete.after` | the remote commit is gone, the local one may remain: ascending order keeps higher commits present, the local delete is retried |
 | `gc.remote.after_evidence_put` | the local evidence object is durable; the publisher uploads it later, and a lost one costs only evidence |
+| `gc.remote.repair.before_unlist` | a repair is confirmed, the entry is still on the stored list: the next pass repeats the decision (HEAD, unlist) |
+| `gc.remote.repair.after_unlist` | the entry and its flag are gone and the object is on the bucket: nothing is listed again |
+| `sync.repair.before_put` | the publisher verified the local copy, nothing was sent: the collector's next ask repairs again |
+| `sync.repair.after_put` | the object is on the bucket, the confirming HEAD was not made: the next ask finds 200 at the local size |
+| `sync.repair.after_head` | the repair is confirmed in memory only: the next ask confirms it again |
 | `compact.fetch.after_get` | the scratch is memory only and nothing is written; the next pass fetches the source again |
 
 The invariant at every point: no object a root names is missing from both
@@ -1261,6 +1365,15 @@ volume is attached again** (space, not safety: nothing is deleted from a half
 that is closed, and no compaction runs while no delete can land). A commit-kind
 read that fails the whole tenure backs the extra pass off (a doubling pause up
 to five minutes, counted as `kind_read_backoffs`).
+
+A repair of a referenced object whose DELETE may have landed is audited:
+`gc_repair_put` (the publisher put the object back from its local copy) and
+`gc_repair_lost` (no copy left, or another size under the same id; publication
+halts). Both carry the bucket-relative key only (`segments/<id>`), never a URL
+or a credential. Status `remote_gc.repair{queued, done, lost}` counts the
+repairs, `remote_gc.unproven` the segments the evictor kept because the bucket
+did not hold them at the local size, and a detach with a repair queued answers
+`not_durable`.
 
 The driver also scans again when the stamp says a scan is due (every
 `gc_remote_scan_ms`), after a failed periodic scan with a growing pause, and on

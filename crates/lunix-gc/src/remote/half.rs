@@ -25,8 +25,9 @@ use super::confirm::{self, Evidence};
 use super::epoch::{HighWaterMark, OpenFloor, OrphanRule};
 use super::gate::{self, Authority, Decision, Inputs};
 use super::ports::{
-    Admit, Asked, AuthorityRead, Drained, Gone, Heads, KindAnswer, KindReads, LocalSide,
-    RemoteHalf, RemoteStats, Sender, Settle, SourceReads, SubmitFail, Unsent, WindowFacts,
+    Admit, Asked, AuthorityRead, Drained, Gen, Gone, Heads, KindAnswer, KindReads, LocalSide,
+    ObjHead, RemoteHalf, RemoteStats, RepairAnswer, RepairSink, Sender, Settle, SourceReads,
+    SubmitFail, Unsent, WindowFacts,
 };
 use super::queue::{key_of, InFlight};
 use super::vouch::MarkStart;
@@ -93,6 +94,13 @@ pub struct HalfParts {
     pub kinds: Arc<dyn KindReads>,
     /// The ranged reads of compaction from sources only in the bucket.
     pub source: Arc<dyn SourceReads>,
+    /// The publisher's repair port; `None` answers every repair `Pending`
+    /// (fail closed: the entry stays listed).
+    pub repair: Option<Arc<dyn RepairSink>>,
+    /// The remote grace floor from the shared function of the wiring: the
+    /// least wait between the anchor of a possibly sent DELETE and the first
+    /// HEAD or PUT of a repair.
+    pub repair_floor: Duration,
 }
 
 /// The remote half.
@@ -323,6 +331,7 @@ impl RemoteHalf for RemoteGc {
             out.push(Drained {
                 obj,
                 settle: s.settle,
+                settled_at: s.settled_at,
             });
         }
         out
@@ -363,6 +372,24 @@ impl RemoteHalf for RemoteGc {
 
     fn forget_scanned(&self, obj: ObjectRef) {
         self.parts.local.forget_scanned(obj);
+    }
+
+    fn repair(&self, obj: ObjectRef, gen: Gen, not_before: Duration) -> RepairAnswer {
+        match &self.parts.repair {
+            Some(sink) => sink.repair(obj, gen, not_before),
+            None => RepairAnswer::Pending,
+        }
+    }
+
+    fn head_object(&self, obj: ObjectRef, not_before: Duration) -> ObjHead {
+        match &self.parts.repair {
+            Some(sink) => sink.head_object(obj, not_before),
+            None => ObjHead::Pending,
+        }
+    }
+
+    fn repair_floor(&self) -> Duration {
+        self.parts.repair_floor
     }
 
     fn stats(&self) -> RemoteStats {

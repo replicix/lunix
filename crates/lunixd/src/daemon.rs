@@ -124,6 +124,14 @@ pub struct Daemon {
     // `Arc`: an attach's cancel check (`BackendAttach::cancel`) reads both.
     quiescing: Arc<AtomicBool>,
     exiting: Arc<AtomicBool>,
+    /// The volumes a stuck engine of an abandoned attach round keeps locked.
+    graveyard: Arc<crate::stack::Graveyard>,
+    /// The unit's stop timeout against the volume count, asked again as the
+    /// count grows (set once at start by [`Daemon::watch_unit_stop`]).
+    stop_watch: std::sync::OnceLock<crate::unit::StopWatch>,
+    /// Warnings the stop watch gave (tests).
+    #[cfg(feature = "testsupport")]
+    stop_warnings: std::sync::atomic::AtomicUsize,
     /// Where an exit request goes (the server's main loop). The exit never
     /// depends on a reply being written (M12a review M2).
     exit_tx: Mutex<Option<tokio::sync::mpsc::UnboundedSender<i32>>>,
@@ -188,17 +196,15 @@ pub(crate) fn attach_error_code(a: &AttachError) -> ErrorCode {
     }
 }
 
-/// The engine's refusal of a pass while the index is lazy (its `why`). Only
-/// this refusal is a retry-later case: the other refusals of the collector
-/// (an abandoned pass, a safety rule) are not, and stay `io`.
-const GC_INDEX_LAZY: &str = "the index is lazy";
-
-/// The control error of a failed pass on request.
+/// The control error of a failed pass on request. Only the engine's typed
+/// lazy-index refusal is a retry-later case (`index_lazy`): the other refusals
+/// of the collector (an abandoned pass, a safety rule) are not, and stay `io`.
 fn gc_error(e: &lunix_iface::Error) -> CtlError {
     match e {
-        lunix_iface::Error::Refused { why } if why.starts_with(GC_INDEX_LAZY) => {
-            err(ErrorCode::Busy, "gc: the index is still loading, ask again")
-        }
+        lunix_iface::Error::IndexLazy => err(
+            ErrorCode::IndexLazy,
+            "gc: the index is still loading, ask again",
+        ),
         _ => err(store_code(e.kind()), format!("gc: {e}")),
     }
 }
@@ -469,6 +475,14 @@ impl Daemon {
             .map(|e| (e.name.clone(), Arc::new(Mutex::new(Slot::Detached))))
             .collect();
         let bucket_runtime = Arc::new(BucketRuntime::new(cfg.remote.s3_threads));
+        let exiting = Arc::new(AtomicBool::new(false));
+        // The graveyard gives up a stuck engine only when the whole daemon
+        // ends: never a quiesce that may be called off, never an attach's own
+        // cancel (a cancelled attach is a likely route to a stuck engine).
+        let graveyard = {
+            let exiting = Arc::clone(&exiting);
+            crate::stack::Graveyard::new(Arc::new(move || exiting.load(Ordering::Acquire)))
+        };
         let backends: Arc<dyn BackendFactory> =
             Arc::new(ConfigBackends::new(&cfg, Arc::clone(&bucket_runtime)));
         Ok(Self {
@@ -483,7 +497,11 @@ impl Daemon {
             #[cfg(feature = "testsupport")]
             watchdogs_started: std::sync::atomic::AtomicU64::new(0),
             quiescing: Arc::new(AtomicBool::new(false)),
-            exiting: Arc::new(AtomicBool::new(false)),
+            exiting,
+            graveyard,
+            stop_watch: std::sync::OnceLock::new(),
+            #[cfg(feature = "testsupport")]
+            stop_warnings: std::sync::atomic::AtomicUsize::new(0),
             exit_tx: Mutex::new(None),
             backends,
             bucket_runtime,
@@ -539,6 +557,46 @@ impl Daemon {
     /// The configuration.
     pub fn config(&self) -> &DaemonConfig {
         &self.cfg
+    }
+
+    /// How many volumes are registered (the most devices a stop may quiesce).
+    pub fn volume_count(&self) -> usize {
+        lock(&self.registry).entries().len()
+    }
+
+    /// Starts watching the unit's stop timeout (`limit` as
+    /// [`crate::unit::unit_timeout_stop`] read it, once, at start) against the
+    /// volume count: asked now, and again whenever a call that changes
+    /// something found the count grown. Only the first call takes effect.
+    pub fn watch_unit_stop(&self, limit: Option<Option<Duration>>) {
+        let watch = crate::unit::StopWatch::new(limit, self.cfg.quiesce_timeout);
+        if self.stop_watch.set(watch).is_ok() {
+            self.recheck_unit_stop();
+        }
+    }
+
+    fn recheck_unit_stop(&self) {
+        let Some(watch) = self.stop_watch.get() else {
+            return;
+        };
+        if let Some(w) = watch.on_count(self.volume_count()) {
+            tracing::warn!("{w}");
+            #[cfg(feature = "testsupport")]
+            self.stop_warnings
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    /// How many TimeoutStopSec warnings the stop watch gave (tests).
+    #[cfg(feature = "testsupport")]
+    pub fn unit_stop_warnings(&self) -> usize {
+        self.stop_warnings.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// The daemon's graveyard of stuck engines (tests).
+    #[cfg(feature = "testsupport")]
+    pub fn graveyard(&self) -> &Arc<crate::stack::Graveyard> {
+        &self.graveyard
     }
 
     fn slot(&self, name: &str) -> Arc<Mutex<Slot>> {
@@ -624,6 +682,11 @@ impl Daemon {
         } else {
             self.dispatch(req)
         };
+        // A volume added by this call may take the count past what the unit's
+        // stop timeout covers.
+        if mutating && res.is_ok() {
+            self.recheck_unit_stop();
+        }
         if let Some(r) = audit_req {
             self.audit.record(
                 peer,
@@ -652,6 +715,7 @@ impl Daemon {
             Request::QuiesceAll => return self.quiesce_all(),
             Request::Gc(g) => self.gc(&g),
             Request::GcStatus(p) => self.gc_status(&p),
+            Request::GcBucketCompare(p) => self.gc_bucket_compare(&p),
             Request::BackendAdd(a) => self.backend_add(a),
             Request::BackendList(p) => self.backend_list(&p),
             Request::VolumeImport(i) => self.volume_import(i),
@@ -1123,7 +1187,13 @@ impl Daemon {
             audit: Arc::new(LeaseAudit(Arc::clone(&self.audit))),
         };
         tracing::debug!(volume = name, "attach with a bucket");
-        let mut a = BackendAttach::new(open, probe, Arc::clone(&self.backends), lease);
+        let mut a = BackendAttach::with_graveyard(
+            open,
+            probe,
+            Arc::clone(&self.backends),
+            lease,
+            Arc::clone(&self.graveyard),
+        );
         a.mode = mode;
         a.wait = wait;
         a.poll = self.cfg.remote.attach_poll;
@@ -2047,6 +2117,75 @@ impl Daemon {
         }
     }
 
+    /// `GcBucketCompare`: the compare of the local sealed objects with the
+    /// bucket (M17 A2, S6), run once on request by the remote driver, the same
+    /// compare the clearing pass runs. It has no delete power: it asks the
+    /// publisher to put back what the bucket lacks, writes the lost-list marker
+    /// when it finds objects missing with none standing, and removes it only
+    /// when every local sealed object is accounted for.
+    fn gc_bucket_compare(&self, p: &NameParam) -> Result<Response, CtlError> {
+        self.entry(&p.name)?;
+        let (borrows, desk) = {
+            let slot = self.slot(&p.name);
+            let guard = lock(&slot);
+            match &*guard {
+                Slot::Attached(l) => {
+                    let s = &l.stack;
+                    let Some(remote) = s.remote.as_ref() else {
+                        return Err(if s.add.is_finished() {
+                            err(
+                                ErrorCode::Invalid,
+                                "--bucket-compare: the remote gc of a backend added to an attached volume starts at its next attach",
+                            )
+                        } else {
+                            err(
+                                ErrorCode::Invalid,
+                                "--bucket-compare needs a volume with a backend",
+                            )
+                        });
+                    };
+                    let shared = remote.shared();
+                    // The driver answers the desk from its poll loop, after
+                    // the half is adopted.
+                    if !shared.half().is_adopted() {
+                        return Err(err(
+                            ErrorCode::Busy,
+                            "--bucket-compare: the remote half is not adopted yet (the volume's remote gc is still starting); try again shortly",
+                        ));
+                    }
+                    (Arc::clone(&s.borrows), Arc::clone(shared.compare_desk()))
+                }
+                _ => {
+                    return Err(err(
+                        ErrorCode::Invalid,
+                        format!("attach {} first: gc runs on an attached volume", p.name),
+                    ))
+                }
+            }
+        };
+        let detaching = || {
+            err(
+                ErrorCode::Busy,
+                format!("{} was detached or quiesced while the compare ran", p.name),
+            )
+        };
+        let Some(_borrow) = borrows.enter() else {
+            return Err(detaching());
+        };
+        match desk.ask() {
+            Ok(c) => Ok(Response::GcBucketCompare(c)),
+            Err(crate::stack::ScanAsk::Busy) => Err(err(
+                ErrorCode::Busy,
+                "a bucket compare on request is already waiting",
+            )),
+            Err(crate::stack::ScanAsk::Closed) => Err(detaching()),
+            Err(crate::stack::ScanAsk::Failed(why)) => Err(err(
+                ErrorCode::Io,
+                format!("gc --bucket-compare: the compare failed: {why}"),
+            )),
+        }
+    }
+
     /// `GcStatus`: the collector's last published status, without waiting
     /// for the volume's mutex. A volume that is not attached is idle.
     fn gc_status(&self, p: &NameParam) -> Result<Response, CtlError> {
@@ -2693,6 +2832,12 @@ fn outcome_text(b: &DetachBody) -> String {
     match b {
         DetachBody::Released { final_seq } => format!("lease released at commit {final_seq}"),
         DetachBody::LeftToExpire { reason, .. } => format!("lease left to expire: {reason}"),
+        DetachBody::NotDurable {
+            repairs_pending,
+            list_lost,
+        } => format!(
+            "not durable: {repairs_pending} repairs pending, list lost {list_lost}; lease not released"
+        ),
         DetachBody::Fenced => "lease fenced by another host".to_owned(),
         DetachBody::Held => "lease held by another host".to_owned(),
     }
@@ -2762,12 +2907,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn gc_on_a_lazy_index_answers_busy_other_refusals_stay_io() {
-        let lazy = lunix_iface::Error::Refused {
-            why: "the index is lazy: gc waits until it is whole",
-        };
-        let e = gc_error(&lazy);
-        assert_eq!(e.code, ErrorCode::Busy, "{e:?}");
+    fn gc_on_a_lazy_index_answers_index_lazy_other_refusals_stay_io() {
+        let e = gc_error(&lunix_iface::Error::IndexLazy);
+        assert_eq!(e.code, ErrorCode::IndexLazy, "{e:?}");
         assert!(
             e.message.contains("index is still loading, ask again"),
             "{e:?}"
@@ -2776,6 +2918,11 @@ mod tests {
             why: "the requested gc pass was abandoned (see the log)",
         };
         assert_eq!(gc_error(&other).code, ErrorCode::Io);
+        // The old text on a plain refusal is not the typed case.
+        let text_only = lunix_iface::Error::Refused {
+            why: "the index is lazy: gc waits until it is whole",
+        };
+        assert_eq!(gc_error(&text_only).code, ErrorCode::Io);
     }
 
     #[test]

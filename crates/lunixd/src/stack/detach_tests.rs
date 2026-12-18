@@ -15,7 +15,7 @@ use lunix_iface::ctl::DetachBody;
 use lunix_s3fault::OpKind;
 
 use super::super::attach::tests::{
-    attach_ok, request, world, world_on, world_with, JumpClock, World,
+    attach_ok as attach_unarmed, request, wait_armed, world, world_on, world_with, JumpClock, World,
 };
 use super::super::*;
 use super::*;
@@ -59,11 +59,21 @@ fn quiesce_in(stack: &VolumeStack, mode: DetachMode) -> lunix_iface::Result<()> 
     RemoteEngine::new(Arc::clone(&stack.engine), sh).quiesce()
 }
 
+/// The attach, once the driver armed the half: a detach before that releases
+/// nothing (C1), which only the tests that say so want.
+fn attach_ok(w: &World) -> crate::stack::BackendAttached {
+    let a = attach_unarmed(w);
+    let _ = wait_armed(&a);
+    a
+}
+
 /// A host whose quiesce is `attach_ok` plus settings.
 fn attach_with(w: &World, f: impl FnOnce(&mut BackendAttach)) -> crate::stack::BackendAttached {
     let mut a = request(w, LeaseMode::Reclaim);
     f(&mut a);
-    attach_backend(a).expect("the attach")
+    let a = attach_backend(a).expect("the attach");
+    let _ = wait_armed(&a);
+    a
 }
 
 /// The lease object as the bucket holds it (the volume's `LOCK` is held by
@@ -520,15 +530,18 @@ fn pre_release_bound_is_the_quiesce_budget_less_publish_and_joins() {
         ..DetachSettings::default()
     };
     let secs = |d: Duration| d.as_secs();
-    // 30 - 5 (final commit) - 5 - 4 joins of 2 s.
+    // 30 - 5 (final commit) - 5 - 4 joins of 2 s - 2 (slack).
     let a = s(40, 30, 5, 2);
-    assert_eq!(secs(pre_release_bound(DetachMode::Quiesce, &a)), 12);
-    // The sum of the parts fits the quiesce.
+    assert_eq!(secs(pre_release_bound(DetachMode::Quiesce, &a)), 10);
+    // The sum of the parts fits the quiesce with the slack to spare.
     let sum = pre_release_bound(DetachMode::Quiesce, &a)
         + crate::config::QUIESCE_COMMIT
         + a.quiesce_publish
         + a.stop_join * crate::config::POST_JOINS;
-    assert!(sum <= a.quiesce_timeout, "{sum:?}");
+    assert!(
+        sum + crate::config::QUIESCE_SLACK <= a.quiesce_timeout,
+        "{sum:?}"
+    );
     // A smaller stop bound wins; a budget that is used up leaves nothing.
     assert_eq!(
         secs(pre_release_bound(DetachMode::Quiesce, &s(4, 30, 5, 2))),
@@ -573,11 +586,158 @@ fn quiesce_fits_quiesce_timeout() {
         .quiesce()
         .expect("quiesce");
     let left = lock(&given).expect("the stop ran");
-    // 60 - 5 (final commit) - 10 - 4 * 5 = 25 s, less what the clock already used.
+    // 60 - 5 (final commit) - 10 - 4 * 5 - 2 (slack) = 23 s, less what the clock
+    // already used.
     assert!(
-        left <= Duration::from_secs(25) && left > Duration::from_secs(20),
+        left <= Duration::from_secs(23) && left > Duration::from_secs(18),
         "{left:?}"
     );
+}
+
+/// What a quiesce takes when every stage uses what it is given: the remote
+/// stop sleeps `overrun` when given (else what it is left), the publish drain
+/// never finishes (the bucket refuses the commit), and four joins of `post`
+/// hang. The time it took, with the watchdog.
+fn timed_quiesce(tag: &str, overrun: Option<Duration>) -> (Duration, Duration) {
+    let w = world(tag, 0);
+    let a = attach_with(&w, |a| {
+        a.detach.stop_bound = Duration::from_secs(300);
+        a.detach.quiesce_timeout = Duration::from_secs(12);
+        a.detach.quiesce_publish = Duration::from_secs(3);
+        a.detach.stop_join = Duration::from_millis(250);
+        a.detach.poll = Duration::from_millis(100);
+    });
+    let watchdog = Duration::from_secs(12);
+    write_chunks(&a.stack, 3);
+    refuse_commits_transient(&w);
+    let sh = shared(&a.stack);
+    sh.add_pre_release_step(
+        StopStage::Reaper,
+        Box::new(move |left| {
+            std::thread::sleep(overrun.unwrap_or(left));
+            StepEnd::NotIdle
+        }),
+    )
+    .expect("the registry is open");
+    // The joins of `post` run to their bound: four hung ones stand for the
+    // retired half, the publisher, the renewer and the tier.
+    let mut holds = Vec::new();
+    for _ in 0..crate::config::POST_JOINS {
+        let (hold, held) = mpsc::channel::<()>();
+        holds.push(hold);
+        lock(&sh.test_joins).push(Box::new(move || {
+            let _ = held.recv_timeout(Duration::from_secs(60));
+        }));
+    }
+    let t0 = Instant::now();
+    RemoteEngine::new(Arc::clone(&a.stack.engine), Arc::clone(&sh))
+        .quiesce()
+        .expect("quiesce");
+    let took = t0.elapsed();
+    assert!(!lease_of(&a.stack).released, "a quiesce released the lease");
+    drop(holds);
+    (took, watchdog)
+}
+
+/// S1: a quiesce whose every stage runs to its bound ends before the watchdog
+/// with the final commit's reserve and the slack to spare: the remote stop
+/// sleeps what it is left, the drain times out at its bound and four joins
+/// hang to theirs (the final commit itself takes no time here, its 5 s reserve
+/// is added to the sum).
+#[test]
+fn a_quiesce_with_every_stage_at_its_bound_ends_before_the_watchdog() {
+    let (took, watchdog) = timed_quiesce("d-quiesce-all-bounds", None);
+    // 1 s of remote stop (12 - 5 - 3 - 4 * 0.25 - 2), 3 s of drain, 1 s of joins.
+    assert!(
+        took >= Duration::from_secs(5),
+        "state exists: every stage ran to its bound ({took:?})"
+    );
+    assert!(
+        took + crate::config::QUIESCE_COMMIT < watchdog,
+        "the stages and the commit reserve reached the watchdog: {took:?}"
+    );
+}
+
+/// S2, at the call site: a remote stop that overran its bound (it sleeps 8.5 s
+/// of a 12 s watchdog) leaves the publish drain only what the watchdog has
+/// left after the joins and the slack, not the whole `quiesce_publish`: the
+/// quiesce ends before the watchdog. With the elapsed time left out of the
+/// drain's bound the same quiesce takes 12.5 s.
+#[test]
+fn a_slow_remote_stop_cuts_the_publish_drain_short_of_the_watchdog() {
+    let (took, watchdog) = timed_quiesce("d-quiesce-overrun", Some(Duration::from_millis(8500)));
+    assert!(
+        took >= Duration::from_millis(8500),
+        "state exists: the stop ran its time ({took:?})"
+    );
+    // 8.5 s + 0.5 s of drain (12 - 8.5 - 1 - 2) + 1 s of joins: 10 s.
+    assert!(
+        took < watchdog - Duration::from_secs(1),
+        "the drain outran what the watchdog had left: {took:?}"
+    );
+}
+
+/// S2, at the call site: the tier's stop waits for its collector a share of
+/// the join, not the join itself, which would leave the checkpoint no time.
+#[test]
+fn the_tier_is_stopped_with_a_share_of_the_join() {
+    let w = world("d-tier-share", 0);
+    let a = attach_with(&w, |a| {
+        a.detach.stop_join = Duration::from_secs(2);
+    });
+    let sh = shared(&a.stack);
+    assert_eq!(
+        *lock(&sh.test_tier_bound),
+        None,
+        "state exists: not stopped"
+    );
+    sh.post();
+    let seen = lock(&sh.test_tier_bound).expect("the tier's stop ran");
+    assert_eq!(seen, tier_stop_share(Duration::from_secs(2)));
+    assert!(seen < Duration::from_secs(2), "the whole join: {seen:?}");
+}
+
+/// D3: a tier whose stop did not end its collector (and the closures it
+/// started) within its share leaves a handle that holds the local store, so
+/// `LOCK` stays held until that handle ends and a reopen meanwhile answers
+/// `Busy`; the detach never frees `LOCK` by other means. A clone of the tier
+/// stands for the running collector (the one handle the stop cannot end).
+#[test]
+fn a_tier_that_outlives_its_stop_keeps_lock_until_it_ends() {
+    let w = world("d-tier-lock", 0);
+    let a = attach_with(&w, |a| {
+        a.detach.stop_join = Duration::from_secs(2);
+    });
+    let sh = shared(&a.stack);
+    let straggler = a
+        .stack
+        .remote
+        .as_ref()
+        .expect("a remote half")
+        .tier()
+        .expect("the tier");
+    sh.post();
+    assert!(
+        lock(&sh.test_tier_bound).is_some(),
+        "state exists: the tier's stop ran"
+    );
+    drop(sh);
+    drop(a);
+    let busy = match probe_volume(&w.tv.voldir, &w.tv.credential()) {
+        Ok(_) => panic!("a reopen while the tier still runs succeeded"),
+        Err(e) => e,
+    };
+    assert!(
+        matches!(&busy, StackError::Store(e) if format!("{e:?}").contains("Busy")),
+        "{busy:?}"
+    );
+    drop(straggler);
+    let freed = crate::testsupport::wait_unlocked(&w.tv.voldir);
+    assert!(
+        freed < Duration::from_secs(10),
+        "LOCK freed after {freed:?}"
+    );
+    drop(attach_ok(&w));
 }
 
 /// Review m16h S10 (the asserts the budget split dropped): a stop that uses
@@ -588,7 +748,7 @@ fn a_slow_stop_at_a_quiesce_is_not_idle_and_releases_nothing() {
     let w = world("d-quiesce-slow", 0);
     let a = attach_with(&w, |a| {
         a.detach.stop_bound = Duration::from_secs(30);
-        a.detach.quiesce_timeout = Duration::from_secs(3);
+        a.detach.quiesce_timeout = Duration::from_secs(8);
         a.detach.quiesce_publish = Duration::ZERO;
         a.detach.stop_join = Duration::from_millis(100);
     });
@@ -605,8 +765,8 @@ fn a_slow_stop_at_a_quiesce_is_not_idle_and_releases_nothing() {
     RemoteEngine::new(Arc::clone(&a.stack.engine), Arc::clone(&sh))
         .quiesce()
         .expect("quiesce");
-    // The budget is 3 s and the step sleeps what it is left: the quiesce ends
-    // with it, not much after.
+    // The step has 8 s - 5 s (final commit) - 4 * 100 ms of joins = 2.6 s and
+    // sleeps what it is left: the quiesce ends with it, not much after.
     assert!(
         t0.elapsed() < Duration::from_secs(5),
         "the stop used more than the quiesce budget: {:?}",
@@ -1129,8 +1289,10 @@ fn a_panicking_detach_helper_still_delivers_left_to_expire() {
     assert!(!lease_of(&a.stack).released, "nothing released");
 }
 
-/// Review S6: a panic in a pre-release step (before the cut) still delivers
-/// left-to-expire in Detach mode, and nothing releases.
+/// Review S6, M17 run B: a panic in a pre-release step (before the cut) is
+/// caught where it happens: the step counts as not idle, the stops behind it
+/// and the cut still run, the answer is delivered (left to expire, not
+/// released) and the call returns.
 #[test]
 fn a_panic_in_a_stop_step_still_delivers_left_to_expire() {
     let w = world("d-step-panic", 0);
@@ -1142,19 +1304,129 @@ fn a_panic_in_a_stop_step_still_delivers_left_to_expire() {
         Box::new(|_| panic!("test: a stop step panics")),
     )
     .expect("the step is registered");
+    let behind = Arc::new(AtomicBool::new(false));
+    let seen = Arc::clone(&behind);
+    sh.add_pre_release_step(
+        StopStage::Evictor,
+        Box::new(move |_| {
+            seen.store(true, Ordering::SeqCst);
+            StepEnd::Idle
+        }),
+    )
+    .expect("the step is registered");
     let st = Arc::clone(&a.stack.engine);
     let sh2 = Arc::clone(&sh);
     sh.set_mode(detach_mode(Duration::from_secs(30), true));
     let r = std::thread::spawn(move || RemoteEngine::new(st, sh2).quiesce()).join();
-    assert!(r.is_err(), "the step panicked");
-    let body = sh
-        .take_outcome()
-        .expect("an answer was delivered on unwind");
+    assert!(r.is_ok_and(|r| r.is_ok()), "the panic was caught");
+    assert!(
+        behind.load(Ordering::SeqCst),
+        "the stop behind the panic ran"
+    );
+    assert!(!sh.pre_release_idle(), "a panicking stop is not idle");
+    let body = sh.take_outcome().expect("an answer was delivered");
+    assert!(
+        matches!(&body, DetachBody::LeftToExpire { reason, .. } if reason.contains("did not stop idle")),
+        "{body:?}"
+    );
+    assert!(!lease_of(&a.stack).released, "nothing released");
+}
+
+/// An attach whose real remote driver is held at the end of its first step
+/// (before the warm-up), so the half is not armed: what a detach that comes
+/// early finds. Returns the attach and the gate that lets the driver go on.
+fn attach_held_driver(w: &World) -> (crate::stack::BackendAttached, HeldDriver) {
+    let held = HeldDriver::default();
+    let h = held.clone();
+    let mut req = request(w, LeaseMode::Reclaim);
+    req.half_hooks.trace = Some(Arc::new(move |step, _| {
+        if step == "passfloor" {
+            h.reached.store(true, Ordering::SeqCst);
+            let t0 = Instant::now();
+            while !h.open.load(Ordering::SeqCst) {
+                assert!(
+                    t0.elapsed() < Duration::from_secs(60),
+                    "the hold was never lifted"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+    }));
+    (attach_backend(req).expect("the attach"), held)
+}
+
+#[derive(Clone, Default)]
+struct HeldDriver {
+    reached: Arc<AtomicBool>,
+    open: Arc<AtomicBool>,
+}
+
+impl HeldDriver {
+    /// Waits until the driver stands at the hold, asks it to stop and lets it
+    /// go: it ends at its next check without ever arming the half.
+    fn stop_it(&self, sh: &RemoteShared) {
+        let t0 = Instant::now();
+        while !self.reached.load(Ordering::SeqCst) {
+            assert!(
+                t0.elapsed() < Duration::from_secs(60),
+                "the driver never ran"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        sh.cancel_driver();
+        self.open.store(true, Ordering::SeqCst);
+    }
+}
+
+/// M17 B (C1): a detach that comes before the remote driver armed the half
+/// releases nothing (the collector did not read what a clean answer would
+/// stand on); the answer is left to expire with the reason. The driver is a
+/// real one, held before its warm-up: no flag is set by hand.
+#[test]
+fn a_detach_before_the_half_was_armed_is_left_to_expire() {
+    let w = world("d-c1-unarmed", 0);
+    let (a, held) = attach_held_driver(&w);
+    write_chunks(&a.stack, 1);
+    let sh = shared(&a.stack);
+    assert!(!sh.half().is_armed(), "state exists: the driver is held");
+    held.stop_it(&sh);
+    let st = Arc::clone(&a.stack.engine);
+    let sh2 = Arc::clone(&sh);
+    sh.set_mode(detach_mode(Duration::from_secs(30), true));
+    let r = std::thread::spawn(move || RemoteEngine::new(st, sh2).quiesce()).join();
+    assert!(r.is_ok_and(|r| r.is_ok()), "the detach came back");
+    let body = sh.take_outcome().expect("an answer was delivered");
+    assert!(
+        matches!(&body, DetachBody::LeftToExpire { reason, .. } if reason.contains("not armed")),
+        "{body:?}"
+    );
+    assert!(!lease_of(&a.stack).released, "nothing released");
+}
+
+/// M6 beats C1: a standing lost-list marker and an unarmed half together
+/// answer `NotDurable`, not the bare left-to-expire.
+#[test]
+fn a_standing_marker_before_the_arm_is_not_durable() {
+    let w = world("d-c1-marker", 0);
+    let (a, held) = attach_held_driver(&w);
+    write_chunks(&a.stack, 1);
+    let sh = shared(&a.stack);
+    let marker = a.stack.voldir.join(paths::local::state_gc_lost());
+    std::fs::create_dir_all(marker.parent().expect("a state dir")).expect("the state dir");
+    std::fs::write(&marker, b"").expect("the marker");
+    assert!(sh.list_lost(), "state exists: the marker stands");
+    held.stop_it(&sh);
+    let st = Arc::clone(&a.stack.engine);
+    let sh2 = Arc::clone(&sh);
+    sh.set_mode(detach_mode(Duration::from_secs(30), true));
+    let r = std::thread::spawn(move || RemoteEngine::new(st, sh2).quiesce()).join();
+    assert!(r.is_ok_and(|r| r.is_ok()), "the detach came back");
+    let body = sh.take_outcome().expect("an answer was delivered");
     assert!(
         matches!(
-            &body,
-            DetachBody::LeftToExpire {
-                unpublished_bytes: u64::MAX,
+            body,
+            DetachBody::NotDurable {
+                list_lost: true,
                 ..
             }
         ),

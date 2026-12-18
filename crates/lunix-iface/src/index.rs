@@ -186,6 +186,28 @@ pub trait ChunkIndex: Send + Sync {
     /// The dedup scope in force: 0 until raised.
     fn dedup_scope(&self) -> u64;
 
+    /// Raises the dedup **floor** to `epoch`: a dedup hit in a segment whose
+    /// id carries an epoch below `epoch` is refused, **vouched or not**, from
+    /// this call on (M17 A2). It is what stands while the lost-list marker
+    /// does: the objects of earlier tenures may have had their DELETE landed
+    /// with no record left, and the mark that vouches reads that same record.
+    /// The condemned flags cannot stand in for it (an un-condemn clears one
+    /// within the tenure, and a lazy index has none). It only rises; memory
+    /// only; the engine sets it at open, under the same rule on the complete
+    /// and the lazy path. The caller guarantees `epoch` is strictly above the
+    /// epoch of every id its directory ever wrote, so a segment of this
+    /// tenure is never below it (`Engine::open` asserts that, else refuses).
+    ///
+    /// No default body: an index that keeps no dedup gate says so by naming
+    /// it (a double that must never see the call panics).
+    ///
+    /// # Errors
+    /// An index that cannot honour the floor refuses; the open then fails.
+    fn set_dedup_floor_epoch(&self, epoch: u64) -> Result<()>;
+
+    /// The dedup floor in force: 0 until raised.
+    fn dedup_floor_epoch(&self) -> u64;
+
     /// The current copy of `id`, condemned or not (read fallback, GC liveness).
     fn get(&self, id: &ChunkId) -> Result<Option<IndexedChunk>>;
 

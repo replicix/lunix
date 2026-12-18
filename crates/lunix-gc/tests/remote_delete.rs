@@ -87,6 +87,155 @@ fn remote_first_then_local() {
     assert!(v.gc.remote_stats().expect("stats").deleted >= 1);
 }
 
+/// The pack twin of `remote_first_then_local` (M17 carry: the order of
+/// `delete_pack` was untested): a condemned map pack is queued for the bucket
+/// first, its local file stays while the DELETE is queued, an ambiguous result
+/// leaves it too, and only the confirmed result unlinks it.
+#[test]
+fn a_pack_goes_from_the_bucket_first_and_from_disk_after_the_result() {
+    use lunix_gc::remote::queue::key_of;
+    let (mut v, fake) = remote_vol(4);
+    let _ = dead_segment(&mut v);
+    let queued_pack = |fake: &Fake| fake.queued().into_iter().find(|k| k.starts_with("map/"));
+    assert!(
+        until(&mut v, 12, |_| queued_pack(&fake).is_some()),
+        "state exists: a dead map pack is queued for the bucket"
+    );
+    let key = queued_pack(&fake).expect("a queued pack key");
+    let pack = v
+        .packs()
+        .into_iter()
+        .find(|p| key_of(ObjectRef::Pack(*p)).expect("key").as_str() == key)
+        .expect("state exists: the queued pack has a local file");
+    assert!(v.gc.condemned().contains(&ObjectRef::Pack(pack)));
+    // Queued, not deleted: the local file stays (the bucket goes first).
+    assert!(v.packs().contains(&pack), "the file stays while queued");
+    assert!(fake.sent().is_empty(), "nothing is on the wire yet");
+    // An ambiguous result is no confirmation: the file stays.
+    fake.put_in_bucket(&key);
+    assert!(fake.pump_where(Policy::Ambiguous, |k| k == key) >= 1);
+    v.step().expect("stage C");
+    assert!(
+        v.packs().contains(&pack),
+        "no local unlink after an ambiguous result"
+    );
+    assert!(until(&mut v, 8, |_| fake.queued().contains(&key)));
+    assert!(v.packs().contains(&pack), "the file stays while re-queued");
+    // The confirmed result: the DELETE was sent, then the next step unlinks.
+    assert!(fake.pump_where(Policy::Deleted, |k| k == key) >= 1);
+    assert!(fake.sent().contains(&key));
+    assert!(v.packs().contains(&pack), "the file waits for the step");
+    v.step().expect("stage C");
+    assert!(
+        !v.packs().contains(&pack),
+        "the pack is unlinked after the result"
+    );
+    assert!(!v.gc.condemned().contains(&ObjectRef::Pack(pack)));
+}
+
+/// M17 carry (`runs_without_local_file`): an index run that only the bucket
+/// holds is not in the local index, so no list of the collector names it and
+/// no pass of this host condemns, queues or deletes it, whatever its age. This
+/// pins the behaviour (a known leak, `docs/reference/gc.md`); the run sweep of
+/// `lunix_gc::remote::runs` is not wired to a bucket listing.
+#[test]
+fn a_run_only_the_bucket_holds_is_never_condemned_by_a_pass() {
+    let (mut v, fake) = remote_vol(4);
+    let dead = dead_segment(&mut v);
+    let stray = format!("index/{:016x}", 0x7fff_0001u64);
+    fake.put_in_bucket(&stray);
+    let seg = seg_key(dead);
+    fake.put_in_bucket(&seg);
+    let before = passes_of(&v);
+    // The control: the same passes do collect the dead segment, so the passes
+    // ran long enough (past both graces) for a stray run to be condemned.
+    assert!(
+        until(&mut v, 12, |_| fake.queued().contains(&seg)),
+        "state exists: a dead segment is queued by these passes"
+    );
+    for _ in 0..8 {
+        pass(&mut v);
+        fake.pump(Policy::Deleted);
+        v.step().expect("stage C");
+    }
+    assert!(passes_of(&v) > before, "state exists: passes ran");
+    assert!(
+        fake.in_bucket(&stray),
+        "the stray run is still in the bucket"
+    );
+    assert!(
+        !fake.sent().contains(&stray) && !fake.queued().contains(&stray),
+        "no DELETE was queued or sent for it"
+    );
+    assert!(
+        v.gc.condemned()
+            .iter()
+            .all(|o| !matches!(o, ObjectRef::Run(r) if r.raw() == 0x7fff_0001)),
+        "it never entered the condemned list"
+    );
+}
+
+/// One drain of the volume's own collector, as the stop makes it.
+fn drain(v: &mut Vol) -> lunix_iface::Result<()> {
+    use lunix_iface::gc::Collector;
+    let mut gc = std::mem::replace(&mut v.gc, Gc::new(Arc::new(v.store.clone()), v.cfg));
+    let r = remote_common::with_view(v, |view| gc.drain_remote(view));
+    v.gc = gc;
+    r
+}
+
+/// M16 carry (dirty map at the stop): a drain that finds the map ahead of the
+/// tip (the stop came during a cut) is refused before it touches anything: the
+/// result stays at the reaper, the file stays, the entry stays listed and the
+/// persisted list is what it was. The next drain, after the cut, settles it.
+#[test]
+fn a_drain_with_the_map_ahead_of_the_tip_changes_nothing_and_the_next_one_settles() {
+    use lunix_iface::map::ChunkNo;
+    use lunix_iface::store::GcStateStore;
+    use lunix_iface::ErrorKind;
+    let (mut v, fake) = remote_vol(4);
+    let dead = dead_segment(&mut v);
+    let (key, obj) = (seg_key(dead), ObjectRef::Segment(dead));
+    fake.put_in_bucket(&key);
+    assert!(
+        until(&mut v, 8, |_| fake.queued().contains(&key)),
+        "state exists: the dead segment is queued"
+    );
+    assert!(fake.pump(Policy::Deleted) >= 1, "state exists: a result");
+    let listed = v.store.load_condemned().expect("the list loads");
+    assert!(listed.is_some(), "state exists: a list was persisted");
+    // The map moves ahead of the tip: a write the cut has not sealed yet.
+    let e = v.map.get(ChunkNo(0)).expect("get").expect("mapped");
+    let mut txn = v.map.begin_update().expect("update");
+    txn.set(ChunkNo(1), e).expect("set");
+    txn.commit().expect("commit");
+    assert!(
+        v.map.dirty_leaf_count() > 0,
+        "state exists: the map is dirty"
+    );
+    let passes = passes_of(&v);
+    let err = drain(&mut v).expect_err("a drain over a dirty map");
+    assert_eq!(err.kind(), ErrorKind::Invalid, "{err}");
+    assert!(v.segments().contains(&dead), "the file stays");
+    assert!(v.gc.condemned().contains(&obj), "the entry stays listed");
+    assert_eq!(
+        v.store.load_condemned().expect("the list loads"),
+        listed,
+        "the persisted list is what it was"
+    );
+    assert_eq!(passes_of(&v), passes, "no pass ran");
+    // The cut seals the map; the next drain applies the waiting result.
+    v.commit().expect("the cut");
+    assert_eq!(
+        v.map.dirty_leaf_count(),
+        0,
+        "state exists: the cut sealed it"
+    );
+    drain(&mut v).expect("a drain over the sealed map");
+    assert!(!v.segments().contains(&dead), "the file of {key} is gone");
+    assert!(!v.gc.condemned().contains(&obj), "the entry left the list");
+}
+
 #[test]
 fn ambiguous_and_unsent_leave_the_object_listed_and_the_file_in_place() {
     let (mut v, fake) = remote_vol(4);
@@ -451,6 +600,9 @@ fn remote_first_then_local_at_every_collector_point() {
     for point in lunix_gc::remote::CRASH_POINTS {
         if *point == "gc.remote.after_forget" {
             continue; // the tier prep's point: tests/reap_half.rs and run F
+        }
+        if point.starts_with("gc.remote.repair.") {
+            continue; // a plain delete never reaches them: remote_crash.rs
         }
         let (mut v, fake) = remote_vol(4);
         let _ = dead_segment(&mut v);
@@ -998,6 +1150,24 @@ impl lunix_gc::remote::ports::RemoteHalf for Marked {
     fn forget_scanned(&self, o: ObjectRef) {
         self.inner.forget_scanned(o);
     }
+    fn repair(
+        &self,
+        obj: lunix_gc::ObjectRef,
+        gen: lunix_gc::remote::ports::Gen,
+        not_before: std::time::Duration,
+    ) -> lunix_gc::remote::ports::RepairAnswer {
+        self.inner.repair(obj, gen, not_before)
+    }
+    fn head_object(
+        &self,
+        obj: lunix_gc::ObjectRef,
+        not_before: std::time::Duration,
+    ) -> lunix_gc::remote::ports::ObjHead {
+        self.inner.head_object(obj, not_before)
+    }
+    fn repair_floor(&self) -> std::time::Duration {
+        self.inner.repair_floor()
+    }
     fn stats(&self) -> lunix_gc::remote::ports::RemoteStats {
         self.inner.stats()
     }
@@ -1047,7 +1217,11 @@ fn an_uncondemn_that_leaves_the_tier_mark_is_counted() {
 }
 
 /// M1 scenario 2, O10: an abort and a restarted pass in one call do not
-/// submit the key a second time, and its real result is finished, not dropped.
+/// submit the key a second time. Its real result is not dropped (S4, M17 A1):
+/// the DELETE landed but the verdict was withdrawn, so the local file stays as
+/// the last copy; a later fresh `Delete` verdict sends the key again, the
+/// bucket answers 404 (`AlreadyGone`) and only then does the local half
+/// finish.
 #[test]
 fn a_cancelled_key_is_not_resubmitted_before_its_result_is_drained() {
     let (mut v, fake) = remote_vol(4);
@@ -1064,8 +1238,23 @@ fn a_cancelled_key_is_not_resubmitted_before_its_result_is_drained() {
     fake.pump(Policy::Deleted);
     v.step().expect("stage C");
     assert!(
+        !fake.unlinked().contains(&dead.raw()),
+        "a landed key whose verdict was withdrawn keeps its local copy"
+    );
+    assert!(
+        v.segments().contains(&dead) && v.gc.condemned().contains(&ObjectRef::Segment(dead)),
+        "the file and the entry stay"
+    );
+    // A fresh `Delete` verdict sends the key again; the bucket has no copy.
+    assert!(
+        until(&mut v, 8, |_| fake.queued().contains(&key)),
+        "decided Delete again and sent again"
+    );
+    fake.pump(Policy::AlreadyGone);
+    v.step().expect("stage C");
+    assert!(
         fake.unlinked().contains(&dead.raw()),
-        "the real result was finished"
+        "the local half finishes after the 404"
     );
     assert!(!v.gc.condemned().contains(&ObjectRef::Segment(dead)));
 }
@@ -1694,6 +1883,24 @@ mod spy_forward {
         }
         fn forget_scanned(&self, o: ObjectRef) {
             self.inner.forget_scanned(o);
+        }
+        fn repair(
+            &self,
+            obj: lunix_gc::ObjectRef,
+            gen: lunix_gc::remote::ports::Gen,
+            not_before: std::time::Duration,
+        ) -> lunix_gc::remote::ports::RepairAnswer {
+            self.inner.repair(obj, gen, not_before)
+        }
+        fn head_object(
+            &self,
+            obj: lunix_gc::ObjectRef,
+            not_before: std::time::Duration,
+        ) -> lunix_gc::remote::ports::ObjHead {
+            self.inner.head_object(obj, not_before)
+        }
+        fn repair_floor(&self) -> std::time::Duration {
+            self.inner.repair_floor()
         }
         fn stats(&self) -> RemoteStats {
             self.inner.stats()

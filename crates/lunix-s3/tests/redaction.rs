@@ -170,7 +170,7 @@ async fn every_method(be: &AsyncBackend, strings: &mut Vec<String>) {
             .map(|_| String::new()),
     );
     push(be.delete(&key, &fence()).await.map(|_| String::new()));
-    let big = 40usize << 20;
+    let big = 20usize << 20;
     push(
         be.put_large(
             &key,
@@ -185,6 +185,8 @@ async fn every_method(be: &AsyncBackend, strings: &mut Vec<String>) {
 #[tokio::test(start_paused = true)]
 async fn no_credentials_in_any_error_string() {
     let cfg = BackendConfig {
+        // A 20 MiB put_large (at most 32 MiB) must go multipart.
+        multipart_threshold: 16 << 20,
         call_cap: Duration::from_secs(3),
         ..BackendConfig::default()
     };

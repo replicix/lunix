@@ -123,9 +123,11 @@
 
 /// The crash points of the remote half, in the order a delete reaches them
 /// (design 12). `gc.remote.after_forget` is hit by the tier prep in
-/// `lunix-sync` (`reap::half`); the others by the collector. A separate list
-/// from [`crate::CRASH_POINTS`]: a collector without a half never reaches
-/// them.
+/// `lunix-sync` (`reap::half`); the others by the collector. The last two are
+/// the repair of a referenced object whose DELETE may have landed (M17 A1):
+/// before the entry leaves the list, and after the list is stored without it.
+/// A separate list from [`crate::CRASH_POINTS`]: a collector without a half
+/// never reaches them.
 pub const CRASH_POINTS: &[&str] = &[
     "gc.remote.after_condemn",
     "gc.remote.before_delete_batch",
@@ -133,6 +135,8 @@ pub const CRASH_POINTS: &[&str] = &[
     "gc.remote.after_delete_batch",
     "gc.remote.commit_delete.after",
     "gc.remote.after_evidence_put",
+    "gc.remote.repair.before_unlist",
+    "gc.remote.repair.after_unlist",
 ];
 
 pub mod commit_store;

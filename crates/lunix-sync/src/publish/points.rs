@@ -14,4 +14,7 @@ pub const POINTS: &[&str] = &[
     "sync.account.after_floor",
     "sync.account.after_hint",
     "sync.evidence.after_put",
+    "sync.repair.before_put",
+    "sync.repair.after_put",
+    "sync.repair.after_head",
 ];

@@ -11,8 +11,12 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use lunix_format::{CryptoMode, Epoch};
+use lunix_gc::condemned::{CondemnedEntry, CondemnedList};
+use lunix_gc::ObjectRef;
 use lunix_iface::gc::DeleteFence;
+use lunix_iface::store::{CondemnedState, GcStateStore};
 use lunix_sync::publish::{Distrusted, Drained, ObjRef, PublishState};
+use lunix_testkit::MemStore;
 use publish_common::*;
 
 /// The probe of the tests: the objects the test names.
@@ -226,4 +230,96 @@ fn an_entry_with_no_objects_does_not_call_the_probe() {
         0,
         "no call with an empty object list"
     );
+}
+
+/// The daemon's probe, over the volume's stored condemned list: an object the
+/// collector listed is distrusted (the same read as `TierDistrust` in
+/// `lunixd`, over the same record).
+struct ListProbe(MemStore);
+
+impl Distrusted for ListProbe {
+    fn distrusted(&self, objs: &[ObjRef]) -> HashSet<ObjRef> {
+        let listed: HashSet<ObjectRef> = match self.0.condemned_state().expect("state") {
+            CondemnedState::List(file) => CondemnedList::from_file(&file)
+                .expect("a decodable list")
+                .entries
+                .keys()
+                .copied()
+                .collect(),
+            CondemnedState::Absent => HashSet::new(),
+            CondemnedState::Invalid => panic!("the list the test wrote is not invalid"),
+        };
+        objs.iter()
+            .copied()
+            .filter(|o| match o {
+                ObjRef::IndexRun(r) => listed.contains(&ObjectRef::Run(*r)),
+                ObjRef::Segment(s) => listed.contains(&ObjectRef::Segment(*s)),
+                ObjRef::MapPack(p) => listed.contains(&ObjectRef::Pack(*p)),
+                ObjRef::Evidence(_) => false,
+            })
+            .collect()
+    }
+}
+
+fn store_list(store: &MemStore, objs: &[ObjectRef]) {
+    let mut list = CondemnedList::default();
+    for o in objs {
+        list.entries.insert(
+            *o,
+            CondemnedEntry {
+                condemned_at: lunix_format::TimeMs(1),
+                bytes: 1,
+            },
+        );
+    }
+    store
+        .store_condemned(&list.to_file().expect("encodes"))
+        .expect("the list is stored");
+}
+
+/// S2 of the final reviews: the distrust follows the collector's record. The
+/// collector found the run referenced after its DELETE landed (the integrity
+/// event): the entry stays on the stored list, and the next FULL that names the
+/// run PUTs it first. When the collector's repair ends the entry (it unlists),
+/// the object is no longer distrusted.
+#[test]
+fn distrust_follows_a_collector_integrity_event() {
+    let mut w = World::new(CryptoMode::Integrity, 16_384);
+    let (_flags, obj) = opened(&mut w);
+    let ObjRef::IndexRun(run) = obj else {
+        panic!("the base FULL's object is a run");
+    };
+    let probe = Arc::new(ListProbe(w.store.clone()));
+    w.publisher()
+        .set_distrusted(probe.clone())
+        .expect("the probe is installed while idle");
+    assert!(
+        probe.distrusted(&[obj]).is_empty(),
+        "nothing is listed: nothing is distrusted"
+    );
+    // The collector's record after the event: the entry stays listed, and the
+    // DELETE had landed.
+    store_list(&w.store, &[ObjectRef::Run(run)]);
+    delete_on_bucket(&w, obj);
+    assert_eq!(probe.distrusted(&[obj]), HashSet::from([obj]));
+    let pre = w.bucket_keys();
+    go_live(&w);
+
+    let full = w.feed(Feed {
+        new_run: false,
+        ..Feed::default()
+    });
+    w.wait_published(full.0);
+    let key = obj.key().expect("key");
+    assert!(w.names(full.0).contains(&key), "the FULL names the run");
+    assert!(
+        w.bucket_keys().contains(&key),
+        "the listed run was put back before the FULL named it"
+    );
+    w.assert_chains_equal();
+    w.check_order_n(&pre, 1);
+
+    // The repair is over: the collector unlists, and the distrust ends.
+    store_list(&w.store, &[]);
+    assert!(probe.distrusted(&[obj]).is_empty());
 }

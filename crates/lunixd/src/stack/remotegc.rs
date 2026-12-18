@@ -42,12 +42,16 @@ use lunix_gc::remote::config::{
 };
 use lunix_gc::remote::epoch::OpenFloor;
 use lunix_gc::remote::packs::{RemotePacks, ScannedPacks};
-use lunix_gc::remote::ports::RemoteHalf;
+use lunix_gc::remote::ports::{Gen, RemoteHalf, RepairAnswer};
 use lunix_iface::clock::Clock;
 use lunix_iface::crypto::CommitCodec;
-use lunix_iface::gc::{DeleteFence, DeleteReport, RemoteDeleter, RemoteKey};
+use lunix_iface::ctl::BucketCompare;
+use lunix_iface::gc::{DeleteFence, DeleteReport, RemoteDeleter, RemoteKey, RemoteObjects};
 use lunix_iface::index::{ChunkIndex, IndexMode};
-use lunix_iface::store::{CommitStore, PackStore, PinSource, VolumeDir};
+use lunix_iface::store::{
+    CommitStore, CondemnedState, GcStateStore, PackRead, PackStore, PinSource, SegmentStore,
+    VolumeDir,
+};
 use lunix_iface::sync::AuthorityState;
 use lunix_iface::Error;
 use lunix_s3::Backend;
@@ -60,13 +64,13 @@ use lunix_sync::reap::half::{
     ReaperSender, SourceWorker, TierLocal, TierPrep,
 };
 use lunix_sync::reap::kinds::BucketKinds;
-use lunix_sync::reap::scan::{BucketReader, ScanStamp, Scanner};
+use lunix_sync::reap::scan::{BucketReader, ObjectInventory, ScanStamp, Scanner};
 use lunix_sync::reap::switch::{GcPorts, MarkProbe, RemoteSet, SwitchHalf};
 use lunix_sync::reap::window::PublishRoots;
 use lunix_sync::reap::{NoPoints, Reaper};
 
 use super::detach::{bounded_join, RemoteShared, StepEnd, StopStage};
-use super::status::{summarise, DeskGuard, EventSink, ScanDesk, StatusCell, Workers};
+use super::status::{summarise, CompareDesk, DeskGuard, EventSink, ScanDesk, StatusCell, Workers};
 use super::{invalid, StackError, VolumeStack};
 use crate::lock;
 
@@ -131,6 +135,11 @@ pub struct HalfHooks {
     #[cfg(feature = "testsupport")]
     #[allow(clippy::type_complexity, reason = "a test callback")]
     pub trace: Option<Arc<dyn Fn(&'static str, bool) + Send + Sync>>,
+    /// Called at the crash points of the clearing pass (`gc.lost.before_clear`,
+    /// `gc.lost.after_clear`); `true` stops the driver there, as a kill would.
+    #[cfg(feature = "testsupport")]
+    #[allow(clippy::type_complexity, reason = "a test callback")]
+    pub lost_stop: Option<Arc<dyn Fn(&'static str) -> bool + Send + Sync>>,
     /// Wraps the half the driver builds (a test parks an admit inside it).
     #[cfg(feature = "testsupport")]
     #[allow(clippy::type_complexity, reason = "a test callback")]
@@ -250,7 +259,7 @@ const SLICE: Duration = Duration::from_millis(50);
 
 /// The pause after `failures` failures in a row: `base` doubled each time,
 /// never above [`MAX_BACKOFF`].
-fn backoff(base: Duration, failures: u32) -> Duration {
+pub(super) fn backoff(base: Duration, failures: u32) -> Duration {
     let doubled = base.saturating_mul(1u32.checked_shl(failures.min(16)).unwrap_or(u32::MAX));
     doubled.min(MAX_BACKOFF)
 }
@@ -284,10 +293,21 @@ struct Ctx {
     poll: Duration,
     hooks: HalfHooks,
     voldir: std::path::PathBuf,
+    /// The publisher's repair port: a referenced object whose DELETE may have
+    /// landed is put back from its local copy through it.
+    repair: Option<Arc<dyn lunix_gc::remote::ports::RepairSink>>,
+    /// The remote grace floor of this attach (the one shared function of
+    /// `config`): the least wait before a repair sends anything.
+    repair_floor: Duration,
     reapers: Arc<Mutex<Vec<Arc<Reaper>>>>,
     /// The reaper's stop is registered (once per tenure, before the first
     /// reaper starts).
     reaper_stop: std::sync::atomic::AtomicBool,
+    /// What the compare asked of the publisher, by object: the generation of
+    /// the last ask (to withdraw an ask that is no longer missing) and how
+    /// often a `Done` of that object was contradicted by the pass's own HEAD
+    /// (the object's next generation counts down from `COMPARE_GEN` by it).
+    compare_asked: Mutex<std::collections::BTreeMap<ObjectRef, Ask>>,
     /// The warmer's stop is registered (once per tenure).
     warmer_stop: std::sync::atomic::AtomicBool,
     warmer: Arc<Mutex<Option<Warmer>>>,
@@ -296,6 +316,8 @@ struct Ctx {
     status: Arc<StatusCell>,
     /// Where `gc --remote-scan` leaves its request.
     desk: Arc<ScanDesk>,
+    /// Where `gc --bucket-compare` leaves its request.
+    compare_desk: Arc<CompareDesk>,
     /// The audit event lines.
     events: Arc<dyn EventSink>,
     /// The last refresh of the status cell (real time).
@@ -359,6 +381,10 @@ impl Ctx {
             (None, Ok(Some(at))) => Some(self.clock.now().0.saturating_sub(at.0)),
             (None, Ok(None) | Err(_)) => None,
         };
+        if let Some(ev) = self.shared.evictor() {
+            self.status.set_unproven(ev.evidence_stats().unproven);
+        }
+        self.status.set_list_lost(self.shared.list_lost());
         self.status.set_counters(
             self.half.stats(),
             self.shared.publish_status().as_ref(),
@@ -694,6 +720,10 @@ fn build_set(c: &Ctx, scanner: &Arc<Scanner>, r: &Roots) -> Result<RemoteSet, St
         Arc::clone(scanner),
     ));
     let dir: Arc<dyn VolumeDir> = Arc::new(c.store.clone());
+    // The reaper stamps each settle on the authority's clock and the collector
+    // reads the not-before time on the view's clock: one base, or a settle
+    // time would silently move the not-before time earlier (P3).
+    one_clock(c.auth.clock(), &c.clock)?;
     // The stop is registered before the first reaper thread starts.
     register_reaper_stop(c)?;
     let reaper = Arc::new(
@@ -740,6 +770,8 @@ fn build_set(c: &Ctx, scanner: &Arc<Scanner>, r: &Roots) -> Result<RemoteSet, St
             .map_err(failed("kinds"))?,
         ),
         source: Arc::new(SourceWorker::start(seams).map_err(failed("source"))?),
+        repair: c.repair.clone(),
+        repair_floor: c.repair_floor,
     };
     let half = build_half(&*c.index, wiring).map_err(|e| {
         Stop::Failed(
@@ -976,6 +1008,7 @@ fn tenure(c: &Ctx, p: &mut Progress) -> Result<Live, Stop> {
     c.half
         .arm(set)
         .map_err(|e| Stop::Failed("arm", Error::Io(std::io::Error::other(e.to_string()))))?;
+    c.shared.note_armed();
     tracing::info!(volume = %c.name, "the remote half is armed");
     c.events.event(
         "remote_half_armed",
@@ -1211,7 +1244,10 @@ fn prune_evidence(c: &Ctx, scanner: &Scanner) -> bool {
 
 fn run(c: &Ctx) {
     // Whatever ends this function answers a waiting `gc --remote-scan`.
-    let _desk = DeskGuard(Arc::clone(&c.desk));
+    let _desk = DeskGuard(Arc::clone(&c.desk), Arc::clone(&c.compare_desk));
+    // The not-before anchor of the compare: this driver's start (re-derived at
+    // every start, so a kill mid-wait restarts the clock and never shortens it).
+    let started = c.clock.monotonic();
     // Tried again, after a growing pause, until it stands or the driver is
     // stopped. What a try finished is kept for the next one.
     let mut progress = Progress::default();
@@ -1240,6 +1276,12 @@ fn run(c: &Ctx) {
     // The evidence prune runs after each scan, the tenure's included, and goes
     // on at every poll while it makes progress.
     let mut prune_due = true;
+    // The clearing pass: due while the marker stands, paced by the same
+    // doubling pause as the other retries.
+    let mut lost_next: Option<Instant> = None;
+    let mut lost_tries = 0u32;
+    // `RemoteStats::unlisted` at the last poll.
+    let mut seen_unlisted = 0u64;
     // The tenure came up through `warm`, so the index is `Complete`, and the
     // count of listed runs with no local file was taken by the tenure's scan
     // (`run_scan`) with a whole index. Nothing returns an index to lazy within
@@ -1294,6 +1336,61 @@ fn run(c: &Ctx) {
                 }
                 Err(Stop::Cancelled) => return,
                 Err(Stop::Failed(_, e)) => c.desk.finish(Err(e.to_string())),
+            }
+        }
+        // The pause of the clearing pass starts over when the operator asks for
+        // a compare, and when a collector pass unlists an entry (the proof the
+        // clearing pass waits for may just have arrived). Without it the
+        // pause would have doubled to its cap while the collector worked.
+        let mut restart = false;
+        if c.compare_desk.take() {
+            restart = true;
+            // `gc --bucket-compare`: the same compare as the clearing pass.
+            match compare(c, started, true) {
+                Ok(r) => c.compare_desk.finish(Ok(r)),
+                Err(Stop::Cancelled) => return,
+                Err(Stop::Failed(_, e)) => c.compare_desk.finish(Err(e.to_string())),
+            }
+        }
+        let unlisted = c.half.stats().unlisted;
+        if unlisted > seen_unlisted {
+            restart = true;
+        }
+        seen_unlisted = unlisted;
+        if restart {
+            lost_tries = 0;
+            lost_next = None;
+        }
+        if c.shared.list_lost() && lost_next.is_none_or(|at| Instant::now() >= at) {
+            match compare(c, started, true) {
+                Ok(r) if r.cleared || !r.list_lost => {
+                    lost_tries = 0;
+                    lost_next = None;
+                }
+                Ok(r) => match r.not_before_ms {
+                    // Before the not-before time nothing can be repaired or
+                    // cleared: the next pass is the one just after it, and
+                    // the pause does not grow while the time runs. The
+                    // compare returns `Some` only for a positive time left,
+                    // so this never polls a full LIST every `poll`.
+                    Some(ms) => {
+                        let wait = Duration::from_millis(ms);
+                        lost_next = Instant::now().checked_add(wait.saturating_add(c.poll));
+                    }
+                    // The pause doubles from `poll` up to MAX_BACKOFF.
+                    None => {
+                        lost_tries = lost_tries.saturating_add(1);
+                        lost_next = Instant::now().checked_add(backoff(c.poll, lost_tries));
+                    }
+                },
+                Err(Stop::Cancelled) => return,
+                Err(Stop::Failed(step, e)) => {
+                    if lost_tries == 0 {
+                        tracing::warn!(volume = %c.name, step, error = %e, "the clearing pass failed; tried again after a growing pause");
+                    }
+                    lost_tries = lost_tries.saturating_add(1);
+                    lost_next = Instant::now().checked_add(backoff(c.poll, lost_tries));
+                }
             }
         }
         let waiting = scan_retry_at.is_some_and(|at| Instant::now() < at) || scanned_unstamped(c);
@@ -1365,6 +1462,22 @@ fn run(c: &Ctx) {
     }
 }
 
+/// The reaper's settle stamps and the collector's `GcView` must read one
+/// clock object (P3); a half built over two would compare times of different
+/// bases. Refused, fail closed.
+fn one_clock(reaper: &Arc<dyn Clock>, view: &Arc<dyn Clock>) -> Result<(), Stop> {
+    if Arc::ptr_eq(reaper, view) {
+        Ok(())
+    } else {
+        Err(Stop::Failed(
+            "reaper",
+            Error::Io(std::io::Error::other(
+                "the reaper and the collector's view read different clocks",
+            )),
+        ))
+    }
+}
+
 /// A test asked for a rebuild (the next poll finds a worker gone).
 fn forced_rebuild(c: &Ctx) -> bool {
     #[cfg(feature = "testsupport")]
@@ -1374,6 +1487,505 @@ fn forced_rebuild(c: &Ctx) -> bool {
     #[cfg(not(feature = "testsupport"))]
     let _ = c;
     false
+}
+
+// ------------------------------------------------- the compare (M17 A2)
+
+/// The repair generation the compare asks under. The collector asks for the
+/// entries of its own list and the compare skips those, so the two never ask
+/// for one object.
+const COMPARE_GEN: Gen = Gen(u64::MAX);
+
+/// The generation the compare asks under for an object whose `Done` was
+/// contradicted by the pass's own HEAD `bumps` times (M1 b). A new generation
+/// makes the publisher start the repair afresh, so a cached answer of an
+/// earlier loss of the same key is never read as the proof. Per object: one
+/// contradicted `Done` restarts that object's repair only.
+fn compare_gen(bumps: u64) -> Gen {
+    Gen(COMPARE_GEN.0.saturating_sub(bumps))
+}
+
+/// What the compare keeps of one object it asked the publisher for.
+#[derive(Clone, Copy, Debug, Default)]
+struct Ask {
+    /// The generation of the last ask.
+    gen: Option<Gen>,
+    /// How often a `Done` for it was contradicted by a pass's own HEAD.
+    bumps: u64,
+}
+
+/// What the compare knows of one local sealed object.
+#[derive(Clone, Copy, Debug)]
+struct Local {
+    obj: ObjectRef,
+    id: lunix_format::ObjId,
+    size: u64,
+}
+
+impl Local {
+    fn key(&self) -> Result<RemoteKey, Error> {
+        let name = match self.obj {
+            ObjectRef::Segment(i) => lunix_format::paths::segment(i),
+            ObjectRef::Pack(i) => lunix_format::paths::map_pack(i),
+            ObjectRef::Run(i) => lunix_format::paths::index_run(i),
+            ObjectRef::Commit(_) => {
+                return Err(Error::Invalid {
+                    why: "a commit is not a sealed object of the compare",
+                })
+            }
+        };
+        RemoteKey::new(name)
+    }
+
+    fn listed_size(&self, inv: &ObjectInventory) -> Option<u64> {
+        let map = match self.obj {
+            ObjectRef::Segment(_) => &inv.segments,
+            ObjectRef::Pack(_) => &inv.packs,
+            ObjectRef::Run(_) | ObjectRef::Commit(_) => &inv.runs,
+        };
+        map.get(&self.id).copied()
+    }
+}
+
+/// Every local sealed object: segments and map packs with a local file, and
+/// the index runs of the local index. Nothing is read from an index entry or a
+/// mark: this needs none (M4).
+fn local_objects(c: &Ctx) -> Result<Vec<Local>, Error> {
+    local_objects_of(&c.store, &*c.index)
+}
+
+/// [`local_objects`] over the two stores it reads (a test passes a plain
+/// volume).
+fn local_objects_of(
+    store: &(impl SegmentStore + PackRead),
+    index: &impl ChunkIndex,
+) -> Result<Vec<Local>, Error> {
+    let mut out = Vec::new();
+    for s in SegmentStore::list_local(store)? {
+        out.push(Local {
+            obj: ObjectRef::Segment(s.seg),
+            id: s.seg,
+            size: s.size_bytes,
+        });
+    }
+    for p in PackRead::list_packs(store)? {
+        out.push(Local {
+            obj: ObjectRef::Pack(p.pack),
+            id: p.pack,
+            size: p.size_bytes,
+        });
+    }
+    for r in index.all_runs()? {
+        out.push(Local {
+            obj: ObjectRef::Run(r.id),
+            id: r.id,
+            size: r.size_bytes,
+        });
+    }
+    Ok(out)
+}
+
+/// The objects a standing list entry covers: the collector owns them (its own
+/// HEAD, repair and DELETE rules). A list that cannot be used covers nothing:
+/// the compare then asks for more proof, never less.
+fn listed_objects(c: &Ctx) -> Result<std::collections::BTreeSet<ObjectRef>, Error> {
+    Ok(match c.store.condemned_state()? {
+        CondemnedState::Absent | CondemnedState::Invalid => Default::default(),
+        CondemnedState::List(f) => lunix_gc::CondemnedList::from_file(&f)
+            .map(|l| l.entries.keys().copied().collect())
+            .unwrap_or_default(),
+    })
+}
+
+impl Ctx {
+    /// A crash point of the clearing pass: the process crash point and the
+    /// test stop. `Err` stops the driver as a kill would.
+    fn lost_point(&self, name: &'static str) -> Result<(), Stop> {
+        #[cfg(feature = "testsupport")]
+        if let Some(h) = &self.hooks.lost_stop {
+            if h(name) {
+                self.cancel.stop();
+                return Err(Stop::Cancelled);
+            }
+        }
+        let _ = name;
+        Ok(())
+    }
+}
+
+/// What the compare knows besides the local objects: the LIST, the standing
+/// list, the objects above the published tip and this tenure's epoch.
+struct Known<'a> {
+    inv: &'a ObjectInventory,
+    listed: &'a std::collections::BTreeSet<ObjectRef>,
+    above: &'a std::collections::BTreeSet<ObjectRef>,
+    epoch: u64,
+}
+
+/// The classification of the compare, for each local sealed object: on the
+/// bucket at the local size (the LIST, else a HEAD), awaiting first
+/// publication (of this tenure's epoch, or named only by a commit above the
+/// published tip), or not accounted for. A LIST absence is confirmed by a HEAD
+/// first (a listing can lag). Only a HEAD that says absent or another size
+/// makes an object `missing` (the publisher is asked); an object a standing
+/// list entry covers that the bucket lacks is the collector's to resolve, so
+/// it blocks the clear and is never asked of the publisher (M1 a: a claim is
+/// not proof, the entry covers nothing the bucket does not show). A HEAD error
+/// concludes nothing and leaves the object unaccounted. Counts go to `out`;
+/// `stopped` is looked at between HEADs.
+fn account(
+    local: &[Local],
+    known: &Known<'_>,
+    head: &dyn Fn(&Local) -> Result<Option<u64>, Error>,
+    stopped: &dyn Fn() -> bool,
+    volume: &str,
+    out: &mut BucketCompare,
+) -> Vec<Local> {
+    let mut absent: Vec<Local> = Vec::new();
+    for o in local {
+        if o.listed_size(known.inv) == Some(o.size) {
+            out.on_bucket += 1;
+        } else if o.id.epoch() == known.epoch || known.above.contains(&o.obj) {
+            out.this_tenure += 1;
+        } else {
+            absent.push(*o);
+        }
+    }
+    let mut missing: Vec<Local> = Vec::new();
+    for o in absent {
+        if stopped() {
+            // The driver is stopping: nothing more is concluded.
+            out.unaccounted += 1;
+            continue;
+        }
+        match head(&o) {
+            Ok(Some(n)) if n == o.size => out.on_bucket += 1,
+            // Absent, or another size under the id; the collector owns a
+            // listed one.
+            Ok(_) if known.listed.contains(&o.obj) => {
+                out.listed += 1;
+                out.unaccounted += 1;
+            }
+            Ok(_) => missing.push(o),
+            Err(e) => {
+                tracing::warn!(volume, obj = ?o.obj, error = %e, "the compare's HEAD failed: the object stays unaccounted");
+                out.unaccounted += 1;
+            }
+        }
+    }
+    missing
+}
+
+/// Objects missing from the bucket, confirmed by HEAD, with no marker
+/// standing are an out-of-band loss: the compare writes the marker.
+fn marks_loss(stands: bool, missing: &[Local]) -> bool {
+    !stands && !missing.is_empty()
+}
+
+/// Asks the publisher to put back each segment or map pack of `missing` under
+/// the object's own generation (`asked`); an index run waits for the FULL that
+/// names it again. Every object of `missing` was found absent (or at another
+/// size) by this pass's own HEAD, so a `Done` is an answer of an earlier loss
+/// of the key (the publisher caches it per generation) and is never accounted
+/// here: it counts as still repairing and that object's next ask goes out under
+/// a new generation, so the next pass's LIST or HEAD is the proof (M1 b).
+fn ask_repairs(
+    missing: &[Local],
+    repair: Option<&dyn lunix_gc::remote::ports::RepairSink>,
+    not_before: Duration,
+    asked: &mut std::collections::BTreeMap<ObjectRef, Ask>,
+    out: &mut BucketCompare,
+) {
+    for o in missing {
+        let answer = match (o.obj, repair) {
+            (ObjectRef::Segment(_) | ObjectRef::Pack(_), Some(r)) => {
+                let ask = asked.entry(o.obj).or_default();
+                let gen = compare_gen(ask.bumps);
+                ask.gen = Some(gen);
+                r.repair(o.obj, gen, not_before)
+            }
+            (ObjectRef::Segment(_) | ObjectRef::Pack(_), None) => RepairAnswer::Pending,
+            (ObjectRef::Run(_) | ObjectRef::Commit(_), _) => {
+                out.unaccounted += 1;
+                continue;
+            }
+        };
+        match answer {
+            RepairAnswer::Done => {
+                if let Some(ask) = asked.get_mut(&o.obj) {
+                    ask.bumps = ask.bumps.saturating_add(1);
+                }
+                out.repairing += 1;
+            }
+            RepairAnswer::Pending => out.repairing += 1,
+            RepairAnswer::Lost => out.lost += 1,
+        }
+    }
+}
+
+/// The compare's asks of the publisher that are no longer missing (the object
+/// is on the bucket, listed by the collector, or above the tip) are
+/// withdrawn: a queued repair of a key the collector now owns could otherwise
+/// end in a loss when the key is legitimately deleted on both sides (S3).
+fn withdraw_asks(
+    asked: &mut std::collections::BTreeMap<ObjectRef, Ask>,
+    missing: &[Local],
+    repair: Option<&dyn lunix_gc::remote::ports::RepairSink>,
+) {
+    let still: std::collections::BTreeSet<ObjectRef> = missing.iter().map(|o| o.obj).collect();
+    asked.retain(|obj, ask| {
+        if still.contains(obj) {
+            return true;
+        }
+        if let (Some(r), Some(gen)) = (repair, ask.gen) {
+            r.withdraw(*obj, gen);
+        }
+        false
+    });
+}
+
+/// What a commit names, split by what the name proves.
+///
+/// `introduced`: the commit seals these objects (a FULL's new segments, map
+/// packs and index runs): above the tip they await first publication.
+/// `referenced`: the commit only points at them. `Delta.refs` is "referenced
+/// objects" in the format (on-disk-formats.md 10.4), not "introduced": no
+/// writer of a DELTA exists in v1 and nothing says a ref is a first mention,
+/// so a ref may name a segment an earlier, pruned commit introduced. It
+/// therefore feeds the published side only: the cost of a ref that does
+/// introduce something is a needless HEAD, never a missed repair.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Named {
+    introduced: Vec<ObjectRef>,
+    referenced: Vec<ObjectRef>,
+}
+
+/// Every sealed object a commit names. Exhaustive: a new commit kind or ref
+/// kind must say what it names (a kind that names objects and is missed here
+/// would hide an object that waits for publication, or hand one a HEAD it
+/// does not need). A ref this code cannot place is an error, not a skip: a
+/// name dropped on the published side makes an object look unpublished.
+fn named_objects(commit: &lunix_format::commit::Commit) -> Result<Named, Error> {
+    use lunix_format::commit::{Commit, RefKind};
+    match commit {
+        Commit::Full(f) => Ok(Named {
+            introduced: f
+                .new_segments
+                .iter()
+                .map(|&s| ObjectRef::Segment(s))
+                .chain(f.map_packs.iter().map(|&p| ObjectRef::Pack(p)))
+                .chain(f.map_root.pack.map(ObjectRef::Pack))
+                .chain(f.index_packs.iter().map(|&r| ObjectRef::Run(r)))
+                .collect(),
+            referenced: Vec::new(),
+        }),
+        Commit::Delta(d) => {
+            let mut referenced = Vec::with_capacity(d.refs.len());
+            for r in &d.refs {
+                match r.kind {
+                    RefKind::Segment => {
+                        let id =
+                            lunix_format::ObjId::from_raw(r.id).map_err(|_| Error::Corrupt {
+                                what: "commit",
+                                detail: "a delta names an invalid segment id",
+                            })?;
+                        referenced.push(ObjectRef::Segment(id));
+                    }
+                    RefKind::Journal => {
+                        return Err(Error::Unsupported {
+                            what: "a journal ref in a DELTA",
+                        })
+                    }
+                }
+            }
+            Ok(Named {
+                introduced: Vec::new(),
+                referenced,
+            })
+        }
+        Commit::Epoch(_) | Commit::Config(_) | Commit::Transfer(_) => Ok(Named::default()),
+    }
+}
+
+/// The objects named ONLY by local commits above the published tip: they are
+/// awaiting first publication whatever epoch their ids carry (a backlog, a set
+/// aside orphan of an earlier life that a cut now names). An object a retained
+/// commit at or below the tip also names is not among them: a new root can
+/// keep pointing at a pack or a run an older FULL names, and those are
+/// published (the bucket must show them: LIST or HEAD is the proof, N1). A
+/// commit deleted between the list and the read is below the chain floor.
+/// Only a commit's `introduced` names can be above; a DELTA's refs count as
+/// published whatever its position (see [`Named`]). An undecodable retained
+/// commit fails the whole compare (fail-closed).
+fn above_tip_of(
+    store: &impl CommitStore,
+    codec: &dyn CommitCodec,
+    tip: Option<lunix_format::CommitSeq>,
+) -> Result<std::collections::BTreeSet<ObjectRef>, Error> {
+    let floor = tip.map_or(0, |t| t.0.saturating_add(1));
+    let mut above = std::collections::BTreeSet::new();
+    let mut published = std::collections::BTreeSet::new();
+    for info in CommitStore::list(store)? {
+        let bytes = match CommitStore::get(store, info.seq) {
+            Ok(b) => b,
+            Err(Error::NotFound { .. }) => continue,
+            Err(e) => return Err(e),
+        };
+        let names = named_objects(&codec.open_commit(info.seq, &bytes)?)?;
+        published.extend(names.referenced);
+        if info.seq.0 < floor {
+            published.extend(names.introduced);
+        } else {
+            above.extend(names.introduced);
+        }
+    }
+    above.retain(|o| !published.contains(o));
+    Ok(above)
+}
+
+fn above_tip(
+    c: &Ctx,
+    tip: Option<lunix_format::CommitSeq>,
+) -> Result<std::collections::BTreeSet<ObjectRef>, Error> {
+    above_tip_of(&c.store, &*c.codec, tip)
+}
+
+/// The compare of the local sealed objects with the bucket (design 2.3
+/// "Clearing pass"), run by the driver thread only.
+///
+/// One complete LIST of `segments/`, `map/` and `index/`; no index and no
+/// mark. Every local sealed object must be **accounted for**: on the bucket at
+/// the local size; awaiting first publication (an id of this tenure's epoch:
+/// the publisher uploads it); covered by a standing list entry (the collector
+/// owns it); or put back by the publisher and confirmed. A LIST absence is
+/// confirmed by a HEAD first (a listing can lag). A segment or map pack the
+/// bucket lacks is asked of the publisher (`repair`, under the same authority
+/// checks as the collector's); an index run it lacks waits for the FULL that
+/// names it again. `started + F` (F the shared remote grace floor) is the
+/// not-before time: nothing is repaired or cleared before it.
+///
+/// With the marker standing, every object accounted, the repair queue empty
+/// and the LIST complete, `clear` removes the marker (`gc.lost.before_clear`,
+/// `gc.lost.after_clear`). A compare that finds objects missing with no marker
+/// standing writes the marker (an out-of-band loss, S6): the dedup floor rises
+/// at once, and the evictor, the distrust and the detach answer follow the
+/// marker from the next read on.
+/// Milliseconds left before `not_before`, `None` once it passed. Rounded up: a
+/// remainder under 1 ms is still before the time and must not read as
+/// `Some(0)`, which the clearing pause treats as "wait no time" and would
+/// poll a full LIST on.
+fn not_before_left_ms(not_before: Duration, now: Duration) -> Option<u64> {
+    not_before
+        .checked_sub(now)
+        .filter(|d| !d.is_zero())
+        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX).max(1))
+}
+
+fn compare(c: &Ctx, started: Duration, clear: bool) -> Result<BucketCompare, Stop> {
+    c.check()?;
+    let epoch = AuthorityState::epoch(&c.auth).0;
+    let not_before = started.saturating_add(c.repair_floor);
+    let now = c.clock.monotonic();
+    let mut out = BucketCompare {
+        not_before_ms: not_before_left_ms(not_before, now),
+        ..BucketCompare::default()
+    };
+    // The published tip first: an object a commit above it names is awaiting
+    // publication, and the LIST read after it cannot lack one the tip names.
+    let above = above_tip(c, AuthorityState::authority_tip(&c.auth)).map_err(failed("compare"))?;
+    let reader = BucketReader::new(c.data.clone());
+    let inv = {
+        let (r, cancel) = (reader.clone(), Arc::clone(&c.cancel));
+        sliced(c, "compare-list", move || {
+            r.inventory(&|| cancel.is_stopped())
+        })?
+        .map_err(failed("compare"))?
+    };
+    out.complete = true;
+    let local = local_objects(c).map_err(failed("compare"))?;
+    let listed = listed_objects(c).map_err(failed("compare"))?;
+    out.local = u64::try_from(local.len()).unwrap_or(u64::MAX);
+    // 1-2. what the LIST, the list, the epoch and a HEAD account for. The
+    // HEADs are bucket calls: the whole step runs on a helper.
+    let (counted, missing) = {
+        let (r, volume, inv, local, listed) =
+            (reader.clone(), c.name.clone(), inv, local.clone(), listed);
+        let cancel = Arc::clone(&c.cancel);
+        sliced(c, "compare-head", move || {
+            let mut counted = BucketCompare::default();
+            let missing = account(
+                &local,
+                &Known {
+                    inv: &inv,
+                    listed: &listed,
+                    above: &above,
+                    epoch,
+                },
+                &|o| o.key().and_then(|k| r.head(&k)),
+                &|| cancel.is_stopped(),
+                &volume,
+                &mut counted,
+            );
+            (counted, missing)
+        })?
+    };
+    c.check()?;
+    out.on_bucket = counted.on_bucket;
+    out.this_tenure = counted.this_tenure;
+    out.listed = counted.listed;
+    out.unaccounted = counted.unaccounted;
+    // 3. what the bucket lacks: an out-of-band loss with no marker is the
+    // marker's own trigger.
+    let mut stands = c.store.list_lost().map_err(failed("compare"))?;
+    if marks_loss(stands, &missing) {
+        c.store.mark_list_lost().map_err(failed("compare"))?;
+        c.index
+            .set_dedup_floor_epoch(epoch)
+            .map_err(failed("compare"))?;
+        c.status.set_list_lost(true);
+        stands = true;
+        out.marked = true;
+        tracing::error!(
+            volume = %c.name,
+            missing = missing.len(),
+            "the compare found local objects the bucket lacks: the lost-list marker is written"
+        );
+        c.events.event(
+            "gc_lost_marked",
+            serde_json::json!({"missing": u64::try_from(missing.len()).unwrap_or(u64::MAX)}),
+        );
+    }
+    {
+        let mut asked = lock(&c.compare_asked);
+        withdraw_asks(&mut asked, &missing, c.repair.as_deref());
+        ask_repairs(
+            &missing,
+            c.repair.as_deref(),
+            not_before,
+            &mut asked,
+            &mut out,
+        );
+    }
+    // 4. Clear.
+    let drained = c.half.stats().repairs_pending == 0;
+    let accounted = out.unaccounted == 0 && out.repairing == 0 && out.lost == 0;
+    if clear && stands && accounted && drained && out.not_before_ms.is_none() {
+        c.lost_point("gc.lost.before_clear")?;
+        lunix_iface::crashpoint!("gc.lost.before_clear");
+        c.store.clear_list_lost().map_err(failed("compare"))?;
+        lunix_iface::crashpoint!("gc.lost.after_clear");
+        c.status.set_list_lost(false);
+        out.cleared = true;
+        stands = false;
+        tracing::info!(volume = %c.name, local = out.local, "the lost-list marker is cleared: every local sealed object is accounted for");
+        c.events.event(
+            "gc_lost_cleared",
+            serde_json::json!({"local": out.local, "on_bucket": out.on_bucket}),
+        );
+        c.lost_point("gc.lost.after_clear")?;
+    }
+    out.list_lost = stands;
+    Ok(out)
 }
 
 // ------------------------------------------------------------------- start
@@ -1436,6 +2048,13 @@ pub(super) fn start_remote_gc(
     if half.is_armed() {
         return Err(invalid("the remote half is already armed"));
     }
+    // A repair's put and loss reach the audit log (`gc_repair_put`,
+    // `gc_repair_lost`) through the driver's own sink.
+    if !shared.set_repair_events(Arc::new(crate::audit::RepairAudit(Arc::clone(&s.events)))) {
+        return Err(invalid(
+            "the publisher is not in place: its repairs would not be audited",
+        ));
+    }
     let floor = open_floor(stack)?;
     #[cfg(feature = "testsupport")]
     let confirmed_at = s.confirmed_at.saturating_add(s.hooks.confirm_delay);
@@ -1472,23 +2091,36 @@ pub(super) fn start_remote_gc(
         poll: s.poll,
         hooks: s.hooks,
         voldir: stack.voldir.clone(),
+        repair: Some(shared.repair_sink()),
+        repair_floor: crate::config::gc_remote_grace_floor(
+            remote.data().asynch().config(),
+            shared.authority().config().skew_allowance,
+        ),
         reapers: shared.reaper_list(),
         reaper_stop: std::sync::atomic::AtomicBool::new(false),
+        compare_asked: Mutex::new(std::collections::BTreeMap::new()),
         warmer_stop: std::sync::atomic::AtomicBool::new(false),
         warmer: Arc::new(Mutex::new(None)),
         cancel: Arc::clone(&cancel),
         status: Arc::clone(shared.status()),
         desk: Arc::clone(shared.scan_desk()),
+        compare_desk: Arc::clone(shared.compare_desk()),
         events: s.events,
         refreshed: Mutex::new(None),
         unstamped: Mutex::new(None),
         strays: Arc::clone(&strays),
     });
     let thread_ctx = Arc::clone(&ctx);
+    // Before the thread exists: a detach that comes first must find the half
+    // unarmed and say so (C1).
+    shared.note_driver_started();
     let handle: JoinHandle<()> = std::thread::Builder::new()
         .name(format!("lunixd-remote-{name}"))
         .spawn(move || run(&thread_ctx))
-        .map_err(|e| invalid(format!("the remote driver did not start: {e}")))?;
+        .map_err(|e| {
+            shared.note_armed();
+            invalid(format!("the remote driver did not start: {e}"))
+        })?;
     // Registered in the call that started it. The driver goes first at the
     // stop, so nothing new is armed behind the other stops.
     let handle = Arc::new(Mutex::new(Some(handle)));
@@ -1551,3 +2183,7 @@ pub(super) fn start_remote_gc(
 #[cfg(all(test, feature = "testsupport"))]
 #[path = "remotegc_tests.rs"]
 mod tests;
+
+#[cfg(all(test, feature = "testsupport"))]
+#[path = "clearing_tests.rs"]
+mod clearing_tests;

@@ -530,6 +530,24 @@ pub enum CondemnedState {
     List(Condemned),
 }
 
+impl CondemnedState {
+    /// The one rule for "the record of an earlier DELETE may be gone": the
+    /// marker stands, or the file is unusable, or it is absent on a volume that
+    /// had a backend tenure (a drained list is an empty file the daemon keeps,
+    /// never an absent one). The writer that sets the marker, the engine open
+    /// and `fsck --bucket --local-dir` all ask this. Only the shape of the file
+    /// counts: a listed entry does not.
+    #[must_use]
+    pub fn list_lost(&self, marker: bool, tenure: bool) -> bool {
+        marker
+            || match self {
+                Self::Invalid => true,
+                Self::Absent => tenure,
+                Self::List(_) => false,
+            }
+    }
+}
+
 /// Local GC state (`state/gc/`, `gc/`).
 pub trait GcStateStore: Send + Sync {
     /// The condemned list; `Ok(None)` when absent or undecodable (it is a hint:
@@ -539,21 +557,64 @@ pub trait GcStateStore: Send + Sync {
     /// The condemned list, telling an absent file from one that is there and
     /// cannot be used (cut short, too long, undecodable). A caller on a volume
     /// with a backend must not read the second as the first: a DELETE of an
-    /// earlier life may be what the lost list recorded. The default has only
-    /// [`load_condemned`](Self::load_condemned)'s answer and so cannot tell
-    /// them apart; a store that can overrides it.
+    /// earlier life may be what the lost list recorded. No default body: an
+    /// implementation that forgot it must not compile.
     ///
     /// # Errors
     /// As [`load_condemned`](Self::load_condemned).
-    fn condemned_state(&self) -> Result<CondemnedState> {
-        Ok(match self.load_condemned()? {
-            None => CondemnedState::Absent,
-            Some(list) => CondemnedState::List(list),
-        })
-    }
+    fn condemned_state(&self) -> Result<CondemnedState>;
 
     /// Replaces the condemned list atomically (tmp, fsync, rename, dir fsync).
+    ///
+    /// A store with a durable `state/gc/` writes the lost-list marker
+    /// ([`mark_list_lost`](Self::mark_list_lost)) first when the file it
+    /// replaces is [`CondemnedState::Invalid`], so no caller can overwrite an
+    /// unusable list and lose the knowledge that it was one (M17 A2, S7).
     fn store_condemned(&self, list: &Condemned) -> Result<()>;
+
+    /// True while the lost-list marker (`state/gc/lost`) stands: the
+    /// condemned list of an earlier life may have lost the record of a DELETE
+    /// that landed. Existence is the whole state.
+    ///
+    /// The five marker and tenure methods have **no default body**: a store
+    /// that forgot them must not compile, because a default that answers
+    /// "not lost" would fail open. A double that must never see the call
+    /// panics with a message naming it.
+    ///
+    /// # Errors
+    /// An I/O error other than the marker being absent: the caller fails
+    /// closed (reads it as lost) and never as "not lost".
+    fn list_lost(&self) -> Result<bool>;
+
+    /// Writes the lost-list marker durably (an empty file: tmp, fsync, rename,
+    /// dir fsync). Idempotent.
+    ///
+    /// # Errors
+    /// The write or a sync failed: the marker is not known to stand.
+    fn mark_list_lost(&self) -> Result<()>;
+
+    /// Removes the lost-list marker durably (unlink, dir fsync). Only the
+    /// clearing pass calls it. Idempotent.
+    ///
+    /// # Errors
+    /// The unlink or the sync failed: the marker may still stand.
+    fn clear_list_lost(&self) -> Result<()>;
+
+    /// True when the volume has had a backend tenure (`state/gc/tenure`): an
+    /// absent condemned list is then a list that was lost, not one nothing was
+    /// ever written to. The record is explicit and persistent; nothing is
+    /// inferred from side effects (M17 A2, Q16).
+    ///
+    /// # Errors
+    /// As [`list_lost`](Self::list_lost).
+    fn backend_tenure(&self) -> Result<bool>;
+
+    /// Records the backend tenure durably, **before** the first remote GC
+    /// pass of a tenure can admit a DELETE. Idempotent.
+    ///
+    /// # Errors
+    /// The write or a sync failed: no remote GC pass may run.
+    fn mark_backend_tenure(&self) -> Result<()>;
 
     /// Writes `gc/<pass:016x>`: the pass's JSON `lines` wrapped as the frozen
     /// `{ver: 1, bytes}` body and sealed through the `MetaCodec`. Create-only

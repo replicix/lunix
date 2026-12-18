@@ -780,6 +780,9 @@ impl AttachHost for RealHost<'_> {
         })
     }
 
+    fn offline_failed(&mut self, discarded: &lunix_sync::reconcile::Audit) {
+        self.inner.offline_failed(discarded);
+    }
     fn abandon(&mut self, opened: Opened) {
         lock(&self.inner.events).push("abandon");
         let Opened {
@@ -900,6 +903,9 @@ impl AttachHost for Guarded<'_> {
     }
     fn open(&mut self, auth: &Authority) -> std::result::Result<Opened, ReconcileError> {
         self.inner.open(auth)
+    }
+    fn offline_failed(&mut self, discarded: &lunix_sync::reconcile::Audit) {
+        self.inner.offline_failed(discarded);
     }
     fn abandon(&mut self, opened: Opened) {
         self.inner.abandon(opened);

@@ -6,9 +6,9 @@ use lunix_format::local::FreeFloor;
 use lunix_format::local::OnFull;
 use lunix_iface::ctl::{
     AttachCase, Attached, BackendAdded, BackendRole, BackendRow, BackendRowState, BackendStatus,
-    DetachBody, GcPressure, ImportIndex, IndexState, ModeApplied, ModeKind, RemoteGcStatus,
-    ScanSummary, SpaceBody, SpaceFigures, ThrottleStatus, VolumeCreated, VolumeImported,
-    VolumeMode, VolumeState, VolumeStatusBody, VolumeSummary, VolumeTier,
+    BucketCompare, DetachBody, GcPressure, ImportIndex, IndexState, ModeApplied, ModeKind,
+    RemoteGcStatus, ScanSummary, SpaceBody, SpaceFigures, ThrottleStatus, VolumeCreated,
+    VolumeImported, VolumeMode, VolumeState, VolumeStatusBody, VolumeSummary, VolumeTier,
 };
 use lunix_iface::gc::{GcPassSummary, GcState, GcStatusSnapshot, RefsState};
 use lunix_iface::space::ThrottleState;
@@ -208,6 +208,15 @@ pub fn detached(out: &mut dyn Write, name: &str, o: Option<&DetachBody>) -> io::
             sanitize(reason),
             unpublished_text(*unpublished_bytes)
         ),
+        Some(DetachBody::NotDurable {
+            repairs_pending,
+            list_lost,
+        }) => writeln!(
+            out,
+            "detached {name}; not durable, the lease was not released ({}); keep the local copy; {}",
+            not_durable_why(*repairs_pending, *list_lost),
+            not_durable_steps(&name, *repairs_pending, *list_lost)
+        ),
         Some(DetachBody::Fenced) => {
             writeln!(out, "detached {name}; the lease was fenced by another host")
         }
@@ -215,6 +224,70 @@ pub fn detached(out: &mut dyn Write, name: &str, o: Option<&DetachBody>) -> io::
             writeln!(out, "detached {name}; the lease is held by another host")
         }
     }
+}
+
+/// The causes of a not-durable detach, in words.
+fn not_durable_why(repairs_pending: u64, list_lost: bool) -> String {
+    let mut why = Vec::new();
+    if repairs_pending > 0 {
+        why.push(format!(
+            "{repairs_pending} repairs of referenced bucket objects pending"
+        ));
+    }
+    if list_lost {
+        why.push("the condemned list was lost".to_owned());
+    }
+    if why.is_empty() {
+        why.push("not proven durable".to_owned());
+    }
+    why.join(", ")
+}
+
+/// What the operator does next after a not-durable detach. The detach is over
+/// and the volume is detached, so the first step is an attach; one pass is not
+/// enough (the entry needs its HEAD after the settle time, an asynchronous
+/// repair, an unlist and then a clearing pass), so the step names what to
+/// look at before the next detach.
+fn not_durable_steps(name: &str, repairs_pending: u64, list_lost: bool) -> String {
+    let head = format!(
+        "attach again; the collector repairs on its own passes (`lunix gc {name}` starts one); "
+    );
+    let tail = match (repairs_pending > 0, list_lost) {
+        (true, false) => format!("detach once `lunix status {name}` shows nothing queued under gc repair"),
+        (true, true) => format!(
+            "detach once `lunix gc {name} --bucket-compare` shows the marker cleared and `lunix status {name}` shows nothing queued under gc repair"
+        ),
+        (false, true) => format!(
+            "detach once `lunix gc {name} --bucket-compare` shows the marker cleared (its next-step line says why it stands)"
+        ),
+        (false, false) => format!(
+            "detach again; if it repeats, `lunix gc {name} --bucket-compare` shows what the bucket lacks"
+        ),
+    };
+    head + &tail
+}
+
+/// What a standing marker waits for, from the compare's own figures; the
+/// first cause that holds. `None` when no marker stands.
+fn compare_next_step(r: &BucketCompare, name: &str) -> Option<String> {
+    if !r.list_lost || r.cleared {
+        return None;
+    }
+    Some(if !r.complete {
+        "the LIST did not finish: run the compare again".to_owned()
+    } else if r.lost > 0 {
+        "lost objects have no local copy that verifies (or the bucket holds another size under the same id) and publication has stopped: keep the local copy; waiting does not clear this".to_owned()
+    } else if r.not_before_ms.is_some() {
+        "wait until the not-before time, then run the compare again".to_owned()
+    } else if r.repairing > 0 {
+        "repairs are queued: the publisher puts the objects back; run the compare again once they are confirmed".to_owned()
+    } else if r.listed > 0 {
+        format!("the collector owns the listed objects: attach and `lunix gc {name}` to run a pass, then compare again")
+    } else if r.unaccounted > 0 {
+        "an index run the bucket lacks waits for the next FULL commit that names it: keep the volume attached until one is published, then compare again".to_owned()
+    } else {
+        "every object is accounted for: run the compare once more to clear the marker".to_owned()
+    })
 }
 
 /// True when the detach released the lease, or had none to release.
@@ -576,14 +649,12 @@ fn backend_status(out: &mut dyn Write, b: &BackendStatus) -> io::Result<()> {
         out,
         "bucket trust",
         &format!(
-            "remote state {}, outage exposure {}",
+            "remote state {}",
             if b.remote_trusted {
                 "trusted for deletes"
             } else {
                 "not trusted for deletes"
-            },
-            b.outage_exposure
-                .map_or_else(|| "n/a".to_owned(), format_bytes)
+            }
         ),
     )?;
     if b.set_aside_bytes > 0 {
@@ -659,6 +730,33 @@ fn remote_gc(out: &mut dyn Write, g: &RemoteGcStatus) -> io::Result<()> {
             &format!(
                 "{n} index runs in the bucket have no local file (space no pass of this host frees)"
             ),
+        )?;
+    }
+    if g.repair.queued > 0 || g.repair.done > 0 || g.repair.lost > 0 {
+        kv(
+            out,
+            "gc repair",
+            &format!(
+                "{} queued, {} done, {} lost",
+                g.repair.queued, g.repair.done, g.repair.lost
+            ),
+        )?;
+    }
+    if g.unproven > 0 {
+        kv(
+            out,
+            "evict unproven",
+            &format!(
+                "{} segments absent from the bucket at the local size (kept local)",
+                g.unproven
+            ),
+        )?;
+    }
+    if g.list_lost {
+        kv(
+            out,
+            "gc list lost",
+            "the condemned list was lost: every entry is proven against the bucket first",
         )?;
     }
     if g.kind_read_backoffs > 0 {
@@ -849,6 +947,51 @@ pub fn gc_summary(out: &mut dyn Write, name: &str, g: &GcPassSummary) -> io::Res
         Some(s) => scan_summary(out, s),
         None => Ok(()),
     }
+}
+
+/// `gc --bucket-compare` result.
+pub fn bucket_compare(out: &mut dyn Write, name: &str, r: &BucketCompare) -> io::Result<()> {
+    writeln!(
+        out,
+        "bucket compare for {} ({} local sealed objects):",
+        sanitize(name),
+        r.local
+    )?;
+    kv(out, "complete", if r.complete { "yes" } else { "no" })?;
+    kv(out, "on the bucket", &r.on_bucket.to_string())?;
+    kv(out, "this tenure's", &r.this_tenure.to_string())?;
+    kv(out, "on the list", &r.listed.to_string())?;
+    kv(out, "repairing", &r.repairing.to_string())?;
+    kv(out, "lost", &r.lost.to_string())?;
+    kv(out, "unaccounted", &r.unaccounted.to_string())?;
+    if let Some(ms) = r.not_before_ms {
+        kv(
+            out,
+            "not before",
+            &format!("{} (nothing is repaired or cleared yet)", human_ms(ms)),
+        )?;
+    }
+    if r.marked {
+        kv(
+            out,
+            "marker",
+            "written: objects the bucket lacks were found",
+        )?;
+    } else if r.cleared {
+        kv(
+            out,
+            "marker",
+            "cleared: every local sealed object is accounted for",
+        )?;
+    } else if r.list_lost {
+        kv(out, "marker", "stands")?;
+    } else {
+        kv(out, "marker", "none")?;
+    }
+    if let Some(step) = compare_next_step(r, &sanitize(name)) {
+        kv(out, "next step", &step)?;
+    }
+    Ok(())
 }
 
 /// `gc --status` result.

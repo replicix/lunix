@@ -73,14 +73,19 @@
 //! | `backend.<id>.allow_http` | `false` | allow a plain `http://` endpoint (loopback MinIO) |
 //! | `backend.<id>.env_prefix` | `LUNIX_S3_<ID>` | the environment-variable prefix of the backend's credentials: `<prefix>_ACCESS_KEY_ID`, `_SECRET_ACCESS_KEY`, `_SESSION_TOKEN`. `<ID>` is the id upper-cased, every other character `_`. Two backends may not share a prefix |
 //! | `backend.<id>.profile` | none | the name of a profile of the shared credentials file whose static keys are used when the environment has none |
+//! | `backend.<id>.chain` | `false` | `true` lets the AWS credential chain (its environment, files and instance role) sign when neither the environment nor a profile gives keys. Unset or `false`, a backend with no keys is refused at open, never silently left to the chain; a profile that cannot give keys is always an error |
 //!
 //! The detach bound is `remote_stop_bound_ms + detach_cut_bound_ms +
 //! detach_publish_timeout_ms + 4 * remote_stop_join_ms` (the four joins of the
 //! stop's last phase) plus the 10 s release cap and a 30 s margin (250 s with
 //! the defaults). With a backend configured, `quiesce_timeout_ms` must exceed
 //! `quiesce_publish_ms + 4 * remote_stop_join_ms` plus a 5 s reserve for the
-//! local final commit (30 s with the defaults); what is left is the budget of
-//! the remote stop. The credentials themselves are never keys of
+//! local final commit, one more `remote_stop_join_ms` of headroom for the
+//! remote stop and a 2 s slack for the time between the stages (37 s with the
+//! defaults); what is left is the budget of the remote stop. The same check
+//! runs again at every backend attach. A unit's `TimeoutStopSec` must exceed
+//! `quiesce_timeout_ms` times the number of volumes (the daemon warns at start
+//! and as volumes are added). The credentials themselves are never keys of
 //! this file.
 //!
 //! The band's middle rate `r_mid` is `max(gc_rate, 16 MiB/s)` of each volume
@@ -108,6 +113,11 @@ pub const POST_JOINS: u32 = 4;
 /// What a quiesce reserves for the engine's local final commit, which has no
 /// bound of its own (disk work; the engine watchdog is the backstop).
 pub const QUIESCE_COMMIT: Duration = Duration::from_secs(5);
+/// What a quiesce keeps back from `quiesce_timeout_ms` for the time between
+/// its stages (thread starts, lock waits, logging): the stages' bounds sum to
+/// at most the timeout less this, so a stop that kept every bound still ends
+/// before the watchdog.
+pub const QUIESCE_SLACK: Duration = Duration::from_secs(2);
 /// Slack added to the detach bound for the engine-quiesce watchdog.
 pub const DETACH_MARGIN: Duration = Duration::from_secs(30);
 
@@ -143,6 +153,9 @@ pub struct BackendConf {
     pub env_prefix: Option<String>,
     /// `backend.<id>.profile`.
     pub profile: Option<String>,
+    /// `backend.<id>.chain`: the AWS credential chain may sign when the
+    /// environment and the profile give no keys.
+    pub chain: bool,
 }
 
 impl BackendConf {
@@ -233,9 +246,10 @@ const fn segment_worst_bytes(target: u64) -> u64 {
 }
 
 /// The largest object this host PUTs, the figure the grace floor is built on:
-/// twice the segment target, which [`SEGMENT_WORST_BYTES`] must stay under
-/// (checked at compile time); packs, runs and commits are smaller.
-pub const MAX_PUT_BYTES: u64 = 2 * lunix_store::SEGMENT_TARGET;
+/// the client's own upload bound (one constant, so the floor and the bound
+/// cannot drift), which [`SEGMENT_WORST_BYTES`] must stay under (checked at
+/// compile time); packs, runs and commits are smaller.
+pub use lunix_s3::MAX_PUT_BYTES;
 
 const _: () = assert!(
     SEGMENT_WORST_BYTES <= MAX_PUT_BYTES,
@@ -259,6 +273,24 @@ pub const GC_REMOTE_GRACE_FLOOR: Duration = Duration::from_secs(72);
 /// S2); with the defaults it is [`GC_REMOTE_GRACE_FLOOR`].
 pub fn gc_remote_grace_floor(cfg: &lunix_s3::BackendConfig, skew_allowance: Duration) -> Duration {
     lunix_s3::call_span(cfg, MAX_PUT_BYTES).saturating_add(skew_allowance)
+}
+
+/// The one rule of the remote grace: `grace` must reach `floor`. The config
+/// load asks it with [`GC_REMOTE_GRACE_FLOOR`] (the defaults), the attach with
+/// [`gc_remote_grace_floor`] of the client it built and the volume's lease
+/// allowance; both texts come from here (M17 c, so the two cannot drift).
+///
+/// # Errors
+/// The refusal's text, naming `gc_remote_grace_ms`.
+pub(crate) fn check_remote_grace(grace: Duration, floor: Duration) -> Result<(), String> {
+    if grace < floor {
+        return Err(format!(
+            "gc_remote_grace_ms ({} ms) is below {} ms, the data client's longest PUT plus the clock-skew allowance",
+            grace.as_millis(),
+            floor.as_millis()
+        ));
+    }
+    Ok(())
 }
 
 impl Default for RemoteConfig {
@@ -307,22 +339,6 @@ impl RemoteConfig {
         .into_iter()
         .try_fold(Duration::ZERO, Duration::checked_add)
         .ok_or_else(|| "the detach bounds do not add up to a duration".to_owned())
-    }
-
-    /// What a quiesce spends outside the remote stop: the publish drain, the
-    /// local final commit and every join of `post`.
-    ///
-    /// # Errors
-    /// The sum does not fit a `Duration`.
-    pub fn quiesce_fixed(&self) -> Result<Duration, String> {
-        let joins = self
-            .remote_stop_join
-            .checked_mul(POST_JOINS)
-            .ok_or_else(|| "the quiesce bounds do not add up to a duration".to_owned())?;
-        [self.quiesce_publish, QUIESCE_COMMIT, joins]
-            .into_iter()
-            .try_fold(Duration::ZERO, Duration::checked_add)
-            .ok_or_else(|| "the quiesce bounds do not add up to a duration".to_owned())
     }
 
     /// The engine-quiesce watchdog of a volume: the explicit value, else the
@@ -589,12 +605,7 @@ impl DaemonConfig {
         }
         // At load, not at the first attach: a value the half would refuse (a
         // zero) or one below the floor fails here with its key's name.
-        if self.remote.gc.grace < GC_REMOTE_GRACE_FLOOR {
-            return Err(format!(
-                "gc_remote_grace_ms is below {} ms (the longest PUT of the data client plus the clock-skew allowance)",
-                GC_REMOTE_GRACE_FLOOR.as_millis()
-            ));
-        }
+        check_remote_grace(self.remote.gc.grace, GC_REMOTE_GRACE_FLOOR)?;
         self.remote
             .gc
             .config()
@@ -602,17 +613,11 @@ impl DaemonConfig {
         // A quiesce of a backend volume runs the remote stop, the local final
         // commit, the publish drain and every join of `post` inside
         // `quiesce_timeout_ms`; a sum that does not leave room refuses here
-        // instead of saturating the stop's budget to nothing at SIGTERM.
+        // instead of saturating the stop's budget to nothing at SIGTERM. The
+        // attach asks the same function again (a backend volume needs no key
+        // here).
         if !self.backends.is_empty() {
-            let fixed = self.remote.quiesce_fixed()?;
-            if fixed >= self.quiesce_timeout {
-                return Err(format!(
-                    "quiesce_timeout_ms ({} ms) is not above quiesce_publish_ms + {POST_JOINS} * remote_stop_join_ms + {} ms for the final commit ({} ms)",
-                    self.quiesce_timeout.as_millis(),
-                    QUIESCE_COMMIT.as_millis(),
-                    fixed.as_millis()
-                ));
-            }
+            crate::stack::DetachSettings::from_config(self).check_quiesce_budget()?;
         }
         let bound = self.remote.detach_bound()?;
         if self.remote.engine_timeout.is_some_and(|t| t < bound) {
@@ -975,6 +980,7 @@ impl DaemonConfig {
                 conf.env_prefix = Some(p);
             }
             "profile" => conf.profile = Some(s(v)?),
+            "chain" => conf.chain = b(v)?,
             other => return Err(format!("unknown backend key {other:?}")),
         }
         Ok(())
@@ -1457,6 +1463,23 @@ volume_roots = "/a, /b"
         assert!(c.remote.gc.config().is_ok());
     }
 
+    /// M17 c: the one grace rule. The config load and the attach both ask it
+    /// (a grep test in `tools/tests` pins that neither has a copy), so the
+    /// edge and the text are checked once here.
+    #[test]
+    fn the_remote_grace_rule_refuses_below_the_floor_and_names_the_key() {
+        let floor = Duration::from_secs(72);
+        check_remote_grace(floor, floor).expect("the floor itself");
+        check_remote_grace(floor + Duration::from_millis(1), floor).expect("above the floor");
+        let e = check_remote_grace(floor - Duration::from_millis(1), floor)
+            .expect_err("one millisecond under");
+        assert!(e.contains("gc_remote_grace_ms"), "{e}");
+        assert!(e.contains("71999 ms") && e.contains("72000 ms"), "{e}");
+        // The load goes through it.
+        let e = DaemonConfig::parse("gc_remote_grace_ms = 71999").expect_err("below the floor");
+        assert!(e.why.contains("72000 ms"), "{e:?}");
+    }
+
     /// Carry 53: the evictor's batch is a few MiB at least and the trickle
     /// sleeps one second.
     #[test]
@@ -1540,19 +1563,20 @@ volume_roots = "/a, /b"
     }
 
     /// Final review S2: with a backend configured the quiesce's fixed parts
-    /// (publish drain, local final commit, every join of `post`) must leave
-    /// room inside `quiesce_timeout_ms`; the defaults do.
+    /// (publish drain, local final commit, every join of `post`) and one join
+    /// of headroom for the remote stop must leave room inside
+    /// `quiesce_timeout_ms`; the defaults do.
     #[test]
     fn quiesce_budget_adds_up_at_load() {
-        let d = RemoteConfig::default();
-        // 5 s drain + 5 s final commit + 4 * 5 s joins.
-        assert_eq!(d.quiesce_fixed(), Ok(Duration::from_secs(30)));
         let b = "backend.main.path_style = true\n";
         let c = DaemonConfig::parse(b).expect("the defaults fit");
-        assert!(c.remote.quiesce_fixed().expect("sum") < c.quiesce_timeout);
-        let e = err_of(&format!("{b}quiesce_timeout_ms = 30000"));
+        // 5 s drain + 5 s final commit + 4 * 5 s joins + 5 s headroom + 2 s slack.
+        assert!(crate::stack::DetachSettings::from_config(&c)
+            .check_quiesce_budget()
+            .is_ok());
+        let e = err_of(&format!("{b}quiesce_timeout_ms = 37000"));
         assert!(e.contains("quiesce_timeout_ms"), "{e}");
-        assert!(DaemonConfig::parse(&format!("{b}quiesce_timeout_ms = 30001")).is_ok());
+        assert!(DaemonConfig::parse(&format!("{b}quiesce_timeout_ms = 37001")).is_ok());
         let e = err_of(&format!("{b}remote_stop_join_ms = 9000"));
         assert!(e.contains("quiesce_timeout_ms"), "{e}");
         // No backend: a local-only daemon keeps its short quiesce timeouts.

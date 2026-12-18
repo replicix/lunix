@@ -12,7 +12,7 @@ use lunix_iface::ctl::DetachBody;
 use lunix_iface::gc::RemoteKey;
 use lunix_s3fault::{Calls, Fault, OpKind};
 
-use super::super::attach::tests::{request, world, World};
+use super::super::attach::tests::{request, wait_armed, world, World};
 use super::super::status::NoEvents;
 use super::super::*;
 use super::*;
@@ -37,19 +37,6 @@ fn traced(w: &World) -> (BackendAttach, Trace) {
         t.lock().expect("trace").push((step, armed));
     }));
     (req, trace)
-}
-
-fn wait_armed(a: &BackendAttached) -> Arc<lunix_sync::reap::switch::SwitchHalf> {
-    let half = a.stack.remote.as_ref().expect("remote").shared().half();
-    let t0 = Instant::now();
-    while !half.is_armed() {
-        assert!(
-            t0.elapsed() < Duration::from_secs(60),
-            "the half was never armed"
-        );
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    half
 }
 
 /// The collector's first call adopts a stored half (the test volume has no
@@ -423,6 +410,24 @@ impl RemoteHalf for ParkHalf {
     }
     fn forget_scanned(&self, o: ObjectRef) {
         self.inner.forget_scanned(o);
+    }
+    fn repair(
+        &self,
+        obj: lunix_gc::ObjectRef,
+        gen: lunix_gc::remote::ports::Gen,
+        not_before: std::time::Duration,
+    ) -> lunix_gc::remote::ports::RepairAnswer {
+        self.inner.repair(obj, gen, not_before)
+    }
+    fn head_object(
+        &self,
+        obj: lunix_gc::ObjectRef,
+        not_before: std::time::Duration,
+    ) -> lunix_gc::remote::ports::ObjHead {
+        self.inner.head_object(obj, not_before)
+    }
+    fn repair_floor(&self) -> std::time::Duration {
+        self.inner.repair_floor()
     }
     fn stats(&self) -> RemoteStats {
         let mut s = self.inner.stats();
@@ -1012,15 +1017,13 @@ fn a_detach_during_a_held_inventory_list_is_bounded_and_the_reattach_waits() {
         "the detach waited for the held LIST: {:?}",
         t1.elapsed()
     );
-    // The driver left the call at its first slice, so the stop was idle and
-    // the lease went (what holds the volume is the abandoned helper alone).
+    // The driver left the call at its first slice, so the stop was idle (what
+    // holds the volume is the abandoned helper alone); the half was never
+    // armed, so the lease is left to expire.
     let sh = a.stack.remote.as_ref().expect("remote").shared();
     let body = sh.take_outcome().expect("the detach answered");
-    assert!(
-        !matches!(body, DetachBody::LeftToExpire { .. }),
-        "the stop waited out the held LIST: {body:?}"
-    );
-    assert!(lease_released(&a.stack), "the lease was released");
+    assert_stopped_idle_but_unarmed(&sh, &body, "held LIST");
+    assert!(!lease_released(&a.stack), "an unarmed half released");
     drop(a);
     // The abandoned call still holds a tier clone, so the volume's LOCK is
     // still held: a new attach is refused with the typed `Busy`.
@@ -1149,10 +1152,22 @@ fn the_open_floor_is_the_allocators_and_a_cut_does_not_move_it() {
     );
 }
 
+/// The answer of a detach that came while the driver was still inside a held
+/// bucket call, before it armed the half (C1): the stop itself was idle (it
+/// did not wait the call out, which would read "did not stop idle"), and the
+/// lease is left to expire because the half was never armed.
+fn assert_stopped_idle_but_unarmed(sh: &RemoteShared, body: &DetachBody, what: &str) {
+    assert!(sh.pre_release_idle(), "the stop waited out the {what}");
+    assert!(
+        matches!(body, DetachBody::LeftToExpire { reason, .. } if reason.contains("not armed")),
+        "an unarmed half must not release: {body:?}"
+    );
+}
+
 /// Review m16h S7: a stop of the driver is seen inside a bucket call. The
 /// pass-floor seed is held at the bucket; the detach stops the driver within
-/// its bound and releases (a driver that waits out the call answers "did not
-/// stop idle" and leaves the lease to expire).
+/// its bound (a driver that waits out the call answers "did not stop idle").
+/// The half was never armed, so the lease is left to expire (C1) and says so.
 #[test]
 fn a_detach_during_a_held_bucket_call_still_releases() {
     let w = world("h-cancel", 0);
@@ -1186,11 +1201,8 @@ fn a_detach_during_a_held_bucket_call_still_releases() {
     quiesce_release(&a.stack);
     let sh = a.stack.remote.as_ref().expect("remote").shared();
     let body = sh.take_outcome().expect("the detach answered");
-    assert!(
-        !matches!(body, DetachBody::LeftToExpire { .. }),
-        "the stop waited out the held call: {body:?}"
-    );
-    assert!(lease_released(&a.stack), "the lease was released");
+    assert_stopped_idle_but_unarmed(&sh, &body, "held call");
+    assert!(!lease_released(&a.stack), "an unarmed half released");
     w.host.store().release_all();
 }
 
@@ -1337,6 +1349,24 @@ impl RemoteHalf for StatsHalf {
     }
     fn kinds_closed(&self) -> bool {
         self.kinds_closed
+    }
+    fn repair(
+        &self,
+        obj: lunix_gc::ObjectRef,
+        gen: lunix_gc::remote::ports::Gen,
+        not_before: std::time::Duration,
+    ) -> lunix_gc::remote::ports::RepairAnswer {
+        self.inner.repair(obj, gen, not_before)
+    }
+    fn head_object(
+        &self,
+        obj: lunix_gc::ObjectRef,
+        not_before: std::time::Duration,
+    ) -> lunix_gc::remote::ports::ObjHead {
+        self.inner.head_object(obj, not_before)
+    }
+    fn repair_floor(&self) -> std::time::Duration {
+        self.inner.repair_floor()
     }
     fn stats(&self) -> RemoteStats {
         self.stats
@@ -1972,7 +2002,7 @@ fn the_stop_drain_wait_is_a_quarter_of_the_rest_and_capped() {
 }
 
 /// M2: what the daemon has no source for is absent, not zero: the request
-/// error count and the outage exposure (the RPO age has one, run K: an idle
+/// error count (the RPO age has one, run K: an idle
 /// volume has nothing unpublished); and the figures of a
 /// volume whose driver never ran are not ones that read healthy. The index is
 /// reported from the attach on (here a whole one), with no driver.
@@ -1984,7 +2014,6 @@ fn status_has_no_figure_for_what_it_cannot_know() {
     let a = attach_backend(req).expect("the attach");
     let s = backend_status(&a.stack).expect("status");
     assert_eq!(s.rpo_age_ms, Some(0), "{s:?}");
-    assert_eq!(s.outage_exposure, None, "{s:?}");
     assert_eq!(s.requests.errors, None, "{s:?}");
     assert_eq!(
         s.remote_gc.runs_without_local_file, None,
@@ -2406,11 +2435,133 @@ fn a_detach_joins_the_step_helper_so_the_lock_is_free_at_once() {
     );
     let sh = a.stack.remote.as_ref().expect("remote").shared();
     let body = sh.take_outcome().expect("the detach answered");
-    assert!(
-        matches!(body, DetachBody::Released { .. }),
-        "the stop was idle once the helper ended: {body:?}"
-    );
+    assert_stopped_idle_but_unarmed(&sh, &body, "step helper");
     drop(a);
     probe_volume(&w.tv.voldir, &w.tv.credential())
         .unwrap_or_else(|e| panic!("LOCK is held after the detach answered: {e}"));
+}
+
+/// The file system of a volume, with a look at the bucket's op log at the one
+/// moment `mark_backend_tenure` makes the record durable (the rename onto
+/// `state/gc/tenure`): the count of DELETE requests the bucket had seen then.
+#[derive(Debug)]
+struct TenureFs {
+    bucket: Arc<lunix_s3fault::Bucket>,
+    /// The DELETE requests in the log at each rename onto the record.
+    at_record: Mutex<Vec<usize>>,
+}
+
+impl TenureFs {
+    fn deletes(&self) -> usize {
+        self.bucket
+            .ops()
+            .iter()
+            .filter(|r| matches!(r.kind, OpKind::Delete | OpKind::DeleteBatch))
+            .count()
+    }
+}
+
+impl lunix_store::FsOps for TenureFs {
+    fn fdatasync(&self, file: &std::fs::File) -> std::io::Result<()> {
+        lunix_store::RealFs.fdatasync(file)
+    }
+
+    fn rename(
+        &self,
+        from: &std::path::Path,
+        to: &std::path::Path,
+        noreplace: bool,
+    ) -> std::io::Result<()> {
+        if to.ends_with("state/gc/tenure") {
+            let n = self.deletes();
+            self.at_record.lock().expect("at_record").push(n);
+        }
+        lunix_store::RealFs.rename(from, to, noreplace)
+    }
+
+    fn fsync_dir(&self, dir: &std::path::Path) -> std::io::Result<()> {
+        lunix_store::RealFs.fsync_dir(dir)
+    }
+
+    fn unlink(&self, path: &std::path::Path) -> std::io::Result<()> {
+        lunix_store::RealFs.unlink(path)
+    }
+}
+
+/// R1: the backend tenure is recorded before the bucket sees the first DELETE
+/// of the tenure. The store's file system samples the bucket's op log at the
+/// moment the record becomes durable (inside `mark_backend_tenure`); the count
+/// of DELETEs then is the count before the attach, and the passes that follow
+/// do delete. Mutation: `remote_record_tenure` does nothing (no record: the
+/// sample is never taken).
+#[test]
+fn the_tenure_is_recorded_before_the_first_bucket_delete() {
+    use lunix_iface::gc::GcControl;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use crate::testsupport::KeyKind;
+
+    const CHUNK: u64 = 16 << 10;
+    let clock = Arc::new(lunix_iface::clock::ManualClock::new(lunix_format::TimeMs(
+        1_000_000,
+    )));
+    let stop = AtomicBool::new(false);
+    let mut seen: Option<(usize, usize, usize)> = None;
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            while !stop.load(Ordering::SeqCst) {
+                clock.advance(Duration::from_millis(500));
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        });
+        // Released on a panic too, so the scope can end.
+        struct Stop<'a>(&'a AtomicBool);
+        impl Drop for Stop<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        let _guard = Stop(&stop);
+        let w = super::super::attach::tests::world_data_on("r1-tenure", Some(clock.clone()));
+        let fs = Arc::new(TenureFs {
+            bucket: Arc::clone(w.bucket.bucket()),
+            at_record: Mutex::new(Vec::new()),
+        });
+        let before = fs.deletes();
+        let mut req = request(&w, LeaseMode::Reclaim);
+        req.open.store_fs = Some(fs.clone());
+        let a = attach_backend(req).expect("the attach");
+        let _half = wait_armed(&a);
+        let t0 = Instant::now();
+        let mut round = 0u64;
+        while applied_deletes(&w, KeyKind::Segments) == 0 {
+            assert!(
+                t0.elapsed() < Duration::from_secs(120),
+                "no segment DELETE in the tenure"
+            );
+            let mut d = crate::testsupport::Driver::new(&a.stack).expect("driver");
+            for c in 0..7u64 {
+                let st = d.write(
+                    0,
+                    c * CHUNK,
+                    &crate::testsupport::payload(200 + round * 10 + c, CHUNK as usize),
+                    true,
+                );
+                assert!(st.is_ok(), "write {c}: {st:?}");
+            }
+            drop(d);
+            round += 1;
+            a.stack.engine.commit_now(true).expect("cut");
+            GcControl::run_pass(&*a.stack.engine, false).expect("a pass");
+        }
+        let samples = fs.at_record.lock().expect("at_record").clone();
+        assert_eq!(samples.len(), 1, "the record was made once: {samples:?}");
+        seen = Some((before, samples[0], fs.deletes()));
+    });
+    let (before, at_record, after) = seen.expect("the tenure ran");
+    assert_eq!(
+        at_record, before,
+        "no DELETE reached the bucket before the tenure record"
+    );
+    assert!(after > at_record, "DELETEs followed the record");
 }

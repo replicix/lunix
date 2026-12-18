@@ -204,6 +204,9 @@ pub(crate) struct Inner {
     pub(crate) allow_floor_reset: bool,
     /// The seeded `gc/` pass floor (`GcStateStore::seed_pass_floor`).
     pub(crate) pass_floor: AtomicU64,
+    /// The condemned file this instance replaces was read once (or written by
+    /// it): see `GcStateStore::store_condemned` of `LocalVolume`.
+    pub(crate) list_checked: std::sync::atomic::AtomicBool,
     pub(crate) cache: Mutex<ContainerCache>,
     warnings: Mutex<Warnings>,
     /// Serialises replace-style writes (one shared temp name per file).
@@ -452,6 +455,9 @@ impl LocalVolume {
         for sub in SUBDIRS {
             this.inner.fs.fsync_dir(&dir.join(sub)).map_err(io_err)?;
         }
+        // A `state/` left over from another volume must not vouch for this
+        // one's commits (on-disk-formats §20.2).
+        this.invalidate_config_scan()?;
         publish(
             &this.inner,
             dir,
@@ -535,6 +541,7 @@ impl LocalVolume {
                 max_open_files: opts.max_open_files,
                 allow_floor_reset: opts.allow_floor_reset,
                 pass_floor: AtomicU64::new(0),
+                list_checked: std::sync::atomic::AtomicBool::new(false),
                 cache: Mutex::new(ContainerCache::default()),
                 warnings: Mutex::new(Warnings::default()),
                 replace_lock: Mutex::new(()),

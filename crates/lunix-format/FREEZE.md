@@ -234,3 +234,35 @@ golden changes; `volume.json` keys, bytes and validation (`gc_grace_ms >=
 evidence envelope are unchanged. Maintainer sign-off 2026-11-26 (rule
 change, no layout change), given with the approval of the rule and the
 choice to record it as an ADR-32 amendment plus this entry.
+
+**Local-only markers `state/gc/lost` and `state/gc/tenure` (M17 A2,
+2026-12-15; FZ4 exception).** Two new **empty** local-only files in `state/gc/`,
+never uploaded, whose existence is the whole state (on-disk-formats.md §16,
+§22). `state/gc/lost` says the condemned list of an earlier life may have lost
+the record of a DELETE; `state/gc/tenure` says the volume has had a backend
+tenure, so an absent list is lost and not new. `paths::local::state_gc_lost`
+and `state_gc_tenure` are the only code of the change; the condemned envelope,
+the evidence object and every other byte are as before. Deleting either file by
+hand only reverts to the behaviour of M16. User approval 2026-12-14 for the
+first (the lead's Q1 ruling) and for "other format changes that make A2
+simpler or safer" in the M17 run brief (Lunix is in progress, no
+compatibility).
+
+**Local-only `state/config-scan` (M17 c, 2026-12-18; FZ4 exception).** One new
+local-only file of exactly 40 bytes in `state/` (a big-endian `commit_seq` and
+the object hash of that commit), never uploaded (on-disk-formats.md §20.2,
+§22). It records how far the attach's scan for the newest CONFIG commit has
+proved the history CONFIG-free, so a volume that never had a CONFIG is not
+read from the tip to genesis at every attach. It is trusted only while its
+commit is still present with the recorded hash; any other state scans
+everything. `paths::local::state_config_scan` is the only code in this crate;
+no other byte changes. Deleting the file only costs a full scan. What it
+proves about commits **below** the recorded one: the commit hash binds the
+`parent_hash` chain down to the FULL's `chain_floor` and every engine open
+verifies that chain, but nothing below `chain_floor`, and the scan runs before
+the open; so the store removes the marker (unlink and directory `fsync`)
+before every commit delete, set-aside, put at or below it and every `create`
+over a leftover `state/`. The marker is written only by the open (under
+`LOCK`); the probe reads only. Format change
+without compatibility shim, as the user allowed on 2026-12-14 (Lunix is in
+progress until v1; lead ruling for run c).

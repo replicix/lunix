@@ -2,7 +2,7 @@
 
 use std::io;
 
-use lunix_iface::ctl::{CtlError, ErrorCode};
+use lunix_iface::ctl::{BusyWhy, CtlError, ErrorCode};
 
 /// Exit code: success.
 pub const EXIT_OK: u8 = 0;
@@ -12,6 +12,9 @@ pub const EXIT_GENERIC: u8 = 1;
 pub const EXIT_USAGE: u8 = 2;
 /// Exit code: `detach --release` ended without releasing the lease.
 pub const EXIT_NOT_RELEASED: u8 = 10;
+/// Exit code: a `detach` that finished but left the volume not durable (a
+/// referenced bucket object may be missing, or the condemned list was lost).
+pub const EXIT_NOT_DURABLE: u8 = 12;
 
 /// Why a command failed. Never carries a secret: messages name fields, not
 /// values.
@@ -39,6 +42,10 @@ pub enum CliError {
     /// (exit 10).
     #[error("{0}")]
     NotReleased(String),
+    /// `detach` finished but the volume is not durable: the local copy may be
+    /// the last one of an object the bucket lacks (exit 12).
+    #[error("{0}")]
+    NotDurable(String),
     /// Anything else (exit 1).
     #[error("{0}")]
     Other(String),
@@ -50,6 +57,7 @@ impl CliError {
         match self {
             Self::Usage(_) => EXIT_USAGE,
             Self::NotReleased(_) => EXIT_NOT_RELEASED,
+            Self::NotDurable(_) => EXIT_NOT_DURABLE,
             Self::Daemon(e) => e.code.exit_code(),
             Self::Connect { .. } | Self::Protocol(_) | Self::Other(_) => EXIT_GENERIC,
         }
@@ -62,6 +70,7 @@ impl CliError {
             Self::Daemon(e) => code_name(e.code),
             Self::Usage(_) => "usage",
             Self::NotReleased(_) => "not_released",
+            Self::NotDurable(_) => "not_durable",
             _ => "error",
         }
     }
@@ -87,6 +96,7 @@ pub fn code_name(c: ErrorCode) -> &'static str {
         ErrorCode::NoSpace => "no_space",
         ErrorCode::Invalid => "invalid",
         ErrorCode::Io => "io",
+        ErrorCode::IndexLazy => "index_lazy",
         ErrorCode::Unsupported => "unsupported",
         ErrorCode::BucketUnreachable => "bucket_unreachable",
         ErrorCode::LeaseHeld => "lease_held",
@@ -105,6 +115,19 @@ pub fn sanitize(s: &str) -> String {
     s.chars()
         .map(|c| if c.is_control() { '?' } else { c })
         .collect()
+}
+
+/// The advice a typed `Busy` reason carries, matched on the variant (never on
+/// the message text).
+pub fn busy_hint(e: &CtlError) -> Option<String> {
+    match (&e.code, &e.busy) {
+        (ErrorCode::Busy, Some(BusyWhy::StuckEngine { .. })) => Some(
+            "an engine of an earlier attach attempt is still in use, so the volume stays locked: \
+             attach again shortly; if it stays locked, restart the daemon"
+                .to_owned(),
+        ),
+        _ => None,
+    }
 }
 
 /// A second line of advice for an attach failure, when there is one.
@@ -148,7 +171,7 @@ pub fn attach_hint(code: ErrorCode, name: &str) -> Option<String> {
 mod tests {
     use super::*;
 
-    const WIRE_CODES: [(ErrorCode, &str, u8); 8] = [
+    const WIRE_CODES: [(ErrorCode, &str, u8); 9] = [
         (ErrorCode::Unsupported, "unsupported", 2),
         (ErrorCode::BucketUnreachable, "bucket_unreachable", 8),
         (ErrorCode::LeaseHeld, "lease_held", 9),
@@ -157,6 +180,7 @@ mod tests {
         (ErrorCode::BackendNotConfigured, "backend_not_configured", 2),
         (ErrorCode::ClockSkew, "clock_skew", 2),
         (ErrorCode::StillRunning, "still_running", 11),
+        (ErrorCode::IndexLazy, "index_lazy", 3),
     ];
 
     #[test]
@@ -164,6 +188,26 @@ mod tests {
         let e = CliError::NotReleased("x".into());
         assert_eq!(e.exit_code(), 10);
         assert_eq!(e.class(), "not_released");
+    }
+
+    #[test]
+    fn not_durable_is_exit_12_and_not_the_not_released_code() {
+        let e = CliError::NotDurable("x".into());
+        assert_eq!(e.exit_code(), 12);
+        assert_ne!(e.exit_code(), CliError::NotReleased("x".into()).exit_code());
+        assert_eq!(e.class(), "not_durable");
+    }
+
+    #[test]
+    fn a_stuck_engine_answer_gets_its_hint_from_the_typed_reason() {
+        let typed = CtlError::stuck_engine("whatever the daemon words it as");
+        let hint = busy_hint(&typed).expect("a hint for the typed reason");
+        assert!(hint.contains("attach again"), "{hint}");
+        // The same text without the typed reason says nothing: the CLI does
+        // not read the message.
+        let text_only = CtlError::new(ErrorCode::Busy, typed.message.clone());
+        assert_eq!(busy_hint(&text_only), None);
+        assert_eq!(busy_hint(&CtlError::new(ErrorCode::Io, "x")), None);
     }
 
     #[test]

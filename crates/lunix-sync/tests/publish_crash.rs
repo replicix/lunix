@@ -12,12 +12,17 @@ mod publish_common;
 
 use std::collections::BTreeMap;
 use std::sync::atomic::Ordering;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use lunix_format::{CommitSeq, CryptoMode};
+use lunix_format::{CommitSeq, CryptoMode, Epoch};
+use lunix_gc::remote::ports::{Gen, RepairAnswer};
+use lunix_gc::ObjectRef;
+use lunix_iface::gc::DeleteFence;
 use lunix_iface::store::GcStateStore;
+use lunix_iface::{Error, Result};
 use lunix_s3fault::{CrashPoint, OpKind};
-use lunix_sync::publish::{ObjRef, PublishState, POINTS};
+use lunix_sync::publish::{LocalVerify, ObjRef, PublishState, POINTS};
 use publish_common::*;
 
 const EVIDENCE: &[u8] = b"{\"time\":1,\"action\":\"delete\"}\n";
@@ -32,6 +37,74 @@ const TIMING: &[&str] = &["sync.head.after_put"];
 /// the next commit was queued before the previous one was published. Only the
 /// first upload of each distinct run is certain: that many hits are a cell.
 const REPEATS: &[&str] = &["sync.upload.after_run"];
+
+/// The whole-file check before a repair PUT: an object the volume holds
+/// verifies, one it does not is `NotFound`.
+struct Verify(Arc<MemObjects>);
+
+impl LocalVerify for Verify {
+    fn verify(&self, obj: ObjRef) -> Result<()> {
+        if self.0.contains(obj) {
+            Ok(())
+        } else {
+            Err(Error::NotFound {
+                what: "local object",
+            })
+        }
+    }
+}
+
+fn install_verify(w: &World) {
+    w.publisher()
+        .set_repair_verify(Arc::new(Verify(w.objs.clone())))
+        .expect("the check is installed while idle");
+}
+
+/// The repair targets of the workload: the last FULL's segment and map pack,
+/// deleted from the bucket after everything was published, as a landed DELETE
+/// the collector found referenced would have left them.
+fn repair_targets(w: &World, last: u64) -> Vec<ObjRef> {
+    let names = w.names(last);
+    let obj_of = |key: &str| {
+        let (kind, hex) = key.split_once('/').expect("a key");
+        let id =
+            lunix_format::ObjId::from_raw(u64::from_str_radix(hex, 16).expect("hex")).expect("id");
+        match kind {
+            "segments" => Some(ObjRef::Segment(id)),
+            "map" => Some(ObjRef::MapPack(id)),
+            _ => None,
+        }
+    };
+    let targets: Vec<ObjRef> = names.iter().filter_map(|k| obj_of(k)).collect();
+    assert!(
+        targets.len() >= 2,
+        "the last FULL names a segment and a map pack: {names:?}"
+    );
+    targets
+}
+
+fn gc_ref(o: ObjRef) -> ObjectRef {
+    match o {
+        ObjRef::Segment(id) => ObjectRef::Segment(id),
+        ObjRef::MapPack(id) => ObjectRef::Pack(id),
+        ObjRef::IndexRun(id) => ObjectRef::Run(id),
+        ObjRef::Evidence(_) => panic!("evidence is not repaired"),
+    }
+}
+
+fn delete_on_bucket(w: &World, obj: ObjRef) {
+    let key = w
+        .rig
+        .env
+        .backend
+        .volume_key(&obj.key().expect("key"))
+        .expect("volume key");
+    let fence = DeleteFence {
+        epoch: Epoch(0),
+        valid_until: Duration::from_secs(1 << 40),
+    };
+    w.rig.env.backend.delete(&key, &fence).expect("delete");
+}
 
 #[derive(Debug)]
 enum Run {
@@ -56,6 +129,7 @@ fn prepare(w: &mut World) {
     w.objs.put(ObjRef::Evidence(1), EVIDENCE.to_vec());
     w.store.put_evidence(1, EVIDENCE).expect("evidence");
     w.open();
+    install_verify(w);
 }
 
 fn is_dead(w: &World) -> bool {
@@ -67,7 +141,7 @@ fn is_dead(w: &World) -> bool {
 /// The workload after `open`: begin, drain the backlog, claim, three live
 /// FULLs, until everything is published (head and evidence too), the process
 /// dies, or something else goes wrong (reported, never swallowed).
-fn drive(w: &mut World) -> Run {
+fn drive(w: &mut World, repaired: &mut Vec<ObjRef>) -> Run {
     let start = Instant::now();
     let fail = |w: &World, what: String| {
         if is_dead(w) {
@@ -114,7 +188,7 @@ fn drive(w: &mut World) -> Run {
             && st.counters.head_put >= 1
             && st.counters.evidence_put >= 1
         {
-            return Run::Done;
+            return repair_phase(w, last, repaired, start);
         }
         if is_dead(w) {
             return Run::Died;
@@ -129,10 +203,49 @@ fn drive(w: &mut World) -> Run {
     }
 }
 
+/// The repair of two objects the bucket lost after everything was published:
+/// the collector's ask, repeated until `Done` (or the kill). `repaired` names
+/// the targets from the moment they are deleted, so a restart finishes them.
+fn repair_phase(w: &mut World, last: u64, repaired: &mut Vec<ObjRef>, start: Instant) -> Run {
+    let targets = repair_targets(w, last);
+    for o in &targets {
+        delete_on_bucket(w, *o);
+        repaired.push(*o);
+    }
+    let sink = w.publisher().repair_sink();
+    loop {
+        let mut done = 0;
+        for o in &targets {
+            if sink.repair(gc_ref(*o), Gen(0), Duration::ZERO) == RepairAnswer::Done {
+                done += 1;
+            }
+        }
+        if done == targets.len() {
+            return Run::Done;
+        }
+        if is_dead(w) {
+            return Run::Died;
+        }
+        if let PublishState::Stopped(r) = w.publisher().state() {
+            return Run::Failed(format!("stopped in the repair: {r}"));
+        }
+        if start.elapsed() > Duration::from_secs(60) {
+            return Run::Failed("the repair timed out".into());
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
 /// After a kill: a new tenure on the same local state and the same bucket.
-fn restart_and_converge(w: &mut World, pre: &std::collections::HashSet<String>, label: &str) {
+fn restart_and_converge(
+    w: &mut World,
+    pre: &std::collections::HashSet<String>,
+    repaired: &[ObjRef],
+    label: &str,
+) {
     w.crash();
     w.open();
+    install_verify(w);
     let inv = w.invariant_probe(w.bucket_tip());
     let k = w.bucket_tip();
     // Reconcile (c): the bucket holds an EPOCH the dead process never
@@ -154,6 +267,24 @@ fn restart_and_converge(w: &mut World, pre: &std::collections::HashSet<String>, 
         "{label}: the EPOCH follows the backlog"
     );
     w.assert_chains_equal();
+    // The collector's next ask finishes a repair the kill cut short: every
+    // object it was asked about is on the bucket at the end.
+    let sink = w.publisher().repair_sink();
+    for o in repaired {
+        let begun = Instant::now();
+        while sink.repair(gc_ref(*o), Gen(0), Duration::ZERO) != RepairAnswer::Done {
+            assert!(
+                begun.elapsed() < Duration::from_secs(30),
+                "{label}: the repair of {o:?} never finished: {:?}",
+                w.publisher().state()
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(
+            w.bucket_keys().contains(&o.key().expect("key")),
+            "{label}: {o:?} is on the bucket after the repair"
+        );
+    }
     // A store check, not a publisher check: a create-only slot is applied at
     // most once whatever the publisher does.
     let ops = w.rig.env.bucket.ops();
@@ -182,7 +313,8 @@ fn cell(mode: CryptoMode, chunk: u32, label: &str, arm: &dyn Fn(&World), by_put:
     prepare(&mut w);
     let inv = w.invariant_probe(3);
     arm(&w);
-    let r = drive(&mut w);
+    let mut repaired = Vec::new();
+    let r = drive(&mut w, &mut repaired);
     match r {
         Run::Died => {}
         Run::Failed(why) => {
@@ -200,7 +332,7 @@ fn cell(mode: CryptoMode, chunk: u32, label: &str, arm: &dyn Fn(&World), by_put:
     // hint against the bucket (commit applied, answer lost: the pin stays).
     (inv.run)("after the kill");
     inv.assert_clean(label);
-    restart_and_converge(&mut w, &pre, label);
+    restart_and_converge(&mut w, &pre, &repaired, label);
     eprintln!("cell {label}: {:?}", t0.elapsed());
 }
 
@@ -219,7 +351,13 @@ fn counting_run(mode: CryptoMode, chunk: u32) -> Counted {
     prepare(&mut w);
     let base = w.host.handle.counters().count(OpKind::Put);
     let inv = w.invariant_probe(3);
-    let r = drive(&mut w);
+    let mut repaired = Vec::new();
+    let r = drive(&mut w, &mut repaired);
+    assert_eq!(
+        repaired.len(),
+        2,
+        "the workload repairs a segment and a pack"
+    );
     assert!(
         matches!(r, Run::Done),
         "{mode:?}: the workload completes: {r:?}"

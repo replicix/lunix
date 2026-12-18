@@ -113,6 +113,7 @@ pub fn method(req: &Request) -> &'static str {
         Request::QuiesceAll => "quiesce_all",
         Request::Gc(_) => "gc",
         Request::GcStatus(_) => "gc_status",
+        Request::GcBucketCompare(_) => "gc_bucket_compare",
         Request::BackendAdd(_) => "backend_add",
         Request::BackendList(_) => "backend_list",
         Request::VolumeImport(_) => "volume_import",
@@ -126,7 +127,10 @@ pub fn volume(req: &Request) -> Option<&str> {
         Request::Ping | Request::VolumeList | Request::QuiesceAll => None,
         Request::VolumeCreate(c) => Some(&c.name),
         Request::Detach(d) => Some(&d.name),
-        Request::VolumeStatus(p) | Request::GcStatus(p) | Request::BackendList(p) => Some(&p.name),
+        Request::VolumeStatus(p)
+        | Request::GcStatus(p)
+        | Request::GcBucketCompare(p)
+        | Request::BackendList(p) => Some(&p.name),
         Request::BackendAdd(a) => Some(&a.name),
         Request::VolumeImport(i) => Some(&i.name),
         Request::Mode(m) => Some(&m.name),
@@ -283,6 +287,30 @@ impl crate::stack::EventSink for DriverEvents {
     }
 }
 
+/// A repair's put and loss in the daemon's log (`gc_repair_put`,
+/// `gc_repair_lost`): the bucket-relative key only, never a URL, a credential
+/// or the bucket's address.
+#[derive(Clone)]
+pub struct RepairAudit(pub std::sync::Arc<dyn crate::stack::EventSink>);
+
+impl std::fmt::Debug for RepairAudit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RepairAudit").finish_non_exhaustive()
+    }
+}
+
+impl lunix_sync::publish::RepairEvents for RepairAudit {
+    fn put(&self, key: &str) {
+        self.0
+            .event("gc_repair_put", serde_json::json!({"key": key}));
+    }
+
+    fn lost(&self, key: &str) {
+        self.0
+            .event("gc_repair_lost", serde_json::json!({"key": key}));
+    }
+}
+
 /// The lease's audit sink over the daemon's log: a steal's intent is on disk
 /// before its CAS, or the steal does not happen.
 #[derive(Debug, Clone)]
@@ -314,5 +342,48 @@ impl lunix_sync::lease::AuditSink for LeaseAudit {
             ),
         };
         self.0.event(name, fields).map_err(lunix_iface::Error::Io)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use lunix_sync::publish::RepairEvents;
+
+    use super::*;
+
+    /// M17 A1b: a repair's put and loss are audit event lines naming the
+    /// bucket-relative key and nothing else: no URL, no credential, no bucket
+    /// address.
+    #[test]
+    fn repair_events_are_audit_lines_with_the_normalised_key_only() {
+        let dir = tempfile::tempdir().expect("scratch");
+        let path = dir.path().join("audit.log");
+        let audit = Arc::new(Audit::new(path.clone()));
+        let sink = RepairAudit(Arc::new(DriverEvents(Arc::clone(&audit))));
+        sink.put("segments/0000000100000007");
+        sink.lost("map/0000000100000009");
+        let text = std::fs::read_to_string(&path).expect("the log");
+        let lines: Vec<serde_json::Value> = text
+            .lines()
+            .map(|l| serde_json::from_str(l).expect("a JSON line"))
+            .collect();
+        assert_eq!(lines.len(), 2, "one line each: {text}");
+        let want = [
+            ("gc_repair_put", "segments/0000000100000007"),
+            ("gc_repair_lost", "map/0000000100000009"),
+        ];
+        for (line, (event, key)) in lines.iter().zip(want) {
+            assert_eq!(line["kind"], "event", "{line}");
+            assert_eq!(line["event"], event, "{line}");
+            assert_eq!(line["fields"], serde_json::json!({"key": key}), "{line}");
+        }
+        for banned in ["://", "secret", "token", "password", "access", "@"] {
+            assert!(
+                !text.contains(banned),
+                "{banned} in the audit lines: {text}"
+            );
+        }
     }
 }

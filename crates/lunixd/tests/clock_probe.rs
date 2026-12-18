@@ -43,7 +43,7 @@ fn factory(port: u16, env: Vec<(String, String)>) -> ConfigBackends {
     let cfg = DaemonConfig::parse(&format!(
         "backend.main.endpoint = \"http://127.0.0.1:{port}\"\n\
          backend.main.allow_http = true\nbackend.main.path_style = true\n\
-         backend.main.region = \"us-east-1\"\n"
+         backend.main.region = \"us-east-1\"\nbackend.main.chain = true\n"
     ))
     .expect("config");
     let rt = Arc::new(BucketRuntime::new(1));

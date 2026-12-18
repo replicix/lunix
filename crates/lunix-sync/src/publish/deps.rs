@@ -95,6 +95,52 @@ pub trait LocalObjects: Send + Sync {
     fn open(&self, obj: ObjRef) -> Result<Local>;
 }
 
+/// The whole-file check of a sealed local object before a repair PUT.
+///
+/// The PUT is create-only: a body that fails to verify would stay on the
+/// bucket for good. The check opens the footer and hashes the extent region
+/// (`seg_hash`) end to end, the way `lunixd check` does.
+pub trait LocalVerify: Send + Sync {
+    /// Verifies the sealed local file of `obj` whole.
+    ///
+    /// # Errors
+    /// `NotFound` when there is no local file, `Corrupt` or `Auth` when it
+    /// does not verify, `Io` for a read that failed (retried by the caller).
+    fn verify(&self, obj: ObjRef) -> Result<()>;
+}
+
+/// The default check: refuses everything, so a publisher nobody gave a real
+/// check never PUTs an unverified body (fail closed).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct NoVerify;
+
+impl LocalVerify for NoVerify {
+    fn verify(&self, _obj: ObjRef) -> Result<()> {
+        Err(Error::Unsupported {
+            what: "no whole-file check of local objects is installed",
+        })
+    }
+}
+
+/// What the publisher tells the daemon's audit log about a repair. The keys
+/// are bucket-relative (`segments/<id>`): no URL, no credential, nothing of
+/// the bucket's address.
+pub trait RepairEvents: Send + Sync {
+    /// A referenced object was put back from its local copy.
+    fn put(&self, key: &str);
+    /// A referenced object has no copy left to put back (publication halts).
+    fn lost(&self, key: &str);
+}
+
+/// The default: nobody listens.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct NoRepairEvents;
+
+impl RepairEvents for NoRepairEvents {
+    fn put(&self, _key: &str) {}
+    fn lost(&self, _key: &str) {}
+}
+
 /// Which bucket objects the publisher must not trust to be on the bucket.
 ///
 /// An object whose DELETE was sent (or may have been: the condemned list, the

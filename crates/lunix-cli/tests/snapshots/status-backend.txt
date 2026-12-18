@@ -27,7 +27,7 @@ bucket warm      runs, 13 left
 bucket requests  101 get, 102 put, 103 list, 104 head, 105 delete, 6 failed, 8 hedged
 bucket cache     hit ratio 0.88, slab 5 GiB, 9 segments evicted, 10 remote read timeouts, 11 cold read-modify-writes
 bucket eviction  running
-bucket trust     remote state trusted for deletes, outage exposure 2 MiB
+bucket trust     remote state trusted for deletes
 bucket set aside 4 KiB (4096 bytes) of unpublished commits
 remote gc        armed, last scan 90 s ago, 31 deletes sent, 2 ambiguous
 gc uncondemned   3 after a delete was sent, 4 still marked

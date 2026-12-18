@@ -73,6 +73,7 @@ use lunix_sync::reconcile::{
 
 use super::detach::{DetachSettings, RemoteShared};
 use super::evict::{start_evictor, start_readahead, EvictSettings};
+use super::graveyard::{drop_when_alone, Alone, Graveyard};
 use super::remotegc::{start_remote_gc, HalfHooks, RemoteGcSettings, Start};
 use super::rpo::{RpoObserver, RpoTrack};
 use super::status::{EventSink, NoEvents};
@@ -357,8 +358,8 @@ pub(super) struct RemoteCtx<'a> {
 /// is one the condemned list names. The list is the durable record the tier's
 /// delete marks are seeded from, and it names runs, which have no mark. The
 /// probe holds no tier handle: a clone of it would keep the volume's `LOCK`
-/// past the detach. A list that cannot be trusted (unreadable, corrupt)
-/// distrusts every object that has a local file: the publisher can PUT those
+/// past the detach. A list that cannot be trusted (unreadable, corrupt, or
+/// any list while the lost-list marker stands) distrusts every object that has a local file: the publisher can PUT those
 /// again, and nothing else is asked of it (one with no local file stays as the
 /// bucket chain has it).
 struct TierDistrust<S> {
@@ -369,6 +370,18 @@ struct TierDistrust<S> {
 impl<S: lunix_iface::store::GcStateStore> TierDistrust<S> {
     fn listed(&self) -> Option<std::collections::HashSet<lunix_gc::ObjectRef>> {
         use lunix_iface::store::CondemnedState;
+        // While the lost-list marker stands the list proves nothing about the
+        // DELETEs of an earlier life, whatever it decodes to (M17 A2): every
+        // object with a local file is distrusted. A marker that cannot be read
+        // stands.
+        match self.store.list_lost() {
+            Ok(false) => {}
+            Ok(true) => return None,
+            Err(e) => {
+                tracing::warn!(error = %e, "the lost-list marker cannot be read: every local object is distrusted");
+                return None;
+            }
+        }
         match self.store.condemned_state() {
             Ok(CondemnedState::Absent) => Some(Default::default()),
             Ok(CondemnedState::List(file)) => {
@@ -413,6 +426,24 @@ impl<S: lunix_iface::store::GcStateStore + Send + Sync> lunix_sync::publish::Dis
                 }
             })
             .collect()
+    }
+}
+
+/// The whole-file check of a local object before a repair PUT: the footer
+/// authenticates and the extent region hashes to its `seg_hash`, exactly what
+/// `lunixd check` does (the PUT is create-only: a bad body would stay).
+struct StoreVerify(LocalVolume);
+
+impl lunix_sync::publish::LocalVerify for StoreVerify {
+    fn verify(&self, obj: lunix_sync::publish::ObjRef) -> lunix_iface::Result<()> {
+        use lunix_sync::publish::ObjRef;
+        match obj {
+            ObjRef::Segment(id) => self.0.verify_segment(id),
+            ObjRef::MapPack(id) => self.0.verify_pack(id),
+            ObjRef::IndexRun(_) | ObjRef::Evidence(_) => Err(Error::Unsupported {
+                what: "only segments and map packs are repaired",
+            }),
+        }
     }
 }
 
@@ -489,6 +520,9 @@ pub(super) fn open_remote(c: &RemoteCtx<'_>) -> Result<Remote, StackError> {
             local: FsLocalObjects::new(c.voldir),
         }))
         .map_err(|e| invalid(format!("the publisher's distrust probe was refused: {e}")))?;
+    publisher
+        .set_repair_verify(Arc::new(StoreVerify(c.store.clone())))
+        .map_err(|e| invalid(format!("the publisher's repair check was refused: {e}")))?;
 
     // The flip's order (backend add): pins, pressure, observer, then the
     // authority, which reads `Claiming` from that moment on.
@@ -524,8 +558,12 @@ pub(super) fn open_remote(c: &RemoteCtx<'_>) -> Result<Remote, StackError> {
         Arc::clone(&r.cancel),
         Arc::clone(c.clock),
         half,
+        c.voldir,
     ));
     shared.status().set_rpo(rpo);
+    // The marker is read from its path at a detach and from this figure by
+    // `status` (refreshed by the driver and the compare).
+    shared.status().set_list_lost(shared.list_lost());
     Ok(Remote {
         shared,
         data: r.data.clone(),
@@ -571,22 +609,121 @@ impl std::fmt::Debug for VolumeProbe {
     }
 }
 
-/// The newest CONFIG of the local commit store, `None` when it holds none.
+/// What a scan for the newest CONFIG does with a commit that cannot be read or
+/// does not open. The attach refuses (a CONFIG that cannot be read must not
+/// read as "no CONFIG"); `lunixd check` skips it and reports it in its own
+/// walk.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConfigScanDamage {
+    /// The scan fails with the commit's error.
+    Refuse,
+    /// The scan goes on; it can then prove nothing about the commits below.
+    Skip,
+}
+
+/// What [`scan_config`] found.
+#[derive(Clone, Debug)]
+pub struct ConfigScan {
+    /// The newest CONFIG, `None` when the scan found none.
+    pub config: Option<ConfigCommit>,
+    /// Set only when every commit up to the newest was read and none is a
+    /// CONFIG: the newest `commit_seq` and the hash of that commit, what
+    /// `state/config-scan` records.
+    pub proven_none: Option<(u64, [u8; 32])>,
+}
+
+/// The one rule for finding the newest CONFIG of the local commit store (the
+/// attach, a live add and `lunixd check` all use it): newest first, stopping
+/// at the commit `state/config-scan` vouches for. The marker is trusted only
+/// while its commit is still on disk with the hash it recorded; anything else
+/// (absent, damaged, a commit replaced or truncated away) scans everything.
+///
+/// # Errors
+/// [`StackError`]: the store cannot be listed or the marker not read, or, with
+/// [`ConfigScanDamage::Refuse`], a commit does not read or open.
+pub fn scan_config(
+    store: &LocalVolume,
+    codec: &dyn CommitCodec,
+    damage: ConfigScanDamage,
+) -> Result<ConfigScan, StackError> {
+    let mut infos = CommitStore::list(store)?;
+    infos.sort_by_key(|i| std::cmp::Reverse(i.seq));
+    let vouched = match store.config_scan_mark()? {
+        // A commit that cannot be read back is no proof: scan everything.
+        Some((seq, hash)) => infos
+            .iter()
+            .find(|i| i.seq.0 == seq)
+            .and_then(|i| CommitStore::get(store, i.seq).ok())
+            .filter(|bytes| codec.object_hash(bytes) == hash)
+            .map(|_| (seq, hash)),
+        None => None,
+    };
+    let mut skipped = false;
+    let mut newest_hash = None;
+    for (n, info) in infos.iter().enumerate() {
+        if vouched.is_some_and(|(seq, _)| info.seq.0 <= seq) {
+            break;
+        }
+        let seq = info.seq;
+        let at = |source| StackError::LocalCommit { seq, source };
+        let bytes = match CommitStore::get(store, seq) {
+            Ok(b) => b,
+            Err(e) => match damage {
+                ConfigScanDamage::Refuse => return Err(at(e)),
+                ConfigScanDamage::Skip => {
+                    skipped = true;
+                    continue;
+                }
+            },
+        };
+        if n == 0 {
+            newest_hash = Some(codec.object_hash(&bytes));
+        }
+        match codec.open_commit(seq, &bytes) {
+            Ok(Commit::Config(c)) => {
+                return Ok(ConfigScan {
+                    config: Some(c),
+                    proven_none: None,
+                })
+            }
+            Ok(_) => {}
+            Err(e) => match damage {
+                ConfigScanDamage::Refuse => return Err(at(e)),
+                ConfigScanDamage::Skip => skipped = true,
+            },
+        }
+    }
+    let proven_none = match (skipped, infos.first()) {
+        (false, Some(first)) => newest_hash.map(|h| (first.seq.0, h)).or(vouched),
+        _ => None,
+    };
+    Ok(ConfigScan {
+        config: None,
+        proven_none,
+    })
+}
+
+/// The newest CONFIG of the local commit store, `None` when it holds none. A
+/// scan that proved the whole history free of one records it in
+/// `state/config-scan`, so the next attach reads only the commits above. The
+/// store handle is the holder of `LOCK`, so the marker is only ever written
+/// under it; a caller that has not opened the volume uses [`scan_config`],
+/// which writes nothing.
 pub fn newest_local_config(
     store: &LocalVolume,
     codec: &dyn CommitCodec,
 ) -> Result<Option<ConfigCommit>, StackError> {
-    let mut infos = CommitStore::list(store)?;
-    infos.sort_by_key(|i| std::cmp::Reverse(i.seq));
-    for info in infos {
-        let seq = info.seq;
-        let at = |source| StackError::LocalCommit { seq, source };
-        let bytes = CommitStore::get(store, seq).map_err(at)?;
-        if let Commit::Config(c) = codec.open_commit(seq, &bytes).map_err(at)? {
-            return Ok(Some(c));
+    let scan = scan_config(store, codec, ConfigScanDamage::Refuse)?;
+    if let Some((seq, hash)) = scan.proven_none {
+        if store.config_scan_mark()? != Some((seq, hash)) {
+            // The marker only shortens a scan: a failed write costs the next
+            // attach a longer scan, never a wrong answer.
+            if let Err(error) = store.store_config_scan_mark(seq, hash) {
+                tracing::warn!(%error, seq, "the CONFIG-scan marker was not written");
+            }
         }
     }
-    Ok(None)
+    Ok(scan.config)
 }
 
 /// Runs the attach check and reads the backend the volume names, before any
@@ -604,7 +741,10 @@ pub fn probe_volume(voldir: &Path, cred: &AttachCredential) -> Result<VolumeProb
     let json = store.volume_json()?;
     let codec: Arc<dyn CommitCodec> = unlocked.crypto.meta().clone();
     let volume_hash = codec.object_hash(&store.volume_bytes()?);
-    let config = newest_local_config(&store, &*codec)?;
+    // Read-only: the probe never writes `state/`; the marker is recorded by
+    // the open that follows (`open_volume`), which holds `LOCK` for the life
+    // of the volume.
+    let config = scan_config(&store, &*codec, ConfigScanDamage::Refuse)?.config;
     let backend = match &config {
         Some(c) if !c.detached && !c.backends.is_empty() => {
             let b = c
@@ -729,15 +869,22 @@ pub struct BackendAttach {
     pub claim_points: Arc<dyn ClaimPoints + Send + Sync>,
     /// Publisher hook (`NoPoints` outside tests).
     pub publish_points: Arc<dyn PublishPoints>,
+    /// The volumes an earlier attach left locked by a stuck engine, and why:
+    /// the daemon's, shared by every attach. It decides when a stuck engine
+    /// is given up (its own exit flag), never this attach's `cancel`.
+    pub graveyard: Arc<Graveyard>,
 }
 
 impl BackendAttach {
-    /// An attach with no test hooks and no wait.
-    pub fn new(
+    /// An attach with no test hooks and no wait, over the daemon's graveyard
+    /// (required: a private one would forget the stuck engines of every other
+    /// attach).
+    pub fn with_graveyard(
         open: OpenParams,
         probe: VolumeProbe,
         factory: Arc<dyn BackendFactory>,
         lease: LeaseSetup,
+        graveyard: Arc<Graveyard>,
     ) -> Self {
         Self {
             open,
@@ -758,6 +905,7 @@ impl BackendAttach {
             points: Arc::new(NoReconcilePoints),
             claim_points: Arc::new(NoClaimPoints),
             publish_points: Arc::new(NoPublishPoints),
+            graveyard,
         }
     }
 }
@@ -806,6 +954,13 @@ pub enum AttachBackendError {
     /// The backend is not configured, or its client could not be built.
     #[error(transparent)]
     Factory(#[from] FactoryError),
+    /// An earlier attach round left its engine stuck: the volume stays locked
+    /// until nothing else holds that engine.
+    #[error("{why}")]
+    Locked {
+        /// What holds the volume.
+        why: String,
+    },
     /// The bucket's clock and this host's differ by more than the allowance.
     #[error("clock skew: the bucket's clock is {skew_ms} ms from this host's, more than the allowed {allowance_ms} ms; fix the clock (NTP) and attach again")]
     ClockSkew {
@@ -866,6 +1021,8 @@ impl AttachBackendError {
                 (ErrorCode::BucketUnreachable, self.to_string())
             }
             Self::Cancelled => (ErrorCode::Busy, "shutting down".to_owned()),
+            // The typed reason a client acts on (built below, not as text).
+            Self::Locked { why } => return CtlError::stuck_engine(why.clone()),
             Self::Config(why) => (ErrorCode::Invalid, why.clone()),
             Self::Reconcile(e) => match e {
                 ReconcileError::Lease(a) => match a {
@@ -1108,16 +1265,39 @@ impl BackendHost<'_> {
             } = s;
             if let Err(s) = give_up_engine(engine, hold, &borrows, self.release_wait) {
                 // Dropping the hold would let the still-running engine cut on a
-                // state the reconcile set aside. Leaking both keeps the hold in
-                // force and `LOCK` taken until the process ends: the volume
-                // stays locked until a restart, which is the safe side. (A
-                // graveyard static would add a global for the same effect.)
+                // state the reconcile set aside, so both are kept: `LOCK` stays
+                // taken and the volume says why. The graveyard's thread drops
+                // them as a round would have the moment nothing else holds the
+                // engine (`drop_when_alone`), or forgets them when the process
+                // ends.
                 tracing::error!(
-                    "the engine of an abandoned attach round is still shared at the end of the attach; its hold is kept and the volume stays locked until restart"
+                    "the engine of an abandoned attach round is still shared at the end of the attach; its hold is kept and the volume stays locked until nothing else holds the engine"
                 );
                 let Stuck { engine, hold, .. } = s;
-                std::mem::forget(hold);
-                std::mem::forget(engine);
+                let (ending, cap) = (self.p.graveyard.ending(), self.p.poll);
+                let run: Box<dyn FnOnce() -> Alone + Send> = Box::new(move || {
+                    drop_when_alone(
+                        engine,
+                        hold,
+                        |e, h| {
+                            if let Err(err) = Engine::abandon(e, h) {
+                                tracing::warn!(error = %err, "abandoning the stuck engine");
+                            }
+                            tracing::info!(
+                                "the stuck engine was alone and is dropped: the volume is unlocked"
+                            );
+                        },
+                        &*ending,
+                        cap,
+                    )
+                });
+                if let Err(e) = self.p.graveyard.entomb(
+                    self.uuid,
+                    "an engine of an earlier, abandoned attach round is still in use: the volume stays locked until it is released (ask again shortly)".to_owned(),
+                    run,
+                ) {
+                    tracing::error!(error = %e, "no thread for the stuck engine: the volume stays locked until restart");
+                }
             }
         }
     }
@@ -1402,6 +1582,10 @@ enum ClockOutcome {
 /// the lease handle without releasing it.
 pub fn attach_backend(mut p: BackendAttach) -> Result<BackendAttached, AttachBackendError> {
     p.progress.set_step(AttachStep::Probe);
+    // A volume an abandoned round left locked says why, before any I/O.
+    if let Some(why) = p.graveyard.why(&p.probe.desc.volume_uuid) {
+        return Err(AttachBackendError::Locked { why });
+    }
     let backend = p
         .probe
         .backend
@@ -1416,6 +1600,12 @@ pub fn attach_backend(mut p: BackendAttach) -> Result<BackendAttached, AttachBac
             invalid("commit.unsynced_max is zero: the engine would refuse its own EPOCH").into(),
         );
     }
+    // The config load checks the same sum only when a `backend.<id>` key
+    // exists, and a backend volume needs none: a quiesce that cannot fit its
+    // watchdog refuses here, before any request.
+    p.detach
+        .check_quiesce_budget()
+        .map_err(AttachBackendError::Config)?;
     // The probe unlocked the volume: the passphrase or key is not kept for the
     // whole wait.
     p.open.credential = AttachCredential::default();
@@ -1446,13 +1636,7 @@ pub fn attach_backend(mut p: BackendAttach) -> Result<BackendAttached, AttachBac
     // volume goes through this check at its next attach.
     let floor =
         crate::config::gc_remote_grace_floor(data.asynch().config(), p.lease.config.skew_allowance);
-    if p.gc.grace < floor {
-        return Err(AttachBackendError::Config(format!(
-            "gc_remote_grace_ms ({} ms) is below {} ms, the data client's longest PUT plus this volume's clock-skew allowance",
-            p.gc.grace.as_millis(),
-            floor.as_millis()
-        )));
-    }
+    crate::config::check_remote_grace(p.gc.grace, floor).map_err(AttachBackendError::Config)?;
     let lease = p
         .factory
         .open(
@@ -1640,6 +1824,9 @@ fn finish(
         let shared = r.shared();
         let status = shared.status();
         status.set_set_aside(set_aside_bytes);
+        // The engine's open wrote the marker, if one was due: after the
+        // shared half was built.
+        status.set_list_lost(shared.list_lost());
         // The index's mode from the attach on, not from the half's arming.
         status.set_warm(
             stack.index.mode() != lunix_iface::index::IndexMode::Complete,
@@ -1784,3 +1971,7 @@ impl ReconcileEngine for EngineAdd {
 #[cfg(all(test, feature = "testsupport"))]
 #[path = "attach_tests.rs"]
 pub(in crate::stack) mod tests;
+
+#[cfg(all(test, feature = "testsupport"))]
+#[path = "config_scan_tests.rs"]
+mod config_scan_tests;

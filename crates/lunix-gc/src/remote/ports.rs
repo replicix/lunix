@@ -134,6 +134,13 @@ pub struct Settled {
     pub key: RemoteKey,
     /// The answer.
     pub settle: Settle,
+    /// When the key settled, on the volume's monotonic clock: the anchor of
+    /// the not-before time of a repair (a retried attempt included). The
+    /// reaper worker stamps it when the settle is recorded, on the clock the
+    /// lease and the backend run on (the one the collector's view reads), so
+    /// it is never earlier than the settle itself and a repair only ever
+    /// waits longer.
+    pub settled_at: Duration,
 }
 
 /// Why [`Sender::submit`] queued nothing.
@@ -475,6 +482,44 @@ pub trait RemoteHalf: Send + Sync {
     /// Stage C: drops a deleted or gone object from the scan set (S4).
     fn forget_scanned(&self, obj: ObjectRef);
 
+    /// The collector-to-publisher repair (M17 A1). Asked at every pass for an
+    /// object whose bucket copy may be gone while a mark references it, until
+    /// the answer is [`RepairAnswer::Done`] or [`RepairAnswer::Lost`]:
+    /// idempotent and level-triggered, it never blocks (the caller holds the
+    /// coordinator mutex). Results are scoped by `gen`: a result recorded for
+    /// another generation of the same object is discarded and the repair
+    /// starts again. `not_before` is on the volume's monotonic clock: nothing
+    /// is sent before it. A half with no publisher answers
+    /// [`RepairAnswer::Pending`] (fail closed: the entry stays listed).
+    ///
+    /// Only segments and map packs are repaired. An index run is named again
+    /// by the next FULL and re-PUT with it (the publisher's distrust probe), and
+    /// a commit is not referenced by any mark: both keep their rule from before
+    /// M17 (an un-condemn of a run or a commit whose DELETE may have been sent
+    /// stays listed; any other drops).
+    ///
+    /// The generation `gen` is the collector's own counter, bumped whenever an
+    /// admit hands a key to the reaper after the key was repaired or asked: the
+    /// publisher keys its answer on `(gen, its own core generation)`, so the
+    /// `Done` of an earlier life of the key never answers for a later one.
+    ///
+    /// Required: a half that never repairs says so in its own body; there is
+    /// no default that could be mistaken for success.
+    fn repair(&self, obj: ObjectRef, gen: Gen, not_before: Duration) -> RepairAnswer;
+
+    /// One HEAD of the bucket copy of `obj`, asked on a thread of the
+    /// publisher (the collector never waits for a request under its mutex).
+    /// The first call queues the HEAD and answers [`ObjHead::Pending`]; a
+    /// later call takes the answer, once. Nothing is sent before
+    /// `not_before`. A half with no publisher answers [`ObjHead::Pending`].
+    fn head_object(&self, obj: ObjectRef, not_before: Duration) -> ObjHead;
+
+    /// The remote grace floor ([`RepairSink`] is built with it): the part of
+    /// the not-before time after the anchor (settle time, or the start of the
+    /// tenure for a key nobody remembers). One shared function computes it in
+    /// the wiring; the collector adds it, it never states a number.
+    fn repair_floor(&self) -> Duration;
+
     /// Counters of the half (one per distinct cause).
     fn stats(&self) -> RemoteStats;
 }
@@ -486,6 +531,70 @@ pub struct Drained {
     pub obj: ObjectRef,
     /// The answer.
     pub settle: Settle,
+    /// When it settled; see [`Settled::settled_at`].
+    pub settled_at: Duration,
+}
+
+/// The generation of a repair: a counter of the collector, bumped whenever
+/// an admit revokes the repaired trust of a key (the key's DELETE is sent
+/// again). The publisher keys its result on `(Gen, its own core generation)`
+/// and discards a result of another generation.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Default)]
+pub struct Gen(pub u64);
+
+impl Gen {
+    /// The next generation.
+    #[must_use]
+    pub fn next(self) -> Self {
+        Self(self.0.saturating_add(1))
+    }
+}
+
+/// What [`RemoteHalf::repair`] answers.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum RepairAnswer {
+    /// Not done yet (not due, queued, running, a request failed, no
+    /// publisher): asked again at a later pass.
+    Pending,
+    /// The publisher confirmed the object on the bucket with the local file's
+    /// size (HEAD, and a create-only PUT if it was absent, then HEAD).
+    Done,
+    /// The object cannot be repaired: no local copy that verifies, or another
+    /// size stands under the same id. Publication has stopped loudly.
+    Lost,
+}
+
+/// What [`RemoteHalf::head_object`] answers.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ObjHead {
+    /// Queued or not due: asked again at a later pass.
+    Pending,
+    /// A 200 with this size.
+    Present(u64),
+    /// An authenticated 404.
+    Absent,
+    /// Any other answer or an error: nothing is concluded.
+    Failed,
+}
+
+/// The repair port the publisher implements for the half.
+///
+/// `lunix-gc` stays free of `lunix-sync`; the wiring hands the half an
+/// implementation. The contract of [`RemoteHalf::repair`] and
+/// [`RemoteHalf::head_object`] holds for these calls one to one.
+pub trait RepairSink: Send + Sync {
+    /// See [`RemoteHalf::repair`].
+    fn repair(&self, obj: ObjectRef, gen: Gen, not_before: Duration) -> RepairAnswer;
+
+    /// See [`RemoteHalf::head_object`].
+    fn head_object(&self, obj: ObjectRef, not_before: Duration) -> ObjHead;
+
+    /// Drops the repair asked for `obj` under `gen`, whatever its state: a
+    /// worker that still runs it has its result discarded. The caller no
+    /// longer wants the object put back (it is on the bucket, or the
+    /// collector owns it now); an ask of another generation is left alone.
+    /// No default body.
+    fn withdraw(&self, obj: ObjectRef, gen: Gen);
 }
 
 /// The answer of [`RemoteHalf::confirm_gone`].
@@ -510,6 +619,14 @@ pub struct CollectorCounts {
     pub uncondemned_marked: u64,
     /// [`RemoteStats::kind_read_backoffs`].
     pub kind_read_backoffs: u64,
+    /// [`RemoteStats::repairs_pending`].
+    pub repairs_pending: u64,
+    /// [`RemoteStats::repaired`].
+    pub repaired: u64,
+    /// [`RemoteStats::unlisted`].
+    pub unlisted: u64,
+    /// [`RemoteStats::repair_lost`].
+    pub repair_lost: u64,
 }
 
 /// Counters of the remote half, one per distinct cause (design 22).
@@ -576,6 +693,18 @@ pub struct RemoteStats {
     /// Extra passes the collector put off because a commit-kind read failed
     /// again (RC23, N17): one per failed mark, the pause growing each time.
     pub kind_read_backoffs: u64,
+    /// Objects whose repair is pending now (a mark references an object whose
+    /// bucket copy may be gone; the entry stays listed until the repair is
+    /// confirmed). A gauge, not a count.
+    pub repairs_pending: u64,
+    /// Repairs confirmed and unlisted, ever (this tenure).
+    pub repaired: u64,
+    /// Entries a pass unlisted after the repair rule's proof (the object is on
+    /// the bucket at the local size), repaired or not, this tenure. The
+    /// clearing pass starts its pause over when this rises.
+    pub unlisted: u64,
+    /// Objects the repair gave up on (`Lost`): distinct objects, this tenure.
+    pub repair_lost: u64,
 }
 
 #[cfg(test)]

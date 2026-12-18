@@ -28,6 +28,11 @@ beyond that number.
 - `Request::validate` runs before any call: failures are answered `invalid`, and a
   refused mutating request is audited ([audit.log](#auditlog)).
 - `message` is at most 512 characters, for people, and never holds a secret.
+- `busy` (optional, only on a `busy` error, absent otherwise) is the typed
+  reason: `{"kind":"stuck_engine","why":"..."}` says an engine of an earlier,
+  abandoned attach round still holds the volume (a retry shortly finds it free,
+  or the daemon must restart when it could not drop it). A client acts on
+  `kind`, never on `message`; an unknown `kind` decodes as `unknown`.
   Clients replace control characters before printing it.
 
 Bounds checked by `validate`:
@@ -77,6 +82,7 @@ in CONFIG, status, audit and logs. Never log a serialised request that holds a
 | `space` | `name, free_floor?, on_full?, full_timeout_ms?, cache_max?` (all absent: a query) | `space{settings, figures}` |
 | `quiesce_all` | none | `quiesced{devices}` |
 | `gc` | `name, dry_run=false, remote_scan=false` | `gc{pass, dry_run, segments_condemned, segments_deleted, packs_deleted, runs_deleted, commits_deleted, segments_compacted, bytes_freed, bytes_moved, scan?}` |
+| `gc_bucket_compare` | `name` | `gc_bucket_compare{complete, local, on_bucket, this_tenure, listed, repairing, lost, unaccounted, not_before_ms?, marked, cleared, list_lost}`: every local sealed object compared with one complete LIST of the bucket (a LIST absence confirmed by a HEAD), once, on the remote driver's thread; no delete power. `invalid` for a volume without a backend or a live-added one, `busy` while the half is not adopted yet or a compare already waits, `not_found` for an unknown volume, `io` when the LIST or a request failed (no partial answer) |
 | `gc_status` | `name` | `gc_status` (the collector's snapshot: `state`, `condemned_pending`, `condemned_segments`, `condemned_segments_held`, `moved_pending`, `last_pass`, `stats`, `last_finished_ms`, `requests`, `segment_grace_ms`, `reclaim`, `refs`, `mark`; see [gc.md](gc.md)) |
 | `backend_add` | `name, url, id="main", role=authority, keep_store=false, ack_plain=false, accept_warnings=false` | `backend_added{id, tier, epoch, evicting}` |
 | `backend_list` | `name` | `backend_list{backends:[{id, url, role, state, authority}]}` |
@@ -104,7 +110,9 @@ Notes on single calls:
   backend.
 - `detach`: `outcome` is absent for a volume without a backend. For a backend
   volume it is one of `released{final_seq}`, `left_to_expire{reason,
-  unpublished_bytes}`, `fenced`, `held`. The daemon never sends `held` today: an
+  unpublished_bytes}`, `not_durable{repairs_pending, list_lost}` (the lease is
+  not released: a referenced object's repair is pending or the condemned list
+  was lost, the marker `state/gc/lost` stands), `fenced`, `held`. The daemon never sends `held` today: an
   engine detach that finds a control hold or an unconfirmed attach is answered
   `left_to_expire` with that reason. `unpublished_bytes` of `18446744073709551615`
   (`u64::MAX`) means the size is not known. `release=false` and `no_wait=true`
@@ -128,8 +136,8 @@ Notes on single calls:
   `invalid` on a volume with no backend or with a live-added backend that has
   no half yet, and `busy` while the half is not adopted yet or a scan on request
   is already waiting. A `gc` on a volume whose index is still lazy is refused by
-  the collector ("the index is lazy: gc waits until it is whole"); the answer
-  code is `io`.
+  the engine with its own typed error ("the index is lazy: gc waits until it is
+  whole"); the answer code is `index_lazy`.
 - `gc` with `dry_run` on a volume with a backend is `unsupported`.
 - `gc` on a volume that is not attached is `invalid`; a second pass on request
   on one volume while one runs is `busy`.
@@ -168,16 +176,15 @@ last_commit_ms?, dedup_ratio?, compression_ratio?, rollback_floor?, backend?}`.
 | `cache_hit_ratio` | absent before the first read |
 | `slab_bytes`, `evicted_segments`, `remote_read_timeouts`, `cold_rmw` | tier and engine counters |
 | `remote_trusted` | the remote state is trusted for deletes |
-| `outage_exposure` | always absent: no source exists |
 | `set_aside_bytes` | bytes set aside by the last reconcile |
 | `publish` | `{state, fatal?}`; `state` is `idle`, `backlog`, `live`, `stopped`, `fenced` or `dead`; `fatal` names the error of a stop for good |
-| `remote_gc` | `{armed, closed, compaction_off_until_reattach, kinds_closed, heads_closed, commit_reads_closed, scan_age_ms?, ambiguous, sent, uncondemned_after_send, uncondemned_marked, runs_without_local_file?, starts_at_next_attach, kind_read_backoffs}` |
+| `remote_gc` | `{armed, closed, compaction_off_until_reattach, kinds_closed, heads_closed, commit_reads_closed, scan_age_ms?, ambiguous, sent, uncondemned_after_send, uncondemned_marked, runs_without_local_file?, starts_at_next_attach, kind_read_backoffs, repair:{queued, done, lost}, unproven, list_lost}` (`repair`: repairs of referenced objects whose DELETE may have landed, pending now, confirmed and given up this tenure; `unproven`: segments the evictor found absent from the bucket at the local size; `list_lost`: the lost-list marker `state/gc/lost` stands) |
 | `warm` | `{phase, left}`; `phase` is `runs`, `segments`, `finishing`, `done`, `paused`, `stopped`, `complete` (index whole, no warm-up) or `not started` |
 | `eviction` | `running`, `not_started`, `starts_at_next_attach`, `no_evictor_condemned_list` |
 | `attach_note` | why the volume is not attached (`attach needed: ...`), when it is not |
 
 Figures with no source are absent on the wire and print as `n/a` in `lunix
-status`: `rpo_age_ms`, `outage_exposure`, `requests.errors`,
+status`: `rpo_age_ms`, `requests.errors`,
 `runs_without_local_file` (also absent while the index is lazy) and the lazy
 `runs_left`. An absent figure is never a zero.
 
@@ -213,7 +220,8 @@ is shutting down").
 
 | code | exit | when |
 |---|---|---|
-| `busy` | 3 | the slot is taken, an add or detach is running, a quiesce or exit is running, the volume `LOCK` is busy, a wait ended by shutdown |
+| `busy` | 3 | the slot is taken, an add or detach is running, a quiesce or exit is running, the volume `LOCK` is busy, a stuck engine of an abandoned attach round still holds the volume (typed `busy.kind` `stuck_engine`), a wait ended by shutdown |
+| `index_lazy` | 3 | a `gc` on a volume whose index is still loading (an import's warm-up): ask again later |
 | `not_found` | 4 | no such volume |
 | `no_space` | 5 | no space |
 | `downgrade`, `wrong_kmk` | 6 | the credential or pin does not match the volume's mode or key |
@@ -253,7 +261,8 @@ The `lunix` exit code is the table above for a daemon error. Besides it: 0
 success; 1 also for a daemon that cannot be reached or a broken stream; 2 for a
 usage error; 10 when `detach --release` finished the detach but the lease was
 not released (`left_to_expire`, `fenced` or `held`, a CLI-side check of the
-`detached` body, no wire code); 11 `still_running`. `lunixd ctl` exits with the
+`detached` body, no wire code); 12 when a detach that asked for the release (the default; not
+`--no-wait`) answered `not_durable`; 11 `still_running`. `lunixd ctl` exits with the
 code of the error. `fsck` and `doctor` have their own codes, see
 [cli.md](cli.md#exit-codes).
 
@@ -303,7 +312,7 @@ logged and does not fail the call, except where a caller must not go on without
 it (a steal's intent: the steal does not happen).
 
 **Call lines.** Written for every mutating call: every method except `ping`,
-`volume_list`, `volume_status`, `gc_status` and `backend_list`; `space` only when
+`volume_list`, `volume_status`, `gc_status` and `backend_list`; `gc_bucket_compare` is audited like `gc`; `space` only when
 it changes something; `gc` only without `dry_run`. Fields: `ts_ms`, `uid`,
 `gid`, `pid`, `method`, `volume`, `outcome` (`ok`, `error`, `unsupported`,
 `intent`), `code`, `message`, and when they apply `backend` (id), `url`

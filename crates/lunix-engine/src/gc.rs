@@ -86,9 +86,7 @@ impl Inner {
     fn index_whole(&self) -> Result<()> {
         match self.index.mode() {
             IndexMode::Complete => Ok(()),
-            IndexMode::Lazy => Err(Error::Refused {
-                why: "the index is lazy: gc waits until it is whole",
-            }),
+            IndexMode::Lazy => Err(Error::IndexLazy),
         }
     }
 
@@ -339,6 +337,12 @@ impl Inner {
                 co.space_backoff = self.next_backoff(co, co.space_backoff, p.freed);
                 co.absorb(p);
             }
+            // A lazy index (an imported volume still loading) is not a
+            // failure of the pass and not a reason to back off: nothing ran,
+            // and the next failing commit asks again.
+            Err(Error::IndexLazy) => {
+                tracing::info!("a commit failed for space; gc waits until the index is whole");
+            }
             Err(e) => {
                 co.space_backoff = co.space_backoff.saturating_mul(2).min(SPACE_URGENT_MAX);
                 tracing::warn!(error = %e, "a commit failed for space; the gc urgent pass failed");
@@ -460,8 +464,9 @@ impl Inner {
             self.check_open()?;
         }
         // Only a pass that ran counts for the pause.
+        // A lazy index ran nothing either: no pause, no back-off growth.
         let counts = !left
-            && !matches!(&failed, Some(e) if matches!(e.kind(), ErrorKind::Busy | ErrorKind::Unsupported));
+            && !matches!(&failed, Some(e) if matches!(e.kind(), ErrorKind::Busy | ErrorKind::Unsupported | ErrorKind::IndexLazy));
         if counts {
             co.last_space_urgent = Some(self.clock.monotonic());
             let next = if failed.is_some() {

@@ -31,6 +31,7 @@ mod detach;
 mod evict;
 mod floor;
 mod gcviews;
+mod graveyard;
 mod ladder;
 mod live;
 mod remotegc;
@@ -84,20 +85,23 @@ use lunix_sync::publish::PublishPoints;
 pub(crate) use attach::lease_stale_text;
 pub use attach::{
     attach_backend, chain_ctl, default_attach_wait, lease_config, newest_local_config,
-    probe_volume, AttachBackendError, AttachProgress, AttachStep, BackendAttach, BackendAttached,
-    LeaseMode, LeaseSetup, LocalBackend, ProgressKind, Remote, VolumeProbe,
+    probe_volume, scan_config, AttachBackendError, AttachProgress, AttachStep, BackendAttach,
+    BackendAttached, ConfigScan, ConfigScanDamage, LeaseMode, LeaseSetup, LocalBackend,
+    ProgressKind, Remote, VolumeProbe,
 };
 pub use backendadd::{
     AddCtl, AddOpen, AddRequest, AddRunError, AddState, AddStep, EngineAdd, Switches,
 };
 pub use destage::{map_error, map_outcome, retry_of, PipelineDestager, PressureThresholds};
 pub use detach::{
-    Abandon, DetachMode, DetachSettings, PreReleaseStep, RegistryClosed, RemoteEngine,
-    RemoteShared, StallWatchdog, StepEnd, StopStage,
+    pre_release_bound, quiesce_drain_bound, tier_stop_share, Abandon, DetachMode, DetachSettings,
+    PreReleaseStep, RegistryClosed, RemoteEngine, RemoteShared, StallWatchdog, StepEnd, StopPoint,
+    StopStage,
 };
 pub use evict::{EvictSettings, LeaseGuard, PersistRole};
 pub use floor::DirFloor;
 pub use gcviews::GcViews;
+pub use graveyard::{drop_when_alone, Alone, Graveyard, UNTIL_RESTART};
 pub use ladder::{Borrow, Borrows, CompactStep};
 pub use live::StackLiveSet;
 pub use remotegc::{HalfHooks, RemoteGcSettings};
@@ -1335,6 +1339,10 @@ pub fn open_volume(mut p: OpenParams) -> Result<VolumeStack, StackError> {
         }),
     );
     record_pins(&store, &desc, unlocked.record_pin, unlocked.keyring_seq)?;
+    // The scan marker, under `LOCK` (the probe before this open reads only).
+    // Only a hint: it records what the scan proved, nothing it decides.
+    let scan_codec: Arc<dyn CommitCodec> = crypto.meta().clone();
+    newest_local_config(&store, &*scan_codec)?;
     Ok(VolumeStack {
         engine,
         store,
