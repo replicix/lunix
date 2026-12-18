@@ -169,9 +169,22 @@ impl World {
     /// added and some data written, its stack closed (the lease is A's, not
     /// released).
     pub fn new(tag: &str, mode: CryptoMode, cs: u32, seed: u64) -> Self {
+        Self::with_call_cap(tag, mode, cs, seed, Duration::from_secs(2))
+    }
+
+    /// As [`World::new`], the hosts' bucket calls capped at `call_cap` of real
+    /// time (a replay that parks a request for several steps wants it longer;
+    /// the lease constants must leave room for twice the cap).
+    pub fn with_call_cap(
+        tag: &str,
+        mode: CryptoMode,
+        cs: u32,
+        seed: u64,
+        call_cap: Duration,
+    ) -> Self {
         let two = TwoHosts::new(tag);
         let clock = two.manual().clone();
-        let cap = |c: &mut lunix_s3::BackendConfig| c.call_cap = Duration::from_secs(2);
+        let cap = move |c: &mut lunix_s3::BackendConfig| c.call_cap = call_cap;
         let hosts: BTreeMap<HostId, HostBucket> = [
             (A, two.origin().with_config(cap)),
             (B, two.a().with_config(cap)),
