@@ -544,7 +544,9 @@ impl BackendAdd {
             self.status.copy_rounds = rounds;
             self.status.last_round_bytes = report.uploaded;
             point!(self.deps.ports.points, "copy.after_round")?;
-            let converged = !remark && report.uploaded < self.cfg.barrier_bytes;
+            // Facts the mark could not settle are marked again, never published.
+            let converged =
+                !remark && with.unsettled.is_clear() && report.uploaded < self.cfg.barrier_bytes;
             if converged || rounds >= ROUNDS_MAX {
                 self.stage = Stage::CopyDone;
                 return Ok(self.copy_done());

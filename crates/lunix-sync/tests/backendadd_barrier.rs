@@ -28,7 +28,8 @@ use lunix_iface::ErrorKind;
 use lunix_s3::Backend;
 use lunix_s3fault::{Calls, Fault, OpKind, Select};
 use lunix_sync::backendadd::{
-    AddError, BarrierAbort, IntentStore, LiveSet, LiveSetSource, MemIntentStore, Phase, Progress,
+    AddError, BarrierAbort, ClosureGap, IntentStore, LiveSet, LiveSetSource, MemIntentStore, Phase,
+    Progress,
 };
 use lunix_sync::lease::AcquireMode;
 
@@ -647,4 +648,214 @@ fn add_barrier_fails_closed_for_a_missing_window_commit() {
         matches!(&err, AddError::Local(e) if e.kind() == ErrorKind::Corrupt),
         "{err:?}"
     );
+}
+
+/// A mark the test edits while `on`: the closure checks of the barrier run on
+/// what the source says, so a source that lies is how each one is shown.
+struct Edited {
+    inner: Arc<dyn LiveSetSource>,
+    on: AtomicBool,
+    edit: Box<dyn Fn(&mut LiveSet) + Send + Sync>,
+}
+
+impl LiveSetSource for Edited {
+    fn live_set(&self, with_pins: bool) -> lunix_iface::Result<LiveSet> {
+        let mut s = self.inner.live_set(with_pins)?;
+        if self.on.load(Ordering::SeqCst) {
+            (self.edit)(&mut s);
+        }
+        Ok(s)
+    }
+}
+
+/// The rig of a session whose mark `edit` changes while the source is `on`.
+fn edited_rig(
+    edit: impl Fn(&mut LiveSet) + Send + Sync + 'static,
+) -> (
+    Local,
+    common::Running,
+    Arc<Edited>,
+    Arc<MemIntentStore>,
+    lease_common::Host,
+    lunix_sync::backendadd::AddDeps,
+) {
+    let (l, r) = Local::with_data(CryptoMode::Plain);
+    let host = l.rig.host("a");
+    let intents = Arc::new(MemIntentStore::new());
+    let mut deps = l.add_deps(&r, intents.clone(), &host, open_space());
+    let src = Arc::new(Edited {
+        inner: deps.live.clone(),
+        on: AtomicBool::new(false),
+        edit: Box::new(edit),
+    });
+    deps.live = src.clone();
+    (l, r, src, intents, host, deps)
+}
+
+/// Steps to the end of the copy; the mark is then edited and the barrier
+/// refused with `gap`, released, counted and retryable.
+fn assert_barrier_refused(
+    edit: impl Fn(&mut LiveSet) + Send + Sync + 'static,
+    gap: impl Fn(&ClosureGap) -> bool,
+) {
+    let (l, r, src, intents, host, deps) = edited_rig(edit);
+    let mut add = open_run(&l, l.add_config(), deps);
+    while !matches!(
+        add.step_with(&l.eng(&r.engine)).expect("step"),
+        Progress::CopyDone { .. }
+    ) {}
+    src.on.store(true, Ordering::SeqCst);
+    let err = add
+        .step_with(&l.eng(&r.engine))
+        .expect_err("the barrier refuses");
+    assert!(matches!(&err, AddError::NotClosed(g) if gap(g)), "{err:?}");
+    // Nothing was published and nothing stays held.
+    assert!(!add.status().held, "released");
+    assert!(matches!(intent_phase(&intents), Phase::Copying { .. }));
+    assert!(
+        bucket_commit_seqs(&host.backend).is_empty(),
+        "no commit went up"
+    );
+    drop(r.engine.hold().expect("free"));
+    assert_eq!(add.status().barrier_aborts, 1);
+    // Retryable: the mark is right again and the same session goes through.
+    src.on.store(false, Ordering::SeqCst);
+    let steps = run_barrier(&mut add, &l.eng(&r.engine)).expect("the retry");
+    assert!(
+        matches!(steps.last(), Some(Progress::CommitsPut { .. })),
+        "{steps:?}"
+    );
+}
+
+/// F2 (c4 review): a FULL of the published window that is not a root of the
+/// final mark would put objects on the bucket the mark never named. Refused.
+/// Mutation: drop the roots check in `closure::closed`.
+#[test]
+fn add_barrier_refuses_a_window_full_the_mark_did_not_walk() {
+    assert_barrier_refused(
+        |s| {
+            let first = s.roots.iter().next_back().copied().expect("a root");
+            s.roots.remove(&first);
+        },
+        |g| matches!(g, ClosureGap::WindowRootNotMarked { .. }),
+    );
+}
+
+/// F2: the final mark is at the barrier's tip. Mutation: drop the tip check in
+/// `closure::closed` (and in `write_mark`).
+#[test]
+fn add_barrier_refuses_a_mark_at_another_tip() {
+    assert_barrier_refused(
+        |s| s.tip = CommitSeq(s.tip.0 - 1),
+        |g| matches!(g, ClosureGap::MarkAtOtherTip { .. }),
+    );
+}
+
+/// Q2/F7: a pending orphan copy, or an entry without an extent, is never
+/// published. Mutation: drop `closure::settled` from `last_delta`.
+#[test]
+fn add_barrier_refuses_a_mark_with_a_pending_orphan_or_an_unresolved_entry() {
+    assert_barrier_refused(
+        |s| s.unsettled.pending_orphans = 1,
+        |g| {
+            matches!(
+                g,
+                ClosureGap::Unsettled {
+                    pending_orphans: 1,
+                    ..
+                }
+            )
+        },
+    );
+    assert_barrier_refused(
+        |s| s.unsettled.unresolved = 2,
+        |g| matches!(g, ClosureGap::Unsettled { unresolved: 2, .. }),
+    );
+}
+
+/// Q2: a durable orphan copy is published, counted; one that is not in the
+/// upload set is refused. Mutation: drop the in-set check, or the count.
+#[test]
+fn add_barrier_counts_a_durable_orphan_and_refuses_one_outside_the_set() {
+    let (l, r, src, _intents, _host, deps) = edited_rig(|s| {
+        let seg = *s.segments.keys().next().expect("a segment");
+        s.durable_orphans.insert(seg);
+    });
+    let mut add = open_run(&l, l.add_config(), deps);
+    src.on.store(true, Ordering::SeqCst);
+    let steps = run_barrier(&mut add, &l.eng(&r.engine)).expect("a durable orphan publishes");
+    assert!(matches!(steps.last(), Some(Progress::CommitsPut { .. })));
+    assert_eq!(add.status().durable_orphans, 1);
+    drop(add);
+
+    assert_barrier_refused(
+        |s| {
+            s.durable_orphans
+                .insert(lunix_format::ObjId::from_raw(9_999).expect("id"));
+        },
+        |g| matches!(g, ClosureGap::OrphanNotInSet { .. }),
+    );
+}
+
+/// Q2 in the rounds: a mark with a pending orphan copy is not converged, so
+/// the copy goes on and marks again. Mutation: drop `is_clear` from the
+/// `converged` rule of `copy_round`.
+#[test]
+fn add_copy_round_does_not_converge_on_a_pending_orphan() {
+    let (l, r, src, _intents, _host, deps) = edited_rig(|s| s.unsettled.pending_orphans = 1);
+    let mut cfg = l.add_config();
+    cfg.barrier_bytes = u64::MAX;
+    let mut add = open_run(&l, cfg, deps);
+    src.on.store(true, Ordering::SeqCst);
+    let p = loop {
+        let p = add.step_with(&l.eng(&r.engine)).expect("step");
+        if !matches!(
+            p,
+            Progress::Preflighted { .. } | Progress::BucketReady | Progress::Leased
+        ) {
+            break p;
+        }
+    };
+    assert!(matches!(p, Progress::Copied { round: 1, .. }), "{p:?}");
+    src.on.store(false, Ordering::SeqCst);
+    assert!(matches!(
+        add.step_with(&l.eng(&r.engine)).expect("round 2"),
+        Progress::CopyDone { rounds: 2, .. }
+    ));
+}
+
+/// F2: the tip the intent's mark records is the tip the final mark and delta
+/// were made at. A commit that lands between them (the hold forbids it) is
+/// refused, not published over objects the mark never saw. Mutation: drop the
+/// `marked_tip` check of `write_mark`.
+#[test]
+fn add_barrier_refuses_a_tip_that_moved_after_the_final_mark() {
+    let (l, r) = Local::with_data(CryptoMode::Plain);
+    let host = l.rig.host("a");
+    let (mut add, intents) = session(&l, &r, &host);
+    while !matches!(
+        add.step_with(&l.eng(&r.engine)).expect("step"),
+        Progress::CopyDone { .. }
+    ) {}
+    let tip = CommitStore::tip(&r.store).expect("tip").expect("a commit");
+    let bytes = CommitStore::get(&r.store, tip).expect("tip bytes");
+    let store = r.store.clone();
+    let fired = Arc::new(AtomicBool::new(false));
+    l.points.set_hook(Some(Arc::new(move |name, _| {
+        if name == "barrier.after_delta" && !fired.swap(true, Ordering::SeqCst) {
+            CommitStore::put(&store, CommitSeq(tip.0 + 1), &bytes).expect("a later commit");
+        }
+    })));
+    let err = add.step_with(&l.eng(&r.engine)).expect_err("the tip moved");
+    assert!(
+        matches!(
+            &err,
+            AddError::NotClosed(ClosureGap::MarkAtOtherTip { mark, tip: t })
+                if *mark == tip.0 && *t == tip.0 + 1
+        ),
+        "{err:?}"
+    );
+    assert!(!add.status().held, "released");
+    assert!(matches!(intent_phase(&intents), Phase::Copying { .. }));
+    assert!(bucket_commit_seqs(&host.backend).is_empty());
 }

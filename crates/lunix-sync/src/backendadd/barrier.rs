@@ -46,8 +46,9 @@ use lunix_iface::store::CommitStore;
 use lunix_iface::sync::{AuthorityState, ControlCommits, FenceState};
 use lunix_s3::{Backend, Created, Lane};
 
+use super::closure;
 use super::copy::{self, RoundEnd, RoundEnv};
-use super::error::AddError;
+use super::error::{AddError, ClosureGap};
 use super::flip::FlipAt;
 use super::intent::{Mark, Phase};
 use super::session::{BackendAdd, Lease, Progress, Stage};
@@ -76,6 +77,8 @@ pub(super) struct BarrierRun {
     mark: Option<Mark>,
     /// Commits 5a confirmed on the bucket.
     commits: u32,
+    /// The tip the final mark and delta of B2 were made at.
+    marked_tip: Option<CommitSeq>,
 }
 
 impl BarrierRun {
@@ -85,6 +88,7 @@ impl BarrierRun {
             at: BarrierAt::Start,
             mark: None,
             commits: 0,
+            marked_tip: None,
         }
     }
 
@@ -385,6 +389,17 @@ impl BackendAdd {
         let started = clock.monotonic();
         let (tip, floor) = copy::local_window(&*self.deps.ports.commits, &*self.deps.ports.codec)?;
         let with = self.deps.live.live_set(true).map_err(AddError::Local)?;
+        // Nothing the mark could not settle is published (module docs of
+        // `closure`): refused before anything goes up.
+        closure::settled(&with)?;
+        if !with.durable_orphans.is_empty() {
+            let n = u64::try_from(with.durable_orphans.len()).unwrap_or(u64::MAX);
+            self.status.durable_orphans = n;
+            tracing::warn!(
+                orphan_copies = n,
+                "a retained root hints a segment that is gone; its live copy is named by a durable FULL and is uploaded"
+            );
+        }
         let named = copy::named_by_window(
             &*self.deps.ports.commits,
             &*self.deps.ports.codec,
@@ -424,6 +439,19 @@ impl BackendAdd {
                 return Err(AddError::LocalObjectMissing { key });
             }
         }
+        // The closure of what is published: every FULL of the window was
+        // marked, the mark is at the barrier's tip, and everything the
+        // mark and the window name is on the bucket.
+        let fulls = copy::window_fulls(
+            &*self.deps.ports.commits,
+            &*self.deps.ports.codec,
+            floor,
+            tip,
+        )?;
+        closure::closed(&with, &fulls, tip, self.copier.first_missing(&with, &named))?;
+        if let Some(b) = &mut self.barrier {
+            b.marked_tip = Some(tip);
+        }
         let took = clock.monotonic().saturating_sub(started);
         self.status.barrier_mark_ms = Some(u64::try_from(took.as_millis()).unwrap_or(u64::MAX));
         Ok(None)
@@ -440,6 +468,14 @@ impl BackendAdd {
             .tip()
             .map_err(AddError::Local)?
             .ok_or(AddError::EmptyLocalChain)?;
+        let marked = self.barrier.as_ref().and_then(|b| b.marked_tip);
+        if marked != Some(tip) {
+            return Err(ClosureGap::MarkAtOtherTip {
+                mark: marked.map_or(0, |m| m.0),
+                tip: tip.0,
+            }
+            .into());
+        }
         let bytes = ports.commits.get(tip).map_err(AddError::Local)?;
         let mark = Mark::new(
             self.deps.holds.window_lo(),

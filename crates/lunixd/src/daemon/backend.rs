@@ -742,6 +742,7 @@ fn add_error_code(e: &AddError) -> ErrorCode {
         | AddError::SpaceNotOpen { .. }
         | AddError::ReacquireExhausted { .. }
         | AddError::BarrierNeverConverges { .. }
+        | AddError::NotClosed(_)
         | AddError::Hold(_)
         | AddError::Aborted => ErrorCode::Busy,
         AddError::Lease(a) => match a {
@@ -936,6 +937,13 @@ mod tests {
         assert_eq!(
             add(AddError::BucketNotEmpty { what: "k".into() }),
             ErrorCode::Invalid
+        );
+        // The closure refusals of the barrier are retryable.
+        assert_eq!(
+            add(AddError::NotClosed(
+                lunix_sync::backendadd::ClosureGap::WindowRootNotMarked { seq: 3 }
+            )),
+            ErrorCode::Busy
         );
         assert_eq!(add_run_error(&AddRunError::Cancelled).code, ErrorCode::Busy);
         assert_eq!(

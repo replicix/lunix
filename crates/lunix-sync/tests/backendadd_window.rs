@@ -500,6 +500,7 @@ impl lunix_sync::backendadd::LiveSetSource for Bare {
         s.segments.clear();
         s.packs.clear();
         s.runs.clear();
+        s.durable_orphans.clear();
         Ok(s)
     }
 }

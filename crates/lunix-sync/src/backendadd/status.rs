@@ -54,6 +54,10 @@ pub struct AddStatus {
     pub barrier_aborts: u32,
     /// How long the last B2 mark and delta took, in ms (S-7).
     pub barrier_mark_ms: Option<u64>,
+    /// Durable orphan copies the last barrier published a root over: the live
+    /// copy of an entry whose hinted segment is gone, named by a durable FULL.
+    /// Counted, not silent (M17 c4 review Q2).
+    pub durable_orphans: u64,
     /// How long the control hold has been held, in ms, while it is.
     pub hold_age_ms: Option<u64>,
     /// From the flip on a bucket outage longer than the lease's validity plus

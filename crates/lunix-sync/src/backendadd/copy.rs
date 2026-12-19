@@ -84,6 +84,38 @@ pub struct LiveSet {
     pub tip: CommitSeq,
     /// The tip's `chain_floor`.
     pub chain_floor: CommitSeq,
+    /// The commits the mark walked as roots (retained FULLs and pins).
+    pub roots: BTreeSet<CommitSeq>,
+    /// Segments holding the live copy of an entry whose hinted segment no
+    /// longer exists and that a durable FULL names (they are in `segments`).
+    /// Such a root is published: the bucket's index names the copy. They are
+    /// counted and logged by the barrier.
+    pub durable_orphans: BTreeSet<SegId>,
+    /// What the mark could not settle (see [`Unsettled`]).
+    pub unsettled: Unsettled,
+}
+
+/// Facts of a mark that forbid publishing the roots it walked: a pending
+/// orphan copy (the live copy of an entry whose hinted segment is gone sits in
+/// a segment no durable FULL names yet, so a restore to the root could find no
+/// named copy) or an entry that resolves to no extent. Either keeps the copy
+/// from converging and, at the barrier, refuses the add (retryable: a later
+/// FULL names the copy, a later mark resolves the entry).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct Unsettled {
+    /// Segments the mark holds for a pending orphan copy
+    /// (`Liveness::orphan_holds`), or 1 when it ran its hold stage
+    /// (`Liveness::hold_ran`) with none recorded.
+    pub pending_orphans: u64,
+    /// Entries that resolved to no extent (`Liveness::unresolved`).
+    pub unresolved: u64,
+}
+
+impl Unsettled {
+    /// True when the mark settled everything.
+    pub fn is_clear(&self) -> bool {
+        self.pending_orphans == 0 && self.unresolved == 0
+    }
 }
 
 impl LiveSet {
@@ -158,6 +190,34 @@ pub fn named_by_window(
             out.extend(f.map_packs.iter().map(|&p| ObjRef::MapPack(p)));
             out.extend(f.map_root.pack.map(ObjRef::MapPack));
             out.extend(f.index_packs.iter().map(|&r| ObjRef::IndexRun(r)));
+        }
+    }
+    Ok(out)
+}
+
+/// The commit numbers of the FULLs of `[from ..= to]` in the local store.
+///
+/// # Errors
+/// `Local` for a store or authentication failure.
+pub fn window_fulls(
+    commits: &dyn CommitStore,
+    codec: &dyn CommitCodec,
+    from: CommitSeq,
+    to: CommitSeq,
+) -> Result<BTreeSet<CommitSeq>, AddError> {
+    let mut out = BTreeSet::new();
+    for info in commits.list().map_err(AddError::Local)? {
+        if info.seq < from || info.seq > to {
+            continue;
+        }
+        let bytes = commits
+            .get(info.seq)
+            .map_err(|e| window_missing(e, info.seq))?;
+        if let Commit::Full(_) = codec
+            .open_commit(info.seq, &bytes)
+            .map_err(AddError::Local)?
+        {
+            out.insert(info.seq);
         }
     }
     Ok(out)
@@ -420,6 +480,16 @@ impl Copier {
         self.rounds
     }
 
+    /// The first object of the upload set (`live` and `named`) this process
+    /// has not put on the bucket or proved there, if any.
+    pub(crate) fn first_missing(&self, live: &LiveSet, named: &BTreeSet<ObjRef>) -> Option<ObjRef> {
+        live.objects()
+            .into_iter()
+            .chain(named.iter().copied())
+            .filter(|o| !self.done.contains(o))
+            .min()
+    }
+
     /// Runs one round over `live` and `named`.
     ///
     /// # Errors
@@ -653,5 +723,25 @@ fn put_or_prove(
             prove_existing(env.data, key, obj, &local)?;
             Ok(Done::Proved)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn first_missing_names_the_least_object_not_on_the_bucket() {
+        let seg = |n| ObjRef::Segment(lunix_format::ObjId::from_raw(n).expect("id"));
+        let mut live = LiveSet::default();
+        live.segments
+            .insert(lunix_format::ObjId::from_raw(2).expect("id"), 1);
+        let named: BTreeSet<ObjRef> = [seg(1), seg(3)].into_iter().collect();
+        let mut c = Copier::default();
+        assert_eq!(c.first_missing(&live, &named), Some(seg(1)));
+        c.done.insert(seg(1));
+        assert_eq!(c.first_missing(&live, &named), Some(seg(2)));
+        c.done.extend([seg(2), seg(3)]);
+        assert_eq!(c.first_missing(&live, &named), None);
     }
 }

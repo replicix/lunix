@@ -32,9 +32,56 @@ pub enum UrlRefused {
     },
 }
 
+/// What the closure check of the barrier found: the published window is not
+/// what the mark and the upload covered. Every one is retryable: the barrier
+/// is released and the copy goes on.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ClosureGap {
+    /// The mark has an orphan copy no durable FULL names yet, or an entry
+    /// without an extent.
+    #[error(
+        "the mark is not settled: {pending_orphans} pending orphan copies, {unresolved} unresolved entries"
+    )]
+    Unsettled {
+        /// Pending orphan copies (held segments).
+        pending_orphans: u64,
+        /// Entries without an extent.
+        unresolved: u64,
+    },
+    /// A FULL of the published window is not a root of the final mark.
+    #[error("the FULL {seq} of the window is not a root of the final mark")]
+    WindowRootNotMarked {
+        /// Its commit number.
+        seq: u64,
+    },
+    /// The final mark is not at the tip the barrier publishes.
+    #[error("the final mark is at commit {mark}, the barrier's tip is {tip}")]
+    MarkAtOtherTip {
+        /// The mark's tip.
+        mark: u64,
+        /// The barrier's tip.
+        tip: u64,
+    },
+    /// A durable orphan copy is not in the upload set.
+    #[error("the orphan copy {key} is not in the upload set")]
+    OrphanNotInSet {
+        /// The key, relative to the volume root.
+        key: String,
+    },
+    /// An object of the final upload set is not on the bucket by this process.
+    #[error("{key} of the final upload set is not on the bucket")]
+    NotUploaded {
+        /// The key, relative to the volume root.
+        key: String,
+    },
+}
+
 /// Why an add stopped.
 #[derive(Debug, thiserror::Error)]
 pub enum AddError {
+    /// The barrier's closure check refused to publish (retryable).
+    #[error("the backend add cannot publish yet: {0}")]
+    NotClosed(#[from] ClosureGap),
     /// The intent file, or the intent and the local chain.
     #[error(transparent)]
     Intent(#[from] IntentError),
