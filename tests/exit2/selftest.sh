@@ -1,0 +1,106 @@
+#!/bin/bash
+# Self-test of the M17 exit2 shell harness (no root, no MinIO, no Lunix binary): a fake MinIO env and a fake HTTP server
+# stand in. Run on the host: tools/remote.sh run bash tests/exit2/selftest.sh. PASS/FAIL lines, exit 1 on any FAIL.
+# It includes the negative controls of the harness parts: a broken prefix, a hole in the records, a partition left on and
+# an oversized size ratio each turn a check red.
+here="$(cd "$(dirname "$0")" && pwd)"
+FAIL=0
+ck() { if [ "$2" = 0 ]; then echo "PASS $1"; else echo "FAIL $1"; FAIL=1; fi; }
+nck() { if [ "$2" != 0 ]; then echo "PASS $1 (red as it must be)"; else echo "FAIL $1 (stayed green)"; FAIL=1; fi; }
+T=$(mktemp -d "${TMPDIR:-/tmp}/exit2-selftest.XXXXXX") || exit 2
+SRV=""
+cleanup() { [ -n "$SRV" ] && kill "$SRV" 2>/dev/null; [ -n "${L2_GATE_PID:-}" ] && kill "$L2_GATE_PID" 2>/dev/null; rm -rf "$T"; }
+trap cleanup EXIT
+
+for f in "$here"/*.sh "$here"/fakes/*.sh; do bash -n "$f"; ck "bash -n $(basename "$f")" $?; done
+for f in "$here"/*.py "$here"/fakes/*.py; do python3 -I -c "import ast,sys; ast.parse(open(sys.argv[1]).read())" "$f"; ck "python syntax $(basename "$f")" $?; done
+if command -v shellcheck > /dev/null; then shellcheck -x --source-path=SCRIPTDIR -S warning "$here"/*.sh "$here"/fakes/*.sh; ck "shellcheck" $?; else echo "SKIP shellcheck (not installed here)"; fi
+
+# ---- the fake server and the lifecycle -------------------------------------------------------------------------------
+PORT=$((20000 + $$ % 20000))
+python3 -I "$here/fakes/server.py" "$PORT" & SRV=$!
+export FAKE_MINIO_PORT=$PORT
+export LUNIX_X2_DIR="$T/run"; mkdir -p "$LUNIX_X2_DIR"
+export LUNIX_MINIO_SH="$here/fakes/minio.sh" LUNIX_MINIO_ID=selftest
+. "$here/lib2.sh"
+for _ in $(seq 1 50); do (exec 3<>"/dev/tcp/127.0.0.1/$PORT") 2>/dev/null && break; sleep 0.1; done
+
+minio_up > "$T/up.out" 2>&1; ck "minio_up with the fake env" $?
+out=$(cat "$T/up.out")
+[ "${LUNIX_S3_TEST_BUCKET:-}" = fake-bucket ] && [ -n "${LUNIX_S3_TEST_SECRET_ACCESS_KEY:-}" ]; ck "minio_up exports the env" $?
+case "$out" in *SENTINEL*) false ;; *) true ;; esac; ck "minio_up prints no credential" $?
+( FAKE_MINIO_MODE=nodocker minio_up ) >/dev/null 2>&1; nck "minio_up without docker is a failed gate, not a skip" $?
+
+gate_up; ck "gate_up" $?
+case "$LUNIX_S3_TEST_ENDPOINT" in "http://127.0.0.1:$PORT") false ;; http://127.0.0.1:*) true ;; *) false ;; esac; ck "the env names the gate, not MinIO" $?
+req() { python3 -I - "$LUNIX_S3_TEST_ENDPOINT" "$1" "$2" <<'PY'
+import http.client, sys
+host = sys.argv[1].split("//")[1]
+c = http.client.HTTPConnection(host, timeout=8)
+body = b"x" * 5000 if sys.argv[2] in ("PUT", "POST") else None
+c.request(sys.argv[2], sys.argv[3], body=body)
+r = c.getresponse(); d = r.read(); print(r.status, len(d))
+PY
+}
+[ "$(req GET /b/k1)" = "200 11" ]; ck "a GET goes through the gate" $?
+[ "$(req PUT /b/k2)" = "200 4" ]; ck "a PUT with a body goes through" $?
+[ "$(req DELETE /b/k2)" = "204 0" ]; ck "a DELETE goes through" $?
+[ "$(req HEAD /b/k1)" = "200 0" ]; ck "a HEAD goes through" $?
+c=$(request_counts)
+echo "$c" | jq -e '.methods.GET == 1 and .methods.PUT == 1 and .methods.DELETE == 1 and .methods.HEAD == 1 and .total == 4' >/dev/null; ck "request_counts per kind" $?
+request_counts_reset; request_counts | jq -e '.total == 0' >/dev/null; ck "request_counts_reset" $?
+
+bucket_partition on; req GET /b/k1 >/dev/null 2>&1; nck "a partitioned bucket answers nothing" $?
+assert_partition_off >/dev/null 2>&1; nck "a partition left on turns the check red" $?
+bucket_partition off; [ "$(req GET /b/k1)" = "200 11" ]; ck "the bucket answers again after the window" $?
+assert_partition_off >/dev/null 2>&1; ck "assert_partition_off after a window" $?
+
+gate_hold DELETE 1
+( req DELETE /b/late > "$T/late.out" 2>&1 ) & HP=$!
+for _ in $(seq 1 50); do [ "$(gate_held)" = 1 ] && break; sleep 0.1; done
+[ "$(gate_held)" = 1 ]; ck "a held DELETE is parked (held 1)" $?
+sleep 0.5; [ ! -s "$T/late.out" ]; ck "the held DELETE has not reached the server (no answer yet)" $?
+[ "$(req GET /b/other)" = "200 14" ]; ck "other requests pass while one is held" $?
+gate_release; wait "$HP"; [ "$(cat "$T/late.out")" = "204 0" ]; ck "a released DELETE completes late" $?
+[ "$(gate_held)" = 0 ]; ck "nothing held after the release" $?
+
+# ---- the chain-tip sampler and the asserts --------------------------------------------------------------------------
+printf '1 5\n2 5\n3 7\n' > "$T/tips"; chain_tip_monotonic "$T/tips"; ck "chain_tip_monotonic accepts a rising tip" $?
+printf '1 5\n2 7\n3 6\n' > "$T/tips"; chain_tip_monotonic "$T/tips"; nck "chain_tip_monotonic sees a tip that went back" $?
+: > "$T/tips"; chain_tip_monotonic "$T/tips" 2>/dev/null; nck "chain_tip_monotonic: no samples is a failure" $?
+printf 'test backendadd_minio ... ok\n' > "$T/a.log"; assert_ran backendadd_minio "$T/a.log" >/dev/null; ck "assert_ran: ran" $?
+printf 'SKIPPED backendadd_minio: x\ntest backendadd_minio ... ok\n' > "$T/a.log"; assert_ran backendadd_minio "$T/a.log" >/dev/null; nck "assert_ran: SKIPPED turns it red" $?
+printf 'import_minio: 20 of 20 imports ok\n' > "$T/c.log"; assert_twenty_of_twenty "$T/c.log" >/dev/null; ck "20 of 20" $?
+printf 'import_minio: 19 of 20 imports ok\n' > "$T/c.log"; assert_twenty_of_twenty "$T/c.log" >/dev/null; nck "19 of 20 is red" $?
+assert_ratio_le r 14 10 1.5 >/dev/null; ck "ratio 1.4 <= 1.5" $?
+assert_ratio_le r 16 10 1.5 >/dev/null; nck "an oversized ratio 1.6 is red" $?
+assert_ratio_le r 5 0 1.5 >/dev/null; nck "a ratio with no base is red" $?
+
+# ---- the prefix-writer and its verifier ------------------------------------------------------------------------------
+PW="$here/prefixwriter.py"; VP="$here/verify_prefix.py"
+python3 -I "$PW" "$T/p.dat" "$T/p.ack" --interval-ms 5 --max 30 --seed 9; ck "prefixwriter writes 30 records" $?
+[ "$(wc -c < "$T/p.dat")" = $((30 * 64)) ]; ck "30 records of 64 bytes" $?
+python3 -I "$VP" "$T/p.dat" "$T/p.ack" --seed 9 >/dev/null; ck "verify_prefix: a clean file" $?
+python3 -I "$VP" "$T/p.dat" "$T/p.ack" --seed 8 >/dev/null 2>&1; nck "a broken prefix check: the wrong seed" $?
+head -c $((20 * 64 + 17)) "$T/p.dat" > "$T/torn.dat"; python3 -I "$VP" "$T/torn.dat" "$T/p.ack" --seed 9 >/dev/null; ck "a torn last append is tolerated" $?
+cp "$T/p.dat" "$T/hole.dat"; printf '\0%.0s' $(seq 1 64) | dd of="$T/hole.dat" bs=1 seek=$((10 * 64)) conv=notrunc 2>/dev/null
+python3 -I "$VP" "$T/hole.dat" "$T/p.ack" --seed 9 >/dev/null 2>&1; nck "a hole in the records" $?
+cp "$T/p.dat" "$T/flip.dat"; printf 'Z' | dd of="$T/flip.dat" bs=1 seek=$((12 * 64 + 30)) conv=notrunc 2>/dev/null
+python3 -I "$VP" "$T/flip.dat" "$T/p.ack" --seed 9 >/dev/null 2>&1; nck "a flipped byte inside a record" $?
+last=$(tail -1 "$T/p.ack" | cut -d' ' -f2)
+head -c $((10 * 64)) "$T/p.dat" > "$T/short.dat"
+python3 -I "$VP" "$T/short.dat" "$T/p.ack" --seed 9 --cut-ns "$last" --slack-ns 0 >/dev/null 2>&1; nck "acknowledged records lost past the bound" $?
+python3 -I "$VP" "$T/short.dat" "$T/p.ack" --seed 9 --cut-ns "$last" --slack-ns 100000000000 >/dev/null 2>&1; ck "records inside the RPO slack may be missing" $?
+
+# ---- the cell record names no host -------------------------------------------------------------------------------------
+cell_record selftest "bash tests/exit2/selftest.sh" 42 note=hello > "$T/rec.txt"
+grep -q 'kernel: [0-9.]*$' "$T/rec.txt"; ck "cell_record: kernel number without a suffix" $?
+grep -q -- '- seed: 42' "$T/rec.txt" && grep -q -- '- requests:' "$T/rec.txt" && grep -q -- '- minio:' "$T/rec.txt"; ck "cell_record has seed, requests, minio" $?
+leak=0
+for w in "$(hostname)" "$(id -un)" "$HOME" "$T" SENTINEL; do [ -n "$w" ] && grep -qF -- "$w" "$T/rec.txt" && leak=1; done
+[ "$leak" = 0 ]; ck "cell_record names no host, user, path or credential" $?
+echo "run at $HOME/x on $(hostname)" | scrub | grep -qF "$(hostname)"; [ $? != 0 ]; ck "scrub removes the host name" $?
+
+minio_down; ck "minio_down" $?
+[ ! -e "$LUNIX_X2_DIR/minio/minio.env" ]; ck "minio_down removes the env file" $?
+exit "$FAIL"
