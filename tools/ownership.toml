@@ -1856,4 +1856,5 @@ paths = [
   "crates/lunix-sync/src/backendadd/**",
   "crates/lunix-sync/tests/backendadd*.rs",
   "crates/lunix-gc/src/tests/**",
+  "crates/lunix-sync/tests/backendadd_common/**",
 ]
