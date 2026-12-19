@@ -2,7 +2,6 @@
 //! (`lunix_gc::liveness`) over the open stack's own handles, so an add copies
 //! exactly the objects a collection would keep (M9 S-10, F-E1; M16 carry 24).
 
-use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -14,7 +13,7 @@ use lunix_iface::gc::{GcParams, GcView, TipInfo};
 use lunix_iface::map::NodeSource;
 use lunix_iface::store::{CommitStore, PackRead, PinSource};
 use lunix_map::{MapConfig, RadixMap};
-use lunix_sync::backendadd::{LiveSet, LiveSetSource, Unsettled};
+use lunix_sync::backendadd::{LiveSet, LiveSetSource};
 
 use super::VolumeStack;
 
@@ -159,31 +158,10 @@ impl LiveSetSource for StackLiveSet {
             clock: &*self.clock,
             params,
         };
-        // The collector's durability fact, read the way it reads it
-        // (`Gc::observe_named`): a FULL names an id durably once it has a
-        // successor, and a copy above the highest such id is a pending orphan
-        // copy. The collector's unnamed compaction outputs are its own memory:
-        // one below `named_high` is not known here (a carry of the c5 run).
-        let (older, _) = fulls.split_at(fulls.len().saturating_sub(1));
-        let named_high = older
-            .iter()
-            .flat_map(|f| {
-                f.new_segments
-                    .iter()
-                    .chain(&f.map_packs)
-                    .chain(&f.index_packs)
-                    .copied()
-                    .chain(f.map_root.pack)
-            })
-            .map(|id| id.raw())
-            .max()
-            .unwrap_or(0);
-        let live = lunix_gc::mark::liveness_with(
-            &view,
-            lunix_gc::GcConfig::default(),
-            named_high,
-            BTreeSet::new(),
-        )?;
+        // The mark gives no durability facts (no pending copy, no hold
+        // stage): any root whose hint cannot carry its dependency is refused
+        // by the barrier, whichever FULL names the copy.
+        let live = lunix_gc::mark::liveness(&view, lunix_gc::GcConfig::default())?;
         let mut set = LiveSet {
             tip: tip_seq,
             chain_floor: tip.chain_floor,
@@ -193,7 +171,7 @@ impl LiveSetSource for StackLiveSet {
             what: "live set",
             detail: "a live object is not listed",
         };
-        // The sizes come from the mark's own listing: a `deps` or hold key is
+        // The sizes come from the mark's own listing: a `deps` key is
         // a segment the mark found in it, so one that is not there is a bug,
         // named here (the typed error carries no id).
         let seg_size = |seg: SegId| {
@@ -205,20 +183,14 @@ impl LiveSetSource for StackLiveSet {
                 missing()
             })
         };
-        // `orphan_deps` are the live copies of entries whose hinted segment is
-        // gone: in `live.live`, so uploaded; a pending one refuses the add.
-        // The upload set: the segments with a live extent; the `deps` keys
-        // (segments that a retained or pinned root still hints into while the
-        // live copy of the id is elsewhere, a compaction moved it: GC keeps
-        // them by the R8 stale-hint gate and the add publishes those roots);
-        // and the `orphan_holds` keys (the segments a pending orphan copy
-        // waits on, the only durable holder of an id until the copy is named).
-        for seg in live
-            .live
-            .keys()
-            .chain(live.deps.keys())
-            .chain(live.orphan_holds.keys())
-        {
+        // The upload set: the segments with a live extent, and the `deps`
+        // keys (segments that a retained or pinned root still hints into while
+        // the live copy of the id is elsewhere, a compaction moved it: GC
+        // keeps them by the R8 stale-hint gate and the add publishes those
+        // roots). A root whose hinted segment cannot carry the dependency
+        // (`orphan_hints`) is refused by the barrier, so nothing is uploaded
+        // for it.
+        for seg in live.live.keys().chain(live.deps.keys()) {
             set.segments.insert(*seg, seg_size(*seg)?);
         }
         for pack in &live.live_packs {
@@ -229,13 +201,8 @@ impl LiveSetSource for StackLiveSet {
             set.runs.insert(run.id, run.size_bytes);
         }
         set.roots = live.roots.iter().map(|r| r.seq).collect();
-        set.durable_orphans = live.orphan_deps.clone();
-        set.unsettled = Unsettled {
-            pending_orphans: u64::try_from(live.orphan_holds.len())
-                .unwrap_or(u64::MAX)
-                .max(u64::from(live.hold_ran)),
-            unresolved: live.unresolved,
-        };
+        set.orphans = live.orphan_hints.clone();
+        set.unresolved = live.unresolved;
         Ok(set)
     }
 }

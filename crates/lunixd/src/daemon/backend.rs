@@ -722,6 +722,10 @@ pub(crate) fn add_run_error(e: &AddRunError) -> CtlError {
 
 fn add_error_code(e: &AddError) -> ErrorCode {
     match e {
+        // A gap that waiting does not lift (the same mark gives the same
+        // answer until a pin is dropped or a root ages out) must not read as
+        // "ask again".
+        AddError::NotClosed(g) if g.is_structural() => ErrorCode::Invalid,
         AddError::Url(_)
         | AddError::NotLocalOnly { .. }
         | AddError::EmptyLocalChain
@@ -938,12 +942,32 @@ mod tests {
             add(AddError::BucketNotEmpty { what: "k".into() }),
             ErrorCode::Invalid
         );
-        // The closure refusals of the barrier are retryable.
+        // Of the closure refusals of the barrier, the transient ones are
+        // "ask again"; the structural ones are not.
+        use lunix_sync::backendadd::ClosureGap;
         assert_eq!(
-            add(AddError::NotClosed(
-                lunix_sync::backendadd::ClosureGap::WindowRootNotMarked { seq: 3 }
-            )),
+            add(AddError::NotClosed(ClosureGap::MarkAtOtherTip {
+                mark: 3,
+                tip: 4
+            })),
             ErrorCode::Busy
+        );
+        assert_eq!(
+            add(AddError::NotClosed(ClosureGap::Unresolved { entries: 1 })),
+            ErrorCode::Busy
+        );
+        assert_eq!(
+            add(AddError::NotClosed(ClosureGap::WindowRootNotMarked {
+                seq: 3
+            })),
+            ErrorCode::Invalid
+        );
+        assert_eq!(
+            add(AddError::NotClosed(ClosureGap::OrphanCopy {
+                hinted: "segments/a".into(),
+                copy: "segments/b".into()
+            })),
+            ErrorCode::Invalid
         );
         assert_eq!(add_run_error(&AddRunError::Cancelled).code, ErrorCode::Busy);
         assert_eq!(

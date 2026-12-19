@@ -830,7 +830,11 @@ fn live_set_after_compaction_names_the_segments_a_retained_root_hints() {
     // The mark is at the tip and walked a root: the closure checks read both.
     assert_eq!(Some(live.tip), c.stack().store.tip().expect("tip"));
     assert!(!live.roots.is_empty());
-    assert!(live.unsettled.is_clear(), "{:?}", live.unsettled);
+    assert!(
+        live.orphans.is_empty() && live.unresolved == 0,
+        "{:?}",
+        live.orphans
+    );
     c.close();
 }
 
@@ -885,55 +889,148 @@ impl AddPoints for Between {
     }
 }
 
-/// M17 c5 F6: the collector runs whole passes, the grace long past, while the
-/// add runs (after the first round and under the barrier's hold). The add's
-/// holds pin the window, so a compaction source that a published root hints
-/// stays on disk and the bucket has it: a published root never names a
-/// segment that is missing (`fsck --bucket --deep`). The add may instead
-/// refuse; it never publishes over a missing source.
-/// Mutation: `HoldPins::roots` answering nothing (the holds protect nothing).
+/// The FULLs of the local store, newest last.
+fn full_seqs(store: &lunix_store::LocalVolume, codec: &dyn CommitCodec) -> Vec<CommitSeq> {
+    CommitStore::list(store)
+        .expect("list")
+        .iter()
+        .filter(|i| {
+            let bytes = store.get(i.seq).expect("a commit");
+            matches!(
+                codec.open_commit(i.seq, &bytes).expect("opens"),
+                lunix_format::commit::Commit::Full(_)
+            )
+        })
+        .map(|i| i.seq)
+        .collect()
+}
+
+fn local_fulls(stack: &VolumeStack) -> Vec<CommitSeq> {
+    full_seqs(&stack.store, &**stack.crypto.meta())
+}
+
+/// The map packs the FULLs `seqs` name.
+fn named_packs(
+    store: &lunix_store::LocalVolume,
+    codec: &dyn CommitCodec,
+    seqs: impl IntoIterator<Item = CommitSeq>,
+) -> BTreeSet<lunix_format::PackId> {
+    let mut out = BTreeSet::new();
+    for seq in seqs {
+        let bytes = store.get(seq).expect("a commit");
+        if let lunix_format::commit::Commit::Full(f) =
+            codec.open_commit(seq, &bytes).expect("opens")
+        {
+            out.extend(f.map_packs.iter().copied());
+            out.extend(f.map_root.pack);
+        }
+    }
+    out
+}
+
+/// What the passes of `collector_passes_during_the_add...` left: the map packs the
+/// local FULLs named before them, and the packs on disk after.
+type PacksSeen = (
+    BTreeSet<lunix_format::PackId>,
+    BTreeSet<lunix_format::PackId>,
+);
+
+/// M17 c6 F3: after the first round more than `retain_last` empty FULLs are
+/// cut, so every FULL that is pinned by the add's holds only (not retained)
+/// is past the collector's retained set, the clock goes past the grace and
+/// whole collector passes run (a pass runs only for a moved tip, hence a FULL
+/// before each). The hook runs on the add's own thread, so the order is fixed.
+///
+/// What the holds keep is the objects of the pinned roots: the map packs of
+/// the FULLs below the retained set are all still there after the passes.
+/// (A compaction source is not among them: the collector deletes it once its
+/// copy is durable, even while a pinned root hints it, the R8 rule; a window
+/// root that hints a deleted source is refused by the barrier until it ages
+/// out, so the add is retried, after more FULLs, and ends with a bucket that
+/// is clean under `fsck --bucket --deep`.)
+/// Mutation: `HoldPins::roots` answering nothing (the packs are deleted).
 #[test]
-fn collector_passes_during_the_add_keep_the_sources_a_published_root_hints() {
+fn collector_passes_during_the_add_keep_the_packs_a_published_root_names() {
     use lunix_iface::gc::GcControl;
-    let c = compacted("m17-c5-gc-mid-add");
+    let c = compacted("m17-c6-gc-mid-add");
     let seam = Arc::new(Seam::default());
-    let engine = c.stack().engine.clone();
-    let clock = c.clock.clone();
-    let store = c.stack().store.clone();
-    let seen: Arc<Mutex<Vec<BTreeSet<u64>>>> = Arc::default();
-    let log = seen.clone();
-    let points = Arc::new(Between {
-        points: vec!["copy.after_round", "barrier.paused"],
-        fired: Mutex::new(BTreeSet::new()),
-        act: Box::new(move || {
-            for _ in 0..3 {
-                // Past the grace, then a whole pass: the collector deletes
-                // whatever nothing roots.
-                clock.advance(Duration::from_secs(30));
-                GcControl::run_pass(&*engine, false).expect("a pass during the add");
+    let retain = usize::try_from(c.stack().json.retain_last).expect("small");
+    assert_eq!(retain, 2, "the fixture's retain_last");
+    // (the map packs the local FULLs name before the passes, the packs on disk
+    // after them)
+    let seen: Arc<Mutex<Vec<PacksSeen>>> = Arc::default();
+    let hook = {
+        let engine = c.stack().engine.clone();
+        let clock = c.clock.clone();
+        let stack_store = c.stack().store.clone();
+        let codec: Arc<dyn CommitCodec> = c.stack().crypto.meta().clone();
+        let log = seen.clone();
+        let cut_and_pass = move || {
+            clock.advance(Duration::from_secs(30));
+            engine.commit_now(true).expect("an empty FULL");
+            GcControl::run_pass(&*engine, false).expect("a pass during the add");
+        };
+        move || {
+            // The window's FULLs, the ones the add holds: every local FULL.
+            // The passes delete the commits below the chain floor, so what they
+            // name is read first.
+            let names = named_packs(&stack_store, &*codec, full_seqs(&stack_store, &*codec));
+            for _ in 0..=retain {
+                cut_and_pass();
             }
-            let here: BTreeSet<u64> = SegmentStore::list(&store)
-                .expect("list")
-                .iter()
-                .map(|s| s.seg.raw())
-                .collect();
-            log.lock().unwrap_or_else(|p| p.into_inner()).push(here);
-        }),
+            let packs: BTreeSet<lunix_format::PackId> =
+                lunix_iface::store::PackRead::list_packs(&stack_store)
+                    .expect("packs")
+                    .iter()
+                    .map(|p| p.pack)
+                    .collect();
+            log.lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .push((names, packs));
+        }
+    };
+    let points = Arc::new(Between {
+        points: vec!["copy.after_round"],
+        fired: Mutex::new(BTreeSet::new()),
+        act: Box::new(hook),
     });
     let result = pumped(&c.clock, Duration::from_millis(50), || {
         c.stack()
             .run_add(request(&c.w, &c.tv, c.stack(), Some(points), &seam))
     });
-    result.expect("the add");
     let seen = seen.lock().unwrap_or_else(|p| p.into_inner()).clone();
-    assert!(!seen.is_empty(), "state exists: the passes ran mid-add");
-    for (n, here) in seen.iter().enumerate() {
-        assert!(
-            c.sources.is_subset(here),
-            "pass set {n}: a source was deleted while the add ran: sources {:?} on disk {here:?}",
-            c.sources
-        );
+    assert_eq!(seen.len(), 1, "state exists: the passes ran mid-add");
+    let (names, packs) = &seen[0];
+    assert!(
+        !names.is_empty(),
+        "state exists: the local FULLs name packs"
+    );
+    assert!(
+        names.is_subset(packs),
+        "a pack of a window FULL was deleted while the add ran: {names:?} on disk {packs:?}"
+    );
+    // The add ends, or refuses typed over a root that hints a deleted source;
+    // then more FULLs age that root out and the same call goes on.
+    let mut result = result;
+    for attempt in 0..8 {
+        match result {
+            Ok(_) => break,
+            Err(AddRunError::Add(AddError::NotClosed(
+                lunix_sync::backendadd::ClosureGap::OrphanCopy { .. },
+            ))) if attempt < 7 => {
+                for _ in 0..=retain {
+                    c.clock.advance(Duration::from_secs(30));
+                    c.stack().engine.commit_now(true).expect("an empty FULL");
+                }
+                result = pumped(&c.clock, Duration::from_millis(50), || {
+                    c.stack()
+                        .run_add(request(&c.w, &c.tv, c.stack(), None, &seam))
+                });
+            }
+            Err(e) => panic!("the add (attempt {attempt}): {e:?}"),
+        }
     }
+    result.expect("the add ends once the root ages out");
     let report = c.fsck();
     let errors: Vec<String> = report
         .findings
@@ -963,38 +1060,170 @@ fn walk_files(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
     out
 }
 
-/// M17 c5 Q2: a compaction source whose file is gone while a root still hints
-/// it leaves its live copy as an orphan copy. Until a durable FULL names the
-/// copy's segment it is pending and the mark is `unsettled`, so the add never
-/// publishes it. (The durable orphan, published and counted, has its test
-/// over a mark double in `backendadd_barrier`: a real volume re-hints its
-/// roots once a FULL names the moved copies, so no orphan stays.)
-/// Mutation: `named_high` given to the mark as `u64::MAX` (no copy is ever
-/// pending).
+/// Records every point the add hits.
+struct Recorder(Arc<Mutex<Vec<&'static str>>>);
+
+impl AddPoints for Recorder {
+    fn hit(&self, name: &'static str) -> lunix_iface::Result<()> {
+        self.0.lock().unwrap_or_else(|p| p.into_inner()).push(name);
+        Ok(())
+    }
+}
+
+/// Takes the file of `source` away; the bytes come back with [`Gone::put_back`].
+struct Gone {
+    path: std::path::PathBuf,
+    bytes: Vec<u8>,
+}
+
+impl Gone {
+    fn take(stack: &VolumeStack, source: u64) -> Self {
+        let name = format!("{source:016x}.seg");
+        let path = walk_files(&stack.voldir.join("segments"))
+            .into_iter()
+            .find(|p| p.file_name().is_some_and(|n| *n == *name))
+            .expect("the source's file");
+        let bytes = std::fs::read(&path).expect("read the source");
+        std::fs::remove_file(&path).expect("the source file is gone");
+        Self { path, bytes }
+    }
+
+    /// A stack does not close with a retained root's segment missing.
+    fn put_back(self) {
+        std::fs::write(&self.path, self.bytes).expect("put the source back");
+    }
+}
+
+/// M17 c6 ruling A: a compaction source whose file is gone while a root still
+/// hints it leaves the live copy of its entries without a segment that can
+/// carry the dependency: the live set names that hint, whichever FULL names
+/// the copy. Mutation: `set.orphans` not assigned in `StackLiveSet`.
 #[test]
-fn live_set_holds_back_a_pending_orphan_copy() {
-    let c = compacted("m17-c5-orphan");
+fn live_set_names_a_hint_that_cannot_carry_its_dependency() {
+    let c = compacted("m17-c6-orphan-set");
     let live = StackLiveSet::new(c.stack());
     let control = live.live_set(true).expect("the live set");
-    assert!(control.unsettled.is_clear(), "{:?}", control.unsettled);
-    assert!(control.durable_orphans.is_empty());
+    assert!(control.orphans.is_empty(), "{:?}", control.orphans);
+    assert_eq!(control.unresolved, 0);
     let source = *c.sources.iter().next().expect("a source");
-    // The file is put back before the close: a stack does not close with a
-    // retained root's segment missing.
-    let name = format!("{source:016x}.seg");
-    let path = walk_files(&c.stack().voldir.join("segments"))
-        .into_iter()
-        .find(|p| p.file_name().is_some_and(|n| *n == *name))
-        .expect("the source's file");
-    let bytes = std::fs::read(&path).expect("read the source");
-    std::fs::remove_file(&path).expect("the source file is gone");
-    let pending = live.live_set(true).expect("the live set");
+    let gone = Gone::take(c.stack(), source);
+    let orphaned = live.live_set(true).expect("the live set");
     assert!(
-        !pending.unsettled.is_clear(),
-        "the copy is not named by a FULL with a successor yet: {pending:?}"
+        orphaned.orphans.keys().any(|k| k.raw() == source),
+        "the hint of the missing source is named: {:?}",
+        orphaned.orphans
     );
-    std::fs::write(&path, bytes).expect("put the source back");
+    assert!(orphaned.orphans.values().all(|copies| !copies.is_empty()));
+    gone.put_back();
     // The source holds the volume's store: it lets go before the close.
     drop(live);
+    c.close();
+}
+
+/// M17 c6 ruling A and F5: an add over a root whose hinted source is gone
+/// refuses typed (a structural gap, `invalid` on the wire) after the copy and
+/// before the barrier: no hold, no barrier counted, no spin, and not
+/// `BarrierNeverConverges`. Nothing in an add cuts a FULL, so on an idle
+/// volume it cannot get past this by itself; once the cause is lifted (here
+/// the file is back) the same session goes through and the bucket is clean.
+/// Mutation: drop `closure::no_orphans` from `copy_round` and `closure::settled`
+/// from `last_delta` (the add then publishes the root).
+#[test]
+fn add_over_an_orphan_hint_refuses_typed_and_goes_through_once_it_is_gone() {
+    let c = compacted("m17-c6-orphan-add");
+    let seam = Arc::new(Seam::default());
+    let source = *c.sources.iter().next().expect("a source");
+    let gone = Gone::take(c.stack(), source);
+    let hits: Arc<Mutex<Vec<&'static str>>> = Arc::default();
+    let points = Arc::new(Recorder(hits.clone()));
+    let err = pumped(&c.clock, Duration::from_millis(50), || {
+        c.stack()
+            .run_add(request(&c.w, &c.tv, c.stack(), Some(points), &seam))
+    })
+    .expect_err("the add refuses");
+    assert!(
+        matches!(
+            &err,
+            AddRunError::Add(AddError::NotClosed(
+                lunix_sync::backendadd::ClosureGap::OrphanCopy { .. }
+            ))
+        ),
+        "{err:?}"
+    );
+    assert!(
+        err.to_string()
+            .contains("drop the pin or wait for the root to age out"),
+        "{err}"
+    );
+    let names = hits.lock().unwrap_or_else(|p| p.into_inner()).clone();
+    assert!(
+        names.contains(&"copy.after_round"),
+        "state exists: the copy ran: {names:?}"
+    );
+    assert!(
+        !names.iter().any(|n| n.starts_with("barrier.")),
+        "no barrier ran: {names:?}"
+    );
+    assert!(c.stack().engine.hold().is_ok(), "the hold is free");
+    gone.put_back();
+    pumped(&c.clock, Duration::from_millis(50), || {
+        c.stack()
+            .run_add(request(&c.w, &c.tv, c.stack(), None, &seam))
+    })
+    .expect("the cause is gone: the add goes through");
+    let report = c.fsck();
+    let errors: Vec<String> = report
+        .findings
+        .iter()
+        .filter(|f| f.severity == Severity::Error)
+        .map(|f| format!("{}: {}", f.code, f.object))
+        .collect();
+    assert!(
+        report.tip.is_some() && errors.is_empty(),
+        "the bucket after the add has errors: {errors:?}\n{}",
+        report.render_text()
+    );
+    c.close();
+}
+
+/// M17 c6 ruling C: the window the add publishes holds more FULLs than
+/// `retain_last` (the mark also walks every FULL down to the collector's
+/// `keep_floor`), and a real mark, not a double, covers all of them: the add
+/// succeeds and the bucket is clean under `fsck --bucket --deep`.
+/// Mutation: `retained` of `StackLiveSet` cut to the last `retain_last` FULLs
+/// without the `keep_floor` walk (the barrier then refuses
+/// `WindowRootNotMarked`).
+#[test]
+fn add_over_a_window_wider_than_retain_last_succeeds_on_a_real_mark() {
+    let c = compacted("m17-c6-wide-window");
+    // The mark's roots are every FULL from the collector's `keep_floor`; the
+    // barrier refuses a window FULL that is not among them.
+    let live = StackLiveSet::new(c.stack())
+        .live_set(true)
+        .expect("the live set");
+    let retain = usize::try_from(c.stack().json.retain_last).expect("small");
+    assert!(
+        live.roots.len() > retain && local_fulls(c.stack()).len() > retain,
+        "the mark walks {} roots, retain_last is {retain}",
+        live.roots.len()
+    );
+    let seam = Arc::new(Seam::default());
+    pumped(&c.clock, Duration::from_millis(50), || {
+        c.stack()
+            .run_add(request(&c.w, &c.tv, c.stack(), None, &seam))
+    })
+    .expect("the add");
+    let report = c.fsck();
+    let errors: Vec<String> = report
+        .findings
+        .iter()
+        .filter(|f| f.severity == Severity::Error)
+        .map(|f| format!("{}: {}", f.code, f.object))
+        .collect();
+    assert!(
+        report.tip.is_some() && errors.is_empty(),
+        "the bucket after the add has errors: {errors:?}\n{}",
+        report.render_text()
+    );
     c.close();
 }
