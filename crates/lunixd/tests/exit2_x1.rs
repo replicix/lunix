@@ -80,6 +80,8 @@
 #![cfg(all(feature = "testsupport", feature = "crashpoints"))]
 
 mod wire_k;
+#[path = "exit2/minio/mod.rs"]
+mod minio;
 #[path = "exit2/x1/mod.rs"]
 mod x1;
 #[allow(dead_code, reason = "the X1 cell uses a part of the X2 helpers")]
@@ -107,7 +109,6 @@ use lunix_iface::ctl::{DetachBody, Secret};
 use lunix_iface::gc::GcControl as _;
 use lunix_iface::index::ChunkIndex as _;
 use lunix_iface::store::{CommitStore, CondemnedState, GcStateStore, SegmentStore};
-use lunix_s3fault::PartitionMode;
 use lunix_sync::backendadd::AddConfig;
 use lunix_sync::import::{
     import, ImportCredential, ImportError, ImportPorts, ImportRequest, NoImportPoints,
@@ -127,6 +128,16 @@ use x1::plan::{self, Op};
 use x2::inv::{self, Snap};
 
 const URL: &str = "s3://test-bucket/vol";
+
+/// The volume's size: the workload and the oracle cover the first
+/// `plan::SIZE` bytes of it; on MinIO (X1-B) the volume is 4 GiB (plan M17).
+fn vol_size() -> u64 {
+    if minio::enabled() {
+        4 << 30
+    } else {
+        plan::SIZE
+    }
+}
 const CHILD_ENV: &str = "LUNIX_X1_SPEC";
 
 // ------------------------------------------------------- the point lists
@@ -571,7 +582,7 @@ impl Spec {
         let b = VolumeBuilder::new(parent)
             .mode(self.mode)
             .chunk_size(self.cs)
-            .size_bytes(plan::SIZE)
+            .size_bytes(vol_size())
             .small_journal(4);
         if self.passphrase {
             b.passphrase(PASSPHRASE)
@@ -814,9 +825,7 @@ fn arm_partition<'a>(host: &'a DirHost, spec: &'a Spec) -> impl FnMut(usize) + '
     let at = spec.partition_at;
     move |i: usize| {
         if Some(i) == at {
-            let now = host.store.now();
-            host.store
-                .partition(now, now + Duration::from_secs(60), PartitionMode::Before);
+            host.partition();
         }
     }
 }
@@ -936,7 +945,7 @@ fn child_work(spec: &Spec) {
         }
         flush_all(&mut d, &mut log, to);
     }
-    host.store.heal();
+    host.heal();
     close(stack).expect("the local detach");
     log.line("end");
 }
@@ -1142,7 +1151,7 @@ fn attach_tenure(
             // Nothing of the failed attach may be left (checked at once, no
             // sleep): a stack that is still alive is a zombie that could put
             // commits or renew with the lease it lost.
-            let ops_at_error = host.ops().len();
+            let ops_at_error = host.op_count();
             let text = e.to_string();
             let held =
                 text.to_lowercase().contains("held") || text.to_lowercase().contains("lease");
@@ -1236,16 +1245,20 @@ fn nothing_left_of(voldir: &Path, host: &DirHost, ops_at_error: usize, why: &str
             "the failed attach ({why}) left engine threads running: {left:?}"
         );
     }
-    let after = host.ops();
-    assert_eq!(
-        after.len(),
-        ops_at_error,
-        "the failed attach ({why}) left a stack that went on calling the bucket: {:?}",
-        after
+    let after = host.op_count();
+    let calls = if minio::enabled() {
+        // The gate counts, it does not log each call.
+        Vec::new()
+    } else {
+        host.ops()
             .iter()
             .skip(ops_at_error)
             .map(ToString::to_string)
             .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        after, ops_at_error,
+        "the failed attach ({why}) left a stack that went on calling the bucket: {calls:?}"
     );
 }
 
@@ -1772,7 +1785,7 @@ fn child_attach(spec: &Spec) {
         let bad = inv::no_silent_heal(&a, "an unprovoked tenure");
         assert!(bad.is_empty(), "silent heal: {bad:?}");
     }
-    host.store.heal();
+    host.heal();
     drop(d);
     let tip = a.stack.engine.tip().0;
     let body = if spec.prov.unscripted() {
@@ -1979,6 +1992,9 @@ fn spawn_child(
             })
             .collect()
     };
+    if minio::enabled() {
+        gate_after_child(tag, status.success())?;
+    }
     if status.signal() == Some(libc::SIGKILL) {
         return Ok(if Prog::read(&spec.progress).selfkill {
             ChildEnd::SelfKilled(read_counts())
@@ -1995,6 +2011,25 @@ fn spawn_child(
         ));
     }
     Ok(ChildEnd::Exited(read_counts()))
+}
+
+/// After a child on MinIO: the bucket gate passes traffic again. A child that
+/// was killed in a partition window leaves the gate partitioned (its own heal
+/// never ran): that is healed here, as a dead process's fault state would
+/// vanish. A child that **ended cleanly** with the partition still on did not
+/// heal it itself: the cell is red.
+fn gate_after_child(tag: &str, clean_exit: bool) -> Result<(), String> {
+    let g = minio::Gate::from_env(minio::env())
+        .ok_or("blocked: no bucket gate (LUNIX_EXIT2_GATE_CTL is not set)")?;
+    if g.mode()? != "pass" {
+        g.partition(false)?;
+        if clean_exit {
+            return Err(format!(
+                "the {tag} child ended cleanly with the bucket partition still on"
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn tail(path: &Path) -> String {
@@ -2093,7 +2128,19 @@ struct Outcome {
 
 impl Cell {
     fn plan_for(&self, n: u64, calibrate: bool, prov: Prov, arm: Option<Arm>) -> Plan {
-        let (mode, cs) = CONFIGS[usize::try_from(n % 6).expect("config")];
+        let (mode, cs) = if minio::enabled() {
+            // X1-B: the chunk alternates, the modes rotate.
+            (
+                [
+                    CryptoMode::Integrity,
+                    CryptoMode::Plain,
+                    CryptoMode::Encrypted,
+                ][usize::try_from((n / 2) % 3).expect("mode")],
+                [16 << 10, 64 << 10][usize::try_from(n % 2).expect("chunk")],
+            )
+        } else {
+            CONFIGS[usize::try_from(n % 6).expect("config")]
+        };
         let seed = self.base_seed + n / 6;
         let mut rng = TestRng::new(seed.wrapping_mul(0x9e37_79b9).wrapping_add(n));
         let n_ops = 40 + usize::try_from(rng.below(80)).expect("ops");
@@ -2132,6 +2179,11 @@ impl Cell {
                 .unwrap_or_else(|| "a panic".to_owned())),
         };
         if out.is_ok() || std::env::var("LUNIX_EXIT2_KEEP").is_err() {
+            if minio::enabled() {
+                if let Some(m) = DirBucket::open(&dir.join("bucket")).minio() {
+                    m.empty();
+                }
+            }
             let _ = std::fs::remove_dir_all(&dir);
         }
         out
@@ -2181,7 +2233,7 @@ impl Cell {
             let b = VolumeBuilder::new(&parent)
                 .mode(p.mode)
                 .chunk_size(p.cs)
-                .size_bytes(plan::SIZE)
+                .size_bytes(vol_size())
                 .small_journal(4);
             if p.passphrase {
                 b.passphrase(PASSPHRASE)
@@ -2451,7 +2503,7 @@ impl Cell {
             let b = VolumeBuilder::new(&ivol_parent)
                 .mode(spec.mode)
                 .chunk_size(spec.cs)
-                .size_bytes(plan::SIZE)
+                .size_bytes(vol_size())
                 .small_journal(4);
             if spec.passphrase {
                 b.passphrase(PASSPHRASE)
@@ -3263,13 +3315,13 @@ fn control_a_failed_attach_that_left_something_is_seen() {
     std::fs::create_dir_all(&voldir).expect("voldir");
     SOLO.store(true, Ordering::SeqCst);
     // Nothing left: green.
-    nothing_left_of(&voldir, &host, host.ops().len(), "a control");
+    nothing_left_of(&voldir, &host, host.op_count(), "a control");
     // A held LOCK.
     let lock = std::fs::File::create(voldir.join("LOCK")).expect("LOCK");
     rustix::fs::flock(&lock, rustix::fs::FlockOperation::NonBlockingLockExclusive)
         .expect("take LOCK");
     let held = catch_unwind(AssertUnwindSafe(|| {
-        nothing_left_of(&voldir, &host, host.ops().len(), "a control");
+        nothing_left_of(&voldir, &host, host.op_count(), "a control");
     }));
     assert!(held.is_err(), "a held LOCK went unseen");
     drop(lock);
@@ -3292,13 +3344,13 @@ fn control_a_failed_attach_that_left_something_is_seen() {
         std::thread::sleep(Duration::from_millis(5));
     }
     let seen = catch_unwind(AssertUnwindSafe(|| {
-        nothing_left_of(&voldir, &host, host.ops().len(), "a control");
+        nothing_left_of(&voldir, &host, host.op_count(), "a control");
     }));
     stop.store(true, Ordering::SeqCst);
     t.join().expect("the thread ends");
     assert!(seen.is_err(), "an engine-named thread went unseen");
     // A call on the bucket after the error: the log is longer than it was.
-    let object = host.store.clone();
+    let object = host.fault_store();
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -3316,4 +3368,96 @@ fn control_a_failed_attach_that_left_something_is_seen() {
     }));
     assert!(late.is_err(), "a call after the error went unseen");
     SOLO.store(false, Ordering::SeqCst);
+}
+
+// ------------------------------------------------- X1-B: the same cell on MinIO
+
+/// The gate of an X1-B cell. A MinIO cell **fails** without MinIO (plan M17
+/// "Common conditions"); `tests/exit2/x1b.sh` sets the environment up.
+fn require_minio() -> minio::Gate {
+    assert!(
+        minio::enabled(),
+        "blocked: a MinIO cell needs LUNIX_EXIT2_MINIO=1 and the LUNIX_S3_TEST_* environment of \
+         tools/minio.sh (run it through tests/exit2/x1b.sh); it fails, it does not skip"
+    );
+    minio::Gate::from_env(minio::env())
+        .expect("blocked: LUNIX_EXIT2_GATE_CTL is not set (the bucket gate of tests/exit2/tcpgate.py)")
+}
+
+/// X1-B: real clients against MinIO, no device. The iterations of X1-A over
+/// the bucket gate: the same children, the same kill points, the same five
+/// checks, with MinIO as the bucket and the gate for partitions and request
+/// counts. One iteration at a time (the gate is one bucket). Counts:
+/// `LUNIX_EXIT2_FULL=1` is the gate's 100 iterations (chunk alternating, modes
+/// rotating, volume 4 GiB), smoke 3. Provocations are X1-A's (they need the
+/// fault store's op log).
+///
+/// ```text
+/// tests/exit2/x1b.sh
+/// ```
+#[test]
+fn minio_x1_b_cell() {
+    let gate = require_minio();
+    let t0 = Instant::now();
+    gate.reset().expect("the gate's counters reset");
+    let points = list_crashpoints();
+    let (_scratch, root) = scratch_root("x1b");
+    let cell = Cell::new(root, points);
+    let base: u64 = env_u64("LUNIX_EXIT2_ITERS", if full() { 100 } else { 3 });
+    let calib: u64 = env_u64("LUNIX_EXIT2_CALIB", if full() { 6 } else { 1 }).min(base);
+    let calibration: Vec<Plan> = (0..calib)
+        .map(|n| cell.plan_for(n, true, Prov::None, None))
+        .collect();
+    cell.run_stage(calibration, 1);
+    let mut rng = TestRng::new(0x5eed_00b1 ^ cell.base_seed);
+    let drawable: Vec<String> = cell.drawable().into_iter().map(str::to_owned).collect();
+    assert!(!drawable.is_empty(), "no point to draw");
+    let mut plans = Vec::new();
+    for n in calib..base {
+        let point = &drawable[usize::try_from(rng.below(drawable.len() as u64)).expect("draw")];
+        let arm = cell.arm_at(&mut rng, point);
+        plans.push(cell.plan_for(n, false, Prov::None, Some(arm)));
+    }
+    cell.run_stage(plans, 1);
+    let mode = gate.mode().expect("the gate answers");
+    let counts = gate.counts().expect("the gate counts");
+    let t = cell.tally.lock().expect("tally");
+    println!(
+        "x1-b iterations: {} of {base} (calibration {calib}, configs: chunk alternating, modes rotating, volume 4 GiB)",
+        t.iterations
+    );
+    println!(
+        "x1-b kills: {} at a crash point, {} by the child itself; steals {}, forced imports {}",
+        t.kills_point, t.kills_self, t.steals, t.forced_imports
+    );
+    println!("x1-b points killed at: {:?}", t.fired);
+    println!("x1-b requests: {counts:?}");
+    println!("x1-b wall time {:.0} s", t0.elapsed().as_secs_f64());
+    let failures = t.failures.clone();
+    let iterations = t.iterations;
+    drop(t);
+    assert!(
+        failures.is_empty(),
+        "{} red iteration(s):\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+    assert_eq!(iterations, base, "the iteration count");
+    assert_eq!(mode, "pass", "the bucket partition was left on at the end");
+    assert!(counts.put > 0 && counts.get > 0, "the cell sent no requests: {counts:?}");
+}
+
+/// A child that ends cleanly with the partition left on turns the cell red,
+/// and the check heals the gate.
+#[test]
+fn minio_x1_b_control_a_partition_left_on_turns_it_red() {
+    let gate = require_minio();
+    gate.partition(true).expect("the gate partitions");
+    let r = gate_after_child("control", true);
+    assert!(r.is_err(), "a clean exit with the partition on stayed green");
+    assert_eq!(gate.mode().expect("mode"), "pass", "the check heals the gate");
+    // A killed child's leftover partition is healed without a verdict.
+    gate.partition(true).expect("the gate partitions");
+    assert!(gate_after_child("control", false).is_ok());
+    assert_eq!(gate.mode().expect("mode"), "pass");
 }

@@ -65,34 +65,48 @@ minio_down() {
 }
 
 # ---- the bucket gate ----------------------------------------------------------------------------------------------
-# gate_up: tcpgate in front of the MinIO endpoint; LUNIX_S3_TEST_ENDPOINT then names the gate. LUNIX_EXIT2_GATE_CTL is
-# the control socket (the Rust cells use it to partition and to read request counts).
+# gate_up [NAME]: tcpgate in front of the MinIO endpoint. Without a name it is the main gate: LUNIX_S3_TEST_ENDPOINT then
+# names the gate and LUNIX_EXIT2_GATE_CTL is its control socket (the Rust cells partition and count through it). With a name
+# (a, b, ...) it is a second gate for one host of a two-host cell: LUNIX_EXIT2_GATE_<NAME>_ENDPOINT and _CTL.
 gate_up() {
   l2_need_dir || return 2
-  local ep="${L2_DIRECT_ENDPOINT:-$LUNIX_S3_TEST_ENDPOINT}" tp port i
-  tp=${ep#http://}; port=$((${tp##*:} + 1000))
-  [ "$port" -lt 65000 ] || port=$((port - 2000))
-  L2_GATE_CTL="$LUNIX_X2_DIR/gate.sock"; L2_GATE_LOG="$LUNIX_X2_DIR/gate.log"
-  rm -f "$LUNIX_X2_DIR/gate.ready"
-  python3 -I "$LUNIX_GATE_PY" --listen "127.0.0.1:$port" --target "$tp" --ctl "$L2_GATE_CTL" --log "$L2_GATE_LOG" --ready "$LUNIX_X2_DIR/gate.ready" > "$LUNIX_X2_DIR/gate.out" 2>&1 &
-  L2_GATE_PID=$!
-  for i in $(seq 1 100); do [ -e "$LUNIX_X2_DIR/gate.ready" ] && break; kill -0 "$L2_GATE_PID" 2>/dev/null || { echo "gate died at start" >&2; return 2; }; sleep 0.1; done
-  [ -e "$LUNIX_X2_DIR/gate.ready" ] || { echo "gate not ready after 10 s" >&2; return 2; }
-  export LUNIX_S3_TEST_ENDPOINT="http://127.0.0.1:$port" LUNIX_EXIT2_GATE_CTL="$L2_GATE_CTL"
+  local n=${1:-main} ep="${L2_DIRECT_ENDPOINT:-$LUNIX_S3_TEST_ENDPOINT}" tp port i up
+  tp=${ep#http://}; port=$((${tp##*:} + 1000 + ${#L2_GATES[@]} * 7))
+  [ "$port" -lt 64000 ] || port=$((port - 3000))
+  local ctl="$LUNIX_X2_DIR/gate-$n.sock" log="$LUNIX_X2_DIR/gate-$n.log" rdy="$LUNIX_X2_DIR/gate-$n.ready"
+  rm -f "$rdy"
+  python3 -I "$LUNIX_GATE_PY" --listen "127.0.0.1:$port" --target "$tp" --ctl "$ctl" --log "$log" --ready "$rdy" > "$LUNIX_X2_DIR/gate-$n.out" 2>&1 &
+  local pid=$!
+  for i in $(seq 1 100); do [ -e "$rdy" ] && break; kill -0 "$pid" 2>/dev/null || { echo "gate $n died at start" >&2; return 2; }; sleep 0.1; done
+  [ -e "$rdy" ] || { echo "gate $n not ready after 10 s" >&2; return 2; }
+  L2_GATES[$n]=$pid; L2_GATE_CTLS[$n]=$ctl
+  if [ "$n" = main ]; then
+    L2_GATE_PID=$pid; L2_GATE_CTL=$ctl; L2_GATE_LOG=$log
+    export LUNIX_S3_TEST_ENDPOINT="http://127.0.0.1:$port" LUNIX_EXIT2_GATE_CTL="$ctl"
+  else
+    up=$(echo "$n" | tr '[:lower:]' '[:upper:]')
+    export "LUNIX_EXIT2_GATE_${up}_ENDPOINT=http://127.0.0.1:$port" "LUNIX_EXIT2_GATE_${up}_CTL=$ctl"
+  fi
 }
+declare -A L2_GATES=() L2_GATE_CTLS=()
 gate_down() {
-  [ -n "${L2_GATE_PID:-}" ] || return 0
-  gate_ctl quit >/dev/null 2>&1 || true
-  local i; for i in $(seq 1 50); do kill -0 "$L2_GATE_PID" 2>/dev/null || break; sleep 0.1; done
-  kill -0 "$L2_GATE_PID" 2>/dev/null && kill "$L2_GATE_PID" 2>/dev/null   # our own PID only
-  wait "$L2_GATE_PID" 2>/dev/null || true
-  L2_GATE_PID=""
+  local n pid i
+  for n in "${!L2_GATES[@]}"; do
+    pid=${L2_GATES[$n]}
+    GATE_NAME=$n gate_ctl quit >/dev/null 2>&1 || true
+    for i in $(seq 1 50); do kill -0 "$pid" 2>/dev/null || break; sleep 0.1; done
+    kill -0 "$pid" 2>/dev/null && kill "$pid" 2>/dev/null   # our own PID only
+    wait "$pid" 2>/dev/null || true
+  done
+  L2_GATES=(); L2_GATE_CTLS=(); L2_GATE_PID=""
   [ -z "${L2_DIRECT_ENDPOINT:-}" ] || export LUNIX_S3_TEST_ENDPOINT="$L2_DIRECT_ENDPOINT"
   unset LUNIX_EXIT2_GATE_CTL
 }
-# gate_ctl WORDS...: one control command, the reply on stdout; non-zero when the reply is not ok/a value.
+# gate_ctl WORDS...: one control command to the gate GATE_NAME (default main), the reply on stdout; non-zero when the reply
+# is an error. `GATE_NAME=a bucket_partition on` partitions host A's gate only.
 gate_ctl() {
-  python3 -I - "$L2_GATE_CTL" "$*" <<'PY'
+  local ctl=${L2_GATE_CTLS[${GATE_NAME:-main}]:-${L2_GATE_CTL:-}}
+  python3 -I - "$ctl" "$*" <<'PY'
 import socket, sys
 s = socket.socket(socket.AF_UNIX); s.settimeout(10)
 s.connect(sys.argv[1]); s.sendall((sys.argv[2] + "\n").encode())
@@ -109,7 +123,8 @@ assert_partition_off() {
   [ "$m" = pass ] || { l2_fail "the bucket partition was left on (mode $m)"; return 1; }
   l2_pass "no partition left on"
 }
-# gate_hold METHOD [N]: parks the next N requests of METHOD before they reach MinIO; gate_release sends them on.
+# gate_hold METHODS [N [SUBSTR]]: parks the next N requests of those methods (a comma list) whose target contains SUBSTR
+# before they reach MinIO; gate_release sends them on.
 gate_hold() { gate_ctl hold "$@" >/dev/null; }
 gate_release() { gate_ctl release >/dev/null; }
 gate_held() { gate_ctl held; }
@@ -138,6 +153,14 @@ chain_tip_monotonic() {
 # ---- disk -----------------------------------------------------------------------------------------------------------
 # disk_used PATH...: blocks the paths really occupy, bytes.
 disk_used() { du -s --block-size=1 "$@" 2>/dev/null | awk '{s+=$1} END{print s+0}'; }
+# disk_sampler_start PATH...: every 10 s the bytes the paths occupy; the largest is the run's peak (disk_peak).
+disk_sampler_start() {
+  local peak="$LUNIX_X2_DIR/disk.peak"; echo 0 > "$peak"
+  ( while :; do u=$(disk_used "$@"); [ "$u" -gt "$(cat "$peak")" ] && echo "$u" > "$peak"; sleep 10; done ) &
+  L2_DISK_SAMPLER=$!
+}
+disk_sampler_stop() { [ -n "${L2_DISK_SAMPLER:-}" ] && { kill "$L2_DISK_SAMPLER" 2>/dev/null; wait "$L2_DISK_SAMPLER" 2>/dev/null; }; L2_DISK_SAMPLER=""; return 0; }
+disk_peak() { cat "$LUNIX_X2_DIR/disk.peak" 2>/dev/null || echo 0; }
 # disk_guard GIB: fails unless the file system of LUNIX_X2_DIR keeps LUNIX_MIN_FREE_GIB (default 120) GiB after GIB more.
 disk_guard() {
   local free_kb need=$(( ${1:?GiB} + ${LUNIX_MIN_FREE_GIB:-120} ))
@@ -146,23 +169,19 @@ disk_guard() {
 }
 
 # ---- asserts of the gate (plan M17 4.2) ------------------------------------------------------------------------
-# assert_ran NAME LOG: the test NAME ran (a line "test NAME ... ok" and no SKIPPED anywhere in the log).
+# assert_ran NAME LOG: the test NAME ran and passed: no SKIPPED anywhere in the log, a line "test NAME ... " (the result
+# may follow later under --nocapture), no FAILED line, and a "test result: ok. N passed" summary with N > 0.
 assert_ran() {
   if grep -q 'SKIPPED' "$2"; then l2_fail "$1 printed SKIPPED (it must run on MinIO)"; return 1; fi
-  if ! grep -Eq "^test (.*::)?$1 \.\.\. ok" "$2"; then l2_fail "$1 did not run to ok"; return 1; fi
+  if ! grep -Eq "^test (.*::)?$1 \.\.\." "$2"; then l2_fail "$1 did not run"; return 1; fi
+  if grep -Eq "^test (.*::)?$1 \.\.\. FAILED|^test result: FAILED" "$2"; then l2_fail "$1 failed"; return 1; fi
+  if ! grep -Eq '^test result: ok\. [1-9][0-9]* passed' "$2"; then l2_fail "$1: no passing test result in the log"; return 1; fi
   l2_pass "$1 ran (no SKIPPED)"
 }
 # assert_count LABEL GOT WANT: exact (the 20-of-20 count, iteration counts).
 assert_count() {
   if [ "$2" = "$3" ]; then l2_pass "$1: $2 of $3"; else l2_fail "$1: $2 of $3"; return 1; fi
 }
-# assert_twenty_of_twenty LOG: the import latency cell's "20 of 20" count line (import_minio prints it).
-assert_twenty_of_twenty() {
-  local n; n=$(grep -Eo 'import_minio: [0-9]+ of [0-9]+' "$1" | tail -1)
-  [ -n "$n" ] || { l2_fail "no 'import_minio: N of M' count line in the log"; return 1; }
-  assert_count "import_minio imports" "$(echo "$n" | awk '{print $2}')" 20 && [ "$(echo "$n" | awk '{print $4}')" = 20 ]
-}
-
 # assert_ratio_le LABEL A B MAX: A/B <= MAX (the size gate's 1.5), B > 0; the ratio is printed.
 assert_ratio_le() {
   awk -v a="$2" -v b="$3" -v m="$4" 'BEGIN{ if (b <= 0) exit 2; exit !(a / b <= m) }'
@@ -194,9 +213,32 @@ cell_record() {
     echo "- filesystems: ${fsv:-unknown}"
     echo "- fio: $(fio --version 2>&1 | head -1 || true)"
     echo "- minio: $mver"
-    echo "- disk used: $disk bytes"
+    echo "- disk used: $disk bytes (peak sampled: $(disk_peak) bytes)"
     echo "- requests: $reqs"
     local kv; for kv in "$@"; do echo "- ${kv%%=*}: ${kv#*=}"; done
     echo "- date: $(date -u +%FT%TZ)"
   } | scrub | tee -a "${LUNIX_X2_DIR:-/dev/null}/records.md" 2>/dev/null || true
+}
+
+# ---- running a Rust cell ----------------------------------------------------------------------------------------
+# l2_cell_env_dir PREFIX: makes LUNIX_X2_DIR (a fresh scratch directory of the run) when it is not set; the cells remove it
+# at the end through l2_cleanup.
+l2_cell_env_dir() {
+  if [ -z "${LUNIX_X2_DIR:-}" ]; then LUNIX_X2_DIR=$(mktemp -d "${LUNIX_X2_BASE:-$HOME}/$1.XXXXXX") || return 2; fi
+  mkdir -p "$LUNIX_X2_DIR"; export LUNIX_X2_DIR
+  L2_OWN_DIR=1
+}
+# l2_cleanup: the gates and MinIO down, the scratch removed (a run leaves nothing on the host).
+l2_cleanup() {
+  trap - EXIT INT TERM
+  chain_tip_sampler_stop; disk_sampler_stop
+  gate_down; minio_down
+  [ "${L2_OWN_DIR:-0}" = 1 ] && [ -n "${LUNIX_X2_DIR:-}" ] && rm -rf "$LUNIX_X2_DIR"
+  return 0
+}
+# l2_cargo_test LOG ARGS...: `cargo test --release` of lunixd with the testsupport and crashpoints features, output to LOG
+# (the debug info is off: a small target), the exit status returned.
+l2_cargo_test() {
+  local log=$1; shift
+  CARGO_PROFILE_RELEASE_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 cargo test -j "${LUNIX_JOBS:-4}" --release -p lunixd --features "${L2_FEATURES:-testsupport,crashpoints}" "$@" > "$log" 2>&1
 }

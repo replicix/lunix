@@ -64,14 +64,34 @@ sleep 0.5; [ ! -s "$T/late.out" ]; ck "the held DELETE has not reached the serve
 gate_release; wait "$HP"; [ "$(cat "$T/late.out")" = "204 0" ]; ck "a released DELETE completes late" $?
 [ "$(gate_held)" = 0 ]; ck "nothing held after the release" $?
 
+# a second gate for one host of a two-host cell: its partition leaves the main gate alone
+gate_up a; ck "gate_up a" $?
+case "$LUNIX_EXIT2_GATE_A_ENDPOINT" in http://127.0.0.1:*) true ;; *) false ;; esac; ck "gate a has its own endpoint" $?
+EP_MAIN=$LUNIX_S3_TEST_ENDPOINT
+LUNIX_S3_TEST_ENDPOINT=$LUNIX_EXIT2_GATE_A_ENDPOINT req GET /b/k1 >/dev/null; ck "a request through gate a" $?
+GATE_NAME=a bucket_partition on
+LUNIX_S3_TEST_ENDPOINT=$LUNIX_EXIT2_GATE_A_ENDPOINT req GET /b/k1 >/dev/null 2>&1; nck "gate a partitioned: no answer" $?
+LUNIX_S3_TEST_ENDPOINT=$EP_MAIN req GET /b/k1 >/dev/null 2>&1; ck "the main gate is not partitioned by gate a" $?
+GATE_NAME=a bucket_partition off
+GATE_NAME=a gate_ctl counts | jq -e '.methods.GET >= 1' >/dev/null; ck "gate a counts its own requests" $?
+# a hold with a method list and a target match: only the matching request is parked
+gate_hold POST,DELETE 1 delete
+LUNIX_S3_TEST_ENDPOINT=$EP_MAIN req POST /b/other >/dev/null; ck "a POST that does not match the target passes" $?
+( LUNIX_S3_TEST_ENDPOINT=$EP_MAIN req POST "/b?delete" > "$T/post.out" 2>&1 ) & HP2=$!
+for _ in $(seq 1 50); do [ "$(gate_held)" = 1 ] && break; sleep 0.1; done
+[ "$(gate_held)" = 1 ]; ck "a POST ?delete is parked by the match" $?
+gate_release; wait "$HP2"; [ "$(cat "$T/post.out")" = "200 4" ]; ck "the parked POST completes after the release" $?
+
 # ---- the chain-tip sampler and the asserts --------------------------------------------------------------------------
 printf '1 5\n2 5\n3 7\n' > "$T/tips"; chain_tip_monotonic "$T/tips"; ck "chain_tip_monotonic accepts a rising tip" $?
 printf '1 5\n2 7\n3 6\n' > "$T/tips"; chain_tip_monotonic "$T/tips"; nck "chain_tip_monotonic sees a tip that went back" $?
 : > "$T/tips"; chain_tip_monotonic "$T/tips" 2>/dev/null; nck "chain_tip_monotonic: no samples is a failure" $?
-printf 'test backendadd_minio ... ok\n' > "$T/a.log"; assert_ran backendadd_minio "$T/a.log" >/dev/null; ck "assert_ran: ran" $?
-printf 'SKIPPED backendadd_minio: x\ntest backendadd_minio ... ok\n' > "$T/a.log"; assert_ran backendadd_minio "$T/a.log" >/dev/null; nck "assert_ran: SKIPPED turns it red" $?
-printf 'import_minio: 20 of 20 imports ok\n' > "$T/c.log"; assert_twenty_of_twenty "$T/c.log" >/dev/null; ck "20 of 20" $?
-printf 'import_minio: 19 of 20 imports ok\n' > "$T/c.log"; assert_twenty_of_twenty "$T/c.log" >/dev/null; nck "19 of 20 is red" $?
+printf 'test backendadd_minio ... ok\ntest result: ok. 1 passed; 0 failed\n' > "$T/a.log"; assert_ran backendadd_minio "$T/a.log" >/dev/null; ck "assert_ran: ran" $?
+printf 'SKIPPED backendadd_minio: x\ntest backendadd_minio ... ok\ntest result: ok. 1 passed; 0 failed\n' > "$T/a.log"; assert_ran backendadd_minio "$T/a.log" >/dev/null; nck "assert_ran: SKIPPED turns it red" $?
+printf 'test x ... FAILED\ntest result: FAILED. 0 passed; 1 failed\n' > "$T/a.log"; assert_ran x "$T/a.log" >/dev/null; nck "assert_ran: a failed test is red" $?
+printf 'running 0 tests\ntest result: ok. 0 passed; 0 failed\n' > "$T/a.log"; assert_ran x "$T/a.log" >/dev/null; nck "assert_ran: a test that never ran is red" $?
+assert_count "20 of 20" 20 20 >/dev/null; ck "assert_count 20 of 20" $?
+assert_count "19 of 20" 19 20 >/dev/null; nck "19 of 20 is red" $?
 assert_ratio_le r 14 10 1.5 >/dev/null; ck "ratio 1.4 <= 1.5" $?
 assert_ratio_le r 16 10 1.5 >/dev/null; nck "an oversized ratio 1.6 is red" $?
 assert_ratio_le r 5 0 1.5 >/dev/null; nck "a ratio with no base is red" $?

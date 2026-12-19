@@ -12,8 +12,10 @@ Control socket (a Unix socket; one command line per connection, one reply):
   mode                         the current mode
   mode pass | mode partition   partition: open connections are reset, new ones
                                are closed at once (a bucket that does not answer)
-  hold METHOD [N]              park the next N (default 1) requests of METHOD
-                               before they reach the server (hold-and-release)
+  hold METHODS [N [SUBSTR]]    park the next N (default 1) requests whose method is
+                               one of METHODS (comma list) and whose target (path
+                               and query) contains SUBSTR, before they reach the
+                               server (hold-and-release)
   release                      forward every parked request, unarm hold
   held                         the number of parked requests
   counts                       JSON: requests per method, total, bytes both ways
@@ -36,7 +38,8 @@ CRLF2 = b"\r\n\r\n"
 class State:
     def __init__(self):
         self.partition = False
-        self.hold_method = None
+        self.hold_methods = ()
+        self.hold_match = ""
         self.hold_left = 0
         self.parked = []  # asyncio.Event
         self.counts = {}
@@ -148,10 +151,11 @@ async def handle(cr, cw, args, st):
                 break
             line = head.split(b"\r\n", 1)[0].split(b" ")
             method = line[0].decode("latin-1")
+            raw = line[1].decode("latin-1") if len(line) > 1 else ""
             path = clean_path(line[1]) if len(line) > 1 else ""
             h = hdrs(head)
             st.count(method)
-            if st.hold_left > 0 and st.hold_method == method:
+            if st.hold_left > 0 and method in st.hold_methods and st.hold_match in raw:
                 st.hold_left -= 1
                 ev = asyncio.Event()
                 st.parked.append(ev)
@@ -222,9 +226,10 @@ async def control(r, w, st):
             out = "ok"
         elif cmd == "mode" and len(line) == 1:
             out = "partition" if st.partition else "pass"
-        elif cmd == "hold" and len(line) in (2, 3):
-            st.hold_method = line[1].upper()
-            st.hold_left = int(line[2]) if len(line) == 3 else 1
+        elif cmd == "hold" and len(line) in (2, 3, 4):
+            st.hold_methods = tuple(m.upper() for m in line[1].split(","))
+            st.hold_left = int(line[2]) if len(line) >= 3 else 1
+            st.hold_match = line[3] if len(line) == 4 else ""
             out = "ok"
         elif cmd == "release":
             st.hold_left = 0
