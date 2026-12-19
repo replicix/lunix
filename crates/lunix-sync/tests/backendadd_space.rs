@@ -454,7 +454,7 @@ fn add_error_before_the_flip_lets_the_collector_reclaim() {
                 .roots()
                 .expect("roots")
                 .iter()
-                .all(|p| p.kind != PinKind::AddHold),
+                .all(|p| p.kind != PinKind::Unpublished),
             "{mode:?}"
         );
         // The same churn that left `Open` under the holds.

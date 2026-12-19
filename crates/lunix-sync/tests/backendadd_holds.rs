@@ -1,4 +1,4 @@
-//! M9 C7: the copy's holds. Level-triggered `AddHold` roots for the local
+//! M9 C7: the copy's holds. Level-triggered `Unpublished` roots for the local
 //! FULLs of the window, a window that is durable before it moves and only
 //! rises, the S-8 bound, the peak of held bytes, and the space rule that ends
 //! an add whose holds would drive the ladder (S-10).
@@ -45,7 +45,7 @@ fn seqs(p: &HoldPins) -> Vec<u64> {
         .expect("roots")
         .into_iter()
         .map(|r| {
-            assert_eq!(r.kind, PinKind::AddHold);
+            assert_eq!(r.kind, PinKind::Unpublished);
             assert_eq!(r.name, r.commit_seq.to_string());
             assert_eq!(r.deadline, None);
             r.commit_seq.0
@@ -501,4 +501,62 @@ fn holds_keep_what_the_window_names_against_the_real_collector() {
             );
         }
     }
+}
+
+struct NoLocalPins;
+
+impl PinSource for NoLocalPins {
+    fn roots(&self) -> lunix_iface::Result<Vec<lunix_iface::store::PinRoot>> {
+        Ok(Vec::new())
+    }
+}
+
+/// M17 c8 F1, F3: the collector's "an add executes" signal is live. Holds built
+/// from an intent (a parked or resumed session, a restart) say nothing; the
+/// guard says it for as long as it lives and ends on a drop, also on a panic;
+/// the generation moves after every change of the roots (the window slides, the
+/// barrier bounds it and lifts the bound) and not without one; and the
+/// switch the collector reads answers the installed holds' signal, nothing once
+/// they are dropped.
+/// Mutations: `ExecGuard::drop` not clearing the flag (the drop and panic
+/// assertions fail); `slide`, `bound_to` or `unbound` not moving the
+/// generation (the matching `assert_ne!` fails); `SwitchPins` not delegating
+/// (the switch assertions fail).
+#[test]
+fn the_exec_signal_is_live_under_its_guard_and_the_generation_follows_the_roots() {
+    let rig = Rig::new(CryptoMode::Encrypted, 4);
+    let h = Arc::new(holds_of(&rig, 1));
+    assert!(!seqs(&h).is_empty(), "state exists: the rebuilt holds pin");
+    assert_eq!(h.add_generation(), None, "rebuilt holds are not executing");
+    let switch = lunix_sync::backendadd::SwitchPins::new(Arc::new(NoLocalPins));
+    switch.set_holds(h.clone());
+    assert_eq!(switch.add_generation(), None);
+    {
+        let _guard = h.exec_guard();
+        let g0 = h.add_generation().expect("executing under the guard");
+        assert_eq!(switch.add_generation(), Some(g0), "the switch answers it");
+        assert!(h.slide(2, |_| Ok(())).expect("slide"));
+        let g1 = h.add_generation().expect("executing");
+        assert_ne!(g1, g0, "a slide moves the generation");
+        assert!(!h.slide(2, |_| Ok(())).expect("no move"));
+        assert_eq!(h.add_generation(), Some(g1), "no change, no move");
+        h.bound_to(3);
+        let g2 = h.add_generation().expect("executing");
+        assert_ne!(g2, g1, "the bound moves the generation");
+        h.unbound();
+        assert_ne!(h.add_generation(), Some(g2), "so does lifting it");
+        switch.drop_holds();
+        assert_eq!(switch.add_generation(), None, "dropped holds keep nothing");
+        switch.set_holds(h.clone());
+        assert!(switch.add_generation().is_some());
+    }
+    assert_eq!(h.add_generation(), None, "the guard's drop ends the signal");
+    assert_eq!(switch.add_generation(), None);
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _guard = h.exec_guard();
+        assert!(h.add_generation().is_some());
+        panic!("a hook point panics");
+    }));
+    assert!(panicked.is_err(), "state exists: the panic happened");
+    assert_eq!(h.add_generation(), None, "a panic ends the signal");
 }
