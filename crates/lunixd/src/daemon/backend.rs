@@ -41,7 +41,7 @@ use lunix_iface::store::VolumeDir;
 use lunix_iface::sync::AuthorityState;
 use lunix_store::StoreOptions;
 use lunix_sync::backendadd::url::normalise;
-use lunix_sync::backendadd::{AddConfig, AddError, LeaseDeps, StuckReason};
+use lunix_sync::backendadd::{AddConfig, AddError, ClosureGap, LeaseDeps, StuckReason};
 use lunix_sync::import::{
     import, ImportCredential, ImportError, ImportPorts, ImportRequest, NoImportPoints, Registrar,
     Registration,
@@ -722,6 +722,9 @@ pub(crate) fn add_run_error(e: &AddRunError) -> CtlError {
 
 fn add_error_code(e: &AddError) -> ErrorCode {
     match e {
+        // The mark's roots disagree with the window the add publishes: a
+        // defect of the daemon, not a request the client got wrong.
+        AddError::NotClosed(ClosureGap::WindowRootNotMarked { .. }) => ErrorCode::Internal,
         // A gap that waiting does not lift (the same mark gives the same
         // answer until a pin is dropped or a root ages out) must not read as
         // "ask again".
@@ -944,7 +947,6 @@ mod tests {
         );
         // Of the closure refusals of the barrier, the transient ones are
         // "ask again"; the structural ones are not.
-        use lunix_sync::backendadd::ClosureGap;
         assert_eq!(
             add(AddError::NotClosed(ClosureGap::MarkAtOtherTip {
                 mark: 3,
@@ -960,7 +962,7 @@ mod tests {
             add(AddError::NotClosed(ClosureGap::WindowRootNotMarked {
                 seq: 3
             })),
-            ErrorCode::Invalid
+            ErrorCode::Internal
         );
         assert_eq!(
             add(AddError::NotClosed(ClosureGap::OrphanCopy {

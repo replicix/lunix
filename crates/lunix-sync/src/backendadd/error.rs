@@ -51,7 +51,7 @@ pub enum ClosureGap {
     /// not proven safe: a restore to it needs a FULL at or below it that names
     /// the copy.
     #[error(
-        "a root hints segment {hinted}, which cannot carry the dependency; the live copy is in {copy}: drop the pin or wait for the root to age out"
+        "a root hints segment {hinted}, which cannot carry the dependency; the live copy is in {copy}: cut FULLs (write and sync) or drop the pin"
     )]
     OrphanCopy {
         /// The hinted segment's key, relative to the volume root.
