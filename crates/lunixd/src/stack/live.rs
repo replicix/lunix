@@ -165,7 +165,13 @@ impl LiveSetSource for StackLiveSet {
             what: "live set",
             detail: "a live object is not listed",
         };
-        for seg in live.live.keys() {
+        // The `deps` keys are segments that a retained or pinned root still
+        // hints into while the live copy of the id is elsewhere (a compaction
+        // moved it). GC keeps them while any root hints them (R8 stale-hint
+        // gate), and the add publishes those roots, so the bucket needs them:
+        // the set is a superset of what a collection keeps. `orphan_deps` are
+        // the live copies themselves, already in `live.live`.
+        for seg in live.live.keys().chain(live.deps.keys()) {
             set.segments
                 .insert(*seg, live.segment_size(*seg).ok_or_else(missing)?);
         }

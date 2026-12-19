@@ -4,14 +4,18 @@
 //!
 //! `cargo test -p lunixd --features testsupport --lib backendadd`
 
+use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use lunix_crypto::MetaSuite;
+use lunix_engine::{CommitOutcome, EngineConfig};
 use lunix_format::{paths, CommitSeq, CryptoMode};
+use lunix_fsck::{BucketOptions, Credentials, Severity};
+use lunix_gc::{CondemnedList, GcConfig};
 use lunix_iface::clock::{Clock, SystemClock};
 use lunix_iface::crypto::CommitCodec;
-use lunix_iface::store::{CommitStore, PinKind, PinSource, VolumeDir};
+use lunix_iface::store::{CommitStore, GcStateStore, PinKind, PinSource, SegmentStore, VolumeDir};
 use lunix_iface::sync::{AuthorityState, ControlCommits, FenceState};
 use lunix_s3::doctor::Verdict;
 use lunix_s3::{Backend, BackendConfig};
@@ -27,6 +31,7 @@ use lunix_sync::publish::FsLocalObjects;
 use super::{AddOpen, AddRequest, AddRunError};
 use crate::stack::{OpenParams, StackLiveSet, VolumeStack};
 use crate::testsupport::{close, payload, Driver, Scratch, TestVolume, VolumeBuilder};
+use lunix_sync::backendadd::LiveSetSource as _;
 
 /// The doctor answers `Authority`.
 struct Probe;
@@ -112,6 +117,11 @@ impl World {
     }
 
     fn backend(&self, tv: &TestVolume) -> Backend {
+        self.client().for_volume(&tv.uuid)
+    }
+
+    /// The client of the whole bucket (not scoped to a volume).
+    fn client(&self) -> Backend {
         let cfg = BackendConfig {
             call_cap: self.call_cap,
             backoff_base: Duration::from_millis(5),
@@ -127,7 +137,6 @@ impl World {
             cfg,
         )
         .expect("backend")
-        .for_volume(&tv.uuid)
     }
 
     fn lease(&self, tv: &TestVolume, codec: Arc<MetaSuite>) -> LeaseDeps {
@@ -600,6 +609,147 @@ fn stack_resumes_after_a_crash_past_the_epoch_put() {
         .with_finished(|f| f.authority.fence())
         .expect("finished");
     assert_eq!(fence, FenceState::Live);
+    stack.add.shutdown();
+    close(stack).expect("close");
+}
+
+/// The segments of the local store.
+fn local_segments(stack: &VolumeStack) -> BTreeSet<u64> {
+    SegmentStore::list(&stack.store)
+        .expect("list")
+        .iter()
+        .map(|s| s.seg.raw())
+        .collect()
+}
+
+/// The compaction sources the collector condemned and has not deleted.
+fn condemned_segments(stack: &VolumeStack) -> BTreeSet<u64> {
+    stack
+        .store
+        .load_condemned()
+        .expect("condemned list")
+        .as_ref()
+        .and_then(CondemnedList::from_file)
+        .map(|l| l.entries.keys().map(|o| o.raw()).collect())
+        .unwrap_or_default()
+}
+
+/// M17 c4: a segment whose live extents a compaction moved is condemned, but a
+/// retained FULL still hints it (the stale-hint gate keeps it, as it keeps a
+/// root of the collector). The add publishes that FULL, so the segment must be
+/// in the live set and on the bucket: `fsck --bucket` finds every segment a
+/// published root names, stale hints included.
+#[test]
+fn add_after_compaction_uploads_the_segments_a_retained_root_hints() {
+    let scratch = Scratch::new("m17-c4-stale-hint");
+    let mut b = builder(scratch.path());
+    b.json = Some(Box::new(|j| j.retain_last = 2));
+    b.engine = Some(Arc::new(|c: &mut EngineConfig| {
+        if let Some(p) = &mut c.gc_params {
+            p.read_timeout = Duration::ZERO;
+            p.grace = Duration::from_secs(10);
+        }
+        // A step that never runs out: a pass is whole, as on an idle host.
+        if let Some(g) = &mut c.gc_budget {
+            g.max_duration = Duration::from_secs(3600);
+        }
+    }));
+    let tv = b.create().expect("volume");
+    let w = World::new();
+    let stack = tv
+        .open_with(|p: &mut OpenParams| {
+            p.clock = Some(w.clock.clone());
+            p.gc = Some(GcConfig {
+                pass_interval: Duration::from_secs(1),
+                ..GcConfig::default()
+            });
+        })
+        .expect("open");
+    let cs = 16usize << 10;
+    let chunks = 64u64;
+    {
+        let mut d = Driver::new(&stack).expect("driver");
+        let put = |d: &mut Driver, c: u64, tag: u64| {
+            let st = d.write(0, c * cs as u64, &payload(tag, cs), false);
+            assert!(st.is_ok(), "write {c}: {st:?}");
+        };
+        // The first FULL names every chunk; the second rewrites three in four,
+        // so the first segments are a quarter live; further FULLs age the
+        // first out of the retained set and the collector compacts.
+        for c in 0..chunks {
+            put(&mut d, c, 1000 + c);
+        }
+        assert!(d.flush(0).is_ok());
+        stack.engine.commit_now(false).expect("FULL A");
+        for c in (0..chunks).filter(|c| c % 4 != 0) {
+            put(&mut d, c, 9000 + c);
+        }
+        assert!(d.flush(0).is_ok());
+        stack.engine.commit_now(false).expect("FULL B");
+    }
+    let written = local_segments(&stack);
+    for _ in 0..3 {
+        stack.engine.commit_now(true).expect("an empty FULL");
+    }
+    // Ticks until the cut that applies the compaction's moves, then until a
+    // source is condemned (and still there: a retained FULL hints it).
+    let start = Instant::now();
+    let mut moved = false;
+    let sources = loop {
+        assert!(
+            start.elapsed() < Duration::from_secs(90),
+            "no compaction source stayed condemned (cut seen: {moved})"
+        );
+        if let CommitOutcome::Committed { .. } = stack.engine.tick().expect("tick") {
+            moved = true;
+        }
+        let here = local_segments(&stack);
+        let kept: BTreeSet<u64> = condemned_segments(&stack)
+            .intersection(&written)
+            .filter(|s| here.contains(s))
+            .copied()
+            .collect();
+        if moved && !kept.is_empty() {
+            break kept;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    };
+
+    let live = StackLiveSet::new(&stack)
+        .live_set(true)
+        .expect("the live set");
+    for s in &sources {
+        assert!(
+            live.segments.keys().any(|k| k.raw() == *s),
+            "the live set lacks segment {s}, hinted by a retained FULL"
+        );
+    }
+
+    let seam = Arc::new(Seam::default());
+    stack
+        .run_add(request(&w, &tv, &stack, None, &seam))
+        .expect("the add");
+    let creds = Credentials {
+        key_file: Some(tv.voldir.join("integrity.key")),
+        passphrase: None,
+    };
+    let opts = BucketOptions {
+        credentials: creds,
+        now: Some(w.clock.now()),
+        ..BucketOptions::default()
+    };
+    let report = lunix_fsck::check_bucket(&w.client(), tv.uuid, &opts);
+    let errors: Vec<String> = report
+        .findings
+        .iter()
+        .filter(|f| f.severity == Severity::Error)
+        .map(|f| format!("{}: {}", f.code, f.object))
+        .collect();
+    assert!(
+        report.tip.is_some() && errors.is_empty(),
+        "the bucket after the add has errors: {errors:?}\n{}",
+        report.render_text()
+    );
     stack.add.shutdown();
     close(stack).expect("close");
 }
