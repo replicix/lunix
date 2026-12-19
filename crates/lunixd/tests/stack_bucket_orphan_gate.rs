@@ -452,6 +452,10 @@ fn make_origin(two: &TwoHosts, mode: CryptoMode, cs: u32) -> Origin {
     let opts = BackendOpts {
         clock: Some(two.clock()),
         ack_plain: mode == CryptoMode::Plain,
+        // The residue is the point of the gate: the add refuses a root over the
+        // deleted `S` (M17 c5 ruling A), so the bucket is made the way the
+        // exact-set publish path of the carry would leave it.
+        publish_orphan_roots: true,
         prefill: Some(Arc::new(move |stack: &VolumeStack| {
             let _pump = PumpOnPanic(c2.clone());
             history(stack, &c2, cs, &h2);

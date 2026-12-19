@@ -32,9 +32,76 @@ pub enum UrlRefused {
     },
 }
 
+/// What the closure check of the barrier found: the published window is not
+/// what the mark and the upload covered. The barrier is released and the copy
+/// goes on; [`ClosureGap::is_structural`] ones come back until the volume
+/// changes.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ClosureGap {
+    /// Entries of the mark resolved to no extent: a later mark may resolve
+    /// them.
+    #[error("the mark is not settled: {entries} entries resolve to no extent")]
+    Unresolved {
+        /// Entries without an extent.
+        entries: u64,
+    },
+    /// A retained or pinned root hints a segment that cannot carry the
+    /// dependency (it is gone, or does not hold the id at the hint), and the
+    /// live copy of its entries is in another segment. Publishing that root is
+    /// not proven safe: a restore to it needs a FULL at or below it that names
+    /// the copy.
+    #[error(
+        "a root hints segment {hinted}, which cannot carry the dependency; the live copy is in {copy}: cut FULLs (write and sync) or drop the pin"
+    )]
+    OrphanCopy {
+        /// The hinted segment's key, relative to the volume root.
+        hinted: String,
+        /// The key of a segment holding the live copy.
+        copy: String,
+    },
+    /// A FULL of the published window is not a root of the final mark.
+    #[error("the FULL {seq} of the window is not a root of the final mark")]
+    WindowRootNotMarked {
+        /// Its commit number.
+        seq: u64,
+    },
+    /// The final mark is not at the tip the barrier publishes.
+    #[error("the final mark is at commit {mark}, the barrier's tip is {tip}")]
+    MarkAtOtherTip {
+        /// The mark's tip.
+        mark: u64,
+        /// The barrier's tip.
+        tip: u64,
+    },
+    /// An object of the final upload set is not on the bucket by this process.
+    #[error("{key} of the final upload set is not on the bucket")]
+    NotUploaded {
+        /// The key, relative to the volume root.
+        key: String,
+    },
+}
+
+impl ClosureGap {
+    /// True when waiting does not lift the gap: the barrier holds the control
+    /// hold, so no FULL is cut and no root ages out meanwhile, and the same
+    /// mark gives the same answer. The caller gets an error it must act on, not
+    /// a request to ask again.
+    pub fn is_structural(&self) -> bool {
+        match self {
+            Self::OrphanCopy { .. } | Self::WindowRootNotMarked { .. } => true,
+            Self::Unresolved { .. } | Self::MarkAtOtherTip { .. } | Self::NotUploaded { .. } => {
+                false
+            }
+        }
+    }
+}
+
 /// Why an add stopped.
 #[derive(Debug, thiserror::Error)]
 pub enum AddError {
+    /// The barrier's closure check refused to publish (retryable).
+    #[error("the backend add cannot publish yet: {0}")]
+    NotClosed(#[from] ClosureGap),
     /// The intent file, or the intent and the local chain.
     #[error(transparent)]
     Intent(#[from] IntentError),

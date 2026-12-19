@@ -190,6 +190,11 @@ pub struct Liveness {
     pub roots: Vec<Root>,
     /// Commits pins name.
     pub pinned: BTreeSet<CommitSeq>,
+    /// What [`PinSource::add_generation`](lunix_iface::store::PinSource::add_generation)
+    /// said before the roots were read: the backend add's holds as this mark
+    /// saw them. A delete judged while the source says another value is judged
+    /// by a mark that predates the holds.
+    pub add_gen: Option<u64>,
     /// Live extents per segment, sorted by offset, one per hint.
     pub live: BTreeMap<SegId, Vec<LiveExtent>>,
     /// Live bytes (sum of `clen` of the live extents) per segment, only
@@ -205,6 +210,10 @@ pub struct Liveness {
     /// segment's `deps` records them, so the delete rule holds every segment
     /// delete while one of them is not yet durable.
     pub orphan_deps: BTreeSet<SegId>,
+    /// `orphan_deps` by the hinted segment that could not carry the
+    /// dependency (gone, or without the id at the hint): the segments holding
+    /// the live copies of its entries.
+    pub orphan_hints: BTreeMap<SegId, BTreeSet<SegId>>,
     /// For a segment without a live extent whose footer holds the chunk id of
     /// a *pending* orphan copy (the copy's segment is above the `named_high`
     /// the mark was given, or an unnamed output): the segments holding those
@@ -325,6 +334,7 @@ impl Liveness {
             + self.seg_live.len()
             + self.deps.len()
             + self.orphan_deps.len()
+            + self.orphan_hints.len()
             + self.orphan_holds.len()
             + self.unindexed.len()
             + self.tip_refs.len()
@@ -957,6 +967,9 @@ impl Mark {
         match std::mem::replace(&mut self.stage, Stage::Done) {
             Stage::Init => {
                 self.out.started = view.clock.monotonic();
+                // Before the roots: a hold installed in between makes the
+                // generation differ from the one the judge reads.
+                self.out.add_gen = view.pins.add_generation();
                 let (roots, pinned, pin_names) = root_set_named(view, self.remote.pin_names)?;
                 self.out.roots = roots;
                 self.out.pinned = pinned;
@@ -1205,14 +1218,15 @@ impl Mark {
             self.out.deps.entry(from).or_default().insert(on);
         } else {
             // The hinted segment is gone: nothing can carry the dependency.
-            self.orphan_dep(on, id);
+            self.orphan_dep(from, on, id);
         }
     }
 
     /// The live copy of `id` is in `on`, and no segment can carry the
     /// dependency (the hinted one is gone, or does not hold the id).
-    fn orphan_dep(&mut self, on: SegId, id: ChunkId) {
+    fn orphan_dep(&mut self, from: SegId, on: SegId, id: ChunkId) {
         self.out.orphan_deps.insert(on);
+        self.out.orphan_hints.entry(from).or_default().insert(on);
         if on.raw() > self.named_high || self.outputs.contains(&on) {
             if self.orphan_ids.len() >= self.max_orphan_ids && !self.orphan_ids.contains_key(&id) {
                 self.orphan_overflow.insert(on);
@@ -2176,7 +2190,7 @@ impl Mark {
         // its footer lacks it): it cannot carry a dependency, whether it
         // exists or not.
         if copy.seg != hint.seg {
-            self.orphan_dep(copy.seg, *id);
+            self.orphan_dep(hint.seg, copy.seg, *id);
         }
     }
 
@@ -2525,8 +2539,13 @@ pub fn liveness(view: &GcView<'_>, cfg: GcConfig) -> Result<Liveness> {
     liveness_with(view, cfg, u64::MAX, BTreeSet::new())
 }
 
-/// [`liveness`] with the collector's durability facts (see [`Mark::new`]).
-pub(crate) fn liveness_with(
+/// [`liveness`] with the collector's durability facts (see [`Mark::new`]): a
+/// copy in a segment above `named_high`, or in `outputs`, is a pending orphan
+/// copy (`orphan_holds`, `hold_ran`); [`liveness`] gives none.
+///
+/// # Errors
+/// As [`liveness`].
+pub fn liveness_with(
     view: &GcView<'_>,
     cfg: GcConfig,
     named_high: u64,
@@ -2580,7 +2599,35 @@ mod tests {
             .expect("stale");
         assert!(m.out.deps.is_empty(), "z cannot carry the dependency");
         assert!(m.out.orphan_deps.contains(&y), "{:?}", m.out.orphan_deps);
+        assert_eq!(
+            m.out.orphan_hints.get(&z),
+            Some(&[y].into_iter().collect()),
+            "the hinted segment that could not carry it is named"
+        );
         assert_eq!(m.orphan_ids.get(&id), Some(&y), "y is above named_high 0");
+    }
+
+    /// M17 c8 F3: a mark records what `PinSource::add_generation` said at its
+    /// start (before the roots), so a delete judged by it can tell that the
+    /// holds of a backend add came or moved afterwards. Mutation: drop the
+    /// `add_gen` read in `Stage::Init` (the recorded value stays `None`).
+    #[test]
+    fn a_mark_records_the_generation_of_the_backend_adds_holds() {
+        let mut s = Sim::new(SimCfg::new(16 << 10, IdLen::Sixteen));
+        s.set_retain(1);
+        for i in 0..3 {
+            s.write(i, 500 + i);
+            s.commit().expect("commit");
+        }
+        let seen = |s: &mut Sim, generation: Option<u64>| {
+            s.store.set_add_generation(generation);
+            let mut m = Mark::new(s.cfg.gc, 0, BTreeSet::new());
+            s.with_view(|v| m.run(v)).expect("mark");
+            m.into_liveness().add_gen
+        };
+        assert_eq!(seen(&mut s, None), None);
+        assert_eq!(seen(&mut s, Some(4)), Some(4));
+        assert_eq!(seen(&mut s, Some(5)), Some(5));
     }
 
     /// K3, K4 (run C): a mark told to record for the remote half names every
@@ -3241,8 +3288,8 @@ mod tests {
         let mut m = at_hold(&s, &[]);
         m.max_orphan_ids = 1;
         let (c1, c2) = (seg_of(&s, 4), seg_of(&s, 3));
-        m.orphan_dep(c1, id_of(&s, 0));
-        m.orphan_dep(c2, id_of(&s, 1));
+        m.orphan_dep(seg_of(&s, 0), c1, id_of(&s, 0));
+        m.orphan_dep(seg_of(&s, 0), c2, id_of(&s, 1));
         assert_eq!(m.orphan_ids.len(), 1);
         assert_eq!(m.orphan_overflow, [c2].into_iter().collect());
         assert!(m.heap_bytes() >= 2 * 100);

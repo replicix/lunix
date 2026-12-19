@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use lunix_format::commit::{Commit, Full};
-use lunix_format::CommitSeq;
+use lunix_format::{CommitSeq, SegId};
 use lunix_iface::clock::Clock;
 use lunix_iface::crypto::{CommitCodec, ExtentCodec};
 use lunix_iface::gc::{GcParams, GcView, TipInfo};
@@ -76,7 +76,7 @@ impl LiveSetSource for StackLiveSet {
         let codec: Arc<dyn CommitCodec> = self.crypto.meta().clone();
         let mut fulls: Vec<Full> = Vec::new();
         let mut tip_seq = CommitSeq(0);
-        for info in self.store.list()? {
+        for info in CommitStore::list(&self.store)? {
             let bytes = self.store.get(info.seq)?;
             tip_seq = tip_seq.max(info.seq);
             if let Commit::Full(f) = codec.open_commit(info.seq, &bytes)? {
@@ -92,7 +92,10 @@ impl LiveSetSource for StackLiveSet {
             })?
             .clone();
         // A count that does not fit keeps every FULL: the larger live set is
-        // the safe side.
+        // the safe side. The window the add publishes is not derived from this
+        // count: the mark also walks every FULL down to the collector's
+        // `keep_floor` (`retained_fulls`), the rule `local_window` copies, and
+        // the barrier refuses a window FULL that is not a root of the mark.
         let retain = usize::try_from(self.json.retain_last).unwrap_or(usize::MAX);
         let keep = fulls.len().saturating_sub(retain);
         let retained: Vec<Commit> = fulls[keep..].iter().cloned().map(Commit::Full).collect();
@@ -155,7 +158,10 @@ impl LiveSetSource for StackLiveSet {
             clock: &*self.clock,
             params,
         };
-        let live = lunix_gc::liveness(&view, lunix_gc::GcConfig::default())?;
+        // The mark gives no durability facts (no pending copy, no hold
+        // stage): any root whose hint cannot carry its dependency is refused
+        // by the barrier, whichever FULL names the copy.
+        let live = lunix_gc::mark::liveness(&view, lunix_gc::GcConfig::default())?;
         let mut set = LiveSet {
             tip: tip_seq,
             chain_floor: tip.chain_floor,
@@ -165,9 +171,27 @@ impl LiveSetSource for StackLiveSet {
             what: "live set",
             detail: "a live object is not listed",
         };
-        for seg in live.live.keys() {
-            set.segments
-                .insert(*seg, live.segment_size(*seg).ok_or_else(missing)?);
+        // The sizes come from the mark's own listing: a `deps` key is
+        // a segment the mark found in it, so one that is not there is a bug,
+        // named here (the typed error carries no id).
+        let seg_size = |seg: SegId| {
+            live.segment_size(seg).ok_or_else(|| {
+                tracing::error!(
+                    seg = seg.raw(),
+                    "a segment of the live set is not in the mark's listing"
+                );
+                missing()
+            })
+        };
+        // The upload set: the segments with a live extent, and the `deps`
+        // keys (segments that a retained or pinned root still hints into while
+        // the live copy of the id is elsewhere, a compaction moved it: GC
+        // keeps them by the R8 stale-hint gate and the add publishes those
+        // roots). A root whose hinted segment cannot carry the dependency
+        // (`orphan_hints`) is refused by the barrier, so nothing is uploaded
+        // for it.
+        for seg in live.live.keys().chain(live.deps.keys()) {
+            set.segments.insert(*seg, seg_size(*seg)?);
         }
         for pack in &live.live_packs {
             set.packs
@@ -176,6 +200,9 @@ impl LiveSetSource for StackLiveSet {
         for run in &live.runs {
             set.runs.insert(run.id, run.size_bytes);
         }
+        set.roots = live.roots.iter().map(|r| r.seq).collect();
+        set.orphans = live.orphan_hints.clone();
+        set.unresolved = live.unresolved;
         Ok(set)
     }
 }

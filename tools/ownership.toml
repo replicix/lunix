@@ -1853,6 +1853,10 @@ paths = [
   "crates/lunix-s3/tests/**",
   "crates/lunix-engine/src/**",
   "crates/lunix-engine/tests/**",
+  "crates/lunix-sync/src/backendadd/**",
+  "crates/lunix-sync/tests/backendadd*.rs",
+  "crates/lunix-gc/src/tests/**",
+  "crates/lunix-sync/tests/backendadd_common/**",
 ]
 
 # M17 exit2: harness runs E-I (M17 design, section 4). Branch p2/exit2.

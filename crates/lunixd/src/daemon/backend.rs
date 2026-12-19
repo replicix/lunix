@@ -41,7 +41,7 @@ use lunix_iface::store::VolumeDir;
 use lunix_iface::sync::AuthorityState;
 use lunix_store::StoreOptions;
 use lunix_sync::backendadd::url::normalise;
-use lunix_sync::backendadd::{AddConfig, AddError, LeaseDeps, StuckReason};
+use lunix_sync::backendadd::{AddConfig, AddError, ClosureGap, LeaseDeps, StuckReason};
 use lunix_sync::import::{
     import, ImportCredential, ImportError, ImportPorts, ImportRequest, NoImportPoints, Registrar,
     Registration,
@@ -722,6 +722,13 @@ pub(crate) fn add_run_error(e: &AddRunError) -> CtlError {
 
 fn add_error_code(e: &AddError) -> ErrorCode {
     match e {
+        // The mark's roots disagree with the window the add publishes: a
+        // defect of the daemon, not a request the client got wrong.
+        AddError::NotClosed(ClosureGap::WindowRootNotMarked { .. }) => ErrorCode::Internal,
+        // A gap that waiting does not lift (the same mark gives the same
+        // answer until a pin is dropped or a root ages out) must not read as
+        // "ask again".
+        AddError::NotClosed(g) if g.is_structural() => ErrorCode::Invalid,
         AddError::Url(_)
         | AddError::NotLocalOnly { .. }
         | AddError::EmptyLocalChain
@@ -742,6 +749,7 @@ fn add_error_code(e: &AddError) -> ErrorCode {
         | AddError::SpaceNotOpen { .. }
         | AddError::ReacquireExhausted { .. }
         | AddError::BarrierNeverConverges { .. }
+        | AddError::NotClosed(_)
         | AddError::Hold(_)
         | AddError::Aborted => ErrorCode::Busy,
         AddError::Lease(a) => match a {
@@ -935,6 +943,32 @@ mod tests {
         );
         assert_eq!(
             add(AddError::BucketNotEmpty { what: "k".into() }),
+            ErrorCode::Invalid
+        );
+        // Of the closure refusals of the barrier, the transient ones are
+        // "ask again"; the structural ones are not.
+        assert_eq!(
+            add(AddError::NotClosed(ClosureGap::MarkAtOtherTip {
+                mark: 3,
+                tip: 4
+            })),
+            ErrorCode::Busy
+        );
+        assert_eq!(
+            add(AddError::NotClosed(ClosureGap::Unresolved { entries: 1 })),
+            ErrorCode::Busy
+        );
+        assert_eq!(
+            add(AddError::NotClosed(ClosureGap::WindowRootNotMarked {
+                seq: 3
+            })),
+            ErrorCode::Internal
+        );
+        assert_eq!(
+            add(AddError::NotClosed(ClosureGap::OrphanCopy {
+                hinted: "segments/a".into(),
+                copy: "segments/b".into()
+            })),
             ErrorCode::Invalid
         );
         assert_eq!(add_run_error(&AddRunError::Cancelled).code, ErrorCode::Busy);

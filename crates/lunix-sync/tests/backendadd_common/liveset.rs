@@ -109,7 +109,7 @@ impl LiveSetSource for GcLiveSet {
             clock: &*self.clock,
             params,
         };
-        let live = lunix_gc::liveness(&view, lunix_gc::GcConfig::default())?;
+        let live = lunix_gc::mark::liveness(&view, lunix_gc::GcConfig::default())?;
         let mut set = LiveSet {
             tip: tip_seq,
             chain_floor: tip.chain_floor,
@@ -130,6 +130,9 @@ impl LiveSetSource for GcLiveSet {
         for run in &live.runs {
             set.runs.insert(run.id, run.size_bytes);
         }
+        set.roots = live.roots.iter().map(|r| r.seq).collect();
+        set.orphans = live.orphan_hints.clone();
+        set.unresolved = live.unresolved;
         Ok(set)
     }
 }

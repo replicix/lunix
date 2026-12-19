@@ -416,6 +416,14 @@ impl PinSource for SwitchPins {
         }
         Ok(out)
     }
+
+    /// The holds' own answer while they are installed: dropped holds pin
+    /// nothing, so nothing is kept for them.
+    fn add_generation(&self) -> Option<u64> {
+        // Copy the handle out: the guard is not held across the call.
+        let holds = lock(&self.holds).clone();
+        holds.and_then(|h| h.add_generation())
+    }
 }
 
 /// The engine's admission counter as the publisher's [`AdmittedBytes`].
