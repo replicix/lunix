@@ -39,6 +39,7 @@ use lunix_iface::sync::{AuthorityState, ControlHold, FenceState, SealedControl};
 
 use super::barrier::BarrierRun;
 use super::bucket::{self, Found};
+use super::closure;
 use super::config::{AddConfig, AddEngine, FlipDeps, Ports};
 use super::copy::{self, Copier, LiveSetSource, RoundEnd, RoundEnv, ROUNDS_MAX};
 use super::error::AddError;
@@ -544,10 +545,14 @@ impl BackendAdd {
             self.status.copy_rounds = rounds;
             self.status.last_round_bytes = report.uploaded;
             point!(self.deps.ports.points, "copy.after_round")?;
-            // Facts the mark could not settle are marked again, never published.
+            // Entries the mark could not resolve are marked again, never
+            // published.
             let converged =
-                !remark && with.unsettled.is_clear() && report.uploaded < self.cfg.barrier_bytes;
+                !remark && with.unresolved == 0 && report.uploaded < self.cfg.barrier_bytes;
             if converged || rounds >= ROUNDS_MAX {
+                // A root the barrier would refuse for good does not get the
+                // writes paused to find out.
+                closure::no_orphans(&with)?;
                 self.stage = Stage::CopyDone;
                 return Ok(self.copy_done());
             }

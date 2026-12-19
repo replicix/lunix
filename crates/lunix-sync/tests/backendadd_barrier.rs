@@ -32,6 +32,7 @@ use lunix_sync::backendadd::{
     Progress,
 };
 use lunix_sync::lease::AcquireMode;
+use lunix_sync::publish::ObjRef;
 
 fn bucket_commit(backend: &Backend, seq: u64) -> Option<Vec<u8>> {
     let key = backend
@@ -751,58 +752,78 @@ fn add_barrier_refuses_a_mark_at_another_tip() {
     );
 }
 
-/// Q2/F7: a pending orphan copy, or an entry without an extent, is never
-/// published. Mutation: drop `closure::settled` from `last_delta`.
+/// Ruling A (c5 review): a root that hints a segment that cannot carry its
+/// dependency is never published, whichever FULL names the live copy; the
+/// refusal is structural. An entry without an extent is refused too, and
+/// that one is retryable. Mutation: drop `closure::settled` from `last_delta`.
 #[test]
-fn add_barrier_refuses_a_mark_with_a_pending_orphan_or_an_unresolved_entry() {
+fn add_barrier_refuses_a_mark_with_an_orphan_hint_or_an_unresolved_entry() {
+    let gap_of = |hinted: u64, copy: u64| ClosureGap::OrphanCopy {
+        hinted: ObjRef::Segment(lunix_format::ObjId::from_raw(hinted).expect("id"))
+            .key()
+            .expect("key"),
+        copy: ObjRef::Segment(lunix_format::ObjId::from_raw(copy).expect("id"))
+            .key()
+            .expect("key"),
+    };
+    let want = gap_of(9_998, 9_999);
+    assert!(want.is_structural());
     assert_barrier_refused(
-        |s| s.unsettled.pending_orphans = 1,
-        |g| {
-            matches!(
-                g,
-                ClosureGap::Unsettled {
-                    pending_orphans: 1,
-                    ..
-                }
-            )
+        |s| {
+            s.orphans
+                .entry(lunix_format::ObjId::from_raw(9_998).expect("id"))
+                .or_default()
+                .insert(lunix_format::ObjId::from_raw(9_999).expect("id"));
         },
+        |g| *g == want,
     );
     assert_barrier_refused(
-        |s| s.unsettled.unresolved = 2,
-        |g| matches!(g, ClosureGap::Unsettled { unresolved: 2, .. }),
+        |s| s.unresolved = 2,
+        |g| matches!(g, ClosureGap::Unresolved { entries: 2 }),
     );
 }
 
-/// Q2: a durable orphan copy is published, counted; one that is not in the
-/// upload set is refused. Mutation: drop the in-set check, or the count.
+/// Ruling A in the rounds: an orphan hint does not go away by copying more,
+/// so the copy that would ask for the barrier refuses typed first, with no
+/// hold taken and no barrier counted. Mutation: drop `closure::no_orphans`
+/// from `copy_round`.
 #[test]
-fn add_barrier_counts_a_durable_orphan_and_refuses_one_outside_the_set() {
+fn add_copy_refuses_an_orphan_hint_before_it_asks_for_the_barrier() {
     let (l, r, src, _intents, _host, deps) = edited_rig(|s| {
-        let seg = *s.segments.keys().next().expect("a segment");
-        s.durable_orphans.insert(seg);
+        s.orphans
+            .entry(lunix_format::ObjId::from_raw(9_998).expect("id"))
+            .or_default()
+            .insert(lunix_format::ObjId::from_raw(9_999).expect("id"));
     });
     let mut add = open_run(&l, l.add_config(), deps);
     src.on.store(true, Ordering::SeqCst);
-    let steps = run_barrier(&mut add, &l.eng(&r.engine)).expect("a durable orphan publishes");
-    assert!(matches!(steps.last(), Some(Progress::CommitsPut { .. })));
-    assert_eq!(add.status().durable_orphans, 1);
-    drop(add);
-
-    assert_barrier_refused(
-        |s| {
-            s.durable_orphans
-                .insert(lunix_format::ObjId::from_raw(9_999).expect("id"));
-        },
-        |g| matches!(g, ClosureGap::OrphanNotInSet { .. }),
+    let err = loop {
+        match add.step_with(&l.eng(&r.engine)) {
+            Ok(Progress::CopyDone { .. }) => panic!("the copy ended over an orphan hint"),
+            Ok(_) => {}
+            Err(e) => break e,
+        }
+    };
+    assert!(
+        matches!(&err, AddError::NotClosed(ClosureGap::OrphanCopy { .. })),
+        "{err:?}"
     );
+    assert!(!add.status().held, "no hold was taken");
+    assert_eq!(add.status().barrier_aborts, 0, "no barrier was run");
+    // The cause gone, the same session finishes its copy.
+    src.on.store(false, Ordering::SeqCst);
+    while !matches!(
+        add.step_with(&l.eng(&r.engine)).expect("step"),
+        Progress::CopyDone { .. }
+    ) {}
 }
 
-/// Q2 in the rounds: a mark with a pending orphan copy is not converged, so
-/// the copy goes on and marks again. Mutation: drop `is_clear` from the
-/// `converged` rule of `copy_round`.
+/// Q2 in the rounds: a mark with an entry that resolves to no extent is not
+/// converged, so the copy goes on and marks again. Mutation: drop the
+/// `unresolved` term from the `converged` rule of `copy_round`.
 #[test]
-fn add_copy_round_does_not_converge_on_a_pending_orphan() {
-    let (l, r, src, _intents, _host, deps) = edited_rig(|s| s.unsettled.pending_orphans = 1);
+fn add_copy_round_does_not_converge_on_an_unresolved_entry() {
+    let (l, r, src, _intents, _host, deps) = edited_rig(|s| s.unresolved = 1);
     let mut cfg = l.add_config();
     cfg.barrier_bytes = u64::MAX;
     let mut add = open_run(&l, cfg, deps);

@@ -389,17 +389,9 @@ impl BackendAdd {
         let started = clock.monotonic();
         let (tip, floor) = copy::local_window(&*self.deps.ports.commits, &*self.deps.ports.codec)?;
         let with = self.deps.live.live_set(true).map_err(AddError::Local)?;
-        // Nothing the mark could not settle is published (module docs of
+        // A root the mark could not settle is not published (module docs of
         // `closure`): refused before anything goes up.
         closure::settled(&with)?;
-        if !with.durable_orphans.is_empty() {
-            let n = u64::try_from(with.durable_orphans.len()).unwrap_or(u64::MAX);
-            self.status.durable_orphans = n;
-            tracing::warn!(
-                orphan_copies = n,
-                "a retained root hints a segment that is gone; its live copy is named by a durable FULL and is uploaded"
-            );
-        }
         let named = copy::named_by_window(
             &*self.deps.ports.commits,
             &*self.deps.ports.codec,

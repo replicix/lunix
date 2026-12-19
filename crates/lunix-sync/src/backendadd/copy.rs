@@ -86,36 +86,16 @@ pub struct LiveSet {
     pub chain_floor: CommitSeq,
     /// The commits the mark walked as roots (retained FULLs and pins).
     pub roots: BTreeSet<CommitSeq>,
-    /// Segments holding the live copy of an entry whose hinted segment no
-    /// longer exists and that a durable FULL names (they are in `segments`).
-    /// Such a root is published: the bucket's index names the copy. They are
-    /// counted and logged by the barrier.
-    pub durable_orphans: BTreeSet<SegId>,
-    /// What the mark could not settle (see [`Unsettled`]).
-    pub unsettled: Unsettled,
-}
-
-/// Facts of a mark that forbid publishing the roots it walked: a pending
-/// orphan copy (the live copy of an entry whose hinted segment is gone sits in
-/// a segment no durable FULL names yet, so a restore to the root could find no
-/// named copy) or an entry that resolves to no extent. Either keeps the copy
-/// from converging and, at the barrier, refuses the add (retryable: a later
-/// FULL names the copy, a later mark resolves the entry).
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
-pub struct Unsettled {
-    /// Segments the mark holds for a pending orphan copy
-    /// (`Liveness::orphan_holds`), or 1 when it ran its hold stage
-    /// (`Liveness::hold_ran`) with none recorded.
-    pub pending_orphans: u64,
-    /// Entries that resolved to no extent (`Liveness::unresolved`).
+    /// Hinted segments that cannot carry their dependency (gone, or without
+    /// the id at the hint) with the segments holding the live copies of their
+    /// entries (`Liveness::orphan_hints`). A retained or pinned root that
+    /// hints such a segment is not published: the copy is named by a FULL at
+    /// or below that root only if the bucket's index says so, which nothing
+    /// proves (M17 c5 review, ruling A).
+    pub orphans: BTreeMap<SegId, BTreeSet<SegId>>,
+    /// Entries of the mark that resolved to no extent
+    /// (`Liveness::unresolved`): a later mark may resolve them.
     pub unresolved: u64,
-}
-
-impl Unsettled {
-    /// True when the mark settled everything.
-    pub fn is_clear(&self) -> bool {
-        self.pending_orphans == 0 && self.unresolved == 0
-    }
 }
 
 impl LiveSet {

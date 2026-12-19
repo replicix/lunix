@@ -15,32 +15,51 @@ use super::copy::LiveSet;
 use super::error::{AddError, ClosureGap};
 use crate::publish::ObjRef;
 
-/// The mark settled everything: no pending orphan copy, no entry without an
-/// extent. A durable orphan copy (a durable FULL names it) does not hold the
-/// add back.
+/// No root of the mark hints a segment that cannot carry its dependency. Any
+/// such root is refused, whatever names the live copy: nothing proves that a
+/// restore to it finds one. Waiting does not lift it (a root ages out only
+/// when FULLs are cut), so the copy checks it before it asks for the barrier.
 ///
 /// # Errors
-/// [`ClosureGap::Unsettled`].
-pub(super) fn settled(live: &LiveSet) -> Result<(), AddError> {
-    let u = live.unsettled;
-    if u.is_clear() {
+/// [`ClosureGap::OrphanCopy`].
+pub(super) fn no_orphans(live: &LiveSet) -> Result<(), AddError> {
+    let Some((hinted, copies)) = live.orphans.iter().next() else {
         return Ok(());
-    }
-    Err(ClosureGap::Unsettled {
-        pending_orphans: u.pending_orphans,
-        unresolved: u.unresolved,
+    };
+    let copy = copies.iter().next().ok_or(AddError::Invariant {
+        what: "an orphan hint without a live copy",
+    })?;
+    Err(ClosureGap::OrphanCopy {
+        hinted: ObjRef::Segment(*hinted).key().map_err(AddError::Local)?,
+        copy: ObjRef::Segment(*copy).key().map_err(AddError::Local)?,
     }
     .into())
 }
 
+/// The mark settled everything: [`no_orphans`], and no entry without an
+/// extent.
+///
+/// # Errors
+/// [`ClosureGap::OrphanCopy`], [`ClosureGap::Unresolved`].
+pub(super) fn settled(live: &LiveSet) -> Result<(), AddError> {
+    no_orphans(live)?;
+    if live.unresolved > 0 {
+        return Err(ClosureGap::Unresolved {
+            entries: live.unresolved,
+        }
+        .into());
+    }
+    Ok(())
+}
+
 /// The final mark covers the window the barrier publishes: it is at `tip`,
-/// every FULL of `[floor ..= tip]` is one of its roots (or a pinned one), every
-/// durable orphan copy is in the upload set, and the first object of the final upload set that is not on the bucket
+/// every FULL of `[floor ..= tip]` is one of its roots (or a pinned one), and
+/// the first object of the final upload set that is not on the bucket
 /// (`missing`) is none.
 ///
 /// # Errors
 /// [`ClosureGap::MarkAtOtherTip`], [`ClosureGap::WindowRootNotMarked`],
-/// [`ClosureGap::OrphanNotInSet`], [`ClosureGap::NotUploaded`].
+/// [`ClosureGap::NotUploaded`].
 pub(super) fn closed(
     live: &LiveSet,
     window_fulls: &BTreeSet<CommitSeq>,
@@ -56,16 +75,6 @@ pub(super) fn closed(
     }
     if let Some(seq) = window_fulls.iter().find(|s| !live.roots.contains(s)) {
         return Err(ClosureGap::WindowRootNotMarked { seq: seq.0 }.into());
-    }
-    if let Some(seg) = live
-        .durable_orphans
-        .iter()
-        .find(|s| !live.segments.contains_key(s))
-    {
-        return Err(ClosureGap::OrphanNotInSet {
-            key: ObjRef::Segment(*seg).key().map_err(AddError::Local)?,
-        }
-        .into());
     }
     if let Some(obj) = missing {
         return Err(ClosureGap::NotUploaded {
@@ -127,35 +136,31 @@ mod tests {
     }
 
     #[test]
-    fn a_durable_orphan_must_be_in_the_upload_set() {
+    fn a_root_hinting_a_segment_that_cannot_carry_it_is_refused() {
         let mut l = live();
-        let seg = ObjId::from_raw(7).expect("id");
-        l.durable_orphans.insert(seg);
-        assert!(matches!(
-            gap(closed(&l, &fulls(&[3, 5]), CommitSeq(5), None)),
-            ClosureGap::OrphanNotInSet { .. }
-        ));
-        l.segments.insert(seg, 10);
-        assert!(closed(&l, &fulls(&[3, 5]), CommitSeq(5), None).is_ok());
+        assert!(settled(&l).is_ok());
+        let (hinted, copy) = (
+            ObjId::from_raw(7).expect("id"),
+            ObjId::from_raw(9).expect("id"),
+        );
+        l.orphans.entry(hinted).or_default().insert(copy);
+        let g = gap(settled(&l));
+        assert_eq!(
+            g,
+            ClosureGap::OrphanCopy {
+                hinted: ObjRef::Segment(hinted).key().expect("key"),
+                copy: ObjRef::Segment(copy).key().expect("key"),
+            }
+        );
+        assert!(g.is_structural());
     }
 
     #[test]
-    fn a_pending_orphan_or_an_unresolved_entry_is_not_settled() {
+    fn an_unresolved_entry_is_not_settled() {
         let mut l = live();
-        assert!(settled(&l).is_ok());
-        l.unsettled.pending_orphans = 1;
-        assert!(matches!(
-            gap(settled(&l)),
-            ClosureGap::Unsettled {
-                pending_orphans: 1,
-                unresolved: 0
-            }
-        ));
-        l.unsettled.pending_orphans = 0;
-        l.unsettled.unresolved = 3;
-        assert!(matches!(
-            gap(settled(&l)),
-            ClosureGap::Unsettled { unresolved: 3, .. }
-        ));
+        l.unresolved = 3;
+        let g = gap(settled(&l));
+        assert_eq!(g, ClosureGap::Unresolved { entries: 3 });
+        assert!(!g.is_structural());
     }
 }

@@ -500,7 +500,7 @@ impl lunix_sync::backendadd::LiveSetSource for Bare {
         s.segments.clear();
         s.packs.clear();
         s.runs.clear();
-        s.durable_orphans.clear();
+        s.orphans.clear();
         Ok(s)
     }
 }
@@ -516,7 +516,15 @@ impl lunix_sync::backendadd::LiveSetSource for Bare {
 /// so only the named set uploads). Mutation: the named set from the newest
 /// FULL's floor, at the two calls of `named_by_window` in the session and the
 /// barrier.
-fn full_add_after_phase_1(mode: CryptoMode, bare: bool) {
+///
+/// The phase 1 collector deletes the segments the churn leaves dead while the
+/// FULLs of the window still hint them (their live copy is in a durable
+/// segment). A root that hints such a segment is refused (M17 c5 ruling A):
+/// with the real mark the add stops typed with `OrphanCopy` and puts no commit
+/// up, and the function says so (`true`); a mode whose mark has no such root
+/// (a lean volume has no stale hint to resolve) goes through. `bare` names no
+/// orphan, so the named set is what the add copies.
+fn full_add_after_phase_1(mode: CryptoMode, bare: bool) -> bool {
     let mut l = Local::new(mode, 64, 2);
     l.v.tweak_more = Some(Arc::new(|c| {
         gc_cfg(c, CondemnOnCut::Off);
@@ -578,13 +586,27 @@ fn full_add_after_phase_1(mode: CryptoMode, bare: bool) {
     let mut add = open_run(&l, l.add_config(), deps);
     let mut done = false;
     for _ in 0..256 {
-        match add.step_with(&l.eng(&r.engine)).expect("step") {
-            lunix_sync::backendadd::Progress::Done { .. } => {
+        match add.step_with(&l.eng(&r.engine)) {
+            Ok(lunix_sync::backendadd::Progress::Done { .. }) => {
                 done = true;
                 break;
             }
-            lunix_sync::backendadd::Progress::Stuck { reason } => panic!("stuck: {reason:?}"),
-            _ => {}
+            Ok(lunix_sync::backendadd::Progress::Stuck { reason }) => panic!("stuck: {reason:?}"),
+            Ok(_) => {}
+            Err(AddError::NotClosed(lunix_sync::backendadd::ClosureGap::OrphanCopy {
+                hinted,
+                ..
+            })) if !bare => {
+                // Nothing of the window went up.
+                let commits = host.backend.list("commits", None, 1000).expect("list");
+                assert!(
+                    commits.entries.is_empty(),
+                    "{mode:?}: no commit went up over {hinted}"
+                );
+                drop(add);
+                return true;
+            }
+            Err(e) => panic!("{mode:?} bare {bare}: step: {e:?}"),
         }
     }
     assert!(done, "{mode:?}: the add ended");
@@ -642,18 +664,30 @@ fn full_add_after_phase_1(mode: CryptoMode, bare: bool) {
     }
     stack::with_clock_kick(&l.rig.clock, || f.publisher.shutdown());
     l.pumped(|| f.authority.stop_renewer());
+    false
 }
 
+/// The real mark: every mode either puts the whole window up or refuses the
+/// roots that hint what phase 1 deleted; at least one mode refuses (state
+/// exists: the refusal is what this volume shows).
+/// Mutation: drop `closure::settled` from `last_delta` and `closure::no_orphans`
+/// from `copy_round` (the add then publishes those roots, and the bucket
+/// checks below fail or the refusal is not seen).
 #[test]
 fn a_full_add_after_phase_1_puts_every_object_the_window_names() {
-    for mode in all_modes() {
-        full_add_after_phase_1(mode, false);
-    }
+    let refused: Vec<bool> = all_modes()
+        .into_iter()
+        .map(|mode| full_add_after_phase_1(mode, false))
+        .collect();
+    assert!(
+        refused.iter().any(|r| *r),
+        "state exists: phase 1 left a hint into a deleted segment: {refused:?}"
+    );
 }
 
 #[test]
 fn a_full_add_with_a_bare_mark_puts_the_window_named_set() {
     for mode in all_modes() {
-        full_add_after_phase_1(mode, true);
+        assert!(!full_add_after_phase_1(mode, true), "{mode:?}");
     }
 }

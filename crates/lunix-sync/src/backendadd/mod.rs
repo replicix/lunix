@@ -56,7 +56,7 @@ pub mod url;
 
 pub use bucket::Found;
 pub use config::{AddConfig, AddEngine, FlipDeps, Ports};
-pub use copy::{LiveSet, LiveSetSource, Unsettled};
+pub use copy::{LiveSet, LiveSetSource};
 pub use error::{AddError, ClosureGap, UrlRefused};
 pub use eviction::{EvictionSwitch, NoEviction, StoreRole};
 pub use finish::Finished;
