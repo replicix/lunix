@@ -16,7 +16,7 @@ use lunix_iface::gc::{GcParams, GcView, TipInfo};
 use lunix_iface::space::SpaceGate;
 use lunix_iface::store::{CommitStore, PackRead, PinSource, PinUnion};
 use lunix_iface::{Error, Result};
-use lunix_sync::backendadd::{LiveSet, LiveSetSource};
+use lunix_sync::backendadd::{LiveSet, LiveSetSource, Unsettled};
 use lunix_testkit::{FlatMap, MemIndex, MemStore, PlainCodec};
 
 /// The mark over a running test volume.
@@ -109,7 +109,27 @@ impl LiveSetSource for GcLiveSet {
             clock: &*self.clock,
             params,
         };
-        let live = lunix_gc::liveness(&view, lunix_gc::GcConfig::default())?;
+        // The collector's facts as the stack reads them: a FULL names an id
+        // durably once it has a successor (no unnamed outputs in this bench).
+        let named_high = fulls[..fulls.len() - 1]
+            .iter()
+            .flat_map(|f| {
+                f.new_segments
+                    .iter()
+                    .chain(&f.map_packs)
+                    .chain(&f.index_packs)
+                    .copied()
+                    .chain(f.map_root.pack)
+            })
+            .map(|id| id.raw())
+            .max()
+            .unwrap_or(0);
+        let live = lunix_gc::mark::liveness_with(
+            &view,
+            lunix_gc::GcConfig::default(),
+            named_high,
+            std::collections::BTreeSet::new(),
+        )?;
         let mut set = LiveSet {
             tip: tip_seq,
             chain_floor: tip.chain_floor,
@@ -130,6 +150,14 @@ impl LiveSetSource for GcLiveSet {
         for run in &live.runs {
             set.runs.insert(run.id, run.size_bytes);
         }
+        set.roots = live.roots.iter().map(|r| r.seq).collect();
+        set.durable_orphans = live.orphan_deps.clone();
+        set.unsettled = Unsettled {
+            pending_orphans: u64::try_from(live.orphan_holds.len())
+                .unwrap_or(u64::MAX)
+                .max(u64::from(live.hold_ran)),
+            unresolved: live.unresolved,
+        };
         Ok(set)
     }
 }
