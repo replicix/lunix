@@ -459,6 +459,13 @@ pub enum PinKind {
     /// everything the commit names alive, as for
     /// [`Unpublished`](Self::Unpublished).
     AuthorityWindow,
+    /// A local **FULL** of a backend add's copy window (phase 2, backend
+    /// add): in memory only, `name` and `commit_seq` as for
+    /// [`Unpublished`](Self::Unpublished). GC keeps everything the commit
+    /// names alive and, in addition, keeps every segment such a root's
+    /// hints may point into (a compaction source) while the pin exists: the
+    /// add's closure check refuses a root whose hint targets are gone.
+    AddHold,
 }
 
 /// A commit that a pin keeps alive.

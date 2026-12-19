@@ -94,7 +94,7 @@ use lunix_format::{ChunkId, CommitSeq, Hint, IdLen, IdPrefix, PackId, SegId};
 use lunix_iface::gc::GcView;
 use lunix_iface::index::{IndexedChunk, RunRef};
 use lunix_iface::map::{entry_hint, NodeHash};
-use lunix_iface::store::{CommitInfo, PackInfo, SegmentInfo};
+use lunix_iface::store::{CommitInfo, PackInfo, PinKind, SegmentInfo};
 use lunix_iface::{Error, ErrorKind, Result};
 
 use crate::buffer::{self, Blocks};
@@ -190,6 +190,12 @@ pub struct Liveness {
     pub roots: Vec<Root>,
     /// Commits pins name.
     pub pinned: BTreeSet<CommitSeq>,
+    /// A backend add's holds ([`PinKind::AddHold`]) pinned roots in this mark.
+    /// The collector then keeps every segment of `deps` (a segment some root
+    /// hints, whose ids live elsewhere now) whatever the copies' durability:
+    /// the add's closure check refuses a published root whose hint target is
+    /// gone, and the session's own holds keep that root in the window.
+    pub add_held: bool,
     /// Live extents per segment, sorted by offset, one per hint.
     pub live: BTreeMap<SegId, Vec<LiveExtent>>,
     /// Live bytes (sum of `clen` of the live extents) per segment, only
@@ -423,16 +429,21 @@ pub fn retained_fulls(view: &GcView<'_>) -> Result<Vec<Full>> {
 /// be read or is not a FULL, fails the mark (GC never runs past a root it
 /// cannot resolve).
 pub fn root_set(view: &GcView<'_>) -> Result<(Vec<Root>, BTreeSet<CommitSeq>)> {
-    let (roots, pinned, _) = root_set_named(view, false)?;
-    Ok((roots, pinned))
+    let set = root_set_named(view, false)?;
+    Ok((set.roots, set.pinned))
+}
+
+/// The roots of a mark and what its pins said (see [`Liveness`]).
+pub(crate) struct RootSet {
+    roots: Vec<Root>,
+    pinned: BTreeSet<CommitSeq>,
+    pin_names: BTreeSet<u64>,
+    add_held: bool,
 }
 
 /// [`root_set`], and with `names` the raw ids every **pinned** FULL names
 /// (K3: also those of a pin whose FULL is retained).
-pub(crate) fn root_set_named(
-    view: &GcView<'_>,
-    names: bool,
-) -> Result<(Vec<Root>, BTreeSet<CommitSeq>, BTreeSet<u64>)> {
+pub(crate) fn root_set_named(view: &GcView<'_>, names: bool) -> Result<RootSet> {
     if !view.retained.iter().any(|c| matches!(c, Commit::Full(_))) {
         return Err(Error::invalid("the view retains no FULL commit"));
     }
@@ -450,11 +461,13 @@ pub(crate) fn root_set_named(
     roots.sort_by_key(|r| std::cmp::Reverse(r.seq));
     let mut pinned = BTreeSet::new();
     let mut pin_names = BTreeSet::new();
+    let mut add_held = false;
     // As in `retained_fulls`: an unread pinned commit does not stop the
     // others from being asked for (S15).
     let mut unread: Option<Error> = None;
     for pin in view.pins.roots()? {
         pinned.insert(pin.commit_seq);
+        add_held |= pin.kind == PinKind::AddHold;
         // Test control: the commit stays, its map is not a root.
         #[cfg(test)]
         if DROP_PIN_ROOTS.with(std::cell::Cell::get) {
@@ -498,7 +511,12 @@ pub(crate) fn root_set_named(
     if let Some(e) = unread {
         return Err(e);
     }
-    Ok((roots, pinned, pin_names))
+    Ok(RootSet {
+        roots,
+        pinned,
+        pin_names,
+        add_held,
+    })
 }
 
 #[derive(Debug)]
@@ -962,10 +980,11 @@ impl Mark {
         match std::mem::replace(&mut self.stage, Stage::Done) {
             Stage::Init => {
                 self.out.started = view.clock.monotonic();
-                let (roots, pinned, pin_names) = root_set_named(view, self.remote.pin_names)?;
-                self.out.roots = roots;
-                self.out.pinned = pinned;
-                self.out.pin_names = pin_names;
+                let set = root_set_named(view, self.remote.pin_names)?;
+                self.out.roots = set.roots;
+                self.out.pinned = set.pinned;
+                self.out.add_held = set.add_held;
+                self.out.pin_names = set.pin_names;
                 self.out.segments = view.segments.list()?;
                 self.out.segments.sort_unstable_by_key(|x| x.seg);
                 self.out.packs = view.packs.list_packs()?;
@@ -2597,6 +2616,43 @@ mod tests {
             "the hinted segment that could not carry it is named"
         );
         assert_eq!(m.orphan_ids.get(&id), Some(&y), "y is above named_high 0");
+    }
+
+    /// M17 c7 F2: a mark whose pins include a backend add's hold
+    /// (`PinKind::AddHold`) says so (`add_held`); the other pin kinds, and no
+    /// pin, leave it false. Mutation: drop `add_held |= ...` in
+    /// `root_set_named`.
+    #[test]
+    fn a_mark_records_that_a_backend_adds_holds_pin_roots() {
+        use lunix_iface::store::{PinKind, PinRoot};
+        const CS: u32 = 16 << 10;
+        let mut s = Sim::new(SimCfg::new(CS, IdLen::Sixteen));
+        s.set_retain(1);
+        for i in 0..3 {
+            s.write(i, 500 + i);
+            s.commit().expect("commit");
+        }
+        let held_by = |s: &mut Sim, kind: Option<PinKind>| {
+            let pins: Vec<PinRoot> = kind
+                .into_iter()
+                .map(|kind| PinRoot {
+                    kind,
+                    name: CommitSeq(1).to_string(),
+                    commit_seq: CommitSeq(1),
+                    deadline: None,
+                })
+                .collect();
+            s.store.set_pins(pins);
+            let mut m = Mark::new(s.cfg.gc, 0, BTreeSet::new());
+            s.with_view(|v| m.run(v)).expect("mark");
+            let l = m.into_liveness();
+            assert_eq!(l.pinned.len(), usize::from(kind.is_some()), "{kind:?}");
+            l.add_held
+        };
+        assert!(!held_by(&mut s, None));
+        assert!(!held_by(&mut s, Some(PinKind::Unpublished)));
+        assert!(!held_by(&mut s, Some(PinKind::Snapshot)));
+        assert!(held_by(&mut s, Some(PinKind::AddHold)));
     }
 
     /// K3, K4 (run C): a mark told to record for the remote half names every

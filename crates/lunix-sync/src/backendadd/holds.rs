@@ -6,7 +6,7 @@
 //! commit at or below it. [`HoldPins`] is therefore the only protection of the
 //! window `[window_lo ..= tip]` until the publisher's pins take over. It is a
 //! [`PinSource`], level-triggered: every call reads the local commit store and
-//! returns one [`PinKind::Unpublished`] root per local **FULL** in the window
+//! returns one [`PinKind::AddHold`] root per local **FULL** in the window
 //! (never a control commit, GC refuses those), so a FULL cut during the copy is
 //! covered the moment it exists and nothing is installed per commit. The merge
 //! of index runs consults the same source, so merged-away runs stay too.
@@ -140,7 +140,7 @@ impl PinSource for HoldPins {
             };
             if matches!(self.codec.open_commit(info.seq, &bytes)?, Commit::Full(_)) {
                 out.push(PinRoot {
-                    kind: PinKind::Unpublished,
+                    kind: PinKind::AddHold,
                     name: info.seq.to_string(),
                     commit_seq: info.seq,
                     deadline: None,

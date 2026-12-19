@@ -449,6 +449,12 @@ const NOT_DURABLE_ORPHAN: &str =
 const NOT_DURABLE_ORPHAN_NO_CUT: &str =
     "an orphan copy of an id it holds is not durable yet (the hinted segment is gone); a cut does not help";
 
+/// The reason of a delete deferred because a backend add's holds pin roots and
+/// the segment is hinted by a root, its ids now living elsewhere (`deps`): the
+/// add's closure check refuses a root whose hint target is gone, so the source
+/// stays whatever the durability of its copies, until the holds end.
+const HELD_BY_ADD: &str = "a backend add's held root may hint it (its ids live in another segment)";
+
 /// Does a delete deferred for `why` ask the engine for a cut?
 fn asks_for_cut(why: &str) -> bool {
     why == NOT_DURABLE_YET || why == NOT_DURABLE_ORPHAN
@@ -701,7 +707,7 @@ impl Judge<'_> {
         match keep {
             None => match obj {
                 ObjectRef::Segment(s) => match self.segment_deletable(s) {
-                    Some(why) => Verdict::Defer(why, Deferral::ForFull),
+                    Some((why, kind)) => Verdict::Defer(why, kind),
                     None => {
                         #[cfg(test)]
                         ORPHAN_STATS.with(|c| c.set((c.get().0, c.get().1 + 1)));
@@ -726,7 +732,16 @@ impl Judge<'_> {
     /// the dependency) and `orphan_holds` (the hinted segment is gone: the
     /// mark recorded the copy against the dead segments whose footers hold
     /// the id). A segment that holds no id of a pending copy is not held.
-    fn segment_deletable(&self, s: SegId) -> Option<&'static str> {
+    ///
+    /// Before both: while a backend add's holds pin roots (`add_held`), a
+    /// segment some root hints (`deps`) stays whatever the copies' durability
+    /// ([`HELD_BY_ADD`], retried: the holds end with the add, no cut helps).
+    /// A held root hinting a deleted source would be refused by the add's
+    /// barrier for as long as the session's own holds keep the root.
+    fn segment_deletable(&self, s: SegId) -> Option<(&'static str, Deferral)> {
+        if self.l.add_held && self.l.deps.contains_key(&s) {
+            return Some((HELD_BY_ADD, Deferral::Retry));
+        }
         let pending = |d: &&SegId| d.raw() > self.f.named_high || self.outputs.contains(*d);
         #[cfg(test)]
         let off = ORPHAN_HOLD_OFF.with(std::cell::Cell::get);
@@ -759,19 +774,21 @@ impl Judge<'_> {
             .iter()
             .any(|d| self.outputs.contains(*d) || self.f.tip_named.contains(*d));
         if orphans.is_empty() {
-            return Some(if helps {
+            let why = if helps {
                 NOT_DURABLE_YET
             } else {
                 NOT_DURABLE_NO_CUT
-            });
+            };
+            return Some((why, Deferral::ForFull));
         }
         #[cfg(test)]
         ORPHAN_STATS.with(|c| c.set((c.get().0 + 1, c.get().1)));
-        Some(if helps {
+        let why = if helps {
             NOT_DURABLE_ORPHAN
         } else {
             NOT_DURABLE_ORPHAN_NO_CUT
-        })
+        };
+        Some((why, Deferral::ForFull))
     }
 }
 
@@ -2674,7 +2691,10 @@ impl Gc {
             && match &v {
                 Verdict::Delete => true,
                 Verdict::Defer(why, _) => {
-                    asks_for_cut(why) || is_orphan_deferral(why) || *why == NOT_DURABLE_NO_CUT
+                    asks_for_cut(why)
+                        || is_orphan_deferral(why)
+                        || *why == NOT_DURABLE_NO_CUT
+                        || *why == HELD_BY_ADD
                 }
                 _ => false,
             }
@@ -5276,6 +5296,30 @@ mod orphan_judge {
         // The `deps` reasons are different strings.
         assert!(!is_orphan_deferral(NOT_DURABLE_YET));
         assert!(!is_orphan_deferral(NOT_DURABLE_NO_CUT));
+    }
+
+    /// M17 c7 F2: a backend add's held roots keep the segments they hint
+    /// (`deps`) whatever the durability of the copies; outside an add (no
+    /// `add_held`) the same segment goes. Mutation: drop the `add_held` block
+    /// of `segment_deletable` (the first assertion fails).
+    #[test]
+    fn a_held_root_keeps_the_segment_it_hints_whatever_the_copy() {
+        let mut l = liveness(&[]);
+        // Segment 3 is hinted; its ids live in segment 5, named durably
+        // (`named_high` 10), so the delete-time invariant lets it go.
+        l.deps.insert(seg(3), [seg(5)].into_iter().collect());
+        assert!(matches!(verdict_with(10, &[], &l, &[], 3), Verdict::Delete));
+        l.add_held = true;
+        let v = verdict_with(10, &[], &l, &[], 3);
+        assert!(
+            matches!(v, Verdict::Defer(w, Deferral::Retry) if w == HELD_BY_ADD),
+            "{:?}",
+            reason(&v)
+        );
+        assert!(!asks_for_cut(HELD_BY_ADD) && !is_orphan_deferral(HELD_BY_ADD));
+        // A segment no root hints is not held by the add.
+        l.deps.clear();
+        assert!(matches!(verdict_with(10, &[], &l, &[], 3), Verdict::Delete));
     }
 
     #[test]

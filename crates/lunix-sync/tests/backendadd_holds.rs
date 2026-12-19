@@ -1,4 +1,4 @@
-//! M9 C7: the copy's holds. Level-triggered `Unpublished` roots for the local
+//! M9 C7: the copy's holds. Level-triggered `AddHold` roots for the local
 //! FULLs of the window, a window that is durable before it moves and only
 //! rises, the S-8 bound, the peak of held bytes, and the space rule that ends
 //! an add whose holds would drive the ladder (S-10).
@@ -45,7 +45,7 @@ fn seqs(p: &HoldPins) -> Vec<u64> {
         .expect("roots")
         .into_iter()
         .map(|r| {
-            assert_eq!(r.kind, PinKind::Unpublished);
+            assert_eq!(r.kind, PinKind::AddHold);
             assert_eq!(r.name, r.commit_seq.to_string());
             assert_eq!(r.deadline, None);
             r.commit_seq.0
