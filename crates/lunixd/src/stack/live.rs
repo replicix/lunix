@@ -2,18 +2,19 @@
 //! (`lunix_gc::liveness`) over the open stack's own handles, so an add copies
 //! exactly the objects a collection would keep (M9 S-10, F-E1; M16 carry 24).
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
 
 use lunix_format::commit::{Commit, Full};
-use lunix_format::CommitSeq;
+use lunix_format::{CommitSeq, SegId};
 use lunix_iface::clock::Clock;
 use lunix_iface::crypto::{CommitCodec, ExtentCodec};
 use lunix_iface::gc::{GcParams, GcView, TipInfo};
 use lunix_iface::map::NodeSource;
 use lunix_iface::store::{CommitStore, PackRead, PinSource};
 use lunix_map::{MapConfig, RadixMap};
-use lunix_sync::backendadd::{LiveSet, LiveSetSource};
+use lunix_sync::backendadd::{LiveSet, LiveSetSource, Unsettled};
 
 use super::VolumeStack;
 
@@ -76,7 +77,7 @@ impl LiveSetSource for StackLiveSet {
         let codec: Arc<dyn CommitCodec> = self.crypto.meta().clone();
         let mut fulls: Vec<Full> = Vec::new();
         let mut tip_seq = CommitSeq(0);
-        for info in self.store.list()? {
+        for info in CommitStore::list(&self.store)? {
             let bytes = self.store.get(info.seq)?;
             tip_seq = tip_seq.max(info.seq);
             if let Commit::Full(f) = codec.open_commit(info.seq, &bytes)? {
@@ -92,7 +93,10 @@ impl LiveSetSource for StackLiveSet {
             })?
             .clone();
         // A count that does not fit keeps every FULL: the larger live set is
-        // the safe side.
+        // the safe side. The window the add publishes is not derived from this
+        // count: the mark also walks every FULL down to the collector's
+        // `keep_floor` (`retained_fulls`), the rule `local_window` copies, and
+        // the barrier refuses a window FULL that is not a root of the mark.
         let retain = usize::try_from(self.json.retain_last).unwrap_or(usize::MAX);
         let keep = fulls.len().saturating_sub(retain);
         let retained: Vec<Commit> = fulls[keep..].iter().cloned().map(Commit::Full).collect();
@@ -155,7 +159,31 @@ impl LiveSetSource for StackLiveSet {
             clock: &*self.clock,
             params,
         };
-        let live = lunix_gc::liveness(&view, lunix_gc::GcConfig::default())?;
+        // The collector's durability fact, read the way it reads it
+        // (`Gc::observe_named`): a FULL names an id durably once it has a
+        // successor, and a copy above the highest such id is a pending orphan
+        // copy. The collector's unnamed compaction outputs are its own memory:
+        // one below `named_high` is not known here (a carry of the c5 run).
+        let (older, _) = fulls.split_at(fulls.len().saturating_sub(1));
+        let named_high = older
+            .iter()
+            .flat_map(|f| {
+                f.new_segments
+                    .iter()
+                    .chain(&f.map_packs)
+                    .chain(&f.index_packs)
+                    .copied()
+                    .chain(f.map_root.pack)
+            })
+            .map(|id| id.raw())
+            .max()
+            .unwrap_or(0);
+        let live = lunix_gc::mark::liveness_with(
+            &view,
+            lunix_gc::GcConfig::default(),
+            named_high,
+            BTreeSet::new(),
+        )?;
         let mut set = LiveSet {
             tip: tip_seq,
             chain_floor: tip.chain_floor,
@@ -165,15 +193,33 @@ impl LiveSetSource for StackLiveSet {
             what: "live set",
             detail: "a live object is not listed",
         };
-        // The `deps` keys are segments that a retained or pinned root still
-        // hints into while the live copy of the id is elsewhere (a compaction
-        // moved it). GC keeps them while any root hints them (R8 stale-hint
-        // gate), and the add publishes those roots, so the bucket needs them:
-        // the set is a superset of what a collection keeps. `orphan_deps` are
-        // the live copies themselves, already in `live.live`.
-        for seg in live.live.keys().chain(live.deps.keys()) {
-            set.segments
-                .insert(*seg, live.segment_size(*seg).ok_or_else(missing)?);
+        // The sizes come from the mark's own listing: a `deps` or hold key is
+        // a segment the mark found in it, so one that is not there is a bug,
+        // named here (the typed error carries no id).
+        let seg_size = |seg: SegId| {
+            live.segment_size(seg).ok_or_else(|| {
+                tracing::error!(
+                    seg = seg.raw(),
+                    "a segment of the live set is not in the mark's listing"
+                );
+                missing()
+            })
+        };
+        // `orphan_deps` are the live copies of entries whose hinted segment is
+        // gone: in `live.live`, so uploaded; a pending one refuses the add.
+        // The upload set: the segments with a live extent; the `deps` keys
+        // (segments that a retained or pinned root still hints into while the
+        // live copy of the id is elsewhere, a compaction moved it: GC keeps
+        // them by the R8 stale-hint gate and the add publishes those roots);
+        // and the `orphan_holds` keys (the segments a pending orphan copy
+        // waits on, the only durable holder of an id until the copy is named).
+        for seg in live
+            .live
+            .keys()
+            .chain(live.deps.keys())
+            .chain(live.orphan_holds.keys())
+        {
+            set.segments.insert(*seg, seg_size(*seg)?);
         }
         for pack in &live.live_packs {
             set.packs
@@ -182,6 +228,14 @@ impl LiveSetSource for StackLiveSet {
         for run in &live.runs {
             set.runs.insert(run.id, run.size_bytes);
         }
+        set.roots = live.roots.iter().map(|r| r.seq).collect();
+        set.durable_orphans = live.orphan_deps.clone();
+        set.unsettled = Unsettled {
+            pending_orphans: u64::try_from(live.orphan_holds.len())
+                .unwrap_or(u64::MAX)
+                .max(u64::from(live.hold_ran)),
+            unresolved: live.unresolved,
+        };
         Ok(set)
     }
 }

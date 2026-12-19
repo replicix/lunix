@@ -2525,8 +2525,13 @@ pub fn liveness(view: &GcView<'_>, cfg: GcConfig) -> Result<Liveness> {
     liveness_with(view, cfg, u64::MAX, BTreeSet::new())
 }
 
-/// [`liveness`] with the collector's durability facts (see [`Mark::new`]).
-pub(crate) fn liveness_with(
+/// [`liveness`] with the collector's durability facts (see [`Mark::new`]): a
+/// copy in a segment above `named_high`, or in `outputs`, is a pending orphan
+/// copy (`orphan_holds`, `hold_ran`); [`liveness`] gives none.
+///
+/// # Errors
+/// As [`liveness`].
+pub fn liveness_with(
     view: &GcView<'_>,
     cfg: GcConfig,
     named_high: u64,

@@ -12,8 +12,8 @@ use lunix_crypto::MetaSuite;
 use lunix_engine::EngineConfig;
 use lunix_format::{paths, CommitSeq, CryptoMode};
 use lunix_fsck::{BucketOptions, Credentials, Severity};
-use lunix_gc::{CondemnedList, GcConfig};
-use lunix_iface::clock::{Clock, SystemClock};
+use lunix_gc::CondemnedList;
+use lunix_iface::clock::{Clock, ManualClock, SystemClock};
 use lunix_iface::crypto::CommitCodec;
 use lunix_iface::store::{CommitStore, GcStateStore, PinKind, PinSource, SegmentStore, VolumeDir};
 use lunix_iface::sync::{AuthorityState, ControlCommits, FenceState};
@@ -634,17 +634,54 @@ fn condemned_segments(stack: &VolumeStack) -> BTreeSet<u64> {
         .unwrap_or_default()
 }
 
-/// M17 c4: a segment whose live extents a compaction moved is condemned, but a
-/// retained FULL still hints it (the stale-hint gate keeps it, as it keeps a
-/// root of the collector). The add publishes that FULL, so the segment must be
-/// in the live set and on the bucket: `fsck --bucket` finds every segment a
-/// published root names, stale hints included.
-#[test]
-fn add_after_compaction_uploads_the_segments_a_retained_root_hints() {
-    let scratch = Scratch::new("m17-c4-stale-hint");
+/// Runs `f` on this thread while another moves `clock` by `step` every few
+/// milliseconds until `f` returned or panicked (everything that sleeps on the
+/// manual clock goes on). The step is small: a lease renewer starved for a
+/// moment must not see its TTL pass.
+fn pumped<R>(clock: &ManualClock, step: Duration, f: impl FnOnce() -> R) -> R {
+    struct Stop<'a>(&'a std::sync::atomic::AtomicBool);
+    impl Drop for Stop<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+                clock.advance(step);
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        });
+        let _guard = Stop(&stop);
+        f()
+    })
+}
+
+/// A volume after a compaction, on a manual clock: the collector condemned the
+/// sources, but a retained FULL still hints them (the stale-hint gate keeps
+/// them, as it keeps the root of a collection).
+struct Compacted {
+    _scratch: Scratch,
+    clock: Arc<ManualClock>,
+    w: World,
+    tv: TestVolume,
+    stack: Option<VolumeStack>,
+    /// Condemned segments of the first FULLs that are still on disk.
+    sources: BTreeSet<u64>,
+}
+
+/// Builds a [`Compacted`] volume. Nothing is timed: the clock is manual, the
+/// engine has no background thread (the test cuts and runs the passes), and a
+/// pass runs when the test says so.
+fn compacted(name: &str) -> Compacted {
+    use lunix_iface::gc::GcControl;
+    let scratch = Scratch::new(name);
     let mut b = builder(scratch.path());
     b.json = Some(Box::new(|j| j.retain_last = 2));
     b.engine = Some(Arc::new(|c: &mut EngineConfig| {
+        c.background = false;
+        c.read_helpers = 2;
         if let Some(p) = &mut c.gc_params {
             p.read_timeout = Duration::ZERO;
             p.grace = Duration::from_secs(10);
@@ -655,15 +692,11 @@ fn add_after_compaction_uploads_the_segments_a_retained_root_hints() {
         }
     }));
     let tv = b.create().expect("volume");
-    let w = World::new();
+    let clock = Arc::new(ManualClock::new(lunix_format::TimeMs(1_000_000)));
+    let mut w = World::new();
+    w.clock = clock.clone();
     let stack = tv
-        .open_with(|p: &mut OpenParams| {
-            p.clock = Some(w.clock.clone());
-            p.gc = Some(GcConfig {
-                pass_interval: Duration::from_secs(1),
-                ..GcConfig::default()
-            });
-        })
+        .open_with(|p: &mut OpenParams| p.clock = Some(w.clock.clone()))
         .expect("open");
     let cs = 16usize << 10;
     let chunks = 64u64;
@@ -688,62 +721,133 @@ fn add_after_compaction_uploads_the_segments_a_retained_root_hints() {
         stack.engine.commit_now(false).expect("FULL B");
     }
     let written = local_segments(&stack);
+    assert!(
+        !written.is_empty(),
+        "state exists: the writes made segments"
+    );
     for _ in 0..3 {
         stack.engine.commit_now(true).expect("an empty FULL");
     }
-    // Ticks until the compaction's output is on disk while a source is still
-    // there: a retained FULL hints the source, so the collector keeps it.
-    let start = Instant::now();
-    let mut cut_at = Duration::from_secs(3);
-    let sources = loop {
-        let here = local_segments(&stack);
-        let output = here.difference(&written).next().is_some();
-        let kept: BTreeSet<u64> = written.intersection(&here).copied().collect();
-        if output && !kept.is_empty() {
-            break kept;
-        }
-        assert!(
-            start.elapsed() < Duration::from_secs(90),
-            "no compaction output while a source stayed: written {written:?} here {here:?} \
-             condemned {:?} tip {:?}",
-            condemned_segments(&stack),
-            stack.store.tip()
-        );
-        stack.engine.tick().expect("tick");
-        // A pass runs again only when the tip moved: the compaction wants
-        // segments older than the grace, so an idle volume is cut again every
-        // few seconds until the output exists.
-        if !output && start.elapsed() >= cut_at {
-            stack.engine.commit_now(true).expect("an empty FULL");
-            cut_at += Duration::from_secs(3);
-        }
-        std::thread::sleep(Duration::from_millis(20));
+    let mut c = Compacted {
+        _scratch: scratch,
+        clock: clock.clone(),
+        w,
+        tv,
+        stack: Some(stack),
+        sources: BTreeSet::new(),
     };
+    // Explicit passes, the clock moved past the grace before each: until the
+    // collector has condemned a source that is still on disk (the retained
+    // FULL's hint keeps it). A pass runs again only when the tip moved, so
+    // every round cuts an empty FULL.
+    let sources = pumped(&clock, Duration::from_millis(500), || {
+        let stack = c.stack();
+        for n in 0..40 {
+            GcControl::run_pass(&*stack.engine, false).unwrap_or_else(|e| panic!("pass {n}: {e}"));
+            let here = local_segments(stack);
+            let sources: BTreeSet<u64> = condemned_segments(stack)
+                .intersection(&here)
+                .copied()
+                .filter(|s| written.contains(s))
+                .collect();
+            if !sources.is_empty() {
+                return sources;
+            }
+            stack.engine.commit_now(true).expect("an empty FULL");
+        }
+        panic!(
+            "no compaction source stayed on disk: written {written:?} here {:?} condemned {:?}",
+            local_segments(stack),
+            condemned_segments(stack)
+        );
+    });
+    c.sources = sources;
+    c
+}
 
-    let live = StackLiveSet::new(&stack)
+impl Compacted {
+    fn fsck(&self) -> lunix_fsck::Report {
+        let creds = Credentials {
+            key_file: Some(self.tv.voldir.join("integrity.key")),
+            passphrase: None,
+        };
+        // `--deep` opens every extent, so a hint that names a missing or
+        // different object is a finding of its own.
+        let opts = BucketOptions {
+            credentials: creds,
+            now: Some(self.w.clock.now()),
+            deep: true,
+            ..BucketOptions::default()
+        };
+        lunix_fsck::check_bucket(&self.w.client(), self.tv.uuid, &opts)
+    }
+
+    fn stack(&self) -> &VolumeStack {
+        self.stack.as_ref().expect("the stack is open")
+    }
+
+    /// Shuts the add down and closes the stack; the lease renewer sleeps on
+    /// the manual clock, so the clock moves meanwhile.
+    fn close(mut self) {
+        let stack = self.stack.take().expect("the stack is open");
+        pumped(&self.clock, Duration::from_millis(50), || {
+            stack.add.shutdown();
+            close(stack).expect("close");
+        });
+    }
+}
+
+impl Drop for Compacted {
+    /// A test that failed before `close`: the stack still goes down with the
+    /// clock moving (its lease renewer sleeps on it), so the failure shows.
+    fn drop(&mut self) {
+        if let Some(stack) = self.stack.take() {
+            pumped(&self.clock, Duration::from_millis(50), || {
+                stack.add.shutdown();
+                drop(stack);
+            });
+        }
+    }
+}
+
+/// M17 c4 / c5 F1: the live set of the add names the compaction sources a
+/// retained FULL still hints (the `deps` keys of the mark). The oracle is the
+/// live set alone, no bucket: `add_after_compaction_publishes_a_bucket_fsck_accepts`
+/// shows the same defect on the bucket.
+#[test]
+fn live_set_after_compaction_names_the_segments_a_retained_root_hints() {
+    let c = compacted("m17-c5-live-set");
+    let live = StackLiveSet::new(c.stack())
         .live_set(true)
         .expect("the live set");
-    for s in &sources {
+    assert!(!c.sources.is_empty(), "state exists: a source stayed");
+    for s in &c.sources {
         assert!(
             live.segments.keys().any(|k| k.raw() == *s),
             "the live set lacks segment {s}, hinted by a retained FULL"
         );
     }
+    // The mark is at the tip and walked a root: the closure checks read both.
+    assert_eq!(Some(live.tip), c.stack().store.tip().expect("tip"));
+    assert!(!live.roots.is_empty());
+    assert!(live.unsettled.is_clear(), "{:?}", live.unsettled);
+    c.close();
+}
 
+/// M17 c4 / c5 F3-F5: the bucket after an add that follows a compaction holds
+/// every segment a published root names, stale hints included. The oracle is
+/// `fsck --bucket --deep` alone (no assertion on the live set before it), so a
+/// mutation of the upload set is shown by fsck.
+#[test]
+fn add_after_compaction_publishes_a_bucket_fsck_accepts() {
+    let c = compacted("m17-c5-fsck");
     let seam = Arc::new(Seam::default());
-    stack
-        .run_add(request(&w, &tv, &stack, None, &seam))
-        .expect("the add");
-    let creds = Credentials {
-        key_file: Some(tv.voldir.join("integrity.key")),
-        passphrase: None,
-    };
-    let opts = BucketOptions {
-        credentials: creds,
-        now: Some(w.clock.now()),
-        ..BucketOptions::default()
-    };
-    let report = lunix_fsck::check_bucket(&w.client(), tv.uuid, &opts);
+    pumped(&c.clock, Duration::from_millis(50), || {
+        c.stack()
+            .run_add(request(&c.w, &c.tv, c.stack(), None, &seam))
+            .expect("the add");
+    });
+    let report = c.fsck();
     let errors: Vec<String> = report
         .findings
         .iter()
@@ -755,6 +859,142 @@ fn add_after_compaction_uploads_the_segments_a_retained_root_hints() {
         "the bucket after the add has errors: {errors:?}\n{}",
         report.render_text()
     );
-    stack.add.shutdown();
-    close(stack).expect("close");
+    c.close();
+}
+
+/// Runs `act` at the first hit of each of the named points (the add's own
+/// thread), then records the segments on disk.
+struct Between {
+    points: Vec<&'static str>,
+    fired: Mutex<BTreeSet<&'static str>>,
+    act: Box<dyn Fn() + Send + Sync>,
+}
+
+impl AddPoints for Between {
+    fn hit(&self, name: &'static str) -> lunix_iface::Result<()> {
+        if self.points.contains(&name)
+            && self
+                .fired
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert(name)
+        {
+            (self.act)();
+        }
+        Ok(())
+    }
+}
+
+/// M17 c5 F6: the collector runs whole passes, the grace long past, while the
+/// add runs (after the first round and under the barrier's hold). The add's
+/// holds pin the window, so a compaction source that a published root hints
+/// stays on disk and the bucket has it: a published root never names a
+/// segment that is missing (`fsck --bucket --deep`). The add may instead
+/// refuse; it never publishes over a missing source.
+/// Mutation: `HoldPins::roots` answering nothing (the holds protect nothing).
+#[test]
+fn collector_passes_during_the_add_keep_the_sources_a_published_root_hints() {
+    use lunix_iface::gc::GcControl;
+    let c = compacted("m17-c5-gc-mid-add");
+    let seam = Arc::new(Seam::default());
+    let engine = c.stack().engine.clone();
+    let clock = c.clock.clone();
+    let store = c.stack().store.clone();
+    let seen: Arc<Mutex<Vec<BTreeSet<u64>>>> = Arc::default();
+    let log = seen.clone();
+    let points = Arc::new(Between {
+        points: vec!["copy.after_round", "barrier.paused"],
+        fired: Mutex::new(BTreeSet::new()),
+        act: Box::new(move || {
+            for _ in 0..3 {
+                // Past the grace, then a whole pass: the collector deletes
+                // whatever nothing roots.
+                clock.advance(Duration::from_secs(30));
+                GcControl::run_pass(&*engine, false).expect("a pass during the add");
+            }
+            let here: BTreeSet<u64> = SegmentStore::list(&store)
+                .expect("list")
+                .iter()
+                .map(|s| s.seg.raw())
+                .collect();
+            log.lock().unwrap_or_else(|p| p.into_inner()).push(here);
+        }),
+    });
+    let result = pumped(&c.clock, Duration::from_millis(50), || {
+        c.stack()
+            .run_add(request(&c.w, &c.tv, c.stack(), Some(points), &seam))
+    });
+    result.expect("the add");
+    let seen = seen.lock().unwrap_or_else(|p| p.into_inner()).clone();
+    assert!(!seen.is_empty(), "state exists: the passes ran mid-add");
+    for (n, here) in seen.iter().enumerate() {
+        assert!(
+            c.sources.is_subset(here),
+            "pass set {n}: a source was deleted while the add ran: sources {:?} on disk {here:?}",
+            c.sources
+        );
+    }
+    let report = c.fsck();
+    let errors: Vec<String> = report
+        .findings
+        .iter()
+        .filter(|f| f.severity == Severity::Error)
+        .map(|f| format!("{}: {}", f.code, f.object))
+        .collect();
+    assert!(
+        report.tip.is_some() && errors.is_empty(),
+        "the bucket after the add has errors: {errors:?}\n{}",
+        report.render_text()
+    );
+    c.close();
+}
+
+/// Every file below `dir`.
+fn walk_files(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut out = Vec::new();
+    for e in std::fs::read_dir(dir).expect("read dir").flatten() {
+        let p = e.path();
+        if p.is_dir() {
+            out.extend(walk_files(&p));
+        } else {
+            out.push(p);
+        }
+    }
+    out
+}
+
+/// M17 c5 Q2: a compaction source whose file is gone while a root still hints
+/// it leaves its live copy as an orphan copy. Until a durable FULL names the
+/// copy's segment it is pending and the mark is `unsettled`, so the add never
+/// publishes it. (The durable orphan, published and counted, has its test
+/// over a mark double in `backendadd_barrier`: a real volume re-hints its
+/// roots once a FULL names the moved copies, so no orphan stays.)
+/// Mutation: `named_high` given to the mark as `u64::MAX` (no copy is ever
+/// pending).
+#[test]
+fn live_set_holds_back_a_pending_orphan_copy() {
+    let c = compacted("m17-c5-orphan");
+    let live = StackLiveSet::new(c.stack());
+    let control = live.live_set(true).expect("the live set");
+    assert!(control.unsettled.is_clear(), "{:?}", control.unsettled);
+    assert!(control.durable_orphans.is_empty());
+    let source = *c.sources.iter().next().expect("a source");
+    // The file is put back before the close: a stack does not close with a
+    // retained root's segment missing.
+    let name = format!("{source:016x}.seg");
+    let path = walk_files(&c.stack().voldir.join("segments"))
+        .into_iter()
+        .find(|p| p.file_name().is_some_and(|n| *n == *name))
+        .expect("the source's file");
+    let bytes = std::fs::read(&path).expect("read the source");
+    std::fs::remove_file(&path).expect("the source file is gone");
+    let pending = live.live_set(true).expect("the live set");
+    assert!(
+        !pending.unsettled.is_clear(),
+        "the copy is not named by a FULL with a successor yet: {pending:?}"
+    );
+    std::fs::write(&path, bytes).expect("put the source back");
+    // The source holds the volume's store: it lets go before the close.
+    drop(live);
+    c.close();
 }
