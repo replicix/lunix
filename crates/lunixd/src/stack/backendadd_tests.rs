@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use lunix_crypto::MetaSuite;
-use lunix_engine::{CommitOutcome, EngineConfig};
+use lunix_engine::EngineConfig;
 use lunix_format::{paths, CommitSeq, CryptoMode};
 use lunix_fsck::{BucketOptions, Credentials, Severity};
 use lunix_gc::{CondemnedList, GcConfig};
@@ -691,28 +691,33 @@ fn add_after_compaction_uploads_the_segments_a_retained_root_hints() {
     for _ in 0..3 {
         stack.engine.commit_now(true).expect("an empty FULL");
     }
-    // Ticks until the cut that applies the compaction's moves, then until a
-    // source is condemned (and still there: a retained FULL hints it).
+    // Ticks until the compaction's output is on disk while a source is still
+    // there: a retained FULL hints the source, so the collector keeps it.
     let start = Instant::now();
-    let mut moved = false;
+    let mut cut_at = Duration::from_secs(3);
     let sources = loop {
-        assert!(
-            start.elapsed() < Duration::from_secs(90),
-            "no compaction source stayed condemned (cut seen: {moved})"
-        );
-        if let CommitOutcome::Committed { .. } = stack.engine.tick().expect("tick") {
-            moved = true;
-        }
         let here = local_segments(&stack);
-        let kept: BTreeSet<u64> = condemned_segments(&stack)
-            .intersection(&written)
-            .filter(|s| here.contains(s))
-            .copied()
-            .collect();
-        if moved && !kept.is_empty() {
+        let output = here.difference(&written).next().is_some();
+        let kept: BTreeSet<u64> = written.intersection(&here).copied().collect();
+        if output && !kept.is_empty() {
             break kept;
         }
-        std::thread::sleep(Duration::from_millis(100));
+        assert!(
+            start.elapsed() < Duration::from_secs(90),
+            "no compaction output while a source stayed: written {written:?} here {here:?} \
+             condemned {:?} tip {:?}",
+            condemned_segments(&stack),
+            stack.store.tip()
+        );
+        stack.engine.tick().expect("tick");
+        // A pass runs again only when the tip moved: the compaction wants
+        // segments older than the grace, so an idle volume is cut again every
+        // few seconds until the output exists.
+        if !output && start.elapsed() >= cut_at {
+            stack.engine.commit_now(true).expect("an empty FULL");
+            cut_at += Duration::from_secs(3);
+        }
+        std::thread::sleep(Duration::from_millis(20));
     };
 
     let live = StackLiveSet::new(&stack)
