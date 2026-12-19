@@ -134,12 +134,25 @@ step "lunixd exit2 X1-A (M17): the kill-and-import cell in process at smoke sett
 # Child processes of the test binary are killed at crash points over a bucket
 # that lives in a directory; the cell needs the crashpoints build of lunixd
 # (`--list-crashpoints`) next to it.
-cargo test -j "$jobs" --release -p lunixd --features testsupport,crashpoints --test exit2_x1
+# `--skip minio_`: the MinIO cells (X1-B) fail without MinIO and run through tests/exit2/x1b.sh.
+cargo test -j "$jobs" --release -p lunixd --features testsupport,crashpoints --test exit2_x1 -- --skip minio_
 
 step "lunixd exit2 conformance and X4 (M17): the model replay and the cache-bound cold-read cell in process at smoke settings, with their negative controls (the gate's counts are LUNIX_EXIT2_FULL=1, run once, never in CI)"
 # The replay drives the real lease, chain and publish with lunix-model traces;
 # X4 writes a working set larger than the cache over the fault store.
 cargo test -j "$jobs" --release -p lunixd --features testsupport --test exit2_conformance --test exit2_x4
+
+step "exit2 MinIO harness (M17 run F): the shell parts' self-test (fake MinIO env and server, no docker), and the MinIO cells' targets built and run without MinIO (their minio_ tests are the gate's and run through tests/exit2/{x1b,x2,import-size}.sh; the size gate's negative control runs here)"
+bash tests/exit2/selftest.sh
+cargo test -j "$jobs" --release -p lunixd --features testsupport,crashpoints --test exit2_x2_minio --test exit2_size_minio -- --skip minio_
+# A MinIO cell without MinIO FAILS (plan M17 common conditions); a green run here would be a skip.
+for spec in "exit2_x1:minio_x1_b_cell" "exit2_x2_minio:minio_x2_f1_release_then_attach" "exit2_size_minio:minio_size_gate"; do
+  if env -u LUNIX_EXIT2_MINIO -u LUNIX_S3_TEST_ENDPOINT cargo test -j "$jobs" --release -p lunixd --features testsupport,crashpoints --test "${spec%%:*}" -- --exact "${spec##*:}" > /dev/null 2>&1; then
+    echo "ci: ${spec##*:} passed without MinIO: a MinIO cell must fail, not skip" >&2
+    exit 1
+  fi
+  echo "ok: ${spec##*:} fails without MinIO"
+done
 
 step "lunixd stack_pgrace: one short cell of the reader-racing-delete stress (milestone pgrace; revalidation under the short grace on the real store, review S3)"
 # A segment goes about 6 s after a read took its hint at the earliest, so the

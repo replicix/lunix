@@ -79,9 +79,9 @@
 
 #![cfg(all(feature = "testsupport", feature = "crashpoints"))]
 
-mod wire_k;
 #[path = "exit2/minio/mod.rs"]
 mod minio;
+mod wire_k;
 #[path = "exit2/x1/mod.rs"]
 mod x1;
 #[allow(dead_code, reason = "the X1 cell uses a part of the X2 helpers")]
@@ -3380,8 +3380,9 @@ fn require_minio() -> minio::Gate {
         "blocked: a MinIO cell needs LUNIX_EXIT2_MINIO=1 and the LUNIX_S3_TEST_* environment of \
          tools/minio.sh (run it through tests/exit2/x1b.sh); it fails, it does not skip"
     );
-    minio::Gate::from_env(minio::env())
-        .expect("blocked: LUNIX_EXIT2_GATE_CTL is not set (the bucket gate of tests/exit2/tcpgate.py)")
+    minio::Gate::from_env(minio::env()).expect(
+        "blocked: LUNIX_EXIT2_GATE_CTL is not set (the bucket gate of tests/exit2/tcpgate.py)",
+    )
 }
 
 /// X1-B: real clients against MinIO, no device. The iterations of X1-A over
@@ -3444,7 +3445,10 @@ fn minio_x1_b_cell() {
     );
     assert_eq!(iterations, base, "the iteration count");
     assert_eq!(mode, "pass", "the bucket partition was left on at the end");
-    assert!(counts.put > 0 && counts.get > 0, "the cell sent no requests: {counts:?}");
+    assert!(
+        counts.put > 0 && counts.get > 0,
+        "the cell sent no requests: {counts:?}"
+    );
 }
 
 /// A child that ends cleanly with the partition left on turns the cell red,
@@ -3454,8 +3458,15 @@ fn minio_x1_b_control_a_partition_left_on_turns_it_red() {
     let gate = require_minio();
     gate.partition(true).expect("the gate partitions");
     let r = gate_after_child("control", true);
-    assert!(r.is_err(), "a clean exit with the partition on stayed green");
-    assert_eq!(gate.mode().expect("mode"), "pass", "the check heals the gate");
+    assert!(
+        r.is_err(),
+        "a clean exit with the partition on stayed green"
+    );
+    assert_eq!(
+        gate.mode().expect("mode"),
+        "pass",
+        "the check heals the gate"
+    );
     // A killed child's leftover partition is healed without a verdict.
     gate.partition(true).expect("the gate partitions");
     assert!(gate_after_child("control", false).is_ok());

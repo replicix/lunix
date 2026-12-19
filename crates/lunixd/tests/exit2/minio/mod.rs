@@ -9,7 +9,10 @@
 //! Nothing here prints a credential: `Env` keeps them inside
 //! `S3Credentials`, whose `Debug` shows nothing.
 
-#![allow(dead_code, reason = "the X1-B and the X2 MinIO cells use different parts")]
+#![allow(
+    dead_code,
+    reason = "the X1-B and the X2 MinIO cells use different parts"
+)]
 
 use std::io::{BufRead as _, BufReader, Write as _};
 use std::os::unix::net::UnixStream;
@@ -56,7 +59,15 @@ impl Env {
         let need = |k: &str| get(k).ok_or_else(|| format!("blocked: LUNIX_S3_TEST_{k} is not set"));
         let flag = |k: &str| get(k).is_some_and(|v| v == "1" || v == "true");
         Ok(Self {
-            endpoint: need("ENDPOINT")?,
+            // A host of a two-host cell reaches MinIO through its own gate
+            // (`LUNIX_EXIT2_ENDPOINT`), the others through the main one.
+            endpoint: match std::env::var("LUNIX_EXIT2_ENDPOINT")
+                .ok()
+                .filter(|v| !v.is_empty())
+            {
+                Some(e) => e,
+                None => need("ENDPOINT")?,
+            },
             bucket: need("BUCKET")?,
             region: get("REGION").unwrap_or_else(|| "us-east-1".into()),
             path_style: flag("PATH_STYLE"),
@@ -67,7 +78,8 @@ impl Env {
                 session_token: None,
             },
             gate_ctl: std::env::var_os("LUNIX_EXIT2_GATE_CTL").map(PathBuf::from),
-            run: std::env::var("LUNIX_EXIT2_RUN").unwrap_or_else(|_| format!("run{}", std::process::id())),
+            run: std::env::var("LUNIX_EXIT2_RUN")
+                .unwrap_or_else(|_| format!("run{}", std::process::id())),
         })
     }
 }
@@ -79,7 +91,11 @@ impl Env {
 /// With `blocked: ...` when the environment is incomplete.
 pub fn env() -> &'static Env {
     static ENV: OnceLock<Env> = OnceLock::new();
-    ENV.get_or_init(|| Env::load().unwrap_or_else(|e| panic!("{e} (a MinIO cell fails without MinIO; run it through tests/exit2/*.sh)")))
+    ENV.get_or_init(|| {
+        Env::load().unwrap_or_else(|e| {
+            panic!("{e} (a MinIO cell fails without MinIO; run it through tests/exit2/*.sh)")
+        })
+    })
 }
 
 // ------------------------------------------------------------------ the gate
@@ -140,8 +156,10 @@ impl Gate {
         self.cmd("mode")
     }
 
-    pub fn hold(&self, method: &str, n: u32) -> Result<(), String> {
-        self.cmd(&format!("hold {method} {n}")).map(drop)
+    /// Parks the next `n` requests whose method is one of `methods` (a comma
+    /// list) and whose target contains `target`.
+    pub fn hold(&self, methods: &str, n: u32, target: &str) -> Result<(), String> {
+        self.cmd(&format!("hold {methods} {n} {target}")).map(drop)
     }
 
     pub fn release(&self) -> Result<(), String> {
@@ -301,7 +319,10 @@ impl MinioStore {
         url: &str,
     ) -> Result<Arc<dyn AuthorityProbe>, FactoryError> {
         let spec = self.spec(id, url)?;
-        Ok(Arc::new(DoctorProbe::new(spec, Some(self.env.creds.clone()))))
+        Ok(Arc::new(DoctorProbe::new(
+            spec,
+            Some(self.env.creds.clone()),
+        )))
     }
 
     /// The bucket's own clock through `backend` (one signed request's `Date`).

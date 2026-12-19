@@ -89,6 +89,26 @@ impl DirBucket {
         }
     }
 
+    /// The MinIO bucket of a scenario named `name`: every host of the scenario
+    /// (processes included) that opens the same name sees the same objects.
+    ///
+    /// # Panics
+    /// Without MinIO (`LUNIX_EXIT2_MINIO=1`).
+    #[allow(
+        dead_code,
+        reason = "used by the cells that include this module and name their bucket"
+    )]
+    pub fn named(name: &str) -> Self {
+        assert!(minio::enabled(), "a named bucket is a MinIO bucket");
+        let env = minio::env();
+        Self {
+            backing: Backing::Minio(Arc::new(MinioStore::new(
+                env,
+                minio::iteration_prefix(env, name),
+            ))),
+        }
+    }
+
     /// A host handle named `name` (its own fault script and liveness).
     pub fn host(&self, name: &str) -> DirHost {
         let inner = match &self.backing {
@@ -199,7 +219,8 @@ impl DirHost {
         match &self.inner {
             HostInner::Dir { .. } => self.ops().len(),
             HostInner::Minio(_) => {
-                let g = Gate::from_env(minio::env()).expect("the gate is up (LUNIX_EXIT2_GATE_CTL)");
+                let g =
+                    Gate::from_env(minio::env()).expect("the gate is up (LUNIX_EXIT2_GATE_CTL)");
                 usize::try_from(g.counts().expect("gate counts").total).expect("count")
             }
         }
