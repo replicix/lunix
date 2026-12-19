@@ -268,6 +268,11 @@ struct State {
     writers: BTreeMap<u64, WriterInfo>,
     pin_roots: Vec<PinRoot>,
     pins_fail: bool,
+    /// What `PinSource::add_generation` answers.
+    add_generation: Option<u64>,
+    /// Every `PinSource::add_generation` read moves it (a mark that never
+    /// reads the generation the judge reads).
+    add_ticking: bool,
     capacity: Option<u64>,
 }
 
@@ -353,6 +358,8 @@ impl MemStore {
                 writers: BTreeMap::new(),
                 pin_roots: Vec::new(),
                 pins_fail: false,
+                add_generation: None,
+                add_ticking: false,
                 capacity: image.cfg.capacity_bytes,
             }),
             faults: Faults::default(),
@@ -468,6 +475,18 @@ impl MemStore {
     /// Sets the pins `PinSource::roots` returns.
     pub fn set_pins(&self, roots: Vec<PinRoot>) {
         lock(&self.0.state).pin_roots = roots;
+    }
+
+    /// Sets what `PinSource::add_generation` answers (a backend add runs).
+    pub fn set_add_generation(&self, generation: Option<u64>) {
+        lock(&self.0.state).add_generation = generation;
+    }
+
+    /// With `ticking` every read of `PinSource::add_generation` answers a new
+    /// value (from the one set, or 1): a backend add whose holds move all the
+    /// time, so no mark matches the generation a later judgement reads.
+    pub fn set_add_ticking(&self, ticking: bool) {
+        lock(&self.0.state).add_ticking = ticking;
     }
 
     /// Makes `PinSource::roots` fail (an undecodable pin).
@@ -1166,6 +1185,15 @@ impl PinSource for MemStore {
             });
         }
         Ok(st.pin_roots.clone())
+    }
+
+    fn add_generation(&self) -> Option<u64> {
+        let mut st = lock(&self.0.state);
+        if st.add_ticking {
+            let next = st.add_generation.map_or(1, |g| g.wrapping_add(1));
+            st.add_generation = Some(next);
+        }
+        st.add_generation
     }
 }
 

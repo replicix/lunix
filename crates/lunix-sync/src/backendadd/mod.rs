@@ -60,7 +60,7 @@ pub use copy::{LiveSet, LiveSetSource};
 pub use error::{AddError, ClosureGap, UrlRefused};
 pub use eviction::{EvictionSwitch, NoEviction, StoreRole};
 pub use finish::Finished;
-pub use holds::{HeldPeak, HoldPins};
+pub use holds::{ExecGuard, HeldPeak, HoldPins};
 pub use intent::{FsIntentStore, Intent, IntentError, IntentStore, Mark, MemIntentStore, Phase};
 pub use lease::LeaseDeps;
 pub use plan::{open_plan, ChainFacts, HeldClass, Marker, OpenPlan};

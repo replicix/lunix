@@ -407,6 +407,13 @@ impl VolumeStack {
             Some(session) => session,
             None => self.new_session(req)?,
         };
+        // The copy and the barrier execute only for a session that has not
+        // passed the point of no return: a parked or resumed one (a held open
+        // is always past it, its intent says `EpochPut` or later) runs the
+        // flip's end, nothing of the copy. The collector keeps what a held root
+        // hints for the length of this guard alone (`HoldPins::exec_guard`).
+        // It ends on every way out of the call, a panic included.
+        let _executing = (!add.is_past_the_flip()).then(|| st.switches.holds.exec_guard());
         match self.drive(&mut add, ctl) {
             Ok(()) => {
                 let finished = add.finish().map_err(|_| {

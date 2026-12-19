@@ -459,13 +459,6 @@ pub enum PinKind {
     /// everything the commit names alive, as for
     /// [`Unpublished`](Self::Unpublished).
     AuthorityWindow,
-    /// A local **FULL** of a backend add's copy window (phase 2, backend
-    /// add): in memory only, `name` and `commit_seq` as for
-    /// [`Unpublished`](Self::Unpublished). GC keeps everything the commit
-    /// names alive and, in addition, keeps every segment such a root's
-    /// hints may point into (a compaction source) while the pin exists: the
-    /// add's closure check refuses a root whose hint targets are gone.
-    AddHold,
 }
 
 /// A commit that a pin keeps alive.
@@ -488,6 +481,17 @@ pub trait PinSource: Send + Sync {
     /// Every pin, authenticated. An undecodable pin is an error, not a skip:
     /// GC must not run past a pin it cannot read.
     fn roots(&self) -> Result<Vec<PinRoot>>;
+
+    /// `Some(g)` while a backend add's copy or barrier executes in this
+    /// process (a live signal, not derived from the pins: a parked or resumed
+    /// session has none). `g` changes whenever the roots that add holds change,
+    /// so a mark that read another value predates the holds. While it is
+    /// `Some`, GC keeps every segment a root hints (`deps`) and judges no
+    /// segment by a mark that predates the holds: the add's closure check
+    /// refuses a root whose hint target is gone.
+    fn add_generation(&self) -> Option<u64> {
+        None
+    }
 }
 
 /// The union of several [`PinSource`]s: a commit pinned by any source is
@@ -523,6 +527,15 @@ impl PinSource for PinUnion {
             all.extend(s.roots()?);
         }
         Ok(all)
+    }
+
+    /// The sum of the generations of the sources that report one: it changes
+    /// whenever any of them does.
+    fn add_generation(&self) -> Option<u64> {
+        self.sources
+            .iter()
+            .filter_map(|s| s.add_generation())
+            .reduce(u64::wrapping_add)
     }
 }
 
