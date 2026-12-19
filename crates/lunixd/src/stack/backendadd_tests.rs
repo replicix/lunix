@@ -488,7 +488,7 @@ fn stack_open_before_the_flip_builds_inert_holds() {
     );
     let roots = stack.add.switches.pins.roots().expect("pin roots");
     assert!(
-        roots.iter().all(|r| r.kind != PinKind::Unpublished),
+        roots.iter().all(|r| r.kind != PinKind::AddHold),
         "{roots:?}"
     );
     let slot = stack
@@ -576,7 +576,7 @@ fn stack_resumes_after_a_crash_past_the_epoch_put() {
     assert!(stack.add.switches.pins.has_holds());
     let roots = stack.add.switches.pins.roots().expect("pin roots");
     assert!(
-        roots.iter().any(|r| r.kind == PinKind::Unpublished),
+        roots.iter().any(|r| r.kind == PinKind::AddHold),
         "{roots:?}"
     );
     // Parked: nothing cuts, the lease is `Claiming`.
@@ -624,8 +624,11 @@ fn local_segments(stack: &VolumeStack) -> BTreeSet<u64> {
 
 /// The compaction sources the collector condemned and has not deleted.
 fn condemned_segments(stack: &VolumeStack) -> BTreeSet<u64> {
-    stack
-        .store
+    condemned_of(&stack.store)
+}
+
+fn condemned_of(store: &lunix_store::LocalVolume) -> BTreeSet<u64> {
+    store
         .load_condemned()
         .expect("condemned list")
         .as_ref()
@@ -929,36 +932,53 @@ fn named_packs(
 }
 
 /// What the passes of `collector_passes_during_the_add...` left: the map packs the
-/// local FULLs named before them, and the packs on disk after.
-type PacksSeen = (
+/// local FULLs named before them, the packs on disk after, and the segments
+/// on disk after.
+type PassesSeen = (
     BTreeSet<lunix_format::PackId>,
     BTreeSet<lunix_format::PackId>,
+    BTreeSet<u64>,
 );
 
-/// M17 c6 F3: after the first round more than `retain_last` empty FULLs are
-/// cut, so every FULL that is pinned by the add's holds only (not retained)
-/// is past the collector's retained set, the clock goes past the grace and
-/// whole collector passes run (a pass runs only for a moved tip, hence a FULL
-/// before each). The hook runs on the add's own thread, so the order is fixed.
+/// The compacted volume's bucket has a tip and no error under `fsck --bucket --deep`.
+fn assert_bucket_clean(c: &Compacted) {
+    let report = c.fsck();
+    let errors: Vec<String> = report
+        .findings
+        .iter()
+        .filter(|f| f.severity == Severity::Error)
+        .map(|f| format!("{}: {}", f.code, f.object))
+        .collect();
+    assert!(
+        report.tip.is_some() && errors.is_empty(),
+        "the bucket after the add has errors: {errors:?}\n{}",
+        report.render_text()
+    );
+}
+
+/// M17 c6 F3, c7 F2: after the first round more than `retain_last` empty FULLs
+/// are cut, so every FULL that is pinned by the add's holds only (not
+/// retained) is past the collector's retained set, the clock goes past the
+/// grace and whole collector passes run (a pass runs only for a moved tip,
+/// hence a FULL before each). The hook runs on the add's own thread, so the
+/// order is fixed.
 ///
-/// What the holds keep is the objects of the pinned roots: the map packs of
-/// the FULLs below the retained set are all still there after the passes.
-/// (A compaction source is not among them: the collector deletes it once its
-/// copy is durable, even while a pinned root hints it, the R8 rule; a window
-/// root that hints a deleted source is refused by the barrier until it ages
-/// out, so the add is retried, after more FULLs, and ends with a bucket that
-/// is clean under `fsck --bucket --deep`.)
-/// Mutation: `HoldPins::roots` answering nothing (the packs are deleted).
+/// What the holds keep is what the pinned roots name and hint: the map packs
+/// of the FULLs below the retained set, and the compaction sources a held root
+/// still hints (the collector keeps them whatever the durability of their
+/// copies, so the barrier never meets a root whose hint target is gone). The
+/// add then ends at the first call: a retry is a failure.
+/// Mutations: `HoldPins::roots` answering nothing (the packs are deleted);
+/// the `add_held` block of `segment_deletable` dropped (the sources are
+/// deleted and the add refuses `OrphanCopy`).
 #[test]
-fn collector_passes_during_the_add_keep_the_packs_a_published_root_names() {
+fn collector_passes_during_the_add_keep_the_packs_and_sources_a_held_root_names() {
     use lunix_iface::gc::GcControl;
     let c = compacted("m17-c6-gc-mid-add");
     let seam = Arc::new(Seam::default());
     let retain = usize::try_from(c.stack().json.retain_last).expect("small");
     assert_eq!(retain, 2, "the fixture's retain_last");
-    // (the map packs the local FULLs name before the passes, the packs on disk
-    // after them)
-    let seen: Arc<Mutex<Vec<PacksSeen>>> = Arc::default();
+    let seen: Arc<Mutex<Vec<PassesSeen>>> = Arc::default();
     let hook = {
         let engine = c.stack().engine.clone();
         let clock = c.clock.clone();
@@ -984,9 +1004,14 @@ fn collector_passes_during_the_add_keep_the_packs_a_published_root_names() {
                     .iter()
                     .map(|p| p.pack)
                     .collect();
+            let segments: BTreeSet<u64> = SegmentStore::list(&stack_store)
+                .expect("list")
+                .iter()
+                .map(|s| s.seg.raw())
+                .collect();
             log.lock()
                 .unwrap_or_else(|p| p.into_inner())
-                .push((names, packs));
+                .push((names, packs, segments));
         }
     };
     let points = Arc::new(Between {
@@ -1000,7 +1025,7 @@ fn collector_passes_during_the_add_keep_the_packs_a_published_root_names() {
     });
     let seen = seen.lock().unwrap_or_else(|p| p.into_inner()).clone();
     assert_eq!(seen.len(), 1, "state exists: the passes ran mid-add");
-    let (names, packs) = &seen[0];
+    let (names, packs, segments) = &seen[0];
     assert!(
         !names.is_empty(),
         "state exists: the local FULLs name packs"
@@ -1009,40 +1034,249 @@ fn collector_passes_during_the_add_keep_the_packs_a_published_root_names() {
         names.is_subset(packs),
         "a pack of a window FULL was deleted while the add ran: {names:?} on disk {packs:?}"
     );
-    // The add ends, or refuses typed over a root that hints a deleted source;
-    // then more FULLs age that root out and the same call goes on.
-    let mut result = result;
-    for attempt in 0..8 {
-        match result {
-            Ok(_) => break,
-            Err(AddRunError::Add(AddError::NotClosed(
-                lunix_sync::backendadd::ClosureGap::OrphanCopy { .. },
-            ))) if attempt < 7 => {
-                for _ in 0..=retain {
-                    c.clock.advance(Duration::from_secs(30));
-                    c.stack().engine.commit_now(true).expect("an empty FULL");
-                }
-                result = pumped(&c.clock, Duration::from_millis(50), || {
-                    c.stack()
-                        .run_add(request(&c.w, &c.tv, c.stack(), None, &seam))
-                });
-            }
-            Err(e) => panic!("the add (attempt {attempt}): {e:?}"),
-        }
-    }
-    result.expect("the add ends once the root ages out");
-    let report = c.fsck();
-    let errors: Vec<String> = report
-        .findings
-        .iter()
-        .filter(|f| f.severity == Severity::Error)
-        .map(|f| format!("{}: {}", f.code, f.object))
-        .collect();
     assert!(
-        report.tip.is_some() && errors.is_empty(),
-        "the bucket after the add has errors: {errors:?}\n{}",
-        report.render_text()
+        !c.sources.is_empty(),
+        "state exists: sources were condemned"
     );
+    assert!(
+        c.sources.is_subset(segments),
+        "a source a held root hints was deleted while the add ran: {:?} on disk {segments:?}",
+        c.sources
+    );
+    result.expect("the add ends at the first call, no refusal to retry");
+    assert_bucket_clean(&c);
+    c.close();
+}
+
+/// The first rounds of an add call out to the test thread: every
+/// `copy.after_round` of the first `max` hits asks it for work and waits for
+/// the answer. The driver is not `Send`, so the test thread does the writes.
+struct Rounds {
+    hits: std::sync::atomic::AtomicUsize,
+    max: usize,
+    asked: std::sync::mpsc::Sender<usize>,
+    done: Mutex<std::sync::mpsc::Receiver<()>>,
+}
+
+impl AddPoints for Rounds {
+    fn hit(&self, name: &'static str) -> lunix_iface::Result<()> {
+        if name == "copy.after_round" {
+            let n = self.hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if n < self.max {
+                self.asked.send(n).expect("the test thread is listening");
+                self.done
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .recv_timeout(Duration::from_secs(300))
+                    .expect("the busy work ended");
+            }
+        }
+        Ok(())
+    }
+}
+
+/// M17 c7 F2 (busy volume): writes and a compaction run during the copy. After
+/// the first round the volume rewrites every chunk (FULL C1); after the second
+/// it rewrites three in four (FULL C2) and cuts two empty FULLs, so the window
+/// the next round pins starts at C2 and C1's copies are garbage no root names.
+/// In the fourth round the collector runs with C2 still a held root: the
+/// segments of C1 are a quarter live, are compacted, and become deletable
+/// (their copies durable, the grace over) while C2 hints them. The copy ends
+/// in that round, so the barrier's own mark meets what the passes did. The add
+/// ends at the first call (no `OrphanCopy` for an orphan the session created),
+/// the session's sources survived the passes, and the bucket is clean under
+/// `fsck --bucket --deep`.
+/// Mutation: the `add_held` block of `segment_deletable` dropped (the add
+/// refuses `OrphanCopy` over a segment of C1).
+#[test]
+fn add_on_a_busy_volume_completes_without_an_orphan_copy() {
+    use lunix_iface::gc::GcControl;
+    use std::sync::mpsc;
+    let c = compacted("m17-c7-busy");
+    let seam = Arc::new(Seam::default());
+    // The add runs on its own thread and parks at its first two
+    // `copy.after_round` until this thread has done the busy work.
+    let (asked_tx, asked_rx) = mpsc::channel::<usize>();
+    let (done_tx, done_rx) = mpsc::channel::<()>();
+    let points = Arc::new(Rounds {
+        hits: std::sync::atomic::AtomicUsize::new(0),
+        max: 4,
+        asked: asked_tx,
+        done: Mutex::new(done_rx),
+    });
+    let stack = c.stack();
+    let (result, kept) = pumped(&c.clock, Duration::from_millis(50), || {
+        std::thread::scope(|scope| {
+            let mut req = request(&c.w, &c.tv, stack, Some(points), &seam);
+            // A round that uploads anything is not the last: the copy goes on
+            // while the volume is busy and ends on the first idle round.
+            req.cfg.barrier_bytes = 1;
+            let add = scope.spawn(|| stack.run_add(req));
+            let cs = 16usize << 10;
+            let mut d = Driver::new(stack).expect("driver");
+            let before = local_segments(stack);
+            let mut kept = None;
+            loop {
+                let round = match asked_rx.recv_timeout(Duration::from_millis(50)) {
+                    Ok(n) => n,
+                    Err(mpsc::RecvTimeoutError::Timeout) if !add.is_finished() => continue,
+                    Err(_) => break,
+                };
+                // Round 0: every chunk again, FULL C1. Round 1: three in four
+                // again, FULL C2 and two empty FULLs, so that the window the
+                // next round pins starts at C2 (C1 is garbage no root names).
+                // Round 2: nothing (the data of C2 goes up). Round 3: the
+                // collector runs, with C2 still held, and the copy ends
+                // there (nothing is left to upload), so the barrier's own
+                // mark meets what the passes did.
+                if round < 2 {
+                    for n in (0..64u64).filter(|n| round == 0 || n % 4 != 0) {
+                        let tag = 30_000 * (round as u64 + 1) + n;
+                        let st = d.write(0, n * cs as u64, &payload(tag, cs), false);
+                        assert!(st.is_ok(), "write {n}: {st:?}");
+                    }
+                    assert!(d.flush(0).is_ok());
+                    stack
+                        .engine
+                        .commit_now(false)
+                        .expect("a FULL of the busy volume");
+                }
+                if round == 1 {
+                    for _ in 0..2 {
+                        c.clock.advance(Duration::from_secs(30));
+                        stack.engine.commit_now(true).expect("an empty FULL");
+                    }
+                }
+                if round == 3 {
+                    let session: BTreeSet<u64> =
+                        local_segments(stack).difference(&before).copied().collect();
+                    // Until a session source is condemned, then a few passes
+                    // more: its copy becomes durable and the grace ends, so
+                    // it is deletable unless the held root keeps it.
+                    let mut found = BTreeSet::new();
+                    let mut more = 6;
+                    for _ in 0..60 {
+                        c.clock.advance(Duration::from_secs(30));
+                        stack.engine.commit_now(true).expect("an empty FULL");
+                        GcControl::run_pass(&*stack.engine, false).expect("a pass during the add");
+                        let here = local_segments(stack);
+                        found = condemned_segments(stack)
+                            .intersection(&here)
+                            .copied()
+                            .filter(|s| session.contains(s))
+                            .collect();
+                        if !found.is_empty() {
+                            more -= 1;
+                            if more == 0 {
+                                break;
+                            }
+                        }
+                    }
+                    kept = Some(found);
+                }
+                done_tx.send(()).expect("the add is waiting");
+            }
+            drop(d);
+            (add.join().expect("the add thread"), kept)
+        })
+    });
+    let kept = kept.expect("state exists: the busy work ran in four rounds");
+    result.expect("the add ends without an OrphanCopy for what the session created");
+    assert!(
+        !kept.is_empty(),
+        "state exists: the session's compaction sources were condemned and held"
+    );
+    assert_bucket_clean(&c);
+    c.close();
+}
+
+/// What a test does at a point.
+type Act = Box<dyn Fn() + Send + Sync>;
+
+/// A different action at the first hit of each of several points (the add's
+/// own thread).
+struct ByPoint {
+    acts: Vec<(&'static str, Act)>,
+    fired: Mutex<BTreeSet<&'static str>>,
+}
+
+impl AddPoints for ByPoint {
+    fn hit(&self, name: &'static str) -> lunix_iface::Result<()> {
+        for (point, act) in &self.acts {
+            if *point == name
+                && self
+                    .fired
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .insert(*point)
+            {
+                act();
+            }
+        }
+        Ok(())
+    }
+}
+
+/// M17 c6 F3, c7 F3: a collector pass runs at `barrier.paused`, under the
+/// control hold (the tip moved since the last pass, the clock is past the
+/// grace). Safety there rests on two things: a held root keeps what it hints
+/// (F2), and the uploader errors on a local object that vanished between the
+/// final mark and the PUT (it never skips it:
+/// `add_barrier_mark_fails_closed_and_releases` in `lunix-sync`). The add
+/// either ends with a bucket that is clean under `fsck --bucket --deep` or
+/// refuses typed; it never publishes a root over a missing hint target.
+#[test]
+fn a_collector_pass_under_the_barrier_hold_ends_clean_or_refuses_typed() {
+    use lunix_iface::gc::GcControl;
+    let c = compacted("m17-c7-barrier-pass");
+    let seam = Arc::new(Seam::default());
+    let retain = usize::try_from(c.stack().json.retain_last).expect("small");
+    let ran: Arc<Mutex<Vec<&'static str>>> = Arc::default();
+    let cut = {
+        let engine = c.stack().engine.clone();
+        let clock = c.clock.clone();
+        let ran = ran.clone();
+        move || {
+            for _ in 0..=retain {
+                clock.advance(Duration::from_secs(30));
+                engine.commit_now(true).expect("an empty FULL");
+            }
+            ran.lock().unwrap_or_else(|p| p.into_inner()).push("cut");
+        }
+    };
+    let pass = {
+        let engine = c.stack().engine.clone();
+        let clock = c.clock.clone();
+        let ran = ran.clone();
+        move || {
+            clock.advance(Duration::from_secs(30));
+            GcControl::run_pass(&*engine, false).expect("a pass under the hold");
+            ran.lock().unwrap_or_else(|p| p.into_inner()).push("pass");
+        }
+    };
+    let points = Arc::new(ByPoint {
+        acts: vec![
+            ("copy.after_round", Box::new(cut)),
+            ("barrier.paused", Box::new(pass)),
+        ],
+        fired: Mutex::new(BTreeSet::new()),
+    });
+    let result = pumped(&c.clock, Duration::from_millis(50), || {
+        c.stack()
+            .run_add(request(&c.w, &c.tv, c.stack(), Some(points), &seam))
+    });
+    assert_eq!(
+        *ran.lock().unwrap_or_else(|p| p.into_inner()),
+        ["cut", "pass"],
+        "state exists: the pass ran at the barrier"
+    );
+    match result {
+        Ok(_) => assert_bucket_clean(&c),
+        Err(AddRunError::Add(AddError::NotClosed(_) | AddError::LocalObjectMissing { .. })) => {
+            assert!(c.stack().engine.hold().is_ok(), "the hold is free");
+        }
+        Err(e) => panic!("neither an end nor a typed refusal: {e:?}"),
+    }
     c.close();
 }
 
@@ -1152,7 +1386,7 @@ fn add_over_an_orphan_hint_refuses_typed_and_goes_through_once_it_is_gone() {
     );
     assert!(
         err.to_string()
-            .contains("drop the pin or wait for the root to age out"),
+            .contains("cut FULLs (write and sync) or drop the pin"),
         "{err}"
     );
     let names = hits.lock().unwrap_or_else(|p| p.into_inner()).clone();
@@ -1225,5 +1459,118 @@ fn add_over_a_window_wider_than_retain_last_succeeds_on_a_real_mark() {
         "the bucket after the add has errors: {errors:?}\n{}",
         report.render_text()
     );
+    c.close();
+}
+
+/// M17 c6 F6: a structural refusal that is never retried leaves the bucket
+/// with the copy's uploads and no commit. The residue is not a volume and not
+/// corruption: the lease is not held (released, or expired once the renewer is
+/// gone), `fsck --bucket` finds no tip and no error beyond "no volume",
+/// an attach finds no commit, and a fresh add to the same URL (a new session
+/// from the intent) meets the same refusal typed while the cause lasts, then
+/// goes through over the residue (every object is proved by content) and
+/// leaves a clean bucket.
+#[test]
+fn an_abandoned_orphan_refusal_leaves_residue_that_is_not_a_volume() {
+    let c = compacted("m17-c7-residue");
+    let seam = Arc::new(Seam::default());
+    let source = *c.sources.iter().next().expect("a source");
+    let gone = Gone::take(c.stack(), source);
+    let refused = |c: &Compacted| {
+        pumped(&c.clock, Duration::from_millis(50), || {
+            c.stack()
+                .run_add(request(&c.w, &c.tv, c.stack(), None, &seam))
+        })
+        .expect_err("the add refuses")
+    };
+    let err = refused(&c);
+    assert!(
+        matches!(
+            &err,
+            AddRunError::Add(AddError::NotClosed(
+                lunix_sync::backendadd::ClosureGap::OrphanCopy { .. }
+            ))
+        ),
+        "{err:?}"
+    );
+    // Abandoned: the session goes (its renewer stops) and time passes.
+    pumped(&c.clock, Duration::from_millis(50), || {
+        c.stack().add.shutdown()
+    });
+    c.clock.advance(Duration::from_secs(3600));
+    // The residue: uploaded objects, no commit.
+    let backend = c.w.backend(&c.tv);
+    let uploaded = backend
+        .list("segments", None, 1000)
+        .expect("list segments")
+        .entries;
+    assert!(!uploaded.is_empty(), "state exists: the copy uploaded");
+    let commits = backend.list("commits", None, 1000).expect("list commits");
+    assert!(commits.entries.is_empty(), "no commit went up");
+    // The lease is not held.
+    let key = backend.volume_key("lease").expect("lease key");
+    match backend.get(&key, 1024) {
+        Ok(g) => {
+            let lease = c
+                .stack()
+                .crypto
+                .meta()
+                .open_lease(&g.body)
+                .expect("the lease opens");
+            assert!(
+                lease.released || lease.deadline.0 <= c.w.clock.now().0,
+                "the abandoned add's lease is still live: {lease:?}"
+            );
+        }
+        Err(lunix_iface::Error::NotFound { .. }) => {}
+        Err(e) => panic!("reading the lease: {e}"),
+    }
+    // fsck: not a volume, no tip, and nothing it calls corruption.
+    let report = c.fsck();
+    assert!(report.tip.is_none(), "{}", report.render_text());
+    assert!(
+        report
+            .findings
+            .iter()
+            .any(|f| f.code == lunix_fsck::code::NO_COMMIT),
+        "state exists: fsck says there is no commit"
+    );
+    assert!(
+        report
+            .findings
+            .iter()
+            .filter(|f| f.severity == Severity::Error)
+            .all(|f| f.code == lunix_fsck::code::NO_COMMIT),
+        "{}",
+        report.render_text()
+    );
+    // An attach finds no commit.
+    let store = RemoteCommitStore::new(backend.clone());
+    let codec: Arc<dyn CommitCodec> = c.stack().crypto.meta().clone();
+    let volume_hash = codec.object_hash(&c.stack().store.volume_bytes().expect("descriptor"));
+    let attach = discover_and_verify(&store, &*codec, &volume_hash);
+    assert!(
+        matches!(attach, Err(lunix_sync::chain::ChainError::NoCommits)),
+        "{attach:?}"
+    );
+    // A fresh add while the cause lasts: the same typed refusal.
+    let err = refused(&c);
+    assert!(
+        matches!(
+            &err,
+            AddRunError::Add(AddError::NotClosed(
+                lunix_sync::backendadd::ClosureGap::OrphanCopy { .. }
+            ))
+        ),
+        "{err:?}"
+    );
+    // The cause lifted: the add goes through over the residue.
+    gone.put_back();
+    pumped(&c.clock, Duration::from_millis(50), || {
+        c.stack()
+            .run_add(request(&c.w, &c.tv, c.stack(), None, &seam))
+    })
+    .expect("the cause is gone: the add goes through over the residue");
+    assert_bucket_clean(&c);
     c.close();
 }

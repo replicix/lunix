@@ -447,6 +447,14 @@ fn a_hole_in_the_window_is_corrupt_wherever_it_is() {
     }
 }
 
+/// The outcome of each mode of the real mark over a phase 1 that deleted the
+/// sources (see `full_add_after_phase_1`).
+const PHASE_1_DELETES: [(CryptoMode, bool); 3] = [
+    (CryptoMode::Encrypted, true),
+    (CryptoMode::Integrity, true),
+    (CryptoMode::Plain, true),
+];
+
 /// One FULL with the same four chunks rewritten, a grace later, one collector
 /// step (phase 1).
 fn churn(r: &mut Running, clock: &ManualClock, n: u64) {
@@ -524,13 +532,17 @@ impl lunix_sync::backendadd::LiveSetSource for Bare {
 /// up, and the function says so (`true`); a mode whose mark has no such root
 /// (a lean volume has no stale hint to resolve) goes through. `bare` names no
 /// orphan, so the named set is what the add copies.
-fn full_add_after_phase_1(mode: CryptoMode, bare: bool) -> bool {
+fn full_add_after_phase_1(mode: CryptoMode, bare: bool, keeps: bool) -> bool {
     let mut l = Local::new(mode, 64, 2);
-    l.v.tweak_more = Some(Arc::new(|c| {
+    l.v.tweak_more = Some(Arc::new(move |c| {
         gc_cfg(c, CondemnOnCut::Off);
         c.retain_last = 3;
         if let Some(p) = c.gc_params.as_mut() {
             p.retain_last = 3;
+            if keeps {
+                // The churn spans 88 s: no condemned source is ever deleted.
+                p.grace = Duration::from_secs(1_000_000);
+            }
         }
     }));
     l.retain = 3;
@@ -611,6 +623,10 @@ fn full_add_after_phase_1(mode: CryptoMode, bare: bool) -> bool {
     }
     assert!(done, "{mode:?}: the add ended");
     let f = add.finish().expect("the add is done");
+    // Before the checks: a failed assertion must not leave threads that sleep
+    // on the manual clock for the unwind to wait on.
+    stack::with_clock_kick(&l.rig.clock, || f.publisher.shutdown());
+    l.pumped(|| f.authority.stop_renewer());
 
     // Every commit of [floor, tip] and every object they name.
     let on_bucket: BTreeSet<u64> = {
@@ -662,32 +678,46 @@ fn full_add_after_phase_1(mode: CryptoMode, bare: bool) -> bool {
             "{mode:?}: root object {o:?} is missing"
         );
     }
-    stack::with_clock_kick(&l.rig.clock, || f.publisher.shutdown());
-    l.pumped(|| f.authority.stop_renewer());
     false
 }
 
-/// The real mark: every mode either puts the whole window up or refuses the
-/// roots that hint what phase 1 deleted; at least one mode refuses (state
-/// exists: the refusal is what this volume shows).
+/// The real mark over a phase 1 that deleted the sources: each mode's outcome
+/// is pinned (`true`: the add refuses the roots that hint what phase 1 deleted,
+/// typed, with no commit up; `false`: the whole window goes up and the bucket
+/// checks of the function hold). A mode that changes its outcome is a change
+/// of what the mark sees, not noise.
 /// Mutation: drop `closure::settled` from `last_delta` and `closure::no_orphans`
-/// from `copy_round` (the add then publishes those roots, and the bucket
-/// checks below fail or the refusal is not seen).
+/// from `copy_round` (the add then publishes those roots, and the function's
+/// bucket checks fail).
 #[test]
-fn a_full_add_after_phase_1_puts_every_object_the_window_names() {
-    let refused: Vec<bool> = all_modes()
+fn a_full_add_after_phase_1_refuses_the_roots_that_hint_deleted_sources() {
+    let outcomes: Vec<(CryptoMode, bool)> = all_modes()
         .into_iter()
-        .map(|mode| full_add_after_phase_1(mode, false))
+        .map(|mode| (mode, full_add_after_phase_1(mode, false, false)))
         .collect();
-    assert!(
-        refused.iter().any(|r| *r),
-        "state exists: phase 1 left a hint into a deleted segment: {refused:?}"
-    );
+    assert_eq!(outcomes, PHASE_1_DELETES, "{outcomes:?}");
 }
 
+/// The real mark over a phase 1 that kept the sources (its grace never ran
+/// out): the success half runs in every mode, so the bucket checks (every
+/// commit of `[floor, tip]`, every object they name, complete roots) are never
+/// vacuous. (With the real mark the live set already names a root's objects,
+/// so the width of the named set is seen by the bare mark below.)
+#[test]
+fn a_full_add_after_phase_1_puts_every_object_the_window_names() {
+    for mode in all_modes() {
+        assert!(!full_add_after_phase_1(mode, false, true), "{mode:?}");
+    }
+}
+
+/// `bare` names no orphan, so the named set is what the add copies, over a
+/// phase 1 that deleted the sources. Mutation: the named set from the newest
+/// FULL's floor, at the two calls of `named_by_window` in the session and the
+/// barrier (`with.chain_floor` for `floor.min(with.chain_floor)`): a segment
+/// named only by a FULL below the newest FULL's floor is not on the bucket.
 #[test]
 fn a_full_add_with_a_bare_mark_puts_the_window_named_set() {
     for mode in all_modes() {
-        assert!(!full_add_after_phase_1(mode, true), "{mode:?}");
+        assert!(!full_add_after_phase_1(mode, true, false), "{mode:?}");
     }
 }
