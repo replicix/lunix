@@ -34,6 +34,7 @@ macro_rules! point {
 
 pub(crate) mod barrier;
 pub(crate) mod bucket;
+mod closure;
 pub mod config;
 pub(crate) mod copy;
 pub mod error;
@@ -56,10 +57,10 @@ pub mod url;
 pub use bucket::Found;
 pub use config::{AddConfig, AddEngine, FlipDeps, Ports};
 pub use copy::{LiveSet, LiveSetSource};
-pub use error::{AddError, UrlRefused};
+pub use error::{AddError, ClosureGap, UrlRefused};
 pub use eviction::{EvictionSwitch, NoEviction, StoreRole};
 pub use finish::Finished;
-pub use holds::{HeldPeak, HoldPins};
+pub use holds::{ExecGuard, HeldPeak, HoldPins};
 pub use intent::{FsIntentStore, Intent, IntentError, IntentStore, Mark, MemIntentStore, Phase};
 pub use lease::LeaseDeps;
 pub use plan::{open_plan, ChainFacts, HeldClass, Marker, OpenPlan};

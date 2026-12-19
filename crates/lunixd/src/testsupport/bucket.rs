@@ -18,7 +18,7 @@ use lunix_iface::clock::{Clock, SystemClock};
 use lunix_s3::doctor::Verdict;
 use lunix_s3::{Backend, BackendConfig};
 use lunix_s3fault::{Bucket, BucketImage, ClockOffset, Counters, FaultyStore, OpKind, OpRecord};
-use lunix_sync::backendadd::{AddConfig, AuthorityProbe, LeaseDeps};
+use lunix_sync::backendadd::{AddConfig, AuthorityProbe, LeaseDeps, LiveSet, LiveSetSource};
 use lunix_sync::import::{
     import, ImportCredential, ImportError, ImportPorts, ImportRequest, Imported, NoImportPoints,
     Registrar, Registration,
@@ -473,6 +473,13 @@ pub struct BackendOpts {
     pub clock: Option<Arc<dyn Clock>>,
     /// Runs on the open volume before the add (data for the copy to carry).
     pub prefill: Option<Prefill>,
+    /// Publish the roots that hint a segment that cannot carry its dependency.
+    /// The add refuses them (M17 c5 ruling A; `ClosureGap::OrphanCopy`), so a
+    /// bucket that holds such a root is not reachable through it. A test that
+    /// needs that bucket (the remote half's safety over the residue) says so
+    /// here: it models the exact-set publish path that is a carry of the
+    /// milestone, and nothing in production does it.
+    pub publish_orphan_roots: bool,
 }
 
 /// What [`BackendOpts::prefill`] runs.
@@ -488,7 +495,22 @@ impl Default for BackendOpts {
             unsynced_max: 1 << 20,
             clock: None,
             prefill: None,
+            publish_orphan_roots: false,
         }
+    }
+}
+
+/// The live set of the stack with the orphan hints left out: the add does not
+/// refuse a root over a deleted source (see
+/// [`BackendOpts::publish_orphan_roots`]). The copy uploads the live copies the
+/// mark names, as it did before that refusal.
+struct WithoutOrphanRefusal(StackLiveSet);
+
+impl LiveSetSource for WithoutOrphanRefusal {
+    fn live_set(&self, with_pins: bool) -> lunix_iface::Result<LiveSet> {
+        let mut set = self.0.live_set(with_pins)?;
+        set.orphans.clear();
+        Ok(set)
     }
 }
 
@@ -673,11 +695,16 @@ impl VolumeBuilder {
         let mut cfg = AddConfig::new(&opts.id, &opts.url, opts.unsynced_max);
         cfg.keep_store = opts.keep_store;
         cfg.ack_plain = opts.ack_plain;
+        let live: Arc<dyn LiveSetSource> = if opts.publish_orphan_roots {
+            Arc::new(WithoutOrphanRefusal(StackLiveSet::new(&stack)))
+        } else {
+            Arc::new(StackLiveSet::new(&stack))
+        };
         let req = crate::stack::AddRequest::new(
             cfg,
             lease,
             Arc::new(AssumeAuthority),
-            Arc::new(StackLiveSet::new(&stack)),
+            live,
             Arc::new(FsLocalObjects::new(&stack.voldir)),
         );
         let slot = stack.run_add(req)?;

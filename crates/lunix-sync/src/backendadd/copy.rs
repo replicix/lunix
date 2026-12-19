@@ -84,6 +84,18 @@ pub struct LiveSet {
     pub tip: CommitSeq,
     /// The tip's `chain_floor`.
     pub chain_floor: CommitSeq,
+    /// The commits the mark walked as roots (retained FULLs and pins).
+    pub roots: BTreeSet<CommitSeq>,
+    /// Hinted segments that cannot carry their dependency (gone, or without
+    /// the id at the hint) with the segments holding the live copies of their
+    /// entries (`Liveness::orphan_hints`). A retained or pinned root that
+    /// hints such a segment is not published: the copy is named by a FULL at
+    /// or below that root only if the bucket's index says so, which nothing
+    /// proves (M17 c5 review, ruling A).
+    pub orphans: BTreeMap<SegId, BTreeSet<SegId>>,
+    /// Entries of the mark that resolved to no extent
+    /// (`Liveness::unresolved`): a later mark may resolve them.
+    pub unresolved: u64,
 }
 
 impl LiveSet {
@@ -158,6 +170,34 @@ pub fn named_by_window(
             out.extend(f.map_packs.iter().map(|&p| ObjRef::MapPack(p)));
             out.extend(f.map_root.pack.map(ObjRef::MapPack));
             out.extend(f.index_packs.iter().map(|&r| ObjRef::IndexRun(r)));
+        }
+    }
+    Ok(out)
+}
+
+/// The commit numbers of the FULLs of `[from ..= to]` in the local store.
+///
+/// # Errors
+/// `Local` for a store or authentication failure.
+pub fn window_fulls(
+    commits: &dyn CommitStore,
+    codec: &dyn CommitCodec,
+    from: CommitSeq,
+    to: CommitSeq,
+) -> Result<BTreeSet<CommitSeq>, AddError> {
+    let mut out = BTreeSet::new();
+    for info in commits.list().map_err(AddError::Local)? {
+        if info.seq < from || info.seq > to {
+            continue;
+        }
+        let bytes = commits
+            .get(info.seq)
+            .map_err(|e| window_missing(e, info.seq))?;
+        if let Commit::Full(_) = codec
+            .open_commit(info.seq, &bytes)
+            .map_err(AddError::Local)?
+        {
+            out.insert(info.seq);
         }
     }
     Ok(out)
@@ -420,6 +460,16 @@ impl Copier {
         self.rounds
     }
 
+    /// The first object of the upload set (`live` and `named`) this process
+    /// has not put on the bucket or proved there, if any.
+    pub(crate) fn first_missing(&self, live: &LiveSet, named: &BTreeSet<ObjRef>) -> Option<ObjRef> {
+        live.objects()
+            .into_iter()
+            .chain(named.iter().copied())
+            .filter(|o| !self.done.contains(o))
+            .min()
+    }
+
     /// Runs one round over `live` and `named`.
     ///
     /// # Errors
@@ -653,5 +703,25 @@ fn put_or_prove(
             prove_existing(env.data, key, obj, &local)?;
             Ok(Done::Proved)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn first_missing_names_the_least_object_not_on_the_bucket() {
+        let seg = |n| ObjRef::Segment(lunix_format::ObjId::from_raw(n).expect("id"));
+        let mut live = LiveSet::default();
+        live.segments
+            .insert(lunix_format::ObjId::from_raw(2).expect("id"), 1);
+        let named: BTreeSet<ObjRef> = [seg(1), seg(3)].into_iter().collect();
+        let mut c = Copier::default();
+        assert_eq!(c.first_missing(&live, &named), Some(seg(1)));
+        c.done.insert(seg(1));
+        assert_eq!(c.first_missing(&live, &named), Some(seg(2)));
+        c.done.extend([seg(2), seg(3)]);
+        assert_eq!(c.first_missing(&live, &named), None);
     }
 }

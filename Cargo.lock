@@ -2450,6 +2450,7 @@ dependencies = [
  "lunix-destage",
  "lunix-engine",
  "lunix-format",
+ "lunix-fsck",
  "lunix-gc",
  "lunix-iface",
  "lunix-index",

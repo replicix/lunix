@@ -221,6 +221,64 @@ fn a_grace_that_ends_during_the_mark_waits_for_the_next_mark() {
     s.check_ledger().unwrap();
 }
 
+/// M17 c8 F3: a backend add that starts while a mark is mid-stage (its holds
+/// come after the mark read its roots) keeps what that mark judges dead: the
+/// segments of the mark's `deps` do not list the roots the holds pin, so the
+/// delete of that pass is deferred whole. The grace of the listed objects ended
+/// before the mark began, so the same pass without the add deletes them (the
+/// control, first half). When the add ends the next pass deletes them.
+/// Mutation: drop the generation comparison of `segment_deletable` (the
+/// segments are deleted under the add).
+#[test]
+fn an_add_that_starts_while_a_mark_is_mid_stage_keeps_what_the_mark_judges_dead() {
+    let mut s = sim();
+    let condemned = condemned_at_start(&mut s);
+    let still_on_disk = |s: &Sim, o: &ObjectRef| {
+        SegmentStore::list(&s.store)
+            .unwrap()
+            .iter()
+            .any(|x| x.seg == listed_segment(o))
+    };
+    // The control: the grace is over, the mark begins and ends with no add.
+    let mut control = sim();
+    let control_condemned = condemned_at_start(&mut control);
+    control.clock.advance(GRACE + Duration::from_secs(1));
+    churn(&mut control, 1, 1000);
+    pass_now(&mut control);
+    assert!(
+        !control_condemned.is_empty(),
+        "state exists: segments listed"
+    );
+    for o in &control_condemned {
+        assert!(!still_on_disk(&control, o), "{o}: the control keeps it");
+    }
+    // The pass under test: the mark has read its roots when the add starts.
+    s.clock.advance(GRACE + Duration::from_secs(1));
+    churn(&mut s, 1, 1000);
+    units_until(&mut s, |_, st| *st == GcState::Marking);
+    s.unit().unwrap(); // the mark's first unit: roots, listings, generation
+    s.store.set_add_generation(Some(1));
+    units_to_end(&mut s);
+    assert!(!condemned.is_empty(), "state exists: segments listed");
+    for o in &condemned {
+        assert!(
+            s.gc.condemned().contains(o),
+            "{o} was deleted under the add"
+        );
+        assert!(still_on_disk(&s, o), "{o}: the file went under the add");
+    }
+    s.check_roots().unwrap();
+    // The add ends: the next pass, its mark after the end, deletes them.
+    s.store.set_add_generation(None);
+    s.clock.advance(Duration::from_secs(31));
+    churn(&mut s, 1, 2000);
+    pass_now(&mut s);
+    for o in &condemned {
+        assert!(!s.gc.condemned().contains(o), "{o} is still listed");
+    }
+    s.check_roots().unwrap();
+}
+
 /// A dedup hit between the mark and the flag, in the pipelined order (the
 /// list is written, the flags not yet): the segment is live again when the
 /// next mark pins its roots, so that pass un-condemns it instead of deleting.
@@ -408,6 +466,66 @@ fn a_pass_that_condemns_only_commits_and_packs_does_not_hurry_the_next() {
     // ...the pass interval does.
     s.clock.advance(Duration::from_secs(28));
     assert!(starts(&mut s), "no pass after the pass interval");
+}
+
+/// M17 c8 (retry note): segments a running backend add holds back
+/// (`HELD_BY_ADD`, `Deferral::Retry`) re-arm on the regular cadence. The pass
+/// that deferred them is not busy (it freed nothing), so the next one waits
+/// `pass_interval`, not `busy_interval` and not the next tick, however long the
+/// add runs; when the add ends the next pass deletes them. The generation
+/// ticks on every read, so each mark is stale for the judgement after it.
+#[test]
+fn segments_held_by_a_running_add_are_retried_on_the_pass_interval_not_back_to_back() {
+    let mut s = sim();
+    let condemned = condemned_at_start(&mut s);
+    s.store.set_add_ticking(true);
+    // The grace is over: the next mark is the recheck, and every delete is
+    // deferred as stale.
+    s.clock.advance(GRACE + Duration::from_secs(1));
+    assert!(starts(&mut s), "no pass when the grace ended");
+    pass_now(&mut s);
+    let held = s.gc.status().last_pass.expect("a pass ran");
+    assert_eq!(held.segments_deleted, 0, "{held:?}");
+    for o in &condemned {
+        assert!(
+            s.gc.condemned().contains(o),
+            "{o} was deleted under the add"
+        );
+    }
+    let passes = s.gc.stats().passes;
+    // The add runs on: neither the busy interval nor any number of ticks
+    // starts a pass before the pass interval.
+    for _ in 0..5 {
+        s.clock.advance(Duration::from_secs(5));
+        let p = s.step().unwrap();
+        assert_eq!(p.state, GcState::Idle, "a pass followed back to back");
+    }
+    assert_eq!(s.gc.stats().passes, passes);
+    s.clock.advance(Duration::from_secs(10));
+    assert!(starts(&mut s), "no retry after the pass interval");
+    pass_now(&mut s);
+    let retry = s.gc.status().last_pass.expect("a pass ran");
+    assert_eq!(retry.segments_deleted, 0, "{retry:?}");
+    for o in &condemned {
+        assert!(
+            s.gc.condemned().contains(o),
+            "{o} was deleted under the add"
+        );
+    }
+    // The add ends: the retry deletes what it held.
+    s.store.set_add_ticking(false);
+    s.store.set_add_generation(None);
+    s.clock.advance(Duration::from_secs(31));
+    assert!(starts(&mut s), "no retry after the add ended");
+    pass_now(&mut s);
+    assert!(
+        s.gc.stats().bytes_freed > 0,
+        "nothing was freed after the add"
+    );
+    for o in &condemned {
+        assert!(!s.gc.condemned().contains(o), "{o} is still listed");
+    }
+    s.check_roots().unwrap();
 }
 
 /// The duty cap: the next pipelined pass waits at least three times the

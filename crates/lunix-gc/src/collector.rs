@@ -449,6 +449,14 @@ const NOT_DURABLE_ORPHAN: &str =
 const NOT_DURABLE_ORPHAN_NO_CUT: &str =
     "an orphan copy of an id it holds is not durable yet (the hinted segment is gone); a cut does not help";
 
+/// The reason of a delete deferred while a backend add's copy or barrier
+/// executes (`PinSource::add_generation`): the segment is hinted by a root, its
+/// ids now living elsewhere (`deps`), or the mark predates the add's holds. The
+/// add's closure check refuses a root whose hint target is gone, so the source
+/// stays whatever the durability of its copies, until the add ends.
+const HELD_BY_ADD: &str =
+    "a backend add is copying: a root it holds may hint it (its ids live in another segment)";
+
 /// Does a delete deferred for `why` ask the engine for a cut?
 fn asks_for_cut(why: &str) -> bool {
     why == NOT_DURABLE_YET || why == NOT_DURABLE_ORPHAN
@@ -572,6 +580,9 @@ struct Judge<'a> {
     /// The remote commit verdicts of the last complete mark (C5); `None`
     /// without a half: the phase 1 rule alone.
     commits: Option<&'a BTreeMap<CommitSeq, CommitVerdict>>,
+    /// `PinSource::add_generation` read when this judge was built (at the
+    /// judgement of each delete): a backend add executes now.
+    add_now: Option<u64>,
 }
 
 impl Judge<'_> {
@@ -701,7 +712,7 @@ impl Judge<'_> {
         match keep {
             None => match obj {
                 ObjectRef::Segment(s) => match self.segment_deletable(s) {
-                    Some(why) => Verdict::Defer(why, Deferral::ForFull),
+                    Some((why, kind)) => Verdict::Defer(why, kind),
                     None => {
                         #[cfg(test)]
                         ORPHAN_STATS.with(|c| c.set((c.get().0, c.get().1 + 1)));
@@ -726,7 +737,22 @@ impl Judge<'_> {
     /// the dependency) and `orphan_holds` (the hinted segment is gone: the
     /// mark recorded the copy against the dead segments whose footers hold
     /// the id). A segment that holds no id of a pending copy is not held.
-    fn segment_deletable(&self, s: SegId) -> Option<&'static str> {
+    ///
+    /// Before both: while a backend add executes (`add_now`, a live signal
+    /// read at the judgement, never the pin kinds a resume rebuilds), a
+    /// segment some root hints (`deps`) stays whatever the copies' durability
+    /// ([`HELD_BY_ADD`], retried: the block ends with the add, no cut helps),
+    /// and so does every segment when this mark read another generation than
+    /// the one now (the holds were installed or moved after the mark began, so
+    /// `deps` may lack the roots they pin). A held root hinting a deleted
+    /// source would be refused by the add's barrier for as long as the
+    /// session's own holds keep the root.
+    fn segment_deletable(&self, s: SegId) -> Option<(&'static str, Deferral)> {
+        if let Some(now) = self.add_now {
+            if self.l.add_gen != Some(now) || self.l.deps.contains_key(&s) {
+                return Some((HELD_BY_ADD, Deferral::Retry));
+            }
+        }
         let pending = |d: &&SegId| d.raw() > self.f.named_high || self.outputs.contains(*d);
         #[cfg(test)]
         let off = ORPHAN_HOLD_OFF.with(std::cell::Cell::get);
@@ -759,19 +785,21 @@ impl Judge<'_> {
             .iter()
             .any(|d| self.outputs.contains(*d) || self.f.tip_named.contains(*d));
         if orphans.is_empty() {
-            return Some(if helps {
+            let why = if helps {
                 NOT_DURABLE_YET
             } else {
                 NOT_DURABLE_NO_CUT
-            });
+            };
+            return Some((why, Deferral::ForFull));
         }
         #[cfg(test)]
         ORPHAN_STATS.with(|c| c.set((c.get().0 + 1, c.get().1)));
-        Some(if helps {
+        let why = if helps {
             NOT_DURABLE_ORPHAN
         } else {
             NOT_DURABLE_ORPHAN_NO_CUT
-        })
+        };
+        Some((why, Deferral::ForFull))
     }
 }
 
@@ -2132,6 +2160,7 @@ impl Gc {
                             l: &l,
                             outputs: &self.outputs,
                             commits: self.remote.as_ref().map(|r| &r.commit_verdicts),
+                            add_now: view.pins.add_generation(),
                         }
                         .dead(&self.list, room),
                         None => Vec::new(),
@@ -2659,6 +2688,7 @@ impl Gc {
             l,
             outputs: &self.outputs,
             commits: self.remote.as_ref().map(|r| &r.commit_verdicts),
+            add_now: view.pins.add_generation(),
         }
         .verdict(obj))
     }
@@ -2674,7 +2704,10 @@ impl Gc {
             && match &v {
                 Verdict::Delete => true,
                 Verdict::Defer(why, _) => {
-                    asks_for_cut(why) || is_orphan_deferral(why) || *why == NOT_DURABLE_NO_CUT
+                    asks_for_cut(why)
+                        || is_orphan_deferral(why)
+                        || *why == NOT_DURABLE_NO_CUT
+                        || *why == HELD_BY_ADD
                 }
                 _ => false,
             }
@@ -3648,6 +3681,7 @@ impl Gc {
                 l: &l,
                 outputs: &self.outputs,
                 commits: self.remote.as_ref().map(|r| &r.commit_verdicts),
+                add_now: view.pins.add_generation(),
             }
             .dead(&self.list, room),
             None => Vec::new(),
@@ -5005,6 +5039,7 @@ impl Collector for Gc {
             l: &l,
             outputs: &self.outputs,
             commits: None,
+            add_now: view.pins.add_generation(),
         };
         let mut s = GcPassSummary {
             dry_run: true,
@@ -5199,6 +5234,18 @@ mod orphan_judge {
         outputs: &[u64],
         s: u64,
     ) -> Verdict {
+        verdict_add(named_high, tip_named, l, outputs, s, None)
+    }
+
+    /// [`verdict_with`] while `add_now` says a backend add executes.
+    fn verdict_add(
+        named_high: u64,
+        tip_named: &[u64],
+        l: &Liveness,
+        outputs: &[u64],
+        s: u64,
+        add_now: Option<u64>,
+    ) -> Verdict {
         let mut f = facts(named_high);
         f.tip_named = tip_named.iter().map(|&n| seg(n)).collect();
         let outputs: BTreeSet<SegId> = outputs.iter().map(|&n| seg(n)).collect();
@@ -5207,6 +5254,7 @@ mod orphan_judge {
             l,
             outputs: &outputs,
             commits: None,
+            add_now,
         }
         .verdict(ObjectRef::Segment(seg(s)))
     }
@@ -5278,6 +5326,52 @@ mod orphan_judge {
         assert!(!is_orphan_deferral(NOT_DURABLE_NO_CUT));
     }
 
+    /// M17 c8 F1, F3: while a backend add executes (`add_now`, the live
+    /// signal), a segment some root hints (`deps`) stays whatever the
+    /// durability of the copies, and when the mark read another generation
+    /// than the one now (the holds came or moved after it began) every
+    /// segment stays. With no add executing the same segments go.
+    /// Mutations: drop the `deps` test of the block in `segment_deletable`
+    /// (the first deferral assertion fails); drop the generation test (the
+    /// stale-mark assertion fails); treat the signal as always on (the control
+    /// assertions fail).
+    #[test]
+    fn a_running_add_keeps_the_segment_a_root_hints_and_any_segment_of_a_stale_mark() {
+        let held =
+            |v: &Verdict| matches!(v, Verdict::Defer(w, Deferral::Retry) if *w == HELD_BY_ADD);
+        let mut l = liveness(&[]);
+        // Segment 3 is hinted; its ids live in segment 5, named durably
+        // (`named_high` 10), so the delete-time invariant lets it go.
+        l.deps.insert(seg(3), [seg(5)].into_iter().collect());
+        assert!(matches!(verdict_with(10, &[], &l, &[], 3), Verdict::Delete));
+        // The mark saw this generation: the hinted segment is held.
+        l.add_gen = Some(7);
+        let v = verdict_add(10, &[], &l, &[], 3, Some(7));
+        assert!(held(&v), "{:?}", reason(&v));
+        assert!(!asks_for_cut(HELD_BY_ADD) && !is_orphan_deferral(HELD_BY_ADD));
+        // A segment no root hints is not held by an add the mark saw.
+        let mut plain = liveness(&[]);
+        plain.add_gen = Some(7);
+        assert!(matches!(
+            verdict_add(10, &[], &plain, &[], 3, Some(7)),
+            Verdict::Delete
+        ));
+        // The mark began before the holds (it read no add, or another
+        // generation): its `deps` may lack the held roots, so nothing goes.
+        for seen in [None, Some(6)] {
+            plain.add_gen = seen;
+            let v = verdict_add(10, &[], &plain, &[], 3, Some(7));
+            assert!(held(&v), "mark saw {seen:?}: {:?}", reason(&v));
+        }
+        // No add now (it ended, or only a parked session is left): a mark of
+        // the add's time holds nothing back.
+        l.add_gen = Some(7);
+        assert!(matches!(
+            verdict_add(10, &[], &l, &[], 3, None),
+            Verdict::Delete
+        ));
+    }
+
     #[test]
     fn the_rule_never_turns_a_keep_into_a_delete_or_a_delete_into_a_keep() {
         // A live segment is un-condemned whatever the set holds.
@@ -5335,6 +5429,7 @@ mod config_guard {
             l: &l,
             outputs: &outputs,
             commits: None,
+            add_now: None,
         };
         assert_eq!(judge.commit_kept(CommitSeq(3)), Some(Keep::NewestConfig));
         let list = CondemnedList::default();
@@ -5368,6 +5463,7 @@ mod config_guard {
             l: &l,
             outputs: &outputs,
             commits: None,
+            add_now: None,
         };
         assert_eq!(judge.commit_kept(CommitSeq(3)), None);
         assert_eq!(judge.commit_kept(CommitSeq(6)), Some(Keep::ChainFloor));
@@ -5413,6 +5509,7 @@ mod remote_judge {
             l,
             outputs,
             commits,
+            add_now: None,
         }
     }
 
