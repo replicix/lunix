@@ -135,6 +135,11 @@ for mode in wedged fail term noclean; do
   grep -q 'left: nothing' "$TD/out/selfclean.log"; ck "trap path ($mode): nothing is left" $?
 done
 
+# the condemned-list writer of the doctored restarts: crc32c check value, envelope length and checksum
+python3 -I "$here/condemned.py" --selftest > "$T/cond.out"; [ "$(cat "$T/cond.out")" = ok ]; ck "condemned.py: crc32c check value and envelope" $?
+python3 -I "$here/condemned.py" "$T/cond.bin" 00000200000000ee 4096; [ "$(wc -c < "$T/cond.bin")" = 49 ]; ck "condemned.py: a one-entry list is 49 bytes" $?
+python3 -I "$here/condemned.py" "$T/cond.bin" 00000200000000ee 0 2>/dev/null; nck "condemned.py: a zero byte count is refused" $?
+
 # the exemption file of the sweep: phase 1 points only, every line with the M15 justification and a report file that exists
 grep -v '^#' "$here/x1c-exempt.txt" | awk 'NF && !/^[a-z0-9_.]+ swept as root in M15 \(bench\/phase1\/exit\/[A-Za-z0-9._-]+\.md\)$/' | grep -q .; nck "x1c-exempt.txt: every line carries the M15 justification" $?
 [ -s "$here/../../bench/phase1/exit/crashpoints-table.md" ]; ck "x1c-exempt.txt: the cited M15 report file exists" $?
