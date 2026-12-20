@@ -68,6 +68,13 @@ and `--truncate-tip` see an incomplete walk, and `index_extra` / `index_stale` s
 that hint at a segment fsck holds no container for. Every error in a subtree that was walked is still
 reported. The "not covered" list states the number of skipped subtrees and packs.
 
+While any subtree was skipped (in any retained root's walk, the tip's included) no `orphan` or
+`crash_leftover` is reported for segments and packs: a container that nothing walked references
+may be referenced below the skipped node, so an operator must not delete it by hand. The "not
+covered" list says "orphans are not judged: N map subtrees were not walked", and the
+`--delete-orphans` refusal names the same reason. The byte totals per category are plain file
+sizes and classify nothing as unreferenced.
+
 ## A bucket: `--bucket`
 
 ```

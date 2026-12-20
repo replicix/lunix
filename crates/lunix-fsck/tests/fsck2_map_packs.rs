@@ -202,7 +202,7 @@ fn cache_role_a_skip_below_an_older_root_only_blocks_the_gc_checks_and_repairs()
                 delete_orphans: true,
                 ..b.opts()
             },
-            "walked completely",
+            "map subtrees were not walked",
         ),
         (
             Options {
