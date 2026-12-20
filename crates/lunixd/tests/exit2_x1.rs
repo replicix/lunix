@@ -161,13 +161,15 @@ const PROVOKED_LOST: [&str; 3] = [
 /// only. The work phase of such an iteration is an overwrite-heavy local
 /// volume with the collector at its floor settings (a pass every few seconds,
 /// the smallest grace, recheck-only passes on): the engine's table finds dead
-/// segments and offers them (`gc.propose.*`; two cuts age a dead segment at
+/// segments and offers them (`gc.propose.*`, through the condemned list's write,
+/// `gc.condemn.after_list_write`; two cuts age a dead segment at
 /// the default `retain_last`, and 1 would make the bucket fsck, which assumes
 /// 2, warn on `chain_floor`), and the local deletes follow after the grace.
 /// It is the work phase because a volume with a backend never takes an offer:
 /// the publisher's window is a pin. These points are armed in the work phase.
-const PROVOKED_GC_WORK: [&str; 16] = [
+const PROVOKED_GC_WORK: [&str; 17] = [
     "gc.propose.before_list_write",
+    "gc.condemn.after_list_write",
     "gc.propose.after_list_write",
     "gc.propose.after_flags",
     "gc.delete.before_unlink",
