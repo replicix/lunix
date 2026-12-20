@@ -145,7 +145,9 @@ dev_add_backend() {
   local t
   for t in 1 2 3; do has_backend "$1" && break; lx_logged "add-$t" backend add "$1" "$2" --yes --accept-warnings; wait_ping 90; done
   has_backend "$1" || return 1
-  [ -z "${CACHE_MAX:-}" ] || lx_logged "space-$1" space "$1" --cache-max "$CACHE_MAX"
+  # the cap takes effect at once but eviction starts only at the next attach: on a live add (DEV_LIVE_ADD=1) a cap would fill
+  # the store under the load until writes wait and fail with ENOSPC (seen: ext4 journal abort), so a live add sets none
+  [ -z "${CACHE_MAX:-}" ] || [ "${DEV_LIVE_ADD:-0}" = 1 ] || lx_logged "space-$1" space "$1" --cache-max "$CACHE_MAX"
 }
 # dev_attach VOL: attach with QUEUES queues; after a crash the own lease is taken back (--reclaim)
 dev_attach() {
@@ -236,19 +238,37 @@ x4_store_ok() {
   [ -s "$1" ] || { echo "x4_store_ok: no samples" >&2; return 1; }
   awk -v b="$2" '$1 > m {m = $1} END {if (m <= 0) exit 2; exit !(m <= b)}' "$1"
 }
-# x4_trace_csv IOPSLOG... : fio per-I/O logs (time ms, value, ddir, bs, offset, ...) as `t_ns,op,offset,len` sorted by time
+# x4_trace_csv LOG...: fio per-I/O logs as `t_ns,op,offset,len` (op R or W) sorted by time. Two kinds of log:
+#  - an iops log (log_offset=1: time ms, value, ddir, bs, offset) holds real times;
+#  - a write_iolog (header "fio version 3 iolog") holds the order only (fio 3.41 aborts on an iops log in a verify_only
+#    run, so the verify passes use this one): the requests are spread evenly over the span of the pass.
+# A sibling file LOG.base "BASE_NS SPAN_NS" (ns since the start of the cell, ns the pass lasted) places the log in the run.
 x4_trace_csv() {
   python3 -I - "$@" <<'PY'
-import sys
+import os, sys
 rows = []
 for path in sys.argv[1:]:
-    for line in open(path):
+    base, span = 0, 0
+    if os.path.exists(path + ".base"):
+        f = open(path + ".base").read().split()
+        base, span = int(f[0]), int(f[1])
+    lines = open(path).read().splitlines()
+    if lines and lines[0].startswith("fio version") and "iolog" in lines[0]:
+        recs = []
+        for line in lines[1:]:
+            f = line.split()
+            if len(f) == 4 and f[1] in ("read", "write") and f[2].isdigit() and f[3].isdigit() and int(f[3]) > 0:
+                recs.append(("R" if f[1] == "read" else "W", int(f[2]), int(f[3])))
+        for i, (op, off, ln) in enumerate(recs):
+            rows.append((base + (span * i // max(len(recs), 1)), op, off, ln))
+        continue
+    for line in lines:
         f = [x.strip() for x in line.split(",")]
         if len(f) < 5 or not f[0].isdigit():
             continue
         t, d, bs, off = int(f[0]), int(f[2]), int(f[3]), int(f[4])
         if d in (0, 1) and bs > 0:
-            rows.append((t * 1_000_000, "R" if d == 0 else "W", off, bs))
+            rows.append((base + t * 1_000_000, "R" if d == 0 else "W", off, bs))
 rows.sort(key=lambda r: r[0])
 print("t_ns,op,offset,len")
 for t, op, off, ln in rows:
