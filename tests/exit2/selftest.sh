@@ -133,6 +133,7 @@ for mode in wedged fail term noclean; do
   [ -e "$TD/st/sup.stop" ]; ck "trap path ($mode): sup.stop was written" $?
   grep -q '^detach v --no-wait$' "$TD/cli.log" && [ ! -e "$TD/fakedev" ]; ck "trap path ($mode): the volume was detached with --no-wait" $?
   grep -q 'left: nothing' "$TD/out/selfclean.log"; ck "trap path ($mode): nothing is left" $?
+  grep -q "^CELL-END rc=$want left:nothing$" "$TD/stdout"; ck "trap path ($mode): the last line names the exit status" $?
 done
 
 # a restarted daemon that did not recover the volume: the cell attaches it again with --reclaim before any I/O

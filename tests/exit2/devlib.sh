@@ -162,6 +162,9 @@ dev_exit() {
   chain_tip_sampler_stop; disk_sampler_stop
   dev_services_down
   [ -n "${DEV_KEEP:-}" ] || { rm -rf "$LUNIX_X2_DIR"; }
+  # the last line of the cell's output: a driver that polls a log (the ssh session of a long cell ends at the tunnel's limit
+  # while the cell goes on) waits for it
+  echo "CELL-END rc=$rc left:${DEV_LEFT:-nothing}"
   if [ -n "$DEV_LEFT" ]; then echo "SELFCLEAN-LEFT:$DEV_LEFT (named in $OUT/selfclean.log; nothing else was tried)" >&2; exit 9; fi
   exit "$rc"
 }
