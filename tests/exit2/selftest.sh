@@ -23,6 +23,7 @@ export FAKE_MINIO_PORT=$PORT
 export LUNIX_X2_DIR="$T/run"; mkdir -p "$LUNIX_X2_DIR"
 export LUNIX_MINIO_SH="$here/fakes/minio.sh" LUNIX_MINIO_ID=selftest
 . "$here/lib2.sh"
+. "$here/devlib.sh"
 for _ in $(seq 1 50); do (exec 3<>"/dev/tcp/127.0.0.1/$PORT") 2>/dev/null && break; sleep 0.1; done
 
 minio_up > "$T/up.out" 2>&1; ck "minio_up with the fake env" $?
@@ -38,7 +39,8 @@ import http.client, sys
 host = sys.argv[1].split("//")[1]
 c = http.client.HTTPConnection(host, timeout=8)
 body = b"x" * 5000 if sys.argv[2] in ("PUT", "POST") else None
-c.request(sys.argv[2], sys.argv[3], body=body)
+import os
+c.request(sys.argv[2], sys.argv[3], body=body, headers=({"Range": os.environ["REQ_RANGE"]} if os.environ.get("REQ_RANGE") else {}))
 r = c.getresponse(); d = r.read(); print(r.status, len(d))
 PY
 }
@@ -81,6 +83,29 @@ LUNIX_S3_TEST_ENDPOINT=$EP_MAIN req POST /b/other >/dev/null; ck "a POST that do
 for _ in $(seq 1 50); do [ "$(gate_held)" = 1 ] && break; sleep 0.1; done
 [ "$(gate_held)" = 1 ]; ck "a POST ?delete is parked by the match" $?
 gate_release; wait "$HP2"; [ "$(cat "$T/post.out")" = "200 4" ]; ck "the parked POST completes after the release" $?
+
+# ranged GETs are counted apart (X4 asserts the run read the bucket with ranged GETs)
+request_counts_reset
+REQ_RANGE="bytes=0-4" req GET /b/ranged >/dev/null; req GET /b/plain >/dev/null; REQ_RANGE="bytes=5-9" req HEAD /b/k1 >/dev/null
+request_counts | jq -e '.ranged_get == 1 and .methods.GET == 2' >/dev/null; ck "request_counts: one ranged GET of two, a ranged HEAD is not counted" $?
+request_counts_reset; request_counts | jq -e '.ranged_get == 0' >/dev/null; ck "request_counts_reset zeroes the ranged counter" $?
+
+# ---- the pure checks of the device cells (devlib.sh) ----------------------------------------------------------------------
+printf '1000\n5000\n3000\n' > "$T/store"
+x4_store_ok "$T/store" 5000; ck "x4_store_ok: a store at the bound is green" $?
+x4_store_ok "$T/store" 4999 2>/dev/null; nck "x4_store_ok: a bound below the observed store is red (the sampler negative control)" $?
+: > "$T/store"; x4_store_ok "$T/store" 5000 2>/dev/null; nck "x4_store_ok: no samples is red" $?
+printf '0\n0\n' > "$T/store"; x4_store_ok "$T/store" 5000 2>/dev/null; nck "x4_store_ok: only zero samples is red (a vacuous sampler)" $?
+[ "$(x4_bound 4 3 2)" = $((9 + (1 << 30))) ]; ck "x4_bound is cache_max + headroom + journal + 1 GiB" $?
+printf '0,5,1,4096,8192\n10,1,0,65536,0\n5,1,2,4096,4096\nbad line\n7,1,1,512,100\n' > "$T/iops.log"
+x4_trace_csv "$T/iops.log" > "$T/trace.csv"
+[ "$(head -1 "$T/trace.csv")" = "t_ns,op,offset,len" ] && [ "$(sed -n 2p "$T/trace.csv")" = "0,W,8192,4096" ] && [ "$(sed -n 3p "$T/trace.csv")" = "7000000,W,100,512" ] && [ "$(sed -n 4p "$T/trace.csv")" = "10000000,R,0,65536" ] && [ "$(wc -l < "$T/trace.csv")" = 4 ]
+ck "x4_trace_csv: sorted by time, R/W, trims and bad lines dropped" $?
+printf 'a.b\nc.d\ne.f\n' > "$T/want"; printf 'a.b\nc.d\ne.f\n' > "$T/got"
+hitset_check "$T/want" "$T/got" 2>/dev/null; ck "hitset_check: equal sets" $?
+printf 'a.b\ne.f\n' > "$T/got"; hitset_check "$T/want" "$T/got" 2>/dev/null; nck "hitset_check: a point that was not executed is red" $?
+printf 'a.b\nc.d\ne.f\nx.y\n' > "$T/got"; hitset_check "$T/want" "$T/got" 2>/dev/null; nck "hitset_check: an extra executed point is red" $?
+: > "$T/want"; : > "$T/got"; hitset_check "$T/want" "$T/got" 2>/dev/null; nck "hitset_check: two empty sets are red" $?
 
 # ---- the chain-tip sampler and the asserts --------------------------------------------------------------------------
 printf '1 5\n2 5\n3 7\n' > "$T/tips"; chain_tip_monotonic "$T/tips"; ck "chain_tip_monotonic accepts a rising tip" $?

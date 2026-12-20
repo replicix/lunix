@@ -18,7 +18,8 @@ Control socket (a Unix socket; one command line per connection, one reply):
                                server (hold-and-release)
   release                      forward every parked request, unarm hold
   held                         the number of parked requests
-  counts                       JSON: requests per method, total, bytes both ways
+  counts                       JSON: requests per method, ranged_get (GETs with a Range header), total,
+                               bytes both ways
   reset                        zero the counters
   quit                         stop (open connections are closed)
 
@@ -43,6 +44,7 @@ class State:
         self.hold_left = 0
         self.parked = []  # asyncio.Event
         self.counts = {}
+        self.ranged = 0  # GETs that carry a Range header
         self.total = 0
         self.up = 0
         self.down = 0
@@ -155,6 +157,8 @@ async def handle(cr, cw, args, st):
             path = clean_path(line[1]) if len(line) > 1 else ""
             h = hdrs(head)
             st.count(method)
+            if method == "GET" and b"range" in h:
+                st.ranged += 1
             if st.hold_left > 0 and method in st.hold_methods and st.hold_match in raw:
                 st.hold_left -= 1
                 ev = asyncio.Event()
@@ -240,9 +244,10 @@ async def control(r, w, st):
             out = str(len(st.parked))
         elif cmd == "counts":
             out = json.dumps({"methods": st.counts, "total": st.total, "bytes_up": st.up,
-                              "bytes_down": st.down, "held": len(st.parked)}, sort_keys=True)
+                              "bytes_down": st.down, "held": len(st.parked),
+                              "ranged_get": st.ranged}, sort_keys=True)
         elif cmd == "reset":
-            st.counts, st.total, st.up, st.down = {}, 0, 0, 0
+            st.counts, st.total, st.up, st.down, st.ranged = {}, 0, 0, 0, 0
             out = "ok"
         elif cmd == "quit":
             st.stop.set()

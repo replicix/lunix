@@ -13,6 +13,7 @@ violation (reasons on stderr), 2 on a usage error.
 import sys
 import zlib
 
+sys.dont_write_bytecode = True  # a root run must not leave a root-owned __pycache__ in the synced tree
 sys.path.insert(0, __import__("os").path.dirname(__import__("os").path.abspath(__file__)))
 from prefixwriter import REC, record  # noqa: E402
 

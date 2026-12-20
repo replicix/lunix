@@ -1,0 +1,269 @@
+#!/bin/bash
+# shellcheck disable=SC2034,SC2154,SC2319  # variables are read by the cells that source this file; names come from tests/exit/lib.sh
+# Shared helpers of the M17 exit2 device cells x1c.sh and x4.sh (root, through `tools/remote.sh root`). Source order:
+#   tests/exit/lib.sh, tests/exit/crashlib.sh, tests/exit2/lib2.sh, then this file (it overrides the daemon start and stop
+#   of lib.sh with the supervised ones of tests/exit/crashpoints.sh, so a kill -9 is followed by a plain recovery start).
+#
+# Environment (the cells are started as `tools/remote.sh root bash -c 'LUNIX_BIN_DIR=... LUNIX_SPIKE_DIR=... exec bash ...'`):
+#   LUNIX_BIN_DIR    directory with lunixd, lunixd-cp (crashpoints build), lunix, lunix-ublk-testd (built beforehand as the user)
+#   LUNIX_SPIKE_DIR  scratch of the run (every mkfs, mount and removal stays under it, lib.sh safe_path)
+# The MinIO of the run is the one lib2.sh starts (container named after LUNIX_MINIO_ID, default exit2g) and the daemon
+# reaches it through the bucket gate (tcpgate.py), so every request is counted. Credentials live in the environment of
+# the daemon only (backend.main.env_prefix = LUNIX_S3_TEST); dev_cred_scan fails the cell when a value shows in any file.
+_dl_here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+: "${LUNIX_MINIO_ID:=exit2g}"
+export LUNIX_MINIO_ID
+
+# dev_prepare NAME QUEUES: directories, MinIO, gate, config, harness (lib.sh harness_init). The caller sets
+# LUNIXD (default $LUNIX_BIN_DIR/lunixd; x1c uses lunixd-cp) before the call.
+dev_prepare() {
+  local name=$1 q=$2
+  : "${LUNIX_SPIKE_DIR:?LUNIX_SPIKE_DIR is not set}" "${LUNIX_BIN_DIR:?LUNIX_BIN_DIR is not set}"
+  export LUNIXD="${LUNIXD:-$LUNIX_BIN_DIR/lunixd}" LUNIX="$LUNIX_BIN_DIR/lunix" TESTD="$LUNIX_BIN_DIR/lunix-ublk-testd"
+  local b; for b in "$LUNIXD" "$LUNIX" "$TESTD"; do [ -x "$b" ] || { echo "dev_prepare: $(basename "$b") is missing or not executable" >&2; exit 2; }; done
+  QUEUES=$q; export QUEUES
+  LUNIX_X2_DIR="$LUNIX_SPIKE_DIR/$name-x2"; export LUNIX_X2_DIR
+  rm -rf "$LUNIX_X2_DIR"; mkdir -p "$LUNIX_X2_DIR"
+  trap 'dev_services_down' EXIT INT TERM
+  minio_up || { echo "- FAIL blocked: MinIO"; exit 2; }
+  gate_up || { echo "- FAIL blocked: the bucket gate"; exit 2; }
+  CFG_EXTRA="queues = $q
+backend.main.endpoint = \"$LUNIX_S3_TEST_ENDPOINT\"
+backend.main.region = \"$LUNIX_S3_TEST_REGION\"
+backend.main.path_style = true
+backend.main.allow_http = true
+backend.main.env_prefix = \"LUNIX_S3_TEST\""
+  ORPHAN_CODES="orphan crash_leftover leftover bucket_orphan"
+  harness_init "$name"
+  trap 'dev_exit' EXIT INT TERM
+  BUCKET_DATA="$LUNIX_X2_DIR/minio/minio-data/$LUNIX_S3_TEST_BUCKET"
+  # the credentials are for the daemon only: fsck --bucket gets its own copy in a subshell
+  DEV_ACCESS="$LUNIX_S3_TEST_ACCESS_KEY_ID"; DEV_SECRET="$LUNIX_S3_TEST_SECRET_ACCESS_KEY"
+  FSCK_BUCKET_Q="endpoint=$LUNIX_S3_TEST_ENDPOINT&region=$LUNIX_S3_TEST_REGION&path_style=1&allow_http=1"
+  request_counts_reset
+}
+dev_services_down() { trap - EXIT INT TERM; gate_down; minio_down; }
+dev_exit() {
+  trap - EXIT INT TERM
+  stop_gc_loop 2>/dev/null
+  teardown >> "$OUT/teardown.log" 2>&1
+  cleanup
+  chain_tip_sampler_stop; disk_sampler_stop
+  dev_services_down
+  [ -n "${DEV_KEEP:-}" ] || { rm -rf "$LUNIX_X2_DIR"; }
+}
+dev_cred_scan() { # fails (1) when a credential value shows in a file under the run's directories
+  local f
+  for f in "$OUT" "$LUNIX_X2_DIR"; do
+    grep -rqF -e "$DEV_ACCESS" -e "$DEV_SECRET" "$f" --exclude-dir=minio 2>/dev/null && return 1
+  done
+  return 0
+}
+
+# ---- the supervised daemon (the supervisor of tests/exit/crashpoints.sh) -----------------------------------------
+SUPGEN=0; SUPPID=""; SUP_ENV=""; CRASHED=0; CRASH_T=""; RUN_EPOCH0=$(date +%s)
+sup_loop() {
+  local first=1 n=0 dl
+  while :; do
+    n=$((n + 1)); dl="$OUT/lunixd.s$SUPGEN.$n.log"
+    if [ "$first" = 1 ]; then
+      # shellcheck disable=SC2086  # SUP_ENV is a list of VAR=value words
+      env -u LUNIX_CRASH_AT -u LUNIX_CRASH_COUNT $SUP_ENV taskset -c "$DAEMON_CPUS" "$LUNIXD" --config "$ST/lunixd.toml" > "$dl" 2>&1 &
+    else
+      env -u LUNIX_CRASH_AT -u LUNIX_CRASH_COUNT taskset -c "$DAEMON_CPUS" "$LUNIXD" --config "$ST/lunixd.toml" > "$dl" 2>&1 &
+    fi
+    echo $! > "$ST/daemon.pid"; echo "$dl" > "$ST/daemon.log.path"
+    wait $!; local rc=$?
+    echo "$(date +%s) $rc $dl" >> "$OUT/sup-exits.log"
+    [ -e "$ST/sup.stop" ] && break
+    first=0; sleep 0.2
+  done
+}
+daemon_alive() { [ -s "$ST/daemon.pid" ] && kill -0 "$(cat "$ST/daemon.pid")" 2>/dev/null; }
+wait_ping() { local i; for i in $(seq 1 $(($1 * 10))); do "$LUNIXD" ctl --socket "$SOCK" '{"method":"ping"}' >/dev/null 2>&1 && return 0; sleep 0.1; done; return 1; }
+start_lunixd() {
+  rm -f "$ST/sup.stop" "$ST/daemon.pid" "$ST/daemon.log.path"; : > "$OUT/sup-exits.log"
+  SUP_ENV=$CRASH_ENV; SUPGEN=$((SUPGEN + 1))
+  sup_loop & SUPPID=$!
+  wait_ping 90 || wedged "no daemon answered within 90 s of the supervisor start"
+  DLOG=$(cat "$ST/daemon.log.path"); DPID=$(cat "$ST/daemon.pid"); register_all
+}
+stop_lunixd() { # TERM = QuiesceAll then exit; the supervisor ends; a stopping daemon is never killed (W4)
+  [ -n "$SUPPID" ] || return 0
+  touch "$ST/sup.stop"
+  daemon_alive && kill -TERM "$(cat "$ST/daemon.pid")" 2>/dev/null
+  local i; for i in $(seq 1 600); do kill -0 "$SUPPID" 2>/dev/null || break; sleep 0.1; done
+  if kill -0 "$SUPPID" 2>/dev/null; then echo "lunixd did not exit within 60 s of SIGTERM; not killing it" >&2; return 1; fi
+  wait "$SUPPID" 2>/dev/null; SUPPID=""; DPID=""; return 0
+}
+crash_seen() { # sets CRASHED, CRASH_T, DLOG; true when the daemon exited with a status other than 0 since the start
+  local n; n=$(awk '$2 != 0 {c++} END {print c + 0}' "$OUT/sup-exits.log" 2>/dev/null)
+  [ "${n:-0}" -gt 0 ] || return 1
+  if [ "$CRASHED" = 0 ]; then
+    CRASHED=1; CRASH_T=$(($(awk 'NR==1{print $1}' "$OUT/sup-exits.log") - RUN_EPOCH0))
+    local st; st=$(awk 'NR==1{print $2}' "$OUT/sup-exits.log")
+    [ "$st" = 137 ] || { RUN_NOTES="$RUN_NOTES;daemon exited with status $st instead of SIGKILL"; RUN_STATUS=fail; }
+  fi
+  DLOG=$(cat "$ST/daemon.log.path")
+  return 0
+}
+GC_PID=""
+stop_gc_loop() { [ -n "$GC_PID" ] && { kill "$GC_PID" 2>/dev/null; wait "$GC_PID" 2>/dev/null; GC_PID=""; }; return 0; }
+# dev_kill_daemon: kill -9 of the serving daemon (that is the test); the monotonic time before the signal is KILL_NS
+dev_kill_daemon() {
+  local pid; pid=$(cat "$ST/daemon.pid" 2>/dev/null) || return 1
+  KILL_NS=$(python3 -I -c 'import time; print(time.monotonic_ns())')
+  kill -KILL "$pid" 2>/dev/null
+}
+# dev_wait_recovered OLDLOG SECS: the restarted daemon logs "volume recovered at start" (0), "not recovered" (2), or neither (1)
+dev_wait_recovered() {
+  local old=$1 n=$(($2 * 10)) cur
+  while [ "$n" -gt 0 ]; do
+    cur=$(cat "$ST/daemon.log.path" 2>/dev/null)
+    if [ -n "$cur" ] && [ "$cur" != "$old" ]; then
+      grep -q 'volume recovered at start' "$cur" 2>/dev/null && { DLOG=$cur; return 0; }
+      grep -q 'not recovered at start' "$cur" 2>/dev/null && { DLOG=$cur; return 2; }
+    fi
+    sleep 0.1; n=$((n - 1))
+  done
+  return 1
+}
+
+# ---- volume steps (tolerant of a crash in the middle: the supervisor restarts the daemon, the step is repeated) -----
+vol_exists() { lx volume list --json 2>/dev/null | jq -e --arg n "$1" '.[] | select(.name==$n)' >/dev/null; }
+vol_uuid() { lx volume list --json 2>/dev/null | jq -r --arg n "$1" '.[] | select(.name==$n) | .uuid'; }
+has_backend() { lx backend ls "$1" 2>/dev/null | grep -q '^main '; }
+# dev_create VOL GIB CHUNK
+dev_create() {
+  local t
+  for t in 1 2 3; do vol_exists "$1" && break; mkvol "$1" $(($2 * GIB)) "$3" integrity; wait_ping 90; done
+  vol_exists "$1" || return 1
+  VUUID=$(vol_uuid "$1")
+}
+# dev_add_backend VOL URL: backend add (detached or live), repeated after a crash; then the cache cap
+dev_add_backend() {
+  local t
+  for t in 1 2 3; do has_backend "$1" && break; lx_logged "add-$t" backend add "$1" "$2" --yes --accept-warnings; wait_ping 90; done
+  has_backend "$1" || return 1
+  [ -z "${CACHE_MAX:-}" ] || lx_logged "space-$1" space "$1" --cache-max "$CACHE_MAX"
+}
+# dev_attach VOL: attach with QUEUES queues; after a crash the own lease is taken back (--reclaim)
+dev_attach() {
+  local t extra=""
+  CUR_DEV=""
+  for t in 1 2 3; do
+    # shellcheck disable=SC2086
+    lx_logged "attach-$t" attach "$1" --queues "$QUEUES" $extra && { CUR_DEV=$(dev_of "$1"); [ -b "$CUR_DEV" ] && break; }
+    wait_ping 90
+    CUR_DEV=$(dev_of "$1"); [ -b "${CUR_DEV:-/nonexistent}" ] && break
+    has_backend "$1" && extra="--reclaim"
+  done
+  [ -b "${CUR_DEV:-/nonexistent}" ] || return 1
+  register_id "${CUR_DEV#/dev/ublkb}"
+}
+# dev_wait_warm VOL SECS: the index warm-up has ended and the remote half is armed (a detach before that leaves the lease to expire)
+dev_wait_warm() {
+  local i st
+  for i in $(seq 1 "$2"); do
+    st=$(status_json "$1" 2>/dev/null)
+    case "$(jq -r '.backend.warm.phase // empty' <<< "$st")" in
+      complete|done) [ "$(jq -r '.backend.remote_gc.armed // false' <<< "$st")" = true ] && return 0 ;;
+    esac
+    sleep 1
+  done
+  return 1
+}
+# dev_detach_release VOL: a detach that must release the lease; after a live add the lease is left to expire, so the own
+# lease is taken back and the detach repeated (docs/reference/attach-matrix.md, "After a live backend add")
+dev_detach_release() {
+  local t out
+  for t in 1 2 3; do
+    lx_logged "detach-$t" detach "$1" --release; DETACH_RC=$?
+    out=$(cat "$OUT/lx.$_cn.detach-$t.txt" 2>/dev/null)
+    [ "$DETACH_RC" = 0 ] && { DETACH_OUT=$out; return 0; }
+    DETACH_OUT=$out
+    case "$out" in *"left to expire"*|*left_to_expire*) ;; *) return "$DETACH_RC" ;; esac
+    lx_logged "reattach-$t" attach "$1" --queues "$QUEUES" --reclaim || return 1
+    CUR_DEV=$(dev_of "$1")
+  done
+  return "$DETACH_RC"
+}
+# dev_bucket_fsck VOL TAG: `fsck --deep --bucket` of the volume's prefix; 0 clean, or only the allowed warning codes
+dev_bucket_fsck() {
+  local out="$OUT/raw/bfsck-$2.json" rc bad
+  ( export LUNIX_S3_FSCK_ACCESS_KEY_ID=$DEV_ACCESS LUNIX_S3_FSCK_SECRET_ACCESS_KEY=$DEV_SECRET
+    lx fsck "$1" --dir "$VOLS" --deep --json --bucket "s3://$LUNIX_S3_TEST_BUCKET/$BPREFIX?$FSCK_BUCKET_Q" --volume "$VUUID" > "$out" 2> "$out.err" ); rc=$?
+  BFSCK_RC=$rc
+  case $rc in
+    0) return 0 ;;
+    1)
+      bad=$(jq -r --arg ok " $ORPHAN_CODES " '[.findings[] | select(.severity != "note") | select(($ok | contains(" " + .code + " ")) | not) | .code] | unique | join(",")' "$out" 2>/dev/null)
+      [ -z "$bad" ] && return 0
+      echo "bucket fsck $2: warnings other than the allowed ones: $bad" >&2; return 1 ;;
+    *) return 1 ;;
+  esac
+}
+# dev_tree_sha DIR OUT: sha256 of every regular file under DIR (sorted by name)
+dev_tree_sha() { ( cd "$1" && find . -type f -print0 | sort -z | xargs -0 -r sha256sum ) > "$2"; }
+mono_ns() { python3 -I -c 'import time; print(time.monotonic_ns())'; }
+
+# ---- the load: fio + two acknowledged-fsync writers + heartbeat (crashlib wl_start) + the prefix-writer ------------
+# dev_load_start LABEL FS RUNTIME_S FIO_SIZE SEED
+dev_load_start() {
+  wl_start "$1" "$2" "$3" "$4" 4
+  python3 -I "$_dl_here/prefixwriter.py" "$MNT/prefix.dat" "$WL_DIR/pw.ack" --interval-ms 100 --seed "$5" > "$WL_DIR/pw.out" 2>&1 &
+  PW_PID=$!
+}
+# dev_load_finish FS: stop the prefix-writer (between two records) and fio, then wl_finish (umount, guest fsck, remount,
+# acknowledged fsyncs, umount). Sets the WL_* verdicts of crashlib.
+dev_load_finish() {
+  kill -TERM "$PW_PID" 2>/dev/null; wait "$PW_PID" 2>/dev/null; PW_PID=""
+  WL_STOPPED=1; kill -TERM "$FIO_PID" 2>/dev/null
+  wl_finish "$1" 600
+  wl_ok; WL_OKRC=$?   # judged while WL_STOPPED=1: fio ended by the TERM of this script is not a failure (status 124)
+  WL_STOPPED=0
+}
+# dev_prefix_check SEED: every record the writer was told is durable is there, in order, no hole (needs $MNT mounted)
+dev_prefix_check() {
+  python3 -I "$_dl_here/verify_prefix.py" "$MNT/prefix.dat" "$WL_DIR/pw.ack" --seed "$1" --cut-ns "$(mono_ns)" --slack-ns 0 > "$WL_DIR/prefix.out" 2> "$WL_DIR/prefix.err"
+}
+
+# ---- pure checks of the cells (the self-test, tests/exit2/selftest.sh, runs them) ---------------------------------------
+# x4_bound CMAX HEADROOM JOURNAL: the largest store the sampler accepts
+x4_bound() { echo $(($1 + $2 + $3 + (1 << 30))); }
+# x4_store_ok SAMPLES BOUND: SAMPLES (one byte count a line) has samples, at least one above zero, and none above BOUND
+x4_store_ok() {
+  [ -s "$1" ] || { echo "x4_store_ok: no samples" >&2; return 1; }
+  awk -v b="$2" '$1 > m {m = $1} END {if (m <= 0) exit 2; exit !(m <= b)}' "$1"
+}
+# x4_trace_csv IOPSLOG... : fio per-I/O logs (time ms, value, ddir, bs, offset, ...) as `t_ns,op,offset,len` sorted by time
+x4_trace_csv() {
+  python3 -I - "$@" <<'PY'
+import sys
+rows = []
+for path in sys.argv[1:]:
+    for line in open(path):
+        f = [x.strip() for x in line.split(",")]
+        if len(f) < 5 or not f[0].isdigit():
+            continue
+        t, d, bs, off = int(f[0]), int(f[2]), int(f[3]), int(f[4])
+        if d in (0, 1) and bs > 0:
+            rows.append((t * 1_000_000, "R" if d == 0 else "W", off, bs))
+rows.sort(key=lambda r: r[0])
+print("t_ns,op,offset,len")
+for t, op, off, ln in rows:
+    print("%d,%s,%d,%d" % (t, op, off, ln))
+PY
+}
+
+# hitset_check WANT EXECUTED: both files hold sorted point names, one a line; 0 when equal and not empty, else the
+# difference is printed (the sweep asserts the executed hit set equals the registered phase 2 points minus the exemptions)
+hitset_check() {
+  [ -s "$1" ] || { echo "hitset_check: nothing is wanted (an empty set proves nothing)" >&2; return 2; }
+  if cmp -s "$1" "$2"; then return 0; fi
+  echo "missing: $(comm -23 "$1" "$2" | tr '\n' ' ') extra: $(comm -13 "$1" "$2" | tr '\n' ' ')" >&2; return 1
+}
+
+# ex RC LABEL...: lib.sh `expect` with the status first, so that a command substitution in the label cannot change it
+# (`expect "a $(b)" $?` sees the status of b, not of the test before it)
+ex() { local rc=$1; shift; expect "$*" "$rc"; }
