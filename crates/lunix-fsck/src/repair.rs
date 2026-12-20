@@ -506,7 +506,7 @@ fn previous_root_resolves(
         .min();
     match bad {
         Some(x) => Err(format!("{}: {}", x.code, x.message)),
-        None if !f.walk.as_ref().is_some_and(|w| w.tip_complete) => {
+        None if !f.walk.as_ref().is_some_and(|w| w.fully_walked()) => {
             Err("the walk did not complete".to_owned())
         }
         None => match into_swept {
@@ -738,7 +738,7 @@ fn delete_orphans(
         );
         return false;
     }
-    let walked = facts.walk.as_ref().is_some_and(|w| w.tip_complete);
+    let walked = facts.walk.as_ref().is_some_and(|w| w.fully_walked());
     if facts.tip.is_none() || !facts.chain_ok || !walked || !facts.index_ok {
         refuse(
             sink,

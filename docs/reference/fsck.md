@@ -57,6 +57,17 @@ dry run is not reported and `gc_liveness` skips the segments that are not on dis
 reads the disk's footers; GC of such a volume runs against the bucket, see `--bucket`). A
 damaged sidecar is as good as none (it is untrusted disk). Nothing in `cache/` is written.
 
+Map packs are not segments: a cache volume never holds all of them (import fetches none, an offline
+reconcile leaves them, and the cache tier reads `map/<pack>` from the bucket on demand). So a map
+node whose pack is not on the disk of a cache-role volume is `map_pack_remote` (warning, once per
+pack), not `map_node_missing`; run `--bucket` to check the pack. The walk does not descend below that
+node and counts the skipped subtrees. A pack that is on the disk and fails its own checks stays
+`map_node_missing` (error), and so does an absent pack on a store-role volume. What the skipped
+subtrees would have told is not claimed: the chunk ratios are not reported, the GC checks and `--delete-orphans`, `--repair --gc`
+and `--truncate-tip` see an incomplete walk, and `index_extra` / `index_stale` skip the index entries
+that hint at a segment fsck holds no container for. Every error in a subtree that was walked is still
+reported. The "not covered" list states the number of skipped subtrees and packs.
+
 ## A bucket: `--bucket`
 
 ```
@@ -227,7 +238,7 @@ the extent bytes (the footers still verify).
 | `fork` | error | the chain has another commit than the one the rollback floor recorded |
 | `floor_window` | note | commits between the rollback floor and GC's retained set are kept as chain links only (ADR-31): authenticated and linked, what they name is not checked |
 | `fork_unverifiable` | error | a link between the tip and the rollback floor is missing or does not authenticate |
-| `map_node_missing` | error | a map node's pack is missing or failed its own checks |
+| `map_node_missing` | error | a map node's pack is missing (a store-role volume) or failed its own checks (any role) |
 | `map_node_loc` | error | a map child's location is not an extent of its pack |
 | `map_node_auth` | error | a map node extent does not authenticate |
 | `map_node_corrupt` | error | a map node extent is structurally invalid |
@@ -264,6 +275,7 @@ the extent bytes (the footers still verify).
 | `journal_file` | warning | a file in journal/ has an unusable name or header |
 | `plain_notice` | note | a plain volume detects corruption only: no check can find a writer who recomputed the checksums |
 | `missing_local` | warning | a cache-role volume's retained map names a segment that is not on disk and has neither a footer sidecar nor an inventory entry (the bucket may still hold it; run fsck --bucket) |
+| `map_pack_remote` | warning | a cache-role volume's retained map names a map pack that is not on disk (a cache volume faults map packs in from the bucket); the subtree below it was not walked (run fsck --bucket) |
 | `epoch_below_pin` | error | the chain's newest epoch is below pins.max_epoch: an older chain than this host has already attached |
 | `bucket_missing_object` | error | a segment, map pack or index run a retained root names is not in the bucket (bucket_live_race, a warning, only when the owner's GC explains it: see a live volume) |
 | `bucket_size_mismatch` | error | a bucket object is shorter than the extent (offset + overhead + length) a retained root names in it |

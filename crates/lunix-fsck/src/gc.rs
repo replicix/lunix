@@ -246,7 +246,13 @@ fn pending(
 
 /// The checks GC's figures depend on passed far enough to compare them.
 fn ready(f: &Facts) -> bool {
-    f.tip.is_some() && f.chain_ok && f.index_ok && f.ratios.is_some()
+    // `ratios` is known for a complete tip walk; subtrees skipped under any
+    // root (cache role) would make the recount and the mark disagree.
+    f.tip.is_some()
+        && f.chain_ok
+        && f.index_ok
+        && f.ratios.is_some()
+        && f.walk.as_ref().is_some_and(|w| w.skipped_subtrees == 0)
 }
 
 fn params(ctx: &GcContext<'_>) -> GcParams {
@@ -670,7 +676,7 @@ fn repair(ctx: &GcContext<'_>, out: &mut Vec<Finding>) {
     if f.tip.is_none() || !f.chain_ok {
         return refuse(out, "the retained chain does not verify");
     }
-    if f.ratios.is_none() {
+    if f.ratios.is_none() || !f.walk.as_ref().is_some_and(|w| w.skipped_subtrees == 0) {
         return refuse(out, "the walk of the tip's map did not complete");
     }
     if f.pins_rejected {

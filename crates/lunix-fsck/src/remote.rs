@@ -177,11 +177,15 @@ pub(crate) fn apply(s: &Session, sink: &mut Sink, facts: &mut Facts) -> Applied 
 /// `index_extra` and `index_stale` as `indexcheck::compare` counts them, for
 /// the entries of segments that are on disk or have a footer stand-in. An
 /// entry whose hint names a segment in `skip` (absent with no footer to check
-/// it against) is not judged: the segment is in the bucket.
+/// it against) is not judged: the segment is in the bucket. With `unwalked`
+/// (map subtrees were skipped) the walk cannot say which segments are evicted,
+/// so an entry that hints at a segment fsck holds no container for is not
+/// judged either.
 pub(crate) fn index_residual(
     view: &IndexView,
     facts: &Facts,
     skip: &HashSet<ObjId>,
+    unwalked: bool,
     sink: &mut Sink,
 ) {
     let mut ids: Vec<ChunkId> = facts
@@ -195,7 +199,7 @@ pub(crate) fn index_residual(
     let (mut stale, mut extra) = (0u64, 0u64);
     let mut first_stale: Option<String> = None;
     let read = view.idx.iter_entries(&mut |e| {
-        if skip.contains(&e.hint.seg) {
+        if skip.contains(&e.hint.seg) || (unwalked && !facts.segments.contains_key(&e.hint.seg)) {
             return;
         }
         let at_hint = facts.segments.get(&e.hint.seg).is_some_and(|c| {
