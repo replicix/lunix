@@ -1873,4 +1873,7 @@ paths = [
   "crates/lunixd/tests/exit2/**",
   "crates/lunixd/Cargo.toml",
   "tools/ci.sh",
+  # Lead grant (run g4): the shared device-cell fsck filter was vacuous (jq
+  # error hidden); exit2 fixes it fail-closed.
+  "tests/exit/lib.sh",
 ]
