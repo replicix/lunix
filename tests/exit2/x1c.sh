@@ -545,15 +545,23 @@ sweep() {
   [ -z "$(comm -13 "$all" "$ex")" ] || { say "FAIL: the exemption file names points that are not registered: $(comm -13 "$all" "$ex" | tr '\n' ' ')"; FAIL=1; return; }
   # counting runs, one per scenario (see x_iter): the same workload with the daemon counting every point. A point is swept in
   # the first scenario whose counting run reached it, at the middle hit of that run.
-  local scn n_c=0
+  # COUNTS_REUSE=1: the counts of an earlier invocation of this run (kept under $LUNIX_SPIKE_DIR/x1c-counts) stand in for the
+  # counting runs, so that the sweep can be split over invocations (POINTS_FROM/POINTS_TO) without counting again
+  local scn n_c=0 cdir="$LUNIX_SPIKE_DIR/x1c-counts"
   for scn in $SCENARIOS; do
     n_c=$((n_c + 1)); SCN=$scn
+    if [ "${COUNTS_REUSE:-0}" = 1 ]; then
+      [ -s "$cdir/counts.$scn" ] || { say "FAIL: COUNTS_REUSE=1 but there are no counts of $scn"; FAIL=1; return; }
+      cp "$cdir/counts.$scn" "$OUT/counts.$scn"; say "- counts of $scn reused: $(awk '$2 > 0' "$OUT/counts.$scn" | wc -l) reached of $(wc -l < "$OUT/counts.$scn")"
+      continue
+    fi
     say ""; say "## counting run ($scn)"
     x_iter "count-$scn" ext4 65536 count "$OUT/counts.$scn" $((SEED_BASE + 900 + n_c)) 0 0
     SCN=normal
     [ "$X_FAIL" = 0 ] || { say "FAIL: a counting run failed"; return; }
     [ -s "$OUT/counts.$scn" ] || { say "FAIL: the counting run $scn wrote no counts (the daemon writes them at its clean exit)"; FAIL=1; return; }
     say "- counted points ($scn): $(awk '$2 > 0' "$OUT/counts.$scn" | wc -l) reached of $(wc -l < "$OUT/counts.$scn")"
+    mkdir -p "$cdir"; cp "$OUT/counts.$scn" "$cdir/counts.$scn"
   done
   [ "$PART" = count ] && { for scn in $SCENARIOS; do echo "== $scn"; awk '$2 > 0' "$OUT/counts.$scn"; done; return; }
   : > "$OUT/executed.txt"; : > "$OUT/unreached.txt"
@@ -593,6 +601,9 @@ sweep() {
     [ "$I_STATUS" = unreached ] && echo "$p" >> "$OUT/unreached.txt"
     [ "$X_STOP" = 1 ] && break
   done
+  # the executed and the unreached points of this invocation (a split sweep is judged over the union of its invocations)
+  say ""; say "EXECUTED-BEGIN"; sort -u "$OUT/executed.txt" | tee -a "$R"; say "EXECUTED-END"
+  say "UNREACHED-BEGIN"; sort -u "$OUT/unreached.txt" | tee -a "$R"; say "UNREACHED-END"
   # the hit set: executed == phase 2 minus the exemption set (a full sweep only)
   if [ -z "${POINTS:-}${POINTS_FROM:-}${POINTS_TO:-}" ] && [ "$X_STOP" = 0 ]; then
     sort -u "$OUT/executed.txt" > "$OUT/executed.s"
