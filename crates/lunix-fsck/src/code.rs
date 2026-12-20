@@ -179,6 +179,8 @@ codes! {
     // Cache role and bucket (M15).
     /// A sealed segment of a cache-role volume is neither on disk nor known as evicted.
     MISSING_LOCAL = "missing_local", Warning, "a cache-role volume's retained map names a segment that is not on disk and has neither a footer sidecar nor an inventory entry (the bucket may still hold it; run fsck --bucket)";
+    /// A map pack of a cache-role volume is not on disk.
+    MAP_PACK_REMOTE = "map_pack_remote", Warning, "a cache-role volume's retained map names a map pack that is not on disk (a cache volume faults map packs in from the bucket); the subtree below it was not walked (run fsck --bucket)";
     /// `pins.max_epoch` is above the chain's epoch.
     EPOCH_BELOW_PIN = "epoch_below_pin", Error, "the chain's newest epoch is below pins.max_epoch: an older chain than this host has already attached";
     /// An object the chain names is not in the bucket.

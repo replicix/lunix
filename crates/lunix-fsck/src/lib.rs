@@ -190,9 +190,17 @@ fn run_checks(s: &session::Session, opts: &Options, sink: &mut Sink) -> Facts {
     mapwalk::walk(s, sink, &mut facts);
     let cache = remote::apply(s, sink, &mut facts);
     resolve::run(s, view.as_ref(), sink, &mut facts);
-    resolve::orphans(sink, &facts);
+    // "Nothing references it" is a statement about the whole map: a subtree
+    // that was not walked may reference any container, so no orphan is judged.
+    match facts.walk.as_ref().map(|w| w.skipped_subtrees) {
+        Some(n) if n > 0 => facts.uncovered.push(format!(
+            "orphans are not judged: {n} map subtrees were not walked (a container that nothing walked references may be referenced below them; do not delete files by hand)"
+        )),
+        _ => resolve::orphans(sink, &facts),
+    }
     if let Some(v) = &view {
-        if cache.without_footer.is_empty() {
+        let unwalked = facts.walk.as_ref().is_some_and(|w| w.skipped_subtrees > 0);
+        if cache.without_footer.is_empty() && !unwalked {
             indexcheck::compare(v, &facts, sink);
         } else {
             // Entries that hint at a segment evicted without a footer cannot
@@ -204,10 +212,12 @@ fn run_checks(s: &session::Session, opts: &Options, sink: &mut Sink) -> Facts {
                     sink.push(f);
                 }
             }
-            remote::index_residual(v, &facts, &cache.without_footer, sink);
-            facts.uncovered.push(
-                "cache role: index entries that hint at a segment evicted without a footer are not judged".to_owned(),
-            );
+            remote::index_residual(v, &facts, &cache.without_footer, unwalked, sink);
+            if !cache.without_footer.is_empty() {
+                facts.uncovered.push(
+                    "cache role: index entries that hint at a segment evicted without a footer are not judged".to_owned(),
+                );
+            }
         }
     }
     journal::check(s, sink, &mut facts);

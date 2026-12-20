@@ -5,11 +5,12 @@
 //! shapes are checked against the descriptor and the commit's size. The walk
 //! is streaming: only the entries it finds are kept, for the resolution step.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::File;
 use std::os::unix::fs::FileExt;
 
 use lunix_format::commit::{Commit, MapRoot};
+use lunix_format::local::Tier;
 use lunix_format::node::{
     empty_hashes, levels_for, Entry, Interior, Leaf, LeafParams, NodeLoc, MAX_NODE_EXTENT_LEN,
 };
@@ -45,6 +46,27 @@ pub(crate) struct WalkOut {
     pub(crate) tip_complete: bool,
     /// Packs the walks reached.
     pub(crate) used_packs: HashSet<ObjId>,
+    /// Subtrees not walked because their pack is not on a cache-role volume's
+    /// disk (it faults in from the bucket), in any root's walk.
+    pub(crate) skipped_subtrees: u64,
+}
+
+impl WalkOut {
+    /// Every retained root was walked to its leaves: nothing was skipped, so
+    /// "no retained root references it" is a statement a check may make.
+    pub(crate) fn fully_walked(&self) -> bool {
+        self.tip_complete && self.skipped_subtrees == 0
+    }
+}
+
+/// What a cache-role walk left out, shared by the walks of all roots.
+#[derive(Default)]
+struct Skipped {
+    /// The cache role: an absent pack is expected, not an error.
+    cache_role: bool,
+    /// Keys of the skipped nodes (a node shared by two roots counts once).
+    nodes: HashSet<([u8; 32], u64, u32)>,
+    packs: BTreeSet<ObjId>,
 }
 
 /// Pack descriptors kept open at once.
@@ -62,6 +84,9 @@ struct Walker<'a> {
     chunks: u64,
     visited: &'a mut HashSet<([u8; 32], u64, u32)>,
     skip_visited: bool,
+    skipped: &'a mut Skipped,
+    /// A subtree of this walk was skipped (cache role).
+    skipped_here: bool,
     entries: Vec<EntryRec>,
     buf: Vec<u8>,
     body: Vec<u8>,
@@ -79,6 +104,10 @@ pub(crate) fn walk(s: &Session, sink: &mut Sink, facts: &mut Facts) {
     let mut visited: HashSet<([u8; 32], u64, u32)> = HashSet::new();
     let mut out = WalkOut::default();
     let mut nodes = 0u64;
+    let mut skipped = Skipped {
+        cache_role: facts.json.as_ref().is_some_and(|j| j.tier == Tier::Cache),
+        ..Skipped::default()
+    };
     // The tip first and whole, so its entry list is complete; the other
     // retained roots then skip every subtree already walked.
     let mut roots: Vec<(MapRoot, u64, bool)> = vec![(tip.full.map_root, tip.full.size, true)];
@@ -97,7 +126,15 @@ pub(crate) fn walk(s: &Session, sink: &mut Sink, facts: &mut Facts) {
         }
     }
     for (root, size, is_tip) in roots {
-        let mut w = Walker::new(s, &facts.packs, sink, &mut nodes, &mut visited, !is_tip);
+        let mut w = Walker::new(
+            s,
+            &facts.packs,
+            sink,
+            &mut nodes,
+            &mut visited,
+            &mut skipped,
+            !is_tip,
+        );
         let Some(()) = w.setup(size) else {
             if is_tip {
                 out.tip_complete = false;
@@ -106,12 +143,13 @@ pub(crate) fn walk(s: &Session, sink: &mut Sink, facts: &mut Facts) {
         };
         w.walk_root(&root);
         let failed = w.failed;
+        let skipped_here = w.skipped_here;
         let chunks = w.chunks;
         let entries = std::mem::take(&mut w.entries);
         if is_tip {
             out.tip_entries = entries;
             out.tip_chunks = chunks;
-            out.tip_complete = !failed;
+            out.tip_complete = !failed && !skipped_here;
         } else {
             out.other_entries.extend(entries);
         }
@@ -121,6 +159,14 @@ pub(crate) fn walk(s: &Session, sink: &mut Sink, facts: &mut Facts) {
         .filter_map(|(_, p, _)| ObjId::from_raw(*p).ok())
         .collect();
     facts.stats.map_nodes += nodes;
+    out.skipped_subtrees = u64::try_from(skipped.nodes.len()).unwrap_or(u64::MAX);
+    if out.skipped_subtrees > 0 {
+        facts.uncovered.push(format!(
+            "cache role: {} map subtrees in {} map packs that are not on disk were not walked (their packs fault in from the bucket: run fsck --bucket); the chunk ratios, the references below them, the GC checks and the index entries that hint at a segment not on disk are not judged",
+            out.skipped_subtrees,
+            skipped.packs.len()
+        ));
+    }
     facts.walk = Some(out);
 }
 
@@ -131,6 +177,7 @@ impl<'a> Walker<'a> {
         sink: &'a mut Sink,
         nodes: &'a mut u64,
         visited: &'a mut HashSet<([u8; 32], u64, u32)>,
+        skipped: &'a mut Skipped,
         skip_visited: bool,
     ) -> Self {
         let fanout = s.desc.map_fanout;
@@ -150,6 +197,8 @@ impl<'a> Walker<'a> {
             chunks: 0,
             visited,
             skip_visited,
+            skipped,
+            skipped_here: false,
             entries: Vec::new(),
             buf: Vec::new(),
             body: Vec::new(),
@@ -259,6 +308,20 @@ impl<'a> Walker<'a> {
             |f: Finding| f.with_range(u64::from(loc.off), u64::from(loc.off) + u64::from(loc.len));
         let ovh = self.s.ovh();
         match self.packs.get(&loc.pack) {
+            None if self.skipped.cache_role => {
+                // A cache volume holds no map pack by design: import fetches
+                // none and `TieredPacks` faults them in. Nothing below this
+                // node is read, so no figure over the map may claim it.
+                self.skipped_here = true;
+                if self.skipped.nodes.insert(key) && self.skipped.packs.insert(loc.pack) {
+                    self.sink.push(Finding::new(
+                        code::MAP_PACK_REMOTE,
+                        &obj,
+                        "a retained map names this pack; it is not on this cache-role volume's disk, so the subtree below it was not walked (run fsck --bucket to check it)",
+                    ));
+                }
+                return;
+            }
             None => {
                 self.fail(Finding::new(
                     code::MAP_NODE_MISSING,
