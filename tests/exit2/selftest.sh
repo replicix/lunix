@@ -135,6 +135,70 @@ for mode in wedged fail term noclean; do
   grep -q 'left: nothing' "$TD/out/selfclean.log"; ck "trap path ($mode): nothing is left" $?
 done
 
+# a restarted daemon that did not recover the volume: the cell attaches it again with --reclaim before any I/O
+for mode in recovered notrec notrec_fail plainwait; do
+  RD="$T/rec-$mode"; mkdir -p "$RD"
+  res=$(bash "$here/fakes/recovercell.sh" "$mode" "$RD" 2>/dev/null | tail -1)
+  case "$mode" in
+    recovered) want="rc=0 dev=no" ;;
+    notrec) want="rc=2 dev=yes" ;;
+    notrec_fail) want="rc=3 dev=no" ;;
+    plainwait) want="rc=2 dev=no" ;;
+  esac
+  [ "$res" = "$want" ]; ck "restart path ($mode): $want (got $res)" $?
+  case "$mode" in
+    notrec) grep -q '^attach v --queues 2 --reclaim$' "$RD/cli.log"; ck "restart path (notrec): attach --reclaim with the queue count" $? ;;
+    recovered) ! grep -q '^attach ' "$RD/cli.log" 2>/dev/null; ck "restart path (recovered): no attach" $? ;;
+  esac
+done
+# (plainwait is the negative control: the plain wait of the old harness returns 2 and leaves the volume without a device,
+# the state in which every I/O to the ublk device blocked)
+
+# a guarded step that does not return: W9 is recorded, the volume is attached again (or the daemon stopped and the devices
+# deleted) and the cell exits with 9 through the self-clean; a quick step passes
+for mode in guard guardforce guardok; do
+  TD="$T/guard-$mode"; mkdir -p "$TD"
+  bash "$here/fakes/trapcell.sh" "$mode" "$TD" > "$TD/stdout" 2> "$TD/stderr"; trc=$?
+  read -r sp dp < "$TD/pids" 2>/dev/null
+  if [ "$mode" = guardok ]; then
+    [ "$trc" = 0 ] && [ ! -e "$TD/out/w9.flag" ]; ck "guard (quick step): no W9, exit 0 (got $trc)" $?
+    continue
+  fi
+  [ "$trc" = 9 ]; ck "guard ($mode): the cell exits with 9 (got $trc)" $?
+  ! grep -q 'NOT REACHED' "$TD/stdout"; ck "guard ($mode): the cell did not go on after W9" $?
+  [ -s "$TD/out/w9.flag" ] && grep -q 'W9' "$TD/out/WEDGED"; ck "guard ($mode): W9 flag and WEDGED marker written" $?
+  grep -q '"cell":"w9/x1c-pN-fake"' "$TD/out/results.jsonl" 2>/dev/null; ck "guard ($mode): W9 recorded for the point" $?
+  [ -n "${dp:-}" ] && ! kill -0 "$dp" 2>/dev/null && [ -n "${sp:-}" ] && ! kill -0 "$sp" 2>/dev/null; ck "guard ($mode): daemon and supervisor are gone" $?
+  [ ! -e "$TD/stuck" ]; ck "guard ($mode): the stuck step was released" $?
+  grep -q 'left: nothing' "$TD/out/selfclean.log"; ck "guard ($mode): nothing is left" $?
+  case "$mode" in
+    guard) grep -q '^attach v --queues 2 --reclaim$' "$TD/cli.log"; ck "guard (guard): the volume was attached again with --reclaim" $? ;;
+    guardforce) grep -q '^delete: daemon gone$' "$TD/cli.log"; ck "guard (guardforce): the devices were deleted only after the daemon stopped" $? ;;
+  esac
+done
+
+# the local fsck: warnings of the allowed set pass (map_pack_remote among them), any error finding fails, so does a warning
+# outside the set or a report that cannot be read; an injected error code turns it red
+ORPHAN_CODES="orphan crash_leftover leftover bucket_orphan"
+mkreport() { printf '{"findings":[%s]}\n' "$1" > "$T/fsck.json"; }
+okw=$(dev_local_fsck_allowed)
+mkreport '{"code":"map_pack_remote","severity":"warning"},{"code":"orphan","severity":"warning"},{"code":"x","severity":"note"}'
+[ -z "$(dev_fsck_bad "$T/fsck.json" "$okw")" ]; ck "local fsck: map_pack_remote, an orphan warning and a note are green" $?
+mkreport '{"code":"map_pack_remote","severity":"warning"},{"code":"map_node_missing","severity":"error"}'
+[ "$(dev_fsck_bad "$T/fsck.json" "$okw")" = map_node_missing ]; ck "local fsck: an injected error code is red (the negative control)" $?
+mkreport '{"code":"map_pack_remote","severity":"error"}'
+[ "$(dev_fsck_bad "$T/fsck.json" "$okw")" = map_pack_remote ]; ck "local fsck: an error finding fails even with an allowed code" $?
+mkreport '{"code":"segment_unreferenced","severity":"warning"}'
+[ "$(dev_fsck_bad "$T/fsck.json" "$okw")" = segment_unreferenced ]; ck "local fsck: a warning outside the set is red" $?
+printf 'not json' > "$T/fsck.json"; [ "$(dev_fsck_bad "$T/fsck.json" "$okw")" = unreadable ]; ck "local fsck: an unreadable report is red" $?
+# through lunix_fsck itself (a fake fsck binary: exit 1 and a report)
+printf '#!/bin/bash\ncat "$FAKE_FSCK_JSON"; exit "${FAKE_FSCK_RC:-1}"\n' > "$T/fakefsck.sh"; chmod +x "$T/fakefsck.sh"
+lf() { ( OUT="$T/fsckout"; mkdir -p "$OUT/raw"; CUR_MODE=integrity; LUNIX="$here/fakes/fakelunix.sh"; SOCK=x
+         export FAKE_LOG="$T/fsck-cli.log" FAKE_DEV="$T/nodev" LUNIX_FSCK="$T/fakefsck.sh" FAKE_FSCK_JSON="$T/fsck2.json"; lunix_fsck v "$1" ) 2>/dev/null; }
+printf '{"findings":[{"code":"map_pack_remote","severity":"warning"}]}\n' > "$T/fsck2.json"; lf t1; ck "lunix_fsck: exit 1 with map_pack_remote only is green" $?
+printf '{"findings":[{"code":"map_pack_remote","severity":"warning"},{"code":"map_node_missing","severity":"error"}]}\n' > "$T/fsck2.json"; lf t2; nck "lunix_fsck: exit 1 with an injected error code is red" $?
+FAKE_FSCK_RC=2 lf t3; nck "lunix_fsck: exit 2 is red" $?
+
 # the condemned-list writer of the doctored restarts: crc32c check value, envelope length and checksum
 python3 -I "$here/condemned.py" --selftest > "$T/cond.out"; [ "$(cat "$T/cond.out")" = ok ]; ck "condemned.py: crc32c check value and envelope" $?
 python3 -I "$here/condemned.py" "$T/cond.bin" 00000200000000ee 4096; [ "$(wc -c < "$T/cond.bin")" = 49 ]; ck "condemned.py: a one-entry list is 49 bytes" $?

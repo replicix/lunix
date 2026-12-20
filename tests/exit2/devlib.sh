@@ -43,10 +43,11 @@ ${DEV_CFG_EXTRA:-}"
   FSCK_BUCKET_Q="endpoint=$LUNIX_S3_TEST_ENDPOINT&region=$LUNIX_S3_TEST_REGION&path_style=1&allow_http=1"
   request_counts_reset
 }
-dev_services_down() { trap - EXIT INT TERM; gate_down; minio_down; }
+dev_services_down() { trap - EXIT INT TERM HUP; gate_down; minio_down; }
 # The traps of a cell: EXIT runs dev_exit (every way out of the script: the end, `exit`, wedged, a failed step, the script cap).
 # INT and TERM turn into an exit, so the cleanup runs once and the script does not go on after a signal.
-dev_install_traps() { trap dev_exit EXIT; trap 'exit 130' INT; trap 'exit 143' TERM; }
+# HUP too: a dropped ssh session ends the cell through the cleanup, not around it.
+dev_install_traps() { trap dev_exit EXIT; trap 'exit 130' INT; trap 'exit 143' TERM; trap 'exit 129' HUP; }
 # dev_selfclean: a cell never leaves a volume, a mount, a device or a daemon behind, on any exit path (success, failure,
 # WEDGED/STOP, TERM of the script cap or of remote.sh). Order: the load of the cell (its own PIDs only), the mount, the
 # volumes detached with the lunix CLI (--no-wait), the supervisor stopped (sup.stop) and the daemon sent TERM (its exact PID
@@ -63,10 +64,15 @@ dev_selfclean() {
     declare -F stop_provoke >/dev/null && stop_provoke
     declare -F x4_samplers_stop >/dev/null && x4_samplers_stop
     chain_tip_sampler_stop 2>/dev/null
-    for p in "${PW_PID:-}" "${HB_PID:-}" "${S1_PID:-}" "${S2_PID:-}"; do [ -n "$p" ] && kill -TERM "$p" 2>/dev/null; done
+    for p in "${PW_PID:-}" "${HB_PID:-}" "${S1_PID:-}" "${S2_PID:-}" "${TICK_PID:-}"; do [ -n "$p" ] && kill -TERM "$p" 2>/dev/null; done
     stop_fio
+    # a volume the restarted daemon did not recover has a device that answers nothing (I/O to it blocks in D state): take
+    # it back with --reclaim first, so that the umount below can finish
+    if [ -n "${SUPPID:-}" ] && kill -0 "$SUPPID" 2>/dev/null && dev_have_devs; then
+      if wait_ping 30; then dev_reattach_unattached; else echo "selfclean: the daemon did not answer within 30 s"; fi
+    fi
     if [ -n "${MNT:-}" ] && mountpoint -q "$MNT" 2>/dev/null; then
-      timeout -k 10 120 umount "$MNT" || { echo "selfclean: umount of the cell's mount failed"; DEV_LEFT="$DEV_LEFT mount"; }
+      dev_bg_wait 120 umount "$MNT" || echo "selfclean: umount of the cell's mount did not end (rc $?); the devices are deleted below"
     fi
     if [ -n "${SUPPID:-}" ] && kill -0 "$SUPPID" 2>/dev/null; then
       # a supervisor in its restart gap: wait for the daemon, then detach every volume that still has a device
@@ -74,10 +80,7 @@ dev_selfclean() {
         for n in $(LX_TIMEOUT=60 lx volume list --json 2>/dev/null | jq -r '.[] | select(.device != null) | .name'); do
           echo "selfclean: detach $n"; LX_TIMEOUT=60 lx detach "$n" --no-wait
         done
-        for i in $(seq 1 1200); do
-          n=0; for d in $(grep -o '/dev/ublkb[0-9]*' "$CREATED_DEVICES" 2>/dev/null | sort -u); do [ -b "$d" ] && n=$((n + 1)); done
-          [ "$n" = 0 ] && break; sleep 0.1
-        done
+        for i in $(seq 1 1200); do dev_have_devs || break; sleep 0.1; done
       else
         echo "selfclean: the daemon did not answer within 30 s"
       fi
@@ -86,22 +89,72 @@ dev_selfclean() {
     stop_lunixd || DEV_LEFT="$DEV_LEFT daemon"
     if [ -s "$ST/daemon.pid" ] && kill -0 "$(cat "$ST/daemon.pid")" 2>/dev/null; then DEV_LEFT="$DEV_LEFT daemon"; fi
     if ! echo "$DEV_LEFT" | grep -q daemon; then
-      for d in $(grep -o '/dev/ublkb[0-9]*' "$CREATED_DEVICES" 2>/dev/null | sort -u); do
-        [ -b "$d" ] || continue
-        echo "selfclean: deleting $d (its daemon is gone)"
-        timeout -k 5 75 "$TESTD" del --id "${d#/dev/ublkb}" --force || echo "selfclean: delete of $d failed"
-        [ -b "$d" ] && DEV_LEFT="$DEV_LEFT $d"
-      done
+      dev_delete_devices
+      # a mount that was stuck on a device that is gone now
+      if [ -n "${MNT:-}" ] && mountpoint -q "$MNT" 2>/dev/null; then
+        dev_bg_wait 60 umount -l "$MNT" || echo "selfclean: umount -l failed (rc $?)"
+        mountpoint -q "$MNT" 2>/dev/null && DEV_LEFT="$DEV_LEFT mount"
+      fi
     else
       for d in $(grep -o '/dev/ublkb[0-9]*' "$CREATED_DEVICES" 2>/dev/null | sort -u); do [ -b "$d" ] && DEV_LEFT="$DEV_LEFT $d"; done
     fi
+    # the cell's own load processes must not stay in D state
+    for p in "${PW_PID:-}" "${HB_PID:-}" "${S1_PID:-}" "${S2_PID:-}" "${TICK_PID:-}" "${FIO_PID:-}"; do
+      [ -n "$p" ] || continue
+      for i in $(seq 1 100); do kill -0 "$p" 2>/dev/null || break; sleep 0.1; done
+      if kill -0 "$p" 2>/dev/null; then echo "selfclean: process $p is still alive ($(awk '{print $3}' "/proc/$p/stat" 2>/dev/null))"; DEV_LEFT="$DEV_LEFT pid:$p"; fi
+    done
     echo "selfclean: end, left:${DEV_LEFT:- nothing}"
   } >> "$log" 2>&1
   return 0
 }
+# dev_have_devs: a device recorded for this cell still exists (the self-test replaces it)
+dev_have_devs() { local d; for d in $(grep -o '/dev/ublkb[0-9]*' "$CREATED_DEVICES" 2>/dev/null | sort -u); do [ -b "$d" ] && return 0; done; return 1; }
+# dev_delete_devices: every recorded device whose daemon is gone is deleted with the test daemon's `del --force` (it ends the
+# I/O that waits on it); each delete is bounded and waited apart, so that a delete that hangs does not hold the cell
+dev_delete_devices() {
+  local d
+  for d in $(grep -o '/dev/ublkb[0-9]*' "$CREATED_DEVICES" 2>/dev/null | sort -u); do
+    [ -b "$d" ] || continue
+    echo "selfclean: deleting $d (its daemon is gone)"
+    dev_bg_wait 90 "$TESTD" del --id "${d#/dev/ublkb}" --force || echo "selfclean: delete of $d failed (rc $?)"
+    [ -b "$d" ] && DEV_LEFT="$DEV_LEFT $d"
+  done
+  return 0
+}
+# dev_bg_wait SECS CMD...: CMD runs apart and is waited for at most SECS (a process in D state cannot be killed, so `timeout`
+# would wait for it forever); the status of CMD when it ended, 124 when it did not (it is left running, TERM sent)
+dev_bg_wait() {
+  local secs=$1 pid i; shift
+  "$@" </dev/null & pid=$!
+  for i in $(seq 1 $((secs * 10))); do kill -0 "$pid" 2>/dev/null || break; sleep 0.1; done
+  if kill -0 "$pid" 2>/dev/null; then kill -TERM "$pid" 2>/dev/null; return 124; fi
+  wait "$pid"
+}
+# dev_reattach VOL: take the volume's own device back after a restart that did not recover it (`attach --reclaim`, as the log
+# line "volume not recovered at start; attach it" says); 0 when the volume has a device again. Bounded: three tries.
+dev_reattach() {
+  local vol=$1 t
+  wait_ping 90 || return 1
+  for t in 1 2 3; do
+    # shellcheck disable=SC2086
+    LX_TIMEOUT=300 lx_logged "reclaim-$t" attach "$vol" --queues "$QUEUES" --reclaim ${DEV_ATTACH_EXTRA:-} && [ -n "$(dev_of "$vol")" ] && { CUR_DEV=$(dev_of "$vol"); return 0; }
+    sleep 2
+  done
+  return 1
+}
+# dev_reattach_unattached: every volume of the daemon without a device is reattached (a cell has one volume)
+dev_reattach_unattached() {
+  local n
+  for n in $(LX_TIMEOUT=60 lx volume list --json 2>/dev/null | jq -r '.[] | select(.device == null) | .name'); do
+    echo "reattach: $n has no device while a device of this cell exists: attach --reclaim"
+    if dev_reattach "$n"; then echo "reattach: $n attached again"; else echo "reattach: $n could not be attached"; fi
+  done
+}
 dev_exit() {
   local rc=$?
-  trap 'DEV_SIGNALED=1' INT TERM; trap - EXIT
+  trap 'DEV_SIGNALED=1' INT TERM HUP; trap - EXIT
+  [ ! -e "${OUT:-/nonexistent}/w9.flag" ] || rc=9   # a W9 step ends the cell with 9 whatever the exit status was
   dev_selfclean
   # the library teardown (it leaves a WEDGED run alone) and its own removal of the volumes and keys only when nothing is left
   [ -n "$DEV_LEFT" ] || teardown >> "$OUT/teardown.log" 2>&1
@@ -197,6 +250,78 @@ dev_wait_recovered() {
   return 1
 }
 
+# dev_recover VOL OLDLOG SECS: dev_wait_recovered, and when the restarted daemon did not recover the volume (status 2; after a
+# crash in a live backend add, "a backend add is past its flip: the open needs its lease") the volume is attached again with
+# --reclaim before anything touches the device (docs/reference/attach-matrix.md, "After a live backend add"). Returns the
+# status of the wait (0 recovered, 1 no answer, 2 not recovered, attached again), 3 when the attach failed too. The verdict on
+# a status 2 stays with the caller: only the crash of a live add is expected to end there.
+dev_recover() {
+  local vol=$1 rc
+  dev_wait_recovered "$2" "$3"; rc=$?
+  if [ "$rc" = 2 ]; then
+    echo "- the volume was not recovered at start: attach --reclaim" | tee -a "$R"
+    if dev_reattach "$vol"; then RUN_NOTES="$RUN_NOTES;not recovered at start, attached again with --reclaim"
+    else RUN_NOTES="$RUN_NOTES;not recovered at start and the attach --reclaim failed"; rc=3; fi
+  fi
+  return $rc
+}
+
+# ---- bounded steps on the guest file system and the device -------------------------------------------------------------
+# Every step that touches the mounted guest file system or the ublk device (mkfs, mount, umount, the guest fsck, the load's
+# finish, the tree hash, the prefix check, a fio run on the device) runs under dev_guard: when the daemon is gone or the volume
+# is not recovered, I/O to the device blocks in D state and `timeout` cannot end it. The guard's watchdog (a process apart)
+# declares W9 at the bound: it writes $OUT/w9.flag, takes the volume back with `attach --reclaim` when the daemon is up and the
+# volume has no device, and, if the step is still stuck DEV_UNSTICK_GRACE s later (default 60), stops its own daemon (TERM of
+# the exact PID) and deletes the recorded devices with `del --force`, which ends the blocked I/O. When the step has returned,
+# the cell records W9 for its point and exits with 9, through the self-clean. Nothing is retried.
+GUARD_N=0
+dev_guard() { # LABEL SECS CMD...
+  local label=$1 secs=$2 wd rc g parent=$$; shift 2
+  GUARD_N=$((GUARD_N + 1)); g="$OUT/guard.$BASHPID.$GUARD_N.done"; rm -f "$g"
+  ( local i; for i in $(seq 1 "$secs"); do [ -e "$g" ] && exit 0; kill -0 "$parent" 2>/dev/null || exit 0; sleep 1; done; [ -e "$g" ] || dev_unstick "$label" "$secs" "$g" ) </dev/null >/dev/null 2>&1 &
+  wd=$!
+  "$@"; rc=$?
+  : > "$g"; wait "$wd" 2>/dev/null
+  if [ -e "$OUT/w9.flag" ]; then
+    rec "w9/${BPREFIX:-cell}" fail step="$label" bound_s="$secs" 2>/dev/null
+    say "- W9: the step '$label' ran past its bound of $secs s (point ${BPREFIX:-?}); the cell stops here and cleans up (no retry)"
+    wedged "W9: step '$label' of ${BPREFIX:-the cell} ran past $secs s"
+  fi
+  return $rc
+}
+dev_unstick() { # LABEL SECS DONEFILE: runs in the watchdog of dev_guard
+  local label=$1 secs=$2 g=$3 i dp
+  echo "W9: step '$label' alive past ${secs} s at $(date -u +%FT%TZ)" >> "$OUT/w9.flag"
+  {
+    echo "unstick: step '$label' is still running after $secs s"
+    if dev_have_devs && wait_ping 10; then dev_reattach_unattached; fi
+    for i in $(seq 1 "${DEV_UNSTICK_GRACE:-60}"); do [ -e "$g" ] && { echo "unstick: the step ended"; return 0; }; sleep 1; done
+    echo "unstick: still stuck: the daemon is stopped (TERM, exact PID) and the devices are deleted"
+    touch "$ST/sup.stop"
+    dp=$(cat "$ST/daemon.pid" 2>/dev/null)
+    [ -n "$dp" ] && kill -0 "$dp" 2>/dev/null && kill -TERM "$dp" 2>/dev/null
+    for i in $(seq 1 300); do { [ -n "$dp" ] && kill -0 "$dp" 2>/dev/null; } || break; sleep 0.1; done
+    if [ -n "$dp" ] && kill -0 "$dp" 2>/dev/null; then echo "unstick: the daemon $dp did not stop within 30 s (not killed)"; return 0; fi
+    DEV_LEFT=""; dev_delete_devices
+    for i in $(seq 1 "${DEV_UNSTICK_GRACE:-60}"); do [ -e "$g" ] && { echo "unstick: the step ended after the delete"; return 0; }; sleep 1; done
+    echo "unstick: the step is still alive"
+  } >> "$OUT/selfclean.log" 2>&1
+}
+dev_wrap() { # FUNCTION SECS: the function keeps its name and runs under dev_guard (once)
+  declare -F "_dl_orig_$1" >/dev/null && return 0
+  declare -F "$1" >/dev/null || return 0   # not sourced (the self-test sources this file without tests/exit/lib.sh)
+  eval "_dl_orig_$(declare -f "$1")"
+  eval "$1() { dev_guard $1 \${GUARD_$1_S:-$2} _dl_orig_$1 \"\$@\"; }"
+}
+dev_wrap mkfs_fs 900; dev_wrap mount_fs 180; dev_wrap umount_fs 240; dev_wrap guest_fsck 1200; dev_wrap wl_finish 2400
+dev_wrap dev_tree_sha 900; dev_wrap dev_prefix_check 300
+dev_wrap wl_start 180   # rm of the files of the last load on the fresh mount
+# fio on the device (x4): its own bound (run time + grace) plus a margin
+if declare -F fio_run >/dev/null && ! declare -F _dl_orig_fio_run >/dev/null; then
+  eval "_dl_orig_$(declare -f fio_run)"
+  fio_run() { dev_guard fio_run $(($2 + ${FIO_GRACE:-900} + 120)) _dl_orig_fio_run "$@"; }
+fi
+
 # ---- volume steps (tolerant of a crash in the middle: the supervisor restarts the daemon, the step is repeated) -----
 vol_exists() { lx volume list --json 2>/dev/null | jq -e --arg n "$1" '.[] | select(.name==$n)' >/dev/null; }
 vol_uuid() { lx volume list --json 2>/dev/null | jq -r --arg n "$1" '.[] | select(.name==$n) | .uuid'; }
@@ -272,6 +397,41 @@ dev_detach_release() {
   done
   return "$DETACH_RC"
 }
+# dev_fsck_bad JSON ALLOWED: the codes in a fsck report that fail a cell (comma list, empty = none): every finding of severity
+# error whatever its code, every warning whose code is not in the space-separated ALLOWED; notes pass. A report that cannot be
+# read fails ("unreadable"). (tests/exit/lib.sh lunix_fsck had `$ok | contains(" " + .code + " ")`, where .code is read from $ok: jq
+# failed, 2>/dev/null hid it and every exit 1 passed; this filter was proven red with an injected error code by the self-test.)
+dev_fsck_bad() {
+  local out
+  out=$(jq -er --arg ok " $2 " '[.findings[] | select(.severity != "note") | select(.severity == "error" or ((.code as $c | $ok | contains(" " + $c + " ")) | not)) | .code] | unique | join(",")' "$1" 2>/dev/null) || { echo unreadable; return 0; }
+  echo "$out"
+}
+# The warnings the local `fsck --deep` of a cache-role volume may report: the orphan class and map_pack_remote (a cache volume
+# keeps the map packs of cold subtrees in the bucket, the fsck warns once per pack and does not judge what it skipped).
+dev_local_fsck_allowed() { echo "${ORPHAN_CODES:-orphan crash_leftover leftover bucket_orphan} map_pack_remote"; }
+# lunix_fsck NAME TAG: overrides tests/exit/lib.sh: offline `fsck --deep` of a detached volume; 0 when clean (exit 0) or exit 1
+# with no error finding and only warnings of dev_local_fsck_allowed. Any other exit status fails.
+lunix_fsck() {
+  local name=$1 tag=$2; shift 2
+  local d out="$OUT/raw/fsck-$tag.json" rc bad
+  d=$(vol_dir "$name")
+  if [ -n "${LUNIX_FSCK:-}" ]; then
+    # shellcheck disable=SC2046
+    "$LUNIX_FSCK" --deep --json $(key_opts "$CUR_MODE") "$@" "$d" > "$out" 2> "$out.err"; rc=$?
+  else
+    # shellcheck disable=SC2046
+    lx fsck "$name" --dir "$VOLS" --deep --json $(key_opts "$CUR_MODE") "$@" > "$out" 2> "$out.err"; rc=$?
+  fi
+  FSCK_RC=$rc
+  case $rc in
+    0) return 0 ;;
+    1)
+      bad=$(dev_fsck_bad "$out" "$(dev_local_fsck_allowed)")
+      [ -z "$bad" ] && return 0
+      echo "fsck $tag: findings other than the allowed warnings: $bad" >&2; return 1 ;;
+    *) return 1 ;;
+  esac
+}
 # dev_bucket_fsck VOL TAG: `fsck --deep --bucket` of the volume's prefix; 0 clean, or only the allowed warning codes
 dev_bucket_fsck() {
   local out="$OUT/raw/bfsck-$2.json" rc bad
@@ -281,9 +441,9 @@ dev_bucket_fsck() {
   case $rc in
     0) return 0 ;;
     1)
-      bad=$(jq -r --arg ok " $ORPHAN_CODES " '[.findings[] | select(.severity != "note") | select(($ok | contains(" " + .code + " ")) | not) | .code] | unique | join(",")' "$out" 2>/dev/null)
+      bad=$(dev_fsck_bad "$out" "$ORPHAN_CODES")
       [ -z "$bad" ] && return 0
-      echo "bucket fsck $2: warnings other than the allowed ones: $bad" >&2; return 1 ;;
+      echo "bucket fsck $2: findings other than the allowed warnings: $bad" >&2; return 1 ;;
     *) return 1 ;;
   esac
 }

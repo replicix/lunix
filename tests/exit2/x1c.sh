@@ -19,6 +19,9 @@
 #   xfs       iterations 31-40 on xfs (the same)
 #   smoke     one ext4 iteration of 15 s (never the gate)
 #   count     the counting runs only (print the hit counts, change nothing else)
+#   hitset    no root, no daemon: the executed points of the sweep slices kept under $LUNIX_SPIKE_DIR/x1c-counts (one file per
+#             slice, written by each sweep invocation) are united and asserted equal to the registered phase 2 points minus the
+#             exemption set (the sweep run in slices POINTS_FROM/POINTS_TO is judged here); the sets are printed
 #
 #   tools/remote.sh -m exit2 root bash -c 'LUNIX_BIN_DIR=<bin> LUNIX_SPIKE_DIR=<scratch> exec bash tests/exit2/x1c.sh PART'
 #
@@ -26,7 +29,7 @@
 # smoke only), POINTS_FROM/POINTS_TO or POINTS="a b" (sweep slices), STOP_ON_FAIL (default 1).
 # Timeouts (LUNIX_ROOT_TIMEOUT of remote.sh): sweep 21600, the others 14400; the script's own cap is 300 s below.
 here="$(cd "$(dirname "$0")" && pwd)"
-PART=${1:?usage: x1c.sh sweep|ext4a|ext4b|xfs|smoke|count}
+PART=${1:?usage: x1c.sh sweep|ext4a|ext4b|xfs|smoke|count|hitset}
 case "$PART" in sweep) : "${SCRIPT_CAP:=21000}" ;; *) : "${SCRIPT_CAP:=14000}" ;; esac
 export SCRIPT_CAP
 : "${VOL_GIB:=8}" "${QUEUES:=2}" "${COMMIT_INTERVAL_MS:=2000}" "${SEED_BASE:=1700}" "${STOP_ON_FAIL:=1}" "${MKFS_GIB:=12}"
@@ -38,6 +41,21 @@ export COMMIT_INTERVAL_MS MKFS_GIB
 case "$PART" in sweep|count) DEV_CFG_EXTRA="gc_remote_grace_ms = $SWEEP_GRACE_MS" ;; *) DEV_CFG_EXTRA="" ;; esac
 export DEV_CFG_EXTRA
 . "$here/../exit/lib.sh"; . "$here/../exit/crashlib.sh"; . "$here/lib2.sh"; . "$here/devlib.sh"
+if [ "$PART" = hitset ]; then
+  : "${LUNIX_SPIKE_DIR:?LUNIX_SPIKE_DIR is not set}"
+  cdir="$LUNIX_SPIKE_DIR/x1c-counts"; hs_fail=0
+  [ -s "$cdir/want.txt" ] || { echo "FAIL hitset: no want.txt (no sweep ran)"; exit 1; }
+  ls "$cdir"/executed.* > /dev/null 2>&1 || { echo "FAIL hitset: no executed.* file (no sweep slice ran)"; exit 1; }
+  echo "## hit set over the union of the sweep slices"
+  for f in "$cdir"/executed.*; do echo "- slice ${f##*/executed.}: $(wc -l < "$f") executed"; done
+  sort -u "$cdir"/executed.* > "$cdir/executed-union.txt"
+  echo "- registered phase 2 points minus the exemption set: $(wc -l < "$cdir/want.txt"); executed (union): $(wc -l < "$cdir/executed-union.txt")"
+  if hitset_check "$cdir/want.txt" "$cdir/executed-union.txt"; then echo "- PASS the executed hit set (union of the slices) equals the registered points minus the exemption set"
+  else echo "- FAIL the executed hit set differs from the registered points minus the exemption set"; hs_fail=1; fi
+  [ "$(wc -l < "$cdir/executed-union.txt")" = "$(wc -l < "$cdir/want.txt")" ] || { echo "- FAIL count: $(wc -l < "$cdir/executed-union.txt") executed of $(wc -l < "$cdir/want.txt")"; hs_fail=1; }
+  echo "EXECUTED-UNION-BEGIN"; cat "$cdir/executed-union.txt"; echo "EXECUTED-UNION-END"
+  echo "hitset FAIL=$hs_fail"; exit "$hs_fail"
+fi
 : "${LUNIX_BIN_DIR:?LUNIX_BIN_DIR is not set}"
 export LUNIXD="$LUNIX_BIN_DIR/lunixd-cp"
 dev_prepare "x1c-$PART" "$QUEUES"
@@ -145,7 +163,9 @@ x_iter() {
     crash_seen && { old=$DLOG; RUN_NOTES="$RUN_NOTES;crash in the live add"; }
     wait_ping 90
     if [ "$CRASHED" = 1 ]; then
-      dev_wait_recovered "" 180; rc=$?; [ "$rc" = 0 ] || { I_NOTES="$I_NOTES;no recovery after the add crash ($rc)"; I_STATUS=fail; }
+      # a crash past the flip of the add leaves the volume not recovered at start (status 2): dev_recover attaches it again with
+      # --reclaim before anything touches the device (the harness never leaves it to block)
+      dev_recover "$vol" "" 180; rc=$?; [ "$rc" = 0 ] || [ "$rc" = 2 ] || { I_NOTES="$I_NOTES;no recovery after the add crash ($rc)"; I_STATUS=fail; }
     fi
     dev_add_backend "$vol" "$url" || { I_NOTES="$I_NOTES;backend add after the crash failed"; I_STATUS=fail; }
   fi
@@ -169,13 +189,13 @@ x_iter() {
   case "$kind" in
     recover_point|recover_count)
       local rstart=$SECONDS
-      dev_wait_recovered "$old" 180; rc=$?
+      dev_recover "$vol" "$old" 180; rc=$?
       [ "$rc" = 0 ] || { I_NOTES="$I_NOTES;recovery after the kill: rc $rc"; I_STATUS=fail; }
       while [ $((SECONDS - rstart)) -lt "$wl" ]; do
         sleep 0.5
         if [ "$kind" = recover_point ] && [ "$(crashes_seen)" -ge 2 ] && [ -z "$postdl" ]; then
           say "- the recovery start crashed at the point"
-          dev_wait_recovered "" 180; rc=$?
+          dev_recover "$vol" "" 180; rc=$?
           [ "$rc" = 0 ] || { I_NOTES="$I_NOTES;recovery after the point: rc $rc"; I_STATUS=fail; }
           postdl=$((SECONDS + POST_SECS))
         fi
@@ -188,7 +208,7 @@ x_iter() {
       wl_alive || I_NOTES="$I_NOTES;load ended before the kill"
       old=$(cat "$ST/daemon.log.path"); dev_kill_daemon
       sleep 1; crash_seen
-      dev_wait_recovered "$old" 180; rc=$?
+      dev_recover "$vol" "$old" 180; rc=$?
       [ "$rc" = 0 ] || { I_NOTES="$I_NOTES;recovery after the kill: rc $rc"; I_STATUS=fail; }
       postdl=$((SECONDS + POST_SECS)) ;;
     point)
@@ -197,8 +217,8 @@ x_iter() {
         if [ -z "$postdl" ] && crash_seen; then
           postdl=$((SECONDS + POST_SECS)); old=$(cat "$ST/daemon.log.path")
           say "- crashed after ${CRASH_T}s"
-          dev_wait_recovered "" 180; rc=$?
-          [ "$rc" = 0 ] || [ "$late" = 1 ] || { I_NOTES="$I_NOTES;recovery after the crash point: rc $rc"; I_STATUS=fail; }
+          dev_recover "$vol" "" 180; rc=$?
+          [ "$rc" = 0 ] || { [ "$late" = 1 ] && [ "$rc" != 3 ]; } || { I_NOTES="$I_NOTES;recovery after the crash point: rc $rc"; I_STATUS=fail; }
           [ "$rc" = 0 ] || { has_backend "$vol" || [ "$late" != 1 ] || dev_add_backend "$vol" "$url"; }
         fi
         [ -n "$postdl" ] && [ "$SECONDS" -ge "$postdl" ] && break
@@ -269,7 +289,8 @@ x_iter() {
 #           EPOCH control commit only above the local tip, nothing local above it: the online adopt (reconcile.after_adopt)
 # After it: the files are those the bucket holds (compared bit for bit with the tree hashed at the last detach), the guest
 # fsck, `lunix fsck --deep` and the bucket fsck are clean.
-x_doc_write() { # TAG MIB: files of random bytes on the mount, synced
+x_doc_write() { dev_guard x_doc_write 300 x_doc_write_ "$@"; }
+x_doc_write_() { # TAG MIB: files of random bytes on the mount, synced
   local i
   for i in 1 2 3 4; do dd if=/dev/urandom of="$MNT/$1-$i.dat" bs=1M count="$2" conv=fsync 2>/dev/null || return 1; done
   sync; return 0
@@ -365,7 +386,7 @@ x_doctor() {
     # reason to run (a new tip), so cuts go on until the marker stays away and no repair is queued (X1-A: "no repair is
     # pending"); a detach in the middle of it is not durable
     ( while :; do dd if=/dev/urandom of="$MNT/tick.dat" bs=64k count=2 conv=fsync 2>/dev/null; sleep 5; done ) </dev/null >/dev/null 2>&1 &
-    tick=$!
+    tick=$!; TICK_PID=$tick
     while [ $((SECONDS - w0)) -lt "${DOCTOR_WAIT_S:-480}" ]; do
       if [ -e "$vdir/state/gc/lost" ]; then seen=1; quiet=0
       else
@@ -377,12 +398,12 @@ x_doctor() {
       timeout -k 5 120 "$LUNIX" --socket "$SOCK" gc "$vol" --bucket-compare >> "$OUT/compare.log" 2>&1
       sleep 5
     done
-    kill "$tick" 2>/dev/null; wait "$tick" 2>/dev/null
+    kill "$tick" 2>/dev/null; wait "$tick" 2>/dev/null; TICK_PID=""
     [ "$back" = 1 ]; ex $? "${mode}: the removed object is back / nothing was removed (waited $((SECONDS - w0)) s)" || { I_STATUS=fail; I_NOTES="$I_NOTES;the removed object was not repaired"; }
     [ "$quiet" -ge 4 ]; ex $? "${mode}: the marker stays away and no repair is queued (marker seen $seen)" || { I_STATUS=fail; I_NOTES="$I_NOTES;the collector did not settle"; }
     [ "$mode" != lost ] || [ "$seen" = 1 ]; ex $? "${mode}: the lost-list marker was written" || { I_STATUS=fail; I_NOTES="$I_NOTES;no lost-list marker"; }
     # the tick file is not part of the tree compared below
-    rm -f "$MNT/tick.dat"; sync; dev_tree_sha "$MNT" "$OUT/raw/sha-$label-got.txt"; umount_fs "$MNT"
+    rm -f "$MNT/tick.dat"; dev_guard sync 300 sync; dev_tree_sha "$MNT" "$OUT/raw/sha-$label-got.txt"; umount_fs "$MNT"
     cmp -s "$expect_sha" "$OUT/raw/sha-$label-got.txt" && [ -s "$expect_sha" ] || { I_STATUS=fail; I_NOTES="$I_NOTES;the files differ from the tree of the last detach"; }
     guest_fsck "$fs" "$CUR_DEV"; WL_FSCK_RC=$?
     [ "$WL_FSCK_RC" = 0 ] || { I_STATUS=fail; I_NOTES="$I_NOTES;guest fsck $WL_FSCK_RC"; }
@@ -391,15 +412,7 @@ x_doctor() {
     [ "$DREL_RC" = 0 ] || { I_STATUS=fail; I_NOTES="$I_NOTES;detach --release exit $DREL_RC"; }
     for _ in $(seq 1 100); do [ -b "$CUR_DEV" ] || break; sleep 0.1; done
     lunix_fsck "$vol" "$label"; LFSCK_RC=$?
-    if [ "$LFSCK_RC" != 0 ]; then
-      # FINDING (reported, not hidden): after an offline reconcile the local `fsck --deep` finds the newest FULL's map packs
-      # missing locally (map_node_missing) although the guest fsck, the files and `fsck --bucket --deep` are clean. Any other
-      # finding, or any other mode, is a failure.
-      local codes; codes=$(jq -r '[.findings[] | select(.severity == "error") | .code] | unique | join(",")' "$OUT/raw/fsck-$label.json" 2>/dev/null)
-      if [ "$mode" = stale ] && [ "$codes" = map_node_missing ]; then
-        I_NOTES="$I_NOTES;FINDING: local fsck --deep after the offline reconcile: map_node_missing (exit $FSCK_RC)"; X_FINDINGS=$((X_FINDINGS + 1))
-      else I_STATUS=fail; I_NOTES="$I_NOTES;lunix fsck --deep (exit $FSCK_RC, $codes)"; fi
-    fi
+    [ "$LFSCK_RC" = 0 ] || { I_STATUS=fail; I_NOTES="$I_NOTES;lunix fsck --deep (exit $FSCK_RC, $(dev_fsck_bad "$OUT/raw/fsck-$label.json" "$(dev_local_fsck_allowed)"))"; }
     dev_bucket_fsck "$vol" "$label"; BF_RC=$?
     [ "$BF_RC" = 0 ] || { I_STATUS=fail; I_NOTES="$I_NOTES;fsck --bucket --deep (exit $BFSCK_RC)"; }
   fi
@@ -449,8 +462,8 @@ x_import_check() {
   cmp -s "$sha_pre" "$OUT/raw/sha-$label-imp.txt" || { I_NOTES="$I_NOTES;the imported files differ from the detached ones"; rc=1; }
   [ -s "$sha_pre" ] || { I_NOTES="$I_NOTES;no files were hashed"; rc=1; }
   dev_prefix_check "$seed" || { I_NOTES="$I_NOTES;prefix check after the import"; rc=1; }
-  python3 -I "$ROOTDIR/fsyncer.py" verify "$MNT/fs1.dat" "$WL_DIR/ack1" > "$WL_DIR/imp-fs1.out" 2>&1 || { I_NOTES="$I_NOTES;fsyncer 1 after the import"; rc=1; }
-  python3 -I "$ROOTDIR/fsyncer.py" verify "$MNT/fs2.dat" "$WL_DIR/ack2" > "$WL_DIR/imp-fs2.out" 2>&1 || { I_NOTES="$I_NOTES;fsyncer 2 after the import"; rc=1; }
+  dev_guard fsyncer-verify 600 python3 -I "$ROOTDIR/fsyncer.py" verify "$MNT/fs1.dat" "$WL_DIR/ack1" > "$WL_DIR/imp-fs1.out" 2>&1 || { I_NOTES="$I_NOTES;fsyncer 1 after the import"; rc=1; }
+  dev_guard fsyncer-verify 600 python3 -I "$ROOTDIR/fsyncer.py" verify "$MNT/fs2.dat" "$WL_DIR/ack2" > "$WL_DIR/imp-fs2.out" 2>&1 || { I_NOTES="$I_NOTES;fsyncer 2 after the import"; rc=1; }
   umount_fs "$MNT"
   dev_wait_warm "$vol" 600 || I_NOTES="$I_NOTES;the imported volume's remote half was not armed 600 s after the attach"
   dev_detach_release "$vol" || { I_NOTES="$I_NOTES;detach of the import exit $DETACH_RC"; rc=1; }
@@ -492,11 +505,10 @@ x_report() { # LABEL KIND ARG FS SEED T0 IO0
   return 0
 }
 SCN=normal; : "${SCENARIOS:=normal late long recover import repair lost mend stale adopt}"; SCENARIOS=${SCENARIOS//,/ }   # a comma list passes through `remote.sh root bash -c`
-X_FINDINGS=0; X_DONE=0; X_PASS=0; X_FAIL=0; X_UNREACHED=0; X_STOP=0
+X_DONE=0; X_PASS=0; X_FAIL=0; X_UNREACHED=0; X_STOP=0
 final() { # the verdict and the record
   local wall=$((SECONDS - T0)) reqs
   say ""; say "## summary ($PART)"
-  [ "$X_FINDINGS" = 0 ] || say "- FINDINGS: $X_FINDINGS iteration(s) with a local fsck --deep map_node_missing after an offline reconcile (see the notes of the records)"
   say "- iterations run: $X_DONE, passed: $X_PASS, failed: $X_FAIL, unreached: $X_UNREACHED, wall ${wall} s"
   say "- requests (gate): $(request_counts | tr -d '\n')"
   say "- disk peak: $(disk_peak) bytes"
@@ -566,6 +578,7 @@ sweep() {
   [ "$PART" = count ] && { for scn in $SCENARIOS; do echo "== $scn"; awk '$2 > 0' "$OUT/counts.$scn"; done; return; }
   : > "$OUT/executed.txt"; : > "$OUT/unreached.txt"
   comm -23 "$all" "$ex" > "$OUT/want.txt"
+  mkdir -p "$cdir"; cp "$OUT/want.txt" "$cdir/want.txt"
   local -a pts; mapfile -t pts < <(sed -n "${POINTS_FROM:-1},${POINTS_TO:-\$}p" "$OUT/want.txt")
   [ -z "${POINTS:-}" ] || mapfile -t pts < <(tr ', ' '\n\n' <<< "$POINTS" | sort)
   local p c f hit n=0 used
@@ -604,6 +617,7 @@ sweep() {
     [ "$X_STOP" = 1 ] && break
   done
   # the executed and the unreached points of this invocation (a split sweep is judged over the union of its invocations)
+  mkdir -p "$cdir"; sort -u "$OUT/executed.txt" > "$cdir/executed.${POINTS_FROM:-1}-${POINTS_TO:-end}${POINTS:+-list}"
   say ""; say "EXECUTED-BEGIN"; sort -u "$OUT/executed.txt" | tee -a "$R"; say "EXECUTED-END"
   say "UNREACHED-BEGIN"; sort -u "$OUT/unreached.txt" | tee -a "$R"; say "UNREACHED-END"
   # the hit set: executed == phase 2 minus the exemption set (a full sweep only)

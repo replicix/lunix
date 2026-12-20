@@ -1,17 +1,22 @@
 #!/bin/bash
 # The trap path of a device cell (selftest.sh): a supervised fake daemon and a fake attached volume, then a way out of the
-# script that is not the normal end. usage: trapcell.sh wedged|fail|term|noclean DIR. DIR/pids names the supervisor and the daemon.
+# script that is not the normal end. usage: trapcell.sh wedged|fail|term|noclean|guard|guardforce|guardok DIR. DIR/pids names the supervisor and the daemon.
 here="$(cd "$(dirname "$0")" && pwd)"
 MODE=$1; D=$2
 export LUNIX_SPIKE_DIR="$D/spike" LUNIX_ROOT_TESTS=1
 mkdir -p "$LUNIX_SPIKE_DIR"
 . "$here/../../exit/lib.sh"; . "$here/../../exit/crashlib.sh"; . "$here/../lib2.sh"; . "$here/../devlib.sh"
 teardown() { :; }; gate_down() { :; }; minio_down() { :; }; cleanup() { :; }
-OUT="$D/out"; ST="$D/st"; SOCK="$ST/ctl.sock"; MNT="$D/mnt"; VOLS="$D/vols"; KEYS="$D/keys"; LUNIX_X2_DIR="$D/x2"
+OUT="$D/out"; R="$D/out/results.md"; RES="$D/out/results.jsonl"; ST="$D/st"; SOCK="$ST/ctl.sock"; MNT="$D/mnt"; VOLS="$D/vols"; KEYS="$D/keys"; LUNIX_X2_DIR="$D/x2"
 mkdir -p "$OUT" "$ST" "$MNT" "$VOLS" "$KEYS" "$LUNIX_X2_DIR"
 export FAKE_DEV="$D/fakedev" FAKE_LOG="$D/cli.log"
 LUNIX="$here/fakelunix.sh"; LUNIXD="$here/fakelunixd.sh"; TESTD="$here/fakelunixd.sh"; DAEMON_CPUS=0
 FIO_PIDS=(); _cn=0; _dn=0; CUR_VOL=v; DPID=""; CRASH_ENV=""
+# the blocked I/O of a device the daemon does not serve: a step that waits while $FAKE_STUCK exists; an `attach --reclaim`
+# of the fake CLI (or the delete of the devices, below) ends it
+FAKE_STUCK="$D/stuck"; export FAKE_STUCK
+dev_have_devs() { [ -e "$FAKE_STUCK" ]; }
+stuck_step() { while [ -e "$FAKE_STUCK" ]; do sleep 0.2; done; }
 [ "$MODE" = noclean ] && dev_selfclean() { DEV_LEFT=""; }   # the negative control: no cleanup on the way out
 dev_install_traps
 start_lunixd
@@ -21,4 +26,16 @@ case "$MODE" in
   wedged|noclean) wedged "simulated wedge" ;;
   fail) exit 1 ;;
   term) kill -TERM $$; sleep 5 ;;
+  guard|guardforce)
+    # a guarded step stuck on a volume without a device: the watchdog declares W9, attaches it again (guard) or, when that does
+    # not help (guardforce), stops the daemon and deletes the devices
+    rm -f "$FAKE_DEV"; : > "$FAKE_STUCK"; DEV_UNSTICK_GRACE=2
+    if [ "$MODE" = guardforce ]; then
+      export FAKE_ATTACH_FAIL=1
+      dev_delete_devices() { if kill -0 "$(cat "$ST/daemon.pid")" 2>/dev/null; then echo "delete: daemon alive" >> "$FAKE_LOG"; else echo "delete: daemon gone" >> "$FAKE_LOG"; fi; rm -f "$FAKE_STUCK"; }
+    fi
+    BPREFIX="x1c-pN-fake"
+    dev_guard stuck 2 stuck_step
+    echo "NOT REACHED: the cell went on after W9" ;;
+  guardok) dev_guard quick 5 true; exit 0 ;;
 esac
