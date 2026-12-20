@@ -506,7 +506,7 @@ fn previous_root_resolves(
         .min();
     match bad {
         Some(x) => Err(format!("{}: {}", x.code, x.message)),
-        None if !f.walk.as_ref().is_some_and(|w| w.tip_complete) => {
+        None if !f.walk.as_ref().is_some_and(|w| w.fully_walked()) => {
             Err("the walk did not complete".to_owned())
         }
         None => match into_swept {
@@ -720,6 +720,17 @@ fn delete_orphans(
     actions: &mut Vec<RepairAction>,
 ) -> bool {
     let what = "--delete-orphans";
+    let skipped = facts.walk.as_ref().map_or(0, |w| w.skipped_subtrees);
+    if skipped > 0 {
+        refuse(
+            sink,
+            what,
+            format!(
+                "{skipped} map subtrees were not walked (their packs are not on this cache-role volume's disk), so nothing can be called an orphan"
+            ),
+        );
+        return false;
+    }
     // What is an orphan is said only from a complete resolution: any error
     // finding (an unresolved entry, a failed walk, a damaged container, ...),
     // a missing index view or a pin that is not understood stops it.
@@ -738,7 +749,7 @@ fn delete_orphans(
         );
         return false;
     }
-    let walked = facts.walk.as_ref().is_some_and(|w| w.tip_complete);
+    let walked = facts.walk.as_ref().is_some_and(|w| w.fully_walked());
     if facts.tip.is_none() || !facts.chain_ok || !walked || !facts.index_ok {
         refuse(
             sink,
