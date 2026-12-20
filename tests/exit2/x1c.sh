@@ -28,9 +28,9 @@ PART=${1:?usage: x1c.sh sweep|ext4a|ext4b|xfs|smoke|count}
 case "$PART" in sweep) : "${SCRIPT_CAP:=21000}" ;; *) : "${SCRIPT_CAP:=14000}" ;; esac
 export SCRIPT_CAP
 : "${VOL_GIB:=8}" "${QUEUES:=2}" "${COMMIT_INTERVAL_MS:=2000}" "${SEED_BASE:=1700}" "${STOP_ON_FAIL:=1}" "${MKFS_GIB:=12}"
-: "${CACHE_MAX:=1G}" "${GC_EVERY_S:=15}" "${WL_SECS:=75}" "${POST_SECS:=20}" "${RUN_CAP_S:=420}"
+: "${CACHE_CAP_MIN:=1G}" "${GC_EVERY_S:=15}" "${WL_SECS:=75}" "${POST_SECS:=20}" "${RUN_CAP_S:=420}"
 : "${WL_LONG:=210}" "${WL_REPAIR:=210}" "${WL_IMPORT:=45}" "${RECOVER_KILL_S:=30}" "${PROVOKE_S:=30}" "${SWEEP_GRACE_MS:=72000}"
-export COMMIT_INTERVAL_MS MKFS_GIB CACHE_MAX
+export COMMIT_INTERVAL_MS MKFS_GIB
 # the sweep and its counting runs use the shortest remote grace the daemon accepts (its floor), so that the delete, repair and
 # lost-list points are reached inside one run; the file system parts keep the default grace
 case "$PART" in sweep|count) DEV_CFG_EXTRA="gc_remote_grace_ms = $SWEEP_GRACE_MS" ;; *) DEV_CFG_EXTRA="" ;; esac
@@ -42,7 +42,7 @@ dev_prepare "x1c-$PART" "$QUEUES"
 disk_sampler_start "$LUNIX_X2_DIR" "$ST" "$VOLS" "$OUT"
 export LUNIX_X2_DISK_PATHS="$LUNIX_X2_DIR $ST $VOLS $OUT"
 T0=$SECONDS
-say "# X1-C part $PART ($(date -u +%FT%TZ), kernel $(uname -r | cut -d- -f1), $(nproc) cpus), $VOL_GIB GiB, $QUEUES queues, journal_max $JOURNAL_MAX, cache_max $CACHE_MAX"
+say "# X1-C part $PART ($(date -u +%FT%TZ), kernel $(uname -r | cut -d- -f1), $(nproc) cpus), $VOL_GIB GiB, $QUEUES queues, journal_max $JOURNAL_MAX, cache cap twice the load (at least $CACHE_CAP_MIN)"
 CMD="bash tests/exit2/x1c.sh $PART (SEED_BASE=$SEED_BASE)"
 IOERR_PAT='I/O error, dev ublkb'
 ioerrs() { dmesg 2>/dev/null | grep -c "$IOERR_PAT"; }
@@ -104,6 +104,12 @@ x_iter() {
     *)
       case "$kind" in point) CRASH_ENV="LUNIX_CRASH_AT=$arg"; planned=1 ;; count) CRASH_ENV="LUNIX_CRASH_COUNT=$arg" ;; esac ;;
   esac
+  # the cache cap fits the load: a load that outruns the cap waits for the evictor (--on-full wait), and the evictor evicts an
+  # uploaded segment only after the remote grace, a stall that aborts the guest journal (seen: 2 GiB of files under 1 GiB).
+  # The 1 GiB load of the other scenarios runs under CACHE_CAP_MIN (the counting runs of g2 passed that way and reach the
+  # evict points); a load of 512 MiB writers (the import scenario and the file system parts) gets twice its size.
+  local fsize=$((256 << 20)) CACHE_MAX; CACHE_MAX=$(numfmt --from=iec "$CACHE_CAP_MIN")
+  [ "$imp" = 1 ] && { fsize=$((512 << 20)); CACHE_MAX=$(dev_cap_for $((fsize * 4)) "$CACHE_MAX"); }
   start_lunixd || wedged "lunixd did not start for $label"
   local step_ok=1
   dev_create "$vol" "$VOL_GIB" "$chunk" || { I_NOTES="$I_NOTES;create failed"; step_ok=0; }
@@ -119,7 +125,6 @@ x_iter() {
     crash_seen; [ "$CRASHED" = 0 ] || I_NOTES="$I_NOTES;crashed in the setup"
     I_STATUS=fail; dev_iter_cleanup "$vol"; x_report "$label" "$kind" "$arg" "$fs" "$seed" "$t0" "$io0"; return
   fi
-  local fsize=$((256 << 20)); [ "$imp" = 1 ] && fsize=$((512 << 20))
   local rt=$((wl + POST_SECS + 240)); [ "$kind" = time ] && rt=$((arg + POST_SECS + 240))
   local start=$SECONDS postdl=""
   if [ "$late" = 1 ]; then

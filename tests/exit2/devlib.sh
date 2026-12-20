@@ -36,7 +36,7 @@ backend.main.env_prefix = \"LUNIX_S3_TEST\"
 ${DEV_CFG_EXTRA:-}"
   ORPHAN_CODES="orphan crash_leftover leftover bucket_orphan"
   harness_init "$name"
-  trap 'dev_exit' EXIT INT TERM
+  dev_install_traps
   BUCKET_DATA="$LUNIX_X2_DIR/minio/minio-data/$LUNIX_S3_TEST_BUCKET"
   # the credentials are for the daemon only: fsck --bucket gets its own copy in a subshell
   DEV_ACCESS="$LUNIX_S3_TEST_ACCESS_KEY_ID"; DEV_SECRET="$LUNIX_S3_TEST_SECRET_ACCESS_KEY"
@@ -44,15 +44,78 @@ ${DEV_CFG_EXTRA:-}"
   request_counts_reset
 }
 dev_services_down() { trap - EXIT INT TERM; gate_down; minio_down; }
+# The traps of a cell: EXIT runs dev_exit (every way out of the script: the end, `exit`, wedged, a failed step, the script cap).
+# INT and TERM turn into an exit, so the cleanup runs once and the script does not go on after a signal.
+dev_install_traps() { trap dev_exit EXIT; trap 'exit 130' INT; trap 'exit 143' TERM; }
+# dev_selfclean: a cell never leaves a volume, a mount, a device or a daemon behind, on any exit path (success, failure,
+# WEDGED/STOP, TERM of the script cap or of remote.sh). Order: the load of the cell (its own PIDs only), the mount, the
+# volumes detached with the lunix CLI (--no-wait), the supervisor stopped (sup.stop) and the daemon sent TERM (its exact PID
+# from $ST/daemon.pid; a stopping daemon is never killed), then any recorded device whose daemon is gone deleted with
+# the test daemon's `del --force`. Every wait is bounded. What could not be cleaned is named in DEV_LEFT (and in
+# $OUT/selfclean.log); nothing is retried another way.
+dev_selfclean() {
+  DEV_LEFT=""
+  [ -n "${ST:-}" ] && [ -n "${OUT:-}" ] && [ -d "$OUT" ] || return 0
+  local log="$OUT/selfclean.log" p i n d
+  {
+    echo "selfclean: begin"
+    stop_gc_loop
+    declare -F stop_provoke >/dev/null && stop_provoke
+    declare -F x4_samplers_stop >/dev/null && x4_samplers_stop
+    chain_tip_sampler_stop 2>/dev/null
+    for p in "${PW_PID:-}" "${HB_PID:-}" "${S1_PID:-}" "${S2_PID:-}"; do [ -n "$p" ] && kill -TERM "$p" 2>/dev/null; done
+    stop_fio
+    if [ -n "${MNT:-}" ] && mountpoint -q "$MNT" 2>/dev/null; then
+      timeout -k 10 120 umount "$MNT" || { echo "selfclean: umount of the cell's mount failed"; DEV_LEFT="$DEV_LEFT mount"; }
+    fi
+    if [ -n "${SUPPID:-}" ] && kill -0 "$SUPPID" 2>/dev/null; then
+      # a supervisor in its restart gap: wait for the daemon, then detach every volume that still has a device
+      if wait_ping 30; then
+        for n in $(LX_TIMEOUT=60 lx volume list --json 2>/dev/null | jq -r '.[] | select(.device != null) | .name'); do
+          echo "selfclean: detach $n"; LX_TIMEOUT=60 lx detach "$n" --no-wait
+        done
+        for i in $(seq 1 1200); do
+          n=0; for d in $(grep -o '/dev/ublkb[0-9]*' "$CREATED_DEVICES" 2>/dev/null | sort -u); do [ -b "$d" ] && n=$((n + 1)); done
+          [ "$n" = 0 ] && break; sleep 0.1
+        done
+      else
+        echo "selfclean: the daemon did not answer within 30 s"
+      fi
+    fi
+    # stop_lunixd: sup.stop, TERM of the exact daemon PID, a bounded wait for the supervisor; never a kill
+    stop_lunixd || DEV_LEFT="$DEV_LEFT daemon"
+    if [ -s "$ST/daemon.pid" ] && kill -0 "$(cat "$ST/daemon.pid")" 2>/dev/null; then DEV_LEFT="$DEV_LEFT daemon"; fi
+    if ! echo "$DEV_LEFT" | grep -q daemon; then
+      for d in $(grep -o '/dev/ublkb[0-9]*' "$CREATED_DEVICES" 2>/dev/null | sort -u); do
+        [ -b "$d" ] || continue
+        echo "selfclean: deleting $d (its daemon is gone)"
+        timeout -k 5 75 "$TESTD" del --id "${d#/dev/ublkb}" --force || echo "selfclean: delete of $d failed"
+        [ -b "$d" ] && DEV_LEFT="$DEV_LEFT $d"
+      done
+    else
+      for d in $(grep -o '/dev/ublkb[0-9]*' "$CREATED_DEVICES" 2>/dev/null | sort -u); do [ -b "$d" ] && DEV_LEFT="$DEV_LEFT $d"; done
+    fi
+    echo "selfclean: end, left:${DEV_LEFT:- nothing}"
+  } >> "$log" 2>&1
+  return 0
+}
 dev_exit() {
-  trap - EXIT INT TERM
-  stop_gc_loop 2>/dev/null
-  teardown >> "$OUT/teardown.log" 2>&1
+  local rc=$?
+  trap 'DEV_SIGNALED=1' INT TERM; trap - EXIT
+  dev_selfclean
+  # the library teardown (it leaves a WEDGED run alone) and its own removal of the volumes and keys only when nothing is left
+  [ -n "$DEV_LEFT" ] || teardown >> "$OUT/teardown.log" 2>&1
   cleanup
   chain_tip_sampler_stop; disk_sampler_stop
   dev_services_down
   [ -n "${DEV_KEEP:-}" ] || { rm -rf "$LUNIX_X2_DIR"; }
+  if [ -n "$DEV_LEFT" ]; then echo "SELFCLEAN-LEFT:$DEV_LEFT (named in $OUT/selfclean.log; nothing else was tried)" >&2; exit 9; fi
+  exit "$rc"
 }
+# dev_cap_for LOADBYTES MINBYTES: the cache cap of a scenario whose load is LOADBYTES: twice the load (the segments of rewrites
+# and the journal's replay come on top), never below MINBYTES. A load that outruns a cap waits for the evictor, and an
+# uploaded segment is evicted only after the remote grace: a stall of minutes aborts the guest journal.
+dev_cap_for() { local c=$(($1 * 2)); [ "$c" -ge "$2" ] || c=$2; echo "$c"; }
 dev_cred_scan() { # fails (1) when a credential value shows in a file under the run's directories
   local f
   for f in "$OUT" "$LUNIX_X2_DIR"; do

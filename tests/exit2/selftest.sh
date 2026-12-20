@@ -111,6 +111,30 @@ printf 'a.b\ne.f\n' > "$T/got"; hitset_check "$T/want" "$T/got" 2>/dev/null; nck
 printf 'a.b\nc.d\ne.f\nx.y\n' > "$T/got"; hitset_check "$T/want" "$T/got" 2>/dev/null; nck "hitset_check: an extra executed point is red" $?
 : > "$T/want"; : > "$T/got"; hitset_check "$T/want" "$T/got" 2>/dev/null; nck "hitset_check: two empty sets are red" $?
 
+# the cache cap of a scenario: twice the load, never below the minimum
+[ "$(dev_cap_for $((2 << 30)) $((1 << 30)))" = $((4 << 30)) ] && [ "$(dev_cap_for $((256 << 20)) $((1 << 30)))" = $((1 << 30)) ]; ck "dev_cap_for: twice the load, at least the minimum" $?
+
+# ---- the trap path: a failed, wedged or terminated cell leaves no daemon, no supervisor, no attached volume --------------
+# (a fake supervised daemon and a fake CLI; the real cells run as root and also unmount and delete devices)
+for mode in wedged fail term noclean; do
+  TD="$T/trap-$mode"; mkdir -p "$TD"
+  bash "$here/fakes/trapcell.sh" "$mode" "$TD" > "$TD/stdout" 2> "$TD/stderr"; trc=$?
+  read -r sp dp < "$TD/pids" 2>/dev/null
+  if [ "$mode" = noclean ]; then
+    # the negative control: without the cleanup the daemon and the supervisor survive, the check below sees them
+    { [ -n "${dp:-}" ] && kill -0 "$dp" 2>/dev/null; }; ck "trap path negative control: the daemon is left alive without the cleanup" $?
+    [ -n "${sp:-}" ] && kill -TERM "$sp" 2>/dev/null; [ -n "${dp:-}" ] && kill -TERM "$dp" 2>/dev/null
+    continue
+  fi
+  case "$mode" in wedged) want=9 ;; fail) want=1 ;; term) want=143 ;; esac
+  [ "$trc" = "$want" ]; ck "trap path ($mode): the cell exits with $want (got $trc)" $?
+  [ -n "${dp:-}" ] && ! kill -0 "$dp" 2>/dev/null; ck "trap path ($mode): the daemon PID is gone" $?
+  [ -n "${sp:-}" ] && ! kill -0 "$sp" 2>/dev/null; ck "trap path ($mode): the supervisor PID is gone" $?
+  [ -e "$TD/st/sup.stop" ]; ck "trap path ($mode): sup.stop was written" $?
+  grep -q '^detach v --no-wait$' "$TD/cli.log" && [ ! -e "$TD/fakedev" ]; ck "trap path ($mode): the volume was detached with --no-wait" $?
+  grep -q 'left: nothing' "$TD/out/selfclean.log"; ck "trap path ($mode): nothing is left" $?
+done
+
 # the exemption file of the sweep: phase 1 points only, every line with the M15 justification and a report file that exists
 grep -v '^#' "$here/x1c-exempt.txt" | awk 'NF && !/^[a-z0-9_.]+ swept as root in M15 \(bench\/phase1\/exit\/[A-Za-z0-9._-]+\.md\)$/' | grep -q .; nck "x1c-exempt.txt: every line carries the M15 justification" $?
 [ -s "$here/../../bench/phase1/exit/crashpoints-table.md" ]; ck "x1c-exempt.txt: the cited M15 report file exists" $?
