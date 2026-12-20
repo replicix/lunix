@@ -221,14 +221,14 @@ dev_add_backend() {
 }
 # dev_attach VOL: attach with QUEUES queues; after a crash the own lease is taken back (--reclaim)
 dev_attach() {
-  local t extra=""
+  local t extra="${DEV_ATTACH_EXTRA:-}"   # e.g. --wait: the lease of a killed daemon's later epoch is waited out (a local copy put back cannot reclaim it)
   CUR_DEV=""
   for t in 1 2 3; do
     # shellcheck disable=SC2086
     lx_logged "attach-$t" attach "$1" --queues "$QUEUES" $extra && { CUR_DEV=$(dev_of "$1"); [ -b "$CUR_DEV" ] && break; }
     wait_ping 90
     CUR_DEV=$(dev_of "$1"); [ -b "${CUR_DEV:-/nonexistent}" ] && break
-    has_backend "$1" && extra="--reclaim"
+    has_backend "$1" && extra="${DEV_ATTACH_EXTRA:-} --reclaim"
   done
   [ -b "${CUR_DEV:-/nonexistent}" ] || return 1
   register_id "${CUR_DEV#/dev/ublkb}"

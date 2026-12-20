@@ -84,10 +84,10 @@ stop_provoke() {
 # Sets I_STATUS (pass, fail, unreached), I_NOTES and the fields of rec.
 x_iter() {
   local label=$1 fs=$2 chunk=$3 kind=$4 arg=$5 seed=$6 imp=$7 late=$8
-  case "${SCN:-normal}" in lost|mend|stale|adopt|aside) x_doctor "$SCN" "$label" "$kind" "$arg" "$seed"; return ;; esac
+  case "${SCN:-normal}" in lost|mend|stale|adopt) x_doctor "$SCN" "$label" "$kind" "$arg" "$seed"; return ;; esac
   local vol=x1c rc ok=0 t0=$SECONDS io0 old planned=0 wl=$WL_SECS want_crashes=0
   case "${SCN:-normal}" in late) late=1 ;; long) wl=$WL_LONG ;; repair) wl=$WL_REPAIR ;; import) wl=$WL_IMPORT ;; esac
-  IMP_ENV=""; IMP_CRASHED=0; CRASH_ENV2=""
+  IMP_ENV=""; IMP_ENV2=""; IMP_CRASHED=0; CRASH_ENV2=""
   DEV_LIVE_ADD=0; I_STATUS=pass; I_NOTES=""; RUN_STATUS=pass; RUN_NOTES=""; CRASHED=0; CRASH_T=""; RUN_EPOCH0=$(date +%s)
   CUR_VOL=$vol; CUR_MODE=integrity; CUR_DEV=""
   BPREFIX="x1c-$label"; local url="s3://$LUNIX_S3_TEST_BUCKET/$BPREFIX"
@@ -103,7 +103,10 @@ x_iter() {
       planned=1
       case "$kind" in point) CRASH_ENV2="LUNIX_CRASH_AT=$arg"; planned=2 ;; count) CRASH_ENV2="LUNIX_CRASH_COUNT=$arg" ;; esac ;;
     import)   # the importing daemon has it
-      case "$kind" in point) IMP_ENV="LUNIX_CRASH_AT=$arg" ;; count) IMP_ENV="LUNIX_CRASH_COUNT=$arg" ;; esac; imp=1; want_crashes=0; kind=imwait ;;
+      case "$kind" in point) IMP_ENV="LUNIX_CRASH_AT=$arg" ;; count) IMP_ENV="LUNIX_CRASH_COUNT=$arg" ;; esac; imp=1; want_crashes=0; kind=imwait
+      # a point of the restart that follows a crash at IMP_FIRST (the warm-up adopts a run file the first pass renamed and died
+      # before the swap): the importing daemon crashes at IMP_FIRST, the daemon that restarts carries the point
+      [ -z "${IMP_FIRST:-}" ] || { IMP_ENV="LUNIX_CRASH_AT=$IMP_FIRST"; IMP_ENV2="LUNIX_CRASH_AT=$arg"; } ;;
     *)
       case "$kind" in point) CRASH_ENV="LUNIX_CRASH_AT=$arg"; planned=1 ;; count) CRASH_ENV="LUNIX_CRASH_COUNT=$arg" ;; esac ;;
   esac
@@ -246,6 +249,7 @@ x_iter() {
   if [ "$imp" = 1 ] && [ "$I_STATUS" = pass ]; then
     x_import_check "$vol" "$fs" "$label" "$seed" "$sha_pre" "$url" || I_STATUS=fail
     if [ "${SCN:-normal}" = import ] && [ "$IMP_ENV" != "${IMP_ENV#LUNIX_CRASH_AT}" ] && [ "$IMP_CRASHED" = 0 ] && [ "$I_STATUS" = pass ]; then I_STATUS=unreached; fi
+    if [ -n "$IMP_ENV2" ] && [ "$(crashes_seen)" -lt 2 ] && [ "$I_STATUS" = pass ]; then I_STATUS=unreached; fi
   fi
   dev_iter_cleanup "$vol"
   x_report "$label" "$kind" "$arg" "$fs" "$seed" "$t0" "$io0"
@@ -259,13 +263,10 @@ x_iter() {
 #   mend    a condemned list names the newest segment, which is still referenced, and its bucket object is removed: the
 #           collector asks the publisher to repair it and unlists it (sync.repair.*, gc.remote.repair.*)
 #   stale   the local volume is put back to a copy taken before a second attach with writes: the bucket is ahead, a full
-#           offline reconcile (reconcile.after_journal .. after_window) and the adoption of the local index runs the
+#           offline reconcile (reconcile.after_journal .. after_window, after_aside) and the adoption of the local index runs the
 #           warm-up finds (index.adopt_local.after_swap)
-#   adopt   the same, with a second attach that wrote nothing: the bucket holds control commits only above the local tip
-#           (reconcile.after_adopt)
-#   aside   the local volume has commits above the last common one that the bucket's history does not (a copy of the volume
-#           from another timeline of the same bucket prefix): the reconcile sets them aside (reconcile.after_aside,
-#           store.set_aside.*)
+#   adopt   the same, with a second attach that wrote nothing and was killed (-9) right after it: the bucket holds the
+#           EPOCH control commit only above the local tip, nothing local above it: the online adopt (reconcile.after_adopt)
 # After it: the files are those the bucket holds (compared bit for bit with the tree hashed at the last detach), the guest
 # fsck, `lunix fsck --deep` and the bucket fsck are clean.
 x_doc_write() { # TAG MIB: files of random bytes on the mount, synced
@@ -279,19 +280,9 @@ x_doc_cycle_end() { # VOL: unmount, wait for the remote half, detach with releas
   dev_detach_release "$1" || { I_NOTES="$I_NOTES;detach --release exit $DETACH_RC"; I_STATUS=fail; }
   local _i; for _i in $(seq 1 100); do [ -b "$CUR_DEV" ] || break; sleep 0.1; done
 }
-# x_doc_cycle VOL FS TAG [SHAFILE]: one attach with writes (TAG), detached with release, the daemon stopped; with SHAFILE the tree is hashed
-x_doc_cycle() {
-  start_lunixd || wedged "lunixd did not start for the cycle $3"
-  dev_attach "$1" || { I_NOTES="$I_NOTES;attach of the cycle $3 failed"; return 1; }
-  mount_fs "$2" "$CUR_DEV" "$MNT" && x_doc_write "$3" 24 || { I_NOTES="$I_NOTES;the write of the cycle $3 failed"; return 1; }
-  [ -z "${4:-}" ] || dev_tree_sha "$MNT" "$4"
-  x_doc_cycle_end "$1"
-  stop_lunixd || wedged "the daemon would not stop after the cycle $3"
-  [ "$I_STATUS" = pass ]
-}
 x_doctor() {
   local mode=$1 label=$2 kind=$3 arg=$4 seed=$5
-  local vol=x1c fs=ext4 t0=$SECONDS io0 planned=0 want_crashes=0 step_ok=1 snap="$LUNIX_X2_DIR/snap" expect_sha="$OUT/raw/sha-$label-want.txt"
+  local vol=x1c fs=ext4 t0=$SECONDS io0 planned=0 want_crashes=0 step_ok=1 d snap="$LUNIX_X2_DIR/snap" expect_sha="$OUT/raw/sha-$label-want.txt"
   local CACHE_MAX; CACHE_MAX=$(numfmt --from=iec "$CACHE_CAP_MIN")
   DEV_LIVE_ADD=0; I_STATUS=pass; I_NOTES=""; RUN_STATUS=pass; RUN_NOTES=""; CRASHED=0; CRASH_T=""; RUN_EPOCH0=$(date +%s)
   CUR_VOL=$vol; CUR_MODE=integrity; CUR_DEV=""; IMP_ENV=""; IMP_CRASHED=0; CRASH_ENV2=""
@@ -321,26 +312,18 @@ x_doctor() {
       if [ "$mode" = stale ] && [ "$I_STATUS" = pass ]; then
         mount_fs "$fs" "$CUR_DEV" "$MNT" && x_doc_write b 24 || { I_NOTES="$I_NOTES;the second write failed"; I_STATUS=fail; }
         dev_tree_sha "$MNT" "$expect_sha"
-      elif [ "$I_STATUS" = pass ]; then sleep 5; fi
-      if [ "$I_STATUS" = pass ]; then
-        if [ "$mode" = stale ]; then x_doc_cycle_end "$vol"
-        else dev_wait_warm "$vol" 300 || I_NOTES="$I_NOTES;the remote half was not armed"; dev_detach_release "$vol" || { I_NOTES="$I_NOTES;detach --release exit $DETACH_RC"; I_STATUS=fail; }
-          for _ in $(seq 1 100); do [ -b "$CUR_DEV" ] || break; sleep 0.1; done; fi
+      fi
+      if [ "$I_STATUS" = pass ] && [ "$mode" = stale ]; then x_doc_cycle_end "$vol"
+      elif [ "$I_STATUS" = pass ]; then
+        # the attach published the EPOCH commit and nothing else: the daemon is killed (-9, the supervisor stopped first), its
+        # device deleted; the bucket holds control commits only above the local tip
+        sleep 10; touch "$ST/sup.stop"; kill -KILL "$(cat "$ST/daemon.pid")" 2>/dev/null
       fi
       stop_lunixd || wedged "the daemon would not stop after the second cycle of $label"
+      for d in $(grep -o '/dev/ublkb[0-9]*' "$CREATED_DEVICES" 2>/dev/null | sort -u); do
+        [ -b "$d" ] && { echo "doctor: deleting $d (its daemon is gone)" >> "$OUT/teardown.log"; timeout -k 5 75 "$TESTD" del --id "${d#/dev/ublkb}" --force >> "$OUT/teardown.log" 2>&1; }
+      done
       rm -rf "${VOLS:?}" "${ST:?}/state"; mv "$snap/vols" "$VOLS"; mv "$snap/state" "$ST/state"; rmdir "$snap" ;;
-    aside)
-      # a local history that diverged from the bucket's: copies of the local volume and of the bucket's prefix at the first
-      # detach (S, B1); a second cycle writes b and its local state is kept (D); S and B1 are put back, a third cycle writes c
-      # and the bucket holds that history; D, which has commits above the common one that the bucket does not, comes back
-      rm -rf "$snap"; mkdir -p "$snap"; need_safe "$BUCKET_DATA"
-      cp -a --sparse=always "$VOLS" "$snap/vols"; cp -a --sparse=always "$ST/state" "$snap/state"; cp -a "$BUCKET_DATA/$BPREFIX" "$snap/bucket"
-      x_doc_cycle "$vol" "$fs" b "" || I_STATUS=fail
-      cp -a --sparse=always "$VOLS" "$snap/dvols"; cp -a --sparse=always "$ST/state" "$snap/dstate"
-      rm -rf "${VOLS:?}" "${ST:?}/state" "${BUCKET_DATA:?}/${BPREFIX:?}"
-      mv "$snap/vols" "$VOLS"; mv "$snap/state" "$ST/state"; cp -a "$snap/bucket" "$BUCKET_DATA/$BPREFIX"
-      [ "$I_STATUS" = pass ] && { x_doc_cycle "$vol" "$fs" c "$expect_sha" || I_STATUS=fail; }
-      rm -rf "${VOLS:?}" "${ST:?}/state"; mv "$snap/dvols" "$VOLS"; mv "$snap/dstate" "$ST/state"; rm -rf "$snap" ;;
     lost)
       need_safe "$vdir"; printf 'not a list' > "$vdir/state/gc/condemned" ;;
     mend)
@@ -360,7 +343,10 @@ x_doctor() {
   case "$kind" in point) CRASH_ENV="LUNIX_CRASH_AT=$arg" ;; count) CRASH_ENV="LUNIX_CRASH_COUNT=$arg" ;; esac
   start_lunixd || wedged "lunixd did not start after the doctoring of $label"
   CRASH_ENV=""
+  # a local copy put back after a killed daemon of a later epoch: its lease is waited out
+  [ "$mode" = adopt ] && DEV_ATTACH_EXTRA="--wait"
   dev_attach "$vol" || { I_NOTES="$I_NOTES;attach after the doctoring failed"; I_STATUS=fail; }
+  DEV_ATTACH_EXTRA=""
   crash_seen
   if [ "$I_STATUS" = pass ]; then
     local w0=$SECONDS tick="" seen=0 quiet=0 queued back=1 bd=""
@@ -410,7 +396,7 @@ x_doctor() {
       # missing locally (map_node_missing) although the guest fsck, the files and `fsck --bucket --deep` are clean. Any other
       # finding, or any other mode, is a failure.
       local codes; codes=$(jq -r '[.findings[] | select(.severity == "error") | .code] | unique | join(",")' "$OUT/raw/fsck-$label.json" 2>/dev/null)
-      if { [ "$mode" = stale ] || [ "$mode" = aside ]; } && [ "$codes" = map_node_missing ]; then
+      if [ "$mode" = stale ] && [ "$codes" = map_node_missing ]; then
         I_NOTES="$I_NOTES;FINDING: local fsck --deep after the offline reconcile: map_node_missing (exit $FSCK_RC)"; X_FINDINGS=$((X_FINDINGS + 1))
       else I_STATUS=fail; I_NOTES="$I_NOTES;lunix fsck --deep (exit $FSCK_RC, $codes)"; fi
     fi
@@ -431,7 +417,7 @@ x_import_check() {
   local vol=$1 fs=$2 label=$3 seed=$4 sha_pre=$5 url=$6 key="$KEYS/vol.key" f
   f=$(ls "$VOLS"/*/integrity.key 2>/dev/null | head -1); [ -n "$f" ] || { I_NOTES="$I_NOTES;import: no key file"; return 1; }
   cp "$f" "$key"; chmod 600 "$key"
-  CRASH_ENV=${IMP_ENV:-}; CRASH_ENV2=""; cell_reset   # the local volume and the daemon's state are gone; the bucket is all that is left
+  CRASH_ENV=${IMP_ENV:-}; CRASH_ENV2=${IMP_ENV2:-}; cell_reset   # the local volume and the daemon's state are gone; the bucket is all that is left
   start_lunixd || wedged "lunixd did not start for the import of $label"
   # the CLI import takes a key file as an encrypted-mode credential; an integrity volume needs the raw request (as M16's smoke)
   local t imp_out
@@ -505,7 +491,7 @@ x_report() { # LABEL KIND ARG FS SEED T0 IO0
   [ "$I_STATUS" = fail ] && [ "$STOP_ON_FAIL" = 1 ] && { say "STOP: the first red iteration ends the invocation (nothing is retried)"; X_STOP=1; }
   return 0
 }
-SCN=normal; : "${SCENARIOS:=normal late long recover import repair lost mend stale adopt aside}"; SCENARIOS=${SCENARIOS//,/ }   # a comma list passes through `remote.sh root bash -c`
+SCN=normal; : "${SCENARIOS:=normal late long recover import repair lost mend stale adopt}"; SCENARIOS=${SCENARIOS//,/ }   # a comma list passes through `remote.sh root bash -c`
 X_FINDINGS=0; X_DONE=0; X_PASS=0; X_FAIL=0; X_UNREACHED=0; X_STOP=0
 final() { # the verdict and the record
   local wall=$((SECONDS - T0)) reqs
@@ -545,6 +531,7 @@ fs_part() { # FS FIRST LAST
 # other registered point (all of phase 2) is executed once; a phase 2 point in the file, a point that is not registered, a line
 # without the justification, an exempt point the counting runs reached, and a point neither executed nor exempt are failures.
 EXEMPT_PHASE2="$here/x1c-exempt.txt"
+declare -A TWO_STEP=([index.adopt_local.after_swap]=index.adopt.after_rename)
 sweep() {
   local all="$OUT/points-all.txt" p1="$OUT/points-p1.txt" p2="$OUT/points-p2.txt" ex="$OUT/points-exempt.txt"
   "$LUNIXD" --list-crashpoints | sort > "$all" || { say "FAIL: no crash points (built without the crashpoints feature)"; FAIL=1; return; }
@@ -572,12 +559,23 @@ sweep() {
   : > "$OUT/executed.txt"; : > "$OUT/unreached.txt"
   comm -23 "$all" "$ex" > "$OUT/want.txt"
   local -a pts; mapfile -t pts < <(sed -n "${POINTS_FROM:-1},${POINTS_TO:-\$}p" "$OUT/want.txt")
-  [ -z "${POINTS:-}" ] || mapfile -t pts < <(tr ' ' '\n' <<< "$POINTS" | sort)
+  [ -z "${POINTS:-}" ] || mapfile -t pts < <(tr ', ' '\n\n' <<< "$POINTS" | sort)
   local p c f hit n=0 used
   for p in "${pts[@]}"; do
     [ -n "$p" ] || continue
     grep -qxF "$p" "$ex" && continue
     c=0; used=""
+    if [ -n "${TWO_STEP[$p]:-}" ]; then
+      # reached only in the restart after a crash at another point (no counting run sees it): import scenario, hit 1 of 1
+      n=$((n + 1)); SCN=import; IMP_FIRST="${TWO_STEP[$p]}:1"
+      say ""; say "## point $n: $p hit 1 (the restart after a crash at ${TWO_STEP[$p]}), scenario import"
+      x_iter "p$n-$(echo "$p" | tr '.' '_')" ext4 65536 point "$p:1" $((SEED_BASE + n)) 0 0
+      SCN=normal; IMP_FIRST=""
+      [ "$I_STATUS" = pass ] && echo "$p" >> "$OUT/executed.txt"
+      [ "$I_STATUS" = unreached ] && echo "$p" >> "$OUT/unreached.txt"
+      [ "$X_STOP" = 1 ] && break
+      continue
+    fi
     for scn in $SCENARIOS; do
       c=$(awk -v p="$p" '$1==p{print $2}' "$OUT/counts.$scn"); c=${c:-0}
       [ "$c" -gt 0 ] && { used=$scn; break; }
