@@ -585,6 +585,8 @@ sweep() {
       continue
     fi
     for scn in $SCENARIOS; do
+      # backendadd.* points run in live-add mode (binding decision of run g2): only the late scenario counts for them
+      case "$p" in backendadd.*) [ "$scn" = late ] || continue ;; esac
       c=$(awk -v p="$p" '$1==p{print $2}' "$OUT/counts.$scn"); c=${c:-0}
       [ "$c" -gt 0 ] && { used=$scn; break; }
     done
