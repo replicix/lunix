@@ -137,10 +137,12 @@ request_counts_reset() { gate_ctl reset >/dev/null; }
 bucket_chain_tip() {
   status_json "$1" 2>/dev/null | jq -r '[.. | objects | .published_cut_seq? // empty] | first // empty'
 }
-# chain_tip_sampler NAME FILE: every second one line "unix_s tip" in FILE, in the background (pid in L2_SAMPLER).
+# chain_tip_sampler NAME FILE: every second one line "unix_s tip" in FILE, in the background (pid in L2_SAMPLER). A tip of 0 is
+# not recorded: a daemon that was just restarted reports no published tip until it has read the bucket's chain (seen: 0 for
+# three seconds after a kill -9 with 36000 before and after), which is not a tip that went back.
 chain_tip_sampler() {
   local name=$1 out=$2
-  ( while :; do t=$(bucket_chain_tip "$name"); [ -n "$t" ] && echo "$(date +%s) $t" >> "$out"; sleep 1; done ) &
+  ( while :; do t=$(bucket_chain_tip "$name"); [ -n "$t" ] && [ "$t" != 0 ] && echo "$(date +%s) $t" >> "$out"; sleep 1; done ) &
   L2_SAMPLER=$!
 }
 chain_tip_sampler_stop() { [ -n "${L2_SAMPLER:-}" ] && { kill "$L2_SAMPLER" 2>/dev/null; wait "$L2_SAMPLER" 2>/dev/null; }; L2_SAMPLER=""; return 0; }

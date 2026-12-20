@@ -111,6 +111,16 @@ printf 'a.b\ne.f\n' > "$T/got"; hitset_check "$T/want" "$T/got" 2>/dev/null; nck
 printf 'a.b\nc.d\ne.f\nx.y\n' > "$T/got"; hitset_check "$T/want" "$T/got" 2>/dev/null; nck "hitset_check: an extra executed point is red" $?
 : > "$T/want"; : > "$T/got"; hitset_check "$T/want" "$T/got" 2>/dev/null; nck "hitset_check: two empty sets are red" $?
 
+# the exemption file of the sweep: phase 1 points only, every line with the M15 justification and a report file that exists
+grep -v '^#' "$here/x1c-exempt.txt" | awk 'NF && !/^[a-z0-9_.]+ swept as root in M15 \(bench\/phase1\/exit\/[A-Za-z0-9._-]+\.md\)$/' | grep -q .; nck "x1c-exempt.txt: every line carries the M15 justification" $?
+[ -s "$here/../../bench/phase1/exit/crashpoints-table.md" ]; ck "x1c-exempt.txt: the cited M15 report file exists" $?
+ex_bad=$(grep -v '^#' "$here/x1c-exempt.txt" | awk 'NF{print $1}' | sort | comm -23 - <(awk -F'|' 'NR>2{gsub(/ /,"",$2); if ($2 != "") print $2}' "$here/../../bench/phase1/exit/crashpoints-table.md" | sort) | wc -l)
+[ "$ex_bad" = 0 ]; ck "x1c-exempt.txt: every exempt point is a phase 1 point of the M15 table" $?
+printf 'a.b swept as root in M15 (bench/phase1/exit/x.md)\nc.d no reason\n' | awk 'NF && !/^[a-z0-9_.]+ swept as root in M15 \(bench\/phase1\/exit\/[A-Za-z0-9._-]+\.md\)$/' | grep -q .; ck "the exemption justification check turns a line without it red" $?
+# the chain-tip sampler records no tip of 0 (a restarted daemon reports none until it read the chain)
+declare -F bucket_chain_tip >/dev/null; ck "bucket_chain_tip is defined" $?
+grep -q '\[ "\$t" != 0 \]' "$here/lib2.sh"; ck "chain_tip_sampler skips a tip of 0" $?
+
 # ---- the chain-tip sampler and the asserts --------------------------------------------------------------------------
 printf '1 5\n2 5\n3 7\n' > "$T/tips"; chain_tip_monotonic "$T/tips"; ck "chain_tip_monotonic accepts a rising tip" $?
 printf '1 5\n2 7\n3 6\n' > "$T/tips"; chain_tip_monotonic "$T/tips"; nck "chain_tip_monotonic sees a tip that went back" $?

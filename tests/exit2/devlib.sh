@@ -32,7 +32,8 @@ backend.main.endpoint = \"$LUNIX_S3_TEST_ENDPOINT\"
 backend.main.region = \"$LUNIX_S3_TEST_REGION\"
 backend.main.path_style = true
 backend.main.allow_http = true
-backend.main.env_prefix = \"LUNIX_S3_TEST\""
+backend.main.env_prefix = \"LUNIX_S3_TEST\"
+${DEV_CFG_EXTRA:-}"
   ORPHAN_CODES="orphan crash_leftover leftover bucket_orphan"
   harness_init "$name"
   trap 'dev_exit' EXIT INT TERM
@@ -61,7 +62,7 @@ dev_cred_scan() { # fails (1) when a credential value shows in a file under the 
 }
 
 # ---- the supervised daemon (the supervisor of tests/exit/crashpoints.sh) -----------------------------------------
-SUPGEN=0; SUPPID=""; SUP_ENV=""; CRASHED=0; CRASH_T=""; RUN_EPOCH0=$(date +%s)
+SUPGEN=0; SUPPID=""; SUP_ENV=""; SUP_ENV2=""; CRASHED=0; CRASH_T=""; RUN_EPOCH0=$(date +%s)
 sup_loop() {
   local first=1 n=0 dl
   while :; do
@@ -69,6 +70,10 @@ sup_loop() {
     if [ "$first" = 1 ]; then
       # shellcheck disable=SC2086  # SUP_ENV is a list of VAR=value words
       env -u LUNIX_CRASH_AT -u LUNIX_CRASH_COUNT $SUP_ENV taskset -c "$DAEMON_CPUS" "$LUNIXD" --config "$ST/lunixd.toml" > "$dl" 2>&1 &
+    elif [ "$n" = 2 ] && [ -n "$SUP_ENV2" ]; then
+      # the recovery start after the first exit may carry a crash point or a counter (the recovery points of the sweep)
+      # shellcheck disable=SC2086
+      env -u LUNIX_CRASH_AT -u LUNIX_CRASH_COUNT $SUP_ENV2 taskset -c "$DAEMON_CPUS" "$LUNIXD" --config "$ST/lunixd.toml" > "$dl" 2>&1 &
     else
       env -u LUNIX_CRASH_AT -u LUNIX_CRASH_COUNT taskset -c "$DAEMON_CPUS" "$LUNIXD" --config "$ST/lunixd.toml" > "$dl" 2>&1 &
     fi
@@ -83,7 +88,7 @@ daemon_alive() { [ -s "$ST/daemon.pid" ] && kill -0 "$(cat "$ST/daemon.pid")" 2>
 wait_ping() { local i; for i in $(seq 1 $(($1 * 10))); do "$LUNIXD" ctl --socket "$SOCK" '{"method":"ping"}' >/dev/null 2>&1 && return 0; sleep 0.1; done; return 1; }
 start_lunixd() {
   rm -f "$ST/sup.stop" "$ST/daemon.pid" "$ST/daemon.log.path"; : > "$OUT/sup-exits.log"
-  SUP_ENV=$CRASH_ENV; SUPGEN=$((SUPGEN + 1))
+  SUP_ENV=$CRASH_ENV; SUP_ENV2=${CRASH_ENV2:-}; SUPGEN=$((SUPGEN + 1))
   sup_loop & SUPPID=$!
   wait_ping 90 || wedged "no daemon answered within 90 s of the supervisor start"
   DLOG=$(cat "$ST/daemon.log.path"); DPID=$(cat "$ST/daemon.pid"); register_all
@@ -145,9 +150,11 @@ dev_add_backend() {
   local t
   for t in 1 2 3; do has_backend "$1" && break; lx_logged "add-$t" backend add "$1" "$2" --yes --accept-warnings; wait_ping 90; done
   has_backend "$1" || return 1
-  # the cap takes effect at once but eviction starts only at the next attach: on a live add (DEV_LIVE_ADD=1) a cap would fill
+  # a load that outruns the cap waits for the evictor (an uploaded segment is evicted only after the remote grace) instead of
+  # failing with ENOSPC after the default 60 s, which aborts the guest journal (seen: the import scenario, 512 MiB of files
+  # under a 1 GiB cap). The cap takes effect at once but eviction starts only at the next attach: on a live add (DEV_LIVE_ADD=1) a cap would fill
   # the store under the load until writes wait and fail with ENOSPC (seen: ext4 journal abort), so a live add sets none
-  [ -z "${CACHE_MAX:-}" ] || [ "${DEV_LIVE_ADD:-0}" = 1 ] || lx_logged "space-$1" space "$1" --cache-max "$CACHE_MAX"
+  [ -z "${CACHE_MAX:-}" ] || [ "${DEV_LIVE_ADD:-0}" = 1 ] || lx_logged "space-$1" space "$1" --cache-max "$CACHE_MAX" --on-full wait --full-timeout "${FULL_TIMEOUT_S:-900}s"
 }
 # dev_attach VOL: attach with QUEUES queues; after a crash the own lease is taken back (--reclaim)
 dev_attach() {
@@ -179,14 +186,26 @@ dev_wait_warm() {
 # lease is taken back and the detach repeated (docs/reference/attach-matrix.md, "After a live backend add")
 dev_detach_release() {
   local t out
-  for t in 1 2 3; do
+  for t in $(seq 1 "${DETACH_TRIES:-14}"); do
     lx_logged "detach-$t" detach "$1" --release; DETACH_RC=$?
     out=$(cat "$OUT/lx.$_cn.detach-$t.txt" 2>/dev/null)
     [ "$DETACH_RC" = 0 ] && { DETACH_OUT=$out; return 0; }
     DETACH_OUT=$out
-    case "$out" in *"left to expire"*|*left_to_expire*) ;; *) return "$DETACH_RC" ;; esac
+    case "$out" in
+      *"left to expire"*|*left_to_expire*) ;;
+      *"not durable"*|*not_durable*)
+        # repairs of referenced bucket objects are pending: attach again, let the collector compare and repair, try again
+        lx_logged "reattach-$t" attach "$1" --queues "$QUEUES" --reclaim || return 1
+        CUR_DEV=$(dev_of "$1")
+        dev_wait_warm "$1" 300 || return 1
+        lx_logged "compare-$t" gc "$1" --bucket-compare >/dev/null 2>&1
+        sleep 20; continue ;;
+      *) return "$DETACH_RC" ;;
+    esac
     lx_logged "reattach-$t" attach "$1" --queues "$QUEUES" --reclaim || return 1
     CUR_DEV=$(dev_of "$1")
+    # the next detach releases only once the warm-up has ended and the remote half is armed
+    dev_wait_warm "$1" 300 || return 1
   done
   return "$DETACH_RC"
 }

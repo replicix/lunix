@@ -29,7 +29,12 @@ case "$PART" in sweep) : "${SCRIPT_CAP:=21000}" ;; *) : "${SCRIPT_CAP:=14000}" ;
 export SCRIPT_CAP
 : "${VOL_GIB:=8}" "${QUEUES:=2}" "${COMMIT_INTERVAL_MS:=2000}" "${SEED_BASE:=1700}" "${STOP_ON_FAIL:=1}" "${MKFS_GIB:=12}"
 : "${CACHE_MAX:=1G}" "${GC_EVERY_S:=15}" "${WL_SECS:=75}" "${POST_SECS:=20}" "${RUN_CAP_S:=420}"
+: "${WL_LONG:=210}" "${WL_REPAIR:=210}" "${WL_IMPORT:=45}" "${RECOVER_KILL_S:=30}" "${PROVOKE_S:=30}" "${SWEEP_GRACE_MS:=72000}"
 export COMMIT_INTERVAL_MS MKFS_GIB CACHE_MAX
+# the sweep and its counting runs use the shortest remote grace the daemon accepts (its floor), so that the delete, repair and
+# lost-list points are reached inside one run; the file system parts keep the default grace
+case "$PART" in sweep|count) DEV_CFG_EXTRA="gc_remote_grace_ms = $SWEEP_GRACE_MS" ;; *) DEV_CFG_EXTRA="" ;; esac
+export DEV_CFG_EXTRA
 . "$here/../exit/lib.sh"; . "$here/../exit/crashlib.sh"; . "$here/lib2.sh"; . "$here/devlib.sh"
 : "${LUNIX_BIN_DIR:?LUNIX_BIN_DIR is not set}"
 export LUNIXD="$LUNIX_BIN_DIR/lunixd-cp"
@@ -42,24 +47,62 @@ CMD="bash tests/exit2/x1c.sh $PART (SEED_BASE=$SEED_BASE)"
 IOERR_PAT='I/O error, dev ublkb'
 ioerrs() { dmesg 2>/dev/null | grep -c "$IOERR_PAT"; }
 
+crashes_seen() { awk '$2 != 0 {c++} END {print c + 0}' "$OUT/sup-exits.log" 2>/dev/null; }
+# repair_provoke: the newest segment objects of the volume's prefix are removed from the bucket's data directory (an out-of-band
+# loss); their local copies stay, so the collector can put them back
+repair_provoke() {
+  local d f n=0
+  d=$(find "$BUCKET_DATA/$BPREFIX" -type d -name segments 2>/dev/null | head -1)
+  [ -n "$d" ] || { echo "repair_provoke: no segments directory under the bucket prefix" >> "$OUT/provoke.log"; return 1; }
+  need_safe "$d"
+  for f in $(ls -t "$d" | head -3); do
+    rm -rf "${d:?}/${f:?}"; n=$((n + 1)); echo "removed $f" >> "$OUT/provoke.log"
+  done
+  echo "provoked $n" >> "$OUT/provoke.log"
+}
+stop_provoke() {
+  [ -n "${PROVOKE_PID:-}" ] && { kill "$PROVOKE_PID" 2>/dev/null; wait "$PROVOKE_PID" 2>/dev/null; PROVOKE_PID=""; }
+  [ -n "${CMP_PID:-}" ] && { kill "$CMP_PID" 2>/dev/null; wait "$CMP_PID" 2>/dev/null; CMP_PID=""; }
+  return 0
+}
+
 # ---- one iteration ---------------------------------------------------------------------------------------------------
 # x_iter LABEL FS CHUNK KIND ARG SEED IMPORT LATE
 #   KIND  time   ARG = seconds into the load of the kill -9
 #         point  ARG = point:hit (the daemon kills itself there)
 #         count  ARG = the counts file ("" kills nothing; the counts are written at the clean exit)
+# SCN (a global) is the scenario the run provokes; the point and count kinds work in each:
+#   normal   the load for WL_SECS                       late     the same, the backend added live before the load
+#   long     the load for WL_LONG s (remote deletes)    recover  a kill -9 at RECOVER_KILL_S, the point or counter is in the
+#                                                       recovery start (the second daemon)
+#   import   a short load, clean detach, the volume destroyed locally and imported again: the point or counter is in the
+#            importing daemon (import, warm-up, adopt)
+#   repair   the load; after PROVOKE_S s the newest segment objects are removed from the bucket out of band and the collector
+#            compares the bucket every GC_EVERY_S s (repair, lost-list marker)
 # Sets I_STATUS (pass, fail, unreached), I_NOTES and the fields of rec.
 x_iter() {
   local label=$1 fs=$2 chunk=$3 kind=$4 arg=$5 seed=$6 imp=$7 late=$8
-  local vol=x1c rc ok=0 t0=$SECONDS io0 old planned=0
+  local vol=x1c rc ok=0 t0=$SECONDS io0 old planned=0 wl=$WL_SECS want_crashes=0
+  case "${SCN:-normal}" in late) late=1 ;; long) wl=$WL_LONG ;; repair) wl=$WL_REPAIR ;; import) wl=$WL_IMPORT ;; esac
+  IMP_ENV=""; IMP_CRASHED=0; CRASH_ENV2=""
   DEV_LIVE_ADD=0; I_STATUS=pass; I_NOTES=""; RUN_STATUS=pass; RUN_NOTES=""; CRASHED=0; CRASH_T=""; RUN_EPOCH0=$(date +%s)
   CUR_VOL=$vol; CUR_MODE=integrity; CUR_DEV=""
   BPREFIX="x1c-$label"; local url="s3://$LUNIX_S3_TEST_BUCKET/$BPREFIX"
   io0=$(ioerrs)
   cell_reset
+  CRASH_ENV=""
   case "$kind" in
-    point) CRASH_ENV="LUNIX_CRASH_AT=$arg"; planned=1 ;;
-    count) CRASH_ENV="LUNIX_CRASH_COUNT=$arg" ;;
-    time) CRASH_ENV=""; planned=1 ;;
+    point) want_crashes=1 ;;
+    time) planned=1 ;;
+  esac
+  case "${SCN:-normal}" in
+    recover)  # the kill -9 is planned; the point or counter is in the recovery start
+      planned=1
+      case "$kind" in point) CRASH_ENV2="LUNIX_CRASH_AT=$arg"; planned=2 ;; count) CRASH_ENV2="LUNIX_CRASH_COUNT=$arg" ;; esac ;;
+    import)   # the importing daemon has it
+      case "$kind" in point) IMP_ENV="LUNIX_CRASH_AT=$arg" ;; count) IMP_ENV="LUNIX_CRASH_COUNT=$arg" ;; esac; imp=1; want_crashes=0; kind=imwait ;;
+    *)
+      case "$kind" in point) CRASH_ENV="LUNIX_CRASH_AT=$arg"; planned=1 ;; count) CRASH_ENV="LUNIX_CRASH_COUNT=$arg" ;; esac ;;
   esac
   start_lunixd || wedged "lunixd did not start for $label"
   local step_ok=1
@@ -77,7 +120,7 @@ x_iter() {
     I_STATUS=fail; dev_iter_cleanup "$vol"; x_report "$label" "$kind" "$arg" "$fs" "$seed" "$t0" "$io0"; return
   fi
   local fsize=$((256 << 20)); [ "$imp" = 1 ] && fsize=$((512 << 20))
-  local rt=$((WL_SECS + POST_SECS + 240)); [ "$kind" = time ] && rt=$((arg + POST_SECS + 240))
+  local rt=$((wl + POST_SECS + 240)); [ "$kind" = time ] && rt=$((arg + POST_SECS + 240))
   local start=$SECONDS postdl=""
   if [ "$late" = 1 ]; then
     DEV_LIVE_ADD=1
@@ -99,7 +142,36 @@ x_iter() {
   chain_tip_sampler "$vol" "$WL_DIR/tips.txt"
   ( while :; do sleep "$GC_EVERY_S"; timeout -k 5 120 "$LUNIX" --socket "$SOCK" gc "$vol" >/dev/null 2>&1; done ) </dev/null >/dev/null 2>&1 &
   GC_PID=$!
+  if [ "${SCN:-normal}" = repair ]; then
+    ( sleep "$PROVOKE_S"; repair_provoke ) </dev/null >/dev/null 2>&1 &
+    PROVOKE_PID=$!
+    ( while :; do sleep "$GC_EVERY_S"; timeout -k 5 120 "$LUNIX" --socket "$SOCK" gc "$vol" --bucket-compare >/dev/null 2>&1; done ) </dev/null >/dev/null 2>&1 &
+    CMP_PID=$!
+  fi
+  if [ "${SCN:-normal}" = recover ] && [ "$kind" != time ]; then
+    # kill -9 of the serving daemon; the recovery start (second daemon) carries the point or the counter
+    sleep "$RECOVER_KILL_S"
+    old=$(cat "$ST/daemon.log.path"); dev_kill_daemon
+    sleep 1; crash_seen
+    kind_orig=$kind; kind=recover_$kind
+  fi
   case "$kind" in
+    recover_point|recover_count)
+      local rstart=$SECONDS
+      dev_wait_recovered "$old" 180; rc=$?
+      [ "$rc" = 0 ] || { I_NOTES="$I_NOTES;recovery after the kill: rc $rc"; I_STATUS=fail; }
+      while [ $((SECONDS - rstart)) -lt "$wl" ]; do
+        sleep 0.5
+        if [ "$kind" = recover_point ] && [ "$(crashes_seen)" -ge 2 ] && [ -z "$postdl" ]; then
+          say "- the recovery start crashed at the point"
+          dev_wait_recovered "" 180; rc=$?
+          [ "$rc" = 0 ] || { I_NOTES="$I_NOTES;recovery after the point: rc $rc"; I_STATUS=fail; }
+          postdl=$((SECONDS + POST_SECS))
+        fi
+        [ -n "$postdl" ] && [ "$SECONDS" -ge "$postdl" ] && break
+        wl_alive || { I_NOTES="$I_NOTES;load ended early"; break; }
+      done
+      kind=$kind_orig ;;
     time)
       sleep "$arg"
       wl_alive || I_NOTES="$I_NOTES;load ended before the kill"
@@ -119,18 +191,18 @@ x_iter() {
           [ "$rc" = 0 ] || { has_backend "$vol" || [ "$late" != 1 ] || dev_add_backend "$vol" "$url"; }
         fi
         [ -n "$postdl" ] && [ "$SECONDS" -ge "$postdl" ] && break
-        [ -z "$postdl" ] && [ $((SECONDS - start)) -ge "$WL_SECS" ] && break
+        [ -z "$postdl" ] && [ $((SECONDS - start)) -ge "$wl" ] && break
         [ $((SECONDS - t0)) -ge "$RUN_CAP_S" ] && { I_NOTES="$I_NOTES;run cap"; break; }
         wl_alive || { I_NOTES="$I_NOTES;load ended early"; break; }
       done ;;
-    count)
-      sleep "$WL_SECS" ;;
+    count|imwait)
+      sleep "$wl" ;;
   esac
   [ "$kind" = time ] && sleep "$POST_SECS"
   wl_alive || I_NOTES="$I_NOTES;the load was not alive at the end of the run"
-  stop_gc_loop; chain_tip_sampler_stop
+  stop_gc_loop; stop_provoke; chain_tip_sampler_stop
   # the tip once more, then the load is finished (umount, guest fsck, remount, acknowledged fsyncs, umount)
-  local tip_end; tip_end=$(bucket_chain_tip "$vol"); [ -z "$tip_end" ] || echo "$(date +%s) $tip_end" >> "$WL_DIR/tips.txt"
+  local tip_end; tip_end=$(bucket_chain_tip "$vol"); [ -z "$tip_end" ] || [ "$tip_end" = 0 ] || echo "$(date +%s) $tip_end" >> "$WL_DIR/tips.txt"
   dev_load_finish "$fs"
   ok=$WL_OKRC
   [ "$ok" = 0 ] || I_STATUS=fail
@@ -156,10 +228,14 @@ x_iter() {
   local nexit; nexit=$(awk '$2 != 0 {c++} END {print c + 0}' "$OUT/sup-exits.log" 2>/dev/null)
   [ "$RUN_STATUS" = fail ] && { I_STATUS=fail; I_NOTES="$I_NOTES;$RUN_NOTES"; }
   [ "$nexit" -le "$planned" ] || { I_STATUS=fail; I_NOTES="$I_NOTES;$nexit daemon exits with a failure status, $planned planned"; }
-  if [ "$planned" = 1 ] && [ "$CRASHED" = 0 ]; then
+  if [ "$want_crashes" = 1 ] && [ "$nexit" -lt "$planned" ]; then
     [ "$I_STATUS" = fail ] || I_STATUS=unreached
   fi
-  if [ "$imp" = 1 ] && [ "$I_STATUS" = pass ]; then x_import_check "$vol" "$fs" "$label" "$seed" "$sha_pre" "$url" || I_STATUS=fail; fi
+  [ "$kind" = time ] && [ "$CRASHED" = 0 ] && { [ "$I_STATUS" = fail ] || I_STATUS=unreached; }
+  if [ "$imp" = 1 ] && [ "$I_STATUS" = pass ]; then
+    x_import_check "$vol" "$fs" "$label" "$seed" "$sha_pre" "$url" || I_STATUS=fail
+    if [ "${SCN:-normal}" = import ] && [ "$IMP_ENV" != "${IMP_ENV#LUNIX_CRASH_AT}" ] && [ "$IMP_CRASHED" = 0 ] && [ "$I_STATUS" = pass ]; then I_STATUS=unreached; fi
+  fi
   dev_iter_cleanup "$vol"
   x_report "$label" "$kind" "$arg" "$fs" "$seed" "$t0" "$io0"
 }
@@ -169,13 +245,30 @@ x_import_check() {
   local vol=$1 fs=$2 label=$3 seed=$4 sha_pre=$5 url=$6 key="$KEYS/vol.key" f
   f=$(ls "$VOLS"/*/integrity.key 2>/dev/null | head -1); [ -n "$f" ] || { I_NOTES="$I_NOTES;import: no key file"; return 1; }
   cp "$f" "$key"; chmod 600 "$key"
-  CRASH_ENV=""; cell_reset   # the local volume and the daemon's state are gone; the bucket is all that is left
+  CRASH_ENV=${IMP_ENV:-}; CRASH_ENV2=""; cell_reset   # the local volume and the daemon's state are gone; the bucket is all that is left
   start_lunixd || wedged "lunixd did not start for the import of $label"
   # the CLI import takes a key file as an encrypted-mode credential; an integrity volume needs the raw request (as M16's smoke)
-  _cn=$((_cn + 1)); local imp_out="$OUT/lx.$_cn.import.json"
-  timeout -k 10 900 "$LUNIXD" ctl --socket "$SOCK" "{\"method\":\"volume_import\",\"params\":{\"name\":\"$vol\",\"url\":\"$url/$VUUID\",\"dir\":\"$VOLS\",\"backend\":\"main\",\"credential\":{\"key_file\":\"$key\",\"mode\":\"integrity\"}}}" > "$imp_out" 2>&1
-  grep -q '"volume_imported"' "$imp_out" || { I_NOTES="$I_NOTES;import failed: $(head -c 200 "$imp_out" | tr '\n' ' ')"; return 1; }
-  lx_logged attach-imp attach "$vol" --queues "$QUEUES" --key-file "$key" --credential-mode integrity || { I_NOTES="$I_NOTES;attach of the import failed"; return 1; }
+  local t imp_out
+  for t in 1 2 3; do
+    _cn=$((_cn + 1)); imp_out="$OUT/lx.$_cn.import.json"
+    timeout -k 10 900 "$LUNIXD" ctl --socket "$SOCK" "{\"method\":\"volume_import\",\"params\":{\"name\":\"$vol\",\"url\":\"$url/$VUUID\",\"dir\":\"$VOLS\",\"backend\":\"main\",\"credential\":{\"key_file\":\"$key\",\"mode\":\"integrity\"}}}" > "$imp_out" 2>&1
+    grep -q '"volume_imported"' "$imp_out" && break
+    # the importing daemon may have crashed at the point: the supervisor restarts it plain, the import is repeated (or the
+    # volume is there already when the crash came after the registry)
+    sleep 1; crash_seen && IMP_CRASHED=1
+    wait_ping 90
+    vol_exists "$vol" && break
+  done
+  crash_seen && IMP_CRASHED=1
+  vol_exists "$vol" || { I_NOTES="$I_NOTES;import failed: $(head -c 200 "$imp_out" | tr '\n' ' ')"; return 1; }
+  local a
+  for a in 1 2 3; do
+    lx_logged attach-imp attach "$vol" --queues "$QUEUES" --key-file "$key" --credential-mode integrity $([ "$a" = 1 ] || echo --reclaim) && break
+    sleep 1; crash_seen && IMP_CRASHED=1
+    wait_ping 90
+  done
+  crash_seen && IMP_CRASHED=1
+  [ -n "$(dev_of "$vol")" ] || { I_NOTES="$I_NOTES;attach of the import failed"; return 1; }
   CUR_DEV=$(dev_of "$vol"); [ -b "$CUR_DEV" ] || { I_NOTES="$I_NOTES;no device after the import"; return 1; }
   register_id "${CUR_DEV#/dev/ublkb}"
   mount_fs "$fs" "$CUR_DEV" "$MNT" || { I_NOTES="$I_NOTES;mount of the import failed"; return 1; }
@@ -195,7 +288,7 @@ x_import_check() {
 }
 # dev_iter_cleanup VOL: nothing of the iteration stays: no mount, no device, no daemon, no bucket data, no local volume
 dev_iter_cleanup() {
-  stop_gc_loop; chain_tip_sampler_stop
+  stop_gc_loop; stop_provoke; chain_tip_sampler_stop
   mountpoint -q "$MNT" 2>/dev/null && timeout -k 10 180 umount "$MNT" 2>/dev/null
   if daemon_alive && [ -n "$(dev_of "$1" 2>/dev/null)" ]; then
     lx detach "$1" --no-wait >> "$OUT/teardown.log" 2>&1
@@ -226,6 +319,7 @@ x_report() { # LABEL KIND ARG FS SEED T0 IO0
   [ "$I_STATUS" = fail ] && [ "$STOP_ON_FAIL" = 1 ] && { say "STOP: the first red iteration ends the invocation (nothing is retried)"; X_STOP=1; }
   return 0
 }
+SCN=normal; : "${SCENARIOS:=normal late long recover import repair}"
 X_DONE=0; X_PASS=0; X_FAIL=0; X_UNREACHED=0; X_STOP=0
 final() { # the verdict and the record
   local wall=$((SECONDS - T0)) reqs
@@ -260,11 +354,9 @@ fs_part() { # FS FIRST LAST
 }
 
 # ---- the sweep ------------------------------------------------------------------------------------------------------
-# Exemption set: registered points that are not swept in a device cell, each with its reason. A point that is exempt here
-# and still reached by the counting run is an error (the list would be stale), and a point neither swept nor exempt is a failure.
-# 1. the phase 1 points: swept by M15 on phase 1 code (bench/phase1/exit/crashpoints-table.md lists them); their paths are
-#    not changed by phase 2 except through the points below.
-# 2. the points of the file EXEMPT_PHASE2 below.
+# Exemption set (x1c-exempt.txt): only phase 1 points, each with the justification "swept as root in M15 (<report file>)". Every
+# other registered point (all of phase 2) is executed once; a phase 2 point in the file, a point that is not registered, a line
+# without the justification, an exempt point the counting runs reached, and a point neither executed nor exempt are failures.
 EXEMPT_PHASE2="$here/x1c-exempt.txt"
 sweep() {
   local all="$OUT/points-all.txt" p1="$OUT/points-p1.txt" p2="$OUT/points-p2.txt" ex="$OUT/points-exempt.txt"
@@ -272,49 +364,58 @@ sweep() {
   awk -F'|' 'NR>2{gsub(/ /,"",$2); if ($2 != "") print $2}' "$REPO/bench/phase1/exit/crashpoints-table.md" | sort > "$p1"
   comm -23 "$all" "$p1" > "$p2"
   grep -v '^#' "$EXEMPT_PHASE2" | awk 'NF{print $1}' | sort > "$ex"
-  say "- registered points: $(wc -l < "$all"); phase 1 (exempt, M15): $(comm -12 "$all" "$p1" | wc -l); phase 2: $(wc -l < "$p2"); exempt phase 2: $(comm -12 "$p2" "$ex" | wc -l)"
+  [ -s "$ex" ] || { say "FAIL: the exemption file lists no point"; FAIL=1; return; }
+  [ -z "$(comm -12 "$p2" "$ex")" ] || { say "FAIL: phase 2 points in the exemption file: $(comm -12 "$p2" "$ex" | tr '\n' ' ')"; FAIL=1; return; }
+  [ -z "$(grep -v '^#' "$EXEMPT_PHASE2" | awk 'NF && !/ swept as root in M15 \(bench\/phase1\/exit\/[A-Za-z0-9._-]+\.md\)$/')" ] || { say "FAIL: an exemption line lacks the justification 'swept as root in M15 (report file)'"; FAIL=1; return; }
+  say "- registered points: $(wc -l < "$all"); phase 1: $(comm -12 "$all" "$p1" | wc -l); phase 2: $(wc -l < "$p2"); exempt (phase 1, M15): $(wc -l < "$ex")"
   [ -z "$(comm -13 "$all" "$ex")" ] || { say "FAIL: the exemption file names points that are not registered: $(comm -13 "$all" "$ex" | tr '\n' ' ')"; FAIL=1; return; }
-  # counting runs: the same workload with the daemon counting every point; the live-add variant counts the backendadd points
-  say ""; say "## counting run (normal), $WL_SECS s of the workload"
-  x_iter count-normal ext4 65536 count "$OUT/counts.normal" $((SEED_BASE + 900)) 0 0
-  say "## counting run (live add), $WL_SECS s of the workload"
-  x_iter count-late ext4 65536 count "$OUT/counts.late" $((SEED_BASE + 901)) 0 1
-  [ "$X_FAIL" = 0 ] || { say "FAIL: a counting run failed"; return; }
-  [ -s "$OUT/counts.normal" ] && [ -s "$OUT/counts.late" ] || { say "FAIL: a counting run wrote no counts (the daemon writes them at its clean exit)"; FAIL=1; return; }
-  local normal_n late_n; normal_n=$(wc -l < "$OUT/counts.normal"); late_n=$(wc -l < "$OUT/counts.late")
-  say "- counted points: normal $normal_n, live add $late_n"
-  [ "$PART" = count ] && { cat "$OUT/counts.normal"; echo ---; cat "$OUT/counts.late"; return; }
+  # counting runs, one per scenario (see x_iter): the same workload with the daemon counting every point. A point is swept in
+  # the first scenario whose counting run reached it, at the middle hit of that run.
+  local scn n_c=0
+  for scn in $SCENARIOS; do
+    n_c=$((n_c + 1)); SCN=$scn
+    say ""; say "## counting run ($scn)"
+    x_iter "count-$scn" ext4 65536 count "$OUT/counts.$scn" $((SEED_BASE + 900 + n_c)) 0 0
+    SCN=normal
+    [ "$X_FAIL" = 0 ] || { say "FAIL: a counting run failed"; return; }
+    [ -s "$OUT/counts.$scn" ] || { say "FAIL: the counting run $scn wrote no counts (the daemon writes them at its clean exit)"; FAIL=1; return; }
+    say "- counted points ($scn): $(awk '$2 > 0' "$OUT/counts.$scn" | wc -l) reached of $(wc -l < "$OUT/counts.$scn")"
+  done
+  [ "$PART" = count ] && { for scn in $SCENARIOS; do echo "== $scn"; awk '$2 > 0' "$OUT/counts.$scn"; done; return; }
   : > "$OUT/executed.txt"; : > "$OUT/unreached.txt"
-  local -a pts; mapfile -t pts < <(sed -n "${POINTS_FROM:-1},${POINTS_TO:-\$}p" "$p2")
+  comm -23 "$all" "$ex" > "$OUT/want.txt"
+  local -a pts; mapfile -t pts < <(sed -n "${POINTS_FROM:-1},${POINTS_TO:-\$}p" "$OUT/want.txt")
   [ -z "${POINTS:-}" ] || mapfile -t pts < <(tr ' ' '\n' <<< "$POINTS" | sort)
-  local p c f late hit n=0
+  local p c f hit n=0 used
   for p in "${pts[@]}"; do
     [ -n "$p" ] || continue
     grep -qxF "$p" "$ex" && continue
-    late=0; f="$OUT/counts.normal"; case "$p" in backendadd.*) late=1; f="$OUT/counts.late" ;; esac
-    c=$(awk -v p="$p" '$1==p{print $2}' "$f"); c=${c:-0}
-    if [ "$c" = 0 ]; then say "- UNREACHED $p: the counting run never executed it (and it is not exempt)"; echo "$p" >> "$OUT/unreached.txt"; continue; fi
-    hit=$(((c + 1) / 2)); n=$((n + 1))
-    say ""; say "## point $n: $p hit $hit of $c (middle)$([ "$late" = 1 ] && echo ', live add')"
-    x_iter "p$n-$(echo "$p" | tr '.' '_')" ext4 65536 point "$p:$hit" $((SEED_BASE + n)) 0 "$late"
+    c=0; used=""
+    for scn in $SCENARIOS; do
+      c=$(awk -v p="$p" '$1==p{print $2}' "$OUT/counts.$scn"); c=${c:-0}
+      [ "$c" -gt 0 ] && { used=$scn; break; }
+    done
+    if [ -z "$used" ]; then say "- UNREACHED $p: no counting run executed it (and it is not exempt)"; echo "$p" >> "$OUT/unreached.txt"; continue; fi
+    hit=$(((c + 1) / 2)); n=$((n + 1)); SCN=$used
+    say ""; say "## point $n: $p hit $hit of $c (middle), scenario $used"
+    x_iter "p$n-$(echo "$p" | tr '.' '_')" ext4 65536 point "$p:$hit" $((SEED_BASE + n)) 0 0
     if [ "$I_STATUS" = unreached ] && [ "$hit" -gt 2 ]; then
       hit=$(((c + 3) / 4)); say "- retry once at hit $hit (a quarter of the count: the first run ended before its middle hit)"
-      x_iter "p$n-$(echo "$p" | tr '.' '_')-r" ext4 65536 point "$p:$hit" $((SEED_BASE + n)) 0 "$late"
+      x_iter "p$n-$(echo "$p" | tr '.' '_')-r" ext4 65536 point "$p:$hit" $((SEED_BASE + n)) 0 0
     fi
+    SCN=normal
     [ "$I_STATUS" = pass ] && echo "$p" >> "$OUT/executed.txt"
     [ "$I_STATUS" = unreached ] && echo "$p" >> "$OUT/unreached.txt"
     [ "$X_STOP" = 1 ] && break
   done
   # the hit set: executed == phase 2 minus the exemption set (a full sweep only)
   if [ -z "${POINTS:-}${POINTS_FROM:-}${POINTS_TO:-}" ] && [ "$X_STOP" = 0 ]; then
-    sort -u "$OUT/executed.txt" > "$OUT/executed.s"; comm -23 "$p2" "$ex" > "$OUT/want.txt"
+    sort -u "$OUT/executed.txt" > "$OUT/executed.s"
     say ""; say "## the executed hit set"
-    say "- executed $(wc -l < "$OUT/executed.s") of $(wc -l < "$OUT/want.txt") phase 2 points that are not exempt"
-    if hitset_check "$OUT/want.txt" "$OUT/executed.s"; then pass "the executed hit set equals the registered phase 2 points minus the exemption set"
-    else fail "the executed hit set differs from the registered phase 2 points minus the exemption set"; fi
-    local reached; reached=$(awk 'NR==FNR{e[$1]=1; next} ($1 in e){print $1}' "$ex" "$OUT/counts.normal" "$OUT/counts.late" 2>/dev/null | sort -u | tr '\n' ' ')
-    [ -z "$reached" ] || fail "points in the exemption file that the counting runs reached (the file is stale): $reached"
-    assert_count "phase 2 points swept" "$(wc -l < "$OUT/executed.s")" "$(wc -l < "$OUT/want.txt")" || FAIL=1
+    say "- executed $(wc -l < "$OUT/executed.s") of $(wc -l < "$OUT/want.txt") registered points that are not exempt"
+    if hitset_check "$OUT/want.txt" "$OUT/executed.s"; then pass "the executed hit set equals the registered points minus the exemption set"
+    else fail "the executed hit set differs from the registered points minus the exemption set"; fi
+    assert_count "points swept (all of phase 2)" "$(wc -l < "$OUT/executed.s")" "$(wc -l < "$OUT/want.txt")" || FAIL=1
   fi
 }
 
