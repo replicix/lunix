@@ -101,10 +101,10 @@ printf '0,5,1,4096,8192\n10,1,0,65536,0\n5,1,2,4096,4096\nbad line\n7,1,1,512,10
 x4_trace_csv "$T/iops.log" > "$T/trace.csv"
 [ "$(head -1 "$T/trace.csv")" = "t_ns,op,offset,len" ] && [ "$(sed -n 2p "$T/trace.csv")" = "0,W,8192,4096" ] && [ "$(sed -n 3p "$T/trace.csv")" = "7000000,W,100,512" ] && [ "$(sed -n 4p "$T/trace.csv")" = "10000000,R,0,65536" ] && [ "$(wc -l < "$T/trace.csv")" = 4 ]
 ck "x4_trace_csv: sorted by time, R/W, trims and bad lines dropped" $?
-printf 'fio version 3 iolog\n/dev/x add\n/dev/x open\n/dev/x read 4096 512\n/dev/x write 0 1024\n/dev/x close\n' > "$T/io.iolog"; echo "1000000000 4000" > "$T/io.iolog.base"
+printf 'fio version 3 iolog\n8 /dev/x add\n13709 /dev/x open\n2000 /dev/x write 0 1024\n100 /dev/x read 4096 512\n79 /dev/x close\n' > "$T/io.iolog"; echo "1000000000 4000" > "$T/io.iolog.base"
 x4_trace_csv "$T/io.iolog" > "$T/trace2.csv"
-[ "$(sed -n 2p "$T/trace2.csv")" = "1000000000,R,4096,512" ] && [ "$(sed -n 3p "$T/trace2.csv")" = "1000002000,W,0,1024" ] && [ "$(wc -l < "$T/trace2.csv")" = 3 ]
-ck "x4_trace_csv: an iolog is spread over its span, add/open/close lines dropped" $?
+[ "$(sed -n 2p "$T/trace2.csv")" = "1000100000,R,4096,512" ] && [ "$(sed -n 3p "$T/trace2.csv")" = "1002000000,W,0,1024" ] && [ "$(wc -l < "$T/trace2.csv")" = 3 ]
+ck "x4_trace_csv: an iolog keeps its own times and directions, add/open/close lines dropped" $?
 printf 'a.b\nc.d\ne.f\n' > "$T/want"; printf 'a.b\nc.d\ne.f\n' > "$T/got"
 hitset_check "$T/want" "$T/got" 2>/dev/null; ck "hitset_check: equal sets" $?
 printf 'a.b\ne.f\n' > "$T/got"; hitset_check "$T/want" "$T/got" 2>/dev/null; nck "hitset_check: a point that was not executed is red" $?

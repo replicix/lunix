@@ -322,8 +322,8 @@ x4_store_ok() {
 }
 # x4_trace_csv LOG...: fio per-I/O logs as `t_ns,op,offset,len` (op R or W) sorted by time. Two kinds of log:
 #  - an iops log (log_offset=1: time ms, value, ddir, bs, offset) holds real times;
-#  - a write_iolog (header "fio version 3 iolog") holds the order only (fio 3.41 aborts on an iops log in a verify_only
-#    run, so the verify passes use this one): the requests are spread evenly over the span of the pass.
+#  - a write_iolog (header "fio version 3 iolog": `usec file action offset len`; fio 3.41 aborts on an iops log in a
+#    verify_only run, so the verify passes use this one) holds the data direction and the time since the start of the pass.
 # A sibling file LOG.base "BASE_NS SPAN_NS" (ns since the start of the cell, ns the pass lasted) places the log in the run.
 x4_trace_csv() {
   python3 -I - "$@" <<'PY'
@@ -336,13 +336,11 @@ for path in sys.argv[1:]:
         base, span = int(f[0]), int(f[1])
     lines = open(path).read().splitlines()
     if lines and lines[0].startswith("fio version") and "iolog" in lines[0]:
-        recs = []
+        # iolog v3: `usec file action offset len` (add/open/close lines carry no offset); the times are the pass's own
         for line in lines[1:]:
             f = line.split()
-            if len(f) == 4 and f[1] in ("read", "write") and f[2].isdigit() and f[3].isdigit() and int(f[3]) > 0:
-                recs.append(("R" if f[1] == "read" else "W", int(f[2]), int(f[3])))
-        for i, (op, off, ln) in enumerate(recs):
-            rows.append((base + (span * i // max(len(recs), 1)), op, off, ln))
+            if len(f) == 5 and f[0].isdigit() and f[2] in ("read", "write") and f[3].isdigit() and f[4].isdigit() and int(f[4]) > 0:
+                rows.append((base + int(f[0]) * 1000, "R" if f[2] == "read" else "W", int(f[3]), int(f[4])))
         continue
     for line in lines:
         f = [x.strip() for x in line.split(",")]

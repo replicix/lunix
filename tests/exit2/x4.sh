@@ -218,7 +218,7 @@ x4_store_ok "$D/store-samples.txt" "$BOUND"; ex $? "the store stayed under cache
 x4_store_ok "$D/store-samples.txt" $((smax > 0 ? smax - 1 : 0)) 2>/dev/null; [ $? != 0 ]; ex $? "negative control: a bound below the observed store turns the sampler red"
 dio=$(( $(dmesg 2>/dev/null | grep -c 'I/O error, dev ublkb') - io0 )); [ "$dio" = 0 ]; ex $? "zero I/O errors in the kernel log ($dio)"
 hung1=$(dmesg 2>/dev/null | grep -ciE 'hung task|blocked for more than'); [ "$hung1" = "$hung0" ]; ex $? "no hung-task line in the kernel log"
-jq -r 'select(.tip != null) | "\(.t) \(.tip)"' "$D/status-samples.jsonl" > "$D/tips.txt"
+jq -r 'select(.tip != null and .tip != 0) | "\(.t) \(.tip)"' "$D/status-samples.jsonl" > "$D/tips.txt"   # a tip of 0 is a daemon that has not read the chain yet (after an attach)
 chain_tip_monotonic "$D/tips.txt"; ex $? "the published tip never went back"
 dev_wait_warm "$VOL" 600; ex $? "the remote half is armed before the final detach"
 dev_detach_release "$VOL"; ex $? "final detach --release (exit $DETACH_RC)"
