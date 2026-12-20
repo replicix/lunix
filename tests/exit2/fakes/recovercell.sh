@@ -1,6 +1,6 @@
 #!/bin/bash
 # The restart path of a device cell (selftest.sh): a restarted daemon whose log says the volume was (not) recovered at start,
-# a fake CLI that attaches only with --reclaim. usage: recovercell.sh recovered|notrec|notrec_fail|plainwait DIR; prints
+# a fake CLI that attaches only with --reclaim. usage: recovercell.sh recovered|notrec|notrec_fail|plainwait|notrec_add|notrec_nourl|notrec_attached DIR; prints
 # `rc=N dev=yes|no`.
 here="$(cd "$(dirname "$0")" && pwd)"
 MODE=$1; D=$2
@@ -18,6 +18,12 @@ case "$MODE" in
   *) echo 'ERROR volume not recovered at start; attach it (with its credential) volume=v' > "$OUT/lunixd.new.log" ;;
 esac
 [ "$MODE" = notrec_fail ] && export FAKE_ATTACH_FAIL=1
-if [ "$MODE" = plainwait ]; then dev_wait_recovered "oldlog" 5; else dev_recover v oldlog 5; fi; rc=$?
+case "$MODE" in notrec_add|notrec_nourl) export FAKE_BACKEND="$D/backend" ;; esac   # the add of the crashed live add is not finished
+[ "$MODE" = notrec_attached ] && : > "$FAKE_DEV"
+case "$MODE" in
+  plainwait) dev_wait_recovered "oldlog" 5 ;;
+  notrec_add) dev_recover v oldlog 5 s3://fake/p ;;
+  *) dev_recover v oldlog 5 ;;
+esac; rc=$?
 echo "rc=$rc dev=$([ -e "$FAKE_DEV" ] && echo yes || echo no)"
 trap - EXIT

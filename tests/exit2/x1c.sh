@@ -164,8 +164,9 @@ x_iter() {
     wait_ping 90
     if [ "$CRASHED" = 1 ]; then
       # a crash past the flip of the add leaves the volume not recovered at start (status 2): dev_recover attaches it again with
-      # --reclaim before anything touches the device (the harness never leaves it to block)
-      dev_recover "$vol" "" 180; rc=$?; [ "$rc" = 0 ] || [ "$rc" = 2 ] || { I_NOTES="$I_NOTES;no recovery after the add crash ($rc)"; I_STATUS=fail; }
+      # --reclaim before anything touches the device (the harness never leaves it to block); the add is finished first (a volume
+      # takes --reclaim only with a backend)
+      dev_recover "$vol" "" 180 "$url"; rc=$?; [ "$rc" = 0 ] || [ "$rc" = 2 ] || { I_NOTES="$I_NOTES;no recovery after the add crash ($rc)"; I_STATUS=fail; }
     fi
     dev_add_backend "$vol" "$url" || { I_NOTES="$I_NOTES;backend add after the crash failed"; I_STATUS=fail; }
   fi
@@ -217,7 +218,7 @@ x_iter() {
         if [ -z "$postdl" ] && crash_seen; then
           postdl=$((SECONDS + POST_SECS)); old=$(cat "$ST/daemon.log.path")
           say "- crashed after ${CRASH_T}s"
-          dev_recover "$vol" "" 180; rc=$?
+          dev_recover "$vol" "" 180 "$([ "$late" = 1 ] && echo "$url")"; rc=$?
           [ "$rc" = 0 ] || { [ "$late" = 1 ] && [ "$rc" != 3 ]; } || { I_NOTES="$I_NOTES;recovery after the crash point: rc $rc"; I_STATUS=fail; }
           [ "$rc" = 0 ] || { has_backend "$vol" || [ "$late" != 1 ] || dev_add_backend "$vol" "$url"; }
         fi

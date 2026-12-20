@@ -137,7 +137,7 @@ for mode in wedged fail term noclean; do
 done
 
 # a restarted daemon that did not recover the volume: the cell attaches it again with --reclaim before any I/O
-for mode in recovered notrec notrec_fail plainwait; do
+for mode in recovered notrec notrec_fail plainwait notrec_add notrec_nourl notrec_attached; do
   RD="$T/rec-$mode"; mkdir -p "$RD"
   res=$(bash "$here/fakes/recovercell.sh" "$mode" "$RD" 2>/dev/null | tail -1)
   case "$mode" in
@@ -145,11 +145,16 @@ for mode in recovered notrec notrec_fail plainwait; do
     notrec) want="rc=2 dev=yes" ;;
     notrec_fail) want="rc=3 dev=no" ;;
     plainwait) want="rc=2 dev=no" ;;
+    notrec_add) want="rc=2 dev=yes" ;;
+    notrec_nourl) want="rc=3 dev=no" ;;   # a volume without a backend takes no --reclaim: the add must be finished first
+    notrec_attached) want="rc=2 dev=yes" ;;
   esac
   [ "$res" = "$want" ]; ck "restart path ($mode): $want (got $res)" $?
   case "$mode" in
     notrec) grep -q '^attach v --queues 2 --reclaim$' "$RD/cli.log"; ck "restart path (notrec): attach --reclaim with the queue count" $? ;;
     recovered) ! grep -q '^attach ' "$RD/cli.log" 2>/dev/null; ck "restart path (recovered): no attach" $? ;;
+    notrec_attached) ! grep -q '^attach ' "$RD/cli.log" 2>/dev/null; ck "restart path (volume already has its device): no second attach" $? ;;
+    notrec_add) [ "$(grep -n '^backend add v ' "$RD/cli.log" | head -1 | cut -d: -f1)" -lt "$(grep -n '^attach v ' "$RD/cli.log" | tail -1 | cut -d: -f1)" ]; ck "restart path (notrec_add): the add is repeated before the attach" $? ;;
   esac
 done
 # (plainwait is the negative control: the plain wait of the old harness returns 2 and leaves the volume without a device,

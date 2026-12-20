@@ -253,18 +253,25 @@ dev_wait_recovered() {
   return 1
 }
 
-# dev_recover VOL OLDLOG SECS: dev_wait_recovered, and when the restarted daemon did not recover the volume (status 2; after a
-# crash in a live backend add, "a backend add is past its flip: the open needs its lease") the volume is attached again with
-# --reclaim before anything touches the device (docs/reference/attach-matrix.md, "After a live backend add"). Returns the
-# status of the wait (0 recovered, 1 no answer, 2 not recovered, attached again), 3 when the attach failed too. The verdict on
-# a status 2 stays with the caller: only the crash of a live add is expected to end there.
+# dev_recover VOL OLDLOG SECS [URL]: dev_wait_recovered, and when the restarted daemon did not recover the volume (status 2; after
+# a crash in a live backend add, "a backend add is past its flip: the open needs its lease") the volume is attached again with
+# --reclaim before anything touches the device (docs/reference/attach-matrix.md, "After a live backend add"). A volume takes
+# --reclaim only when it has a backend ("--steal and --reclaim need a volume with a backend"), so with URL the add is finished
+# first: `backend add` is repeated (idempotent, detached) and the attach follows. A volume that already has a device is left
+# alone (the wait reads a log line that stays after the attach). Returns the status of the wait (0 recovered, 1 no answer,
+# 2 not recovered, attached again), 3 when the add or the attach failed. The verdict on a status 2 stays with the caller: only
+# the crash of a live add is expected to end there.
 dev_recover() {
   local vol=$1 rc
   dev_wait_recovered "$2" "$3"; rc=$?
   if [ "$rc" = 2 ]; then
-    echo "- the volume was not recovered at start: attach --reclaim" | tee -a "$R"
-    if dev_reattach "$vol"; then RUN_NOTES="$RUN_NOTES;not recovered at start, attached again with --reclaim"
-    else RUN_NOTES="$RUN_NOTES;not recovered at start and the attach --reclaim failed"; rc=3; fi
+    if [ -n "$(dev_of "$vol" 2>/dev/null)" ]; then RUN_NOTES="$RUN_NOTES;not recovered at start, the volume has its device again"
+    else
+      echo "- the volume was not recovered at start: attach --reclaim" | tee -a "$R"
+      if [ -n "${4:-}" ] && ! dev_add_backend "$vol" "$4"; then RUN_NOTES="$RUN_NOTES;not recovered at start and the backend add failed"; rc=3
+      elif dev_reattach "$vol"; then RUN_NOTES="$RUN_NOTES;not recovered at start, attached again with --reclaim"
+      else RUN_NOTES="$RUN_NOTES;not recovered at start and the attach --reclaim failed"; rc=3; fi
+    fi
   fi
   return $rc
 }
