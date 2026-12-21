@@ -200,7 +200,8 @@ fn run_checks(s: &session::Session, opts: &Options, sink: &mut Sink) -> Facts {
     }
     if let Some(v) = &view {
         let unwalked = facts.walk.as_ref().is_some_and(|w| w.skipped_subtrees > 0);
-        if cache.without_footer.is_empty() && !unwalked {
+        let cache_role = remote::is_cache(&facts);
+        if cache.without_footer.is_empty() && !unwalked && !cache_role {
             indexcheck::compare(v, &facts, sink);
         } else {
             // Entries that hint at a segment evicted without a footer cannot
@@ -212,7 +213,20 @@ fn run_checks(s: &session::Session, opts: &Options, sink: &mut Sink) -> Facts {
                     sink.push(f);
                 }
             }
-            remote::index_residual(v, &facts, &cache.without_footer, unwalked, sink);
+            let unjudged = remote::index_residual(
+                s,
+                v,
+                &facts,
+                &cache.without_footer,
+                unwalked,
+                cache_role,
+                sink,
+            );
+            if unjudged > 0 {
+                facts.uncovered.push(format!(
+                    "cache role: {unjudged} index entries name evicted segments with no sidecar; not judged locally"
+                ));
+            }
             if !cache.without_footer.is_empty() {
                 facts.uncovered.push(
                     "cache role: index entries that hint at a segment evicted without a footer are not judged".to_owned(),

@@ -57,6 +57,20 @@ dry run is not reported and `gc_liveness` skips the segments that are not on dis
 reads the disk's footers; GC of such a volume runs against the bucket, see `--bucket`). A
 damaged sidecar is as good as none (it is untrusted disk). Nothing in `cache/` is written.
 
+A cache volume also holds sidecars for segments that no retained map names any more (condemned or
+compacted away, still held by GC's retention window and grace period); the index keeps their
+entries until GC deletes the segment. Those segments get no stand-in in the resolution (so
+orphans, ratios, `gc_liveness` and repairs are unaffected), but each index entry that hints at one
+is checked against the sidecar footer: it is fine when the footer lists that chunk id at that
+offset with that length, and `index_stale` / `index_extra` otherwise (a chunk that a sidecar footer
+holds counts as stored, so such an entry is `index_stale`, and `index_extra` only when no segment
+holds the chunk). An entry for such a segment
+with no usable sidecar but an `evicted` inventory record is not judged; the "not covered" list
+says "cache role: N index entries name evicted segments with no sidecar; not judged locally". An
+entry whose segment has no container, no sidecar and no inventory record is judged as in the
+store role (a genuinely extra or stale entry). So `index_extra` and `index_stale` are expected empty at rest in both roles; what is left
+is a real finding (or, in the cache role, an entry the list above names as not judged).
+
 Map packs are not segments: a cache volume never holds all of them (import fetches none, an offline
 reconcile leaves them, and the cache tier reads `map/<pack>` from the bucket on demand). So a map
 node whose pack is not on the disk of a cache-role volume is `map_pack_remote` (warning, once per
