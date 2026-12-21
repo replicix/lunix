@@ -98,6 +98,11 @@ fn read(s: &Session) -> Evicted {
     out
 }
 
+/// Whether the volume is a cache-role one (`tier = cache`).
+pub(crate) fn is_cache(facts: &Facts) -> bool {
+    facts.json.as_ref().is_some_and(|j| j.tier == Tier::Cache)
+}
+
 /// What [`apply`] found, for the checks that read the disk's segments.
 #[derive(Clone, Default, Debug)]
 pub(crate) struct Applied {
@@ -113,7 +118,7 @@ pub(crate) struct Applied {
 /// dropped from the resolution (evicted by inventory), or is `missing_local`.
 /// A no-op for a store-role volume.
 pub(crate) fn apply(s: &Session, sink: &mut Sink, facts: &mut Facts) -> Applied {
-    if !facts.json.as_ref().is_some_and(|j| j.tier == Tier::Cache) {
+    if !is_cache(facts) {
         return Applied::default();
     }
     let Some(mut walk) = facts.walk.take() else {
@@ -181,28 +186,65 @@ pub(crate) fn apply(s: &Session, sink: &mut Sink, facts: &mut Facts) -> Applied 
 /// (map subtrees were skipped) the walk cannot say which segments are evicted,
 /// so an entry that hints at a segment fsck holds no container for is not
 /// judged either.
+///
+/// In the cache role (`cache_role`) a segment that is evicted and named by no
+/// retained map (condemned or compacted away, still held by GC's retention
+/// window) has no container, but its index entries stay until GC deletes it.
+/// Such an entry is judged against the segment's sidecar footer when one
+/// opens (R3: untrusted disk), kept apart from `facts.segments` so that no
+/// orphan, ratio, liveness or repair input changes. The chunks of those
+/// footers count as stored for the `extra` / `stale` split: a sidecar footer
+/// is an authenticated list of a segment that exists (in the bucket), so a
+/// chunk it holds is "stored somewhere", the definition of `stale`. An entry
+/// with no sidecar whose segment the inventory records `evicted` is not
+/// judged; their number is returned for the "not covered" list. An entry whose
+/// segment has no container, no sidecar and no inventory record is judged as
+/// in the store role.
 pub(crate) fn index_residual(
+    s: &Session,
     view: &IndexView,
     facts: &Facts,
     skip: &HashSet<ObjId>,
     unwalked: bool,
+    cache_role: bool,
     sink: &mut Sink,
-) {
+) -> u64 {
+    let (extra_foot, inventory): (BTreeMap<ObjId, Container>, BTreeSet<ObjId>) = if cache_role {
+        let ev = read(s);
+        let footers = ev
+            .footers
+            .iter()
+            .filter(|(id, _)| !facts.segments.contains_key(id))
+            .map(|(id, f)| (*id, Container::from_footer(0, f)))
+            .collect();
+        (footers, ev.inventory)
+    } else {
+        (BTreeMap::new(), BTreeSet::new())
+    };
     let mut ids: Vec<ChunkId> = facts
         .segments
         .values()
+        .chain(extra_foot.values())
         .filter(|c| c.good)
         .flat_map(|c| c.exts.iter().map(|e| e.id))
         .collect();
     ids.sort_unstable();
     ids.dedup();
-    let (mut stale, mut extra) = (0u64, 0u64);
+    let (mut stale, mut extra, mut unjudged) = (0u64, 0u64, 0u64);
     let mut first_stale: Option<String> = None;
     let read = view.idx.iter_entries(&mut |e| {
         if skip.contains(&e.hint.seg) || (unwalked && !facts.segments.contains_key(&e.hint.seg)) {
             return;
         }
-        let at_hint = facts.segments.get(&e.hint.seg).is_some_and(|c| {
+        let cont = facts
+            .segments
+            .get(&e.hint.seg)
+            .or_else(|| extra_foot.get(&e.hint.seg));
+        if cont.is_none() && inventory.contains(&e.hint.seg) {
+            unjudged += 1;
+            return;
+        }
+        let at_hint = cont.is_some_and(|c| {
             c.good
                 && c.find(e.hint.off)
                     .is_some_and(|x| x.id == e.id && x.clen == e.hint.clen)
@@ -219,7 +261,7 @@ pub(crate) fn index_residual(
     });
     // The index that cannot be iterated is `compare`'s finding.
     if read.is_err() {
-        return;
+        return 0;
     }
     if stale > 0 {
         sink.push(Finding::new(
@@ -238,4 +280,5 @@ pub(crate) fn index_residual(
             format!("{extra} entries are for chunks no segment holds"),
         ));
     }
+    unjudged
 }
