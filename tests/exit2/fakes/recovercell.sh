@@ -1,6 +1,6 @@
 #!/bin/bash
 # The restart path of a device cell (selftest.sh): a restarted daemon whose log says the volume was (not) recovered at start,
-# a fake CLI that attaches only with --reclaim. usage: recovercell.sh recovered|notrec|notrec_fail|plainwait|notrec_add|notrec_nourl|notrec_attached DIR; prints
+# a fake CLI that attaches only with --reclaim. usage: recovercell.sh recovered|notrec|notrec_fail|plainwait|notrec_add|notrec_nourl|notrec_attached|firstattach|firstattach_done DIR; prints
 # `rc=N dev=yes|no`.
 here="$(cd "$(dirname "$0")" && pwd)"
 MODE=$1; D=$2
@@ -15,6 +15,12 @@ rm -f "$FAKE_DEV"
 echo "$OUT/lunixd.new.log" > "$ST/daemon.log.path"
 case "$MODE" in
   recovered) echo 'INFO volume recovered at start volume=v' > "$OUT/lunixd.new.log" ;;
+  firstattach|firstattach_done)
+    # the restarted daemon logs nothing about a recovery; the crashed one left its log (sup-exits.log: time status log)
+    echo 'INFO lunixd started' > "$OUT/lunixd.new.log"
+    echo 'INFO lease acquired: claiming epoch=1' > "$OUT/lunixd.crashed.log"
+    [ "$MODE" = firstattach_done ] && echo 'INFO lunixd::daemon: attached volume="v" recovered=false ms=20' >> "$OUT/lunixd.crashed.log"
+    echo "1 137 $OUT/lunixd.crashed.log" > "$OUT/sup-exits.log" ;;
   *) echo 'ERROR volume not recovered at start; attach it (with its credential) volume=v' > "$OUT/lunixd.new.log" ;;
 esac
 [ "$MODE" = notrec_fail ] && export FAKE_ATTACH_FAIL=1

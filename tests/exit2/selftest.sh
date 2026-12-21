@@ -23,6 +23,9 @@ export FAKE_MINIO_PORT=$PORT
 export LUNIX_X2_DIR="$T/run"; mkdir -p "$LUNIX_X2_DIR"
 export LUNIX_MINIO_SH="$here/fakes/minio.sh" LUNIX_MINIO_ID=selftest
 . "$here/lib2.sh"
+# devlib's dev_fsck_bad calls fsck_bad_codes of tests/exit/lib.sh, which is not sourced here (its trap and cleanup would replace
+# this file's): the one function is taken out of it
+eval "$(sed -n '/^fsck_bad_codes() {/,/^}/p' "$here/../exit/lib.sh")"; declare -F fsck_bad_codes >/dev/null; ck "fsck_bad_codes taken from tests/exit/lib.sh" $?
 . "$here/devlib.sh"
 for _ in $(seq 1 50); do (exec 3<>"/dev/tcp/127.0.0.1/$PORT") 2>/dev/null && break; sleep 0.1; done
 
@@ -137,7 +140,7 @@ for mode in wedged fail term noclean; do
 done
 
 # a restarted daemon that did not recover the volume: the cell attaches it again with --reclaim before any I/O
-for mode in recovered notrec notrec_fail plainwait notrec_add notrec_nourl notrec_attached; do
+for mode in recovered notrec notrec_fail plainwait notrec_add notrec_nourl notrec_attached firstattach firstattach_done; do
   RD="$T/rec-$mode"; mkdir -p "$RD"
   res=$(bash "$here/fakes/recovercell.sh" "$mode" "$RD" 2>/dev/null | tail -1)
   case "$mode" in
@@ -148,12 +151,15 @@ for mode in recovered notrec notrec_fail plainwait notrec_add notrec_nourl notre
     notrec_add) want="rc=2 dev=yes" ;;
     notrec_nourl) want="rc=3 dev=no" ;;   # a volume without a backend takes no --reclaim: the add must be finished first
     notrec_attached) want="rc=2 dev=yes" ;;
+    firstattach) want="rc=0 dev=no" ;;      # the crash fired in the first attach: nothing to recover, no wait for a log line
+    firstattach_done) want="rc=1 dev=no" ;; # negative control: the crashed daemon had finished its attach, so a missing line is a failure
   esac
   [ "$res" = "$want" ]; ck "restart path ($mode): $want (got $res)" $?
   case "$mode" in
     notrec) grep -q '^attach v --queues 2 --reclaim$' "$RD/cli.log"; ck "restart path (notrec): attach --reclaim with the queue count" $? ;;
     recovered) ! grep -q '^attach ' "$RD/cli.log" 2>/dev/null; ck "restart path (recovered): no attach" $? ;;
     notrec_attached) ! grep -q '^attach ' "$RD/cli.log" 2>/dev/null; ck "restart path (volume already has its device): no second attach" $? ;;
+    firstattach) ! grep -q '^attach ' "$RD/cli.log" 2>/dev/null; ck "restart path (first attach crashed): the harness attaches nothing here" $? ;;
     notrec_add) [ "$(grep -n '^backend add v ' "$RD/cli.log" | head -1 | cut -d: -f1)" -lt "$(grep -n '^attach v ' "$RD/cli.log" | tail -1 | cut -d: -f1)" ]; ck "restart path (notrec_add): the add is repeated before the attach" $? ;;
   esac
 done
@@ -204,6 +210,18 @@ lf() { ( OUT="$T/fsckout"; mkdir -p "$OUT/raw"; CUR_MODE=integrity; LUNIX="$here
 printf '{"findings":[{"code":"map_pack_remote","severity":"warning"}]}\n' > "$T/fsck2.json"; lf t1; ck "lunix_fsck: exit 1 with map_pack_remote only is green" $?
 printf '{"findings":[{"code":"map_pack_remote","severity":"warning"},{"code":"map_node_missing","severity":"error"}]}\n' > "$T/fsck2.json"; lf t2; nck "lunix_fsck: exit 1 with an injected error code is red" $?
 FAKE_FSCK_RC=2 lf t3; nck "lunix_fsck: exit 2 is red" $?
+
+# the shared fail-closed filter of tests/exit/lib.sh (the phase 1 cells and cell_end use it): its own lunix_fsck, taken from a
+# fresh shell that sources only lib.sh (devlib.sh overrides lunix_fsck above). Red with an injected unknown warning code, an
+# injected error (also with an allowed code) and garbage json; green with allowed warnings and notes only.
+sf() { ( . "$here/../exit/lib.sh" >/dev/null 2>&1; OUT="$T/sfout"; mkdir -p "$OUT/raw"; CUR_MODE=integrity; LUNIX="$here/fakes/fakelunix.sh"; SOCK=x
+         export FAKE_LOG="$T/sf-cli.log" FAKE_DEV="$T/nodev" LUNIX_FSCK="$T/fakefsck.sh" FAKE_FSCK_JSON="$T/sf.json"; ORPHAN_CODES="orphan crash_leftover leftover"; lunix_fsck v "$1" ) 2>/dev/null; }
+printf '{"findings":[{"code":"orphan","severity":"warning"},{"code":"x","severity":"note"}]}\n' > "$T/sf.json"; sf s1; ck "shared lunix_fsck: allowed warning and a note are green" $?
+printf '{"findings":[{"code":"orphan","severity":"warning"},{"code":"made_up_warning","severity":"warning"}]}\n' > "$T/sf.json"; sf s2; nck "shared lunix_fsck: an injected unknown warning code is red" $?
+printf '{"findings":[{"code":"map_node_missing","severity":"error"}]}\n' > "$T/sf.json"; sf s3; nck "shared lunix_fsck: an injected error is red" $?
+printf '{"findings":[{"code":"orphan","severity":"error"}]}\n' > "$T/sf.json"; sf s4; nck "shared lunix_fsck: an error with an allowed code is red" $?
+printf 'not json' > "$T/sf.json"; sf s5; nck "shared lunix_fsck: garbage json is red" $?
+printf '{"nofindings":1}\n' > "$T/sf.json"; sf s6; nck "shared lunix_fsck: a report without findings is red" $?
 
 # the condemned-list writer of the doctored restarts: crc32c check value, envelope length and checksum
 python3 -I "$here/condemned.py" --selftest > "$T/cond.out"; [ "$(cat "$T/cond.out")" = ok ]; ck "condemned.py: crc32c check value and envelope" $?

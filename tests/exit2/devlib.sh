@@ -239,7 +239,20 @@ dev_kill_daemon() {
   KILL_NS=$(python3 -I -c 'import time; print(time.monotonic_ns())')
   kill -KILL "$pid" 2>/dev/null
 }
-# dev_wait_recovered OLDLOG SECS: the restarted daemon logs "volume recovered at start" (0), "not recovered" (2), or neither (1)
+# dev_first_attach_unfinished: true when a daemon exited with a status other than 0 (sup-exits.log: time, status, log) and
+# none of the logs of those daemons says `attached volume=` (the line a finished attach leaves): the crash fired inside the
+# volume's first attach, so no attach was recorded and the restarted daemon has nothing to recover.
+dev_first_attach_unfinished() {
+  local lg n=0
+  while read -r _ st lg; do
+    [ "$st" != 0 ] || continue
+    n=$((n + 1)); grep -q 'daemon: attached volume=' "$lg" 2>/dev/null && return 1
+  done < "$OUT/sup-exits.log"
+  [ "$n" -gt 0 ]
+}
+# dev_wait_recovered OLDLOG SECS: the restarted daemon logs "volume recovered at start" (0), "not recovered" (2), or neither (1);
+# 4 when the crash fired inside the volume's first attach (dev_first_attach_unfinished) and the restarted daemon answers: it
+# has no volume to recover, so there is no line to wait for (the step that attaches again is the caller's)
 dev_wait_recovered() {
   local old=$1 n=$(($2 * 10)) cur
   while [ "$n" -gt 0 ]; do
@@ -247,6 +260,10 @@ dev_wait_recovered() {
     if [ -n "$cur" ] && [ "$cur" != "$old" ]; then
       grep -q 'volume recovered at start' "$cur" 2>/dev/null && { DLOG=$cur; return 0; }
       grep -q 'not recovered at start' "$cur" 2>/dev/null && { DLOG=$cur; return 2; }
+      if dev_first_attach_unfinished && wait_ping 20; then
+        sleep 2   # the start-up recovery pass would have logged by now
+        grep -q 'recovered at start' "$cur" 2>/dev/null || { DLOG=$cur; return 4; }
+      fi
     fi
     sleep 0.1; n=$((n - 1))
   done
@@ -264,6 +281,7 @@ dev_wait_recovered() {
 dev_recover() {
   local vol=$1 rc
   dev_wait_recovered "$2" "$3"; rc=$?
+  if [ "$rc" = 4 ]; then RUN_NOTES="$RUN_NOTES;the crash fired in the first attach: nothing to recover"; rc=0; fi
   if [ "$rc" = 2 ]; then
     if [ -n "$(dev_of "$vol" 2>/dev/null)" ]; then RUN_NOTES="$RUN_NOTES;not recovered at start, the volume has its device again"
     else
@@ -407,15 +425,8 @@ dev_detach_release() {
   done
   return "$DETACH_RC"
 }
-# dev_fsck_bad JSON ALLOWED: the codes in a fsck report that fail a cell (comma list, empty = none): every finding of severity
-# error whatever its code, every warning whose code is not in the space-separated ALLOWED; notes pass. A report that cannot be
-# read fails ("unreadable"). (tests/exit/lib.sh lunix_fsck had `$ok | contains(" " + .code + " ")`, where .code is read from $ok: jq
-# failed, 2>/dev/null hid it and every exit 1 passed; this filter was proven red with an injected error code by the self-test.)
-dev_fsck_bad() {
-  local out
-  out=$(jq -er --arg ok " $2 " '[.findings[] | select(.severity != "note") | select(.severity == "error" or ((.code as $c | $ok | contains(" " + $c + " ")) | not)) | .code] | unique | join(",")' "$1" 2>/dev/null) || { echo unreadable; return 0; }
-  echo "$out"
-}
+# dev_fsck_bad JSON ALLOWED: the shared fail-closed filter of tests/exit/lib.sh (fsck_bad_codes).
+dev_fsck_bad() { fsck_bad_codes "$@"; }
 # The warnings the local `fsck --deep` of a cache-role volume may report: the orphan class and map_pack_remote (a cache volume
 # keeps the map packs of cold subtrees in the bucket, the fsck warns once per pack and does not judge what it skipped).
 dev_local_fsck_allowed() { echo "${ORPHAN_CODES:-orphan crash_leftover leftover bucket_orphan} map_pack_remote"; }
@@ -436,7 +447,7 @@ lunix_fsck() {
   case $rc in
     0) return 0 ;;
     1)
-      bad=$(dev_fsck_bad "$out" "$(dev_local_fsck_allowed)")
+      bad=$(dev_fsck_bad "$out" "$(dev_local_fsck_allowed)") || bad=unreadable
       [ -z "$bad" ] && return 0
       echo "fsck $tag: findings other than the allowed warnings: $bad" >&2; return 1 ;;
     *) return 1 ;;
@@ -451,7 +462,7 @@ dev_bucket_fsck() {
   case $rc in
     0) return 0 ;;
     1)
-      bad=$(dev_fsck_bad "$out" "$ORPHAN_CODES")
+      bad=$(dev_fsck_bad "$out" "$ORPHAN_CODES") || bad=unreadable
       [ -z "$bad" ] && return 0
       echo "bucket fsck $2: findings other than the allowed warnings: $bad" >&2; return 1 ;;
     *) return 1 ;;
