@@ -103,6 +103,18 @@ pub(crate) fn is_cache(facts: &Facts) -> bool {
     facts.json.as_ref().is_some_and(|j| j.tier == Tier::Cache)
 }
 
+/// Why `--repair --gc` and `--repair --delete-orphans` are refused on a
+/// cache-role volume, or `None` for any other role. Nothing on the disk is
+/// consulted: an offline pass sees the disk's segments only, while the copy of
+/// a chunk the index names may be in the bucket alone (evictions leave a
+/// torn or absent inventory and sidecar behind, so "nothing evicted" cannot be
+/// proven offline).
+pub(crate) fn deletion_refusal(facts: &Facts) -> Option<&'static str> {
+    is_cache(facts).then_some(
+        "cache role (tier = cache): garbage collection of such a volume is the daemon's, which reads evicted segments through the bucket; an offline pass reads the disk only and could delete the last copy. Open the volume instead",
+    )
+}
+
 /// What [`apply`] found, for the checks that read the disk's segments.
 #[derive(Clone, Default, Debug)]
 pub(crate) struct Applied {

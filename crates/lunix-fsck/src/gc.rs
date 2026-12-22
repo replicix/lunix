@@ -65,6 +65,7 @@ use lunix_index::LsmIndex;
 use lunix_map::{MapConfig, RadixMap};
 
 use crate::code;
+use crate::containers::Container;
 use crate::facts::Facts;
 use crate::indexcheck;
 use crate::report::{Finding, Sink};
@@ -245,7 +246,7 @@ fn pending(
 }
 
 /// The checks GC's figures depend on passed far enough to compare them.
-fn ready(f: &Facts) -> bool {
+pub(crate) fn ready(f: &Facts) -> bool {
     // `ratios` is known for a complete tip walk; subtrees skipped under any
     // root (cache role) would make the recount and the mark disagree.
     f.tip.is_some()
@@ -519,9 +520,22 @@ fn summary_text(s: &GcPassSummary) -> Option<String> {
     ))
 }
 
-/// The chunk id fsck's own footer parse holds at exactly `h`.
+/// The container of `seg` as `lunix-gc`'s mark sees it: a segment on the disk.
+/// A cache-role stand-in of an evicted segment (`Facts::absent_segments`) is in
+/// `facts.segments` for the checks that resolve entries, but the mark reads the
+/// disk's footers only, so it must not confirm a copy or make a segment exist
+/// here: both counters judge the same set of segments.
+fn on_disk<'a>(facts: &'a Facts, seg: &ObjId) -> Option<&'a Container> {
+    if facts.absent_segments.contains(seg) {
+        return None;
+    }
+    facts.segments.get(seg)
+}
+
+/// The chunk id fsck's own footer parse holds at exactly `h`, in a segment on
+/// the disk.
 fn footer_id(facts: &Facts, h: &Hint) -> Option<ChunkId> {
-    let c = facts.segments.get(&h.seg)?;
+    let c = on_disk(facts, &h.seg)?;
     if !c.good {
         return None;
     }
@@ -573,7 +587,7 @@ fn resolve_one(
     let mut add = |h: Hint| live.entry(h.seg).or_default().push((h.off, h.clen));
     let hint = entry_hint(e);
     if lean {
-        if facts.segments.contains_key(&hint.seg) {
+        if on_disk(facts, &hint.seg).is_some() {
             add(hint);
         }
         return Ok(());
@@ -605,7 +619,7 @@ fn resolve_one(
                     add(c.hint);
                 }
             }
-            if !found && facts.segments.contains_key(&hint.seg) {
+            if !found && on_disk(facts, &hint.seg).is_some() {
                 add(hint);
             }
         }
@@ -662,6 +676,10 @@ fn refuse(out: &mut Vec<Finding>, why: impl Into<String>) {
 fn repair(ctx: &GcContext<'_>, out: &mut Vec<Finding>) {
     let s = ctx.session;
     let f = ctx.facts;
+    // Refused on every cache-role volume, whatever the disk shows.
+    if let Some(why) = crate::remote::deletion_refusal(f) {
+        return refuse(out, why);
+    }
     // Like --delete-orphans: nothing is deleted past an error (DESIGN 4.4
     // step 3: nothing changes before R4 passes; M17.B review A-1).
     if !f.error_codes.is_empty() {
@@ -884,5 +902,162 @@ mod tests {
             "{err}"
         );
         assert!(live.is_empty(), "nothing was counted live");
+    }
+
+    /// c12: the stand-in footer of an evicted segment (`absent_segments`) is not
+    /// a footer the mark reads, so it must not confirm the index's copy: the
+    /// hinted extent on the disk is the live one, as in the mark.
+    #[test]
+    fn the_stand_in_of_an_absent_segment_confirms_no_copy_in_the_recount() {
+        use crate::containers::Ext;
+        use lunix_format::{Codec, IdPrefix};
+
+        let dir = tempfile::tempdir().expect("dir");
+        let ids = Arc::new(lunix_testkit::MemIds::new());
+        let idx = LsmIndex::open(dir.path(), ids, IdLen::Sixteen).expect("open");
+        let id = ChunkId([7; 32]);
+        let disk = ObjId::from_raw(3).expect("id");
+        let gone = ObjId::from_raw(4).expect("id");
+        let container = || Container {
+            size: 100,
+            good: true,
+            extents_len: 100,
+            exts: vec![Ext {
+                off: 0,
+                clen: 10,
+                ulen: 16,
+                codec: Codec::Raw,
+                id,
+                live: false,
+            }],
+        };
+        let mut facts = Facts::default();
+        facts.segments.insert(disk, container());
+        facts.segments.insert(gone, container());
+        // The index's current copy is in `gone`; the entry hints `disk`.
+        let copy = Hint {
+            seg: gone,
+            off: 0,
+            clen: 10,
+        };
+        idx.insert(id, copy).expect("insert");
+        let e = DataEntry {
+            lineage: Default::default(),
+            seg: disk,
+            off: 0,
+            clen: 10,
+            prefix: IdPrefix::of(&id, IdLen::Sixteen),
+        };
+        let live_in = |facts: &Facts| {
+            let mut live = BTreeMap::new();
+            resolve_one(&idx, facts, false, &e, &mut live).expect("resolve");
+            live.keys().copied().collect::<Vec<_>>()
+        };
+        assert_eq!(live_in(&facts), vec![gone], "a footer on the disk confirms");
+        facts.absent_segments.insert(gone);
+        assert_eq!(live_in(&facts), vec![disk], "a stand-in does not");
+    }
+
+    /// The prefix branch: the entry's own hint names a segment fsck holds no
+    /// footer for, so the index's candidates decide. A candidate in an absent
+    /// segment (stand-in only) is no confirmed copy; nothing is counted live,
+    /// as in the mark.
+    #[test]
+    fn a_candidate_in_an_absent_segment_confirms_nothing_in_the_prefix_branch() {
+        use crate::containers::Ext;
+        use lunix_format::{Codec, IdPrefix};
+
+        let dir = tempfile::tempdir().expect("dir");
+        let ids = Arc::new(lunix_testkit::MemIds::new());
+        let idx = LsmIndex::open(dir.path(), ids, IdLen::Sixteen).expect("open");
+        let id = ChunkId([7; 32]);
+        let unknown = ObjId::from_raw(3).expect("id");
+        let gone = ObjId::from_raw(4).expect("id");
+        let mut facts = Facts::default();
+        facts.segments.insert(
+            gone,
+            Container {
+                size: 0,
+                good: true,
+                extents_len: 100,
+                exts: vec![Ext {
+                    off: 0,
+                    clen: 10,
+                    ulen: 16,
+                    codec: Codec::Raw,
+                    id,
+                    live: false,
+                }],
+            },
+        );
+        idx.insert(
+            id,
+            Hint {
+                seg: gone,
+                off: 0,
+                clen: 10,
+            },
+        )
+        .expect("insert");
+        let e = DataEntry {
+            lineage: Default::default(),
+            seg: unknown,
+            off: 0,
+            clen: 10,
+            prefix: IdPrefix::of(&id, IdLen::Sixteen),
+        };
+        let live_in = |facts: &Facts| {
+            let mut live = BTreeMap::new();
+            resolve_one(&idx, facts, false, &e, &mut live).expect("resolve");
+            live.keys().copied().collect::<Vec<_>>()
+        };
+        assert_eq!(live_in(&facts), vec![gone], "a footer on the disk confirms");
+        facts.absent_segments.insert(gone);
+        assert!(live_in(&facts).is_empty(), "a stand-in does not");
+    }
+
+    /// Lean volumes keep the hinted extent whenever the segment is there; a
+    /// stand-in is not there for the mark.
+    #[test]
+    fn a_lean_entry_into_an_absent_segment_is_not_counted() {
+        use crate::containers::Ext;
+        use lunix_format::{Codec, IdPrefix};
+
+        let dir = tempfile::tempdir().expect("dir");
+        let ids = Arc::new(lunix_testkit::MemIds::new());
+        let idx = LsmIndex::open(dir.path(), ids, IdLen::Zero).expect("open");
+        let id = ChunkId([7; 32]);
+        let gone = ObjId::from_raw(4).expect("id");
+        let mut facts = Facts::default();
+        facts.segments.insert(
+            gone,
+            Container {
+                size: 100,
+                good: true,
+                extents_len: 100,
+                exts: vec![Ext {
+                    off: 0,
+                    clen: 10,
+                    ulen: 16,
+                    codec: Codec::Raw,
+                    id,
+                    live: false,
+                }],
+            },
+        );
+        let e = DataEntry {
+            lineage: Default::default(),
+            seg: gone,
+            off: 0,
+            clen: 10,
+            prefix: IdPrefix::of(&id, IdLen::Zero),
+        };
+        let mut live = BTreeMap::new();
+        resolve_one(&idx, &facts, true, &e, &mut live).expect("resolve");
+        assert_eq!(live.len(), 1, "a segment on the disk counts");
+        facts.absent_segments.insert(gone);
+        let mut live = BTreeMap::new();
+        resolve_one(&idx, &facts, true, &e, &mut live).expect("resolve");
+        assert!(live.is_empty(), "a stand-in does not");
     }
 }

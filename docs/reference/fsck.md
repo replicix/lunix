@@ -53,9 +53,20 @@ packs, checkpoint) are unchanged and run on what is resident. Two judgments are 
 segment, never wholesale, and the report's "not covered" list says so: `index_extra` /
 `index_stale` skip the index entries that hint at a segment evicted without a sidecar and judge
 every other entry; the GC checks of GC's own files (the condemned list) always run, while the
-dry run is not reported and `gc_liveness` skips the segments that are not on disk (GC's mark
-reads the disk's footers; GC of such a volume runs against the bucket, see `--bucket`). A
-damaged sidecar is as good as none (it is untrusted disk). Nothing in `cache/` is written.
+dry run is not reported and `gc_liveness` counts the segments on the disk only: GC's mark reads
+the disk's footers, so fsck's recount does not let the stand-in footer of an evicted segment
+confirm a copy either, and both counters read zero for such a segment (the comparison stays exact
+for every segment, a difference on an on-disk segment is an error; GC of such a volume runs
+against the bucket, see `--bucket`). A damaged sidecar is as good as none (it is untrusted disk).
+Nothing in `cache/` is written.
+
+`--repair --gc` and `--repair --delete-orphans` are refused on every cache-role volume
+(`tier = cache`), whether anything is evicted or not, and no evidence on the disk is consulted: an
+offline pass reads the disk's segments only, while the copy of a chunk the index names may be in
+the bucket alone, and the inventory and sidecars that would show it can be torn. The refusal comes
+first, before any other check of the repair. Garbage collection of such a volume is the daemon's:
+open the volume. A store-role volume is unchanged. If `volume.json` is missing or damaged the role
+is unknown, but the `volume_json` error stops both repairs anyway.
 
 A cache volume also holds sidecars for segments that no retained map names any more (condemned or
 compacted away, still held by GC's retention window and grace period); the index keeps their
@@ -77,16 +88,15 @@ node whose pack is not on the disk of a cache-role volume is `map_pack_remote` (
 pack), not `map_node_missing`; run `--bucket` to check the pack. The walk does not descend below that
 node and counts the skipped subtrees. A pack that is on the disk and fails its own checks stays
 `map_node_missing` (error), and so does an absent pack on a store-role volume. What the skipped
-subtrees would have told is not claimed: the chunk ratios are not reported, the GC checks and `--delete-orphans`, `--repair --gc`
-and `--truncate-tip` see an incomplete walk, and `index_extra` / `index_stale` skip the index entries
+subtrees would have told is not claimed: the chunk ratios are not reported, the GC checks and `--truncate-tip` see an incomplete walk, and `index_extra` / `index_stale` skip the index entries
 that hint at a segment fsck holds no container for. Every error in a subtree that was walked is still
 reported. The "not covered" list states the number of skipped subtrees and packs.
 
 While any subtree was skipped (in any retained root's walk, the tip's included) no `orphan` or
 `crash_leftover` is reported for segments and packs: a container that nothing walked references
 may be referenced below the skipped node, so an operator must not delete it by hand. The "not
-covered" list says "orphans are not judged: N map subtrees were not walked", and the
-`--delete-orphans` refusal names the same reason. The byte totals per category are plain file
+covered" list says "orphans are not judged: N map subtrees were not walked"; `--delete-orphans`
+is refused on a cache volume in any case (see above). The byte totals per category are plain file
 sizes and classify nothing as unreferenced.
 
 ## A bucket: `--bucket`
@@ -314,7 +324,7 @@ the extent bytes (the footers still verify).
 | `bucket_run` | error | an index run the newest FULL names does not decode or does not hash to its trailer |
 | `repair_refused` | error | a requested repair was refused; nothing was changed by it |
 | `gc_pending` | note | GC work is pending in state/gc |
-| `gc_liveness` | error | per-segment live bytes recounted by fsck differ from lunix-gc's mark |
+| `gc_liveness` | error | per-segment live bytes recounted by fsck differ from lunix-gc's mark (both over the segments on the disk) |
 | `gc_dry_run` | note | what a GC pass would condemn, delete and compact now (finish it with --repair --gc) |
 | `gc_unchecked` | warning | GC's mark, the liveness recount or the dry run failed: the GC checks did not run (--repair --gc refuses) |
 | `gc_repaired` | note | --repair --gc finished GC's work offline (passes and bytes freed) |

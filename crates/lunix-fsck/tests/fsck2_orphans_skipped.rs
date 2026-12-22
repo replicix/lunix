@@ -126,13 +126,14 @@ fn cache_role_no_orphan_is_judged_while_only_an_older_root_was_skipped() {
 
 #[test]
 fn cache_role_delete_orphans_refuses_and_says_why() {
+    // c13: refused on every cache volume, before the walk is looked at.
     let b = volume(3, true);
     let (seg, pack) = add_candidates(&b);
     remove_pack(&b, 0);
     let r = b.fsck(&delete_opts(&b));
     assert!(
         r.with_code(code::REPAIR_REFUSED)
-            .any(|f| f.message.contains("map subtrees were not walked")),
+            .any(|f| f.message.contains("cache role (tier = cache)")),
         "{}",
         r.render_text()
     );

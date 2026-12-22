@@ -56,6 +56,11 @@ pub(crate) struct Facts {
     pub(crate) leftovers: Vec<Leftover>,
     pub(crate) closed_cleanly: bool,
     pub(crate) segments: BTreeMap<ObjId, Container>,
+    /// Cache role: the segments a retained map names that are not on disk.
+    /// Those with a sidecar have a footer stand-in in `segments`; the stand-in
+    /// stays out of every figure that is compared with `lunix-gc`'s mark,
+    /// which reads the disk's footers only.
+    pub(crate) absent_segments: HashSet<ObjId>,
     pub(crate) packs: BTreeMap<ObjId, Container>,
     pub(crate) walk: Option<WalkOut>,
     pub(crate) ratios: Option<Ratios>,
