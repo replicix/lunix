@@ -53,9 +53,17 @@ packs, checkpoint) are unchanged and run on what is resident. Two judgments are 
 segment, never wholesale, and the report's "not covered" list says so: `index_extra` /
 `index_stale` skip the index entries that hint at a segment evicted without a sidecar and judge
 every other entry; the GC checks of GC's own files (the condemned list) always run, while the
-dry run is not reported and `gc_liveness` skips the segments that are not on disk (GC's mark
-reads the disk's footers; GC of such a volume runs against the bucket, see `--bucket`). A
-damaged sidecar is as good as none (it is untrusted disk). Nothing in `cache/` is written.
+dry run is not reported and `gc_liveness` counts the segments on the disk only: GC's mark reads
+the disk's footers, so fsck's recount does not let the stand-in footer of an evicted segment
+confirm a copy either, and both counters read zero for such a segment (the comparison stays exact
+for every segment, a difference on an on-disk segment is an error; GC of such a volume runs
+against the bucket, see `--bucket`). A damaged sidecar is as good as none (it is untrusted disk).
+Nothing in `cache/` is written.
+
+`--repair --gc` is refused on a cache-role volume that has an evicted segment (one a retained map
+names and the disk lacks, one the inventory records `evicted`, or one with a sidecar that opens):
+an offline pass reads the disk's segments only and would judge the copies in the bucket gone. GC of
+such a volume is the daemon's, which reads evicted segments through their sidecars and the bucket.
 
 A cache volume also holds sidecars for segments that no retained map names any more (condemned or
 compacted away, still held by GC's retention window and grace period); the index keeps their
@@ -314,7 +322,7 @@ the extent bytes (the footers still verify).
 | `bucket_run` | error | an index run the newest FULL names does not decode or does not hash to its trailer |
 | `repair_refused` | error | a requested repair was refused; nothing was changed by it |
 | `gc_pending` | note | GC work is pending in state/gc |
-| `gc_liveness` | error | per-segment live bytes recounted by fsck differ from lunix-gc's mark |
+| `gc_liveness` | error | per-segment live bytes recounted by fsck differ from lunix-gc's mark (both over the segments on the disk) |
 | `gc_dry_run` | note | what a GC pass would condemn, delete and compact now (finish it with --repair --gc) |
 | `gc_unchecked` | warning | GC's mark, the liveness recount or the dry run failed: the GC checks did not run (--repair --gc refuses) |
 | `gc_repaired` | note | --repair --gc finished GC's work offline (passes and bytes freed) |

@@ -103,6 +103,22 @@ pub(crate) fn is_cache(facts: &Facts) -> bool {
     facts.json.as_ref().is_some_and(|j| j.tier == Tier::Cache)
 }
 
+/// The segments a cache-role volume has evicted from its disk: those a
+/// retained map names that the disk lacks, those the inventory records as
+/// `evicted` and those with a sidecar that opens, less the segments that are on
+/// the disk. Empty for a store-role volume.
+pub(crate) fn evicted_segments(s: &Session, facts: &Facts) -> BTreeSet<ObjId> {
+    if !is_cache(facts) {
+        return BTreeSet::new();
+    }
+    let ev = read(s);
+    let mut out: BTreeSet<ObjId> = facts.absent_segments.iter().copied().collect();
+    out.extend(ev.inventory);
+    out.extend(ev.footers.keys().copied());
+    out.retain(|id| facts.absent_segments.contains(id) || !facts.segments.contains_key(id));
+    out
+}
+
 /// What [`apply`] found, for the checks that read the disk's segments.
 #[derive(Clone, Default, Debug)]
 pub(crate) struct Applied {

@@ -189,6 +189,7 @@ fn run_checks(s: &session::Session, opts: &Options, sink: &mut Sink) -> Facts {
     facts.index_ok = view.is_some();
     mapwalk::walk(s, sink, &mut facts);
     let cache = remote::apply(s, sink, &mut facts);
+    facts.absent_segments.clone_from(&cache.absent);
     resolve::run(s, view.as_ref(), sink, &mut facts);
     // "Nothing references it" is a statement about the whole map: a subtree
     // that was not walked may reference any container, so no orphan is judged.
@@ -245,8 +246,9 @@ fn run_checks(s: &session::Session, opts: &Options, sink: &mut Sink) -> Facts {
     // GC's mark reads the disk's segment footers: a segment evicted from the
     // disk would count as zero live bytes and a pass would plan to delete it.
     // The checks of GC's own files (the condemned list) run as always; the
-    // per-segment figures are compared for the segments on disk only, and the
-    // dry run (a plan over every segment) is not reported while any is absent.
+    // per-segment figures are compared over the segments on disk (an absent
+    // one reads zero in both counters), and the dry run (a plan over every
+    // segment) is not reported while any is absent.
     let gc_check = gc::check_gc(&gc::GcContext {
         session: s,
         facts: &facts,
@@ -256,13 +258,13 @@ fn run_checks(s: &session::Session, opts: &Options, sink: &mut Sink) -> Facts {
         gc_check
     } else {
         facts.uncovered.push(
-            "cache role: the GC dry run is not reported and the live-bytes comparison skips the segments that are not on disk (GC of such a volume runs against the bucket: `--bucket`)".to_owned(),
+            "cache role: the GC dry run is not reported and the live-bytes comparison counts the segments on disk only: a stand-in footer of an evicted segment confirms no copy (GC of such a volume runs against the bucket: `--bucket`)".to_owned(),
         );
         gc::GcCheck {
             findings: gc_check
                 .findings
                 .into_iter()
-                .filter(|f| !is_absent_figure(f, &cache.absent))
+                .filter(|f| !is_dry_run_note(f))
                 .collect(),
             dry_run: None,
         }
@@ -289,16 +291,12 @@ fn run_checks(s: &session::Session, opts: &Options, sink: &mut Sink) -> Facts {
     facts
 }
 
-/// A GC finding that is about a segment absent from the disk (its live bytes
-/// read as zero) or the dry run's plan over all segments.
-fn is_absent_figure(f: &Finding, absent: &std::collections::HashSet<lunix_format::ObjId>) -> bool {
-    if f.code == code::GC_DRY_RUN {
-        return true;
-    }
-    f.code == code::GC_LIVENESS
-        && absent
-            .iter()
-            .any(|id| f.object == lunix_format::paths::local::segment_sealed(*id))
+/// The GC dry run is a plan over every segment, so it is not reported while
+/// a segment is absent from the disk. The live-bytes comparison needs no such
+/// filter: both counters read the disk's segments only, so an absent segment
+/// is zero in both.
+fn is_dry_run_note(f: &Finding) -> bool {
+    f.code == code::GC_DRY_RUN
 }
 
 fn uncovered(deep: bool) -> Vec<String> {
