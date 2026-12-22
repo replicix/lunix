@@ -64,7 +64,7 @@ dev_selfclean() {
     declare -F stop_provoke >/dev/null && stop_provoke
     declare -F x4_samplers_stop >/dev/null && x4_samplers_stop
     chain_tip_sampler_stop 2>/dev/null
-    for p in "${PW_PID:-}" "${HB_PID:-}" "${S1_PID:-}" "${S2_PID:-}" "${TICK_PID:-}"; do [ -n "$p" ] && kill -TERM "$p" 2>/dev/null; done
+    for p in "${PW_PID:-}" "${HB_PID:-}" "${S1_PID:-}" "${S2_PID:-}" "${TICK_PID:-}" "${IMPW_PID:-}"; do [ -n "$p" ] && kill -TERM "$p" 2>/dev/null; done
     stop_fio
     # a volume the restarted daemon did not recover has a device that answers nothing (I/O to it blocks in D state): take
     # it back with --reclaim first, so that the umount below can finish
@@ -99,7 +99,7 @@ dev_selfclean() {
       for d in $(grep -o '/dev/ublkb[0-9]*' "$CREATED_DEVICES" 2>/dev/null | sort -u); do [ -b "$d" ] && DEV_LEFT="$DEV_LEFT $d"; done
     fi
     # the cell's own load processes must not stay in D state
-    for p in "${PW_PID:-}" "${HB_PID:-}" "${S1_PID:-}" "${S2_PID:-}" "${TICK_PID:-}" "${FIO_PID:-}"; do
+    for p in "${PW_PID:-}" "${HB_PID:-}" "${S1_PID:-}" "${S2_PID:-}" "${TICK_PID:-}" "${FIO_PID:-}" "${IMPW_PID:-}"; do
       [ -n "$p" ] || continue
       for i in $(seq 1 100); do kill -0 "$p" 2>/dev/null || break; sleep 0.1; done
       if kill -0 "$p" 2>/dev/null; then echo "selfclean: process $p is still alive ($(awk '{print $3}' "/proc/$p/stat" 2>/dev/null))"; DEV_LEFT="$DEV_LEFT pid:$p"; fi
@@ -364,7 +364,6 @@ dev_wrap() { # FUNCTION SECS: the function keeps its name and runs under dev_gua
   eval "$1() { dev_guard $1 \${GUARD_$1_S:-$2} _dl_orig_$1 \"\$@\"; }"
 }
 dev_wrap mkfs_fs 900; dev_wrap mount_fs 180; dev_wrap umount_fs 240; dev_wrap guest_fsck 1200; dev_wrap wl_finish 2400
-dev_wrap dev_tree_sha 900; dev_wrap dev_prefix_check 300
 dev_wrap wl_start 180   # rm of the files of the last load on the fresh mount
 # fio on the device (x4): its own bound (run time + grace) plus a margin
 if declare -F fio_run >/dev/null && ! declare -F _dl_orig_fio_run >/dev/null; then
@@ -513,6 +512,45 @@ dev_load_finish() {
 # dev_prefix_check SEED: every record the writer was told is durable is there, in order, no hole (needs $MNT mounted)
 dev_prefix_check() {
   python3 -I "$_dl_here/verify_prefix.py" "$MNT/prefix.dat" "$WL_DIR/pw.ack" --seed "$1" --cut-ns "$(mono_ns)" --slack-ns 0 > "$WL_DIR/prefix.out" 2> "$WL_DIR/prefix.err"
+}
+# The guards of the two steps that read the mounted guest file system. They must come AFTER the definitions: dev_wrap of a
+# function that does not exist yet does nothing (that was the defect: both ran unguarded and a stuck read hung the cell for good).
+dev_wrap dev_tree_sha 900; dev_wrap dev_prefix_check 300
+
+# ---- a crash of the daemon while the cell works on the mounted import ---------------------------------------------------------
+# dev_imp_watch VOL: runs apart (&) from the moment the import is attached until dev_imp_watch_stop. When the daemon has exited with
+# a failure status (sup-exits.log) and the restarted one answers but the volume has no device (the plain restart waits for its
+# credential: "volume not recovered at start; attach it"), the volume is attached again with --reclaim (dev_reattach, with
+# DEV_ATTACH_EXTRA, which carries the credential): the reads that block on the device go on after it. It attaches nothing as long as
+# the daemon has not crashed. A device with another name after the reattach is written to $OUT/imp-dev-changed.
+dev_imp_watch() {
+  local vol=$1 dev
+  while [ ! -e "$OUT/imp-watch.stop" ]; do
+    if [ "$(awk '$2 != 0 {c++} END {print c + 0}' "$OUT/sup-exits.log" 2>/dev/null)" -gt 0 ] && wait_ping 1 && vol_exists "$vol" && [ -z "$(dev_of "$vol" 2>/dev/null)" ]; then
+      echo "$(date -u +%FT%TZ) the daemon exited and the volume has no device: attach --reclaim" >> "$OUT/imp-watch.log"
+      if dev_reattach "$vol"; then
+        echo "$(date -u +%FT%TZ) attached again" >> "$OUT/imp-watch.log"
+        dev=$(dev_of "$vol" 2>/dev/null); [ "$dev" = "${IMP_DEV:-$dev}" ] || echo "$dev" > "$OUT/imp-dev-changed"
+      else echo "$(date -u +%FT%TZ) the attach --reclaim failed" >> "$OUT/imp-watch.log"; fi
+    fi
+    sleep 0.3
+  done
+}
+dev_imp_watch_stop() {
+  [ -n "${IMPW_PID:-}" ] || return 0
+  touch "$OUT/imp-watch.stop"
+  local i; for i in $(seq 1 1500); do kill -0 "$IMPW_PID" 2>/dev/null || break; sleep 0.1; done
+  kill -0 "$IMPW_PID" 2>/dev/null && { kill -TERM "$IMPW_PID" 2>/dev/null; echo "imp watch: still alive 150 s after the stop (TERM sent)" >&2; }
+  wait "$IMPW_PID" 2>/dev/null; IMPW_PID=""; return 0
+}
+# dev_exits_judge ALLOWED: the daemon exits with a failure status in sup-exits.log are at most ALLOWED (the armed crash points) and
+# every one of them is a SIGKILL (137); the reason is printed and the status is 1 otherwise. An unarmed exit fails the iteration.
+dev_exits_judge() {
+  local n bad; n=$(awk '$2 != 0 {c++} END {print c + 0}' "$OUT/sup-exits.log" 2>/dev/null)
+  bad=$(awk '$2 != 0 && $2 != 137 {printf "%s ", $2}' "$OUT/sup-exits.log" 2>/dev/null)
+  [ "$n" -le "$1" ] || { echo "$n daemon exits with a failure status, $1 armed"; return 1; }
+  [ -z "$bad" ] || { echo "daemon exit status ${bad}instead of SIGKILL"; return 1; }
+  return 0
 }
 
 # ---- pure checks of the cells (the self-test, tests/exit2/selftest.sh, runs them) ---------------------------------------

@@ -267,6 +267,32 @@ python3 -I "$PW" "$T/p.dat" "$T/p.ack" --interval-ms 5 --max 30 --seed 9; ck "pr
 [ "$(wc -c < "$T/p.dat")" = $((30 * 64)) ]; ck "30 records of 64 bytes" $?
 python3 -I "$VP" "$T/p.dat" "$T/p.ack" --seed 9 >/dev/null; ck "verify_prefix: a clean file" $?
 python3 -I "$VP" "$T/p.dat" "$T/p.ack" --seed 8 >/dev/null 2>&1; nck "a broken prefix check: the wrong seed" $?
+# a crash of the daemon after the attach of the import: the watcher attaches the volume again with --reclaim and the credential, the
+# blocked step goes on (no W9) and the crash is in sup-exits.log (the import check counts it as reached); the mutant without the
+# watcher is bounded by the guard (W9, exit 9)
+for mode in latecrash latecrash_nowatch; do
+  TD="$T/late-$mode"; mkdir -p "$TD"
+  bash "$here/fakes/trapcell.sh" "$mode" "$TD" > "$TD/stdout" 2> "$TD/stderr"; trc=$?
+  if [ "$mode" = latecrash ]; then
+    [ "$trc" = 0 ] && grep -q '^LATE-OK$' "$TD/stdout" && [ ! -e "$TD/out/w9.flag" ]; ck "late crash: the blocked step goes on after the reattach, no W9 (rc $trc)" $?
+    grep -q '^attach v --queues 2 --reclaim --key-file k --credential-mode integrity$' "$TD/cli.log"; ck "late crash: attach --reclaim with the credential" $?
+    awk '$2 == 137 {c++} END {exit !(c == 1)}' "$TD/out/sup-exits.log"; ck "late crash: the exit is recorded (reached)" $?
+  else
+    [ "$trc" = 9 ] && ! grep -q '^LATE-OK$' "$TD/stdout" && [ -s "$TD/out/w9.flag" ]; ck "late crash without the watcher (mutant) is red, bounded by its guard (W9, exit $trc)" $?
+  fi
+done
+# the exits of the import check: only the armed ones, each a SIGKILL
+OUT="$T/exits"; mkdir -p "$OUT"
+printf '1 137 a\n' > "$OUT/sup-exits.log"; dev_exits_judge 1 >/dev/null; ck "exits: one armed SIGKILL passes" $?
+dev_exits_judge 0 >/dev/null; nck "exits: an exit that was not armed fails" $?
+printf '1 137 a\n2 137 b\n' > "$OUT/sup-exits.log"; dev_exits_judge 1 >/dev/null; nck "exits: an extra exit fails" $?
+printf '1 1 a\n' > "$OUT/sup-exits.log"; dev_exits_judge 1 >/dev/null; nck "exits: a status other than SIGKILL fails" $?
+printf '1 0 a\n' > "$OUT/sup-exits.log"; dev_exits_judge 0 >/dev/null; ck "exits: a clean exit is no failure" $?
+unset OUT
+# every guard of devlib.sh is in place: the functions it wraps are defined before dev_wrap runs (the defect: two were not)
+wr=$(bash -c '. "$1/../exit/lib.sh"; . "$1/../exit/crashlib.sh"; . "$1/lib2.sh"; . "$1/devlib.sh"; for f in mkfs_fs mount_fs umount_fs guest_fsck wl_finish wl_start dev_tree_sha dev_prefix_check; do declare -F "_dl_orig_$f" >/dev/null || echo "$f"; done' _ "$here" 2>/dev/null)
+[ -z "$wr" ]; ck "dev_wrap: every guarded step is wrapped (unwrapped: ${wr:-none})" $?
+
 head -c $((20 * 64 + 17)) "$T/p.dat" > "$T/torn.dat"; python3 -I "$VP" "$T/torn.dat" "$T/p.ack" --seed 9 >/dev/null; ck "a torn last append is tolerated" $?
 cp "$T/p.dat" "$T/hole.dat"; printf '\0%.0s' $(seq 1 64) | dd of="$T/hole.dat" bs=1 seek=$((10 * 64)) conv=notrunc 2>/dev/null
 python3 -I "$VP" "$T/hole.dat" "$T/p.ack" --seed 9 >/dev/null 2>&1; nck "a hole in the records" $?

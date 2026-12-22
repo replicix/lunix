@@ -404,7 +404,7 @@ x_doctor() {
     [ "$quiet" -ge 4 ]; ex $? "${mode}: the marker stays away and no repair is queued (marker seen $seen)" || { I_STATUS=fail; I_NOTES="$I_NOTES;the collector did not settle"; }
     [ "$mode" != lost ] || [ "$seen" = 1 ]; ex $? "${mode}: the lost-list marker was written" || { I_STATUS=fail; I_NOTES="$I_NOTES;no lost-list marker"; }
     # the tick file is not part of the tree compared below
-    rm -f "$MNT/tick.dat"; dev_guard sync 300 sync; dev_tree_sha "$MNT" "$OUT/raw/sha-$label-got.txt"; umount_fs "$MNT"
+    dev_guard rm-tick 300 rm -f "$MNT/tick.dat"; dev_guard sync 300 sync; dev_tree_sha "$MNT" "$OUT/raw/sha-$label-got.txt"; umount_fs "$MNT"
     cmp -s "$expect_sha" "$OUT/raw/sha-$label-got.txt" && [ -s "$expect_sha" ] || { I_STATUS=fail; I_NOTES="$I_NOTES;the files differ from the tree of the last detach"; }
     guest_fsck "$fs" "$CUR_DEV"; WL_FSCK_RC=$?
     [ "$WL_FSCK_RC" = 0 ] || { I_STATUS=fail; I_NOTES="$I_NOTES;guest fsck $WL_FSCK_RC"; }
@@ -457,8 +457,44 @@ x_import_check() {
   [ -n "$(dev_of "$vol")" ] || { I_NOTES="$I_NOTES;attach of the import failed"; return 1; }
   CUR_DEV=$(dev_of "$vol"); [ -b "$CUR_DEV" ] || { I_NOTES="$I_NOTES;no device after the import"; return 1; }
   register_id "${CUR_DEV#/dev/ublkb}"
+  # From here a crash of the daemon at ANY moment (the armed point can fire after the attach has returned) leaves the volume
+  # without a device (the plain restart waits for its credential): dev_imp_watch attaches it again with --reclaim and the
+  # credential, so that the step that blocks on the device goes on. The steps run under dev_guard (mount, tree hash, prefix, fsyncer,
+  # umount: devlib.sh); the watcher ends before the detach, which leaves the volume without a device on purpose.
+  local rc=0 saved_extra=${DEV_ATTACH_EXTRA:-}
+  DEV_ATTACH_EXTRA="--key-file $key --credential-mode integrity"
+  IMP_DEV=$CUR_DEV; rm -f "$OUT/imp-watch.stop" "$OUT/imp-dev-changed"
+  dev_imp_watch "$vol" & IMPW_PID=$!
+  x_import_steps "$vol" "$fs" "$label" "$seed" "$sha_pre" || rc=1
+  dev_imp_watch_stop
+  [ ! -e "$OUT/imp-dev-changed" ] || { I_NOTES="$I_NOTES;the import got another device ($(cat "$OUT/imp-dev-changed")) after the reattach"; rc=1; }
+  # the detach: a crash inside it ends in a failed detach; the volume is attached again and the detach repeated once
+  local nx0; nx0=$(crashes_seen)
+  dev_detach_release "$vol"; DETACH_RC=$?
+  if [ "$DETACH_RC" != 0 ] && [ "$(crashes_seen)" -gt "$nx0" ]; then
+    I_NOTES="$I_NOTES;the daemon exited during the detach of the import"
+    if wait_ping 90 && { [ -n "$(dev_of "$vol")" ] || dev_reattach "$vol"; }; then
+      dev_wait_warm "$vol" 300; dev_detach_release "$vol"; DETACH_RC=$?
+    fi
+  fi
+  DEV_ATTACH_EXTRA=$saved_extra
+  [ "$DETACH_RC" = 0 ] || { I_NOTES="$I_NOTES;detach of the import exit $DETACH_RC"; rc=1; }
+  for _ in $(seq 1 100); do [ -b "$CUR_DEV" ] || break; sleep 0.1; done
+  # evaluated again at the end: a crash after the attach (also in the detach) counts as reached, and an exit that was not armed
+  # (or that was not a SIGKILL) fails the iteration
+  crash_seen && IMP_CRASHED=1
+  local armed=0 why
+  [ "$IMP_ENV" = "${IMP_ENV#LUNIX_CRASH_AT}" ] || armed=$((armed + 1))
+  [ "${IMP_ENV2:-}" = "${IMP_ENV2#LUNIX_CRASH_AT}" ] || armed=$((armed + 1))
+  why=$(dev_exits_judge "$armed") || { I_NOTES="$I_NOTES;import: $why"; rc=1; }
+  say "- import check: $(wc -l < "$sha_pre") files compared after the volume was destroyed locally and imported (rc $rc)"
+  return $rc
+}
+# x_import_steps: the steps on the mounted import (each under dev_guard): mount, the tree hash against the one taken at the last
+# detach, the prefix check, the acknowledged fsyncs, umount, the warm-up wait
+x_import_steps() {
+  local vol=$1 fs=$2 label=$3 seed=$4 sha_pre=$5 rc=0
   mount_fs "$fs" "$CUR_DEV" "$MNT" || { I_NOTES="$I_NOTES;mount of the import failed"; return 1; }
-  local rc=0
   dev_tree_sha "$MNT" "$OUT/raw/sha-$label-imp.txt"
   cmp -s "$sha_pre" "$OUT/raw/sha-$label-imp.txt" || { I_NOTES="$I_NOTES;the imported files differ from the detached ones"; rc=1; }
   [ -s "$sha_pre" ] || { I_NOTES="$I_NOTES;no files were hashed"; rc=1; }
@@ -467,16 +503,13 @@ x_import_check() {
   dev_guard fsyncer-verify 600 python3 -I "$ROOTDIR/fsyncer.py" verify "$MNT/fs2.dat" "$WL_DIR/ack2" > "$WL_DIR/imp-fs2.out" 2>&1 || { I_NOTES="$I_NOTES;fsyncer 2 after the import"; rc=1; }
   umount_fs "$MNT"
   dev_wait_warm "$vol" 600 || I_NOTES="$I_NOTES;the imported volume's remote half was not armed 600 s after the attach"
-  dev_detach_release "$vol" || { I_NOTES="$I_NOTES;detach of the import exit $DETACH_RC"; rc=1; }
-  for _ in $(seq 1 100); do [ -b "$CUR_DEV" ] || break; sleep 0.1; done
-  say "- import check: $(wc -l < "$sha_pre") files compared after the volume was destroyed locally and imported (rc $rc)"
   return $rc
 }
 # dev_iter_cleanup VOL: nothing of the iteration stays: no mount, no device, no daemon, no bucket data, no local volume (a red
 # iteration moves its volume directory and bucket prefix to the evidence directory first)
 dev_iter_cleanup() {
   stop_gc_loop; stop_provoke; chain_tip_sampler_stop
-  mountpoint -q "$MNT" 2>/dev/null && timeout -k 10 180 umount "$MNT" 2>/dev/null
+  mountpoint -q "$MNT" 2>/dev/null && dev_bg_wait 180 umount "$MNT" >/dev/null 2>&1
   if daemon_alive && [ -n "$(dev_of "$1" 2>/dev/null)" ]; then
     lx detach "$1" --no-wait >> "$OUT/teardown.log" 2>&1
     local i; for i in $(seq 1 300); do [ -b "$(dev_of "$1" 2>/dev/null)" ] || break; sleep 0.1; done

@@ -44,4 +44,14 @@ case "$MODE" in
     dev_guard stuck 2 stuck_step
     echo "NOT REACHED: the cell went on after W9" ;;
   guardok) dev_guard quick 5 true; exit 0 ;;
+  latecrash|latecrash_nowatch)
+    # the daemon is killed after the attach of the import: the restarted one has no device for the volume and a step that reads
+    # it blocks. With the watcher (dev_imp_watch) the volume is attached again with --reclaim and the credential and the step
+    # goes on; without it (the mutant) the step runs into the bound of its guard (W9, exit 9)
+    DEV_UNSTICK_GRACE=2; DEV_ATTACH_EXTRA="--key-file k --credential-mode integrity"; BPREFIX="x1c-pN-fake"; IMP_DEV=/dev/fake0
+    if [ "$MODE" = latecrash ]; then dev_imp_watch v & IMPW_PID=$!; fi
+    dev_kill_daemon; sleep 0.5
+    rm -f "$FAKE_DEV"; : > "$FAKE_STUCK"
+    dev_guard stuck 8 stuck_step
+    echo "LATE-OK"; dev_imp_watch_stop; exit 0 ;;
 esac
