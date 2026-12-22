@@ -1,6 +1,6 @@
 #!/bin/bash
 # The trap path of a device cell (selftest.sh): a supervised fake daemon and a fake attached volume, then a way out of the
-# script that is not the normal end. usage: trapcell.sh wedged|fail|term|noclean|guard|guardforce|guardok DIR. DIR/pids names the supervisor and the daemon.
+# script that is not the normal end. usage: trapcell.sh wedged|fail|term|noclean|ok|guard|guardforce|guardok DIR. DIR/pids names the supervisor and the daemon.
 here="$(cd "$(dirname "$0")" && pwd)"
 MODE=$1; D=$2
 export LUNIX_SPIKE_DIR="$D/spike" LUNIX_ROOT_TESTS=1
@@ -18,13 +18,19 @@ FAKE_STUCK="$D/stuck"; export FAKE_STUCK
 dev_have_devs() { [ -e "$FAKE_STUCK" ]; }
 stuck_step() { while [ -e "$FAKE_STUCK" ]; do sleep 0.2; done; }
 [ "$MODE" = noclean ] && dev_selfclean() { DEV_LEFT=""; }   # the negative control: no cleanup on the way out
+# what a red cell must keep: a volume directory, the daemon state, a bucket prefix, the fsck json and a daemon log
+BUCKET_DATA="$LUNIX_X2_DIR/minio/data"; BPREFIX="pfx"; NAME=trapcell
+mkdir -p "$VOLS/v" "$BUCKET_DATA/$BPREFIX" "$OUT/raw"
+echo vol > "$VOLS/v/volume.dat"; echo obj > "$BUCKET_DATA/$BPREFIX/obj"; echo '{"findings":[]}' > "$OUT/raw/fsck-t.json"; echo log > "$OUT/lunixd.log"
 dev_install_traps
 start_lunixd
+mkdir -p "$ST/state"; echo st > "$ST/state/s.db"
 echo "$SUPPID $(cat "$ST/daemon.pid")" > "$D/pids"
 : > "$FAKE_DEV"
 case "$MODE" in
   wedged|noclean) wedged "simulated wedge" ;;
   fail) exit 1 ;;
+  ok) exit 0 ;;
   term) kill -TERM $$; sleep 5 ;;
   guard|guardforce)
     # a guarded step stuck on a volume without a device: the watchdog declares W9, attaches it again (guard) or, when that does

@@ -151,17 +151,39 @@ dev_reattach_unattached() {
     if dev_reattach "$n"; then echo "reattach: $n attached again"; else echo "reattach: $n could not be attached"; fi
   done
 }
+# dev_keep_evidence TAG: a red cell keeps its evidence (run after the daemon is stopped, i.e. after the clean detach and the
+# self-clean): the volume directory and the bucket data (the volume's prefix) are MOVED, the daemon state and the whole output
+# directory (fsck json, daemon logs, results) are copied, into one directory next to the run's scratch (outside the run's own
+# directories, which the cell removes); its path is printed. Nothing is deleted. A bucket without a prefix (x4) is copied whole.
+dev_keep_evidence() {
+  local tag=${1:-cell} ev
+  : "${LUNIX_SPIKE_DIR:?}"
+  ev="$LUNIX_SPIKE_DIR/evidence-${NAME:-cell}-${tag//[^A-Za-z0-9._-]/_}-$(date -u +%Y%m%dT%H%M%S)"
+  mkdir -p "$ev" || return 1
+  if [ -d "${VOLS:-/nonexistent}" ]; then mv "$VOLS" "$ev/vols" && mkdir -p "$VOLS"; fi
+  if [ -d "${ST:-/nonexistent}/state" ]; then cp -a --sparse=always "$ST/state" "$ev/state"; fi
+  if [ -n "${BPREFIX:-}" ] && [ -d "${BUCKET_DATA:-/nonexistent}/$BPREFIX" ]; then mv "$BUCKET_DATA/$BPREFIX" "$ev/bucket-prefix"
+  elif [ -z "${BPREFIX:-}" ] && [ -d "${BUCKET_DATA:-/nonexistent}" ]; then cp -a --sparse=always "$BUCKET_DATA" "$ev/bucket"; fi
+  if [ -d "${OUT:-/nonexistent}" ]; then cp -a --sparse=always "$OUT" "$ev/out"; fi
+  DEV_EVIDENCE_DIR=$ev; DEV_EVIDENCE_KEPT=1
+  echo "EVIDENCE-KEPT: $ev"
+  if [ -d "${OUT:-/nonexistent}" ]; then echo "EVIDENCE-KEPT: $ev" >> "$OUT/results.md"; fi
+  return 0
+}
 dev_exit() {
   local rc=$?
   trap 'DEV_SIGNALED=1' INT TERM HUP; trap - EXIT
   [ ! -e "${OUT:-/nonexistent}/w9.flag" ] || rc=9   # a W9 step ends the cell with 9 whatever the exit status was
   dev_selfclean
   # the library teardown (it leaves a WEDGED run alone) and its own removal of the volumes and keys only when nothing is left
+  # a red cell keeps its evidence before anything is removed (an iteration that failed has kept it already)
+  if { [ "$rc" != 0 ] || [ "${FAIL:-0}" != 0 ]; } && [ -z "${DEV_EVIDENCE_KEPT:-}" ] && [ -z "$DEV_LEFT" ]; then dev_keep_evidence "${CUR_VOL:-exit}-exit"; fi
   [ -n "$DEV_LEFT" ] || teardown >> "$OUT/teardown.log" 2>&1
   cleanup
   chain_tip_sampler_stop; disk_sampler_stop
   dev_services_down
-  [ -n "${DEV_KEEP:-}" ] || { rm -rf "$LUNIX_X2_DIR"; }
+  # the run's directory stays when something could not be cleaned (a daemon may still use it)
+  [ -n "${DEV_KEEP:-}" ] || [ -n "$DEV_LEFT" ] || { rm -rf "$LUNIX_X2_DIR"; }
   # the last line of the cell's output: a driver that polls a log (the ssh session of a long cell ends at the tunnel's limit
   # while the cell goes on) waits for it
   echo "CELL-END rc=$rc left:${DEV_LEFT:-nothing}"

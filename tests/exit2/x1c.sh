@@ -109,7 +109,7 @@ x_iter() {
   DEV_LIVE_ADD=0; I_STATUS=pass; I_NOTES=""; RUN_STATUS=pass; RUN_NOTES=""; CRASHED=0; CRASH_T=""; RUN_EPOCH0=$(date +%s)
   CUR_VOL=$vol; CUR_MODE=integrity; CUR_DEV=""
   BPREFIX="x1c-$label"; local url="s3://$LUNIX_S3_TEST_BUCKET/$BPREFIX"
-  io0=$(ioerrs)
+  io0=$(ioerrs); X_IO0=$io0
   cell_reset
   CRASH_ENV=""
   case "$kind" in
@@ -310,7 +310,7 @@ x_doctor() {
   CUR_VOL=$vol; CUR_MODE=integrity; CUR_DEV=""; IMP_ENV=""; IMP_CRASHED=0; CRASH_ENV2=""
   WL_FIO_RC=""; WL_FIO_ERRS=""; WL_FSCK_RC=""; WL_VERIFY_RC=""; PREFIX_RC=""; LFSCK_RC=""; BF_RC=""; TIP_LAST=""
   BPREFIX="x1c-$label"; local url="s3://$LUNIX_S3_TEST_BUCKET/$BPREFIX"
-  io0=$(ioerrs); cell_reset; CRASH_ENV=""
+  io0=$(ioerrs); X_IO0=$io0; cell_reset; CRASH_ENV=""
   case "$kind" in point) want_crashes=1; planned=1 ;; esac
   start_lunixd || wedged "lunixd did not start for $label"
   dev_create "$vol" "$VOL_GIB" 65536 || { I_NOTES="$I_NOTES;create failed"; step_ok=0; }
@@ -472,7 +472,8 @@ x_import_check() {
   say "- import check: $(wc -l < "$sha_pre") files compared after the volume was destroyed locally and imported (rc $rc)"
   return $rc
 }
-# dev_iter_cleanup VOL: nothing of the iteration stays: no mount, no device, no daemon, no bucket data, no local volume
+# dev_iter_cleanup VOL: nothing of the iteration stays: no mount, no device, no daemon, no bucket data, no local volume (a red
+# iteration moves its volume directory and bucket prefix to the evidence directory first)
 dev_iter_cleanup() {
   stop_gc_loop; stop_provoke; chain_tip_sampler_stop
   mountpoint -q "$MNT" 2>/dev/null && timeout -k 10 180 umount "$MNT" 2>/dev/null
@@ -485,6 +486,8 @@ dev_iter_cleanup() {
   for d in $(grep -o '/dev/ublkb[0-9]*' "$CREATED_DEVICES" 2>/dev/null | sort -u); do
     [ -b "$d" ] && { echo "iteration cleanup: deleting $d (its daemon is gone)" >> "$OUT/teardown.log"; timeout -k 5 75 "$TESTD" del --id "${d#/dev/ublkb}" --force >> "$OUT/teardown.log" 2>&1; }
   done
+  # a red iteration keeps its evidence (volume directory, state, bucket prefix, output with the fsck json and the daemon logs)
+  if [ "${I_STATUS:-pass}" = fail ] || [ "${RUN_STATUS:-pass}" = fail ] || [ "$(ioerrs)" != "${X_IO0:-$(ioerrs)}" ]; then dev_keep_evidence "$BPREFIX"; fi
   need_safe "$BUCKET_DATA"; rm -rf "${BUCKET_DATA:?}/${BPREFIX:?}"
 }
 x_report() { # LABEL KIND ARG FS SEED T0 IO0

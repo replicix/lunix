@@ -119,7 +119,7 @@ printf 'a.b\nc.d\ne.f\nx.y\n' > "$T/got"; hitset_check "$T/want" "$T/got" 2>/dev
 
 # ---- the trap path: a failed, wedged or terminated cell leaves no daemon, no supervisor, no attached volume --------------
 # (a fake supervised daemon and a fake CLI; the real cells run as root and also unmount and delete devices)
-for mode in wedged fail term noclean; do
+for mode in wedged fail term noclean ok; do
   TD="$T/trap-$mode"; mkdir -p "$TD"
   bash "$here/fakes/trapcell.sh" "$mode" "$TD" > "$TD/stdout" 2> "$TD/stderr"; trc=$?
   read -r sp dp < "$TD/pids" 2>/dev/null
@@ -129,7 +129,7 @@ for mode in wedged fail term noclean; do
     [ -n "${sp:-}" ] && kill -TERM "$sp" 2>/dev/null; [ -n "${dp:-}" ] && kill -TERM "$dp" 2>/dev/null
     continue
   fi
-  case "$mode" in wedged) want=9 ;; fail) want=1 ;; term) want=143 ;; esac
+  case "$mode" in wedged) want=9 ;; fail) want=1 ;; term) want=143 ;; ok) want=0 ;; esac
   [ "$trc" = "$want" ]; ck "trap path ($mode): the cell exits with $want (got $trc)" $?
   [ -n "${dp:-}" ] && ! kill -0 "$dp" 2>/dev/null; ck "trap path ($mode): the daemon PID is gone" $?
   [ -n "${sp:-}" ] && ! kill -0 "$sp" 2>/dev/null; ck "trap path ($mode): the supervisor PID is gone" $?
@@ -137,6 +137,15 @@ for mode in wedged fail term noclean; do
   grep -q '^detach v --no-wait$' "$TD/cli.log" && [ ! -e "$TD/fakedev" ]; ck "trap path ($mode): the volume was detached with --no-wait" $?
   grep -q 'left: nothing' "$TD/out/selfclean.log"; ck "trap path ($mode): nothing is left" $?
   grep -q "^CELL-END rc=$want left:nothing$" "$TD/stdout"; ck "trap path ($mode): the last line names the exit status" $?
+  # a red cell keeps its evidence (moved volume directory and bucket prefix, copied state and output), prints the path; a green cell keeps none
+  ev=$(ls -d "$TD"/spike/evidence-trapcell-* 2>/dev/null | head -1)
+  if [ "$mode" = ok ]; then
+    [ -z "$ev" ] && ! grep -q EVIDENCE-KEPT "$TD/stdout"; ck "evidence ($mode): a green cell keeps none" $?
+  else
+    [ -n "$ev" ] && [ -f "$ev/vols/v/volume.dat" ] && [ -f "$ev/bucket-prefix/obj" ] && [ -f "$ev/state/s.db" ] && [ -f "$ev/out/raw/fsck-t.json" ] && [ -f "$ev/out/lunixd.log" ]; ck "evidence ($mode): volume dir, state, bucket prefix, fsck json and logs are kept" $?
+    grep -q "^EVIDENCE-KEPT: $ev\$" "$TD/stdout"; ck "evidence ($mode): the path is printed" $?
+    [ ! -e "$TD/x2" ]; ck "evidence ($mode): the run's own directory is removed, the evidence is outside it" $?
+  fi
 done
 
 # a restarted daemon that did not recover the volume: the cell attaches it again with --reclaim before any I/O
