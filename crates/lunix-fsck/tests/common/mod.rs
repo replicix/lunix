@@ -4,11 +4,8 @@
 //! ring files written with the frozen format types. Nothing here is faked.
 #![allow(dead_code)]
 
-mod cache;
 mod relocate;
 // Each test crate uses part of the helpers.
-#[allow(unused_imports)]
-pub use cache::*;
 #[allow(unused_imports)]
 pub use relocate::*;
 

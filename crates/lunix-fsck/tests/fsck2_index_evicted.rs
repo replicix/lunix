@@ -3,8 +3,11 @@
 //! by GC's retention window): the index keeps their entries until GC deletes
 //! the segment, so they are judged against the segment's sidecar footer.
 
+#[path = "common/cache.rs"]
+mod cache;
 mod common;
 
+use cache::{evict, set_cache};
 use common::*;
 use lunix_format::{ChunkId, Codec, CryptoMode, ExtentKind, Hint, Level, ObjId};
 use lunix_fsck::code;

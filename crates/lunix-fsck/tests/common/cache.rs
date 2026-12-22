@@ -1,5 +1,7 @@
 //! The cache role of a test volume: `tier = cache`, and what the evictor leaves
-//! when it drops a segment (a footer sidecar, an `evicted` record).
+//! when it drops a segment (a footer sidecar, an `evicted` record). Included
+//! with `#[path]` by the tests that need `lunix-cache`; `common/mod.rs` is also
+//! built by crates that do not depend on it.
 
 use std::sync::Arc;
 
@@ -9,7 +11,7 @@ use lunix_cache::tier::footer::parse_trailer;
 use lunix_format::segment::{ContainerKind, TRAILER_LEN};
 use lunix_format::ObjId;
 
-use super::Built;
+use crate::common::Built;
 
 pub fn set_cache(b: &Built) {
     let mut v: serde_json::Value = serde_json::from_slice(&b.read("volume.json")).expect("json");

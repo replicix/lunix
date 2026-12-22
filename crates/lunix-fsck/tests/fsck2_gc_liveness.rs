@@ -5,10 +5,13 @@
 //! `--repair --gc` of such a volume is refused: it sees the disk's segments
 //! only.
 
+#[path = "common/cache.rs"]
+mod cache;
 mod common;
 
 use std::collections::BTreeMap;
 
+use cache::{evict, set_cache};
 use common::*;
 use lunix_format::{CryptoMode, ObjId};
 use lunix_fsck::{code, Options, Report};
