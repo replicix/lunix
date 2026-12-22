@@ -2,8 +2,7 @@
 //! segments (M17 c12). `lunix-gc`'s mark reads the disk's segment footers
 //! only; fsck's recount must judge the same set of segments, so the stand-in
 //! footer of an evicted segment (its sidecar) confirms no copy. An offline
-//! `--repair --gc` of such a volume is refused: it sees the disk's segments
-//! only.
+//! `--repair --gc` of a cache volume is refused (c13: for every cache volume).
 
 #[path = "common/cache.rs"]
 mod cache;
@@ -122,6 +121,16 @@ fn a_stand_in_footer_confirms_no_copy_in_the_recount() {
     let c = evicted(true);
     let r = c.b.fsck(&c.b.deep());
     assert!(used_stand_in(&r), "{:?}", r.uncovered);
+    // The comparison really ran: its inputs were complete (an unfinished walk
+    // would make the next assertions vacuous) and the note says it counted.
+    assert!(r.ratios.is_some(), "the tip was walked whole");
+    assert!(
+        !r.uncovered
+            .iter()
+            .any(|u| u.contains("comparison did not run")),
+        "{:?}",
+        r.uncovered
+    );
     assert!(!r.has(code::GC_LIVENESS), "{}", r.render_text());
     assert!(!r.has(code::GC_UNCHECKED), "{}", r.render_text());
     assert!(r.exit_code() <= 1, "{}", r.render_text());
@@ -174,10 +183,11 @@ fn repair_gc_is_refused_with_an_evicted_segment_no_map_names() {
     assert_eq!(segments(&b), before, "nothing deleted");
 }
 
-/// The refusal is about evicted segments: a cache volume with all of them on
-/// the disk, and a store-role volume, are collected as before.
+/// The refusal does not depend on evictions (c13): a cache volume with all of
+/// its segments on the disk is refused too, and a store-role volume is collected
+/// as before.
 #[test]
-fn repair_gc_is_not_refused_for_the_cache_role_alone() {
+fn repair_gc_is_refused_for_the_cache_role_alone() {
     for cache in [true, false] {
         let b = build(&spec());
         if cache {
@@ -186,8 +196,9 @@ fn repair_gc_is_not_refused_for_the_cache_role_alone() {
         let seg = *b.known.segments.last().expect("a segment of the tip");
         let (copy, _) = copy_segment(&b, seg);
         let r = b.fsck(&gc_repair(&b));
-        assert!(
-            !refusals(&r).iter().any(|m| m.contains("cache role")),
+        assert_eq!(
+            refusals(&r).iter().any(|m| m.contains("cache role")),
+            cache,
             "cache {cache}: {}",
             r.render_text()
         );

@@ -257,9 +257,11 @@ fn run_checks(s: &session::Session, opts: &Options, sink: &mut Sink) -> Facts {
     let gc_check = if cache.absent.is_empty() {
         gc_check
     } else {
-        facts.uncovered.push(
-            "cache role: the GC dry run is not reported and the live-bytes comparison counts the segments on disk only: a stand-in footer of an evicted segment confirms no copy (GC of such a volume runs against the bucket: `--bucket`)".to_owned(),
-        );
+        facts.uncovered.push(if gc::ready(&facts) {
+            "cache role: the GC dry run is not reported and the live-bytes comparison counts the segments on disk only: a stand-in footer of an evicted segment confirms no copy (GC of such a volume runs against the bucket: `--bucket`)".to_owned()
+        } else {
+            "cache role: the GC dry run is not reported and the live-bytes comparison did not run (an earlier check or the walk was incomplete); GC of such a volume runs against the bucket: `--bucket`".to_owned()
+        });
         gc::GcCheck {
             findings: gc_check
                 .findings

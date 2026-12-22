@@ -202,7 +202,7 @@ fn cache_role_a_skip_below_an_older_root_only_blocks_the_gc_checks_and_repairs()
                 delete_orphans: true,
                 ..b.opts()
             },
-            "map subtrees were not walked",
+            "cache role (tier = cache)",
         ),
         (
             Options {
@@ -210,7 +210,7 @@ fn cache_role_a_skip_below_an_older_root_only_blocks_the_gc_checks_and_repairs()
                 gc: true,
                 ..b.opts()
             },
-            "did not complete",
+            "cache role (tier = cache)",
         ),
     ] {
         let r = b.fsck(&opts);

@@ -60,10 +60,13 @@ for every segment, a difference on an on-disk segment is an error; GC of such a 
 against the bucket, see `--bucket`). A damaged sidecar is as good as none (it is untrusted disk).
 Nothing in `cache/` is written.
 
-`--repair --gc` is refused on a cache-role volume that has an evicted segment (one a retained map
-names and the disk lacks, one the inventory records `evicted`, or one with a sidecar that opens):
-an offline pass reads the disk's segments only and would judge the copies in the bucket gone. GC of
-such a volume is the daemon's, which reads evicted segments through their sidecars and the bucket.
+`--repair --gc` and `--repair --delete-orphans` are refused on every cache-role volume
+(`tier = cache`), whether anything is evicted or not, and no evidence on the disk is consulted: an
+offline pass reads the disk's segments only, while the copy of a chunk the index names may be in
+the bucket alone, and the inventory and sidecars that would show it can be torn. The refusal comes
+first, before any other check of the repair. Garbage collection of such a volume is the daemon's:
+open the volume. A store-role volume is unchanged. If `volume.json` is missing or damaged the role
+is unknown, but the `volume_json` error stops both repairs anyway.
 
 A cache volume also holds sidecars for segments that no retained map names any more (condemned or
 compacted away, still held by GC's retention window and grace period); the index keeps their
@@ -85,16 +88,15 @@ node whose pack is not on the disk of a cache-role volume is `map_pack_remote` (
 pack), not `map_node_missing`; run `--bucket` to check the pack. The walk does not descend below that
 node and counts the skipped subtrees. A pack that is on the disk and fails its own checks stays
 `map_node_missing` (error), and so does an absent pack on a store-role volume. What the skipped
-subtrees would have told is not claimed: the chunk ratios are not reported, the GC checks and `--delete-orphans`, `--repair --gc`
-and `--truncate-tip` see an incomplete walk, and `index_extra` / `index_stale` skip the index entries
+subtrees would have told is not claimed: the chunk ratios are not reported, the GC checks and `--truncate-tip` see an incomplete walk, and `index_extra` / `index_stale` skip the index entries
 that hint at a segment fsck holds no container for. Every error in a subtree that was walked is still
 reported. The "not covered" list states the number of skipped subtrees and packs.
 
 While any subtree was skipped (in any retained root's walk, the tip's included) no `orphan` or
 `crash_leftover` is reported for segments and packs: a container that nothing walked references
 may be referenced below the skipped node, so an operator must not delete it by hand. The "not
-covered" list says "orphans are not judged: N map subtrees were not walked", and the
-`--delete-orphans` refusal names the same reason. The byte totals per category are plain file
+covered" list says "orphans are not judged: N map subtrees were not walked"; `--delete-orphans`
+is refused on a cache volume in any case (see above). The byte totals per category are plain file
 sizes and classify nothing as unreferenced.
 
 ## A bucket: `--bucket`

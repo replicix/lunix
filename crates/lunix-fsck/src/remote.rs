@@ -103,20 +103,16 @@ pub(crate) fn is_cache(facts: &Facts) -> bool {
     facts.json.as_ref().is_some_and(|j| j.tier == Tier::Cache)
 }
 
-/// The segments a cache-role volume has evicted from its disk: those a
-/// retained map names that the disk lacks, those the inventory records as
-/// `evicted` and those with a sidecar that opens, less the segments that are on
-/// the disk. Empty for a store-role volume.
-pub(crate) fn evicted_segments(s: &Session, facts: &Facts) -> BTreeSet<ObjId> {
-    if !is_cache(facts) {
-        return BTreeSet::new();
-    }
-    let ev = read(s);
-    let mut out: BTreeSet<ObjId> = facts.absent_segments.iter().copied().collect();
-    out.extend(ev.inventory);
-    out.extend(ev.footers.keys().copied());
-    out.retain(|id| facts.absent_segments.contains(id) || !facts.segments.contains_key(id));
-    out
+/// Why `--repair --gc` and `--repair --delete-orphans` are refused on a
+/// cache-role volume, or `None` for any other role. Nothing on the disk is
+/// consulted: an offline pass sees the disk's segments only, while the copy of
+/// a chunk the index names may be in the bucket alone (evictions leave a
+/// torn or absent inventory and sidecar behind, so "nothing evicted" cannot be
+/// proven offline).
+pub(crate) fn deletion_refusal(facts: &Facts) -> Option<&'static str> {
+    is_cache(facts).then_some(
+        "cache role (tier = cache): garbage collection of such a volume is the daemon's, which reads evicted segments through the bucket; an offline pass reads the disk only and could delete the last copy. Open the volume instead",
+    )
 }
 
 /// What [`apply`] found, for the checks that read the disk's segments.
