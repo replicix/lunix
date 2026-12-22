@@ -49,6 +49,8 @@ struct Evicted {
     footers: BTreeMap<ObjId, Footer>,
     /// Segments the inventory records as `evicted`.
     inventory: BTreeSet<ObjId>,
+    /// Segments the inventory has a record for, in any state.
+    recorded: BTreeSet<ObjId>,
     /// The inventory file was missing or did not decode.
     inventory_unknown: bool,
 }
@@ -57,6 +59,7 @@ fn read(s: &Session) -> Evicted {
     let mut out = Evicted::default();
     match inventory::load(&OsIo, &s.dir) {
         Ok(Loaded::Good { entries, .. }) => {
+            out.recorded = entries.keys().copied().collect();
             out.inventory = entries
                 .into_iter()
                 .filter(|(_, e)| e.state == State::Evicted)
@@ -211,7 +214,16 @@ pub(crate) fn apply(s: &Session, sink: &mut Sink, facts: &mut Facts) -> Applied 
 /// with no sidecar whose segment the inventory records `evicted` is not
 /// judged; their number is returned for the "not covered" list. An entry whose
 /// segment has no container, no sidecar and no inventory record is judged as
-/// in the store role.
+/// in the store role, with one exception: unfinished GC work. An entry whose
+/// segment is flagged condemned in the index AND on GC's condemned list
+/// (`state/gc/condemned`, which must decode) is not judged: the reaper drops a
+/// segment's cache records (slab, sidecar, inventory record) before it sends
+/// the DELETE, and the entries go only when the pass finishes
+/// (`retire`: entries dropped and flag cleared in one update), so a stop in
+/// between leaves exactly this state, and `get_for_dedup` never returns a
+/// flagged entry. Those entries are counted in a `gc_pending` note. One of the
+/// two alone (flag without list, list without flag), an inventory record of
+/// any state, or an inventory that does not read, keeps the entry judged.
 pub(crate) fn index_residual(
     s: &Session,
     view: &IndexView,
@@ -221,7 +233,12 @@ pub(crate) fn index_residual(
     cache_role: bool,
     sink: &mut Sink,
 ) -> u64 {
-    let (extra_foot, inventory): (BTreeMap<ObjId, Container>, BTreeSet<ObjId>) = if cache_role {
+    let (extra_foot, inventory, recorded, gc_listed): (
+        BTreeMap<ObjId, Container>,
+        BTreeSet<ObjId>,
+        BTreeSet<ObjId>,
+        HashSet<ObjId>,
+    ) = if cache_role {
         let ev = read(s);
         let footers = ev
             .footers
@@ -229,9 +246,25 @@ pub(crate) fn index_residual(
             .filter(|(id, _)| !facts.segments.contains_key(id))
             .map(|(id, f)| (*id, Container::from_footer(0, f)))
             .collect();
-        (footers, ev.inventory)
+        // An inventory that does not read cannot say "no record": nothing is
+        // taken as pending then.
+        let listed = if ev.inventory_unknown {
+            HashSet::new()
+        } else {
+            facts
+                .condemned
+                .as_ref()
+                .map(crate::gc::condemned_segments)
+                .unwrap_or_default()
+        };
+        (footers, ev.inventory, ev.recorded, listed)
     } else {
-        (BTreeMap::new(), BTreeSet::new())
+        (
+            BTreeMap::new(),
+            BTreeSet::new(),
+            BTreeSet::new(),
+            HashSet::new(),
+        )
     };
     let mut ids: Vec<ChunkId> = facts
         .segments
@@ -243,6 +276,8 @@ pub(crate) fn index_residual(
     ids.sort_unstable();
     ids.dedup();
     let (mut stale, mut extra, mut unjudged) = (0u64, 0u64, 0u64);
+    let mut pending_entries = 0u64;
+    let mut pending_segs: HashSet<ObjId> = HashSet::new();
     let mut first_stale: Option<String> = None;
     let read = view.idx.iter_entries(&mut |e| {
         if skip.contains(&e.hint.seg) || (unwalked && !facts.segments.contains_key(&e.hint.seg)) {
@@ -254,6 +289,15 @@ pub(crate) fn index_residual(
             .or_else(|| extra_foot.get(&e.hint.seg));
         if cont.is_none() && inventory.contains(&e.hint.seg) {
             unjudged += 1;
+            return;
+        }
+        if cont.is_none()
+            && e.condemned
+            && gc_listed.contains(&e.hint.seg)
+            && !recorded.contains(&e.hint.seg)
+        {
+            pending_entries += 1;
+            pending_segs.insert(e.hint.seg);
             return;
         }
         let at_hint = cont.is_some_and(|c| {
@@ -274,6 +318,17 @@ pub(crate) fn index_residual(
     // The index that cannot be iterated is `compare`'s finding.
     if read.is_err() {
         return 0;
+    }
+    if pending_entries > 0 {
+        sink.push(Finding::new(
+            code::GC_PENDING,
+            "index/",
+            format!(
+                "{} index entries name {} condemned segments whose cache records are gone; the pass that deletes them drops the entries",
+                pending_entries,
+                pending_segs.len()
+            ),
+        ));
     }
     if stale > 0 {
         sink.push(Finding::new(

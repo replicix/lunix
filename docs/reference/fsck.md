@@ -79,8 +79,19 @@ holds the chunk). An entry for such a segment
 with no usable sidecar but an `evicted` inventory record is not judged; the "not covered" list
 says "cache role: N index entries name evicted segments with no sidecar; not judged locally". An
 entry whose segment has no container, no sidecar and no inventory record is judged as in the
-store role (a genuinely extra or stale entry). So `index_extra` and `index_stale` are expected empty at rest in both roles; what is left
-is a real finding (or, in the cache role, an entry the list above names as not judged).
+store role (a genuinely extra or stale entry), with one exception, unfinished GC work: a remote delete drops
+the cache records of a segment (slab, sidecar, inventory record) before it sends the DELETE, and the
+pass that finishes it drops the index entries and the condemned flag in one update, so a stop in
+between leaves entries of a segment with no container, no sidecar and no inventory record. When
+that segment is BOTH flagged condemned in the index AND on GC's condemned list
+(`state/gc/condemned`, which must decode), its entries are not judged: they are counted in a
+`gc_pending` note ("N index entries name K condemned segments whose cache records are gone; the
+pass that deletes them drops the entries"), and the index never offers a flagged entry for
+dedup. A flag without the list entry, a list entry without the flag, a list that does not decode,
+an inventory that does not read, or an inventory record of any state leaves the entry judged as
+above (the `evicted` record, as before, is not judged and is counted in the "not covered" list). So `index_extra` and `index_stale` are expected empty at rest in both roles; what is left
+is a real finding (or, in the cache role, an entry the list above names as not judged or as
+pending GC work).
 
 Map packs are not segments: a cache volume never holds all of them (import fetches none, an offline
 reconcile leaves them, and the cache tier reads `map/<pack>` from the bucket on demand). So a map
@@ -323,7 +334,7 @@ the extent bytes (the footers still verify).
 | `bucket_unsupported` | error | the window holds a TRANSFER or DELTA commit, or the volume uses a feature this version cannot read |
 | `bucket_run` | error | an index run the newest FULL names does not decode or does not hash to its trailer |
 | `repair_refused` | error | a requested repair was refused; nothing was changed by it |
-| `gc_pending` | note | GC work is pending in state/gc |
+| `gc_pending` | note | GC work is pending: a listed object still exists in state/gc, or (cache role) index entries name condemned segments whose cache records are gone |
 | `gc_liveness` | error | per-segment live bytes recounted by fsck differ from lunix-gc's mark (both over the segments on the disk) |
 | `gc_dry_run` | note | what a GC pass would condemn, delete and compact now (finish it with --repair --gc) |
 | `gc_unchecked` | warning | GC's mark, the liveness recount or the dry run failed: the GC checks did not run (--repair --gc refuses) |
