@@ -21,6 +21,29 @@
 //! * no silent heal (`uncondemn_after_send == 0`, `repair.{queued,done,lost}
 //!   == 0`, no `state/gc/lost`, no `ReferencedObjectLost`), as in X1 and X2.
 //!
+//! The faults of the cold phase run against the production limits of the data
+//! client: the cell does not touch `call_cap` (the daemon builds that client
+//! with `DATA_CALL_CAP`, 30 s, and the cell asserts that the clients it got
+//! carry exactly that; only the lease client, which no fault touches, gets a
+//! shorter cap, because the harness lease lives 15 s), so the tier's `read_timeout` (10 s) ends a read before
+//! the call cap does, as in a real volume. What is scripted:
+//!
+//! * latency on every ranged and whole GET of a segment (2 ms, and 250 ms for
+//!   2 in 1000);
+//! * 503 on ranged GETs of up to `FAULT_KEYS` distinct evicted segments, each
+//!   `First(n)` with a seeded `n` in `1..=MAX_503_PER_KEY` (counted per rule,
+//!   so per segment key). One GET can therefore never meet more than
+//!   `MAX_503_PER_KEY` 503s, however the concurrent retries interleave. With
+//!   the nominal backoffs of `lunix-s3` (100 ms doubling to 5 s, jittered to at
+//!   most the nominal value) and the slow draw on every attempt, a GET survives
+//!   `MAX_503_PER_KEY + 2` 503s inside `read_timeout`
+//!   (`the_503_bound_is_inside_the_read_timeout`): a read that fails is a defect,
+//!   never the script.
+//!
+//! The iteration reads the op log before the faults are cleared: no key got
+//! more 503s than scripted, and at least one fired (the tally prints scripted
+//! and fired). A read is never retried by the cell and no EIO is tolerated.
+//!
 //! The cell prints its iteration count and asserts it. Smoke settings run in
 //! `tools/ci.sh`; `LUNIX_EXIT2_FULL=1` runs 100 seeds times 2 chunk sizes times
 //! 3 modes (600 iterations, hedging on for the even seeds and off for the odd
@@ -28,9 +51,10 @@
 //! threads (default 6; 3 at smoke settings, which run one seed). `LUNIX_EXIT2_SEED_BASE` moves the seeds,
 //! `LUNIX_EXIT2_ONLY=<seed>` runs the one seed.
 //!
-//! Two negative controls turn the cell red: a stack whose cache cap is far above
-//! the bound the cell asserts (it keeps more than the bound) and an oracle that
-//! disagrees with one chunk.
+//! Three negative controls turn the cell red: a stack whose cache cap is far
+//! above the bound the cell asserts (it keeps more than the bound), an oracle
+//! that disagrees with one chunk, and a 503 storm (every ranged segment GET
+//! fails, far over the budget), which must end in a failed read.
 //!
 //! ```text
 //! cargo test --release -p lunixd --features testsupport --test exit2_x4
@@ -51,18 +75,20 @@ mod x2;
 
 mod wire_k;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use lunix_format::local::Tier;
+use lunix_format::local::{Tier, VolumeJson};
 use lunix_format::CryptoMode;
 use lunix_iface::block::BlockEngine as _;
 use lunix_iface::clock::{Clock, SystemClock};
 use lunix_iface::space::SpaceGate as _;
 use lunix_iface::store::SegmentStore;
-use lunix_s3fault::{Calls, Fault, Latency, OpKind, Select};
+use lunix_s3::BackendConfig;
+use lunix_s3fault::{Calls, Fault, Latency, OpKind, Outcome, Select};
+use lunixd::bucket::{BackendKind, DATA_CALL_CAP, LEASE_CALL_CAP};
 use lunixd::stack::{backend_status, LeaseMode, VolumeStack};
 use lunixd::testsupport::{
     close, BackendOpts, Driver, HostId, Scratch, TestBucket, TestRng, VolumeBuilder,
@@ -79,6 +105,12 @@ const HEADROOM: u64 = 16 * MIB;
 const PREFILL: u64 = 48 * MIB;
 /// How long the evictor may take to bring the store under the bound.
 const EVICT_BOUND: Duration = Duration::from_secs(120);
+/// The most 503s one segment key gets in all (`First(n)`, `n` up to this).
+const MAX_503_PER_KEY: usize = 4;
+/// Segment keys that get 503s in an iteration.
+const FAULT_KEYS: usize = 10;
+/// The slow draw of the latency mixture, which every attempt may meet.
+const SLOW: Duration = Duration::from_millis(250);
 
 fn full() -> bool {
     std::env::var("LUNIX_EXIT2_FULL").is_ok_and(|v| v == "1")
@@ -106,6 +138,9 @@ struct Plan {
     evict_wait: Duration,
     /// Control: the oracle holds another payload for one chunk.
     wrong_oracle: bool,
+    /// Control: every ranged GET of a segment fails with a 503, far over the
+    /// budget of a read.
+    storm: bool,
 }
 
 impl Plan {
@@ -121,6 +156,7 @@ impl Plan {
             cache_max: CACHE_MAX,
             evict_wait: EVICT_BOUND,
             wrong_oracle: false,
+            storm: false,
         }
     }
 
@@ -145,6 +181,9 @@ struct Seen {
     max_local: u64,
     max_used: u64,
     chunks_compared: u64,
+    /// 503s scripted, and 503s the op log shows fired.
+    scripted_503: u64,
+    fired_503: u64,
     /// Seconds: the build, the writes, the wait for the bound, the cold read,
     /// the rewrites and read-back.
     phases: [f64; 5],
@@ -299,9 +338,54 @@ fn check_chunks(d: &mut Driver, o: &Oracle, c: u64, n: u64, chunk: u32) -> Resul
     Ok(())
 }
 
-/// The faults of the cold phase: latency on every data read, and the 503 on a
-/// seeded set of ranged reads (the backend retries them).
-fn script_faults(host: &lunixd::testsupport::HostBucket, p: &Plan) -> u64 {
+/// The 503 script: up to `FAULT_KEYS` distinct keys of `keys`, each with a
+/// seeded count `n` in `1..=MAX_503_PER_KEY`. Pure, so that its bound can be
+/// tested over every seed.
+fn fault_plan(seed: u64, keys: &[String]) -> Vec<(String, usize)> {
+    let mut rng = TestRng::new(seed ^ 0x3530_335f_6661_756c);
+    let mut pool: Vec<&String> = keys.iter().collect();
+    let mut plan = Vec::new();
+    while plan.len() < FAULT_KEYS && !pool.is_empty() {
+        let i =
+            usize::try_from(rng.below(u64::try_from(pool.len()).expect("small"))).expect("small");
+        let key = pool.swap_remove(i);
+        let n = 1 + usize::try_from(rng.below(u64::try_from(MAX_503_PER_KEY).expect("small")))
+            .expect("small");
+        plan.push((key.clone(), n));
+    }
+    plan
+}
+
+/// The evicted segments: in the bucket, not on the local disk (a cold read of
+/// them is a ranged GET).
+fn evicted_segment_keys(bucket: &TestBucket, stack: &VolumeStack) -> Vec<String> {
+    let local: BTreeSet<String> = SegmentStore::list_local(&stack.store)
+        .expect("the local segments")
+        .iter()
+        .map(|i| format!("segments/{:016x}", i.seg.raw()))
+        .collect();
+    let deleted: BTreeSet<String> = bucket.deletes().into_iter().collect();
+    let mut keys = BTreeSet::new();
+    for r in bucket.ops() {
+        if r.applied
+            && matches!(r.kind, OpKind::Put | OpKind::MultipartComplete)
+            && r.key.contains("segments/")
+            && !deleted.contains(&r.key)
+            && !local.iter().any(|l| r.key.ends_with(l.as_str()))
+        {
+            keys.insert(r.key);
+        }
+    }
+    keys.into_iter().collect()
+}
+
+/// The faults of the cold phase: latency on every data read, and the 503 of
+/// `fault_plan` on ranged reads (the backend retries them). Returns the plan.
+fn script_faults(
+    host: &lunixd::testsupport::HostBucket,
+    p: &Plan,
+    keys: &[String],
+) -> Vec<(String, usize)> {
     let store = host.store();
     store.script(
         Select::AnyGet,
@@ -309,23 +393,64 @@ fn script_faults(host: &lunixd::testsupport::HostBucket, p: &Plan) -> u64 {
         Calls::Every,
         Fault::Latency(Latency::Mixture {
             fast: Duration::from_millis(2),
-            slow: Duration::from_millis(250),
+            slow: SLOW,
             slow_per_mille: 20,
         }),
     );
-    let mut rng = TestRng::new(p.seed ^ 0x3530_335f_6661_756c);
-    let mut n = 0;
-    for _ in 0..24 {
-        let k = 1 + usize::try_from(rng.below(400)).expect("small");
+    if p.storm {
         store.script(
             Select::Kind(OpKind::GetRange),
             "segments/",
-            Calls::Nth(k),
+            Calls::Every,
             Fault::Status(503),
         );
-        n += 1;
+        return Vec::new();
     }
-    n
+    let plan = fault_plan(p.seed, keys);
+    for (key, n) in &plan {
+        store.script(
+            Select::Kind(OpKind::GetRange),
+            key,
+            Calls::First(*n),
+            Fault::Status(503),
+        );
+    }
+    plan
+}
+
+/// The 503s the op log shows on the keys of `plan`; `Err` when a key got more
+/// than it was scripted.
+fn fired_503(bucket: &TestBucket, plan: &[(String, usize)]) -> Result<u64, String> {
+    let mut per: BTreeMap<&str, usize> = BTreeMap::new();
+    for r in bucket.ops() {
+        if r.kind == OpKind::GetRange && r.outcome == Outcome::Status(503) {
+            if let Some((k, _)) = plan.iter().find(|(k, _)| *k == r.key) {
+                *per.entry(k.as_str()).or_default() += 1;
+            }
+        }
+    }
+    let mut total = 0;
+    for (k, n) in plan {
+        let got = per.get(k.as_str()).copied().unwrap_or(0);
+        if got > *n {
+            return Err(format!("{k} got {got} 503s, {n} were scripted"));
+        }
+        total += u64::try_from(got).expect("small");
+    }
+    Ok(total)
+}
+
+/// The longest a GET can take for `k` 503s and then a success: the backoffs of
+/// `exec.rs` (jittered to at most the nominal, doubling to `backoff_max`) and
+/// the slow latency draw on each of the `k + 1` attempts.
+fn worst_case(k: usize, cfg: &BackendConfig) -> Duration {
+    let mut backoff = cfg.backoff_base;
+    let mut total = SLOW * u32::try_from(k + 1).expect("small");
+    for _ in 0..k {
+        total += backoff;
+        backoff = (backoff * 2).min(cfg.backoff_max);
+    }
+    total
 }
 
 /// One iteration. `Err` names the first check that failed.
@@ -385,7 +510,12 @@ fn iteration(p: &Plan) -> Result<Seen, String> {
     let hb = if p.hedge { 0.05 } else { 0.0 };
     let host = host.with_config(move |c| {
         c.hedge_budget = hb;
-        c.call_cap = Duration::from_secs(2);
+        // Only the lease client gets the short cap: the harness lease
+        // (validity 15 s) cannot carry the daemon's 10 s lease cap, and no
+        // fault touches the lease object. The data client keeps its own.
+        if c.call_cap == LEASE_CALL_CAP {
+            c.call_cap = Duration::from_secs(2);
+        }
     });
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     let a = attach_tuned(&tv, &tv, &host, &clock, LeaseMode::Reclaim, |r| {
@@ -393,6 +523,19 @@ fn iteration(p: &Plan) -> Result<Seen, String> {
         r.evict.guard_margin = Duration::from_secs(1);
     });
     wait_index_complete(&a);
+    // The limits are the production ones: every data client the host built
+    // carries the daemon's call cap (the cell sets no cap of its own).
+    let data_caps: Vec<Duration> = host
+        .built()
+        .into_iter()
+        .filter(|(k, _)| *k == BackendKind::Data)
+        .map(|(_, c)| c)
+        .collect();
+    if data_caps.is_empty() || data_caps.iter().any(|c| *c != DATA_CALL_CAP) {
+        return Err(format!(
+            "the data clients' call caps are {data_caps:?}, not {DATA_CALL_CAP:?}"
+        ));
+    }
     let mut seen = Seen::default();
     let mut mark = Instant::now();
     seen.phases[0] = t_build.elapsed().as_secs_f64();
@@ -423,7 +566,15 @@ fn iteration(p: &Plan) -> Result<Seen, String> {
         // The cold read: the engine's own read cache is dropped, the data
         // reads are slow and some fail with a 503.
         a.stack.engine.release_read_cache();
-        script_faults(&host, p);
+        let evicted = evicted_segment_keys(&bucket, &a.stack);
+        let plan = script_faults(&host, p, &evicted);
+        seen.scripted_503 = plan
+            .iter()
+            .map(|(_, n)| u64::try_from(*n).expect("small"))
+            .sum();
+        if !p.storm && plan.is_empty() {
+            return Err("no evicted segment in the bucket to script 503s on".to_owned());
+        }
         let gets0 = segment_range_gets(&bucket);
         let tier = a
             .stack
@@ -496,6 +647,13 @@ fn iteration(p: &Plan) -> Result<Seen, String> {
         if !st.is_ok() {
             return Err(format!("flush: {st:?}"));
         }
+        seen.fired_503 = fired_503(&bucket, &plan)?;
+        if !p.storm && seen.fired_503 == 0 {
+            return Err(format!(
+                "none of the {} scripted 503s fired: the faults were lost",
+                seen.scripted_503
+            ));
+        }
         host.store().clear();
         wait_published(&a.stack)?;
         wait_bound(&a.stack, &mut seen, p.evict_wait)?;
@@ -542,6 +700,8 @@ struct Tally {
     evicted: u64,
     hedges_on: u64,
     hedges_fired: u64,
+    scripted_503: u64,
+    fired_503: u64,
     max_local: u64,
     max_used: u64,
     per_cell: BTreeMap<String, u64>,
@@ -608,6 +768,8 @@ fn x4_cache_bound_and_cold_read() {
                         t_.evicted += seen.evicted_segments;
                         t_.hedges_on += u64::from(p.hedge);
                         t_.hedges_fired += seen.hedges;
+                        t_.scripted_503 += seen.scripted_503;
+                        t_.fired_503 += seen.fired_503;
                         t_.max_local = t_.max_local.max(seen.max_local);
                         t_.max_used = t_.max_used.max(seen.max_used);
                         *t_
@@ -638,7 +800,7 @@ fn x4_cache_bound_and_cold_read() {
     }
     let t = tally.lock().expect("tally");
     println!(
-        "X4 cache bound and cold read: {} iterations (expected {want}), {} chunks compared, {} cache misses, {} ranged segment GETs, {} segments evicted, hedging on in {}, {} hedges fired, largest local store {} MiB and ledger {} MiB against cache_max + headroom {} MiB, full {}, {} jobs, {:?}",
+        "X4 cache bound and cold read: {} iterations (expected {want}), {} chunks compared, {} cache misses, {} ranged segment GETs, {} segments evicted, hedging on in {}, {} hedges fired, {} 503s scripted and {} fired, largest local store {} MiB and ledger {} MiB against cache_max + headroom {} MiB, full {}, {} jobs, {:?}",
         t.iterations,
         t.chunks,
         t.remote_reads,
@@ -646,6 +808,8 @@ fn x4_cache_bound_and_cold_read() {
         t.evicted,
         t.hedges_on,
         t.hedges_fired,
+        t.scripted_503,
+        t.fired_503,
         t.max_local / MIB,
         t.max_used / MIB,
         (CACHE_MAX + HEADROOM) / MIB,
@@ -656,6 +820,7 @@ fn x4_cache_bound_and_cold_read() {
     println!("  per cell: {:?}", t.per_cell);
     assert_eq!(t.iterations, want, "the iteration count");
     assert!(t.remote_reads > 0 && t.ranged_gets > 0, "the cold read");
+    assert!(t.scripted_503 > 0 && t.fired_503 > 0, "the 503 script");
 }
 
 // ---------------------------------------------------------- negative controls
@@ -679,4 +844,64 @@ fn control_an_oracle_that_disagrees_turns_x4_red() {
     p.wrong_oracle = true;
     let e = iteration(&p).expect_err("the oracle must disagree");
     assert!(e.contains("differ from the oracle"), "{e}");
+}
+
+/// Every ranged segment GET fails with a 503, far over the budget of a read
+/// (production limits): the read must end in an error, so the cell can go red
+/// on a failed read.
+#[test]
+fn control_a_read_over_the_503_budget_turns_x4_red() {
+    let mut p = Plan::new(9, CryptoMode::Integrity, 64 << 10);
+    p.storm = true;
+    let e = iteration(&p).expect_err("the read must fail");
+    assert!(e.contains("read of chunk"), "{e}");
+}
+
+// ------------------------------------------------------- the script itself
+
+/// No key of the script gets more than `MAX_503_PER_KEY` 503s, over every seed
+/// of the full cell; keys are distinct and the script is not empty.
+#[test]
+fn the_503_script_stays_within_the_bound_for_every_seed() {
+    let keys: Vec<String> = (1..=40).map(|i| format!("vol/segments/{i:016x}")).collect();
+    let mut seen_n = BTreeSet::new();
+    for seed in 1..=100 {
+        let plan = fault_plan(seed, &keys);
+        assert_eq!(plan.len(), FAULT_KEYS, "seed {seed}: keys scripted");
+        let distinct: BTreeSet<&String> = plan.iter().map(|(k, _)| k).collect();
+        assert_eq!(distinct.len(), plan.len(), "seed {seed}: distinct keys");
+        for (k, n) in &plan {
+            assert!(keys.contains(k), "seed {seed}: {k} is a segment key");
+            assert!(
+                (1..=MAX_503_PER_KEY).contains(n),
+                "seed {seed}: {k} gets {n} 503s"
+            );
+            seen_n.insert(*n);
+        }
+    }
+    assert_eq!(
+        seen_n,
+        (1..=MAX_503_PER_KEY).collect::<BTreeSet<_>>(),
+        "every count of the range is drawn"
+    );
+    // Fewer keys than the script wants: all of them, none twice.
+    assert_eq!(fault_plan(1, &keys[..3]).len(), 3);
+    assert!(fault_plan(1, &[]).is_empty());
+}
+
+/// A GET that meets `MAX_503_PER_KEY + 2` 503s (a margin of two attempts) still
+/// ends inside the tier's `read_timeout` with the nominal backoffs.
+#[test]
+fn the_503_bound_is_inside_the_read_timeout() {
+    let cfg = BackendConfig::default();
+    let timeout = Duration::from_millis(VolumeJson::default().read_timeout_ms);
+    assert_eq!(cfg.call_cap, DATA_CALL_CAP, "the default is the data cap");
+    let worst = worst_case(MAX_503_PER_KEY + 2, &cfg);
+    assert!(
+        worst < timeout,
+        "{} 503s need up to {worst:?}, read_timeout is {timeout:?}",
+        MAX_503_PER_KEY + 2
+    );
+    // The arithmetic is not vacuous: far more 503s do not fit.
+    assert!(worst_case(12, &cfg) > timeout);
 }
