@@ -4,6 +4,11 @@
 //! ring files written with the frozen format types. Nothing here is faked.
 #![allow(dead_code)]
 
+mod relocate;
+// Each test crate uses part of the helpers.
+#[allow(unused_imports)]
+pub use relocate::*;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;

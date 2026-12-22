@@ -628,7 +628,11 @@ fn audit_log_lines_for_mutating_calls() {
         "state exists: overrides were exercised"
     );
     // The refused floor override is audited as `unsupported`.
-    let last = lines.last().expect("a last line");
+    // Event lines (`kind`) come from background tasks and may follow it.
+    let last = lines
+        .iter()
+        .rfind(|l| l.get("kind").is_none())
+        .expect("a last call line");
     assert_eq!(last["outcome"], "unsupported");
     assert_eq!(last["overrides"], serde_json::json!(["floor_override"]));
 }

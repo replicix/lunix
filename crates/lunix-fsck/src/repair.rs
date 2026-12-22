@@ -720,6 +720,11 @@ fn delete_orphans(
     actions: &mut Vec<RepairAction>,
 ) -> bool {
     let what = "--delete-orphans";
+    // Refused on every cache-role volume, whatever the disk shows.
+    if let Some(why) = crate::remote::deletion_refusal(facts) {
+        refuse(sink, what, why);
+        return false;
+    }
     let skipped = facts.walk.as_ref().map_or(0, |w| w.skipped_subtrees);
     if skipped > 0 {
         refuse(

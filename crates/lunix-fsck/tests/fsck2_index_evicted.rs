@@ -3,15 +3,12 @@
 //! by GC's retention window): the index keeps their entries until GC deletes
 //! the segment, so they are judged against the segment's sidecar footer.
 
+#[path = "common/cache.rs"]
+mod cache;
 mod common;
 
-use std::sync::Arc;
-
+use cache::{evict, set_cache};
 use common::*;
-use lunix_cache::inventory::{sidecar, Inventory};
-use lunix_cache::slab::io::OsIo;
-use lunix_cache::tier::footer::parse_trailer;
-use lunix_format::segment::{ContainerKind, TRAILER_LEN};
 use lunix_format::{ChunkId, Codec, CryptoMode, ExtentKind, Hint, Level, ObjId};
 use lunix_fsck::code;
 use lunix_iface::crypto::EncodingDesc;
@@ -25,15 +22,6 @@ fn spec() -> Spec {
     s.blobs = 100;
     s.per_commit = 100;
     s
-}
-
-fn set_cache(b: &Built) {
-    let mut v: serde_json::Value = serde_json::from_slice(&b.read("volume.json")).expect("json");
-    v["tier"] = "cache".into();
-    b.write(
-        "volume.json",
-        &serde_json::to_vec_pretty(&v).expect("encode"),
-    );
 }
 
 /// A new sealed segment of raw chunks no commit names, and the chunks' ids and
@@ -81,29 +69,6 @@ fn index(b: &Built, high: ObjId, entries: &[(ChunkId, Hint)]) {
         idx.insert(*id, *h).expect("insert");
     }
     idx.persist(high).expect("persist");
-}
-
-/// What eviction leaves, then the file is gone.
-fn evict(b: &Built, id: ObjId, with_sidecar: bool, with_inventory: bool) {
-    let rel = b.seg_rel(id);
-    let bytes = b.read(&rel);
-    if with_sidecar {
-        let tail = &bytes[bytes.len() - TRAILER_LEN..];
-        let size = u64::try_from(bytes.len()).expect("size");
-        let t = parse_trailer(tail, Some(size), ContainerKind::Segment, id).expect("trailer");
-        let off = usize::try_from(t.footer_off).expect("off");
-        let env = &bytes[off..off + t.footer_len as usize];
-        let file = sidecar::encode(&t, env).expect("sidecar");
-        let dir = b.path("cache/foot");
-        std::fs::create_dir_all(&dir).expect("cache dir");
-        std::fs::write(dir.join(id.to_string()), file).expect("write sidecar");
-    }
-    if with_inventory {
-        let inv = Inventory::open(Arc::new(OsIo), &b.dir).expect("inventory");
-        inv.mark_evicted(id, u64::try_from(bytes.len()).expect("size"))
-            .expect("mark evicted");
-    }
-    std::fs::remove_file(b.path(&rel)).expect("evict");
 }
 
 /// A volume whose segment `n` (two chunks) is indexed, named by no map, and
