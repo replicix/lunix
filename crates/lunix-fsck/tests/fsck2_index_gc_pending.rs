@@ -4,7 +4,8 @@
 //! whose segment is flagged condemned in the index AND on GC's condemned list,
 //! with no container, no opening sidecar and no inventory record, is unfinished
 //! GC work: a `gc_pending` note, not `index_extra`. One of the two alone is
-//! judged as ever.
+//! judged as ever. A segment a retained root names or references gets the
+//! warning `condemned_referenced` instead of the note.
 
 #[path = "common/cache.rs"]
 mod cache;
@@ -16,10 +17,15 @@ use std::sync::Arc;
 
 use lunix_cache::inventory::Inventory;
 use lunix_cache::slab::io::OsIo;
-use lunix_format::{ChunkId, Codec, CryptoMode, ExtentKind, Hint, Level, ObjId, TimeMs};
+use lunix_format::paths;
+use lunix_format::pins::{Consistency, SnapshotPin};
+use lunix_format::{
+    ChunkId, Codec, CommitSeq, CryptoMode, ExtentKind, Hint, IdPrefix, Level, ObjId, ObjectKind,
+    TimeMs,
+};
 use lunix_fsck::{code, Report};
 use lunix_gc::{CondemnedEntry, CondemnedList, ObjectRef};
-use lunix_iface::crypto::EncodingDesc;
+use lunix_iface::crypto::{EncodingDesc, MetaCodec};
 use lunix_iface::index::ChunkIndex;
 use lunix_iface::store::{GcStateStore, SegmentStore, VolumeDir};
 use lunix_index::LsmIndex;
@@ -80,20 +86,25 @@ fn index(b: &Built, seg: ObjId, entries: &[(ChunkId, Hint)], flag: bool) {
     idx.persist(seg).expect("persist");
     if flag {
         idx.mark_condemned_all(&[seg]).expect("flag");
-        assert_eq!(idx.condemned().expect("flags"), vec![seg], "state exists");
+        assert!(
+            idx.condemned().expect("flags").contains(&seg),
+            "state exists"
+        );
     }
 }
 
-/// Stores GC's condemned list with `seg` on it.
-fn list(b: &Built, seg: ObjId) {
+/// Stores GC's condemned list with `segs` on it.
+fn list(b: &Built, segs: &[ObjId]) {
     let mut l = CondemnedList::default();
-    l.entries.insert(
-        ObjectRef::Segment(seg),
-        CondemnedEntry {
-            condemned_at: TimeMs(1),
-            bytes: 1,
-        },
-    );
+    for seg in segs {
+        l.entries.insert(
+            ObjectRef::Segment(*seg),
+            CondemnedEntry {
+                condemned_at: TimeMs(1),
+                bytes: 1,
+            },
+        );
+    }
     b.open_store()
         .store_condemned(&l.to_file().expect("list"))
         .expect("store the list");
@@ -121,7 +132,7 @@ fn fixture(cache: bool, flag: bool, listed: bool) -> (Built, ObjId, usize) {
     let (n, chunks) = add_segment(&b, &[1, 2]);
     index(&b, n, &chunks, flag);
     if listed {
-        list(&b, n);
+        list(&b, &[n]);
     }
     let control = b.fsck(&b.opts());
     assert!(
@@ -163,7 +174,7 @@ fn flagged_and_listed_with_no_cache_records_is_gc_pending_not_index_extra() {
     assert_eq!(
         pending_notes(&r),
         vec![format!(
-            "{entries} index entries name 1 condemned segments whose cache records are gone; the pass that deletes them drops the entries"
+            "{entries} index entries name 1 condemned segments whose cache records are gone; the pass that settles them drops the entries"
         )]
     );
     assert_eq!(r.exit_code(), 0, "a note only:\n{}", r.render_text());
@@ -270,4 +281,170 @@ fn store_role_is_unchanged() {
     let r = b.fsck(&b.opts());
     assert_extra(&r, entries);
     assert!(!r.uncovered.iter().any(|u| u.contains("cache role")));
+}
+
+/// A new tip whose entry of the first mapped chunk hints at `seg`/`off` and
+/// carries the prefix of `id`; its FULL names `names`.
+fn retarget(b: &Built, names: Vec<ObjId>, seg: ObjId, hint: Hint, id: ChunkId) {
+    let first = entries(b, b.known.tip)[0].0;
+    let prefix = IdPrefix::of(&id, b.spec.id_len);
+    restamp(b, names, |chunk, d| {
+        if chunk == first {
+            d.seg = seg;
+            d.off = hint.off;
+            d.clen = hint.clen;
+            d.prefix = prefix;
+        }
+    });
+}
+
+/// A cache volume with a segment `n` (two chunks) flagged, listed and evicted
+/// without records.
+fn condemned_and_gone() -> (Built, ObjId, Vec<(ChunkId, Hint)>) {
+    let b = build(&spec());
+    set_cache(&b);
+    inventory_of_another_segment(&b);
+    let (n, chunks) = add_segment(&b, &[1, 2]);
+    index(&b, n, &chunks, true);
+    list(&b, &[n]);
+    evict(&b, n, false, false);
+    (b, n, chunks)
+}
+
+/// `condemned_referenced` for exactly `n` with `entries` index entries, no
+/// `gc_pending` note for the index, no `index_extra`, a warning exit.
+fn assert_referenced(r: &Report, n: ObjId, entries: usize) {
+    let found: Vec<_> = r.with_code(code::CONDEMNED_REFERENCED).collect();
+    assert_eq!(found.len(), 1, "{}", r.render_text());
+    assert_eq!(found[0].object, format!("segments/{:016x}.seg", n.raw()));
+    assert!(
+        found[0]
+            .message
+            .contains(&format!("({entries} index entries)"))
+            && found[0].message.contains("may be missing from the bucket")
+            && found[0].message.contains("fsck --bucket"),
+        "{}",
+        found[0].message
+    );
+    assert!(!r.has(code::INDEX_EXTRA), "{}", r.render_text());
+}
+
+#[test]
+fn a_segment_a_commit_hints_at_is_condemned_referenced_not_pending() {
+    let (b, n, chunks) = condemned_and_gone();
+    retarget(&b, Vec::new(), n, chunks[0].1, chunks[0].0);
+    let r = b.fsck(&b.opts());
+    assert_referenced(&r, n, chunks.len());
+    assert_eq!(r.exit_code(), 1, "warnings:\n{}", r.render_text());
+    assert!(pending_notes(&r).is_empty(), "{}", r.render_text());
+}
+
+#[test]
+fn a_stale_hint_that_the_index_resolves_into_the_segment_references_it() {
+    // The hint names a segment that exists and does not hold the chunk.
+    let (b, n, chunks) = condemned_and_gone();
+    let (_, e) = entries(&b, b.known.tip)[0];
+    let stale = Hint {
+        off: e.off + 1,
+        ..chunks[0].1
+    };
+    retarget(&b, Vec::new(), e.seg, stale, chunks[0].0);
+    let r = b.fsck(&b.opts());
+    assert_referenced(&r, n, chunks.len());
+    assert!(pending_notes(&r).is_empty(), "{}", r.render_text());
+    // fsck has no footer of `n` to confirm the copy with.
+    assert!(r.has(code::MAP_ENTRY_UNRESOLVED), "{}", r.render_text());
+}
+
+#[test]
+fn a_segment_a_retained_full_only_names_is_condemned_referenced() {
+    let (b, n, chunks) = condemned_and_gone();
+    restamp(&b, vec![n], |_, _| {});
+    let r = b.fsck(&b.opts());
+    assert_referenced(&r, n, chunks.len());
+    assert_eq!(r.exit_code(), 1, "a warning:\n{}", r.render_text());
+}
+
+#[test]
+fn a_copy_the_hint_confirms_elsewhere_does_not_reference_the_segment() {
+    // The same chunk is in `m`, resident, and the map hints at it: the recount
+    // keeps that copy when it cannot read `n`'s footer.
+    let b = build(&spec());
+    set_cache(&b);
+    inventory_of_another_segment(&b);
+    let (m, in_m) = add_segment(&b, &[1]);
+    let (n, in_n) = add_segment(&b, &[1, 2]);
+    index(&b, n, &in_n, true);
+    list(&b, &[n]);
+    evict(&b, n, false, false);
+    assert_eq!(in_m[0].0, in_n[0].0, "the same chunk in both");
+    retarget(&b, Vec::new(), m, in_m[0].1, in_m[0].0);
+    let r = b.fsck(&b.opts());
+    assert!(!r.has(code::CONDEMNED_REFERENCED), "{}", r.render_text());
+    assert_eq!(pending_notes(&r).len(), 1, "{}", r.render_text());
+}
+
+#[test]
+fn one_referenced_and_one_unreferenced_segment_are_both_reported() {
+    let b = build(&spec());
+    set_cache(&b);
+    inventory_of_another_segment(&b);
+    let (used, used_chunks) = add_segment(&b, &[1, 2]);
+    let (idle, idle_chunks) = add_segment(&b, &[3, 4, 5]);
+    index(&b, used, &used_chunks, true);
+    index(&b, idle, &idle_chunks, true);
+    list(&b, &[used, idle]);
+    evict(&b, used, false, false);
+    evict(&b, idle, false, false);
+    retarget(&b, Vec::new(), used, used_chunks[0].1, used_chunks[0].0);
+    let r = b.fsck(&b.opts());
+    assert_referenced(&r, used, used_chunks.len());
+    assert_eq!(
+        pending_notes(&r),
+        vec![format!(
+            "{} index entries name 1 condemned segments whose cache records are gone; the pass that settles them drops the entries",
+            idle_chunks.len()
+        )]
+    );
+}
+
+#[test]
+fn a_pin_outside_the_walked_commits_vouches_for_nothing() {
+    let (b, n, entries) = fixture(true, true, true);
+    evict(&b, n, false, false);
+    let mut body = Vec::new();
+    SnapshotPin {
+        consistency: Consistency::Crash,
+        commit_seq: CommitSeq(999),
+        created: TimeMs(1),
+        label: "keep".into(),
+    }
+    .encode(&mut body)
+    .expect("pin");
+    let name = paths::snapshot("keep").expect("name");
+    let sealed = b
+        .crypto
+        .meta()
+        .seal(ObjectKind::Snapshots, &name, &body)
+        .expect("seal");
+    b.write("snapshots/keep", &sealed);
+    {
+        // The store holds the volume lock fsck takes.
+        let store = b.open_store();
+        let pins = lunix_iface::store::PinSource::roots(&store).expect("pins");
+        assert_eq!(pins.len(), 1, "state exists");
+    }
+    assert_extra(&b.fsck(&b.opts()), entries);
+}
+
+#[test]
+fn a_remote_inventory_record_keeps_the_older_rules() {
+    // The state after a HEAD said 200 (`mark_remote`): a record, not `evicted`.
+    let (b, n, entries) = fixture(true, true, true);
+    evict(&b, n, false, false);
+    Inventory::open(Arc::new(OsIo), &b.dir)
+        .expect("inventory")
+        .mark_remote(n, 1)
+        .expect("record");
+    assert_extra(&b.fsck(&b.opts()), entries);
 }

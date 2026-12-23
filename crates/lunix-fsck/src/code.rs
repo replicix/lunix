@@ -213,6 +213,9 @@ codes! {
     BUCKET_RUN = "bucket_run", Error, "an index run the newest FULL names does not decode or does not hash to its trailer";
 
     // Repair and gc.
+    /// Cache role: a condemned segment with no cache records that a retained
+    /// root names or references.
+    CONDEMNED_REFERENCED = "condemned_referenced", Warning, "a retained root names or references a condemned and listed segment whose cache records are gone: referenced data may be missing from the bucket (run fsck --bucket)";
     /// A repair was refused.
     REPAIR_REFUSED = "repair_refused", Error, "a requested repair was refused; nothing was changed by it";
     /// A pass pending in `state/gc`.

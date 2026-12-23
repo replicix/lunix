@@ -30,15 +30,18 @@ use lunix_cache::inventory::{self, Loaded, State};
 use lunix_cache::slab::io::OsIo;
 use lunix_cache::slab::CACHE_DIR;
 use lunix_cache::tier::footer::{open_footer, Footer};
+use lunix_format::commit::Commit;
 use lunix_format::local::Tier;
 use lunix_format::segment::ContainerKind;
-use lunix_format::{ChunkId, ObjId};
+use lunix_format::{ChunkId, IdLen, ObjId};
 use lunix_iface::index::ChunkIndex;
+use lunix_iface::store::PinSource;
 
 use crate::code;
 use crate::containers::Container;
 use crate::facts::Facts;
 use crate::indexcheck::IndexView;
+use crate::mapwalk::EntryRec;
 use crate::report::{Finding, Sink};
 use crate::session::Session;
 
@@ -126,6 +129,8 @@ pub(crate) struct Applied {
     pub(crate) absent: HashSet<ObjId>,
     /// Those of them with no footer to check against.
     pub(crate) without_footer: HashSet<ObjId>,
+    /// The walked entries taken out of the resolution with those segments.
+    dropped: Vec<EntryRec>,
 }
 
 /// Applies the cache role between the map walk and the resolution: every
@@ -152,6 +157,7 @@ pub(crate) fn apply(s: &Session, sink: &mut Sink, facts: &mut Facts) -> Applied 
     }
     let evicted = read(s);
     let mut dropped: HashSet<ObjId> = HashSet::new();
+    let mut dropped_entries = Vec::new();
     let absent = wanted.iter().copied().collect::<HashSet<ObjId>>();
     for seg in wanted {
         if let Some(f) = evicted.footers.get(&seg) {
@@ -168,8 +174,13 @@ pub(crate) fn apply(s: &Session, sink: &mut Sink, facts: &mut Facts) -> Applied 
         }
     }
     if !dropped.is_empty() {
-        walk.tip_entries.retain(|e| !dropped.contains(&e.seg));
-        walk.other_entries.retain(|e| !dropped.contains(&e.seg));
+        for list in [&mut walk.tip_entries, &mut walk.other_entries] {
+            let (gone, kept): (Vec<_>, Vec<_>) = std::mem::take(list)
+                .into_iter()
+                .partition(|e| dropped.contains(&e.seg));
+            *list = kept;
+            dropped_entries.extend(gone);
+        }
         // The figures would count only the entries that stayed.
         walk.tip_complete = false;
         facts.uncovered.push(format!(
@@ -191,6 +202,86 @@ pub(crate) fn apply(s: &Session, sink: &mut Sink, facts: &mut Facts) -> Applied 
     Applied {
         absent,
         without_footer: dropped,
+        dropped: dropped_entries,
+    }
+}
+
+/// What the retained roots say about the condemned segments without cache
+/// records (`candidates`).
+struct Roots {
+    /// The candidates a retained root names or references.
+    referenced: HashSet<ObjId>,
+    /// Every root of GC's mark was looked at, so a candidate that is not in
+    /// `referenced` is referenced by none.
+    complete: bool,
+}
+
+/// Names and references of `candidates` by GC's root set as fsck walked it
+/// (the retained FULLs and `gc_extra`; a commit below them, condemned or not,
+/// is no root of the mark either). A reference is resolved as the liveness
+/// recount resolves it with the candidate's footer unknown: an entry its hint
+/// confirms keeps that copy; any other entry keeps its hinted segment and
+/// every segment the index names for its prefix.
+fn roots(
+    s: &Session,
+    view: &IndexView,
+    facts: &Facts,
+    applied: &Applied,
+    candidates: &HashSet<ObjId>,
+    sink: &Sink,
+) -> Roots {
+    let fulls = || {
+        facts
+            .retained
+            .iter()
+            .chain(&facts.gc_extra)
+            .filter_map(|r| match &r.commit {
+                Commit::Full(f) => Some(f),
+                _ => None,
+            })
+    };
+    // A pin outside the walked commits, or a commit of GC's window that does
+    // not open, is a root fsck did not look at.
+    let walked: HashSet<u64> = fulls().map(|f| f.common.commit_seq.0).collect();
+    let mut complete = !sink
+        .findings
+        .iter()
+        .any(|f| f.code == code::COMMIT_BELOW_FLOOR)
+        && s.vol
+            .roots()
+            .is_ok_and(|pins| pins.iter().all(|p| walked.contains(&p.commit_seq.0)));
+    let mut referenced: HashSet<ObjId> = fulls()
+        .flat_map(|f| f.new_segments.iter().copied())
+        .filter(|seg| candidates.contains(seg))
+        .collect();
+    // Entries no container confirms: those the resolution met, and those
+    // taken out of it with their segment.
+    let entries = facts
+        .unhinted
+        .iter()
+        .copied()
+        .chain(applied.dropped.iter().map(|e| (e.seg, e.prefix)));
+    for (seg, prefix) in entries {
+        if candidates.contains(&seg) {
+            referenced.insert(seg);
+        }
+        if s.desc.id_len == IdLen::Zero {
+            continue;
+        }
+        match view.idx.get_by_prefix(&prefix) {
+            Ok(copies) => referenced.extend(
+                copies
+                    .iter()
+                    .map(|c| c.hint.seg)
+                    .filter(|seg| candidates.contains(seg)),
+            ),
+            // Reported by the resolution; here it only vouches for nothing.
+            Err(_) => complete = false,
+        }
+    }
+    Roots {
+        referenced,
+        complete,
     }
 }
 
@@ -221,18 +312,24 @@ pub(crate) fn apply(s: &Session, sink: &mut Sink, facts: &mut Facts) -> Applied 
 /// the DELETE, and the entries go only when the pass finishes
 /// (`retire`: entries dropped and flag cleared in one update), so a stop in
 /// between leaves exactly this state, and `get_for_dedup` never returns a
-/// flagged entry. Those entries are counted in a `gc_pending` note. One of the
-/// two alone (flag without list, list without flag), an inventory record of
-/// any state, or an inventory that does not read, keeps the entry judged.
+/// flagged entry. Those entries are counted in a `gc_pending` note, but only
+/// when no retained root names or references the segment ([`roots`]); one that
+/// a root does is the warning `condemned_referenced`. A warning, not an error:
+/// the object may well be in the bucket (the DELETE was never sent), where the
+/// daemon's HEAD restores the record; fsck is offline and cannot tell. One of
+/// the two alone (flag without list, list without flag), an inventory record
+/// of any state, or an inventory that does not read, keeps the entry judged;
+/// so does a root set fsck did not see whole.
 pub(crate) fn index_residual(
     s: &Session,
     view: &IndexView,
     facts: &Facts,
-    skip: &HashSet<ObjId>,
+    applied: &Applied,
     unwalked: bool,
     cache_role: bool,
     sink: &mut Sink,
 ) -> u64 {
+    let skip = &applied.without_footer;
     let (extra_foot, inventory, recorded, gc_listed): (
         BTreeMap<ObjId, Container>,
         BTreeSet<ObjId>,
@@ -275,11 +372,40 @@ pub(crate) fn index_residual(
         .collect();
     ids.sort_unstable();
     ids.dedup();
+    // Condemned (flag and list) with no container, sidecar or record. Flags
+    // that do not read give none: every entry is then judged.
+    let candidates: HashSet<ObjId> = view
+        .idx
+        .condemned()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|seg| {
+            gc_listed.contains(seg)
+                && !recorded.contains(seg)
+                && !facts.segments.contains_key(seg)
+                && !extra_foot.contains_key(seg)
+        })
+        .collect();
+    let roots = if candidates.is_empty() {
+        None
+    } else {
+        Some(roots(s, view, facts, applied, &candidates, sink))
+    };
+    let complete = roots.as_ref().is_some_and(|r| r.complete);
+    let mut referenced: BTreeMap<ObjId, u64> = roots
+        .iter()
+        .flat_map(|r| &r.referenced)
+        .map(|seg| (*seg, 0))
+        .collect();
     let (mut stale, mut extra, mut unjudged) = (0u64, 0u64, 0u64);
     let mut pending_entries = 0u64;
     let mut pending_segs: HashSet<ObjId> = HashSet::new();
     let mut first_stale: Option<String> = None;
     let read = view.idx.iter_entries(&mut |e| {
+        if let Some(n) = referenced.get_mut(&e.hint.seg) {
+            *n += 1;
+            return;
+        }
         if skip.contains(&e.hint.seg) || (unwalked && !facts.segments.contains_key(&e.hint.seg)) {
             return;
         }
@@ -291,11 +417,7 @@ pub(crate) fn index_residual(
             unjudged += 1;
             return;
         }
-        if cont.is_none()
-            && e.condemned
-            && gc_listed.contains(&e.hint.seg)
-            && !recorded.contains(&e.hint.seg)
-        {
+        if complete && candidates.contains(&e.hint.seg) {
             pending_entries += 1;
             pending_segs.insert(e.hint.seg);
             return;
@@ -319,12 +441,21 @@ pub(crate) fn index_residual(
     if read.is_err() {
         return 0;
     }
+    for (seg, entries) in referenced {
+        sink.push(Finding::new(
+            code::CONDEMNED_REFERENCED,
+            format!("segments/{:016x}.seg", seg.raw()),
+            format!(
+                "a retained root names or references this condemned segment ({entries} index entries) and its container, sidecar and inventory record are gone: referenced data may be missing from the bucket. fsck is offline and cannot tell: run fsck --bucket"
+            ),
+        ));
+    }
     if pending_entries > 0 {
         sink.push(Finding::new(
             code::GC_PENDING,
             "index/",
             format!(
-                "{} index entries name {} condemned segments whose cache records are gone; the pass that deletes them drops the entries",
+                "{} index entries name {} condemned segments whose cache records are gone; the pass that settles them drops the entries",
                 pending_entries,
                 pending_segs.len()
             ),
