@@ -61,16 +61,13 @@ fn bed_and_table(chunks: usize) -> (Bed, Table, u32) {
     (bed, table, f.chunk_size)
 }
 
-fn alive(bed: &Bed) -> usize {
-    bed.handle().metrics().num_alive_tasks()
-}
-
-/// A prefetch held at the bucket: the join answers `true` and the tasks the
-/// readahead spawned are gone at that moment (no wait loop).
+/// A prefetch held at the bucket: when the join answers `true`, nothing of the
+/// readahead holds the resolver (and with it the tier) at that moment, no wait
+/// loop. (The runtime's task count cannot tell: the bucket requests belong to
+/// the tier and go on there.)
 #[test]
 fn the_join_ends_the_pump_and_its_held_fetches() {
     let (bed, table, chunk_size) = bed_and_table(64);
-    let before = alive(&bed);
     let table = Arc::new(table);
     let ra = Readahead::new(
         &bed.tier,
@@ -92,15 +89,10 @@ fn the_join_ends_the_pump_and_its_held_fetches() {
         ra.status().inflight_requests > 0
     });
     assert!(
-        alive(&bed) > before + 1,
+        Arc::strong_count(&table) > 2,
         "state exists: the pump and a held fetch are alive"
     );
     assert!(ra.shutdown_join(&bed.handle(), Duration::from_secs(10)));
-    assert_eq!(
-        alive(&bed),
-        before,
-        "a task of the readahead outlived the join"
-    );
     assert_eq!(
         Arc::strong_count(&table),
         1,
