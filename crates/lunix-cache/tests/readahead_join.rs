@@ -151,6 +151,67 @@ fn the_join_waits_for_a_lookup_on_a_blocking_thread() {
     );
 }
 
+/// A resolver that is slow to go away, and says when it has.
+struct SlowDrop {
+    gated: Arc<Gated>,
+    gone: Arc<AtomicBool>,
+}
+
+impl Resolver for SlowDrop {
+    fn resolve(&self, chunk: u64) -> Result<Option<Hint>> {
+        self.gated.resolve(chunk)
+    }
+}
+
+impl Drop for SlowDrop {
+    fn drop(&mut self) {
+        std::thread::sleep(Duration::from_millis(200));
+        self.gone.store(true, Ordering::SeqCst);
+    }
+}
+
+/// The lookup counts as running until its clones are gone, not only until it
+/// returned: here the parked lookup holds the last clone of a resolver whose
+/// drop takes a while.
+#[test]
+fn the_join_waits_until_a_lookup_has_let_go_of_its_clones() {
+    let (bed, table, chunk_size) = bed_and_table(64);
+    let gated = Arc::new(Gated {
+        table,
+        closed: Mutex::new(true),
+        open: Condvar::new(),
+        entered: AtomicBool::new(false),
+    });
+    let gone = Arc::new(AtomicBool::new(false));
+    let ra = Readahead::new(
+        &bed.tier,
+        Arc::new(SlowDrop {
+            gated: Arc::clone(&gated),
+            gone: Arc::clone(&gone),
+        }),
+        &bed.handle(),
+        ReadaheadConfig::plan(chunk_size),
+    )
+    .expect("readahead");
+    for c in 0..8 {
+        ra.observe(c);
+    }
+    wait_until("a lookup is parked", || {
+        gated.entered.load(Ordering::SeqCst)
+    });
+    assert!(!ra.shutdown_join(&bed.handle(), Duration::from_millis(300)));
+    assert!(
+        !gone.load(Ordering::SeqCst),
+        "the lookup holds the resolver"
+    );
+    gated.set(false);
+    assert!(ra.shutdown_join(&bed.handle(), Duration::from_secs(10)));
+    assert!(
+        gone.load(Ordering::SeqCst),
+        "the join answered while a lookup still held the resolver"
+    );
+}
+
 /// The join returns only after the pump's task is dropped, so right after it
 /// the resolver the pump held is the test's alone. Repeated, because a stop
 /// that merely aborted would win the race against the runtime's worker now and
