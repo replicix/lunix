@@ -1859,4 +1859,6 @@ paths = [
   "crates/lunix-sync/tests/backendadd_common/**",
   # run c15: un-condemn of an evicted segment without cache records (tests)
   "crates/lunix-sync/tests/reap_real.rs",
+  # run c18: the readahead join and the clones of a lookup
+  "crates/lunix-cache/tests/readahead_join.rs",
 ]
