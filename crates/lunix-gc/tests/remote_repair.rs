@@ -17,7 +17,8 @@ use lunix_gc::config::NoHooks;
 use lunix_gc::remote::ports::Gen;
 use lunix_gc::Gc;
 use lunix_iface::clock::Clock;
-use lunix_iface::store::GcStateStore;
+use lunix_iface::index::ChunkIndex;
+use lunix_iface::store::{GcStateStore, SegmentStore};
 use remote_common::repair_scene::{
     flagged, landed_after_a_lost_cancel, listed, listed_on_disk, pass, reference,
     restart_collector, until, StopAt,
@@ -689,4 +690,70 @@ fn an_s4_key_survives_many_passes_without_a_delete_verdict() {
     fake.pump(Policy::AlreadyGone);
     v.step().expect("stage C");
     assert!(fake.unlinked().contains(&dead.raw()), "now it finishes");
+}
+
+/// Chunk 0 of the first commit is still indexed in `seg`.
+fn indexed_in(v: &Vol, seg: lunix_format::SegId) -> bool {
+    v.index
+        .get(&v.id_of(1))
+        .expect("lookup")
+        .is_some_and(|c| c.hint.seg == seg)
+}
+
+/// M17 c17: the DELETE landed and the local half still waits when a mark finds
+/// the unlisted segment used: the half is stopped, the entry stays, the loss is
+/// counted once; with the reference gone it is forgotten.
+#[test]
+fn a_waiting_local_half_of_a_used_unlisted_segment_is_stopped() {
+    let (mut v, fake) = remote_vol(4);
+    fake.answer_heads_from_bucket(true);
+    let dead = dead_segment(&mut v);
+    let key = seg_key(dead);
+    fake.put_in_bucket(&key);
+    fake.fail_unlink(dead, true);
+    assert!(until(&mut v, 8, |_| fake.queued().contains(&key)));
+    assert_eq!(fake.pump_where(Policy::Deleted, |k| k == key), 1);
+    v.step().expect("stage C: the local half fails");
+    assert!(listed(&v, dead), "waiting for its local half");
+    SegmentStore::delete(&v.store, dead).expect("gone from the listing");
+    reference(&v, true);
+    pass(&mut v);
+    fake.fail_unlink(dead, false);
+    for _ in 0..6 {
+        pass(&mut v);
+        assert!(listed(&v, dead) && flagged(&v, dead) && indexed_in(&v, dead));
+    }
+    assert!(fake.unlinked().is_empty(), "the local half is stopped");
+    let s = v.gc.remote_stats().expect("stats");
+    assert_eq!((s.uncondemn_after_send, s.repair_lost), (1, 1), "{s:?}");
+    assert_eq!(s.repairs_pending, 1, "a detach is not durable: {s:?}");
+    reference(&v, false);
+    assert!(until(&mut v, 8, |v| !listed(v, dead)), "forgotten");
+    assert!(!flagged(&v, dead) && !indexed_in(&v, dead));
+    let s = v.gc.remote_stats().expect("stats");
+    assert_eq!((s.repairs_pending, s.repair_lost), (0, 1), "{s:?}");
+}
+
+/// M17 c17: without a remote half the same rule holds.
+#[test]
+fn without_a_half_a_used_segment_that_is_gone_stays_listed() {
+    let mut v = Vol::new(4);
+    let dead = dead_segment(&mut v);
+    for _ in 0..30 {
+        if listed(&v, dead) {
+            break;
+        }
+        v.clock.advance(Duration::from_secs(1));
+        v.step().expect("step");
+    }
+    assert!(listed(&v, dead), "condemned, its grace running");
+    SegmentStore::delete(&v.store, dead).expect("the segment is lost");
+    reference(&v, true);
+    for _ in 0..4 {
+        v.passes(1).expect("a pass");
+        assert!(listed(&v, dead) && flagged(&v, dead) && indexed_in(&v, dead));
+    }
+    reference(&v, false);
+    v.passes(2).expect("passes");
+    assert!(!listed(&v, dead) && !flagged(&v, dead) && !indexed_in(&v, dead));
 }

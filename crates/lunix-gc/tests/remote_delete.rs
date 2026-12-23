@@ -406,7 +406,8 @@ fn unlisted_segment_confirm_gone_404_closes() {
     pass(&mut v);
     assert!(!v.gc.condemned().contains(&ObjectRef::Segment(dead)));
     assert!(fake.forgotten().contains(&ObjectRef::Segment(dead)));
-    assert_eq!(v.gc.remote_stats().expect("stats").gone_confirmed, 1);
+    let stats = v.gc.remote_stats().expect("stats");
+    assert_eq!((stats.gone_confirmed, stats.repair_lost), (1, 0));
     assert!(
         fake.settled_elsewhere().contains(&seg_key(dead)),
         "RC14: the reaper is told the key was closed elsewhere"

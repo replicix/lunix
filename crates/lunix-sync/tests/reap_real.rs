@@ -1428,3 +1428,73 @@ fn an_unsent_retired_segment_leaves_the_list_unrecorded_and_still_reads() {
     s.prep().cancel(&s.key());
     assert_eq!(s.read_back().expect("read"), s.bytes);
 }
+
+// ------------------------------------------------------------------ M17 c17
+// A segment that is gone from the bucket and still referenced is not forgotten.
+
+impl Scene {
+    /// The segment stays listed, flagged and indexed over further passes, the
+    /// loss is counted once; with the reference gone it is forgotten.
+    fn kept_while_referenced_then_forgotten(&mut self) {
+        for _ in 0..8 {
+            self.pass();
+            assert!(listed(&self.v, self.dead) && flagged(&self.v, self.dead));
+            assert!(self.entry_points_at_dead(), "the index entry stands");
+        }
+        let stats = self.v.gc.remote_stats().expect("stats");
+        assert_eq!(
+            (stats.repair_lost, stats.repairs_pending),
+            (1, 1),
+            "{stats:?}"
+        );
+        reference(&self.v, false);
+        let dead = self.dead;
+        assert!(self.until(8, |s| !listed(&s.v, dead)), "forgotten");
+        assert!(!flagged(&self.v, dead), "flag cleared");
+        assert!(!self.entry_points_at_dead(), "the index entry is dropped");
+        let stats = self.v.gc.remote_stats().expect("stats");
+        assert_eq!(
+            (stats.repair_lost, stats.repairs_pending),
+            (1, 0),
+            "{stats:?}"
+        );
+    }
+}
+
+/// Case 2, restart: a referenced segment whose DELETE landed keeps its entry.
+#[test]
+fn a_referenced_segment_gone_from_the_bucket_keeps_its_entry() {
+    let mut s = Scene::new();
+    s.retire();
+    s.land();
+    s.restart();
+    reference(&s.v, true);
+    for _ in 0..2 {
+        s.pass();
+    }
+    s.kept_while_referenced_then_forgotten();
+}
+
+/// Case 2, same tenure: the DELETE is on the wire when the mark finds the
+/// segment referenced.
+#[test]
+fn a_sent_delete_of_a_retired_referenced_segment_keeps_its_entry() {
+    let mut s = Scene::new();
+    let key = s.key().as_str().to_owned();
+    assert!(s.until(8, |s| s.fake.queued().contains(&key)), "admitted");
+    s.retire();
+    assert!(s.prep().sending(&s.key()));
+    s.fake.put_on_wire();
+    reference(&s.v, true);
+    for _ in 0..2 {
+        s.pass();
+    }
+    s.land();
+    assert_eq!(s.fake.pump_where(Policy::Deleted, |k| k == key), 1);
+    for _ in 0..2 {
+        s.pass();
+    }
+    let stats = s.v.gc.remote_stats().expect("stats");
+    assert_eq!(stats.uncondemn_after_send, 1, "{stats:?}");
+    s.kept_while_referenced_then_forgotten();
+}

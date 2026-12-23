@@ -233,6 +233,10 @@ pub struct Liveness {
     pub unindexed: BTreeSet<SegId>,
     /// Entries that resolved to no extent at all (already unreadable).
     pub unresolved: u64,
+    /// Segments the listing does not have that an unresolved entry may live in:
+    /// the hinted segment and every index candidate no footer confirmed. The
+    /// collector forgets none of them.
+    pub unresolved_missing: BTreeSet<SegId>,
     /// Live extents in total.
     pub live_count: u64,
     /// Sealed segments when the mark started (ascending).
@@ -337,6 +341,7 @@ impl Liveness {
             + self.orphan_hints.len()
             + self.orphan_holds.len()
             + self.unindexed.len()
+            + self.unresolved_missing.len()
             + self.tip_refs.len()
             + self.older_refs.len()
             + self.pin_names.len()
@@ -1286,6 +1291,7 @@ impl Mark {
                     self.live(hint, ci);
                 } else {
                     self.out.unresolved += 1;
+                    self.may_live_in(hint.seg);
                 }
                 continue;
             }
@@ -1880,7 +1886,7 @@ impl Mark {
         let mut rest = StaleCur::default();
         for (rec, cands) in looked.work {
             match cands.as_slice() {
-                [] => self.stale_unresolved(rec.hint, rec.ci),
+                [] => self.stale_unresolved(rec.hint, rec.ci, []),
                 [c] => {
                     let seg = c.hint.seg;
                     let conf = ConfRec {
@@ -2099,7 +2105,7 @@ impl Mark {
                     if confirmed {
                         self.stale_copy(r.hint, r.ci, &r.copy, &r.id);
                     } else {
-                        self.stale_unresolved(r.hint, r.ci);
+                        self.stale_unresolved(r.hint, r.ci, [r.copy.seg]);
                     }
                 } else if confirmed {
                     self.live(r.copy, r.ci);
@@ -2178,7 +2184,7 @@ impl Mark {
             }
         }
         if !found {
-            self.stale_unresolved(hint, ci);
+            self.stale_unresolved(hint, ci, cands.iter().map(|c| c.hint.seg));
         }
         Ok(())
     }
@@ -2194,13 +2200,26 @@ impl Mark {
         }
     }
 
-    /// A stale hint no candidate confirmed.
-    fn stale_unresolved(&mut self, hint: Hint, ci: u64) {
+    /// An unresolved entry may live in `seg`: recorded when the listing does
+    /// not have it.
+    fn may_live_in(&mut self, seg: SegId) {
+        if !self.existing.contains(&seg) {
+            self.out.unresolved_missing.insert(seg);
+        }
+    }
+
+    /// A stale hint no candidate confirmed; `copies` are the candidates'
+    /// segments.
+    fn stale_unresolved(&mut self, hint: Hint, ci: u64, copies: impl IntoIterator<Item = SegId>) {
         #[cfg(test)]
         if FINISH_MUTANT.with(std::cell::Cell::get) == FinishMutant::StaleFallbackDropped {
             return;
         }
         self.out.unresolved += 1;
+        for seg in copies {
+            self.may_live_in(seg);
+        }
+        self.may_live_in(hint.seg);
         if self.existing.contains(&hint.seg) {
             // Unresolvable but its segment exists: keep that segment.
             self.live(hint, ci);
@@ -2744,10 +2763,11 @@ mod tests {
             .flat_map(|(seg, v)| v.iter().map(|x| (*seg, x.hint.off, x.hint.clen, x.ci)))
             .collect();
         format!(
-            "{live:?}\n{:?}\n{:?}\n{:?}\n{} {}\n{:?}",
+            "{live:?}\n{:?}\n{:?}\n{:?}\n{:?}\n{} {}\n{:?}",
             m.out.deps,
             m.out.orphan_deps,
             m.out.unindexed,
+            m.out.unresolved_missing,
             m.out.unresolved,
             m.out.live_count,
             m.orphan_ids
@@ -2801,6 +2821,84 @@ mod tests {
             None => s.with_view(|v| run(v, &mut m)),
         };
         (m, res)
+    }
+
+    /// M17 c17: a stale hint whose index candidate is in a segment the
+    /// listing lacks resolves to nothing and names both, on the per-entry path
+    /// and on the stale pass with its confirm pass.
+    #[test]
+    fn an_unconfirmed_candidate_in_a_missing_segment_is_recorded() {
+        const CS: u32 = 16 << 10;
+        let mut cfg = SimCfg::new(CS, IdLen::Sixteen);
+        cfg.segment_target = u64::from(CS) * 8;
+        let mut s = Sim::new(cfg);
+        for i in 0..16 {
+            s.write(i, 200 + i);
+        }
+        s.commit().expect("commit");
+        let hint_of = |ci: u64| {
+            let e = s.map.get(ChunkNo(ci)).expect("get").expect("populated");
+            lunix_iface::map::entry_hint(&e)
+        };
+        let (y, z) = (hint_of(1).seg, hint_of(12).seg);
+        assert_ne!(y, z, "two segments");
+        SegmentStore::delete(&s.store, y).expect("the segment is lost");
+        let gone = ObjId::new(0, 999_999).expect("id");
+        let prefix = IdPrefix::of(
+            &s.codec.chunk_id(ExtentKind::Data, &data_of(201, CS)),
+            IdLen::Sixteen,
+        );
+        let bogus = |seg| Hint {
+            seg,
+            off: 1,
+            clen: 1,
+        };
+        for (hinted, want) in [(z, vec![y]), (gone, vec![y, gone])] {
+            let want: BTreeSet<SegId> = want.into_iter().collect();
+            let mut oracle = Mark::new(s.cfg.gc, 0, BTreeSet::new());
+            oracle.existing = [z].into_iter().collect();
+            s.with_view(|v| oracle.stale(v, &prefix, bogus(hinted), 0))
+                .expect("stale");
+            assert_eq!(oracle.out.unresolved_missing, want, "per-entry");
+            let m = stale_pass(&s, &[z], &[(prefix, bogus(hinted))], 8);
+            assert_eq!(m.out.unresolved_missing, want, "batched");
+        }
+    }
+
+    /// M17 c17: a whole mark over a lost segment names it, hint-only on a lean
+    /// volume and through the index otherwise, on both resolve paths.
+    #[test]
+    fn a_mark_records_a_lost_segment_its_entries_point_into() {
+        const CS: u32 = 16 << 10;
+        for id_len in [IdLen::Zero, IdLen::Sixteen] {
+            for resolve_batch in [0, 8] {
+                let mut cfg = SimCfg::new(CS, id_len);
+                cfg.segment_target = u64::from(CS) * 8;
+                let mut s = Sim::new(cfg);
+                for i in 0..16 {
+                    s.write(i, 200 + i);
+                }
+                s.commit().expect("commit");
+                let e = s.map.get(ChunkNo(1)).expect("get").expect("populated");
+                let lost = lunix_iface::map::entry_hint(&e).seg;
+                let mut gc = s.cfg.gc;
+                gc.resolve_batch = resolve_batch;
+                let mark = |s: &mut Sim| {
+                    let mut m = Mark::new(gc, 0, BTreeSet::new());
+                    s.with_view(|v| m.run(v)).expect("mark");
+                    m.into_liveness()
+                };
+                assert!(mark(&mut s).unresolved_missing.is_empty());
+                SegmentStore::delete(&s.store, lost).expect("the segment is lost");
+                let l = mark(&mut s);
+                assert!(l.unresolved > 0);
+                assert_eq!(
+                    l.unresolved_missing,
+                    BTreeSet::from([lost]),
+                    "{id_len:?} {resolve_batch}"
+                );
+            }
+        }
     }
 
     /// The four outcomes of a stale hint (a copy confirmed whether the hinted

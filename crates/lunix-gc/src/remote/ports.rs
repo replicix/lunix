@@ -703,7 +703,9 @@ pub struct RemoteStats {
     /// the bucket at the local size), repaired or not, this tenure. The
     /// clearing pass starts its pause over when this rises.
     pub unlisted: u64,
-    /// Objects the repair gave up on (`Lost`): distinct objects, this tenure.
+    /// Objects the repair gave up on (`Lost`), and segments that may still be
+    /// used and are neither local nor in the bucket: distinct objects, this
+    /// tenure (a later forget does not lower it).
     pub repair_lost: u64,
 }
 

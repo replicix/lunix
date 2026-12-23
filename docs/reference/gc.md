@@ -1220,6 +1220,17 @@ no listing is not asked about: it leaves the condemned list without a delete
 record and the next scan decides (`unlisted_dropped`). An un-condemn of an object whose DELETE was sent is an integrity
 event: logged at error level, counted, and the object stays listed.
 
+**A lost segment that may still be used is not forgotten.** An unlisted
+condemned segment may still be used when the mark has a live extent in it,
+when an entry that resolves to nothing may live in it (its hint, or an index
+candidate no footer confirmed), or when a retained or pinned FULL names it.
+Then a queued DELETE of it is cancelled, a local half still waiting is stopped,
+and after a confirmed 404 the entry, the flag and the list entry stay, so
+dedup offers none of its chunks: one error line per segment, counted in
+`repair_lost`. It also counts as a pending repair (`repairs_pending`) from the
+moment it is found, so a detach answers `not_durable`. Without a remote half the rule is the same, with the error line
+only. Once nothing uses it the next pass forgets it; the count is not lowered.
+
 ### Cancel and drain
 
 Each queued key carries a cancel flag. An abort of the pass, an un-condemn or
