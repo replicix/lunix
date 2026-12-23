@@ -211,9 +211,9 @@ pub(crate) enum Event {
 pub(crate) struct Shared {
     pub(crate) status: Mutex<ReadaheadStatus>,
     pub(crate) events_dropped: AtomicU64,
-    /// Lookups running on blocking threads (they hold a tier clone and the
-    /// resolver until they return).
-    pub(crate) blocking: AtomicUsize,
+    /// How many of the pump, its requests and their lookups still hold a tier
+    /// clone and the resolver ([`pump::Held`]).
+    pub(crate) holders: AtomicUsize,
 }
 
 /// The readahead of one volume. Clones of the tier's [`TieredSegments`] and
@@ -249,7 +249,7 @@ impl Readahead {
         let shared = Arc::new(Shared {
             status: Mutex::new(ReadaheadStatus::default()),
             events_dropped: AtomicU64::new(0),
-            blocking: AtomicUsize::new(0),
+            holders: AtomicUsize::new(0),
         });
         if tier.slab().is_none() {
             return Ok(Self {
@@ -259,8 +259,8 @@ impl Readahead {
             });
         }
         let (tx, rx) = mpsc::channel(cfg.event_queue);
-        let task = runtime
-            .spawn(pump::Pump::new(tier.prefetch(), resolver, cfg, Arc::clone(&shared)).run(rx));
+        let held = pump::Held::new(tier.prefetch(), resolver, &shared);
+        let task = runtime.spawn(pump::Pump::new(held, cfg, Arc::clone(&shared)).run(rx));
         Ok(Self {
             tx: Some(tx),
             shared,
@@ -378,21 +378,21 @@ impl Readahead {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .take();
-        let Some(task) = task else {
-            // Joined by an earlier call.
-            return finished;
-        };
-        task.abort();
-        let (tx, rx) = std::sync::mpsc::channel::<()>();
-        runtime.spawn(async move {
-            // Cancelled or finished: either way the pump's future is dropped.
-            let _ended = task.await;
-            let _gone = tx.send(());
-        });
-        let left = bound.saturating_sub(started.elapsed());
-        let joined = rx.recv_timeout(left).is_ok();
-        // A lookup on a blocking thread cannot be cancelled: wait it out.
-        while self.shared.blocking.load(Ordering::SeqCst) != 0 {
+        // `None`: aborted by an earlier call, which may have run out of time.
+        let mut joined = true;
+        if let Some(task) = task {
+            task.abort();
+            let (tx, rx) = std::sync::mpsc::channel::<()>();
+            runtime.spawn(async move {
+                let _ended = task.await;
+                let _gone = tx.send(());
+            });
+            let left = bound.saturating_sub(started.elapsed());
+            joined = rx.recv_timeout(left).is_ok();
+        }
+        // The pump and its requests end at the abort; a lookup on a blocking
+        // thread cannot be cancelled: wait them all out.
+        while self.shared.holders.load(Ordering::SeqCst) != 0 {
             if started.elapsed() >= bound {
                 return false;
             }

@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, HashSet};
 use lunix_format::commit::{Commit, Full};
 use lunix_format::gcfile::Condemned;
 use lunix_format::local::{RollbackFloor, VolumeJson};
-use lunix_format::{CommitSeq, ObjId};
+use lunix_format::{CommitSeq, IdPrefix, ObjId};
 use lunix_iface::store::Leftover;
 
 use crate::containers::Container;
@@ -72,6 +72,9 @@ pub(crate) struct Facts {
     pub(crate) named_packs: HashSet<ObjId>,
     /// Segments the retained maps reference (after hint or index resolution).
     pub(crate) referenced_segments: HashSet<ObjId>,
+    /// Hinted segment and id prefix of the resolved entries whose hint no
+    /// container confirmed.
+    pub(crate) unhinted: Vec<(ObjId, IdPrefix)>,
     /// Lanes seen in `journal/` (highest lane + 1).
     pub(crate) journal_lanes: usize,
     /// Sum of `journal/` file sizes.

@@ -165,6 +165,9 @@ enum Verdict {
     Uncondemn(Keep),
     /// Already gone: drop from the list.
     Gone,
+    /// A segment the listing does not have that something may still use: it
+    /// is not forgotten while that is so.
+    GoneUsed,
     /// Keep condemned, decide in a later pass.
     Defer(&'static str, Deferral),
 }
@@ -470,6 +473,9 @@ fn is_orphan_deferral(why: &str) -> bool {
 /// own work (time inside units): see [`Gc::min_gap`].
 const DUTY_FACTOR: u32 = 3;
 
+/// A segment that is neither local nor in the bucket and may still be used.
+const LOST_IN_USE: &str = "a segment that may still be used is gone; it stays listed";
+
 /// The longest pause between two retries of a commit-kind read that keeps
 /// failing (RC23).
 const KIND_RETRY_CAP: Duration = Duration::from_secs(300);
@@ -677,11 +683,24 @@ impl Judge<'_> {
         out
     }
 
+    /// Whether something may use an unlisted segment: a live extent, an
+    /// unresolved entry that may live in it, or a FULL (retained or pinned)
+    /// that names it.
+    fn used(&self, s: SegId) -> bool {
+        self.l.live_bytes(s) > 0
+            || self.l.unresolved_missing.contains(&s)
+            || self.f.named.contains(&s.raw())
+            || self.l.pin_names.contains(&s.raw())
+    }
+
     /// The recheck of one condemned object against this (newer) mark.
     fn verdict(&self, obj: ObjectRef) -> Verdict {
         let l = self.l;
         if object_bytes(l, obj).is_none() {
-            return Verdict::Gone;
+            return match obj {
+                ObjectRef::Segment(s) if self.used(s) => Verdict::GoneUsed,
+                _ => Verdict::Gone,
+            };
         }
         let keep = match obj {
             ObjectRef::Segment(s) => {
@@ -946,6 +965,42 @@ struct RemoteState {
 }
 
 impl RemoteState {
+    /// An object whose DELETE may have been sent was found in use: one count
+    /// and one `error!` per object (N11).
+    fn count_integrity(&mut self, obj: ObjectRef, reason: &'static str, what: &'static str) {
+        if self.integrity.insert(obj) {
+            self.uncondemn_after_send = self.uncondemn_after_send.saturating_add(1);
+            self.publish_counts();
+            tracing::error!(obj = ?obj, reason, "{what}");
+        }
+    }
+
+    /// The bucket copy of `obj` is gone, its local half has not finished and it
+    /// was found in use: the half is stopped here, so whatever the local side
+    /// still holds is the last copy (S13). False when no local half waited.
+    fn stop_local_half(
+        &mut self,
+        obj: ObjectRef,
+        now: Duration,
+        passes: u64,
+        reason: &'static str,
+    ) -> bool {
+        let Some(q) = self.finish_later.remove(&obj) else {
+            return false;
+        };
+        self.local_failed.remove(&obj);
+        self.ambiguous.insert(obj, passes);
+        self.settled_at
+            .entry(obj)
+            .or_insert(q.settled_at.unwrap_or(now));
+        self.count_integrity(
+            obj,
+            reason,
+            "gc: an object whose bucket copy is deleted was found referenced; its local half is stopped and what is left locally is the last copy",
+        );
+        true
+    }
+
     /// Hands the collector's own counters to the half, which shows them in its
     /// stats (the engine owns the collector; the status reads the half).
     fn publish_counts(&self) {
@@ -1009,6 +1064,8 @@ pub struct Gc {
     list_dirty: bool,
     /// Compaction sources with an extent that does not open.
     bad_sources: BTreeSet<SegId>,
+    /// Without a remote half: the lost segments in use already logged.
+    lost_local: BTreeSet<ObjectRef>,
     /// Listed segments whose last delete verdict was a deferral until a FULL
     /// names live copies (they wait for a commit, not for time). Rewritten by
     /// every verdict; entries no longer listed are not reported.
@@ -1256,6 +1313,7 @@ impl Gc {
             uncondemned: Vec::new(),
             list_dirty: false,
             bad_sources: BTreeSet::new(),
+            lost_local: BTreeSet::new(),
             held_for_full: BTreeSet::new(),
             outbox: Vec::new(),
             forced: false,
@@ -2715,7 +2773,8 @@ impl Gc {
             self.reclaim.segment_delete_verdicts += 1;
         }
         match v {
-            Verdict::Gone => self.remote_gone_or_forget(view, obj),
+            Verdict::Gone => self.remote_gone_or_forget(view, obj, false),
+            Verdict::GoneUsed => self.remote_gone_or_forget(view, obj, true),
             Verdict::Defer(why, kind) => {
                 self.remote_cancel_for_verdict(obj);
                 if is_orphan_deferral(why) {
@@ -4434,13 +4493,6 @@ impl Gc {
             return Ok(true);
         };
         let half = Arc::clone(&st.half);
-        let count_event = |st: &mut RemoteState, what: &'static str| {
-            if st.integrity.insert(obj) {
-                st.uncondemn_after_send = st.uncondemn_after_send.saturating_add(1);
-                st.publish_counts();
-                tracing::error!(obj = ?obj, reason = keep.reason(), "{what}");
-            }
-        };
         if let Some(q) = st.queued.get_mut(&obj) {
             q.cancel = CancelWhy::Uncondemn;
             st.half.cancel(obj);
@@ -4453,24 +4505,13 @@ impl Gc {
             return Ok(false);
         }
         let mut known_sent = false;
-        if let Some(q) = st.finish_later.remove(&obj) {
-            // The bucket copy is gone and the local half has not finished: it
-            // is stopped here, so whatever the local side still holds is the
-            // last copy (S13).
-            st.local_failed.remove(&obj);
-            st.ambiguous.insert(obj, passes);
-            st.settled_at
-                .entry(obj)
-                .or_insert(q.settled_at.unwrap_or(now));
-            count_event(
-                st,
-                "gc: an object whose bucket copy is deleted was found referenced; its local half is stopped and what is left locally is the last copy",
-            );
+        if st.stop_local_half(obj, now, passes, keep.reason()) {
             known_sent = true;
         } else if st.ambiguous.contains_key(&obj) {
             st.settled_at.entry(obj).or_insert(now);
-            count_event(
-                st,
+            st.count_integrity(
+                obj,
+                keep.reason(),
                 "gc: an object whose remote DELETE may have landed (ambiguous, or held after a cancelled verdict) was found referenced; it stays listed",
             );
             known_sent = true;
@@ -4598,10 +4639,48 @@ impl Gc {
     /// the reaper still holds is never asked about (S2). A pack, run or
     /// commit with no listing is not known to be gone (S7): it is dropped
     /// from the list for the next scan to find, and no delete is recorded.
-    fn remote_gone_or_forget(&mut self, view: &GcView<'_>, obj: ObjectRef) -> Result<u64> {
-        let Some(st) = &self.remote else {
-            return self.forget(view, obj);
+    ///
+    /// `used` (segments only, [`Judge::used`]): something may still use it. A
+    /// DELETE of it is stopped where it still can be, and one that is gone for
+    /// good is not forgotten: the entry, the flag and the list entry stay, so
+    /// the loss shows and dedup never offers its chunks.
+    fn remote_gone_or_forget(
+        &mut self,
+        view: &GcView<'_>,
+        obj: ObjectRef,
+        used: bool,
+    ) -> Result<u64> {
+        let now = view.clock.monotonic();
+        let passes = self.stats.passes;
+        let Some(st) = &mut self.remote else {
+            if !used {
+                return self.forget(view, obj);
+            }
+            if self.lost_local.insert(obj) {
+                tracing::error!(obj = ?obj, "gc: {LOST_IN_USE}");
+            }
+            self.defer(view, obj, LOST_IN_USE, Deferral::Retry);
+            return Ok(0);
         };
+        if used {
+            // The bucket may lack it: a pending repair, so that a detach says
+            // `not_durable` and no un-condemn takes the allow-list (M2, M4).
+            if st.repairing.insert(obj) {
+                st.publish_counts();
+            }
+            if let Some(q) = st.queued.get_mut(&obj) {
+                q.cancel = CancelWhy::Uncondemn;
+                st.half.cancel(obj);
+            } else if st.stop_local_half(obj, now, passes, "not listed and still used") {
+                self.defer(
+                    view,
+                    obj,
+                    "remote delete: the local half is stopped",
+                    Deferral::Retry,
+                );
+                return Ok(0);
+            }
+        }
         if st.queued.contains_key(&obj) || st.finish_later.contains_key(&obj) {
             self.defer(view, obj, "remote delete: queued", Deferral::Retry);
             return Ok(0);
@@ -4625,6 +4704,16 @@ impl Gc {
             return Ok(0);
         };
         match half.confirm_gone(seg) {
+            Gone::Absent if used => {
+                if let Some(st) = &mut self.remote {
+                    if st.repair_lost_keys.insert(obj) {
+                        st.publish_counts();
+                        tracing::error!(obj = ?obj, "gc: {LOST_IN_USE}");
+                    }
+                }
+                self.defer(view, obj, LOST_IN_USE, Deferral::Retry);
+                Ok(0)
+            }
             Gone::Absent => {
                 self.remote_forget_state(obj);
                 half.settled_elsewhere(obj);
@@ -5261,6 +5350,34 @@ mod orphan_judge {
 
     fn verdict(named_high: u64, orphans: &[u64], outputs: &[u64], s: u64) -> Verdict {
         verdict_with(named_high, &[], &liveness(orphans), outputs, s)
+    }
+
+    /// M17 c17: each use of an unlisted segment alone keeps it from `Gone`.
+    #[test]
+    fn an_unlisted_segment_that_may_be_used_is_not_gone() {
+        let unlisted = |used: &str| {
+            let mut f = facts(10);
+            let mut l = Liveness::default();
+            match used {
+                "live" => drop(l.seg_live.insert(seg(9), 1)),
+                "unresolved" => drop(l.unresolved_missing.insert(seg(9))),
+                "named" => drop(f.named.insert(9)),
+                "pinned name" => drop(l.pin_names.insert(9)),
+                _ => {}
+            }
+            Judge {
+                f: &f,
+                l: &l,
+                outputs: &BTreeSet::new(),
+                commits: None,
+                add_now: None,
+            }
+            .verdict(ObjectRef::Segment(seg(9)))
+        };
+        assert_eq!(unlisted("nothing"), Verdict::Gone);
+        for used in ["live", "unresolved", "named", "pinned name"] {
+            assert_eq!(unlisted(used), Verdict::GoneUsed, "{used}");
+        }
     }
 
     fn deferred(v: &Verdict) -> bool {

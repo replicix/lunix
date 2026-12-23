@@ -29,10 +29,52 @@ struct Fetched {
     failed: u64,
 }
 
-pub(super) struct Pump {
-    det: Detector,
+/// The tier and the resolver as one task holds them, counted in
+/// [`Shared::holders`] until they are let go of. Fields drop in order, so the
+/// count falls only after both are gone; move it as a whole.
+pub(super) struct Held {
     tier: TieredSegments,
     resolver: Arc<dyn Resolver>,
+    count: HolderCount,
+}
+
+impl Held {
+    pub(super) fn new(
+        tier: TieredSegments,
+        resolver: Arc<dyn Resolver>,
+        shared: &Arc<Shared>,
+    ) -> Self {
+        Self {
+            tier,
+            resolver,
+            count: HolderCount::enter(shared),
+        }
+    }
+
+    /// A second holder, counted on its own.
+    fn share(&self) -> Self {
+        Self::new(self.tier.clone(), Arc::clone(&self.resolver), &self.count.0)
+    }
+}
+
+struct HolderCount(Arc<Shared>);
+
+impl HolderCount {
+    fn enter(shared: &Arc<Shared>) -> Self {
+        shared.holders.fetch_add(1, Ordering::SeqCst);
+        Self(Arc::clone(shared))
+    }
+}
+
+impl Drop for HolderCount {
+    fn drop(&mut self) {
+        self.0.holders.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+pub(super) struct Pump {
+    det: Detector,
+    held: Held,
     cfg: ReadaheadConfig,
     shared: Arc<Shared>,
     set: JoinSet<Fetched>,
@@ -43,16 +85,10 @@ pub(super) struct Pump {
 }
 
 impl Pump {
-    pub(super) fn new(
-        tier: TieredSegments,
-        resolver: Arc<dyn Resolver>,
-        cfg: ReadaheadConfig,
-        shared: Arc<Shared>,
-    ) -> Self {
+    pub(super) fn new(held: Held, cfg: ReadaheadConfig, shared: Arc<Shared>) -> Self {
         Self {
             det: Detector::new(),
-            tier,
-            resolver,
+            held,
             cfg,
             shared,
             set: JoinSet::new(),
@@ -113,7 +149,7 @@ impl Pump {
 
     /// Adds a delta to the tier's counters (and the cancelled chunks to ours).
     fn count(&mut self, d: Delta) {
-        let c = self.tier.counters();
+        let c = self.held.tier.counters();
         let bytes = |n: u64| n.saturating_mul(u64::from(self.cfg.chunk_size));
         add(&c.prefetch_issued, d.issued);
         add(&c.prefetch_used, d.used);
@@ -143,12 +179,9 @@ impl Pump {
             self.status.requests = self.status.requests.saturating_add(1);
             self.status.peak_requests = self.status.peak_requests.max(self.set.len() + 1);
             self.status.peak_bytes = self.status.peak_bytes.max(self.inflight_bytes);
-            let h = self.set.spawn(fetch(
-                self.tier.clone(),
-                Arc::clone(&self.resolver),
-                Arc::clone(&self.shared),
-                issue.chunks.clone(),
-            ));
+            let h = self
+                .set
+                .spawn(fetch(self.held.share(), issue.chunks.clone()));
             self.jobs.insert(h.id(), (issue, bytes));
         }
     }
@@ -204,22 +237,12 @@ impl Pump {
 /// One request: resolves the chunks, leaves out what is here already, and
 /// reads the rest as one batch of the prefetch view (the planner merges the
 /// neighbours into ranged GETs).
-async fn fetch(
-    tier: TieredSegments,
-    resolver: Arc<dyn Resolver>,
-    shared: Arc<Shared>,
-    chunks: Range<u64>,
-) -> Fetched {
-    let t = tier.clone();
+async fn fetch(held: Held, chunks: Range<u64>) -> Fetched {
     let span = chunks.end.saturating_sub(chunks.start);
-    // Counted from here to the end of the closure, which a cancelled request
-    // cannot stop: `shutdown_join` waits for it (it holds a tier clone).
-    let live = Blocking::enter(&shared);
-    let resolved = tokio::task::spawn_blocking(move || {
-        let _live = live;
-        resolve(&t, &*resolver, chunks)
-    })
-    .await;
+    // A cancelled request cannot stop the lookup, so it holds its own share:
+    // `shutdown_join` waits for it.
+    let lookup = held.share();
+    let resolved = tokio::task::spawn_blocking(move || resolve(&lookup, chunks)).await;
     let Ok(resolved) = resolved else {
         tracing::warn!("readahead: the lookup of a request panicked");
         return Fetched {
@@ -237,7 +260,7 @@ async fn fetch(
     if hints.is_empty() {
         return out;
     }
-    let results = tier.read_batch_flags_async(&hints).await;
+    let results = held.tier.read_batch_flags_async(&hints).await;
     for ((chunk, _), (r, started)) in resolved.wanted.iter().zip(results) {
         match r {
             // Only a chunk this request fetched is prefetch; one that was in
@@ -258,23 +281,6 @@ async fn fetch(
     out
 }
 
-/// One lookup on a blocking thread, counted in [`Shared::blocking`] until it
-/// ends.
-struct Blocking(Arc<Shared>);
-
-impl Blocking {
-    fn enter(shared: &Arc<Shared>) -> Self {
-        shared.blocking.fetch_add(1, Ordering::SeqCst);
-        Self(Arc::clone(shared))
-    }
-}
-
-impl Drop for Blocking {
-    fn drop(&mut self) {
-        self.0.blocking.fetch_sub(1, Ordering::SeqCst);
-    }
-}
-
 struct Resolved {
     wanted: Vec<(u64, Hint)>,
     present: u64,
@@ -282,14 +288,15 @@ struct Resolved {
 }
 
 /// Blocking: map lookups and the local store's `locate`.
-fn resolve(tier: &TieredSegments, resolver: &dyn Resolver, chunks: Range<u64>) -> Resolved {
+fn resolve(held: &Held, chunks: Range<u64>) -> Resolved {
+    let tier = &held.tier;
     let mut r = Resolved {
         wanted: Vec::new(),
         present: 0,
         failed: 0,
     };
     for chunk in chunks {
-        match resolver.resolve(chunk) {
+        match held.resolver.resolve(chunk) {
             Ok(Some(hint)) => {
                 let here = tier.locate(&hint).is_ok()
                     || tier.slab().is_some_and(|s| s.contains(&Key::data(&hint)));

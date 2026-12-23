@@ -214,15 +214,7 @@ fn run_checks(s: &session::Session, opts: &Options, sink: &mut Sink) -> Facts {
                     sink.push(f);
                 }
             }
-            let unjudged = remote::index_residual(
-                s,
-                v,
-                &facts,
-                &cache.without_footer,
-                unwalked,
-                cache_role,
-                sink,
-            );
+            let unjudged = remote::index_residual(s, v, &facts, &cache, unwalked, cache_role, sink);
             if unjudged > 0 {
                 facts.uncovered.push(format!(
                     "cache role: {unjudged} index entries name evicted segments with no sidecar; not judged locally"
