@@ -103,7 +103,9 @@ flagged, listed segment without cache records that a root does name or reference
 `condemned_referenced`: referenced data may be missing from the bucket. fsck is offline and
 cannot tell whether the object is there, so run `--bucket`. It is a warning, not an error, because
 a stop before the DELETE leaves the object in the bucket, and the daemon's HEAD then restores the
-inventory record. Treat it as a finding to clear, never as expected crash residue. No note is
+inventory record. A stop between a condemn and its recheck can leave it too (a commit made
+meanwhile may use the segment again); the daemon's next passes then clear it. One that stays after
+those passes is a real finding. No note is
 given either while the root set is not whole: a pin on a commit outside the walked ones,
 unreadable pins, or a commit below `chain_floor` that does not authenticate; the entries are then
 `index_extra` / `index_stale` as judged otherwise.
