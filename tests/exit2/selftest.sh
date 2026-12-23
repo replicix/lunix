@@ -281,6 +281,32 @@ for mode in latecrash latecrash_nowatch; do
     [ "$trc" = 9 ] && ! grep -q '^LATE-OK$' "$TD/stdout" && [ -s "$TD/out/w9.flag" ]; ck "late crash without the watcher (mutant) is red, bounded by its guard (W9, exit $trc)" $?
   fi
 done
+# the import check itself (x_import_check of x1c.sh with a fake daemon and CLI) with a crash at each of its boundaries: it
+# completes, counts the crash as reached and leaves no daemon; the cell dying in it is cleaned up with the credential
+for mode in none import attach-during attach-after before-mount during-read before-detach during-detach; do
+  TD="$T/imp-$mode"; mkdir -p "$TD"
+  timeout -k 10 150 bash "$here/fakes/importcell.sh" "$mode" "$TD" > "$TD/stdout" 2> "$TD/stderr"; trc=$?
+  reached=1; [ "$mode" != none ] || reached=0
+  [ "$trc" = 0 ] && grep -q "^IMPORT rc=0 reached=$reached sup=gone\$" "$TD/stdout" && [ ! -e "$TD/out/w9.flag" ]; r=$?
+  ck "import check ($mode): completed, reached=$reached, no W9 (rc $trc: $(grep '^IMPORT' "$TD/stdout"))" "$r"
+  dp=$(cat "$TD/st/daemon.pid" 2>/dev/null); [ -n "$dp" ] && ! kill -0 "$dp" 2>/dev/null; ck "import check ($mode): no daemon is left" $?
+  [ "$mode" = none ] || { [ -e "$TD/fired" ]; ck "import check ($mode): the crash fired" $?; }
+done
+TD="$T/imp-selfclean"; mkdir -p "$TD"
+timeout -k 10 150 bash "$here/fakes/importcell.sh" selfclean "$TD" > "$TD/stdout" 2> "$TD/stderr"; trc=$?
+[ "$trc" = 1 ] && grep -q '^reattach: v attached again$' "$TD/out/selfclean.log" && grep -q '^attach v --queues 2 --reclaim --key-file .*/vol.key --credential-mode integrity$' "$TD/cli.log"; ck "self-clean of an imported volume: attached again with the credential (rc $trc)" $?
+grep -q 'left: nothing' "$TD/out/selfclean.log"; ck "self-clean of an imported volume: nothing is left" $?
+
+# a stop against a supervisor in its restart gap: the daemon that starts afterwards is stopped too
+TD="$T/stopgap"; mkdir -p "$TD"
+timeout -k 10 150 bash "$here/fakes/trapcell.sh" stopgap "$TD" > "$TD/stdout" 2> "$TD/stderr"
+read -r sp _ < "$TD/pids" 2>/dev/null
+gap=$(grep '^GAP ' "$TD/stdout"); new=${gap##*new=}; old=${gap#*old=}; old=${old%% *}
+case "$gap" in "GAP rc=0 "*) [ -n "$new" ] && [ "$new" != "$old" ] ;; *) false ;; esac; ck "stop in the restart gap: stop_lunixd succeeds after a new daemon started ($gap)" $?
+[ -e "$TD/in-gap" ] && ! kill -0 "$new" 2>/dev/null && ! kill -0 "$sp" 2>/dev/null; ck "stop in the restart gap: daemon and supervisor are gone" $?
+awk 'END {exit !(NR == 2 && $2 == 0)}' "$TD/out/sup-exits.log"; ck "stop in the restart gap: the new daemon ended by the TERM, status 0" $?
+# (only a red run leaves them: exact PIDs of this test)
+for p in "${new:-}" "$(cat "$TD/st/daemon.pid" 2>/dev/null)"; do [ -z "$p" ] || kill -TERM "$p" 2>/dev/null; done
 # the exits of the import check: only the armed ones, each a SIGKILL
 OUT="$T/exits"; mkdir -p "$OUT"
 printf '1 137 a\n' > "$OUT/sup-exits.log"; dev_exits_judge 1 >/dev/null; ck "exits: one armed SIGKILL passes" $?

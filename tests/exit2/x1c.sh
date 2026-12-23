@@ -67,7 +67,6 @@ CMD="bash tests/exit2/x1c.sh $PART (SEED_BASE=$SEED_BASE)"
 IOERR_PAT='I/O error, dev ublkb'
 ioerrs() { dmesg 2>/dev/null | grep -c "$IOERR_PAT"; }
 
-crashes_seen() { awk '$2 != 0 {c++} END {print c + 0}' "$OUT/sup-exits.log" 2>/dev/null; }
 # repair_provoke: the newest segment objects of the volume's prefix are removed from the bucket's data directory (an out-of-band
 # loss); their local copies stay, so the collector can put them back
 repair_provoke() {
@@ -107,7 +106,7 @@ x_iter() {
   case "${SCN:-normal}" in late) late=1 ;; long) wl=$WL_LONG ;; repair) wl=$WL_REPAIR ;; import) wl=$WL_IMPORT ;; esac
   IMP_ENV=""; IMP_ENV2=""; IMP_CRASHED=0; CRASH_ENV2=""
   DEV_LIVE_ADD=0; I_STATUS=pass; I_NOTES=""; RUN_STATUS=pass; RUN_NOTES=""; CRASHED=0; CRASH_T=""; RUN_EPOCH0=$(date +%s)
-  CUR_VOL=$vol; CUR_MODE=integrity; CUR_DEV=""
+  CUR_VOL=$vol; CUR_MODE=integrity; CUR_DEV=""; DEV_ATTACH_EXTRA=""
   BPREFIX="x1c-$label"; local url="s3://$LUNIX_S3_TEST_BUCKET/$BPREFIX"
   io0=$(ioerrs); X_IO0=$io0
   cell_reset
@@ -139,12 +138,14 @@ x_iter() {
   dev_create "$vol" "$VOL_GIB" "$chunk" || { I_NOTES="$I_NOTES;create failed"; step_ok=0; }
   [ "$step_ok" = 1 ] && [ "$late" != 1 ] && { dev_add_backend "$vol" "$url" || { I_NOTES="$I_NOTES;backend add failed"; step_ok=0; }; }
   [ "$step_ok" = 1 ] && { dev_attach "$vol" || { I_NOTES="$I_NOTES;attach failed (no device)"; step_ok=0; }; }
+  [ "$step_ok" != 1 ] || dev_watch_start "$vol"
   if [ "$step_ok" = 1 ]; then
     mkfs_fs "$fs" "$CUR_DEV" || { I_NOTES="$I_NOTES;mkfs failed"; step_ok=0; }
   fi
   if [ "$step_ok" = 1 ]; then
     mount_fs "$fs" "$CUR_DEV" "$MNT" || { I_NOTES="$I_NOTES;mount failed"; step_ok=0; }
   fi
+  dev_imp_watch_stop
   if [ "$step_ok" != 1 ]; then
     crash_seen; [ "$CRASHED" = 0 ] || I_NOTES="$I_NOTES;crashed in the setup"
     I_STATUS=fail; dev_iter_cleanup "$vol"; x_report "$label" "$kind" "$arg" "$fs" "$seed" "$t0" "$io0"; return
@@ -170,7 +171,9 @@ x_iter() {
     fi
     dev_add_backend "$vol" "$url" || { I_NOTES="$I_NOTES;backend add after the crash failed"; I_STATUS=fail; }
   fi
+  dev_watch_start "$vol"
   dev_load_start "$label" "$fs" "$rt" "$fsize" "$seed"
+  dev_imp_watch_stop
   chain_tip_sampler "$vol" "$WL_DIR/tips.txt"
   ( while :; do sleep "$GC_EVERY_S"; timeout -k 5 120 "$LUNIX" --socket "$SOCK" gc "$vol" >/dev/null 2>&1; done ) </dev/null >/dev/null 2>&1 &
   GC_PID=$!
@@ -233,6 +236,7 @@ x_iter() {
   [ "$kind" = time ] && sleep "$POST_SECS"
   wl_alive || I_NOTES="$I_NOTES;the load was not alive at the end of the run"
   stop_gc_loop; stop_provoke; chain_tip_sampler_stop
+  dev_watch_start "$vol"   # a point that fires only now: the checks below must not block for good
   # the tip once more, then the load is finished (umount, guest fsck, remount, acknowledged fsyncs, umount)
   local tip_end; tip_end=$(bucket_chain_tip "$vol"); [ -z "$tip_end" ] || [ "$tip_end" = 0 ] || echo "$(date +%s) $tip_end" >> "$WL_DIR/tips.txt"
   dev_load_finish "$fs"
@@ -251,14 +255,19 @@ x_iter() {
   TIP_LAST=$(tail -1 "$WL_DIR/tips.txt" 2>/dev/null | awk '{print $2}')
   # detach with release, local fsck, bucket fsck
   [ "$late" = 1 ] || dev_wait_warm "$vol" 300 || I_NOTES="$I_NOTES;the remote half was not armed 300 s after the attach"
-  dev_detach_release "$vol"; DREL_RC=$?
+  dev_imp_watch_stop
+  [ ! -e "$OUT/imp-dev-changed" ] || { I_STATUS=fail; I_NOTES="$I_NOTES;another device after the reattach"; }
+  dev_detach_crashsafe "$vol"; DREL_RC=$?
   [ "$DREL_RC" = 0 ] || { I_STATUS=fail; I_NOTES="$I_NOTES;detach --release exit $DREL_RC"; }
   for _ in $(seq 1 100); do [ -b "$CUR_DEV" ] || break; sleep 0.1; done
   lunix_fsck "$vol" "$label"; LFSCK_RC=$?
   [ "$LFSCK_RC" = 0 ] || { I_STATUS=fail; I_NOTES="$I_NOTES;lunix fsck --deep (exit $FSCK_RC)"; }
   dev_bucket_fsck "$vol" "$label"; BF_RC=$?
   [ "$BF_RC" = 0 ] || { I_STATUS=fail; I_NOTES="$I_NOTES;fsck --bucket --deep (exit $BFSCK_RC)"; }
-  [ "$kind" = count ] && stop_lunixd   # the counts are written at the daemon's clean exit
+  # the daemon is stopped before its exits are judged, so that none comes after the verdict (and the counts are written at
+  # its clean exit)
+  stop_lunixd || wedged "the daemon would not stop before the verdict of $label"
+  crash_seen
   # the daemon exits: exactly the planned kill, nothing else
   local nexit; nexit=$(awk '$2 != 0 {c++} END {print c + 0}' "$OUT/sup-exits.log" 2>/dev/null)
   [ "$RUN_STATUS" = fail ] && { I_STATUS=fail; I_NOTES="$I_NOTES;$RUN_NOTES"; }
@@ -307,7 +316,7 @@ x_doctor() {
   local vol=x1c fs=ext4 t0=$SECONDS io0 planned=0 want_crashes=0 step_ok=1 d snap="$LUNIX_X2_DIR/snap" expect_sha="$OUT/raw/sha-$label-want.txt"
   local CACHE_MAX; CACHE_MAX=$(numfmt --from=iec "$CACHE_CAP_MIN")
   DEV_LIVE_ADD=0; I_STATUS=pass; I_NOTES=""; RUN_STATUS=pass; RUN_NOTES=""; CRASHED=0; CRASH_T=""; RUN_EPOCH0=$(date +%s)
-  CUR_VOL=$vol; CUR_MODE=integrity; CUR_DEV=""; IMP_ENV=""; IMP_CRASHED=0; CRASH_ENV2=""
+  CUR_VOL=$vol; CUR_MODE=integrity; CUR_DEV=""; IMP_ENV=""; IMP_CRASHED=0; CRASH_ENV2=""; DEV_ATTACH_EXTRA=""
   WL_FIO_RC=""; WL_FIO_ERRS=""; WL_FSCK_RC=""; WL_VERIFY_RC=""; PREFIX_RC=""; LFSCK_RC=""; BF_RC=""; TIP_LAST=""
   BPREFIX="x1c-$label"; local url="s3://$LUNIX_S3_TEST_BUCKET/$BPREFIX"
   io0=$(ioerrs); X_IO0=$io0; cell_reset; CRASH_ENV=""
@@ -371,6 +380,7 @@ x_doctor() {
   DEV_ATTACH_EXTRA=""
   crash_seen
   if [ "$I_STATUS" = pass ]; then
+    dev_watch_start "$vol"
     local w0=$SECONDS tick="" seen=0 quiet=0 queued back=1 bd=""
     if [ "$mode" = mend ]; then
       # no writes while the repair runs (the segment must stay referenced); passes on request until the object is back
@@ -392,7 +402,7 @@ x_doctor() {
       if [ -e "$vdir/state/gc/lost" ]; then seen=1; quiet=0
       else
         queued=$(status_json "$vol" 2>/dev/null | jq -r '.backend.remote_gc.repair.queued // 0')
-        [ "${queued:-0}" = 0 ] && [ "$back" = 1 ] && quiet=$((quiet + 1)) || quiet=0
+        [ "${queued:-x}" = 0 ] && [ "$back" = 1 ] && quiet=$((quiet + 1)) || quiet=0
         [ "$quiet" -ge 4 ] && { [ "$mode" != lost ] || [ "$seen" = 1 ] || [ $((SECONDS - w0)) -ge 120 ]; } && break
       fi
       timeout -k 5 120 "$LUNIX" --socket "$SOCK" gc "$vol" >/dev/null 2>&1   # a pass on request: the repair, the listed objects
@@ -409,7 +419,9 @@ x_doctor() {
     guest_fsck "$fs" "$CUR_DEV"; WL_FSCK_RC=$?
     [ "$WL_FSCK_RC" = 0 ] || { I_STATUS=fail; I_NOTES="$I_NOTES;guest fsck $WL_FSCK_RC"; }
     dev_wait_warm "$vol" 300 || I_NOTES="$I_NOTES;the remote half was not armed"
-    dev_detach_release "$vol"; DREL_RC=$?
+    dev_imp_watch_stop
+    [ ! -e "$OUT/imp-dev-changed" ] || { I_STATUS=fail; I_NOTES="$I_NOTES;another device after the reattach"; }
+    dev_detach_crashsafe "$vol"; DREL_RC=$?
     [ "$DREL_RC" = 0 ] || { I_STATUS=fail; I_NOTES="$I_NOTES;detach --release exit $DREL_RC"; }
     for _ in $(seq 1 100); do [ -b "$CUR_DEV" ] || break; sleep 0.1; done
     lunix_fsck "$vol" "$label"; LFSCK_RC=$?
@@ -417,7 +429,8 @@ x_doctor() {
     dev_bucket_fsck "$vol" "$label"; BF_RC=$?
     [ "$BF_RC" = 0 ] || { I_STATUS=fail; I_NOTES="$I_NOTES;fsck --bucket --deep (exit $BFSCK_RC)"; }
   fi
-  [ "$kind" = count ] && stop_lunixd   # the counts are written at the daemon's clean exit
+  stop_lunixd || wedged "the daemon would not stop before the verdict of $label"   # as in x_iter
+  crash_seen
   local nexit; nexit=$(awk '$2 != 0 {c++} END {print c + 0}' "$OUT/sup-exits.log" 2>/dev/null)
   [ "$RUN_STATUS" = fail ] && { I_STATUS=fail; I_NOTES="$I_NOTES;$RUN_NOTES"; }
   [ "$nexit" -le "$planned" ] || { I_STATUS=fail; I_NOTES="$I_NOTES;$nexit daemon exits with a failure status, $planned planned"; }
@@ -431,6 +444,8 @@ x_import_check() {
   local vol=$1 fs=$2 label=$3 seed=$4 sha_pre=$5 url=$6 key="$KEYS/vol.key" f
   f=$(ls "$VOLS"/*/integrity.key 2>/dev/null | head -1); [ -n "$f" ] || { I_NOTES="$I_NOTES;import: no key file"; return 1; }
   cp "$f" "$key"; chmod 600 "$key"
+  # from here on every attach of this volume (this function, the watcher, dev_detach_release, the self-clean) has the credential
+  DEV_ATTACH_EXTRA="--key-file $key --credential-mode integrity"
   CRASH_ENV=${IMP_ENV:-}; CRASH_ENV2=${IMP_ENV2:-}; cell_reset   # the local volume and the daemon's state are gone; the bucket is all that is left
   start_lunixd || wedged "lunixd did not start for the import of $label"
   # the CLI import takes a key file as an encrypted-mode credential; an integrity volume needs the raw request (as M16's smoke)
@@ -446,40 +461,35 @@ x_import_check() {
     vol_exists "$vol" && break
   done
   crash_seen && IMP_CRASHED=1
+  for t in 1 2 3; do wait_ping 90; vol_exists "$vol" && break; sleep 1; done
   vol_exists "$vol" || { I_NOTES="$I_NOTES;import failed: $(head -c 200 "$imp_out" | tr '\n' ' ')"; return 1; }
-  local a
+  # The armed point can fire at any moment from here, also just after the attach has returned. One attacher at a time: the
+  # watcher runs from before the first attach but is held while the loop below attaches; then it takes over (devlib.sh). The
+  # volume has its device by the attach or by the watcher, within 90 s. (An early return: dev_iter_cleanup stops the watcher.)
+  dev_watch_start "$vol" held
+  local a d="" until
   for a in 1 2 3; do
-    lx_logged attach-imp attach "$vol" --queues "$QUEUES" --key-file "$key" --credential-mode integrity $([ "$a" = 1 ] || echo --reclaim) && break
+    # shellcheck disable=SC2086
+    lx_logged attach-imp attach "$vol" --queues "$QUEUES" $DEV_ATTACH_EXTRA $([ "$a" = 1 ] || echo --reclaim) && break
     sleep 1; crash_seen && IMP_CRASHED=1
     wait_ping 90
   done
-  crash_seen && IMP_CRASHED=1
-  [ -n "$(dev_of "$vol")" ] || { I_NOTES="$I_NOTES;attach of the import failed"; return 1; }
-  CUR_DEV=$(dev_of "$vol"); [ -b "$CUR_DEV" ] || { I_NOTES="$I_NOTES;no device after the import"; return 1; }
+  rm -f "$OUT/imp-attach.busy"
+  until=$((SECONDS + 90))
+  while :; do
+    d=$(LX_TIMEOUT=30 dev_of "$vol"); dev_blk "$d" && break
+    [ "$SECONDS" -lt "$until" ] || { I_NOTES="$I_NOTES;attach of the import failed: no device after 90 s"; return 1; }
+    sleep 0.2
+  done
+  CUR_DEV=$d; echo "$d" > "$OUT/imp-dev"
   register_id "${CUR_DEV#/dev/ublkb}"
-  # From here a crash of the daemon at ANY moment (the armed point can fire after the attach has returned) leaves the volume
-  # without a device (the plain restart waits for its credential): dev_imp_watch attaches it again with --reclaim and the
-  # credential, so that the step that blocks on the device goes on. The steps run under dev_guard (mount, tree hash, prefix, fsyncer,
-  # umount: devlib.sh); the watcher ends before the detach, which leaves the volume without a device on purpose.
-  local rc=0 saved_extra=${DEV_ATTACH_EXTRA:-}
-  DEV_ATTACH_EXTRA="--key-file $key --credential-mode integrity"
-  IMP_DEV=$CUR_DEV; rm -f "$OUT/imp-watch.stop" "$OUT/imp-dev-changed"
-  dev_imp_watch "$vol" & IMPW_PID=$!
+  local rc=0
   x_import_steps "$vol" "$fs" "$label" "$seed" "$sha_pre" || rc=1
   dev_imp_watch_stop
   [ ! -e "$OUT/imp-dev-changed" ] || { I_NOTES="$I_NOTES;the import got another device ($(cat "$OUT/imp-dev-changed")) after the reattach"; rc=1; }
-  # the detach: a crash inside it ends in a failed detach; the volume is attached again and the detach repeated once
-  local nx0; nx0=$(crashes_seen)
-  dev_detach_release "$vol"; DETACH_RC=$?
-  if [ "$DETACH_RC" != 0 ] && [ "$(crashes_seen)" -gt "$nx0" ]; then
-    I_NOTES="$I_NOTES;the daemon exited during the detach of the import"
-    if wait_ping 90 && { [ -n "$(dev_of "$vol")" ] || dev_reattach "$vol"; }; then
-      dev_wait_warm "$vol" 300; dev_detach_release "$vol"; DETACH_RC=$?
-    fi
-  fi
-  DEV_ATTACH_EXTRA=$saved_extra
-  [ "$DETACH_RC" = 0 ] || { I_NOTES="$I_NOTES;detach of the import exit $DETACH_RC"; rc=1; }
+  dev_detach_crashsafe "$vol" || { I_NOTES="$I_NOTES;detach of the import exit $DETACH_RC"; rc=1; }
   for _ in $(seq 1 100); do [ -b "$CUR_DEV" ] || break; sleep 0.1; done
+  stop_lunixd || wedged "the daemon would not stop after the import check of $label"   # no exit comes after the verdict
   # evaluated again at the end: a crash after the attach (also in the detach) counts as reached, and an exit that was not armed
   # (or that was not a SIGKILL) fails the iteration
   crash_seen && IMP_CRASHED=1
@@ -508,7 +518,7 @@ x_import_steps() {
 # dev_iter_cleanup VOL: nothing of the iteration stays: no mount, no device, no daemon, no bucket data, no local volume (a red
 # iteration moves its volume directory and bucket prefix to the evidence directory first)
 dev_iter_cleanup() {
-  stop_gc_loop; stop_provoke; chain_tip_sampler_stop
+  dev_imp_watch_stop; stop_gc_loop; stop_provoke; chain_tip_sampler_stop
   mountpoint -q "$MNT" 2>/dev/null && dev_bg_wait 180 umount "$MNT" >/dev/null 2>&1
   if daemon_alive && [ -n "$(dev_of "$1" 2>/dev/null)" ]; then
     lx detach "$1" --no-wait >> "$OUT/teardown.log" 2>&1

@@ -226,6 +226,7 @@ for _ in $(seq 1 100); do [ -b "$CUR_DEV" ] || break; sleep 0.1; done
 lunix_fsck "$VOL" x4; ex $? "lunix fsck --deep clean after the final detach (exit $FSCK_RC)"
 dev_bucket_fsck "$VOL" x4; ex $? "fsck --bucket --deep clean (exit $BFSCK_RC)"
 stop_lunixd
+why=$(dev_exits_judge 0); ex $? "no daemon exit with a failure status in the whole cell (${why:-none})"
 
 # the access trace
 TRACE_CSV="$D/x4-$VARIANT-trace.csv"

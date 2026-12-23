@@ -1,6 +1,6 @@
 #!/bin/bash
 # The trap path of a device cell (selftest.sh): a supervised fake daemon and a fake attached volume, then a way out of the
-# script that is not the normal end. usage: trapcell.sh wedged|fail|term|noclean|ok|guard|guardforce|guardok DIR. DIR/pids names the supervisor and the daemon.
+# script that is not the normal end. usage: trapcell.sh wedged|fail|term|noclean|ok|stopgap|guard|guardforce|guardok DIR. DIR/pids names the supervisor and the daemon.
 here="$(cd "$(dirname "$0")" && pwd)"
 MODE=$1; D=$2
 export LUNIX_SPIKE_DIR="$D/spike" LUNIX_ROOT_TESTS=1
@@ -23,6 +23,8 @@ BUCKET_DATA="$LUNIX_X2_DIR/minio/data"; BPREFIX="pfx"; NAME=trapcell
 mkdir -p "$VOLS/v" "$BUCKET_DATA/$BPREFIX" "$OUT/raw"
 echo vol > "$VOLS/v/volume.dat"; echo obj > "$BUCKET_DATA/$BPREFIX/obj"; echo '{"findings":[]}' > "$OUT/raw/fsck-t.json"; echo log > "$OUT/lunixd.log"
 dev_install_traps
+# the restart gap held open (no luck involved): the supervisor has seen no sup.stop and starts the next daemon only on $D/go
+[ "$MODE" != stopgap ] || sup_gap() { : > "$D/in-gap"; local i; for i in $(seq 1 100); do [ -e "$D/go" ] && break; sleep 0.1; done; }
 start_lunixd
 mkdir -p "$ST/state"; echo st > "$ST/state/s.db"
 echo "$SUPPID $(cat "$ST/daemon.pid")" > "$D/pids"
@@ -32,6 +34,12 @@ case "$MODE" in
   fail) exit 1 ;;
   ok) exit 0 ;;
   term) kill -TERM $$; sleep 5 ;;
+  stopgap)
+    old=$(cat "$ST/daemon.pid"); dev_kill_daemon
+    for _ in $(seq 1 50); do [ -e "$D/in-gap" ] && break; sleep 0.1; done
+    ( sleep 1; : > "$D/go" ) &
+    stop_lunixd; rc=$?
+    echo "GAP rc=$rc old=$old new=$(cat "$ST/daemon.pid")"; exit 0 ;;
   guard|guardforce)
     # a guarded step stuck on a volume without a device: the watchdog declares W9, attaches it again (guard) or, when that does
     # not help (guardforce), stops the daemon and deletes the devices
@@ -48,7 +56,7 @@ case "$MODE" in
     # the daemon is killed after the attach of the import: the restarted one has no device for the volume and a step that reads
     # it blocks. With the watcher (dev_imp_watch) the volume is attached again with --reclaim and the credential and the step
     # goes on; without it (the mutant) the step runs into the bound of its guard (W9, exit 9)
-    DEV_UNSTICK_GRACE=2; DEV_ATTACH_EXTRA="--key-file k --credential-mode integrity"; BPREFIX="x1c-pN-fake"; IMP_DEV=/dev/fake0
+    DEV_UNSTICK_GRACE=2; DEV_ATTACH_EXTRA="--key-file k --credential-mode integrity"; BPREFIX="x1c-pN-fake"
     if [ "$MODE" = latecrash ]; then dev_imp_watch v & IMPW_PID=$!; fi
     dev_kill_daemon; sleep 0.5
     rm -f "$FAKE_DEV"; : > "$FAKE_STUCK"

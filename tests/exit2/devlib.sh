@@ -223,7 +223,30 @@ sup_loop() {
     echo "$(date +%s) $rc $dl" >> "$OUT/sup-exits.log"
     [ -e "$ST/sup.stop" ] && break
     first=0; sleep 0.2
+    [ -e "$ST/sup.stop" ] && break
+    sup_gap
   done
+}
+# sup_gap: the rest of the restart gap, where a sup.stop is no longer seen before the start (the self-test holds it open)
+sup_gap() { :; }
+# catches_term PID: the process has a handler for SIGTERM (before that a TERM ends it with status 143)
+catches_term() { local m; m=$(awk '/^SigCgt:/ {print $2}' "/proc/$1/status" 2>/dev/null); [ -n "$m" ] && [ $((16#$m & 0x4000)) != 0 ]; }
+# sup_stop: sup.stop, then TERM once to every PID that appears in daemon.pid while the supervisor lives (a restart that was
+# already under way starts a new daemon, which nobody else would stop). The TERM goes out once the process catches it, or
+# after 10 s. Never a KILL. Status 1 when the supervisor still lives after 60 s.
+sup_stop() {
+  local i p sent=" " seen="" since=0
+  touch "$ST/sup.stop"
+  for i in $(seq 1 600); do
+    kill -0 "$SUPPID" 2>/dev/null || return 0
+    p=$(cat "$ST/daemon.pid" 2>/dev/null)
+    [ "$p" = "$seen" ] || { seen=$p; since=$i; }
+    if [ -n "$p" ] && [[ $sent != *" $p "* ]] && { catches_term "$p" || [ $((i - since)) -ge 100 ]; }; then
+      kill -TERM "$p" 2>/dev/null; sent="$sent$p "
+    fi
+    sleep 0.1
+  done
+  ! kill -0 "$SUPPID" 2>/dev/null
 }
 daemon_alive() { [ -s "$ST/daemon.pid" ] && kill -0 "$(cat "$ST/daemon.pid")" 2>/dev/null; }
 wait_ping() { local i; for i in $(seq 1 $(($1 * 10))); do "$LUNIXD" ctl --socket "$SOCK" '{"method":"ping"}' >/dev/null 2>&1 && return 0; sleep 0.1; done; return 1; }
@@ -236,12 +259,10 @@ start_lunixd() {
 }
 stop_lunixd() { # TERM = QuiesceAll then exit; the supervisor ends; a stopping daemon is never killed (W4)
   [ -n "$SUPPID" ] || return 0
-  touch "$ST/sup.stop"
-  daemon_alive && kill -TERM "$(cat "$ST/daemon.pid")" 2>/dev/null
-  local i; for i in $(seq 1 600); do kill -0 "$SUPPID" 2>/dev/null || break; sleep 0.1; done
-  if kill -0 "$SUPPID" 2>/dev/null; then echo "lunixd did not exit within 60 s of SIGTERM; not killing it" >&2; return 1; fi
+  sup_stop || { echo "lunixd did not exit within 60 s of SIGTERM; not killing it" >&2; return 1; }
   wait "$SUPPID" 2>/dev/null; SUPPID=""; DPID=""; return 0
 }
+crashes_seen() { awk '$2 != 0 {c++} END {print c + 0}' "$OUT/sup-exits.log" 2>/dev/null; }
 crash_seen() { # sets CRASHED, CRASH_T, DLOG; true when the daemon exited with a status other than 0 since the start
   local n; n=$(awk '$2 != 0 {c++} END {print c + 0}' "$OUT/sup-exits.log" 2>/dev/null)
   [ "${n:-0}" -gt 0 ] || return 1
@@ -340,18 +361,14 @@ dev_guard() { # LABEL SECS CMD...
   return $rc
 }
 dev_unstick() { # LABEL SECS DONEFILE: runs in the watchdog of dev_guard
-  local label=$1 secs=$2 g=$3 i dp
+  local label=$1 secs=$2 g=$3 i
   echo "W9: step '$label' alive past ${secs} s at $(date -u +%FT%TZ)" >> "$OUT/w9.flag"
   {
     echo "unstick: step '$label' is still running after $secs s"
     if dev_have_devs && wait_ping 10; then dev_reattach_unattached; fi
     for i in $(seq 1 "${DEV_UNSTICK_GRACE:-60}"); do [ -e "$g" ] && { echo "unstick: the step ended"; return 0; }; sleep 1; done
     echo "unstick: still stuck: the daemon is stopped (TERM, exact PID) and the devices are deleted"
-    touch "$ST/sup.stop"
-    dp=$(cat "$ST/daemon.pid" 2>/dev/null)
-    [ -n "$dp" ] && kill -0 "$dp" 2>/dev/null && kill -TERM "$dp" 2>/dev/null
-    for i in $(seq 1 300); do { [ -n "$dp" ] && kill -0 "$dp" 2>/dev/null; } || break; sleep 0.1; done
-    if [ -n "$dp" ] && kill -0 "$dp" 2>/dev/null; then echo "unstick: the daemon $dp did not stop within 30 s (not killed)"; return 0; fi
+    if ! sup_stop; then echo "unstick: the daemon did not stop within 60 s (not killed)"; return 0; fi
     DEV_LEFT=""; dev_delete_devices
     for i in $(seq 1 "${DEV_UNSTICK_GRACE:-60}"); do [ -e "$g" ] && { echo "unstick: the step ended after the delete"; return 0; }; sleep 1; done
     echo "unstick: the step is still alive"
@@ -379,8 +396,8 @@ has_backend() { lx backend ls "$1" 2>/dev/null | grep -q '^main '; }
 dev_create() {
   local t
   for t in 1 2 3; do vol_exists "$1" && break; mkvol "$1" $(($2 * GIB)) "$3" integrity; wait_ping 90; done
-  vol_exists "$1" || return 1
-  VUUID=$(vol_uuid "$1")
+  for t in 1 2 3; do wait_ping 90; VUUID=$(vol_uuid "$1"); [ -n "$VUUID" ] && return 0; sleep 1; done
+  return 1
 }
 # dev_add_backend VOL URL: backend add (detached or live), repeated after a crash; then the cache cap
 dev_add_backend() {
@@ -391,7 +408,15 @@ dev_add_backend() {
   # failing with ENOSPC after the default 60 s, which aborts the guest journal (seen: the import scenario, 512 MiB of files
   # under a 1 GiB cap). The cap takes effect at once but eviction starts only at the next attach: on a live add (DEV_LIVE_ADD=1) a cap would fill
   # the store under the load until writes wait and fail with ENOSPC (seen: ext4 journal abort), so a live add sets none
-  [ -z "${CACHE_MAX:-}" ] || [ "${DEV_LIVE_ADD:-0}" = 1 ] || lx_logged "space-$1" space "$1" --cache-max "$CACHE_MAX" --on-full wait --full-timeout "${FULL_TIMEOUT_S:-900}s"
+  { [ -z "${CACHE_MAX:-}" ] || [ "${DEV_LIVE_ADD:-0}" = 1 ]; } && return 0
+  local n0
+  for t in 1 2 3; do
+    n0=$(crashes_seen)
+    lx_logged "space-$1" space "$1" --cache-max "$CACHE_MAX" --on-full wait --full-timeout "${FULL_TIMEOUT_S:-900}s" && return 0
+    sleep 1; [ "$(crashes_seen)" -gt "$n0" ] || return 1   # repeated only when the daemon exited meanwhile
+    wait_ping 90
+  done
+  return 1
 }
 # dev_attach VOL: attach with QUEUES queues; after a crash the own lease is taken back (--reclaim)
 dev_attach() {
@@ -432,17 +457,34 @@ dev_detach_release() {
       *"left to expire"*|*left_to_expire*) ;;
       *"not durable"*|*not_durable*)
         # repairs of referenced bucket objects are pending: attach again, let the collector compare and repair, try again
-        lx_logged "reattach-$t" attach "$1" --queues "$QUEUES" --reclaim || return 1
+        # shellcheck disable=SC2086
+        lx_logged "reattach-$t" attach "$1" --queues "$QUEUES" --reclaim ${DEV_ATTACH_EXTRA:-} || return 1
         CUR_DEV=$(dev_of "$1")
         dev_wait_warm "$1" 300 || return 1
         lx_logged "compare-$t" gc "$1" --bucket-compare >/dev/null 2>&1
         sleep 20; continue ;;
       *) return "$DETACH_RC" ;;
     esac
-    lx_logged "reattach-$t" attach "$1" --queues "$QUEUES" --reclaim || return 1
+    # shellcheck disable=SC2086
+    lx_logged "reattach-$t" attach "$1" --queues "$QUEUES" --reclaim ${DEV_ATTACH_EXTRA:-} || return 1
     CUR_DEV=$(dev_of "$1")
     # the next detach releases only once the warm-up has ended and the remote half is armed
     dev_wait_warm "$1" 300 || return 1
+  done
+  return "$DETACH_RC"
+}
+# dev_detach_crashsafe VOL: dev_detach_release that a crash of the daemon before or during it cannot turn red: a volume the
+# restart left without a device is attached again first, and a detach that failed while the daemon exited is repeated.
+# A detach that fails without a new exit stays failed.
+dev_detach_crashsafe() {
+  local a n0
+  for a in 1 2 3; do
+    n0=$(crashes_seen)
+    if [ "$n0" -gt 0 ] && wait_ping 90 && [ -z "$(dev_of "$1" 2>/dev/null)" ]; then dev_reattach "$1" && dev_wait_warm "$1" 300; fi
+    dev_detach_release "$1"; DETACH_RC=$?
+    [ "$DETACH_RC" = 0 ] && break
+    sleep 1; [ "$(crashes_seen)" -gt "$n0" ] || break
+    I_NOTES="${I_NOTES:-};the daemon exited during a detach"
   done
   return "$DETACH_RC"
 }
@@ -517,20 +559,30 @@ dev_prefix_check() {
 # function that does not exist yet does nothing (that was the defect: both ran unguarded and a stuck read hung the cell for good).
 dev_wrap dev_tree_sha 900; dev_wrap dev_prefix_check 300
 
-# ---- a crash of the daemon while the cell works on the mounted import ---------------------------------------------------------
-# dev_imp_watch VOL: runs apart (&) from the moment the import is attached until dev_imp_watch_stop. When the daemon has exited with
-# a failure status (sup-exits.log) and the restarted one answers but the volume has no device (the plain restart waits for its
-# credential: "volume not recovered at start; attach it"), the volume is attached again with --reclaim (dev_reattach, with
-# DEV_ATTACH_EXTRA, which carries the credential): the reads that block on the device go on after it. It attaches nothing as long as
-# the daemon has not crashed. A device with another name after the reattach is written to $OUT/imp-dev-changed.
+# ---- a crash of the daemon while the cell is busy with the device ----------------------------------------------------------
+# dev_watch_start VOL [held] ... dev_imp_watch_stop: around every stretch in which the cell itself works on the device (mkfs and
+# mount, the load start, the end checks, the whole import check) and does not look for a crash. dev_imp_watch runs apart (&):
+# when the daemon has exited with a failure status (sup-exits.log), the restarted one answers and the volume has no device
+# (the plain restart waits for its credential: "volume not recovered at start; attach it"), it attaches the volume again with
+# --reclaim (dev_reattach; DEV_ATTACH_EXTRA carries the credential), so that the I/O blocked on the device goes on. A volume
+# that has its device is left alone. One attacher at a time: the cell attaches itself only while no watcher runs or while the
+# watcher is held ($OUT/imp-attach.busy; the cell removes the file to hand over). A device with another name after the
+# reattach is written to $OUT/imp-dev-changed.
+dev_watch_start() {
+  dev_imp_watch_stop
+  rm -f "$OUT/imp-watch.stop" "$OUT/imp-dev-changed" "$OUT/imp-dev" "$OUT/imp-attach.busy"
+  if [ "${2:-}" = held ]; then : > "$OUT/imp-attach.busy"; else echo "${CUR_DEV:-}" > "$OUT/imp-dev"; fi
+  dev_imp_watch "$1" & IMPW_PID=$!
+}
 dev_imp_watch() {
-  local vol=$1 dev
+  local vol=$1 dev was
   while [ ! -e "$OUT/imp-watch.stop" ]; do
-    if [ "$(awk '$2 != 0 {c++} END {print c + 0}' "$OUT/sup-exits.log" 2>/dev/null)" -gt 0 ] && wait_ping 1 && vol_exists "$vol" && [ -z "$(dev_of "$vol" 2>/dev/null)" ]; then
+    if [ ! -e "$OUT/imp-attach.busy" ] && [ "$(crashes_seen)" -gt 0 ] && wait_ping 1 && vol_exists "$vol" && [ -z "$(dev_of "$vol" 2>/dev/null)" ]; then
       echo "$(date -u +%FT%TZ) the daemon exited and the volume has no device: attach --reclaim" >> "$OUT/imp-watch.log"
       if dev_reattach "$vol"; then
         echo "$(date -u +%FT%TZ) attached again" >> "$OUT/imp-watch.log"
-        dev=$(dev_of "$vol" 2>/dev/null); [ "$dev" = "${IMP_DEV:-$dev}" ] || echo "$dev" > "$OUT/imp-dev-changed"
+        dev=$(dev_of "$vol" 2>/dev/null); was=$(cat "$OUT/imp-dev" 2>/dev/null)
+        [ -z "$was" ] || [ "$dev" = "$was" ] || echo "$dev" > "$OUT/imp-dev-changed"
       else echo "$(date -u +%FT%TZ) the attach --reclaim failed" >> "$OUT/imp-watch.log"; fi
     fi
     sleep 0.3
@@ -543,6 +595,7 @@ dev_imp_watch_stop() {
   kill -0 "$IMPW_PID" 2>/dev/null && { kill -TERM "$IMPW_PID" 2>/dev/null; echo "imp watch: still alive 150 s after the stop (TERM sent)" >&2; }
   wait "$IMPW_PID" 2>/dev/null; IMPW_PID=""; return 0
 }
+dev_blk() { [ -b "${1:-/nonexistent}" ]; }   # (the self-test replaces it)
 # dev_exits_judge ALLOWED: the daemon exits with a failure status in sup-exits.log are at most ALLOWED (the armed crash points) and
 # every one of them is a SIGKILL (137); the reason is printed and the status is 1 otherwise. An unarmed exit fails the iteration.
 dev_exits_judge() {
