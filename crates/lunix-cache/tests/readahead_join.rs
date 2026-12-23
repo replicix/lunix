@@ -61,16 +61,13 @@ fn bed_and_table(chunks: usize) -> (Bed, Table, u32) {
     (bed, table, f.chunk_size)
 }
 
-fn alive(bed: &Bed) -> usize {
-    bed.handle().metrics().num_alive_tasks()
-}
-
-/// A prefetch held at the bucket: the join answers `true` and the tasks the
-/// readahead spawned are gone at that moment (no wait loop).
+/// A prefetch held at the bucket: when the join answers `true`, nothing of the
+/// readahead holds the resolver (and with it the tier) at that moment, no wait
+/// loop. (The runtime's task count cannot tell: the bucket requests belong to
+/// the tier and go on there.)
 #[test]
 fn the_join_ends_the_pump_and_its_held_fetches() {
     let (bed, table, chunk_size) = bed_and_table(64);
-    let before = alive(&bed);
     let table = Arc::new(table);
     let ra = Readahead::new(
         &bed.tier,
@@ -92,15 +89,10 @@ fn the_join_ends_the_pump_and_its_held_fetches() {
         ra.status().inflight_requests > 0
     });
     assert!(
-        alive(&bed) > before + 1,
+        Arc::strong_count(&table) > 2,
         "state exists: the pump and a held fetch are alive"
     );
     assert!(ra.shutdown_join(&bed.handle(), Duration::from_secs(10)));
-    assert_eq!(
-        alive(&bed),
-        before,
-        "a task of the readahead outlived the join"
-    );
     assert_eq!(
         Arc::strong_count(&table),
         1,
@@ -148,6 +140,67 @@ fn the_join_waits_for_a_lookup_on_a_blocking_thread() {
         Arc::strong_count(&gated),
         1,
         "the readahead let go of the resolver"
+    );
+}
+
+/// A resolver that is slow to go away, and says when it has.
+struct SlowDrop {
+    gated: Arc<Gated>,
+    gone: Arc<AtomicBool>,
+}
+
+impl Resolver for SlowDrop {
+    fn resolve(&self, chunk: u64) -> Result<Option<Hint>> {
+        self.gated.resolve(chunk)
+    }
+}
+
+impl Drop for SlowDrop {
+    fn drop(&mut self) {
+        std::thread::sleep(Duration::from_millis(200));
+        self.gone.store(true, Ordering::SeqCst);
+    }
+}
+
+/// The lookup counts as running until its clones are gone, not only until it
+/// returned: here the parked lookup holds the last clone of a resolver whose
+/// drop takes a while.
+#[test]
+fn the_join_waits_until_a_lookup_has_let_go_of_its_clones() {
+    let (bed, table, chunk_size) = bed_and_table(64);
+    let gated = Arc::new(Gated {
+        table,
+        closed: Mutex::new(true),
+        open: Condvar::new(),
+        entered: AtomicBool::new(false),
+    });
+    let gone = Arc::new(AtomicBool::new(false));
+    let ra = Readahead::new(
+        &bed.tier,
+        Arc::new(SlowDrop {
+            gated: Arc::clone(&gated),
+            gone: Arc::clone(&gone),
+        }),
+        &bed.handle(),
+        ReadaheadConfig::plan(chunk_size),
+    )
+    .expect("readahead");
+    for c in 0..8 {
+        ra.observe(c);
+    }
+    wait_until("a lookup is parked", || {
+        gated.entered.load(Ordering::SeqCst)
+    });
+    assert!(!ra.shutdown_join(&bed.handle(), Duration::from_millis(300)));
+    assert!(
+        !gone.load(Ordering::SeqCst),
+        "the lookup holds the resolver"
+    );
+    gated.set(false);
+    assert!(ra.shutdown_join(&bed.handle(), Duration::from_secs(10)));
+    assert!(
+        gone.load(Ordering::SeqCst),
+        "the join answered while a lookup still held the resolver"
     );
 }
 

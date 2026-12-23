@@ -1857,6 +1857,10 @@ paths = [
   "crates/lunix-sync/tests/backendadd*.rs",
   "crates/lunix-gc/src/tests/**",
   "crates/lunix-sync/tests/backendadd_common/**",
+  # run c15: un-condemn of an evicted segment without cache records (tests)
+  "crates/lunix-sync/tests/reap_real.rs",
+  # run c18: the readahead join and the clones of a lookup
+  "crates/lunix-cache/tests/readahead_join.rs",
 ]
 
 # M17 exit2: harness runs E-I (M17 design, section 4). Branch p2/exit2.

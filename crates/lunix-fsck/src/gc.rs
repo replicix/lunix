@@ -132,6 +132,22 @@ pub fn condemned_ids(list: &Condemned) -> HashSet<ObjId> {
         .unwrap_or_default()
 }
 
+/// The segments the condemned list names (not its packs, runs or commits). A
+/// body that does not decode names none.
+pub(crate) fn condemned_segments(list: &Condemned) -> HashSet<ObjId> {
+    CondemnedList::from_file(list)
+        .map(|l| {
+            l.entries
+                .keys()
+                .filter_map(|o| match *o {
+                    ObjectRef::Segment(id) => Some(id),
+                    ObjectRef::Pack(_) | ObjectRef::Run(_) | ObjectRef::Commit(_) => None,
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 const LIST: &str = "state/gc/condemned";
 
 fn decode_list(facts: &Facts, out: &mut Vec<Finding>) -> Option<CondemnedList> {

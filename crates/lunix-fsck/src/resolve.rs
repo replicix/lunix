@@ -4,7 +4,7 @@
 
 use std::collections::HashSet;
 
-use lunix_format::{ChunkId, IdLen};
+use lunix_format::{ChunkId, IdLen, IdPrefix};
 use lunix_iface::index::ChunkIndex;
 
 use crate::code;
@@ -128,6 +128,8 @@ struct Ctx<'a> {
     /// The extents entries resolved to, `(segment, offset)`.
     live: Vec<(lunix_format::ObjId, u32)>,
     unresolved: u64,
+    /// [`Facts::unhinted`].
+    unhinted: Vec<(lunix_format::ObjId, IdPrefix)>,
 }
 
 impl Ctx<'_> {
@@ -138,6 +140,7 @@ impl Ctx<'_> {
             self.live.push((f.seg, f.off));
             return Some(f);
         }
+        self.unhinted.push((e.seg, e.prefix));
         // A stale hint: the index, confirmed against the full id.
         let mut index_error = None;
         let found = match self.view {
@@ -209,6 +212,7 @@ pub(crate) fn run(s: &Session, view: Option<&IndexView>, sink: &mut Sink, facts:
             referenced: HashSet::new(),
             live: Vec::new(),
             unresolved: 0,
+            unhinted: Vec::new(),
         };
         let key = |e: &EntryRec| (e.seg, e.off, e.clen);
         // One record per distinct extent the tip resolves to (the entries are
@@ -255,6 +259,7 @@ pub(crate) fn run(s: &Session, view: Option<&IndexView>, sink: &mut Sink, facts:
         walk.other_entries = Vec::new();
         referenced.extend(cx.referenced);
         live = cx.live;
+        facts.unhinted = cx.unhinted;
     }
     // Mark the live extents in their containers (the index comparison
     // counts a missing entry as lost only for those, M17.B review B-4).

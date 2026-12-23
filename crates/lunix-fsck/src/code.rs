@@ -213,10 +213,13 @@ codes! {
     BUCKET_RUN = "bucket_run", Error, "an index run the newest FULL names does not decode or does not hash to its trailer";
 
     // Repair and gc.
+    /// Cache role: a condemned segment with no cache records that a retained
+    /// root names or references.
+    CONDEMNED_REFERENCED = "condemned_referenced", Warning, "a retained root names or references a condemned and listed segment whose cache records are gone: referenced data may be missing from the bucket (run fsck --bucket)";
     /// A repair was refused.
     REPAIR_REFUSED = "repair_refused", Error, "a requested repair was refused; nothing was changed by it";
     /// A pass pending in `state/gc`.
-    GC_PENDING = "gc_pending", Note, "GC work is pending in state/gc";
+    GC_PENDING = "gc_pending", Note, "GC work is pending: a listed object still exists in state/gc, or (cache role) index entries name condemned segments whose cache records are gone";
     /// fsck's per-segment liveness differs from `lunix-gc`'s mark.
     GC_LIVENESS = "gc_liveness", Error, "per-segment live bytes recounted by fsck differ from lunix-gc's mark";
     /// What a GC pass would do now.

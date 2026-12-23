@@ -79,8 +79,36 @@ holds the chunk). An entry for such a segment
 with no usable sidecar but an `evicted` inventory record is not judged; the "not covered" list
 says "cache role: N index entries name evicted segments with no sidecar; not judged locally". An
 entry whose segment has no container, no sidecar and no inventory record is judged as in the
-store role (a genuinely extra or stale entry). So `index_extra` and `index_stale` are expected empty at rest in both roles; what is left
-is a real finding (or, in the cache role, an entry the list above names as not judged).
+store role (a genuinely extra or stale entry), with one exception, unfinished GC work: a remote delete drops
+the cache records of a segment (slab, sidecar, inventory record) before it sends the DELETE, and the
+pass that finishes it drops the index entries and the condemned flag in one update, so a stop in
+between leaves entries of a segment with no container, no sidecar and no inventory record. When
+that segment is BOTH flagged condemned in the index AND on GC's condemned list
+(`state/gc/condemned`, which must decode), its entries are not judged: they are counted in a
+`gc_pending` note ("N index entries name K condemned segments whose cache records are gone; the
+pass that settles them drops the entries"), and the index never offers a flagged entry for
+dedup. A flag without the list entry, a list entry without the flag, a list that does not decode,
+an inventory that does not read, or an inventory record of any state leaves the entry judged as
+above (the `evicted` record, as before, is not judged and is counted in the "not covered" list).
+So `index_extra` and `index_stale` are expected empty at rest in both roles; what is left
+is a real finding (or, in the cache role, an entry the list above names as not judged or as
+pending GC work).
+
+The note is only for a segment that no retained root names or references. The roots are the
+retained FULLs and GC's retained set below `chain_floor`; a commit below that set is no root,
+whether or not GC has condemned or deleted it yet. A root references the segment when a map entry
+that no footer fsck holds confirms hints at it, or the index names it for that entry's id prefix.
+An entry its hint confirms in another segment keeps that copy, as in the liveness recount. A
+flagged, listed segment without cache records that a root does name or reference is the warning
+`condemned_referenced`: referenced data may be missing from the bucket. fsck is offline and
+cannot tell whether the object is there, so run `--bucket`. It is a warning, not an error, because
+a stop before the DELETE leaves the object in the bucket, and the daemon's HEAD then restores the
+inventory record. A stop between a condemn and its recheck can leave it too (a commit made
+meanwhile may use the segment again); the daemon's next passes then clear it. One that stays after
+those passes is a real finding. No note is
+given either while the root set is not whole: a pin on a commit outside the walked ones,
+unreadable pins, or a commit below `chain_floor` that does not authenticate; the entries are then
+`index_extra` / `index_stale` as judged otherwise.
 
 Map packs are not segments: a cache volume never holds all of them (import fetches none, an offline
 reconcile leaves them, and the cache tier reads `map/<pack>` from the bucket on demand). So a map
@@ -306,6 +334,7 @@ the extent bytes (the footers still verify).
 | `journal_file` | warning | a file in journal/ has an unusable name or header |
 | `plain_notice` | note | a plain volume detects corruption only: no check can find a writer who recomputed the checksums |
 | `missing_local` | warning | a cache-role volume's retained map names a segment that is not on disk and has neither a footer sidecar nor an inventory entry (the bucket may still hold it; run fsck --bucket) |
+| `condemned_referenced` | warning | cache role: a retained root names or references a condemned and listed segment whose container, sidecar and inventory record are gone: referenced data may be missing from the bucket (fsck is offline: run fsck --bucket) |
 | `map_pack_remote` | warning | a cache-role volume's retained map names a map pack that is not on disk (a cache volume faults map packs in from the bucket); the subtree below it was not walked (run fsck --bucket) |
 | `epoch_below_pin` | error | the chain's newest epoch is below pins.max_epoch: an older chain than this host has already attached |
 | `bucket_missing_object` | error | a segment, map pack or index run a retained root names is not in the bucket (bucket_live_race, a warning, only when the owner's GC explains it: see a live volume) |
@@ -323,7 +352,7 @@ the extent bytes (the footers still verify).
 | `bucket_unsupported` | error | the window holds a TRANSFER or DELTA commit, or the volume uses a feature this version cannot read |
 | `bucket_run` | error | an index run the newest FULL names does not decode or does not hash to its trailer |
 | `repair_refused` | error | a requested repair was refused; nothing was changed by it |
-| `gc_pending` | note | GC work is pending in state/gc |
+| `gc_pending` | note | GC work is pending: a listed object still exists in state/gc, or (cache role) index entries name condemned segments whose cache records are gone |
 | `gc_liveness` | error | per-segment live bytes recounted by fsck differ from lunix-gc's mark (both over the segments on the disk) |
 | `gc_dry_run` | note | what a GC pass would condemn, delete and compact now (finish it with --repair --gc) |
 | `gc_unchecked` | warning | GC's mark, the liveness recount or the dry run failed: the GC checks did not run (--repair --gc refuses) |
