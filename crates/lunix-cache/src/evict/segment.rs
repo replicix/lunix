@@ -11,17 +11,22 @@
 //!    know are inserted in id order as demand inserts, ids that are gone are
 //!    removed. No event announces a new segment, so a write-mostly volume
 //!    that is never read is still tracked and evicted.
-//! 3. Victims are popped one at a time. A victim with an unproven memo
-//!    (memory only) is put back with no request while the memo's time has not
-//!    come **and** the authority tip is the one the pass that set it started
-//!    with: a segment asked before its upload lands is asked again after the
-//!    next publish. The memo only saves requests. For each other
-//!    victim the door ticket is taken **first**, then the evidence runs (pins,
-//!    one HEAD, pins again). Pinned and unproven victims go back to the tail;
-//!    the proven ones form a batch of `batch`, which the door makes durable
-//!    with one inventory rewrite and unlinks.
+//! 3. Victims are popped one at a time. One whose segment has a delete mark,
+//!    or an unproven memo (memory only), gets no request. The memo holds while
+//!    its time has not come **and** the authority tip is the one the pass that
+//!    set it started with: a segment asked before its upload lands is asked
+//!    again after the next publish. The memo only saves requests. For each
+//!    other victim the door ticket is taken **first**, then the evidence runs
+//!    (pins, one HEAD, pins again). The proven ones form a batch of `batch`,
+//!    which the door makes durable with one inventory rewrite and unlinks.
+//!    Every victim that cannot go in this pass (mark, memo, pinned, unproven,
+//!    a failed step, a cap, a door skip) is **set aside**, out of the policy,
+//!    and handed back to its queue when the pass ends, however it ends. Put
+//!    back at once, the pinned of the small queue would be popped again and
+//!    again and the main queue never reached.
 //! 4. The pass ends when `want` bytes are freed, when it has seen every
-//!    tracked segment once, when `head_cap` HEADs were sent, or on an error.
+//!    tracked segment once, when `head_cap` HEADs were sent or `pin_cap`
+//!    pinned victims seen, when the permit refuses, or on an error.
 //!    A HEAD answer that is not "200, same size" or "404", or a pin that
 //!    cannot be read, **ends the pass with an error** (Fable M4): the gate
 //!    counts it and goes on to `Compact`, and the next tick starts again.
@@ -29,10 +34,10 @@
 //! # Locks
 //!
 //! One mutex guards the policy and the memo. It is held for a queue
-//! operation and **never across a request or a file operation**, so a ladder
-//! step never waits for a trickle pass that sits in a HEAD, and the pass never
-//! waits for a lock the ladder holds. It is a leaf: nothing is called with it
-//! held. Two passes at once pop different victims.
+//! operation (or one pass's hand-back) and **never across a request or a file
+//! operation**, so a ladder step never waits for a trickle pass that sits in a
+//! HEAD, and the pass never waits for a lock the ladder holds. It is a leaf:
+//! nothing is called with it held. Two passes at once pop different victims.
 //!
 //! The pass reports bytes net of the sidecars it wrote (they stay charged to
 //! `Cache`).
@@ -95,12 +100,14 @@ pub struct SegmentStats {
     pub tracked: u64,
     /// Segments the diff dropped from the policy (gone from the disk).
     pub untracked: u64,
-    /// Victims put back with no request: still inside their unproven time and
+    /// Victims set aside with no request: still inside their unproven time and
     /// no publish since.
     pub memo_skips: u64,
     /// Victims whose file was gone or whose segment was deleted.
     pub victim_gone: u64,
-    /// Victims put back after the door skipped them.
+    /// Victims set aside with no request: their segment has a delete mark.
+    pub condemned_skips: u64,
+    /// Victims set aside after the door skipped them.
     pub door_skips: u64,
     /// Passes ended by the HEAD cap.
     pub head_cap_hits: u64,
@@ -123,6 +130,7 @@ struct Counters {
     untracked: AtomicU64,
     memo_skips: AtomicU64,
     victim_gone: AtomicU64,
+    condemned_skips: AtomicU64,
     door_skips: AtomicU64,
     head_cap_hits: AtomicU64,
     pin_cap_hits: AtomicU64,
@@ -156,6 +164,43 @@ struct State {
 
 fn lock(m: &Mutex<State>) -> MutexGuard<'_, State> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// A victim the policy has popped, and its place in the pass's pop order.
+struct Popped {
+    nth: usize,
+    victim: Victim<SegId>,
+}
+
+/// The victims a pass cannot evict. They stay out of the policy while the pass
+/// runs, so it pops each segment once. Dropping this hands them back in the
+/// order they were popped, so no way out of the pass can forget one.
+struct SetAside<'a> {
+    state: &'a Mutex<State>,
+    held: BTreeMap<usize, Victim<SegId>>,
+}
+
+impl SetAside<'_> {
+    fn keep(&mut self, p: Popped) {
+        self.held.insert(p.nth, p.victim);
+    }
+}
+
+impl Drop for SetAside<'_> {
+    fn drop(&mut self) {
+        let mut st = lock(self.state);
+        for v in std::mem::take(&mut self.held).into_values() {
+            let seg = v.key();
+            // `removed_segment` or `reset` may have run since the pop: such a
+            // segment is not tracked any more and must not come back, nor keep
+            // the memo this pass may have set after its removal.
+            if st.tracked.contains(&seg) {
+                st.policy.requeue(v);
+            } else {
+                st.unproven.remove(&seg);
+            }
+        }
+    }
 }
 
 /// The whole-segment pass.
@@ -252,6 +297,7 @@ impl SegmentEvictor {
             untracked: get(&c.untracked),
             memo_skips: get(&c.memo_skips),
             victim_gone: get(&c.victim_gone),
+            condemned_skips: get(&c.condemned_skips),
             door_skips: get(&c.door_skips),
             head_cap_hits: get(&c.head_cap_hits),
             pin_cap_hits: get(&c.pin_cap_hits),
@@ -325,10 +371,6 @@ impl SegmentEvictor {
         lock(&self.state).policy.evict()
     }
 
-    fn requeue(&self, v: Victim<SegId>) {
-        lock(&self.state).policy.requeue(v);
-    }
-
     /// A victim that leaves the policy for good (evicted, or gone).
     fn forget(&self, seg: SegId) {
         let mut st = lock(&self.state);
@@ -399,28 +441,45 @@ impl SegmentEvictor {
         let mut heads_left = self.cfg.head_cap;
         let mut pins_left = self.cfg.pin_cap;
         let mut failure: Option<Error> = None;
+        let mut aside = SetAside {
+            state: &self.state,
+            held: BTreeMap::new(),
+        };
+        let mut popped = 0usize;
         while freed < want_bytes && budget > 0 && failure.is_none() {
-            let mut batch: Vec<(Victim<SegId>, EvictTicket)> = Vec::new();
+            let mut batch: Vec<(Popped, EvictTicket)> = Vec::new();
             while batch.len() < self.cfg.batch && budget > 0 {
                 let Some(v) = self.pop() else {
                     budget = 0;
                     break;
                 };
                 budget -= 1;
+                popped += 1;
                 let seg = v.key();
                 let Some(&size) = sizes.get(&seg) else {
                     bump(&self.counters.victim_gone);
                     self.forget(seg);
                     continue;
                 };
+                let v = Popped {
+                    nth: popped,
+                    victim: v,
+                };
+                // A condemned segment would cost a HEAD (and use up the cap)
+                // only for the door to refuse it.
+                if self.tier.delete_marked(seg) {
+                    bump(&self.counters.condemned_skips);
+                    aside.keep(v);
+                    continue;
+                }
                 if self.memo_active(seg, tip, now) {
                     bump(&self.counters.memo_skips);
-                    self.requeue(v);
+                    aside.keep(v);
                     continue;
                 }
                 if heads_left == 0 {
                     bump(&self.counters.head_cap_hits);
-                    self.requeue(v);
+                    aside.keep(v);
                     budget = 0;
                     break;
                 }
@@ -429,7 +488,7 @@ impl SegmentEvictor {
                 let mut ticket = match self.tier.evict_ticket(seg) {
                     Ok(t) => t,
                     Err(e) => {
-                        self.requeue(v);
+                        aside.keep(v);
                         failure = Some(e);
                         break;
                     }
@@ -442,7 +501,7 @@ impl SegmentEvictor {
                     Ok(Verdict::Pinned(_)) => {
                         // No request was sent. The pinned looks are bounded
                         // so a publisher that is behind cannot hold the pass.
-                        self.requeue(v);
+                        aside.keep(v);
                         pins_left = pins_left.saturating_sub(1);
                         if pins_left == 0 {
                             bump(&self.counters.pin_cap_hits);
@@ -452,17 +511,17 @@ impl SegmentEvictor {
                     Ok(Verdict::Unproven) => {
                         heads_left -= 1;
                         self.set_memo(seg, tip, now);
-                        self.requeue(v);
+                        aside.keep(v);
                     }
                     Err(e) => {
                         tracing::warn!(seg = seg.raw(), error = %e, "evict: the evidence failed; the pass ends");
-                        self.requeue(v);
+                        aside.keep(v);
                         failure = Some(e);
                         break;
                     }
                 }
             }
-            let batch = match self.confirm(batch) {
+            let batch = match self.confirm(batch, &mut aside) {
                 Ok(b) => b,
                 Err(e) => {
                     failure.get_or_insert(e);
@@ -470,7 +529,7 @@ impl SegmentEvictor {
                 }
             };
             if !batch.is_empty() {
-                let (net, err, refused) = self.door(batch, permit);
+                let (net, err, refused) = self.door(batch, permit, &mut aside);
                 freed = freed.saturating_add(net);
                 if failure.is_none() {
                     failure = err;
@@ -491,12 +550,13 @@ impl SegmentEvictor {
     }
 
     /// The pins again after the batch's last HEAD: a member a commit names now
-    /// gives up its proof and goes back to the policy. When the pins cannot
-    /// be read the whole batch goes back and the error is returned.
+    /// gives up its proof and is set aside. When the pins cannot be read the
+    /// whole batch is set aside and the error is returned.
     fn confirm(
         &self,
-        mut batch: Vec<(Victim<SegId>, EvictTicket)>,
-    ) -> std::result::Result<Vec<(Victim<SegId>, EvictTicket)>, Error> {
+        mut batch: Vec<(Popped, EvictTicket)>,
+        aside: &mut SetAside<'_>,
+    ) -> std::result::Result<Vec<(Popped, EvictTicket)>, Error> {
         if batch.is_empty() {
             return Ok(batch);
         }
@@ -504,15 +564,15 @@ impl SegmentEvictor {
             Ok(pinned) => {
                 let (keep, put_back): (Vec<_>, Vec<_>) = batch
                     .into_iter()
-                    .partition(|(v, _)| !pinned.contains_key(&v.key()));
-                for (v, _) in put_back {
-                    self.requeue(v);
+                    .partition(|(p, _)| !pinned.contains_key(&p.victim.key()));
+                for (p, _) in put_back {
+                    aside.keep(p);
                 }
                 Ok(keep)
             }
             Err(e) => {
-                for (v, _) in batch {
-                    self.requeue(v);
+                for (p, _) in batch {
+                    aside.keep(p);
                 }
                 Err(e)
             }
@@ -523,20 +583,21 @@ impl SegmentEvictor {
     /// first error and whether the permit refused.
     fn door(
         &self,
-        batch: Vec<(Victim<SegId>, EvictTicket)>,
+        batch: Vec<(Popped, EvictTicket)>,
         permit: &dyn Fn() -> bool,
+        aside: &mut SetAside<'_>,
     ) -> (u64, Option<Error>, bool) {
-        let mut victims: BTreeMap<SegId, Victim<SegId>> = BTreeMap::new();
+        let mut victims: BTreeMap<SegId, Popped> = BTreeMap::new();
         let mut tickets = Vec::with_capacity(batch.len());
-        for (v, t) in batch {
-            victims.insert(v.key(), v);
+        for (p, t) in batch {
+            victims.insert(p.victim.key(), p);
             tickets.push(t);
         }
         let prepared = match self.tier.evict_prepare(tickets) {
             Ok(p) => p,
             Err(e) => {
                 for (_, v) in victims {
-                    self.requeue(v);
+                    aside.keep(v);
                 }
                 return (0, Some(e), false);
             }
@@ -559,18 +620,18 @@ impl SegmentEvictor {
                 Ok(EvictOutcome::Skipped(Skip::Guard)) => {
                     refused = true;
                     if let Some(v) = victim {
-                        self.requeue(v);
+                        aside.keep(v);
                     }
                 }
                 Ok(EvictOutcome::Skipped(_)) => {
                     bump(&self.counters.door_skips);
                     if let Some(v) = victim {
-                        self.requeue(v);
+                        aside.keep(v);
                     }
                 }
                 Err(e) => {
                     if let Some(v) = victim {
-                        self.requeue(v);
+                        aside.keep(v);
                     }
                     failure.get_or_insert(e);
                 }
@@ -578,7 +639,7 @@ impl SegmentEvictor {
         }
         // A victim the door did not report stays tracked.
         for (_, v) in victims {
-            self.requeue(v);
+            aside.keep(v);
         }
         (net, failure, refused)
     }
