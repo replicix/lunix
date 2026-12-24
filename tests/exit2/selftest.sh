@@ -114,46 +114,41 @@ printf 'a.b\ne.f\n' > "$T/got"; hitset_check "$T/want" "$T/got" 2>/dev/null; nck
 printf 'a.b\nc.d\ne.f\nx.y\n' > "$T/got"; hitset_check "$T/want" "$T/got" 2>/dev/null; nck "hitset_check: an extra executed point is red" $?
 : > "$T/want"; : > "$T/got"; hitset_check "$T/want" "$T/got" 2>/dev/null; nck "hitset_check: two empty sets are red" $?
 
-# the sweep's choice of a hit, with faked counts
+# the sweep's attempts, with faked counts
 SW="$T/sweep"; mkdir -p "$SW"
 ALL_SCN="normal late long"
 counts() { local s; for s in $ALL_SCN; do echo "pt.a $1" > "$SW/counts.$s"; echo "backendadd.x $1" >> "$SW/counts.$s"; shift; done; }
-pick() { sweep_pick "$SW" "${1:-pt.a}" "$ALL_SCN" || echo none; }
-retry() { sweep_retry "$SW" pt.a "$ALL_SCN" "$1" "$2" || echo none; }
-pick_is() { local got; got=$(pick "${3:-pt.a}"); [ "$got" = "$1" ]; ck "sweep_pick: $2 (got $got)" $?; }
-retry_is() { local got; got=$(retry "$2" "$3"); [ "$got" = "$1" ]; ck "sweep_retry: $4 (got $got)" $?; }
-counts 1 38 499; pick_is "late 38 19" "the first scenario with a count of 8 or more, not the first that reached the point"
-counts 8 38 499; pick_is "normal 8 4" "a count of 8 is enough for the first scenario"
-counts 7 8 499; pick_is "late 8 4" "a count of 7 is not"
-counts 2 0 4; pick_is "long 4 2" "no count of 8: the highest count"
-counts 4 0 4; pick_is "normal 4 2" "no count of 8: the first of equal highest counts"
-counts 100 3 100; pick_is "late 3 2" "a backendadd point counts only the late scenario" backendadd.x
-counts 0 0 0; pick_is none "no scenario executed the point"
-counts 40 0 499; retry_is "normal 40 10" normal 20 "a quarter of the count"
-counts 4 0 2; retry_is "normal 4 1" normal 2 "a quarter when that is below a middle hit of 2"
-counts 2 1 2; retry_is "long 2 1" normal 1 "hit 1 already: hit 1 of the next highest count"
-counts 1 1 0; retry_is "late 1 1" normal 1 "hit 1 already: an equal count of another scenario"
-counts 2 0 0; retry_is none normal 1 "hit 1 already and no other scenario: no retry"
-# sweep_point of x1c.sh with a faked x_iter: PLAN holds the status of each run in turn
+plan_is() { local got; got=$( (sweep_plan "$SW" "${3:-pt.a}" "$ALL_SCN" || echo "status $?") | tr '\n' ';'); [ "$got" = "$1" ]; ck "sweep_plan: $2 (got $got)" $?; }
+counts 40 12 499; plan_is "normal 40 20;normal 40 10;long 499 125;normal 40 1;" "middle, quarter, the other highest at a quarter, hit 1: in order, 4"
+counts 1 38 499; plan_is "late 38 19;late 38 10;long 499 125;late 38 1;" "the first scenario with a count of 8 or more, not the first that reached the point"
+counts 8 0 499; plan_is "normal 8 4;normal 8 2;long 499 125;normal 8 1;" "a count of 8 is enough for the first scenario"
+counts 7 8 499; plan_is "late 8 4;late 8 2;long 499 125;late 8 1;" "a count of 7 is not"
+counts 2 0 6; plan_is "long 6 3;long 6 2;normal 2 1;long 6 1;" "no count of 8: the highest count"
+counts 2 1 2; plan_is "normal 2 1;long 2 1;" "the first of equals; the same scenario and hit once"
+counts 40 0 0; plan_is "normal 40 20;normal 40 10;normal 40 1;" "one scenario only"
+counts 4 0 0; plan_is "normal 4 2;normal 4 1;" "a quarter that is hit 1 is not tried twice"
+counts 1 0 0; plan_is "normal 1 1;" "a count of 1 only"
+counts 0 0 0; plan_is "status 1;" "no scenario executed the point"
+counts 100 40 100; plan_is "late 40 20;late 40 10;late 40 1;" "a backendadd point counts only the late scenario" backendadd.x
+# sweep_point of x1c.sh with a faked x_iter: STATUSES holds the status of each run in turn, STOP the run that sets X_STOP
 eval "$(sed -n '/^sweep_point() {/,/^}/p' "$here/x1c.sh")"
-sweep_case() { # PLAN SCN COUNT HIT: prints the runs, then the retries, executed and unreached points
-  ( OUT=$SW; SEED_BASE=100; SCENARIOS=$ALL_SCN; X_RETRIES=0; plan=($1); run=0
-    : > "$SW/executed.txt"; : > "$SW/unreached.txt"; : > "$SW/runs"
+PLAN=$'normal 40 20\nnormal 40 10\nlong 499 125\nnormal 40 1'
+sweep_case() { # STATUSES [STOP]: prints the runs, then the retries, executed and unreached points
+  ( OUT=$SW; SEED_BASE=100; X_RETRIES=0; X_STOP=0; st=($1); run=0; stop=${2:-0}
+    : > "$SW/executed.txt"; : > "$SW/unreached.txt"; : > "$SW/runs"; : > "$SW/said"
     say() { echo "$*" >> "$SW/said"; }
-    x_iter() { echo "$SCN $5 $6" >> "$SW/runs"; I_STATUS=${plan[$run]:-toomany}; run=$((run + 1)); }
-    : > "$SW/said"; sweep_point 3 pt.a "$2" "$3" "$4"
+    x_iter() { echo "$1 $SCN $5 $6" >> "$SW/runs"; I_STATUS=${st[$run]:-toomany}; run=$((run + 1)); [ "$run" != "$stop" ] || X_STOP=1; }
+    sweep_point 3 pt.a "$PLAN"
     echo "runs=$(tr '\n' ';' < "$SW/runs") retries=$X_RETRIES said=$(grep -c '^- retry ' "$SW/said") executed=$(cat "$SW/executed.txt") unreached=$(cat "$SW/unreached.txt")" )
 }
-sweep_is() { local got; got=$(sweep_case "$2" "$3" "$4" "$5"); [ "$got" = "$1" ]; ck "sweep_point: $6 (got $got)" $?; }
-counts 40 0 0
-sweep_is "runs=normal pt.a:20 103; retries=0 said=0 executed=pt.a unreached=" "pass" normal 40 20 "a pass runs once"
-sweep_is "runs=normal pt.a:20 103; retries=0 said=0 executed= unreached=" "fail" normal 40 20 "a red run is not retried and not executed"
-sweep_is "runs=normal pt.a:20 103;normal pt.a:10 103; retries=1 said=1 executed=pt.a unreached=" "unreached pass" normal 40 20 "a pass of the retry counts, the retry is printed and counted"
-sweep_is "runs=normal pt.a:20 103;normal pt.a:10 103; retries=1 said=1 executed= unreached=pt.a" "unreached unreached" normal 40 20 "twice unreached is unreached, not a pass"
-counts 2 0 2
-sweep_is "runs=normal pt.a:1 103;long pt.a:1 103; retries=1 said=1 executed=pt.a unreached=" "unreached pass" normal 2 1 "the retry at hit 1 runs in the other scenario"
-counts 2 0 0
-sweep_is "runs=normal pt.a:1 103; retries=0 said=0 executed= unreached=pt.a" "unreached" normal 2 1 "nothing else to try: one run, unreached"
+sweep_is() { local got; got=$(sweep_case "$2" "${4:-}"); [ "$got" = "$1" ]; ck "sweep_point: $3 (got $got)" $?; }
+R0="p3-pt_a normal pt.a:20 103;"; R1="p3-pt_a-r1 normal pt.a:10 103;"; R2="p3-pt_a-r2 long pt.a:125 103;"; R3="p3-pt_a-r3 normal pt.a:1 103;"
+sweep_is "runs=$R0 retries=0 said=0 executed=pt.a unreached=" "pass" "a pass runs once"
+sweep_is "runs=$R0 retries=0 said=0 executed= unreached=" "fail" "a red run is not retried and not executed"
+sweep_is "runs=$R0$R1$R2 retries=2 said=2 executed=pt.a unreached=" "unreached unreached pass" "a pass of a later attempt counts, the retries are printed and counted"
+sweep_is "runs=$R0$R1 retries=1 said=1 executed= unreached=" "unreached fail" "a red retry ends the attempts"
+sweep_is "runs=$R0$R1$R2$R3 retries=3 said=3 executed= unreached=pt.a" "unreached unreached unreached unreached" "unreached by all attempts is unreached, not a pass"
+sweep_is "runs=$R0 retries=0 said=0 executed= unreached=pt.a" "unreached" "X_STOP ends the attempts" 1
 
 # what the kernel log does not show: an ENOSPC of a fio job, a publisher that stopped
 EN="$T/enospc"; mkdir -p "$EN"

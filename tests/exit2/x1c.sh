@@ -10,10 +10,10 @@
 # are in the output); nothing is retried.
 #
 # One part per invocation (root, one cell at a time, `remote.sh df-guard` first):
-#   sweep     every registered phase 2 crash point once at its "middle" hit (a counting run per scenario first; the executed set
-#             is asserted equal to the list minus the exemption set below), ext4; the counting runs and the sweep are one
-#             invocation. Scenarios (x_iter, x_doctor): normal, late, long, recover, import, repair, and the doctored restarts
-#             lost, mend, stale, adopt for the points only a scripted event reaches
+#   sweep     every registered phase 2 crash point once at its "middle" hit, further attempts when unreached (sweep_plan); a
+#             counting run per scenario first; the executed set is asserted equal to the list minus the exemption set below,
+#             ext4; the counting runs and the sweep are one invocation. Scenarios (x_iter, x_doctor): normal, late, long, recover,
+#             import, repair, and the doctored restarts lost, mend, stale, adopt for the points only a scripted event reaches
 #   ext4a     iterations 1-15 on ext4, a kill -9 at a seeded random time in each
 #   ext4b     iterations 16-30 on ext4 (the same)
 #   xfs       iterations 31-40 on xfs (the same)
@@ -591,20 +591,24 @@ fs_part() { # FS FIRST LAST
 # without the justification, an exempt point the counting runs reached, and a point neither executed nor exempt are failures.
 EXEMPT_PHASE2="$here/x1c-exempt.txt"
 declare -A TWO_STEP=([index.adopt_local.after_swap]=index.adopt.after_rename)
-# sweep_point N POINT SCN COUNT HIT: the run of one point, and its one retry when the run ended without the crash (sweep_retry,
-# devlib.sh). A pass of either run counts; a point unreached by both is listed as unreached, never as executed.
+# sweep_point N POINT PLAN: the runs of one point, the attempts of PLAN (sweep_plan, devlib.sh) in order until one does not end
+# unreached: a pass or a red run ends it, a red run is never retried. A point unreached by all of them is listed as unreached,
+# never as executed.
 sweep_point() {
-  local n=$1 p=$2 scn=$3 c=$4 hit=$5 label re
+  local n=$1 p=$2 label l a c hit i=0
+  local -a plan; mapfile -t plan <<< "$3"
   label="p$n-$(echo "$p" | tr '.' '_')"
-  SCN=$scn
-  say ""; say "## point $n: $p hit $hit of $c, scenario $scn"
-  x_iter "$label" ext4 65536 point "$p:$hit" $((SEED_BASE + n)) 0 0
-  if [ "$I_STATUS" = unreached ] && re=$(sweep_retry "$OUT" "$p" "$SCENARIOS" "$scn" "$hit"); then
-    read -r SCN c hit <<< "$re"
-    X_RETRIES=$((X_RETRIES + 1))
-    say "- retry $X_RETRIES: $p once more, hit $hit of $c, scenario $SCN (the first run ended without the crash)"
-    x_iter "$label-r" ext4 65536 point "$p:$hit" $((SEED_BASE + n)) 0 0
-  fi
+  for a in "${plan[@]}"; do
+    read -r SCN c hit <<< "$a"
+    if [ "$i" = 0 ]; then l=$label; say ""; say "## point $n: $p hit $hit of $c, scenario $SCN"
+    else
+      l=$label-r$i; X_RETRIES=$((X_RETRIES + 1))
+      say "- retry $X_RETRIES: $p once more, hit $hit of $c, scenario $SCN (the run before ended without the crash)"
+    fi
+    x_iter "$l" ext4 65536 point "$p:$hit" $((SEED_BASE + n)) 0 0
+    { [ "$I_STATUS" = unreached ] && [ "$X_STOP" != 1 ]; } || break
+    i=$((i + 1))
+  done
   SCN=normal
   [ "$I_STATUS" != pass ] || echo "$p" >> "$OUT/executed.txt"
   [ "$I_STATUS" != unreached ] || echo "$p" >> "$OUT/unreached.txt"
@@ -620,8 +624,8 @@ sweep() {
   [ -z "$(grep -v '^#' "$EXEMPT_PHASE2" | awk 'NF && !/ swept as root in M15 \(bench\/phase1\/exit\/[A-Za-z0-9._-]+\.md\)$/')" ] || { say "FAIL: an exemption line lacks the justification 'swept as root in M15 (report file)'"; FAIL=1; return; }
   say "- registered points: $(wc -l < "$all"); phase 1: $(comm -12 "$all" "$p1" | wc -l); phase 2: $(wc -l < "$p2"); exempt (phase 1, M15): $(wc -l < "$ex")"
   [ -z "$(comm -13 "$all" "$ex")" ] || { say "FAIL: the exemption file names points that are not registered: $(comm -13 "$all" "$ex" | tr '\n' ' ')"; FAIL=1; return; }
-  # counting runs, one per scenario (see x_iter): the same workload with the daemon counting every point. The scenario and the
-  # hit of a point, and of the retry of an unreached run, come from these counts (sweep_pick, sweep_retry in devlib.sh).
+  # counting runs, one per scenario (see x_iter): the same workload with the daemon counting every point. The scenarios and the
+  # hits of the attempts of a point come from these counts (sweep_plan in devlib.sh).
   # COUNTS_REUSE=1: the counts of an earlier invocation of this run (kept under $LUNIX_SPIKE_DIR/x1c-counts) stand in for the
   # counting runs, so that the sweep can be split over invocations (POINTS_FROM/POINTS_TO) without counting again
   local scn n_c=0 cdir="$LUNIX_SPIKE_DIR/x1c-counts"
@@ -646,7 +650,7 @@ sweep() {
   mkdir -p "$cdir"; cp "$OUT/want.txt" "$cdir/want.txt"
   local -a pts; mapfile -t pts < <(sed -n "${POINTS_FROM:-1},${POINTS_TO:-\$}p" "$OUT/want.txt")
   [ -z "${POINTS:-}" ] || mapfile -t pts < <(tr ', ' '\n\n' <<< "$POINTS" | sort)
-  local p pick n=0
+  local p plan n=0
   for p in "${pts[@]}"; do
     [ -n "$p" ] || continue
     grep -qxF "$p" "$ex" && continue
@@ -661,10 +665,9 @@ sweep() {
       [ "$X_STOP" = 1 ] && break
       continue
     fi
-    if ! pick=$(sweep_pick "$OUT" "$p" "$SCENARIOS"); then say "- UNREACHED $p: no counting run executed it (and it is not exempt)"; echo "$p" >> "$OUT/unreached.txt"; continue; fi
+    if ! plan=$(sweep_plan "$OUT" "$p" "$SCENARIOS"); then say "- UNREACHED $p: no counting run executed it (and it is not exempt)"; echo "$p" >> "$OUT/unreached.txt"; continue; fi
     n=$((n + 1))
-    # shellcheck disable=SC2086  # SCN COUNT HIT
-    sweep_point "$n" "$p" $pick
+    sweep_point "$n" "$p" "$plan"
     [ "$X_STOP" = 1 ] && break
   done
   # the executed and the unreached points of this invocation (a split sweep is judged over the union of its invocations)

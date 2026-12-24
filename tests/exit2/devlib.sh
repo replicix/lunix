@@ -664,17 +664,19 @@ sweep_reached() {
   done
   return 0
 }
-# sweep_pick CDIR POINT SCENARIOS: "SCN COUNT HIT": the first scenario with a count >= 8, if none the one with the highest
-# count (the first of equals), at its middle hit. Status 1 when no scenario executed the point.
-sweep_pick() {
-  sweep_reached "$@" | awk '!f && ($2 >= 8 || $2 > c) {s = $1; c = $2 + 0; f = ($2 >= 8)} END {if (!c) exit 1; print s, c, int((c + 1) / 2)}'
-}
-# sweep_retry CDIR POINT SCENARIOS SCN HIT: "SCN COUNT HIT" of the one retry of an unreached run: a quarter of the count of
-# the same scenario (at least 1) when that is a lower hit than HIT; if HIT was 1 already, hit 1 of the scenario with the next
-# highest count. Status 1 when there is nothing else to try.
-sweep_retry() {
-  sweep_reached "$1" "$2" "$3" | awk -v u="$4" -v h="$5" '$1 == u {cu = $2 + 0; next} $2 > c {s = $1; c = $2 + 0}
-    END {q = int((cu + 3) / 4); if (cu && q < h) print u, cu, q; else if (h == 1 && c) print s, c, 1; else exit 1}'
+# sweep_plan CDIR POINT SCENARIOS: the attempts of one point in order, "SCN COUNT HIT" a line, at most 4, no SCN+HIT twice:
+# the first scenario with a count >= 8 (if none the one with the highest count, the first of equals) at its middle hit; the
+# same at a quarter of its count (rounded up); the other scenario with the highest count at a quarter; the first one at hit 1.
+# Counts vary between runs of a scenario, hence the later attempts. Status 1 when no scenario executed the point.
+sweep_plan() {
+  sweep_reached "$@" | awk '{s[NR] = $1; c[NR] = $2 + 0}
+    function q(i) {return int((c[i] + 3) / 4)}
+    function try(i, h) {if (i && !seen[i, h]++) print s[i], c[i], h}
+    END {if (!NR) exit 1
+      for (i = 1; i <= NR; i++) if (!a && c[i] >= 8) a = i
+      if (!a) for (i = a = 1; i <= NR; i++) if (c[i] > c[a]) a = i
+      for (i = 1; i <= NR; i++) if (i != a && (!b || c[i] > c[b])) b = i
+      try(a, int((c[a] + 1) / 2)); try(a, q(a)); if (b) try(b, q(b)); try(a, 1)}'
 }
 
 # ---- what the kernel log does not show (x4.sh) -------------------------------------------------------------------------
