@@ -5,13 +5,19 @@ mod chain_common;
 mod lease_common;
 mod publish_common;
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use lunix_format::commit::Commit;
-use lunix_format::{CommitSeq, CryptoMode};
+use lunix_format::{CommitSeq, CryptoMode, Epoch};
+use lunix_gc::remote::ports::{Gen, RepairAnswer};
+use lunix_gc::ObjectRef;
+use lunix_iface::gc::DeleteFence;
+use lunix_iface::sync::{AuthorityState, FenceState};
 use lunix_s3::{Backend, BackendConfig};
 use lunix_s3fault::{Calls, Fault, Latency, OpKind, Select};
-use lunix_sync::publish::{Drained, ObjRef, PublishState};
+use lunix_sync::lease::RenewOutcome;
+use lunix_sync::publish::{Drained, LocalVerify, ObjRef, PublishError, PublishState};
 use publish_common::*;
 
 const BIG: usize = 48 << 20;
@@ -24,6 +30,14 @@ fn cfg() -> BackendConfig {
     BackendConfig {
         request_timeout: Duration::from_secs(60),
         ..chain_common::fast_config()
+    }
+}
+
+/// [`cfg`] with room in the client's own byte cap beside the parts that hang.
+fn roomy() -> BackendConfig {
+    BackendConfig {
+        upload_inflight_max: 256 << 20,
+        ..cfg()
     }
 }
 
@@ -242,4 +256,186 @@ fn small_uploads_go_on_while_a_large_one_hangs() {
     w.host.handle.release_all();
     assert_eq!(w.drain(7).expect("drain"), Drained::Done);
     assert!(on_bucket(&w, run) && on_bucket(&w, pack));
+}
+
+/// The complete lands and its answer is lost, or a part finds the upload gone:
+/// publication goes on.
+#[test]
+fn a_lost_answer_or_a_lost_upload_does_not_stop_publication() {
+    for (op, calls, fault, creates) in [
+        (
+            OpKind::MultipartComplete,
+            Calls::Every,
+            Fault::AppliedThen(404),
+            1,
+        ),
+        (
+            OpKind::MultipartPart,
+            Calls::First(1),
+            Fault::Status(404),
+            2,
+        ),
+    ] {
+        let (mut w, run) = big_run(chain_common::fast_config());
+        let key = key_of(run);
+        w.host.handle.script(Select::Kind(op), &key, calls, fault);
+        w.open();
+        w.begin(3).expect("begin");
+        assert_eq!(w.drain(5).expect("drain"), Drained::Done, "{op:?}");
+        assert!(on_bucket(&w, run), "{op:?}");
+        assert_eq!(
+            w.host.handle.calls(OpKind::MultipartCreate, &key),
+            creates,
+            "{op:?}"
+        );
+    }
+}
+
+/// A whole-file check that passes.
+struct Verified;
+
+impl LocalVerify for Verified {
+    fn verify(&self, _: ObjRef) -> lunix_iface::Result<()> {
+        Ok(())
+    }
+}
+
+/// A large upload that hangs, with a second one queued behind it, does not
+/// hold back a repair the collector asks for.
+#[test]
+fn a_repair_runs_while_a_large_upload_hangs_and_another_is_queued() {
+    let (mut w, run) = big_run(roomy());
+    w.feed_as(1, Feed::default(), false);
+    let pack = ObjRef::MapPack(full(&w, 6).map_packs[0]);
+    w.objs.put(pack, vec![0x33; BIG]);
+    let seg = ObjRef::Segment(full(&w, 4).new_segments[0]);
+    let last = ObjRef::Segment(full(&w, 6).new_segments[0]);
+    hang_parts_of(&w, run);
+    w.open();
+    w.publisher()
+        .set_repair_verify(Arc::new(Verified))
+        .expect("installed while idle");
+    w.begin(3).expect("begin");
+    wait("the small uploads are done", || {
+        on_bucket(&w, seg) && on_bucket(&w, last)
+    });
+    assert_eq!(
+        w.host.handle.calls(OpKind::MultipartCreate, &key_of(pack)),
+        0,
+        "state exists: the pack is queued"
+    );
+    let key = w.rig.env.backend.volume_key(&key_of(seg)).expect("key");
+    let fence = DeleteFence {
+        epoch: Epoch(0),
+        valid_until: Duration::from_secs(1 << 40),
+    };
+    w.rig.env.backend.delete(&key, &fence).expect("delete");
+    assert!(!on_bucket(&w, seg), "state exists: the segment is gone");
+
+    let sink = w.publisher().repair_sink();
+    let ObjRef::Segment(id) = seg else {
+        panic!("a segment");
+    };
+    let gc = ObjectRef::Segment(id);
+    wait("the segment is repaired", || {
+        sink.repair(gc, Gen(0), Duration::ZERO) == RepairAnswer::Done
+    });
+    assert!(on_bucket(&w, seg));
+    assert!(!on_bucket(&w, run), "state exists: the run still hangs");
+}
+
+/// The publisher starts a new generation during a large upload: the upload
+/// ends and is aborted, and the new generation's large uploads run.
+#[test]
+fn a_new_generation_ends_a_hanging_large_upload_and_uploads_again() {
+    let mut w = World::new(CryptoMode::Integrity, 16_384);
+    w.feed_as(1, Feed::default(), false);
+    w.feed_as(1, Feed::default(), false);
+    let pack = ObjRef::MapPack(full(&w, 5).map_packs[0]);
+    w.objs.put(pack, vec![0x33; BIG]);
+    with_config(&mut w, roomy());
+    let key = key_of(pack);
+    hang_parts_of(&w, pack);
+    w.open();
+    // Another writer's commit holds slot 4. The publisher meets it a while
+    // into the upload of commit 5's pack (the answer to its PUT is late, but
+    // within the call cap).
+    let rival = w.stage_foreign_full(3, 1);
+    w.plant(4, &rival);
+    w.host.handle.script(
+        Select::Kind(OpKind::Put),
+        &lunix_format::paths::commit(CommitSeq(4)),
+        Calls::Every,
+        Fault::Latency(Latency::Fixed(Duration::from_millis(400))),
+    );
+    w.begin(3).expect("begin");
+    wait("the upload opens", || {
+        !w.rig.env.bucket.open_uploads().is_empty()
+    });
+    // The drain's bound is on the manual clock: nothing here may wait on it.
+    let start = Instant::now();
+    let err = loop {
+        match w.publisher().drain(CommitSeq(5), Duration::ZERO) {
+            Ok(got) => assert!(start.elapsed() < PROMPT, "commit 4 is taken: {got:?}"),
+            Err(e) => break e,
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    assert!(matches!(err, PublishError::Raced { .. }), "{err}");
+    wait("the upload is aborted", || {
+        w.rig.env.bucket.open_uploads().is_empty()
+    });
+    assert!(!on_bucket(&w, pack));
+
+    // The local chain takes the rival's commit, with commit 5 on top of it.
+    let mut five = full(&w, 5);
+    five.common.parent_hash = w.codec().object_hash(&rival);
+    w.eng.push_local(4, &rival);
+    let sealed = w.codec().seal_commit(&Commit::Full(five)).expect("seal");
+    w.eng.push_local(5, &sealed.bytes);
+    w.host.handle.clear();
+    w.begin(4).expect("begin again");
+    // Bounded in real time first: a drain's bound is on the manual clock.
+    wait("the pack is uploaded", || on_bucket(&w, pack));
+    assert_eq!(w.drain(5).expect("drain"), Drained::Done);
+    assert_eq!(w.host.handle.calls(OpKind::MultipartCreate, &key), 2);
+}
+
+/// The lease goes `Fencing` during a large upload: it stops. After a renewal
+/// the publisher looks at the key and sends again.
+#[test]
+fn a_fencing_lease_pauses_a_large_upload_and_it_resumes_with_a_head() {
+    let (mut w, run) = big_run(cfg());
+    w.manual_time = true;
+    let key = key_of(run);
+    hang_parts_of(&w, run);
+    w.open();
+    w.begin(3).expect("begin");
+    wait("the upload opens", || {
+        !w.rig.env.bucket.open_uploads().is_empty()
+    });
+    let a = w.auth().clone();
+    w.rig.clock.advance(Duration::from_secs(85));
+    assert!(matches!(a.fence(), FenceState::Fencing { .. }));
+    wait("the upload is aborted", || {
+        w.rig.env.bucket.open_uploads().is_empty()
+    });
+    assert!(!on_bucket(&w, run));
+    let heads = w.host.handle.calls(OpKind::Head, &key);
+    w.host.handle.clear();
+    assert_eq!(a.renew_once(), RenewOutcome::Renewed);
+    wait("the run is uploaded", || {
+        // A thread asleep on the manual clock needs it to move.
+        w.rig.clock.advance(Duration::from_millis(100));
+        on_bucket(&w, run)
+    });
+    assert!(
+        w.host.handle.calls(OpKind::Head, &key) > heads,
+        "looked before sending again"
+    );
+    let state = w.publisher().state();
+    assert!(
+        matches!(state, PublishState::Backlog | PublishState::Live),
+        "{state:?}"
+    );
 }

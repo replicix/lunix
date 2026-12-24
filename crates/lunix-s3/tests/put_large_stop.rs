@@ -9,8 +9,11 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use common::*;
-use lunix_s3::{is_stopped, is_transient, BackendConfig, LargeBody, UploadBound};
-use lunix_s3fault::{Calls, Fault, OpKind, Select};
+use lunix_s3::{
+    is_stopped, is_transient, AsyncBackend, BackendConfig, Created, LargeBody, ObjectKey,
+    UploadBound,
+};
+use lunix_s3fault::{Calls, Fault, Latency, OpKind, Select};
 
 const LEN: usize = 40 << 20;
 
@@ -110,4 +113,152 @@ async fn no_new_attempt_starts_once_the_call_cap_has_passed() {
         "state exists: it was restarted"
     );
     assert!(took <= f.be.config().call_cap, "took {took:?}");
+}
+
+const BIG: u64 = 40 << 20;
+
+fn big_body() -> LargeBody {
+    LargeBody::Bytes(Bytes::from(vec![3u8; LEN]))
+}
+
+async fn put_big(be: &AsyncBackend, key: &ObjectKey) -> lunix_iface::Result<Created> {
+    be.put_large(key, big_body(), BIG, UploadBound::Multipart, &|| false)
+        .await
+}
+
+/// A complete that landed and was answered badly (a lost answer sent again is
+/// a 404 `NoSuchUpload`) is found, not sent again.
+#[tokio::test(start_paused = true)]
+async fn a_complete_whose_answer_is_lost_is_found() {
+    for fault in [
+        Fault::AppliedThen(404),
+        Fault::AppliedThen(500),
+        Fault::AppliedThenTimeout,
+    ] {
+        let f = fx(cfg());
+        let key = f.key(&segment_rel(1));
+        f.store.script(
+            Select::Kind(OpKind::MultipartComplete),
+            "",
+            Calls::Every,
+            fault,
+        );
+        let got = put_big(&f.be, &key).await.expect("found");
+        assert_eq!(got, Created::Exists { size: BIG }, "{fault:?}");
+        assert_eq!(f.store.calls(OpKind::MultipartCreate, key.full()), 1);
+        assert_eq!(f.store.calls(OpKind::MultipartComplete, key.full()), 1);
+    }
+}
+
+/// A 404 of a part or of a complete that did not land is a lost upload, and
+/// another one is made; a 404 of the create is final.
+#[tokio::test(start_paused = true)]
+async fn a_lost_upload_is_started_again() {
+    for (op, creates) in [
+        (OpKind::MultipartPart, 2),
+        (OpKind::MultipartComplete, 2),
+        (OpKind::MultipartCreate, 1),
+    ] {
+        let f = fx(cfg());
+        let key = f.key(&segment_rel(1));
+        f.store
+            .script(Select::Kind(op), "", Calls::First(1), Fault::Status(404));
+        let got = put_big(&f.be, &key).await;
+        if op == OpKind::MultipartCreate {
+            let err = got.expect_err("final");
+            assert!(matches!(err, lunix_iface::Error::NotFound { .. }), "{err}");
+        } else {
+            assert_eq!(got.expect("restarted"), Created::Created, "{op:?}");
+        }
+        assert_eq!(
+            f.store.calls(OpKind::MultipartCreate, key.full()),
+            creates,
+            "{op:?}"
+        );
+    }
+}
+
+/// After a complete that may have landed, no second upload is made when the
+/// look at the key fails.
+#[tokio::test(start_paused = true)]
+async fn no_blind_restart_after_a_complete() {
+    for complete in [
+        Fault::AppliedThen(404),
+        Fault::AppliedThen(500),
+        Fault::AppliedThenTimeout,
+    ] {
+        let f = fx(cfg());
+        let key = f.key(&segment_rel(1));
+        f.store.script(
+            Select::Kind(OpKind::MultipartComplete),
+            "",
+            Calls::Every,
+            complete,
+        );
+        f.store.script(
+            Select::Kind(OpKind::Head),
+            "",
+            Calls::Every,
+            Fault::Status(500),
+        );
+        let err = put_big(&f.be, &key).await.expect_err("returned");
+        assert!(is_transient(&err), "{complete:?}: {err}");
+        assert_eq!(
+            f.store.calls(OpKind::MultipartCreate, key.full()),
+            1,
+            "{complete:?}"
+        );
+    }
+}
+
+/// Parts of 16 MiB and two at a time (both of a 20 MiB body), a deadline of
+/// 21 s, and a clock that jumps far past it while the first ones are under way:
+/// they end well, and nothing more is started.
+async fn jump_past_the_deadline(concurrency: usize, len: u64) -> (usize, usize) {
+    let f = fx(BackendConfig {
+        part_size: 16 << 20,
+        part_concurrency: concurrency,
+        call_cap: Duration::from_secs(1),
+        ..cfg()
+    });
+    let key = f.key(&segment_rel(1));
+    f.store.script(
+        Select::Kind(OpKind::MultipartPart),
+        "",
+        Calls::Every,
+        Fault::Latency(Latency::Fixed(Duration::from_secs(5))),
+    );
+    let (be, k) = (f.be.clone(), key.clone());
+    let task = tokio::spawn(async move {
+        let body = Bytes::from(vec![3u8; usize::try_from(len).expect("fits")]);
+        be.put_large(
+            &k,
+            LargeBody::Bytes(body),
+            len,
+            UploadBound::Multipart,
+            &|| false,
+        )
+        .await
+    });
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let parts = f.store.calls(OpKind::MultipartPart, key.full());
+    assert_eq!(parts, concurrency, "started");
+    tokio::time::advance(Duration::from_secs(60)).await;
+    let err = task.await.expect("joins").expect_err("past the deadline");
+    assert!(is_transient(&err), "{err}");
+    (
+        f.store.calls(OpKind::MultipartPart, key.full()),
+        f.store.calls(OpKind::MultipartComplete, key.full()),
+    )
+}
+
+#[tokio::test(start_paused = true)]
+async fn nothing_starts_after_the_deadline() {
+    // Every part was under way before the jump: only the complete is left.
+    assert_eq!(jump_past_the_deadline(2, 20 << 20).await, (2, 0));
+    // A part is left. The admission and the deadline are then both ready, and
+    // either may be taken first: many rounds.
+    for _ in 0..20 {
+        assert_eq!(jump_past_the_deadline(1, 20 << 20).await, (1, 0));
+    }
 }

@@ -83,7 +83,9 @@ pub(crate) fn run(sh: Arc<Shared>) {
                 None => {
                     // Lower priority than any upload, and never a wait: a task
                     // not due yet is skipped, not slept on (S1).
-                    if core.tasks.is_empty() {
+                    // A queued file-backed task waits for the running one,
+                    // for hours perhaps: it holds no repair back.
+                    if core.tasks.iter().all(|t| file_backed(t.len)) {
                         repair = next_repair(&sh, &mut core);
                     }
                     if repair.is_none() {

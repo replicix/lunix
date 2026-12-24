@@ -5,8 +5,14 @@
 //! index cannot be re-sent through `object_store`'s `MultipartUpload`); the
 //! upload is aborted and, when the failure is transient, started again while
 //! the call cap since the call's start has not passed. A running attempt may
-//! use the whole deadline (`call_span`). Names are unique by the epoch rule,
-//! so a restarted upload that overwrites its own earlier attempt is harmless.
+//! use the whole deadline (`call_span`); no part and no complete starts at or
+//! after it. Names are unique by the epoch rule, so a restarted upload that
+//! overwrites its own earlier attempt is harmless.
+//!
+//! A failed complete may still have landed (a lost answer that `object_store`
+//! sends again is answered `NoSuchUpload`): the upload is aborted and the key
+//! is looked at. No attempt is started here after such a complete without that
+//! look; a conflict (409) that outlasted its retries was refused, not lost.
 //!
 //! The caller's stop check is polled for the life of the call: when it fires,
 //! the call returns at once and the unfinished upload is aborted.
@@ -34,6 +40,15 @@ const STOP_POLL: Duration = Duration::from_millis(250);
 async fn fired(stop: &(dyn Fn() -> bool + Sync)) {
     while !stop() {
         tokio::time::sleep(STOP_POLL).await;
+    }
+}
+
+/// The failure of a part or a complete. A 404 there is the upload, removed on
+/// the server, not the object or the bucket: another upload may succeed.
+fn upload_error(key: &str, e: &object_store::Error) -> Error {
+    match map_store_error("put_large", key, e) {
+        Error::NotFound { .. } => transient("put_large", key, "the upload is gone"),
+        e => e,
     }
 }
 
@@ -95,6 +110,21 @@ enum CompleteErr {
     /// No answer within the call's time.
     TimedOut,
     Store(object_store::Error),
+}
+
+/// A failed attempt.
+enum Failed {
+    /// Another attempt may start here, when the failure is transient.
+    Restart(Error),
+    /// The outcome of a complete is unknown and the look at the key failed:
+    /// only the caller, after its own look, may send again.
+    Return(Error),
+}
+
+impl From<Error> for Failed {
+    fn from(e: Error) -> Self {
+        Failed::Restart(e)
+    }
 }
 
 enum Source {
@@ -200,7 +230,7 @@ impl AsyncBackend {
         loop {
             match self.upload_once(key, &body, len, deadline).await {
                 Ok(c) => return Ok(c),
-                Err(e) if is_transient(&e) => {
+                Err(Failed::Restart(e)) if is_transient(&e) => {
                     if (Instant::now() + backoff) >= last_start {
                         return Err(e);
                     }
@@ -208,7 +238,7 @@ impl AsyncBackend {
                     tokio::time::sleep(self.core.jittered(backoff)).await;
                     backoff = backoff.saturating_mul(2).min(cfg.backoff_max);
                 }
-                Err(e) => return Err(e),
+                Err(Failed::Restart(e) | Failed::Return(e)) => return Err(e),
             }
         }
     }
@@ -219,7 +249,7 @@ impl AsyncBackend {
         body: &LargeBody,
         len: u64,
         deadline: Instant,
-    ) -> Result<Created> {
+    ) -> std::result::Result<Created, Failed> {
         let core = &self.core;
         let cfg = &core.cfg;
         let mut opts = PutMultipartOptions::default();
@@ -243,50 +273,37 @@ impl AsyncBackend {
             key: key.full().to_string(),
             abort_limit: cfg.backoff_max,
         };
-        let outcome = self
+        if let Err(e) = self
             .send_parts(&mut guard, &mut src, key, len, deadline)
-            .await;
-        match outcome {
+            .await
+        {
+            guard.abort_now().await;
+            return Err(e.into());
+        }
+        let failed = match self.complete_with_retries(&mut guard, deadline).await {
             Ok(()) => {
-                let done = self.complete_with_retries(&mut guard, deadline).await;
-                match done {
-                    Ok(()) => {
-                        guard.finished();
-                        Ok(Created::Created)
-                    }
-                    // A complete that did not answer in time may have landed:
-                    // both look at the bucket before anything is sent again.
-                    Err(e @ (CompleteErr::Lost | CompleteErr::TimedOut)) => {
-                        guard.abort_now().await;
-                        match self.head(key).await {
-                            Ok(info) => Ok(Created::Exists { size: info.size }),
-                            Err(Error::NotFound { .. }) => Err(match e {
-                                CompleteErr::TimedOut => timed_out("put_large", key.full()),
-                                _ => {
-                                    transient("put_large", key.full(), "create raced with a delete")
-                                }
-                            }),
-                            Err(e) => Err(e),
-                        }
-                    }
-                    Err(CompleteErr::Busy) => {
-                        guard.abort_now().await;
-                        Err(transient(
-                            "put_large",
-                            key.full(),
-                            "conditional complete conflict outlasted its retries",
-                        ))
-                    }
-                    Err(CompleteErr::Store(e)) => {
-                        guard.abort_now().await;
-                        Err(map_store_error("put_large", key.full(), &e))
-                    }
-                }
+                guard.finished();
+                return Ok(Created::Created);
             }
-            Err(e) => {
-                guard.abort_now().await;
-                Err(e)
+            Err(failed) => failed,
+        };
+        guard.abort_now().await;
+        let error = match failed {
+            CompleteErr::Busy => {
+                return Err(Failed::Restart(transient(
+                    "put_large",
+                    key.full(),
+                    "conditional complete conflict outlasted its retries",
+                )))
             }
+            CompleteErr::Lost => transient("put_large", key.full(), "create raced with a delete"),
+            CompleteErr::TimedOut => timed_out("put_large", key.full()),
+            CompleteErr::Store(e) => upload_error(key.full(), &e),
+        };
+        match self.head(key).await {
+            Ok(info) => Ok(Created::Exists { size: info.size }),
+            Err(Error::NotFound { .. }) => Err(Failed::Restart(error)),
+            Err(e) => Err(Failed::Return(e)),
         }
     }
 
@@ -310,6 +327,10 @@ impl AsyncBackend {
             let limit = cfg
                 .request_timeout
                 .min(deadline.saturating_duration_since(Instant::now()));
+            // A zero limit would still poll, and so send, the request once.
+            if limit.is_zero() {
+                return Err(CompleteErr::TimedOut);
+            }
             let err = match tokio::time::timeout(limit, up.complete()).await {
                 Ok(Ok(_)) => return Ok(()),
                 Ok(Err(e)) => e,
@@ -365,12 +386,16 @@ impl AsyncBackend {
                 }
             };
             let part = guard.up()?.put_part(PutPayload::from(chunk));
-            let limit = core
-                .attempt_limit(n)
-                .min(deadline.saturating_duration_since(Instant::now()));
+            let attempt = core.attempt_limit(n);
             let name = key.full();
             inflight.push(async move {
+                // The first poll is what sends the part, and it may come long
+                // after this future was made.
                 let t0 = Instant::now();
+                let limit = attempt.min(deadline.saturating_duration_since(t0));
+                if limit.is_zero() {
+                    return Err(timed_out("put_large", name));
+                }
                 let res = tokio::time::timeout(limit, part).await;
                 let took = t0.elapsed();
                 let held = admit.held_back;
@@ -383,7 +408,7 @@ impl AsyncBackend {
                     }
                     Ok(Err(e)) => {
                         core.congestion(Pool::Bulk);
-                        Err(map_store_error("put_large", name, &e))
+                        Err(upload_error(name, &e))
                     }
                     Err(_) => {
                         core.congestion(Pool::Bulk);

@@ -1427,9 +1427,13 @@ Such an upload is stopped, and the multipart upload aborted, within a fraction
 of a second once the publisher stops, would no longer get a permit (the lease is
 fencing or fenced) or starts a new generation. The client restarts a failed one
 only within its call cap; after that the publisher looks with a HEAD before it
-sends again, also after a completion that did not answer in time. One
+sends again, also after a completion that did not answer in time. No part and
+no completion starts after the upload's deadline. After any failed completion
+the client aborts and looks at the key first, since it may have landed (a lost
+answer sent again is answered `NoSuchUpload`). One
 file-backed upload runs at a time, beside the small ones and not counted
-against their byte budget.
+against their byte budget; one waiting in the queue does not hold back the
+repairs and HEADs the collector asks for.
 
 **Stop.** Before a lease release (and at a quiesce) the stop runs in order: the
 driver, the readahead, the warmer, the half's admits close, the reaper is waited

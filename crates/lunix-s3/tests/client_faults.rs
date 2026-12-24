@@ -115,7 +115,8 @@ fn expected(m: Method, s: Scenario) -> Out {
         (PutPlain, S409Then | S409x6) => Out::ExistsErr,
 
         (PutLarge, Plain | S409Then | S409x6 | S500Then | TimeoutThen) => Out::Created,
-        (PutLarge, S404) => Out::NotFound,
+        // A 404 of a complete is the upload gone, not the object or bucket.
+        (PutLarge, S404) => Out::Transient,
         (PutLarge, S412 | AppliedTimeout) => Out::Exists,
 
         (Get | GetRange | Head | List, _) => unreachable!("covered by the reads arms"),
@@ -699,8 +700,8 @@ async fn lands_later_then_retry_wins_and_the_late_write_is_harmless() {
 }
 
 /// The `put_large` row with the plain complete the client really sends: an
-/// object that is already there is overwritten, so a landed-then-lost
-/// complete ends in `Created` where the conditional one says `Exists`.
+/// object that is already there is overwritten, and a landed-then-lost
+/// complete is found by the look at the key.
 #[tokio::test(start_paused = true)]
 async fn put_large_row_with_the_plain_complete() {
     use Scenario::*;
@@ -716,8 +717,8 @@ async fn put_large_row_with_the_plain_complete() {
         AppliedTimeout,
     ] {
         let want = match s {
-            S404 => Out::NotFound,
-            S412 => Out::Exists,
+            S404 => Out::Transient,
+            S412 | AppliedTimeout => Out::Exists,
             _ => Out::Created,
         };
         let got = cell_with(Method::PutLarge, s, plain_cfg()).await;
