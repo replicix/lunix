@@ -1865,4 +1865,8 @@ paths = [
   "crates/lunix-gc/src/remote/**",
   "crates/lunix-sync/src/publish/**",
   "crates/lunix-sync/tests/publish_*.rs",
+  # c23 (the evictor asks again after a publish): lead grant
+  "crates/lunix-cache/src/evict/segment.rs",
+  "crates/lunix-cache/tests/evict_segment.rs",
+  "crates/lunix-cache/tests/evict_common/**",
 ]
