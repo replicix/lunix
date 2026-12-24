@@ -650,6 +650,58 @@ for t, op, off, ln in rows:
 PY
 }
 
+# ---- the sweep's choice of a hit (x1c.sh) ------------------------------------------------------------------------------
+# A counting run tells how often a scenario executes a point; a run with few executions may well end before it gets there
+# again, so the sweep needs a scenario that reaches the point often enough.
+# sweep_reached CDIR POINT SCENARIOS: "SCN COUNT" lines, in the order of SCENARIOS, of the scenarios whose counting run
+# (CDIR/counts.SCN) executed POINT. backendadd.* points run in live-add mode: only the late scenario counts for them.
+sweep_reached() {
+  local scn c
+  for scn in $3; do
+    case "$2" in backendadd.*) [ "$scn" = late ] || continue ;; esac
+    c=$(awk -v p="$2" '$1 == p {print $2}' "$1/counts.$scn")
+    [ "${c:-0}" -le 0 ] || echo "$scn $c"
+  done
+  return 0
+}
+# sweep_pick CDIR POINT SCENARIOS: "SCN COUNT HIT": the first scenario with a count >= 8, if none the one with the highest
+# count (the first of equals), at its middle hit. Status 1 when no scenario executed the point.
+sweep_pick() {
+  sweep_reached "$@" | awk '!f && ($2 >= 8 || $2 > c) {s = $1; c = $2 + 0; f = ($2 >= 8)} END {if (!c) exit 1; print s, c, int((c + 1) / 2)}'
+}
+# sweep_retry CDIR POINT SCENARIOS SCN HIT: "SCN COUNT HIT" of the one retry of an unreached run: a quarter of the count of
+# the same scenario (at least 1) when that is a lower hit than HIT; if HIT was 1 already, hit 1 of the scenario with the next
+# highest count. Status 1 when there is nothing else to try.
+sweep_retry() {
+  sweep_reached "$1" "$2" "$3" | awk -v u="$4" -v h="$5" '$1 == u {cu = $2 + 0; next} $2 > c {s = $1; c = $2 + 0}
+    END {q = int((cu + 3) / 4); if (cu && q < h) print u, cu, q; else if (h == 1 && c) print s, c, 1; else exit 1}'
+}
+
+# ---- what the kernel log does not show (x4.sh) -------------------------------------------------------------------------
+# x4_no_enospc RAW: no fio job of the cell ended with ENOSPC (an ENOSPC of the ublk device writes no kernel-log line). The
+# reports and the fio output in RAW are read, also those of a fio that left no readable report. No fio file at all is red.
+x4_no_enospc() {
+  local f n=0 bad=""
+  for f in "$1"/fio-*.json "$1"/fio-*.stdout; do
+    [ -e "$f" ] || continue
+    n=$((n + 1))
+    ! grep -qE '"(error|first_error)" *: *28([^0-9]|$)|No space left on device|error=28([^0-9]|$)' "$f" || bad="$bad ${f##*/}"
+  done
+  [ "$n" -gt 0 ] || { echo "no fio output to read"; return 1; }
+  [ -z "$bad" ] || { echo "ENOSPC in$bad"; return 1; }
+}
+# x4_publication_alive OUT: no daemon log of the cell (OUT/lunixd*.log) says `publication stopped`. No log at all is red.
+x4_publication_alive() {
+  local f n=0 bad=""
+  for f in "$1"/lunixd*.log; do
+    [ -e "$f" ] || continue
+    n=$((n + 1))
+    ! grep -q 'publication stopped' "$f" || bad="$bad ${f##*/}"
+  done
+  [ "$n" -gt 0 ] || { echo "no daemon log to read"; return 1; }
+  [ -z "$bad" ] || { echo "publication stopped in$bad"; return 1; }
+}
+
 # hitset_check WANT EXECUTED: both files hold sorted point names, one a line; 0 when equal and not empty, else the
 # difference is printed (the sweep asserts the executed hit set equals the registered phase 2 points minus the exemptions)
 hitset_check() {

@@ -114,6 +114,65 @@ printf 'a.b\ne.f\n' > "$T/got"; hitset_check "$T/want" "$T/got" 2>/dev/null; nck
 printf 'a.b\nc.d\ne.f\nx.y\n' > "$T/got"; hitset_check "$T/want" "$T/got" 2>/dev/null; nck "hitset_check: an extra executed point is red" $?
 : > "$T/want"; : > "$T/got"; hitset_check "$T/want" "$T/got" 2>/dev/null; nck "hitset_check: two empty sets are red" $?
 
+# the sweep's choice of a hit, with faked counts
+SW="$T/sweep"; mkdir -p "$SW"
+ALL_SCN="normal late long"
+counts() { local s; for s in $ALL_SCN; do echo "pt.a $1" > "$SW/counts.$s"; echo "backendadd.x $1" >> "$SW/counts.$s"; shift; done; }
+pick() { sweep_pick "$SW" "${1:-pt.a}" "$ALL_SCN" || echo none; }
+retry() { sweep_retry "$SW" pt.a "$ALL_SCN" "$1" "$2" || echo none; }
+pick_is() { local got; got=$(pick "${3:-pt.a}"); [ "$got" = "$1" ]; ck "sweep_pick: $2 (got $got)" $?; }
+retry_is() { local got; got=$(retry "$2" "$3"); [ "$got" = "$1" ]; ck "sweep_retry: $4 (got $got)" $?; }
+counts 1 38 499; pick_is "late 38 19" "the first scenario with a count of 8 or more, not the first that reached the point"
+counts 8 38 499; pick_is "normal 8 4" "a count of 8 is enough for the first scenario"
+counts 7 8 499; pick_is "late 8 4" "a count of 7 is not"
+counts 2 0 4; pick_is "long 4 2" "no count of 8: the highest count"
+counts 4 0 4; pick_is "normal 4 2" "no count of 8: the first of equal highest counts"
+counts 100 3 100; pick_is "late 3 2" "a backendadd point counts only the late scenario" backendadd.x
+counts 0 0 0; pick_is none "no scenario executed the point"
+counts 40 0 499; retry_is "normal 40 10" normal 20 "a quarter of the count"
+counts 4 0 2; retry_is "normal 4 1" normal 2 "a quarter when that is below a middle hit of 2"
+counts 2 1 2; retry_is "long 2 1" normal 1 "hit 1 already: hit 1 of the next highest count"
+counts 1 1 0; retry_is "late 1 1" normal 1 "hit 1 already: an equal count of another scenario"
+counts 2 0 0; retry_is none normal 1 "hit 1 already and no other scenario: no retry"
+# sweep_point of x1c.sh with a faked x_iter: PLAN holds the status of each run in turn
+eval "$(sed -n '/^sweep_point() {/,/^}/p' "$here/x1c.sh")"
+sweep_case() { # PLAN SCN COUNT HIT: prints the runs, then the retries, executed and unreached points
+  ( OUT=$SW; SEED_BASE=100; SCENARIOS=$ALL_SCN; X_RETRIES=0; plan=($1); run=0
+    : > "$SW/executed.txt"; : > "$SW/unreached.txt"; : > "$SW/runs"
+    say() { echo "$*" >> "$SW/said"; }
+    x_iter() { echo "$SCN $5 $6" >> "$SW/runs"; I_STATUS=${plan[$run]:-toomany}; run=$((run + 1)); }
+    : > "$SW/said"; sweep_point 3 pt.a "$2" "$3" "$4"
+    echo "runs=$(tr '\n' ';' < "$SW/runs") retries=$X_RETRIES said=$(grep -c '^- retry ' "$SW/said") executed=$(cat "$SW/executed.txt") unreached=$(cat "$SW/unreached.txt")" )
+}
+sweep_is() { local got; got=$(sweep_case "$2" "$3" "$4" "$5"); [ "$got" = "$1" ]; ck "sweep_point: $6 (got $got)" $?; }
+counts 40 0 0
+sweep_is "runs=normal pt.a:20 103; retries=0 said=0 executed=pt.a unreached=" "pass" normal 40 20 "a pass runs once"
+sweep_is "runs=normal pt.a:20 103; retries=0 said=0 executed= unreached=" "fail" normal 40 20 "a red run is not retried and not executed"
+sweep_is "runs=normal pt.a:20 103;normal pt.a:10 103; retries=1 said=1 executed=pt.a unreached=" "unreached pass" normal 40 20 "a pass of the retry counts, the retry is printed and counted"
+sweep_is "runs=normal pt.a:20 103;normal pt.a:10 103; retries=1 said=1 executed= unreached=pt.a" "unreached unreached" normal 40 20 "twice unreached is unreached, not a pass"
+counts 2 0 2
+sweep_is "runs=normal pt.a:1 103;long pt.a:1 103; retries=1 said=1 executed=pt.a unreached=" "unreached pass" normal 2 1 "the retry at hit 1 runs in the other scenario"
+counts 2 0 0
+sweep_is "runs=normal pt.a:1 103; retries=0 said=0 executed= unreached=pt.a" "unreached" normal 2 1 "nothing else to try: one run, unreached"
+
+# what the kernel log does not show: an ENOSPC of a fio job, a publisher that stopped
+EN="$T/enospc"; mkdir -p "$EN"
+x4_no_enospc "$EN" >/dev/null; nck "x4_no_enospc: no fio output is red" $?
+printf '{ "jobs" : [ { "error" : 0 } ], "x" : 2800 }\n' > "$EN/fio-write.json"; : > "$EN/fio-write.stdout"
+x4_no_enospc "$EN" >/dev/null; ck "x4_no_enospc: clean fio output is green" $?
+printf '{ "jobs" : [ { "error" : 28,\n' > "$EN/fio-verify1.json"
+x4_no_enospc "$EN" >/dev/null; nck "x4_no_enospc: a job error of 28 is red" $?
+rm "$EN/fio-verify1.json"; echo 'fio: io_u error on file /dev/x: No space left on device: write offset=0, buflen=4096' > "$EN/fio-rewrite.stdout"
+x4_no_enospc "$EN" >/dev/null; nck "x4_no_enospc: the ENOSPC message of a fio without a report is red" $?
+x4_publication_alive "$EN" >/dev/null; nck "x4_publication_alive: no daemon log is red" $?
+echo '1 INFO lunix_sync::publish: published' > "$EN/lunixd.s1.1.log"
+x4_publication_alive "$EN" >/dev/null; ck "x4_publication_alive: a log without the line is green" $?
+echo '2 ERROR lunix_sync::publish: publication stopped reason=local' > "$EN/lunixd.s1.2.log"
+x4_publication_alive "$EN" >/dev/null; nck "x4_publication_alive: a 'publication stopped' line in any daemon log is red" $?
+for fn in 'x4_no_enospc "$OUT/raw"' 'x4_publication_alive "$OUT"'; do
+  grep -qF "why=\$($fn); ex \$? " "$here/x4.sh"; ck "x4.sh judges ${fn%% *}" $?
+done
+
 # the cache cap of a scenario: twice the load, never below the minimum
 [ "$(dev_cap_for $((2 << 30)) $((1 << 30)))" = $((4 << 30)) ] && [ "$(dev_cap_for $((256 << 20)) $((1 << 30)))" = $((1 << 30)) ]; ck "dev_cap_for: twice the load, at least the minimum" $?
 

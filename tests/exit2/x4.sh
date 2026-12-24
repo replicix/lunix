@@ -13,6 +13,7 @@
 #   5. verify of region A (repeated passes) while a writer rewrites region B at 50 MB/s for REWRITE_S (300) seconds: no errors,
 #      the store stays under the bound
 # Variants: main (32 GiB, 64 KiB chunks, cache_max 4 GiB), small (8 GiB, 16 KiB chunks, cache_max 1 GiB), smoke (never the gate).
+# Over the whole cell also: no fio job ended with ENOSPC and no daemon log line `publication stopped`.
 # The access trace (fio's per-I/O log of every run on the device) is converted to the csv `t_ns,op,offset,len` (op R or W) that
 # `segsim --fmt lunix` reads; a trace under 5 MiB compressed is kept in the output directory of the run for the repository.
 #
@@ -227,6 +228,8 @@ lunix_fsck "$VOL" x4; ex $? "lunix fsck --deep clean after the final detach (exi
 dev_bucket_fsck "$VOL" x4; ex $? "fsck --bucket --deep clean (exit $BFSCK_RC)"
 stop_lunixd
 why=$(dev_exits_judge 0); ex $? "no daemon exit with a failure status in the whole cell (${why:-none})"
+why=$(x4_no_enospc "$OUT/raw"); ex $? "no fio job ended with ENOSPC (${why:-none})"
+why=$(x4_publication_alive "$OUT"); ex $? "no 'publication stopped' line in the daemon log (${why:-none})"
 
 # the access trace
 TRACE_CSV="$D/x4-$VARIANT-trace.csv"
