@@ -394,4 +394,6 @@ echo "run at $HOME/x on $(hostname)" | scrub | grep -qF "$(hostname)"; [ $? != 0
 
 minio_down; ck "minio_down" $?
 [ ! -e "$LUNIX_X2_DIR/minio/minio.env" ]; ck "minio_down removes the env file" $?
+# the provider cell X1-D (its own shell: it unsets and exports its own environment)
+bash "$here/selftest-x1d.sh"; ck "selftest-x1d.sh" $?
 exit "$FAIL"
