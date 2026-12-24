@@ -791,6 +791,9 @@ impl lunix_gc::remote::ports::RemoteHalf for OpenHalf {
     fn repair_floor(&self) -> std::time::Duration {
         std::time::Duration::ZERO
     }
+    fn upload_floor(&self, _bytes: u64) -> std::time::Duration {
+        std::time::Duration::ZERO
+    }
     fn stats(&self) -> lunix_gc::remote::ports::RemoteStats {
         lunix_gc::remote::ports::RemoteStats::default()
     }

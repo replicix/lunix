@@ -1755,7 +1755,7 @@ impl Gc {
     /// amendment: the short grace is for segments only).
     fn grace_of(&self, view: &GcView<'_>, obj: ObjectRef) -> Duration {
         if let Some(g) = self.remote_grace(view) {
-            return g;
+            return g.max(self.upload_floor_of(obj));
         }
         #[cfg(test)]
         if PGRACE_MUTANT.with(std::cell::Cell::get) == PgraceMutant::AllObjects {
@@ -1779,7 +1779,7 @@ impl Gc {
     /// As [`Gc::grace_of`] for the urgent pass.
     fn urgent_grace_of(&self, view: &GcView<'_>, obj: ObjectRef) -> Duration {
         if let Some(g) = self.remote_grace(view) {
-            return g;
+            return g.max(self.upload_floor_of(obj));
         }
         match obj {
             ObjectRef::Segment(_) => self.urgent_segment_grace(view),
@@ -1794,6 +1794,26 @@ impl Gc {
         match obj {
             ObjectRef::Segment(_) => self.last_mark_seg_grace,
             ObjectRef::Pack(_) | ObjectRef::Run(_) | ObjectRef::Commit(_) => self.last_mark_grace,
+        }
+    }
+
+    /// The least grace the size of `obj` asks for: an index run or a map pack
+    /// may be uploaded in one long multipart upload, and no DELETE is sent
+    /// while that can still land. Zero for a segment or a commit (bounded by
+    /// the size the remote grace floor is built on) and without a half. The
+    /// size is the condemned entry's; a run or pack with no entry has no known
+    /// size and waits for ever.
+    fn upload_floor_of(&self, obj: ObjectRef) -> Duration {
+        let Some(st) = &self.remote else {
+            return Duration::ZERO;
+        };
+        match obj {
+            ObjectRef::Segment(_) | ObjectRef::Commit(_) => Duration::ZERO,
+            ObjectRef::Pack(_) | ObjectRef::Run(_) => self
+                .list
+                .entries
+                .get(&obj)
+                .map_or(Duration::MAX, |e| st.half.upload_floor(e.bytes)),
         }
     }
 

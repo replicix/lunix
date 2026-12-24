@@ -299,6 +299,9 @@ struct Ctx {
     /// The remote grace floor of this attach (the one shared function of
     /// `config`): the least wait before a repair sends anything.
     repair_floor: Duration,
+    /// The grace a run or pack of a given size asks for, over the client of
+    /// this attach (`config::gc_remote_upload_floor`).
+    upload_floor: Arc<dyn Fn(u64) -> Duration + Send + Sync>,
     reapers: Arc<Mutex<Vec<Arc<Reaper>>>>,
     /// The reaper's stop is registered (once per tenure, before the first
     /// reaper starts).
@@ -772,6 +775,7 @@ fn build_set(c: &Ctx, scanner: &Arc<Scanner>, r: &Roots) -> Result<RemoteSet, St
         source: Arc::new(SourceWorker::start(seams).map_err(failed("source"))?),
         repair: c.repair.clone(),
         repair_floor: c.repair_floor,
+        upload_floor: Arc::clone(&c.upload_floor),
     };
     let half = build_half(&*c.index, wiring).map_err(|e| {
         Stop::Failed(
@@ -2096,6 +2100,11 @@ pub(super) fn start_remote_gc(
             remote.data().asynch().config(),
             shared.authority().config().skew_allowance,
         ),
+        upload_floor: {
+            let cfg = remote.data().asynch().config().clone();
+            let skew = shared.authority().config().skew_allowance;
+            Arc::new(move |bytes| crate::config::gc_remote_upload_floor(&cfg, skew, bytes))
+        },
         reapers: shared.reaper_list(),
         reaper_stop: std::sync::atomic::AtomicBool::new(false),
         compare_asked: Mutex::new(std::collections::BTreeMap::new()),

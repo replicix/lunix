@@ -537,7 +537,7 @@ impl Copier {
             used: Mutex::new(0),
             room: Condvar::new(),
         };
-        let threshold = cfg.multipart_threshold;
+        let threshold = cfg.multipart_threshold.min(lunix_s3::MAX_PUT_BYTES);
         let queue = Mutex::new(VecDeque::from(items));
         let finished: Mutex<Vec<(ObjRef, Done)>> = Mutex::new(Vec::new());
         let first_error: Mutex<Option<AddError>> = Mutex::new(None);
@@ -687,8 +687,13 @@ fn put_or_prove(
     }
     let created = match local {
         Local::Bytes(b) if len <= threshold => env.data.put_create(key, b, Lane::Bulk),
-        Local::Bytes(b) => env.data.put_large(key, LargeBody::Bytes(b), len),
-        Local::File { path, .. } => env.data.put_large(key, LargeBody::File(path), len),
+        Local::Bytes(b) => env
+            .data
+            .put_large(key, LargeBody::Bytes(b), len, obj.upload_bound()),
+        Local::File { path, .. } => {
+            env.data
+                .put_large(key, LargeBody::File(path), len, obj.upload_bound())
+        }
     }
     .map_err(AddError::Store)?;
     match created {

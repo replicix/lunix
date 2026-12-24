@@ -268,8 +268,8 @@ async fn method_set(e: &Env, bucket: &str, label: &str) {
         be.delete(&seg, &fence()).await.expect("delete")
     );
 
-    // multipart: 24 MiB (a put_large is at most 32 MiB; the threshold is
-    // lowered to the part size so that it goes multipart)
+    // multipart: 24 MiB (a Standard put_large is at most 32 MiB; the threshold
+    // is lowered to the part size so that it goes multipart)
     let big_len = 24usize << 20;
     let big = Bytes::from(pattern(big_len));
     let bk = be.volume_key(&segment_rel(2)).expect("key");
@@ -280,6 +280,7 @@ async fn method_set(e: &Env, bucket: &str, label: &str) {
             &bk,
             LargeBody::Bytes(big.clone()),
             u64::try_from(big_len).unwrap(),
+            lunix_s3::UploadBound::Standard,
         )
         .await
         .expect("multipart");
@@ -311,15 +312,41 @@ async fn method_set(e: &Env, bucket: &str, label: &str) {
     let fk = be.volume_key(&segment_rel(3)).expect("key");
     made.push(fk.clone());
     assert_eq!(
-        be.put_large(&fk, LargeBody::File(path), u64::try_from(big_len).unwrap())
-            .await
-            .expect("from file"),
+        be.put_large(
+            &fk,
+            LargeBody::File(path),
+            u64::try_from(big_len).unwrap(),
+            lunix_s3::UploadBound::Standard
+        )
+        .await
+        .expect("from file"),
         Created::Created
     );
     assert_eq!(
         be.head(&fk).await.expect("head").size,
         u64::try_from(big_len).unwrap()
     );
+
+    // A run above the Standard bound, under the Multipart one.
+    let run_len = 40usize << 20;
+    let run = Bytes::from(pattern(run_len));
+    let n = u64::try_from(run_len).unwrap();
+    let rk = be.volume_key(&segment_rel(4)).expect("key");
+    made.push(rk.clone());
+    assert_eq!(
+        be.put_large(
+            &rk,
+            LargeBody::Bytes(run.clone()),
+            n,
+            lunix_s3::UploadBound::Multipart
+        )
+        .await
+        .expect("multipart above the standard bound"),
+        Created::Created
+    );
+    assert_eq!(be.head(&rk).await.expect("head").size, n);
+    assert!(be.get(&rk, n).await.expect("get").body == run, "differs");
+    println!("minio[{label}]: 40 MiB multipart ok");
 
     clean(&be, &made).await;
     println!("minio[{label}]: method set ok; {}", be.stats().summary());

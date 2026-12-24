@@ -8,6 +8,7 @@ use bytes::Bytes;
 use lunix_format::paths;
 use lunix_format::{CommitSeq, Epoch, ObjId};
 use lunix_iface::{Error, Result};
+use lunix_s3::UploadBound;
 
 /// A bucket object the publisher uploads from a local sealed file.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, PartialOrd, Ord)]
@@ -35,6 +36,16 @@ impl ObjRef {
             Self::Evidence(p) => {
                 paths::gc_pass(p).map_err(|_| Error::invalid("gc pass numbers start at 1"))
             }
+        }
+    }
+
+    /// The size bound of an upload of this object, the one place that decides
+    /// it. Index merges and map packs have no size bound; everything else
+    /// stays within the bound the remote grace floor is built on.
+    pub fn upload_bound(self) -> UploadBound {
+        match self {
+            Self::MapPack(_) | Self::IndexRun(_) => UploadBound::Multipart,
+            Self::Segment(_) | Self::Evidence(_) => UploadBound::Standard,
         }
     }
 

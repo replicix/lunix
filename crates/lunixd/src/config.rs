@@ -51,7 +51,7 @@
 //! | `gc_index_cross_check` | `false` | compare every batched index answer with `get` for the same id and fail the mark on a difference (`index_mismatch` in `lunix gc --status`); costs one `get` per id of the batch; for measurement runs and tests |
 //! | `gc_pressure_rate_factor` | 4 | the compaction rate's multiple while writes are slowed (the budget is always 4 times, the grace the floor); 1 ..= 64 |
 //! | `s3_threads` | 4 | worker threads of the bucket runtime (`lunixd-s3`), built at the first backend use; 1 ..= 64 |
-//! | `gc_remote_grace_ms` | 240000 | backend volumes: the one grace of the tier's delete marks and of the remote half of GC (an object that may be in the bucket waits `max(gc_grace, this)`); at least 72000 (the data client's longest PUT of a 32 MiB object plus the default clock-skew allowance; an attach refuses a grace below the floor of the client it built) |
+//! | `gc_remote_grace_ms` | 240000 | backend volumes: the one grace of the tier's delete marks and of the remote half of GC (an object that may be in the bucket waits `max(gc_grace, this)`); at least 72000 (the data client's PUT of a 32 MiB object plus the default clock-skew allowance; an attach refuses a grace below the floor of the client it built) |
 //! | `gc_remote_scan_ms` | 604800000 | backend volumes: the longest age of the last full bucket scan before the driver scans again; above 0 |
 //! | `gc_remote_get_rate` | `"gc_rate"` | backend volumes: the bytes per second compaction may GET from the bucket; `"gc_rate"` follows the volume's `gc_rate`, an integer above 0 is explicit |
 //! | `detach_publish_timeout_ms` | 120000 | the bound of a detach's publish drain (M16) |
@@ -245,10 +245,12 @@ const fn segment_worst_bytes(target: u64) -> u64 {
         + SEGMENT_SLACK_BYTES
 }
 
-/// The largest object this host PUTs, the figure the grace floor is built on:
-/// the client's own upload bound (one constant, so the floor and the bound
-/// cannot drift), which [`SEGMENT_WORST_BYTES`] must stay under (checked at
-/// compile time); packs, runs and commits are smaller.
+/// The size the grace floor is built on: the client's bound of a
+/// [`lunix_s3::UploadBound::Standard`] upload (one constant, so the floor and
+/// the bound cannot drift), which [`SEGMENT_WORST_BYTES`] must stay under
+/// (checked at compile time); commits are smaller. Index runs and map packs
+/// can be larger: the collector waits [`gc_remote_upload_floor`] of each one's
+/// size for them.
 pub use lunix_s3::MAX_PUT_BYTES;
 
 const _: () = assert!(
@@ -257,7 +259,7 @@ const _: () = assert!(
 );
 
 /// The least `gc_remote_grace_ms` of a default backend volume: the data client's
-/// longest PUT (30 s call cap plus [`MAX_PUT_BYTES`] at the client's 1 MiB/s
+/// PUT of [`MAX_PUT_BYTES`] (30 s call cap plus the bytes at the client's 1 MiB/s
 /// minimum rate, 32 s) plus the default clock-skew allowance (10 s). An object a
 /// PUT of this host may still be putting must have landed or failed before the
 /// grace ends, and the lease's clock may differ from the bucket's by the
@@ -270,9 +272,20 @@ pub const GC_REMOTE_GRACE_FLOOR: Duration = Duration::from_secs(72);
 /// upload has one deadline for the whole upload, so the body size is the whole
 /// object) plus the allowance. The attach checks the configured grace against
 /// it with the config of the client it built (review m16ifix S9, kfix 9, kfix2
-/// S2); with the defaults it is [`GC_REMOTE_GRACE_FLOOR`].
+/// S2); with the defaults it is [`GC_REMOTE_GRACE_FLOOR`]. Index runs and map
+/// packs may be larger: the collector adds [`gc_remote_upload_floor`] per object.
 pub fn gc_remote_grace_floor(cfg: &lunix_s3::BackendConfig, skew_allowance: Duration) -> Duration {
-    lunix_s3::call_span(cfg, MAX_PUT_BYTES).saturating_add(skew_allowance)
+    gc_remote_upload_floor(cfg, skew_allowance, MAX_PUT_BYTES)
+}
+
+/// The longest an upload of `bytes` through a client of `cfg` may still land,
+/// plus the clock allowance: what an object of that size waits at least.
+pub fn gc_remote_upload_floor(
+    cfg: &lunix_s3::BackendConfig,
+    skew_allowance: Duration,
+    bytes: u64,
+) -> Duration {
+    lunix_s3::call_span(cfg, bytes).saturating_add(skew_allowance)
 }
 
 /// The one rule of the remote grace: `grace` must reach `floor`. The config

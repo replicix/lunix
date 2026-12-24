@@ -750,6 +750,14 @@ impl RemoteHalf for SwitchHalf {
         }
     }
 
+    /// Unarmed: no figure is known, no run or pack is past its grace.
+    fn upload_floor(&self, bytes: u64) -> Duration {
+        match self.current() {
+            Some(a) => a.set.half.upload_floor(bytes),
+            None => Duration::MAX,
+        }
+    }
+
     fn stats(&self) -> RemoteStats {
         let mut s = match self.current() {
             Some(a) => a.set.half.stats(),

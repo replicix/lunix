@@ -1612,7 +1612,7 @@ fn the_remote_grace_is_checked_against_the_volumes_skew_allowance() {
 }
 
 /// Kfix2 SHOULD 2: the floor uses the config of the data client the attach
-/// built, and covers the longest PUT of this host (`MAX_PUT_BYTES` at the
+/// built, and covers a PUT of the standard bound (`MAX_PUT_BYTES` at the
 /// client's minimum rate), not only the call cap: a grace of cap plus
 /// allowance plus a second is refused, the floor itself attaches, and a slower
 /// minimum rate raises the floor.

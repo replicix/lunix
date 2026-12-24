@@ -19,7 +19,7 @@ use tokio::io::AsyncReadExt;
 use tokio::runtime::Handle;
 use tokio::time::Instant;
 
-use crate::backend::{AsyncBackend, MAX_PUT_BYTES};
+use crate::backend::{AsyncBackend, UploadBound, MAX_PUT_BYTES};
 use crate::error::{is_transient, map_store_error, timed_out, transient};
 use crate::exec::Pool;
 use crate::types::{Created, Lane, LargeBody, ObjectKey};
@@ -146,17 +146,21 @@ impl AsyncBackend {
         key: &ObjectKey,
         body: LargeBody,
         len: u64,
+        bound: UploadBound,
     ) -> Result<Created> {
         let cfg = &self.core.cfg;
-        // Both branches: the grace floor assumes no upload outlives
-        // `call_span(cfg, MAX_PUT_BYTES)`, and the whole-upload deadline below
-        // is `call_span(cfg, len)`.
-        if len > MAX_PUT_BYTES {
+        // Both branches: the grace of an object assumes its upload does not
+        // outlive `call_span(cfg, len)` (the whole-upload deadline below), and
+        // the floor for everything `Standard` assumes `len <= MAX_PUT_BYTES`.
+        // Under `Multipart` the bound also keeps `send_parts` within the
+        // provider's part limit: ceil(len / part_size) <= MAX_MULTIPART_PARTS.
+        if len > bound.max_len(cfg) {
             return Err(Error::Invalid {
                 why: "body above the largest upload of this client",
             });
         }
-        if len <= cfg.multipart_threshold {
+        // A single PUT never exceeds MAX_PUT_BYTES, whatever the threshold.
+        if len <= cfg.multipart_threshold.min(MAX_PUT_BYTES) {
             let mut src = Source::open(&body, len).await?;
             let bytes = src.take(0, len).await?;
             return self.put_create(key, bytes, Lane::Bulk).await;

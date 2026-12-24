@@ -429,6 +429,9 @@ impl RemoteHalf for ParkHalf {
     fn repair_floor(&self) -> std::time::Duration {
         self.inner.repair_floor()
     }
+    fn upload_floor(&self, bytes: u64) -> std::time::Duration {
+        self.inner.upload_floor(bytes)
+    }
     fn stats(&self) -> RemoteStats {
         let mut s = self.inner.stats();
         s.heads_closed = s.heads_closed.saturating_add(self.heads_closed);
@@ -1368,6 +1371,9 @@ impl RemoteHalf for StatsHalf {
     fn repair_floor(&self) -> std::time::Duration {
         self.inner.repair_floor()
     }
+    fn upload_floor(&self, bytes: u64) -> std::time::Duration {
+        self.inner.upload_floor(bytes)
+    }
     fn stats(&self) -> RemoteStats {
         self.stats
     }
@@ -1667,6 +1673,35 @@ fn arming_writes_an_audit_event_with_the_epoch() {
         .collect();
     assert_eq!(done.len(), 1, "{done:?}");
     assert_eq!(done[0].1["epoch"], a.lease_epoch);
+}
+
+/// M17 c19: the armed half's figure for a run or pack is the call span of the
+/// data client this attach built, for that size, plus the lease's allowance.
+#[test]
+fn the_half_waits_the_upload_span_of_the_built_client() {
+    let w = world("c19-span", 0);
+    // Read before the attach takes the volume lock.
+    let skew = request(&w, LeaseMode::Reclaim).lease.config.skew_allowance;
+    let a = attach_backend(request(&w, LeaseMode::Reclaim)).expect("the attach");
+    let half = wait_armed(&a);
+    wait_adopted(&a, &half);
+    let cfg = a
+        .stack
+        .remote
+        .as_ref()
+        .expect("remote")
+        .data()
+        .asynch()
+        .config()
+        .clone();
+    let big = 1u64 << 30;
+    let want = lunix_s3::call_span(&cfg, big) + skew;
+    assert!(
+        want > crate::config::GC_REMOTE_GRACE_FLOOR * 4,
+        "state exists: {want:?}"
+    );
+    use lunix_gc::remote::ports::RemoteHalf as _;
+    assert_eq!(half.upload_floor(big), want);
 }
 
 /// A scan on request, failing the test instead of hanging it when the driver

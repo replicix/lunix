@@ -8,7 +8,7 @@
 use bytes::Bytes;
 use lunix_format::CommitSeq;
 use lunix_iface::{ErrorKind, Result};
-use lunix_s3::{Backend, Created, Lane, LargeBody};
+use lunix_s3::{Backend, Created, Lane, LargeBody, MAX_PUT_BYTES};
 
 use super::deps::{Local, ObjRef};
 use lunix_format::paths as chain_paths;
@@ -35,8 +35,10 @@ impl Net {
         Self { backend }
     }
 
+    /// The largest body sent as one create-only PUT.
     fn threshold(&self) -> u64 {
-        self.backend.asynch().config().multipart_threshold
+        let t = self.backend.asynch().config().multipart_threshold;
+        t.min(MAX_PUT_BYTES)
     }
 
     /// True when the object goes through `put_large` (not create-only: the
@@ -63,8 +65,14 @@ impl Net {
             Local::Bytes(b) if len <= self.threshold() => {
                 self.backend.put_create(&key, b, Lane::Bulk)
             }
-            Local::Bytes(b) => self.backend.put_large(&key, LargeBody::Bytes(b), len),
-            Local::File { path, len } => self.backend.put_large(&key, LargeBody::File(path), len),
+            Local::Bytes(b) => {
+                self.backend
+                    .put_large(&key, LargeBody::Bytes(b), len, obj.upload_bound())
+            }
+            Local::File { path, len } => {
+                self.backend
+                    .put_large(&key, LargeBody::File(path), len, obj.upload_bound())
+            }
         }
     }
 
