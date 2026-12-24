@@ -1008,6 +1008,18 @@ pub fn half_with_config(
     floor: ObjId,
     config: RemoteConfig,
 ) -> RemoteGc {
+    let upload = Arc::new(|_| Duration::ZERO);
+    half_with_upload(fake, confirmed_at, floor, config, upload)
+}
+
+/// As [`half_with_config`], with the grace an upload of a given size asks for.
+pub fn half_with_upload(
+    fake: &Arc<Fake>,
+    confirmed_at: Duration,
+    floor: ObjId,
+    config: RemoteConfig,
+    upload_floor: Arc<dyn Fn(u64) -> Duration + Send + Sync>,
+) -> RemoteGc {
     // The proof comes from an index at the token's scope, as `build_half`
     // takes it.
     let proof_index = lunix_testkit::MemIndex::new(fake.store.mem_ids());
@@ -1026,6 +1038,7 @@ pub fn half_with_config(
         source: fake.clone(),
         repair: Some(fake.clone()),
         repair_floor: REPAIR_FLOOR,
+        upload_floor,
     })
 }
 

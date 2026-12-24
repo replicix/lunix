@@ -658,7 +658,12 @@ fn repair_has_no_default_body() {
         .expect("the trait is in lunix-gc");
     let body = &src[start..];
     let body = &body[..body.find("\n}\n").expect("the trait ends")];
-    for name in ["fn repair(", "fn head_object(", "fn repair_floor("] {
+    for name in [
+        "fn repair(",
+        "fn head_object(",
+        "fn repair_floor(",
+        "fn upload_floor(",
+    ] {
         let at = body
             .find(name)
             .unwrap_or_else(|| panic!("{name} is declared"));

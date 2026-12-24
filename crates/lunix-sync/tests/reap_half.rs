@@ -868,6 +868,7 @@ fn wiring(rig: &ReapRig) -> (HalfWiring, Arc<RecTier>, Arc<Reaper>) {
         source: Arc::new(SourceWorker::start(tier.clone()).expect("source")),
         repair: None,
         repair_floor: Duration::ZERO,
+        upload_floor: Arc::new(|_| Duration::ZERO),
     };
     (w, tier, reaper)
 }

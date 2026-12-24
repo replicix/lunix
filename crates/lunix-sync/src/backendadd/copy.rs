@@ -54,7 +54,7 @@ use lunix_format::{CommitSeq, PackId, RunId, SegId};
 use lunix_iface::crypto::CommitCodec;
 use lunix_iface::store::CommitStore;
 use lunix_iface::Error;
-use lunix_s3::{Backend, Created, Lane, LargeBody, ObjectKey, ReadClass};
+use lunix_s3::{is_stopped, Backend, Created, Lane, LargeBody, ObjectKey, ReadClass};
 
 use super::error::AddError;
 use super::points::AddPoints;
@@ -373,7 +373,8 @@ pub(crate) struct RoundEnv<'a> {
     pub(crate) data: &'a Backend,
     pub(crate) local: &'a dyn LocalObjects,
     pub(crate) points: &'a dyn AddPoints,
-    /// True once the lease is fenced: polled before every object.
+    /// True once the round must stop (the lease fenced, or the caller's other
+    /// limit): polled before every object and during a large upload.
     pub(crate) fenced: &'a (dyn Fn() -> bool + Sync),
 }
 
@@ -537,7 +538,7 @@ impl Copier {
             used: Mutex::new(0),
             room: Condvar::new(),
         };
-        let threshold = cfg.multipart_threshold;
+        let threshold = cfg.multipart_threshold.min(lunix_s3::MAX_PUT_BYTES);
         let queue = Mutex::new(VecDeque::from(items));
         let finished: Mutex<Vec<(ObjRef, Done)>> = Mutex::new(Vec::new());
         let first_error: Mutex<Option<AddError>> = Mutex::new(None);
@@ -548,6 +549,13 @@ impl Copier {
         std::thread::scope(|s| {
             for _ in 0..workers {
                 s.spawn(|| loop {
+                    // A large upload also ends when another worker's object
+                    // failed, not only with the round's own condition.
+                    let halt = || stop.load(Ordering::SeqCst) || (env.fenced)();
+                    let worker = RoundEnv {
+                        fenced: &halt,
+                        ..*env
+                    };
                     if stop.load(Ordering::SeqCst) {
                         return;
                     }
@@ -559,12 +567,19 @@ impl Copier {
                     let Some(item) = lock(&queue).pop_front() else {
                         return;
                     };
-                    match one(env, &budget, threshold, item) {
+                    match one(&worker, &budget, threshold, item) {
                         Ok(done) => {
                             if let Done::Uploaded(n) = &done {
                                 uploaded.fetch_add(*n, Ordering::SeqCst);
                             }
                             lock(&finished).push((item.obj, done));
+                        }
+                        // The stop check ended an upload: the round's own
+                        // condition, or an error that is returned first.
+                        Err(AddError::Store(e)) if is_stopped(&e) => {
+                            fenced.store(true, Ordering::SeqCst);
+                            stop.store(true, Ordering::SeqCst);
+                            return;
                         }
                         Err(e) => {
                             let mut slot = lock(&first_error);
@@ -687,8 +702,20 @@ fn put_or_prove(
     }
     let created = match local {
         Local::Bytes(b) if len <= threshold => env.data.put_create(key, b, Lane::Bulk),
-        Local::Bytes(b) => env.data.put_large(key, LargeBody::Bytes(b), len),
-        Local::File { path, .. } => env.data.put_large(key, LargeBody::File(path), len),
+        Local::Bytes(b) => env.data.put_large(
+            key,
+            LargeBody::Bytes(b),
+            len,
+            obj.upload_bound(),
+            env.fenced,
+        ),
+        Local::File { path, .. } => env.data.put_large(
+            key,
+            LargeBody::File(path),
+            len,
+            obj.upload_bound(),
+            env.fenced,
+        ),
     }
     .map_err(AddError::Store)?;
     match created {
@@ -708,7 +735,170 @@ fn put_or_prove(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::mpsc;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    use bytes::Bytes;
+    use lunix_format::ids::VolumeUuid;
+    use lunix_s3::BackendConfig;
+    use lunix_s3fault::{Bucket, Calls, Fault, FaultyStore, OpKind, Select};
+
     use super::*;
+    use crate::backendadd::NoPoints;
+
+    const BIG: usize = 40 << 20;
+
+    /// One small segment and one index run above the multipart threshold.
+    struct TwoObjects;
+
+    impl TwoObjects {
+        fn seg() -> ObjRef {
+            ObjRef::Segment(lunix_format::ObjId::from_raw(2).expect("id"))
+        }
+
+        fn run() -> ObjRef {
+            ObjRef::IndexRun(lunix_format::ObjId::from_raw(3).expect("id"))
+        }
+
+        fn live() -> BTreeSet<ObjRef> {
+            [Self::seg(), Self::run()].into_iter().collect()
+        }
+    }
+
+    impl LocalObjects for TwoObjects {
+        fn len(&self, obj: ObjRef) -> Result<u64, Error> {
+            Ok(self.open(obj)?.len())
+        }
+
+        fn open(&self, obj: ObjRef) -> Result<Local, Error> {
+            let n = if obj == Self::run() { BIG } else { 4096 };
+            Ok(Local::Bytes(Bytes::from(vec![7u8; n])))
+        }
+    }
+
+    struct Two {
+        rt: tokio::runtime::Runtime,
+        bucket: Arc<Bucket>,
+        store: Arc<FaultyStore>,
+        data: Backend,
+    }
+
+    impl Two {
+        /// The run's parts hang.
+        fn new() -> Self {
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .expect("runtime");
+            let bucket = Bucket::new();
+            let store = bucket.handle("daemon");
+            let cfg = BackendConfig {
+                request_timeout: Duration::from_secs(60),
+                // Both objects are read at once.
+                upload_inflight_max: 256 << 20,
+                ..BackendConfig::default()
+            };
+            let data = Backend::from_store("t", "test", store.clone(), rt.handle().clone(), cfg)
+                .expect("backend")
+                .for_volume(&VolumeUuid([7; 16]));
+            store.script(
+                Select::Kind(OpKind::MultipartPart),
+                &key_of(TwoObjects::run()).expect("key"),
+                Calls::Every,
+                Fault::Hold,
+            );
+            Self {
+                rt,
+                bucket,
+                store,
+                data,
+            }
+        }
+
+        /// One round, which must end while the parts still hang.
+        fn round(
+            &self,
+            halt: impl Fn() -> bool + Send + Sync + 'static,
+        ) -> Result<RoundReport, AddError> {
+            let data = self.data.clone();
+            let (done, got) = mpsc::channel();
+            std::thread::spawn(move || {
+                let env = RoundEnv {
+                    data: &data,
+                    local: &TwoObjects,
+                    points: &NoPoints,
+                    fenced: &halt,
+                };
+                let report =
+                    Copier::default().round(&env, &LiveSet::default(), &TwoObjects::live());
+                done.send(report).expect("the test waits");
+            });
+            got.recv_timeout(Duration::from_secs(10))
+                .expect("the round ends")
+        }
+
+        fn assert_aborted(&self) {
+            let key = key_of(TwoObjects::run()).expect("key");
+            assert_eq!(self.store.calls(OpKind::MultipartCreate, &key), 1);
+            let start = Instant::now();
+            while !self.bucket.open_uploads().is_empty() {
+                assert!(start.elapsed() < Duration::from_secs(5), "aborted");
+                self.rt
+                    .block_on(tokio::time::sleep(Duration::from_millis(5)));
+            }
+        }
+    }
+
+    #[test]
+    fn a_workers_error_ends_the_other_workers_large_upload() {
+        let t = Two::new();
+        let seg = key_of(TwoObjects::seg()).expect("key");
+        // Held until the large upload is under way.
+        t.store
+            .script(Select::Kind(OpKind::Head), &seg, Calls::Every, Fault::Hold);
+        t.store.script(
+            Select::Kind(OpKind::Put),
+            &seg,
+            Calls::Every,
+            Fault::Status(403),
+        );
+        let (bucket, key) = (t.bucket.clone(), seg);
+        let release = std::thread::spawn(move || {
+            let start = Instant::now();
+            loop {
+                let held = bucket.held().into_iter().find(|op| op.key.contains(&key));
+                match held {
+                    Some(op) if !bucket.open_uploads().is_empty() => {
+                        assert!(bucket.release(op.id), "parked");
+                        return;
+                    }
+                    _ => {}
+                }
+                assert!(start.elapsed() < Duration::from_secs(5), "under way");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        });
+        let err = t.round(|| false).expect_err("the segment is refused");
+        release.join().expect("released");
+        assert!(
+            matches!(&err, AddError::Store(e) if !is_stopped(e)),
+            "{err:?}"
+        );
+        t.assert_aborted();
+    }
+
+    #[test]
+    fn the_rounds_own_limit_ends_a_hanging_large_upload() {
+        let t = Two::new();
+        let bucket = t.bucket.clone();
+        let report = t
+            .round(move || !bucket.open_uploads().is_empty())
+            .expect("no error");
+        assert_eq!(report.end, RoundEnd::Fenced);
+        t.assert_aborted();
+    }
 
     #[test]
     fn first_missing_names_the_least_object_not_on_the_bucket() {

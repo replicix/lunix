@@ -574,6 +574,9 @@ pub struct HalfWiring {
     /// The remote grace floor, from the one shared function of the daemon
     /// (`gc_remote_grace_floor`): the least wait before a repair sends.
     pub repair_floor: Duration,
+    /// The grace an upload of a given size asks for, from the daemon
+    /// (`gc_remote_upload_floor`) over the client it built.
+    pub upload_floor: Arc<dyn Fn(u64) -> Duration + Send + Sync>,
 }
 
 /// Builds the remote half. It **checks** that the index dedups at exactly
@@ -607,6 +610,7 @@ pub fn build_half(
         source: w.source,
         repair: w.repair,
         repair_floor: w.repair_floor,
+        upload_floor: w.upload_floor,
     }))
 }
 

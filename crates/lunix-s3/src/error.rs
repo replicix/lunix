@@ -63,6 +63,19 @@ pub fn is_transient(err: &Error) -> bool {
     failure(err).is_some_and(S3Failure::transient)
 }
 
+/// Why of the refusal an upload answers when its caller's stop check fired.
+const STOPPED: &str = "the upload was stopped by its caller";
+
+pub(crate) fn stopped() -> Error {
+    Error::Refused { why: STOPPED }
+}
+
+/// Whether `err` is the answer of an upload whose stop check fired. Not a
+/// failure of the store; the object may or may not have landed.
+pub fn is_stopped(err: &Error) -> bool {
+    matches!(err, Error::Refused { why } if *why == STOPPED)
+}
+
 /// The [`S3Failure`] inside `err`, if it is one.
 pub fn failure(err: &Error) -> Option<&S3Failure> {
     match err {

@@ -1628,9 +1628,11 @@ pub fn attach_backend(mut p: BackendAttach) -> Result<BackendAttached, AttachBac
     // The one grace of the tier's marks and the half must outlast a PUT of this
     // host that may still land plus the volume's allowed clock difference. The
     // PUT's longest life is the deadline span the client this attach built
-    // gives the largest object this host PUTs (`MAX_PUT_BYTES`: the call cap
-    // plus the bytes at the minimum rate, one span for a whole multipart
-    // upload); the daemon's load check knows only the defaults (review
+    // gives a PUT of `MAX_PUT_BYTES` (the call cap plus the bytes at the
+    // minimum rate, one span for a whole multipart upload); a run or pack,
+    // which may be larger, waits its own span on top of this floor (M17 c19,
+    // the half's `upload_floor`). The daemon's load check knows only the
+    // defaults (review
     // m16ifix S9, kfix 9 and 10, kfix2 S2).
     // The live add reaches no grace: the settings enter only here, and the
     // volume goes through this check at its next attach.

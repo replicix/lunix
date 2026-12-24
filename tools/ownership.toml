@@ -1861,6 +1861,10 @@ paths = [
   "crates/lunix-sync/tests/reap_real.rs",
   # run c18: the readahead join and the clones of a lookup
   "crates/lunix-cache/tests/readahead_join.rs",
+  # c19 (large index runs and map packs): lead grant
+  "crates/lunix-gc/src/remote/**",
+  "crates/lunix-sync/src/publish/**",
+  "crates/lunix-sync/tests/publish_*.rs",
 ]
 
 # M17 exit2: harness runs E-I (M17 design, section 4). Branch p2/exit2.

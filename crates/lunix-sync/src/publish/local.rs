@@ -7,7 +7,7 @@ use bytes::Bytes;
 use lunix_format::paths::local as lpath;
 use lunix_iface::{Error, Result};
 
-use super::deps::{Local, LocalObjects, ObjRef};
+use super::deps::{file_backed, Local, LocalObjects, ObjRef};
 
 /// Reads `segments/`, `map/`, `index/` and `gc/` of a volume directory.
 #[derive(Debug)]
@@ -57,7 +57,7 @@ impl LocalObjects for FsLocalObjects {
         let len = self.len(obj)?;
         // Anything the client sends in one request is read whole; larger
         // objects stay a file for the multipart path.
-        if len > (32 << 20) {
+        if file_backed(len) {
             return Ok(Local::File { path: p, len });
         }
         let b = std::fs::read(&p).map_err(|e| map_io(e, "local object"))?;

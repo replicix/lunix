@@ -300,7 +300,9 @@ impl Main {
                 if core.present.contains(&t.obj) || !core.inflight.insert(t.obj) {
                     continue;
                 }
-                core.inflight_bytes = core.inflight_bytes.saturating_add(t.len);
+                core.inflight_bytes = core
+                    .inflight_bytes
+                    .saturating_add(super::pool::dispatch_charge(t.len));
                 core.tasks.push_back(t);
             }
         }

@@ -115,7 +115,8 @@ fn expected(m: Method, s: Scenario) -> Out {
         (PutPlain, S409Then | S409x6) => Out::ExistsErr,
 
         (PutLarge, Plain | S409Then | S409x6 | S500Then | TimeoutThen) => Out::Created,
-        (PutLarge, S404) => Out::NotFound,
+        // A 404 of a complete is the upload gone, not the object or bucket.
+        (PutLarge, S404) => Out::Transient,
         (PutLarge, S412 | AppliedTimeout) => Out::Exists,
 
         (Get | GetRange | Head | List, _) => unreachable!("covered by the reads arms"),
@@ -272,8 +273,14 @@ async fn cell_with(m: Method, s: Scenario, cfg: BackendConfig) -> Out {
         Method::PutLarge => {
             let big = Bytes::from(pattern(LARGE));
             fold(
-                f.be.put_large(&key, LargeBody::Bytes(big), u64::try_from(LARGE).unwrap())
-                    .await,
+                f.be.put_large(
+                    &key,
+                    LargeBody::Bytes(big),
+                    u64::try_from(LARGE).unwrap(),
+                    lunix_s3::UploadBound::Standard,
+                    &|| false,
+                )
+                .await,
                 |c| match c {
                     Created::Created => Out::Created,
                     Created::Exists { .. } => Out::Exists,
@@ -693,8 +700,8 @@ async fn lands_later_then_retry_wins_and_the_late_write_is_harmless() {
 }
 
 /// The `put_large` row with the plain complete the client really sends: an
-/// object that is already there is overwritten, so a landed-then-lost
-/// complete ends in `Created` where the conditional one says `Exists`.
+/// object that is already there is overwritten, and a landed-then-lost
+/// complete is found by the look at the key.
 #[tokio::test(start_paused = true)]
 async fn put_large_row_with_the_plain_complete() {
     use Scenario::*;
@@ -710,8 +717,8 @@ async fn put_large_row_with_the_plain_complete() {
         AppliedTimeout,
     ] {
         let want = match s {
-            S404 => Out::NotFound,
-            S412 => Out::Exists,
+            S404 => Out::Transient,
+            S412 | AppliedTimeout => Out::Exists,
             _ => Out::Created,
         };
         let got = cell_with(Method::PutLarge, s, plain_cfg()).await;
@@ -745,9 +752,15 @@ async fn failed_part_aborts_the_upload_and_the_restart_completes() {
     );
     let (body, len) = big();
     let out =
-        f.be.put_large(&key, LargeBody::Bytes(body.clone()), len)
-            .await
-            .expect("restart completes");
+        f.be.put_large(
+            &key,
+            LargeBody::Bytes(body.clone()),
+            len,
+            lunix_s3::UploadBound::Standard,
+            &|| false,
+        )
+        .await
+        .expect("restart completes");
     assert_eq!(out, Created::Created);
     f.bucket.settle().await;
     let st = f.be.stats();
@@ -774,7 +787,16 @@ async fn dropping_put_large_aborts_the_upload() {
     );
     let (body, len) = big();
     let be = f.be.clone();
-    let task = tokio::spawn(async move { be.put_large(&key, LargeBody::Bytes(body), len).await });
+    let task = tokio::spawn(async move {
+        be.put_large(
+            &key,
+            LargeBody::Bytes(body),
+            len,
+            lunix_s3::UploadBound::Standard,
+            &|| false,
+        )
+        .await
+    });
     tokio::time::sleep(Duration::from_secs(1)).await;
     assert_eq!(
         f.bucket.open_uploads().len(),
@@ -886,7 +908,17 @@ async fn call_cap_bounds_a_held_complete() {
     let (body, len) = big();
     let cfgd = f.be.config();
     let limit = cfgd.call_cap + Duration::from_secs(len / cfgd.min_rate) + cfgd.backoff_max;
-    let (r, _) = within_cap(f.be.put_large(&key, LargeBody::Bytes(body), len), limit).await;
+    let (r, _) = within_cap(
+        f.be.put_large(
+            &key,
+            LargeBody::Bytes(body),
+            len,
+            lunix_s3::UploadBound::Standard,
+            &|| false,
+        ),
+        limit,
+    )
+    .await;
     assert!(is_transient(&r.expect_err("never completes")));
     assert!(f.be.stats().requests_of(ReqKind::MpAbort) >= 1);
 }
@@ -911,7 +943,17 @@ async fn a_held_abort_does_not_hang_the_call() {
     let (body, len) = big();
     let cfgd = f.be.config();
     let limit = cfgd.call_cap + Duration::from_secs(len / cfgd.min_rate) + 4 * cfgd.backoff_max;
-    let (r, _) = within_cap(f.be.put_large(&key, LargeBody::Bytes(body), len), limit).await;
+    let (r, _) = within_cap(
+        f.be.put_large(
+            &key,
+            LargeBody::Bytes(body),
+            len,
+            lunix_s3::UploadBound::Standard,
+            &|| false,
+        ),
+        limit,
+    )
+    .await;
     assert!(r.is_err());
 }
 

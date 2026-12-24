@@ -110,7 +110,8 @@ pub(crate) fn evidence_loop(sh: Arc<Shared>) {
                     }
                 };
                 let len = local.len();
-                match sh.net.put_object(permit, obj, local) {
+                let stop = || sh.denied(Class::Aux).is_some();
+                match sh.net.put_object(permit, obj, local, &stop) {
                     Ok(Created::Created) => {
                         sh.c.evidence_put.fetch_add(1, Ordering::SeqCst);
                     }
@@ -119,6 +120,8 @@ pub(crate) fn evidence_loop(sh: Arc<Shared>) {
                         sh.c.evidence_collided.fetch_add(1, Ordering::SeqCst);
                         tracing::warn!(pass, local = len, remote = size, "gc evidence collides with an object of the bucket: the pass floor was not seeded");
                     }
+                    // Stopped by the gate: the next permit says what now.
+                    Err(e) if lunix_s3::is_stopped(&e) => continue,
                     Err(e) => {
                         tracing::warn!(pass, error = %e, "gc evidence was not uploaded; retrying");
                         sh.backoff(0);

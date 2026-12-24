@@ -70,6 +70,8 @@ async fn a_body_above_the_bound_is_refused_on_every_lane_before_any_request() {
             &key(&f.be, 6),
             LargeBody::Bytes(big.clone()),
             u64::try_from(big.len()).expect("fits"),
+            lunix_s3::UploadBound::Standard,
+            &|| false,
         )
         .await,
         "put_large below the raised threshold",

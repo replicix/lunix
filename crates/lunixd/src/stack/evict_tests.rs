@@ -894,6 +894,9 @@ impl lunix_gc::remote::ports::RemoteHalf for CountHalf {
     fn repair_floor(&self) -> std::time::Duration {
         self.inner.repair_floor()
     }
+    fn upload_floor(&self, bytes: u64) -> std::time::Duration {
+        self.inner.upload_floor(bytes)
+    }
     fn stats(&self) -> lunix_gc::remote::ports::RemoteStats {
         self.inner.stats()
     }
