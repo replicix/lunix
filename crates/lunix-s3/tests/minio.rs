@@ -281,6 +281,7 @@ async fn method_set(e: &Env, bucket: &str, label: &str) {
             LargeBody::Bytes(big.clone()),
             u64::try_from(big_len).unwrap(),
             lunix_s3::UploadBound::Standard,
+            &|| false,
         )
         .await
         .expect("multipart");
@@ -316,7 +317,8 @@ async fn method_set(e: &Env, bucket: &str, label: &str) {
             &fk,
             LargeBody::File(path),
             u64::try_from(big_len).unwrap(),
-            lunix_s3::UploadBound::Standard
+            lunix_s3::UploadBound::Standard,
+            &|| false
         )
         .await
         .expect("from file"),
@@ -338,7 +340,8 @@ async fn method_set(e: &Env, bucket: &str, label: &str) {
             &rk,
             LargeBody::Bytes(run.clone()),
             n,
-            lunix_s3::UploadBound::Multipart
+            lunix_s3::UploadBound::Multipart,
+            &|| false
         )
         .await
         .expect("multipart above the standard bound"),

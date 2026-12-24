@@ -277,6 +277,7 @@ async fn cell_with(m: Method, s: Scenario, cfg: BackendConfig) -> Out {
                     LargeBody::Bytes(big),
                     u64::try_from(LARGE).unwrap(),
                     lunix_s3::UploadBound::Standard,
+                    &|| false,
                 )
                 .await,
                 |c| match c {
@@ -755,6 +756,7 @@ async fn failed_part_aborts_the_upload_and_the_restart_completes() {
             LargeBody::Bytes(body.clone()),
             len,
             lunix_s3::UploadBound::Standard,
+            &|| false,
         )
         .await
         .expect("restart completes");
@@ -790,6 +792,7 @@ async fn dropping_put_large_aborts_the_upload() {
             LargeBody::Bytes(body),
             len,
             lunix_s3::UploadBound::Standard,
+            &|| false,
         )
         .await
     });
@@ -910,6 +913,7 @@ async fn call_cap_bounds_a_held_complete() {
             LargeBody::Bytes(body),
             len,
             lunix_s3::UploadBound::Standard,
+            &|| false,
         ),
         limit,
     )
@@ -944,6 +948,7 @@ async fn a_held_abort_does_not_hang_the_call() {
             LargeBody::Bytes(body),
             len,
             lunix_s3::UploadBound::Standard,
+            &|| false,
         ),
         limit,
     )

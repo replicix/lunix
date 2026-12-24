@@ -1,0 +1,245 @@
+//! M17 c20: a large upload stops when its publisher does, does not block the
+//! other uploads, and is not sent twice without need.
+
+mod chain_common;
+mod lease_common;
+mod publish_common;
+
+use std::time::{Duration, Instant};
+
+use lunix_format::commit::Commit;
+use lunix_format::{CommitSeq, CryptoMode};
+use lunix_s3::{Backend, BackendConfig};
+use lunix_s3fault::{Calls, Fault, Latency, OpKind, Select};
+use lunix_sync::publish::{Drained, ObjRef, PublishState};
+use publish_common::*;
+
+const BIG: usize = 48 << 20;
+/// Longest a shutdown or a stop may take; a hanging upload left to itself
+/// lives for tens of seconds.
+const PROMPT: Duration = Duration::from_secs(5);
+
+/// The default config of these tests, but parts that hang stay hanging.
+fn cfg() -> BackendConfig {
+    BackendConfig {
+        request_timeout: Duration::from_secs(60),
+        ..chain_common::fast_config()
+    }
+}
+
+fn with_config(w: &mut World, cfg: BackendConfig) {
+    w.host.backend = Backend::from_store(
+        "chain",
+        chain_common::PREFIX,
+        w.host.handle.clone(),
+        w.rig.env.rt.handle().clone(),
+        cfg,
+    )
+    .expect("backend")
+    .for_volume(&chain_common::volume_uuid());
+}
+
+fn full(w: &World, seq: u64) -> lunix_format::commit::Full {
+    let bytes = w.eng.local_get(seq).expect("local commit");
+    let Commit::Full(f) = w
+        .codec()
+        .open_commit(CommitSeq(seq), &bytes)
+        .expect("opens")
+    else {
+        panic!("seq {seq} is a FULL");
+    };
+    f
+}
+
+/// FULL 4 makes a run, FULL 5 names it; the run is made 48 MiB.
+fn big_run(cfg: BackendConfig) -> (World, ObjRef) {
+    let mut w = World::new(CryptoMode::Integrity, 16_384);
+    w.feed_as(1, Feed::default(), false);
+    w.feed_as(1, Feed::default(), false);
+    let run = ObjRef::IndexRun(w.manifest.lock().expect("manifest")[0]);
+    w.objs.put(run, vec![0x5a; BIG]);
+    with_config(&mut w, cfg);
+    (w, run)
+}
+
+fn key_of(obj: ObjRef) -> String {
+    obj.key().expect("key")
+}
+
+fn on_bucket(w: &World, obj: ObjRef) -> bool {
+    let be = &w.rig.env.backend;
+    let key = be.volume_key(&key_of(obj)).expect("key");
+    be.head(&key).is_ok()
+}
+
+fn wait(what: &str, f: impl Fn() -> bool) {
+    let start = Instant::now();
+    while !f() {
+        assert!(start.elapsed() < PROMPT, "not within {PROMPT:?}: {what}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn hang_parts_of(w: &World, obj: ObjRef) {
+    w.host.handle.script(
+        Select::Kind(OpKind::MultipartPart),
+        &key_of(obj),
+        Calls::Every,
+        Fault::Hold,
+    );
+}
+
+/// The publisher drains a short way into the hang (a detach whose bound has
+/// passed) and is shut down: every thread ends, so its clones of the local
+/// volume go with it.
+#[test]
+fn shutdown_during_a_hanging_large_upload_returns_promptly_and_aborts_it() {
+    let (mut w, run) = big_run(cfg());
+    hang_parts_of(&w, run);
+    w.open();
+    w.begin(3).expect("begin");
+    wait("the upload opens", || {
+        !w.rig.env.bucket.open_uploads().is_empty()
+    });
+    assert!(matches!(
+        w.publisher()
+            .drain(CommitSeq(5), Duration::ZERO)
+            .expect("drain"),
+        Drained::TimedOut { .. }
+    ));
+    let publisher = w.publisher.take().expect("opened");
+    let (done, joined) = std::sync::mpsc::channel();
+    let t = std::thread::spawn(move || {
+        publisher.shutdown();
+        done.send(()).expect("the test waits");
+    });
+    let t0 = Instant::now();
+    joined.recv_timeout(PROMPT).expect("shutdown returns");
+    println!("shutdown took {:?}", t0.elapsed());
+    t.join().expect("joins");
+    wait("the upload is aborted", || {
+        w.rig.env.bucket.open_uploads().is_empty()
+    });
+    assert!(!on_bucket(&w, run));
+}
+
+#[test]
+fn a_fence_ends_a_hanging_large_upload_and_aborts_it() {
+    let (mut w, run) = big_run(cfg());
+    hang_parts_of(&w, run);
+    w.open();
+    w.begin(3).expect("begin");
+    wait("the upload opens", || {
+        !w.rig.env.bucket.open_uploads().is_empty()
+    });
+    let t0 = Instant::now();
+    w.clock.advance(Duration::from_secs(1_000));
+    wait("the upload is aborted", || {
+        w.rig.env.bucket.open_uploads().is_empty()
+    });
+    println!("fence to abort took {:?}", t0.elapsed());
+    w.wait_state("fenced", |s| *s == PublishState::Fenced);
+    assert!(!on_bucket(&w, run));
+}
+
+/// The client's own restarts end with the call cap (600 ms here, against a
+/// deadline of 48 s); the publisher then looks first and sends again.
+#[test]
+fn an_outage_returns_to_the_publisher_which_heads_and_sends_again() {
+    let (mut w, run) = big_run(chain_common::fast_config());
+    w.host.handle.script(
+        Select::Kind(OpKind::MultipartPart),
+        &key_of(run),
+        Calls::Every,
+        Fault::Status(500),
+    );
+    w.open();
+    w.begin(3).expect("begin");
+    let key = key_of(run);
+    wait("a second HEAD of the run", || {
+        w.host.handle.calls(OpKind::Head, &key) >= 2
+    });
+    w.host.handle.clear();
+    assert_eq!(w.drain(5).expect("drain"), Drained::Done);
+    assert!(on_bucket(&w, run));
+}
+
+/// The complete lands, but its answer comes after the attempt's limit.
+#[test]
+fn a_complete_that_answers_too_late_is_not_sent_again() {
+    let cfg = BackendConfig {
+        // Above the attempt limit: a restart inside the client would still
+        // be allowed when the complete gives up.
+        call_cap: Duration::from_secs(5),
+        request_timeout: Duration::from_secs(1),
+        ..chain_common::fast_config()
+    };
+    let (mut w, run) = big_run(cfg);
+    let key = key_of(run);
+    // The HEAD is slow enough to answer after the complete has landed.
+    for (op, ms) in [(OpKind::MultipartComplete, 1_500), (OpKind::Head, 800)] {
+        w.host.handle.script(
+            Select::Kind(op),
+            &key,
+            Calls::Every,
+            Fault::Latency(Latency::Fixed(Duration::from_millis(ms))),
+        );
+    }
+    w.open();
+    w.begin(3).expect("begin");
+    assert_eq!(w.drain(5).expect("drain"), Drained::Done);
+    assert!(on_bucket(&w, run));
+    assert_eq!(w.host.handle.calls(OpKind::MultipartPart, &key), 3);
+    assert_eq!(w.host.handle.calls(OpKind::MultipartCreate, &key), 1);
+}
+
+/// While the run hangs, and a large pack of a later commit waits behind it,
+/// the segments of the later commits still go up, within the memory bound.
+#[test]
+fn small_uploads_go_on_while_a_large_one_hangs() {
+    let cfg = BackendConfig {
+        // The client's own byte cap is not what this test is about.
+        upload_inflight_max: 256 << 20,
+        // So that the run holds less in memory than it is long.
+        part_concurrency: 1,
+        ..cfg()
+    };
+    let (mut w, run) = big_run(cfg.clone());
+    w.feed_as(1, Feed::default(), false);
+    w.feed_as(1, Feed::default(), false);
+    let pack = ObjRef::MapPack(full(&w, 6).map_packs[0]);
+    w.objs.put(pack, vec![0x33; BIG]);
+    let segs: Vec<ObjRef> = (4..=7)
+        .map(|s| ObjRef::Segment(full(&w, s).new_segments[0]))
+        .collect();
+    hang_parts_of(&w, run);
+    w.open();
+    w.begin(3).expect("begin");
+    wait("every segment is uploaded", || {
+        segs.iter().all(|s| on_bucket(&w, *s))
+    });
+    assert!(
+        !on_bucket(&w, run),
+        "state exists: the run is still hanging"
+    );
+    // A negative: give a second large upload, were one allowed, time to start.
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(
+        w.host.handle.calls(OpKind::MultipartCreate, &key_of(pack)),
+        0,
+        "one large upload at a time"
+    );
+    let large = cfg.part_size * u64::try_from(cfg.part_concurrency).expect("fits");
+    let big = u64::try_from(BIG).expect("fits");
+    let held = w.publisher().status().reading_max;
+    assert!(
+        large < big,
+        "state exists: the run is longer than its charge"
+    );
+    assert!(held >= large, "state exists: the run was charged, {held}");
+    assert!(held < big && held <= w.budget + large, "{held}");
+    w.host.handle.clear();
+    w.host.handle.release_all();
+    assert_eq!(w.drain(7).expect("drain"), Drained::Done);
+    assert!(on_bucket(&w, run) && on_bucket(&w, pack));
+}

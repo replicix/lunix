@@ -787,14 +787,19 @@ impl AsyncBackend {
     /// Uploads `len` bytes (at most `bound` allows; more is `Invalid` before
     /// any request): one PUT up to `multipart_threshold` (and never above
     /// [`MAX_PUT_BYTES`]), multipart above. See `multipart.rs`.
+    ///
+    /// `stop` is polled while the upload runs and must not block on anything
+    /// held across a request. Once it is true the unfinished upload is aborted
+    /// and the answer is an error that [`is_stopped`](crate::is_stopped) knows.
     pub async fn put_large(
         &self,
         key: &ObjectKey,
         body: LargeBody,
         len: u64,
         bound: UploadBound,
+        stop: &(dyn Fn() -> bool + Sync),
     ) -> Result<Created> {
-        self.put_large_impl(key, body, len, bound).await
+        self.put_large_impl(key, body, len, bound, stop).await
     }
 }
 
@@ -957,7 +962,8 @@ impl Backend {
         body: LargeBody,
         len: u64,
         bound: UploadBound,
+        stop: &(dyn Fn() -> bool + Sync),
     ) -> Result<Created> {
-        self.block(self.inner.put_large(key, body, len, bound))
+        self.block(self.inner.put_large(key, body, len, bound, stop))
     }
 }

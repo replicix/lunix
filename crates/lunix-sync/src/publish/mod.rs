@@ -37,8 +37,12 @@
 //! | `Fencing` | wait | wait |
 //! | `Fenced` | stop everything | stop |
 //!
-//! No new call starts after the latch. A call already inside the client may
-//! finish and re-send for up to the client's `call_cap` (create-only, safe).
+//! No new call starts after the latch. A small call already inside the client
+//! may finish and re-send for up to the client's `call_cap`. A `put_large` may
+//! run for `call_span(len)` (hours for GiB), so it polls the same gate and
+//! stops when a permit would no longer be minted, when the publisher stops or
+//! its generation changes. Either way a late landing is safe: the names are
+//! create-only and their content never changes.
 //!
 //! # `AuthorityMoved`
 //!
@@ -489,9 +493,12 @@ pub(crate) struct Core {
     pub(crate) tasks: VecDeque<Task>,
     pub(crate) inflight: HashSet<ObjRef>,
     pub(crate) inflight_bytes: u64,
-    /// Bytes of the objects the workers hold in memory now: taken at pop time,
-    /// so resident bytes are at most the budget plus one object.
+    /// Bytes of the objects the workers hold in memory now, file-backed ones
+    /// apart: taken at pop time, at most the budget or one object.
     pub(crate) reading: u64,
+    /// What the one file-backed upload that runs can hold in memory (0: none
+    /// runs). Its own room, so a long upload does not block the others.
+    pub(crate) reading_file: u64,
     /// The repairs the collector asked for, by object (M17 A1). Scoped by the
     /// collector's generation and `gen`: a reset discards them all.
     pub(crate) repairs: BTreeMap<ObjRef, RepairEntry>,
@@ -595,6 +602,14 @@ pub(crate) enum Halt {
     Stopped,
     /// `Raced`: back to `Idle`, keep running.
     Idle,
+}
+
+/// Why no permit is minted.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Denied {
+    Halt(Halt),
+    /// The lease says not now.
+    Wait,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -723,29 +738,44 @@ impl Shared {
         }
     }
 
+    /// Why no permit of `class` would be minted now; `None` when one would.
+    /// Atomics and short locks only, none held across a request.
+    pub(crate) fn denied(&self, class: Class) -> Option<Denied> {
+        if let Some(h) = self.halted() {
+            return Some(Denied::Halt(h));
+        }
+        let st = self.state_u8();
+        let wait = match self.d.auth.fence() {
+            FenceState::Fenced => return Some(Denied::Halt(self.latch_fenced())),
+            FenceState::Fencing { .. } => true,
+            FenceState::Claiming => class == Class::Aux,
+            FenceState::Live => class == Class::Aux && st != S_LIVE,
+        };
+        if st == S_IDLE {
+            return Some(Denied::Halt(Halt::Idle));
+        }
+        wait.then_some(Denied::Wait)
+    }
+
     /// The gate: a permit for one call, or the reason to stop. Waits (on the
     /// clock) while the lease says not now.
     pub(crate) fn permit(&self, class: Class) -> std::result::Result<Permit, Halt> {
         loop {
-            if let Some(h) = self.halted() {
-                return Err(h);
+            match self.denied(class) {
+                None => {
+                    self.c.permits.fetch_add(1, Ordering::SeqCst);
+                    return Ok(Permit::mint());
+                }
+                Some(Denied::Halt(h)) => return Err(h),
+                Some(Denied::Wait) => self.nap(),
             }
-            let st = self.state_u8();
-            let wait = match self.d.auth.fence() {
-                FenceState::Fenced => return Err(self.latch_fenced()),
-                FenceState::Fencing { .. } => true,
-                FenceState::Claiming => class == Class::Aux,
-                FenceState::Live => class == Class::Aux && st != S_LIVE,
-            };
-            if st == S_IDLE {
-                return Err(Halt::Idle);
-            }
-            if !wait {
-                self.c.permits.fetch_add(1, Ordering::SeqCst);
-                return Ok(Permit::mint());
-            }
-            self.nap();
         }
+    }
+
+    /// True when a large upload of an object, started under the publisher
+    /// generation `gen`, must stop.
+    pub(crate) fn upload_must_stop(&self, gen: u64) -> bool {
+        lock(&self.core).gen != gen || self.denied(Class::Object).is_some()
     }
 
     /// Sleeps on the clock for at most [`WAIT_SLICE`] and at most `ttl / 10`.
@@ -1618,8 +1648,9 @@ impl Publisher {
         }
     }
 
-    /// Stops the threads and waits for them. A call in flight in the client
-    /// may delay this by up to the client's call cap.
+    /// Stops the threads and waits for them. A large upload in flight is
+    /// stopped within a fraction of a second; a small call in flight may delay
+    /// this by up to the client's call cap.
     pub fn shutdown(mut self) {
         self.stop_and_join();
     }

@@ -64,7 +64,13 @@ async fn put_large_above_the_bound_is_refused_on_both_branches_before_any_reques
         let key = f.key(&segment_rel(1));
         match f
             .be
-            .put_large(&key, LargeBody::Bytes(big), len, UploadBound::Standard)
+            .put_large(
+                &key,
+                LargeBody::Bytes(big),
+                len,
+                UploadBound::Standard,
+                &|| false,
+            )
             .await
         {
             Err(Error::Invalid { .. }) => {}
@@ -90,6 +96,7 @@ async fn a_declared_length_above_the_bound_is_refused_whatever_the_body() {
             LargeBody::File(path),
             u64::try_from(MAX_PUT + 1).expect("fits"),
             UploadBound::Standard,
+            &|| false,
         )
         .await
     {
@@ -114,7 +121,13 @@ async fn a_file_longer_than_its_declared_length_is_refused_before_any_request() 
         let declared = u64::try_from(MAX_PUT).expect("fits");
         match f
             .be
-            .put_large(&key, LargeBody::File(path), declared, UploadBound::Standard)
+            .put_large(
+                &key,
+                LargeBody::File(path),
+                declared,
+                UploadBound::Standard,
+                &|| false,
+            )
             .await
         {
             Err(Error::Invalid { .. }) => {}
@@ -146,6 +159,7 @@ async fn a_multipart_upload_of_the_bound_is_over_within_the_span_of_the_floor() 
             LargeBody::Bytes(body),
             u64::try_from(MAX_PUT).expect("fits"),
             UploadBound::Standard,
+            &|| false,
         )
         .await;
     let took = t0.elapsed();
@@ -184,6 +198,7 @@ async fn a_body_above_the_standard_bound_goes_multipart_under_the_multipart_boun
                 LargeBody::Bytes(body.clone()),
                 n,
                 UploadBound::Multipart,
+                &|| false,
             )
             .await;
         assert_eq!(r.expect(name), lunix_s3::Created::Created, "{name}");
@@ -220,7 +235,13 @@ async fn a_body_above_the_part_limit_is_refused_before_any_request() {
     );
     match f
         .be
-        .put_large(&key, LargeBody::File(path), max + 1, UploadBound::Multipart)
+        .put_large(
+            &key,
+            LargeBody::File(path),
+            max + 1,
+            UploadBound::Multipart,
+            &|| false,
+        )
         .await
     {
         Err(Error::Invalid { .. }) => {}

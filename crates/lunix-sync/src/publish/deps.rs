@@ -8,7 +8,7 @@ use bytes::Bytes;
 use lunix_format::paths;
 use lunix_format::{CommitSeq, Epoch, ObjId};
 use lunix_iface::{Error, Result};
-use lunix_s3::UploadBound;
+use lunix_s3::{UploadBound, MAX_PUT_BYTES};
 
 /// A bucket object the publisher uploads from a local sealed file.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, PartialOrd, Ord)]
@@ -58,6 +58,12 @@ impl ObjRef {
     }
 }
 
+/// Whether an object of `len` bytes is uploaded from its file
+/// ([`Local::File`]) and not from memory.
+pub(crate) fn file_backed(len: u64) -> bool {
+    len > MAX_PUT_BYTES
+}
+
 /// A sealed local object, ready to upload.
 #[derive(Clone, Debug)]
 pub enum Local {
@@ -99,7 +105,8 @@ pub trait LocalObjects: Send + Sync {
     /// `NotFound` when it is gone, `Io` otherwise.
     fn len(&self, obj: ObjRef) -> Result<u64>;
 
-    /// The sealed file.
+    /// The sealed file; [`Local::File`] for one above
+    /// [`lunix_s3::MAX_PUT_BYTES`], which is never read whole.
     ///
     /// # Errors
     /// As [`len`](Self::len).

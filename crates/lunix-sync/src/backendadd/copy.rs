@@ -54,7 +54,7 @@ use lunix_format::{CommitSeq, PackId, RunId, SegId};
 use lunix_iface::crypto::CommitCodec;
 use lunix_iface::store::CommitStore;
 use lunix_iface::Error;
-use lunix_s3::{Backend, Created, Lane, LargeBody, ObjectKey, ReadClass};
+use lunix_s3::{is_stopped, Backend, Created, Lane, LargeBody, ObjectKey, ReadClass};
 
 use super::error::AddError;
 use super::points::AddPoints;
@@ -373,7 +373,8 @@ pub(crate) struct RoundEnv<'a> {
     pub(crate) data: &'a Backend,
     pub(crate) local: &'a dyn LocalObjects,
     pub(crate) points: &'a dyn AddPoints,
-    /// True once the lease is fenced: polled before every object.
+    /// True once the round must stop (the lease fenced, or the caller's other
+    /// limit): polled before every object and during a large upload.
     pub(crate) fenced: &'a (dyn Fn() -> bool + Sync),
 }
 
@@ -566,6 +567,12 @@ impl Copier {
                             }
                             lock(&finished).push((item.obj, done));
                         }
+                        // The round's own stop condition ended an upload.
+                        Err(AddError::Store(e)) if is_stopped(&e) => {
+                            fenced.store(true, Ordering::SeqCst);
+                            stop.store(true, Ordering::SeqCst);
+                            return;
+                        }
                         Err(e) => {
                             let mut slot = lock(&first_error);
                             if slot.is_none() {
@@ -687,13 +694,20 @@ fn put_or_prove(
     }
     let created = match local {
         Local::Bytes(b) if len <= threshold => env.data.put_create(key, b, Lane::Bulk),
-        Local::Bytes(b) => env
-            .data
-            .put_large(key, LargeBody::Bytes(b), len, obj.upload_bound()),
-        Local::File { path, .. } => {
-            env.data
-                .put_large(key, LargeBody::File(path), len, obj.upload_bound())
-        }
+        Local::Bytes(b) => env.data.put_large(
+            key,
+            LargeBody::Bytes(b),
+            len,
+            obj.upload_bound(),
+            env.fenced,
+        ),
+        Local::File { path, .. } => env.data.put_large(
+            key,
+            LargeBody::File(path),
+            len,
+            obj.upload_bound(),
+            env.fenced,
+        ),
     }
     .map_err(AddError::Store)?;
     match created {

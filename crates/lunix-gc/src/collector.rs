@@ -1801,8 +1801,8 @@ impl Gc {
     /// may be uploaded in one long multipart upload, and no DELETE is sent
     /// while that can still land. Zero for a segment or a commit (bounded by
     /// the size the remote grace floor is built on) and without a half. The
-    /// size is the condemned entry's; a run or pack with no entry has no known
-    /// size and waits for ever.
+    /// size is the condemned entry's; a run or pack with no entry, or one of
+    /// zero bytes, has no known size and waits for ever.
     fn upload_floor_of(&self, obj: ObjectRef) -> Duration {
         let Some(st) = &self.remote else {
             return Duration::ZERO;
@@ -1813,6 +1813,7 @@ impl Gc {
                 .list
                 .entries
                 .get(&obj)
+                .filter(|e| e.bytes != 0)
                 .map_or(Duration::MAX, |e| st.half.upload_floor(e.bytes)),
         }
     }

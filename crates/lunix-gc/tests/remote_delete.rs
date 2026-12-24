@@ -2195,3 +2195,85 @@ fn a_run_and_a_pack_wait_the_upload_span_of_their_size() {
         }
     }
 }
+
+/// M17 c20: after a restart the list comes from disk, and a run waits the
+/// span of the size stored in it. A stored size of 0 is unknown: the run is
+/// never deleted, like one with no entry.
+#[test]
+fn a_loaded_run_waits_the_span_of_its_stored_size_and_zero_bytes_waits_for_ever() {
+    use lunix_gc::condemned::CondemnedList;
+    use lunix_gc::remote::queue::key_of;
+    use lunix_iface::index::ChunkIndex;
+    use lunix_iface::store::GcStateStore;
+    for zero in [false, true] {
+        let case = format!("zero bytes {zero}");
+        let (mut v, fake) = remote_vol(4);
+        let half = || {
+            Arc::new(remote_common::half_with_upload(
+                &fake,
+                Duration::ZERO,
+                lunix_format::ObjId::new(1, 1).expect("id"),
+                remote_common::config_with_rate(lunix_gc::remote::config::RemoteGetRate::SameAsGc),
+                Arc::new(|n| SPAN_PER_BYTE * u32::try_from(n).expect("a small object")),
+            ))
+        };
+        v.gc = Gc::new(Arc::new(v.store.clone()), v.cfg).with_remote(half());
+        let dead = dead_segment(&mut v);
+        let old_run = v.index.all_runs().expect("runs")[0];
+        let segs: Vec<_> = v.segments().into_iter().filter(|s| *s != dead).collect();
+        v.index.rebuild(&segs, &v.store).expect("rebuild");
+        for seed in 8..14 {
+            v.write(0, seed);
+            v.commit().expect("commit");
+        }
+        let run = ObjectRef::Run(old_run.id);
+        assert!(
+            until(&mut v, 12, |v| v.gc.condemned().contains(&run)),
+            "{case}: state exists: the run is condemned"
+        );
+        let stored = v.store.load_condemned().expect("loads").expect("a list");
+        let mut list = CondemnedList::from_file(&stored).expect("decodes");
+        let entry = list.entries.get_mut(&run).expect("the run is listed");
+        assert_eq!(entry.bytes, old_run.size_bytes, "{case}: the stored size");
+        if zero {
+            entry.bytes = 0;
+            v.store
+                .store_condemned(&list.to_file().expect("encodes"))
+                .expect("stores");
+        }
+        // The restart.
+        v.gc = Gc::new(Arc::new(v.store.clone()), v.cfg).with_remote(half());
+        let span = SPAN_PER_BYTE * u32::try_from(old_run.size_bytes).expect("small");
+        assert!(span > REMOTE_GRACE * 4, "{case}: state exists");
+        let key = key_of(run).expect("key").as_str().to_owned();
+        let turn = |v: &mut Vol, dt: Duration| {
+            v.clock.advance(dt);
+            v.write(0, 20);
+            v.commit().expect("commit");
+            pass(v);
+        };
+        turn(&mut v, REMOTE_GRACE * 2);
+        turn(&mut v, REMOTE_GRACE * 2);
+        assert!(
+            fake.queued().contains(&seg_key(dead)),
+            "{case}: state exists: the loaded segment waited the remote grace"
+        );
+        assert!(!fake.queued().contains(&key), "{case}: queued early");
+        turn(&mut v, span);
+        for _ in 0..4 {
+            turn(&mut v, REMOTE_GRACE * 2);
+        }
+        assert_eq!(
+            fake.queued().contains(&key),
+            !zero,
+            "{case}: {:?}",
+            fake.queued()
+        );
+        if zero {
+            turn(&mut v, span * 1000);
+            turn(&mut v, REMOTE_GRACE * 2);
+            assert!(!fake.queued().contains(&key), "{case}: {:?}", fake.queued());
+            assert!(v.gc.condemned().contains(&run), "{case}: it stays listed");
+        }
+    }
+}

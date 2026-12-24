@@ -1414,14 +1414,22 @@ upload whose deadline is the call span of its length. A condemned run or pack
 therefore waits, per object, the longer of the grace above and the call span of
 its own size (the size in the condemned entry) plus the clock-skew allowance,
 with the figures of the client the attach built. This holds in the whole pass,
-the urgent pass and every recheck. An object with no size, or an unarmed half,
-is not deleted. Segments and commits keep the one grace.
+the urgent pass and every recheck. An object with no size or size 0, or an unarmed
+half, is not deleted. Segments and commits keep the one grace.
 
 A long upload can outlast the lease. A late landing after a fence or a takeover
 is safe for runs and packs: ids carry the epoch and are never reused, an
 object's content is immutable (the same host publishes an unpublished one again
 from the same sealed file, so the same bytes land), and another owner's chain
 never names it, so there it is at worst an orphan.
+
+Such an upload is stopped, and the multipart upload aborted, within a fraction
+of a second once the publisher stops, would no longer get a permit (the lease is
+fencing or fenced) or starts a new generation. The client restarts a failed one
+only within its call cap; after that the publisher looks with a HEAD before it
+sends again, also after a completion that did not answer in time. One
+file-backed upload runs at a time, beside the small ones and not counted
+against their byte budget.
 
 **Stop.** Before a lease release (and at a quiesce) the stop runs in order: the
 driver, the readahead, the warmer, the half's admits close, the reaper is waited

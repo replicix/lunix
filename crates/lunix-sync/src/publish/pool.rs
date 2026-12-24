@@ -6,13 +6,52 @@ use std::sync::Arc;
 
 use lunix_gc::remote::ports::ObjHead;
 use lunix_iface::{Error, ErrorKind};
-use lunix_s3::{is_transient, Created};
+use lunix_s3::{is_stopped, is_transient, Created};
 
-use super::deps::ObjRef;
+use super::deps::{file_backed, ObjRef};
 use super::{
     lock, Class, Halt, HeadEntry, HeadState, RepairEntry, RepairState, Shared, StopReason, Task,
     BELL_TIMEOUT, REPAIR_CONCURRENCY, S_BACKLOG, S_LIVE,
 };
+
+/// What a queued or running task counts against the dispatcher's byte budget:
+/// nothing for a file-backed one, which would otherwise hold back every later
+/// commit for as long as its upload takes.
+pub(crate) fn dispatch_charge(len: u64) -> u64 {
+    if file_backed(len) {
+        0
+    } else {
+        len
+    }
+}
+
+/// What a running task can hold in memory: a file-backed body is read part by
+/// part, at most `part_concurrency` at a time.
+fn memory_charge(len: u64, part_size: u64, part_concurrency: usize) -> u64 {
+    if file_backed(len) {
+        let parts = u64::try_from(part_concurrency).unwrap_or(u64::MAX);
+        len.min(part_size.saturating_mul(parts))
+    } else {
+        len
+    }
+}
+
+/// The first queued task there is room for: a file-backed one when none runs;
+/// another one in queue order, when it fits the budget or runs alone.
+fn next_task(core: &super::Core, budget: u64) -> Option<usize> {
+    let mut small_waits = false;
+    core.tasks.iter().position(|t| {
+        if file_backed(t.len) {
+            core.reading_file == 0
+        } else if small_waits {
+            false
+        } else {
+            let fits = core.reading == 0 || core.reading.saturating_add(t.len) <= budget;
+            small_waits = !fits;
+            fits
+        }
+    })
+}
 
 /// Work of the lower class: a repair or a HEAD the collector asked for.
 enum Repair {
@@ -28,13 +67,17 @@ pub(crate) fn run(sh: Arc<Shared>) {
         let mut repair = None;
         let task = {
             let mut core = lock(&sh.core);
-            let fits = core.tasks.front().is_some_and(|t| {
-                core.reading == 0 || core.reading.saturating_add(t.len) <= sh.cfg.inflight_budget
-            });
-            match if fits { core.tasks.pop_front() } else { None } {
+            let next = next_task(&core, sh.cfg.inflight_budget);
+            match next.and_then(|i| core.tasks.remove(i)) {
                 Some(t) => {
-                    core.reading = core.reading.saturating_add(t.len);
-                    sh.c.reading_max.fetch_max(core.reading, Ordering::SeqCst);
+                    let held = charge_of(&sh, t.len);
+                    if file_backed(t.len) {
+                        core.reading_file = held;
+                    } else {
+                        core.reading = core.reading.saturating_add(held);
+                    }
+                    let total = core.reading.saturating_add(core.reading_file);
+                    sh.c.reading_max.fetch_max(total, Ordering::SeqCst);
                     Some(t)
                 }
                 None => {
@@ -64,10 +107,14 @@ pub(crate) fn run(sh: Arc<Shared>) {
         let Some(t) = task else { continue };
         let outcome = upload(&sh, t);
         let mut core = lock(&sh.core);
-        core.reading = core.reading.saturating_sub(t.len);
+        if file_backed(t.len) {
+            core.reading_file = 0;
+        } else {
+            core.reading = core.reading.saturating_sub(charge_of(&sh, t.len));
+        }
         if core.gen == t.gen {
             core.inflight.remove(&t.obj);
-            core.inflight_bytes = core.inflight_bytes.saturating_sub(t.len);
+            core.inflight_bytes = core.inflight_bytes.saturating_sub(dispatch_charge(t.len));
             if outcome.is_ok() {
                 core.present.insert(t.obj);
             }
@@ -78,6 +125,11 @@ pub(crate) fn run(sh: Arc<Shared>) {
             return;
         }
     }
+}
+
+fn charge_of(sh: &Shared, len: u64) -> u64 {
+    let c = sh.d.backend.asynch().config();
+    memory_charge(len, c.part_size, c.part_concurrency)
 }
 
 /// The next due repair-class request, marked running, if the publisher can
@@ -154,7 +206,7 @@ fn run_repair(sh: &Shared, work: Repair) -> Result<(), Halt> {
             answer.map(|_| ())
         }
         Repair::Put(obj, e) => {
-            let outcome = repair_one(sh, obj);
+            let outcome = repair_one(sh, obj, e.core_gen);
             let now = sh.d.clock.monotonic();
             let mut core = lock(&sh.core);
             core.repair_running = core.repair_running.saturating_sub(1);
@@ -219,7 +271,7 @@ fn head_of(sh: &Shared, obj: ObjRef) -> Result<ObjHead, Halt> {
 /// success; another size under the same id stops publication. Every request
 /// takes a permit, so none starts after the lease is lost or the fence passed
 /// (I-R2).
-fn repair_one(sh: &Shared, obj: ObjRef) -> Result<Step, Halt> {
+fn repair_one(sh: &Shared, obj: ObjRef, core_gen: u64) -> Result<Step, Halt> {
     let key = key_of(obj);
     let len = match sh.d.local.len(obj) {
         Ok(l) => Some(l),
@@ -282,7 +334,8 @@ fn repair_one(sh: &Shared, obj: ObjRef) -> Result<Step, Halt> {
     };
     point!(sh, "sync.repair.before_put")?;
     let permit = sh.permit(Class::Object)?;
-    match sh.net.put_object(permit, obj, local) {
+    let stop = || sh.upload_must_stop(core_gen);
+    match sh.net.put_object(permit, obj, local, &stop) {
         Ok(Created::Created) => {
             sh.c.repair_puts.fetch_add(1, Ordering::SeqCst);
             tracing::info!(
@@ -303,6 +356,8 @@ fn repair_one(sh: &Shared, obj: ObjRef) -> Result<Step, Halt> {
                 },
             ));
         }
+        // Stopped by the gate, not failed: the next attempt looks first.
+        Err(e) if is_stopped(&e) => return Ok(Step::Retry),
         // An ambiguous PUT may have landed: the next attempt looks first.
         Err(e) if retryable(&e) => {
             count_retry(sh, &e);
@@ -433,7 +488,8 @@ fn upload(sh: &Shared, t: Task) -> Result<(), Halt> {
             ))));
         }
         let permit = sh.permit(Class::Object)?;
-        match sh.net.put_object(permit, t.obj, local) {
+        let stop = || sh.upload_must_stop(t.gen);
+        match sh.net.put_object(permit, t.obj, local, &stop) {
             Ok(Created::Created) => {
                 sh.c.objects_put.fetch_add(1, Ordering::SeqCst);
                 return finish(sh, t);
@@ -449,6 +505,9 @@ fn upload(sh: &Shared, t: Task) -> Result<(), Halt> {
                     remote: size,
                 }));
             }
+            // Stopped by the gate, not failed: the loop top and the next
+            // permit say whether to halt or wait; HEAD first either way.
+            Err(e) if is_stopped(&e) => head_first = true,
             Err(e) if retryable(&e) => {
                 count_retry(sh, &e);
                 // An ambiguous PUT may have landed: look before sending again.

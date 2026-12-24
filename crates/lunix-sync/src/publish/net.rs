@@ -57,8 +57,15 @@ impl Net {
         }
     }
 
-    /// Create-only PUT of a segment, pack, run or evidence object.
-    pub(crate) fn put_object(&self, _p: Permit, obj: ObjRef, local: Local) -> Result<Created> {
+    /// Create-only PUT of a segment, pack, run or evidence object. A large
+    /// upload ends early once `stop` is true ([`lunix_s3::is_stopped`]).
+    pub(crate) fn put_object(
+        &self,
+        _p: Permit,
+        obj: ObjRef,
+        local: Local,
+        stop: &(dyn Fn() -> bool + Sync),
+    ) -> Result<Created> {
         let key = self.backend.volume_key(&obj.key()?)?;
         let len = local.len();
         match local {
@@ -67,11 +74,11 @@ impl Net {
             }
             Local::Bytes(b) => {
                 self.backend
-                    .put_large(&key, LargeBody::Bytes(b), len, obj.upload_bound())
+                    .put_large(&key, LargeBody::Bytes(b), len, obj.upload_bound(), stop)
             }
             Local::File { path, len } => {
                 self.backend
-                    .put_large(&key, LargeBody::File(path), len, obj.upload_bound())
+                    .put_large(&key, LargeBody::File(path), len, obj.upload_bound(), stop)
             }
         }
     }

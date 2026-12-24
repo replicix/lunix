@@ -3,9 +3,13 @@
 //! Parts of one upload run `part_concurrency` at a time, each admitted through
 //! the bulk lane like any other upload. A failed part fails the upload (a part
 //! index cannot be re-sent through `object_store`'s `MultipartUpload`); the
-//! upload is aborted and, when the failure is transient, started again until
-//! the call cap. Names are unique by the epoch rule, so a restarted upload
-//! that overwrites its own earlier attempt is harmless.
+//! upload is aborted and, when the failure is transient, started again while
+//! the call cap since the call's start has not passed. A running attempt may
+//! use the whole deadline (`call_span`). Names are unique by the epoch rule,
+//! so a restarted upload that overwrites its own earlier attempt is harmless.
+//!
+//! The caller's stop check is polled for the life of the call: when it fires,
+//! the call returns at once and the unfinished upload is aborted.
 
 use std::time::Duration;
 
@@ -20,9 +24,18 @@ use tokio::runtime::Handle;
 use tokio::time::Instant;
 
 use crate::backend::{AsyncBackend, UploadBound, MAX_PUT_BYTES};
-use crate::error::{is_transient, map_store_error, timed_out, transient};
+use crate::error::{is_transient, map_store_error, stopped, timed_out, transient};
 use crate::exec::Pool;
 use crate::types::{Created, Lane, LargeBody, ObjectKey};
+
+/// How often a running upload asks its caller whether to stop.
+const STOP_POLL: Duration = Duration::from_millis(250);
+
+async fn fired(stop: &(dyn Fn() -> bool + Sync)) {
+    while !stop() {
+        tokio::time::sleep(STOP_POLL).await;
+    }
+}
 
 /// Aborts an unfinished upload when dropped, so a cancelled `put_large` does
 /// not leave an open multipart upload behind. The abort of a dropped guard is
@@ -147,6 +160,7 @@ impl AsyncBackend {
         body: LargeBody,
         len: u64,
         bound: UploadBound,
+        stop: &(dyn Fn() -> bool + Sync),
     ) -> Result<Created> {
         let cfg = &self.core.cfg;
         // Both branches: the grace of an object assumes its upload does not
@@ -159,6 +173,19 @@ impl AsyncBackend {
                 why: "body above the largest upload of this client",
             });
         }
+        if stop() {
+            return Err(stopped());
+        }
+        // Dropping the upload drops its `AbortGuard`, which aborts it.
+        tokio::select! {
+            biased;
+            sent = self.send_object(key, body, len) => sent,
+            () = fired(stop) => Err(stopped()),
+        }
+    }
+
+    async fn send_object(&self, key: &ObjectKey, body: LargeBody, len: u64) -> Result<Created> {
+        let cfg = &self.core.cfg;
         // A single PUT never exceeds MAX_PUT_BYTES, whatever the threshold.
         if len <= cfg.multipart_threshold.min(MAX_PUT_BYTES) {
             let mut src = Source::open(&body, len).await?;
@@ -166,12 +193,15 @@ impl AsyncBackend {
             return self.put_create(key, bytes, Lane::Bulk).await;
         }
         let deadline = self.core.deadline(len);
+        // Later than this no new attempt starts: the caller looks at the
+        // bucket and decides whether to send again.
+        let last_start = Instant::now() + cfg.call_cap;
         let mut backoff = cfg.backoff_base;
         loop {
             match self.upload_once(key, &body, len, deadline).await {
                 Ok(c) => return Ok(c),
                 Err(e) if is_transient(&e) => {
-                    if (Instant::now() + backoff) >= deadline {
+                    if (Instant::now() + backoff) >= last_start {
                         return Err(e);
                     }
                     self.core.stats.add(&self.core.stats.retries, 1);
@@ -224,15 +254,18 @@ impl AsyncBackend {
                         guard.finished();
                         Ok(Created::Created)
                     }
-                    Err(CompleteErr::Lost) => {
+                    // A complete that did not answer in time may have landed:
+                    // both look at the bucket before anything is sent again.
+                    Err(e @ (CompleteErr::Lost | CompleteErr::TimedOut)) => {
                         guard.abort_now().await;
                         match self.head(key).await {
                             Ok(info) => Ok(Created::Exists { size: info.size }),
-                            Err(Error::NotFound { .. }) => Err(transient(
-                                "put_large",
-                                key.full(),
-                                "create raced with a delete",
-                            )),
+                            Err(Error::NotFound { .. }) => Err(match e {
+                                CompleteErr::TimedOut => timed_out("put_large", key.full()),
+                                _ => {
+                                    transient("put_large", key.full(), "create raced with a delete")
+                                }
+                            }),
                             Err(e) => Err(e),
                         }
                     }
@@ -243,10 +276,6 @@ impl AsyncBackend {
                             key.full(),
                             "conditional complete conflict outlasted its retries",
                         ))
-                    }
-                    Err(CompleteErr::TimedOut) => {
-                        guard.abort_now().await;
-                        Err(timed_out("put_large", key.full()))
                     }
                     Err(CompleteErr::Store(e)) => {
                         guard.abort_now().await;

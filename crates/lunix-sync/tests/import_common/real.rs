@@ -388,7 +388,7 @@ impl Origin {
             let body = lunix_s3::LargeBody::Bytes(bytes::Bytes::copy_from_slice(bytes));
             self.w
                 .vol
-                .put_large(&k, body, len, lunix_s3::UploadBound::Multipart)
+                .put_large(&k, body, len, lunix_s3::UploadBound::Multipart, &|| false)
                 .expect("put large");
         }
     }
