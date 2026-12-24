@@ -29,13 +29,18 @@
 #   LUNIX_X1D_MAX_REQUESTS, _MAX_WRITTEN_GIB, _MAX_STORED_GIB   caps (50000, 30, 30); they can only be lowered
 #   LUNIX_BIN_DIR, LUNIX_SPIKE_DIR                       as for every device cell
 #
-# What is counted (a watcher, every second; at 80 % of a cap the load is ended, the cell detaches and reports STOPPED: cap):
+# What is counted (a watcher, every second; at 90 % of the request cap or 80 % of a byte cap the load is ended, the cell
+# detaches and reports STOPPED: cap; the watcher goes on counting until the cell is gone):
 #   requests  daemon status `backend.requests` (get with ranged GETs, put, list, head, delete), summed over daemon restarts and
 #             the importing daemon, PLUS a bound for what status does not show (x1d_bound: the add's doctor, fsck --bucket,
-#             the import before its attach, multipart, the last second before a kill)
+#             the import before its attach, multipart, the last second before a kill). The running iteration is charged a
+#             provisional bound from its start (x1d_provisional), so the total at a stop is not below the truth
 #   written   bytes the host sent on its network interfaces (lo for a loopback endpoint): an upper bound, headers included
 #   stored    bounded by written (nothing is stored that was not sent)
 #   read      bytes received on the same interfaces (an upper bound; reported, no cap)
+# A cap stop is not a red of the product: no volume, state or key is kept for it (logs and table stay).
+# The output has paths relative to the scratch directory (or the source tree) only. A kept file with a NUL byte is not
+# redacted; when it holds a value it is named as "not redacted, keep on the host".
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 X1D_CELL_S=3600
 X1D_ITERS=3
@@ -82,6 +87,18 @@ x1d_check_env() {
 # x1d_py stream NAMES < in > out | x1d_py files NAMES PATH...: the values of NAMES (and any ARN) become <redacted>
 X1D_PY='
 import os, re, sys
+def paths():
+    out = []
+    for n, to in (("LUNIX_SPIKE_DIR", ""), ("X1D_TREE", ""), ("LUNIX_BIN_DIR", "bin/"), ("HOME", "<home>/")):
+        d = os.environ.get(n, "").rstrip("/")
+        if d.startswith("/"):
+            out += [(p.encode(), to.encode()) for p in {d, os.path.realpath(d)}]
+    return sorted(out, key=lambda x: len(x[0]), reverse=True)
+def relative(b, table):
+    for p, to in table:
+        b = b.replace(p + b"/", to)
+        b = re.sub(re.escape(p) + rb"(?![A-Za-z0-9._-])", to.rstrip(b"/") or b".", b)
+    return re.sub(rb"/home/[^/\s:]+", b"<home>", b)
 mode, vals = sys.argv[1], sorted((os.environ.get(n, "").encode() for n in sys.argv[2].split()), key=len, reverse=True)
 def clean(b):
     for v in vals:
@@ -89,10 +106,14 @@ def clean(b):
             b = b.replace(v, b"<redacted>")
     return re.sub(rb"arn:aws[a-z-]*:[A-Za-z0-9_+=,.@:/*-]+", b"<redacted>", b)
 if mode == "stream":
+    table = paths()
     for line in sys.stdin.buffer:
-        sys.stdout.buffer.write(clean(line))
+        if re.match(rb".*: line [0-9]+: +[0-9]+ Killed( |$)", line):
+            continue
+        sys.stdout.buffer.write(clean(relative(line, table)))
         sys.stdout.buffer.flush()
 else:
+    base = os.environ.get("LUNIX_SPIKE_DIR", "/")
     for top in sys.argv[3:]:
         for d, _, files in os.walk(top):
             for f in files:
@@ -102,7 +123,9 @@ else:
                 with open(p, "rb") as h:
                     old = h.read()
                 new = clean(old)
-                if new != old:
+                if new != old and b"\0" in old:
+                    print("x1d: not redacted, keep on the host: " + os.fsdecode(clean(os.fsencode(os.path.relpath(p, base)))))
+                elif new != old:
                     with open(p, "wb") as h:
                         h.write(new)
 '
@@ -113,6 +136,21 @@ x1d_scan() {
   local names=$1 rc; shift
   grep -rqF -D skip -f <(x1d_values "$names") -- "$@" 2>/dev/null; rc=$?
   [ "$rc" = 1 ]
+}
+# x1d_scan_text NAMES PATH...: the same, without the files that have a NUL byte (they are not redacted)
+x1d_scan_text() {
+  local names=$1 list f n m rc=0 g; shift
+  list=$(mktemp) || return 1
+  find "$@" -type f -print0 > "$list" 2>/dev/null || rc=1
+  while IFS= read -r -d '' f; do
+    n=$(wc -c < "$f") || { rc=1; continue; }
+    m=$(tr -d '\0' < "$f" | wc -c)
+    [ "$n" = "$m" ] || continue
+    grep -qF -f <(x1d_values "$names") -- "$f" 2>/dev/null; g=$?
+    [ "$g" = 1 ] || rc=1
+  done < "$list"
+  rm -f "$list"
+  return "$rc"
 }
 
 # ---- counting and caps -----------------------------------------------------------------------------------------------------
@@ -144,44 +182,68 @@ x1d_tick() {
 }
 x1d_requests_seen() { cat "$OUT/req.now" 2>/dev/null || echo "0 0 0 0 0"; }
 x1d_bound_total() { awk '{s += $1} END {print s + 0}' "$OUT/bound" 2>/dev/null || echo 0; }
+x1d_total() { x1d_requests_seen | awk -v b="$(x1d_bound_total)" '{print $1 + $2 + $3 + $4 + $5 + b}'; }
+# x1d_provisional: what the iteration that starts now is charged until its own bound is known
+x1d_provisional() { cat "$OUT/bound" 2>/dev/null | awk '$1 > m {m = $1} END {print (m + 1 > 2000) ? m + 1 : 2000}'; }
+# x1d_charge KEEP [VALUE]: $OUT/bound becomes its first KEEP lines and VALUE, in one step (the watcher reads it)
+x1d_charge() { { head -n "$1" "$OUT/bound" 2>/dev/null; [ $# -lt 2 ] || echo "$2"; } > "$OUT/bound.new"; mv "$OUT/bound.new" "$OUT/bound"; }
 # x1d_bound FSCK_JSON: requests of one iteration that status does not show, as a bound: the add's doctor (plan G19: 400),
-# fsck --bucket and the import before its attach (each 6 per commit, segment and pack of the fsck report, plus 500), and
-# 200 for multipart calls and the last unsampled second of a killed daemon
+# fsck --bucket and the import before its attach (each 2 per commit, segment and pack of the fsck report, plus 250; about
+# twice what the MinIO trace showed), and 200 for multipart calls and the last unsampled second of a killed daemon.
+# Status 1 when the report cannot be read.
 x1d_bound() {
   local n; n=$(jq -r '.stats.commits + .stats.segments + .stats.packs' "$1" 2>/dev/null)
-  [[ "$n" =~ ^[0-9]+$ ]] || n=0
-  echo $((400 + 2 * (6 * n + 500) + 200))
+  [[ "$n" =~ ^[0-9]+$ ]] || return 1
+  echo $((400 + 2 * (2 * n + 250) + 200))
 }
-# x1d_over: prints the cap that is at 80 % or more (0 = one is)
+# x1d_over: prints the cap that is reached: requests at 90 % or more, bytes at 80 % (0 = one is)
 x1d_over() {
   local req w now
-  req=$(x1d_requests_seen | awk -v b="$(x1d_bound_total)" '{print $1 + $2 + $3 + $4 + $5 + b}')
-  [ $((req * 100)) -lt $((X1D_MAX_REQ * 80)) ] || { echo "requests: $req of $X1D_MAX_REQ"; return 0; }
+  req=$(x1d_total)
+  [ $((req * 100)) -lt $((X1D_MAX_REQ * 90)) ] || { echo "requests: $req of $X1D_MAX_REQ"; return 0; }
   now=$(x1d_net) || { echo "the network counters cannot be read"; return 0; }
   w=$((${now% *} - $(cut -d' ' -f1 "$OUT/net0")))
   [ $((w * 100)) -lt $((X1D_MAX_WRITTEN * (1 << 30) * 80)) ] || { echo "written: $w bytes of $X1D_MAX_WRITTEN GiB"; return 0; }
   [ $((w * 100)) -lt $((X1D_MAX_STORED * (1 << 30) * 80)) ] || { echo "stored: at most $w bytes of $X1D_MAX_STORED GiB"; return 0; }
   return 1
 }
-# x1d_watch: until the cell's shell (MAIN_PID) is gone. At a cap: the load is ended (exact PIDs) and the cell gets a TERM,
-# whose trap unmounts, detaches and cleans up.
+# x1d_watch: until the cell's shell (MAIN_PID) is gone. At a cap, once: the load is ended (exact PIDs) and the cell gets a
+# TERM, whose trap unmounts, detaches and cleans up. The counting goes on meanwhile.
 x1d_watch() {
-  local why p
+  local why p fired=0
   while kill -0 "$MAIN_PID" 2>/dev/null; do
     x1d_tick
-    if why=$(x1d_over); then
+    if [ "$fired" = 0 ] && why=$(x1d_over); then
+      fired=1
       echo "$why" > "$OUT/cap.stop"; echo "STOPPED: cap ($why)"
       for p in $(cat "$OUT/load.pids" 2>/dev/null); do kill -TERM "$p" 2>/dev/null; done
       kill -TERM "$MAIN_PID" 2>/dev/null
-      return 0
     fi
     sleep 1
   done
 }
 
+# ---- evidence: not for a cap stop ------------------------------------------------------------------------------------------
+# x1d_capped_only: the cell stops at a cap and nothing is red: no failed or wedged step, no new I/O error, no daemon exit
+# other than the planned SIGKILL of the running iteration
+x1d_capped_only() {
+  [ -e "$OUT/cap.stop" ] && [ ! -e "$OUT/w9.flag" ] && [ ! -e "$OUT/WEDGED" ] || return 1
+  [ "${X_FAIL:-0}" = 0 ] && [ "${I_STATUS:-pass}" != fail ] && [ "${RUN_STATUS:-pass}" != fail ] || return 1
+  [ -z "${X_IO0:-}" ] || [ "$(ioerrs)" = "$X_IO0" ] || return 1
+  [ ! -e "$OUT/sup-exits.log" ] || dev_exits_judge "${X1D_PLANNED:-0}" > /dev/null
+}
+# x1d_hook_evidence: devlib.sh's dev_keep_evidence, skipped for a cap stop (the volume, state and keys then go)
+x1d_hook_evidence() {
+  eval "x1d_orig_$(declare -f dev_keep_evidence)"
+  dev_keep_evidence() {
+    if x1d_capped_only; then echo "cap stop, nothing red: no evidence kept (logs and table stay)"; return 0; fi
+    x1d_orig_dev_keep_evidence "$@"
+  }
+}
+
 # ---- the iterations ----------------------------------------------------------------------------------------------------------
 x1d_iterations() {
-  local i seed kind arg kt t0 why r0 r1 n0 n1 bound
+  local i seed kind arg kt t0 why r0 r1 n0 n1 bound prov
   {
     echo "| # | seed | kill after s | verdict | wall s | get | put | list | head | delete | unseen (bound) | bytes out | bytes in |"
     echo "|---|---|---|---|---|---|---|---|---|---|---|---|---|"
@@ -190,11 +252,16 @@ x1d_iterations() {
     seed=$((SEED_BASE + i))
     if [ "$i" = 1 ]; then kind=count; arg="$OUT/counts.unused"; kt=graceful   # no kill: "count" ignores arg with a plain lunixd
     else kind="time"; arg=$(rand_in "$seed" 15 30); kt=$arg; fi
+    prov=$(x1d_provisional); x1d_charge $((i - 1)) "$prov"
+    if why=$(x1d_over); then
+      x1d_charge $((i - 1)); echo "$why" > "$OUT/cap.stop"; say "STOPPED: cap ($why), iteration $i not started"; FAIL=1; break
+    fi
+    X1D_PLANNED=0; [ "$kind" != time ] || X1D_PLANNED=1
     say ""; say "## iteration $i (seed $seed, kill: $kt)"
     read -r -a r0 <<< "$(x1d_requests_seen)"; n0=$(x1d_net); t0=$SECONDS
     x_iter "d$i" ext4 65536 "$kind" "$arg" "$seed" 1 0
     rm -f "$OUT/load.pids"
-    bound=$(x1d_bound "$OUT/raw/bfsck-d$i.json"); echo "$bound" >> "$OUT/bound"
+    bound=$(x1d_bound "$OUT/raw/bfsck-d$i.json") || bound=$prov; x1d_charge $((i - 1)) "$bound"
     read -r -a r1 <<< "$(x1d_requests_seen)"; n1=$(x1d_net)
     echo "| $i | $seed | $kt | $I_STATUS | $((SECONDS - t0)) | $((r1[0] - r0[0])) | $((r1[1] - r0[1])) | $((r1[2] - r0[2])) | $((r1[3] - r0[3])) | $((r1[4] - r0[4])) | $bound | $((${n1% *} - ${n0% *})) | $((${n1#* } - ${n0#* })) |" >> "$OUT/table.md"
     [ "$I_STATUS" = pass ] || { FAIL=1; say "- STOP: iteration $i is $I_STATUS; nothing is retried"; break; }
@@ -215,7 +282,7 @@ x1d_run() {
   "${X1D_CELL[@]}" > "$raw" 2>&1 < /dev/null &
   child=$!
   trap 'kill -TERM "$child" 2>/dev/null' INT TERM HUP
-  tail -n +1 -f --pid="$child" "$raw" | x1d_py stream "$X1D_NAMES" &
+  tail -n +1 -f --pid="$child" "$raw" | X1D_TREE="${here%/tests/exit2}" x1d_py stream "$X1D_NAMES" &
   tp=$!
   while :; do wait "$child"; rc=$?; kill -0 "$child" 2>/dev/null || break; done
   wait "$tp"
@@ -227,10 +294,10 @@ x1d_run() {
   rm -f "$raw"
   if [ ${#kept[@]} -gt 0 ]; then
     x1d_py files "$X1D_NAMES" "${kept[@]}" || { echo "x1d: FAIL the kept files could not be filtered"; red=1; }
-    x1d_scan "$X1D_NAMES" "${kept[@]}" || { echo "x1d: FAIL a bucket, endpoint, account or credential value is in a kept file"; red=1; }
+    x1d_scan_text "$X1D_NAMES" "${kept[@]}" || { echo "x1d: FAIL a bucket, endpoint, account or credential value is in a kept text file"; red=1; }
   fi
   cat "$OUT/table.md" 2>/dev/null
-  echo "requests seen (get put list head delete): $(x1d_requests_seen); unseen, bound: $(x1d_bound_total)"
+  echo "requests seen (get put list head delete): $(x1d_requests_seen); unseen, bound: $(x1d_bound_total); total $(x1d_total) of $X1D_MAX_REQ"
   rows=$(grep -cE '^\| [0-9]+ \| [0-9]+ \| [a-z0-9]+ \| pass \|' "$OUT/table.md" 2>/dev/null)
   echo "green iterations: ${rows:-0} of $X1D_ITERS"
   [ "${rows:-0}" = "$X1D_ITERS" ] && [ "$rc" = 0 ] || red=1
@@ -306,6 +373,7 @@ dev_load_start() {
 eval "x1d_orig_$(declare -f dev_load_finish)"
 dev_load_finish() { rm -f "$OUT/load.pids"; x1d_orig_dev_load_finish "$@"; }
 
+x1d_hook_evidence
 export LUNIXD="$LUNIX_BIN_DIR/lunixd"
 dev_prepare x1d "$QUEUES"
 BUCKET_DATA="$LUNIX_X2_DIR/no-bucket-data"   # x1c.sh removes and keeps MinIO's files here; there are none
