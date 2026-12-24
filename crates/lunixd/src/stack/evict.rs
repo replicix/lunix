@@ -53,7 +53,8 @@ use super::{invalid, StackError, VolumeStack};
 const HEAD_CAP: usize = 64;
 /// Pinned victims one pass looks at before it ends.
 const PIN_CAP: usize = 4096;
-/// How long a 404 or a wrong size is not asked again.
+/// How long at most a 404 or a wrong size is not asked again; a publish ends
+/// the wait early.
 const UNPROVEN_FOR: Duration = Duration::from_secs(60);
 
 /// The evictor's settings, from `lunixd.toml`.
