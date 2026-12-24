@@ -11,8 +11,11 @@
 //!    know are inserted in id order as demand inserts, ids that are gone are
 //!    removed. No event announces a new segment, so a write-mostly volume
 //!    that is never read is still tracked and evicted.
-//! 3. Victims are popped one at a time. A victim whose "unproven until" time
-//!    (memory only) has not come is put back with no request. For each other
+//! 3. Victims are popped one at a time. A victim with an unproven memo
+//!    (memory only) is put back with no request while the memo's time has not
+//!    come **and** the authority tip is the one the pass that set it started
+//!    with: a segment asked before its upload lands is asked again after the
+//!    next publish. The memo only saves requests. For each other
 //!    victim the door ticket is taken **first**, then the evidence runs (pins,
 //!    one HEAD, pins again). Pinned and unproven victims go back to the tail;
 //!    the proven ones form a batch of `batch`, which the door makes durable
@@ -39,7 +42,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use lunix_format::SegId;
+use lunix_format::{CommitSeq, SegId};
 use lunix_iface::clock::Clock;
 use lunix_iface::space::Freed;
 use lunix_iface::store::SegmentStore;
@@ -65,7 +68,8 @@ pub struct SegmentConfig {
     /// Pinned victims one pass looks at before it ends (not an error): a
     /// pinned victim costs no request, so `head_cap` does not bound them.
     pub pin_cap: usize,
-    /// How long a 404 or a wrong size is not asked again (memory only).
+    /// How long at most a 404 or a wrong size is not asked again while the
+    /// authority tip does not move (memory only).
     pub unproven_for: Duration,
 }
 
@@ -91,7 +95,8 @@ pub struct SegmentStats {
     pub tracked: u64,
     /// Segments the diff dropped from the policy (gone from the disk).
     pub untracked: u64,
-    /// Victims put back with no request: still inside their unproven time.
+    /// Victims put back with no request: still inside their unproven time and
+    /// no publish since.
     pub memo_skips: u64,
     /// Victims whose file was gone or whose segment was deleted.
     pub victim_gone: u64,
@@ -134,12 +139,19 @@ fn get(c: &AtomicU64) -> u64 {
     c.load(Ordering::Relaxed)
 }
 
+/// Why a victim is not asked: it was unproven in a pass that started at `tip`.
+#[derive(Clone, Copy, Debug)]
+struct Memo {
+    tip: Option<CommitSeq>,
+    until: Duration,
+}
+
 /// The mutex's content: the policy, what it tracks (including victims in
 /// flight, which the policy has popped) and the unproven memo.
 struct State {
     policy: S3Fifo<SegId>,
     tracked: BTreeSet<SegId>,
-    unproven: BTreeMap<SegId, Duration>,
+    unproven: BTreeMap<SegId, Memo>,
 }
 
 fn lock(m: &Mutex<State>) -> MutexGuard<'_, State> {
@@ -324,16 +336,16 @@ impl SegmentEvictor {
         st.unproven.remove(&seg);
     }
 
-    fn memo_active(&self, seg: SegId, now: Duration) -> bool {
+    fn memo_active(&self, seg: SegId, tip: Option<CommitSeq>, now: Duration) -> bool {
         lock(&self.state)
             .unproven
             .get(&seg)
-            .is_some_and(|until| now < *until)
+            .is_some_and(|m| m.tip == tip && now < m.until)
     }
 
-    fn set_memo(&self, seg: SegId, now: Duration) {
+    fn set_memo(&self, seg: SegId, tip: Option<CommitSeq>, now: Duration) {
         let until = now.saturating_add(self.cfg.unproven_for);
-        lock(&self.state).unproven.insert(seg, until);
+        lock(&self.state).unproven.insert(seg, Memo { tip, until });
     }
 
     /// Frees about `want_bytes` by evicting cold, published segments. Returns
@@ -370,6 +382,9 @@ impl SegmentEvictor {
             .collect();
         self.sync_policy(&sizes);
         let now = self.clock.monotonic();
+        // Read before any HEAD, for the memo: a tip read after a 404 would
+        // hide a publish that landed between the two.
+        let tip = self.authority.authority_tip();
         // The pin set is read once here and once after each batch's last HEAD
         // (Fable C-S1), not per victim.
         let pins = match self.evidence.pin_set() {
@@ -398,7 +413,7 @@ impl SegmentEvictor {
                     self.forget(seg);
                     continue;
                 };
-                if self.memo_active(seg, now) {
+                if self.memo_active(seg, tip, now) {
                     bump(&self.counters.memo_skips);
                     self.requeue(v);
                     continue;
@@ -436,7 +451,7 @@ impl SegmentEvictor {
                     }
                     Ok(Verdict::Unproven) => {
                         heads_left -= 1;
-                        self.set_memo(seg, now);
+                        self.set_memo(seg, tip, now);
                         self.requeue(v);
                     }
                     Err(e) => {

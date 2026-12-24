@@ -1,5 +1,5 @@
 //! The whole-segment pass (M12 run C2): the policy diff against the disk, the
-//! HEAD cap and the unproven memo, the end of a pass on a HEAD error, Live
+//! HEAD cap and the unproven memo (its time and the authority tip), the end of a pass on a HEAD error, Live
 //! only, and the three facts the plan names for an evicted segment.
 
 mod evict_common;
@@ -13,11 +13,11 @@ use evict_common::*;
 use lunix_cache::evict::{Evidence, Role, SegmentConfig, SegmentEvictor};
 use lunix_cache::tier::footer::object_name;
 use lunix_format::segment::ContainerKind;
-use lunix_format::{CommitSeq, SegId};
+use lunix_format::{CommitSeq, Epoch, SegId, WriteSeq};
 use lunix_iface::space::{Freed, LadderStep, LadderStepKind, SpaceGate, SpaceKind, Urgency};
 use lunix_iface::store::SegmentStore;
 use lunix_iface::store::{CommitStore, PinSource};
-use lunix_iface::sync::FenceState;
+use lunix_iface::sync::{AuthorityState, FenceState};
 use lunix_s3fault::{Calls, Fault, OpKind};
 use miss_common::real::{cells, Fixture};
 use miss_common::MemDisk;
@@ -182,6 +182,101 @@ fn a_404_is_not_asked_again_inside_its_time() {
     ev.evict(u64::MAX, &|| true).expect("pass");
     assert_eq!(r.local(&segs), 0, "after the memo they are asked again");
     assert_eq!(r.b.count(OpKind::Head), 6);
+}
+
+#[test]
+fn a_publish_ends_the_memo_before_its_time() {
+    let f = &cells()[0];
+    let r = rig(f);
+    // Asked too early: sealed, not uploaded.
+    let seg = r.b.seal(f, 1, 2);
+    let ev = r.c.evictor(&r.b, pass_cfg());
+    ev.evict(u64::MAX, &|| true).expect("pass");
+    assert_eq!(r.b.count(OpKind::Head), 1);
+    assert!(r.b.is_local(seg));
+    // It lands and the publish moves the tip; the clock stands still.
+    r.b.upload(seg);
+    r.b.auth.set_published(Some(CommitSeq(1)), None);
+    ev.evict(u64::MAX, &|| true).expect("pass");
+    assert!(!r.b.is_local(seg), "asked again after the publish");
+    assert_eq!(r.b.count(OpKind::Head), 2);
+}
+
+#[test]
+fn a_publish_without_the_object_costs_one_head_per_tip() {
+    let f = &cells()[0];
+    let r = rig(f);
+    let segs: Vec<_> = (1..=3).map(|i| r.b.seal(f, i, 2)).collect();
+    let ev = r.c.evictor(&r.b, pass_cfg());
+    ev.evict(u64::MAX, &|| true).expect("pass");
+    assert_eq!(r.b.count(OpKind::Head), 3);
+    for (tip, heads) in [(1, 6), (2, 9)] {
+        r.b.auth.set_published(Some(CommitSeq(tip)), None);
+        for _ in 0..2 {
+            ev.evict(u64::MAX, &|| true).expect("pass");
+            assert_eq!(r.b.count(OpKind::Head), heads, "tip {tip}");
+        }
+    }
+    assert_eq!(ev.stats().evicted, 0);
+    assert_eq!(r.local(&segs), 3);
+}
+
+/// An authority whose tip advances as soon as the bucket has seen a HEAD.
+struct PublishAtHead {
+    inner: Arc<lunix_testkit::authority::FakeAuthority>,
+    bucket: Arc<lunix_s3fault::Bucket>,
+}
+
+impl AuthorityState for PublishAtHead {
+    fn epoch(&self) -> Epoch {
+        self.inner.epoch()
+    }
+    fn fence(&self) -> FenceState {
+        self.inner.fence()
+    }
+    fn valid_until(&self) -> Option<Duration> {
+        self.inner.valid_until()
+    }
+    fn authority_tip(&self) -> Option<CommitSeq> {
+        (self.bucket.counters().count(OpKind::Head) > 0).then_some(CommitSeq(1))
+    }
+    fn published_cut_seq(&self) -> Option<WriteSeq> {
+        self.inner.published_cut_seq()
+    }
+}
+
+#[test]
+fn a_publish_during_the_pass_is_not_missed() {
+    let f = &cells()[0];
+    let r = rig(f);
+    let seg = r.b.seal(f, 1, 2);
+    let auth = Arc::new(PublishAtHead {
+        inner: r.b.auth.clone(),
+        bucket: r.b.bucket.clone(),
+    });
+    let evidence = Evidence::new(
+        r.b.tier.clone(),
+        auth.clone(),
+        Arc::new(r.c.store.clone()),
+        Arc::new(r.c.store.clone()),
+        Arc::new(r.c.codec),
+    );
+    let ev = SegmentEvictor::open(
+        r.b.tier.clone(),
+        evidence,
+        auth.clone(),
+        r.b.clock.clone(),
+        pass_cfg(),
+        Role::Cache,
+    )
+    .expect("open the pass");
+    assert_eq!(auth.authority_tip(), None, "no publish before the HEAD");
+    ev.evict(u64::MAX, &|| true).expect("pass");
+    assert_eq!(r.b.count(OpKind::Head), 1);
+    assert_eq!(auth.authority_tip(), Some(CommitSeq(1)));
+    r.b.upload(seg);
+    ev.evict(u64::MAX, &|| true).expect("pass");
+    assert!(!r.b.is_local(seg), "asked again: the tip moved mid-pass");
 }
 
 #[test]
