@@ -27,7 +27,7 @@ use lunix_s3::{Backend, Lane};
 use lunix_sync::backendadd::testsupport::{local_window, named_by_window, prove_existing};
 use lunix_sync::backendadd::{AddError, IntentStore, MemIntentStore, Phase, Progress};
 use lunix_sync::lease::{AcquireError, AcquireMode};
-use lunix_sync::publish::{Local as LocalObj, ObjRef};
+use lunix_sync::publish::{Local as LocalObj, LocalObjects, ObjRef};
 
 fn bucket_bytes(backend: &Backend, rel: &str) -> Vec<u8> {
     let key = backend.volume_key(rel).expect("key");
@@ -352,6 +352,82 @@ fn prove_existing_compares_the_footer_and_trailer_of_a_large_object() {
     )
     .expect_err("a damaged local trailer");
     assert!(matches!(err, AddError::Local(_)), "{err:?}");
+}
+
+/// The local store with one run served as a file and one pack in memory, both
+/// above the 32 MiB `Standard` upload bound.
+struct Grown {
+    inner: Arc<dyn LocalObjects>,
+    run: ObjRef,
+    run_file: std::path::PathBuf,
+    pack: ObjRef,
+    pack_body: Bytes,
+}
+
+const GROWN: u64 = 40 << 20;
+
+impl LocalObjects for Grown {
+    fn len(&self, obj: ObjRef) -> lunix_iface::Result<u64> {
+        if obj == self.run || obj == self.pack {
+            Ok(GROWN)
+        } else {
+            self.inner.len(obj)
+        }
+    }
+
+    fn open(&self, obj: ObjRef) -> lunix_iface::Result<LocalObj> {
+        if obj == self.run {
+            Ok(LocalObj::File {
+                path: self.run_file.clone(),
+                len: GROWN,
+            })
+        } else if obj == self.pack {
+            Ok(LocalObj::Bytes(self.pack_body.clone()))
+        } else {
+            self.inner.open(obj)
+        }
+    }
+}
+
+/// M17 c19: the offline copy of a volume with an index run (from a file) and a
+/// map pack above 32 MiB.
+#[test]
+fn add_copy_puts_a_run_and_a_pack_above_32_mib() {
+    let (l, r) = Local::with_data(CryptoMode::Integrity);
+    let host = l.rig.host("a");
+    let mut deps = l.add_deps(&r, Arc::new(MemIntentStore::new()), &host, open_space());
+    let want = expected(&deps);
+    let run = *want
+        .keys()
+        .find(|o| matches!(o, ObjRef::IndexRun(_)))
+        .expect("a live run");
+    let pack = *want
+        .keys()
+        .find(|o| matches!(o, ObjRef::MapPack(_)))
+        .expect("a live pack");
+    let n = usize::try_from(GROWN).expect("fits");
+    let body: Vec<u8> = (0..n)
+        .map(|i| u8::try_from((i / 4093) % 251).expect("fits"))
+        .collect();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let run_file = dir.path().join("run.bin");
+    std::fs::write(&run_file, &body).expect("write the run");
+    deps.local = Arc::new(Grown {
+        inner: deps.local.clone(),
+        run,
+        run_file,
+        pack,
+        pack_body: Bytes::from(body.clone()),
+    });
+    let mut cfg = l.add_config();
+    cfg.barrier_bytes = 1;
+    let mut add = open_run(&l, cfg, deps.clone());
+    run_copy(&mut add).expect("the copy");
+    for obj in [run, pack] {
+        let got = bucket_bytes(&host.backend, &obj.key().expect("key"));
+        assert!(got == body, "{obj:?}: byte for byte");
+    }
+    drop(add);
 }
 
 /// S-7: an object of the mark that is gone locally and that no window FULL

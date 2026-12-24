@@ -34,15 +34,44 @@ use crate::types::{
 /// answers (a delete in between) are retried this often.
 const CREATE_RACE_TRIES: u32 = 3;
 
-/// The largest object this client uploads: one PUT on either lane, or one
-/// `put_large` (single request or multipart), whatever `multipart_threshold` a
-/// config sets. The daemon's remote grace floor is built on the deadline span
-/// of an upload of this size (`lunix_s3::call_span(cfg, MAX_PUT_BYTES)`; the
-/// daemon uses this very constant): a body above it could still be landing
-/// after the grace that protects a DELETE has ended. A multipart upload has one
-/// deadline for the whole upload, `call_span(cfg, len)`, which for `len` up to
-/// this bound is at most that span. Checked before any request is built.
+/// The bound of [`UploadBound::Standard`]: the largest object a single PUT
+/// sends on either lane (`put_create`, `put_overwrite`, ...), and the largest
+/// `put_large` of everything that is not an index run or a map pack (segments,
+/// commits, evidence), whatever `multipart_threshold` a config sets. The
+/// daemon's remote grace floor is built on the deadline span of an upload of
+/// this size (`lunix_s3::call_span(cfg, MAX_PUT_BYTES)`; the daemon uses this
+/// very constant). A larger upload exists only under [`UploadBound::Multipart`],
+/// and the collector then waits, per object, the span of that object's size.
+/// Checked before any request is built.
 pub const MAX_PUT_BYTES: u64 = 32 << 20;
+
+/// S3's limit on the parts of one multipart upload.
+pub const MAX_MULTIPART_PARTS: u64 = 10_000;
+
+/// Which size bound one `put_large` call has.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum UploadBound {
+    /// At most [`MAX_PUT_BYTES`].
+    Standard,
+    /// At most what multipart can carry, `part_size x` [`MAX_MULTIPART_PARTS`]:
+    /// for index runs and map packs, which have no size bound of their own.
+    /// Whoever deletes such an object must wait `call_span(cfg, size)` for the
+    /// size of that object (plus the clock allowance), not for this bound.
+    Multipart,
+}
+
+impl UploadBound {
+    /// The largest `len` a `put_large` of this bound accepts under `cfg`.
+    #[must_use]
+    pub fn max_len(self, cfg: &BackendConfig) -> u64 {
+        match self {
+            Self::Standard => MAX_PUT_BYTES,
+            // Saturates only for a part size no upload could use: every `u64`
+            // length then fits in the part limit.
+            Self::Multipart => cfg.part_size.saturating_mul(MAX_MULTIPART_PARTS),
+        }
+    }
+}
 
 /// Largest whole-object GET that may be hedged.
 const HEDGE_GET_MAX: u64 = 1 << 20;
@@ -755,11 +784,22 @@ impl AsyncBackend {
         }
     }
 
-    /// Uploads `len` bytes (at most [`MAX_PUT_BYTES`]; more is `Invalid`
-    /// before any request): one PUT up to `multipart_threshold`, multipart
-    /// above. See `multipart.rs`.
-    pub async fn put_large(&self, key: &ObjectKey, body: LargeBody, len: u64) -> Result<Created> {
-        self.put_large_impl(key, body, len).await
+    /// Uploads `len` bytes (at most `bound` allows; more is `Invalid` before
+    /// any request): one PUT up to `multipart_threshold` (and never above
+    /// [`MAX_PUT_BYTES`]), multipart above. See `multipart.rs`.
+    ///
+    /// `stop` is polled while the upload runs and must not block on anything
+    /// held across a request. Once it is true the unfinished upload is aborted
+    /// and the answer is an error that [`is_stopped`](crate::is_stopped) knows.
+    pub async fn put_large(
+        &self,
+        key: &ObjectKey,
+        body: LargeBody,
+        len: u64,
+        bound: UploadBound,
+        stop: &(dyn Fn() -> bool + Sync),
+    ) -> Result<Created> {
+        self.put_large_impl(key, body, len, bound, stop).await
     }
 }
 
@@ -916,7 +956,14 @@ impl Backend {
     }
 
     /// See [`AsyncBackend::put_large`].
-    pub fn put_large(&self, key: &ObjectKey, body: LargeBody, len: u64) -> Result<Created> {
-        self.block(self.inner.put_large(key, body, len))
+    pub fn put_large(
+        &self,
+        key: &ObjectKey,
+        body: LargeBody,
+        len: u64,
+        bound: UploadBound,
+        stop: &(dyn Fn() -> bool + Sync),
+    ) -> Result<Created> {
+        self.block(self.inner.put_large(key, body, len, bound, stop))
     }
 }

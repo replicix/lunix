@@ -176,6 +176,8 @@ async fn every_method(be: &AsyncBackend, strings: &mut Vec<String>) {
             &key,
             LargeBody::Bytes(Bytes::from(vec![1u8; big])),
             u64::try_from(big).expect("fits"),
+            lunix_s3::UploadBound::Standard,
+            &|| false,
         )
         .await
         .map(|_| String::new()),

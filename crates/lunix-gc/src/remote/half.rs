@@ -101,6 +101,9 @@ pub struct HalfParts {
     /// least wait between the anchor of a possibly sent DELETE and the first
     /// HEAD or PUT of a repair.
     pub repair_floor: Duration,
+    /// [`RemoteHalf::upload_floor`], from the wiring: built on the client this
+    /// attach made, so the figures are the ones its uploads run under.
+    pub upload_floor: Arc<dyn Fn(u64) -> Duration + Send + Sync>,
 }
 
 /// The remote half.
@@ -390,6 +393,10 @@ impl RemoteHalf for RemoteGc {
 
     fn repair_floor(&self) -> Duration {
         self.parts.repair_floor
+    }
+
+    fn upload_floor(&self, bytes: u64) -> Duration {
+        (self.parts.upload_floor)(bytes)
     }
 
     fn stats(&self) -> RemoteStats {

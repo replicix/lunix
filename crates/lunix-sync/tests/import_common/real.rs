@@ -376,9 +376,26 @@ impl Origin {
     }
 
     fn upload(&mut self, key: String, bytes: &[u8]) {
-        if self.put.insert(key.clone()) {
-            self.w.put_object(&key, bytes);
+        if !self.put.insert(key.clone()) {
+            return;
         }
+        let len = u64::try_from(bytes.len()).expect("fits");
+        if len <= lunix_s3::MAX_PUT_BYTES {
+            self.w.put_object(&key, bytes);
+        } else {
+            // As the publisher sends a large run or pack (M17 c19).
+            let k = self.w.vol.volume_key(&key).expect("key");
+            let body = lunix_s3::LargeBody::Bytes(bytes::Bytes::copy_from_slice(bytes));
+            self.w
+                .vol
+                .put_large(&k, body, len, lunix_s3::UploadBound::Multipart, &|| false)
+                .expect("put large");
+        }
+    }
+
+    /// The root of the origin's index (runs are under `index/`).
+    pub fn index_root(&self) -> &std::path::Path {
+        self.idx.path()
     }
 
     /// Puts what the stopped volume made and the bucket lacks: commits,

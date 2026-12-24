@@ -1285,7 +1285,7 @@ Library settings (`RemoteConfig`; the daemon keys are `gc_remote_grace_ms`,
 
 | setting | default | meaning |
 |---|---|---|
-| `gc_remote_grace` | 240 s | grace of an object that may be in the bucket; the delete waits `max(gc_grace, gc_remote_grace)`; at least the client's call span for the largest PUT (32 MiB) plus the lease's clock-skew allowance (72 s with the defaults, the documented minimum); refused at load and at attach below that |
+| `gc_remote_grace` | 240 s | grace of an object that may be in the bucket; the delete waits `max(gc_grace, gc_remote_grace)`; at least the client's call span for a PUT of 32 MiB plus the lease's clock-skew allowance (72 s with the defaults, the documented minimum); refused at load and at attach below that. An index run or a map pack waits longer when its own upload span is longer (see "One grace") |
 | `gc_remote_scan` | 7 days | longest age of the last full bucket scan before an attach scans again; above zero |
 | `gc_remote_get_rate` | `gc_rate` | bytes per second compaction may GET from the bucket |
 
@@ -1395,7 +1395,7 @@ a closed reaper).
 
 **One grace.** `gc_remote_grace_ms` (default 240 s) is the one grace of both the
 tier's delete marks and the half. It has a floor: the client's call span for
-the largest PUT (32 MiB: its call cap plus the body at the minimum rate) plus
+a PUT of 32 MiB (its call cap plus the body at the minimum rate) plus
 the lease's clock-skew allowance, 72 s with the defaults (the default floor and
 the documented minimum), so that an object a PUT of this host may still be putting
 has landed or failed before the grace ends. It is checked at config load against
@@ -1405,6 +1405,40 @@ backend by a live `backend add` does not go through that check until its next
 attach. The floor bounds the client's wait for a PUT, not a commit on the
 server after the client gave up (for example the completion of a multipart
 upload): it assumes the server does not land an object later than the call span.
+
+Segments, commits and evidence are never uploaded above 32 MiB. Index runs and
+map packs have no size bound of their own (a size-tiered merge grows a run, and
+a commit writes one pack with all its dirty leaves): they go up in parts, up to
+`part_size` times S3's 10 000 parts (above that the upload is refused), in one
+upload whose deadline is the call span of its length. A condemned run or pack
+therefore waits, per object, the longer of the grace above and the call span of
+its own size (the size in the condemned entry) plus the clock-skew allowance,
+with the figures of the client the attach built. This holds in the whole pass,
+the urgent pass and every recheck. An object with no size or size 0, or an unarmed
+half, is not deleted. Segments and commits keep the one grace.
+
+A long upload can outlast the lease. A late landing after a fence or a takeover
+is safe for runs and packs: ids carry the epoch and are never reused, an
+object's content is immutable (the same host publishes an unpublished one again
+from the same sealed file, so the same bytes land), and another owner's chain
+never names it, so there it is at worst an orphan.
+
+Such an upload is stopped, and the multipart upload aborted, within a fraction
+of a second once the publisher stops, would no longer get a permit (the lease is
+fencing or fenced) or starts a new generation. The client restarts a failed one
+only within its call cap; after that the publisher looks with a HEAD before it
+sends again, also after a completion that did not answer in time. No part and
+no completion starts after the upload's deadline. A completion may take as long
+as one request of the object's whole length (`request_timeout` plus the length
+at the minimum rate), cut by the deadline. A completion refused with a conflict
+(409) did not land: the client aborts and, within the call cap, makes a new
+upload without a look. After any other failed completion the client aborts and
+looks at the key first, since it may have landed (a lost answer sent again is
+answered `NoSuchUpload`). The publisher's own uploads run one file-backed upload
+at a time, beside the small ones and not counted against their byte budget; one
+waiting in the queue does not hold back the repairs and HEADs the collector asks
+for. A repair is outside that limit: its PUT of a large map pack can run beside
+the publisher's, and is not counted against the byte budget either.
 
 **Stop.** Before a lease release (and at a quiesce) the stop runs in order: the
 driver, the readahead, the warmer, the half's admits close, the reaper is waited

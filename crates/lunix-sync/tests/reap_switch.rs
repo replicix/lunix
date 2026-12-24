@@ -214,6 +214,10 @@ impl RemoteHalf for Fake {
         self.note("repair_floor");
         std::time::Duration::ZERO
     }
+    fn upload_floor(&self, bytes: u64) -> std::time::Duration {
+        self.note("upload_floor");
+        std::time::Duration::from_secs(bytes)
+    }
     fn stats(&self) -> RemoteStats {
         self.note("stats");
         RemoteStats {
@@ -305,6 +309,7 @@ fn switch_half_unarmed_answers_every_method() {
     );
     assert_eq!(sw.head_object(obj, Duration::ZERO), ObjHead::Pending);
     assert_eq!(sw.repair_floor(), Duration::MAX);
+    assert_eq!(sw.upload_floor(1), Duration::MAX);
     assert_eq!(
         sw.stats(),
         RemoteStats {
@@ -317,7 +322,7 @@ fn switch_half_unarmed_answers_every_method() {
 
 /// The rows above and the forwarding below are the trait's: read from the
 /// trait's own source, so a method added there without a row fails here.
-const ROWS: [&str; 26] = [
+const ROWS: [&str; 27] = [
     "config",
     "source_reads",
     "verify_source_ids",
@@ -343,6 +348,7 @@ const ROWS: [&str; 26] = [
     "repair",
     "head_object",
     "repair_floor",
+    "upload_floor",
     "stats",
 ];
 
@@ -397,6 +403,11 @@ fn an_armed_half_gets_every_call() {
     sw.repair(obj, Gen(1), Duration::ZERO);
     sw.head_object(obj, Duration::ZERO);
     sw.repair_floor();
+    assert_eq!(
+        sw.upload_floor(9),
+        Duration::from_secs(9),
+        "the half's figure for the size asked"
+    );
     sw.stats();
     let seen = f.calls.lock().expect("calls").clone();
     // The marks are the set's probe, and the backoff count is the switch's own.

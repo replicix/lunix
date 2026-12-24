@@ -998,6 +998,7 @@ fn start_tenure(
         source: Arc::new(SourceWorker::start(seams).expect("source")),
         repair: None,
         repair_floor: Duration::ZERO,
+        upload_floor: Arc::new(|_| Duration::ZERO),
     };
     let half = build_half(&*st.index, wiring).expect("the half is built over the scoped index");
     let cfg = GcConfig {
@@ -2117,6 +2118,9 @@ mod lost_results {
         }
         fn repair_floor(&self) -> std::time::Duration {
             self.inner.repair_floor()
+        }
+        fn upload_floor(&self, bytes: u64) -> std::time::Duration {
+            self.inner.upload_floor(bytes)
         }
         fn stats(&self) -> RemoteStats {
             self.inner.stats()

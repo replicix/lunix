@@ -520,6 +520,14 @@ pub trait RemoteHalf: Send + Sync {
     /// the wiring; the collector adds it, it never states a number.
     fn repair_floor(&self) -> Duration;
 
+    /// The longest an upload of `bytes` by this host may still land, plus the
+    /// clock allowance: the client's call span for that size plus the lease's
+    /// skew allowance. An index run or a map pack waits at least this long
+    /// before a DELETE, since their uploads are not bounded by the size the
+    /// remote grace floor is built on. A half that knows no figure answers
+    /// [`Duration::MAX`].
+    fn upload_floor(&self, bytes: u64) -> Duration;
+
     /// Counters of the half (one per distinct cause).
     fn stats(&self) -> RemoteStats;
 }

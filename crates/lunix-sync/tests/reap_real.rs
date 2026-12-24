@@ -1088,6 +1088,7 @@ impl Scene {
             source: self.fake.clone(),
             repair: Some(self.repair.clone()),
             repair_floor: FLOOR,
+            upload_floor: Arc::new(|_| Duration::ZERO),
         });
         self.v.gc = Gc::new(Arc::new(self.v.store.clone()), self.v.cfg).with_remote(Arc::new(half));
     }
