@@ -1428,12 +1428,17 @@ of a second once the publisher stops, would no longer get a permit (the lease is
 fencing or fenced) or starts a new generation. The client restarts a failed one
 only within its call cap; after that the publisher looks with a HEAD before it
 sends again, also after a completion that did not answer in time. No part and
-no completion starts after the upload's deadline. After any failed completion
-the client aborts and looks at the key first, since it may have landed (a lost
-answer sent again is answered `NoSuchUpload`). One
-file-backed upload runs at a time, beside the small ones and not counted
-against their byte budget; one waiting in the queue does not hold back the
-repairs and HEADs the collector asks for.
+no completion starts after the upload's deadline. A completion may take as long
+as one request of the object's whole length (`request_timeout` plus the length
+at the minimum rate), cut by the deadline. A completion refused with a conflict
+(409) did not land: the client aborts and, within the call cap, makes a new
+upload without a look. After any other failed completion the client aborts and
+looks at the key first, since it may have landed (a lost answer sent again is
+answered `NoSuchUpload`). The publisher's own uploads run one file-backed upload
+at a time, beside the small ones and not counted against their byte budget; one
+waiting in the queue does not hold back the repairs and HEADs the collector asks
+for. A repair is outside that limit: its PUT of a large map pack can run beside
+the publisher's, and is not counted against the byte budget either.
 
 **Stop.** Before a lease release (and at a quiesce) the stop runs in order: the
 driver, the readahead, the warmer, the half's admits close, the reaper is waited

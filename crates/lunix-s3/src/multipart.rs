@@ -12,7 +12,9 @@
 //! A failed complete may still have landed (a lost answer that `object_store`
 //! sends again is answered `NoSuchUpload`): the upload is aborted and the key
 //! is looked at. No attempt is started here after such a complete without that
-//! look; a conflict (409) that outlasted its retries was refused, not lost.
+//! look; a conflict (409) was refused, not lost. An upload is completed once
+//! at most (`object_store` gives its part list away to the first call), so
+//! after a conflict it is aborted and another one is made.
 //!
 //! The caller's stop check is polled for the life of the call: when it fires,
 //! the call returns at once and the unfinished upload is aborted.
@@ -72,15 +74,19 @@ impl AbortGuard {
         }
     }
 
+    /// The upload stays in the guard while the abort runs: when the caller
+    /// drops this future during a slow abort, `drop` sends another.
     async fn abort_now(&mut self) {
-        if let Some(mut u) = self.upload.take() {
-            if !matches!(
-                tokio::time::timeout(self.abort_limit, u.abort()).await,
-                Ok(Ok(()))
-            ) {
-                tracing::warn!(key = %self.key, "abort of a multipart upload failed or timed out");
-            }
+        let Some(u) = self.upload.as_mut() else {
+            return;
+        };
+        if !matches!(
+            tokio::time::timeout(self.abort_limit, u.abort()).await,
+            Ok(Ok(()))
+        ) {
+            tracing::warn!(key = %self.key, "abort of a multipart upload failed or timed out");
         }
+        self.upload = None;
     }
 
     fn finished(&mut self) {
@@ -105,7 +111,7 @@ impl Drop for AbortGuard {
 enum CompleteErr {
     /// 412: the key exists.
     Lost,
-    /// 409 after every retry.
+    /// 409: refused.
     Busy,
     /// No answer within the call's time.
     TimedOut,
@@ -280,7 +286,7 @@ impl AsyncBackend {
             guard.abort_now().await;
             return Err(e.into());
         }
-        let failed = match self.complete_with_retries(&mut guard, deadline).await {
+        let failed = match self.complete_once(&mut guard, len, deadline).await {
             Ok(()) => {
                 guard.finished();
                 return Ok(Created::Created);
@@ -293,7 +299,7 @@ impl AsyncBackend {
                 return Err(Failed::Restart(transient(
                     "put_large",
                     key.full(),
-                    "conditional complete conflict outlasted its retries",
+                    "conditional complete conflict",
                 )))
             }
             CompleteErr::Lost => transient("put_large", key.full(), "create raced with a delete"),
@@ -307,46 +313,39 @@ impl AsyncBackend {
         }
     }
 
-    /// `complete()`, repeated while the provider answers 409 (a conditional
-    /// complete racing another write of the key).
-    async fn complete_with_retries(
+    /// `complete()`, once. Its time grows with the object's length (the
+    /// provider may take minutes to assemble a large one) and ends at the
+    /// deadline.
+    async fn complete_once(
         &self,
         guard: &mut AbortGuard,
+        len: u64,
         deadline: Instant,
     ) -> std::result::Result<(), CompleteErr> {
-        let cfg = &self.core.cfg;
-        let mut backoff = std::time::Duration::from_millis(50);
-        let mut tries = 0u32;
-        loop {
-            let up = guard.up().map_err(|_| {
-                CompleteErr::Store(object_store::Error::Generic {
-                    store: "S3",
-                    source: "upload already closed".into(),
-                })
-            })?;
-            let limit = cfg
-                .request_timeout
-                .min(deadline.saturating_duration_since(Instant::now()));
-            // A zero limit would still poll, and so send, the request once.
-            if limit.is_zero() {
-                return Err(CompleteErr::TimedOut);
-            }
-            let err = match tokio::time::timeout(limit, up.complete()).await {
-                Ok(Ok(_)) => return Ok(()),
-                Ok(Err(e)) => e,
-                Err(_) => return Err(CompleteErr::TimedOut),
-            };
-            match classify(&err, &PutMode::Create) {
-                Some(CasCode::Lost) => return Err(CompleteErr::Lost),
-                Some(CasCode::Busy) if tries < cfg.busy_retries => {
-                    tries += 1;
-                    tokio::time::sleep(backoff).await;
-                    backoff = (backoff * 2).min(std::time::Duration::from_secs(1));
-                }
-                Some(CasCode::Busy) => return Err(CompleteErr::Busy),
-                Some(CasCode::Missing) | None => return Err(CompleteErr::Store(err)),
-            }
+        let up = guard.up().map_err(|_| {
+            CompleteErr::Store(object_store::Error::Generic {
+                store: "S3",
+                source: "upload already closed".into(),
+            })
+        })?;
+        let limit = self
+            .core
+            .attempt_limit(len)
+            .min(deadline.saturating_duration_since(Instant::now()));
+        // A zero limit would still poll, and so send, the request once.
+        if limit.is_zero() {
+            return Err(CompleteErr::TimedOut);
         }
+        let err = match tokio::time::timeout(limit, up.complete()).await {
+            Ok(Ok(_)) => return Ok(()),
+            Ok(Err(e)) => e,
+            Err(_) => return Err(CompleteErr::TimedOut),
+        };
+        Err(match classify(&err, &PutMode::Create) {
+            Some(CasCode::Lost) => CompleteErr::Lost,
+            Some(CasCode::Busy) => CompleteErr::Busy,
+            Some(CasCode::Missing) | None => CompleteErr::Store(err),
+        })
     }
 
     async fn send_parts(

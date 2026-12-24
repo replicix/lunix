@@ -262,3 +262,134 @@ async fn nothing_starts_after_the_deadline() {
         assert_eq!(jump_past_the_deadline(1, 20 << 20).await, (1, 0));
     }
 }
+
+/// A store may take long to assemble a large object: the complete's time grows
+/// with the length, past `request_timeout`.
+#[tokio::test(start_paused = true)]
+async fn a_slow_complete_of_a_large_object_is_waited_for() {
+    let f = fx(cfg());
+    let request = f.be.config().request_timeout;
+    let slow = request + Duration::from_secs(5);
+    f.store.script(
+        Select::Kind(OpKind::MultipartComplete),
+        "",
+        Calls::Every,
+        Fault::Latency(Latency::Fixed(slow)),
+    );
+    let key = f.key(&segment_rel(1));
+    let got = put_big(&f.be, &key).await.expect("waited for");
+    assert_eq!(got, Created::Created);
+    assert_eq!(f.store.calls(OpKind::MultipartCreate, key.full()), 1);
+}
+
+/// A complete that hangs is cut at the size-based limit of an attempt, and at
+/// the deadline when that comes first. The deadline is the call cap plus 40 s.
+#[tokio::test(start_paused = true)]
+async fn a_hanging_complete_ends_at_the_limit_and_never_past_the_deadline() {
+    for (request, cap, ends) in [(5, 30, 45), (30, 3, 43)] {
+        let f = fx(BackendConfig {
+            request_timeout: Duration::from_secs(request),
+            call_cap: Duration::from_secs(cap),
+            ..cfg()
+        });
+        f.store.script(
+            Select::Kind(OpKind::MultipartComplete),
+            "",
+            Calls::Every,
+            Fault::Hold,
+        );
+        let key = f.key(&segment_rel(1));
+        let t0 = tokio::time::Instant::now();
+        let err = put_big(&f.be, &key).await.expect_err("never completes");
+        let took = t0.elapsed();
+        let ends = Duration::from_secs(ends);
+        assert!(is_transient(&err), "{err}");
+        assert!(
+            took >= ends && took < ends + Duration::from_millis(100),
+            "request_timeout {request} s, call_cap {cap} s: took {took:?}"
+        );
+        assert_eq!(f.store.calls(OpKind::MultipartCreate, key.full()), 1);
+    }
+}
+
+/// An upload is completed once at most: after a 409 another one is made.
+#[tokio::test(start_paused = true)]
+async fn a_conflict_on_the_complete_makes_a_new_upload() {
+    let f = fx(cfg());
+    f.store.script(
+        Select::Kind(OpKind::MultipartComplete),
+        "",
+        Calls::First(1),
+        Fault::Status(409),
+    );
+    let key = f.key(&segment_rel(1));
+    let got = put_big(&f.be, &key).await.expect("the second upload");
+    assert_eq!(got, Created::Created);
+    assert_eq!(f.store.calls(OpKind::MultipartCreate, key.full()), 2);
+    assert_eq!(f.store.calls(OpKind::MultipartComplete, key.full()), 2);
+    assert!(f.bucket.open_uploads().is_empty(), "the first was aborted");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_lasting_conflict_ends_as_transient_within_the_call_cap() {
+    let f = fx(cfg());
+    f.store.script(
+        Select::Kind(OpKind::MultipartComplete),
+        "",
+        Calls::Every,
+        Fault::Status(409),
+    );
+    let key = f.key(&segment_rel(1));
+    let t0 = tokio::time::Instant::now();
+    let err = put_big(&f.be, &key).await.expect_err("always refused");
+    let took = t0.elapsed();
+    assert!(is_transient(&err), "{err}");
+    assert!(took <= f.be.config().call_cap, "took {took:?}");
+    let creates = f.store.calls(OpKind::MultipartCreate, key.full());
+    assert!(creates > 1, "state exists: it was restarted");
+    assert_eq!(
+        f.store.calls(OpKind::MultipartComplete, key.full()),
+        creates
+    );
+    assert!(f.bucket.open_uploads().is_empty());
+}
+
+/// A stop that arrives while an abort hangs drops that request: the abort is
+/// sent again.
+#[tokio::test(start_paused = true)]
+async fn a_stop_during_a_hanging_abort_sends_the_abort_again() {
+    let f = fx(cfg());
+    f.store.script(
+        Select::Kind(OpKind::MultipartPart),
+        "",
+        Calls::Every,
+        Fault::Status(500),
+    );
+    f.store.script(
+        Select::Kind(OpKind::MultipartAbort),
+        "",
+        Calls::First(1),
+        Fault::Hold,
+    );
+    let key = f.key(&segment_rel(1));
+    let stop = Arc::new(AtomicBool::new(false));
+    let (be, k, flag) = (f.be.clone(), key.clone(), stop.clone());
+    let task = tokio::spawn(async move {
+        be.put_large(&k, big_body(), BIG, UploadBound::Multipart, &|| {
+            flag.load(Ordering::SeqCst)
+        })
+        .await
+    });
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(f.store.calls(OpKind::MultipartAbort, key.full()), 1);
+    assert_eq!(f.bucket.open_uploads().len(), 1, "state exists: it hangs");
+    stop.store(true, Ordering::SeqCst);
+    let err = task.await.expect("joins").expect_err("stopped");
+    assert!(is_stopped(&err), "{err}");
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(f.store.calls(OpKind::MultipartAbort, key.full()), 2);
+    assert!(
+        f.bucket.open_uploads().is_empty(),
+        "the upload was left open"
+    );
+}

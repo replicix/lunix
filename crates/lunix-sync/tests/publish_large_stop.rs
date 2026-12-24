@@ -186,6 +186,9 @@ fn a_complete_that_answers_too_late_is_not_sent_again() {
         // be allowed when the complete gives up.
         call_cap: Duration::from_secs(5),
         request_timeout: Duration::from_secs(1),
+        // So that the complete's limit, which grows with the length, stays
+        // about one second.
+        min_rate: 1 << 40,
         ..chain_common::fast_config()
     };
     let (mut w, run) = big_run(cfg);
@@ -353,25 +356,38 @@ fn a_new_generation_ends_a_hanging_large_upload_and_uploads_again() {
     w.feed_as(1, Feed::default(), false);
     let pack = ObjRef::MapPack(full(&w, 5).map_packs[0]);
     w.objs.put(pack, vec![0x33; BIG]);
-    with_config(&mut w, roomy());
+    // The commit's PUT is held until the upload is open: its call must not end
+    // on its own first.
+    with_config(
+        &mut w,
+        BackendConfig {
+            call_cap: Duration::from_secs(10),
+            ..roomy()
+        },
+    );
     let key = key_of(pack);
     hang_parts_of(&w, pack);
     w.open();
-    // Another writer's commit holds slot 4. The publisher meets it a while
-    // into the upload of commit 5's pack (the answer to its PUT is late, but
-    // within the call cap).
+    // Another writer's commit holds slot 4. The publisher meets it during the
+    // upload of commit 5's pack.
     let rival = w.stage_foreign_full(3, 1);
     w.plant(4, &rival);
-    w.host.handle.script(
-        Select::Kind(OpKind::Put),
-        &lunix_format::paths::commit(CommitSeq(4)),
-        Calls::Every,
-        Fault::Latency(Latency::Fixed(Duration::from_millis(400))),
-    );
+    let slot = lunix_format::paths::commit(CommitSeq(4));
+    w.host
+        .handle
+        .script(Select::Kind(OpKind::Put), &slot, Calls::Every, Fault::Hold);
     w.begin(3).expect("begin");
     wait("the upload opens", || {
         !w.rig.env.bucket.open_uploads().is_empty()
     });
+    let held_put = || {
+        let held = w.rig.env.bucket.held();
+        held.into_iter()
+            .find(|op| op.kind == OpKind::Put && op.key.contains(&slot))
+    };
+    wait("the commit's PUT is held", || held_put().is_some());
+    let put = held_put().expect("held");
+    assert!(w.rig.env.bucket.release(put.id), "parked");
     // The drain's bound is on the manual clock: nothing here may wait on it.
     let start = Instant::now();
     let err = loop {

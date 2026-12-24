@@ -742,7 +742,7 @@ mod tests {
     use bytes::Bytes;
     use lunix_format::ids::VolumeUuid;
     use lunix_s3::BackendConfig;
-    use lunix_s3fault::{Bucket, Calls, Fault, FaultyStore, Latency, OpKind, Select};
+    use lunix_s3fault::{Bucket, Calls, Fault, FaultyStore, OpKind, Select};
 
     use super::*;
     use crate::backendadd::NoPoints;
@@ -855,20 +855,33 @@ mod tests {
     fn a_workers_error_ends_the_other_workers_large_upload() {
         let t = Two::new();
         let seg = key_of(TwoObjects::seg()).expect("key");
-        // Late enough for the large upload to be under way.
-        t.store.script(
-            Select::Kind(OpKind::Head),
-            &seg,
-            Calls::Every,
-            Fault::Latency(Latency::Fixed(Duration::from_millis(500))),
-        );
+        // Held until the large upload is under way.
+        t.store
+            .script(Select::Kind(OpKind::Head), &seg, Calls::Every, Fault::Hold);
         t.store.script(
             Select::Kind(OpKind::Put),
             &seg,
             Calls::Every,
             Fault::Status(403),
         );
+        let (bucket, key) = (t.bucket.clone(), seg);
+        let release = std::thread::spawn(move || {
+            let start = Instant::now();
+            loop {
+                let held = bucket.held().into_iter().find(|op| op.key.contains(&key));
+                match held {
+                    Some(op) if !bucket.open_uploads().is_empty() => {
+                        assert!(bucket.release(op.id), "parked");
+                        return;
+                    }
+                    _ => {}
+                }
+                assert!(start.elapsed() < Duration::from_secs(5), "under way");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        });
         let err = t.round(|| false).expect_err("the segment is refused");
+        release.join().expect("released");
         assert!(
             matches!(&err, AddError::Store(e) if !is_stopped(e)),
             "{err:?}"
