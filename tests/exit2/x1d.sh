@@ -189,7 +189,7 @@ x1d_iterations() {
   for i in $(seq 1 "$X1D_ITERS"); do
     seed=$((SEED_BASE + i))
     if [ "$i" = 1 ]; then kind=count; arg="$OUT/counts.unused"; kt=graceful   # no kill: "count" ignores arg with a plain lunixd
-    else kind=time; arg=$(rand_in "$seed" 15 30); kt=$arg; fi
+    else kind="time"; arg=$(rand_in "$seed" 15 30); kt=$arg; fi
     say ""; say "## iteration $i (seed $seed, kill: $kt)"
     read -r -a r0 <<< "$(x1d_requests_seen)"; n0=$(x1d_net); t0=$SECONDS
     x_iter "d$i" ext4 65536 "$kind" "$arg" "$seed" 1 0

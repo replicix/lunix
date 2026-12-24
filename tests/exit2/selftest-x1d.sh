@@ -16,7 +16,7 @@ good=(LUNIX_S3_X1D_ACCESS_KEY_ID=FAKEKEYIDSENTINEL LUNIX_S3_X1D_SECRET_ACCESS_KE
       LUNIX_S3_X1D_SESSION_TOKEN=FAKETOKENSENTINEL LUNIX_S3_X1D_BUCKET=fake-bucket-sentinel LUNIX_S3_X1D_REGION=fake-region-1
       LUNIX_X1D_PREFIX=fake-prefix/ LUNIX_X1D_VALID_S=3600)
 # envck VAR=value...: the verdict of x1d_check_env with the good environment and these changes
-envck() { ( export "${good[@]}" "$@"; x1d_check_env ) >"$T/env.out" 2>&1; }
+envck() { ( export "${good[@]}"; [ $# = 0 ] || export "${@?}"; x1d_check_env ) >"$T/env.out" 2>&1; }
 runsh() { env "${good[@]}" LUNIX_SPIKE_DIR="$T/no-spike" "$@" bash "$here/x1d.sh" run > "$T/run.out" 2>&1; }
 
 # ---- refusals ----------------------------------------------------------------------------------------------------------
@@ -85,7 +85,7 @@ capcase stored stored: 0 0 $((8 * G / 10 + 1)) 50000 30 1
 # ---- a red iteration makes the cell red ---------------------------------------------------------------------------------
 . "$here/lib2.sh"; say() { echo "$*"; }
 iters() { # STATUSES: the loop with a fake x_iter; prints calls, FAIL
-  ( st=($1); n=0; OUT="$T/it"; rm -rf "$OUT"; mkdir -p "$OUT/raw"; echo "0 0" > "$OUT/net0"; netset "${SENT:-0}"
+  ( read -r -a st <<< "$1"; n=0; OUT="$T/it"; rm -rf "$OUT"; mkdir -p "$OUT/raw"; echo "0 0" > "$OUT/net0"; netset "${SENT:-0}"
     X1D_MAX_REQ=50000; X1D_MAX_WRITTEN=1; X1D_MAX_STORED=1; SEED_BASE=10; X_PASS=0; FAIL=0; calls=""
     rand_in() { echo 17; }
     x_iter() { calls="$calls $4:$6"; I_STATUS=${st[n]:-toomany}; n=$((n + 1)); [ "$I_STATUS" != pass ] || X_PASS=$((X_PASS + 1)); [ "$I_STATUS" != fail ] || FAIL=1; }
