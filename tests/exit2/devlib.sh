@@ -61,7 +61,7 @@ dev_selfclean() {
   {
     echo "selfclean: begin"
     stop_gc_loop
-    declare -F stop_provoke >/dev/null && stop_provoke
+    declare -F stop_compare >/dev/null && stop_compare
     declare -F x4_samplers_stop >/dev/null && x4_samplers_stop
     chain_tip_sampler_stop 2>/dev/null
     for p in "${PW_PID:-}" "${HB_PID:-}" "${S1_PID:-}" "${S2_PID:-}" "${TICK_PID:-}" "${IMPW_PID:-}"; do [ -n "$p" ] && kill -TERM "$p" 2>/dev/null; done
@@ -191,8 +191,8 @@ dev_exit() {
   exit "$rc"
 }
 # dev_cap_for LOADBYTES MINBYTES: the cache cap of a scenario whose load is LOADBYTES: twice the load (the segments of rewrites
-# and the journal's replay come on top), never below MINBYTES. A load that outruns a cap waits for the evictor, and an
-# uploaded segment is evicted only after the remote grace: a stall of minutes aborts the guest journal.
+# and the journal's replay come on top), never below MINBYTES. A load that outruns a cap waits for the evictor, which
+# drops a segment once its commit is published and a HEAD confirms it (no grace): a stall of minutes aborts the guest journal.
 dev_cap_for() { local c=$(($1 * 2)); [ "$c" -ge "$2" ] || c=$2; echo "$c"; }
 dev_cred_scan() { # fails (1) when a credential value shows in a file under the run's directories
   local f
@@ -404,7 +404,7 @@ dev_add_backend() {
   local t
   for t in 1 2 3; do has_backend "$1" && break; lx_logged "add-$t" backend add "$1" "$2" --yes --accept-warnings; wait_ping 90; done
   has_backend "$1" || return 1
-  # a load that outruns the cap waits for the evictor (an uploaded segment is evicted only after the remote grace) instead of
+  # a load that outruns the cap waits for the evictor (it drops a segment only once it is uploaded and published) instead of
   # failing with ENOSPC after the default 60 s, which aborts the guest journal (seen: the import scenario, 512 MiB of files
   # under a 1 GiB cap). The cap takes effect at once but eviction starts only at the next attach: on a live add (DEV_LIVE_ADD=1) a cap would fill
   # the store under the load until writes wait and fail with ENOSPC (seen: ext4 journal abort), so a live add sets none
@@ -678,6 +678,9 @@ sweep_plan() {
       for (i = 1; i <= NR; i++) if (i != a && (!b || c[i] > c[b])) b = i
       try(a, int((c[a] + 1) / 2)); try(a, q(a)); if (b) try(b, q(b)); try(a, 1)}'
 }
+
+# compare_ok LOG: the compares of a finished run: at least one saw the whole bucket, and none found a lost object
+compare_ok() { grep -qE '^complete +yes$' "$1" 2>/dev/null && ! grep -qE '^lost +[1-9]' "$1"; }
 
 # ---- what the kernel log does not show (x4.sh) -------------------------------------------------------------------------
 # x4_no_enospc RAW: no fio job of the cell ended with ENOSPC (an ENOSPC of the ublk device writes no kernel-log line). The

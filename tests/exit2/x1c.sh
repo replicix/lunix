@@ -13,7 +13,7 @@
 #   sweep     every registered phase 2 crash point once at its "middle" hit, further attempts when unreached (sweep_plan); a
 #             counting run per scenario first; the executed set is asserted equal to the list minus the exemption set below,
 #             ext4; the counting runs and the sweep are one invocation. Scenarios (x_iter, x_doctor): normal, late, long, recover,
-#             import, repair, and the doctored restarts lost, mend, stale, adopt for the points only a scripted event reaches
+#             import, compare, and the doctored restarts lost, mend, stale, adopt for the points only a scripted event reaches
 #   ext4a     iterations 1-15 on ext4, a kill -9 at a seeded random time in each
 #   ext4b     iterations 16-30 on ext4 (the same)
 #   xfs       iterations 31-40 on xfs (the same)
@@ -34,7 +34,7 @@ case "$PART" in sweep) : "${SCRIPT_CAP:=21000}" ;; *) : "${SCRIPT_CAP:=14000}" ;
 export SCRIPT_CAP
 : "${VOL_GIB:=8}" "${QUEUES:=2}" "${COMMIT_INTERVAL_MS:=2000}" "${SEED_BASE:=1700}" "${STOP_ON_FAIL:=1}" "${MKFS_GIB:=12}"
 : "${CACHE_CAP_MIN:=1G}" "${GC_EVERY_S:=15}" "${WL_SECS:=75}" "${POST_SECS:=20}" "${RUN_CAP_S:=420}"
-: "${WL_LONG:=210}" "${WL_REPAIR:=210}" "${WL_IMPORT:=45}" "${RECOVER_KILL_S:=30}" "${PROVOKE_S:=30}" "${SWEEP_GRACE_MS:=72000}"
+: "${WL_LONG:=210}" "${WL_COMPARE:=210}" "${WL_IMPORT:=45}" "${RECOVER_KILL_S:=30}" "${SWEEP_GRACE_MS:=72000}"
 export COMMIT_INTERVAL_MS MKFS_GIB
 # the sweep and its counting runs use the shortest remote grace the daemon accepts (its floor), so that the delete, repair and
 # lost-list points are reached inside one run; the file system parts keep the default grace
@@ -67,20 +67,7 @@ CMD="bash tests/exit2/x1c.sh $PART (SEED_BASE=$SEED_BASE)"
 IOERR_PAT='I/O error, dev ublkb'
 ioerrs() { dmesg 2>/dev/null | grep -c "$IOERR_PAT"; }
 
-# repair_provoke: the newest segment objects of the volume's prefix are removed from the bucket's data directory (an out-of-band
-# loss); their local copies stay, so the collector can put them back
-repair_provoke() {
-  local d f n=0
-  d=$(find "$BUCKET_DATA/$BPREFIX" -type d -name segments 2>/dev/null | head -1)
-  [ -n "$d" ] || { echo "repair_provoke: no segments directory under the bucket prefix" >> "$OUT/provoke.log"; return 1; }
-  need_safe "$d"
-  for f in $(ls -t "$d" | head -3); do
-    rm -rf "${d:?}/${f:?}"; n=$((n + 1)); echo "removed $f" >> "$OUT/provoke.log"
-  done
-  echo "provoked $n" >> "$OUT/provoke.log"
-}
-stop_provoke() {
-  [ -n "${PROVOKE_PID:-}" ] && { kill "$PROVOKE_PID" 2>/dev/null; wait "$PROVOKE_PID" 2>/dev/null; PROVOKE_PID=""; }
+stop_compare() {
   [ -n "${CMP_PID:-}" ] && { kill "$CMP_PID" 2>/dev/null; wait "$CMP_PID" 2>/dev/null; CMP_PID=""; }
   return 0
 }
@@ -96,14 +83,15 @@ stop_provoke() {
 #                                                       recovery start (the second daemon)
 #   import   a short load, clean detach, the volume destroyed locally and imported again: the point or counter is in the
 #            importing daemon (import, warm-up, adopt)
-#   repair   the load; after PROVOKE_S s the newest segment objects are removed from the bucket out of band and the collector
-#            compares the bucket every GC_EVERY_S s (repair, lost-list marker)
+#   compare  the load for WL_COMPARE s, and `gc --bucket-compare` every GC_EVERY_S s beside it. Nothing is removed from the
+#            bucket here: the compare counts an object of the running tenure as not yet published, so such a loss starts no
+#            repair, and the evictor may have dropped the local copy already. Losses and repairs are the scenarios lost and mend
 # Sets I_STATUS (pass, fail, unreached), I_NOTES and the fields of rec.
 x_iter() {
   local label=$1 fs=$2 chunk=$3 kind=$4 arg=$5 seed=$6 imp=$7 late=$8
   case "${SCN:-normal}" in lost|mend|stale|adopt) x_doctor "$SCN" "$label" "$kind" "$arg" "$seed"; return ;; esac
   local vol=x1c rc ok=0 t0=$SECONDS io0 old planned=0 wl=$WL_SECS want_crashes=0
-  case "${SCN:-normal}" in late) late=1 ;; long) wl=$WL_LONG ;; repair) wl=$WL_REPAIR ;; import) wl=$WL_IMPORT ;; esac
+  case "${SCN:-normal}" in late) late=1 ;; long) wl=$WL_LONG ;; compare) wl=$WL_COMPARE ;; import) wl=$WL_IMPORT ;; esac
   IMP_ENV=""; IMP_ENV2=""; IMP_CRASHED=0; CRASH_ENV2=""
   DEV_LIVE_ADD=0; I_STATUS=pass; I_NOTES=""; RUN_STATUS=pass; RUN_NOTES=""; CRASHED=0; CRASH_T=""; RUN_EPOCH0=$(date +%s)
   CUR_VOL=$vol; CUR_MODE=integrity; CUR_DEV=""; DEV_ATTACH_EXTRA=""
@@ -127,8 +115,8 @@ x_iter() {
     *)
       case "$kind" in point) CRASH_ENV="LUNIX_CRASH_AT=$arg"; planned=1 ;; count) CRASH_ENV="LUNIX_CRASH_COUNT=$arg" ;; esac ;;
   esac
-  # the cache cap fits the load: a load that outruns the cap waits for the evictor (--on-full wait), and the evictor evicts an
-  # uploaded segment only after the remote grace, a stall that aborts the guest journal (seen: 2 GiB of files under 1 GiB).
+  # the cache cap fits the load: a load that outruns the cap waits for the evictor (--on-full wait), which drops a segment
+  # once its commit is published and a HEAD confirms it (no grace), a stall that aborts the guest journal (seen: 2 GiB of files under 1 GiB).
   # The 1 GiB load of the other scenarios runs under CACHE_CAP_MIN (the counting runs of g2 passed that way and reach the
   # evict points); a load of 512 MiB writers (the import scenario and the file system parts) gets twice its size.
   local fsize=$((256 << 20)) CACHE_MAX; CACHE_MAX=$(numfmt --from=iec "$CACHE_CAP_MIN")
@@ -177,9 +165,8 @@ x_iter() {
   chain_tip_sampler "$vol" "$WL_DIR/tips.txt"
   ( while :; do sleep "$GC_EVERY_S"; timeout -k 5 120 "$LUNIX" --socket "$SOCK" gc "$vol" >/dev/null 2>&1; done ) </dev/null >/dev/null 2>&1 &
   GC_PID=$!
-  if [ "${SCN:-normal}" = repair ]; then
-    ( sleep "$PROVOKE_S"; repair_provoke ) </dev/null >/dev/null 2>&1 &
-    PROVOKE_PID=$!
+  if [ "${SCN:-normal}" = compare ]; then
+    : > "$OUT/compare.log"
     ( while :; do sleep "$GC_EVERY_S"; { date +%T; timeout -k 5 120 "$LUNIX" --socket "$SOCK" gc "$vol" --bucket-compare; } >> "$OUT/compare.log" 2>&1; done ) </dev/null >/dev/null 2>&1 &
     CMP_PID=$!
   fi
@@ -235,7 +222,10 @@ x_iter() {
   esac
   [ "$kind" = time ] && sleep "$POST_SECS"
   wl_alive || I_NOTES="$I_NOTES;the load was not alive at the end of the run"
-  stop_gc_loop; stop_provoke; chain_tip_sampler_stop
+  stop_gc_loop; stop_compare; chain_tip_sampler_stop
+  if [ "${SCN:-normal}" = compare ] && [ "$kind" = count ]; then
+    compare_ok "$OUT/compare.log"; ex $? "$label: a bucket compare ran to the end and found no lost object" || { I_STATUS=fail; I_NOTES="$I_NOTES;bucket compare"; }
+  fi
   dev_watch_start "$vol"   # a point that fires only now: the checks below must not block for good
   # the tip once more, then the load is finished (umount, guest fsck, remount, acknowledged fsyncs, umount)
   local tip_end; tip_end=$(bucket_chain_tip "$vol"); [ -z "$tip_end" ] || [ "$tip_end" = 0 ] || echo "$(date +%s) $tip_end" >> "$WL_DIR/tips.txt"
@@ -518,7 +508,7 @@ x_import_steps() {
 # dev_iter_cleanup VOL: nothing of the iteration stays: no mount, no device, no daemon, no bucket data, no local volume (a red
 # iteration moves its volume directory and bucket prefix to the evidence directory first)
 dev_iter_cleanup() {
-  dev_imp_watch_stop; stop_gc_loop; stop_provoke; chain_tip_sampler_stop
+  dev_imp_watch_stop; stop_gc_loop; stop_compare; chain_tip_sampler_stop
   mountpoint -q "$MNT" 2>/dev/null && dev_bg_wait 180 umount "$MNT" >/dev/null 2>&1
   if daemon_alive && [ -n "$(dev_of "$1" 2>/dev/null)" ]; then
     lx detach "$1" --no-wait >> "$OUT/teardown.log" 2>&1
@@ -551,7 +541,7 @@ x_report() { # LABEL KIND ARG FS SEED T0 IO0
   [ "$I_STATUS" = fail ] && [ "$STOP_ON_FAIL" = 1 ] && { say "STOP: the first red iteration ends the invocation (nothing is retried)"; X_STOP=1; }
   return 0
 }
-SCN=normal; : "${SCENARIOS:=normal late long recover import repair lost mend stale adopt}"; SCENARIOS=${SCENARIOS//,/ }   # a comma list passes through `remote.sh root bash -c`
+SCN=normal; : "${SCENARIOS:=normal late long recover import compare lost mend stale adopt}"; SCENARIOS=${SCENARIOS//,/ }   # a comma list passes through `remote.sh root bash -c`
 X_DONE=0; X_PASS=0; X_FAIL=0; X_UNREACHED=0; X_RETRIES=0; X_STOP=0
 final() { # the verdict and the record
   local wall=$((SECONDS - T0)) reqs

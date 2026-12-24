@@ -24,7 +24,7 @@
 #   LUNIX_S3_X1D_ACCESS_KEY_ID, _SECRET_ACCESS_KEY, _SESSION_TOKEN   without the first two: "skipped: no credentials", exit 0
 #   LUNIX_X1D_PREFIX       key prefix; every object goes under <prefix>/<run id>/. Nothing outside is touched by the script,
 #                          and it never deletes what it wrote (the lead empties the prefix)
-#   LUNIX_X1D_VALID_S      seconds the credentials stay valid; at least the cell's time cap (3600)
+#   LUNIX_X1D_VALID_S      seconds the credentials stay valid; at least the cell's time cap (2700: a role session of one hour covers it)
 #   LUNIX_X1D_ACCOUNT      optional account id, only to redact and scan it
 #   LUNIX_X1D_MAX_REQUESTS, _MAX_WRITTEN_GIB, _MAX_STORED_GIB   caps (50000, 30, 30); they can only be lowered
 #   LUNIX_BIN_DIR, LUNIX_SPIKE_DIR                       as for every device cell
@@ -42,7 +42,7 @@
 # The output has paths relative to the scratch directory (or the source tree) only. A kept file with a NUL byte is not
 # redacted; when it holds a value it is named as "not redacted, keep on the host".
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-X1D_CELL_S=3600
+X1D_CELL_S=2700
 X1D_ITERS=3
 X1D_FSIZE=$((128 << 20))   # per fio job, four jobs
 X1D_NET=/sys/class/net
@@ -349,7 +349,7 @@ x1d_take() {
   eval "$(awk -v f="$1() {" 'index($0, f) == 1 {p = 1; if ($0 ~ /}$/) {print; exit}} p {print} p && /^}/ {exit}' "$here/x1c.sh")"
   declare -F "$1" >/dev/null || { echo "x1d: x1c.sh has no function $1" >&2; exit 2; }
 }
-for fn in ioerrs rand_in stop_provoke x_iter x_import_check x_import_steps dev_iter_cleanup x_report; do x1d_take "$fn"; done
+for fn in ioerrs rand_in stop_compare x_iter x_import_check x_import_steps dev_iter_cleanup x_report; do x1d_take "$fn"; done
 PART=x1d; CMD="bash tests/exit2/x1d.sh"; SCN=normal; IMP_FIRST=""; STOP_ON_FAIL=1
 IOERR_PAT='I/O error, dev ublkb'; GC_EVERY_S=15; CACHE_CAP_MIN=1G; WL_SECS=45; POST_SECS=20; RUN_CAP_S=420
 : "${SEED_BASE:=4100}"

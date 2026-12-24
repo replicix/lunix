@@ -29,8 +29,9 @@ case "$VARIANT" in
 esac
 export SCRIPT_CAP
 : "${DAEMON_CPUS:=8-13}" "${FIO_CPUS:=14-15}" "${QUEUES:=4}" "${COMMIT_INTERVAL_MS:=5000}" "${MKFS_GIB:=1}" "${SAMPLE_S:=10}" "${SETTLE_S:=1200}" "${VERIFY_CAP_S:=3600}" "${NJOBS:=4}"
-# the load is meant to outrun the cache cap: the writes wait for the evictor, which evicts an uploaded segment only after the
-# remote grace; the daemon accepts 72 s at the least, which keeps a stall under the kernel's hung-task limit (120 s)
+# the load is meant to outrun the cache cap: the writes wait for the evictor, which drops an uploaded segment once its commit
+# is published and a HEAD confirms it (no grace). The remote grace only delays remote deletes; 72 s, the least the daemon
+# accepts, lets them happen inside the run
 DEV_CFG_EXTRA="gc_remote_grace_ms = 72000"
 export COMMIT_INTERVAL_MS FIO_GRACE=600 DEV_CFG_EXTRA
 . "$here/../exit/lib.sh"; . "$here/../exit/crashlib.sh"; . "$here/lib2.sh"; . "$here/devlib.sh"

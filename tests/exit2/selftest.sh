@@ -164,6 +164,11 @@ echo '1 INFO lunix_sync::publish: published' > "$EN/lunixd.s1.1.log"
 x4_publication_alive "$EN" >/dev/null; ck "x4_publication_alive: a log without the line is green" $?
 echo '2 ERROR lunix_sync::publish: publication stopped reason=local' > "$EN/lunixd.s1.2.log"
 x4_publication_alive "$EN" >/dev/null; nck "x4_publication_alive: a 'publication stopped' line in any daemon log is red" $?
+CL=$(mktemp)
+printf 'complete         no\nlost             0\n' > "$CL"; compare_ok "$CL"; nck "compare_ok: no complete compare is red" $?
+printf 'complete         yes\nlost             0\n' >> "$CL"; compare_ok "$CL"; ck "compare_ok: a complete compare without a loss is green" $?
+printf 'complete         yes\nlost             2\n' >> "$CL"; compare_ok "$CL"; nck "compare_ok: a lost object is red" $?
+rm -f "$CL"; compare_ok "$CL"; nck "compare_ok: no log is red" $?
 for fn in 'x4_no_enospc "$OUT/raw"' 'x4_publication_alive "$OUT"'; do
   grep -qF "why=\$($fn); ex \$? " "$here/x4.sh"; ck "x4.sh judges ${fn%% *}" $?
 done

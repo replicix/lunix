@@ -32,7 +32,7 @@ done
 : | bash "$here/x1d.sh" start "$T/start.log" "$T/l1" "$T/l2" > "$T/start.out" 2>&1; rc=$?
 [ "$rc" = 0 ] && grep -qx 'skipped: no credentials' "$T/start.out" && [ ! -e "$T/start.log" ]; ck "x1d start with nothing on stdin: skipped" $?
 echo 'PATH=/x' | bash "$here/x1d.sh" start "$T/start.log" "$T/l1" "$T/l2" >/dev/null 2>&1; nck "x1d start: another variable on stdin is refused" $?
-for s in "" 3599 x; do envck "LUNIX_X1D_VALID_S=$s"; nck "x1d validity '$s' is refused" $?; done
+for s in "" 2699 x; do envck "LUNIX_X1D_VALID_S=$s"; nck "x1d validity '$s' is refused" $?; done
 for c in LUNIX_X1D_MAX_REQUESTS=50001 LUNIX_X1D_MAX_WRITTEN_GIB=31 LUNIX_X1D_MAX_STORED_GIB=31 LUNIX_X1D_MAX_REQUESTS=x; do
   envck "$c"; nck "x1d cap raise $c is refused" $?
 done
@@ -220,7 +220,7 @@ clean_of "$T/start.log" "$T/sp"; ck "x1d start: log and files hold no value" $?
 grep -qx 'x1d: ended rc=75' "$T/busy.log" && [ ! -e "$T/sp2" ]; ck "x1d start: a busy lock runs nothing" $?
 
 # the functions taken from x1c.sh are there under these names
-for fn in ioerrs rand_in stop_provoke x_iter x_import_check x_import_steps dev_iter_cleanup x_report; do
+for fn in ioerrs rand_in stop_compare x_iter x_import_check x_import_steps dev_iter_cleanup x_report; do
   grep -q "^$fn() {" "$here/x1c.sh"; ck "x1c.sh defines $fn" $?
 done
 exit "$FAIL"
