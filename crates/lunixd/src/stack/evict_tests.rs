@@ -18,7 +18,7 @@ use lunix_iface::index::ChunkIndex;
 use lunix_iface::space::{LadderStep, Urgency};
 use lunix_iface::store::{GcStateStore, SegmentStore, VolumeDir};
 use lunix_iface::sync::FenceState;
-use lunix_s3fault::{Calls, Fault, OpKind, Outcome, Select};
+use lunix_s3fault::{Calls, Fault, OpKind, Select};
 use lunix_testkit::FakeAuthority;
 
 use super::super::attach::tests::{
@@ -256,8 +256,9 @@ fn evictor_skips_condemned_after_restart() {
 
 /// Design 4.9 (S13): the collector left the segment listed. With its bucket
 /// copy gone (HEAD 404) the local copy is the last one and never leaves the
-/// disk; with the bucket copy still there (HEAD answers) only the seed keeps
-/// it, which is the case that tells a seeded evictor from an unseeded one.
+/// disk; with the bucket copy still there (a HEAD would answer) only the seed
+/// keeps it, which is the case that tells a seeded evictor from an unseeded
+/// one. A marked segment is skipped without a request.
 #[test]
 fn evictor_never_takes_the_last_copy_after_s13() {
     for gone in [true, false] {
@@ -282,7 +283,6 @@ fn evictor_never_takes_the_last_copy_after_s13() {
             );
         }
         let a = attach_ok(&w);
-        let seen = w.bucket.ops().len();
         let freed = evict_all(&a.stack);
         assert!(freed > 0, "state exists: the other segments were evicted");
         assert!(
@@ -290,22 +290,21 @@ fn evictor_never_takes_the_last_copy_after_s13() {
             "the last copy was evicted (gone {gone})"
         );
         if !gone {
-            // The bucket vouched for the object, and the copy stayed all the
-            // same: the seed is what kept it.
-            let vouched = w
-                .bucket
-                .ops()
-                .iter()
-                .skip(seen)
-                .filter(|r| {
-                    r.kind == OpKind::Head && r.key.ends_with(&name) && r.outcome == Outcome::Ok
-                })
-                .count();
+            // The bucket holds the object, so a HEAD would vouch for it, and
+            // the copy stayed all the same: the seed is what kept it.
+            let ops = w.bucket.ops();
+            let has = |kind| {
+                ops.iter()
+                    .any(|r| r.kind == kind && r.applied && r.key.ends_with(&name))
+            };
             assert!(
-                vouched > 0,
-                "the bucket was not asked: the test proves nothing"
+                has(OpKind::Put) && !has(OpKind::Delete),
+                "the bucket lost the object: the test proves nothing"
             );
         }
+        let evictor = a.stack.remote.as_ref().expect("remote").evictor();
+        let skips = evictor.expect("evictor").stats().segments.condemned_skips;
+        assert!(skips > 0, "the segment was not skipped for its mark");
     }
 }
 

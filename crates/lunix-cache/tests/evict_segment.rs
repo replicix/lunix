@@ -1,5 +1,6 @@
 //! The whole-segment pass (M12 run C2): the policy diff against the disk, the
-//! HEAD cap and the unproven memo, the end of a pass on a HEAD error, Live
+//! HEAD cap, the unproven memo (its time and the authority tip), the victims
+//! set aside until the pass ends, the end of a pass on a HEAD error, Live
 //! only, and the three facts the plan names for an evicted segment.
 
 mod evict_common;
@@ -13,11 +14,11 @@ use evict_common::*;
 use lunix_cache::evict::{Evidence, Role, SegmentConfig, SegmentEvictor};
 use lunix_cache::tier::footer::object_name;
 use lunix_format::segment::ContainerKind;
-use lunix_format::{CommitSeq, SegId};
+use lunix_format::{CommitSeq, Epoch, SegId, WriteSeq};
 use lunix_iface::space::{Freed, LadderStep, LadderStepKind, SpaceGate, SpaceKind, Urgency};
 use lunix_iface::store::SegmentStore;
 use lunix_iface::store::{CommitStore, PinSource};
-use lunix_iface::sync::FenceState;
+use lunix_iface::sync::{AuthorityState, FenceState};
 use lunix_s3fault::{Calls, Fault, OpKind};
 use miss_common::real::{cells, Fixture};
 use miss_common::MemDisk;
@@ -182,6 +183,101 @@ fn a_404_is_not_asked_again_inside_its_time() {
     ev.evict(u64::MAX, &|| true).expect("pass");
     assert_eq!(r.local(&segs), 0, "after the memo they are asked again");
     assert_eq!(r.b.count(OpKind::Head), 6);
+}
+
+#[test]
+fn a_publish_ends_the_memo_before_its_time() {
+    let f = &cells()[0];
+    let r = rig(f);
+    // Asked too early: sealed, not uploaded.
+    let seg = r.b.seal(f, 1, 2);
+    let ev = r.c.evictor(&r.b, pass_cfg());
+    ev.evict(u64::MAX, &|| true).expect("pass");
+    assert_eq!(r.b.count(OpKind::Head), 1);
+    assert!(r.b.is_local(seg));
+    // It lands and the publish moves the tip; the clock stands still.
+    r.b.upload(seg);
+    r.b.auth.set_published(Some(CommitSeq(1)), None);
+    ev.evict(u64::MAX, &|| true).expect("pass");
+    assert!(!r.b.is_local(seg), "asked again after the publish");
+    assert_eq!(r.b.count(OpKind::Head), 2);
+}
+
+#[test]
+fn a_publish_without_the_object_costs_one_head_per_tip() {
+    let f = &cells()[0];
+    let r = rig(f);
+    let segs: Vec<_> = (1..=3).map(|i| r.b.seal(f, i, 2)).collect();
+    let ev = r.c.evictor(&r.b, pass_cfg());
+    ev.evict(u64::MAX, &|| true).expect("pass");
+    assert_eq!(r.b.count(OpKind::Head), 3);
+    for (tip, heads) in [(1, 6), (2, 9)] {
+        r.b.auth.set_published(Some(CommitSeq(tip)), None);
+        for _ in 0..2 {
+            ev.evict(u64::MAX, &|| true).expect("pass");
+            assert_eq!(r.b.count(OpKind::Head), heads, "tip {tip}");
+        }
+    }
+    assert_eq!(ev.stats().evicted, 0);
+    assert_eq!(r.local(&segs), 3);
+}
+
+/// An authority whose tip advances as soon as the bucket has seen a HEAD.
+struct PublishAtHead {
+    inner: Arc<lunix_testkit::authority::FakeAuthority>,
+    bucket: Arc<lunix_s3fault::Bucket>,
+}
+
+impl AuthorityState for PublishAtHead {
+    fn epoch(&self) -> Epoch {
+        self.inner.epoch()
+    }
+    fn fence(&self) -> FenceState {
+        self.inner.fence()
+    }
+    fn valid_until(&self) -> Option<Duration> {
+        self.inner.valid_until()
+    }
+    fn authority_tip(&self) -> Option<CommitSeq> {
+        (self.bucket.counters().count(OpKind::Head) > 0).then_some(CommitSeq(1))
+    }
+    fn published_cut_seq(&self) -> Option<WriteSeq> {
+        self.inner.published_cut_seq()
+    }
+}
+
+#[test]
+fn a_publish_during_the_pass_is_not_missed() {
+    let f = &cells()[0];
+    let r = rig(f);
+    let seg = r.b.seal(f, 1, 2);
+    let auth = Arc::new(PublishAtHead {
+        inner: r.b.auth.clone(),
+        bucket: r.b.bucket.clone(),
+    });
+    let evidence = Evidence::new(
+        r.b.tier.clone(),
+        auth.clone(),
+        Arc::new(r.c.store.clone()),
+        Arc::new(r.c.store.clone()),
+        Arc::new(r.c.codec),
+    );
+    let ev = SegmentEvictor::open(
+        r.b.tier.clone(),
+        evidence,
+        auth.clone(),
+        r.b.clock.clone(),
+        pass_cfg(),
+        Role::Cache,
+    )
+    .expect("open the pass");
+    assert_eq!(auth.authority_tip(), None, "no publish before the HEAD");
+    ev.evict(u64::MAX, &|| true).expect("pass");
+    assert_eq!(r.b.count(OpKind::Head), 1);
+    assert_eq!(auth.authority_tip(), Some(CommitSeq(1)));
+    r.b.upload(seg);
+    ev.evict(u64::MAX, &|| true).expect("pass");
+    assert!(!r.b.is_local(seg), "asked again: the tip moved mid-pass");
 }
 
 #[test]
@@ -550,4 +646,163 @@ fn a_file_that_vanishes_before_the_door_is_dropped_and_the_batch_goes_on() {
     assert_eq!(ev.stats().evicted, 2);
     assert_eq!(ev.stats().victim_gone, 1);
     assert_eq!(ev.tracked(), 0, "nothing is left to track");
+}
+
+/// Three published segments the policy holds in main (the pass was opened over
+/// them) and three newer ones in small: half of the bytes, far over a tenth.
+fn old_in_main_new_in_small(
+    r: &Rig,
+    f: &Fixture,
+    cfg: SegmentConfig,
+) -> (SegmentEvictor, Vec<SegId>, Vec<SegId>) {
+    let old = r.published(f, 3);
+    let ev = r.c.evictor(&r.b, cfg);
+    let new = (10..13).map(|i| r.b.seal(f, i, 2)).collect();
+    (ev, old, new)
+}
+
+#[test]
+fn pinned_small_segments_do_not_hide_main() {
+    for f in cells() {
+        let r = rig(&f);
+        let (ev, old, new) = old_in_main_new_in_small(&r, &f, pass_cfg());
+        r.c.put_full(1, &new);
+        let Freed(n) = ev.evict(1, &|| true).expect("pass");
+        assert!(n > 0, "{f:?}");
+        assert_eq!(r.local(&old), 2, "{f:?}: one went from main");
+        assert_eq!(r.local(&new), 3, "{f:?}");
+        assert_eq!(ev.tracked(), 5, "{f:?}");
+    }
+}
+
+#[test]
+fn unproven_small_segments_do_not_hide_main() {
+    let f = &cells()[0];
+    let r = rig(f);
+    let (ev, old, new) = old_in_main_new_in_small(&r, f, pass_cfg());
+    let Freed(n) = ev.evict(1, &|| true).expect("pass");
+    assert!(n > 0);
+    assert_eq!(r.local(&old), 2, "one went from main");
+    assert_eq!(r.local(&new), 3);
+    assert_eq!(ev.tracked(), 5);
+}
+
+#[test]
+fn a_pass_looks_at_each_segment_once() {
+    let f = &cells()[0];
+    let r = rig(f);
+    // Sealed, never uploaded: three in main, three in small.
+    let mut segs: Vec<_> = (1..=3).map(|i| r.b.seal(f, i, 2)).collect();
+    let ev = r.c.evictor(&r.b, pass_cfg());
+    segs.extend((10..13).map(|i| r.b.seal(f, i, 2)));
+    assert_eq!(ev.evict(u64::MAX, &|| true).expect("pass"), Freed(0));
+    assert_eq!(r.b.count(OpKind::Head), 6, "one HEAD each");
+    assert_eq!(ev.stats().memo_skips, 0, "none was popped twice");
+    assert_eq!(ev.tracked(), 6);
+    assert_eq!(r.local(&segs), 6);
+}
+
+#[test]
+fn a_pass_that_ends_early_keeps_every_segment_tracked() {
+    let f = &cells()[0];
+    // A HEAD error, after a pinned victim was set aside.
+    {
+        let r = rig(f);
+        let segs = r.published(f, 3);
+        r.c.put_full(1, &segs[..1]);
+        let ev = r.c.evictor(&r.b, pass_cfg());
+        let name = object_name(ContainerKind::Segment, segs[1]);
+        r.b.fault
+            .script(OpKind::Head, &name, Calls::Every, Fault::Status(503));
+        ev.evict(u64::MAX, &|| true).expect_err("the HEAD fails");
+        assert_eq!(ev.tracked(), 3, "HEAD error");
+        r.b.fault.clear();
+        r.b.auth.set_published(Some(CommitSeq(1)), None);
+        ev.evict(u64::MAX, &|| true).expect("a good pass");
+        assert_eq!(r.local(&segs), 0, "HEAD error");
+    }
+    // The HEAD cap.
+    {
+        let r = rig(f);
+        let segs: Vec<_> = (1..=3).map(|i| r.b.seal(f, i, 2)).collect();
+        let ev = r.c.evictor(
+            &r.b,
+            SegmentConfig {
+                head_cap: 2,
+                ..pass_cfg()
+            },
+        );
+        ev.evict(u64::MAX, &|| true).expect("pass");
+        assert_eq!(ev.stats().head_cap_hits, 1);
+        assert_eq!(ev.tracked(), 3, "HEAD cap");
+        for s in &segs {
+            r.b.upload(*s);
+        }
+        r.b.auth.set_published(Some(CommitSeq(1)), None);
+        for _ in 0..2 {
+            ev.evict(u64::MAX, &|| true).expect("a good pass");
+        }
+        assert_eq!(r.local(&segs), 0, "HEAD cap");
+    }
+    // The guard refuses before the unlink.
+    {
+        let r = rig(f);
+        let segs = r.published(f, 3);
+        r.c.put_full(1, &segs[..1]);
+        let ev = r.c.evictor(&r.b, pass_cfg());
+        ev.evict(u64::MAX, &|| false).expect("pass");
+        assert_eq!(ev.stats().refused_guard, 1);
+        assert_eq!(ev.tracked(), 3, "guard");
+        r.b.auth.set_published(Some(CommitSeq(1)), None);
+        ev.evict(u64::MAX, &|| true).expect("a good pass");
+        assert_eq!(r.local(&segs), 0, "guard");
+    }
+}
+
+#[test]
+fn a_segment_removed_during_the_pass_does_not_stay_tracked() {
+    let f = &cells()[0];
+    let r = rig(f);
+    // Asked first and unproven; the other one is published.
+    let gone = r.b.seal(f, 1, 2);
+    let other = r.b.seal(f, 2, 2);
+    r.b.upload(other);
+    let ev = r.c.evictor(&r.b, pass_cfg());
+    r.b.fault
+        .script(OpKind::Head, "", Calls::Nth(1), Fault::Hold);
+    std::thread::scope(|s| {
+        let pass = s.spawn(|| ev.evict(u64::MAX, &|| true));
+        r.b.rt.block_on(r.b.bucket.wait_held(1));
+        r.b.tier.delete(gone).expect("GC deletes it");
+        ev.removed_segment(gone);
+        r.b.bucket.release_all();
+        pass.join().expect("the pass thread").expect("pass");
+    });
+    assert_eq!(ev.tracked(), 0, "one evicted, the removed one not put back");
+    ev.evict(u64::MAX, &|| true).expect("pass");
+    assert_eq!(ev.tracked(), 0);
+    assert_eq!(ev.stats().victim_gone, 0, "it was never popped again");
+    assert!(!r.b.is_local(other));
+}
+
+#[test]
+fn condemned_segments_cost_no_head() {
+    let f = &cells()[0];
+    let r = rig(f);
+    let segs = r.published(f, 4);
+    assert_eq!(r.b.tier.seed_delete_marks(segs[..3].iter().copied()), 3);
+    let ev = r.c.evictor(
+        &r.b,
+        SegmentConfig {
+            head_cap: 2,
+            ..pass_cfg()
+        },
+    );
+    ev.evict(u64::MAX, &|| true).expect("pass");
+    assert_eq!(r.b.count(OpKind::Head), 1);
+    assert!(!r.b.is_local(segs[3]), "the one behind them went");
+    assert_eq!(r.local(&segs[..3]), 3);
+    assert_eq!(ev.stats().condemned_skips, 3);
+    assert_eq!(ev.stats().head_cap_hits, 0);
+    assert_eq!(ev.tracked(), 3);
 }
