@@ -69,7 +69,7 @@ fn goldens() {
 fn layout() {
     let mut b = Vec::new();
     plain().encode(&mut b).unwrap();
-    assert_eq!(b[0], 1);
+    assert_eq!(b[0], 2);
     assert_eq!(b[1], 0);
     assert_eq!(u16::from_le_bytes([b[2], b[3]]), 14);
     assert_eq!(u16::from_le_bytes([b[4], b[5]]), 9);
@@ -93,7 +93,8 @@ fn rejections() {
         Lease::decode(&x)
     };
     assert!(Lease::decode(&b).is_ok());
-    assert!(m(0, &[2]).is_err(), "body_ver");
+    assert!(m(0, &[1]).is_err(), "body_ver 1");
+    assert!(m(0, &[3]).is_err(), "body_ver 3");
     assert!(m(1, &[2]).is_err(), "released 2");
     assert!(m(2, &0u16.to_le_bytes()).is_err(), "host_len 0");
     assert!(m(2, &65u16.to_le_bytes()).is_err(), "host_len 65");

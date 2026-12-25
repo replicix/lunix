@@ -10,8 +10,9 @@ use crate::paths::{valid_backend_id, valid_host};
 
 const WHAT: &str = "lease";
 
-/// Lease body version.
-pub const BODY_VER: u8 = 1;
+/// Lease body version. 2 so that a daemon which knows only the old takeover
+/// rule cannot claim a lease: the version check is strict.
+pub const BODY_VER: u8 = 2;
 /// Fixed part of the body.
 pub const FIXED_LEN: usize = 24;
 /// Longest cluster name.

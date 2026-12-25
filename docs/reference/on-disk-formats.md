@@ -1221,7 +1221,7 @@ the AEAD or MAC (ADR-11 F12).
 
 | field | offset | width | encoding | legal range | notes |
 |---|---|---|---|---|---|
-| `body_ver` | 0 | 1 | u8 | 1 | |
+| `body_ver` | 0 | 1 | u8 | 2 | any other value is refused, 1 included |
 | `released` | 1 | 1 | u8 | 0, 1 | |
 | `host_len` | 2 | 2 | u16 | 1 ..= 64 | the `<host>` of §22 (the reader-pin name uses the same host) |
 | `cluster_len` | 4 | 2 | u16 | 0 ..= 255 | 0 = standalone |
@@ -1234,6 +1234,10 @@ the AEAD or MAC (ADR-11 F12).
 
 **Authenticated by:** the envelope (the `mac` of DESIGN §8.5 on unencrypted
 volumes).
+
+**Version.** The layout is that of version 1; the number changed so that a
+daemon that knows only the old takeover rule must not claim a lease. No reader
+of version 1 bodies is kept.
 
 ### `state/lease-own`
 

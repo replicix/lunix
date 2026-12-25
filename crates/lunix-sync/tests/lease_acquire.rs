@@ -8,7 +8,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use lease_common::*;
-use lunix_format::{Epoch, TimeMs};
+use lunix_format::lease::Lease;
+use lunix_format::{Epoch, ObjectKind, TimeMs};
+use lunix_iface::crypto::MetaCodec;
 use lunix_iface::sync::{AuthorityState, FenceState};
 use lunix_s3fault::{Calls, Fault, OpKind, Select};
 use lunix_sync::lease::{AcquireError, AcquireMode, AuditEvent, Released};
@@ -519,6 +521,7 @@ fn steal_against_a_renewal_is_not_stale() {
         assert_eq!(got.epoch(), Epoch(3), "{mode:?}");
     }
 }
+
 #[test]
 fn reclaim_needs_local_proof() {
     for mode in MODES {
@@ -708,4 +711,55 @@ fn config_must_leave_room_for_a_renewal() {
         .acquire(floor(0, 0), AcquireMode::Normal, a.own.clone(), &a.audit)
         .expect_err("renew is too slow");
     assert!(matches!(err, AcquireError::Config(_)), "{err}");
+}
+
+/// An authentic version 1 body (sealed with the volume's own key) is refused by
+/// every mode, and nothing is written over it.
+#[test]
+fn version_1_body_is_refused_in_every_mode() {
+    for crypto in MODES {
+        let rig = Rig::new(crypto);
+        let old = Lease {
+            released: true,
+            epoch: Epoch(1),
+            deadline: TimeMs(BASE_WALL),
+            host: "a".to_owned(),
+            cluster: String::new(),
+            transferred_to: None,
+        };
+        let mut body = Vec::new();
+        old.encode(&mut body).expect("encode");
+        body[0] = 1;
+        let sealed = rig
+            .vol
+            .crypto
+            .meta()
+            .seal(ObjectKind::Lease, "lease", &body)
+            .expect("seal");
+        let key = rig.env.backend.volume_key("lease").expect("key");
+        rig.env
+            .backend
+            .put_cas(&key, sealed.clone().into(), lunix_s3::Expect::Absent)
+            .expect("plant");
+        let b = rig.host("b");
+        for mode in [
+            AcquireMode::Normal,
+            AcquireMode::Wait { max: secs(1) },
+            AcquireMode::Reclaim,
+            AcquireMode::Steal,
+        ] {
+            let err = rig
+                .acquire(&b, floor(0, 0), mode)
+                .expect_err("version 1 is refused");
+            assert!(
+                matches!(err, AcquireError::Unauthenticated(_)),
+                "{crypto:?} {mode:?}: {err}"
+            );
+        }
+        assert_eq!(b.handle.calls(OpKind::Put, "lease"), 0, "{crypto:?}");
+        assert_eq!(b.own.load().expect("own").max_epoch(), 0);
+        assert!(b.audit.events.lock().expect("lock").is_empty());
+        let now = rig.env.backend.get(&key, 1024).expect("object");
+        assert_eq!(&now.body[..], &sealed[..], "{crypto:?}: untouched");
+    }
 }
