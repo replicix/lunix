@@ -688,8 +688,9 @@ struct Allowed {
 /// The ops whose number is certainly at or below `cut`; one more when that
 /// op's range is open around the cut (`lo < cut < hi`: its number may lie on
 /// either side; an exact range never is), or when the op in flight at the kill
-/// could be in it.
-fn allowed_prefixes(seqs: &[Seq], in_flight: bool, cut: u64) -> Allowed {
+/// (`in_flight` is `issued` before it, so its number is above that) could be in
+/// it.
+fn allowed_prefixes(seqs: &[Seq], in_flight: Option<u64>, cut: u64) -> Allowed {
     let k = seqs.iter().take_while(|s| s.hi <= cut).count();
     let mut a = Allowed {
         prefixes: vec![k],
@@ -699,7 +700,7 @@ fn allowed_prefixes(seqs: &[Seq], in_flight: bool, cut: u64) -> Allowed {
         a.prefixes.push(k + 1);
         a.open = Some(k + 1);
     }
-    if in_flight && seqs.last().is_none_or(|l| cut > l.hi) {
+    if in_flight.is_some_and(|lo| cut > lo) {
         a.prefixes.push(k + 1);
     }
     a
@@ -710,6 +711,8 @@ fn allowed_prefixes(seqs: &[Seq], in_flight: bool, cut: u64) -> Allowed {
 struct Prog {
     /// Ops begun in the current lineage.
     begun: usize,
+    /// `issued` before the op begun last.
+    begun_lo: u64,
     /// The `write_seq` of each completed op of the current lineage.
     seq_of: Vec<Seq>,
     /// Ops covered by a completed flush.
@@ -729,8 +732,6 @@ impl Prog {
 
     fn parse(text: &str) -> Self {
         let mut p = Prog::default();
-        // `issued()` before the op begun last.
-        let mut begun_lo = 0;
         for line in text.lines() {
             let f: Vec<&str> = line.split(' ').collect();
             let num = |i: usize| -> u64 { f.get(i).and_then(|s| s.parse().ok()).expect(line) };
@@ -746,7 +747,7 @@ impl Prog {
                     if k > p.seq_of.len() {
                         assert_eq!(k, p.seq_of.len() + 1, "two ops in flight: {line}");
                         p.seq_of.push(Seq {
-                            lo: begun_lo,
+                            lo: p.begun_lo,
                             hi: r,
                         });
                     }
@@ -765,7 +766,7 @@ impl Prog {
                 }
                 "b" => {
                     p.begun = usize::try_from(num(1)).expect("op") + 1;
-                    begun_lo = num(2);
+                    p.begun_lo = num(2);
                 }
                 "d" => {
                     let i = usize::try_from(num(1)).expect("op");
@@ -789,9 +790,45 @@ impl Prog {
         self.seq_of.len()
     }
 
-    fn in_flight(&self) -> bool {
-        self.begun > self.seq_of.len()
+    /// The lower bound of the op in flight at the kill, if one was.
+    fn in_flight(&self) -> Option<u64> {
+        (self.begun > self.seq_of.len()).then_some(self.begun_lo)
     }
+}
+
+/// The progress file's own lines around op `k` (the last op begun when
+/// `None`): its tenure's `base` line, then from the op before through the op
+/// after, numbered, to judge a case from the log alone.
+fn lines_around(text: &str, k: Option<usize>) -> Vec<String> {
+    let lines: Vec<&str> = text.lines().collect();
+    // The op a `b <i> <lo>` line begins.
+    let begins =
+        |l: &str| -> Option<usize> { l.strip_prefix("b ")?.split(' ').next()?.parse().ok() };
+    let Some(at) = lines
+        .iter()
+        .rposition(|l| begins(l).is_some_and(|i| k.is_none_or(|k| i <= k)))
+    else {
+        return Vec::new();
+    };
+    let from = lines[..at]
+        .iter()
+        .rposition(|l| begins(l).is_some())
+        .unwrap_or(at);
+    let to = lines
+        .iter()
+        .enumerate()
+        .skip(at + 1)
+        .filter(|(_, l)| begins(l).is_some())
+        .nth(1)
+        .map_or(lines.len(), |(n, _)| n);
+    let base = lines[..at]
+        .iter()
+        .rposition(|l| l.starts_with("base "))
+        .filter(|n| *n < from);
+    base.into_iter()
+        .chain(from..to)
+        .map(|n| format!("progress line {}: {}", n + 1, lines[n]))
+        .collect()
 }
 
 struct Log(std::fs::File);
@@ -1659,6 +1696,7 @@ fn child_attach(spec: &Spec) {
             prog.flushed, prog.begun
         )
     });
+    // Not `issued()`: a mark of this tenure may have fired already.
     let recovered = a
         .stack
         .engine
@@ -2221,6 +2259,8 @@ const KEPT_RED: usize = 3;
 struct Cell {
     /// Red iterations still to keep (`LUNIX_EXIT2_KEEP` keeps every one).
     keep_red: AtomicUsize,
+    /// Print every iteration's whole progress file (the replay tool).
+    show_progress: bool,
     root: PathBuf,
     tally: Mutex<Tally>,
     points: Vec<String>,
@@ -2238,6 +2278,8 @@ struct Phased {
 /// none; a negative control demands some).
 struct Outcome {
     violations: Vec<String>,
+    /// The first op not certainly in the cut, once a cut was read.
+    focus: Option<usize>,
     /// The bucket at the end of the checks and the codec that opens its
     /// commits (the controls of the chain check start from them).
     end: Option<(Snap, Arc<lunix_crypto::meta::MetaSuite>)>,
@@ -2296,6 +2338,18 @@ impl Cell {
                 .unwrap_or_else(|| "a panic".to_owned())),
         };
         let red = red(&out);
+        let text = std::fs::read_to_string(dir.join("progress")).unwrap_or_default();
+        if self.show_progress {
+            for (n, l) in text.lines().enumerate() {
+                println!("x1-a progress line {}: {l}", n + 1);
+            }
+        }
+        if red {
+            let focus = out.as_ref().ok().and_then(|o| o.focus);
+            for l in lines_around(&text, focus) {
+                println!("x1-a RED iteration {} {l}", p.n);
+            }
+        }
         let keep = red
             && (std::env::var_os("LUNIX_EXIT2_KEEP").is_some()
                 || self
@@ -2318,6 +2372,14 @@ impl Cell {
     /// Moves a red iteration's directory out of the run's scratch root, which
     /// is removed when the run ends, and says where it is.
     fn keep(&self, p: &Plan, dir: &Path) {
+        // The bucket's key prefix comes from the path it had while it ran.
+        if let Some(m) = minio::enabled()
+            .then(|| DirBucket::open(&dir.join("bucket")))
+            .as_ref()
+            .and_then(DirBucket::minio)
+        {
+            println!("x1-a RED iteration {} objects at {m:?}", p.n);
+        }
         let mut name = self.root.file_name().unwrap_or_default().to_owned();
         name.push(format!("-red-it{}", p.n));
         let to = self.root.with_file_name(name);
@@ -2537,19 +2599,18 @@ impl Cell {
     ) -> Result<Outcome, String> {
         let mut bad: Vec<String> = Vec::new();
         let mut end = None;
-        match self.post_inner(p, dir, vol, specs, prog, armed, &mut bad, &mut end) {
-            Ok(()) => Ok(Outcome {
-                violations: bad,
-                end,
-            }),
-            Err(e) => {
-                bad.push(format!("the checks stopped: {e}"));
-                Ok(Outcome {
-                    violations: bad,
-                    end,
-                })
-            }
+        let mut focus = None;
+        let r = self.post_inner(
+            p, dir, vol, specs, prog, armed, &mut bad, &mut end, &mut focus,
+        );
+        if let Err(e) = r {
+            bad.push(format!("the checks stopped: {e}"));
         }
+        Ok(Outcome {
+            violations: bad,
+            focus,
+            end,
+        })
     }
 
     #[allow(
@@ -2566,6 +2627,7 @@ impl Cell {
         _armed: bool,
         bad: &mut Vec<String>,
         end_out: &mut Option<(Snap, Arc<lunix_crypto::meta::MetaSuite>)>,
+        focus_out: &mut Option<usize>,
     ) -> Result<(), String> {
         let spec = specs[0].clone();
         let bucket = DirBucket::open(&spec.bucket);
@@ -2708,6 +2770,7 @@ impl Cell {
             prefixes: allowed,
             open,
         } = allowed_prefixes(&prog.seq_of, prog.in_flight(), cut);
+        *focus_out = Some(prog.seq_of.iter().take_while(|s| s.hi <= cut).count());
         let mut matched = None;
         for k in &allowed {
             if plan::state_after(&ops, (*k).min(ops.len())) == device {
@@ -2715,11 +2778,18 @@ impl Cell {
                 break;
             }
         }
-        if matched.is_some() && matched == open {
+        if let Some(k) = open.filter(|_| matched == open) {
+            // The open range is the last op of that prefix.
+            let i = k - 1;
+            let Seq { lo, hi } = prog.seq_of[i];
             println!(
-                "x1-a open range: iteration {} matched prefix {matched:?} at cut_seq {cut}",
+                "x1-a open range: iteration {} matched prefix {k} at cut_seq {cut}: op {i} lo {lo} hi {hi}",
                 p.n
             );
+            let text = std::fs::read_to_string(&spec.progress).unwrap_or_default();
+            for l in lines_around(&text, Some(i)) {
+                println!("x1-a open range: iteration {} {l}", p.n);
+            }
             self.tally.lock().expect("tally").open_range += 1;
         }
         if matched.is_none() {
@@ -2836,7 +2906,8 @@ fn x1_replay_one_iteration() {
         nth: f.get(5).and_then(|x| x.parse().ok()).expect("nth"),
     });
     let (_s, root) = scratch_root("x1-replay");
-    let cell = Cell::new(root, list_crashpoints());
+    let mut cell = Cell::new(root, list_crashpoints());
+    cell.show_progress = true;
     let p = cell.plan_for(n, false, prov, arm);
     println!("x1-a replay {}", describe(&p));
     let r = cell.iterate(&p);
@@ -2873,6 +2944,7 @@ impl Cell {
     fn new(root: PathBuf, points: Vec<String>) -> Self {
         Self {
             keep_red: AtomicUsize::new(KEPT_RED),
+            show_progress: false,
             root,
             tally: Mutex::new(Tally::default()),
             points,
@@ -3342,7 +3414,7 @@ fn seqs(ranges: &[(u64, u64)]) -> Vec<Seq> {
 /// An exact range above the cut is not in it: the op is (35, 36], the cut 35.
 #[test]
 fn x1_prefix_exact_range_takes_no_op_more() {
-    let a = allowed_prefixes(&seqs(&[(33, 34), (34, 35), (35, 36)]), false, 35);
+    let a = allowed_prefixes(&seqs(&[(33, 34), (34, 35), (35, 36)]), None, 35);
     assert_eq!(a.prefixes, [2]);
     assert_eq!(a.open, None);
 }
@@ -3352,24 +3424,65 @@ fn x1_prefix_exact_range_takes_no_op_more() {
 #[test]
 fn x1_prefix_open_range_takes_one_op_more() {
     let s = seqs(&[(33, 34), (34, 36), (36, 37)]);
-    let a = allowed_prefixes(&s, false, 35);
+    let a = allowed_prefixes(&s, None, 35);
     assert_eq!(a.prefixes, [1, 2]);
     assert_eq!(a.open, Some(2));
     assert!(!a.prefixes.contains(&0), "one op less");
     assert!(!a.prefixes.contains(&3), "two ops more");
     // A cut at the range's upper end holds the op for certain.
-    assert_eq!(allowed_prefixes(&s, false, 36).prefixes, [2]);
+    assert_eq!(allowed_prefixes(&s, None, 36).prefixes, [2]);
     // A cut at the lower end cannot hold it.
-    assert_eq!(allowed_prefixes(&s, false, 34).prefixes, [1]);
+    assert_eq!(allowed_prefixes(&s, None, 34).prefixes, [1]);
 }
 
-/// The op in flight at the kill counts only above everything completed.
+/// The op in flight at the kill counts only above its own lower bound.
 #[test]
 fn x1_prefix_in_flight_op() {
     let s = seqs(&[(33, 34), (34, 35)]);
-    assert_eq!(allowed_prefixes(&s, true, 36).prefixes, [2, 3]);
-    assert_eq!(allowed_prefixes(&s, true, 35).prefixes, [2]);
-    assert_eq!(allowed_prefixes(&s, false, 36).prefixes, [2]);
+    assert_eq!(allowed_prefixes(&s, Some(35), 36).prefixes, [2, 3]);
+    assert_eq!(allowed_prefixes(&s, Some(35), 35).prefixes, [2]);
+    assert_eq!(allowed_prefixes(&s, None, 36).prefixes, [2]);
+}
+
+/// A mark took 35 between the last completed op and the one in flight, which
+/// therefore has 36 or more: a cut at 35 cannot hold it.
+#[test]
+fn x1_prefix_in_flight_op_after_a_mark() {
+    let p = Prog::parse("b 0 33\nd 0 33 34\nb 1 35\n");
+    assert_eq!(p.in_flight(), Some(35));
+    assert_eq!(allowed_prefixes(&p.seq_of, p.in_flight(), 35).prefixes, [1]);
+    assert_eq!(
+        allowed_prefixes(&p.seq_of, p.in_flight(), 36).prefixes,
+        [1, 2]
+    );
+}
+
+/// The lines printed for a case: the tenure's `base` line and the ops around
+/// the one in question, the latest run of it.
+#[test]
+fn x1_prefix_lines_around_an_op() {
+    let text =
+        "b 0 1\nd 0 1 2\nb 1 2\nbase 1 2\nb 1 2\nd 1 2 3\nb 2 3\nd 2 3 4\nb 3 4\nd 3 4 5\nb 4 5\n";
+    let n = |v: Vec<String>| -> Vec<usize> {
+        v.iter()
+            .map(|l| {
+                let l = l.strip_prefix("progress line ").expect("the prefix");
+                l.split(':')
+                    .next()
+                    .expect("a number")
+                    .parse()
+                    .expect("a number")
+            })
+            .collect()
+    };
+    // Op 2: lines of ops 1 (its rerun), 2 and 3, and the `base` before them.
+    assert_eq!(n(lines_around(text, Some(2))), [4, 5, 6, 7, 8, 9, 10]);
+    // Op 3: the `base` line lies before the window and is printed first.
+    assert_eq!(n(lines_around(text, Some(3))), [4, 7, 8, 9, 10, 11]);
+    // Past the last op, or none named: the last begun.
+    assert_eq!(n(lines_around(text, None)), [4, 9, 10, 11]);
+    assert_eq!(n(lines_around(text, Some(9))), [4, 9, 10, 11]);
+    assert!(lines_around("", None).is_empty());
 }
 
 /// Op 1 took 35 and a mark 36, which the kill lost: recovery ends at 35 and
@@ -3379,7 +3492,7 @@ fn x1_prefix_in_flight_op() {
 fn x1_prefix_lost_mark_is_cut_at_the_recovered_number() {
     let p = Prog::parse("b 0 33\nd 0 33 34\nb 1 34\nd 1 34 36\nbase 2 35\nb 2 35\nd 2 35 36\n");
     assert_eq!(p.seq_of, seqs(&[(33, 34), (34, 35), (35, 36)]));
-    let a = allowed_prefixes(&p.seq_of, false, 35);
+    let a = allowed_prefixes(&p.seq_of, None, 35);
     assert_eq!(a.prefixes, [2]);
     assert_eq!(a.open, None);
 }
