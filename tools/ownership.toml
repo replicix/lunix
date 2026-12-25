@@ -1889,3 +1889,28 @@ paths = [
   # error hidden); exit2 fixes it fail-closed.
   "tests/exit/lib.sh",
 ]
+
+# Strict lease takeover: an unreleased lease belongs to its host. Branch p2/leasetake.
+[leasetake]
+paths = [
+  "tools/ownership.toml",
+  "crates/lunix-sync/src/lease/**",
+  "crates/lunix-sync/src/backendadd/**",
+  "crates/lunix-sync/tests/**",
+  "crates/lunix-format/src/lease.rs",
+  "crates/lunix-format/tests/**",
+  "crates/lunix-crypto/tests/**",
+  "crates/lunix-fsck/tests/**",
+  "crates/lunix-iface/src/ctl/**",
+  "crates/lunixd/src/stack/**",
+  "crates/lunixd/src/daemon.rs",
+  "crates/lunixd/src/daemon/**",
+  "crates/lunixd/src/audit.rs",
+  "crates/lunixd/src/testsupport/**",
+  "crates/lunixd/tests/**",
+  "crates/lunix-cli/src/**",
+  "crates/lunix-cli/tests/**",
+  "crates/lunix-model/**",
+  "tests/exit2/**",
+  "docs/**",
+]
