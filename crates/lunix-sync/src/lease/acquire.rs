@@ -282,7 +282,17 @@ impl Acquirer {
             let bytes = Bytes::from(self.codec.seal_lease(&body).map_err(AcquireError::Store)?);
             // Durable before the CAS (FZ4): a crash from here on leaves the
             // proof for the lease body we may have written.
-            record.push(OwnEntry::of(epoch, &bytes));
+            // The body read, and this call's tries: any of them may stand.
+            let mut protected: Vec<OwnEntry> = tries
+                .iter()
+                .map(|t| OwnEntry::of(t.epoch, &t.sent.bytes))
+                .collect();
+            protected.extend(got.as_ref().and_then(|g| record.entry_of(&g.body)));
+            if !record.push(OwnEntry::of(epoch, &bytes), &protected) {
+                return Err(AcquireError::Own(Error::Refused {
+                    why: "state/lease-own has no room for another attempt",
+                }));
+            }
             own.store(&record).map_err(AcquireError::Own)?;
             lunix_iface::crashpoint!("lease.acquire.before_cas");
             self.points
@@ -373,6 +383,7 @@ impl Acquirer {
             points: self.points.clone(),
             own: own.clone(),
             record: record.clone(),
+            confirmed: OwnEntry::of(t.epoch, &t.sent.bytes),
             version,
             deadline: t.sent.deadline,
             sent: t.sent.sent,

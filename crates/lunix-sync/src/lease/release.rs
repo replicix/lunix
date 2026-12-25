@@ -37,9 +37,14 @@ impl Authority {
         // `renew_lock` is held: nobody else writes the lease or the record. Copy
         // out what is needed, so the writer mutex is not held across a GET, an
         // fsync or a PUT.
-        let (mut version, pending, mut record) = {
+        let (mut version, pending, mut record, mut settled) = {
             let w = lock(&s.writer);
-            (w.version.clone(), w.pending.clone(), w.record.clone())
+            (
+                w.version.clone(),
+                w.pending.clone(),
+                w.record.clone(),
+                w.confirmed,
+            )
         };
         if !pending.is_empty() {
             // The last renewal was ambiguous: settle which version holds.
@@ -47,6 +52,7 @@ impl Authority {
                 Ok(g) => {
                     if pending.iter().any(|r| r.bytes == g.body) {
                         version = g.version;
+                        settled = OwnEntry::of(s.epoch.0, &g.body);
                     } else if g.version != version {
                         tracing::warn!(
                             epoch = s.epoch.0,
@@ -76,7 +82,11 @@ impl Authority {
                 return Released::NotConfirmed;
             }
         };
-        record.push(OwnEntry::of(s.epoch.0, &bytes));
+        // The body settled on stands until this one lands.
+        if !record.push(OwnEntry::of(s.epoch.0, &bytes), &[settled]) {
+            tracing::warn!("release: state/lease-own has no room; nothing sent");
+            return Released::NotConfirmed;
+        }
         if let Err(e) = s.own.store(&record) {
             tracing::warn!(error = %e, "release: state/lease-own could not be written; nothing sent");
             return Released::NotConfirmed;

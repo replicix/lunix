@@ -1235,6 +1235,28 @@ the AEAD or MAC (ADR-11 F12).
 **Authenticated by:** the envelope (the `mac` of DESIGN §8.5 on unencrypted
 volumes).
 
+### `state/lease-own`
+
+The local proof that a lease body was written by this volume directory's own
+attach: the digests of bodies it sealed, each stored durably before the lease
+CAS that sends it. Local only, never in the bucket (atomic replace: tmp,
+`fdatasync`, rename, directory `fsync`).
+
+| field | offset | width | encoding | legal range |
+|---|---|---|---|---|
+| `ver` | 0 | 1 | u8 | 1 |
+| `count` | 1 | 1 | u8 | 0 ..= 64 |
+| entry `epoch` | 2 + 40 *i* | 8 | u64 | the lease epoch of the body |
+| entry `digest` | 10 + 40 *i* | 32 | BLAKE3 of the sealed bytes | |
+
+Length: exactly 2 + 40 `count`. Entries are in the order recorded. In a full
+record the oldest unprotected entry goes: a renewal protects the last
+confirmed body and every attempt since, an acquire the body it read (if
+recorded) and its own tries, a release the body it settled on. A renewal that
+finds every entry protected sends nothing. A file that does not decode is
+corrupt and refuses the attach until it is deleted, which gives the proof up
+(a daemon whose limit was 16 reads a longer file as corrupt).
+
 ## 14. Pins: `snapshots/`, `readers/`, `holds/` (freeze item 7)
 
 Each is a metadata envelope with the bodies of DESIGN §6.1. Locally they are

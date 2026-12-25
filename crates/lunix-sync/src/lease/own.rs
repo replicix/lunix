@@ -15,9 +15,31 @@
 //!   lease object was deleted and `pins.max_epoch` is not yet raised. The
 //!   record never enters the freshness floor of `open_lease_fresh`.
 //!
-//! The record keeps the newest [`MAX_ENTRIES`] entries (the last confirmed one
-//! and the attempts since). A deleted or damaged file means no proof: the
-//! restart waits for the deadline. It is local-only and may be deleted.
+//! **Invariant:** a lease body of ours that can stand in the bucket is in the
+//! record. The record holds [`MAX_ENTRIES`] entries, and a count alone must not
+//! push out the standing one: an outage makes more attempts than any cap, and
+//! any of them may have landed with its answer lost. So each writer names the
+//! entries that may not go ([`OwnRecord::push`]):
+//!
+//! | writer | protected |
+//! |---|---|
+//! | renewal | the last confirmed body and every attempt since |
+//! | acquire | the body it read, if recorded, and the tries of this call |
+//! | release | the body it settled on |
+//!
+//! A renewal that finds only protected entries reads the lease instead and
+//! sends nothing. Entries are not dropped at a confirmation: a lagging read of
+//! an older body of ours must still be told from a foreign one. An acquire does
+//! not protect an earlier process's other attempts, nor a release the attempts
+//! its settle did not find: a full record drops the oldest of them, which
+//! matters only if that request still lands afterwards.
+//!
+//! The renewal keeps a copy of the record while an acquire loads the file; the
+//! two never run at once (a caller stops the renewer, and waits out a release,
+//! before it acquires again; a fenced owner writes no more).
+//!
+//! A deleted or damaged file means no proof: the restart waits for the
+//! deadline. It is local-only and may be deleted.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -25,8 +47,8 @@ use std::sync::Mutex;
 
 use lunix_iface::{Error, Result};
 
-/// Entries kept; older ones fall off (a lost proof costs a wait, never safety).
-pub const MAX_ENTRIES: usize = 16;
+/// The most entries the record holds.
+pub const MAX_ENTRIES: usize = 64;
 
 const VERSION: u8 = 1;
 const ENTRY_LEN: usize = 8 + 32;
@@ -78,14 +100,28 @@ impl OwnRecord {
         &self.entries
     }
 
-    /// Appends `entry`, dropping the oldest beyond [`MAX_ENTRIES`].
-    pub fn push(&mut self, entry: OwnEntry) {
+    /// The entry that records `sealed`, if any.
+    pub(crate) fn entry_of(&self, sealed: &[u8]) -> Option<OwnEntry> {
+        let digest = *blake3::hash(sealed).as_bytes();
+        self.entries.iter().find(|e| e.digest == digest).copied()
+    }
+
+    /// Appends `entry`. In a full record the oldest entry not in `protected`
+    /// goes first. `false` when every entry is protected: nothing changed, and
+    /// the caller must not send the body.
+    #[must_use]
+    pub fn push(&mut self, entry: OwnEntry, protected: &[OwnEntry]) -> bool {
         if self.entries.last() == Some(&entry) {
-            return;
+            return true;
+        }
+        if self.entries.len() >= MAX_ENTRIES {
+            let Some(oldest) = self.entries.iter().position(|e| !protected.contains(e)) else {
+                return false;
+            };
+            self.entries.remove(oldest);
         }
         self.entries.push(entry);
-        let extra = self.entries.len().saturating_sub(MAX_ENTRIES);
-        self.entries.drain(..extra);
+        true
     }
 
     fn encode(&self) -> Vec<u8> {
@@ -224,15 +260,15 @@ mod tests {
         let own = FsLeaseOwn::new(dir.path());
         assert_eq!(own.load().expect("absent"), OwnRecord::new());
         let mut r = OwnRecord::new();
-        r.push(OwnEntry::of(3, b"body three"));
-        r.push(OwnEntry::of(4, b"body four"));
+        assert!(r.push(OwnEntry::of(3, b"body three"), &[]));
+        assert!(r.push(OwnEntry::of(4, b"body four"), &[]));
         own.store(&r).expect("store creates state/");
         let back = own.load().expect("load");
         assert_eq!(back, r);
         assert_eq!(back.max_epoch(), 4);
         assert!(back.holds(b"body three") && !back.holds(b"body five"));
         let mut r2 = OwnRecord::new();
-        r2.push(OwnEntry::of(9, b"nine"));
+        assert!(r2.push(OwnEntry::of(9, b"nine"), &[]));
         own.store(&r2).expect("replace");
         assert_eq!(own.load().expect("load"), r2);
     }
@@ -258,10 +294,31 @@ mod tests {
     fn the_record_keeps_the_newest_entries() {
         let mut r = OwnRecord::new();
         for i in 0..40u64 {
-            r.push(OwnEntry::of(i, &i.to_le_bytes()));
+            assert!(r.push(OwnEntry::of(i, &i.to_le_bytes()), &[]));
+        }
+        for i in 40..100u64 {
+            assert!(r.push(OwnEntry::of(i, &i.to_le_bytes()), &[]));
         }
         assert_eq!(r.entries().len(), MAX_ENTRIES);
-        assert_eq!(r.max_epoch(), 39);
-        assert!(!r.holds(&0u64.to_le_bytes()) && r.holds(&39u64.to_le_bytes()));
+        assert_eq!(r.max_epoch(), 99);
+        assert!(!r.holds(&0u64.to_le_bytes()) && r.holds(&99u64.to_le_bytes()));
+    }
+
+    #[test]
+    fn a_protected_entry_outlives_the_cap_and_a_full_record_refuses() {
+        let entry = |i: u64| OwnEntry::of(i, &i.to_le_bytes());
+        let mut r = OwnRecord::new();
+        for i in 0..200u64 {
+            assert!(r.push(entry(i), &[entry(0)]));
+        }
+        assert_eq!(r.entries().len(), MAX_ENTRIES);
+        assert_eq!(r.entries().first(), Some(&entry(0)), "protected");
+        let all = r.entries().to_vec();
+        assert!(!r.push(entry(200), &all), "every entry is protected");
+        assert_eq!(r.entries(), all, "and nothing changed");
+        assert!(
+            r.push(entry(199), &all),
+            "the newest again is already there"
+        );
     }
 }

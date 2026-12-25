@@ -21,7 +21,7 @@ use lunix_iface::sync::{AuthorityState, FenceState};
 use lunix_s3::{Backend, ObjectKey, Version};
 
 use super::acquire::Owner;
-use super::own::OwnRecord;
+use super::own::{OwnEntry, OwnRecord};
 use super::renew::Renewer;
 use super::{FenceDenied, LeaseConfig, LeaseOwn, LeasePoints};
 use crate::chain::{EpochConfirmed, TokenError};
@@ -65,6 +65,8 @@ pub(crate) struct Writer {
     pub last_sent: Duration,
     /// `state/lease-own`, as last stored.
     pub record: OwnRecord,
+    /// The entry of the last confirmed body.
+    pub confirmed: OwnEntry,
 }
 
 /// Why the owner became `Fenced`.
@@ -167,6 +169,7 @@ pub(crate) struct Init {
     pub points: Arc<dyn LeasePoints>,
     pub own: Arc<dyn LeaseOwn>,
     pub record: OwnRecord,
+    pub confirmed: OwnEntry,
     pub version: Version,
     pub deadline: TimeMs,
     pub sent: Duration,
@@ -292,6 +295,7 @@ impl Authority {
                 pending: Vec::new(),
                 last_sent: i.sent,
                 record: i.record,
+                confirmed: i.confirmed,
             }),
             renew_lock: Mutex::new(()),
             waker: OnceLock::new(),

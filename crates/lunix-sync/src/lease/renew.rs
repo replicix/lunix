@@ -15,6 +15,12 @@
 //! | transient error | the same read-back; a failed read changes nothing and the validity runs down |
 //! | other error (403) | not evidence: warn, retry |
 //!
+//! When `state/lease-own` has no room left for the attempt (see
+//! [`own`](super::own)), nothing is sent and the step is the read-back alone. A
+//! read that shows one of the attempts adopts it and frees the rest. A read
+//! that shows the last confirmed body frees nothing: the owner then fences
+//! itself by grace.
+//!
 //! A success is applied only if the owner is not latched and its grace has
 //! not ended when the response is processed: a late success never revives.
 
@@ -109,9 +115,22 @@ impl Authority {
             if s.is_latched() {
                 return RenewOutcome::Fenced;
             }
-            w.pending.push(mine.clone());
-            w.record.push(OwnEntry::of(s.epoch.0, &bytes));
-            w.record.clone()
+            let protected: Vec<OwnEntry> = std::iter::once(w.confirmed)
+                .chain(w.pending.iter().map(|r| OwnEntry::of(s.epoch.0, &r.bytes)))
+                .collect();
+            if w.record.push(OwnEntry::of(s.epoch.0, &bytes), &protected) {
+                w.pending.push(mine.clone());
+                Some(w.record.clone())
+            } else {
+                None
+            }
+        };
+        let Some(record) = record else {
+            tracing::warn!(
+                epoch = s.epoch.0,
+                "state/lease-own has no room for another attempt: nothing sent, reading the lease"
+            );
+            return self.settle(&version);
         };
         // Durable before the CAS, as for every lease CAS (G6): without the
         // record nothing is sent.
@@ -225,6 +244,7 @@ impl Authority {
             return RenewOutcome::Fenced;
         }
         w.version = version;
+        w.confirmed = OwnEntry::of(s.epoch.0, &rec.bytes);
         w.pending.clear();
         if rec.extends {
             s.raise_valid(rec.sent.saturating_add(s.cfg.validity()));
