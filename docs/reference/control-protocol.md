@@ -231,6 +231,7 @@ is shutting down").
 | `journal_damage` | 7 | journal damage found and the attach asked to refuse |
 | `bucket_unreachable` | 8 | a bucket call failed transiently past its bound (`--wait`, or none), or the lease cannot renew right after the attach (no device is started) |
 | `lease_held` | 9 | a live lease of another host; the message gives holder, cluster and deadline |
+| `lease_unreleased` | 13 | another owner's lease expired without being released; waiting does not help (not returned yet) |
 | `invalid` | 2 | a bound failed, an epoch is exhausted, a plain backend without `ack_plain`, `mode async` on a local volume, an add's refusal text, `gc` on a detached volume, `gc --remote-scan` without a half |
 | `unsupported` | 2 | the fixed texts below |
 | `backend_not_configured` | 2 | the volume's CONFIG names a backend `lunixd.toml` does not configure; answered before any I/O |

@@ -36,6 +36,7 @@ environment, and no bucket credential is a CLI concept.
 | 10 | `detach --release` did not release the lease: `left_to_expire`, `fenced` or `held` |
 | 11 | `still_running`: the daemon stopped waiting for a call, which goes on there (see `lunix status`) |
 | 12 | `detach` finished but the volume is not durable (`not_durable`: a referenced bucket object may be missing, or the condemned list was lost), for a detach that asks for the release (not `--no-wait`): keep the local copy |
+| 13 | `lease_unreleased`: the lease expired without being released, so waiting does not help (not returned yet) |
 
 Failures print `lunix: CLASS: MESSAGE` on stderr, then, for an attach, a
 `hint:` line when there is advice (`lease_held`, `bucket_unreachable`,

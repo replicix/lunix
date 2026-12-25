@@ -526,6 +526,9 @@ pub enum ErrorCode {
     BucketUnreachable,
     /// A live lease of another host holds the bucket (exit 9).
     LeaseHeld,
+    /// Another owner's lease expired without being released, so waiting does
+    /// not help (exit 13).
+    LeaseUnreleased,
     /// Rollback evidence in the lease: its epoch is below the chain tip's
     /// (exit 6).
     LeaseStale,
@@ -558,7 +561,8 @@ impl ErrorCode {
     /// space, 6 downgrade, wrong key, rollback or fork, 7 journal damage, 2
     /// usage, 1 anything else. Bucket codes: `unsupported`, `backend_not_configured`
     /// and `clock_skew` 2, `lease_stale` and `epoch_below_pin` 6,
-    /// `bucket_unreachable` 8, `lease_held` 9, `still_running` 11.
+    /// `bucket_unreachable` 8, `lease_held` 9, `still_running` 11,
+    /// `lease_unreleased` 13.
     pub fn exit_code(self) -> u8 {
         match self {
             Self::Busy | Self::IndexLazy => 3,
@@ -574,6 +578,7 @@ impl ErrorCode {
             Self::JournalDamage => 7,
             Self::BucketUnreachable => 8,
             Self::LeaseHeld => 9,
+            Self::LeaseUnreleased => 13,
             Self::Invalid | Self::Unsupported | Self::BackendNotConfigured | Self::ClockSkew => 2,
             Self::StillRunning => 11,
             Self::Io | Self::Internal | Self::Unknown => 1,

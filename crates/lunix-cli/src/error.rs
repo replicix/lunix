@@ -100,6 +100,7 @@ pub fn code_name(c: ErrorCode) -> &'static str {
         ErrorCode::Unsupported => "unsupported",
         ErrorCode::BucketUnreachable => "bucket_unreachable",
         ErrorCode::LeaseHeld => "lease_held",
+        ErrorCode::LeaseUnreleased => "lease_unreleased",
         ErrorCode::LeaseStale => "lease_stale",
         ErrorCode::EpochBelowPin => "epoch_below_pin",
         ErrorCode::BackendNotConfigured => "backend_not_configured",
@@ -171,10 +172,11 @@ pub fn attach_hint(code: ErrorCode, name: &str) -> Option<String> {
 mod tests {
     use super::*;
 
-    const WIRE_CODES: [(ErrorCode, &str, u8); 9] = [
+    const WIRE_CODES: [(ErrorCode, &str, u8); 10] = [
         (ErrorCode::Unsupported, "unsupported", 2),
         (ErrorCode::BucketUnreachable, "bucket_unreachable", 8),
         (ErrorCode::LeaseHeld, "lease_held", 9),
+        (ErrorCode::LeaseUnreleased, "lease_unreleased", 13),
         (ErrorCode::LeaseStale, "lease_stale", 6),
         (ErrorCode::EpochBelowPin, "epoch_below_pin", 6),
         (ErrorCode::BackendNotConfigured, "backend_not_configured", 2),
