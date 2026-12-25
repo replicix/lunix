@@ -666,13 +666,52 @@ fn pause_for_mark() {
 
 // ------------------------------------------------------------ progress log
 
+/// One op's `write_seq` as far as the writer knows it: `Driver::issued` before
+/// (`lo`) and after (`hi`) the op, so the number is in `(lo, hi]`. The
+/// journal's marks take numbers too: `hi - lo <= 1` is exact (`hi`), a wider
+/// range does not say which number was the op's. A flush takes none and is
+/// logged as `(lo, lo]`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Seq {
+    lo: u64,
+    hi: u64,
+}
+
+/// The prefixes of the plan a commit with cut `cut` may hold.
+#[derive(Debug, PartialEq, Eq)]
+struct Allowed {
+    prefixes: Vec<usize>,
+    /// The one of them that only an op's open range allows.
+    open: Option<usize>,
+}
+
+/// The ops whose number is certainly at or below `cut`; one more when that
+/// op's range is open around the cut (`lo < cut < hi`: its number may lie on
+/// either side; an exact range never is), or when the op in flight at the kill
+/// could be in it.
+fn allowed_prefixes(seqs: &[Seq], in_flight: bool, cut: u64) -> Allowed {
+    let k = seqs.iter().take_while(|s| s.hi <= cut).count();
+    let mut a = Allowed {
+        prefixes: vec![k],
+        open: None,
+    };
+    if seqs.get(k).is_some_and(|s| s.lo < cut && cut < s.hi) {
+        a.prefixes.push(k + 1);
+        a.open = Some(k + 1);
+    }
+    if in_flight && seqs.last().is_none_or(|l| cut > l.hi) {
+        a.prefixes.push(k + 1);
+    }
+    a
+}
+
 /// What a phase did, as the progress file says (a killed process leaves it).
 #[derive(Default, Debug, Clone)]
 struct Prog {
     /// Ops begun in the current lineage.
     begun: usize,
-    /// `write_seq` after each completed op of the current lineage.
-    seq_of: Vec<u64>,
+    /// The `write_seq` of each completed op of the current lineage.
+    seq_of: Vec<Seq>,
     /// Ops covered by a completed flush.
     flushed: usize,
     /// The newest published tip a process saw.
@@ -685,30 +724,56 @@ struct Prog {
 
 impl Prog {
     fn read(path: &Path) -> Self {
-        let text = std::fs::read_to_string(path).unwrap_or_default();
+        Self::parse(&std::fs::read_to_string(path).unwrap_or_default())
+    }
+
+    fn parse(text: &str) -> Self {
         let mut p = Prog::default();
+        // `issued()` before the op begun last.
+        let mut begun_lo = 0;
         for line in text.lines() {
             let f: Vec<&str> = line.split(' ').collect();
             let num = |i: usize| -> u64 { f.get(i).and_then(|s| s.parse().ok()).expect(line) };
             match f[0] {
                 "phase" => p.selfkill = false,
                 "base" => {
+                    // The device holds `k` ops; the recovery's last number is `r`.
                     let k = usize::try_from(num(1)).expect("base");
+                    let r = num(2);
                     p.begun = k;
-                    // An op in flight at the kill that the device holds took
-                    // the next `write_seq` (the plan runs one op at a time).
-                    while p.seq_of.len() < k {
-                        let next = p.seq_of.last().map_or(1, |l| l + 1);
-                        p.seq_of.push(next);
+                    // An op in flight at the kill that the device holds (the
+                    // plan runs one op at a time).
+                    if k > p.seq_of.len() {
+                        assert_eq!(k, p.seq_of.len() + 1, "two ops in flight: {line}");
+                        p.seq_of.push(Seq {
+                            lo: begun_lo,
+                            hi: r,
+                        });
                     }
                     p.seq_of.truncate(k);
+                    // A kill can lose a mark (its number is taken before its
+                    // record is written), and the recovery hands that number
+                    // out again: an old `hi` may lie above the numbers of the
+                    // next tenure. An op the device holds has its number at or
+                    // below `r`, so every range is cut to `r`; the next tenure
+                    // logs from `r` on, so the ranges stay in order.
+                    for s in &mut p.seq_of {
+                        s.hi = s.hi.min(r);
+                        s.lo = s.lo.min(s.hi);
+                    }
                     p.flushed = p.flushed.min(k);
                 }
-                "b" => p.begun = usize::try_from(num(1)).expect("op") + 1,
+                "b" => {
+                    p.begun = usize::try_from(num(1)).expect("op") + 1;
+                    begun_lo = num(2);
+                }
                 "d" => {
                     let i = usize::try_from(num(1)).expect("op");
                     assert_eq!(i, p.seq_of.len(), "progress gap at op {i}");
-                    p.seq_of.push(num(2));
+                    p.seq_of.push(Seq {
+                        lo: num(2),
+                        hi: num(3),
+                    });
                 }
                 "f" => p.flushed = usize::try_from(num(1)).expect("op") + 1,
                 "p" => p.published = p.published.max(num(1)),
@@ -813,7 +878,8 @@ fn run_ops(
 ) {
     for (i, op) in ops.iter().enumerate().take(to).skip(from) {
         before(i);
-        log.line(&format!("b {i}"));
+        let lo = d.issued().0;
+        log.line(&format!("b {i} {lo}"));
         let st = match op {
             Op::Write { off, .. } => d.write(0, *off, &plan::data(op), false),
             Op::Append { k, .. } => {
@@ -824,7 +890,12 @@ fn run_ops(
             Op::Flush => d.flush(0),
         };
         assert!(st.is_ok(), "op {i} {op:?}: {st:?}");
-        log.line(&format!("d {i} {}", d.issued().0));
+        let hi = if matches!(op, Op::Flush) {
+            lo
+        } else {
+            d.issued().0
+        };
+        log.line(&format!("d {i} {lo} {hi}"));
         if matches!(op, Op::Flush) {
             log.line(&format!("f {i}"));
             pause_for_mark();
@@ -1588,7 +1659,14 @@ fn child_attach(spec: &Spec) {
             prog.flushed, prog.begun
         )
     });
-    log.line(&format!("base {k}"));
+    let recovered = a
+        .stack
+        .engine
+        .recovery_report()
+        .next_seq
+        .0
+        .saturating_sub(1);
+    log.line(&format!("base {k} {recovered}"));
     let to = spec.ops_to.max(k + 2);
     let mut part = arm_partition(&host, spec);
     // What the scripted event of this tenure owns, and whether it resolved.
@@ -2084,6 +2162,8 @@ struct Tally {
     forced_imports: u64,
     kills_self: u64,
     kills_point: u64,
+    /// Iterations whose device matched only through an op's open range.
+    open_range: u64,
     failures: Vec<String>,
 }
 
@@ -2135,7 +2215,12 @@ fn env_u64(name: &str, default: u64) -> u64 {
         .unwrap_or(default)
 }
 
+/// Red iterations whose directories a run keeps.
+const KEPT_RED: usize = 3;
+
 struct Cell {
+    /// Red iterations still to keep (`LUNIX_EXIT2_KEEP` keeps every one).
+    keep_red: AtomicUsize,
     root: PathBuf,
     tally: Mutex<Tally>,
     points: Vec<String>,
@@ -2210,7 +2295,16 @@ impl Cell {
                 .or_else(|| e.downcast_ref::<&str>().map(|s| (*s).to_owned()))
                 .unwrap_or_else(|| "a panic".to_owned())),
         };
-        if out.is_ok() || std::env::var("LUNIX_EXIT2_KEEP").is_err() {
+        let red = red(&out);
+        let keep = red
+            && (std::env::var_os("LUNIX_EXIT2_KEEP").is_some()
+                || self
+                    .keep_red
+                    .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                    .is_ok());
+        if keep {
+            self.keep(p, &dir);
+        } else {
             if minio::enabled() {
                 if let Some(m) = DirBucket::open(&dir.join("bucket")).minio() {
                     m.empty();
@@ -2219,6 +2313,18 @@ impl Cell {
             let _ = std::fs::remove_dir_all(&dir);
         }
         out
+    }
+
+    /// Moves a red iteration's directory out of the run's scratch root, which
+    /// is removed when the run ends, and says where it is.
+    fn keep(&self, p: &Plan, dir: &Path) {
+        let mut name = self.root.file_name().unwrap_or_default().to_owned();
+        name.push(format!("-red-it{}", p.n));
+        let to = self.root.with_file_name(name);
+        match std::fs::rename(dir, &to) {
+            Ok(()) => println!("x1-a RED iteration {} kept in {}", p.n, to.display()),
+            Err(e) => println!("x1-a RED iteration {} not kept: {e}", p.n),
+        }
     }
 
     fn spec(&self, p: &Plan, dir: &Path, vol: &TestVolume, kind: Kind) -> Spec {
@@ -2598,17 +2704,23 @@ impl Cell {
         let cut = cut.unwrap_or(0);
         // Prefix-consistency at the cut: the ops with write_seq <= cut, and
         // the one in flight at the kill when it could be among them.
-        let k0 = prog.seq_of.iter().take_while(|s| **s <= cut).count();
-        let mut allowed = vec![k0];
-        if prog.in_flight() && prog.seq_of.last().is_none_or(|l| cut > *l) {
-            allowed.push(k0 + 1);
-        }
+        let Allowed {
+            prefixes: allowed,
+            open,
+        } = allowed_prefixes(&prog.seq_of, prog.in_flight(), cut);
         let mut matched = None;
         for k in &allowed {
             if plan::state_after(&ops, (*k).min(ops.len())) == device {
                 matched = Some(*k);
                 break;
             }
+        }
+        if matched.is_some() && matched == open {
+            println!(
+                "x1-a open range: iteration {} matched prefix {matched:?} at cut_seq {cut}",
+                p.n
+            );
+            self.tally.lock().expect("tally").open_range += 1;
         }
         if matched.is_none() {
             let first =
@@ -2760,6 +2872,7 @@ fn x1_exempt_list_is_registered() {
 impl Cell {
     fn new(root: PathBuf, points: Vec<String>) -> Self {
         Self {
+            keep_red: AtomicUsize::new(KEPT_RED),
             root,
             tally: Mutex::new(Tally::default()),
             points,
@@ -3049,6 +3162,10 @@ fn x1_a_cell() {
         "x1-a kills: {} at a crash point, {} by the child itself; steals {}, forced imports {}",
         t.kills_point, t.kills_self, t.steals, t.forced_imports
     );
+    println!(
+        "x1-a open-range allowance used by {} of {} iterations",
+        t.open_range, t.iterations
+    );
     println!("x1-a points ({}):", points.len());
     for p in &points {
         let reason = EXEMPT.iter().find(|(e, _)| e == p).map(|(_, r)| *r);
@@ -3191,7 +3308,9 @@ fn control_an_unlogged_removal_turns_the_cell_red() {
 #[test]
 fn control_the_repair_disabled_turns_a_scripted_iteration_red() {
     let (_scratch, root) = scratch_root("x1-n3");
-    let cell = Cell::new(root, Vec::new());
+    let mut cell = Cell::new(root, Vec::new());
+    // Red on purpose: nothing to keep.
+    cell.keep_red = AtomicUsize::new(0);
     let mut p = cell.plan_for(2, false, Prov::Repair, None);
     p.no_repair = true;
     p.wait_s = 45;
@@ -3212,6 +3331,71 @@ fn control_a_wrong_prefix_turns_the_cell_red() {
     let r = cell.post_checks(&p, &dir, &ph.vol, &ph.specs, &prog, false);
     assert!(red(&r), "the cell stayed green with a wrong oracle prefix");
     assert!(text(&r).contains("prefix-consistency"), "{}", text(&r));
+}
+
+// The prefix check by itself.
+
+fn seqs(ranges: &[(u64, u64)]) -> Vec<Seq> {
+    ranges.iter().map(|&(lo, hi)| Seq { lo, hi }).collect()
+}
+
+/// An exact range above the cut is not in it: the op is (35, 36], the cut 35.
+#[test]
+fn x1_prefix_exact_range_takes_no_op_more() {
+    let a = allowed_prefixes(&seqs(&[(33, 34), (34, 35), (35, 36)]), false, 35);
+    assert_eq!(a.prefixes, [2]);
+    assert_eq!(a.open, None);
+}
+
+/// A mark took one of 35 and 36: the op may be either side of the cut. Only
+/// that one op: not the one after it, and never one less.
+#[test]
+fn x1_prefix_open_range_takes_one_op_more() {
+    let s = seqs(&[(33, 34), (34, 36), (36, 37)]);
+    let a = allowed_prefixes(&s, false, 35);
+    assert_eq!(a.prefixes, [1, 2]);
+    assert_eq!(a.open, Some(2));
+    assert!(!a.prefixes.contains(&0), "one op less");
+    assert!(!a.prefixes.contains(&3), "two ops more");
+    // A cut at the range's upper end holds the op for certain.
+    assert_eq!(allowed_prefixes(&s, false, 36).prefixes, [2]);
+    // A cut at the lower end cannot hold it.
+    assert_eq!(allowed_prefixes(&s, false, 34).prefixes, [1]);
+}
+
+/// The op in flight at the kill counts only above everything completed.
+#[test]
+fn x1_prefix_in_flight_op() {
+    let s = seqs(&[(33, 34), (34, 35)]);
+    assert_eq!(allowed_prefixes(&s, true, 36).prefixes, [2, 3]);
+    assert_eq!(allowed_prefixes(&s, true, 35).prefixes, [2]);
+    assert_eq!(allowed_prefixes(&s, false, 36).prefixes, [2]);
+}
+
+/// Op 1 took 35 and a mark 36, which the kill lost: recovery ends at 35 and
+/// hands 36 out again. The `base` line cuts op 1's range to 35, so a cut at 35
+/// wants op 1 and not the next tenure's op at 36.
+#[test]
+fn x1_prefix_lost_mark_is_cut_at_the_recovered_number() {
+    let p = Prog::parse("b 0 33\nd 0 33 34\nb 1 34\nd 1 34 36\nbase 2 35\nb 2 35\nd 2 35 36\n");
+    assert_eq!(p.seq_of, seqs(&[(33, 34), (34, 35), (35, 36)]));
+    let a = allowed_prefixes(&p.seq_of, false, 35);
+    assert_eq!(a.prefixes, [2]);
+    assert_eq!(a.open, None);
+}
+
+/// The op in flight at the kill that the device holds lies between what was
+/// read before it and the recovered number, open when a mark is between.
+#[test]
+fn x1_prefix_base_bounds_the_op_in_flight() {
+    let p = Prog::parse("b 0 33\nd 0 33 34\nb 1 34\nbase 2 35\n");
+    assert_eq!(p.seq_of, seqs(&[(33, 34), (34, 35)]));
+    let p = Prog::parse("b 0 33\nd 0 33 34\nb 1 34\nbase 2 36\n");
+    assert_eq!(p.seq_of, seqs(&[(33, 34), (34, 36)]));
+    assert_eq!(p.begun, 2);
+    // Not on the device: nothing is added.
+    let p = Prog::parse("b 0 33\nd 0 33 34\nb 1 34\nbase 1 34\n");
+    assert_eq!(p.seq_of, seqs(&[(33, 34)]));
 }
 
 /// A hole in the prefix-writer's records (record 3 missing, 4 present) and a
@@ -3494,6 +3678,10 @@ fn minio_x1_b_cell() {
         t.kills_point, t.kills_self, t.steals, t.forced_imports
     );
     println!("x1-b points killed at: {:?}", t.fired);
+    println!(
+        "x1-b open-range allowance used by {} of {} iterations",
+        t.open_range, t.iterations
+    );
     println!("x1-b requests: {counts:?}");
     println!("x1-b wall time {:.0} s", t0.elapsed().as_secs_f64());
     let failures = t.failures.clone();
