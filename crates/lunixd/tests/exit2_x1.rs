@@ -94,7 +94,7 @@ use std::os::unix::process::ExitStatusExt;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -109,6 +109,7 @@ use lunix_iface::ctl::{DetachBody, Secret};
 use lunix_iface::gc::GcControl as _;
 use lunix_iface::index::ChunkIndex as _;
 use lunix_iface::store::{CommitStore, CondemnedState, GcStateStore, SegmentStore};
+use lunix_journal::DEFAULT_MARK_IDLE;
 use lunix_sync::backendadd::AddConfig;
 use lunix_sync::import::{
     import, ImportCredential, ImportError, ImportPorts, ImportRequest, NoImportPoints,
@@ -485,6 +486,8 @@ struct Spec {
     no_repair: bool,
     /// Seconds a repair or a clearing pass may take.
     wait_s: u64,
+    /// This phase is armed at a mark point: see `MARK_PAUSE`.
+    mark_pause: bool,
 }
 
 fn mode_name(m: CryptoMode) -> &'static str {
@@ -506,7 +509,7 @@ impl Spec {
             .as_ref()
             .map_or(String::new(), |p| p.display().to_string());
         let text = format!(
-            "kind={}\nrole={}\nprov={}\nvoldir={}\nbucket={}\nprogress={}\ncounts={}\nmode={}\ncs={}\nseed={}\npassphrase={}\nkey_file={kf}\ninteg_key={}\nops_to={}\nkill_end={}\nunder_load={}\npartition_at={}\nuuid={}\nimp_dir={}\nredo_add={}\nno_repair={}\nwait_s={}\n",
+            "kind={}\nrole={}\nprov={}\nvoldir={}\nbucket={}\nprogress={}\ncounts={}\nmode={}\ncs={}\nseed={}\npassphrase={}\nkey_file={kf}\ninteg_key={}\nops_to={}\nkill_end={}\nunder_load={}\npartition_at={}\nuuid={}\nimp_dir={}\nredo_add={}\nno_repair={}\nwait_s={}\nmark_pause={}\n",
             self.kind.name(),
             match self.role {
                 Role::Plain => "plain",
@@ -532,6 +535,7 @@ impl Spec {
             u8::from(self.redo_add),
             u8::from(self.no_repair),
             self.wait_s,
+            u8::from(self.mark_pause),
         );
         std::fs::write(path, text).expect("write the spec");
     }
@@ -577,6 +581,7 @@ impl Spec {
             redo_add: g("redo_add") == "1",
             no_repair: g("no_repair") == "1",
             wait_s: g("wait_s").parse().expect("wait_s"),
+            mark_pause: g("mark_pause") == "1",
         }
     }
 
@@ -638,6 +643,26 @@ impl Spec {
 }
 
 const PASSPHRASE: &str = "x1-test-passphrase";
+
+/// The journal writes a mark only when a flush raised its watermark and then
+/// `mark_idle` passes with no newer durable record and no covering cut; the
+/// workload's next cut or op comes at once. A phase armed at a
+/// `journal.mark.` point waits this long after such a flush, so that the mark
+/// is written. Every other phase keeps its timing.
+const MARK_PAUSE: Duration = DEFAULT_MARK_IDLE.saturating_mul(4);
+const MARK_POINTS: &str = "journal.mark.";
+
+/// Set in a child process whose phase is armed at a mark point.
+static MARK_ARMED: AtomicBool = AtomicBool::new(false);
+/// A write (or discard, or write-zeroes) with no completed flush after it.
+static UNFLUSHED: AtomicBool = AtomicBool::new(false);
+
+/// After a completed flush was logged.
+fn pause_for_mark() {
+    if UNFLUSHED.swap(false, Ordering::SeqCst) && MARK_ARMED.load(Ordering::SeqCst) {
+        std::thread::sleep(MARK_PAUSE);
+    }
+}
 
 // ------------------------------------------------------------ progress log
 
@@ -749,6 +774,7 @@ fn x1_child() {
         return;
     };
     let spec = Spec::read(Path::new(&path));
+    MARK_ARMED.store(spec.mark_pause, Ordering::SeqCst);
     match spec.kind {
         Kind::Work => child_work(&spec),
         Kind::Attach => child_attach(&spec),
@@ -801,6 +827,9 @@ fn run_ops(
         log.line(&format!("d {i} {}", d.issued().0));
         if matches!(op, Op::Flush) {
             log.line(&format!("f {i}"));
+            pause_for_mark();
+        } else {
+            UNFLUSHED.store(true, Ordering::SeqCst);
         }
         if i % 16 == 15 {
             stack.engine.commit_now(true).expect("a cut");
@@ -821,6 +850,7 @@ fn flush_all(d: &mut Driver, log: &mut Log, done: usize) {
     if done > 0 {
         log.line(&format!("f {}", done - 1));
     }
+    pause_for_mark();
 }
 
 fn arm_partition<'a>(host: &'a DirHost, spec: &'a Spec) -> impl FnMut(usize) + 'a {
@@ -2216,6 +2246,7 @@ impl Cell {
             redo_add: false,
             no_repair: p.no_repair,
             wait_s: p.wait_s,
+            mark_pause: false,
         }
     }
 
@@ -2329,8 +2360,12 @@ impl Cell {
             if s.kind == Kind::Attach {
                 s.redo_add = !Prog::read(&s.progress).added;
             }
-            let s = &s;
             let is_armed = armed == Some(j);
+            s.mark_pause = is_armed
+                && p.arm
+                    .as_ref()
+                    .is_some_and(|a| a.point.starts_with(MARK_POINTS));
+            let s = &s;
             let crash = is_armed.then(|| {
                 let a = p.arm.as_ref().expect("arm");
                 format!("{}:{}", a.point, a.hit)
@@ -2768,6 +2803,23 @@ impl Cell {
         }
     }
 
+    /// The top-up's arm at a mark point, in a phase that exists in every plan:
+    /// the work phase writes a mark after its prefill's flush (hit 1); an
+    /// attach phase (`nth` is taken modulo their number) runs enough flushes
+    /// for a second.
+    fn arm_at_mark(rng: &mut TestRng, point: &str, kind: Kind) -> Arm {
+        let hit = match kind {
+            Kind::Work => 1,
+            _ => 1 + rng.below(2),
+        };
+        Arm {
+            point: point.to_owned(),
+            hit,
+            kind,
+            nth: usize::try_from(rng.below(3)).expect("nth"),
+        }
+    }
+
     /// The provoked iteration number `q` of the pair `kinds` (they alternate),
     /// or the one that reaches `want`. Every provoked iteration arms its
     /// point's first hit in the first attach tenure that can reach it.
@@ -2968,11 +3020,19 @@ fn x1_a_cell() {
             }
             rounds += 1;
             let mut plans = Vec::new();
-            for point in &need {
+            for (i, point) in need.iter().enumerate() {
                 let plan = if provoked(point) {
                     let (prov, arm) =
                         cell.arm_for_provoked([Prov::Repair, Prov::Lost], 0, Some(point));
                     cell.plan_for(next_n, false, prov, Some(arm))
+                } else if point.starts_with(MARK_POINTS) {
+                    let kind = if (rounds + i) % 2 == 0 {
+                        Kind::Work
+                    } else {
+                        Kind::Attach
+                    };
+                    let arm = Cell::arm_at_mark(&mut rng, point, kind);
+                    cell.plan_for(next_n, false, Prov::None, Some(arm))
                 } else {
                     let arm = cell.arm_at(&mut rng, point);
                     cell.plan_for(next_n, false, Prov::None, Some(arm))
