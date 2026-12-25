@@ -47,7 +47,7 @@ use super::decide::{decide, Decision, Observed};
 use super::own::{OwnEntry, OwnRecord};
 use super::state::{ms, Authority, Init, Sent};
 use super::{
-    AcquireError, AuditEvent, AuditSink, LeaseConfig, LeaseOwn, LeasePoints, NoPoints,
+    AcquireError, AuditEvent, AuditSink, LeaseConfig, LeaseOwn, LeasePoints, NoPoints, StealResult,
     LEASE_GET_CAP,
 };
 use crate::chain::MAX_CLAIM_ROUNDS;
@@ -316,15 +316,17 @@ impl Acquirer {
             self.points
                 .hit("lease.acquire.after_cas")
                 .map_err(AcquireError::Store)?;
-            let won_version = match r {
-                Ok(CasOutcome::Won(v)) => Some(v),
-                Ok(CasOutcome::Lost | CasOutcome::Missing) => None,
+            let (won_version, result) = match r {
+                Ok(CasOutcome::Won(v)) => (Some(v), StealResult::Won),
+                Ok(CasOutcome::Lost | CasOutcome::Missing) => (None, StealResult::Lost),
                 Err(e) if is_transient(&e) => {
                     ambiguous = Some(epoch);
                     // Settle by bytes: the write may have landed.
                     match self.backend.get(&key, LEASE_GET_CAP) {
-                        Ok(g) if g.body == bytes => Some(g.version),
-                        Ok(_) | Err(_) => None,
+                        Ok(g) if g.body == bytes => (Some(g.version), StealResult::Won),
+                        // Not there now does not mean it never will be, nor
+                        // that it never was.
+                        Ok(_) | Err(_) => (None, StealResult::Unknown),
                     }
                 }
                 Err(e) => {
@@ -334,7 +336,7 @@ impl Acquirer {
             if steal {
                 if let Err(e) = audit.record(&AuditEvent::StealDone {
                     new_epoch: Epoch(epoch),
-                    won: won_version.is_some(),
+                    result,
                 }) {
                     tracing::warn!(error = %e, "audit log: steal result not recorded");
                 }

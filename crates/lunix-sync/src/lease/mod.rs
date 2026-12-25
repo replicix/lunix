@@ -211,13 +211,25 @@ pub enum AuditEvent {
         /// The epoch this steal will mint.
         new_epoch: Epoch,
     },
-    /// The steal's CAS finished; `won` is false when it lost or was ambiguous.
+    /// The steal's CAS finished.
     StealDone {
         /// The epoch the steal tried to mint.
         new_epoch: Epoch,
-        /// The CAS won.
-        won: bool,
+        /// What is known of the CAS.
+        result: StealResult,
     },
+}
+
+/// What a steal's CAS is known to have done.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum StealResult {
+    /// The body landed.
+    Won,
+    /// The store refused it: it did not land.
+    Lost,
+    /// Ambiguous: it may have landed, or may still land, and this host then
+    /// owns the lease without a further audit line.
+    Unknown,
 }
 
 /// The daemon's audit log, as far as the lease needs it.

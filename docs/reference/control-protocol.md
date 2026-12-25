@@ -330,7 +330,7 @@ recorded with `outcome: "error"` and `code: "invalid"`.
 | event | fields | written |
 |---|---|---|
 | `steal_intent` | `volume, from_host, from_cluster, from_epoch, new_epoch` | before the lease CAS of a steal |
-| `steal_done` | `new_epoch, won` | after it |
+| `steal_done` | `new_epoch, result` (`won`, `lost`, `unknown`: ambiguous, it may have landed or still land) | after it |
 | `lease_acquired` | `mode` (`normal`, `steal`, `reclaim`), `epoch` | at P2 of an attach, so an attach that took the lease and then failed is in the log too |
 | `attach_completed` | `epoch, rounds` | an attach with a backend finished |
 | `attach_failed` | `why` | an attach failed after `lease_acquired`, or in the last steps |

@@ -13,7 +13,7 @@ use lunix_format::{Epoch, ObjectKind, TimeMs};
 use lunix_iface::crypto::MetaCodec;
 use lunix_iface::sync::{AuthorityState, FenceState};
 use lunix_s3fault::{Calls, Fault, OpKind, Select};
-use lunix_sync::lease::{AcquireError, AcquireMode, AuditEvent, Released};
+use lunix_sync::lease::{AcquireError, AcquireMode, AuditEvent, Released, StealResult};
 
 #[test]
 fn acquire_fresh() {
@@ -519,9 +519,70 @@ fn steal_against_a_renewal_is_not_stale() {
             .acquire(&b, floor(0, 0), AcquireMode::Steal)
             .expect("the retry is not LeaseStale");
         assert_eq!(got.epoch(), Epoch(3), "{mode:?}");
+        assert_eq!(
+            steal_results(&b),
+            [StealResult::Lost, StealResult::Won],
+            "{mode:?}: a refused CAS is lost"
+        );
     }
 }
 
+fn steal_results(h: &Host) -> Vec<StealResult> {
+    let events = h.audit.events.lock().expect("lock");
+    events
+        .iter()
+        .filter_map(|e| match e {
+            AuditEvent::StealDone { result, .. } => Some(*result),
+            AuditEvent::StealIntent { .. } => None,
+        })
+        .collect()
+}
+
+/// A CAS whose answer is lost and whose body is not there yet may still land:
+/// the log says unknown, never lost.
+#[test]
+fn ambiguous_steal_is_logged_unknown() {
+    for mode in MODES {
+        let rig = Rig::new(mode);
+        let (a, b) = (rig.host("a"), rig.host("b"));
+        rig.acquire(&a, floor(0, 0), AcquireMode::Normal)
+            .expect("a");
+        b.handle.script(
+            Select::Kind(OpKind::Put),
+            "lease",
+            Calls::Nth(1),
+            Fault::LandsLater,
+        );
+        b.handle.script(
+            Select::Kind(OpKind::Put),
+            "lease",
+            Calls::Every,
+            Fault::Timeout,
+        );
+        let err = rig
+            .acquire(&b, floor(0, 0), AcquireMode::Steal)
+            .expect_err("no attempt is confirmed");
+        assert!(
+            matches!(err, AcquireError::Ambiguous { .. }),
+            "{mode:?}: {err}"
+        );
+        let results = steal_results(&b);
+        assert!(!results.is_empty(), "{mode:?}");
+        assert!(
+            results.iter().all(|r| *r == StealResult::Unknown),
+            "{mode:?}: {results:?}"
+        );
+        assert_eq!(rig.read_lease().expect("object").0.host, "a");
+        assert_eq!(b.handle.release_all(), 1, "{mode:?}: the parked CAS");
+        // The released request runs on its own task: wait for it to land.
+        rig.env.rt.block_on(rig.env.bucket.settle());
+        assert_eq!(
+            rig.read_lease().expect("object").0.host,
+            "b",
+            "{mode:?}: it landed after the log line"
+        );
+    }
+}
 #[test]
 fn reclaim_needs_local_proof() {
     for mode in MODES {
@@ -610,7 +671,7 @@ fn steal_audited() {
                 },
                 AuditEvent::StealDone {
                     new_epoch: Epoch(2),
-                    won: true
+                    result: StealResult::Won
                 }
             ],
             "{mode:?}: intent before the CAS, result after"

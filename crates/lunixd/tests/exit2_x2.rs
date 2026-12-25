@@ -98,7 +98,7 @@ use lunix_iface::clock::Clock as _;
 use lunix_iface::ctl::{DetachBody, ErrorCode};
 use lunix_iface::sync::{AuthorityState as _, FenceState};
 use lunix_s3fault::{Calls, Fault, OpKind, Select};
-use lunix_sync::lease::{AcquireError, AuditEvent};
+use lunix_sync::lease::{AcquireError, AuditEvent, StealResult};
 use lunix_sync::reconcile::ReconcileError;
 use lunixd::stack::{AttachBackendError, BackendAttached, LeaseMode};
 use lunixd::testsupport::{Driver, HostId};
@@ -777,8 +777,13 @@ fn f6(cfg: Cfg, seed: u64) {
         "the steal's intent is audited first: {ev:?}"
     );
     assert!(
-        ev.iter()
-            .any(|e| matches!(e, AuditEvent::StealDone { won: true, .. })),
+        ev.iter().any(|e| matches!(
+            e,
+            AuditEvent::StealDone {
+                result: StealResult::Won,
+                ..
+            }
+        )),
         "and its outcome: {ev:?}"
     );
     assert_eq!(b.lease_epoch, e_a + 1);

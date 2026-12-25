@@ -318,7 +318,7 @@ pub struct LeaseAudit(pub std::sync::Arc<Audit>);
 
 impl lunix_sync::lease::AuditSink for LeaseAudit {
     fn record(&self, event: &lunix_sync::lease::AuditEvent) -> lunix_iface::Result<()> {
-        use lunix_sync::lease::AuditEvent;
+        use lunix_sync::lease::{AuditEvent, StealResult};
         let (name, fields) = match event {
             AuditEvent::StealIntent {
                 volume,
@@ -336,9 +336,16 @@ impl lunix_sync::lease::AuditSink for LeaseAudit {
                     "new_epoch": new_epoch.0,
                 }),
             ),
-            AuditEvent::StealDone { new_epoch, won } => (
+            AuditEvent::StealDone { new_epoch, result } => (
                 "steal_done",
-                serde_json::json!({"new_epoch": new_epoch.0, "won": won}),
+                serde_json::json!({
+                    "new_epoch": new_epoch.0,
+                    "result": match result {
+                        StealResult::Won => "won",
+                        StealResult::Lost => "lost",
+                        StealResult::Unknown => "unknown",
+                    },
+                }),
             ),
         };
         self.0.event(name, fields).map_err(lunix_iface::Error::Io)
