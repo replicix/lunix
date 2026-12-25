@@ -620,6 +620,14 @@ impl World {
         *self.b_vol.borrow_mut() = imported.dir;
     }
 
+    /// Sleeps until a lease A last renewed at or before `since` is past its
+    /// validity: only `Steal` then takes the volume from A.
+    fn past_validity(since: Instant) {
+        let cfg = wire_k::lease_config();
+        let whole = cfg.ttl + cfg.skew_allowance + Duration::from_secs(1);
+        std::thread::sleep(whole.saturating_sub(since.elapsed()));
+    }
+
     fn b_attach(
         &self,
         mode: LeaseMode,
@@ -812,12 +820,12 @@ fn f3(seed: u64, early: bool) {
     // A is dead and nothing else writes: the bucket's tip is the published one.
     let published = w.published_tip();
     w.b_import(true);
-    let b = if early {
-        w.b_attach(LeaseMode::Steal, None)
-    } else {
-        w.b_attach(LeaseMode::Normal, Some(cfg.ttl * 3))
+    if !early {
+        World::past_validity(t_kill);
     }
-    .unwrap_or_else(|e| panic!("F3: B: {e}"));
+    let b = w
+        .b_attach(LeaseMode::Steal, None)
+        .unwrap_or_else(|e| panic!("F3: B: {e}"));
     let took = t_kill.elapsed();
     // A renewed at least every 500 ms before it was cut off: its deadline was
     // at most `ttl` after the partition began, B may not take it before
@@ -885,8 +893,9 @@ fn f4(seed: u64) {
     w.tell_a("write");
     let t_cut = Instant::now();
     w.b_import(true);
+    World::past_validity(t_cut);
     let b = w
-        .b_attach(LeaseMode::Normal, Some(cfg.ttl * 3))
+        .b_attach(LeaseMode::Steal, None)
         .unwrap_or_else(|e| panic!("F4: B: {e}"));
     assert!(
         t_cut.elapsed() >= cfg.ttl,
@@ -964,7 +973,7 @@ fn f5_pause(seed: u64) {
     std::thread::sleep(cfg.ttl * 3);
     w.b_import(true);
     let b = w
-        .b_attach(LeaseMode::Normal, Some(cfg.ttl * 3))
+        .b_attach(LeaseMode::Steal, None)
         .unwrap_or_else(|e| panic!("F5: B: {e}"));
     let ops = ops_plan(seed);
     let mut d = Driver::new(&b.stack).expect("driver");

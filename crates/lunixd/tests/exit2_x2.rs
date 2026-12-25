@@ -427,7 +427,8 @@ fn f3(cfg: Cfg, seed: u64, early: bool) {
         // The negative control: B does not wait for the lease to run out.
         w.attach(B, LeaseMode::Steal)
     } else {
-        w.attach_wait(B, LeaseMode::Normal, Some(w.cfg.ttl * 3))
+        w.past_validity(B);
+        w.attach_wait(B, LeaseMode::Steal, None)
             .unwrap_or_else(|e| panic!("B: {e}"))
     };
     let wall = w.clock.now().0;
@@ -525,8 +526,9 @@ fn f4(cfg: Cfg, seed: u64) {
     );
     assert!(w.clock.monotonic() >= vu + grace);
     // B steals once the deadline and the allowance are past.
+    w.past_validity(B);
     let b = w
-        .attach_wait(B, LeaseMode::Normal, Some(ttl * 3))
+        .attach_wait(B, LeaseMode::Steal, None)
         .unwrap_or_else(|e| panic!("B: {e}"));
     assert!(b.lease_epoch > e_a);
     w.write(&b, 4);
@@ -655,9 +657,11 @@ fn f5(cfg: Cfg, seed: u64) {
     w.wait_held("A's commit PUT", |h| {
         h.kind == OpKind::Put && h.key.contains("commits/")
     });
-    // The pause: 3 x TTL pass, A sees no answer, B takes over by the clock.
+    // The pause: A sees no answer, B steals once the validity is past, and
+    // 3 x TTL pass.
+    w.past_validity(B);
     let b = w
-        .attach_wait(B, LeaseMode::Normal, Some(w.cfg.ttl * 3))
+        .attach_wait(B, LeaseMode::Steal, None)
         .unwrap_or_else(|e| panic!("B: {e}"));
     pass(&w.clock, w.cfg.ttl * 3);
     assert!(b.lease_epoch > e_a);
@@ -824,7 +828,7 @@ fn f7_lease(cfg: Cfg, seed: u64, rounds: u64) -> (u64, u64) {
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Arc, Barrier};
 
-    use lunix_sync::lease::{AcquireMode, Acquirer, AttachFloor, MemLeaseOwn, Owner};
+    use lunix_sync::lease::{AcquireMode, Acquirer, AttachFloor, MemLeaseOwn, Owner, Released};
     use lunixd::bucket::{backend_config, BackendKind};
 
     let w = World::new(&format!("x2-f7a-{seed}"), cfg.0, cfg.1, seed);
@@ -890,9 +894,8 @@ fn f7_lease(cfg: Cfg, seed: u64, rounds: u64) -> (u64, u64) {
     let immediate = AtomicU64::new(0);
     let mut last = 0u64;
     for round in 0..rounds {
-        // Everything expired: both read the old lease and try to swap it.
-        w.clock
-            .advance(w.cfg.ttl + w.cfg.skew_allowance + Duration::from_secs(1));
+        // Free (absent, then released by the last winner): both read the same
+        // lease and try to take it.
         let puts_before: Vec<usize> = hosts
             .iter()
             .map(|h| h.1.calls(OpKind::Put, "lease"))
@@ -930,6 +933,8 @@ fn f7_lease(cfg: Cfg, seed: u64, rounds: u64) -> (u64, u64) {
             }
             other => panic!("round {round}: the loser: {:?}", other.as_ref().err()),
         }
+        let released = results[win].as_ref().expect("won").release();
+        assert_eq!(released, Released::Confirmed, "round {round}: the release");
     }
     let (lost, imm) = (
         lost_cas.load(Ordering::SeqCst),
@@ -1533,8 +1538,9 @@ fn f11_within(cfg: Cfg, seed: u64) {
     let vu = valid_until(&a);
     a.kill();
     let lease = w.lease_object().expect("A's lease");
+    w.past_validity(B);
     let b = w
-        .attach_wait(B, LeaseMode::Normal, Some(w.cfg.ttl * 3))
+        .attach_wait(B, LeaseMode::Steal, None)
         .unwrap_or_else(|e| panic!("B (clock {off:+} ms): {e}"));
     let b_wall = w.clock_of(B).now().0;
     inv::require(
@@ -1619,10 +1625,10 @@ fn f11_undetected(cfg: Cfg, seed: u64) {
         "B's clock reaches the takeover",
         || b_clock.now().0 >= target,
     );
-    // B takes the lease now, with the clock still, while A's own validity has
+    // B steals the lease now, with the clock still, while A's own validity has
     // not ended on the shared clock (A may learn of the takeover from a read
     // before it: its fence is then early, not wrong).
-    let b = w.attach(B, LeaseMode::Normal);
+    let b = w.attach(B, LeaseMode::Steal);
     assert!(
         w.clock.monotonic() < vu,
         "the skew was beyond twice the allowance: B must take the lease inside A's validity ({:?} < {vu:?})",

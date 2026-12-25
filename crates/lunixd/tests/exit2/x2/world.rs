@@ -389,6 +389,21 @@ impl World {
         a
     }
 
+    /// Moves the clock until `id`'s wall clock is past the standing lease's
+    /// validity (deadline + allowance): its holder is then gone for good and
+    /// only `Steal` takes the volume from it.
+    pub fn past_validity(&self, id: HostId) {
+        let deadline = self.lease_object().expect("a standing lease").deadline.0;
+        let allowance = u64::try_from(self.cfg.skew_allowance.as_millis()).expect("ms");
+        let clock = self.clock_of(id);
+        super::clock::pass_until(
+            &self.clock,
+            self.cfg.ttl * 3,
+            "the lease's validity runs out",
+            || clock.now().0 > deadline + allowance,
+        );
+    }
+
     /// An attach of `id` that waits up to `wait` of virtual time, the clock
     /// moving meanwhile.
     pub fn attach_wait(

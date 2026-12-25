@@ -80,6 +80,6 @@ fn takeover_moves_past_the_lease_and_steal_does_not() {
     let t0 = c.monotonic();
     assert_eq!(two.takeover(Takeover::Steal), LeaseMode::Steal);
     assert_eq!(c.monotonic(), t0, "a steal waits for nothing");
-    assert_eq!(two.takeover(Takeover::Expire), LeaseMode::Normal);
+    assert_eq!(two.takeover(Takeover::Expire), LeaseMode::Steal);
     assert!(c.monotonic() - t0 > cfg.ttl + cfg.skew_allowance);
 }

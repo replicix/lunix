@@ -27,7 +27,8 @@ pub const START_WALL_MS: u64 = 1_700_000_000_000;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Takeover {
     /// The previous holder is gone without releasing: the clock moves past
-    /// the lease's validity and the next attach takes it normally.
+    /// the lease's validity and the next attach steals it (another host never
+    /// holds the proof that would let a plain attach take it).
     Expire,
     /// The audited `--steal`: no waiting.
     Steal,
@@ -127,14 +128,14 @@ impl TwoHosts {
         self.lease
     }
 
-    /// Prepares the next holder: with [`Takeover::Expire`] the clock moves
-    /// past the validity of a lease nobody renews (a host that stopped), and
-    /// the attach mode to use is returned.
+    /// Prepares the next holder and returns its attach mode: with
+    /// [`Takeover::Expire`] the clock first moves past the validity of a lease
+    /// nobody renews (a host that stopped).
     pub fn takeover(&self, mode: Takeover) -> LeaseMode {
         match mode {
             Takeover::Expire => {
                 self.advance(self.lease.ttl + self.lease.skew_allowance + Duration::from_secs(1));
-                LeaseMode::Normal
+                LeaseMode::Steal
             }
             Takeover::Steal => LeaseMode::Steal,
         }

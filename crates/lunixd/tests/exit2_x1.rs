@@ -114,12 +114,14 @@ use lunix_sync::backendadd::AddConfig;
 use lunix_sync::import::{
     import, ImportCredential, ImportError, ImportPorts, ImportRequest, NoImportPoints,
 };
-use lunix_sync::lease::FsLeaseOwn;
+use lunix_sync::lease::{AcquireError, FsLeaseOwn, LeaseOwn as _};
 use lunix_sync::publish::{FsLocalObjects, PublishPoints};
+use lunix_sync::reconcile::ReconcileError;
 use lunixd::bucket::{BackendFactory as _, BackendKind};
 use lunixd::stack::{
-    attach_backend, backend_status, probe_volume, AddOpen, AddRequest, AttachCredential,
-    BackendAttach, BackendAttached, Graveyard, LeaseMode, LeaseSetup, StackLiveSet, VolumeStack,
+    attach_backend, backend_status, probe_volume, AddOpen, AddRequest, AttachBackendError,
+    AttachCredential, BackendAttach, BackendAttached, Graveyard, LeaseMode, LeaseSetup,
+    StackLiveSet, VolumeStack,
 };
 use lunixd::testsupport::{
     close, AssumeAuthority, Driver, MapRegistrar, Scratch, TestRng, TestVolume, VolumeBuilder,
@@ -1273,9 +1275,10 @@ fn attach_request(spec: &Spec, voldir: &Path, host: &DirHost, mode: LeaseMode) -
     a
 }
 
-/// The attach of a volume of this iteration: `Reclaim` (this host's own lease,
-/// proven by `state/lease-own`), else `Steal` (the killed holder is gone; a
-/// steal is counted by the cell).
+/// The attach of a volume of this iteration: `first` (`Reclaim` takes this
+/// host's own lease, proven by `state/lease-own`), else `Steal` when the lease
+/// is held (the killed holder is gone; a steal is counted by the cell). Every
+/// other refusal fails the cell: a steal would hide a wrong one.
 fn attach_tenure(
     spec: &Spec,
     voldir: &Path,
@@ -1293,11 +1296,15 @@ fn attach_tenure(
             // commits or renew with the lease it lost.
             let ops_at_error = host.op_count();
             let text = e.to_string();
-            let held =
-                text.to_lowercase().contains("held") || text.to_lowercase().contains("lease");
             assert!(
-                held,
-                "the attach failed for a reason other than the lease: {text}"
+                matches!(
+                    e,
+                    AttachBackendError::Reconcile(ReconcileError::Lease(
+                        AcquireError::LeaseHeld { .. }
+                    ))
+                ),
+                "the attach failed with something other than LeaseHeld: {text}; {}",
+                lease_state(spec, voldir, host)
             );
             nothing_left_of(voldir, host, ops_at_error, &text);
             println!("x1-a busy: a failed first attach left no LOCK, no engine thread and no call ({text})");
@@ -1316,6 +1323,40 @@ fn attach_tenure(
             )
         }
     }
+}
+
+/// The standing lease body and this directory's `lease-own` entries, for a
+/// failure message. It reports what it cannot read instead of failing.
+fn lease_state(spec: &Spec, voldir: &Path, host: &DirHost) -> String {
+    let body = probe_volume(voldir, &spec.credential())
+        .map_err(|e| e.to_string())
+        .and_then(|probe| {
+            let meta = probe.unlocked.crypto().meta().clone();
+            let parent = voldir.parent().expect("parent");
+            let tv = TestVolume::at(voldir, spec.builder(parent), spec.key_file.clone())
+                .map_err(|e| e.to_string())?;
+            let be = host
+                .open("main", URL, BackendKind::Lease, Arc::new(SystemClock))
+                .map_err(|e| e.to_string())?
+                .for_volume(&tv.uuid);
+            let key = be.volume_key("lease").map_err(|e| e.to_string())?;
+            let got = be.get(&key, 4096).map_err(|e| e.to_string())?;
+            let lease = meta.open_lease(&got.body).map_err(|e| e.to_string())?;
+            let own = FsLeaseOwn::new(voldir).load().map_err(|e| e.to_string())?;
+            Ok(format!(
+                "lease {lease:?}, recorded in lease-own: {}",
+                own.holds(&got.body)
+            ))
+        })
+        .unwrap_or_else(|e| format!("lease not read: {e}"));
+    let own = FsLeaseOwn::new(voldir).load().map_or_else(
+        |e| format!("not read: {e}"),
+        |r| {
+            let epochs: Vec<u64> = r.entries().iter().map(|e| e.epoch).collect();
+            format!("{epochs:?}")
+        },
+    );
+    format!("{body}; lease-own entry epochs: {own}")
 }
 
 /// Set by a replay: the process holds one iteration, so the whole-process
