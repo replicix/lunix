@@ -78,3 +78,8 @@ tempfile.workspace = true
 lunix-testkit.workspace = true
 # `lunix-fsck --bucket --deep` over the in-process bucket (the exit2 X2 cell).
 lunix-fsck.workspace = true
+# The model's traces replayed on the real stack (the exit2 conformance cell).
+lunix-model.workspace = true
+# The `Model` trait the replay steps the model with, and the checker that finds
+# the mutants' counterexamples (already in the workspace for `lunix-model`).
+stateright.workspace = true

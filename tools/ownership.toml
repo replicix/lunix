@@ -1870,3 +1870,22 @@ paths = [
   "crates/lunix-cache/tests/evict_segment.rs",
   "crates/lunix-cache/tests/evict_common/**",
 ]
+
+# M17 exit2: harness runs E-I (M17 design, section 4). Branch p2/exit2.
+[exit2]
+paths = [
+  "tests/exit2/**",
+  "bench/phase2/exit/**",
+  "docs/plans/v1/reports/p2-exit2.md",
+  "tools/ownership.toml",
+  # Lead grants (design section 4): in-process cells are Rust integration
+  # tests of lunixd (a repo-root tests/ directory is not a cargo target); the
+  # model is a dev-dependency for the conformance replay (deps commit).
+  "crates/lunixd/tests/exit2_*.rs",
+  "crates/lunixd/tests/exit2/**",
+  "crates/lunixd/Cargo.toml",
+  "tools/ci.sh",
+  # Lead grant (run g4): the shared device-cell fsck filter was vacuous (jq
+  # error hidden); exit2 fixes it fail-closed.
+  "tests/exit/lib.sh",
+]

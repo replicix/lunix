@@ -179,6 +179,15 @@ set_vj() {
 }
 
 # ---- fsck ------------------------------------------------------------------------------------------------------
+# fsck_bad_codes JSON ALLOWED: the codes in a fsck report that fail a cell (comma list, empty = none), fail closed: every
+# finding of severity error whatever its code, every warning whose code is not in the space-separated ALLOWED; notes pass.
+# A jq error or a report that cannot be parsed prints "unreadable" (a failure). (The earlier filter read `.code` from the
+# allowed-list string, jq failed, 2>/dev/null hid it and every warning-only report passed.)
+fsck_bad_codes() {
+  local out
+  out=$(jq -er --arg ok " $2 " '[.findings[] | select(.severity != "note") | select(.severity == "error" or ((.code as $c | $ok | contains(" " + $c + " ")) | not)) | .code] | unique | join(",")' "$1" 2>/dev/null) || { echo unreadable; return 0; }
+  echo "$out"
+}
 # lunix_fsck NAME TAG [extra args]: offline fsck of a DETACHED volume, deep unless FSCK_SHALLOW=1; the JSON report is
 # kept under the cell's raw directory. Returns 0 when clean (exit 0), or exit 1 with only orphan-class warnings.
 lunix_fsck() {
@@ -197,7 +206,7 @@ lunix_fsck() {
     0) return 0 ;;
     1)
       local bad
-      bad=$(jq -r --arg ok " $ORPHAN_CODES " '[.findings[] | select(.severity != "note") | select(($ok | contains(" " + .code + " ")) | not) | .code] | unique | join(",")' "$out" 2>/dev/null)
+      bad=$(fsck_bad_codes "$out" "$ORPHAN_CODES") || bad=unreadable
       [ -z "$bad" ] && return 0
       echo "fsck $tag: warnings other than orphans: $bad" >&2; return 1 ;;
     *) return 1 ;;
