@@ -266,3 +266,10 @@ over a leftover `state/`. The marker is written only by the open (under
 `LOCK`); the probe reads only. Format change
 without compatibility shim, as the user allowed on 2026-12-14 (Lunix is in
 progress until v1; lead ruling for run c).
+
+**Lease body version 2.** `body_ver` of item 10 goes from 1 to 2; the layout is
+otherwise unchanged. The reason: a daemon that knows only the old takeover rule
+must not claim a lease. The strict version check refuses version 1 bodies, with
+no reader kept (Lunix is in progress, no backward compatibility). Goldens
+`10-lease.bin` and `10-lease-transferred.bin` and their renderings are
+regenerated.
