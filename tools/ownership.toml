@@ -1898,6 +1898,7 @@ paths = [
   "crates/lunix-sync/src/backendadd/**",
   "crates/lunix-sync/tests/**",
   "crates/lunix-format/src/lease.rs",
+  "crates/lunix-format/FREEZE.md",
   "crates/lunix-format/tests/**",
   "crates/lunix-crypto/tests/**",
   "crates/lunix-fsck/tests/**",
